@@ -58,6 +58,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.csqtt.client.PanelApi
 import com.csqtt.client.R
+import com.csqtt.client.RunKeeps
 import com.csqtt.client.RunKey
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.VkAuthPayload
@@ -102,14 +103,11 @@ private fun tokenDraftKey(profile: Int) = "vk:$profile:token"
 /** The pool as read from the store: null inside means the profile's run uses none; no [PoolRead] yet, not read yet. */
 private class PoolRead(val pool: VkPoolState?)
 
-/**
- * Whether a deletion waits for the tunnel to stop: while a tunnel is on or being started — on whichever profile, since
- * the accounts are the phone's and each profile's sheet lists them all, so the tunnel may be on the one to delete. The
- * run would go on using an account the phone no longer has. Not while it stops: the run is ending, and it ends its
- * calls with the token it holds.
- */
-internal fun vkDeleteWaits(): Boolean =
-    (TunnelManager.running.value || TunnelManager.starting.value) && !TunnelManager.stopping.value
+/** Whether a deletion waits for the tunnel to stop, as the tunnel stands now ([RunKeeps.deletionWaits]). */
+internal fun vkDeleteWaits(): Boolean = RunKeeps.deletionWaits(
+    running = TunnelManager.running.value, starting = TunnelManager.starting.value,
+    paused = TunnelManager.autoPausedForWifi.value, stopping = TunnelManager.stopping.value,
+)
 
 /** The square at the head of a row of the pool's calls. An account's row has none: its choice is the row's own tint. */
 @Composable

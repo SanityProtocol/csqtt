@@ -32,8 +32,8 @@ object VkAutoCallsManager {
      * network's last answer (B5e4).
      */
     internal data class StartAttempt(val result: StartResult?, val refusal: VkRefusal? = null, val error: String? = null) {
-        /** VK refused the account and no call was made: another account may make them (RunKeeps.mint). */
-        val refused: Boolean get() = result == null && refusal != null
+        /** What VK said of the account when no call was made: another account may make them (RunKeeps.mint); null when calls were made. */
+        val refusedWith: VkRefusal? get() = refusal.takeIf { result == null }
     }
 
     data class ActiveCall(val callId: String, val hashKey: String)
@@ -146,7 +146,7 @@ object VkAutoCallsManager {
                             }
                             log(
                                 "vk_token_invalidated",
-                                if (clearStoredTokenOnInvalid) refusal.logLine else "[ERR] Токен VK из ссылки недействителен",
+                                if (clearStoredTokenOnInvalid) refusal.logLine else "[ERR] VK не принимает токен из ссылки",
                                 95,
                                 true,
                             )

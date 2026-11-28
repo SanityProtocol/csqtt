@@ -178,6 +178,14 @@ tasks.configureEach {
     }
 }
 
+// VkRefusalTest reads the core's list of VK account codes from the core's own source, so the unit tests depend on that
+// file. Declared, a change of it alone runs them again; undeclared, their result came from the build cache unrun
+tasks.withType<Test>().configureEach {
+    inputs.file(rootProject.file("rust-client/vk_js_calls.rs"))
+        .withPropertyName("vkAccountCodesOfTheCore")
+        .withPathSensitivity(PathSensitivity.RELATIVE)
+}
+
 dependencies {
     implementation("androidx.core:core-ktx:1.19.0")
     implementation(platform("androidx.compose:compose-bom:2026.08.00"))

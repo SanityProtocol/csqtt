@@ -29,7 +29,7 @@ class TokenInvalidStopsRunTest {
     @Test
     fun `an account to confirm and a blocked page stop the run at once, each with what to do`() {
         assertEquals(
-            RecoveryOutcome.Stop("VK требует подтвердить аккаунт: откройте VK и подтвердите"),
+            RecoveryOutcome.Stop("VK требует подтвердить аккаунт: откройте VK и подтвердите вход"),
             outcome(hashes = null, refusal = VkRefusal.ConfirmNeeded),
         )
         assertEquals(

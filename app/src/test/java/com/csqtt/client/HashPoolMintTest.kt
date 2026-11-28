@@ -108,7 +108,7 @@ class HashPoolMintTest {
      */
     private suspend fun takenOver(pool: List<String>, dead: String?, refused: FakeVk, next: FakeVk, workers: Int = 20): List<String> {
         val vk = mapOf("refused" to refused, "next" to next)
-        val minted = RunKeeps.mint("refused", own = true, refused = VkHashPool.Fill::refused, stored = { "next" }) { account, left ->
+        val minted = RunKeeps.mint("refused", own = true, refusal = VkHashPool.Fill::refusal, stored = { "next" }) { account, left ->
             val ask = VkHashPool.ask(pool, dead, left)
             val target = VkAutoCallsManager.poolTarget(workers, VkHashPool.alive(ask.pool, ask.dead).size, ask.extra)
             VkHashPool.fill(ask.pool, ask.dead, target, vk.getValue(account)::mint)

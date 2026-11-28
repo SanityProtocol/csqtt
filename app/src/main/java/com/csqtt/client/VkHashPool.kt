@@ -15,14 +15,11 @@ internal object VkHashPool {
         /** The live pool after this fill: the kept hashes first, then the minted ones. */
         val hashes: List<String>,
         val minted: Int,
-        /** VK said the account cannot be used ([VkRefusal]); minting stopped there. Null: it said no such thing. */
+        /** VK said the account cannot be used ([VkRefusal]); minting stopped there, and another account may take the fill over (RunKeeps.mint). Null: it said no such thing. */
         val refusal: VkRefusal?,
         /** One line per call that could not be made, for the log; never a hash. */
         val errors: List<String>,
-    ) {
-        /** VK refused the account in the middle of this fill: another account may take it over (RunKeeps.mint). */
-        val refused: Boolean get() = refusal != null
-    }
+    )
 
     /** [pool] without [dead], blanks and repeats. */
     fun alive(pool: List<String>, dead: String?): List<String> =

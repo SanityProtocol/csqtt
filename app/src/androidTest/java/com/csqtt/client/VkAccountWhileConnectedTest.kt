@@ -81,6 +81,7 @@ class VkAccountWhileConnectedTest {
     @After
     fun restore() = runBlocking {
         ShellTestKit.tunnelOff()
+        TunnelManager.autoPausedForWifi.value = false
         slot.removeVkAccount(FIRST)
         slot.removeVkAccount(SECOND)
         store.saveActiveProfile(0)
@@ -198,6 +199,17 @@ class VkAccountWhileConnectedTest {
             compose.waitUntil(5_000) { !shown(DELETE_QUESTION) }
             TunnelManager.stopping.value = false
 
+            // a tunnel paused on its Wi-Fi comes back by itself, and would then find its account gone: a deletion waits
+            // for it as for one that is on (the operator, 2026-11-28: «Make it wait»)
+            ShellTestKit.tunnelOff()
+            TunnelManager.autoPausedForWifi.value = true
+            compose.waitUntil(8_000) { !shown(STOP_TO_DELETE) }
+            tapTheLastTrash()
+            compose.waitUntil(5_000) { shown(STOP_TO_DELETE) }
+            assertFalse(shown(DELETE_QUESTION))
+            assertEquals(listOf(FIRST, SECOND), accounts())
+            TunnelManager.autoPausedForWifi.value = false
+
             // the tunnel off: a pick is a pick
             ShellTestKit.tunnelOff()
             row(SECOND).performScrollTo().performClick()
@@ -224,6 +236,22 @@ class VkAccountWhileConnectedTest {
             // a pick of the account that is left works as before
             row(FIRST).performScrollTo().performClick()
             compose.waitUntil(5_000) { stored() == token('a') }
+
+            // the row of a token with no listed account goes the same way: from this profile and from another one that
+            // had the same token pasted — the sheet's other «Удалить». The listed account is not touched
+            runBlocking {
+                slot.saveVkAccessToken(token('c'), "")
+                other.saveVkAccessToken(token('c'), "")
+            }
+            compose.waitUntil(5_000) { saidSelected("Аккаунт этого профиля") }
+            compose.waitUntil(8_000) { !shown(REMOVED) }
+            compose.onNode(hasContentDescription("Удалить: Аккаунт этого профиля")).performScrollTo().performClick()
+            compose.waitUntil(5_000) { shown(DELETE_QUESTION) }
+            compose.onNodeWithText("Удалить").performClick()
+            compose.waitUntil(5_000) { shown(REMOVED) }
+            compose.waitUntil(5_000) { stored() == "" }
+            assertEquals("another profile on the same pasted token", "", runBlocking { other.vkAccessToken.first() })
+            assertEquals("the listed account is as it was", listOf(FIRST), accounts())
         }
     }
 }

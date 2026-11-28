@@ -37,7 +37,7 @@ class VkRefusalTest {
     @Test
     fun `each says what to do, and a link's token is its owner's to renew`() {
         assertEquals("Войдите в VK заново", VkRefusal.TokenDead.cause)
-        assertEquals("VK требует подтвердить аккаунт: откройте VK и подтвердите", VkRefusal.ConfirmNeeded.cause)
+        assertEquals("VK требует подтвердить аккаунт: откройте VK и подтвердите вход", VkRefusal.ConfirmNeeded.cause)
         assertEquals("Аккаунт VK удалён или заблокирован: войдите в другой аккаунт", VkRefusal.Blocked.cause)
         for (refusal in VkRefusal.entries) {
             assertEquals(refusal.cause, StopCause.vkCallsNotCreated(refusal, tokenFromLink = false))
@@ -71,20 +71,49 @@ class VkRefusalTest {
     fun `calls VK refused the account at are another account's to make`() {
         // what «go on with the stored account» asks of an attempt (RunKeeps.mint's question, as the service puts it)
         for (refusal in VkRefusal.entries) {
-            assertTrue(VkAutoCallsManager.StartAttempt(null, refusal).refused)
-            assertTrue(VkHashPool.Fill(listOf("h".repeat(20)), minted = 0, refusal = refusal, errors = emptyList()).refused)
+            assertEquals(refusal, VkAutoCallsManager.StartAttempt(null, refusal).refusedWith)
             // calls were made: there is nothing to take over
-            assertFalse(VkAutoCallsManager.StartAttempt(VkAutoCallsManager.StartResult("h", 1, 1), refusal).refused)
+            assertNull(VkAutoCallsManager.StartAttempt(VkAutoCallsManager.StartResult("h", 1, 1), refusal).refusedWith)
         }
         // a failure that may pass is asked again by the same account, later
-        assertFalse(VkAutoCallsManager.StartAttempt(null, error = "timeout").refused)
-        assertFalse(VkHashPool.Fill(emptyList(), minted = 0, refusal = null, errors = listOf("timeout")).refused)
+        assertNull(VkAutoCallsManager.StartAttempt(null, error = "timeout").refusedWith)
+    }
+
+    @Test
+    fun `an empty pool says what VK said of the account, and with no account that a sign-in is needed`() {
+        val account = "vk1.a." + "A".repeat(40)
+        for (refusal in VkRefusal.entries) {
+            assertEquals(refusal, emptyPoolRefusal(refusal, account))
+            assertEquals(refusal, emptyPoolRefusal(refusal, ""))
+        }
+        // nobody to ask: the same as a dead token
+        assertEquals(VkRefusal.TokenDead, emptyPoolRefusal(null, ""))
+        assertEquals(VkRefusal.TokenDead, emptyPoolRefusal(null, "  "))
+        // a failure that may pass (flood control, the network) with an account to ask again: no word of the account,
+        // so the run waits and asks again instead of stopping with «Войдите в VK заново»
+        assertNull(emptyPoolRefusal(null, account))
+    }
+
+    @Test
+    fun `a deletion waits while a tunnel is on, being started or paused on its Wi-Fi, and not while it stops`() {
+        fun waits(running: Boolean = false, starting: Boolean = false, paused: Boolean = false, stopping: Boolean = false) =
+            RunKeeps.deletionWaits(running, starting, paused, stopping)
+        assertFalse(waits())
+        assertTrue(waits(running = true))
+        assertTrue(waits(starting = true))
+        // the operator, 2026-11-28: a tunnel paused on its Wi-Fi comes back by itself — «Make it wait»
+        assertTrue(waits(paused = true))
+        // the run is ending: a deletion is asked about
+        assertFalse(waits(running = true, stopping = true))
+        assertFalse(waits(starting = true, stopping = true))
+        assertFalse(waits(paused = true, stopping = true))
+        assertFalse(waits(stopping = true))
     }
 
     @Test
     fun `the core's word is read by the same table`() {
         for ((code, refusal) in table) assertEquals(refusal, VkRefusal.ofEvent("VK_ACCOUNT_$code"))
-        for (other in listOf("VK_ACCOUNT_6", "VK_ACCOUNT_", "VK_ACCOUNT_x", "VK_ACCOUNT_18x", "XVK_ACCOUNT_18", "FATAL_AUTH", "18", "")) {
+        for (other in listOf("VK_ACCOUNT_6", "VK_ACCOUNT_", "VK_ACCOUNT_x", "VK_ACCOUNT_18x", "VK_ACCOUNT_-5", "VK_ACCOUNT_-18", "XVK_ACCOUNT_18", "FATAL_AUTH", "18", "")) {
             assertNull(other, VkRefusal.ofEvent(other))
         }
     }

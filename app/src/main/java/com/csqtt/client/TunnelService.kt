@@ -674,7 +674,7 @@ class TunnelService : Service() {
                 if (panel != null) {
                     val minted = VkHashPool.fillLock.withLock {
                         val pool = store.vkPool(panel.vps)
-                        RunKeeps.mint(token, own, VkHashPool.Fill::refused, { store.vkAccessToken.first() }) { account, left ->
+                        RunKeeps.mint(token, own, VkHashPool.Fill::refusal, { store.vkAccessToken.first() }) { account, left ->
                             goesOn(left)
                             // the pool with its dead call, or — after a refusal — what the first account left and what
                             // the pool is still owed: it never shrinks (VkHashPool.ask)
@@ -685,12 +685,9 @@ class TunnelService : Service() {
                         }.also { if (it.made.hashes != pool) store.saveVkPool(panel.vps, it.made.hashes) }
                     }
                     val fill = minted.made
-                    // a pool with live hashes serves on without a token (B5e3b); an empty one needs an account to refill:
-                    // what VK said of the one asked, and with none to ask a sign-in
+                    // a pool with live hashes serves on without a token (B5e3b); an empty one needs an account to refill
                     if (fill.hashes.isEmpty()) {
-                        return HashResolution.Failed(
-                            fill.refusal ?: VkRefusal.TokenDead.takeIf { minted.account.isBlank() }, fill.errors.lastOrNull(),
-                        )
+                        return HashResolution.Failed(emptyPoolRefusal(fill.refusal, minted.account), fill.errors.lastOrNull())
                     }
                     // the server's default follows the pool: once, in the background; a failure waits for the next run
                     serviceScope.launch {
@@ -707,7 +704,7 @@ class TunnelService : Service() {
                         ),
                     )
                 }
-                val minted = RunKeeps.mint(token, own, VkAutoCallsManager.StartAttempt::refused, { store.vkAccessToken.first() }) { account, left ->
+                val minted = RunKeeps.mint(token, own, VkAutoCallsManager.StartAttempt::refusedWith, { store.vkAccessToken.first() }) { account, left ->
                     goesOn(left)
                     VkAutoCallsManager.startAutoCalls(
                         applicationContext,

@@ -682,6 +682,15 @@ mod tests {
             assert_eq!(unusable.event_code(), format!("VK_ACCOUNT_{code}"));
             assert_eq!(unusable.to_string(), format!("API {code}: User was deleted or banned"));
         }
+        // exactly these six among every code of VK's table: a wrong one here is a wrong word to the app
+        for code in 0..=3700i64 {
+            let response = serde_json::json!({"error": {"error_code": code, "error_msg": "m"}});
+            assert_eq!(
+                VkAccountUnusable::from_response(&response).is_some(),
+                [4, 5, 17, 18, 27, 28].contains(&code),
+                "code {code}"
+            );
+        }
         // a string code, as VK sometimes sends
         assert!(
             VkAccountUnusable::from_response(&serde_json::json!({"error": {"error_code": "18"}}))

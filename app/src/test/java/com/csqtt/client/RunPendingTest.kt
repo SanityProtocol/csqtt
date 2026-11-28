@@ -1,5 +1,6 @@
 package com.csqtt.client
 
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -148,6 +149,28 @@ class RunPendingTest {
     fun `a run that went on with the stored account by itself has nothing waiting`() {
         // RunKeeps moved the run to B when VK refused A: the run's account is the stored one
         assertEquals(emptySet<RunKey>(), pending(taken(account = accountB), read(), nowAccount = accountB))
+    }
+
+    @Test
+    fun `a pool run whose account VK refuses and the app keeps has nothing waiting`() = runTest {
+        // card p3-vk-refusal-codes, the review's F1: VK answers 17 or 18 at a fill of the owner's pool, the pool still
+        // has a live call, and the run goes on. Its account is the one its profile still holds, so nothing was changed
+        // and the bar has nothing to offer — it could not be cleared: a reconnect is refused the same way
+        val live = "L".repeat(20)
+        for (code in listOf(17, 18)) {
+            val minted = RunKeeps.mint(accountA, own = true, refusal = VkHashPool.Fill::refusal, stored = { accountA }) { _, _ ->
+                VkHashPool.fill(listOf(live), dead = null, target = 2) { VkApiResult.ApiError(code, "refused") }
+            }
+            assertEquals("the pool serves on its live call", listOf(live), minted.made.hashes)
+            assertEquals(accountA, minted.account)
+            assertEquals("code $code", emptySet<RunKey>(), pending(taken(account = minted.account), read(), nowAccount = accountA))
+        }
+        // a dead token is erased from the profile: the run and its profile both have none, and nothing waits either
+        val dead = RunKeeps.mint(accountA, own = true, refusal = VkHashPool.Fill::refusal, stored = { "" }) { _, _ ->
+            VkHashPool.fill(listOf(live), dead = null, target = 2) { VkApiResult.ApiError(5, "User authorization failed") }
+        }
+        assertEquals("", dead.account)
+        assertEquals(emptySet<RunKey>(), pending(taken(account = dead.account), read(), nowAccount = ""))
     }
 
     @Test

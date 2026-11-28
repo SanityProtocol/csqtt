@@ -2131,7 +2131,7 @@ object TunnelManager {
                         // the core's own word about the account, once, where this exit decides; and a token VK calls
                         // dead goes from where it is still held, as after the app's own calls (card p3-vk-refusal-codes)
                         if (held != null && accountExit !is AccountExit.None) updateLog("vk_account_refused", held.word, 99, true)
-                        if (accountExit.erase && runParams != null) dropRefusedRunAccount(restartContext, runParams.vkAccessToken)
+                        accountExit.erase?.let { dropRefusedRunAccount(restartContext, it) }
                         if (accountExit is AccountExit.Stop && identity.fatal.record(withoutLogStickers(accountExit.cause))) {
                             recordRunFailure(accountExit.cause)
                             updateLog("circuit_breaker", "[СТОП] ${accountExit.cause}", -1, true)

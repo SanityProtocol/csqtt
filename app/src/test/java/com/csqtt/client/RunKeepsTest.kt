@@ -97,8 +97,11 @@ class RunKeepsTest {
         assertNull(RunKeeps.next(refused = own, stored = own))
     }
 
-    /** A fake VK for [RunKeeps.mint]: [refuses] names the accounts it refuses; what is made says who made it and from what. */
-    private class Vk(vararg val refuses: String) {
+    /**
+     * A fake VK for [RunKeeps.mint]: [refuses] names the accounts it refuses, [with] what it says of them — a dead
+     * token unless told otherwise; what is made says who made it and from what.
+     */
+    private class Vk(vararg val refuses: String, val with: VkRefusal = VkRefusal.TokenDead) {
         val asked = ArrayList<String>()
         var storeReads = 0
         fun make(account: String, left: String?): String {
@@ -108,7 +111,9 @@ class RunKeepsTest {
     }
 
     private suspend fun mint(vk: Vk, first: String, own: Boolean, stored: String): Minted<String> =
-        RunKeeps.mint(first, own, refused = { it.startsWith("refused:") }, stored = { vk.storeReads++; stored }) { account, left -> vk.make(account, left) }
+        RunKeeps.mint(first, own, refusal = { vk.with.takeIf { _ -> it.startsWith("refused:") } }, stored = { vk.storeReads++; stored }) { account, left ->
+            vk.make(account, left)
+        }
 
     @Test
     fun `an Auto API recovery makes its calls with the run's account and asks the store nothing`() = runTest {
@@ -148,6 +153,30 @@ class RunKeepsTest {
         assertEquals("refused:$other after(refused:$own)", minted.made)
         assertEquals("", minted.account)
         assertEquals("two accounts, two attempts, no third", listOf(own, other), vk.asked)
+    }
+
+    @Test
+    fun `an account VK asks to confirm or has blocked is kept, and stays the run's own`() = runTest {
+        // card p3-vk-refusal-codes, the review's F1: only an erased token leaves the run with no account. A run whose
+        // account is kept still names the one its profile holds, so nothing waits for a reconnect nobody asked for
+        for (kept in listOf(VkRefusal.ConfirmNeeded, VkRefusal.Blocked)) {
+            // no other account stored: the refusal stands, and the account is still the run's
+            val alone = Vk(own, with = kept)
+            val refused = mint(alone, first = own, own = true, stored = own)
+            assertEquals("refused:$own", refused.made)
+            assertEquals(own, refused.account)
+            assertEquals("the same account is not asked twice", listOf(own), alone.asked)
+            // a start's stored account has no other behind it, and stays the run's as well
+            assertEquals(own, mint(Vk(own, with = kept), first = own, own = false, stored = other).account)
+            // another one stored: the run goes on with it, as with a dead token
+            val next = Vk(own, with = kept)
+            val went = mint(next, first = own, own = true, stored = other)
+            assertEquals("made:$other after(refused:$own)", went.made)
+            assertEquals(other, went.account)
+            assertEquals(listOf(own, other), next.asked)
+            // that one refused the same way: it is the profile's still, and the run's
+            assertEquals(other, mint(Vk(own, other, with = kept), first = own, own = true, stored = other).account)
+        }
     }
 
     @Test
@@ -197,6 +226,9 @@ class RunKeepsTest {
         val limit = "FATAL_AUTH: достигнут лимит устройств для этого пароля"
         assertEquals(CoreFatal.Stop(StopCause.DEVICE_LIMIT), fatal("FATAL_AUTH", message = limit))
         assertEquals(CoreFatal.Stop(StopCause.DEVICE_LIMIT), fatal("FATAL_AUTH", hashMode = api, message = limit))
+        // on a link's token too: the limit is the server's word, not VK's
+        assertEquals(CoreFatal.Stop(StopCause.DEVICE_LIMIT), fatal("FATAL_AUTH", tokenFromLink = true, message = limit))
+        assertEquals(CoreFatal.Stop(StopCause.DEVICE_LIMIT), fatal("FATAL_AUTH", hashMode = api, tokenFromLink = true, message = limit))
     }
 
     private fun exit(
@@ -205,22 +237,24 @@ class RunKeepsTest {
 
     @Test
     fun `the exit of a core whose account VK refused goes on with the stored account`() {
-        assertEquals(AccountExit.GoOn(other, erase = true), exit())
+        // a dead token goes — the run's own, the refused one, never the account the run goes on with
+        assertEquals(AccountExit.GoOn(other, erase = own), exit())
+        assertEquals(AccountExit.GoOn(own, erase = other), exit(runAccount = other, stored = own))
         // an account to confirm and a blocked page the same, and neither is erased (the operator, 2026-11-28)
-        assertEquals(AccountExit.GoOn(other, erase = false), exit(refused = VkRefusal.ConfirmNeeded))
-        assertEquals(AccountExit.GoOn(other, erase = false), exit(refused = VkRefusal.Blocked))
+        assertEquals(AccountExit.GoOn(other, erase = null), exit(refused = VkRefusal.ConfirmNeeded))
+        assertEquals(AccountExit.GoOn(other, erase = null), exit(refused = VkRefusal.Blocked))
     }
 
     @Test
     fun `with no other account the run stops with what VK said, in the words Auto API stops with`() {
         for (stored in listOf(own, "", "  ")) {
-            assertEquals(AccountExit.Stop("Войдите в VK заново", erase = true), exit(stored = stored))
+            assertEquals(AccountExit.Stop("Войдите в VK заново", erase = own), exit(stored = stored))
             assertEquals(
-                AccountExit.Stop("VK требует подтвердить аккаунт: откройте VK и подтвердите", erase = false),
+                AccountExit.Stop("VK требует подтвердить аккаунт: откройте VK и подтвердите вход", erase = null),
                 exit(refused = VkRefusal.ConfirmNeeded, stored = stored),
             )
             assertEquals(
-                AccountExit.Stop("Аккаунт VK удалён или заблокирован: войдите в другой аккаунт", erase = false),
+                AccountExit.Stop("Аккаунт VK удалён или заблокирован: войдите в другой аккаунт", erase = null),
                 exit(refused = VkRefusal.Blocked, stored = stored),
             )
         }
@@ -230,7 +264,7 @@ class RunKeepsTest {
     fun `the run goes on once - the stored account refused too stops it`() {
         // after a go-on the stored account is the run's own: the same exit again finds no other
         val first = exit(runAccount = own, stored = other) as AccountExit.GoOn
-        assertEquals(AccountExit.Stop("Войдите в VK заново", erase = true), exit(runAccount = first.account, stored = other))
+        assertEquals(AccountExit.Stop("Войдите в VK заново", erase = other), exit(runAccount = first.account, stored = other))
     }
 
     @Test
@@ -242,7 +276,7 @@ class RunKeepsTest {
         // another cause ended it meanwhile: the first cause is the one that counts
         assertEquals(AccountExit.None, exit(fatal = true))
         assertEquals(AccountExit.None, exit(fatal = true, stored = own))
-        assertFalse(AccountExit.None.erase)
+        assertNull(AccountExit.None.erase)
     }
 
     @Test

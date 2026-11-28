@@ -1249,8 +1249,8 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
          * leaves the phone — the archive and every profile that holds it — so that «удалён с этого телефона» is so. An
          * account is its id and its token. [userId]'s entry leaves the archive, with any entry that holds the same
          * token; a profile loses its token when it is on [userId], on an older token of it too, or when it holds
-         * [token] or the token the archive had for [userId] under no id (a token pasted by hand names none). A blank
-         * [userId] or [token] names nothing; an entry that cannot be read is not the one.
+         * [token] or the token the archive had for [userId], whatever id it names (a token pasted by hand names
+         * none). A blank [userId] or [token] names nothing; an entry that cannot be read is not the one.
          */
         internal fun removeVkAccountKeys(prefs: MutablePreferences, userId: String, token: String, decrypt: (String?) -> String?) {
             fun reads(encrypted: String?): String? = runCatching { decrypt(encrypted) }.getOrNull()

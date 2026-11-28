@@ -105,6 +105,11 @@ class DeletedAccountTest {
         SettingsStore.selectVkAccountKeys(prefs, 5, "777", ::enc, ::dec)
         SettingsStore.selectVkAccountKeys(prefs, 6, "12345", ::enc, ::dec)
         SettingsStore.selectVkAccountKeys(prefs, CsqttConstants.Profiles.MAX_INDEX, "777", ::enc, ::dec)
+        // the first profile, the one most users are on: its keys carry no number
+        SettingsStore.selectVkAccountKeys(prefs, CsqttConstants.Profiles.MIN_INDEX, "777", ::enc, ::dec)
+        val firstHeld = stringPreferencesKey("vk_access_token_encrypted")
+        val firstId = stringPreferencesKey("vk_access_token_user_id")
+        assertEquals(enc("token-b"), prefs[firstHeld])
 
         SettingsStore.removeVkAccountKeys(prefs, "777", "", ::dec)
         assertEquals(listOf("12345"), VkAccounts.ids(prefs[archive]!!))
@@ -112,6 +117,8 @@ class DeletedAccountTest {
             assertNull("profile $profile", prefs[held(profile)])
             assertNull("profile $profile", prefs[id(profile)])
         }
+        assertNull("the first profile", prefs[firstHeld])
+        assertNull("the first profile", prefs[firstId])
         assertEquals("a profile on another account keeps it", enc("token-a"), prefs[held(6)])
         assertEquals("12345", prefs[id(6)])
     }

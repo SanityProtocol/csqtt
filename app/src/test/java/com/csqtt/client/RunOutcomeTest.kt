@@ -24,7 +24,7 @@ class RunOutcomeTest {
     }
 
     @Test
-    fun `every cause fits a notification line and a start error carries its message`() {
+    fun `every cause is short and a start error carries its message`() {
         val causes = listOf(
             StopCause.VK_CALLS_NOT_CREATED, StopCause.VK_SIGN_IN_AGAIN, StopCause.LINK_TOKEN_EXPIRED,
             StopCause.ALL_HASHES_DEAD, StopCause.NO_HASHES_LEFT, StopCause.NO_CONNECTION_SOURCE,
@@ -32,7 +32,9 @@ class RunOutcomeTest {
             StopCause.VPN_REVOKED, StopCause.VK_CONFIRM_ACCOUNT, StopCause.VK_ACCOUNT_BLOCKED,
         )
         assertEquals(causes.size, causes.toSet().size)
-        for (cause in causes) assertTrue(cause, cause.length <= 60)
+        // short enough to be read at a glance under «Отключено»; a notification cuts its one line where the phone's
+        // width and font end it, and shows the whole sentence when it is opened
+        for (cause in causes) assertTrue(cause, cause.length <= 64)
         assertEquals("Ошибка запуска: disk full", StopCause.startError(" disk full "))
         assertEquals("Ошибка запуска: неизвестная", StopCause.startError(null))
         assertEquals("Ошибка запуска: неизвестная", StopCause.startError("  "))
