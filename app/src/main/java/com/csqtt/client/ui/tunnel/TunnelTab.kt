@@ -55,6 +55,7 @@ import com.csqtt.client.AddressIssue
 import com.csqtt.client.ConnectionStartPolicy
 import com.csqtt.client.CsqttConstants
 import com.csqtt.client.LinkIssue
+import com.csqtt.client.LinkModeCorrection
 import com.csqtt.client.LinkNote
 import com.csqtt.client.PasswordIssue
 import com.csqtt.client.ProfileEntry
@@ -75,6 +76,7 @@ import com.csqtt.client.VkHashValidationStatus
 import com.csqtt.client.draftLeft
 import com.csqtt.client.draftStands
 import com.csqtt.client.hashesAStartUses
+import com.csqtt.client.linkModeCorrection
 import com.csqtt.client.linkNote
 import com.csqtt.client.noticeTime
 import com.csqtt.client.profileModeAction
@@ -106,6 +108,7 @@ import com.csqtt.client.ui.profiles.copiedText
 import com.csqtt.client.ui.shell.LocalNav
 import com.csqtt.client.ui.shell.LocalOwners
 import com.csqtt.client.ui.shell.LocalRun
+import com.csqtt.client.ui.shell.LocalRunKnown
 import com.csqtt.client.ui.shell.LocalStore
 import com.csqtt.client.ui.shell.NavModel
 import com.csqtt.client.ui.shell.Routes
@@ -325,15 +328,19 @@ internal fun TunnelTab(
         poolSize = pool?.pool?.size,
     )
 
-    // The modes a link pins are stored as they are in force, so the run reads what the screen shows. Not while the
-    // tunnel is on for this profile: a correction written under a running tunnel would read as a change of the user's
-    // that waits for a reconnect (card p3-apply-bar). Nothing is lost by waiting: a run takes the modes in force from
-    // the link whatever is stored, and this runs again once the tunnel is off for the profile
-    LaunchedEffect(linkMode, ownerHashes.isNotEmpty(), linkTokenActive, savedAuthMode, savedHashMode, run != null) {
-        if (!linkMode || run != null) return@LaunchedEffect
-        when {
-            ownerHashes.isNotEmpty() && savedAuthMode == CsqttConstants.VkAuth.MODE_AUTO_JS -> store.saveVkAuthMode(CsqttConstants.VkAuth.MODE_CALLS)
-            linkTokenActive && savedHashMode == CsqttConstants.VkAutoHash.MODE_MANUAL -> store.saveVkHashMode(CsqttConstants.VkAutoHash.MODE_AUTO_API)
+    // The modes a link pins are stored as they are in force, so the run reads what the screen shows — but never under
+    // a tunnel that is on for this profile, and never before the run was read once (linkModeCorrection). It runs again
+    // once the run is known, and once the tunnel is off for the profile
+    val runKnown = LocalRunKnown.current
+    LaunchedEffect(linkMode, ownerHashes.isNotEmpty(), linkTokenActive, savedAuthMode, savedHashMode, run != null, runKnown) {
+        val correction = linkModeCorrection(
+            linkMode = linkMode, runKnown = runKnown, runsHere = run != null, ownerHashes = ownerHashes.isNotEmpty(),
+            linkToken = linkTokenActive, authMode = savedAuthMode, hashMode = savedHashMode,
+        )
+        when (correction) {
+            LinkModeCorrection.AuthCalls -> store.saveVkAuthMode(CsqttConstants.VkAuth.MODE_CALLS)
+            LinkModeCorrection.HashAutoApi -> store.saveVkHashMode(CsqttConstants.VkAutoHash.MODE_AUTO_API)
+            null -> Unit
         }
     }
     // the password is typed inside the kit's field: the value it was typed over is noted once it has a draft
