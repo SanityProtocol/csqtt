@@ -66,15 +66,28 @@ class HashPoolMintTest {
     @Test fun anInvalidTokenStopsMintingAndKeepsTheLivePool() = runTest {
         val vk = FakeVk(VkApiResult.ApiError(5, "User authorization failed"), ok(hash('C')))
         val fill = VkHashPool.fill(listOf(hash('A')), dead = null, target = 3, mint = vk::mint)
-        assertTrue(fill.tokenInvalid)
+        assertEquals(VkRefusal.TokenDead, fill.refusal)
         assertEquals(listOf(hash('A')), fill.hashes)
         assertEquals(1, vk.calls)
+    }
+
+    @Test fun anAccountToConfirmAndABlockedPageStopMintingTheSameWay() = runTest {
+        // card p3-vk-refusal-codes: VK will not have the account, whichever of its answers says so; the fill says which
+        for ((code, refusal) in listOf(17 to VkRefusal.ConfirmNeeded, 18 to VkRefusal.Blocked, 27 to VkRefusal.TokenDead)) {
+            val vk = FakeVk(ok(hash('M')), VkApiResult.ApiError(code, "refused"), ok(hash('C')))
+            val fill = VkHashPool.fill(listOf(hash('A')), dead = null, target = 4, mint = vk::mint)
+            assertEquals("code $code", refusal, fill.refusal)
+            assertEquals("what it made before the refusal stays", listOf(hash('A'), hash('M')), fill.hashes)
+            assertEquals(1, fill.minted)
+            assertEquals("no call is asked after the refusal", 2, vk.calls)
+            assertEquals(listOf("код=$code refused"), fill.errors)
+        }
     }
 
     @Test fun otherErrorsAreLoggedAndTheNextSlotIsTried() = runTest {
         val vk = FakeVk(VkApiResult.Failed("timeout"), VkApiResult.ApiError(9, "Flood control"), ok(hash('C')))
         val fill = VkHashPool.fill(emptyList(), dead = null, target = 3, mint = vk::mint)
-        assertFalse(fill.tokenInvalid)
+        assertNull("flood control says nothing of the account", fill.refusal)
         assertEquals(listOf(hash('C')), fill.hashes)
         assertEquals(listOf("timeout", "код=9 Flood control"), fill.errors)
         assertTrue("no hash in a log line", fill.errors.none { hash('C') in it })
@@ -95,7 +108,7 @@ class HashPoolMintTest {
      */
     private suspend fun takenOver(pool: List<String>, dead: String?, refused: FakeVk, next: FakeVk, workers: Int = 20): List<String> {
         val vk = mapOf("refused" to refused, "next" to next)
-        val minted = RunKeeps.mint<VkHashPool.Fill>("refused", own = true, refused = { it.tokenInvalid }, stored = { "next" }) { account, left ->
+        val minted = RunKeeps.mint("refused", own = true, refused = VkHashPool.Fill::refused, stored = { "next" }) { account, left ->
             val ask = VkHashPool.ask(pool, dead, left)
             val target = VkAutoCallsManager.poolTarget(workers, VkHashPool.alive(ask.pool, ask.dead).size, ask.extra)
             VkHashPool.fill(ask.pool, ask.dead, target, vk.getValue(account)::mint)
@@ -108,7 +121,7 @@ class HashPoolMintTest {
         val pool = listOf(hash('A'), hash('B'), hash('C'))
         assertEquals(VkHashPool.Ask(pool, hash('B'), 0), VkHashPool.ask(pool, hash('B'), left = null))
         // the refused account dropped the dead call and made nothing: one call is owed, and nothing more is dropped
-        val left = VkHashPool.Fill(listOf(hash('A'), hash('C')), minted = 0, tokenInvalid = true, errors = emptyList())
+        val left = VkHashPool.Fill(listOf(hash('A'), hash('C')), minted = 0, refusal = VkRefusal.TokenDead, errors = emptyList())
         assertEquals(VkHashPool.Ask(listOf(hash('A'), hash('C')), null, 1), VkHashPool.ask(pool, hash('B'), left))
     }
 
@@ -120,6 +133,18 @@ class HashPoolMintTest {
         assertEquals(listOf(hash('A'), hash('C'), hash('Z')), takenOver(pool, dead = hash('B'), refused, next))
         assertEquals("one call was owed, one is made", 1, next.calls)
         assertEquals(1, VkHashPool.owed(pool, listOf(hash('A'), hash('C'))))
+    }
+
+    @Test fun aBlockedOrUnconfirmedAccountIsTakenOverAsADeadTokenIs() = runTest {
+        // card p3-vk-refusal-codes: «go on with the stored account» fires on 17 and 18 too
+        for (code in listOf(17, 18)) {
+            val refused = FakeVk(VkApiResult.ApiError(code, "refused"))
+            val next = FakeVk(ok(hash('Z')), ok(hash('Y')))
+            val pool = listOf(hash('A'), hash('B'), hash('C'))
+            assertEquals("code $code", listOf(hash('A'), hash('C'), hash('Z')), takenOver(pool, dead = hash('B'), refused, next))
+            assertEquals(1, refused.calls)
+            assertEquals(1, next.calls)
+        }
     }
 
     @Test fun theAccountThatTakesAFillOverFillsAShortPoolToWhatTheStreamsNeed() = runTest {

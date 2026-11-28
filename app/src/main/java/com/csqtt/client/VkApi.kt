@@ -15,10 +15,6 @@ internal object VkApi {
     private const val CONNECT_TIMEOUT_MS = 8_000
     private const val READ_TIMEOUT_MS = 8_000
 
-    private val TOKEN_INVALID_CODES = setOf(4, 5, 27, 28)
-
-    fun isTokenInvalid(error: VkApiResult.ApiError): Boolean = error.code in TOKEN_INVALID_CODES
-
     data class StartedCall(
         val callId: String,
         val hash: String,

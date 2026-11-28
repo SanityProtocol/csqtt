@@ -40,6 +40,16 @@ class QuestionsInBothLayoutsTest {
             listOf(HomeNotice.Stopped(StopCause.DEVICE_LIMIT, vkSignIn = false, appSettings = false)),
             notices(ConnectionState.Failed(StopCause.DEVICE_LIMIT)),
         )
+        // card p3-vk-refusal-codes: a page VK has blocked — another account is a sign-in away; an account VK asks to
+        // confirm is confirmed at VK, and a new sign-in would not help
+        assertEquals(
+            listOf(HomeNotice.Stopped(StopCause.VK_ACCOUNT_BLOCKED, vkSignIn = true, appSettings = false)),
+            notices(ConnectionState.Failed(StopCause.VK_ACCOUNT_BLOCKED)),
+        )
+        assertEquals(
+            listOf(HomeNotice.Stopped(StopCause.VK_CONFIRM_ACCOUNT, vkSignIn = false, appSettings = false)),
+            notices(ConnectionState.Failed(StopCause.VK_CONFIRM_ACCOUNT)),
+        )
     }
 
     @Test

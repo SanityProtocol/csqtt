@@ -1236,16 +1236,45 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             return true
         }
 
+        /** The VK token [profile] holds, "" when it holds none or it cannot be read. */
+        private fun heldVkToken(prefs: Preferences, profile: Int, reads: (String?) -> String?): String = resolveStoredSecret(
+            prefs[getProfileKey(VK_ACCESS_TOKEN_ENCRYPTED, profile)], prefs[getProfileKey(VK_ACCESS_TOKEN, profile)], reads,
+        ).value
+
+        private fun clearVkTokenKeys(prefs: MutablePreferences, profile: Int) =
+            listOf(VK_ACCESS_TOKEN_ENCRYPTED, VK_ACCESS_TOKEN, VK_ACCESS_TOKEN_USER_ID).forEach { prefs.remove(getProfileKey(it, profile)) }
+
         /**
-         * The account [userId] leaves the archive, and [profile] loses its token when it is that account's. Another
-         * profile signed in with the same account keeps the token it holds.
+         * «Удалить» in «Аккаунты VK» (card p3-vk-refusal-codes; the operator, 2026-11-28: «Every profile»): the account
+         * leaves the phone — the archive and every profile that holds it — so that «удалён с этого телефона» is so. An
+         * account is its id and its token. [userId]'s entry leaves the archive, with any entry that holds the same
+         * token; a profile loses its token when it is on [userId], on an older token of it too, or when it holds
+         * [token] or the token the archive had for [userId] under no id (a token pasted by hand names none). A blank
+         * [userId] or [token] names nothing; an entry that cannot be read is not the one.
          */
-        internal fun removeVkAccountKeys(prefs: MutablePreferences, profile: Int, userId: String) {
-            if (userId.isBlank()) return
-            prefs[VK_ACCOUNTS]?.let { prefs[VK_ACCOUNTS] = VkAccounts.remove(it, userId) }
-            if (prefs[getProfileKey(VK_ACCESS_TOKEN_USER_ID, profile)] == userId) {
-                listOf(VK_ACCESS_TOKEN_ENCRYPTED, VK_ACCESS_TOKEN, VK_ACCESS_TOKEN_USER_ID).forEach { prefs.remove(getProfileKey(it, profile)) }
+        internal fun removeVkAccountKeys(prefs: MutablePreferences, userId: String, token: String, decrypt: (String?) -> String?) {
+            fun reads(encrypted: String?): String? = runCatching { decrypt(encrypted) }.getOrNull()
+            val archive = prefs[VK_ACCOUNTS]
+            val tokens = setOfNotNull(token, archive?.let { VkAccounts.encryptedToken(it, userId) }?.let(::reads)).filter { it.isNotBlank() }
+            if (archive != null) {
+                val kept = VkAccounts.removeHolding(VkAccounts.remove(archive, userId)) { reads(it) in tokens }
+                if (kept != archive) prefs[VK_ACCOUNTS] = kept
             }
+            for (profile in profileIndices) {
+                val onIt = userId.isNotBlank() && prefs[getProfileKey(VK_ACCESS_TOKEN_USER_ID, profile)] == userId
+                if (onIt || (tokens.isNotEmpty() && heldVkToken(prefs, profile, ::reads) in tokens)) clearVkTokenKeys(prefs, profile)
+            }
+        }
+
+        /**
+         * «Удалить» on [profile]'s token when no account of the list is its: the same ([removeVkAccountKeys]), by the
+         * token it holds and the id it names, if any. A token that cannot be read is found by nothing: [profile]'s own
+         * keys go all the same.
+         */
+        internal fun clearVkAccessTokenKeys(prefs: MutablePreferences, profile: Int, decrypt: (String?) -> String?) {
+            val held = heldVkToken(prefs, profile) { runCatching { decrypt(it) }.getOrNull() }
+            removeVkAccountKeys(prefs, prefs[getProfileKey(VK_ACCESS_TOKEN_USER_ID, profile)].orEmpty(), held, decrypt)
+            clearVkTokenKeys(prefs, profile)
         }
 
         /**
@@ -1261,11 +1290,9 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 val kept = VkAccounts.removeHolding(archive) { reads(it) == token }
                 if (kept != archive) prefs[VK_ACCOUNTS] = kept
             }
-            val held = resolveStoredSecret(
-                prefs[getProfileKey(VK_ACCESS_TOKEN_ENCRYPTED, profile)], prefs[getProfileKey(VK_ACCESS_TOKEN, profile)], ::reads,
-            ).value
+            val held = heldVkToken(prefs, profile, ::reads)
             if (held == token) {
-                listOf(VK_ACCESS_TOKEN_ENCRYPTED, VK_ACCESS_TOKEN, VK_ACCESS_TOKEN_USER_ID).forEach { prefs.remove(getProfileKey(it, profile)) }
+                clearVkTokenKeys(prefs, profile)
             }
         }
 
@@ -2605,8 +2632,9 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         return selected
     }
 
+    /** «Удалить» on an account of the list («Аккаунты VK»): it leaves the phone, every profile that holds it too ([removeVkAccountKeys]). */
     suspend fun removeVkAccount(userId: String) {
-        dataStore.edit { prefs -> removeVkAccountKeys(prefs, selectedProfile(prefs), userId) }
+        dataStore.edit { prefs -> removeVkAccountKeys(prefs, userId, "", secureStore::decrypt) }
     }
 
     /**
@@ -3338,17 +3366,13 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         dataStore.edit { prefs -> dropRefusedVkTokenKeys(prefs, selectedProfile(prefs), token, secureStore::decrypt) }
     }
 
-    /** «Удалить» on a token with no account («Аккаунты VK»): the profile's token goes, and its account leaves the archive. */
+    /**
+     * «Удалить» on this profile's token with no account in the list («Аккаунты VK»): the token leaves the phone — this
+     * profile, every other one that holds it, and the archive, by the token and by the id it names, if any
+     * ([removeVkAccountKeys]). A token that cannot be read is found by nothing: this profile's keys go all the same.
+     */
     suspend fun clearVkAccessToken() {
-        dataStore.edit { prefs ->
-            val profile = selectedProfile(prefs)
-            prefs[getProfileKey(VK_ACCESS_TOKEN_USER_ID, profile)]?.let { userId ->
-                prefs[VK_ACCOUNTS] = VkAccounts.remove(prefs[VK_ACCOUNTS].orEmpty(), userId)
-            }
-            prefs.remove(getProfileKey(VK_ACCESS_TOKEN_ENCRYPTED, profile))
-            prefs.remove(getProfileKey(VK_ACCESS_TOKEN, profile))
-            prefs.remove(getProfileKey(VK_ACCESS_TOKEN_USER_ID, profile))
-        }
+        dataStore.edit { prefs -> clearVkAccessTokenKeys(prefs, selectedProfile(prefs), secureStore::decrypt) }
     }
 
     suspend fun saveIsWhitelist(enabled: Boolean) {

@@ -166,48 +166,75 @@ class RunKeepsTest {
 
     // ---- «Авто ВК»: the core says its account is refused
 
+    private val word = "Аккаунт VK недоступен: вход в аккаунт VK больше не действует — войдите в VK заново (API 5: User authorization failed)"
+
+    private fun fatal(code: String, hashMode: String? = js, tokenFromLink: Boolean = false, message: String = word) =
+        RunKeeps.onFatal(code, message, hashMode, tokenFromLink)
+
     @Test
     fun `the core's refused account is held for the exit only on the user's own account in Auto VK`() {
-        for (code in listOf("VK_ACCOUNT_5", "VK_ACCOUNT_17", "VK_ACCOUNT_18")) {
-            assertTrue(code, RunKeeps.holdsAccountRefusal(code, hashMode = js, tokenFromLink = false))
-            // a link's token has no other account behind it
-            assertFalse(code, RunKeeps.holdsAccountRefusal(code, hashMode = js, tokenFromLink = true))
-            // the app makes the calls itself in these modes: the core never says this word there
-            assertFalse(code, RunKeeps.holdsAccountRefusal(code, hashMode = api, tokenFromLink = false))
-            assertFalse(code, RunKeeps.holdsAccountRefusal(code, hashMode = manual, tokenFromLink = false))
-        }
-        // any other fatal word ends the run at once
-        for (code in listOf("", "FATAL_AUTH", "DEVICE_LIMIT", "ACCOUNT_5", "XVK_ACCOUNT_5")) {
-            assertFalse(code, RunKeeps.holdsAccountRefusal(code, hashMode = js, tokenFromLink = false))
+        val codes = mapOf(
+            "VK_ACCOUNT_4" to VkRefusal.TokenDead, "VK_ACCOUNT_5" to VkRefusal.TokenDead, "VK_ACCOUNT_27" to VkRefusal.TokenDead,
+            "VK_ACCOUNT_28" to VkRefusal.TokenDead, "VK_ACCOUNT_17" to VkRefusal.ConfirmNeeded, "VK_ACCOUNT_18" to VkRefusal.Blocked,
+        )
+        for ((code, refusal) in codes) {
+            assertEquals(code, CoreFatal.Hold(refusal), fatal(code))
+            // a link's token has no other account behind it and is its owner's to renew: the same sentence «Авто API»
+            // stops with, and the core's own goes to the log
+            assertEquals(code, CoreFatal.Stop("Ссылка устарела: попросите у владельца новую", said = word), fatal(code, tokenFromLink = true))
+            // the app makes the calls itself in these modes: the core never says this word there, and it is not read as one
+            for (mode in listOf(api, manual, null)) assertEquals(code, CoreFatal.Stop(word), fatal(code, hashMode = mode))
         }
     }
 
-    private val word = "Аккаунт VK недоступен: вход в аккаунт VK больше не действует — войдите в VK заново (API 5: User authorization failed)"
+    @Test
+    fun `any other fatal word of the core ends the run with what the core said`() {
+        for (code in listOf("", "FATAL_AUTH", "DEVICE_LIMIT", "ACCOUNT_5", "XVK_ACCOUNT_5", "VK_ACCOUNT_6", "VK_ACCOUNT_")) {
+            assertEquals(code, CoreFatal.Stop(word), fatal(code))
+            assertEquals(code, CoreFatal.Stop(word), fatal(code, tokenFromLink = true))
+        }
+        // the server's device limit keeps its own cause, in every mode
+        val limit = "FATAL_AUTH: достигнут лимит устройств для этого пароля"
+        assertEquals(CoreFatal.Stop(StopCause.DEVICE_LIMIT), fatal("FATAL_AUTH", message = limit))
+        assertEquals(CoreFatal.Stop(StopCause.DEVICE_LIMIT), fatal("FATAL_AUTH", hashMode = api, message = limit))
+    }
 
-    private fun exit(refused: String? = word, wanted: Boolean = true, fatal: Boolean = false, runAccount: String = own, stored: String = other) =
-        RunKeeps.atExit(refused, wanted, fatal, runAccount, stored)
+    private fun exit(
+        refused: VkRefusal? = VkRefusal.TokenDead, wanted: Boolean = true, fatal: Boolean = false, runAccount: String = own, stored: String = other,
+    ) = RunKeeps.atExit(refused, wanted, fatal, runAccount, stored)
 
     @Test
     fun `the exit of a core whose account VK refused goes on with the stored account`() {
-        assertEquals(AccountExit.GoOn(other), exit())
+        assertEquals(AccountExit.GoOn(other, erase = true), exit())
+        // an account to confirm and a blocked page the same, and neither is erased (the operator, 2026-11-28)
+        assertEquals(AccountExit.GoOn(other, erase = false), exit(refused = VkRefusal.ConfirmNeeded))
+        assertEquals(AccountExit.GoOn(other, erase = false), exit(refused = VkRefusal.Blocked))
     }
 
     @Test
-    fun `with no other account the core's word is the cause the run stops with`() {
-        assertEquals(AccountExit.Stop(word), exit(stored = own))
-        assertEquals(AccountExit.Stop(word), exit(stored = ""))
-        assertEquals(AccountExit.Stop(word), exit(stored = "  "))
+    fun `with no other account the run stops with what VK said, in the words Auto API stops with`() {
+        for (stored in listOf(own, "", "  ")) {
+            assertEquals(AccountExit.Stop("Войдите в VK заново", erase = true), exit(stored = stored))
+            assertEquals(
+                AccountExit.Stop("VK требует подтвердить аккаунт: откройте VK и подтвердите", erase = false),
+                exit(refused = VkRefusal.ConfirmNeeded, stored = stored),
+            )
+            assertEquals(
+                AccountExit.Stop("Аккаунт VK удалён или заблокирован: войдите в другой аккаунт", erase = false),
+                exit(refused = VkRefusal.Blocked, stored = stored),
+            )
+        }
     }
 
     @Test
     fun `the run goes on once - the stored account refused too stops it`() {
         // after a go-on the stored account is the run's own: the same exit again finds no other
         val first = exit(runAccount = own, stored = other) as AccountExit.GoOn
-        assertEquals(AccountExit.Stop(word), exit(runAccount = first.account, stored = other))
+        assertEquals(AccountExit.Stop("Войдите в VK заново", erase = true), exit(runAccount = first.account, stored = other))
     }
 
     @Test
-    fun `an exit that is not the word's to decide decides nothing`() {
+    fun `an exit that is not the word's to decide decides nothing, and erases nothing`() {
         // the core said no such word: an ordinary exit
         assertEquals(AccountExit.None, exit(refused = null))
         // the run is no longer wanted: a stop, a switch
@@ -215,6 +242,7 @@ class RunKeepsTest {
         // another cause ended it meanwhile: the first cause is the one that counts
         assertEquals(AccountExit.None, exit(fatal = true))
         assertEquals(AccountExit.None, exit(fatal = true, stored = own))
+        assertFalse(AccountExit.None.erase)
     }
 
     @Test

@@ -54,7 +54,7 @@ internal fun homeNotices(
         add(
             HomeNotice.Stopped(
                 cause = state.reason,
-                vkSignIn = state.reason == StopCause.VK_SIGN_IN_AGAIN,
+                vkSignIn = StopCause.signInHelps(state.reason),
                 appSettings = state.reason == StopCause.SYSTEM_KILLED || state.reason == StopCause.STOPPED_OUTSIDE,
             ),
         )

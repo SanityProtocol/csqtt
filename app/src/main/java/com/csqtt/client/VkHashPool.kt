@@ -15,11 +15,14 @@ internal object VkHashPool {
         /** The live pool after this fill: the kept hashes first, then the minted ones. */
         val hashes: List<String>,
         val minted: Int,
-        /** VK refused the token (4, 5, 27, 28); minting stopped there. */
-        val tokenInvalid: Boolean,
+        /** VK said the account cannot be used ([VkRefusal]); minting stopped there. Null: it said no such thing. */
+        val refusal: VkRefusal?,
         /** One line per call that could not be made, for the log; never a hash. */
         val errors: List<String>,
-    )
+    ) {
+        /** VK refused the account in the middle of this fill: another account may take it over (RunKeeps.mint). */
+        val refused: Boolean get() = refusal != null
+    }
 
     /** [pool] without [dead], blanks and repeats. */
     fun alive(pool: List<String>, dead: String?): List<String> =
@@ -67,11 +70,11 @@ internal object VkHashPool {
                 }
                 is VkApiResult.ApiError -> {
                     errors += "код=${result.code} ${result.message}"
-                    if (VkApi.isTokenInvalid(result)) return Fill(hashes, minted, tokenInvalid = true, errors = errors)
+                    VkRefusal.of(result.code)?.let { return Fill(hashes, minted, refusal = it, errors = errors) }
                 }
                 is VkApiResult.Failed -> errors += result.reason
             }
         }
-        return Fill(hashes, minted, tokenInvalid = false, errors = errors)
+        return Fill(hashes, minted, refusal = null, errors = errors)
     }
 }

@@ -83,10 +83,11 @@ internal object PanelApi {
 
 /** D6 (a1): hands the owner's pool to its server, once per try, no retry loop and no timer (B5e3b). */
 /**
- * What a refresh of the pool did («Пул звонков VK»): the calls it made, whether VK turned the account's token away
- * (the token is cleared then), and the hand-over's outcome and line — null when there was nothing to hand over.
+ * What a refresh of the pool did («Пул звонков VK»): the calls it made, what VK said of the account if it will not
+ * have it (VkRefusal: a dead token is cleared then), and the hand-over's outcome and line — null when there was
+ * nothing to hand over.
  */
-internal data class PoolRefresh(val made: Int, val tokenRefused: Boolean, val handOver: Pair<Boolean, String>?)
+internal data class PoolRefresh(val made: Int, val refusal: VkRefusal?, val handOver: Pair<Boolean, String>?)
 
 internal object VkPoolHandOver {
     private val lock = Mutex()
@@ -161,16 +162,16 @@ internal object VkPoolHandOver {
             if (store.vkHashMode.first() != CsqttConstants.VkAutoHash.MODE_AUTO_API) return null
             val workers = WorkerCountPolicy.normalize(store.workersPerHash.first())
             val token = store.vkAccessToken.first()
-            val (made, tokenRefused) = VkHashPool.fillLock.withLock {
+            val (made, refusal) = VkHashPool.fillLock.withLock {
                 val pool = store.vkPool(panel.vps)
                 val live = pool.filterNot { it in dead }
                 // the pool never shrinks: each dead call is made again; a new one only while the server would take it
                 val more = (pool.size - live.size) + if (oneMore && pool.size < PanelApi.MAX_DEFAULT_HASHES) 1 else 0
                 val fill = VkAutoCallsManager.fillPool(context, token, live, null, workers, tokenStore = store, extra = more)
                 if (fill.hashes != pool) store.saveVkPool(panel.vps, fill.hashes)
-                fill.hashes.count { it !in pool } to fill.tokenInvalid
+                fill.hashes.count { it !in pool } to fill.refusal
             }
-            return PoolRefresh(made, tokenRefused, handOver(store, panel, force = true))
+            return PoolRefresh(made, refusal, handOver(store, panel, force = true))
         } finally {
             refreshing.value = false
         }

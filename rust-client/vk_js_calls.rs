@@ -20,9 +20,11 @@ const DEFAULT_OK_API: &str = "https://calls.okcdn.ru/fb.do";
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 pub const MAX_ACCOUNT_CREDENTIALS: usize = 15;
 
-/// The VK account behind Auto JS cannot be used until its owner acts: VK API 5 (authorization
-/// failed, the token is dead), 17 (validation required) or 18 (the page is deleted or banned).
-/// Retrying it cannot help, so the caller stops asking VK and says so once (M-47).
+/// The VK account behind Auto JS cannot be used until its owner acts: VK API 4, 5, 27, 28 (the
+/// token is dead, or is no user's), 17 (validation required) or 18 (the page is deleted or
+/// banned). Retrying it cannot help, so the caller stops asking VK and says so once (M-47).
+/// The same six codes the app takes as a refusal of its own VK calls (VkRefusal.kt, whose test
+/// reads the list below): what VK says of an account means the same in both auto modes.
 #[derive(Debug)]
 pub struct VkAccountUnusable {
     pub code: i64,
@@ -37,7 +39,7 @@ impl VkAccountUnusable {
             .and_then(json_scalar_string)?
             .parse::<i64>()
             .ok()?;
-        matches!(code, 5 | 17 | 18).then(|| Self {
+        matches!(code, 4 | 5 | 17 | 18 | 27 | 28).then(|| Self {
             code,
             message: error
                 .get("error_msg")
@@ -55,9 +57,9 @@ impl VkAccountUnusable {
     /// What the user reads and what they can do about it.
     pub fn user_message(&self) -> String {
         let action = match self.code {
-            5 => "вход в аккаунт VK больше не действует — войдите в VK заново",
             17 => "VK требует подтвердить аккаунт — откройте VK и подтвердите вход",
-            _ => "аккаунт VK удалён или заблокирован — войдите в другой аккаунт",
+            18 => "аккаунт VK удалён или заблокирован — войдите в другой аккаунт",
+            _ => "вход в аккаунт VK больше не действует — войдите в VK заново",
         };
         format!("Аккаунт VK недоступен: {action} (API {}: {})", self.code, self.message)
     }
@@ -655,8 +657,24 @@ mod tests {
     }
 
     #[test]
+    fn vk_account_errors_say_what_to_do() {
+        let said = |code| {
+            VkAccountUnusable {
+                code,
+                message: "m".to_owned(),
+            }
+            .user_message()
+        };
+        for code in [4, 5, 27, 28] {
+            assert!(said(code).contains("войдите в VK заново"), "{code}");
+        }
+        assert!(said(17).contains("подтвердите вход"));
+        assert!(said(18).contains("войдите в другой аккаунт"));
+    }
+
+    #[test]
     fn vk_account_errors_are_classified() {
-        for code in [5, 17, 18] {
+        for code in [4, 5, 17, 18, 27, 28] {
             let response = serde_json::json!({
                 "error": {"error_code": code, "error_msg": "User was deleted or banned"}
             });

@@ -68,6 +68,7 @@ import com.csqtt.client.VkHashValidationCodec
 import com.csqtt.client.VkHashValidationStatus
 import com.csqtt.client.VkPoolHandOver
 import com.csqtt.client.VkPoolState
+import com.csqtt.client.VkRefusal
 import com.csqtt.client.VkTokenParse
 import com.csqtt.client.handOverNoticeLine
 import com.csqtt.client.handOverNoticeText
@@ -122,7 +123,8 @@ private fun RowMark(content: @Composable () -> Unit) {
  * «Готово» only closes. With the tunnel on for this profile the run keeps the account it started with (RunKeeps), so
  * another one taken here is for the next connection: the sheet says which account the tunnel is on now, under the
  * list, and the bar on its foot offers the reconnect (card p3-apply-bar). A deletion waits for the stop of a tunnel on
- * any profile ([vkDeleteWaits]).
+ * any profile ([vkDeleteWaits]), and takes the account from every profile that holds it: «удалён с этого телефона»
+ * (card p3-vk-refusal-codes).
  */
 @Composable
 internal fun VkAccountsSheet(profileArg: String, close: () -> Unit) {
@@ -450,7 +452,9 @@ internal fun VkPoolSheet(profileArg: String, close: () -> Unit) {
                     // with «переданы серверу»
                     val said = when {
                         done == null -> null
-                        done.tokenRefused -> context.getString(R.string.vk_pool_token_refused)
+                        done.refusal == VkRefusal.TokenDead -> context.getString(R.string.vk_pool_token_refused)
+                        // an account VK asks to confirm, or a blocked page: what VK said and what to do, as a stop says it
+                        done.refusal != null -> done.refusal.cause
                         oneMore && done.made == 0 -> context.getString(R.string.vk_pool_none_made)
                         done.handOver != null -> handOverNoticeText(done.handOver.second)
                         else -> context.getString(R.string.vk_pool_none_made)

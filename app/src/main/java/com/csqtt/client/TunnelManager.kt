@@ -259,6 +259,9 @@ object TunnelManager {
     private val lifecycleState = TunnelLifecycleState()
     private val lifecycleCommand = AtomicLong()
 
+    /** What the core said of its VK account: VK's answer as the app reads it, and the core's own sentence, for the log. */
+    private class AccountRefused(val refusal: VkRefusal, val word: String)
+
     private data class ProcessIdentity(
         val process: Process,
         val generation: Long,
@@ -273,10 +276,11 @@ object TunnelManager {
         val unavailableHashes = mutableSetOf<String>()
         // set synchronously, before any stop is launched: the reader's exit then never restarts this process (M-47)
         val fatal = FirstFatal()
-        // «Авто ВК»: the core could not start its calls on the run's own VK account, in its words. Not a fatal cause
-        // yet: the exit decides whether the run goes on with the account stored by now (RunKeeps.holdsAccountRefusal)
+        // «Авто ВК»: the core could not start its calls on the run's own VK account — what VK said of it, and the
+        // core's own sentence for the log. Not a fatal cause yet: the exit decides whether the run goes on with the
+        // account stored by now (RunKeeps.onFatal, RunKeeps.atExit)
         @Volatile
-        var accountRefused: String? = null
+        var accountRefused: AccountRefused? = null
         @Volatile
         var silenceArmed = false
     }
@@ -964,14 +968,18 @@ object TunnelManager {
             }
             is TunnelEventParser.Event.Error -> {
                 val params = currentParams
-                if (event.fatal && params != null &&
-                    RunKeeps.holdsAccountRefusal(event.code, params.vkHashMode, params.vkTokenFromLink)
-                ) {
-                    holdAccountRefusal(event.message, identity)
-                } else if (event.fatal) {
-                    handleCriticalError(StopCause.deviceLimit(event.message) ?: event.message, identity)
+                val fatal = if (event.fatal) {
+                    RunKeeps.onFatal(event.code, event.message, params?.vkHashMode, params?.vkTokenFromLink == true)
                 } else {
-                    updateProcessLog(identity, "event_error_${event.code}", event.message, 99, true)
+                    null
+                }
+                when (fatal) {
+                    is CoreFatal.Hold -> holdAccountRefusal(fatal.refusal, event.message, identity)
+                    is CoreFatal.Stop -> {
+                        fatal.said?.let { updateProcessLog(identity, "event_error_${event.code}", it, 99, true) }
+                        handleCriticalError(fatal.cause, identity)
+                    }
+                    null -> updateProcessLog(identity, "event_error_${event.code}", event.message, 99, true)
                 }
             }
             is TunnelEventParser.Event.CaptchaRequest -> {
@@ -2106,9 +2114,9 @@ object TunnelManager {
                         val restartContext = activeContext()
                         // card p3-vk-run-account, «Авто ВК»: the core said it could not start on the run's own VK account
                         // (holdAccountRefusal). With another account stored by now the run goes on with that one, as a
-                        // restart of the same run; with none its word is the fatal cause it always was (RunKeeps.atExit).
-                        // The store is asked before the cause is read, so that the one reading below holds for every
-                        // branch; a cause recorded meanwhile is the one that counts
+                        // restart of the same run; with none it stops with what VK said of the account, in the words
+                        // «Авто API» stops with (RunKeeps.atExit). The store is asked before the cause is read, so that
+                        // the one reading below holds for every branch; a cause recorded meanwhile is the one that counts
                         val runParams = currentParams
                         val held = identity.accountRefused
                         val storedAccount = if (held != null && runParams != null && lifecycleWantsRestart && identity.fatal.cause == null) {
@@ -2117,9 +2125,13 @@ object TunnelManager {
                             ""
                         }
                         val accountExit = RunKeeps.atExit(
-                            refused = held, wanted = lifecycleWantsRestart, fatal = identity.fatal.cause != null,
+                            refused = held?.refusal, wanted = lifecycleWantsRestart, fatal = identity.fatal.cause != null,
                             runAccount = runParams?.vkAccessToken.orEmpty(), stored = storedAccount,
                         )
+                        // the core's own word about the account, once, where this exit decides; and a token VK calls
+                        // dead goes from where it is still held, as after the app's own calls (card p3-vk-refusal-codes)
+                        if (held != null && accountExit !is AccountExit.None) updateLog("vk_account_refused", held.word, 99, true)
+                        if (accountExit.erase && runParams != null) dropRefusedRunAccount(restartContext, runParams.vkAccessToken)
                         if (accountExit is AccountExit.Stop && identity.fatal.record(withoutLogStickers(accountExit.cause))) {
                             recordRunFailure(accountExit.cause)
                             updateLog("circuit_breaker", "[СТОП] ${accountExit.cause}", -1, true)
@@ -2194,8 +2206,6 @@ object TunnelManager {
                         } else if (shouldRestart && restartParams != null && restartContext != null) {
                             currentParams = restartParams
                             val reason = lastDiagnostic?.let { " Причина: $it" }.orEmpty()
-                            // VK's word about the account the run leaves, then what the run does about it
-                            if (goesOn && held != null) updateLog("vk_account_refused", held, 99, true)
                             updateLog(
                                 "process_restart",
                                 if (goesOn) {
@@ -2272,14 +2282,18 @@ object TunnelManager {
     /**
      * Card p3-vk-run-account, «Авто ВК»: the core could not start its calls on the run's own VK account. It ends itself
      * right after saying so, and its exit decides (RunKeeps.atExit): with another account stored by now the run goes on
-     * with that one, with none it stops with the core's word as it always did. A core that says the word and does not
-     * end is stopped with it; one that has ended is its exit's to decide, also while that exit waits for its turn.
+     * with that one, with none it stops with what VK said of the account ([refusal]). A core that says the word and
+     * does not end is stopped with the same; one that has ended is its exit's to decide, also while that exit waits
+     * for its turn. [message]: the core's own sentence, for the log.
      */
-    private fun holdAccountRefusal(message: String, identity: ProcessIdentity) {
-        identity.accountRefused = message
+    private fun holdAccountRefusal(refusal: VkRefusal, message: String, identity: ProcessIdentity) {
+        identity.accountRefused = AccountRefused(refusal, message)
         activeScope.launch {
             delay(ACCOUNT_REFUSAL_EXIT_MS)
-            if (isCurrent(identity) && identity.process.isAlive) handleCriticalError(message, identity)
+            if (isCurrent(identity) && identity.process.isAlive) {
+                updateProcessLog(identity, "vk_account_refused", message, 99, true)
+                handleCriticalError(StopCause.vkCallsNotCreated(refusal, tokenFromLink = false), identity)
+            }
         }
     }
 
@@ -2291,6 +2305,16 @@ object TunnelManager {
     private suspend fun storedRunAccount(context: Context?): String {
         val store = activeSettingsStore ?: context?.let { SettingsStore(it, ProfileScope.Run) } ?: return ""
         return runCatching { store.vkAccessToken.first() }.getOrDefault("")
+    }
+
+    /**
+     * «Авто ВК»: the run's own [token], which VK called dead at the core's start, goes from the run's profile if that
+     * still holds it, and from the list of accounts — the erase «Авто API» makes after its own calls
+     * (SettingsStore.dropRefusedVkToken). A store that cannot be written leaves it for the next start to find.
+     */
+    private suspend fun dropRefusedRunAccount(context: Context?, token: String) {
+        val store = activeSettingsStore ?: context?.let { SettingsStore(it, ProfileScope.Run) } ?: return
+        runCatching { store.dropRefusedVkToken(token) }
     }
 
     private suspend fun TunnelParams.withNewSession(context: Context): TunnelParams {

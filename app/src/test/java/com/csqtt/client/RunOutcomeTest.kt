@@ -14,12 +14,12 @@ import org.junit.Test
 class RunOutcomeTest {
     @Test
     fun `a stop that made no VK calls names what to do`() {
-        assertEquals(StopCause.VK_CALLS_NOT_CREATED, StopCause.vkCallsNotCreated(tokenInvalid = false, tokenFromLink = false))
-        assertEquals(StopCause.VK_CALLS_NOT_CREATED, StopCause.vkCallsNotCreated(tokenInvalid = false, tokenFromLink = true))
-        assertEquals("Войдите в VK заново", StopCause.vkCallsNotCreated(tokenInvalid = true, tokenFromLink = false))
+        assertEquals(StopCause.VK_CALLS_NOT_CREATED, StopCause.vkCallsNotCreated(refusal = null, tokenFromLink = false))
+        assertEquals(StopCause.VK_CALLS_NOT_CREATED, StopCause.vkCallsNotCreated(refusal = null, tokenFromLink = true))
+        assertEquals("Войдите в VK заново", StopCause.vkCallsNotCreated(VkRefusal.TokenDead, tokenFromLink = false))
         assertEquals(
             "Ссылка устарела: попросите у владельца новую",
-            StopCause.vkCallsNotCreated(tokenInvalid = true, tokenFromLink = true),
+            StopCause.vkCallsNotCreated(VkRefusal.TokenDead, tokenFromLink = true),
         )
     }
 
@@ -29,7 +29,7 @@ class RunOutcomeTest {
             StopCause.VK_CALLS_NOT_CREATED, StopCause.VK_SIGN_IN_AGAIN, StopCause.LINK_TOKEN_EXPIRED,
             StopCause.ALL_HASHES_DEAD, StopCause.NO_HASHES_LEFT, StopCause.NO_CONNECTION_SOURCE,
             StopCause.PASSWORD_UNREADABLE, StopCause.NO_HASHES_OR_TOKEN, StopCause.FOREGROUND_REFUSED,
-            StopCause.VPN_REVOKED,
+            StopCause.VPN_REVOKED, StopCause.VK_CONFIRM_ACCOUNT, StopCause.VK_ACCOUNT_BLOCKED,
         )
         assertEquals(causes.size, causes.toSet().size)
         for (cause in causes) assertTrue(cause, cause.length <= 60)

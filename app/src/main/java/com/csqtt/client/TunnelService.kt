@@ -76,11 +76,11 @@ private data class ResolvedVkHashes(
     val minted: VkAutoCallsManager.StartResult? = null,
 )
 
-/** B5h1: hashes, or none and whether VK refused the token (or there is none), so no retry can help. */
+/** B5h1: hashes, or none and what VK said of the account (VkRefusal; no account at all is a dead one), so no retry can help. */
 private sealed class HashResolution {
     data class Ok(val hashes: ResolvedVkHashes) : HashResolution()
-    /** [reason]: VK's or the network's last answer, for the cause of a stop (B5e4). */
-    data class Failed(val tokenInvalid: Boolean, val reason: String? = null) : HashResolution()
+    /** [refusal]: null when VK said nothing of the account. [reason]: VK's or the network's last answer, for the cause of a stop (B5e4). */
+    data class Failed(val refusal: VkRefusal?, val reason: String? = null) : HashResolution()
 }
 
 class TunnelService : Service() {
@@ -272,7 +272,7 @@ class TunnelService : Service() {
                             )
                             if (isCurrentStart(requestGeneration)) {
                                 TunnelManager.recordRunFailure(
-                                    StopCause.vkCallsNotCreated(resolution.tokenInvalid, tokenFromLink = linkAccessToken != null),
+                                    StopCause.vkCallsNotCreated(resolution.refusal, tokenFromLink = linkAccessToken != null),
                                     applicationContext,
                                 )
                             }
@@ -610,7 +610,7 @@ class TunnelService : Service() {
                     if (isCurrentStart(requestGeneration)) {
                         TunnelManager.recordRunFailure(
                             if (resolution is HashResolution.Failed) {
-                                StopCause.vkCallsNotCreated(resolution.tokenInvalid, source.tokenFromLink)
+                                StopCause.vkCallsNotCreated(resolution.refusal, source.tokenFromLink)
                             } else {
                                 StopCause.NO_HASHES_OR_TOKEN
                             },
@@ -644,9 +644,10 @@ class TunnelService : Service() {
 
     /**
      * [accessTokenOverride]: the account the calls are made with instead of the stored one — a link's token
-     * ([tokenFromLink]), or at a recovery the run's own account (RunKeeps.recoveryBasis). VK refusing the run's own, the
-     * run goes on with the account stored by now when that is another (RunKeeps.mint; the operator, 2026-11-28), and
-     * the account that made the calls is the run's from then on: [ResolvedVkHashes.accessToken].
+     * ([tokenFromLink]), or at a recovery the run's own account (RunKeeps.recoveryBasis). VK refusing the run's own —
+     * a dead token, an account to confirm, a blocked page (VkRefusal) — the run goes on with the account stored by now
+     * when that is another (RunKeeps.mint; the operator, 2026-11-28), and the account that made the calls is the run's
+     * from then on: [ResolvedVkHashes.accessToken].
      */
     private suspend fun resolveAutoHashes(
         store: SettingsStore,
@@ -673,7 +674,7 @@ class TunnelService : Service() {
                 if (panel != null) {
                     val minted = VkHashPool.fillLock.withLock {
                         val pool = store.vkPool(panel.vps)
-                        RunKeeps.mint<VkHashPool.Fill>(token, own, { it.tokenInvalid }, { store.vkAccessToken.first() }) { account, left ->
+                        RunKeeps.mint(token, own, VkHashPool.Fill::refused, { store.vkAccessToken.first() }) { account, left ->
                             goesOn(left)
                             // the pool with its dead call, or — after a refusal — what the first account left and what
                             // the pool is still owed: it never shrinks (VkHashPool.ask)
@@ -684,9 +685,12 @@ class TunnelService : Service() {
                         }.also { if (it.made.hashes != pool) store.saveVkPool(panel.vps, it.made.hashes) }
                     }
                     val fill = minted.made
-                    // a pool with live hashes serves on without a token (B5e3b); an empty one needs a sign-in to refill
+                    // a pool with live hashes serves on without a token (B5e3b); an empty one needs an account to refill:
+                    // what VK said of the one asked, and with none to ask a sign-in
                     if (fill.hashes.isEmpty()) {
-                        return HashResolution.Failed(fill.tokenInvalid || minted.account.isBlank(), fill.errors.lastOrNull())
+                        return HashResolution.Failed(
+                            fill.refusal ?: VkRefusal.TokenDead.takeIf { minted.account.isBlank() }, fill.errors.lastOrNull(),
+                        )
                     }
                     // the server's default follows the pool: once, in the background; a failure waits for the next run
                     serviceScope.launch {
@@ -703,9 +707,7 @@ class TunnelService : Service() {
                         ),
                     )
                 }
-                val minted = RunKeeps.mint<VkAutoCallsManager.StartAttempt>(
-                    token, own, { it.result == null && it.tokenInvalid }, { store.vkAccessToken.first() },
-                ) { account, left ->
+                val minted = RunKeeps.mint(token, own, VkAutoCallsManager.StartAttempt::refused, { store.vkAccessToken.first() }) { account, left ->
                     goesOn(left)
                     VkAutoCallsManager.startAutoCalls(
                         applicationContext,
@@ -716,7 +718,7 @@ class TunnelService : Service() {
                     )
                 }
                 val attempt = minted.made
-                val result = attempt.result ?: return HashResolution.Failed(attempt.tokenInvalid, attempt.error)
+                val result = attempt.result ?: return HashResolution.Failed(attempt.refusal, attempt.error)
                 if (takeAtOnce) VkAutoCallsManager.take(result)
                 HashResolution.Ok(
                     ResolvedVkHashes(
@@ -731,7 +733,7 @@ class TunnelService : Service() {
 
             CsqttConstants.VkAutoHash.MODE_AUTO_JS -> {
                 val token = accessTokenOverride ?: store.vkAccessToken.first()
-                if (token.isBlank()) return HashResolution.Failed(tokenInvalid = true)
+                if (token.isBlank()) return HashResolution.Failed(VkRefusal.TokenDead)
                 HashResolution.Ok(ResolvedVkHashes("", true, mode, token))
             }
 
@@ -821,12 +823,13 @@ class TunnelService : Service() {
                 }
                 val got = (resolution as? HashResolution.Ok)?.hashes
                 minted = got?.minted
-                // B5h1 (B3): a token VK refused can never mint again, so the run stops with what to do instead of staying
-                // on a dead call; a transient failure leaves the run on, and the next dead call tries again
+                // B5h1 (B3): an account VK refused mints no call however often it is asked, so the run stops with what to
+                // do instead of staying on a dead call; a transient failure leaves the run on, and the next dead call
+                // tries again
                 val outcome = recoveryOutcome(
                     hashes = got?.value,
                     autoJs = got?.mode == CsqttConstants.VkAutoHash.MODE_AUTO_JS,
-                    tokenInvalid = (resolution as? HashResolution.Failed)?.tokenInvalid == true,
+                    refusal = (resolution as? HashResolution.Failed)?.refusal,
                     tokenFromLink = source.tokenFromLink,
                     runHasLiveHashes = TunnelManager.runHasLiveHashes(),
                 )

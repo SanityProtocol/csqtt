@@ -1,0 +1,101 @@
+package com.csqtt.client
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+/**
+ * Card p3-vk-refusal-codes (the operator, 2026-11-28): what VK says of an account means the same in «Авто API», where
+ * the app asks VK, and in «Авто ВК», where the core does. One table: a dead token is erased and asks for a sign-in; an
+ * account to confirm (17) and a blocked page (18) are kept, and each says what to do.
+ */
+class VkRefusalTest {
+    /** The six codes, as the table reads them. */
+    private val table = mapOf(
+        4 to VkRefusal.TokenDead, 5 to VkRefusal.TokenDead, 27 to VkRefusal.TokenDead, 28 to VkRefusal.TokenDead,
+        17 to VkRefusal.ConfirmNeeded, 18 to VkRefusal.Blocked,
+    )
+
+    @Test
+    fun `VK's six answers about the account, and no other code`() {
+        for (code in -1..3700) assertEquals("code $code", table[code], VkRefusal.of(code))
+        // what passes by itself is asked again: flood control, too many requests, a captcha, a server error
+        for (code in listOf(1, 6, 9, 10, 14, 29)) assertNull("code $code", VkRefusal.of(code))
+    }
+
+    @Test
+    fun `only a dead token is erased`() {
+        assertTrue(VkRefusal.TokenDead.erases)
+        // the operator: on 17 never, on 18 «Keep it»
+        assertFalse(VkRefusal.ConfirmNeeded.erases)
+        assertFalse(VkRefusal.Blocked.erases)
+    }
+
+    @Test
+    fun `each says what to do, and a link's token is its owner's to renew`() {
+        assertEquals("Войдите в VK заново", VkRefusal.TokenDead.cause)
+        assertEquals("VK требует подтвердить аккаунт: откройте VK и подтвердите", VkRefusal.ConfirmNeeded.cause)
+        assertEquals("Аккаунт VK удалён или заблокирован: войдите в другой аккаунт", VkRefusal.Blocked.cause)
+        for (refusal in VkRefusal.entries) {
+            assertEquals(refusal.cause, StopCause.vkCallsNotCreated(refusal, tokenFromLink = false))
+            assertEquals(StopCause.LINK_TOKEN_EXPIRED, StopCause.vkCallsNotCreated(refusal, tokenFromLink = true))
+            // stored and announced as it is: the mask leaves it alone, so the screen finds it again by its text
+            assertEquals(refusal.cause, StopCause.masked(refusal.cause, listOf("AbCdEfGh12345678ijklmn")))
+        }
+        // VK said nothing of the account: no instruction to give, with a link or without
+        assertEquals(StopCause.VK_CALLS_NOT_CREATED, StopCause.vkCallsNotCreated(null, tokenFromLink = false))
+        assertEquals(StopCause.VK_CALLS_NOT_CREATED, StopCause.vkCallsNotCreated(null, tokenFromLink = true))
+    }
+
+    @Test
+    fun `the log's line names the instruction`() {
+        assertEquals("[ERR] Токен VK недействителен · войдите снова", VkRefusal.TokenDead.logLine)
+        assertEquals("[ERR] ${StopCause.VK_CONFIRM_ACCOUNT}", VkRefusal.ConfirmNeeded.logLine)
+        assertEquals("[ERR] ${StopCause.VK_ACCOUNT_BLOCKED}", VkRefusal.Blocked.logLine)
+    }
+
+    @Test
+    fun `a sign-in is offered where it is the way out`() {
+        assertTrue(StopCause.signInHelps(VkRefusal.TokenDead.cause))
+        assertTrue("a page that is gone: another account", StopCause.signInHelps(VkRefusal.Blocked.cause))
+        assertFalse("to confirm is done at VK, not by a new sign-in", StopCause.signInHelps(VkRefusal.ConfirmNeeded.cause))
+        for (cause in listOf(StopCause.LINK_TOKEN_EXPIRED, StopCause.VK_CALLS_NOT_CREATED, StopCause.NO_HASHES_LEFT, "")) {
+            assertFalse(cause, StopCause.signInHelps(cause))
+        }
+    }
+
+    @Test
+    fun `calls VK refused the account at are another account's to make`() {
+        // what «go on with the stored account» asks of an attempt (RunKeeps.mint's question, as the service puts it)
+        for (refusal in VkRefusal.entries) {
+            assertTrue(VkAutoCallsManager.StartAttempt(null, refusal).refused)
+            assertTrue(VkHashPool.Fill(listOf("h".repeat(20)), minted = 0, refusal = refusal, errors = emptyList()).refused)
+            // calls were made: there is nothing to take over
+            assertFalse(VkAutoCallsManager.StartAttempt(VkAutoCallsManager.StartResult("h", 1, 1), refusal).refused)
+        }
+        // a failure that may pass is asked again by the same account, later
+        assertFalse(VkAutoCallsManager.StartAttempt(null, error = "timeout").refused)
+        assertFalse(VkHashPool.Fill(emptyList(), minted = 0, refusal = null, errors = listOf("timeout")).refused)
+    }
+
+    @Test
+    fun `the core's word is read by the same table`() {
+        for ((code, refusal) in table) assertEquals(refusal, VkRefusal.ofEvent("VK_ACCOUNT_$code"))
+        for (other in listOf("VK_ACCOUNT_6", "VK_ACCOUNT_", "VK_ACCOUNT_x", "VK_ACCOUNT_18x", "XVK_ACCOUNT_18", "FATAL_AUTH", "18", "")) {
+            assertNull(other, VkRefusal.ofEvent(other))
+        }
+    }
+
+    @Test
+    fun `the core holds the same six codes`() {
+        val core = listOf(File("rust-client/vk_js_calls.rs"), File("../rust-client/vk_js_calls.rs")).first(File::isFile).readText()
+        val listed = Regex("""matches!\(code, ([0-9 |]+)\)""").findAll(core).map { it.groupValues[1] }.toList()
+        assertEquals("one list of account codes in the core", 1, listed.size)
+        assertEquals(table.keys.sorted(), listed.single().split("|").map { it.trim().toInt() }.sorted())
+        // and it names them in its ERROR event as the app reads them
+        assertTrue(core.contains("""format!("VK_ACCOUNT_{}", self.code)"""))
+    }
+}

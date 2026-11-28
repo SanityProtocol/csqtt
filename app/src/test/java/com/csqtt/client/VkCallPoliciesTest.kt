@@ -29,14 +29,28 @@ class VkCallPoliciesTest {
     }
 
     @Test
-    fun invalidTokenIsNeverRetried() = runBlocking {
+    fun anAccountVkRefusesIsAskedOnce() = runBlocking {
+        // a dead token, an account to confirm, a blocked page: the answer is the same the next time (VkRefusal)
+        for (code in listOf(4, 5, 17, 18, 27, 28)) {
+            var attempts = 0
+            val result = runVkCallAttempts<String> {
+                attempts++
+                VkApiResult.ApiError(code, "refused")
+            }
+            assertEquals("code $code", 1, attempts)
+            assertEquals(code, (result as VkApiResult.ApiError).code)
+        }
+    }
+
+    @Test
+    fun aRefusalAfterAFailureThatPassedEndsTheAsking() = runBlocking {
         var attempts = 0
         val result = runVkCallAttempts<String> {
             attempts++
-            VkApiResult.ApiError(5, "authorization failed")
+            if (attempts == 1) VkApiResult.Failed("temporary") else VkApiResult.ApiError(18, "User was deleted or banned")
         }
-        assertEquals(1, attempts)
-        assertTrue(result is VkApiResult.ApiError)
+        assertEquals(2, attempts)
+        assertEquals(18, (result as VkApiResult.ApiError).code)
     }
 
     @Test

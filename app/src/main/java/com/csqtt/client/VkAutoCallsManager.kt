@@ -27,10 +27,14 @@ object VkAutoCallsManager {
     }
 
     /**
-     * B5h1 (B3): [result] is null when no call was made; [tokenInvalid] then says VK refused the token or there is none,
-     * so no retry can make one until the user signs in again. [error]: VK's or the network's last answer (B5e4).
+     * B5h1 (B3): [result] is null when no call was made; [refusal] then says VK will not have the account ([VkRefusal];
+     * no token at all counts as a dead one), so no retry can make a call until its owner acts. [error]: VK's or the
+     * network's last answer (B5e4).
      */
-    data class StartAttempt(val result: StartResult?, val tokenInvalid: Boolean = false, val error: String? = null)
+    internal data class StartAttempt(val result: StartResult?, val refusal: VkRefusal? = null, val error: String? = null) {
+        /** VK refused the account and no call was made: another account may make them (RunKeeps.mint). */
+        val refused: Boolean get() = result == null && refusal != null
+    }
 
     data class ActiveCall(val callId: String, val hashKey: String)
 
@@ -80,18 +84,19 @@ object VkAutoCallsManager {
         }
 
     /**
-     * [tokenStore]: the store of the profile [token] is for — a refused token is cleared there, not in another profile,
-     * and only if that profile still holds it: a recovery makes its calls with the run's own account, and the profile
-     * may hold another by now (card p3-vk-run-account).
+     * [tokenStore]: the store of the profile [token] is for — a token VK calls dead is cleared there, not in another
+     * profile, and only if that profile still holds it: a recovery makes its calls with the run's own account, and the
+     * profile may hold another by now (card p3-vk-run-account). An account VK only asks to confirm, or has blocked,
+     * is kept ([VkRefusal.erases]). The first call VK refuses the account at ends the attempt.
      */
-    suspend fun startAutoCalls(
+    internal suspend fun startAutoCalls(
         context: Context,
         token: String,
         workers: Int,
         tokenStore: SettingsStore,
         clearStoredTokenOnInvalid: Boolean = true,
     ): StartAttempt {
-        if (token.isBlank()) return StartAttempt(null, tokenInvalid = true)
+        if (token.isBlank()) return StartAttempt(null, refusal = VkRefusal.TokenDead)
 
         val count = callCountForWorkers(workers)
         val hashes = ArrayList<String>(count)
@@ -134,23 +139,20 @@ object VkAutoCallsManager {
                             90,
                             true,
                         )
-                        if (VkApi.isTokenInvalid(result)) {
-                            if (clearStoredTokenOnInvalid) {
+                        val refusal = VkRefusal.of(result.code)
+                        if (refusal != null) {
+                            if (clearStoredTokenOnInvalid && refusal.erases) {
                                 runCatching { tokenStore.dropRefusedVkToken(token) }
                             }
                             log(
                                 "vk_token_invalidated",
-                                if (clearStoredTokenOnInvalid) {
-                                    "[ERR] Токен VK недействителен · войдите снова"
-                                } else {
-                                    "[ERR] Токен VK из ссылки недействителен"
-                                },
+                                if (clearStoredTokenOnInvalid) refusal.logLine else "[ERR] Токен VK из ссылки недействителен",
                                 95,
                                 true,
                             )
                             // only what this attempt made: the run's own set is the run's to end
                             finishCalls(minted, token, logResults = false)
-                            return StartAttempt(null, tokenInvalid = true)
+                            return StartAttempt(null, refusal = refusal)
                         }
                     }
 
@@ -197,8 +199,8 @@ object VkAutoCallsManager {
 
     /**
      * D6 (a1): fills the owner's pool (B5e3b) to one call per 10 of [workers]. Unlike [startAutoCalls], its calls are not
-     * registered here, so a stop does not end them. An invalid token is cleared as there — from [tokenStore]'s profile
-     * if it still holds that token — and the live pool still serves.
+     * registered here, so a stop does not end them. A dead token is cleared as there — from [tokenStore]'s profile if
+     * it still holds that token — an account VK asks to confirm or has blocked is kept, and the live pool still serves.
      * [extra] calls are made beyond what the pool holds («Пул звонков VK», P3 B3).
      */
     internal suspend fun fillPool(
@@ -227,9 +229,9 @@ object VkAutoCallsManager {
             }
         }
         fill.errors.forEach { log("vk_auto_call_error", "[ERR] Звонок VK не создан · $it", 90, true) }
-        if (fill.tokenInvalid) {
-            runCatching { tokenStore.dropRefusedVkToken(token) }
-            log("vk_token_invalidated", "[ERR] Токен VK недействителен · войдите снова", 95, true)
+        fill.refusal?.let { refusal ->
+            if (refusal.erases) runCatching { tokenStore.dropRefusedVkToken(token) }
+            log("vk_token_invalidated", refusal.logLine, 95, true)
         }
         if (fill.hashes.isNotEmpty()) {
             log(

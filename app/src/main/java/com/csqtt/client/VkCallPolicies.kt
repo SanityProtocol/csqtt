@@ -16,6 +16,10 @@ internal class VkRequestPacer(
     }
 }
 
+/**
+ * One call asked of VK, again while that can help: not once VK has said the account cannot be used ([VkRefusal]) — a
+ * dead token, an account to confirm or a blocked page answers the same the next time.
+ */
 internal suspend fun <T> runVkCallAttempts(
     request: suspend () -> VkApiResult<T>,
 ): VkApiResult<T> {
@@ -26,7 +30,7 @@ internal suspend fun <T> runVkCallAttempts(
         result = request()
         if (result is VkApiResult.Ok<*>) break
         if (result is VkApiResult.ApiError) {
-            if (VkApi.isTokenInvalid(result)) break
+            if (VkRefusal.of(result.code) != null) break
             if (result.code == 6) {
                 delay(1000L)
             }

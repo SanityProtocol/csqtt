@@ -33,7 +33,9 @@ import org.junit.runner.RunWith
  * the account the tunnel is on now (card p3-apply-bar; the operator, 2026-11-28: «The same bar on the sheet») — not a
  * message that goes after four seconds, and not a line that stood there before anything was touched. A deletion asks
  * for the tunnel to be stopped, on whichever profile it is: the accounts are the phone's, and the run would go on using
- * an account the phone no longer has. Not while it stops.
+ * an account the phone no longer has. Not while it stops. And a deletion takes the account from the phone: from every
+ * profile that is on it, not from the open one alone (card p3-vk-refusal-codes; the operator, 2026-11-28: «Every
+ * profile»).
  */
 @RunWith(AndroidJUnit4::class)
 class VkAccountWhileConnectedTest {
@@ -43,6 +45,7 @@ class VkAccountWhileConnectedTest {
         fun noSystemPromptsOverTheApp() = ShellTestKit.noSystemPromptsOverTheApp()
 
         private const val SLOT = 21
+        private const val OTHER = 24
         private const val FIRST = "910000001"
         private const val SECOND = "910000002"
         private const val STANDING = "Туннель включён: изменения применятся при следующем подключении."
@@ -51,6 +54,7 @@ class VkAccountWhileConnectedTest {
         private const val STOP_TO_DELETE = "Чтобы удалить аккаунт, остановите туннель"
         private const val DELETE_QUESTION = "Удалить аккаунт VK?"
         private const val SIGN_IN = "Войдите в аккаунт VK"
+        private const val REMOVED = "Аккаунт VK удалён с этого телефона"
     }
 
     @get:Rule
@@ -59,12 +63,14 @@ class VkAccountWhileConnectedTest {
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
     private val store by lazy { SettingsStore(context) }
     private val slot by lazy { SettingsStore(context, ProfileScope.Fixed(SLOT)) }
+    private val other by lazy { SettingsStore(context, ProfileScope.Fixed(OTHER)) }
     private fun token(tail: Char) = "vk1.a." + tail.toString().repeat(40)
 
     // an owner in «Авто API» with two accounts signed in on the phone, on the second of them
     @Before
     fun twoAccounts() = runBlocking {
         store.clearProfile(SLOT)
+        store.clearProfile(OTHER)
         store.saveActiveProfile(SLOT)
         store.saveCsqttLinkMode(false)
         slot.saveVkHashMode(CsqttConstants.VkAutoHash.MODE_AUTO_API)
@@ -79,6 +85,7 @@ class VkAccountWhileConnectedTest {
         slot.removeVkAccount(SECOND)
         store.saveActiveProfile(0)
         store.deleteProfile(SLOT)
+        store.deleteProfile(OTHER)
     }
 
     private fun count(text: String): Int = compose.onAllNodes(hasText(text)).fetchSemanticsNodes().size
@@ -199,6 +206,24 @@ class VkAccountWhileConnectedTest {
             Thread.sleep(300)
             assertEquals(0, bars())
             assertEquals(token('b'), stored())
+
+            // «Удалить» takes the account from the phone, as its message says: from the list, from this profile, and
+            // from another profile that is on the same account. The other account, and the profile on it, stay
+            runBlocking { assertTrue(other.selectVkAccount(SECOND)) }
+            assertEquals(token('b'), runBlocking { other.vkAccessToken.first() })
+            val second = runBlocking { slot.vkAccounts.first() }.indexOf(SECOND) + 1
+            compose.onNode(hasContentDescription("Удалить: Аккаунт $second")).performScrollTo().performClick()
+            compose.waitUntil(5_000) { shown(DELETE_QUESTION) }
+            compose.onNodeWithText("Удалить").performClick()
+            compose.waitUntil(5_000) { shown(REMOVED) }
+            compose.waitUntil(5_000) { accounts() == listOf(FIRST) }
+            assertEquals("", stored())
+            assertEquals("", account())
+            assertEquals("another profile on the deleted account", "", runBlocking { other.vkAccessToken.first() })
+            assertEquals("", runBlocking { other.vkAccessTokenUserId.first() })
+            // a pick of the account that is left works as before
+            row(FIRST).performScrollTo().performClick()
+            compose.waitUntil(5_000) { stored() == token('a') }
         }
     }
 }
