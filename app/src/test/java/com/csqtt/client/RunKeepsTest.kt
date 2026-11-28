@@ -101,17 +101,21 @@ class RunKeepsTest {
      * A fake VK for [RunKeeps.mint]: [refuses] names the accounts it refuses, [with] what it says of them — a dead
      * token unless told otherwise; what is made says who made it and from what.
      */
-    private class Vk(vararg val refuses: String, val with: VkRefusal = VkRefusal.TokenDead) {
+    private class Vk(vararg val refuses: String, val with: VkRefusal = VkRefusal.TokenDead, val each: Map<String, VkRefusal> = emptyMap()) {
         val asked = ArrayList<String>()
         var storeReads = 0
         fun make(account: String, left: String?): String {
             asked += account
             return (if (account in refuses) "refused:" else "made:") + account + (left?.let { " after($it)" } ?: "")
         }
+
+        /** What VK said of the account [made] was asked with: [each] names an account's own answer, else [with]. */
+        fun said(made: String): VkRefusal? = (each.entries.firstOrNull { made.startsWith("refused:" + it.key) }?.value ?: with)
+            .takeIf { made.startsWith("refused:") }
     }
 
     private suspend fun mint(vk: Vk, first: String, own: Boolean, stored: String): Minted<String> =
-        RunKeeps.mint(first, own, refusal = { vk.with.takeIf { _ -> it.startsWith("refused:") } }, stored = { vk.storeReads++; stored }) { account, left ->
+        RunKeeps.mint(first, own, refusal = vk::said, stored = { vk.storeReads++; stored }) { account, left ->
             vk.make(account, left)
         }
 
@@ -177,6 +181,17 @@ class RunKeepsTest {
             // that one refused the same way: it is the profile's still, and the run's
             assertEquals(other, mint(Vk(own, other, with = kept), first = own, own = true, stored = other).account)
         }
+    }
+
+    @Test
+    fun `each account's own answer decides whether it stays the run's`() = runTest {
+        // the run's account is kept (blocked) and the one that took over is dead: that one was erased, the run has none
+        val keptThenDead = mint(Vk(own, other, each = mapOf(own to VkRefusal.Blocked, other to VkRefusal.TokenDead)), first = own, own = true, stored = other)
+        assertEquals("refused:$other after(refused:$own)", keptThenDead.made)
+        assertEquals("", keptThenDead.account)
+        // the run's account is dead and the one that took over is kept: it is the profile's still, and the run's
+        val deadThenKept = mint(Vk(own, other, each = mapOf(own to VkRefusal.TokenDead, other to VkRefusal.ConfirmNeeded)), first = own, own = true, stored = other)
+        assertEquals(other, deadThenKept.account)
     }
 
     @Test

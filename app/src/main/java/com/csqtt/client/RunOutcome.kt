@@ -327,12 +327,13 @@ internal object RunKeeps {
     /**
      * Whether a deletion of a VK account waits for the tunnel to stop. While a tunnel is on or being started, on
      * whichever profile: the accounts are the phone's, a deletion takes one from every profile, and the run would go
-     * on using an account the phone no longer has. And while one is paused on its Wi-Fi ([paused]): it comes back by
-     * itself, and would then stop for the account it no longer finds (the operator, 2026-11-28: «Make it wait»). Not
-     * while it stops ([stopping]): the run is ending, and it ends its calls with the token it holds.
+     * on using an account the phone no longer has. Not while it stops ([stopping]): the run is ending, and it ends
+     * its calls with the token it holds. And while one is paused on its Wi-Fi ([paused]), whatever else is so: it
+     * comes back by itself, and would then stop for the account it no longer finds (the operator, 2026-11-28: «Make
+     * it wait») — also in the seconds in which the pause itself stops the tunnel, which read as [stopping] too.
      */
     fun deletionWaits(running: Boolean, starting: Boolean, paused: Boolean, stopping: Boolean): Boolean =
-        (running || starting || paused) && !stopping
+        paused || ((running || starting) && !stopping)
 }
 
 /**

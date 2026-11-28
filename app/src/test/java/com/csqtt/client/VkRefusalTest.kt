@@ -106,8 +106,11 @@ class VkRefusalTest {
         // the run is ending: a deletion is asked about
         assertFalse(waits(running = true, stopping = true))
         assertFalse(waits(starting = true, stopping = true))
-        assertFalse(waits(paused = true, stopping = true))
         assertFalse(waits(stopping = true))
+        // the pause's own stop of the tunnel reads as «stopping» for its few seconds, and is no ending: the tunnel
+        // comes back from it (the verify's N1)
+        assertTrue(waits(paused = true, stopping = true))
+        assertTrue(waits(running = true, paused = true, stopping = true))
     }
 
     @Test

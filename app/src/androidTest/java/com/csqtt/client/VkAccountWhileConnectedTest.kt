@@ -82,6 +82,7 @@ class VkAccountWhileConnectedTest {
     fun restore() = runBlocking {
         ShellTestKit.tunnelOff()
         TunnelManager.autoPausedForWifi.value = false
+        TunnelManager.stopping.value = false
         slot.removeVkAccount(FIRST)
         slot.removeVkAccount(SECOND)
         store.saveActiveProfile(0)
@@ -208,6 +209,13 @@ class VkAccountWhileConnectedTest {
             compose.waitUntil(5_000) { shown(STOP_TO_DELETE) }
             assertFalse(shown(DELETE_QUESTION))
             assertEquals(listOf(FIRST, SECOND), accounts())
+            // and in the seconds in which the pause itself stops the tunnel, which read as «stopping»: it waits still
+            TunnelManager.stopping.value = true
+            compose.waitUntil(8_000) { !shown(STOP_TO_DELETE) }
+            tapTheLastTrash()
+            compose.waitUntil(5_000) { shown(STOP_TO_DELETE) }
+            assertFalse(shown(DELETE_QUESTION))
+            TunnelManager.stopping.value = false
             TunnelManager.autoPausedForWifi.value = false
 
             // the tunnel off: a pick is a pick

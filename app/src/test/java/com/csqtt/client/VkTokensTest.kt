@@ -124,13 +124,18 @@ class DeletedAccountTest {
     }
 
     @Test fun aProfileOnAnOlderTokenOfTheAccountLosesItToo() {
-        // 777 was signed in to again elsewhere: the list holds its newer token, profile 4 the older one, under its id
+        // 777 was signed in to again elsewhere: the list holds its newer token, profile 4 the older one, under its id —
+        // and so does the first profile, whose keys carry no number: found by the id alone
         val prefs = archived()
         prefs[held(4)] = enc("token-old")
         prefs[id(4)] = "777"
+        prefs[stringPreferencesKey("vk_access_token_encrypted")] = enc("token-older")
+        prefs[stringPreferencesKey("vk_access_token_user_id")] = "777"
         SettingsStore.removeVkAccountKeys(prefs, "777", "", ::dec)
         assertNull(prefs[held(4)])
         assertNull(prefs[id(4)])
+        assertNull("the first profile, by its id", prefs[stringPreferencesKey("vk_access_token_encrypted")])
+        assertNull(prefs[stringPreferencesKey("vk_access_token_user_id")])
     }
 
     @Test fun aProfileThatHoldsTheAccountsTokenUnderNoIdLosesItToo() {
@@ -139,10 +144,12 @@ class DeletedAccountTest {
         prefs[held(4)] = enc("token-b")
         prefs[stringPreferencesKey("vk_access_token_5")] = "token-b"
         prefs[held(6)] = enc("token-c")   // another pasted token: not this account's
+        prefs[stringPreferencesKey("vk_access_token_encrypted")] = enc("token-b")   // the first profile, by the token alone
         SettingsStore.removeVkAccountKeys(prefs, "777", "", ::dec)
         assertNull(prefs[held(4)])
         assertNull(prefs[stringPreferencesKey("vk_access_token_5")])
         assertEquals(enc("token-c"), prefs[held(6)])
+        assertNull("the first profile, by the token", prefs[stringPreferencesKey("vk_access_token_encrypted")])
     }
 
     @Test fun theRowOfATokenWithNoListedAccountGoesFromEveryProfileThatHoldsThatToken() {
