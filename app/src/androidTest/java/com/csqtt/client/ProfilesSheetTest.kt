@@ -1,13 +1,19 @@
 package com.csqtt.client
 
+import android.os.SystemClock
+import android.view.WindowInsets
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isRoot
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.performClick
@@ -73,11 +79,36 @@ class ProfilesSheetTest {
         compose.onAllNodes(hasText(name, substring = true) and hasClickAction()).onLast()
 
     /**
-     * Waits for the sheet's row under [name] after «Переименовать»: its dialog is gone, and the row is drawn with the
-     * name. The dialog's own field holds the name too, and can be tapped: only the row has the menu.
+     * Waits for the sheet's row under [name] after «Переименовать»: its dialog is gone, the row is drawn with the name,
+     * and the sheet has come to rest. The dialog's own field holds the name too, and can be tapped: only the row has
+     * the menu.
+     *
+     * The rest is what this test failed on in 3 of its 26 runs in the suite's order on 2026-11-28, never alone (the
+     * cause read from the app's own log of four runs that passed): the dialog's field brings up the soft keyboard,
+     * which lifts the sheet 312 dp; when the dialog goes the keyboard leaves in the system's time, not by the test's
+     * clock, and the sheet comes down with it — in those four runs up to 0.5 s after the row showed its new name, once
+     * by way of a second lift, and only 0.12 to 0.22 s before the tap. A tap at a place read before the sheet is down
+     * lands that far above its mark: on the row above, the sheet's ✕ or the scrim, each of which closes the sheet.
      */
-    private fun awaitRenamedRow(name: String) = compose.waitUntil(5_000) {
-        !shown("Переименовать профиль") && compose.onAllNodes(hasContentDescription("Действия: $name")).fetchSemanticsNodes().isNotEmpty()
+    private fun awaitRenamedRow(name: String) {
+        compose.waitUntil(5_000) {
+            !shown("Переименовать профиль") && compose.onAllNodes(hasContentDescription("Действия: $name")).fetchSemanticsNodes().isNotEmpty()
+        }
+        awaitAtRest(hasContentDescription("Действия: $name"))
+    }
+
+    /** No window of the app has the soft keyboard up, and what [matcher] finds has stood in one place for half a second. */
+    private fun awaitAtRest(matcher: SemanticsMatcher) {
+        var place: Rect? = null
+        var since = SystemClock.uptimeMillis()
+        compose.waitUntil(10_000) {
+            val keyboard = compose.onAllNodes(isRoot()).fetchSemanticsNodes().any { node ->
+                (node.root as? ViewRootForTest)?.view?.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == true
+            }
+            val now = compose.onAllNodes(matcher).fetchSemanticsNodes().lastOrNull()?.boundsInRoot
+            if (keyboard || now != place) { place = now; since = SystemClock.uptimeMillis() }
+            now != null && SystemClock.uptimeMillis() - since >= 500
+        }
     }
 
     private fun openSheet() {
@@ -164,9 +195,6 @@ class ProfilesSheetTest {
             // and the name it came with is one tap away
             awaitRenamedRow("Дельта")
             menuOf("Дельта").performClick()
-            // ⚠ Flaky here, cause not found (card p3-apply-bar: in 2 of 11 whole runs of the suite, never in 15 runs of
-            // this test alone): after the rename the tap on ⋮ sometimes opens no menu at all. This wait only makes
-            // that failure say so — «not satisfied after 5000 ms» — instead of a missing node on the next line
             compose.waitUntil(5_000) { shown("Переименовать") }
             last("Переименовать").performClick()
             compose.waitUntil(5_000) { shown("Вернуть исходное имя") }
