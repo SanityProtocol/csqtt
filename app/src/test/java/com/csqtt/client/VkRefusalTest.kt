@@ -111,6 +111,8 @@ class VkRefusalTest {
         // comes back from it (the verify's N1)
         assertTrue(waits(paused = true, stopping = true))
         assertTrue(waits(running = true, paused = true, stopping = true))
+        // …also a pause that arrives while a start is in flight (the phone is on a Wi-Fi it pauses on): the same stop
+        assertTrue(waits(starting = true, paused = true, stopping = true))
     }
 
     @Test
