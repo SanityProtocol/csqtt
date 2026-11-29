@@ -87,15 +87,20 @@ import kotlinx.coroutines.launch
  * TalkBack has them as the row's own actions.
  */
 
-/** What a list's rows do: [pick] on a tap, [run] for an action of the swipe, the menu or TalkBack. */
-internal class ProfileActs(val pick: (ProfileEntry) -> Unit, val run: (ProfileAction, ProfileEntry) -> Unit)
+/**
+ * What a list's rows do: [pick] on a tap, [run] for an action of the swipe, the menu or TalkBack. [look]: the list was
+ * opened from «Туннель», where a tap shows the profile and chooses nothing.
+ */
+internal class ProfileActs(val pick: (ProfileEntry) -> Unit, val run: (ProfileAction, ProfileEntry) -> Unit, val look: Boolean = false)
 
 /**
- * The rows' actions for a list. [active] is the open profile. [afterPick] runs once a pick is stored: the sheet closes
- * itself there, in the same coroutine, so the pick is never cut short by its own sheet going (M-97).
+ * The rows' actions for a list. [look]: the sheet opened from «Туннель» — a tap on a row shows that profile there and
+ * leaves the connection (the operator, 2026-11-29: «when changing connection in tunnel - don't reconnect me»);
+ * everywhere else a tap is a pick. [afterPick] runs once the tap is stored: the sheet closes itself there, in the same
+ * coroutine, so it is never cut short by its own sheet going (M-97).
  */
 @Composable
-internal fun profileActs(entries: List<ProfileEntry>, active: Int, afterPick: (ProfileEntry) -> Unit = {}): ProfileActs {
+internal fun profileActs(look: Boolean = false, afterPick: (ProfileEntry) -> Unit = {}): ProfileActs {
     val store = LocalStore.current
     val nav = LocalNav.current
     val context = LocalContext.current.applicationContext
@@ -103,9 +108,10 @@ internal fun profileActs(entries: List<ProfileEntry>, active: Int, afterPick: (P
     // on the app's scope, whatever becomes of the screen: a reconnect asked for by a pick goes out, a hide is stored
     val scope = TunnelManager.scope
     return ProfileActs(
+        look = look,
         pick = { entry ->
             scope.launch(Dispatchers.Main) {
-                pickProfile(context, store, entry.index, active)
+                if (look) store.saveActiveProfile(entry.index) else pickProfile(context, store, entry.index)
                 afterPick(entry)
             }
         },
@@ -121,17 +127,11 @@ internal fun profileActs(entries: List<ProfileEntry>, active: Int, afterPick: (P
                         }
                     }
                 }
-                ProfileAction.OpenTunnel -> {
-                    // the run stays where it is, and says so: opening a profile's settings is not a pick
-                    val runProfile = TunnelManager.runTargetProfile()
-                    if (TunnelManager.connectionState.value.powerIsOn && runProfile != entry.index) {
-                        entries.firstOrNull { it.index == runProfile }?.let { messages.show(context.getString(R.string.home_run_stays, it.name)) }
-                    }
-                    scope.launch(Dispatchers.Main) {
-                        if (entry.index != active) store.saveActiveProfile(entry.index)
-                        nav.closeRoutes(Routes.PROFILES)
-                        nav.select(Tab.Tunnel)
-                    }
+                // a look: «Туннель» shows the profile, and its top row says which one the connection is
+                ProfileAction.OpenTunnel -> scope.launch(Dispatchers.Main) {
+                    store.saveActiveProfile(entry.index)
+                    nav.closeRoutes(Routes.PROFILES)
+                    nav.select(Tab.Tunnel)
                 }
                 ProfileAction.Delete -> when {
                     // the profile the tunnel is on is not deleted from under it
@@ -202,7 +202,7 @@ internal fun ProfileRow(
 ) {
     val colors = Csq.colors
     val scope = rememberCoroutineScope()
-    val items = remember(entry, selected) { ProfileMenu.items(entry, selected) }
+    val items = remember(entry, selected, acts.look) { ProfileMenu.items(entry, selected, acts.look) }
     val labels = items.map { stringResource(look(it).label) }
     // in whole pixels an action, as each is laid out: the strip's way is the strip's own width to the pixel
     val open = with(LocalDensity.current) { -(ActionWidth.roundToPx() * items.size).toFloat() }
@@ -365,6 +365,20 @@ internal fun SortMenu(sort: ProfileSort, onPick: (ProfileSort) -> Unit) {
             }
         }
     }
+}
+
+/** A profile's type as an icon (the operator, 2026-11-29): its own server, a link, a subscription's node. */
+internal fun profileKindIcon(kind: ProfileKind): ImageVector = when (kind) {
+    ProfileKind.OwnServer -> Icons.server
+    ProfileKind.Link -> Icons.link
+    ProfileKind.Subscription -> Icons.cloud
+}
+
+/** The same in words, for TalkBack, which cannot see the icon. */
+internal fun profileKindName(kind: ProfileKind): Int = when (kind) {
+    ProfileKind.OwnServer -> R.string.profile_own_server
+    ProfileKind.Link -> R.string.profile_kind_link
+    ProfileKind.Subscription -> R.string.profile_subscription
 }
 
 /** Where a profile connects, as «Главная» says it: its own server, a link's server, or its subscription. */

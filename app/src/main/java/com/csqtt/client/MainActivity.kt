@@ -142,6 +142,9 @@ class MainActivity : ComponentActivity() {
             // nothing is restored, so no question stands: a link kept for one that was never answered (the app swiped
             // away with the dialog open) is not left lying in storage
             PendingLink.drop(this)
+            // and «Туннель» shows the connection again: a profile opened there to be looked at is a visit, not a state
+            // the next day's start should find (card p3-list-notes)
+            TunnelManager.scope.launch { runCatching { appSettingsStore.showConnection() } }
             importCsqttLink(intent)
         }
 

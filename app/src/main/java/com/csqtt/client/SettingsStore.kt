@@ -278,11 +278,14 @@ private fun encodeSubscriptionMeta(meta: Map<String, SubscriptionMeta>): String 
 
 /**
  * Which profile a store's per-profile reads and writes use (the run reads its own profile, the operator 2026-11-21):
- * [Active], the profile open in the screens; [Run], the profile the tunnel runs on (run_profile, else the active one) —
- * for the run-time code, so editing another profile never touches the live run; [Fixed], one profile (a switch's target).
+ * [Active], the profile open in the screens; [Connection], the profile a start connects — the one «Главная» shows as
+ * chosen, which only a pick changes (card p3-list-notes; the operator, 2026-11-29: looking at a profile never chooses
+ * it); [Run], the profile the tunnel runs on (run_profile, else the connection) — for the run-time code, so editing
+ * another profile never touches the live run; [Fixed], one profile (a switch's target).
  */
 internal sealed interface ProfileScope {
     data object Active : ProfileScope
+    data object Connection : ProfileScope
     data object Run : ProfileScope
     data class Fixed(val profile: Int) : ProfileScope
 }
@@ -319,6 +322,10 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             produceMigrations = { listOf(StoreMigrations) },
         )
         private val ACTIVE_PROFILE = intPreferencesKey("active_profile")
+        // The connection (card p3-list-notes): the profile a start connects and «Главная» shows as chosen. Written by a
+        // pick alone; a look at another profile — on «Туннель», by «Открыть в «Туннеле»», by «Вручную» — writes
+        // active_profile and leaves this one. Absent (a store from before the two were kept apart): the open profile
+        private val CONNECTION_PROFILE = intPreferencesKey("connection_profile")
         private val SHOW_SYSTEM_APPS = booleanPreferencesKey("show_system_apps")
         private val INFO_ACTIONS_EXPANDED = booleanPreferencesKey("info_actions_expanded")
         private val INFO_PROJECT_EXPANDED = booleanPreferencesKey("info_project_expanded")
@@ -516,11 +523,60 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         internal fun installDeviceKey(prefs: MutablePreferences, fresh: () -> String = { newTunnelSessionId() }): String =
             prefs[DEVICE_KEY]?.takeIf { DEVICE_KEY_FORMAT.matches(it) } ?: fresh().also { prefs[DEVICE_KEY] = it }
 
-        /** The profile [scope] reads and writes in [prefs] (a Run scope with no run is the active profile). */
+        /** The profile [scope] reads and writes in [prefs] (a Run scope with no run is the connection). */
         internal fun selectedProfileOf(prefs: Preferences, scope: ProfileScope): Int = when (scope) {
             ProfileScope.Active -> prefs[ACTIVE_PROFILE] ?: 0
-            ProfileScope.Run -> prefs[RUN_PROFILE] ?: prefs[ACTIVE_PROFILE] ?: 0
+            ProfileScope.Connection -> connectionOf(prefs)
+            ProfileScope.Run -> prefs[RUN_PROFILE] ?: connectionOf(prefs)
             is ProfileScope.Fixed -> scope.profile
+        }
+
+        /**
+         * The connection: the profile a start connects — the stored one, else the open profile, as before the two were
+         * kept apart. It is the connection whatever it holds: one that holds nothing (a new install's first profile, one
+         * whose address was cleared) stays it, and stays listed, while another profile is looked at — a look never
+         * chooses. Who sets it: a pick, and a deletion of the connection itself (connectionAfter); a restored backup
+         * brings its own or none (StoreBackup removes the key first).
+         */
+        internal fun connectionOf(prefs: Preferences): Int =
+            prefs[CONNECTION_PROFILE]?.takeIf { it in profileIndices } ?: prefs[ACTIVE_PROFILE] ?: CsqttConstants.Profiles.MIN_INDEX
+
+        /**
+         * A pick — on «Главная», in «Профили» opened from it, by «Выбрать»: [profile] is the connection and the profile
+         * the screens show. The connection is always on the main screen, so one that was off it comes onto it.
+         */
+        internal fun pickProfileKeys(prefs: MutablePreferences, profile: Int) {
+            prefs[CONNECTION_PROFILE] = profile
+            prefs[ACTIVE_PROFILE] = profile
+            prefs.remove(getProfileKey(PROFILE_HIDDEN, profile))
+        }
+
+        /**
+         * A look: the screens show [profile], the connection stays (the operator, 2026-11-29: «when changing connection
+         * in tunnel - don't reconnect me», and the next start still connects the one chosen on «Главная»). The
+         * connection is written down first where it was only implied by the open profile, or the look would move it. A
+         * look puts nothing onto the main screen.
+         */
+        internal fun lookProfileKeys(prefs: MutablePreferences, profile: Int) {
+            if (prefs[CONNECTION_PROFILE] == null) prefs[CONNECTION_PROFILE] = connectionOf(prefs)
+            prefs[ACTIVE_PROFILE] = profile
+        }
+
+        /** The screens show the connection again: after a fresh start of the app, and where a refused start leads. */
+        internal fun showConnectionKeys(prefs: MutablePreferences) {
+            val connection = connectionOf(prefs)
+            if ((prefs[ACTIVE_PROFILE] ?: CsqttConstants.Profiles.MIN_INDEX) != connection) prefs[ACTIVE_PROFILE] = connection
+        }
+
+        /**
+         * Who the connection is once the profiles in [gone] are deleted, the connection among them (the operator,
+         * 2026-11-29): the row that stood before it on the main screen, else the one after it; with no other row there,
+         * the first profile of the lists; null when none is left. Read before anything is cleared.
+         */
+        internal fun connectionAfter(prefs: Preferences, gone: Set<Int>): Int? {
+            val entries = profileEntries(prefs)
+            val main = ProfileOrder.shown(entries, ProfileSort.fromStored(prefs[PROFILE_SORT]), ProfileOrder.decode(prefs[PROFILE_ORDER])).map { it.index }
+            return ProfileOrder.heir(main, entries.map { it.index }.filter { it !in main }, connectionOf(prefs), gone)
         }
 
         @Volatile
@@ -840,7 +896,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         /** The app settings a full backup carries (M-42), by name and stored type. */
         internal val backupGlobalKeys: Map<String, StoredKind> by lazy {
             listOf(
-                ACTIVE_PROFILE to StoredKind.INT, SHOW_SYSTEM_APPS to StoredKind.BOOLEAN,
+                ACTIVE_PROFILE to StoredKind.INT, CONNECTION_PROFILE to StoredKind.INT, SHOW_SYSTEM_APPS to StoredKind.BOOLEAN,
                 INFO_ACTIONS_EXPANDED to StoredKind.BOOLEAN, INFO_PROJECT_EXPANDED to StoredKind.BOOLEAN,
                 SUBSCRIPTION_META to StoredKind.STRING, AUTO_JS_RISK_ACKNOWLEDGED to StoredKind.BOOLEAN,
                 AUTO_PAUSE_ON_WIFI to StoredKind.BOOLEAN,
@@ -999,9 +1055,12 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
          * moves to another in use; with none left it stays on the emptied slot in the role it had. The last profile of a
          * subscription takes the subscription's metadata with it, so an auto-update does not bring the node back.
          */
-        internal fun deleteProfileKeys(prefs: MutablePreferences, profile: Int) {
+        internal fun deleteProfileKeys(prefs: MutablePreferences, profile: Int, gone: Set<Int> = setOf(profile)) {
             val linkMode = prefs[getProfileKey(CSQTT_LINK_MODE, profile)]
             val subscription = prefs[getProfileKey(SUBSCRIPTION_URL, profile)]?.trim().orEmpty()
+            // read before anything is cleared: whether this is the connection, and who takes its place
+            val wasConnection = connectionOf(prefs) == profile
+            val heir = if (wasConnection) connectionAfter(prefs, gone + profile) else null
             clearProfileKeys(prefs, profile, CONNECTION)
             bumpProfileEpoch(prefs)
             // a run whose profile is deleted (allowed while paused on Wi-Fi) follows the open profile from now on
@@ -1011,13 +1070,17 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 val order = ProfileOrder.decode(stored)
                 if (profile in order) prefs[PROFILE_ORDER] = ProfileOrder.encode(order - profile)
             }
-            if ((prefs[ACTIVE_PROFILE] ?: CsqttConstants.Profiles.MIN_INDEX) == profile) {
-                // a shown profile before a hidden one; a hidden one that becomes the open one is shown again
-                val others = profileIndices.filter { it != profile && profileInUse(prefs, it) }
-                val next = others.firstOrNull { prefs[getProfileKey(PROFILE_HIDDEN, it)] != true } ?: others.firstOrNull() ?: profile
-                openProfileKeys(prefs, next)
+            if (wasConnection) {
+                // the row that stood before it on the main screen, else the one after it (connectionAfter); with no
+                // profile left the emptied slot stays the connection, in the mode it had. The connection is always on the
+                // main screen, so one that was off it comes onto it
+                val next = heir ?: profile
+                prefs[CONNECTION_PROFILE] = next
+                prefs.remove(getProfileKey(PROFILE_HIDDEN, next))
                 if (next == profile && linkMode != null) prefs[getProfileKey(CSQTT_LINK_MODE, profile)] = linkMode
             }
+            // the profile the screens showed is gone: they show the connection
+            if ((prefs[ACTIVE_PROFILE] ?: CsqttConstants.Profiles.MIN_INDEX) == profile) prefs[ACTIVE_PROFILE] = connectionOf(prefs)
             if (subscription.isNotEmpty() &&
                 profileIndices.none { prefs[getProfileKey(SUBSCRIPTION_URL, it)]?.trim() == subscription }
             ) {
@@ -1588,7 +1651,10 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             return profile
         }
 
-        /** «Добавить профиль»: the first free slot but the active one, cleared, in [linkMode], made active; null if none. */
+        /**
+         * «Добавить профиль»: the first free slot but the open one, cleared, in [linkMode], and the screens show it — a
+         * look, the connection stays (the operator, 2026-11-29: «Вручную» only shows the new profile); null if none.
+         */
         internal fun addProfileKeys(prefs: MutablePreferences, linkMode: Boolean, now: Long = System.currentTimeMillis()): Int? {
             val active = prefs[ACTIVE_PROFILE] ?: CsqttConstants.Profiles.MIN_INDEX
             val free = profileIndices.firstOrNull { it != active && !profileInUse(prefs, it) } ?: return null
@@ -1596,7 +1662,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             prefs[getProfileKey(CSQTT_LINK_MODE, free)] = linkMode
             prefs[getProfileKey(PROFILE_ADDED, free)] = true
             stampAdded(prefs, free, now)
-            prefs[ACTIVE_PROFILE] = free
+            lookProfileKeys(prefs, free)
             bumpProfileEpoch(prefs)
             return free
         }
@@ -1612,15 +1678,12 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             return open
         }
 
-        /** [profile] becomes the open one. One that was hidden is shown again: the selection is never out of sight. */
-        internal fun openProfileKeys(prefs: MutablePreferences, profile: Int) {
-            prefs[ACTIVE_PROFILE] = profile
-            prefs.remove(getProfileKey(PROFILE_HIDDEN, profile))
-        }
-
-        /** «Скрыть» / «Показать» (P3 B2). The open profile is never hidden: false, and nothing is written. */
+        /**
+         * On the main screen or off it (the eye in «Профили», «Убрать с главной» on «Главная»). The connection is always
+         * on it: false, and nothing is written.
+         */
         internal fun setProfileHiddenKeys(prefs: MutablePreferences, profile: Int, hidden: Boolean): Boolean {
-            if (hidden && profile == (prefs[ACTIVE_PROFILE] ?: CsqttConstants.Profiles.MIN_INDEX)) return false
+            if (hidden && profile == connectionOf(prefs)) return false
             val key = getProfileKey(PROFILE_HIDDEN, profile)
             if (hidden) prefs[key] = true else prefs.remove(key)
             return true
@@ -1682,8 +1745,9 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
          */
         internal fun profileList(prefs: Preferences): List<Pair<Int, String>> {
             val active = prefs[ACTIVE_PROFILE] ?: CsqttConstants.Profiles.MIN_INDEX
+            val connection = connectionOf(prefs)
             return profileIndices
-                .filter { it == active || (profileInUse(prefs, it) && prefs[getProfileKey(PROFILE_HIDDEN, it)] != true) }
+                .filter { it == active || it == connection || (profileInUse(prefs, it) && prefs[getProfileKey(PROFILE_HIDDEN, it)] != true) }
                 .map { it to profileDisplayName(prefs, it) }
         }
 
@@ -1719,10 +1783,11 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             if (settings.has("home_layout")) setHomeLayout(prefs, HomeLayout.fromStored(settings.optString("home_layout")))
         }
 
-        /** P3 B1: the profiles as a list shows them: every slot in use and the active one, a hidden one marked. */
+        /** P3 B1: the profiles as a list shows them: every slot in use, the open one and the connection; a hidden one marked. */
         internal fun profileEntries(prefs: Preferences): List<ProfileEntry> {
             val active = prefs[ACTIVE_PROFILE] ?: CsqttConstants.Profiles.MIN_INDEX
-            return profileIndices.filter { it == active || profileInUse(prefs, it) }.map { profile ->
+            val connection = connectionOf(prefs)
+            return profileIndices.filter { it == active || it == connection || profileInUse(prefs, it) }.map { profile ->
                 val subscription = prefs[getProfileKey(SUBSCRIPTION_URL, profile)]?.trim().orEmpty()
                 ProfileEntry(
                     index = profile,
@@ -1820,6 +1885,9 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             CsqttConstants.Profiles.MAX_INDEX,
         )
     }
+
+    /** The connection (connectionOf): the profile a start connects, the row the lists show as chosen. */
+    internal val connectionProfile: Flow<Int> = dataStore.data.map { connectionOf(it) }.distinctUntilChanged()
     val tunnelLastDiagnostic: Flow<String> = dataStore.data.map {
         it[TUNNEL_LAST_DIAGNOSTIC] ?: ""
     }
@@ -2372,12 +2440,12 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
     /** Wipes all profile slots associated with the given subscription URL. */
     suspend fun clearSubscription(url: String) {
         if (url.isBlank()) return
-        val currentPrefs = dataStore.data.first()
-        val targetSlots = (CsqttConstants.Profiles.MIN_INDEX..CsqttConstants.Profiles.MAX_INDEX).filter { profile ->
-            currentPrefs[getProfileKey(SUBSCRIPTION_URL, profile)].orEmpty() == url
-        }
-        for (slot in targetSlots) {
-            clearProfile(slot)
+        // in one edit: the connection's place, when it was one of these nodes, goes to a row that stays (connectionAfter)
+        dataStore.edit { prefs ->
+            val slots = (CsqttConstants.Profiles.MIN_INDEX..CsqttConstants.Profiles.MAX_INDEX).filter { profile ->
+                prefs[getProfileKey(SUBSCRIPTION_URL, profile)].orEmpty() == url
+            }.toSet()
+            for (slot in slots) deleteProfileKeys(prefs, slot, gone = slots)
         }
         deleteSubscriptionMeta(url)
     }
@@ -2979,10 +3047,23 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         }
     }
 
+    /** A look (lookProfileKeys): the screens show [profile]; the connection stays. */
     suspend fun saveActiveProfile(profile: Int) {
         dataStore.edit { prefs ->
-            openProfileKeys(prefs, profile.coerceIn(CsqttConstants.Profiles.MIN_INDEX, CsqttConstants.Profiles.MAX_INDEX))
+            lookProfileKeys(prefs, profile.coerceIn(CsqttConstants.Profiles.MIN_INDEX, CsqttConstants.Profiles.MAX_INDEX))
         }
+    }
+
+    /** A pick (pickProfileKeys): [profile] is the connection, and the screens show it. */
+    internal suspend fun pickConnection(profile: Int) {
+        dataStore.edit { prefs ->
+            pickProfileKeys(prefs, profile.coerceIn(CsqttConstants.Profiles.MIN_INDEX, CsqttConstants.Profiles.MAX_INDEX))
+        }
+    }
+
+    /** The screens show the connection again (showConnectionKeys). */
+    internal suspend fun showConnection() {
+        dataStore.edit { showConnectionKeys(it) }
     }
 
     suspend fun saveShowSystemApps(enabled: Boolean) {

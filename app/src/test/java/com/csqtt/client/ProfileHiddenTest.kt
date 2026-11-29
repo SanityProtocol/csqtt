@@ -69,7 +69,7 @@ class ProfileHiddenTest {
         val prefs = store()
         SettingsStore.setProfileHiddenKeys(prefs, 1, hidden = true)
         SettingsStore.setProfileHiddenKeys(prefs, 5, hidden = true)
-        SettingsStore.openProfileKeys(prefs, 5)   // chosen for a connection
+        SettingsStore.pickProfileKeys(prefs, 5)   // chosen for a connection
         assertEquals(5, prefs[intPreferencesKey("active_profile")])
         assertEquals(listOf(0, 5, 6), shown(prefs))
         SettingsStore.importLinkKeys(prefs, link, target = 1)   // «Обновить «Дом»»

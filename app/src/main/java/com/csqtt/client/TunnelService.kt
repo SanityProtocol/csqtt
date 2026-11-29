@@ -456,7 +456,7 @@ class TunnelService : Service() {
                 // its pick, fixed (an add while it runs does not change it, run-profile review P1)
                 val store = SettingsStore(
                     appContext,
-                    if (switching) TunnelManager.switchTarget?.let { ProfileScope.Fixed(it) } ?: ProfileScope.Active else ProfileScope.Run,
+                    if (switching) TunnelManager.switchTarget?.let { ProfileScope.Fixed(it) } ?: ProfileScope.Connection else ProfileScope.Run,
                 )
 
                 val wasRunning = store.tunnelWasRunning.first()

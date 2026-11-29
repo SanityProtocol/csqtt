@@ -470,11 +470,11 @@ private fun Profiles() {
     val entries by store.profileEntries.collectAsStateWithLifecycle(initialValue = emptyList())
     val sort by store.profileSort.collectAsStateWithLifecycle(initialValue = ProfileSort.Custom)
     val order by store.profileOrder.collectAsStateWithLifecycle(initialValue = emptyList())
-    val active by store.activeProfile.collectAsStateWithLifecycle(initialValue = -1)
+    val active by store.connectionProfile.collectAsStateWithLifecycle(initialValue = -1)
     val shown = remember(entries, sort, order) { ProfileOrder.shown(entries, sort, order) }
     val rows = remember(shown, active) { ProfileOrder.homeRows(shown, active) }
     if (rows.isEmpty()) return
-    val acts = profileActs(entries, active)
+    val acts = profileActs()
     val hidden = entries.count { it.hidden }
 
     Column(Modifier.padding(top = BesideCards), verticalArrangement = Arrangement.spacedBy(8.dp)) {

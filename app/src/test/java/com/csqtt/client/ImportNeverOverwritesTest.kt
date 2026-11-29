@@ -90,7 +90,7 @@ class ImportNeverOverwritesTest {
         assertEquals(1, SettingsStore.importLinkKeys(prefs, link, target = null))
         assertEquals(2, SettingsStore.importLinkKeys(prefs, link, target = null))
         assertEquals(1, SettingsStore.linkImportState(prefs, linkEndpoint, null).same)
-        SettingsStore.openProfileKeys(prefs, 2)
+        SettingsStore.pickProfileKeys(prefs, 2)
         assertEquals(2, SettingsStore.linkImportState(prefs, linkEndpoint, null).same)
     }
 

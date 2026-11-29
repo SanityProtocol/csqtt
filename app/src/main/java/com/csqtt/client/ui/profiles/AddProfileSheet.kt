@@ -29,7 +29,6 @@ import com.csqtt.client.ui.shell.PendingLink
 import com.csqtt.client.ui.shell.Routes
 import com.csqtt.client.ui.shell.Tab
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /**
@@ -58,16 +57,11 @@ internal fun AddProfileSheet(close: () -> Unit) {
                 // «Вручную»: an empty profile that waits for the user's own server, opened in «Туннель». On the app's
                 // scope: the profile is made, and the tab opened on it, whatever becomes of the sheet
                 TunnelManager.scope.launch(Dispatchers.Main) {
-                    val running = TunnelManager.runTargetProfile().takeIf { TunnelManager.connectionState.value.powerIsOn }
-                    val added = store.addManualProfile()
-                    if (added == null) {
+                    // the new profile is only shown (the operator, 2026-11-29): the connection stays, and «Туннель»'s
+                    // top row says which one it is, with «Выбрать» for when this one is filled
+                    if (store.addManualProfile() == null) {
                         messages.show(context.getString(R.string.profiles_none_free))
                         return@launch
-                    }
-                    // the tunnel stays on the profile it runs on, and says so: adding is not a pick
-                    if (running != null && running != added) {
-                        store.profileEntries.first().firstOrNull { it.index == running }
-                            ?.let { messages.show(context.getString(R.string.home_run_stays, it.name)) }
                     }
                     nav.closeRoutes(Routes.ADD_PROFILE, Routes.PROFILES)
                     nav.select(Tab.Tunnel)

@@ -17,11 +17,13 @@ internal object QuickTunnelAction {
 
 /**
  * The START intent, built from one read of the store: Home, the tile and the widget start with the same values, and a
- * tap that comes before a screen's collected values arrive does not start with their defaults (B4c backlog B2).
+ * tap that comes before a screen's collected values arrive does not start with their defaults (B4c backlog B2). The
+ * store is the CONNECTION's (card p3-list-notes; the operator, 2026-11-29): a start connects the profile chosen on
+ * «Главная», whichever one the screens show.
  */
 internal suspend fun buildTunnelStartIntent(
     context: Context,
-    store: SettingsStore = SettingsStore(context.applicationContext),
+    store: SettingsStore = connectionStore(context),
     generationId: Long = 0L,
     sessionSalt: String = "",
 ): Intent? {
@@ -42,6 +44,9 @@ internal suspend fun buildTunnelStartIntent(
         if (sessionSalt.isNotEmpty()) putExtra("session_salt", sessionSalt)
     }
 }
+
+/** A store that reads the connection — the profile a start connects ([ProfileScope.Connection]). */
+internal fun connectionStore(context: Context): SettingsStore = SettingsStore(context.applicationContext, ProfileScope.Connection)
 
 /** The connection settings a start carries, read from the store in one place. */
 internal data class TunnelStartSettings(

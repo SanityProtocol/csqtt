@@ -114,6 +114,10 @@ import com.csqtt.client.ui.shell.NavModel
 import com.csqtt.client.ui.shell.Routes
 import com.csqtt.client.ui.shell.SecretDrafts
 import com.csqtt.client.vkAuthModeForHashMode
+import com.csqtt.client.pickProfile
+import com.csqtt.client.ui.profiles.profileKindIcon
+import com.csqtt.client.ui.profiles.profileKindName
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
 /** A profile's own store: what a screen of the «Туннель» family reads and writes is that profile's, whichever is open. */
@@ -373,6 +377,9 @@ internal fun TunnelTab(
 
     val modeAction = profileModeAction(emptyMode, field = if (linkMode) linkText else address)
     val entry = entries.firstOrNull { it.index == profile }
+    // null until the store has answered: the row says nothing of the connection before it knows it
+    val connectionIndex by LocalStore.current.connectionProfile.collectAsStateWithLifecycle(initialValue = null)
+    val connection = entries.firstOrNull { it.index == connectionIndex }?.takeIf { shownIsNotConnection(profile, connectionIndex) }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {
         Column(
@@ -383,7 +390,7 @@ internal fun TunnelTab(
                 stringResource(R.string.tab_tunnel), style = Type.title, color = Csq.colors.text,
                 modifier = Modifier.padding(start = 4.dp, top = 2.dp).semantics { heading() },
             )
-            if (entry != null) ProfileContext(entry)
+            if (entry != null) ProfileContext(entry, connection)
             // under a running tunnel the marks are a reconnect's: «Переподключить» was refused for what the form holds
             if (required && issues.any) InvalidBanner(reconnect = view.runsHere)
             if (linkMode) {
@@ -508,39 +515,64 @@ internal fun HoldDraft(commit: () -> Unit) {
     }
 }
 
-/** The profile the tab is on, and the way to another (the canvas's context row): it opens «Профили». */
+/**
+ * Whether «Туннель» shows a profile that is not the connection (card p3-list-notes): then its top row says which one the
+ * connection is. Not before the store has said who the connection is ([connection] null).
+ */
+internal fun shownIsNotConnection(shown: Int, connection: Int?): Boolean = connection != null && connection != shown
+
+/**
+ * The profile the tab shows, and the way to another (the canvas, F-Tunnel, F-TunnelLook): its type as an icon, its name,
+ * where it connects; a tap opens «Профили» to LOOK at another one — nothing is picked there (the operator, 2026-11-29:
+ * «when changing connection in tunnel - don't reconnect me»). While the profile shown is not the connection, a second
+ * line says which one is, [connection], and «Выбрать» makes this one the connection: a pick, as a tap on «Главная» is.
+ */
 @Composable
-private fun ProfileContext(entry: ProfileEntry) {
+private fun ProfileContext(entry: ProfileEntry, connection: ProfileEntry?) {
     val colors = Csq.colors
     val nav = LocalNav.current
+    val store = LocalStore.current
+    val context = LocalContext.current.applicationContext
     val host = remember(entry.link) { parseCsqttLink(entry.link)?.host.orEmpty() }
+    // where it connects; the type is the icon's to say (the operator, 2026-11-29: «just icon instead of text»)
     val line = when (entry.kind) {
-        ProfileKind.OwnServer ->
-            if (entry.peer.isEmpty()) stringResource(R.string.tunnel_ctx_own_empty) else stringResource(R.string.tunnel_ctx_own, entry.peer)
-        ProfileKind.Link ->
-            if (host.isEmpty()) stringResource(R.string.tunnel_ctx_link_empty) else stringResource(R.string.tunnel_ctx_link, host)
-        ProfileKind.Subscription ->
-            if (entry.subscriptionTitle.isEmpty()) stringResource(R.string.tunnel_ctx_sub_plain)
-            else stringResource(R.string.tunnel_ctx_sub, entry.subscriptionTitle)
+        ProfileKind.OwnServer -> entry.peer.ifEmpty { stringResource(R.string.tunnel_ctx_own_empty) }
+        ProfileKind.Link -> host.ifEmpty { stringResource(R.string.tunnel_ctx_link_empty) }
+        ProfileKind.Subscription -> entry.subscriptionTitle.ifEmpty { stringResource(R.string.profile_subscription) }
     }
     val description = stringResource(R.string.tunnel_ctx_description, entry.name)
-    Row(
-        Modifier.fillMaxWidth().defaultMinSize(minHeight = 56.dp).clip(Shape.context).background(colors.surface)
-            .border(1.dp, colors.line, Shape.context)
-            .clickable(role = Role.Button, onClickLabel = description) { nav.open(Routes.profiles()) }
-            .padding(start = 14.dp, top = 10.dp, end = 10.dp, bottom = 10.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(
-            if (entry.kind == ProfileKind.OwnServer) Icons.server else Icons.link, contentDescription = null,
-            modifier = Modifier.size(22.dp), tint = colors.muted,
-        )
-        Column(Modifier.weight(1f)) {
-            Text(entry.name, style = Type.bodyStrong, color = colors.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(line, style = Type.sub, color = colors.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    Column(Modifier.fillMaxWidth().clip(Shape.context).background(colors.surface).border(1.dp, colors.line, Shape.context)) {
+        Row(
+            Modifier.fillMaxWidth().defaultMinSize(minHeight = 56.dp)
+                .clickable(role = Role.Button, onClickLabel = description) { nav.open(Routes.profiles(look = true)) }
+                .padding(start = 14.dp, top = 10.dp, end = 10.dp, bottom = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            // TalkBack hears the type in words
+            Icon(profileKindIcon(entry.kind), contentDescription = stringResource(profileKindName(entry.kind)), modifier = Modifier.size(22.dp), tint = colors.muted)
+            Column(Modifier.weight(1f)) {
+                Text(entry.name, style = Type.bodyStrong, color = colors.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(line, style = Type.sub, color = colors.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Icon(Icons.chevrons, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.muted)
         }
-        Icon(Icons.chevrons, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.muted)
+        if (connection != null) {
+            Hairline()
+            Row(
+                Modifier.fillMaxWidth().defaultMinSize(minHeight = 40.dp).padding(start = 14.dp, end = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    stringResource(R.string.home_picked, connection.name), style = Type.sub, color = colors.muted,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
+                )
+                // on the app's scope: a reconnect asked for by the pick goes out whatever becomes of the screen
+                TextBtn(stringResource(R.string.link_pick), {
+                    TunnelManager.scope.launch(Dispatchers.Main) { pickProfile(context, store, entry.index) }
+                })
+            }
+        }
     }
 }
 

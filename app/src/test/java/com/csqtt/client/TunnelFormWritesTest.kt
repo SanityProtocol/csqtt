@@ -39,7 +39,7 @@ class TunnelFormWritesTest {
         // with another profile left, the open one moves on and the slot is nobody's
         val two = load(Store253Snapshots.owner)
         val other = SettingsStore.addProfileKeys(two, linkMode = false)!!
-        SettingsStore.openProfileKeys(two, 0)
+        SettingsStore.pickProfileKeys(two, 0)
         val drawnUnder = SettingsStore.epochOf(two)
         SettingsStore.deleteProfileKeys(two, 0)
         assertFalse(SettingsStore.formWriteStands(two, 0, linkForm = false, epoch = drawnUnder))

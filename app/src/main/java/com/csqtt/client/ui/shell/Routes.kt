@@ -56,8 +56,13 @@ internal object Routes {
     /** A csqtt:// link waiting for the user's answer (M-70, M-71), by the id [PendingLink] keeps it under. */
     fun linkImport(id: String) = Dest(LINK_IMPORT, Layer.Dialog, id)
 
-    /** «Профили»: every profile and subscription. */
-    fun profiles() = Dest(PROFILES, Layer.Sheet)
+    /**
+     * «Профили»: every profile and subscription. [look]: opened from «Туннель» — a tap on a row shows that profile there
+     * and picks nothing; kept in the route, so the sheet is the same one after the process was killed.
+     */
+    fun profiles(look: Boolean = false) = Dest(PROFILES, Layer.Sheet, if (look) LOOK else "")
+
+    private const val LOOK = "look"
 
     fun addProfile() = Dest(ADD_PROFILE, Layer.Sheet)
     fun profileRename(profile: Int) = Dest(PROFILE_RENAME, Layer.Dialog, profile.toString())
@@ -94,7 +99,7 @@ internal object Routes {
 
     private val app: Map<String, @Composable (dest: Dest, close: () -> Unit) -> Unit> = mapOf(
         LINK_IMPORT to { dest, close -> LinkImportDialog(dest.arg, close) },
-        PROFILES to { _, close -> ProfilesSheet(close) },
+        PROFILES to { dest, close -> ProfilesSheet(close, look = dest.arg == LOOK) },
         ADD_PROFILE to { _, close -> AddProfileSheet(close) },
         PROFILE_RENAME to { dest, close -> ProfileRenameDialog(dest.arg.toIntOrNull(), close) },
         PROFILE_DELETE to { dest, close -> ProfileDeleteDialog(dest.arg.toIntOrNull(), close) },

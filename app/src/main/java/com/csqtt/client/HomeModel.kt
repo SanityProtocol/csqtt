@@ -79,13 +79,14 @@ internal object ProfileMenu {
      * subscription is deleted whole (the operator, 2026-11-26). The [selected] profile cannot be hidden, so it is not
      * offered. A hidden one is shown first; pinning and opening wait until it is.
      */
-    fun items(entry: ProfileEntry, selected: Boolean = false): List<ProfileAction> = buildList {
+    fun items(entry: ProfileEntry, selected: Boolean = false, look: Boolean = false): List<ProfileAction> = buildList {
         if (entry.hidden) add(ProfileAction.Show)
         add(ProfileAction.Rename)
         if (!entry.hidden) {
             add(if (entry.pinned) ProfileAction.Unpin else ProfileAction.Pin)
             if (!selected) add(ProfileAction.Hide)
-            add(ProfileAction.OpenTunnel)
+            // in the list opened from «Туннель» a tap on the row is this very act
+            if (!look) add(ProfileAction.OpenTunnel)
         }
         if (entry.kind != ProfileKind.Subscription) add(ProfileAction.Delete)
     }
@@ -136,6 +137,18 @@ internal object ProfileOrder {
             ProfileSort.Added -> compareByDescending<ProfileEntry> { it.addedAt }.then(own)
         }
         return entries.filterNot { it.hidden }.sortedWith(compareByDescending<ProfileEntry> { it.pinned }.then(order))
+    }
+
+    /**
+     * The connection's heir when it is deleted (the operator, 2026-11-29: «switch to the previous in the list»): of the
+     * [main] screen's rows, the one that stood before the [connection] and is not [gone], else the first after it; with
+     * no such row, the first of all the profiles that stay — [main], then the [rest]; null when none stays.
+     */
+    fun heir(main: List<Int>, rest: List<Int>, connection: Int, gone: Set<Int>): Int? {
+        val at = main.indexOf(connection)
+        val before = if (at > 0) main.take(at).lastOrNull { it !in gone } else null
+        val after = main.drop(at + 1).firstOrNull { it !in gone }
+        return before ?: after ?: (main + rest).firstOrNull { it !in gone }
     }
 
     /** How many rows Home shows before «Все профили и подписки» (the canvas, F-Home). */

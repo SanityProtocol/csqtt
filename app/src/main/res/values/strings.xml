@@ -47,7 +47,6 @@
     <string name="home_stage_vk">Получение доступа VK…</string>
     <string name="home_stage_server">Соединение с сервером…</string>
     <string name="home_stage_vpn">Запуск VPN…</string>
-    <string name="home_run_stays">Туннель остаётся на «%1$s»</string>
     <string name="home_vpn_on">Включить VPN</string>
     <string name="home_vpn_off">Отключить VPN</string>
     <string name="home_vpn_stopping">Ожидание отключения VPN</string>
@@ -88,6 +87,7 @@
     <string name="profile_link">По ссылке · %1$s</string>
     <string name="profile_link_missing">По ссылке · ссылка не задана</string>
     <string name="profile_subscription">Подписка</string>
+    <string name="profile_kind_link">По ссылке</string>
     <string name="profile_subscription_named">Подписка «%1$s»</string>
     <string name="profile_pinned">Закреплён</string>
     <string name="profile_pin">Закрепить</string>
@@ -105,6 +105,7 @@
     <string name="profiles_title">Профили</string>
     <string name="profiles_mine">Мои профили</string>
     <string name="profiles_add">Добавить профиль</string>
+    <string name="profiles_look">Подключение не изменится</string>
     <string name="profiles_foot">Выбор профиля переключает туннель. Активный профиль не удалить, пока VPN включён.</string>
     <string name="profiles_hidden_group">Скрытые · %1$d</string>
     <string name="profiles_hidden_count">скрыто: %1$d</string>
@@ -272,13 +273,9 @@
     <string name="home_pick_add">Добавить подключение</string>
     <string name="home_picked">Подключение: %1$s</string>
 
-    <string name="tunnel_ctx_description">Профиль «%1$s». Выбрать другой</string>
-    <string name="tunnel_ctx_own">Профиль · свой сервер · %1$s</string>
-    <string name="tunnel_ctx_own_empty">Профиль · свой сервер · не заполнен</string>
-    <string name="tunnel_ctx_link">Профиль · по ссылке · %1$s</string>
-    <string name="tunnel_ctx_link_empty">Профиль · по ссылке · нет ссылки</string>
-    <string name="tunnel_ctx_sub">Профиль · подписка «%1$s»</string>
-    <string name="tunnel_ctx_sub_plain">Профиль · подписка</string>
+    <string name="tunnel_ctx_description">Профиль «%1$s». Показать другой</string>
+    <string name="tunnel_ctx_own_empty">не заполнен</string>
+    <string name="tunnel_ctx_link_empty">нет ссылки</string>
     <string name="tunnel_invalid_banner">Запуск не начат: исправьте поля ниже</string>
     <string name="tunnel_reconnect_refused">Переподключение не начато: исправьте поля ниже</string>
     <string name="apply_bar_text">Изменения применятся после переподключения</string>

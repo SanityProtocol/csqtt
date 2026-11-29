@@ -30,6 +30,7 @@ import com.csqtt.client.HomeLayout
 import com.csqtt.client.SettingsStore
 import com.csqtt.client.TunnelAuthSnapshot
 import com.csqtt.client.TunnelManager
+import com.csqtt.client.connectionStore
 import com.csqtt.client.pickProfile
 import com.csqtt.client.RefusedProfile
 import com.csqtt.client.ui.design.Csq
@@ -82,6 +83,11 @@ internal fun LegacyTab(tab: Tab, homeLayout: HomeLayout) {
     // the open profile, and the store's epoch read with it: the epoch changes when a slot's profile is replaced (delete,
     // add, restore), and the old profile's edited form must not come back, and be stored, into the new one
     val auth by store.tunnelAuthSnapshot.collectAsStateWithLifecycle(initialValue = TunnelAuthSnapshot())
+    // «Главная» is the connection's (card p3-list-notes): the profile a start connects, which «Туннель» need not be
+    // showing — a profile opened there is only looked at (the operator, 2026-11-29)
+    val context = LocalContext.current.applicationContext
+    val connection = remember(context) { connectionStore(context) }
+    val homeAuth by connection.tunnelAuthSnapshot.collectAsStateWithLifecycle(initialValue = TunnelAuthSnapshot())
     // the drafts of «Туннель» that left with their screen (draftLeft), by field: kept here, above the form, because the
     // form's own saved state is written before its fields' last commit runs. Saved with the screen, as the drafts
     // they speak of are: a note that died with the process would let its draft come back
@@ -142,18 +148,23 @@ internal fun LegacyTab(tab: Tab, homeLayout: HomeLayout) {
     // «Главная» and «Туннель» are the new design's (B1, B3): outside classic's frame, with the system's font scale
     if (tab == Tab.Home || tab == Tab.Tunnel) {
         when {
-            !auth.isLoaded -> Spacer(Modifier.fillMaxSize())
+            !auth.isLoaded || !homeAuth.isLoaded -> Spacer(Modifier.fillMaxSize())
             // one Home for every profile: a pick in its list changes what it shows, it does not make the screen again
             tab == Tab.Home -> forms.SaveableStateProvider("home") {
                 HomeTab(
-                    auth = auth,
+                    auth = homeAuth,
                     layout = homeLayout,
                     onInvalidConfiguration = {
+                        // the start was refused for the CONNECTION's settings: «Туннель» shows that profile, with what
+                        // its form lacks — whichever one was being looked at there. On the app's scope: asked for, the
+                        // store is written whatever becomes of the screen
+                        val refusedFor = homeAuth
+                        TunnelManager.scope.launch { store.showConnection() }
                         nav.select(Tab.Tunnel)
-                        tunnelValidationProfile = auth.profile
-                        tunnelValidationAdded = auth.addedAt
-                        tunnelValidationInUse = auth.inUse
-                        tunnelValidationEpoch = auth.epoch
+                        tunnelValidationProfile = refusedFor.profile
+                        tunnelValidationAdded = refusedFor.addedAt
+                        tunnelValidationInUse = refusedFor.inUse
+                        tunnelValidationEpoch = refusedFor.epoch
                         tunnelValidationRequest += 1
                     },
                 )
@@ -237,7 +248,7 @@ internal fun LegacyHeaderActions(themeMode: String, onOpenServer: (() -> Unit)?)
         FloatingToolbar(
             settingsStore = store,
             activeProfile = activeProfile,
-            onActiveProfileChange = { profile -> scope.launch { pickProfile(context, store, profile, activeProfile) } },
+            onActiveProfileChange = { profile -> scope.launch { pickProfile(context, store, profile) } },
             currentTheme = themeMode,
             onThemeChange = { mode -> scope.launch { store.saveThemeMode(mode) } },
             autoPauseOnWifi = autoPauseOnWifi,

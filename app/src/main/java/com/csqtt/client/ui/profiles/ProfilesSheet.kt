@@ -73,22 +73,24 @@ import kotlinx.coroutines.launch
  * heading, the hidden ones folded at the end — to pick from, to put in order and to act on; and the way to add one.
  */
 @Composable
-internal fun ProfilesSheet(close: () -> Unit) {
+internal fun ProfilesSheet(close: () -> Unit, look: Boolean = false) {
     val store = LocalStore.current
     val nav = LocalNav.current
     val entries by store.profileEntries.collectAsStateWithLifecycle(initialValue = emptyList())
     val sort by store.profileSort.collectAsStateWithLifecycle(initialValue = ProfileSort.Custom)
     val order by store.profileOrder.collectAsStateWithLifecycle(initialValue = emptyList())
-    val active by store.activeProfile.collectAsStateWithLifecycle(initialValue = -1)
+    // the tinted row is the connection, wherever the sheet was opened from
+    val active by store.connectionProfile.collectAsStateWithLifecycle(initialValue = -1)
     val metas by store.subscriptionMeta.collectAsStateWithLifecycle(initialValue = emptyMap())
     val shown = remember(entries, sort, order) { ProfileOrder.shown(entries, sort, order) }
     val context = LocalContext.current.applicationContext
     val messages = LocalOwners.current.messages
     val layout by store.homeLayout.collectAsStateWithLifecycle(initialValue = SettingsStore.cachedHomeLayout ?: HomeLayout.One)
-    val acts = profileActs(entries, active, afterPick = { picked ->
+    val acts = profileActs(look, afterPick = { picked ->
         // «Одно подключение» never names the connection it is on, so a pick made for it is said, once (the operator,
-        // 2026-11-27); in the list the tinted row says it, and on «Туннель» the profile's own row
-        if (layout == HomeLayout.One && nav.tab == Tab.Home) messages.show(context.getString(R.string.home_picked, picked.name))
+        // 2026-11-27); in the list the tinted row says it. Opened from «Туннель» nothing was picked: its top row shows
+        // the profile
+        if (!look && layout == HomeLayout.One && nav.tab == Tab.Home) messages.show(context.getString(R.string.home_picked, picked.name))
         close()
     })
 
@@ -98,7 +100,12 @@ internal fun ProfilesSheet(close: () -> Unit) {
     val hidden = entries.filter { it.hidden }
     val sortControl: @Composable () -> Unit = { SortMenu(sort) { picked -> TunnelManager.scope.launch { store.saveProfileSort(picked) } } }
 
-    Sheet(onDismiss = close, title = stringResource(R.string.profiles_title), messages = LocalOwners.current.messages) {
+    Sheet(
+        onDismiss = close, title = stringResource(R.string.profiles_title),
+        // opened from «Туннель», a tap only shows a profile: said before the tap, under the title
+        subtitle = if (look) stringResource(R.string.profiles_look) else null,
+        messages = LocalOwners.current.messages,
+    ) {
         if (own.isNotEmpty()) {
             Heading(stringResource(R.string.profiles_mine), sortControl)
             Group(own, shown, order, sort, active, acts) { profileSheetLine(it) }
@@ -120,10 +127,13 @@ internal fun ProfilesSheet(close: () -> Unit) {
             },
             icon = Icons.plus, modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
         )
-        Text(
-            stringResource(R.string.profiles_foot), style = Type.sub, color = Csq.colors.muted, textAlign = TextAlign.Center,
-            modifier = Modifier.fillMaxWidth(),
-        )
+        // true where a tap picks (the operator, 2026-11-29: «it's still true - tapping on a connection does reconnect»)
+        if (!look) {
+            Text(
+                stringResource(R.string.profiles_foot), style = Type.sub, color = Csq.colors.muted, textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
     }
 }
 
@@ -177,7 +187,7 @@ private fun Group(
     val orderNow by rememberUpdatedState(order)
     // a long press that lifts a row and is let go in place ends as the row's own tap: it picks nothing while a row is
     // lifted (read at the tap, which comes before the gesture's end)
-    val guarded = ProfileActs(pick = { if (lifted == null) acts.pick(it) }, run = acts.run)
+    val guarded = ProfileActs(pick = { if (lifted == null) acts.pick(it) }, run = acts.run, look = acts.look)
 
     /** Where the lifted row would land: past each neighbour whose middle it has crossed; -1 with none lifted. */
     fun landing(): Int {

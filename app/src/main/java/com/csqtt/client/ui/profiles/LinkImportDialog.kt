@@ -110,16 +110,16 @@ internal fun LinkImportDialog(id: String, close: () -> Unit) {
                 messages.show(context.getString(R.string.link_tunnel_on_profile))
                 return@launch
             }
-            val open = store.activeProfile.first()
+            val connection = store.connectionProfile.first()
             val written = store.importLink(raw, target, if (update) "" else name)
             when {
                 written == null -> messages.show(context.getString(R.string.profiles_none_free))
                 update -> messages.show(context.getString(R.string.link_updated, written.second))
-                // the profile that was open and empty took the link: it is the selected one already
-                written.first == open -> messages.show(context.getString(R.string.link_added, written.second))
-                // a new profile is never opened by itself: one tap on the message picks it
+                // the connection held nothing and took the link: it is the chosen one already
+                written.first == connection -> messages.show(context.getString(R.string.link_added, written.second))
+                // a new profile is never picked by itself: one tap on the message picks it
                 else -> messages.show(context.getString(R.string.link_added, written.second), context.getString(R.string.link_pick)) {
-                    TunnelManager.scope.launch(Dispatchers.Main) { pickProfile(context, store, written.first, store.activeProfile.first()) }
+                    TunnelManager.scope.launch(Dispatchers.Main) { pickProfile(context, store, written.first) }
                 }
             }
         }

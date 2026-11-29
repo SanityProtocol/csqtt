@@ -56,7 +56,6 @@ import com.csqtt.client.ReconnectTap
 import com.csqtt.client.SettingsStore
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.TunnelStart
-import com.csqtt.client.pickProfile
 import com.csqtt.client.reconnectRun
 import com.csqtt.client.reconnectTap
 import com.csqtt.client.runViewFlow
@@ -72,7 +71,6 @@ import com.csqtt.client.ui.design.Icons
 import com.csqtt.client.ui.design.pluralText
 import kotlin.math.abs
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
@@ -193,7 +191,7 @@ private class RunSeen(val run: RunView?)
 /**
  * «Переподключить» (card p3-apply-bar): the run reconnects with what its profile holds — unless a start would be
  * refused for it. Then the tunnel is left as it is (the operator, 2026-11-28: «Keep the tunnel, show what is missing»):
- * the run's profile becomes the open one, the sheets over the form close, and «Туннель» marks what its form lacks, as
+ * the run's profile becomes the one the screens show, the sheets over the form close, and «Туннель» marks what its form lacks, as
  * after a start Home refused. On the app's scope: asked for, it is done whatever becomes of the screen.
  *
  * What a screen holds and has not stored yet is part of what the user asks to apply: a field still focused, a sheet's
@@ -211,8 +209,8 @@ internal fun applyBarTap(context: Context, nav: NavModel, owners: AppOwners, sto
         )
         if (tap !is ReconnectTap.Blocked) return@launch
         TunnelStart.logReconnectBlocked(tap.blocker)
-        // picking the run's own profile reconnects nothing: it only opens it
-        pickProfile(context, store, tap.profile, store.activeProfile.first())
+        // «Туннель» shows the run's profile: a look, nothing is picked
+        store.saveActiveProfile(tap.profile)
         nav.stack.filter { it.layer == Layer.Sheet }.forEach(nav::close)
         nav.select(Tab.Tunnel)
         owners.refusals.refuse(tap.profile)

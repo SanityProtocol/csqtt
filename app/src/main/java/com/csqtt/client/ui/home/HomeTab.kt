@@ -39,12 +39,12 @@ import com.csqtt.client.HomeLayout
 import com.csqtt.client.HomeNotice
 import com.csqtt.client.ManlCaptchaWebViewManager
 import com.csqtt.client.R
-import com.csqtt.client.SettingsStore
 import com.csqtt.client.StartCheck
 import com.csqtt.client.StartStage
 import com.csqtt.client.StoredSecretState
 import com.csqtt.client.Tap
 import com.csqtt.client.TunnelAuthSnapshot
+import com.csqtt.client.connectionStore
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.TunnelStart
 import com.csqtt.client.WifiRule
@@ -258,7 +258,9 @@ internal class HomeStart(
 @Composable
 private fun rememberHomeStart(auth: TunnelAuthSnapshot, onInvalidConfiguration: () -> Unit): HomeStart {
     val context = LocalContext.current.applicationContext
-    val store = LocalStore.current
+    // the connection's own store (card p3-list-notes): what a tap starts, and what Home says of it, is the profile
+    // chosen here — «Туннель» may be showing another one
+    val store = remember(context) { connectionStore(context) }
     val messages = LocalOwners.current.messages
     val scope = rememberCoroutineScope()
     val invalid by rememberUpdatedState(onInvalidConfiguration)
@@ -270,8 +272,9 @@ private fun rememberHomeStart(auth: TunnelAuthSnapshot, onInvalidConfiguration: 
     val manualPorts by store.manualPortsEnabled.collectAsStateWithLifecycle(initialValue = false)
     val peerPort by store.serverPeerPort.collectAsStateWithLifecycle(initialValue = CsqttConstants.Network.DEFAULT_SERVER_PEER_PORT)
     val vkAuthMode by store.vkAuthMode.collectAsStateWithLifecycle(initialValue = CsqttConstants.VkAuth.MODE_CALLS)
-    val hashMode by store.vkHashMode.collectAsStateWithLifecycle(initialValue = SettingsStore.cachedVkHashMode)
-    val vkToken by store.vkAccessToken.collectAsStateWithLifecycle(initialValue = SettingsStore.cachedVkAccessToken)
+    // no value from the screens' cache: that is the open profile's, which need not be the connection
+    val hashMode by store.vkHashMode.collectAsStateWithLifecycle(initialValue = null)
+    val vkToken by store.vkAccessToken.collectAsStateWithLifecycle(initialValue = null)
     val linkHashesRemoved by store.linkHashesRemoved.collectAsStateWithLifecycle(initialValue = emptySet())
 
     val link = remember(auth.csqttLink) { parseCsqttLink(auth.csqttLink) }
