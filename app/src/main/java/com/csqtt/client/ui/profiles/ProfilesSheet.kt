@@ -28,6 +28,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.csqtt.client.FreshRows
@@ -109,7 +110,7 @@ internal fun ProfilesSheet(close: () -> Unit, look: Boolean = false) {
         }
         var first = own.isEmpty()
         for ((url, nodes) in subscriptions) {
-            SubscriptionHeading(url, nodes, metas[url], if (first) sortControl else null)
+            SubscriptionHeading(url, nodes, metas[url], active, if (first) sortControl else null)
             first = false
             val rows = listed.filter { it.kind == ProfileKind.Subscription && it.subscriptionUrl == url }
             if (rows.isNotEmpty()) ProfileGroup(rows, listed, order, sort, active, acts, eye = true, fresh = fresh) { profileSheetLine(it) }
@@ -164,31 +165,45 @@ private fun Heading(
 ) {
     Row(Modifier.fillMaxWidth().padding(start = if (lead == null) 4.dp else 0.dp, top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
         lead?.invoke()
-        Text(text, style = Type.section, color = Csq.colors.muted, modifier = Modifier.semantics { heading() })
-        control?.invoke()
-        if (actions != null) {
-            Row(Modifier.weight(1f), horizontalArrangement = Arrangement.End) { actions() }
+        // The name gives way, never the buttons after it: they are measured first and keep their whole size, and a name
+        // too long for what is left ends in «…» (the review's F2: with the eye before it, a longer name or a larger font
+        // squeezed «Настройки подписки» out of the row — the only way to the subscription's link, interval and delete)
+        Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text, style = Type.section, color = Csq.colors.muted, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false).semantics { heading() },
+            )
+            control?.invoke()
         }
+        if (actions != null) Row { actions() }
     }
 }
 
-/** The tag of a subscription's own eye: a device test finds it where it is drawn. */
+/** The tag of a subscription's own eye: the device test finds it where it is drawn (ProfilesSheetTest). */
 internal const val SUBSCRIPTION_EYE_TAG = "subscription-eye"
 
 /**
  * A subscription's heading: its own eye, its name, when it was last refreshed and how often, its nodes; «Обновить» and
- * its settings. The eye (the operator, 2026-11-29: «All + an eye on it») is open while any of its nodes is on the main
- * screen: one tap takes them all off it — but for the connection, which stays — and with none on it, puts them all on.
+ * its settings. The eye (the operator, 2026-11-29: «All + an eye on it») is open while a node of it is on the main
+ * screen: one tap takes them all off it, and with none on it, puts them all on. The [connection] is always on the main
+ * screen, whatever the eye: it stays through the first tap and does not count for the eye's state
+ * ([ProfileOrder.subscriptionOnMain]).
  */
 @Composable
-private fun SubscriptionHeading(url: String, nodes: List<ProfileEntry>, meta: SubscriptionMeta?, sortControl: (@Composable () -> Unit)?) {
+private fun SubscriptionHeading(
+    url: String,
+    nodes: List<ProfileEntry>,
+    meta: SubscriptionMeta?,
+    connection: Int,
+    sortControl: (@Composable () -> Unit)?,
+) {
     val store = LocalStore.current
     val nav = LocalNav.current
     val messages = LocalOwners.current.messages
     val colors = Csq.colors
     val title = meta?.title?.takeIf { it.isNotBlank() } ?: nodes.firstOrNull()?.subscriptionTitle.orEmpty()
     var refreshing by remember(url) { mutableStateOf(false) }
-    val onMain = nodes.any { !it.hidden }
+    val onMain = ProfileOrder.subscriptionOnMain(nodes, connection)
     val eyeLabel = stringResource(R.string.sub_on_main)
 
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {

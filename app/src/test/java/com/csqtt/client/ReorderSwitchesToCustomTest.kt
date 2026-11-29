@@ -102,4 +102,39 @@ class ReorderSwitchesToCustomTest {
         SettingsStore.deleteProfileKeys(prefs, 0)
         assertEquals("3,1", prefs[androidx.datastore.preferences.core.stringPreferencesKey("profile_order")])
     }
+
+    @Test fun aRowIsDroppedAmongTheRowsOfItsOwnPartOfItsCard() {
+        // one card of «Профили»: two rows that are on the main screen, then one that is off it; a subscription's node,
+        // on the main screen, follows them in the lists' order
+        val a = ProfileEntry(0, "Альфа")
+        val b = ProfileEntry(1, "Бета")
+        val off = ProfileEntry(2, "Гамма", hidden = true)
+        val listed = ProfileOrder.listed(listOf(a, b, off, msk1), ProfileSort.Custom, emptyList())
+        assertEquals(listOf(0, 1, 5, 2), listed.map { it.index })
+        val card = listed.filter { it.kind != ProfileKind.Subscription }
+        // «Альфа» put last among those on the main screen: it stays before the node. Handed the whole card, the row
+        // would be stored before «Гамма» — after the node, and so in another place on «Главная» (what the card's own
+        // test found before its commit, and no test held: the review's T3)
+        assertEquals(listOf(1, 0, 5, 2), ProfileOrder.dropped(listed, emptyList(), card, moved = 0, to = 1))
+        // no drop past a row whose eye differs, none where it stands, none for a row of another card
+        assertNull(ProfileOrder.dropped(listed, emptyList(), card, moved = 0, to = 2))
+        assertNull(ProfileOrder.dropped(listed, emptyList(), card, moved = 0, to = 0))
+        assertNull(ProfileOrder.dropped(listed, emptyList(), card, moved = 5, to = 0))
+        assertNull(ProfileOrder.dropped(listed, emptyList(), card, moved = 0, to = 3))
+    }
+
+    @Test fun aDropOnTheMainScreenKeepsTheRowsThatAreOffItInTheOrderTheyWereShown() {
+        // the lists by name; «Яблоко» and «Дыня» are off the main screen, and «Профили» shows them «Дыня», «Яблоко»
+        val all = listOf(
+            ProfileEntry(0, "Альфа"), ProfileEntry(1, "Бета"), ProfileEntry(2, "Гамма"),
+            ProfileEntry(3, "Яблоко", hidden = true), ProfileEntry(4, "Дыня", hidden = true),
+        )
+        val listed = ProfileOrder.listed(all, ProfileSort.Name, emptyList())
+        assertEquals(listOf(0, 1, 2, 4, 3), listed.map { it.index })
+        // a drag on «Главная», which draws the three that are on it: the order is the user's own from now on, made of
+        // every row as the lists had it — not of the main screen's rows alone (the review's F5)
+        val next = ProfileOrder.dropped(listed, emptyList(), listed.filterNot { it.hidden }, moved = 0, to = 1)!!
+        assertEquals(listOf(1, 0, 2, 4, 3), next)
+        assertEquals(listOf(4, 3), ProfileOrder.listed(all, ProfileSort.Custom, next).filter { it.hidden }.map { it.index })
+    }
 }

@@ -1,5 +1,6 @@
 package com.csqtt.client.ui.tunnel
 
+import androidx.annotation.StringRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -112,7 +113,7 @@ import com.csqtt.client.ui.shell.NavModel
 import com.csqtt.client.ui.shell.Routes
 import com.csqtt.client.ui.shell.SecretDrafts
 import com.csqtt.client.vkAuthModeForHashMode
-import com.csqtt.client.pickProfile
+import com.csqtt.client.pickFromForm
 import com.csqtt.client.ui.profiles.profileKindIcon
 import com.csqtt.client.ui.profiles.profileKindName
 import kotlinx.coroutines.Dispatchers
@@ -231,6 +232,10 @@ internal fun TunnelTab(
     val store = rememberProfileStore(profile)
     val drafts = LocalOwners.current.drafts
     val entries by LocalStore.current.profileEntries.collectAsStateWithLifecycle(initialValue = emptyList())
+    // Beside the profiles, before the form waits for its own values, so the top row's second line is there in the
+    // form's first frame (the review's F6). Null until the store has answered: the row says nothing of the connection
+    // before it knows it
+    val connectionIndex by LocalStore.current.connectionProfile.collectAsStateWithLifecycle(initialValue = null)
 
     // null until the store has answered: nothing is drawn, and nothing corrected, from a default (§4.2 rule 3)
     val storedPeer by store.peer.collectAsStateWithLifecycle(initialValue = null)
@@ -375,9 +380,12 @@ internal fun TunnelTab(
 
     val modeAction = profileModeAction(emptyMode, field = if (linkMode) linkText else address)
     val entry = entries.firstOrNull { it.index == profile }
-    // null until the store has answered: the row says nothing of the connection before it knows it
-    val connectionIndex by LocalStore.current.connectionProfile.collectAsStateWithLifecycle(initialValue = null)
     val connection = entries.firstOrNull { it.index == connectionIndex }?.takeIf { shownIsNotConnection(profile, connectionIndex) }
+    // «Выбрать» was refused for what the form holds (pickFromForm): the marks and the line over the form say so
+    var pickRefused by rememberSaveable { mutableStateOf(false) }
+    val context = LocalContext.current.applicationContext
+    val shell = LocalStore.current
+    val messages = LocalOwners.current.messages
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {
         Column(
@@ -388,9 +396,31 @@ internal fun TunnelTab(
                 stringResource(R.string.tab_tunnel), style = Type.title, color = Csq.colors.text,
                 modifier = Modifier.padding(start = 4.dp, top = 2.dp).semantics { heading() },
             )
-            if (entry != null) ProfileContext(entry, connection)
-            // under a running tunnel the marks are a reconnect's: «Переподключить» was refused for what the form holds
-            if (required && issues.any) InvalidBanner(reconnect = view.runsHere)
+            if (entry != null) {
+                ProfileContext(entry, connection) {
+                    // on the app's scope: a reconnect asked for by the pick goes out whatever becomes of the screen
+                    TunnelManager.scope.launch(Dispatchers.Main) {
+                        val refused = pickFromForm(context, shell, profile) != null
+                        pickRefused = refused
+                        if (refused) {
+                            required = true
+                            // nothing to mark where the form is whole and only its last write is still on its way
+                            if (!issues.any) messages.show(context.getString(R.string.tunnel_pick_refused))
+                        }
+                    }
+                }
+            }
+            // what was refused for what the form holds: under a running tunnel on this profile a reconnect, «Выбрать»
+            // with a tunnel on another one, else a start
+            if (required && issues.any) {
+                InvalidBanner(
+                    when {
+                        view.runsHere -> R.string.tunnel_reconnect_refused
+                        pickRefused -> R.string.tunnel_pick_refused
+                        else -> R.string.tunnel_invalid_banner
+                    },
+                )
+            }
             if (linkMode) {
                 if (shownLink != null) LinkNoteCard(view)
                 LinkCard(
@@ -523,14 +553,13 @@ internal fun shownIsNotConnection(shown: Int, connection: Int?): Boolean = conne
  * The profile the tab shows, and the way to another (the canvas, F-Tunnel, F-TunnelLook): its type as an icon, its name,
  * where it connects; a tap opens «Профили» to LOOK at another one — nothing is picked there (the operator, 2026-11-29:
  * «when changing connection in tunnel - don't reconnect me»). While the profile shown is not the connection, a second
- * line says which one is, [connection], and «Выбрать» makes this one the connection: a pick, as a tap on «Главная» is.
+ * line says which one is, [connection], and «Выбрать» ([onPick]) makes this one the connection: a pick, as a tap on
+ * «Главная» is — unless it would end a tunnel (pickFromForm).
  */
 @Composable
-private fun ProfileContext(entry: ProfileEntry, connection: ProfileEntry?) {
+private fun ProfileContext(entry: ProfileEntry, connection: ProfileEntry?, onPick: () -> Unit) {
     val colors = Csq.colors
     val nav = LocalNav.current
-    val store = LocalStore.current
-    val context = LocalContext.current.applicationContext
     val host = remember(entry.link) { parseCsqttLink(entry.link)?.host.orEmpty() }
     // where it connects; the type is the icon's to say (the operator, 2026-11-29: «just icon instead of text»)
     val line = when (entry.kind) {
@@ -565,18 +594,15 @@ private fun ProfileContext(entry: ProfileEntry, connection: ProfileEntry?) {
                     stringResource(R.string.home_picked, connection.name), style = Type.sub, color = colors.muted,
                     maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
                 )
-                // on the app's scope: a reconnect asked for by the pick goes out whatever becomes of the screen
-                TextBtn(stringResource(R.string.link_pick), {
-                    TunnelManager.scope.launch(Dispatchers.Main) { pickProfile(context, store, entry.index) }
-                })
+                TextBtn(stringResource(R.string.link_pick), onPick)
             }
         }
     }
 }
 
-/** Said over the form once a start was refused for what it holds (the canvas, F-TunnelInvalid). */
+/** Said over the form once a start, a reconnect or «Выбрать» was refused for what it holds (the canvas, F-TunnelInvalid). */
 @Composable
-private fun InvalidBanner(reconnect: Boolean) {
+private fun InvalidBanner(@StringRes text: Int) {
     val colors = Csq.colors
     Row(
         Modifier.fillMaxWidth().clip(Shape.card).background(colors.dangerSoft).padding(horizontal = 14.dp, vertical = 10.dp),
@@ -584,10 +610,7 @@ private fun InvalidBanner(reconnect: Boolean) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(Icons.alert, contentDescription = null, modifier = Modifier.size(22.dp), tint = colors.danger)
-        Text(
-            stringResource(if (reconnect) R.string.tunnel_reconnect_refused else R.string.tunnel_invalid_banner),
-            style = Type.fact, color = colors.text,
-        )
+        Text(stringResource(text), style = Type.fact, color = colors.text)
     }
 }
 

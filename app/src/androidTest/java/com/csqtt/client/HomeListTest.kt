@@ -142,6 +142,40 @@ class HomeListTest {
         }
     }
 
+    /**
+     * The review's F5: the lists by name, two profiles off the main screen. A drag on «Главная» makes the order the
+     * user's own — made of every profile as the lists had them, so «Профили» still shows those two in the order it did.
+     */
+    @Test
+    fun aDragOnTheMainScreenKeepsTheRowsThatAreOffItInTheOrderTheyWereShown() {
+        // by name «Дыня» comes before «Яблоко»; by slot the other way round
+        val (apple, melon) = runBlocking {
+            val a = store.importLink(link("apple"), target = null, name = "Яблоко")!!.first
+            val m = store.importLink(link("melon"), target = null, name = "Дыня")!!.first
+            store.setProfileHidden(a, true)
+            store.setProfileHidden(m, true)
+            store.saveProfileSort(ProfileSort.Name)
+            a to m
+        }
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use {
+                compose.waitUntil(10_000) { shown("Эпсилон") }
+                row("Эпсилон").performScrollTo().performTouchInput {
+                    down(center)
+                    advanceEventTime(viewConfiguration.longPressTimeoutMillis + 100)
+                    moveBy(Offset(0f, -height.toFloat()))
+                    advanceEventTime(100)
+                    up()
+                }
+                compose.waitUntil(5_000) { runBlocking { store.profileSort.first() } == ProfileSort.Custom }
+                val stored = order()
+                assertTrue("the rows that are off the main screen are not in the order they were shown: $stored", stored.indexOf(melon) in 0 until stored.indexOf(apple))
+            }
+        } finally {
+            runBlocking { listOf(apple, melon).forEach { store.deleteProfile(it) } }
+        }
+    }
+
     @Test
     fun theDotsStandInTheMiddleBetweenTheRowsEndAndWhatStandsBeforeThem() {
         val beta = others[0]

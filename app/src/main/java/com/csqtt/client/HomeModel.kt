@@ -227,6 +227,30 @@ internal object ProfileOrder {
         return moved(shown, custom, moved, at)
     }
 
+    /**
+     * The user's own order after the row [moved] of a card is dropped at [to] among the card's rows as they are drawn
+     * ([card]): among the rows of its own [part] — a drop past a row whose pin or eye differs is none. [flat] is every
+     * row of the lists in their order now, so a move made while they were in another order than the user's own keeps
+     * every other row where it was shown, on the main screen or off it (the review's F5). Null when nothing moves.
+     */
+    fun dropped(flat: List<ProfileEntry>, custom: List<Int>, card: List<ProfileEntry>, moved: Int, to: Int): List<Int>? {
+        val rows = card.map { it.index }
+        val parts = card.associate { it.index to part(it) }
+        val at = rows.indexOf(moved)
+        if (at < 0 || to == at || to !in rows.indices || parts[rows[to]] != parts[moved]) return null
+        // the row that follows it among those of its part is the one it is put before. The card's next row of another
+        // part stands elsewhere in the lists' order — put before that, the row would leave its place on «Главная» too
+        val mine = rows.filter { parts[it] == parts[moved] }
+        return movedInGroup(flat, custom, mine, moved, to - rows.indexOf(mine.first()))
+    }
+
+    /**
+     * Whether a subscription's own eye is open: a node of it other than the [connection] is on the main screen. The
+     * connection is always on it and no eye takes it off, so it does not count: counted, the eye would stay open after
+     * its tap took every other node off, and no second tap would ever put them back (the review's F1).
+     */
+    fun subscriptionOnMain(nodes: List<ProfileEntry>, connection: Int): Boolean = nodes.any { !it.hidden && it.index != connection }
+
     fun encode(order: List<Int>): String = order.joinToString(",")
 
     /** A stored order: what is not a profile index, or comes twice, is dropped. */

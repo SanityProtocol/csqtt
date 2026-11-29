@@ -45,6 +45,7 @@ import com.csqtt.client.ui.legacy.design.CsqttMaterialShapes
 import com.csqtt.client.ui.legacy.design.LocalCsqttExtendedColors
 import com.csqtt.client.ui.tunnel.TunnelTab
 import com.csqtt.client.ui.tunnel.leftNoteEpoch
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
 /*
@@ -159,13 +160,17 @@ internal fun LegacyTab(tab: Tab, homeLayout: HomeLayout) {
                         // its form lacks — whichever one was being looked at there. On the app's scope: asked for, the
                         // store is written whatever becomes of the screen
                         val refusedFor = homeAuth
-                        TunnelManager.scope.launch { store.showConnection() }
-                        nav.select(Tab.Tunnel)
                         tunnelValidationProfile = refusedFor.profile
                         tunnelValidationAdded = refusedFor.addedAt
                         tunnelValidationInUse = refusedFor.inUse
                         tunnelValidationEpoch = refusedFor.epoch
                         tunnelValidationRequest += 1
+                        // written before the tab is shown: the form of the profile looked at is never drawn in between
+                        // (the review's F6)
+                        TunnelManager.scope.launch(Dispatchers.Main) {
+                            store.showConnection()
+                            nav.select(Tab.Tunnel)
+                        }
                     },
                 )
             }

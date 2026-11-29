@@ -10,6 +10,7 @@ import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -201,6 +202,91 @@ class ConnectionLookTest {
             openTunnelTab()
             compose.waitUntil(5_000) { shown("Альфа") }
             assertFalse(shown("Подключение:"))
+        }
+    }
+
+    /**
+     * The review's F3: «Выбрать» stands on the form of a profile that need not be whole yet. With the tunnel on, a pick
+     * of a profile that cannot start would end the tunnel: it is kept, and the form says what is missing — as for
+     * «Переподключить» (the operator, 2026-11-28: «Keep the tunnel, show what is missing»). With no tunnel it is a pick.
+     */
+    @Test
+    fun chooseOnAFormThatIsNotWholeKeepsTheTunnel() {
+        // «Вручную»: a profile that holds nothing yet
+        val empty = runBlocking { store.addManualProfile()!! }
+        ShellTestKit.tunnelOn(SLOT)
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use {
+                openTunnelTab()
+                // a fresh start shows the connection: the new profile is looked at from here
+                runBlocking { store.saveActiveProfile(empty) }
+                compose.waitUntil(5_000) { onScreen() == empty && shown(CONNECTION) && shown("Выбрать") }
+                last("Выбрать").performClick()
+                compose.waitUntil(5_000) { shown("Профиль не выбран: исправьте поля ниже") }
+                assertEquals("the connection moved onto a profile that cannot start", SLOT, connection())
+                assertTrue("the tunnel was asked to move: ${sent.map { it.action }}", sent.isEmpty())
+                assertNull(TunnelManager.switchTarget)
+
+                // with no tunnel the same tap is a pick: the start that follows says what the profile lacks
+                ShellTestKit.tunnelOff()
+                last("Выбрать").performClick()
+                compose.waitUntil(5_000) { connection() == empty }
+                assertTrue(sent.isEmpty())
+            }
+        } finally {
+            runBlocking {
+                store.pickConnection(SLOT)
+                store.deleteProfile(empty)
+            }
+        }
+    }
+
+    /**
+     * What «Главная» says and does is the connection's, whichever profile «Туннель» shows (the review's C3, F9): its
+     * hint, the way from its «Нужна ссылка» card, and where a start it refused leads.
+     */
+    @Test
+    fun homeSpeaksOfTheConnectionWhicheverProfileTheTunnelTabShows() {
+        // a profile that waits for its link: nothing to connect to
+        val empty = runBlocking {
+            val added = store.addManualProfile()!!
+            store.saveCsqttLinkMode(true)
+            added
+        }
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use {
+                compose.waitUntil(10_000) { shown("Главная") }
+                // the connection is ready and the profile looked at is not: a tap on the C connects, and Home says so
+                runBlocking { store.saveActiveProfile(empty) }
+                compose.waitUntil(5_000) { onScreen() == empty }
+                compose.waitUntil(5_000) { shown("Нажмите, чтобы подключиться") }
+                assertFalse(shown("Нужна ссылка csqtt://"))
+
+                // the other way round: the connection waits for its link, «Туннель» looks at a profile that is ready
+                runBlocking {
+                    store.pickConnection(empty)
+                    store.saveActiveProfile(SLOT)
+                }
+                compose.waitUntil(5_000) { connection() == empty && onScreen() == SLOT && shown("Нужна ссылка csqtt://") }
+                assertFalse(shown("Нажмите, чтобы подключиться"))
+                // the card's own way to «Туннель» shows the profile the card is about
+                last("Открыть «Туннель»").performScrollTo().performClick()
+                compose.waitUntil(5_000) { shown("Дополнительно") && onScreen() == empty }
+                assertFalse(shown("Подключение:"))
+
+                // and a start «Главная» refuses leads there too
+                runBlocking { store.saveActiveProfile(SLOT) }
+                compose.onNodeWithText("Главная").performClick()
+                compose.waitUntil(5_000) { onScreen() == SLOT && shown("Нужна ссылка csqtt://") }
+                compose.onNode(hasContentDescription("Включить VPN")).performClick()
+                compose.waitUntil(5_000) { shown("Дополнительно") && onScreen() == empty }
+                assertFalse(shown("Подключение:"))
+            }
+        } finally {
+            runBlocking {
+                store.pickConnection(SLOT)
+                store.deleteProfile(empty)
+            }
         }
     }
 }

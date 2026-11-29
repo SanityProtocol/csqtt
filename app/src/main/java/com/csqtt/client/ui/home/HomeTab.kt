@@ -32,6 +32,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import com.csqtt.client.ConnectionStartBlocker
+import com.csqtt.client.ConnectionStartCache
 import com.csqtt.client.ConnectionState
 import com.csqtt.client.ConnectionVisuals
 import com.csqtt.client.CsqttConstants
@@ -139,7 +140,14 @@ internal fun HomeTab(
             tap = start.tap,
             openCaptcha = { openCaptcha(context) },
             openLogs = { nav.select(Tab.Logs) },
-            openTunnel = { nav.select(Tab.Tunnel) },
+            // the card that offers it speaks of the connection («Нужна ссылка…»): «Туннель» shows that profile, whichever
+            // one was being looked at there (the review's F9) — written before the tab is shown
+            openTunnel = {
+                TunnelManager.scope.launch(Dispatchers.Main) {
+                    store.showConnection()
+                    nav.select(Tab.Tunnel)
+                }
+            },
             addProfile = { nav.open(Routes.addProfile()) },
             reviewCertificate = { url -> nav.open(Routes.subCert(url)) },
             vkSignIn = { openVkSignIn(nav, auth.profile) },
@@ -275,9 +283,11 @@ private fun rememberHomeStart(auth: TunnelAuthSnapshot, onInvalidConfiguration: 
     val manualPorts by store.manualPortsEnabled.collectAsStateWithLifecycle(initialValue = false)
     val peerPort by store.serverPeerPort.collectAsStateWithLifecycle(initialValue = CsqttConstants.Network.DEFAULT_SERVER_PEER_PORT)
     val vkAuthMode by store.vkAuthMode.collectAsStateWithLifecycle(initialValue = CsqttConstants.VkAuth.MODE_CALLS)
-    // no value from the screens' cache: that is the open profile's, which need not be the connection
-    val hashMode by store.vkHashMode.collectAsStateWithLifecycle(initialValue = null)
-    val vkToken by store.vkAccessToken.collectAsStateWithLifecycle(initialValue = null)
+    // from the connection's own cache, never the screens': that one is the open profile's, which need not be the
+    // connection. Null until this process has read them once
+    remember(context) { ConnectionStartCache.follow(context) }
+    val hashMode by store.vkHashMode.collectAsStateWithLifecycle(initialValue = ConnectionStartCache.hashMode)
+    val vkToken by store.vkAccessToken.collectAsStateWithLifecycle(initialValue = ConnectionStartCache.token)
     val linkHashesRemoved by store.linkHashesRemoved.collectAsStateWithLifecycle(initialValue = emptySet())
 
     val link = remember(auth.csqttLink) { parseCsqttLink(auth.csqttLink) }

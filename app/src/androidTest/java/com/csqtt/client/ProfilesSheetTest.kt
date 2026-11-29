@@ -29,6 +29,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import androidx.compose.ui.test.hasTestTag
+import com.csqtt.client.ui.profiles.SUBSCRIPTION_EYE_TAG
 import com.csqtt.client.ui.profiles.eyeTag
 import com.csqtt.client.ui.profiles.freshTag
 import org.junit.After
@@ -315,6 +316,52 @@ class ProfilesSheetTest {
             }
         } finally {
             runBlocking { (fillers + delta).filter { it >= 0 }.forEach { store.deleteProfile(it) } }
+        }
+    }
+
+    /**
+     * A subscription's heading (the review's F1, F2). Its eye works both ways while the connection is one of its nodes —
+     * the usual state of a subscription's user: one tap takes the other nodes off the main screen, the next puts them
+     * back. And beside a name too long for the row, «Обновить подписку» and «Настройки подписки» keep their whole size:
+     * the name gives way, not the only way to the subscription's link, interval and delete.
+     */
+    @Test
+    fun aSubscriptionsEyeWorksBothWaysAndItsButtonsKeepTheirRoom() {
+        val url = "https://sub.example.net/c/7f3a9b"
+        val title = "Очень длинное название подписки, которое не помещается в строку"
+        val nodes = runBlocking {
+            val free = (12..31).filter { it !in store.occupiedProfiles.first() }.take(3)
+            store.applySubscriptionImport(
+                free.mapIndexed { n, slot -> SubscriptionProfileWrite(slot, link("node$n"), 20, "узел-$n", title, url, "uuid-$n") },
+            )
+            store.recordSubscriptionImport(url, title, allowHttp = true)
+            store.pickConnection(free[0])
+            free
+        }
+        val density = context.resources.displayMetrics.density
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use {
+                openSheet()
+                val eye = compose.onAllNodes(hasTestTag(SUBSCRIPTION_EYE_TAG)).onLast()
+                eye.performScrollTo()
+                for (button in listOf("Обновить подписку", "Настройки подписки")) {
+                    val node = compose.onAllNodes(hasContentDescription(button)).onLast()
+                    node.assertIsDisplayed()
+                    assertTrue("«$button» is cut beside a long name", node.fetchSemanticsNode().boundsInRoot.width >= 36 * density - 1)
+                }
+                // the first tap: every node but the connection leaves the main screen
+                eye.performClick()
+                compose.waitUntil(5_000) { entry(nodes[1]).hidden && entry(nodes[2]).hidden }
+                assertFalse("the connection left the main screen", entry(nodes[0]).hidden)
+                // the second: they are back
+                eye.performClick()
+                compose.waitUntil(5_000) { !entry(nodes[1]).hidden && !entry(nodes[2]).hidden }
+            }
+        } finally {
+            runBlocking {
+                store.pickConnection(SLOT)
+                store.clearSubscription(url)
+            }
         }
     }
 

@@ -98,7 +98,7 @@
     <string name="action_delete">Удалить</string>
     <string name="action_add">Добавить</string>
     <string name="action_restore">Вернуть</string>
-    <string name="restore_failed">Не удалось вернуть: профили уже изменились</string>
+    <string name="restore_failed">Не удалось вернуть: после удаления были изменения</string>
     <string name="home_add_link">QR-код или буфер</string>
     <string name="home_all_profiles">Все профили и подписки · %1$d</string>
     <string name="profiles_title">Профили</string>
@@ -271,6 +271,7 @@
     <string name="tunnel_ctx_own_empty">не заполнен</string>
     <string name="tunnel_invalid_banner">Запуск не начат: исправьте поля ниже</string>
     <string name="tunnel_reconnect_refused">Переподключение не начато: исправьте поля ниже</string>
+    <string name="tunnel_pick_refused">Профиль не выбран: исправьте поля ниже</string>
     <string name="apply_bar_text">Изменения применятся после переподключения</string>
     <string name="apply_bar_action">Переподключить</string>
     <string name="apply_bar_busy">Переподключение…</string>

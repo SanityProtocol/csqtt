@@ -493,8 +493,8 @@ private fun ActionItem(drawn: ActionLook, onClick: () -> Unit) {
  * long-press and drag to re-position on main screen»): a long press lifts a row, and it is dropped among the rows of
  * its own part of the card — never past a row whose pin or whose eye differs (the canvas, F-HomeReorder,
  * F-ProfilesReorder). A move makes the order the user's own, and says nothing (the operator, 2026-11-28). [flat] is the
- * list the stored order is made from: every row this screen lists, [rows] among them. [footer] is drawn under the rows,
- * in the same card.
+ * list the stored order is made from: every profile, as the lists order them now, [rows] among them — also those this
+ * screen does not draw, so they keep the order they were shown in. [footer] is drawn under the rows, in the same card.
  */
 @Composable
 internal fun ProfileGroup(
@@ -529,6 +529,7 @@ internal fun ProfileGroup(
     val group by rememberUpdatedState(drawn.map { it.index })
     val parts by rememberUpdatedState(drawn.associate { it.index to ProfileOrder.part(it) })
     val flatNow by rememberUpdatedState(flat)
+    val drawnNow by rememberUpdatedState(drawn)
     val orderNow by rememberUpdatedState(order)
     // a long press that lifts a row and is let go in place ends as the row's own tap: it picks nothing while a row is
     // lifted (read at the tap, which comes before the gesture's end)
@@ -554,13 +555,8 @@ internal fun ProfileGroup(
     }
 
     fun move(profile: Int, to: Int) {
-        val at = group.indexOf(profile)
-        if (at < 0 || to == at || to !in group.indices || parts[group[to]] != parts[profile]) return
-        // among the rows of its own part of the card: the row that follows it there is the one it is put before. The
-        // card's next row of another part (one that is off the main screen) stands elsewhere in the lists' order, after
-        // every row that is on it — put before that, the row would leave its place on «Главная» too
-        val mine = group.filter { parts[it] == parts[profile] }
-        val next = ProfileOrder.movedInGroup(flatNow, orderNow, mine, profile, to - group.indexOf(mine.first())) ?: return
+        // among the rows of its own part of the card, and nowhere else (ProfileOrder.dropped)
+        val next = ProfileOrder.dropped(flatNow, orderNow, drawnNow, profile, to) ?: return
         dropped = group.toMutableList().apply { remove(profile); add(to, profile) }
         // on the app's scope: the order is stored even if the screen goes the same moment. Nothing is said: the row is
         // where it was put

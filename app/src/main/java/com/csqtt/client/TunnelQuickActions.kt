@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.mapLatest
+import kotlinx.coroutines.launch
 
 internal object QuickTunnelAction {
     const val START = "START"
@@ -47,6 +48,28 @@ internal suspend fun buildTunnelStartIntent(
 
 /** A store that reads the connection — the profile a start connects ([ProfileScope.Connection]). */
 internal fun connectionStore(context: Context): SettingsStore = SettingsStore(context.applicationContext, ProfileScope.Connection)
+
+/**
+ * The connection's hash mode and VK token as last read in this process: «Главная» is made again at every return to its
+ * tab, and what a start needs of these two it has in its first frame — the hint under the time with it (the review's
+ * F6). The screens' own caches of them were the open profile's, which need not be the connection. Followed from the
+ * first «Главная» on; a store built for the connection follows it through every pick.
+ */
+internal object ConnectionStartCache {
+    @Volatile var hashMode: String? = null
+        private set
+
+    @Volatile var token: String? = null
+        private set
+    private val followed = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    fun follow(context: Context) {
+        if (!followed.compareAndSet(false, true)) return
+        val store = connectionStore(context)
+        TunnelManager.scope.launch { store.vkHashMode.collect { hashMode = it } }
+        TunnelManager.scope.launch { store.vkAccessToken.collect { token = it } }
+    }
+}
 
 /** The connection settings a start carries, read from the store in one place. */
 internal data class TunnelStartSettings(

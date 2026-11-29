@@ -587,12 +587,6 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         }
 
         @Volatile
-        internal var cachedVkHashMode: String? = null
-
-        @Volatile
-        internal var cachedVkAccessToken: String? = null
-
-        @Volatile
         internal var cachedObfsMode: String? = null
 
         @Volatile
@@ -1066,9 +1060,11 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         internal fun epochOf(prefs: Preferences): Int = prefs[PROFILE_EPOCH] ?: 0
 
         /**
-         * Deletes [profile]: every connection key, its VPS link with them; the VPS record stays (M-41). The active profile
-         * moves to another in use; with none left it stays on the emptied slot in the role it had. The last profile of a
-         * subscription takes the subscription's metadata with it, so an auto-update does not bring the node back.
+         * Deletes [profile]: every connection key, its VPS link with them; the VPS record stays (M-41). When it was the
+         * connection, the row that stood before it on the main screen takes its place (connectionAfter; [gone] are the
+         * profiles deleted with it, never chosen); with none left it stays on the emptied slot in the mode it had. When
+         * it was the profile the screens show, they show the connection. The last profile of a subscription takes the
+         * subscription's metadata with it, so an auto-update does not bring the node back.
          */
         internal fun deleteProfileKeys(prefs: MutablePreferences, profile: Int, gone: Set<Int> = setOf(profile)) {
             val linkMode = prefs[getProfileKey(CSQTT_LINK_MODE, profile)]
@@ -1078,7 +1074,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             val heir = if (wasConnection) connectionAfter(prefs, gone + profile) else null
             clearProfileKeys(prefs, profile, CONNECTION)
             bumpProfileEpoch(prefs)
-            // a run whose profile is deleted (allowed while paused on Wi-Fi) follows the open profile from now on
+            // a run whose profile is deleted (allowed while paused on Wi-Fi) follows the connection from now on
             if (prefs[RUN_PROFILE] == profile) prefs.remove(RUN_PROFILE)
             // the user's own order forgets the slot: the next profile to take it is a new one, after those it names
             prefs[PROFILE_ORDER]?.let { stored ->
@@ -1249,12 +1245,16 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             return profileIndices.none { it != profile && linkedVps(prefs, it) == vps }
         }
 
+        /** The profiles that are nodes of the subscription [url]. */
+        internal fun subscriptionSlots(prefs: Preferences, url: String): Set<Int> =
+            profileIndices.filter { prefs[getProfileKey(SUBSCRIPTION_URL, it)].orEmpty() == url }.toSet()
+
         /**
          * «Удалить подписку»: every node of [url] and its metadata, in one write. The nodes are all gone for the
          * connection's heir (connectionAfter): a node that is deleted a moment later is never chosen.
          */
         internal fun clearSubscriptionKeys(prefs: MutablePreferences, url: String) {
-            val slots = profileIndices.filter { prefs[getProfileKey(SUBSCRIPTION_URL, it)].orEmpty() == url }.toSet()
+            val slots = subscriptionSlots(prefs, url)
             for (slot in slots) deleteProfileKeys(prefs, slot, gone = slots)
             val key = url.trim()
             val meta = decodeSubscriptionMeta(prefs[SUBSCRIPTION_META]).toMutableMap()
@@ -1664,12 +1664,15 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         }
 
         /**
-         * «Добавить профиль»: the first free slot but the open one, cleared, in [linkMode], and the screens show it — a
-         * look, the connection stays (the operator, 2026-11-29: «Вручную» only shows the new profile); null if none.
+         * «Добавить профиль»: the first free slot but the open one and the connection's, cleared, in [linkMode], and the
+         * screens show it — a look, the connection stays (the operator, 2026-11-29: «Вручную» only shows the new
+         * profile); null if none. A connection that holds nothing is still the connection and its row is listed: its
+         * slot is not free for a new profile to turn up in (the review's F11).
          */
         internal fun addProfileKeys(prefs: MutablePreferences, linkMode: Boolean, now: Long = System.currentTimeMillis()): Int? {
             val active = prefs[ACTIVE_PROFILE] ?: CsqttConstants.Profiles.MIN_INDEX
-            val free = profileIndices.firstOrNull { it != active && !profileInUse(prefs, it) } ?: return null
+            val connection = connectionOf(prefs)
+            val free = profileIndices.firstOrNull { it != active && it != connection && !profileInUse(prefs, it) } ?: return null
             clearProfileKeys(prefs, free, CONNECTION)
             prefs[getProfileKey(CSQTT_LINK_MODE, free)] = linkMode
             prefs[getProfileKey(PROFILE_ADDED, free)] = true
@@ -1752,8 +1755,8 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         }
 
         /**
-         * Classic's dropdown (M-97): the profiles in use and the active one, with their names. A hidden profile is in
-         * none of the lists, this one included (P3 B2); the sheet's «Скрытые» is where it is found.
+         * Classic's dropdown (M-97): the profiles in use, the open one and the connection, with their names. A profile
+         * that is off the main screen is left out of it, as it always was (P3 B2); «Профили» lists it.
          */
         internal fun profileList(prefs: Preferences): List<Pair<Int, String>> {
             val active = prefs[ACTIVE_PROFILE] ?: CsqttConstants.Profiles.MIN_INDEX
@@ -1785,28 +1788,38 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         /**
          * Runs [change], a deletion, and returns what it changed: every key whose value differs after it, as it stood
          * before and as the deletion left it. For «Вернуть» (the operator, 2026-11-29): kept in memory while the message
-         * stands, never stored.
+         * stands, never stored. [slots] are the profiles the deletion empties: every key of theirs is kept as the
+         * deletion left it, changed by it or not — so whatever is written into such a slot while the message stands is
+         * seen by «Вернуть», also a writer that moves no epoch (a refresh's new node) and a key the deletion did not
+         * touch (the mode an emptied last profile keeps; the review's F8).
          */
-        internal fun removing(prefs: MutablePreferences, change: (MutablePreferences) -> Unit): Removed {
+        internal fun removing(prefs: MutablePreferences, slots: Set<Int>, change: (MutablePreferences) -> Unit): Removed {
             val was = HashMap(prefs.asMap())
             change(prefs)
             val now = prefs.asMap()
             val keys = (was.keys + now.keys).filter { was[it] != now[it] }
-            return Removed(keys.associateWith { was[it] }, keys.associateWith { now[it] })
+            val emptied = slots.flatMap { slot ->
+                perProfileKeys.filter { it.value.group == CONNECTION }.map { (name, key) -> key.make(slotKeyName(name, slot)) }
+            }
+            return Removed(keys.associateWith { was[it] }, (keys + emptied).associateWith { now[it] })
         }
 
         /**
          * «Вернуть»: what a deletion [removed] is written back whole — the profile's every key, its place in the order,
          * its pin and its eye, the server record that went with it, the connection where it was the connection. Only
-         * while everything the deletion changed still stands as it left it: a slot taken by another profile since, an
-         * order moved since, are not written over — false, and nothing is written. The epoch is not put back: the
-         * profiles changed twice, and a form drawn in between is nobody's. A run's own record is the run's to keep.
+         * while everything the deletion changed, and everything in the slots it emptied, still stands as it left it: a
+         * slot taken by another profile since, an order moved since, are not written over — false, and nothing is
+         * written. The epoch is not put back: the profiles changed twice, and a form drawn in between is nobody's. A
+         * run's own record is the run's to keep. What the screens show is no choice to protect (the review's F4): a look
+         * at another profile since the deletion does not refuse the way back, and the screens go back to the profile
+         * only where they still show what the deletion left them on.
          */
         internal fun restoreRemovedKeys(prefs: MutablePreferences, removed: Removed): Boolean {
             val now = prefs.asMap()
-            if (removed.after.any { (key, value) -> now[key] != value }) return false
+            if (removed.after.any { (key, value) -> key != ACTIVE_PROFILE && now[key] != value }) return false
             for ((key, value) in removed.before) {
                 if (key == PROFILE_EPOCH || key == RUN_PROFILE) continue
+                if (key == ACTIVE_PROFILE && now[key] != removed.after[key]) continue
                 @Suppress("UNCHECKED_CAST")
                 if (value == null) prefs.remove(key) else prefs[key as Preferences.Key<Any>] = value
             }
@@ -2381,7 +2394,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         dataStore.edit { renameProfileKeys(it, profile, name) }
     }
 
-    /** «Скрыть» / «Показать»; false when [profile] is the open one, which is never hidden. */
+    /** On the main screen or off it; false when [profile] is the connection, which is always on it. */
     internal suspend fun setProfileHidden(profile: Int, hidden: Boolean): Boolean {
         var done = false
         dataStore.edit { done = setProfileHiddenKeys(it, profile, hidden) }
@@ -2477,7 +2490,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
      */
     internal suspend fun deleteProfile(profile: Int): Removed {
         var removed = Removed.NOTHING
-        dataStore.edit { prefs -> removed = removing(prefs) { deleteProfileWithLoneVps(it, profile) } }
+        dataStore.edit { prefs -> removed = removing(prefs, setOf(profile)) { deleteProfileWithLoneVps(it, profile) } }
         return removed
     }
 
@@ -2498,7 +2511,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         var removed = Removed.NOTHING
         // in one edit: the connection's place, when it was one of these nodes, goes to a row that stays (connectionAfter)
         dataStore.edit { prefs ->
-            removed = removing(prefs) { clearSubscriptionKeys(it, url) }
+            removed = removing(prefs, subscriptionSlots(prefs, url)) { clearSubscriptionKeys(it, url) }
         }
         return removed
     }
@@ -2750,7 +2763,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
      */
     internal suspend fun removeVkAccount(userId: String): Removed {
         var removed = Removed.NOTHING
-        dataStore.edit { prefs -> removed = removing(prefs) { removeVkAccountKeys(it, userId, "", secureStore::decrypt) } }
+        dataStore.edit { prefs -> removed = removing(prefs, emptySet()) { removeVkAccountKeys(it, userId, "", secureStore::decrypt) } }
         return removed
     }
 
@@ -2875,8 +2888,6 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 migrateDeployServerNames()
             }
             CoroutineScope(SupervisorJob() + Dispatchers.Default).launch {
-                launch { vkHashMode.collect { cachedVkHashMode = it } }
-                launch { vkAccessToken.collect { cachedVkAccessToken = it } }
                 launch { obfsMode.collect { cachedObfsMode = it } }
                 launch { csqttLinkMode.collect { cachedCsqttLinkMode = it } }
                 launch { customTurnIps.collect { cachedCustomTurnIps = it } }
@@ -3503,7 +3514,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
      */
     internal suspend fun clearVkAccessToken(): Removed {
         var removed = Removed.NOTHING
-        dataStore.edit { prefs -> removed = removing(prefs) { clearVkAccessTokenKeys(it, selectedProfile(it), secureStore::decrypt) } }
+        dataStore.edit { prefs -> removed = removing(prefs, emptySet()) { clearVkAccessTokenKeys(it, selectedProfile(it), secureStore::decrypt) } }
         return removed
     }
 

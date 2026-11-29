@@ -36,6 +36,10 @@ class ListNotesTest {
         SettingsStore.writeSubscriptionNode(prefs, node(6, "ams-1"), now = 1L)
     }
 
+    /** A profile's deletion as the store makes it (deleteProfile): the slot it empties is watched whole. */
+    private fun deleting(prefs: MutablePreferences, profile: Int) =
+        SettingsStore.removing(prefs, setOf(profile)) { SettingsStore.deleteProfileWithLoneVps(it, profile) }
+
     /** Every key and value, but the epoch: a deletion and its way back each move it on. */
     private fun MutablePreferences.held() = asMap().filterKeys { it.name != "profile_records_epoch" }
 
@@ -47,10 +51,10 @@ class ListNotesTest {
         val before = HashMap(prefs.held())
         val epoch = SettingsStore.epochOf(prefs)
 
-        val removed = SettingsStore.removing(prefs) { SettingsStore.deleteProfileWithLoneVps(it, 1) }
+        val removed = deleting(prefs, 1)
         assertNull(prefs[stringPreferencesKey("csqtt_link_1")])
         assertEquals("2,0", prefs[stringPreferencesKey("profile_order")])
-        assertEquals("2 stood before it", 2, SettingsStore.connectionOf(prefs))
+        assertEquals("1 stood first, pinned: the row after it takes its place", 2, SettingsStore.connectionOf(prefs))
 
         assertTrue(SettingsStore.restoreRemovedKeys(prefs, removed))
         assertEquals(before, prefs.held())
@@ -64,7 +68,7 @@ class ListNotesTest {
         prefs[intPreferencesKey("vps_ref")] = 0
         assertTrue(SettingsStore.isOnlyLinkToVps(prefs, 0))
         val before = HashMap(prefs.held())
-        val removed = SettingsStore.removing(prefs) { SettingsStore.deleteProfileWithLoneVps(it, 0) }
+        val removed = deleting(prefs, 0)
         assertNull(prefs[stringPreferencesKey("deploy_ip")])
         assertNull(prefs[stringPreferencesKey("peer")])
         assertTrue(SettingsStore.restoreRemovedKeys(prefs, removed))
@@ -79,7 +83,7 @@ class ListNotesTest {
         SettingsStore.setProfileHiddenKeys(prefs, 5, hidden = true)
         val before = HashMap(prefs.held())
 
-        val removed = SettingsStore.removing(prefs) { SettingsStore.clearSubscriptionKeys(it, url) }
+        val removed = SettingsStore.removing(prefs, SettingsStore.subscriptionSlots(prefs, url)) { SettingsStore.clearSubscriptionKeys(it, url) }
         assertEquals(listOf(0, 1, 2), SettingsStore.profileEntries(prefs).map { it.index })
         assertFalse(prefs[stringPreferencesKey("subscription_meta_v1")].orEmpty().contains("sub.example.net"))
         assertEquals("the row before its nodes", 2, SettingsStore.connectionOf(prefs))
@@ -97,7 +101,7 @@ class ListNotesTest {
         SettingsStore.selectVkAccountKeys(prefs, 6, "12345", ::enc, ::dec)
         val before = HashMap(prefs.asMap())
 
-        val removed = SettingsStore.removing(prefs) { SettingsStore.removeVkAccountKeys(it, "777", "", ::dec) }
+        val removed = SettingsStore.removing(prefs, emptySet()) { SettingsStore.removeVkAccountKeys(it, "777", "", ::dec) }
         assertEquals(listOf("12345"), VkAccounts.ids(prefs[archive]!!))
         assertNull(prefs[stringPreferencesKey("vk_access_token_encrypted_4")])
 
@@ -109,7 +113,7 @@ class ListNotesTest {
     @Test fun `what a deletion left has changed since - nothing is written back`() {
         // another profile took the slot
         val taken = store()
-        val removed = SettingsStore.removing(taken) { SettingsStore.deleteProfileWithLoneVps(it, 1) }
+        val removed = deleting(taken, 1)
         assertEquals(1, SettingsStore.importLinkKeys(taken, link("203.0.113.99"), target = null, name = "Новый"))
         val after = HashMap(taken.asMap())
         assertFalse(SettingsStore.restoreRemovedKeys(taken, removed))
@@ -118,7 +122,7 @@ class ListNotesTest {
         // the order was moved since
         val moved = store()
         moved[stringPreferencesKey("profile_order")] = "2,1,0"
-        val gone = SettingsStore.removing(moved) { SettingsStore.deleteProfileWithLoneVps(it, 1) }
+        val gone = deleting(moved, 1)
         SettingsStore.moveProfileKeys(moved, listOf(0, 2))
         assertFalse(SettingsStore.restoreRemovedKeys(moved, gone))
         assertNull(moved[stringPreferencesKey("csqtt_link_1")])
@@ -126,17 +130,81 @@ class ListNotesTest {
         // another connection was picked since: the user's later choice is not written over
         val picked = store()
         SettingsStore.pickProfileKeys(picked, 1)
-        val was = SettingsStore.removing(picked) { SettingsStore.deleteProfileWithLoneVps(it, 1) }
+        val was = deleting(picked, 1)
         SettingsStore.pickProfileKeys(picked, 2)
         assertFalse(SettingsStore.restoreRemovedKeys(picked, was))
         assertEquals(2, SettingsStore.connectionOf(picked))
+    }
+
+    @Test fun `a slot filled since by a writer that moves no epoch is not written over`() {
+        // a subscription's refresh puts a new node into the slot while the message stands (the review's T2)
+        val prefs = store()
+        val removed = deleting(prefs, 1)
+        val epoch = SettingsStore.epochOf(prefs)
+        SettingsStore.writeSubscriptionNode(prefs, node(1, "hel-1"), now = 2L)
+        assertEquals("a refresh's node moves no epoch", epoch, SettingsStore.epochOf(prefs))
+        val after = HashMap(prefs.asMap())
+        assertFalse(SettingsStore.restoreRemovedKeys(prefs, removed))
+        assertEquals(after, prefs.asMap())
+    }
+
+    @Test fun `what was written into the emptied slot since is seen, also a key the deletion did not touch`() {
+        // the only profile, a link's: its emptied slot stays the connection in the mode it had, and «Вручную» turns that
+        // mode — the profile would come back as an own server's with no address, its link out of sight (the review's F8)
+        val prefs = load(Store253Snapshots.participant)
+        val was = SettingsStore.profileEntries(prefs).single()
+        assertEquals(ProfileKind.Link, was.kind)
+        val removed = deleting(prefs, was.index)
+        assertEquals(was.index, SettingsStore.manualProfileKeys(prefs))
+        val after = HashMap(prefs.asMap())
+        assertFalse(SettingsStore.restoreRemovedKeys(prefs, removed))
+        assertEquals(after, prefs.asMap())
+        // and a pin set on the emptied row
+        val pinned = load(Store253Snapshots.participant)
+        val gone = deleting(pinned, was.index)
+        pinned[booleanPreferencesKey(SettingsStore.slotKeyName("profile_pinned", was.index))] = true
+        assertFalse(SettingsStore.restoreRemovedKeys(pinned, gone))
+    }
+
+    @Test fun `in a store from before the connection was kept apart, the way back leaves no connection key behind`() {
+        // no connection_profile yet: the deletion of the connection writes its heir down, and «Вернуть» takes that away
+        // again (the review's T1 — every store from the build before is such a store)
+        val prefs = load(Store253Snapshots.owner)
+        SettingsStore.writeSubscriptionNode(prefs, node(5, "msk-1"), now = 1L)
+        val connection = intPreferencesKey("connection_profile")
+        assertNull(prefs[connection])
+        val removed = deleting(prefs, 0)
+        assertEquals(5, prefs[connection])
+        assertTrue(SettingsStore.restoreRemovedKeys(prefs, removed))
+        assertNull(prefs[connection])
+        assertEquals(0, SettingsStore.connectionOf(prefs))
+        assertEquals(0, prefs[intPreferencesKey("active_profile")])
+    }
+
+    @Test fun `a look at another profile since the deletion does not refuse the way back`() {
+        // the profile «Туннель» showed is deleted, the screens show the connection; then another row is looked at
+        val prefs = store()
+        SettingsStore.lookProfileKeys(prefs, 2)
+        val removed = deleting(prefs, 2)
+        assertEquals(0, prefs[intPreferencesKey("active_profile")])
+        SettingsStore.lookProfileKeys(prefs, 1)
+        assertTrue(SettingsStore.restoreRemovedKeys(prefs, removed))
+        assertTrue(prefs[stringPreferencesKey("csqtt_link_2")]!!.contains("198.51.100.78"))
+        assertEquals("the screens stay on what is looked at now", 1, prefs[intPreferencesKey("active_profile")])
+        assertEquals(0, SettingsStore.connectionOf(prefs))
+        // with no look since, the screens go back to the profile they showed
+        val still = store()
+        SettingsStore.lookProfileKeys(still, 2)
+        val gone = deleting(still, 2)
+        assertTrue(SettingsStore.restoreRemovedKeys(still, gone))
+        assertEquals(2, still[intPreferencesKey("active_profile")])
     }
 
     @Test fun `a run's own record is not written back`() {
         // a run paused on Wi-Fi whose profile is deleted follows the connection from then on: «Вернуть» leaves that
         val prefs = store()
         prefs[intPreferencesKey("run_profile")] = 2
-        val removed = SettingsStore.removing(prefs) { SettingsStore.deleteProfileWithLoneVps(it, 2) }
+        val removed = deleting(prefs, 2)
         assertNull(prefs[intPreferencesKey("run_profile")])
         assertTrue(SettingsStore.restoreRemovedKeys(prefs, removed))
         assertNull(prefs[intPreferencesKey("run_profile")])
@@ -146,7 +214,7 @@ class ListNotesTest {
     @Test fun `a deletion that changed nothing has nothing to write back`() {
         val prefs = store()
         val before = HashMap(prefs.asMap())
-        val removed = SettingsStore.removing(prefs) { }
+        val removed = SettingsStore.removing(prefs, emptySet()) { }
         assertTrue(removed.before.isEmpty())
         assertTrue(SettingsStore.restoreRemovedKeys(prefs, removed))
         assertEquals(before, prefs.asMap())
@@ -168,6 +236,28 @@ class ListNotesTest {
         SettingsStore.setProfileHiddenKeys(prefs, 1, hidden = true)
         SettingsStore.setSubscriptionOnMainKeys(prefs, url, onMain = true)
         assertEquals(listOf(1), offMain())
+    }
+
+    @Test fun `a subscription's eye reads the nodes other than the connection, so its second tap puts them back`() {
+        // the connection is one of the nodes — the usual state of a subscription's user (the review's F1)
+        val prefs = store()
+        SettingsStore.pickProfileKeys(prefs, 6)
+        fun nodes() = SettingsStore.profileEntries(prefs).filter { it.kind == ProfileKind.Subscription }
+        fun offMain() = nodes().filter { it.hidden }.map { it.index }
+        // a tap, as the heading makes it: the eye's state is asked, and its opposite is written
+        fun tap() = SettingsStore.setSubscriptionOnMainKeys(prefs, url, onMain = !ProfileOrder.subscriptionOnMain(nodes(), SettingsStore.connectionOf(prefs)))
+        assertTrue(ProfileOrder.subscriptionOnMain(nodes(), SettingsStore.connectionOf(prefs)))
+        tap()
+        assertEquals(listOf(5), offMain())
+        assertFalse("the connection alone is left on the main screen: the eye is shut", ProfileOrder.subscriptionOnMain(nodes(), SettingsStore.connectionOf(prefs)))
+        tap()
+        assertEquals(emptyList<Int>(), offMain())
+        // with the connection elsewhere every node counts
+        SettingsStore.pickProfileKeys(prefs, 0)
+        SettingsStore.setProfileHiddenKeys(prefs, 5, hidden = true)
+        assertTrue(ProfileOrder.subscriptionOnMain(nodes(), 0))
+        SettingsStore.setProfileHiddenKeys(prefs, 6, hidden = true)
+        assertFalse(ProfileOrder.subscriptionOnMain(nodes(), 0))
     }
 
     @Test fun `a delete is refused for the profile the tunnel is on, and while a server is installed`() {

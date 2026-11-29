@@ -286,4 +286,36 @@ class ConnectionProfileTest {
         assertFalse(shownIsNotConnection(shown = 2, connection = 2))
         assertFalse("not before the store has said who the connection is", shownIsNotConnection(shown = 2, connection = null))
     }
+
+    @Test fun `a new profile never takes the slot of a connection that holds nothing`() {
+        // the connection holds nothing and is not in use; another profile is looked at (the review's F11)
+        val prefs = load("""{"booleans": {"csqtt_link_mode": true}, "ints": {"active_profile": 0}}""")
+        val first = SettingsStore.addProfileKeys(prefs, linkMode = true)!!
+        SettingsStore.importLinkKeys(prefs, link("198.51.100.77"), target = first, name = "Дом")
+        assertEquals(0, SettingsStore.connectionOf(prefs))
+        assertEquals(first, prefs[active])
+        // «Вручную»: a new profile, in a slot of its own — the connection's row does not turn into it
+        val added = SettingsStore.manualProfileKeys(prefs)!!
+        assertFalse("the connection's own slot", added == 0)
+        assertEquals("a look never chooses", 0, SettingsStore.connectionOf(prefs))
+        assertEquals(added, prefs[active])
+        // a profile added for a link is found its slot the same way
+        val other = load("""{"booleans": {"csqtt_link_mode": true}, "ints": {"active_profile": 0}}""")
+        SettingsStore.lookProfileKeys(other, 1)
+        assertFalse(0 == SettingsStore.addProfileKeys(other, linkMode = true))
+    }
+
+    @Test fun `the service reads the run's profile, a switch's pick, and with no pick the connection`() {
+        assertEquals(ProfileScope.Run, ProfileSwitch.restoreScope(switching = false, target = null))
+        assertEquals("a resume is the run's, whatever was picked", ProfileScope.Run, ProfileSwitch.restoreScope(switching = false, target = 3))
+        assertEquals(ProfileScope.Fixed(3), ProfileSwitch.restoreScope(switching = true, target = 3))
+        assertEquals(ProfileScope.Connection, ProfileSwitch.restoreScope(switching = true, target = null))
+    }
+
+    @Test fun `a pick from the form keeps a tunnel it would end`() {
+        // «Выбрать» on «Туннель», the form not whole yet: the tunnel is kept, and the form shows what is missing
+        assertTrue(ProfileSwitch.pickKeepsTunnel(movesTunnel = true, blocker = ConnectionStartBlocker.Hashes))
+        assertFalse("nothing is missing: the pick moves the tunnel", ProfileSwitch.pickKeepsTunnel(movesTunnel = true, blocker = null))
+        assertFalse("no tunnel to end: the start that follows says what is missing", ProfileSwitch.pickKeepsTunnel(movesTunnel = false, blocker = ConnectionStartBlocker.Hashes))
+    }
 }

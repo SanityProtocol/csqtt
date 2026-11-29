@@ -567,7 +567,10 @@ private fun Profiles(entries: List<ProfileEntry>) {
     val sort by store.profileSort.collectAsStateWithLifecycle(initialValue = ProfileSort.Custom)
     val order by store.profileOrder.collectAsStateWithLifecycle(initialValue = emptyList())
     val active by store.connectionProfile.collectAsStateWithLifecycle(initialValue = -1)
-    val shown = remember(entries, sort, order) { ProfileOrder.shown(entries, sort, order) }
+    // every profile in the lists' order, and of them those on the main screen: a move here is made in the first, so the
+    // rows that are off the main screen keep the order «Профили» shows them in (the review's F5)
+    val listed = remember(entries, sort, order) { ProfileOrder.listed(entries, sort, order) }
+    val shown = remember(listed) { listed.filterNot { it.hidden } }
     if (shown.isEmpty()) return
     val acts = profileActs()
 
@@ -588,7 +591,7 @@ private fun Profiles(entries: List<ProfileEntry>) {
             }
         }
         ProfileGroup(
-            rows = shown, flat = shown, order = order, sort = sort, connection = active, acts = acts, eye = false,
+            rows = shown, flat = listed, order = order, sort = sort, connection = active, acts = acts, eye = false,
             // every profile and subscription is in the sheet — those that are not on the main screen too. With one
             // profile it would hold nothing more than this row, unless that one is a subscription's node: its
             // subscription is refreshed, edited and deleted there

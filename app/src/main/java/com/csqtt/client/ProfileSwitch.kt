@@ -19,6 +19,26 @@ internal object ProfileSwitch {
     fun pickReconnects(runOn: Boolean, picked: Int, runProfile: Int): Boolean = runOn && picked != runProfile
 
     /**
+     * «Выбрать» on «Туннель» stands on the form of a profile that need not be whole yet (the review's F3). A pick that
+     * moves a tunnel — one that is on, or paused on its Wi-Fi and coming back by itself — onto a profile that cannot
+     * start would end that tunnel: it is not made. The tunnel is kept and the form shows what is missing, as for
+     * «Переподключить» (the operator, 2026-11-28: «Keep the tunnel, show what is missing»). With no tunnel to move the
+     * pick is always taken: the start that follows says what the profile lacks.
+     */
+    fun pickKeepsTunnel(movesTunnel: Boolean, blocker: ConnectionStartBlocker?): Boolean = movesTunnel && blocker != null
+
+    /**
+     * Whose settings the service reads when it builds a connection: a resume and the system's restart come back on the
+     * run's own profile; a switch resolves its pick, fixed (an add while it runs does not change it) — and a switch with
+     * no pick recorded goes to the connection, which is what a pick writes.
+     */
+    fun restoreScope(switching: Boolean, target: Int?): ProfileScope = when {
+        !switching -> ProfileScope.Run
+        target != null -> ProfileScope.Fixed(target)
+        else -> ProfileScope.Connection
+    }
+
+    /**
      * The notification while the service builds the next connection of a run that is on: onto another profile, or —
      * «Переподключить» — onto its own ([target] is where the run goes, null for a switch with no pick).
      */
@@ -53,6 +73,22 @@ internal fun reconnectRun(context: Context, send: (Intent) -> Unit = { reconnect
         TunnelManager.reconnecting.value = false
     }
     return sent
+}
+
+/**
+ * «Выбрать» on «Туннель»: a pick of [profile], unless it would end a tunnel ([ProfileSwitch.pickKeepsTunnel]) — then
+ * nothing is written, and what a start of that profile lacks is the answer. Null: the pick was made.
+ */
+internal suspend fun pickFromForm(context: Context, store: SettingsStore, profile: Int): ConnectionStartBlocker? {
+    val runOn = ProfileSwitch.runIsOn(
+        TunnelManager.running.value, TunnelManager.starting.value,
+        TunnelManager.stopping.value, TunnelManager.autoPausedForWifi.value,
+    )
+    val moves = ProfileSwitch.pickReconnects(runOn, profile, TunnelManager.runTargetProfile()) || TunnelManager.autoPausedForWifi.value
+    val blocker = if (moves) SettingsStore(context, ProfileScope.Fixed(profile)).startBlocker() else null
+    if (ProfileSwitch.pickKeepsTunnel(moves, blocker)) return blocker
+    pickProfile(context, store, profile)
+    return null
 }
 
 /**
