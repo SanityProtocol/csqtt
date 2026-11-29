@@ -375,7 +375,7 @@ internal object SubscriptionImporter {
             snapshot.endpointKey()?.let { globalEndpoints.putIfAbsent(it, slot) }
         }
 
-        val freeSlots = freeNodeSlots(occupancy, store.connectionProfile.first()).toMutableList()
+        val freeSlots = freeNodeSlots(occupancy).toMutableList()
         val usedSlots = mutableSetOf<Int>()
         val seenEndpoints = mutableSetOf<String>()
         val writes = mutableListOf<SubscriptionProfileWrite>()
@@ -756,9 +756,11 @@ internal object SubscriptionImporter {
 }
 
 /**
- * The slots a subscription's new node may take: those no profile uses — but for the [connection]'s. A connection that
- * holds nothing is still the connection, and its row is listed: a refresh must not turn it into a node (the verify's
- * C5, the neighbour of «Вручную» and a link taking it).
+ * The slots a subscription's new node may take, lowest first: every slot no profile uses — the connection's too, when
+ * it holds nothing. That is how a subscription becomes the connection on a new install, whose connection is the empty
+ * first slot: its first node takes it, and the C connects it with nothing picked by hand, as a link and «Вручную» fill
+ * the empty open profile. (Card p3-list-notes left the connection's slot out for one commit and broke exactly that:
+ * the check's K1.)
  */
-internal fun freeNodeSlots(occupied: Set<Int>, connection: Int): List<Int> =
-    (CsqttConstants.Profiles.MIN_INDEX..CsqttConstants.Profiles.MAX_INDEX).filter { it !in occupied && it != connection }
+internal fun freeNodeSlots(occupied: Set<Int>): List<Int> =
+    (CsqttConstants.Profiles.MIN_INDEX..CsqttConstants.Profiles.MAX_INDEX).filter { it !in occupied }

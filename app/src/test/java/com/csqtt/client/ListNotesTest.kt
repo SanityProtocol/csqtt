@@ -230,6 +230,40 @@ class ListNotesTest {
         assertEquals(0, SettingsStore.connectionOf(written))
         assertEquals(elsewhere, written[active])
 
+        // A store that never wrote which profile is open either: the first one always was (the check's N1 — the
+        // connection before the deletion was read from two keys, and both can be absent)
+        val bare = load(Store253Snapshots.owner)
+        bare.remove(active)
+        SettingsStore.writeSubscriptionNode(bare, node(5, "msk-1"), now = 1L)
+        SettingsStore.writeSubscriptionNode(bare, node(6, "ams-1"), now = 1L)
+        assertNull(bare[connection])
+        assertEquals(0, SettingsStore.connectionOf(bare))
+        val first = deleting(bare, 0)
+        SettingsStore.lookProfileKeys(bare, if (SettingsStore.connectionOf(bare) == 5) 6 else 5)
+        assertTrue(SettingsStore.restoreRemovedKeys(bare, first))
+        assertEquals(0, SettingsStore.connectionOf(bare))
+        // and with no look since, such a store is as it was: no key is left behind
+        val untouched = load(Store253Snapshots.owner)
+        untouched.remove(active)
+        SettingsStore.writeSubscriptionNode(untouched, node(5, "msk-1"), now = 1L)
+        val whole = HashMap(untouched.held())
+        assertTrue(SettingsStore.restoreRemovedKeys(untouched, deleting(untouched, 0)))
+        assertEquals(whole, untouched.held())
+
+        // The last profile, in a slot that is not the first: its emptied slot stays the connection. A refresh's node
+        // comes into another slot while the message stands and is looked at — the profile that comes back is the
+        // connection, not the node
+        val last = load("""{"ints": {"active_profile": 3}, "booleans": {"csqtt_link_mode_3": true}}""")
+        SettingsStore.importLinkKeys(last, link("198.51.100.3"), target = 3, name = "Один")
+        assertNull(last[connection])
+        val only = deleting(last, 3)
+        assertEquals(3, SettingsStore.connectionOf(last))
+        SettingsStore.writeSubscriptionNode(last, node(5, "msk-1"), now = 2L)
+        SettingsStore.lookProfileKeys(last, 5)
+        assertTrue(SettingsStore.restoreRemovedKeys(last, only))
+        assertEquals(3, SettingsStore.connectionOf(last))
+        assertTrue(last[stringPreferencesKey("csqtt_link_3")]!!.contains("198.51.100.3"))
+
         // and through a subscription's deletion, the connection one of its nodes
         val sub = load(Store253Snapshots.owner)
         SettingsStore.writeSubscriptionNode(sub, node(5, "msk-1"), now = 1L)

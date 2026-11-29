@@ -319,17 +319,21 @@ class ConnectionProfileTest {
         assertFalse("no tunnel to end: the start that follows says what is missing", ProfileSwitch.pickKeepsTunnel(movesTunnel = false, blocker = ConnectionStartBlocker.Hashes))
     }
 
-    @Test fun `a subscription's new node takes no slot that is the connection's`() {
-        // the connection holds nothing, so no profile «uses» its slot — and it is still not free (the verify's C5)
-        val prefs = load("""{"booleans": {"csqtt_link_mode": true}, "ints": {"active_profile": 0}}""")
-        val first = SettingsStore.addProfileKeys(prefs, linkMode = true)!!
-        SettingsStore.importLinkKeys(prefs, link("198.51.100.77"), target = first, name = "Дом")
+    @Test fun `a new install's first subscription takes the connection's empty slot - its first node is the connection`() {
+        // The connection of a new install is the first slot and holds nothing. A subscription's nodes take the lowest
+        // slots no profile uses, that one first: the C connects the first node with nothing picked by hand, as a link
+        // and «Вручную» fill the empty open profile. (The second round of this card left the connection's slot out, and
+        // «Главная» said «Нужна ссылка csqtt://» after an import: the check's K1.)
+        val prefs = load("""{"booleans": {"default_role_decided": true}}""")
         assertEquals(0, SettingsStore.connectionOf(prefs))
         val occupied = (0..31).filter { SettingsStore.profileInUse(prefs, it) }.toSet()
-        assertFalse(0 in occupied)
-        val free = freeNodeSlots(occupied, SettingsStore.connectionOf(prefs))
-        assertFalse("the connection's own slot is offered to a node", 0 in free)
-        assertEquals(2, free.first())
-        assertEquals(30, free.size)
+        val free = freeNodeSlots(occupied)
+        assertEquals(listOf(0, 1, 2), free.take(3))
+        for ((n, slot) in free.take(3).withIndex()) SettingsStore.writeSubscriptionNode(prefs, node(slot, "узел-$n"), now = 1L)
+        val connection = SettingsStore.profileEntries(prefs).first { it.index == SettingsStore.connectionOf(prefs) }
+        assertEquals(ProfileKind.Subscription, connection.kind)
+        assertEquals("узел-0", connection.name)
+        // a slot a profile uses is never one of them
+        assertEquals(listOf(3, 4), freeNodeSlots((0..31).filter { SettingsStore.profileInUse(prefs, it) }.toSet()).take(2))
     }
 }

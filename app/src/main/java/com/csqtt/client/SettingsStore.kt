@@ -294,7 +294,12 @@ internal sealed interface ProfileScope {
  * What a deletion changed in the store, for «Вернуть» (card p3-list-notes): every key it touched, as it stood [before]
  * and as the deletion left it ([after]; null: no value). In memory only, while its message stands.
  */
-internal class Removed(internal val before: Map<Preferences.Key<*>, Any?>, internal val after: Map<Preferences.Key<*>, Any?>) {
+internal class Removed(
+    internal val before: Map<Preferences.Key<*>, Any?>,
+    internal val after: Map<Preferences.Key<*>, Any?>,
+    /** The connection before the deletion, when the deletion took it; null when it left the connection alone. */
+    internal val connection: Int? = null,
+) {
     companion object {
         val NOTHING = Removed(emptyMap(), emptyMap())
     }
@@ -1795,13 +1800,19 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
          */
         internal fun removing(prefs: MutablePreferences, slots: Set<Int>, change: (MutablePreferences) -> Unit): Removed {
             val was = HashMap(prefs.asMap())
+            // as the store reads it — the stored one, else the open profile, else the first — and not put together again
+            // from keys that may both be absent (the check's N1: a store whose open profile was never changed)
+            val connection = connectionOf(prefs)
             change(prefs)
             val now = prefs.asMap()
             val keys = (was.keys + now.keys).filter { was[it] != now[it] }
             val emptied = slots.flatMap { slot ->
                 perProfileKeys.filter { it.value.group == CONNECTION }.map { (name, key) -> key.make(slotKeyName(name, slot)) }
             }
-            return Removed(keys.associateWith { was[it] }, (keys + emptied).associateWith { now[it] })
+            return Removed(
+                keys.associateWith { was[it] }, (keys + emptied).associateWith { now[it] },
+                connection = connection.takeIf { CONNECTION_PROFILE in keys },
+            )
         }
 
         /**
@@ -1827,10 +1838,8 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             // before the two were kept apart it was only implied by the open profile: taking the key away again, with
             // the screens left on a profile looked at since, would make that one the connection (the verify's N1) — so
             // there it is written down
-            if (CONNECTION_PROFILE in removed.before) {
-                val was = (removed.before[CONNECTION_PROFILE] ?: removed.before[ACTIVE_PROFILE]) as? Int
-                if (was != null && connectionOf(prefs) != was) prefs[CONNECTION_PROFILE] = was
-            }
+            val connection = removed.connection
+            if (connection != null && connectionOf(prefs) != connection) prefs[CONNECTION_PROFILE] = connection
             if (PROFILE_EPOCH in removed.before) bumpProfileEpoch(prefs)
             return true
         }
