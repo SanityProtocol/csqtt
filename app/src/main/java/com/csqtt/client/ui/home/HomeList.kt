@@ -1,6 +1,7 @@
 package com.csqtt.client.ui.home
 
 import androidx.annotation.StringRes
+import androidx.annotation.VisibleForTesting
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
@@ -44,8 +45,12 @@ import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.layoutId
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.node.Ref
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -58,14 +63,18 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.csqtt.client.ConnectionState
 import com.csqtt.client.Disc
 import com.csqtt.client.HomeNotice
+import com.csqtt.client.HomeRooms
+import com.csqtt.client.ProfileEntry
 import com.csqtt.client.ProfileKind
 import com.csqtt.client.ProfileOrder
 import com.csqtt.client.ProfileSort
@@ -88,6 +97,7 @@ import com.csqtt.client.ui.profiles.ProfileGroup
 import com.csqtt.client.ui.profiles.SortMenu
 import com.csqtt.client.ui.profiles.profileActs
 import com.csqtt.client.ui.profiles.profileLine
+import com.csqtt.client.ui.shell.FirstFrame
 import com.csqtt.client.ui.shell.LocalNav
 import com.csqtt.client.ui.shell.LocalStore
 import com.csqtt.client.ui.shell.Routes
@@ -101,22 +111,98 @@ private val UnderDisc = 14.dp
 private val LineGap = 6.dp
 private val BesideCards = 12.dp
 
+// The least room under the profiles' card, the room beside the content, and the widest the content is
+private val UnderCards = 16.dp
+private val BesideScreen = 16.dp
+private val MaxWidth = 720.dp
+
+/** The room the list layout starts with, at each placement: a device test reads where the content stood from its first frame on. */
+@VisibleForTesting
+internal var homeAboveProbe: ((Int) -> Unit)? = null
+
+/**
+ * What a part of the list layout is to the content's place on the screen ([HomeRooms]): there at rest; the lines under
+ * the state and the cards, which come and go; the profiles' card, whose room is kept on the first frames, before the
+ * store has said which profiles there are.
+ */
+private enum class Part { Always, Comes, Profiles }
+
 /**
  * «Список профилей», Home's other layout: the C in its disc, the status, the timer, the line of the moment under them,
  * what the app tells or asks as cards, and the profiles to pick from. Nothing has room kept for it: what comes and goes
  * opens and closes its own (HomeMotion), and the profiles glide with it.
+ *
+ * The whole stands in the middle of the screen's height while it is shorter than the screen (the operator, 2026-11-29:
+ * «make the content centered vertically … If the list grows past the screen bottom - it's going to be displayed as it
+ * is now») — by what is there at rest: the C, the status, the time, the line under it, the profiles' card. The two
+ * lines count by the room they take when they are there, drawn at the moment or not: a profile that is ready has
+ * «Нажмите, чтобы подключиться» under the time at rest, a start's line and the speeds take its place, and where there
+ * is none — settings missing, the first frames — the C stands where it would with one. The streams' line and the cards
+ * come and go: they take their room under the C and move it by nothing (asked, the operator chose «C stays put»).
+ * [HomeRooms] has the rule.
  */
 @Composable
 internal fun HomeList(view: HomeView) {
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {
-        Column(Modifier.widthIn(max = 720.dp).fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 16.dp)) {
-            // what is lost without notifications is said before anything else
-            val (first, rest) = view.notices.partition { it is HomeNotice.NotificationsOff }
-            Notices(first, view, above = true)
-            StateBlock(view, top = if (first.isEmpty()) AboveDisc else 6.dp)
+    val store = LocalStore.current
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    // null until the store has said which profiles there are
+    val entries by store.profileEntries.collectAsStateWithLifecycle(initialValue = null)
+    val known = entries != null
+    // The C's place depends on the height of the profiles' card, and the first frames are drawn before the store has
+    // answered: the card's height as last drawn on a screen of this shape is kept beside the theme (M-94), and its
+    // room is left from the first frame — so the C does not jump when the rows come
+    val firstFrame = remember(context) { FirstFrame(context) }
+    val shape = "${LocalConfiguration.current.screenWidthDp}x${density.density}x${density.fontScale}"
+    val kept = remember(shape) { firstFrame.homeListRoom(shape) }
+    // The time and the line under it are there at rest, and count by the room they take whether they are drawn at the
+    // moment or not. The line's box is its line height by its style; the time's is what its own font makes it
+    val measurer = rememberTextMeasurer()
+    val restLines = remember(measurer, density) {
+        with(density) { measurer.measure("00:00:00", HomeText.Timer).size.height + HomeText.Line.lineHeight.roundToPx() + 2 * LineGap.roundToPx() }
+    }
+    // what is lost without notifications is said before anything else, and stays until it is put right
+    val (first, rest) = view.notices.partition { it is HomeNotice.NotificationsOff }
+
+    Layout(
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
+        content = {
+            Box(Modifier.layoutId(Part.Always)) { Notices(first, view, above = true) }
+            Box(Modifier.layoutId(Part.Always)) { StateTop(view, top = if (first.isEmpty()) AboveDisc else 6.dp) }
+            Box(Modifier.layoutId(Part.Comes)) { StateLines(view) }
             // the captcha's button and the paused Wi-Fi are drawn in the state's own block
-            Notices(rest.filterNot { it is HomeNotice.Captcha || it is HomeNotice.PausedOn }, view)
-            Profiles()
+            Box(Modifier.layoutId(Part.Comes)) { Notices(rest.filterNot { it is HomeNotice.Captcha || it is HomeNotice.PausedOn }, view) }
+            Box(
+                Modifier
+                    .layoutId(Part.Profiles)
+                    // A row that comes onto the main screen or leaves it changes the card's height, and with it the
+                    // C's place: the card opens and closes as everything on Home does, and the C glides with it.
+                    // Not before the rows were first drawn: their coming at a start is no event
+                    .then(if (view.moves && known) Modifier.animateContentSize(HomeMotion.spec()) else Modifier)
+                    .onSizeChanged { if (known) firstFrame.keepHomeListRoom(shape, it.height) },
+            ) { Profiles(entries.orEmpty()) }
+        },
+    ) { measurables, constraints ->
+        // what the screen gives: a scrolling parent hands its own height down as the least height of what it scrolls
+        val viewport = constraints.minHeight
+        val width = minOf(constraints.maxWidth, MaxWidth.roundToPx())
+        val side = BesideScreen.roundToPx()
+        val inner = Constraints.fixedWidth((width - 2 * side).coerceAtLeast(0))
+        val parts = measurables.map { it.layoutId as Part to it.measure(inner) }
+        fun height(part: Part) = parts.sumOf { (id, placed) -> if (id == part) placed.height else 0 }
+        // before the store has answered there are no rows yet: the room they had is theirs already
+        val reserved = if (known) 0 else (kept - height(Part.Profiles)).coerceAtLeast(0)
+        val under = UnderCards.roundToPx()
+        val total = parts.sumOf { it.second.height } + reserved + under
+        val always = height(Part.Always) + restLines + height(Part.Profiles) + reserved + under
+        val above = HomeRooms.above(viewport, always, comes = total - always, lead = ((AboveDisc - UnderCards) / 2).roundToPx())
+        layout(constraints.maxWidth, maxOf(viewport, above + total)) {
+            homeAboveProbe?.invoke(above)
+            var y = above
+            for ((_, placed) in parts) {
+                placed.place((constraints.maxWidth - width) / 2 + side, y)
+                y += placed.height
+            }
         }
     }
 }
@@ -164,22 +250,33 @@ private sealed interface Moment {
     }
 }
 
+/** The C and the state under it: what the list layout always has, and what its place on the screen is worked out from. */
 @Composable
-private fun StateBlock(view: HomeView, top: Dp) {
+private fun StateTop(view: HomeView, top: Dp) {
+    // the room above the C: most of it is the notifications card's when that is there, and goes with that card's motion
+    val above by turningDp(top, view.moves, "above-disc")
+    Column(Modifier.fillMaxWidth().padding(top = above), horizontalAlignment = Alignment.CenterHorizontally) {
+        CDisc(view.visuals.disc, tapDescription(view), enabled = view.visuals.tap != Tap.Nothing, moves = view.moves, onClick = view.actions.tap)
+        Text(
+            stateLabel(view), style = HomeText.Status, color = Csq.colors.text, textAlign = TextAlign.Center,
+            modifier = Modifier.padding(top = UnderDisc).semantics { liveRegion = LiveRegionMode.Polite },
+        )
+    }
+}
+
+/**
+ * The lines under the state: the time, the line of the moment, the streams while their count is news, a captcha's
+ * button. The first two are there at rest, and the content's place on the screen counts their room ([HomeList]).
+ */
+@Composable
+private fun StateLines(view: HomeView) {
     val colors = Csq.colors
     val state = view.state
     val streams = rememberStreams(state)
     val pausedOn = view.notices.firstNotNullOfOrNull { it as? HomeNotice.PausedOn }
     val captcha = state is ConnectionState.CaptchaNeeded
-    // the room above the C: most of it is the notifications card's when that is there, and goes with that card's motion
-    val above by turningDp(top, view.moves, "above-disc")
     val line = with(LocalDensity.current) { HomeText.Line.lineHeight.toDp() }
-    Column(Modifier.fillMaxWidth().padding(top = above), horizontalAlignment = Alignment.CenterHorizontally) {
-        CDisc(view.visuals.disc, tapDescription(view), enabled = view.visuals.tap != Tap.Nothing, moves = view.moves, onClick = view.actions.tap)
-        Text(
-            stateLabel(view), style = HomeText.Status, color = colors.text, textAlign = TextAlign.Center,
-            modifier = Modifier.padding(top = UnderDisc).semantics { liveRegion = LiveRegionMode.Polite },
-        )
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
         // The time, right under the state wherever there is one, so it never changes rows; the Wi-Fi a pause is on takes
         // its place, and a captcha's question has neither.
         HomeLine(if (captcha) null else pausedOn ?: Unit, kind = { it::class }, moves = view.moves) { now ->
@@ -463,11 +560,10 @@ private fun NoticeCard(
  * gives its actions; a long press lifts it to be put elsewhere; «+» adds one. The whole screen scrolls as one.
  */
 @Composable
-private fun Profiles() {
+private fun Profiles(entries: List<ProfileEntry>) {
     val store = LocalStore.current
     val nav = LocalNav.current
     val colors = Csq.colors
-    val entries by store.profileEntries.collectAsStateWithLifecycle(initialValue = emptyList())
     val sort by store.profileSort.collectAsStateWithLifecycle(initialValue = ProfileSort.Custom)
     val order by store.profileOrder.collectAsStateWithLifecycle(initialValue = emptyList())
     val active by store.connectionProfile.collectAsStateWithLifecycle(initialValue = -1)

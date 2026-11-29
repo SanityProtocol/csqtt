@@ -91,10 +91,24 @@ internal class FirstFrame(context: Context) {
         prefs.edit().putString(THEME, themeMode).putBoolean(SERVER, hasServer).putString(LAYOUT, homeLayout.stored).apply()
     }
 
+    /**
+     * The height the profiles' card of «Главная» had when it was last drawn on a screen of this [shape] (its width, its
+     * density, the font's scale), in pixels; 0 when not known. The list layout stands in the middle of the screen by that
+     * height, and its first frames are drawn before the store has said which profiles there are.
+     */
+    fun homeListRoom(shape: String): Int = if (prefs.getString(LIST_SHAPE, null) == shape) prefs.getInt(LIST_ROOM, 0) else 0
+
+    fun keepHomeListRoom(shape: String, height: Int) {
+        if (homeListRoom(shape) == height) return
+        prefs.edit().putString(LIST_SHAPE, shape).putInt(LIST_ROOM, height).apply()
+    }
+
     private companion object {
         const val THEME = "theme_mode"
         const val SERVER = "has_server"
         const val LAYOUT = "home_layout"
+        const val LIST_SHAPE = "home_list_shape"
+        const val LIST_ROOM = "home_list_room"
     }
 }
 

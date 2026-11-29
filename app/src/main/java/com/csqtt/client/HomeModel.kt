@@ -30,6 +30,29 @@ internal enum class HomePick { Switch, Add }
 /** Which of the two the control is. A profile that is off the main screen counts: «Профили» lists it. */
 internal fun homePick(entries: List<ProfileEntry>): HomePick = if (entries.size >= 2) HomePick.Switch else HomePick.Add
 
+/**
+ * Where «Главная» as a list stands in the screen's height (the operator, 2026-11-29: «make the content centered
+ * vertically … If the list grows past the screen bottom - it's going to be displayed as it is now»; and, asked what the
+ * C does while a connect's lines come and go: «C stays put»). In pixels.
+ */
+internal object HomeRooms {
+    /**
+     * The room to leave above the content. [always] is the height of what is there at rest — the C, the status, the
+     * time, the line under it, the profiles' card — with the least rooms the layout keeps above the C and under the
+     * card; [comes], of what is there beyond that: the streams' line, the cards (below zero while a line of the rest
+     * is not drawn, which changes nothing). While [always] is shorter than the [viewport], what is left over is
+     * split so that the C stands as far from the screen's top as the card's end from its bottom: [lead] is half of
+     * what the least room above the C has over the least one under the card. What comes takes its room under the C and
+     * moves the C by nothing — until the screen has no room left under the card: then the C gives its own way up before
+     * anything goes off the screen's end. Content longer than the screen starts at the top, as it always did, and
+     * scrolls.
+     */
+    fun above(viewport: Int, always: Int, comes: Int, lead: Int): Int {
+        val free = viewport - always
+        return minOf(free / 2 - lead, free - comes).coerceAtLeast(0)
+    }
+}
+
 /** How the lists of profiles are ordered (the canvas, F-HomeSort): the user's own order unless they pick another. */
 internal enum class ProfileSort(val stored: String) {
     Custom("custom"),
