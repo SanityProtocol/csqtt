@@ -11,9 +11,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * P3-PLAN §1.7 (the operator, 2026-11-26): a hidden profile stays on the device and is in none of the lists; the open
- * one is never hidden; a hidden one is shown again when it is opened and when an import lands on it; a subscription's
- * refresh keeps the mark; a subscription's node has no delete among its actions.
+ * A profile is on the main screen or off it (the operator, 2026-11-29; the stored mark is the one «Скрыть» wrote on
+ * 2026-11-26, so what was hidden stays off the main screen): one that is off it stays on the device, is left out of
+ * «Главная» and listed in «Профили» after those that are on it; the connection is always on it; a profile comes back
+ * onto it when it is picked and when an import lands on it; a subscription's refresh keeps the mark; a subscription's
+ * node has no delete among its actions.
  */
 class ProfileHiddenTest {
     private val link = "csqtt://connect?v=2&host=198.51.100.77&peer=46000&password=pw&hashes=${"E".repeat(20)}"
@@ -32,12 +34,13 @@ class ProfileHiddenTest {
     private fun shown(prefs: androidx.datastore.preferences.core.Preferences, sort: ProfileSort = ProfileSort.Custom) =
         ProfileOrder.shown(SettingsStore.profileEntries(prefs), sort, emptyList()).map { it.index }
 
-    @Test fun aHiddenProfileIsOutOfEveryListAndStaysOnTheDevice() {
+    @Test fun aProfileOffTheMainScreenIsOutOfItsRowsAndStaysInProfiles() {
         val prefs = store()
         assertTrue(SettingsStore.setProfileHiddenKeys(prefs, 1, hidden = true))
         for (sort in ProfileSort.entries) assertEquals("$sort", setOf(0, 5, 6), shown(prefs, sort).toSet())
-        assertFalse(1 in ProfileOrder.homeRows(ProfileOrder.shown(SettingsStore.profileEntries(prefs), ProfileSort.Custom, emptyList()), 0).map { it.index })
-        // it is still a profile: its link is there, and the sheet lists it among the hidden ones
+        // «Профили» lists it, after those that are on the main screen
+        assertEquals(listOf(0, 5, 6, 1), ProfileOrder.listed(SettingsStore.profileEntries(prefs), ProfileSort.Custom, emptyList()).map { it.index })
+        // it is still a profile: its link is there
         assertEquals(link, prefs[stringPreferencesKey("csqtt_link_1")])
         assertEquals(listOf(1), SettingsStore.profileEntries(prefs).filter { it.hidden }.map { it.index })
         // classic's picker leaves it out too
@@ -58,14 +61,14 @@ class ProfileHiddenTest {
         assertEquals(46100, entries.getValue(0).port)
     }
 
-    @Test fun theOpenProfileIsNeverHidden() {
+    @Test fun theConnectionIsNeverOffTheMainScreen() {
         val prefs = store()
         assertFalse(SettingsStore.setProfileHiddenKeys(prefs, 0, hidden = true))
         assertNull(prefs[booleanPreferencesKey("profile_hidden")])
         assertEquals(listOf(0, 1, 5, 6), shown(prefs))
     }
 
-    @Test fun aHiddenProfileIsShownAgainWhenItIsOpenedAndWhenAnImportLandsOnIt() {
+    @Test fun aProfileComesOntoTheMainScreenWhenItIsPickedAndWhenAnImportLandsOnIt() {
         val prefs = store()
         SettingsStore.setProfileHiddenKeys(prefs, 1, hidden = true)
         SettingsStore.setProfileHiddenKeys(prefs, 5, hidden = true)
@@ -76,7 +79,7 @@ class ProfileHiddenTest {
         assertEquals(listOf(0, 1, 5, 6), shown(prefs))
     }
 
-    @Test fun aRefreshKeepsANodeHidden() {
+    @Test fun aRefreshKeepsANodeOffTheMainScreen() {
         val prefs = store()
         SettingsStore.setProfileHiddenKeys(prefs, 6, hidden = true)
         SettingsStore.writeSubscriptionNode(prefs, node(6, "ams-1", "ams1.example.net"), now = 2L)
@@ -84,13 +87,13 @@ class ProfileHiddenTest {
         assertEquals(listOf(0, 1, 5), shown(prefs))
     }
 
-    @Test fun whenTheOpenProfileIsDeletedAShownOneIsOpenedBeforeAHiddenOne() {
+    @Test fun whenTheConnectionIsDeletedARowOfTheMainScreenTakesItsPlaceBeforeOneThatIsOffIt() {
         val prefs = store()
         SettingsStore.setProfileHiddenKeys(prefs, 1, hidden = true)
         SettingsStore.deleteProfileKeys(prefs, 0)
         assertEquals(5, prefs[intPreferencesKey("active_profile")])
         assertEquals(true, prefs[booleanPreferencesKey("profile_hidden_1")])
-        // with only hidden ones left, the one that is opened is shown
+        // with none left on the main screen, the one that takes the connection's place comes onto it
         val only = store()
         listOf(1, 5, 6).forEach { SettingsStore.setProfileHiddenKeys(only, it, hidden = true) }
         SettingsStore.deleteProfileKeys(only, 0)
@@ -100,17 +103,26 @@ class ProfileHiddenTest {
 
     @Test fun aSubscriptionsNodeHasNoDeleteAmongItsActions() {
         val entries = SettingsStore.profileEntries(store()).associateBy { it.index }
+        // «Главная», whose rows have no eye: «Убрать с главной» is among the actions
         val own = ProfileMenu.items(entries.getValue(1))
         assertEquals(
-            listOf(ProfileAction.Rename, ProfileAction.Pin, ProfileAction.Hide, ProfileAction.OpenTunnel, ProfileAction.Delete), own,
+            listOf(ProfileAction.Rename, ProfileAction.Pin, ProfileAction.OffMain, ProfileAction.OpenTunnel, ProfileAction.Delete), own,
         )
         assertEquals(own - ProfileAction.Delete, ProfileMenu.items(entries.getValue(5)))
-        // a hidden one is shown first; pinning and opening wait until it is
-        assertEquals(listOf(ProfileAction.Show, ProfileAction.Rename, ProfileAction.Delete), ProfileMenu.items(entries.getValue(1).copy(hidden = true)))
-        assertEquals(listOf(ProfileAction.Show, ProfileAction.Rename), ProfileMenu.items(entries.getValue(5).copy(hidden = true)))
-        // the selected one cannot be hidden, so that is not offered
-        assertFalse(ProfileAction.Hide in ProfileMenu.items(entries.getValue(0), selected = true))
+        // the connection is always on the main screen, so that is not offered for it
+        assertFalse(ProfileAction.OffMain in ProfileMenu.items(entries.getValue(0), selected = true))
         // a pinned one is offered «Открепить»
         assertEquals(ProfileAction.Unpin, ProfileMenu.items(entries.getValue(1).copy(pinned = true))[1])
+    }
+
+    @Test fun inProfilesTheEyeTakesAProfileOffTheMainScreenAndNoActionDoes() {
+        val entries = SettingsStore.profileEntries(store()).associateBy { it.index }
+        val onMain = ProfileMenu.items(entries.getValue(1), eye = true)
+        assertEquals(listOf(ProfileAction.Rename, ProfileAction.Pin, ProfileAction.OpenTunnel, ProfileAction.Delete), onMain)
+        // a profile that is off the main screen is an ordinary row there: the same actions, no «Показать»
+        assertEquals(onMain, ProfileMenu.items(entries.getValue(1).copy(hidden = true), eye = true))
+        assertEquals(onMain - ProfileAction.Delete, ProfileMenu.items(entries.getValue(5).copy(hidden = true), eye = true))
+        // the list opened from «Туннель»: a tap is «Открыть в «Туннеле»»
+        assertEquals(listOf(ProfileAction.Rename, ProfileAction.Pin, ProfileAction.Delete), ProfileMenu.items(entries.getValue(1), look = true, eye = true))
     }
 }

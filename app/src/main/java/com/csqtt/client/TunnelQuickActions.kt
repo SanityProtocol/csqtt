@@ -97,7 +97,6 @@ internal suspend fun SettingsStore.runRead(): RunRead = RunRead(
         link = csqttLink.first(),
         ownHashes = vkHashes.first().split(Regex("[,\\s\\n]+")).map(String::trim).filter(String::isNotEmpty).distinct(),
         removedOwner = linkHashesRemoved.first(),
-        acceptServerHashes = acceptServerHashes.first(),
     ),
     settings = tunnelStartSettings(),
     hashMode = vkHashMode.first(),

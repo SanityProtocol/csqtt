@@ -178,7 +178,7 @@ class ReconnectTapTest {
         // every value another than its neighbours' and than the defaults, so a line fed from the wrong field shows
         val read = RunRead(
             profile = 3,
-            source = SourceRead(linkMode = true, link = "csqtt://x", acceptServerHashes = false),
+            source = SourceRead(linkMode = true, link = "csqtt://x"),
             settings = settings().copy(
                 vkAuthMode = CsqttConstants.VkAuth.MODE_AUTO_JS, captchaMode = "rjs", captchaSolveMethod = "manual",
                 fingerprint = "chrome", srtpMode = CsqttConstants.SrtpMode.DTLS,
@@ -196,7 +196,6 @@ class ReconnectTapTest {
         assertEquals("manual", uses.captchaSolve)
         assertEquals(CsqttConstants.SrtpMode.DTLS, uses.srtp)
         assertEquals("chrome", uses.fingerprint)
-        assertFalse(uses.acceptServerHashes)
         assertFalse("a run with no account says so", uses.hasAccount)
     }
 

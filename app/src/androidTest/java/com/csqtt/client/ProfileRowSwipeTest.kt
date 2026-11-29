@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.BeforeClass
@@ -45,6 +46,7 @@ class ProfileRowSwipeTest {
 
         private const val SLOT = 23
         private const val RENAME = "Переименовать"
+        private const val OFF_MAIN = "Убрать с главной"
     }
 
     @get:Rule
@@ -115,20 +117,21 @@ class ProfileRowSwipeTest {
         orderBefore = store.profileOrder.first()
         store.saveHomeLayout(HomeLayout.List)
         store.clearProfile(SLOT)
-        store.saveActiveProfile(SLOT)
+        store.pickConnection(SLOT)
         store.importLink(link("alpha"), target = SLOT, name = "Альфа")
         beta = store.importLink(link("beta"), target = null, name = "Бета")!!.first
-        // the two of them first, whatever other profiles the device holds: Home shows three rows
-        store.restoreProfileOrder(ProfileSort.Custom.stored to ProfileOrder.encode(listOf(SLOT, beta)))
+        // the two of them first, whatever other profiles the device holds
+        store.saveProfileMove(listOf(SLOT, beta))
     }
 
     @After
     fun restore() {
         compose.mainClock.autoAdvance = true
         runBlocking {
-            store.saveActiveProfile(0)
+            store.pickConnection(0)
             listOf(SLOT, beta).forEach { store.deleteProfile(it) }
-            store.restoreProfileOrder(sortBefore.stored to ProfileOrder.encode(orderBefore))
+            store.saveProfileMove(orderBefore)
+            store.saveProfileSort(sortBefore)
             store.saveHomeLayout(layoutBefore)
         }
     }
@@ -200,18 +203,47 @@ class ProfileRowSwipeTest {
     fun anOpenStripKeepsItsPlaceWhenTheRowsActionsChange() {
         ActivityScenario.launch(MainActivity::class.java).use {
             compose.waitUntil(10_000) { shown("Бета") }
-            // «Альфа» is the open profile: its row is not offered «Скрыть»
+            // «Альфа» is the connection, which is always on the main screen: its row is not offered «Убрать с главной»
             row("Альфа").performTouchInput { swipeLeft() }
             compose.waitForIdle()
-            assertTrue("the open profile's row offers «Скрыть»", actions("Скрыть").isEmpty())
+            assertTrue("the connection's row offers «Убрать с главной»", actions(OFF_MAIN).isEmpty())
             assertEquals("the open strip is not as wide as its way", way(SLOT, selected = true), stripShown("Альфа") ?: 0f, 0.5f)
-            // another profile is picked: «Альфа» is one of the others now, and its row gains «Скрыть» under the open strip
+            // another profile is picked: «Альфа» is one of the others now, and its row gains «Убрать с главной» under the open strip
             row("Бета").performClick()
-            compose.waitUntil(5_000) { runBlocking { store.activeProfile.first() } == beta && actions("Скрыть").isNotEmpty() }
+            compose.waitUntil(5_000) { runBlocking { store.connectionProfile.first() } == beta && actions(OFF_MAIN).isNotEmpty() }
             compose.waitForIdle()
             assertEquals("the strip is not in its place with the new action", way(SLOT), stripShown("Альфа") ?: 0f, 0.5f)
             val delete = actions("Удалить").last()
             assertEquals("the strip's last action is not at the row's end", rowRight("Альфа"), delete.positionInRoot.x + delete.size.width, 0.5f)
+        }
+    }
+
+    /**
+     * The operator, 2026-11-28: «when slided and clicked delete on an active connection, deletion is rejected (which is
+     * correct), but the slider slides back. I want it to stay after refusal». And an action that is taken shuts the
+     * strip, as before.
+     */
+    @Test
+    fun aRefusedActionLeavesTheStripOpenAndATakenOneShutsIt() {
+        ActivityScenario.launch(MainActivity::class.java).use {
+            compose.waitUntil(10_000) { shown("Бета") }
+            try {
+                ShellTestKit.tunnelOn(beta)
+                row().performTouchInput { swipeLeft() }
+                compose.waitForIdle()
+                assertEquals("the strip is not open", way(), stripShown() ?: 0f, 0.5f)
+                compose.onAllNodes(hasContentDescription("Удалить")).onLast().performClick()
+                compose.waitUntil(5_000) { shown("Отключите VPN, чтобы удалить профиль") }
+                compose.waitForIdle()
+                assertFalse("a refused delete asked its question", shown("Удалить профиль «Бета»?"))
+                assertEquals("the strip did not stay open after the refusal", way(), stripShown() ?: 0f, 0.5f)
+            } finally {
+                ShellTestKit.tunnelOff()
+            }
+            // with no tunnel on it the same tap is taken: the question opens, and the strip shuts
+            compose.onAllNodes(hasContentDescription("Удалить")).onLast().performClick()
+            compose.waitUntil(5_000) { shown("Удалить профиль «Бета»?") }
+            compose.waitUntil(5_000) { actions().isEmpty() }
         }
     }
 
@@ -221,18 +253,18 @@ class ProfileRowSwipeTest {
             compose.waitUntil(10_000) { shown("Бета") }
             row("Альфа").performTouchInput { swipeLeft() }
             compose.waitForIdle()
-            // a tap shuts the strip; a frame into its way another profile is picked, and the row gains «Скрыть» under it
+            // a tap shuts the strip; a frame into its way another profile is picked, and the row gains «Убрать с главной» under it
             compose.mainClock.autoAdvance = false
             row("Альфа").performTouchInput { click(centerLeft + Offset(40.dp.toPx(), 0f)) }
             compose.mainClock.advanceTimeByFrame()
-            runBlocking { store.saveActiveProfile(beta) }
+            runBlocking { store.pickConnection(beta) }
             var gainedOnTheWay = false
             for (frame in 1..60) {
                 // the store answers in real time, the frames come by the test's clock
                 Thread.sleep(25)
                 compose.mainClock.advanceTimeByFrame()
                 if (actions().isEmpty()) break
-                if (actions("Скрыть").isNotEmpty()) gainedOnTheWay = true
+                if (actions(OFF_MAIN).isNotEmpty()) gainedOnTheWay = true
             }
             compose.mainClock.autoAdvance = true
             compose.waitForIdle()

@@ -1,44 +1,36 @@
 package com.csqtt.client.ui.profiles
 
-import android.view.HapticFeedbackConstants
-import androidx.compose.animation.core.animateIntAsState
-import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.csqtt.client.FreshRows
 import com.csqtt.client.HomeLayout
 import com.csqtt.client.ProfileEntry
 import com.csqtt.client.ProfileKind
@@ -51,7 +43,6 @@ import com.csqtt.client.SubscriptionSync
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.noticeTime
 import com.csqtt.client.ui.components.Btn
-import com.csqtt.client.ui.components.Card
 import com.csqtt.client.ui.components.IconBtn
 import com.csqtt.client.ui.components.Sheet
 import com.csqtt.client.ui.components.TextBtn
@@ -63,26 +54,30 @@ import com.csqtt.client.ui.shell.LocalOwners
 import com.csqtt.client.ui.shell.LocalStore
 import com.csqtt.client.ui.shell.Routes
 import com.csqtt.client.ui.shell.Tab
-import kotlin.math.abs
-import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
- * «Профили» (the canvas, F-Profiles): every profile the user has — their own, each subscription's nodes under its
- * heading, the hidden ones folded at the end — to pick from, to put in order and to act on; and the way to add one.
+ * «Профили» (the canvas, F-Profiles, F-ProfilesLook): every profile the user has — their own, each subscription's nodes
+ * under its heading — to pick from, to put in order and to act on; and the way to add one. An eye at the left of every
+ * row says, and changes, whether the profile is on the main screen (the operator, 2026-11-29); inside each card those
+ * on it come first. [look]: the sheet was opened from «Туннель» — a tap on a row shows that profile there and picks
+ * nothing.
  */
 @Composable
 internal fun ProfilesSheet(close: () -> Unit, look: Boolean = false) {
     val store = LocalStore.current
     val nav = LocalNav.current
-    val entries by store.profileEntries.collectAsStateWithLifecycle(initialValue = emptyList())
+    // null until the store has answered: what the sheet opened with is not an addition
+    val loaded by store.profileEntries.collectAsStateWithLifecycle(initialValue = null)
+    val entries = loaded.orEmpty()
     val sort by store.profileSort.collectAsStateWithLifecycle(initialValue = ProfileSort.Custom)
     val order by store.profileOrder.collectAsStateWithLifecycle(initialValue = emptyList())
     // the tinted row is the connection, wherever the sheet was opened from
     val active by store.connectionProfile.collectAsStateWithLifecycle(initialValue = -1)
     val metas by store.subscriptionMeta.collectAsStateWithLifecycle(initialValue = emptyMap())
-    val shown = remember(entries, sort, order) { ProfileOrder.shown(entries, sort, order) }
+    val listed = remember(entries, sort, order) { ProfileOrder.listed(entries, sort, order) }
     val context = LocalContext.current.applicationContext
     val messages = LocalOwners.current.messages
     val layout by store.homeLayout.collectAsStateWithLifecycle(initialValue = SettingsStore.cachedHomeLayout ?: HomeLayout.One)
@@ -93,11 +88,13 @@ internal fun ProfilesSheet(close: () -> Unit, look: Boolean = false) {
         if (!look && layout == HomeLayout.One && nav.tab == Tab.Home) messages.show(context.getString(R.string.home_picked, picked.name))
         close()
     })
+    // «Добавить профиль» leaves this sheet open under it (the operator, 2026-11-28: «so that when I add something - I
+    // see what I added»): what was added while it stood is brought into sight and marked for a moment
+    val fresh = freshRows(loaded)
 
-    val own = shown.filter { it.kind != ProfileKind.Subscription }
-    // a subscription's nodes, the hidden ones among them: its heading counts both
+    val own = listed.filter { it.kind != ProfileKind.Subscription }
+    // a subscription's nodes: its heading counts them all
     val subscriptions = remember(entries) { entries.filter { it.kind == ProfileKind.Subscription }.groupBy { it.subscriptionUrl } }
-    val hidden = entries.filter { it.hidden }
     val sortControl: @Composable () -> Unit = { SortMenu(sort) { picked -> TunnelManager.scope.launch { store.saveProfileSort(picked) } } }
 
     Sheet(
@@ -108,23 +105,19 @@ internal fun ProfilesSheet(close: () -> Unit, look: Boolean = false) {
     ) {
         if (own.isNotEmpty()) {
             Heading(stringResource(R.string.profiles_mine), sortControl)
-            Group(own, shown, order, sort, active, acts) { profileSheetLine(it) }
+            ProfileGroup(own, listed, order, sort, active, acts, eye = true, fresh = fresh) { profileSheetLine(it) }
         }
         var first = own.isEmpty()
         for ((url, nodes) in subscriptions) {
             SubscriptionHeading(url, nodes, metas[url], if (first) sortControl else null)
             first = false
-            val rows = shown.filter { it.kind == ProfileKind.Subscription && it.subscriptionUrl == url }
-            if (rows.isNotEmpty()) Group(rows, shown, order, sort, active, acts) { profileSheetLine(it) }
+            val rows = listed.filter { it.kind == ProfileKind.Subscription && it.subscriptionUrl == url }
+            if (rows.isNotEmpty()) ProfileGroup(rows, listed, order, sort, active, acts, eye = true, fresh = fresh) { profileSheetLine(it) }
         }
-        if (hidden.isNotEmpty()) Hidden(hidden, acts)
         Btn(
-            stringResource(R.string.profiles_add),
-            {
-                // «Добавить профиль» takes this sheet's place, as on the board: one sheet at a time on the way in
-                nav.closeRoutes(Routes.PROFILES)
-                nav.open(Routes.addProfile())
-            },
+            // this sheet stays open under «Добавить профиль»: after a link, a QR code or a subscription the user is back
+            // here, with the new row in sight. «Вручную» and «Установить свой сервер» lead to a tab and close both
+            stringResource(R.string.profiles_add), { nav.open(Routes.addProfile()) },
             icon = Icons.plus, modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
         )
         // true where a tap picks (the operator, 2026-11-29: «it's still true - tapping on a connection does reconnect»)
@@ -137,9 +130,40 @@ internal fun ProfilesSheet(close: () -> Unit, look: Boolean = false) {
     }
 }
 
+/**
+ * The profiles that came while the sheet was open ([FreshRows]): marked for [FreshRows.MARK_MS], then no longer. [loaded]
+ * is null until the store has answered.
+ */
 @Composable
-private fun Heading(text: String, control: (@Composable () -> Unit)? = null, actions: (@Composable () -> Unit)? = null) {
-    Row(Modifier.fillMaxWidth().padding(start = 4.dp, top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+private fun freshRows(loaded: List<ProfileEntry>?): Set<Int> {
+    var known by remember { mutableStateOf<Set<Int>?>(null) }
+    var fresh by remember { mutableStateOf(emptySet<Int>()) }
+    val now = remember(loaded) { loaded?.mapTo(HashSet()) { it.index } }
+    LaunchedEffect(now) {
+        if (now == null) return@LaunchedEffect
+        val added = FreshRows.added(known, now)
+        known = now
+        if (added.isNotEmpty()) fresh = added
+    }
+    // its own effect: a change of the list while a mark stands must not leave the mark standing for ever
+    LaunchedEffect(fresh) {
+        if (fresh.isNotEmpty()) {
+            delay(FreshRows.MARK_MS)
+            fresh = emptySet()
+        }
+    }
+    return fresh
+}
+
+@Composable
+private fun Heading(
+    text: String,
+    control: (@Composable () -> Unit)? = null,
+    lead: (@Composable () -> Unit)? = null,
+    actions: (@Composable () -> Unit)? = null,
+) {
+    Row(Modifier.fillMaxWidth().padding(start = if (lead == null) 4.dp else 0.dp, top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        lead?.invoke()
         Text(text, style = Type.section, color = Csq.colors.muted, modifier = Modifier.semantics { heading() })
         control?.invoke()
         if (actions != null) {
@@ -148,150 +172,14 @@ private fun Heading(text: String, control: (@Composable () -> Unit)? = null, act
     }
 }
 
+/** The tag of a subscription's own eye: a device test finds it where it is drawn. */
+internal const val SUBSCRIPTION_EYE_TAG = "subscription-eye"
+
 /**
- * One card of rows that can be put in order: a long press lifts a row, and it is dropped among the rows of its own card
- * (the canvas, F-ProfilesReorder). A move makes the order the user's own, and says so with the way back.
+ * A subscription's heading: its own eye, its name, when it was last refreshed and how often, its nodes; «Обновить» and
+ * its settings. The eye (the operator, 2026-11-29: «All + an eye on it») is open while any of its nodes is on the main
+ * screen: one tap takes them all off it — but for the connection, which stays — and with none on it, puts them all on.
  */
-@Composable
-private fun Group(
-    rows: List<ProfileEntry>,
-    shown: List<ProfileEntry>,
-    order: List<Int>,
-    sort: ProfileSort,
-    active: Int,
-    acts: ProfileActs,
-    line: @Composable (ProfileEntry) -> String,
-) {
-    val store = LocalStore.current
-    val context = LocalContext.current.applicationContext
-    val messages = LocalOwners.current.messages
-    val view = LocalView.current
-    val colors = Csq.colors
-    val moveUp = stringResource(R.string.profile_move_up)
-    val moveDown = stringResource(R.string.profile_move_down)
-
-    // the rows as a drop left them, until the store answers — with its rows, or with its order and sort when the rows
-    // it shows did not change: no jump back in between, and nothing left drawn that the store does not hold
-    val stored = rows.map { it.index }
-    var dropped by remember { mutableStateOf<List<Int>?>(null) }
-    LaunchedEffect(stored, order, sort) { dropped = null }
-    val drawn = dropped?.mapNotNull { index -> rows.firstOrNull { it.index == index } }?.takeIf { it.size == rows.size } ?: rows
-
-    var lifted by remember { mutableStateOf<Int?>(null) }
-    var dragged by remember { mutableFloatStateOf(0f) }
-    val heights = remember { mutableStateMapOf<Int, Int>() }
-    // a gesture outlives the composition it began in: what it reads is read through state, as it is now
-    val group by rememberUpdatedState(drawn.map { it.index })
-    val pinned by rememberUpdatedState(drawn.filter { it.pinned }.mapTo(HashSet()) { it.index })
-    val shownNow by rememberUpdatedState(shown)
-    val orderNow by rememberUpdatedState(order)
-    // a long press that lifts a row and is let go in place ends as the row's own tap: it picks nothing while a row is
-    // lifted (read at the tap, which comes before the gesture's end)
-    val guarded = ProfileActs(pick = { if (lifted == null) acts.pick(it) }, run = acts.run, look = acts.look)
-
-    /** Where the lifted row would land: past each neighbour whose middle it has crossed; -1 with none lifted. */
-    fun landing(): Int {
-        val from = group.indexOf(lifted)
-        if (from < 0) return -1
-        var to = from
-        var passed = 0f
-        val step = if (dragged > 0) 1 else -1
-        var next = from + step
-        // pinned rows stay first whatever the order: a row is not moved past a neighbour whose pin differs from its own
-        while (next in group.indices && (group[next] in pinned) == (lifted in pinned)) {
-            val height = heights[group[next]] ?: break
-            if (abs(dragged) <= passed + height / 2f) break
-            passed += height
-            to = next
-            next += step
-        }
-        return to
-    }
-
-    fun move(profile: Int, to: Int) {
-        val at = group.indexOf(profile)
-        if (at < 0 || to == at || to !in group.indices || (group[to] in pinned) != (profile in pinned)) return
-        val next = ProfileOrder.movedInGroup(shownNow, orderNow, group, profile, to) ?: return
-        dropped = group.toMutableList().apply { remove(profile); add(to, profile) }
-        // on the app's scope: the order is stored even if the sheet goes the same moment
-        TunnelManager.scope.launch(Dispatchers.Main) {
-            val before = store.saveProfileMove(next)
-            messages.show(context.getString(R.string.profiles_order_own), context.getString(R.string.action_undo)) {
-                TunnelManager.scope.launch { store.restoreProfileOrder(before) }
-            }
-        }
-    }
-
-    // the rows are drawn again when the landing place changes, not at every pixel of the drag
-    val from = group.indexOf(lifted)
-    val to by remember { derivedStateOf { landing() } }
-    Card(flush = true) {
-        drawn.forEachIndexed { position, entry ->
-            key(entry.index) {
-                val isLifted = entry.index == lifted
-                val room = lifted?.let { heights[it] } ?: 0
-                // the rows between where the lifted one was and where it would land make room for it
-                val shift by animateIntAsState(
-                    when {
-                        from < 0 || isLifted -> 0
-                        position in (from + 1)..to -> -room
-                        position in to until from -> room
-                        else -> 0
-                    },
-                    label = "shift",
-                )
-                ProfileRow(
-                    entry = entry,
-                    line = line(entry),
-                    selected = entry.index == active,
-                    divided = position > 0,
-                    acts = guarded,
-                    menu = true,
-                    swipe = lifted == null,
-                    // offered where the move does something: a neighbour of the same pin
-                    more = listOfNotNull(
-                        if (drawn.getOrNull(position - 1)?.pinned == entry.pinned) CustomAccessibilityAction(moveUp) { move(entry.index, position - 1); true } else null,
-                        if (drawn.getOrNull(position + 1)?.pinned == entry.pinned) CustomAccessibilityAction(moveDown) { move(entry.index, position + 1); true } else null,
-                    ),
-                    modifier = Modifier
-                        .onSizeChanged { heights[entry.index] = it.height }
-                        .zIndex(if (isLifted) 1f else 0f)
-                        // the neighbours make room only while a row is lifted: at the drop the rows are in their new
-                        // places already, and a shift still running out would throw them a row too far
-                        .offset {
-                            val up = lifted
-                            IntOffset(0, if (up == entry.index) dragged.roundToInt() else if (up != null) shift else 0)
-                        }
-                        .then(if (isLifted) Modifier.shadow(8.dp).background(colors.raised) else Modifier)
-                        .pointerInput(entry.index) {
-                            detectDragGesturesAfterLongPress(
-                                onDragStart = {
-                                    dragged = 0f
-                                    lifted = entry.index
-                                    view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                                },
-                                onDragEnd = {
-                                    val target = landing()
-                                    lifted = null
-                                    move(entry.index, target)
-                                },
-                                onDragCancel = { lifted = null },
-                            ) { change, amount ->
-                                change.consume()
-                                // not past the ends of its own card
-                                val at = group.indexOf(entry.index)
-                                val above = group.take(at).sumOf { heights[it] ?: 0 }
-                                val below = group.drop(at + 1).sumOf { heights[it] ?: 0 }
-                                dragged = (dragged + amount.y).coerceIn(-above.toFloat(), below.toFloat())
-                            }
-                        },
-                )
-            }
-        }
-    }
-}
-
-/** A subscription's heading: its name, when it was last refreshed and how often, its nodes; «Обновить» and its settings. */
 @Composable
 private fun SubscriptionHeading(url: String, nodes: List<ProfileEntry>, meta: SubscriptionMeta?, sortControl: (@Composable () -> Unit)?) {
     val store = LocalStore.current
@@ -300,11 +188,30 @@ private fun SubscriptionHeading(url: String, nodes: List<ProfileEntry>, meta: Su
     val colors = Csq.colors
     val title = meta?.title?.takeIf { it.isNotBlank() } ?: nodes.firstOrNull()?.subscriptionTitle.orEmpty()
     var refreshing by remember(url) { mutableStateOf(false) }
+    val onMain = nodes.any { !it.hidden }
+    val eyeLabel = stringResource(R.string.sub_on_main)
 
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Heading(
             if (title.isEmpty()) stringResource(R.string.profile_subscription) else stringResource(R.string.profile_subscription_named, title),
             sortControl,
+            lead = {
+                Box(
+                    Modifier.size(48.dp).clip(CircleShape)
+                        .toggleable(value = onMain, role = Role.Switch) {
+                            // on the app's scope: stored whatever becomes of the sheet
+                            TunnelManager.scope.launch { store.setSubscriptionOnMain(url, onMain = !onMain) }
+                        }
+                        .testTag(SUBSCRIPTION_EYE_TAG)
+                        .semantics { contentDescription = eyeLabel },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        if (onMain) Icons.eye else Icons.eyeOff, contentDescription = null, modifier = Modifier.size(18.dp),
+                        tint = if (onMain) colors.text else colors.faint.copy(alpha = 0.6f),
+                    )
+                }
+            },
         ) {
             IconBtn(
                 if (refreshing) Icons.loader else Icons.refresh,
@@ -325,12 +232,10 @@ private fun SubscriptionHeading(url: String, nodes: List<ProfileEntry>, meta: Su
             )
             IconBtn(Icons.pencil, stringResource(R.string.sub_settings), { nav.open(Routes.subEdit(url)) }, small = true, tint = colors.muted)
         }
-        val hiddenCount = nodes.count { it.hidden }
         val parts = listOfNotNull(
             subscriptionUpdatedLine(meta),
             subscriptionIntervalLabel(meta?.autoUpdateMinutes ?: 0, inLine = true),
             stringResource(R.string.sub_nodes_count, nodes.size),
-            if (hiddenCount > 0) stringResource(R.string.profiles_hidden_count, hiddenCount) else null,
         )
         Text(parts.joinToString(" · "), style = Type.sub, color = colors.muted, modifier = Modifier.padding(horizontal = 4.dp))
         // the last refresh failed: said here, with the way out when it is the certificate that changed
@@ -341,34 +246,6 @@ private fun SubscriptionHeading(url: String, nodes: List<ProfileEntry>, meta: Su
             )
             // under the line, not beside it: on a narrow screen with a large font the two do not fit side by side
             if (meta.refused != null) TextBtn(stringResource(R.string.sub_cert_review), { nav.open(Routes.subCert(url)) })
-        }
-    }
-}
-
-/** The hidden profiles, folded: «Скрытые · N». A hidden one is picked, renamed, shown again; it has no place in the order. */
-@Composable
-private fun Hidden(hidden: List<ProfileEntry>, acts: ProfileActs) {
-    var open by rememberSaveable { mutableStateOf(false) }
-    Heading(
-        stringResource(R.string.profiles_hidden_group, hidden.size),
-        control = {
-            IconBtn(
-                if (open) Icons.chevronUp else Icons.chevronDown,
-                stringResource(if (open) R.string.profiles_hidden_fold else R.string.profiles_hidden_unfold),
-                { open = !open }, small = true, tint = Csq.colors.muted,
-            )
-        },
-    )
-    if (open) {
-        Card(flush = true) {
-            hidden.forEachIndexed { position, entry ->
-                key(entry.index) {
-                    ProfileRow(
-                        entry = entry, line = profileSheetLine(entry, withSubscription = true), selected = false,
-                        divided = position > 0, acts = acts, menu = true, dimmed = true,
-                    )
-                }
-            }
         }
     }
 }

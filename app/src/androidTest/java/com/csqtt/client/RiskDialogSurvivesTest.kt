@@ -52,13 +52,13 @@ class RiskDialogSurvivesTest {
         autoVkBefore = store.autoJsRiskAcknowledged.first()
         store.saveAutoJsRiskAcknowledged(false)
         store.clearProfile(SLOT)
-        store.saveActiveProfile(SLOT)
+        store.pickConnection(SLOT)
         store.saveCsqttLinkMode(false)
     }
 
     @After
     fun restore() = runBlocking {
-        store.saveActiveProfile(0)
+        store.pickConnection(0)
         store.deleteProfile(SLOT)
         store.saveAutoJsRiskAcknowledged(autoVkBefore)
     }

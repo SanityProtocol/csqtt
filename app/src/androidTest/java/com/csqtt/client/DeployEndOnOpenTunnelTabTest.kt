@@ -48,7 +48,7 @@ class DeployEndOnOpenTunnelTabTest {
         val host = "203.0.113.44"
         val vps = runBlocking {
             store.clearProfile(slot)
-            store.saveActiveProfile(slot)
+            store.pickConnection(slot)
             store.saveCsqttLinkMode(true)
             store.activeVpsForDeploy()!!
         }

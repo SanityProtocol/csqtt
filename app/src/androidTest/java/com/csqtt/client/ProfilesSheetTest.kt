@@ -9,6 +9,8 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteraction
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasSetTextAction
@@ -17,6 +19,7 @@ import androidx.compose.ui.test.isRoot
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeLeft
@@ -25,6 +28,9 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import androidx.compose.ui.test.hasTestTag
+import com.csqtt.client.ui.profiles.eyeTag
+import com.csqtt.client.ui.profiles.freshTag
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -37,10 +43,12 @@ import org.junit.runner.RunWith
 
 /**
  * The profiles' rows on a device (the canvas, F-Profiles, F-ProfileActions, F-HomeSwipe), which «Главная» and the sheet
- * share: a tap picks and the sheet closes once the pick is stored (M-97); the menu hides with the way back; the swipe
- * shows the same actions in the row; a rename and its revert; TalkBack's move makes the order the user's own; the
- * selected profile is not offered «Скрыть»; a hidden one that is picked is shown again; a long press let go in place
- * picks nothing, and one that is dragged moves the row; a delete asks first.
+ * share: a tap picks and the sheet closes once the pick is stored (M-97); the eye at a row's left takes the profile off
+ * the main screen and puts it back, the connection's eye refuses and says why, and a profile that is picked comes onto
+ * the main screen (the operator, 2026-11-29); the swipe shows the row's actions in the row; a rename and its revert;
+ * TalkBack's move makes the order the user's own; a long press let go in place picks nothing, and one that is dragged
+ * moves the row and says nothing; «Добавить профиль» leaves the sheet open under it; a delete asks first, and its
+ * message has «Вернуть»; a profile that came while the sheet stood is brought into sight and marked for a moment.
  */
 @RunWith(AndroidJUnit4::class)
 class ProfilesSheetTest {
@@ -73,6 +81,9 @@ class ProfilesSheetTest {
     /** The node on top: with the sheet open, «Главная»'s own rows are still drawn under it. */
     private fun last(text: String): SemanticsNodeInteraction = compose.onAllNodes(hasText(text, substring = true)).onLast()
     private fun menuOf(name: String): SemanticsNodeInteraction = compose.onAllNodes(hasContentDescription("Действия: $name")).onLast()
+
+    /** The eye of [profile]'s row in the sheet. */
+    private fun eye(profile: Int): SemanticsNodeInteraction = compose.onAllNodes(hasTestTag(eyeTag(profile))).onLast()
 
     /** A profile's row in the sheet: what can be tapped, not a message that names the profile. */
     private fun row(name: String): SemanticsNodeInteraction =
@@ -113,7 +124,8 @@ class ProfilesSheetTest {
 
     private fun openSheet() {
         compose.waitUntil(10_000) { shown(ALL) }
-        last(ALL).performClick()
+        // under every row that is on the main screen: with many of them, below the screen's end
+        last(ALL).performScrollTo().performClick()
         compose.waitUntil(5_000) { shown(SHEET) }
     }
 
@@ -128,7 +140,7 @@ class ProfilesSheetTest {
             messages.current.value?.let { messages.dismiss(it.id) }
         }
         store.clearProfile(SLOT)
-        store.saveActiveProfile(SLOT)
+        store.pickConnection(SLOT)
         store.importLink(link("alpha"), target = SLOT, name = "Альфа")
         beta = store.importLink(link("beta"), target = null, name = "Бета")!!.first
         gamma = store.importLink(link("gamma"), target = null, name = "Гамма")!!.first
@@ -136,9 +148,10 @@ class ProfilesSheetTest {
 
     @After
     fun restore() = runBlocking {
-        store.saveActiveProfile(0)
+        store.pickConnection(0)
         listOf(SLOT, beta, gamma).forEach { store.deleteProfile(it) }
-        store.restoreProfileOrder(sortBefore.stored to ProfileOrder.encode(orderBefore))
+        store.saveProfileMove(orderBefore)
+        store.saveProfileSort(sortBefore)
         store.saveHomeLayout(layoutBefore)
     }
 
@@ -149,40 +162,52 @@ class ProfilesSheetTest {
             openSheet()
             row("Бета").performClick()
             compose.waitUntil(5_000) { !shown(SHEET) }
-            assertEquals(beta, runBlocking { store.activeProfile.first() })
+            assertEquals(beta, runBlocking { store.connectionProfile.first() })
             // in the list the tinted row says which one is picked: no message names it
             assertFalse(shown("Подключение: Бета"))
 
-            // the menu hides a profile, and the message in the sheet is the way back
+            // the eye at a row's left: one tap takes «Гамма» off the main screen, and says nothing; a second puts it back
             openSheet()
-            menuOf("Гамма").performClick()
-            last("Скрыть").performClick()
+            eye(gamma).performClick()
             compose.waitUntil(5_000) { entry(gamma).hidden }
-            compose.waitUntil(5_000) { shown("Профиль «Гамма» скрыт") && shown("Скрытые · 1") }
-            last("Отменить").performClick()
+            compose.waitForIdle()
+            assertFalse("a tap on the eye raised a message", shown("Вернуть") || shown("Отменить"))
+            assertFalse("the group «Скрытые» is back", shown("Скрытые"))
+            assertTrue("a profile off the main screen left «Профили»", shown("Гамма"))
+            eye(gamma).performClick()
             compose.waitUntil(5_000) { !entry(gamma).hidden }
 
-            // a hidden profile that is picked is shown again: hidden once more, found under «Скрытые», tapped
-            menuOf("Гамма").performClick()
-            last("Скрыть").performClick()
+            // a profile that is off the main screen and is picked comes onto it: the connection is always there
+            eye(gamma).performClick()
             compose.waitUntil(5_000) { entry(gamma).hidden }
-            compose.onAllNodes(hasContentDescription("Показать скрытые")).onLast().performClick()
-            compose.waitUntil(5_000) { compose.onAllNodes(hasContentDescription("Свернуть скрытые")).fetchSemanticsNodes().isNotEmpty() }
             row("Гамма").performClick()
             compose.waitUntil(5_000) { !shown(SHEET) }
-            compose.waitUntil(5_000) { runBlocking { store.activeProfile.first() } == gamma && !entry(gamma).hidden }
+            compose.waitUntil(5_000) { runBlocking { store.connectionProfile.first() } == gamma && !entry(gamma).hidden }
             openSheet()
             row("Бета").performClick()
-            compose.waitUntil(5_000) { !shown(SHEET) && runBlocking { store.activeProfile.first() } == beta }
+            compose.waitUntil(5_000) { !shown(SHEET) && runBlocking { store.connectionProfile.first() } == beta }
             openSheet()
 
-            // the selected profile is never hidden: it is not offered
-            menuOf("Бета").performClick()
+            // the connection's eye does not turn off, and a tap says why
+            eye(beta).performClick()
+            compose.waitUntil(5_000) { shown("Подключение всегда на главной") }
+            assertFalse(entry(beta).hidden)
+            // nothing in a row's menu takes it off the main screen here: the eye does that
+            menuOf("Гамма").performClick()
             compose.waitUntil(5_000) { shown("Закрепить") }
+            assertFalse(shown("Убрать с главной"))
             assertFalse(shown("Скрыть"))
             // the menu is a window of the sheet's: Back goes to it through the system, as a finger's would
             ShellTestKit.shell("input keyevent 4")
             compose.waitUntil(5_000) { !shown("Закрепить") }
+
+            // «Добавить профиль» leaves this sheet open under it (the operator, 2026-11-28: «it should stay open, so that
+            // when I add something - I see what I added»): Back from it is back here
+            last("Добавить профиль").performClick()
+            compose.waitUntil(5_000) { shown("QR-код") }
+            ShellTestKit.shell("input keyevent 4")
+            compose.waitUntil(5_000) { !shown("QR-код") }
+            assertTrue("«Профили» closed when «Добавить профиль» was opened", shown(SHEET))
 
             // a swipe left shows the same actions in the row: rename
             row("Гамма").performTouchInput { swipeLeft() }
@@ -222,7 +247,7 @@ class ProfilesSheetTest {
             compose.waitForIdle()
             Thread.sleep(500)
             assertTrue("a long press picked the row", shown(SHEET))
-            assertEquals(beta, runBlocking { store.activeProfile.first() })
+            assertEquals(beta, runBlocking { store.connectionProfile.first() })
 
             // a long press lifts a row, and it is dropped where it is let go: «Бета» one place up, over «Гамма» again
             row("Бета").performTouchInput {
@@ -236,13 +261,22 @@ class ProfilesSheetTest {
                 val order = runBlocking { store.profileOrder.first() }
                 order.indexOf(beta) in 0 until order.indexOf(gamma)
             }
+            // a move says nothing (the operator, 2026-11-28: «I don't think this is useful»)
+            compose.waitForIdle()
+            assertFalse("a move raised a message", shown("Порядок") || shown("Вернуть") || shown("Отменить"))
 
-            // a delete asks first
+            // a delete asks first, and its message has «Вернуть»: the profile comes back whole, where it stood
+            val orderWithIt = runBlocking { store.profileOrder.first() }
             menuOf("Альфа").performClick()
             last("Удалить").performClick()
             compose.waitUntil(5_000) { shown("Удалить профиль «Альфа»?") }
             last("Удалить").performClick()
             compose.waitUntil(5_000) { entries().none { it.index == SLOT } }
+            compose.waitUntil(5_000) { shown("Профиль «Альфа» удалён") && shown("Вернуть") }
+            last("Вернуть").performClick()
+            compose.waitUntil(5_000) { entries().any { it.index == SLOT && it.name == "Альфа" } }
+            assertEquals(orderWithIt, runBlocking { store.profileOrder.first() })
+            assertEquals(link("alpha"), entry(SLOT).link)
         }
     }
 
@@ -251,6 +285,39 @@ class ProfilesSheetTest {
      * another connection — the switch with two or more, which opens the sheet, and «+» with one, which opens «Добавить
      * профиль». A pick made for this layout is named by a short message: the card never names its connection.
      */
+    /**
+     * The operator, 2026-11-28: «so that when I add something - I see what I added». The sheet stays open under
+     * «Добавить профиль», so what was added arrives while it stands: its row is brought into sight — here it is the
+     * last of a list longer than the sheet — and is marked, and the mark goes by itself.
+     */
+    @Test
+    fun aProfileThatCameWhileTheSheetStoodIsBroughtIntoSightAndMarked() {
+        fun marked(profile: Int) = compose.onAllNodes(hasTestTag(freshTag(profile))).fetchSemanticsNodes().isNotEmpty()
+        val fillers = runBlocking { (1..12).map { store.importLink(link("spare$it"), target = null, name = "Запас $it")!!.first } }
+        var delta = -1
+        try {
+            // the user's own order names every row, so a new one stands after them all
+            runBlocking { store.saveProfileMove(listOf(SLOT, beta, gamma) + fillers) }
+            ActivityScenario.launch(MainActivity::class.java).use {
+                openSheet()
+                // the list's end is below the sheet's fold: a row added there is out of sight unless it is brought in
+                row("Запас 12").assertIsNotDisplayed()
+                assertFalse("what the sheet opened with is not marked", (listOf(SLOT, beta, gamma) + fillers).any(::marked))
+
+                delta = runBlocking { store.importLink(link("delta"), target = null, name = "Дельта")!!.first }
+                compose.waitUntil(5_000) { marked(delta) }
+                compose.waitForIdle()
+                row("Дельта").assertIsDisplayed()
+                assertFalse("only the new row is marked", (listOf(SLOT, beta, gamma) + fillers).any(::marked))
+                // the mark goes by itself, and the row stays where it was brought
+                compose.waitUntil(10_000) { !marked(delta) }
+                row("Дельта").assertIsDisplayed()
+            }
+        } finally {
+            runBlocking { (fillers + delta).filter { it >= 0 }.forEach { store.deleteProfile(it) } }
+        }
+    }
+
     @Test
     fun theCornerControlOfOneConnectionOpensTheSheetAndAPickIsNamed() {
         runBlocking { store.saveHomeLayout(HomeLayout.One) }

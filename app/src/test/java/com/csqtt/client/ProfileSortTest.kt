@@ -58,11 +58,11 @@ class ProfileSortTest {
     }
 
     @Test
-    fun aHiddenProfileIsInNoneOfThem() {
-        val hidden = listOf(hel, dom.copy(hidden = true, pinned = true), msk, ams)
+    fun aProfileOffTheMainScreenIsInNoneOfThem() {
+        val offMain = listOf(hel, dom.copy(hidden = true, pinned = true), msk, ams)
         for (sort in ProfileSort.entries) {
-            assertFalse("$sort", 1 in order(sort, hidden, custom = listOf(1, 0, 2, 3)))
-            assertEquals("$sort", 3, order(sort, hidden).size)
+            assertFalse("$sort", 1 in order(sort, offMain, custom = listOf(1, 0, 2, 3)))
+            assertEquals("$sort", 3, order(sort, offMain).size)
         }
     }
 

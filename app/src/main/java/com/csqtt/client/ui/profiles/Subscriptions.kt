@@ -426,8 +426,10 @@ internal fun SubDeleteDialog(key: String, close: () -> Unit) {
                         if (tunnelOn(subscription)) {
                             messages.show(context.getString(R.string.sub_delete_running))
                         } else {
-                            store.clearSubscription(subscription.url)
-                            messages.show(context.getString(R.string.sub_deleted, name))
+                            val removed = store.clearSubscription(subscription.url)
+                            messages.show(context.getString(R.string.sub_deleted, name), context.getString(R.string.action_restore)) {
+                                restoreRemoved(context, store, messages, removed)
+                            }
                         }
                     }
                     nav.closeRoutes(Routes.SUB_EDIT)

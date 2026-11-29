@@ -20,7 +20,7 @@ class ImportLeavesSubscriptionTest {
     fun importedLinkDetachesTheSlotFromItsSubscription() = runBlocking {
         val store = SettingsStore(InstrumentationRegistry.getInstrumentation().targetContext)
         val slot = 7
-        store.saveActiveProfile(slot)
+        store.pickConnection(slot)
         store.applySubscriptionImport(
             listOf(
                 SubscriptionProfileWrite(

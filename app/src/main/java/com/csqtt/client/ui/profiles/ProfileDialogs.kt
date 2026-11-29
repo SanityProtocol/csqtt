@@ -1,5 +1,9 @@
 package com.csqtt.client.ui.profiles
 
+import android.content.Context
+import com.csqtt.client.Messages
+import com.csqtt.client.Removed
+import com.csqtt.client.SettingsStore
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -86,7 +90,8 @@ internal fun ProfileRenameDialog(profile: Int?, close: () -> Unit) {
 }
 
 /**
- * «Удалить профиль?» (the canvas, F-ProfileDelete; I11: a local delete is confirmed by a dialog, never by typed text).
+ * «Удалить профиль?» (the canvas, F-ProfileDelete, F-ProfileDeleted; I11: a local delete is confirmed by a dialog, never
+ * by typed text). The question stays, and the message after it has «Вернуть» (the operator, 2026-11-29).
  * Until «Сервер» lists the server records (B4a), the record only this profile links goes with it, and the dialog says so.
  */
 @Composable
@@ -109,8 +114,11 @@ internal fun ProfileDeleteDialog(profile: Int?, close: () -> Unit) {
                         if (TunnelManager.connectionState.value.powerIsOn && TunnelManager.runTargetProfile() == entry.index) {
                             messages.show(context.getString(R.string.profile_delete_running))
                         } else {
-                            store.deleteProfile(entry.index)
-                            messages.show(context.getString(R.string.profile_deleted, entry.name))
+                            // what went is kept while the message stands: «Вернуть» writes the profile back whole
+                            val removed = store.deleteProfile(entry.index)
+                            messages.show(context.getString(R.string.profile_deleted, entry.name), context.getString(R.string.action_restore)) {
+                                restoreRemoved(context, store, messages, removed)
+                            }
                         }
                     }
                     close()
@@ -123,5 +131,16 @@ internal fun ProfileDeleteDialog(profile: Int?, close: () -> Unit) {
         if (takesServerRecord) {
             Text(stringResource(R.string.profile_delete_server_record), style = Type.fact, color = Csq.colors.muted, modifier = Modifier.padding(top = 2.dp))
         }
+    }
+}
+
+/**
+ * «Вернуть» on the message of a deletion — a profile's, a subscription's, a VK account's (the operator, 2026-11-29):
+ * what went is written back whole, where the store still stands as the deletion left it; else it says that it could
+ * not. On the app's scope: asked for, it is done whatever becomes of the screen.
+ */
+internal fun restoreRemoved(context: Context, store: SettingsStore, messages: Messages, removed: Removed) {
+    TunnelManager.scope.launch(Dispatchers.Main) {
+        if (!store.restoreRemoved(removed)) messages.show(context.getString(R.string.restore_failed))
     }
 }

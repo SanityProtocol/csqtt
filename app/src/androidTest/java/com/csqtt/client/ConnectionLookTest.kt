@@ -1,0 +1,206 @@
+package com.csqtt.client
+
+import android.content.Intent
+import androidx.compose.ui.test.SemanticsNodeInteraction
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isSelected
+import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
+import androidx.compose.ui.test.onLast
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.BeforeClass
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/**
+ * Card p3-list-notes (the operator, 2026-11-29: «when changing connection in tunnel - don't reconnect me, I am selecting
+ * a new one in tunnel screen to configure or check config», «Still A — looking never chooses»): a profile opened on
+ * «Туннель» is looked at. The connection — the row «Главная» tints, what a start connects, what a running tunnel is on —
+ * changes only by a pick; «Выбрать» in the tab's top row is one. And the tab shows the connection again when the profile
+ * it showed is deleted, and at a fresh start of the app.
+ */
+@RunWith(AndroidJUnit4::class)
+class ConnectionLookTest {
+    companion object {
+        @JvmStatic
+        @BeforeClass
+        fun noSystemPromptsOverTheApp() = ShellTestKit.noSystemPromptsOverTheApp()
+
+        private const val SLOT = 9
+        private const val SHEET = "Мои профили"
+        private const val LOOK = "Подключение не изменится"
+        private const val CONNECTION = "Подключение: Альфа"
+    }
+
+    @get:Rule
+    val compose = createEmptyComposeRule()
+
+    private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
+    private val store by lazy { SettingsStore(context) }
+    private lateinit var layoutBefore: HomeLayout
+    private var beta = -1
+    private val sent = mutableListOf<Intent>()
+    private val sendBefore = reconnectSend
+
+    private fun link(host: String) = "csqtt://connect?v=2&host=$host.example.net&peer=46000&password=pw&hashes=${"E".repeat(20)}"
+    private fun shown(text: String): Boolean = compose.onAllNodes(hasText(text, substring = true)).fetchSemanticsNodes().isNotEmpty()
+    private fun last(text: String): SemanticsNodeInteraction = compose.onAllNodes(hasText(text, substring = true)).onLast()
+    private fun connection() = runBlocking { store.connectionProfile.first() }
+    private fun onScreen() = runBlocking { store.activeProfile.first() }
+
+    /** What can be tapped under [name], on top: a row of a list, or «Туннель»'s own top row. */
+    private fun row(name: String): SemanticsNodeInteraction = compose.onAllNodes(hasText(name, substring = true) and hasClickAction()).onLast()
+    private fun tinted(name: String): Boolean = compose.onAllNodes(isSelected() and hasText(name, substring = true)).fetchSemanticsNodes().isNotEmpty()
+
+    /** The profile a start would be built for: by the tile and the widget (the builder's own store), and by «Главная». */
+    private fun startsFor(): List<Int> = runBlocking {
+        listOf(buildTunnelStartIntent(context), buildTunnelStartIntent(context, connectionStore(context)))
+            .map { it!!.getIntExtra(CsqttConstants.General.EXTRA_RUN_PROFILE, -1) }
+    }
+
+    private fun openTunnelTab() {
+        compose.waitUntil(10_000) { shown("Главная") }
+        compose.onNodeWithText("Туннель").performClick()
+        compose.waitUntil(5_000) { shown("Дополнительно") }
+    }
+
+    /** Opens «Профили» from «Туннель»'s top row, which shows [name], and taps [pick] there. */
+    private fun lookAt(name: String, pick: String) {
+        row(name).performClick()
+        compose.waitUntil(5_000) { shown(SHEET) && shown(LOOK) }
+        row(pick).performClick()
+        compose.waitUntil(5_000) { !shown(SHEET) }
+    }
+
+    @Before
+    fun profiles() = runBlocking {
+        layoutBefore = store.homeLayout.first()
+        store.saveHomeLayout(HomeLayout.List)
+        (context.applicationContext as CsqttApplication).owners.messages.let { messages ->
+            messages.current.value?.let { messages.dismiss(it.id) }
+        }
+        store.clearProfile(SLOT)
+        store.pickConnection(SLOT)
+        store.importLink(link("alpha"), target = SLOT, name = "Альфа")
+        beta = store.importLink(link("beta"), target = null, name = "Бета")!!.first
+        // there is no tunnel to reconnect: what a pick sends to the service is recorded
+        reconnectSend = { _, intent -> sent += intent }
+    }
+
+    @After
+    fun restore(): Unit = runBlocking {
+        reconnectSend = sendBefore
+        ShellTestKit.tunnelOff()
+        store.pickConnection(0)
+        listOf(SLOT, beta).forEach { store.deleteProfile(it) }
+        store.saveHomeLayout(layoutBefore)
+    }
+
+    @Test
+    fun aProfileOpenedOnTheTunnelTabIsLookedAtAndOnlyAPickChangesTheConnection() {
+        ShellTestKit.tunnelOn(SLOT)
+        ActivityScenario.launch(MainActivity::class.java).use {
+            openTunnelTab()
+            // the tab shows the connection: its top row says nothing of another
+            compose.waitUntil(5_000) { shown("Альфа") }
+            assertFalse(shown("Подключение:"))
+
+            // its top row opens «Профили» to look: said under the title, and no line under the list promises a switch
+            row("Альфа").performClick()
+            compose.waitUntil(5_000) { shown(SHEET) && shown(LOOK) }
+            assertFalse(shown("Выбор профиля переключает туннель"))
+            assertTrue("the tinted row of the sheet is not the connection", tinted("Альфа") && !tinted("Бета"))
+            row("Бета").performClick()
+            compose.waitUntil(5_000) { !shown(SHEET) }
+
+            // «Туннель» shows «Бета»; the tunnel was asked nothing, and the connection is where it was
+            compose.waitUntil(5_000) { onScreen() == beta && shown(CONNECTION) && shown("Выбрать") }
+            assertEquals(SLOT, connection())
+            assertTrue("a look asked the tunnel to reconnect: ${sent.map { it.action }}", sent.isEmpty())
+            assertNull(TunnelManager.switchTarget)
+            // a start — by the tile and the widget, and by «Главная» — is still built for the connection
+            assertEquals(listOf(SLOT, SLOT), startsFor())
+
+            // «Главная» tints the connection, not the profile that is looked at
+            compose.onNodeWithText("Главная").performClick()
+            compose.waitUntil(5_000) { tinted("Альфа") }
+            assertFalse(tinted("Бета"))
+
+            // «Выбрать» in the tab's top row is a pick: the connection is «Бета», and the tunnel is asked onto it
+            compose.onNodeWithText("Туннель").performClick()
+            compose.waitUntil(5_000) { shown("Выбрать") }
+            last("Выбрать").performClick()
+            compose.waitUntil(5_000) { connection() == beta && sent.size == 1 }
+            assertEquals(CsqttConstants.General.ACTION_SWITCH_PROFILE, sent.single().action)
+            assertEquals(beta, TunnelManager.switchTarget)
+            compose.waitUntil(5_000) { !shown("Подключение:") }
+            assertEquals(listOf(beta, beta), startsFor())
+        }
+    }
+
+    @Test
+    fun openInTheTunnelTabFromAListIsALook() {
+        ActivityScenario.launch(MainActivity::class.java).use {
+            compose.waitUntil(10_000) { shown("Бета") }
+            compose.onAllNodes(hasContentDescription("Действия: Бета")).onLast().performClick()
+            compose.waitUntil(5_000) { shown("Открыть в «Туннеле»") }
+            last("Открыть в «Туннеле»").performClick()
+            compose.waitUntil(5_000) { shown("Дополнительно") && onScreen() == beta && shown(CONNECTION) }
+            assertEquals(SLOT, connection())
+            assertFalse("the message of before is back", shown("Туннель остаётся"))
+            assertEquals(listOf(SLOT, SLOT), startsFor())
+        }
+    }
+
+    @Test
+    fun theProfileLookedAtIsDeletedAndTheTabShowsTheConnection() {
+        ActivityScenario.launch(MainActivity::class.java).use {
+            openTunnelTab()
+            lookAt("Альфа", pick = "Бета")
+            compose.waitUntil(5_000) { onScreen() == beta && shown(CONNECTION) }
+            // deleted from the list the tab opens
+            row("Бета").performClick()
+            compose.waitUntil(5_000) { shown(SHEET) && shown(LOOK) }
+            compose.onAllNodes(hasContentDescription("Действия: Бета")).onLast().performClick()
+            compose.waitUntil(5_000) { shown("Удалить") }
+            last("Удалить").performClick()
+            compose.waitUntil(5_000) { shown("Удалить профиль «Бета»?") }
+            last("Удалить").performClick()
+            compose.waitUntil(5_000) { runBlocking { store.profileEntries.first() }.none { it.index == beta } }
+            // the tab is on the connection again, with nothing to say of another
+            compose.waitUntil(5_000) { onScreen() == SLOT }
+            assertEquals(SLOT, connection())
+            ShellTestKit.shell("input keyevent 4")
+            compose.waitUntil(5_000) { !shown(SHEET) }
+            compose.waitUntil(5_000) { shown("Альфа") && !shown("Подключение:") }
+        }
+    }
+
+    @Test
+    fun aFreshStartOfTheAppShowsTheConnectionOnTheTunnelTab() {
+        // a look left from the last time the app was used
+        runBlocking { store.saveActiveProfile(beta) }
+        assertEquals(beta, onScreen())
+        ActivityScenario.launch(MainActivity::class.java).use {
+            compose.waitUntil(10_000) { onScreen() == SLOT }
+            assertEquals(SLOT, connection())
+            openTunnelTab()
+            compose.waitUntil(5_000) { shown("Альфа") }
+            assertFalse(shown("Подключение:"))
+        }
+    }
+}

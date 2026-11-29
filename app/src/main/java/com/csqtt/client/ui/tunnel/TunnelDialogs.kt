@@ -119,7 +119,7 @@ internal fun InfoDialog(topic: String, close: () -> Unit) {
         InfoTopic.WORK_MODE -> R.string.info_work_title to listOf(R.string.info_work_captcha, R.string.info_work_auto, R.string.info_work_auto_vk)
         InfoTopic.TRANSPORT -> R.string.info_transport_title to listOf(R.string.info_transport_udp, R.string.info_transport_tcp, R.string.info_transport_when)
         InfoTopic.STREAMS -> R.string.info_streams_title to listOf(R.string.info_streams, R.string.info_streams_hashes, R.string.info_streams_server)
-        InfoTopic.SRTP -> R.string.info_srtp_title to listOf(R.string.info_srtp_auto, R.string.info_srtp_dtls, R.string.info_srtp_wrap)
+        InfoTopic.SRTP -> R.string.info_srtp_title to SrtpChoices.map { it.info }
         else -> {
             LaunchedEffect(Unit) { close() }
             return

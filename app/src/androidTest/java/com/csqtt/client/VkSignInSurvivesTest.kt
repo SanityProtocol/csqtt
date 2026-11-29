@@ -47,14 +47,14 @@ class VkSignInSurvivesTest {
     @Before
     fun anOwnerInAutoApi() = runBlocking {
         store.clearProfile(SLOT)
-        store.saveActiveProfile(SLOT)
+        store.pickConnection(SLOT)
         store.saveCsqttLinkMode(false)
         SettingsStore(context, ProfileScope.Fixed(SLOT)).saveVkHashMode(CsqttConstants.VkAutoHash.MODE_AUTO_API)
     }
 
     @After
-    fun restore() = runBlocking {
-        store.saveActiveProfile(0)
+    fun restore(): Unit = runBlocking {
+        store.pickConnection(0)
         store.deleteProfile(SLOT)
     }
 

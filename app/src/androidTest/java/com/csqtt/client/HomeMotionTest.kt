@@ -53,7 +53,7 @@ class HomeMotionTest {
     fun aProfileThatCanConnect() = runBlocking {
         layoutBefore = store.homeLayout.first()
         store.clearProfile(SLOT)
-        store.saveActiveProfile(SLOT)
+        store.pickConnection(SLOT)
         store.saveCsqttLinkMode(false)
         slot.saveFormAddress("203.0.113.20", null, store.profileEpoch.first())
         store.saveConnectionPassword("pw-server", forProfile = SLOT)
@@ -65,7 +65,7 @@ class HomeMotionTest {
         compose.mainClock.autoAdvance = true
         off()
         runBlocking {
-            store.saveActiveProfile(0)
+            store.pickConnection(0)
             store.deleteProfile(SLOT)
             store.saveHomeLayout(layoutBefore)
         }

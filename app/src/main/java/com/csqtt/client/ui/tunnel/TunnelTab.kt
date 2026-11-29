@@ -94,13 +94,11 @@ import com.csqtt.client.ui.components.NowLine
 import com.csqtt.client.ui.components.SecretField
 import com.csqtt.client.ui.components.Select
 import com.csqtt.client.ui.components.SettingRow
-import com.csqtt.client.ui.components.SwitchRow
 import com.csqtt.client.ui.components.TextBtn
 import com.csqtt.client.ui.design.Csq
 import com.csqtt.client.ui.design.Icons
 import com.csqtt.client.ui.design.Shape
 import com.csqtt.client.ui.design.Type
-import com.csqtt.client.ui.design.pluralText
 import com.csqtt.client.ui.legacy.utils.CsqttLink
 import com.csqtt.client.ui.legacy.utils.isValidTunnelPassword
 import com.csqtt.client.ui.legacy.utils.parseCsqttLink
@@ -537,7 +535,7 @@ private fun ProfileContext(entry: ProfileEntry, connection: ProfileEntry?) {
     // where it connects; the type is the icon's to say (the operator, 2026-11-29: «just icon instead of text»)
     val line = when (entry.kind) {
         ProfileKind.OwnServer -> entry.peer.ifEmpty { stringResource(R.string.tunnel_ctx_own_empty) }
-        ProfileKind.Link -> host.ifEmpty { stringResource(R.string.tunnel_ctx_link_empty) }
+        ProfileKind.Link -> host.ifEmpty { stringResource(R.string.profile_link_missing) }
         ProfileKind.Subscription -> entry.subscriptionTitle.ifEmpty { stringResource(R.string.profile_subscription) }
     }
     val description = stringResource(R.string.tunnel_ctx_description, entry.name)
@@ -693,9 +691,8 @@ private fun LinkCard(
     val profile = view.profile
     val epoch = view.epoch
     val key = linkDraftKey(profile, epoch)
-    // null until the store has answered: the switch is drawn as stored
-    val storedAccept by store.acceptServerHashes.collectAsStateWithLifecycle(initialValue = null)
-    val storedReceivedAt by store.receivedHashesAt.collectAsStateWithLifecycle(initialValue = null)
+    // when the server last sent this profile its hashes; 0 until the store has answered, and when it never did
+    val receivedAt by store.receivedHashesAt.collectAsStateWithLifecycle(initialValue = 0L)
     val commitLink = { leaving: Boolean ->
         val typed = SecretDrafts.typed(key)
         when {
@@ -763,32 +760,26 @@ private fun LinkCard(
                 danger = view.issues.hashes,
                 now = view.hashesNow(),
             ) { nav.open(Routes.hashes(profile)) }
+            // The server's hashes are always taken (the operator, 2026-11-29: «Always on, no switch»): there is nothing
+            // to set, so one line says when it last sent them — and nothing before it ever did
+            if (receivedAt > 0L) {
+                val at = remember(receivedAt) { noticeTime(receivedAt) }
+                Text(stringResource(receivedLine(at), at), style = Type.sub, color = colors.muted)
+            }
+            Text(stringResource(R.string.tunnel_accept_hint), style = Type.sub, color = colors.muted)
         } else if (!view.linkTokenActive && shown != null) {
             Hairline()
             HashControls(view)
         }
-        val accept = storedAccept
-        val receivedAt = storedReceivedAt
-        if (shown != null && accept != null && receivedAt != null) {
-            Hairline()
-            SwitchRow(
-                stringResource(R.string.tunnel_accept_hashes), accept,
-                { TunnelManager.scope.launch { store.saveAcceptServerHashes(it) } },
-                sub = when {
-                    !accept -> stringResource(R.string.tunnel_accept_off)
-                    receivedAt > 0L -> stringResource(
-                        R.string.tunnel_accept_at, remember(receivedAt) { noticeTime(receivedAt) },
-                        pluralText(R.plurals.hashes_count, view.ownerHashes.size),
-                    )
-                    else -> stringResource(R.string.tunnel_accept_wait)
-                },
-            )
-            view.now(RunKey.ACCEPT_HASHES) { it.acceptServerHashes }?.let { NowLine(stringResource(if (it) R.string.now_on else R.string.now_off)) }
-            Text(stringResource(R.string.tunnel_accept_hint), style = Type.sub, color = colors.muted)
-        }
         if (modeAction == ProfileModeAction.ENTER_SERVER) ModeAction(view, R.string.tunnel_enter_server, linkMode = false)
     }
 }
+
+/**
+ * «Обновлены сервером в 12:40», and for another day «Обновлены сервером 25.11 12:40»: [at] is a time, or a date and a
+ * time ([noticeTime]).
+ */
+internal fun receivedLine(at: String): Int = if (' ' in at) R.string.tunnel_hashes_received_on else R.string.tunnel_hashes_received_at
 
 /** What a link is short of, said before the link itself (the canvas, F-TunnelLinkStates). */
 @OptIn(ExperimentalLayoutApi::class)

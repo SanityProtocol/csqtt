@@ -27,13 +27,13 @@ class RunScopedStoreTest {
         try {
             screens.clearProfile(runSlot)
             screens.clearProfile(openSlot)
-            screens.saveActiveProfile(runSlot)
+            screens.pickConnection(runSlot)
             screens.saveExcludeRuZonesEnabled(true)
             screens.saveAppRoutingAll(true)
             run.saveRunProfile(runSlot)
 
             // «Добавить профиль» while connected: another profile is open, with settings of its own
-            screens.saveActiveProfile(openSlot)
+            screens.pickConnection(openSlot)
             screens.saveExcludeRuZonesEnabled(false)
             screens.saveAppRoutingAll(false)
 
@@ -46,12 +46,12 @@ class RunScopedStoreTest {
             // a run-scoped write lands on the run's profile, not the open one
             run.saveExcludeRuZonesEnabled(false)
             assertFalse(run.routingSnapshot.first().excludeRuZonesEnabled)
-            screens.saveActiveProfile(runSlot)
+            screens.pickConnection(runSlot)
             assertFalse(screens.routingSnapshot.first().excludeRuZonesEnabled)
 
             // no run: a run-scoped store follows the active profile
             run.clearRunProfile()
-            screens.saveActiveProfile(openSlot)
+            screens.pickConnection(openSlot)
             assertEquals(openSlot, run.selectedProfileIndex.first())
         } finally {
             run.clearRunProfile()

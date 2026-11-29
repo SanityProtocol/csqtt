@@ -52,33 +52,48 @@ class ReorderSwitchesToCustomTest {
         assertNull(ProfileOrder.movedInGroup(shown, emptyList(), listOf(0), moved = 0, position = 0))
     }
 
-    @Test fun homeShowsThreeRowsAndAlwaysTheSelectedOne() {
-        val shown = ProfileOrder.shown(all, ProfileSort.Custom, emptyList())
-        assertEquals(listOf(0, 1, 5), ProfileOrder.homeRows(shown, selected = 1).map { it.index })
-        assertEquals(listOf(0, 1, 7), ProfileOrder.homeRows(shown, selected = 7).map { it.index })
-        assertEquals(listOf(0, 1), ProfileOrder.homeRows(shown.take(2), selected = 0).map { it.index })
-        // nothing selected among them (the store has not answered): the first three
-        assertEquals(listOf(0, 1, 5), ProfileOrder.homeRows(shown, selected = -1).map { it.index })
+    @Test fun homeShowsEveryProfileThatIsOnTheMainScreen() {
+        // no limit of three (the operator, 2026-11-29): all five, and six, and a profile taken off it is not among them
+        assertEquals(listOf(0, 1, 5, 6, 7), ProfileOrder.shown(all, ProfileSort.Custom, emptyList()).map { it.index })
+        val more = all + ProfileEntry(8, "Дача") + ProfileEntry(9, "Не на главной", hidden = true)
+        assertEquals(listOf(0, 1, 5, 6, 7, 8), ProfileOrder.shown(more, ProfileSort.Custom, emptyList()).map { it.index })
     }
 
-    @Test fun aMoveMakesTheOrderTheUsersOwnAndItsUndoGivesBackWhatWasThere() {
+    @Test fun profilesListsThoseOnTheMainScreenFirstAndPinnedOnesFirstInEachPart() {
+        val off = ProfileEntry(2, "Офис", hidden = true)
+        val offPinned = ProfileEntry(3, "Работа", hidden = true, pinned = true)
+        val pinned = dom.copy(pinned = true)
+        val listed = ProfileOrder.listed(listOf(hel, pinned, off, offPinned, msk1), ProfileSort.Custom, emptyList())
+        assertEquals("on it and pinned, on it, off it and pinned, off it", listOf(1, 0, 5, 3, 2), listed.map { it.index })
+        assertEquals(listOf(0, 1, 1, 2, 3), listed.map(ProfileOrder::part))
+        // the chosen order holds inside each part: by name, «Офис» before «Работа» only where neither is pinned
+        val byName = ProfileOrder.listed(listOf(hel, dom, off, offPinned.copy(pinned = false)), ProfileSort.Name, emptyList())
+        assertEquals(listOf(1, 0, 2, 3), byName.map { it.index })
+    }
+
+    @Test fun aRowOfProfilesMovesAmongTheRowsOfItsCardWhateverTheirEye() {
+        // «Профили» lists every profile: the stored order is made from all of them, on the main screen or not
+        val off = ProfileEntry(2, "Офис", hidden = true)
+        val listed = ProfileOrder.listed(all + off, ProfileSort.Custom, emptyList())
+        assertEquals(listOf(0, 1, 5, 6, 7, 2), listed.map { it.index })
+        // the rows of its part of the card, «Мои профили» that are on the main screen: 0 goes after 1 — and stays before
+        // the subscription's nodes, so its place on «Главная» moves by that one row and no more
+        assertEquals(listOf(1, 0, 5, 6, 7, 2), ProfileOrder.movedInGroup(listed, emptyList(), listOf(0, 1), moved = 0, position = 1))
+        // put before the card's next row of ANOTHER part it would land after every row that is on the main screen: the
+        // drag never asks for that (ProfileGroup passes the part's own rows)
+        assertEquals(listOf(1, 5, 6, 7, 0, 2), ProfileOrder.movedInGroup(listed, emptyList(), listOf(0, 1, 2), moved = 0, position = 1))
+    }
+
+    @Test fun aMoveMakesTheOrderTheUsersOwn() {
         val sortKey = androidx.datastore.preferences.core.stringPreferencesKey("profile_sort")
         val orderKey = androidx.datastore.preferences.core.stringPreferencesKey("profile_order")
         // the lists were by name, with an order of the user's from before
         val prefs = Store253Snapshots.load(Store253Snapshots.owner)
         prefs[sortKey] = "name"
         prefs[orderKey] = "0,1"
-        val before = SettingsStore.moveProfileKeys(prefs, listOf(6, 7, 5, 1, 0))
+        SettingsStore.moveProfileKeys(prefs, listOf(6, 7, 5, 1, 0))
         assertEquals("custom", prefs[sortKey])
         assertEquals("6,7,5,1,0", prefs[orderKey])
-        SettingsStore.restoreProfileOrderKeys(prefs, before)
-        assertEquals("name", prefs[sortKey])
-        assertEquals("0,1", prefs[orderKey])
-        // nothing was stored before: nothing is left stored after the undo
-        val fresh = Store253Snapshots.load(Store253Snapshots.owner)
-        SettingsStore.restoreProfileOrderKeys(fresh, SettingsStore.moveProfileKeys(fresh, listOf(1, 0)))
-        assertNull(fresh[sortKey])
-        assertNull(fresh[orderKey])
     }
 
     @Test fun aDeletedProfileLeavesTheOrder() {

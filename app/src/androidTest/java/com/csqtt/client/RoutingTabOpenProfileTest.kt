@@ -45,10 +45,10 @@ class RoutingTabOpenProfileTest {
     private val store by lazy { SettingsStore(context) }
 
     @After
-    fun restore() = runBlocking {
+    fun restore(): Unit = runBlocking {
         TunnelManager.serverRoutingActive.value = false
         TunnelManager.applyRunIdentity(TunnelManager.RunIdentity(-1, null, emptyList()))
-        store.saveActiveProfile(0)
+        store.pickConnection(0)
         store.deleteProfile(RUN)
         store.deleteProfile(OTHER)
     }
@@ -57,7 +57,7 @@ class RoutingTabOpenProfileTest {
 
     @Test
     fun theServerRuleReplacesTheControlsOnlyOnTheRunsProfile() {
-        runBlocking { store.saveActiveProfile(RUN) }
+        runBlocking { store.pickConnection(RUN) }
         // what a run on RUN sets when its server pushes a rule
         TunnelManager.applyRunIdentity(TunnelManager.RunIdentity(RUN, null, emptyList()))
         TunnelManager.serverRoutingActive.value = true
@@ -67,11 +67,11 @@ class RoutingTabOpenProfileTest {
             compose.waitUntil(5_000) { shown(SYNCED) && !shown(CONTROLS) }
 
             // another profile opened during the run: its own controls
-            runBlocking { store.saveActiveProfile(OTHER) }
+            runBlocking { store.pickConnection(OTHER) }
             compose.waitUntil(5_000) { shown(CONTROLS) && !shown(SYNCED) }
 
             // back on the run's profile: the server's rule again
-            runBlocking { store.saveActiveProfile(RUN) }
+            runBlocking { store.pickConnection(RUN) }
             compose.waitUntil(5_000) { shown(SYNCED) && !shown(CONTROLS) }
         }
     }

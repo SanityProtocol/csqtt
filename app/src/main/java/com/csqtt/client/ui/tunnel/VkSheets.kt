@@ -96,6 +96,7 @@ import com.csqtt.client.ui.shell.LocalRun
 import com.csqtt.client.ui.shell.SecretDrafts
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.map
+import com.csqtt.client.ui.profiles.restoreRemoved
 import kotlinx.coroutines.launch
 
 private fun tokenDraftKey(profile: Int) = "vk:$profile:token"
@@ -278,8 +279,13 @@ internal fun VkAccountsSheet(profileArg: String, close: () -> Unit) {
                             // does not quietly bring the same account back
                             if (id.isEmpty() || id == userId) VkAuthWebViewManager.clearVkSessionCookies()
                             TunnelManager.scope.launch(Dispatchers.Main) {
-                                if (id.isEmpty()) store.clearVkAccessToken() else store.removeVkAccount(id)
-                                messages.show(context.getString(R.string.vk_account_removed))
+                                val removed = if (id.isEmpty()) store.clearVkAccessToken() else store.removeVkAccount(id)
+                                // «Вернуть» (the operator, 2026-11-29): the account comes back to the list and to every
+                                // profile that held it. The app's own VK session is not brought back: the token is what a
+                                // tunnel uses
+                                messages.show(context.getString(R.string.vk_account_removed), context.getString(R.string.action_restore)) {
+                                    restoreRemoved(context, store, messages, removed)
+                                }
                             }
                         }
                     },

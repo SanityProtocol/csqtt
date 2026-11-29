@@ -55,23 +55,20 @@ class ReceivedHashesStoreTest {
         assertFalse(SettingsStore.receivedHashesKeys(load(Store253Snapshots.owner), 0, fresh, runLink))
     }
 
-    @Test fun theSwitchOffDropsTheSetAndTakesNoneUntilItIsOnAgain() {
-        // P3 B3, «Принимать хеши с сервера»
+    @Test fun theServersHashesAreAlwaysTakenAndASwitchLeftOffIsDropped() {
+        // «Принимать хеши с сервера» was a switch until 2026-11-29 («Always on, no switch»): a profile that had it off
+        // takes the server's set like any other, and the store's step drops what the switch stored
         val runLink = Store253Snapshots.participantLink
         val prefs = load(Store253Snapshots.participant)
+        prefs[booleanPreferencesKey("accept_server_hashes_3")] = false
+        prefs[androidx.datastore.preferences.core.intPreferencesKey("store_schema_version")] = 10
         assertTrue(SettingsStore.receivedHashesKeys(prefs, 3, fresh, runLink, now = 5_000L))
         assertEquals(5_000L, prefs[longPreferencesKey("received_hashes_at_3")])
-
-        SettingsStore.acceptServerHashesKeys(prefs, 3, accept = false)
-        assertNull("the profile is back on its link's own hashes", prefs[stringPreferencesKey("received_hashes_3")])
-        assertNull(prefs[longPreferencesKey("received_hashes_at_3")])
-        assertFalse(SettingsStore.receivedHashesKeys(prefs, 3, fresh, runLink, now = 6_000L))
-        assertNull(prefs[stringPreferencesKey("received_hashes_3")])
-
-        SettingsStore.acceptServerHashesKeys(prefs, 3, accept = true)
-        assertNull("on is the absence of the key", prefs[booleanPreferencesKey("accept_server_hashes_3")])
-        assertTrue(SettingsStore.receivedHashesKeys(prefs, 3, fresh, runLink, now = 7_000L))
-        assertEquals(7_000L, prefs[longPreferencesKey("received_hashes_at_3")])
+        SettingsStore.migrateStore(prefs)
+        assertNull(prefs[booleanPreferencesKey("accept_server_hashes_3")])
+        assertEquals(SettingsStore.STORE_SCHEMA, prefs[androidx.datastore.preferences.core.intPreferencesKey("store_schema_version")])
+        // the set it took is still there
+        assertEquals(5_000L, prefs[longPreferencesKey("received_hashes_at_3")])
     }
 
     @Test fun aSetThatChangesNothingIsStillTheServersWordAsOfNow() {

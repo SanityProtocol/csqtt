@@ -83,9 +83,7 @@
     <string name="home_sort_recent">По последнему подключению</string>
     <string name="home_sort_added">По дате добавления</string>
     <string name="profile_own_server">Свой сервер</string>
-    <string name="profile_own_server_at">Свой сервер · %1$s</string>
-    <string name="profile_link">По ссылке · %1$s</string>
-    <string name="profile_link_missing">По ссылке · ссылка не задана</string>
+    <string name="profile_link_missing">ссылка не задана</string>
     <string name="profile_subscription">Подписка</string>
     <string name="profile_kind_link">По ссылке</string>
     <string name="profile_subscription_named">Подписка «%1$s»</string>
@@ -99,7 +97,8 @@
     <string name="action_save">Сохранить</string>
     <string name="action_delete">Удалить</string>
     <string name="action_add">Добавить</string>
-    <string name="action_undo">Отменить</string>
+    <string name="action_restore">Вернуть</string>
+    <string name="restore_failed">Не удалось вернуть: профили уже изменились</string>
     <string name="home_add_link">QR-код или буфер</string>
     <string name="home_all_profiles">Все профили и подписки · %1$d</string>
     <string name="profiles_title">Профили</string>
@@ -107,11 +106,6 @@
     <string name="profiles_add">Добавить профиль</string>
     <string name="profiles_look">Подключение не изменится</string>
     <string name="profiles_foot">Выбор профиля переключает туннель. Активный профиль не удалить, пока VPN включён.</string>
-    <string name="profiles_hidden_group">Скрытые · %1$d</string>
-    <string name="profiles_hidden_count">скрыто: %1$d</string>
-    <string name="profiles_hidden_fold">Свернуть скрытые</string>
-    <string name="profiles_hidden_unfold">Показать скрытые</string>
-    <string name="profiles_order_own">Порядок — свой</string>
     <string name="profiles_none_free">Нет свободных профилей</string>
     <string name="profiles_none_free_hint">Нет свободных профилей: удалите ненужный, чтобы добавить этот.</string>
     <string name="profile_actions">Действия: %1$s</string>
@@ -120,13 +114,13 @@
     <string name="profile_rename_sub">исходное имя можно вернуть</string>
     <string name="profile_pin_sub">всегда сверху</string>
     <string name="profile_unpin_sub">вернётся в общий порядок</string>
-    <string name="profile_hide">Скрыть</string>
-    <string name="profile_hide_sub">останется в «Скрытых»</string>
-    <string name="profile_show">Показать</string>
-    <string name="profile_show_sub">вернётся в свой список</string>
+    <string name="profile_off_main">Убрать с главной</string>
+    <string name="profile_off_main_sub">останется в «Профилях»</string>
+    <string name="profile_off_main_done">Убрано с главной</string>
+    <string name="profile_on_main">На главной</string>
+    <string name="profile_connection_on_main">Подключение всегда на главной</string>
+    <string name="sub_on_main">Узлы подписки на главной</string>
     <string name="profile_open_tunnel_sub">настройки этого профиля</string>
-    <string name="profile_hidden">Скрыт</string>
-    <string name="profile_hidden_done">Профиль «%1$s» скрыт</string>
     <string name="profile_move_up">Переместить вверх</string>
     <string name="profile_move_down">Переместить вниз</string>
     <string name="profile_line_two">%1$s · %2$s</string>
@@ -275,7 +269,6 @@
 
     <string name="tunnel_ctx_description">Профиль «%1$s». Показать другой</string>
     <string name="tunnel_ctx_own_empty">не заполнен</string>
-    <string name="tunnel_ctx_link_empty">нет ссылки</string>
     <string name="tunnel_invalid_banner">Запуск не начат: исправьте поля ниже</string>
     <string name="tunnel_reconnect_refused">Переподключение не начато: исправьте поля ниже</string>
     <string name="apply_bar_text">Изменения применятся после переподключения</string>
@@ -291,8 +284,6 @@
     <string name="now_account_old">прежний аккаунт</string>
     <string name="now_account_id">id %1$s</string>
     <string name="now_account_n">Аккаунт %1$d · id %2$s</string>
-    <string name="now_on">включено</string>
-    <string name="now_off">выключено</string>
     <string name="now_captcha_on">включена</string>
     <string name="now_captcha_off">выключена</string>
     <string name="tunnel_address">Адрес сервера</string>
@@ -331,10 +322,8 @@
     <string name="tunnel_server">Сервер</string>
     <string name="tunnel_owner_hashes">Хеши звонков VK</string>
     <string name="tunnel_owner_hashes_sub">от владельца — %1$d (скрыты), свои — %2$d</string>
-    <string name="tunnel_accept_hashes">Принимать хеши с сервера</string>
-    <string name="tunnel_accept_at">Обновлены %1$s · %2$s</string>
-    <string name="tunnel_accept_wait">Сервер пришлёт их при подключении</string>
-    <string name="tunnel_accept_off">Используются хеши из ссылки</string>
+    <string name="tunnel_hashes_received_at">Обновлены сервером в %1$s</string>
+    <string name="tunnel_hashes_received_on">Обновлены сервером %1$s</string>
     <string name="tunnel_accept_hint">Если все хеши перестанут работать, нужна новая ссылка от владельца.</string>
     <plurals name="hashes_count">
         <item quantity="one">%1$d хеш</item>

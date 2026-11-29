@@ -112,15 +112,14 @@ class RunPendingTest {
         assertEquals(setOf(RunKey.PASSWORD), pending(run, read(own.copy(password = "p-two"))))
         assertEquals(setOf(RunKey.OWN_HASHES), pending(run, read(own.copy(ownHashes = listOf("h1", "h3")))))
         // a link's values are not an own server's: what a config import left in them does not count
-        assertEquals(emptySet<RunKey>(), pending(run, read(own.copy(link = "csqtt://x", removedOwner = setOf("o1"), acceptServerHashes = false))))
+        assertEquals(emptySet<RunKey>(), pending(run, read(own.copy(link = "csqtt://x", removedOwner = setOf("o1")))))
     }
 
     @Test
-    fun `a participant's link, the owner's hashes taken out and the switch each wait`() {
+    fun `a participant's link and the owner's hashes taken out each wait`() {
         val run = taken(read(link))
         assertEquals(setOf(RunKey.LINK), pending(run, read(link.copy(link = "csqtt://connect?v=2&host=other.example.net"))))
         assertEquals(setOf(RunKey.OWNER_HASHES), pending(run, read(link.copy(removedOwner = setOf("o1")))))
-        assertEquals(setOf(RunKey.ACCEPT_HASHES), pending(run, read(link.copy(acceptServerHashes = false))))
         assertEquals(setOf(RunKey.OWN_HASHES), pending(run, read(link.copy(ownHashes = emptyList()))))
         // an own server's fields are not a link's
         assertEquals(emptySet<RunKey>(), pending(run, read(link.copy(address = "203.0.113.9", port = 1, password = "x"))))

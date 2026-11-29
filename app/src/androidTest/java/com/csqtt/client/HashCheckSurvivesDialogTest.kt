@@ -80,7 +80,7 @@ class HashCheckSurvivesDialogTest {
         runBlocking {
             store.clearProfile(OTHER)
             store.clearProfile(SLOT)
-            store.saveActiveProfile(SLOT)
+            store.pickConnection(SLOT)
             store.saveCsqttLinkMode(false)
             store.saveVkHashesOnly(HASH)
         }
@@ -101,7 +101,7 @@ class HashCheckSurvivesDialogTest {
             compose.onNodeWithText("Главная").performClick()
             scenario.recreate()
             compose.waitUntil(10_000) { shown("Туннель") }
-            runBlocking { store.saveActiveProfile(OTHER) }
+            runBlocking { store.pickConnection(OTHER) }
 
             release.complete(Unit)
             compose.waitUntil(10_000) { VkHashCheck.state.value is VkHashCheck.State.Done }
@@ -126,7 +126,7 @@ class HashCheckSurvivesDialogTest {
         runBlocking {
             store.clearProfile(OTHER)
             store.clearProfile(SLOT)
-            store.saveActiveProfile(SLOT)
+            store.pickConnection(SLOT)
             store.saveCsqttLinkMode(false)
             store.saveVkHashesOnly(HASH)
             SettingsStore(context, ProfileScope.Fixed(SLOT)).mergeVkHashCheckResults(mapOf(HASH to VkHashValidationStatus.Invalid))

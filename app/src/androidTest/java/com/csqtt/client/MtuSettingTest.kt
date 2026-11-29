@@ -54,7 +54,7 @@ class MtuSettingTest {
     private val store by lazy { SettingsStore(context) }
 
     @After
-    fun restore() = runBlocking {
+    fun restore(): Unit = runBlocking {
         store.deleteProfile(SLOT)
         store.deleteProfile(OTHER)
         store.deleteProfile(THIRD)
@@ -88,7 +88,7 @@ class MtuSettingTest {
             store.clearProfile(OTHER)
             store.clearProfile(THIRD)
             store.clearProfile(SLOT)
-            store.saveActiveProfile(SLOT)
+            store.pickConnection(SLOT)
             store.saveCsqttLinkMode(false)
         }
         ActivityScenario.launch(MainActivity::class.java).use {
@@ -125,13 +125,13 @@ class MtuSettingTest {
             // «Дополнительно» stays open from one profile to the next
             runBlocking {
                 SettingsStore(context, ProfileScope.Fixed(OTHER)).saveVpnMtu(600)
-                store.saveActiveProfile(OTHER)
+                store.pickConnection(OTHER)
             }
             compose.waitUntil(5_000) { fieldText() == "600" }
             // a profile at a preset shows it with the field closed: «Своё значение» picked on SLOT stays SLOT's
             runBlocking {
                 SettingsStore(context, ProfileScope.Fixed(THIRD)).saveVpnMtu(1280)
-                store.saveActiveProfile(THIRD)
+                store.pickConnection(THIRD)
             }
             compose.waitUntil(5_000) { !fieldShown() && shown("1280") }
             assertEquals(1280, stored(THIRD))
@@ -141,7 +141,7 @@ class MtuSettingTest {
     @Test
     fun anExportCarriesTheProfilesMtuOrNullForTheDefault() = runBlocking {
         store.clearProfile(SLOT)
-        store.saveActiveProfile(SLOT)
+        store.pickConnection(SLOT)
         suspend fun export() = store.exportConfigJson(true, false, false, false)
         suspend fun import(json: String) = assertTrue(store.importConfigJson(json, true, false, false, false))
         val atDefault = export()

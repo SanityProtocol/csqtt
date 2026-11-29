@@ -56,7 +56,7 @@ class ImportPromptSurvivesTest {
 
     @After
     fun restore() = runBlocking {
-        store.saveActiveProfile(0)
+        store.pickConnection(0)
         (profilesOn(link) + profilesOn(newer) + SLOT).distinct().forEach { store.deleteProfile(it) }
     }
 
@@ -64,7 +64,7 @@ class ImportPromptSurvivesTest {
     fun aLinkAsksOnceOutlivesTheScreenAndTheProcessAndGoesWhereTheUserSaid() {
         runBlocking {
             store.clearProfile(SLOT)
-            store.saveActiveProfile(SLOT)
+            store.pickConnection(SLOT)
         }
         ActivityScenario.launch<MainActivity>(opened(link)).use { scenario ->
             compose.waitUntil(10_000) { shown(TITLE) }
@@ -103,7 +103,7 @@ class ImportPromptSurvivesTest {
     fun aServerThatIsAProfileAlreadyIsUpdatedOrGetsASecondProfileAsTheUserSays() {
         runBlocking {
             store.clearProfile(SLOT)
-            store.saveActiveProfile(SLOT)
+            store.pickConnection(SLOT)
             store.importLink(link, target = SLOT, name = "Дом")
         }
         // a second profile, which is not opened by itself

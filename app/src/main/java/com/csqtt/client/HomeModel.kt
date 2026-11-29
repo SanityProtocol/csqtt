@@ -27,7 +27,7 @@ internal enum class HomeLayout(val stored: String) {
  */
 internal enum class HomePick { Switch, Add }
 
-/** Which of the two the control is. A hidden profile counts: it is found, and shown again, in the sheet. */
+/** Which of the two the control is. A profile that is off the main screen counts: «Профили» lists it. */
 internal fun homePick(entries: List<ProfileEntry>): HomePick = if (entries.size >= 2) HomePick.Switch else HomePick.Add
 
 /** How the lists of profiles are ordered (the canvas, F-HomeSort): the user's own order unless they pick another. */
@@ -48,9 +48,11 @@ internal enum class ProfileKind { OwnServer, Link, Subscription }
 /**
  * One profile as a list shows it. [peer] with [port], [link] and [subscriptionTitle] are what its second line is made
  * of, by [kind]; [workers] is the streams it is set to. [subscriptionUrl] tells one subscription's nodes from another's.
- * [originalName] is the name it came with, which a rename can be taken back to. [pingMs] is its last on-demand ping,
- * which nothing stores. [lastConnectedAt] and [addedAt] are wall-clock milliseconds, 0 when not known: a profile from
- * before these were kept.
+ * [originalName] is the name it came with, which a rename can be taken back to. [hidden]: it is NOT on the main screen
+ * (the operator, 2026-11-29: a profile is on the main screen or off it; there is no «скрытый» any more) — «Главная»
+ * leaves it out, «Профили» lists it after those that are on it. [pingMs] is its last on-demand ping, which nothing
+ * stores. [lastConnectedAt] and [addedAt] are wall-clock milliseconds, 0 when not known: a profile from before these
+ * were kept.
  */
 internal data class ProfileEntry(
     val index: Int,
@@ -70,26 +72,42 @@ internal data class ProfileEntry(
     val addedAt: Long = 0L,
 )
 
-/** What a profile's row can do, as its swipe and its ⋮ menu offer it (the canvas, F-ProfileActions, F-NodeActions). */
-internal enum class ProfileAction { Show, Rename, Pin, Unpin, Hide, OpenTunnel, Delete }
+/** What a profile's row can do, as its swipe and its ⋮ menu offer it (the canvas, F-ProfileActions, F-NodeActions, F-HomeRowMenu). */
+internal enum class ProfileAction { Rename, Pin, Unpin, OffMain, OpenTunnel, Delete }
 
 internal object ProfileMenu {
     /**
-     * A row's actions, in the order they are drawn. A subscription's node has no delete: it is hidden, and its
-     * subscription is deleted whole (the operator, 2026-11-26). The [selected] profile cannot be hidden, so it is not
-     * offered. A hidden one is shown first; pinning and opening wait until it is.
+     * A row's actions, in the order they are drawn. [eye]: the row has the eye at its left («Профили»), which takes it
+     * off the main screen and puts it back, so nothing here does; on «Главная», whose rows have no eye, «Убрать с
+     * главной» does — never for the [selected] row, the connection, which is always on it. [look]: the list opened from
+     * «Туннель», where a tap on the row is «Открыть в «Туннеле»» itself. A subscription's node has no delete: its
+     * subscription is deleted whole (the operator, 2026-11-26).
      */
-    fun items(entry: ProfileEntry, selected: Boolean = false, look: Boolean = false): List<ProfileAction> = buildList {
-        if (entry.hidden) add(ProfileAction.Show)
+    fun items(entry: ProfileEntry, selected: Boolean = false, look: Boolean = false, eye: Boolean = false): List<ProfileAction> = buildList {
         add(ProfileAction.Rename)
-        if (!entry.hidden) {
-            add(if (entry.pinned) ProfileAction.Unpin else ProfileAction.Pin)
-            if (!selected) add(ProfileAction.Hide)
-            // in the list opened from «Туннель» a tap on the row is this very act
-            if (!look) add(ProfileAction.OpenTunnel)
-        }
+        add(if (entry.pinned) ProfileAction.Unpin else ProfileAction.Pin)
+        if (!eye && !selected) add(ProfileAction.OffMain)
+        if (!look) add(ProfileAction.OpenTunnel)
         if (entry.kind != ProfileKind.Subscription) add(ProfileAction.Delete)
     }
+}
+
+/** Why «Удалить» is refused for a profile; the row's swiped strip then stays open (the operator, 2026-11-28). */
+internal enum class DeleteRefusal { Running, Deploying }
+
+/** A profile the tunnel is on is not deleted from under it ([runsOnIt]); nor is any while a server is being installed. */
+internal fun deleteRefusal(runsOnIt: Boolean, deploying: Boolean): DeleteRefusal? = when {
+    runsOnIt -> DeleteRefusal.Running
+    deploying -> DeleteRefusal.Deploying
+    else -> null
+}
+
+/** The rows a list marks as just added: those it did not have at its last look. Nothing before its first look ([before] null). */
+internal object FreshRows {
+    /** How long a new row keeps its mark. */
+    const val MARK_MS = 2_000L
+
+    fun added(before: Set<Int>?, now: Set<Int>): Set<Int> = if (before == null) emptySet() else now - before
 }
 
 /**
@@ -116,11 +134,12 @@ internal object RowSwipe {
 
 internal object ProfileOrder {
     /**
-     * The profiles a list shows, in [sort]'s order. A hidden profile is in none of them. Pinned ones come first, in the
-     * same order among themselves. [custom] is the user's own order, by profile index: a profile it does not name yet (a
-     * new one) comes after those it names. What an order cannot tell apart keeps the user's own order.
+     * Every profile, as «Профили» lists them, in [sort]'s order: those on the main screen first, the others after them
+     * (the operator, 2026-11-29: «Shown ones are displayed on top … same as we have sorting for pinned»); inside each
+     * of the two, pinned ones first. [custom] is the user's own order, by profile index: a profile it does not name yet
+     * (a new one) comes after those it names. What an order cannot tell apart keeps the user's own order.
      */
-    fun shown(entries: List<ProfileEntry>, sort: ProfileSort, custom: List<Int>): List<ProfileEntry> {
+    fun listed(entries: List<ProfileEntry>, sort: ProfileSort, custom: List<Int>): List<ProfileEntry> {
         val place = custom.withIndex().associate { (position, index) -> index to position }
         val own = compareBy<ProfileEntry>({ place[it.index] ?: Int.MAX_VALUE }, { it.index })
         val order = when (sort) {
@@ -136,8 +155,19 @@ internal object ProfileOrder {
             ProfileSort.Recent -> compareByDescending<ProfileEntry> { it.lastConnectedAt }.then(own)
             ProfileSort.Added -> compareByDescending<ProfileEntry> { it.addedAt }.then(own)
         }
-        return entries.filterNot { it.hidden }.sortedWith(compareByDescending<ProfileEntry> { it.pinned }.then(order))
+        return entries.sortedWith(compareBy<ProfileEntry> { part(it) }.then(order))
     }
+
+    /** The main screen's rows: every profile that is on it — no limit (the operator, 2026-11-29) — in the lists' order. */
+    fun shown(entries: List<ProfileEntry>, sort: ProfileSort, custom: List<Int>): List<ProfileEntry> =
+        listed(entries, sort, custom).filterNot { it.hidden }
+
+    /**
+     * The part of a list a row stands in, in the order the parts come: on the main screen and pinned, on it, off it and
+     * pinned, off it. A drag moves a row among the rows of its own part: across the border it would have to change the
+     * row's pin or its eye.
+     */
+    fun part(entry: ProfileEntry): Int = (if (entry.hidden) 2 else 0) + (if (entry.pinned) 0 else 1)
 
     /**
      * The connection's heir when it is deleted (the operator, 2026-11-29: «switch to the previous in the list»): of the
@@ -151,19 +181,6 @@ internal object ProfileOrder {
         return before ?: after ?: (main + rest).firstOrNull { it !in gone }
     }
 
-    /** How many rows Home shows before «Все профили и подписки» (the canvas, F-Home). */
-    const val HOME_ROWS = 3
-
-    /**
-     * Home's rows out of the [shown] ones: the first [HOME_ROWS] of the order. The [selected] profile is always among
-     * them, so the selection is never out of sight: when the order puts it further down it takes the last place.
-     */
-    fun homeRows(shown: List<ProfileEntry>, selected: Int): List<ProfileEntry> {
-        val top = shown.take(HOME_ROWS)
-        val chosen = shown.firstOrNull { it.index == selected }
-        return if (chosen == null || chosen in top) top else top.dropLast(1) + chosen
-    }
-
     /**
      * The user's own order after the profile [moved] is put at [position] among the [shown] ones (a drag): the rows as
      * they stand with that one moved, then the profiles the list does not show, in the order they had in [custom].
@@ -175,9 +192,9 @@ internal object ProfileOrder {
     }
 
     /**
-     * The user's own order after [moved] is put at [position] among its [group] — one card of the profiles sheet, its
-     * rows in the order shown. It goes before the row that follows it there, or after the group's last one; the other
-     * groups' rows keep their places around it. Null when the group holds nothing else: nothing moves.
+     * The user's own order after [moved] is put at [position] among its [group] — the rows of its own part of its card
+     * ([part]), in the order shown. It goes before the row that follows it there, or after the group's last one; every
+     * other row keeps its place around it. Null when the group holds nothing else: nothing moves.
      */
     fun movedInGroup(shown: List<ProfileEntry>, custom: List<Int>, group: List<Int>, moved: Int, position: Int): List<Int>? {
         val others = group.filter { it != moved }

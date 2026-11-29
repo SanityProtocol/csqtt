@@ -161,10 +161,7 @@ private fun More(view: TunnelView) {
     SettingRow(stringResource(R.string.tunnel_srtp), onInfo = { nav.open(Routes.info(InfoTopic.SRTP)) }) {
         Select(
             selected = srtp,
-            options = listOf(
-                CsqttConstants.SrtpMode.AUTO to stringResource(R.string.tunnel_work_auto),
-                CsqttConstants.SrtpMode.WRAP to SRTP_WRAP, CsqttConstants.SrtpMode.DTLS to SRTP_DTLS,
-            ),
+            options = SrtpChoices.map { it.mode to srtpName(it.mode) },
             onSelect = { scope.launch { store.saveSrtpMode(it) } },
             description = stringResource(R.string.tunnel_srtp),
         )
@@ -234,12 +231,23 @@ private fun authModeName(mode: String): String = stringResource(
     },
 )
 
+/**
+ * «Режим SRTP»'s choices in ONE order — the one «Авто» tries them in: DTLS first, then WRAP (the core,
+ * `rust-client/session.rs`) — for the row's list and for what «?» says alike (the operator, 2026-11-29: «the items in
+ * the dropdown and in the information popup … in the order they will be attempted in auto»). [name]: what the mode is
+ * called in every language; null for «Авто». [info]: its paragraph under «?».
+ */
+internal class SrtpChoice(val mode: String, val name: String?, val info: Int)
+
+internal val SrtpChoices = listOf(
+    SrtpChoice(CsqttConstants.SrtpMode.AUTO, null, R.string.info_srtp_auto),
+    SrtpChoice(CsqttConstants.SrtpMode.DTLS, "DTLS-SRTP", R.string.info_srtp_dtls),
+    SrtpChoice(CsqttConstants.SrtpMode.WRAP, "WRAP-SRTP", R.string.info_srtp_wrap),
+)
+
 @Composable
-private fun srtpName(mode: String): String = when (mode) {
-    CsqttConstants.SrtpMode.WRAP -> SRTP_WRAP
-    CsqttConstants.SrtpMode.DTLS -> SRTP_DTLS
-    else -> stringResource(R.string.tunnel_work_auto)
-}
+private fun srtpName(mode: String): String =
+    SrtpChoices.firstOrNull { it.mode == mode }?.name ?: stringResource(R.string.tunnel_work_auto)
 
 private fun DpiSplitMode.says(): Int = when (this) {
     DpiSplitMode.OFF -> R.string.tunnel_dpi_off_says
@@ -258,8 +266,6 @@ private fun DpiSplitMode.text(): Int = when (this) {
 // what these are called everywhere, in every language
 private const val UDP = "UDP"
 private const val TCP = "TCP"
-private const val SRTP_WRAP = "WRAP-SRTP"
-private const val SRTP_DTLS = "DTLS-SRTP"
 private const val WBV = "WBV"
 private const val RJS = "RJS"
 

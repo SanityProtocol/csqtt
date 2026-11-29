@@ -71,7 +71,7 @@ class VkAccountWhileConnectedTest {
     fun twoAccounts() = runBlocking {
         store.clearProfile(SLOT)
         store.clearProfile(OTHER)
-        store.saveActiveProfile(SLOT)
+        store.pickConnection(SLOT)
         store.saveCsqttLinkMode(false)
         slot.saveVkHashMode(CsqttConstants.VkAutoHash.MODE_AUTO_API)
         slot.saveVkAccessToken(token('a'), FIRST)
@@ -79,13 +79,13 @@ class VkAccountWhileConnectedTest {
     }
 
     @After
-    fun restore() = runBlocking {
+    fun restore(): Unit = runBlocking {
         ShellTestKit.tunnelOff()
         TunnelManager.autoPausedForWifi.value = false
         TunnelManager.stopping.value = false
         slot.removeVkAccount(FIRST)
         slot.removeVkAccount(SECOND)
-        store.saveActiveProfile(0)
+        store.pickConnection(0)
         store.deleteProfile(SLOT)
         store.deleteProfile(OTHER)
     }
@@ -252,7 +252,8 @@ class VkAccountWhileConnectedTest {
                 other.saveVkAccessToken(token('c'), "")
             }
             compose.waitUntil(5_000) { saidSelected("Аккаунт этого профиля") }
-            compose.waitUntil(8_000) { !shown(REMOVED) }
+            // the message has «Вернуть» since card p3-list-notes, and one with a button stays 8 s of the test's clock
+            compose.waitUntil(20_000) { !shown(REMOVED) }
             compose.onNode(hasContentDescription("Удалить: Аккаунт этого профиля")).performScrollTo().performClick()
             compose.waitUntil(5_000) { shown(DELETE_QUESTION) }
             compose.onNodeWithText("Удалить").performClick()

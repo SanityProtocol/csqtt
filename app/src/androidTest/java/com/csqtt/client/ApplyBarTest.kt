@@ -64,7 +64,7 @@ class ApplyBarTest {
         layoutBefore = store.homeLayout.first()
         store.saveHomeLayout(HomeLayout.One)
         store.clearProfile(SLOT)
-        store.saveActiveProfile(SLOT)
+        store.pickConnection(SLOT)
         store.saveCsqttLinkMode(false)
         slot.saveFormAddress("203.0.113.1", null, store.profileEpoch.first())
         slot.saveConnectionPassword("pw-run")
@@ -77,7 +77,7 @@ class ApplyBarTest {
     fun restore() = runBlocking {
         reconnectSend = sendBefore
         ShellTestKit.tunnelOff()
-        store.saveActiveProfile(0)
+        store.pickConnection(0)
         store.deleteProfile(SLOT)
         store.saveHomeLayout(layoutBefore)
     }
@@ -459,7 +459,7 @@ class ApplyBarTest {
             // another profile is the open one by now
             runBlocking {
                 slot.saveFormAddress("", null, store.profileEpoch.first())
-                store.saveActiveProfile(0)
+                store.pickConnection(0)
             }
             compose.waitUntil(5_000) { bars() == 1 }
             // a line said again is the same record counted once more, so the lines are counted, not the records

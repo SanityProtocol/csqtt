@@ -32,7 +32,6 @@ internal data class RunUses(
     val fingerprint: String,
     val turnSubnet: String,
     val turnLimit: String,
-    val acceptServerHashes: Boolean,
     /** The run has a VK account, and its id among the signed-in ones ("" for a token pasted by hand). */
     val hasAccount: Boolean,
     val accountId: String,
@@ -56,7 +55,6 @@ internal data class RunUses(
                 fingerprint = settings.fingerprint,
                 turnSubnet = read.turnSubnet,
                 turnLimit = read.turnLimit,
-                acceptServerHashes = read.source.acceptServerHashes,
                 hasAccount = taken.account.isNotBlank(),
                 accountId = accountId,
             )

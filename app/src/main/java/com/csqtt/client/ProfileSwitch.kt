@@ -71,9 +71,7 @@ internal suspend fun pickProfile(context: Context, store: SettingsStore, profile
     if (ProfileSwitch.pickReconnects(runOn, profile, TunnelManager.runTargetProfile())) {
         TunnelManager.switchTarget = profile
         runCatching {
-            context.startService(
-                Intent(context, TunnelService::class.java).setAction(CsqttConstants.General.ACTION_SWITCH_PROFILE),
-            )
+            reconnectSend(context, Intent(context, TunnelService::class.java).setAction(CsqttConstants.General.ACTION_SWITCH_PROFILE))
         }
     } else if (TunnelManager.autoPausedForWifi.value) {
         // a run paused on Wi-Fi resumes on the pick (its run_profile)

@@ -117,8 +117,11 @@ internal fun HomeTab(
     val progress by TunnelManager.startProgress.collectAsStateWithLifecycle()
     val tunconf by TunnelManager.tunconfHere.collectAsStateWithLifecycle()
     val wifi by TunnelManager.wifiStatus.collectAsStateWithLifecycle()
-    val subscription by store.subscriptionNotice.collectAsStateWithLifecycle(initialValue = null)
-    val handOver by store.handOverNotice.collectAsStateWithLifecycle(initialValue = null)
+    // what «Главная» says of a profile is said of the connection (card p3-list-notes): its subscription's last refresh,
+    // its server's hand-over — whichever profile «Туннель» is showing
+    val connection = remember(context) { connectionStore(context) }
+    val subscription by connection.subscriptionNotice.collectAsStateWithLifecycle(initialValue = null)
+    val handOver by connection.handOverNotice.collectAsStateWithLifecycle(initialValue = null)
     val start = rememberHomeStart(auth, onInvalidConfiguration)
     val notifications = rememberNotificationsEnabled()
     SideEffect { homeLayoutProbe?.invoke(layout) }

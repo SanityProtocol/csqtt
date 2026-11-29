@@ -34,7 +34,6 @@ internal data class SourceRead(
     val ownHashes: List<String> = emptyList(),
     /** The owner's hashes the participant took out. */
     val removedOwner: Set<String> = emptySet(),
-    val acceptServerHashes: Boolean = true,
 )
 
 /**
@@ -114,7 +113,7 @@ internal data class RunTaken(
 
 /** What of a run's settings can wait for a reconnect: one for each control that says «Сейчас: …», and the rest. */
 internal enum class RunKey {
-    ADDRESS, PORT, PASSWORD, LINK, OWN_HASHES, OWNER_HASHES, ACCEPT_HASHES, HASH_MODE, ACCOUNT,
+    ADDRESS, PORT, PASSWORD, LINK, OWN_HASHES, OWNER_HASHES, HASH_MODE, ACCOUNT,
     AUTH_MODE, CAPTCHA_MODE, CAPTCHA_SOLVE, SRTP, TRANSPORT, DPI, STREAMS, FINGERPRINT, TURN,
     /** A value the core takes that no control sets (a config import can): the bar alone. */
     OTHER,
@@ -145,7 +144,6 @@ internal object RunPending {
         } else if (b.linkMode) {
             differs(RunKey.LINK, a.link != b.link)
             differs(RunKey.OWNER_HASHES, a.removedOwner != b.removedOwner)
-            differs(RunKey.ACCEPT_HASHES, a.acceptServerHashes != b.acceptServerHashes)
         } else {
             differs(RunKey.ADDRESS, a.address != b.address)
             differs(RunKey.PORT, a.port != b.port)
@@ -226,7 +224,6 @@ private const val EXTRA_PASSWORD = "run_password"
 private const val EXTRA_LINK = "run_link"
 private const val EXTRA_OWN_HASHES = "run_own_hashes"
 private const val EXTRA_REMOVED = "run_removed_hashes"
-private const val EXTRA_ACCEPT = "run_accept_hashes"
 private const val EXTRA_TURN_SUBNET = "run_turn_subnet"
 private const val EXTRA_TURN_LIMIT = "run_turn_limit"
 
@@ -243,7 +240,6 @@ internal fun Intent.putRunRead(read: RunRead): Intent = apply {
     putExtra(EXTRA_LINK, read.source.link)
     putExtra(EXTRA_OWN_HASHES, ArrayList(read.source.ownHashes))
     putExtra(EXTRA_REMOVED, ArrayList(read.source.removedOwner))
-    putExtra(EXTRA_ACCEPT, read.source.acceptServerHashes)
     putExtra(EXTRA_TURN_SUBNET, read.turnSubnet)
     putExtra(EXTRA_TURN_LIMIT, read.turnLimit)
 }
@@ -261,7 +257,6 @@ internal fun Intent.runRead(): RunRead? {
             link = getStringExtra(EXTRA_LINK).orEmpty(),
             ownHashes = getStringArrayListExtra(EXTRA_OWN_HASHES).orEmpty(),
             removedOwner = getStringArrayListExtra(EXTRA_REMOVED).orEmpty().toSet(),
-            acceptServerHashes = getBooleanExtra(EXTRA_ACCEPT, true),
         ),
         settings = tunnelSettings(),
         hashMode = getStringExtra(EXTRA_HASH_MODE) ?: CsqttConstants.VkAutoHash.MODE_MANUAL,

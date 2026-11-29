@@ -71,13 +71,13 @@ class TunnelFormTest {
         layoutBefore = store.homeLayout.first()
         store.saveHomeLayout(HomeLayout.One)
         store.clearProfile(SLOT)
-        store.saveActiveProfile(SLOT)
+        store.pickConnection(SLOT)
         store.saveCsqttLinkMode(false)
     }
 
     @After
     fun restore() = runBlocking {
-        store.saveActiveProfile(0)
+        store.pickConnection(0)
         store.deleteProfile(SLOT)
         store.saveHomeLayout(layoutBefore)
     }
@@ -239,7 +239,7 @@ class TunnelFormTest {
         // in use: with no other profile left the emptied slot stays the open one, and is listed as such
         fun there() = SLOT in runBlocking { store.occupiedProfiles.first() }
         val profileRow = SemanticsMatcher("the tab's row of its profile") { node ->
-            node.config.getOrNull(SemanticsActions.OnClick)?.label == "Профиль «Свой». Выбрать другой"
+            node.config.getOrNull(SemanticsActions.OnClick)?.label == "Профиль «Свой». Показать другой"
         }
         val menu = hasContentDescription("Действия: Свой")
         ActivityScenario.launch(MainActivity::class.java).use {
@@ -423,7 +423,7 @@ class TunnelFormTest {
             // the profile itself is deleted: its slot, opened again, is an empty form with nothing said of it
             runBlocking {
                 store.deleteProfile(SLOT)
-                store.saveActiveProfile(SLOT)
+                store.pickConnection(SLOT)
                 store.saveCsqttLinkMode(false)
             }
             compose.waitUntil(5_000) { typed(ADDRESS) == "" }

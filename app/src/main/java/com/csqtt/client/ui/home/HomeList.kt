@@ -78,14 +78,13 @@ import com.csqtt.client.WifiCopy
 import com.csqtt.client.formatBytes
 import com.csqtt.client.ui.components.Btn
 import com.csqtt.client.ui.components.BtnKind
-import com.csqtt.client.ui.components.Card
 import com.csqtt.client.ui.components.TextBtn
 import com.csqtt.client.ui.design.Csq
 import com.csqtt.client.ui.design.Icons
 import com.csqtt.client.ui.design.Shape
 import com.csqtt.client.ui.design.Type
 import com.csqtt.client.ui.legacy.rememberWifiNameAccess
-import com.csqtt.client.ui.profiles.ProfileRow
+import com.csqtt.client.ui.profiles.ProfileGroup
 import com.csqtt.client.ui.profiles.SortMenu
 import com.csqtt.client.ui.profiles.profileActs
 import com.csqtt.client.ui.profiles.profileLine
@@ -459,8 +458,9 @@ private fun NoticeCard(
 }
 
 /**
- * «Профили»: how they are ordered, the first of them in that order, and the way to all of them. A tap picks one, a swipe
- * left shows its actions; «+» adds one.
+ * «Профили»: how they are ordered, every one that is on the main screen — as many as the user put there (the operator,
+ * 2026-11-29: «not limiting the list to 3 items») — and the way to all of them. A tap picks one; a swipe left, or ⋮,
+ * gives its actions; a long press lifts it to be put elsewhere; «+» adds one. The whole screen scrolls as one.
  */
 @Composable
 private fun Profiles() {
@@ -472,10 +472,8 @@ private fun Profiles() {
     val order by store.profileOrder.collectAsStateWithLifecycle(initialValue = emptyList())
     val active by store.connectionProfile.collectAsStateWithLifecycle(initialValue = -1)
     val shown = remember(entries, sort, order) { ProfileOrder.shown(entries, sort, order) }
-    val rows = remember(shown, active) { ProfileOrder.homeRows(shown, active) }
-    if (rows.isEmpty()) return
+    if (shown.isEmpty()) return
     val acts = profileActs()
-    val hidden = entries.count { it.hidden }
 
     Column(Modifier.padding(top = BesideCards), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(Modifier.fillMaxWidth().padding(start = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -493,30 +491,30 @@ private fun Profiles() {
                 Icon(Icons.plus, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.onAccent)
             }
         }
-        Card(flush = true) {
-            rows.forEachIndexed { index, entry ->
-                key(entry.index) {
-                    ProfileRow(entry = entry, line = profileLine(entry), selected = entry.index == active, divided = index > 0, acts = acts)
+        ProfileGroup(
+            rows = shown, flat = shown, order = order, sort = sort, connection = active, acts = acts, eye = false,
+            // every profile and subscription is in the sheet — those that are not on the main screen too. With one
+            // profile it would hold nothing more than this row, unless that one is a subscription's node: its
+            // subscription is refreshed, edited and deleted there
+            footer = if (entries.size > 1 || entries.any { it.kind == ProfileKind.Subscription }) {
+                {
+                    Row(
+                        Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp)
+                            .drawBehind { drawLine(colors.lineSoft, Offset(0f, 0f), Offset(size.width, 0f), 1.dp.toPx()) }
+                            .clickable(role = Role.Button) { nav.open(Routes.profiles()) }
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            stringResource(R.string.home_all_profiles, entries.size), style = Type.button, color = colors.accentText,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Icon(Icons.chevronRight, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.faint)
+                    }
                 }
-            }
-            // every profile and subscription is in the sheet. With one profile it would hold nothing more than this row,
-            // unless that one is a subscription's node: its subscription is refreshed, edited and deleted there
-            if (entries.size > 1 || entries.any { it.kind == ProfileKind.Subscription }) {
-                Row(
-                    Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp)
-                        .drawBehind { drawLine(colors.lineSoft, Offset(0f, 0f), Offset(size.width, 0f), 1.dp.toPx()) }
-                        .clickable(role = Role.Button) { nav.open(Routes.profiles()) }
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        stringResource(R.string.home_all_profiles, shown.size), style = Type.button, color = colors.accentText,
-                        modifier = Modifier.weight(1f),
-                    )
-                    if (hidden > 0) Text(stringResource(R.string.profiles_hidden_count, hidden), style = Type.sub, color = colors.muted)
-                    Icon(Icons.chevronRight, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.faint)
-                }
-            }
-        }
+            } else {
+                null
+            },
+        ) { profileLine(it) }
     }
 }
