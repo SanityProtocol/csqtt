@@ -29,6 +29,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
@@ -113,6 +114,9 @@ private val BesideCards = 12.dp
 
 // The least room under the profiles' card, the room beside the content, and the widest the content is
 private val UnderCards = 16.dp
+
+// The room between the notifications card and the C under it
+private val UnderNotice = 6.dp
 private val BesideScreen = 16.dp
 private val MaxWidth = 720.dp
 
@@ -138,8 +142,10 @@ private enum class Part { Always, Comes, Profiles }
  * lines count by the room they take when they are there, drawn at the moment or not: a profile that is ready has
  * «Нажмите, чтобы подключиться» under the time at rest, a start's line and the speeds take its place, and where there
  * is none — settings missing, the first frames — the C stands where it would with one. The streams' line and the cards
- * come and go: they take their room under the C and move it by nothing (asked, the operator chose «C stays put»).
- * [HomeRooms] has the rule.
+ * come and go: they take their room under the C and move it by nothing, and what then does not fit goes past the
+ * screen's end, to be scrolled to (asked twice, the operator chose «C stays put» and «C never moves»). The bar of
+ * changes that wait for a reconnect takes its height from the page as it comes and goes: the C's place is worked out
+ * from the page's height without it ([FullHeight]). [HomeRooms] has the rule.
  */
 @Composable
 internal fun HomeList(view: HomeView) {
@@ -163,12 +169,15 @@ internal fun HomeList(view: HomeView) {
     }
     // what is lost without notifications is said before anything else, and stays until it is put right
     val (first, rest) = view.notices.partition { it is HomeNotice.NotificationsOff }
+    // the room above the C: most of it is the notifications card's when that is there, and goes with that card's motion
+    val aboveDisc = turningDp(if (first.isEmpty()) AboveDisc else UnderNotice, view.moves, "above-disc")
+    val page = "$shape/${LocalConfiguration.current.screenHeightDp}"
 
     Layout(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
         content = {
             Box(Modifier.layoutId(Part.Always)) { Notices(first, view, above = true) }
-            Box(Modifier.layoutId(Part.Always)) { StateTop(view, top = if (first.isEmpty()) AboveDisc else 6.dp) }
+            Box(Modifier.layoutId(Part.Always)) { StateTop(view, aboveDisc) }
             Box(Modifier.layoutId(Part.Comes)) { StateLines(view) }
             // the captcha's button and the paused Wi-Fi are drawn in the state's own block
             Box(Modifier.layoutId(Part.Comes)) { Notices(rest.filterNot { it is HomeNotice.Captcha || it is HomeNotice.PausedOn }, view) }
@@ -194,8 +203,12 @@ internal fun HomeList(view: HomeView) {
         val reserved = if (known) 0 else (kept - height(Part.Profiles)).coerceAtLeast(0)
         val under = UnderCards.roundToPx()
         val total = parts.sumOf { it.second.height } + reserved + under
-        val always = height(Part.Always) + restLines + height(Part.Profiles) + reserved + under
-        val above = HomeRooms.above(viewport, always, comes = total - always, lead = ((AboveDisc - UnderCards) / 2).roundToPx())
+        val atRest = height(Part.Always) + restLines + height(Part.Profiles) + reserved + under
+        // The least room over the first thing of the rest: 30 dp over the C — none over the notifications card, which
+        // stands at the content's very start — and between the two while that card opens or closes (the verify's N6:
+        // with the card the content stood 15 dp over the middle)
+        val least = AboveDisc * ((aboveDisc.value - UnderNotice) / (AboveDisc - UnderNotice))
+        val above = HomeRooms.above(FullHeight.of(page, viewport), atRest, lead = ((least - UnderCards) / 2).roundToPx())
         layout(constraints.maxWidth, maxOf(viewport, above + total)) {
             homeAboveProbe?.invoke(above)
             var y = above
@@ -250,11 +263,31 @@ private sealed interface Moment {
     }
 }
 
+/**
+ * The height «Главная» has with nothing over the tab bar: the tallest it was handed on a screen of this shape. The bar
+ * of changes that wait for a reconnect stands over the tab bar and takes its height from the page while it is there; the
+ * C's place is worked out from the height without it, so the bar's coming and going moves the C by nothing — the list's
+ * end goes under it, to be scrolled to (the operator, 2026-11-29: «C never moves»; the verify's N3). Kept for the life
+ * of the process: «Главная» is made again at every return to its tab.
+ */
+private object FullHeight {
+    private var page = ""
+    private var height = 0
+
+    fun of(page: String, now: Int): Int {
+        if (page != this.page) {
+            this.page = page
+            height = 0
+        }
+        if (now > height) height = now
+        return height
+    }
+}
+
 /** The C and the state under it: what the list layout always has, and what its place on the screen is worked out from. */
 @Composable
-private fun StateTop(view: HomeView, top: Dp) {
-    // the room above the C: most of it is the notifications card's when that is there, and goes with that card's motion
-    val above by turningDp(top, view.moves, "above-disc")
+private fun StateTop(view: HomeView, top: State<Dp>) {
+    val above by top
     Column(Modifier.fillMaxWidth().padding(top = above), horizontalAlignment = Alignment.CenterHorizontally) {
         CDisc(view.visuals.disc, tapDescription(view), enabled = view.visuals.tap != Tap.Nothing, moves = view.moves, onClick = view.actions.tap)
         Text(

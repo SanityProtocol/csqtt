@@ -141,7 +141,7 @@ internal fun HomeTab(
             openCaptcha = { openCaptcha(context) },
             openLogs = { nav.select(Tab.Logs) },
             // the card that offers it speaks of the connection («Нужна ссылка…»): «Туннель» shows that profile, whichever
-            // one was being looked at there (the review's F9) — written before the tab is shown
+            // one was being looked at there (the review's F9) — the store is told before the tab is shown
             openTunnel = {
                 TunnelManager.scope.launch(Dispatchers.Main) {
                     store.showConnection()

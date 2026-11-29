@@ -165,8 +165,8 @@ internal fun LegacyTab(tab: Tab, homeLayout: HomeLayout) {
                         tunnelValidationInUse = refusedFor.inUse
                         tunnelValidationEpoch = refusedFor.epoch
                         tunnelValidationRequest += 1
-                        // written before the tab is shown: the form of the profile looked at is never drawn in between
-                        // (the review's F6)
+                        // the store is told before the tab is shown (the review's F6); the screens learn of it from the
+                        // store's own flow, a moment later
                         TunnelManager.scope.launch(Dispatchers.Main) {
                             store.showConnection()
                             nav.select(Tab.Tunnel)

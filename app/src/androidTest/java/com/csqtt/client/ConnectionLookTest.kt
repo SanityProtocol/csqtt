@@ -4,6 +4,7 @@ import android.content.Intent
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isSelected
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
@@ -11,6 +12,7 @@ import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextReplacement
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -223,14 +225,19 @@ class ConnectionLookTest {
                 compose.waitUntil(5_000) { onScreen() == empty && shown(CONNECTION) && shown("Выбрать") }
                 last("Выбрать").performClick()
                 compose.waitUntil(5_000) { shown("Профиль не выбран: исправьте поля ниже") }
+                compose.waitForIdle()
+                // said once, over the form — not in a message as well
+                assertEquals(1, compose.onAllNodes(hasText("Профиль не выбран: исправьте поля ниже")).fetchSemanticsNodes().size)
                 assertEquals("the connection moved onto a profile that cannot start", SLOT, connection())
                 assertTrue("the tunnel was asked to move: ${sent.map { it.action }}", sent.isEmpty())
                 assertNull(TunnelManager.switchTarget)
 
-                // with no tunnel the same tap is a pick: the start that follows says what the profile lacks
+                // with no tunnel the same tap is a pick: the start that follows says what the profile lacks — and no
+                // line of the refusal, nor of a start nobody asked for, is left over the form
                 ShellTestKit.tunnelOff()
                 last("Выбрать").performClick()
                 compose.waitUntil(5_000) { connection() == empty }
+                compose.waitUntil(5_000) { !shown("исправьте поля ниже") }
                 assertTrue(sent.isEmpty())
             }
         } finally {
@@ -238,6 +245,68 @@ class ConnectionLookTest {
                 store.pickConnection(SLOT)
                 store.deleteProfile(empty)
             }
+        }
+    }
+
+    /**
+     * The verify's N2: the last field of the form is typed and still in focus — not stored yet — when «Выбрать» is
+     * tapped. What the form holds is part of what is asked: it is stored first, and the pick is made.
+     */
+    @Test
+    fun chooseTakesAFieldThatIsTypedAndNotLeft() {
+        val empty = runBlocking {
+            val added = store.addManualProfile()!!
+            val slot = SettingsStore(context, ProfileScope.Fixed(added))
+            slot.saveFormAddress("203.0.113.9", null, store.profileEpoch.first())
+            slot.saveVkHashesOnly("H".repeat(20))
+            added
+        }
+        ShellTestKit.tunnelOn(SLOT)
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use {
+                openTunnelTab()
+                runBlocking { store.saveActiveProfile(empty) }
+                compose.waitUntil(5_000) { onScreen() == empty && shown(CONNECTION) && shown("Выбрать") }
+                // all it lacks is the password: typed, and the field not left
+                compose.onNode(hasSetTextAction() and hasText("Пароль подключения")).performScrollTo().performTextReplacement("pw-typed")
+                compose.waitForIdle()
+                assertEquals("typed and not left: not stored yet", "", runBlocking { SettingsStore(context, ProfileScope.Fixed(empty)).connectionPassword.first() })
+                last("Выбрать").performScrollTo().performClick()
+                compose.waitUntil(5_000) { connection() == empty && sent.size == 1 }
+                assertEquals(CsqttConstants.General.ACTION_SWITCH_PROFILE, sent.single().action)
+                assertFalse(shown("Профиль не выбран"))
+            }
+        } finally {
+            runBlocking {
+                store.pickConnection(SLOT)
+                store.deleteProfile(empty)
+            }
+        }
+    }
+
+    /**
+     * A tap on the C starts the connection, whichever profile «Туннель» is looking at (the review's C3, the verify's
+     * W10): the START the tap sends is built for the connection's profile.
+     */
+    @Test
+    fun aTapOnTheCStartsTheConnectionWhicheverProfileIsLookedAt() {
+        // Android's own question about the VPN would stop the test: it is answered beforehand
+        ShellTestKit.shell("appops set ${context.packageName} ACTIVATE_VPN allow")
+        val started = mutableListOf<Intent>()
+        val startBefore = startSend
+        startSend = { _, intent -> started += intent }
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use {
+                compose.waitUntil(10_000) { shown("Главная") }
+                runBlocking { store.saveActiveProfile(beta) }
+                compose.waitUntil(5_000) { onScreen() == beta && shown("Нажмите, чтобы подключиться") }
+                compose.onNode(hasContentDescription("Включить VPN")).performClick()
+                compose.waitUntil(5_000) { started.isNotEmpty() }
+                assertEquals(SLOT, started.single().getIntExtra(CsqttConstants.General.EXTRA_RUN_PROFILE, -1))
+            }
+        } finally {
+            startSend = startBefore
+            ShellTestKit.shell("appops set ${context.packageName} ACTIVATE_VPN default")
         }
     }
 
@@ -281,6 +350,8 @@ class ConnectionLookTest {
                 compose.onNode(hasContentDescription("Включить VPN")).performClick()
                 compose.waitUntil(5_000) { shown("Дополнительно") && onScreen() == empty }
                 assertFalse(shown("Подключение:"))
+                // and the connection's form marks what the start was refused for
+                compose.waitUntil(5_000) { shown("Запуск не начат: исправьте поля ниже") }
             }
         } finally {
             runBlocking {

@@ -9,6 +9,7 @@ import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onLast
+import androidx.compose.ui.test.performScrollTo
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -30,8 +31,9 @@ import java.util.concurrent.CopyOnWriteArrayList
  * vertically. Now there's too much space underneath the list, and no space above the C button … If the list grows past
  * the screen bottom - it's going to be displayed as it is now»): with a short list the C is as far from the screen's
  * top as the card's end from its bottom; a list longer than the screen starts where it always did; what a connect
- * brings takes its room under the C and the C stays where it is (asked, the operator chose «C stays put»); and the C
- * stands in its place from the first frame, before the store has said which profiles there are.
+ * brings takes its room under the C and the C stays where it is (asked, the operator chose «C stays put») — also a card
+ * that does not fit, which goes past the screen's end («C never moves»), and the bar of changes that wait for a
+ * reconnect; and the C stands in its place from the first frame, before the store has said which profiles there are.
  */
 @RunWith(AndroidJUnit4::class)
 class HomeCentreTest {
@@ -42,6 +44,7 @@ class HomeCentreTest {
 
         private const val SLOT = 9
         private const val ALL = "Все профили и подписки"
+        private const val CAUSE = "Все VK-хеши недействительны: добавьте новые"
     }
 
     @get:Rule
@@ -92,6 +95,7 @@ class HomeCentreTest {
         homeAboveProbe = null
         ShellTestKit.tunnelOff()
         TunnelManager.targetWorkers.value = 0
+        TunnelManager.failure.value = null
         store.pickConnection(0)
         made.forEach { store.deleteProfile(it) }
         store.saveProfileMove(orderBefore)
@@ -173,6 +177,55 @@ class HomeCentreTest {
             assertTrue("the layout was never placed", seen.isNotEmpty())
             assertTrue("the list does not stand in the middle: ${seen.last()}", seen.last() > 30 * density)
             assertEquals("the C stood elsewhere on the first frames: $seen", listOf(seen.last()), seen.distinct())
+        }
+    }
+
+    /**
+     * The operator, 2026-11-29, shown what a card that does not fit under the list would do: «C never moves». The C
+     * keeps its place, and what does not fit goes past the screen's end, to be scrolled to — as before the list stood
+     * in the middle.
+     */
+    @Test
+    fun aCardThatDoesNotFitLeavesTheCWhereItIsAndIsScrolledTo() {
+        profiles(4)
+        ActivityScenario.launch(MainActivity::class.java).use {
+            compose.waitUntil(10_000) { shown("Узел 4") && shown(ALL) }
+            compose.waitForIdle()
+            val rest = c()
+            // a run that ended by itself: its cause, a card under the state — higher than the room under the list
+            TunnelManager.failure.value = CAUSE
+            compose.waitUntil(5_000) { shown(CAUSE) }
+            compose.waitForIdle()
+            assertEquals("the C moved when a card came", rest.top, c().top, 1f)
+            // the list's end is past the screen's: the screen scrolls to it, and the C goes up with the scroll
+            footer().performScrollTo()
+            compose.waitForIdle()
+            assertTrue("the card fits under the list: the test proves nothing", c().top < rest.top - 1f)
+            // the card gone, everything is where it was
+            TunnelManager.failure.value = null
+            compose.waitUntil(5_000) { !shown(CAUSE) && kotlin.math.abs(c().top - rest.top) <= 1f }
+        }
+    }
+
+    /**
+     * The bar of changes that wait for a reconnect stands over the tab bar and takes its height from the page: the C's
+     * place is worked out from the page without it, so the bar's coming moves the C by nothing.
+     */
+    @Test
+    fun theBarOfWaitingChangesLeavesTheCWhereItIs() {
+        profiles(3)
+        ActivityScenario.launch(MainActivity::class.java).use {
+            compose.waitUntil(10_000) { shown("Узел 3") && shown(ALL) }
+            compose.waitForIdle()
+            val rest = c()
+            val page = screen().height
+            // the tunnel on for the connection, and a setting of it changed since
+            ShellTestKit.tunnelOn(SLOT)
+            runBlocking { SettingsStore(context, ProfileScope.Fixed(SLOT)).saveTurnTransport(CsqttConstants.Tunnel.TURN_TRANSPORT_TCP_TLS) }
+            compose.waitUntil(8_000) { shown(ShellTestKit.BAR) }
+            compose.waitForIdle()
+            assertTrue("the bar took nothing from the page: the test proves nothing", screen().height < page - 10 * density)
+            assertEquals("the C moved when the bar came", rest.top, c().top, 1f)
         }
     }
 }

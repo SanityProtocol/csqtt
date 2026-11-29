@@ -385,7 +385,7 @@ internal fun TunnelTab(
     var pickRefused by rememberSaveable { mutableStateOf(false) }
     val context = LocalContext.current.applicationContext
     val shell = LocalStore.current
-    val messages = LocalOwners.current.messages
+    val owners = LocalOwners.current
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {
         Column(
@@ -400,23 +400,24 @@ internal fun TunnelTab(
                 ProfileContext(entry, connection) {
                     // on the app's scope: a reconnect asked for by the pick goes out whatever becomes of the screen
                     TunnelManager.scope.launch(Dispatchers.Main) {
+                        // What the form holds and has not stored yet — a field still in focus — is part of what is
+                        // asked: it is stored first, so the check reads it, as «Переподключить» does (the verify's
+                        // N2: a form whole on screen was refused until its last field was left)
+                        owners.drafts.storeAll()
                         val refused = pickFromForm(context, shell, profile) != null
+                        // a refusal marks what the form lacks; a pick that is taken leaves no mark of an earlier one
+                        if (refused || pickRefused) required = refused
                         pickRefused = refused
-                        if (refused) {
-                            required = true
-                            // nothing to mark where the form is whole and only its last write is still on its way
-                            if (!issues.any) messages.show(context.getString(R.string.tunnel_pick_refused))
-                        }
                     }
                 }
             }
-            // what was refused for what the form holds: under a running tunnel on this profile a reconnect, «Выбрать»
-            // with a tunnel on another one, else a start
+            // What was refused for what the form holds: a reconnect, under a running tunnel on this profile; «Выбрать»,
+            // while the profile is still not the connection; else a start. One line, over the form (the verify's N4)
             if (required && issues.any) {
                 InvalidBanner(
                     when {
                         view.runsHere -> R.string.tunnel_reconnect_refused
-                        pickRefused -> R.string.tunnel_pick_refused
+                        pickRefused && connection != null -> R.string.tunnel_pick_refused
                         else -> R.string.tunnel_invalid_banner
                     },
                 )

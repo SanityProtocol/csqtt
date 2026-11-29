@@ -203,7 +203,11 @@ private fun SubscriptionHeading(
     val colors = Csq.colors
     val title = meta?.title?.takeIf { it.isNotBlank() } ?: nodes.firstOrNull()?.subscriptionTitle.orEmpty()
     var refreshing by remember(url) { mutableStateOf(false) }
-    val onMain = ProfileOrder.subscriptionOnMain(nodes, connection)
+    // with no node but the connection the eye has nothing to move: it reads what is so, and a tap says why (the
+    // verify's N5)
+    val moves = ProfileOrder.subscriptionEyeMoves(nodes, connection)
+    val onMain = if (moves) ProfileOrder.subscriptionOnMain(nodes, connection) else nodes.any { !it.hidden }
+    val fixed = stringResource(R.string.profile_connection_on_main)
     val eyeLabel = stringResource(R.string.sub_on_main)
 
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -215,7 +219,8 @@ private fun SubscriptionHeading(
                     Modifier.size(48.dp).clip(CircleShape)
                         .toggleable(value = onMain, role = Role.Switch) {
                             // on the app's scope: stored whatever becomes of the sheet
-                            TunnelManager.scope.launch { store.setSubscriptionOnMain(url, onMain = !onMain) }
+                            if (moves) TunnelManager.scope.launch { store.setSubscriptionOnMain(url, onMain = !onMain) }
+                            else messages.show(fixed)
                         }
                         .testTag(SUBSCRIPTION_EYE_TAG)
                         .semantics { contentDescription = eyeLabel },

@@ -375,9 +375,7 @@ internal object SubscriptionImporter {
             snapshot.endpointKey()?.let { globalEndpoints.putIfAbsent(it, slot) }
         }
 
-        val freeSlots = (CsqttConstants.Profiles.MIN_INDEX..CsqttConstants.Profiles.MAX_INDEX)
-            .filter { it !in occupancy }
-            .toMutableList()
+        val freeSlots = freeNodeSlots(occupancy, store.connectionProfile.first()).toMutableList()
         val usedSlots = mutableSetOf<Int>()
         val seenEndpoints = mutableSetOf<String>()
         val writes = mutableListOf<SubscriptionProfileWrite>()
@@ -756,3 +754,11 @@ internal object SubscriptionImporter {
         )
     }
 }
+
+/**
+ * The slots a subscription's new node may take: those no profile uses — but for the [connection]'s. A connection that
+ * holds nothing is still the connection, and its row is listed: a refresh must not turn it into a node (the verify's
+ * C5, the neighbour of «Вручную» and a link taking it).
+ */
+internal fun freeNodeSlots(occupied: Set<Int>, connection: Int): List<Int> =
+    (CsqttConstants.Profiles.MIN_INDEX..CsqttConstants.Profiles.MAX_INDEX).filter { it !in occupied && it != connection }

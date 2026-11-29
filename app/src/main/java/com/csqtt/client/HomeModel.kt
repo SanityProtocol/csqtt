@@ -37,20 +37,16 @@ internal fun homePick(entries: List<ProfileEntry>): HomePick = if (entries.size 
  */
 internal object HomeRooms {
     /**
-     * The room to leave above the content. [always] is the height of what is there at rest — the C, the status, the
-     * time, the line under it, the profiles' card — with the least rooms the layout keeps above the C and under the
-     * card; [comes], of what is there beyond that: the streams' line, the cards (below zero while a line of the rest
-     * is not drawn, which changes nothing). While [always] is shorter than the [viewport], what is left over is
-     * split so that the C stands as far from the screen's top as the card's end from its bottom: [lead] is half of
-     * what the least room above the C has over the least one under the card. What comes takes its room under the C and
-     * moves the C by nothing — until the screen has no room left under the card: then the C gives its own way up before
-     * anything goes off the screen's end. Content longer than the screen starts at the top, as it always did, and
-     * scrolls.
+     * The room to leave above the content. [rest] is the height of what is there at rest — the C, the status, the
+     * time, the line under it, the profiles' card — with the least rooms the layout keeps above the first of them and
+     * under the card. While [rest] is shorter than the [screen], what is left over is split so that the rest stands as
+     * far from the screen's top as the card's end from its bottom: [lead] is half of what the least room above has
+     * over the least one under the card. Nothing that comes changes it — not a line, not a card (asked once more, with
+     * what a card that does not fit would do, the operator chose «C never moves»): what does not fit under the card
+     * goes past the screen's end and is scrolled to, as before the list stood in the middle. Content longer than the
+     * screen starts at the top, as it always did.
      */
-    fun above(viewport: Int, always: Int, comes: Int, lead: Int): Int {
-        val free = viewport - always
-        return minOf(free / 2 - lead, free - comes).coerceAtLeast(0)
-    }
+    fun above(screen: Int, rest: Int, lead: Int): Int = ((screen - rest) / 2 - lead).coerceAtLeast(0)
 }
 
 /** How the lists of profiles are ordered (the canvas, F-HomeSort): the user's own order unless they pick another. */
@@ -250,6 +246,13 @@ internal object ProfileOrder {
      * its tap took every other node off, and no second tap would ever put them back (the review's F1).
      */
     fun subscriptionOnMain(nodes: List<ProfileEntry>, connection: Int): Boolean = nodes.any { !it.hidden && it.index != connection }
+
+    /**
+     * Whether that eye has anything to move: a node other than the [connection]. A subscription whose one node is the
+     * connection has none — its eye reads what is so, the node on the main screen, and a tap says why nothing changes
+     * (the verify's N5).
+     */
+    fun subscriptionEyeMoves(nodes: List<ProfileEntry>, connection: Int): Boolean = nodes.any { it.index != connection }
 
     fun encode(order: List<Int>): String = order.joinToString(",")
 

@@ -75,6 +75,10 @@ internal fun homeNotices(
     handOver?.let { add(HomeNotice.Outcome(handOverNoticeLine(it), bad = !it.ok, warn = false)) }
 }
 
+/** How a start reaches the service; an instrumented test puts a recorder here (there is no tunnel to start). */
+@Volatile
+internal var startSend: (Context, Intent) -> Unit = { context, intent -> context.startForegroundService(intent) }
+
 /** A tap's start and stop of the tunnel service (Home's C); what refused a start goes to the log. */
 internal object TunnelStart {
     enum class Result { Started, NothingToStart, Refused }
@@ -82,7 +86,7 @@ internal object TunnelStart {
     suspend fun start(context: Context, store: SettingsStore): Result {
         val intent = buildTunnelStartIntent(context, store, System.currentTimeMillis() / 1000L, newTunnelSessionId())
             ?: return Result.NothingToStart
-        return runCatching { context.startForegroundService(intent) }.fold(
+        return runCatching { startSend(context, intent) }.fold(
             onSuccess = { Result.Started },
             onFailure = { error ->
                 TunnelManager.updateLog(

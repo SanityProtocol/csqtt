@@ -200,6 +200,61 @@ class ListNotesTest {
         assertEquals(2, still[intPreferencesKey("active_profile")])
     }
 
+    @Test fun `the connection a deletion took comes back with it, whatever is looked at since`() {
+        // A store from before the connection was kept apart: the connection is the open profile, no key says so. It is
+        // deleted, another row is looked at, «Вернуть»: the connection is the profile that came back — not the one
+        // looked at, which taking the key away again would make it (the verify's N1)
+        val connection = intPreferencesKey("connection_profile")
+        val active = intPreferencesKey("active_profile")
+        val prefs = load(Store253Snapshots.owner)
+        SettingsStore.writeSubscriptionNode(prefs, node(5, "msk-1"), now = 1L)
+        SettingsStore.writeSubscriptionNode(prefs, node(6, "ams-1"), now = 1L)
+        assertNull(prefs[connection])
+        val removed = deleting(prefs, 0)
+        val other = if (SettingsStore.connectionOf(prefs) == 5) 6 else 5
+        SettingsStore.lookProfileKeys(prefs, other)
+        assertTrue(SettingsStore.restoreRemovedKeys(prefs, removed))
+        assertEquals(0, SettingsStore.connectionOf(prefs))
+        assertEquals("the screens stay on what is looked at", other, prefs[active])
+        assertFalse("the connection is on the main screen", SettingsStore.profileEntries(prefs).first { it.index == 0 }.hidden)
+
+        // the same with the key written, as any store is after its first pick or look
+        val written = load(Store253Snapshots.owner)
+        SettingsStore.writeSubscriptionNode(written, node(5, "msk-1"), now = 1L)
+        SettingsStore.writeSubscriptionNode(written, node(6, "ams-1"), now = 1L)
+        SettingsStore.pickProfileKeys(written, 0)
+        val gone = deleting(written, 0)
+        val elsewhere = if (SettingsStore.connectionOf(written) == 5) 6 else 5
+        SettingsStore.lookProfileKeys(written, elsewhere)
+        assertTrue(SettingsStore.restoreRemovedKeys(written, gone))
+        assertEquals(0, SettingsStore.connectionOf(written))
+        assertEquals(elsewhere, written[active])
+
+        // and through a subscription's deletion, the connection one of its nodes
+        val sub = load(Store253Snapshots.owner)
+        SettingsStore.writeSubscriptionNode(sub, node(5, "msk-1"), now = 1L)
+        SettingsStore.writeSubscriptionNode(sub, node(6, "ams-1"), now = 1L)
+        sub[active] = 5
+        assertNull(sub[connection])
+        val nodes = SettingsStore.removing(sub, SettingsStore.subscriptionSlots(sub, url)) { SettingsStore.clearSubscriptionKeys(it, url) }
+        assertEquals(0, SettingsStore.connectionOf(sub))
+        SettingsStore.lookProfileKeys(sub, 0)
+        assertTrue(SettingsStore.restoreRemovedKeys(sub, nodes))
+        assertEquals(5, SettingsStore.connectionOf(sub))
+    }
+
+    @Test fun `the first profile's keys carry no number, and are watched all the same`() {
+        // the only profile, in slot 0: its emptied slot stays the connection and is listed; a pin set on that row since
+        // is seen by the way back (the verify's S3)
+        val prefs = load(Store253Snapshots.owner)
+        assertEquals(listOf(0), SettingsStore.profileEntries(prefs).map { it.index })
+        val removed = deleting(prefs, 0)
+        prefs[booleanPreferencesKey("profile_pinned")] = true
+        val after = HashMap(prefs.asMap())
+        assertFalse(SettingsStore.restoreRemovedKeys(prefs, removed))
+        assertEquals(after, prefs.asMap())
+    }
+
     @Test fun `a run's own record is not written back`() {
         // a run paused on Wi-Fi whose profile is deleted follows the connection from then on: «Вернуть» leaves that
         val prefs = store()
@@ -258,6 +313,21 @@ class ListNotesTest {
         assertTrue(ProfileOrder.subscriptionOnMain(nodes(), 0))
         SettingsStore.setProfileHiddenKeys(prefs, 6, hidden = true)
         assertFalse(ProfileOrder.subscriptionOnMain(nodes(), 0))
+    }
+
+    @Test fun `a subscription whose one node is the connection - its eye has nothing to move`() {
+        // the eye reads what is so — the node is on the main screen — and its tap says why nothing changes (the
+        // verify's N5: it read «off» there, and did nothing)
+        val prefs = load(Store253Snapshots.owner)
+        SettingsStore.writeSubscriptionNode(prefs, node(5, "msk-1"), now = 1L)
+        SettingsStore.pickProfileKeys(prefs, 5)
+        fun nodes() = SettingsStore.profileEntries(prefs).filter { it.kind == ProfileKind.Subscription }
+        assertFalse(ProfileOrder.subscriptionEyeMoves(nodes(), SettingsStore.connectionOf(prefs)))
+        assertFalse(nodes().single().hidden)
+        // with a second node, or with the connection elsewhere, it has
+        SettingsStore.writeSubscriptionNode(prefs, node(6, "ams-1"), now = 1L)
+        assertTrue(ProfileOrder.subscriptionEyeMoves(nodes(), SettingsStore.connectionOf(prefs)))
+        assertTrue(ProfileOrder.subscriptionEyeMoves(nodes().take(1), connection = 0))
     }
 
     @Test fun `a delete is refused for the profile the tunnel is on, and while a server is installed`() {

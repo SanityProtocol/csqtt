@@ -137,4 +137,16 @@ class ReorderSwitchesToCustomTest {
         assertEquals(listOf(1, 0, 2, 4, 3), next)
         assertEquals(listOf(4, 3), ProfileOrder.listed(all, ProfileSort.Custom, next).filter { it.hidden }.map { it.index })
     }
+
+    @Test fun aDropIsCountedFromWhereTheRowsPartBeginsInTheCard() {
+        // a pinned row stands before the rows that are not: the part of a row that is not pinned begins at the card's
+        // second place (the verify's D4 — every other case moved a row in a card whose first row was of its own part)
+        val pinned = ProfileEntry(3, "Закреплённый", pinned = true)
+        val listed = ProfileOrder.listed(listOf(ProfileEntry(0, "А"), ProfileEntry(1, "Б"), ProfileEntry(2, "В"), pinned), ProfileSort.Custom, emptyList())
+        assertEquals(listOf(3, 0, 1, 2), listed.map { it.index })
+        // «В», the card's fourth row, dropped on the second place — the first among those that are not pinned
+        assertEquals(listOf(3, 2, 0, 1), ProfileOrder.dropped(listed, emptyList(), listed, moved = 2, to = 1))
+        // and «А» dropped last
+        assertEquals(listOf(3, 1, 2, 0), ProfileOrder.dropped(listed, emptyList(), listed, moved = 0, to = 3))
+    }
 }

@@ -10,6 +10,7 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
@@ -356,6 +357,37 @@ class ProfilesSheetTest {
                 // the second: they are back
                 eye.performClick()
                 compose.waitUntil(5_000) { !entry(nodes[1]).hidden && !entry(nodes[2]).hidden }
+            }
+        } finally {
+            runBlocking {
+                store.pickConnection(SLOT)
+                store.clearSubscription(url)
+            }
+        }
+    }
+
+    /**
+     * The verify's N5: a subscription whose one node is the connection. Its eye has nothing to move: it reads what is
+     * so — the node is on the main screen — and a tap says why nothing changes, as the row's own eye does.
+     */
+    @Test
+    fun theEyeOfASubscriptionWhoseOneNodeIsTheConnectionSaysWhyItStays() {
+        val url = "https://one.example.net/c/1"
+        val node = runBlocking {
+            val free = (12..31).first { it !in store.occupiedProfiles.first() }
+            store.applySubscriptionImport(listOf(SubscriptionProfileWrite(free, link("solo"), 20, "узел", "Один узел", url, "uuid-solo")))
+            store.recordSubscriptionImport(url, "Один узел", allowHttp = true)
+            store.pickConnection(free)
+            free
+        }
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use {
+                openSheet()
+                val eye = compose.onAllNodes(hasTestTag(SUBSCRIPTION_EYE_TAG)).onLast()
+                eye.performScrollTo().assertIsOn()
+                eye.performClick()
+                compose.waitUntil(5_000) { shown("Подключение всегда на главной") }
+                assertFalse(entry(node).hidden)
             }
         } finally {
             runBlocking {

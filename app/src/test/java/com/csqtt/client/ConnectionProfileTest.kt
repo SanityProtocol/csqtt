@@ -318,4 +318,18 @@ class ConnectionProfileTest {
         assertFalse("nothing is missing: the pick moves the tunnel", ProfileSwitch.pickKeepsTunnel(movesTunnel = true, blocker = null))
         assertFalse("no tunnel to end: the start that follows says what is missing", ProfileSwitch.pickKeepsTunnel(movesTunnel = false, blocker = ConnectionStartBlocker.Hashes))
     }
+
+    @Test fun `a subscription's new node takes no slot that is the connection's`() {
+        // the connection holds nothing, so no profile «uses» its slot — and it is still not free (the verify's C5)
+        val prefs = load("""{"booleans": {"csqtt_link_mode": true}, "ints": {"active_profile": 0}}""")
+        val first = SettingsStore.addProfileKeys(prefs, linkMode = true)!!
+        SettingsStore.importLinkKeys(prefs, link("198.51.100.77"), target = first, name = "Дом")
+        assertEquals(0, SettingsStore.connectionOf(prefs))
+        val occupied = (0..31).filter { SettingsStore.profileInUse(prefs, it) }.toSet()
+        assertFalse(0 in occupied)
+        val free = freeNodeSlots(occupied, SettingsStore.connectionOf(prefs))
+        assertFalse("the connection's own slot is offered to a node", 0 in free)
+        assertEquals(2, free.first())
+        assertEquals(30, free.size)
+    }
 }

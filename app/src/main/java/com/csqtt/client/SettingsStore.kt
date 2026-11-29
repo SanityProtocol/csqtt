@@ -1823,6 +1823,14 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 @Suppress("UNCHECKED_CAST")
                 if (value == null) prefs.remove(key) else prefs[key as Preferences.Key<Any>] = value
             }
+            // The connection the deletion took is the connection again, whatever the screens show now. In a store from
+            // before the two were kept apart it was only implied by the open profile: taking the key away again, with
+            // the screens left on a profile looked at since, would make that one the connection (the verify's N1) — so
+            // there it is written down
+            if (CONNECTION_PROFILE in removed.before) {
+                val was = (removed.before[CONNECTION_PROFILE] ?: removed.before[ACTIVE_PROFILE]) as? Int
+                if (was != null && connectionOf(prefs) != was) prefs[CONNECTION_PROFILE] = was
+            }
             if (PROFILE_EPOCH in removed.before) bumpProfileEpoch(prefs)
             return true
         }
