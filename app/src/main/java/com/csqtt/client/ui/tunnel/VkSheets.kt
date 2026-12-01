@@ -64,6 +64,8 @@ import com.csqtt.client.TunnelManager
 import com.csqtt.client.VkAuthPayload
 import com.csqtt.client.VkAuthPhase
 import com.csqtt.client.VkAuthSession
+import com.csqtt.client.SettingsStore
+import com.csqtt.client.VkAccess
 import com.csqtt.client.VkAuthWebViewManager
 import com.csqtt.client.VkHashValidationCodec
 import com.csqtt.client.VkHashValidationStatus
@@ -93,6 +95,7 @@ import com.csqtt.client.ui.profiles.copiedText
 import com.csqtt.client.ui.shell.LocalNav
 import com.csqtt.client.ui.shell.LocalOwners
 import com.csqtt.client.ui.shell.LocalRun
+import com.csqtt.client.ui.shell.Routes
 import com.csqtt.client.ui.shell.SecretDrafts
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.map
@@ -102,7 +105,7 @@ import kotlinx.coroutines.launch
 private fun tokenDraftKey(profile: Int) = "vk:$profile:token"
 
 /** The pool as read from the store: null inside means the profile's run uses none; no [PoolRead] yet, not read yet. */
-private class PoolRead(val pool: VkPoolState?)
+internal class PoolRead(val pool: VkPoolState?)
 
 /** Whether a deletion waits for the tunnel to stop, as the tunnel stands now ([RunKeeps.deletionWaits]). */
 internal fun vkDeleteWaits(): Boolean = RunKeeps.deletionWaits(
@@ -299,13 +302,25 @@ internal fun VkAccountsSheet(profileArg: String, close: () -> Unit) {
 }
 
 /**
+ * What a sign-in that is through stores for its profile ([store]): the account's token, and — asked for where no way of
+ * the profile had calls to connect with ([thenApi]: a link's note) — «Через API», so that the account just signed in
+ * to makes the calls. Never «В обход API»: that way is asked about before it is taken.
+ */
+internal suspend fun storeSignIn(store: SettingsStore, payload: VkAuthPayload, thenApi: Boolean) {
+    store.saveVkAccessToken(payload.token, payload.userId, payload.expiresIn)
+    if (thenApi) store.saveVkAccess(VkAccess.Api)
+}
+
+/**
  * The sign-in to VK (the canvas, F-VkSignIn), in a window of its own: VK's page needs the height and the keyboard. It
  * is a route of the shell, so it is still there after the screen was made again (U4); the page then starts over, with
- * VK's own session kept in its cookies. The token it ends on is stored for the profile it was opened for.
+ * VK's own session kept in its cookies. The token it ends on is stored for the profile it was opened for — and, opened
+ * from a link's note that says no way has calls to connect with (the argument's second part, Routes.THEN_API), that
+ * profile is then put on «Через API»: the account just signed in to makes its calls.
  */
 @Composable
 internal fun VkSignInDialog(profileArg: String, close: () -> Unit) {
-    val profile = profileArg.toIntOrNull()
+    val (profile, thenApi) = Routes.vkSignInArg(profileArg)
     if (profile == null) {
         LaunchedEffect(Unit) { close() }
         return
@@ -331,7 +346,7 @@ internal fun VkSignInDialog(profileArg: String, close: () -> Unit) {
                     // only a permanent token reaches here (M-82 / D30: an expiring one is refused at sign-in). Under a
                     // running tunnel it is stored for the next connection: the run keeps the account it started with,
                     // and the bar says what waits
-                    store.saveVkAccessToken(payload.token, payload.userId, payload.expiresIn)
+                    storeSignIn(store, payload, thenApi)
                     messages.show(app.getString(R.string.vk_token_saved))
                 }
             },

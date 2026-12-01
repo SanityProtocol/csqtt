@@ -2,8 +2,8 @@ package com.csqtt.client
 
 /**
  * Card p3-vk-refusal-codes (the operator, 2026-11-28): VK's answers that say the ACCOUNT cannot be used, and what each
- * means — the same whether the app asked VK (`calls.start`, «Авто API») or the core did (`messages.getCallToken`,
- * «Авто ВК»: its fatal ERROR event `VK_ACCOUNT_<code>`). Asking again helps with none of them; every other code is a
+ * means — the same whether the app asked VK (`calls.start`, «Через API») or the core did (`messages.getCallToken`,
+ * «В обход API»: its fatal ERROR event `VK_ACCOUNT_<code>`). Asking again helps with none of them; every other code is a
  * failure that may pass (flood control, a busy server) and is asked again. The core's list is the same six codes
  * (rust-client/vk_js_calls.rs, `VkAccountUnusable`): VkRefusalTest reads it there.
  *

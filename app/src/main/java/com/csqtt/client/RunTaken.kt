@@ -17,8 +17,7 @@ import android.content.Intent
  *
  * What the app or the server writes into a running profile is no change of the user's and never counts: the hashes the
  * server sends and what a hash check found are not compared at all; a token VK refused is told from a picked one
- * (RunPending.of); a start's own correction of the creds mode and a subscription's refresh of the node the tunnel is on
- * move the record with them (RunRead.withModes, RunRead.following).
+ * (RunPending.of); a subscription's refresh of the node the tunnel is on moves the record with it (RunRead.following).
  */
 
 /** A profile's connection as its user set it, before anything is resolved from it. */
@@ -45,17 +44,14 @@ internal data class RunRead(
     val profile: Int,
     val source: SourceRead,
     val settings: TunnelStartSettings,
-    /** «Режим хешей» as stored. */
+    /** The hash mode as stored: with the settings' creds mode, the profile's way of «Доступ к VK» ([access]). */
     val hashMode: String,
     /** The TURN subnet picked and how many of its addresses, for the row that says them; [settings] holds the addresses. */
     val turnSubnet: String = "",
     val turnLimit: String = "",
 ) {
-    /**
-     * The record after a start's own correction of the creds mode: a start that runs a link's hashes or token in
-     * another mode than the stored one writes that mode into the profile, so the store and the record say the same.
-     */
-    fun withModes(authMode: String, hashMode: String): RunRead = copy(settings = settings.copy(vkAuthMode = authMode), hashMode = hashMode)
+    /** «Доступ к VK» as stored: the way the two mode keys are. */
+    val access: VkAccess get() = VkAccess.of(hashMode, settings.vkAuthMode)
 
     /**
      * The record after a subscription's refresh rewrote the node the tunnel is on ([before], [now]: the profile as the
@@ -91,9 +87,9 @@ internal data class RunRead(
 /** A run and what it took: [read] of its profile, and of its parameters what a comparison and a screen need. */
 internal data class RunTaken(
     val read: RunRead,
-    /** The creds mode the run is in: a link's hashes or token can make it another than the stored one. */
-    val authMode: String,
-    /** The run makes its VK calls with an account («Авто API», «Авто ВК»). */
+    /** The way to VK the run is on: the profile's as its start read it, or the API on an old link's own token. */
+    val access: VkAccess,
+    /** The run makes its VK calls with an account («Через API», «В обход API»). */
     val usesAccount: Boolean,
     /** The VK account the run is on NOW, "" for none: RunKeeps moves it when VK refuses one, a recovery when it had none. */
     val account: String,
@@ -103,7 +99,7 @@ internal data class RunTaken(
     companion object {
         fun of(read: RunRead, params: TunnelParams): RunTaken = RunTaken(
             read = read,
-            authMode = coreAuthMode(params),
+            access = VkAccess.of(params.vkHashMode, coreAuthMode(params)),
             usesAccount = params.vkHashMode != CsqttConstants.VkAutoHash.MODE_MANUAL,
             account = params.vkAccessToken,
             accountOwn = !params.vkTokenFromLink,
@@ -113,8 +109,8 @@ internal data class RunTaken(
 
 /** What of a run's settings can wait for a reconnect: one for each control that says «Сейчас: …», and the rest. */
 internal enum class RunKey {
-    ADDRESS, PORT, PASSWORD, LINK, OWN_HASHES, OWNER_HASHES, HASH_MODE, ACCOUNT,
-    AUTH_MODE, CAPTCHA_MODE, CAPTCHA_SOLVE, SRTP, TRANSPORT, DPI, STREAMS, FINGERPRINT, TURN,
+    ADDRESS, PORT, PASSWORD, LINK, OWN_HASHES, OWNER_HASHES, ACCESS, ACCOUNT,
+    CAPTCHA_MODE, CAPTCHA_SOLVE, SRTP, TRANSPORT, DPI, STREAMS, FINGERPRINT, TURN,
     /** A value the core takes that no control sets (a config import can): the bar alone. */
     OTHER,
 }
@@ -150,11 +146,11 @@ internal object RunPending {
             differs(RunKey.PASSWORD, a.password != b.password)
         }
         differs(RunKey.OWN_HASHES, a.ownHashes != b.ownHashes)
-        differs(RunKey.HASH_MODE, was.hashMode != now.hashMode)
+        // «Доступ к VK»: one field, so one thing that waits — the way, whichever of its two keys moved
+        differs(RunKey.ACCESS, was.access != now.access)
 
         val s = was.settings
         val t = now.settings
-        differs(RunKey.AUTH_MODE, s.vkAuthMode != t.vkAuthMode)
         differs(RunKey.CAPTCHA_MODE, s.captchaMode != t.captchaMode)
         differs(RunKey.CAPTCHA_SOLVE, s.captchaSolveMethod != t.captchaSolveMethod)
         differs(RunKey.SRTP, s.srtpMode != t.srtpMode)
@@ -165,7 +161,7 @@ internal object RunPending {
         differs(RunKey.TURN, s.customTurnIps != t.customTurnIps)
         differs(RunKey.OTHER, s.obfsMode != t.obfsMode || s.clientIds != t.clientIds)
 
-        val nowUsesAccount = now.hashMode != CsqttConstants.VkAutoHash.MODE_MANUAL || t.vkAuthMode == CsqttConstants.VkAuth.MODE_AUTO_JS
+        val nowUsesAccount = now.access.account
         differs(
             RunKey.ACCOUNT,
             taken.usesAccount && taken.accountOwn && nowUsesAccount && nowAccount.isNotBlank() && nowAccount != taken.account,
@@ -177,7 +173,7 @@ internal object RunPending {
     fun dpiInUse(transport: String, dpi: DpiSplitMode): DpiSplitMode = if (DpiSplitMode.isAvailable(transport)) dpi else DpiSplitMode.OFF
 }
 
-/** The creds mode the core is started in: «Авто ВК» needs its own hash mode, without it the calls are the plain ones. */
+/** The creds mode the core is started in: «В обход API» needs its own hash mode, without it the calls are the plain ones. */
 internal fun coreAuthMode(params: TunnelParams): String {
     val jsHashMode = params.vkHashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS
     val jsAuthMode = params.vkAuthMode == CsqttConstants.VkAuth.MODE_AUTO_JS
@@ -186,7 +182,7 @@ internal fun coreAuthMode(params: TunnelParams): String {
 
 /**
  * «Логи», under each «Подключение #N»: what the connection started with — the transport, the DPI level with TCP, the
- * [streams] the core is asked for, SRTP and the creds mode. The log of a phone could not say which transport a
+ * [streams] the core is asked for, SRTP and the way to VK, as «Доступ к VK» names it. The log of a phone could not say which transport a
  * connection ran on (the operator's second log, 2026-11-28).
  */
 internal fun runStartLine(params: TunnelParams, streams: Int): String {
@@ -206,10 +202,11 @@ internal fun runStartLine(params: TunnelParams, streams: Int): String {
         CsqttConstants.SrtpMode.DTLS -> "DTLS-SRTP"
         else -> "авто"
     }
-    parts += "креды: " + when (coreAuthMode(params)) {
-        CsqttConstants.VkAuth.MODE_CAPTCHA -> "капча"
-        CsqttConstants.VkAuth.MODE_AUTO_JS -> "Авто ВК"
-        else -> "авто"
+    parts += "доступ к VK: " + when (VkAccess.of(params.vkHashMode, coreAuthMode(params))) {
+        VkAccess.Hashes -> "по хешам"
+        VkAccess.Api -> "через API"
+        VkAccess.Around -> "в обход API"
+        VkAccess.Captcha -> "капча"
     }
     return "[ЗАПУСК] " + parts.joinToString(" · ")
 }

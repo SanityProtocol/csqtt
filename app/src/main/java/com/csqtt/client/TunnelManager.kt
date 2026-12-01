@@ -276,7 +276,7 @@ object TunnelManager {
         val unavailableHashes = mutableSetOf<String>()
         // set synchronously, before any stop is launched: the reader's exit then never restarts this process (M-47)
         val fatal = FirstFatal()
-        // «Авто ВК»: the core could not start its calls on the run's own VK account — what VK said of it, and the
+        // «В обход API»: the core could not start its calls on the run's own VK account — what VK said of it, and the
         // core's own sentence for the log. Not a fatal cause yet: the exit decides whether the run goes on with the
         // account stored by now (RunKeeps.onFatal, RunKeeps.atExit)
         @Volatile
@@ -1523,7 +1523,7 @@ object TunnelManager {
     /**
      * The operator (2026-11-21): a run moved onto another profile in place, the VPN staying up while the core is
      * replaced. Unlike a recovery's restart (the same run on new hashes) it is a new connection: the old run's captcha is
-     * cancelled, its core ends the VK calls it made itself («Авто ВК»), [identity] becomes the run's only once its process
+     * cancelled, its core ends the VK calls it made itself («В обход API»), [identity] becomes the run's only once its process
      * starts, and every per-server state starts fresh, so the old server's address, DNS and rule are never replayed into
      * the new one (profile-switch review F4, F5, F7, H2). Decided under the lock: with no run desired any more it is a
      * plain start (review H1).
@@ -2009,7 +2009,7 @@ object TunnelManager {
                         lineTrim.startsWith("[VK JS] Креды аккаунта") -> {
                             updateProcessLog(identity, "vk_js_account_credentials_progress", "[VK JS] Креды аккаунта готовы ✓", 17, false, LogLevel.OK)
                         }
-                        lineTrim.startsWith("[VK JS] Переход на Авто") -> {
+                        lineTrim.startsWith("[VK JS] Переход на гостевой вход") -> {
                             val text = lineTrim.substringAfter("[VK JS]").trim()
                             val failed = text.contains("не выполнен")
                             val suffix = if (failed) "" else " ✓"
@@ -2113,10 +2113,10 @@ object TunnelManager {
                         // a fatal cause (a dead VK account, a wrong password) ends the run, whichever of this exit and
                         // handleCriticalError's stop takes the lock first (M-47)
                         val restartContext = activeContext()
-                        // card p3-vk-run-account, «Авто ВК»: the core said it could not start on the run's own VK account
+                        // card p3-vk-run-account, «В обход API»: the core said it could not start on the run's own VK account
                         // (holdAccountRefusal). With another account stored by now the run goes on with that one, as a
                         // restart of the same run; with none it stops with what VK said of the account, in the words
-                        // «Авто API» stops with (RunKeeps.atExit). The store is asked before the cause is read, so that
+                        // «Через API» stops with (RunKeeps.atExit). The store is asked before the cause is read, so that
                         // the one reading below holds for every branch; a cause recorded meanwhile is the one that counts
                         val runParams = currentParams
                         val held = identity.accountRefused
@@ -2281,7 +2281,7 @@ object TunnelManager {
     }
 
     /**
-     * Card p3-vk-run-account, «Авто ВК»: the core could not start its calls on the run's own VK account. It ends itself
+     * Card p3-vk-run-account, «В обход API»: the core could not start its calls on the run's own VK account. It ends itself
      * right after saying so, and its exit decides (RunKeeps.atExit): with another account stored by now the run goes on
      * with that one, with none it stops with what VK said of the account ([refusal]). A core that says the word and
      * does not end is stopped with the same; one that has ended is its exit's to decide, also while that exit waits
@@ -2309,8 +2309,8 @@ object TunnelManager {
     }
 
     /**
-     * «Авто ВК»: the run's own [token], which VK called dead at the core's start, goes from the run's profile if that
-     * still holds it, and from the list of accounts — the erase «Авто API» makes after its own calls
+     * «В обход API»: the run's own [token], which VK called dead at the core's start, goes from the run's profile if that
+     * still holds it, and from the list of accounts — the erase «Через API» makes after its own calls
      * (SettingsStore.dropRefusedVkToken). A store that cannot be written leaves it for the next start to find.
      */
     private suspend fun dropRefusedRunAccount(context: Context?, token: String) {
@@ -2423,8 +2423,8 @@ object TunnelManager {
                 sourceProfile = target
                 activeContext()?.let { ctx -> scope.launch { runCatching { SettingsStore(ctx).saveRunProfile(target) } } }
             }
-            // B5f2 (B5e4's backlog B2): the pause ends the run's VK calls, the core's own («Авто ВК») and the app's
-            // («Авто API»), as a stop does; the resume makes new ones. The D6 pool is never the run's set
+            // B5f2 (B5e4's backlog B2): the pause ends the run's VK calls, the core's own («В обход API») and the app's
+            // («Через API»), as a stop does; the resume makes new ones. The D6 pool is never the run's set
             stopLocked(processIdentity, finishVkCalls = true, preserveWifiAutoPause = true)
             VkAutoCallsManager.finishActiveCalls()
             starting.value = false
@@ -2870,7 +2870,7 @@ data class TunnelParams(
     val sessionSalt: String = "",
     val allowHashRedistribution: Boolean = false,
     val vkHashMode: String = CsqttConstants.VkAutoHash.MODE_MANUAL,
-    // The VK token this run's calls are made with, in «Авто API» as in «Авто ВК» (only there does the core get it): the
+    // The VK token this run's calls are made with, in «Через API» as in «В обход API» (only there does the core get it): the
     // user's own account's, or a link's ([vkTokenFromLink]). Blank with manual hashes and for a pool that served with no
     // account. The run keeps it for its call recoveries, whatever account is stored by then (RunKeeps)
     val vkAccessToken: String = "",

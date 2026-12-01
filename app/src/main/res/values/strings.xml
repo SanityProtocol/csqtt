@@ -266,6 +266,7 @@
     <string name="setting_about">Подробнее: %1$s</string>
     <string name="action_done">Готово</string>
     <string name="action_understood">Понятно</string>
+    <string name="action_continue">Продолжить</string>
     <string name="action_paste">Вставить из буфера</string>
     <string name="home_pick_switch">Выбрать подключение</string>
     <string name="home_pick_add">Добавить подключение</string>
@@ -306,10 +307,11 @@
     <string name="tunnel_password_rule">Без пробелов и «|», не длиннее 128 байт (64 буквы кириллицей)</string>
     <string name="tunnel_use_link">Подключиться по ссылке</string>
     <string name="tunnel_enter_server">Ввести сервер вручную</string>
-    <string name="tunnel_hash_mode">Режим хешей</string>
-    <string name="tunnel_hash_manual">Ручной</string>
-    <string name="tunnel_hash_auto_api">Авто API</string>
-    <string name="tunnel_hash_auto_vk">Авто ВК</string>
+    <string name="tunnel_access">Доступ к VK</string>
+    <string name="access_hashes">По хешам</string>
+    <string name="access_api">Через API</string>
+    <string name="access_around">В обход API</string>
+    <string name="access_captcha">Капча</string>
     <string name="tunnel_hashes_button">Хеши звонков VK · %1$d из %2$d</string>
     <string name="tunnel_hashes_add">Хеши звонков VK · добавить</string>
     <string name="tunnel_hashes_missing">Добавьте хотя бы один хеш звонка</string>
@@ -320,6 +322,8 @@
     <string name="tunnel_account_missing">Войдите в аккаунт VK</string>
     <string name="tunnel_from_link">из ссылки</string>
     <string name="tunnel_pool_button">Пул звонков · %1$d</string>
+    <string name="tunnel_pool_alone">Подключение идёт через пул, пока в нём есть звонки: без входа в VK новые не создаются.</string>
+    <string name="tunnel_owner_unused">Хеши владельца не используются.</string>
     <string name="tunnel_link">Ссылка csqtt://</string>
     <string name="tunnel_link_hint">csqtt://connect?v=2&amp;host=…</string>
     <string name="tunnel_link_invalid">Неверная ссылка CSQTT v2: нужен формат csqtt://connect?v=2&amp;host=…</string>
@@ -338,24 +342,23 @@
         <item quantity="other">%1$d хешей</item>
     </plurals>
     <string name="tunnel_note_token_title">VK-токен владельца в ссылке</string>
-    <string name="tunnel_note_token">Звонки создаёт аккаунт владельца. Режим хешей недоступен; свои хеши не нужны. Новые серверы таких ссылок не выдают: если подключение не начнётся, попросите у владельца новую.</string>
+    <string name="tunnel_note_token">Звонки создаёт аккаунт владельца: доступ к VK не выбирается, свои хеши не нужны. Новые серверы таких ссылок не выдают: если подключение не начнётся, попросите у владельца новую.</string>
     <string name="tunnel_note_need_title">Ссылка без хешей и токена</string>
     <string name="tunnel_note_need_chip">нужны хеши</string>
     <string name="tunnel_note_need">Добавьте свои хеши звонков или войдите в VK — иначе подключение не начнётся.</string>
+    <string name="tunnel_note_removed_title">Все хеши владельца убраны</string>
+    <string name="tunnel_note_removed">Верните их, добавьте свои или войдите в VK — иначе подключение не начнётся.</string>
     <string name="tunnel_note_own_hashes">Свои хеши</string>
     <string name="tunnel_note_sign_in">Войти в VK</string>
     <string name="tunnel_note_old_title">Устаревшая ссылка</string>
     <string name="tunnel_note_old_chip">попросите новую</string>
     <string name="tunnel_note_old">Хеши из ссылки перестали работать. Попросите у владельца новую ссылку или добавьте свои хеши.</string>
     <string name="tunnel_more">Дополнительно</string>
-    <string name="tunnel_more_sub_owner">Режим кредов, SRTP, транспорт, потоки, MTU, отпечаток, TURN-подсети</string>
-    <string name="tunnel_more_sub">Режим кредов, SRTP, транспорт, потоки, MTU, отпечаток</string>
+    <string name="tunnel_more_sub_owner">SRTP, транспорт, потоки, MTU, отпечаток, TURN-подсети</string>
+    <string name="tunnel_more_sub">SRTP, транспорт, потоки, MTU, отпечаток</string>
     <string name="tunnel_more_unfold">Показать «Дополнительно»</string>
     <string name="tunnel_more_fold">Свернуть «Дополнительно»</string>
-    <string name="tunnel_work_mode">Режим кредов</string>
-    <string name="tunnel_work_captcha">Капча</string>
     <string name="tunnel_work_auto">Авто</string>
-    <string name="tunnel_work_auto_vk">Авто ВК</string>
     <string name="tunnel_captcha_auto">Авто капча</string>
     <string name="tunnel_captcha_method">Метод обхода капчи</string>
     <string name="tunnel_captcha_mode">Режим обхода</string>
@@ -427,7 +430,7 @@
     <string name="hashes_limit">Используются первые %1$d хешей: сначала владельца, потом ваши. Хеши владельца не показываются.</string>
 
     <string name="vk_accounts_title">Аккаунты VK</string>
-    <string name="vk_accounts_sub">Для режимов «Авто API» и «Авто ВК»</string>
+    <string name="vk_accounts_sub">Для «Через API» и «В обход API»</string>
     <string name="vk_account_n">Аккаунт %1$d</string>
     <string name="vk_account_id">id %1$s · постоянный токен</string>
     <string name="vk_account_pasted_title">Аккаунт этого профиля</string>
@@ -494,22 +497,18 @@
     <string name="turn_pinging">Проверяем пинг…</string>
 
     <string name="risk_title">Внимание!</string>
-    <string name="risk_auto_vk">«Авто ВК» использует неофициальные браузерные методы VK API для создания звонка и получения кредов. Разработчик не может исключить блокировку VK-аккаунта и честно оценить её вероятность. Используйте этот режим на свой риск; если важен основной аккаунт, выбирайте второстепенный.</string>
+    <string name="risk_around">В этом режиме приложение повторяет шаги сайта VK и входит в звонки от имени вашего аккаунта. VK может принять это за автоматические действия и ограничить аккаунт. Если не хотите рисковать основным аккаунтом, создайте отдельный аккаунт VK для этих целей.</string>
     <string name="risk_danger_title">Опасно!</string>
     <string name="risk_streams_over">Это больше рекомендуемого: %1$d потоков на один звонок VK при рекомендуемых до %2$d. Каждые десять потоков — ещё одно подключение к звонку с вашего телефона: чем их больше на одном звонке, тем вероятнее капча и отказы VK. Надёжнее добавить хеши звонков: потоки разойдутся по ним.</string>
     <string name="risk_streams_danger">Опасная нагрузка: %1$d потоков на один звонок VK — больше %2$d. VK может отказывать в подключении и часто просить капчу. Добавьте хеши звонков или уменьшите число потоков.</string>
     <string name="risk_streams_over_plain">Это больше рекомендуемого: %1$d потоков на один звонок VK при рекомендуемых до %2$d. Каждые десять потоков — ещё одно подключение к звонку с вашего телефона: чем их больше на одном звонке, тем вероятнее капча и отказы VK.</string>
     <string name="risk_streams_danger_plain">Опасная нагрузка: %1$d потоков на один звонок VK — больше %2$d. VK может отказывать в подключении и часто просить капчу. Уменьшите число потоков.</string>
-    <string name="risk_dont_remind">Не напоминать</string>
 
-    <string name="info_hash_title">Режимы хешей</string>
-    <string name="info_hash_manual">Ручной. Вы сами создаёте звонки или группы с вечными звонками в VK, копируете ссылку и вставляете её в «Хеши звонков VK». До 6 хешей, чтобы распределить нагрузку; вход в VK не нужен. Стабильный и проверенный режим, но создавать вечные хеши стало трудно, а иногда невозможно.</string>
-    <string name="info_hash_auto_api">Авто API. Приложение само создаёт звонки через официальный метод VK API calls.start с вашим постоянным токеном VK: от 1 до 6 по числу потоков. Токен хранится в защищённом хранилище Android. При отключении звонки завершаются; для своего сервера приложение держит пул звонков и передаёт его хеши серверу.</string>
-    <string name="info_hash_auto_vk">Авто ВК. Приложение повторяет браузерную цепочку VK Calls и создаёт один звонок под вашим аккаунтом; он удерживается, пока туннель включён, и завершается при отключении. Запасной способ на случай, когда первые два не работают. Тоже требует входа в VK.</string>
-    <string name="info_work_title">Режимы кредов</string>
-    <string name="info_work_captcha">Капча. Самый старый способ получить доступ к серверам VK: приложение выдаёт себя за браузер. VK может потребовать капчу; если решить её автоматически не выйдет, приложение попросит решить её вручную. Для постоянной работы не советуем.</string>
-    <string name="info_work_auto">Авто. Гостевой способ через VK Calls: почти всегда без капчи, до 100 потоков. Подходит большинству.</string>
-    <string name="info_work_auto_vk">Авто ВК. Доступ получает ваш аккаунт VK, анонимные звонки не используются. Самый стабильный способ; работает только вместе с режимом хешей «Авто ВК», который включается сам. Если сессия не выдаст доступ, её потоки перейдут на «Авто».</string>
+    <string name="info_access_hashes">По хешам. Звонки берутся по хешам — из ссылки владельца или ваши. Приложение входит в них гостем, почти всегда без капчи. Подходит большинству.</string>
+    <string name="info_access_api">Через API. Звонки создаёт ваш аккаунт VK через официальный VK API, а приложение входит в них гостем. Нужен вход в VK. Звонки создаются автоматически, и VK может это заметить. Для своего сервера звонки получает и сервер: ими пользуются те, кому вы дали ссылку.</string>
+    <string name="info_access_around">В обход API. Приложение повторяет шаги сайта VK: ваш аккаунт сам создаёт звонок и сам входит в него. Нужен вход в VK. Самый стабильный способ, но неофициальный: VK может принять это за автоматические действия и ограничить аккаунт, поэтому лучше создать отдельный аккаунт VK для этих целей. Если VK не даст доступ, потоки войдут в звонок гостем.</string>
+    <string name="info_access_captcha">Капча. Тоже по хешам, но вход по самой старой схеме: приложение выдаёт себя за браузер. VK может потребовать капчу; если решить её автоматически не выйдет, приложение попросит решить её вручную. Для постоянной работы не советуем.</string>
+
     <string name="info_transport_title">Транспорт</string>
     <string name="info_transport_udp">UDP — обычный и рекомендуемый путь от телефона до серверов VK: наименьшая задержка, лучше для игр, звонков и коротких пакетов.</string>
     <string name="info_transport_tcp">TCP нужен только там, где провайдер режет или блокирует UDP. Он действует между телефоном и сервером VK; дальше, до вашего сервера, трафик всегда идёт по UDP. Задержка и просадки под нагрузкой могут вырасти; сам на UDP этот режим не переключается.</string>

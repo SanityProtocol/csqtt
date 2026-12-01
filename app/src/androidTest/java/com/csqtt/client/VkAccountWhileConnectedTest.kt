@@ -66,14 +66,14 @@ class VkAccountWhileConnectedTest {
     private val other by lazy { SettingsStore(context, ProfileScope.Fixed(OTHER)) }
     private fun token(tail: Char) = "vk1.a." + tail.toString().repeat(40)
 
-    // an owner in «Авто API» with two accounts signed in on the phone, on the second of them
+    // an owner in «Через API» with two accounts signed in on the phone, on the second of them
     @Before
     fun twoAccounts() = runBlocking {
         store.clearProfile(SLOT)
         store.clearProfile(OTHER)
         store.pickConnection(SLOT)
         store.saveCsqttLinkMode(false)
-        slot.saveVkHashMode(CsqttConstants.VkAutoHash.MODE_AUTO_API)
+        slot.saveVkAccess(VkAccess.Api)
         slot.saveVkAccessToken(token('a'), FIRST)
         slot.saveVkAccessToken(token('b'), SECOND)
     }

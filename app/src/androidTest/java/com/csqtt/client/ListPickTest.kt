@@ -97,10 +97,10 @@ class ListPickTest {
         store.pickConnection(SLOT)
         store.importLink(link("alpha"), target = SLOT, name = "Альфа")
         beta = store.importLink(link("beta"), target = null, name = "Бета")!!.first
-        // every hash of its owner taken out, and an account stored in an auto mode: the switch has nothing to connect it with
+        // every hash of its owner taken out, and an account stored beside «По хешам», which uses none: the switch has
+        // nothing to connect it with
         gamma = store.importLink(link("gamma"), target = null, name = "Гамма")!!.first
         slot(gamma).saveLinkHashesRemoved(setOf(HASH))
-        slot(gamma).saveVkHashMode(CsqttConstants.VkAutoHash.MODE_AUTO_API)
         slot(gamma).saveVkAccessToken("vk1.a." + "g".repeat(40), ACCOUNT)
         // the link's own hashes taken out too — and a set its server sent since, which is the one a run counts
         delta = store.importLink(link("delta"), target = null, name = "Дельта")!!.first
@@ -313,12 +313,16 @@ class ListPickTest {
             val store = slot(profile)
             val start = buildTunnelStartIntent(context, store)!!
             val hashes = start.getStringExtra("vk_hashes").orEmpty()
-            assertTrue("profile $profile: an owner's set is there", start.getBooleanExtra("vk_hashes_from_link", false))
             assertFalse(start.getBooleanExtra("vk_token_from_link", true))
             assertEquals("profile $profile: the start's hashes", connects, hashes.isNotEmpty())
             assertEquals("profile $profile: the check", connects, store.startBlocker() == null)
         }
         assertEquals(SENT, buildTunnelStartIntent(context, slot(delta))!!.getStringExtra("vk_hashes"))
+        // «Через API» on the same profile (item 19): its stored account makes the calls, and the check passes it
+        slot(gamma).saveVkAccess(VkAccess.Api)
+        assertNull(slot(gamma).startBlocker())
+        assertEquals(CsqttConstants.VkAutoHash.MODE_AUTO_API, buildTunnelStartIntent(context, slot(gamma))!!.runRead()!!.hashMode)
+        slot(gamma).saveVkAccess(VkAccess.Hashes)
         // resolving a start's source names its profile as the run's: put back, as no run is on
         ShellTestKit.tunnelOff()
     }

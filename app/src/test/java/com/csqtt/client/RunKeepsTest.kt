@@ -11,7 +11,7 @@ import org.junit.Test
  * Card p3-vk-run-account: a run keeps what it started with. A call recovery takes the VK account, the hash mode, the
  * address, the password and the stream count from the run, not from what was stored since; VK refusing the run's own
  * account, the run goes on with the account stored by now when that is another (the operator, 2026-11-28) — in «Авто
- * API» within the recovery, in «Авто ВК» at the exit of the core that said so.
+ * API» within the recovery, in «В обход API» at the exit of the core that said so.
  */
 class RunKeepsTest {
     private val own = "vk1.a." + "A".repeat(40)
@@ -27,7 +27,7 @@ class RunKeepsTest {
     )
 
     private fun source(token: String = "", peer: String = "198.51.100.7:56000") = ConnectionSource(
-        peer = peer, password = "profile-password", hashes = "s".repeat(20), hashesFromLink = token.isEmpty(),
+        peer = peer, password = "profile-password", hashes = "s".repeat(20),
         vkAccessToken = token, tokenFromLink = token.isNotEmpty(),
     )
 
@@ -44,7 +44,7 @@ class RunKeepsTest {
         assertEquals(20, basis.workers)
         assertEquals(own, basis.account)
         assertTrue("the mode is told to the resolver, not read from the profile once more", basis.forceApi)
-        // «Авто ВК» the same
+        // «В обход API» the same
         assertEquals(js, RunKeeps.recoveryBasis(run(mode = js), profile = null)!!.hashMode)
     }
 
@@ -208,7 +208,7 @@ class RunKeepsTest {
         assertEquals("", mint(Vk(), first = "", own = false, stored = other).account)
     }
 
-    // ---- «Авто ВК»: the core says its account is refused
+    // ---- «В обход API»: the core says its account is refused
 
     private val word = "Аккаунт VK недоступен: вход в аккаунт VK больше не действует — войдите в VK заново (API 5: User authorization failed)"
 
@@ -223,7 +223,7 @@ class RunKeepsTest {
         )
         for ((code, refusal) in codes) {
             assertEquals(code, CoreFatal.Hold(refusal), fatal(code))
-            // a link's token has no other account behind it and is its owner's to renew: the same sentence «Авто API»
+            // a link's token has no other account behind it and is its owner's to renew: the same sentence «Через API»
             // stops with, and the core's own goes to the log
             assertEquals(code, CoreFatal.Stop("Ссылка устарела: попросите у владельца новую", said = word), fatal(code, tokenFromLink = true))
             // the app makes the calls itself in these modes: the core never says this word there, and it is not read as one

@@ -138,7 +138,7 @@ internal sealed class RecoveryOutcome {
  * [hashes] are the recovery's new hashes, null when none could be got. An account VK refused ([refusal]: a dead token,
  * one to confirm, a blocked page) mints no call however often it is asked, so once every hash of the run is dead
  * ([runHasLiveHashes] false) it stops the run at once with what to do, instead of leaving the core on a dead call;
- * while some still live, they carry it (review F1). An empty set stops it too (an «Авто ВК» run needs none).
+ * while some still live, they carry it (review F1). An empty set stops it too (an «В обход API» run needs none).
  * The recovery runs only while the run's own profile is the active one (it resolves the active profile).
  */
 internal fun recoveryOutcome(
@@ -167,7 +167,7 @@ internal fun emptyPoolRefusal(said: VkRefusal?, account: String): VkRefusal? = s
 /**
  * What a call recovery works from ([RunKeeps.recoveryBasis]): [source] is where the run goes on and with which
  * password, [hashMode] and [workers] what it runs as, [account] the token its calls are made with (null: the one its
- * profile holds), [forceApi] whether «Авто API» is told to the resolver instead of read from the profile once more.
+ * profile holds), [forceApi] whether «Через API» is told to the resolver instead of read from the profile once more.
  * [own]: all of it is the run's own, and the run never leaves its identity.
  */
 internal data class RecoveryBasis(
@@ -207,11 +207,11 @@ internal sealed class AccountExit {
     /** Another account is stored: the run goes on, on [account]. */
     data class GoOn(val account: String, override val erase: String?) : AccountExit()
 
-    /** No other account: the run stops with [cause] — what VK said of the account and what to do, as «Авто API» says it. */
+    /** No other account: the run stops with [cause] — what VK said of the account and what to do, as «Через API» says it. */
     data class Stop(val cause: String, override val erase: String?) : AccountExit()
 }
 
-/** What an «Авто API» recovery made ([RunKeeps.mint]), and the [account] that is the run's from here: none when the last one tried was erased. */
+/** What a «Через API» recovery made ([RunKeeps.mint]), and the [account] that is the run's from here: none when the last one tried was erased. */
 internal class Minted<T>(val made: T, val account: String)
 
 /**
@@ -221,7 +221,7 @@ internal class Minted<T>(val made: T, val account: String)
  * the stream count from the run and not from its profile. The owner's pool of calls, and the panel it is handed to,
  * are still read where they are kept. A run on a link's own token is the exception it always was: its recovery reads
  * the link and the stored mode. VK refusing the run's own account, the run goes on with the account its profile holds
- * by then, when that is another ([next]): in «Авто API» within the recovery ([mint]), in «Авто ВК» at the exit of the
+ * by then, when that is another ([next]): in «Через API» within the recovery ([mint]), in «В обход API» at the exit of the
  * core that said so ([atExit]).
  */
 internal object RunKeeps {
@@ -239,7 +239,7 @@ internal object RunKeeps {
             return RecoveryBasis(
                 own = true,
                 source = ConnectionSource(
-                    peer = run.peer, password = run.connectionPassword, hashes = "", hashesFromLink = false,
+                    peer = run.peer, password = run.connectionPassword, hashes = "",
                     vkAccessToken = "", tokenFromLink = false,
                 ),
                 hashMode = run.vkHashMode,
@@ -267,7 +267,7 @@ internal object RunKeeps {
     fun next(refused: String, stored: String): String? = stored.takeIf { it.isNotBlank() && it != refused }
 
     /**
-     * The calls of an «Авто API» recovery. [make] makes them with [first]; when VK refuses that account ([refusal]:
+     * The calls of a «Через API» recovery. [make] makes them with [first]; when VK refuses that account ([refusal]:
      * what it said of it, null when it said nothing) and it is the run's own ([own]: not a link's token, and not the
      * stored account of a start), once more with the account the profile holds by then — [stored] is asked only after
      * the refusal: a dead token has been cleared from where it was held by then, an account VK asks to confirm or has
@@ -294,7 +294,7 @@ internal object RunKeeps {
     }
 
     /**
-     * «Авто ВК»: a fatal word of the core, by its event's [code] and [message]. VK refusing the account the core makes
+     * «В обход API»: a fatal word of the core, by its event's [code] and [message]. VK refusing the account the core makes
      * its calls with ([VkRefusal.ofEvent]; only a run in that mode makes them): on the user's own account the word is
      * held until the core has exited, where [atExit] decides between another account and the stop; a link's token
      * ([tokenFromLink]) has no other account and is its owner's to renew. Any other fatal word ends the run with what
@@ -337,7 +337,7 @@ internal object RunKeeps {
 }
 
 /**
- * B5e4: an «Авто ВК» run whose calls are all dead while VK refuses new ones (flood control, for one) — the core reports a
+ * B5e4: a «В обход API» run whose calls are all dead while VK refuses new ones (flood control, for one) — the core reports a
  * dead call once per process, so the recovery retries on this backoff and then stops the run with VK's answer.
  */
 internal object RefusalBackoff {

@@ -19,9 +19,8 @@ internal data class RunUses(
     val linkMode: Boolean,
     val address: String,
     val port: Int,
-    val hashMode: String,
-    /** The creds mode the run is in. */
-    val authMode: String,
+    /** The way to VK the run is on («Доступ к VK»). */
+    val access: VkAccess,
     val captchaMode: String,
     val captchaSolve: String,
     val srtp: String,
@@ -44,8 +43,7 @@ internal data class RunUses(
                 linkMode = read.source.linkMode,
                 address = read.source.address,
                 port = read.source.port,
-                hashMode = read.hashMode,
-                authMode = taken.authMode,
+                access = taken.access,
                 captchaMode = settings.captchaMode,
                 captchaSolve = settings.captchaSolveMethod,
                 srtp = settings.srtpMode,
@@ -161,12 +159,14 @@ internal data class StartCheck(
     val passwordReadable: Boolean,
     val ownHashes: String,
     val hashChecks: String,
-    val authMode: String,
-    val hashMode: String,
+    /** «Доступ к VK» as stored. */
+    val access: VkAccess,
     val tokenPresent: Boolean,
     val removedOwner: Set<String>,
     /** The owner's hashes the server sent for a link's profile (S8): once there, they are the set a run counts. */
     val received: List<String>,
+    /** The own server's pool holds calls (SettingsStore.poolHoldsCalls): «Через API» connects through it with no account. */
+    val pool: Boolean,
 )
 
 /** Why a start of a profile that holds [check] would be refused; null when it would not. */
@@ -179,10 +179,9 @@ internal fun startBlocker(check: StartCheck): ConnectionStartBlocker? {
             link?.hashes.orEmpty(), link?.vkAccessToken?.isNotEmpty() == true, check.received, check.removedOwner, check.ownHashes, results,
         )
     } else {
-        SourceCalls.ofOwn(check.ownHashes, results)
+        SourceCalls.ofOwn(check.ownHashes, results, check.pool)
     }
-    val autoHashes = check.authMode == CsqttConstants.VkAuth.MODE_AUTO_JS || check.hashMode != CsqttConstants.VkAutoHash.MODE_MANUAL
-    val hashesReady = calls.ready(autoMode = autoHashes, storedToken = check.tokenPresent)
+    val hashesReady = calls.ready(check.access, storedToken = check.tokenPresent)
     val peer = check.peer.trim()
     return ConnectionStartPolicy.blocker(
         linkMode = check.linkMode,
@@ -209,11 +208,11 @@ internal suspend fun SettingsStore.startBlocker(): ConnectionStartBlocker? {
             passwordReadable = password.state != StoredSecretState.Unreadable,
             ownHashes = vkHashes.first(),
             hashChecks = vkHashCheckResults.first(),
-            authMode = vkAuthMode.first(),
-            hashMode = vkHashMode.first(),
+            access = vkAccess.first(),
             tokenPresent = vkAccessToken.first().isNotBlank(),
             removedOwner = linkHashesRemoved.first(),
             received = receivedHashes.first(),
+            pool = poolHoldsCalls.first(),
         ),
     )
 }

@@ -6,11 +6,13 @@ import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.csqtt.client.ShellTestKit.recreateFromSavedStateAlone
 import com.csqtt.client.ui.shell.Routes
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -49,7 +51,7 @@ class VkSignInSurvivesTest {
         store.clearProfile(SLOT)
         store.pickConnection(SLOT)
         store.saveCsqttLinkMode(false)
-        SettingsStore(context, ProfileScope.Fixed(SLOT)).saveVkHashMode(CsqttConstants.VkAutoHash.MODE_AUTO_API)
+        SettingsStore(context, ProfileScope.Fixed(SLOT)).saveVkAccess(VkAccess.Api)
     }
 
     @After
@@ -65,24 +67,31 @@ class VkSignInSurvivesTest {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             compose.waitUntil(10_000) { shown("Туннель") }
             compose.onNodeWithText("Туннель").performClick()
-            compose.waitUntil(10_000) { shown("Аккаунт VK") }
-            assertTrue("no account yet", shown("Не подключён"))
-            compose.onNodeWithText("Аккаунт VK").performClick()
-            compose.waitUntil(5_000) { shown(ACCOUNTS) }
-            // the button's words depend on whether this device has signed in before
-            compose.onAllNodes(hasText("Войти в аккаунт VK") or hasText("Войти в другой аккаунт")).onLast().performClick()
+            compose.waitUntil(10_000) { shown("Доступ к VK") }
+            // an account's way with no account: where this device has signed in before, the row that leads to the
+            // accounts; where it never has, the sign-in itself, right under the field (VkAccessTest holds both)
+            val listed = runBlocking { store.vkAccounts.first() }.isNotEmpty()
+            if (listed) {
+                assertTrue("no account yet", shown("Не подключён"))
+                compose.onNodeWithText("Аккаунт VK").performScrollTo().performClick()
+                compose.waitUntil(5_000) { shown(ACCOUNTS) }
+                compose.onAllNodes(hasText("Войти в другой аккаунт")).onLast().performClick()
+            } else {
+                compose.onNodeWithText("Войти в VK").performScrollTo().performClick()
+            }
             compose.waitUntil(10_000) { shown(SIGN_IN) }
+            val under = if (listed) listOf(Routes.VK_ACCOUNTS to SLOT.toString()) else emptyList()
 
             scenario.recreateFromSavedStateAlone()
             compose.waitUntil(10_000) { shown(SIGN_IN) }
             var routes = emptyList<Pair<String, String>>()
             scenario.onActivity { activity -> routes = activity.nav.stack.map { it.route to it.arg } }
-            assertEquals(listOf(Routes.VK_ACCOUNTS to SLOT.toString(), Routes.VK_SIGN_IN to SLOT.toString()), routes)
+            assertEquals(under + (Routes.VK_SIGN_IN to SLOT.toString()), routes)
 
-            // its own ✕ closes it back to the sheet it was opened from
+            // its own ✕ closes it back to where it was opened from
             compose.onAllNodes(hasContentDescription("Закрыть")).onLast().performClick()
             compose.waitUntil(5_000) { !shown(SIGN_IN) }
-            assertTrue(shown(ACCOUNTS))
+            assertTrue(if (listed) shown(ACCOUNTS) else shown("Войти в VK"))
         }
     }
 }

@@ -56,8 +56,8 @@ import com.csqtt.client.StreamsPlan
 import com.csqtt.client.StreamsSlider
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.TurnSubnetRegistry
+import com.csqtt.client.VkAccess
 import com.csqtt.client.VpnMtu
-import com.csqtt.client.shouldConfirmAutoJsMode
 import com.csqtt.client.ui.components.Card
 import com.csqtt.client.ui.components.Field
 import com.csqtt.client.ui.components.IconBtn
@@ -80,8 +80,8 @@ private val Fingerprints = listOf("chrome" to "Chrome", "safari" to "Safari", "f
 private val Inset = RoundedCornerShape(14.dp)
 
 /**
- * «Дополнительно» (the canvas, F-TunnelMore, F-TunnelMoreTcp): how the tunnel is made — where the access to VK's
- * servers comes from, the transport, the streams, the MTU. Folded until asked for; open, it stays open on every
+ * «Дополнительно» (the canvas, F-TunnelMore, F-TunnelMoreTcp): how the tunnel is made — SRTP, the transport, the
+ * streams, the MTU. The way to VK is not here: «Доступ к VK» stands in the profile's card (card p3-vk-access). Folded until asked for; open, it stays open on every
  * profile. Nothing is held while the tunnel runs (the operator, 2026-11-27). All but one of the rows are read when a run
  * starts, so a change is for the next connection: the row then says what the tunnel uses now, under its choice, and the
  * bar over the tabs offers the reconnect (card p3-apply-bar; the operator, 2026-11-28). The MTU is the VPN
@@ -134,29 +134,6 @@ private fun More(view: TunnelView) {
     val fingerprint = storedFingerprint ?: return
     val subnet = storedSubnet ?: return
     val ipLimit = storedLimit ?: return
-
-    SettingRow(stringResource(R.string.tunnel_work_mode), onInfo = { nav.open(Routes.info(InfoTopic.WORK_MODE)) }) {
-        Select(
-            selected = view.authMode,
-            options = listOf(
-                CsqttConstants.VkAuth.MODE_CAPTCHA to stringResource(R.string.tunnel_work_captcha),
-                CsqttConstants.VkAuth.MODE_CALLS to stringResource(R.string.tunnel_work_auto),
-                CsqttConstants.VkAuth.MODE_AUTO_JS to stringResource(R.string.tunnel_work_auto_vk),
-                // a link's hashes are its owner's calls: «Авто ВК», which makes a call of its own, has no place there
-            ).filterNot { (mode, _) -> view.linkMode && view.ownerHashes.isNotEmpty() && mode == CsqttConstants.VkAuth.MODE_AUTO_JS },
-            onSelect = { mode ->
-                if (shouldConfirmAutoJsMode(view.storedAuthMode, mode, view.riskAcknowledged)) {
-                    nav.open(Routes.risk(view.profile, RiskKind.WORK_MODE, mode))
-                } else {
-                    scope.launch { store.saveVkAuthMode(mode) }
-                }
-            },
-            description = stringResource(R.string.tunnel_work_mode),
-        )
-    }
-    // the mode the run is in, where the mode in force here is another
-    view.now(RunKey.AUTH_MODE) { it.authMode }?.takeIf { it != view.authMode }?.let { NowLine(authModeName(it), end = true) }
-    if (view.authMode == CsqttConstants.VkAuth.MODE_CAPTCHA) Captcha(view)
 
     SettingRow(stringResource(R.string.tunnel_srtp), onInfo = { nav.open(Routes.info(InfoTopic.SRTP)) }) {
         Select(
@@ -221,16 +198,6 @@ private fun turnName(subnet: String, ipLimit: String): String {
     }
 }
 
-/** A creds mode's name, as its row's choices name it. */
-@Composable
-private fun authModeName(mode: String): String = stringResource(
-    when (mode) {
-        CsqttConstants.VkAuth.MODE_CAPTCHA -> R.string.tunnel_work_captcha
-        CsqttConstants.VkAuth.MODE_AUTO_JS -> R.string.tunnel_work_auto_vk
-        else -> R.string.tunnel_work_auto
-    },
-)
-
 /**
  * «Режим SRTP»'s choices in ONE order — the one «Авто» tries them in: DTLS first, then WRAP (the core,
  * `rust-client/session.rs`) — for the row's list and for what «?» says alike (the operator, 2026-11-29: «the items in
@@ -269,9 +236,12 @@ private const val TCP = "TCP"
 private const val WBV = "WBV"
 private const val RJS = "RJS"
 
-/** «Капча»'s own choices: solved by the app, or by which method and by whom. A choice with no effect is not drawn. */
+/**
+ * «Капча»'s own choices, under «Доступ к VK» in the profile's card (the canvas, F-TunnelCaptcha): solved by the app,
+ * or by which method and by whom. A choice with no effect is not drawn.
+ */
 @Composable
-private fun Captcha(view: TunnelView) {
+internal fun Captcha(view: TunnelView) {
     val colors = Csq.colors
     val store = view.store
     val scope = TunnelManager.scope
@@ -372,9 +342,9 @@ private fun Streams(view: TunnelView) {
     // while a finger moves the thumb the count follows it; the store gets the one it is let go on
     var dragged by remember(saved, maximum) { mutableStateOf<Int?>(null) }
     val value = dragged ?: saved
-    val autoVk = view.authMode == CsqttConstants.VkAuth.MODE_AUTO_JS || view.hashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS
-    // a link's own hashes are what its streams go over, whatever the mode says
-    val autoApi = view.hashMode == CsqttConstants.VkAutoHash.MODE_AUTO_API && view.ownerHashes.isEmpty()
+    // the way in force: an account's has calls of its own making, and the hashes — a link's owner's too — carry nothing
+    val autoVk = view.access == VkAccess.Around
+    val autoApi = view.access == VkAccess.Api
     // the hashes a start would connect with: one a check found dead is left out there, and so here
     val manual = view.startHashes
     val calls = StreamsPlan.calls(autoVk, autoApi, manual)
@@ -414,7 +384,7 @@ private fun Streams(view: TunnelView) {
                 // answer (the thumb goes back meanwhile)
                 into >= StreamZone.Orange && into > StreamsPlan.zone(saved, calls) -> {
                     dragged = null
-                    // with what one hash would carry, and whether more hashes would help («Авто ВК» takes none)
+                    // with what one hash would carry, and whether more hashes would help («В обход API» takes none)
                     nav.open(Routes.risk(view.profile, RiskKind.STREAMS, "$picked:${StreamsPlan.perHash(picked, calls)}:${if (autoVk) 0 else 1}"))
                 }
                 else -> TunnelManager.scope.launch { store.saveWorkersPerHash(picked) }

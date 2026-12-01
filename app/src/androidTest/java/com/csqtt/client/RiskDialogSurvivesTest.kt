@@ -23,10 +23,12 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * P3 B3 (U4, the canvas's F-RiskDialog): the warning before «Авто ВК» is taken is still there, with the choice it was
- * asked for, after the screen is made again; the choice is stored only on «Понятно», «Отмена» leaves everything as it
- * was, and «Не напоминать» is remembered. TCP is taken with no question (the operator, 2026-11-27: the pop-up made the
- * transport read as unstable), and the line under «Обход DPI» says what the picked level does.
+ * The question before «В обход API» (the canvas's F-RiskDialog, U4; card p3-vk-access — the operator, 2026-11-29: «Keep
+ * it once, but change the text»; 2026-12-01: once for the app): asked the first time the way is picked; still there,
+ * with the choice it was asked for, after the screen is made again; «Отмена» leaves everything as it was; «Продолжить»
+ * stores the way and the answer, so it is not asked again. There is no «Не напоминать». TCP is taken with no question
+ * (the operator, 2026-11-27: the pop-up made the transport read as unstable), and the line under «Обход DPI» says what
+ * the picked level does.
  */
 @RunWith(AndroidJUnit4::class)
 class RiskDialogSurvivesTest {
@@ -36,7 +38,9 @@ class RiskDialogSurvivesTest {
         fun noSystemPromptsOverTheApp() = ShellTestKit.noSystemPromptsOverTheApp()
 
         private const val SLOT = 18
-        private const val WARNING = "Внимание!"
+        private const val QUESTION = "входит в звонки от имени вашего аккаунта"
+        private const val HASHES = "По хешам"
+        private const val AROUND = "В обход API"
     }
 
     @get:Rule
@@ -65,8 +69,9 @@ class RiskDialogSurvivesTest {
 
     private fun shown(text: String, substring: Boolean = false): Boolean =
         compose.onAllNodes(hasText(text, substring = substring)).fetchSemanticsNodes().isNotEmpty()
-    private fun hashMode() = runBlocking { slot.vkHashMode.first() }
-    private fun authMode() = runBlocking { slot.vkAuthMode.first() }
+    private fun asked() = shown(QUESTION, substring = true)
+    private fun access() = runBlocking { slot.vkAccess.first() }
+    private fun answered() = runBlocking { store.autoJsRiskAcknowledged.first() }
     private fun transport() = runBlocking { slot.turnTransport.first() }
 
     /** Opens the select that shows [current] and picks [label]: the menu's item is the last node with the text. */
@@ -81,50 +86,49 @@ class RiskDialogSurvivesTest {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             compose.waitUntil(10_000) { shown("Туннель") }
             compose.onNodeWithText("Туннель").performClick()
-            compose.waitUntil(10_000) { shown("Режим хешей") }
+            compose.waitUntil(10_000) { shown("Доступ к VK") }
 
-            // «Авто ВК» is asked about first; the screen is made again; nothing is stored until the answer
-            pick("Ручной", "Авто ВК")
-            compose.waitUntil(5_000) { shown(WARNING) }
-            assertEquals(CsqttConstants.VkAutoHash.MODE_MANUAL, hashMode())
+            // «В обход API» is asked about first; the screen is made again; nothing is stored until the answer
+            pick(HASHES, AROUND)
+            compose.waitUntil(5_000) { asked() }
+            assertEquals(VkAccess.Hashes, access())
+            // «once» has nothing to remember by a tick, and the answer is «Продолжить»
+            assertFalse(shown("Не напоминать"))
+            assertFalse(shown("Понятно"))
             scenario.recreateFromSavedStateAlone()
-            compose.waitUntil(10_000) { shown(WARNING) }
-            assertEquals(CsqttConstants.VkAutoHash.MODE_MANUAL, hashMode())
-            compose.onNodeWithText("Понятно").performClick()
-            compose.waitUntil(5_000) { hashMode() == CsqttConstants.VkAutoHash.MODE_AUTO_JS && authMode() == CsqttConstants.VkAuth.MODE_AUTO_JS }
-            assertFalse("not ticked, not remembered", runBlocking { store.autoJsRiskAcknowledged.first() })
-            compose.waitUntil(5_000) { !shown(WARNING) }
+            compose.waitUntil(10_000) { asked() }
+            assertEquals(VkAccess.Hashes, access())
 
-            // «Отмена» leaves the mode as it was
-            pick("Авто ВК", "Ручной")
-            compose.waitUntil(5_000) { hashMode() == CsqttConstants.VkAutoHash.MODE_MANUAL }
-            pick("Ручной", "Авто ВК")
-            compose.waitUntil(5_000) { shown(WARNING) }
+            // «Отмена» leaves the way as it was, and the question unanswered
             compose.onNodeWithText("Отмена").performClick()
-            compose.waitUntil(5_000) { !shown(WARNING) }
-            assertEquals(CsqttConstants.VkAutoHash.MODE_MANUAL, hashMode())
+            compose.waitUntil(5_000) { !asked() }
+            assertEquals(VkAccess.Hashes, access())
+            assertFalse(answered())
 
-            // «Не напоминать» with «Понятно»: taken, and not asked again
-            pick("Ручной", "Авто ВК")
-            compose.waitUntil(5_000) { shown(WARNING) }
-            compose.onNodeWithText("Не напоминать").performClick()
-            compose.onNodeWithText("Понятно").performClick()
-            // two writes, the choice and then the tick
-            compose.waitUntil(5_000) {
-                hashMode() == CsqttConstants.VkAutoHash.MODE_AUTO_JS && runBlocking { store.autoJsRiskAcknowledged.first() }
-            }
-            pick("Авто ВК", "Ручной")
-            compose.waitUntil(5_000) { hashMode() == CsqttConstants.VkAutoHash.MODE_MANUAL }
-            pick("Ручной", "Авто ВК")
-            compose.waitUntil(5_000) { hashMode() == CsqttConstants.VkAutoHash.MODE_AUTO_JS }
-            assertFalse(shown(WARNING))
+            // «Продолжить»: the way is taken — both of its keys — and the answer kept
+            pick(HASHES, AROUND)
+            compose.waitUntil(5_000) { asked() }
+            compose.onNodeWithText("Продолжить").performClick()
+            compose.waitUntil(5_000) { access() == VkAccess.Around && answered() }
+            assertEquals(CsqttConstants.VkAutoHash.MODE_AUTO_JS, runBlocking { slot.vkHashMode.first() })
+            assertEquals(CsqttConstants.VkAuth.MODE_AUTO_JS, runBlocking { slot.vkAuthMode.first() })
+            compose.waitUntil(5_000) { !asked() }
+
+            // asked once: the way left and picked again is taken at once
+            pick(AROUND, HASHES)
+            compose.waitUntil(5_000) { access() == VkAccess.Hashes }
+            pick(HASHES, AROUND)
+            compose.waitUntil(5_000) { access() == VkAccess.Around }
+            assertFalse(asked())
+            pick(AROUND, HASHES)
+            compose.waitUntil(5_000) { access() == VkAccess.Hashes }
 
             // TCP is a transport like the other: taken at once, with nothing asked
             compose.onNodeWithText("Дополнительно").performScrollTo().performClick()
             compose.waitUntil(5_000) { shown("Транспорт") }
             pick("UDP", "TCP")
             compose.waitUntil(5_000) { transport() == CsqttConstants.Tunnel.TURN_TRANSPORT_TCP_TLS }
-            assertFalse(shown(WARNING))
+            assertFalse(shown("Внимание!"))
             // and its DPI split says what the picked level does
             compose.waitUntil(5_000) { shown("Обход DPI") }
             assertTrue(shown("Выключено: начало соединения отправляется как есть."))

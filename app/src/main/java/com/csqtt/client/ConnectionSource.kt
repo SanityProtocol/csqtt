@@ -8,7 +8,6 @@ data class ConnectionSource(
     val peer: String,
     val password: String,
     val hashes: String,
-    val hashesFromLink: Boolean,
     val vkAccessToken: String,
     val tokenFromLink: Boolean,
 )
@@ -44,27 +43,29 @@ internal fun participantHashes(linkHashes: List<String>, removed: Set<String>, o
  * service's choice of how the calls are made) — the one reading (card p3-list-pick; the operator, 2026-11-29: «Count
  * hashes as the switch does»). The check before a start, a reconnect and a pick ([startBlocker]) and the marks of
  * «Туннель»'s form ask [ready] of it, so a profile the check passes is one the switch connects, and one it refuses has
- * its mark. Before, the check counted the link's own hashes where the switch counts the set the server sent, a link's
- * token whatever the server had sent since, and a stored account beside a link's hashes, which the switch never uses.
+ * its mark. The ways of «Доступ к VK» are read here too (card p3-vk-access): nothing else counts calls.
  */
 internal class SourceCalls(
-    /** The hashes the run is given: the owner's in use and the profile's own ([hashesAStartUses]); none with [tokenFromLink]. */
+    /** The hashes a run by hashes is given: the owner's in use and the profile's own ([hashesAStartUses]); none with [tokenFromLink]. */
     val hashes: List<String>,
-    /** A link's profile has an owner's set — the server's, else the link's: its list is used as it is, with every owner hash taken out too. */
-    val hashesFromLink: Boolean,
     /** An old link's own token makes the calls: only until the server has sent hashes, which replace it. */
     val tokenFromLink: Boolean,
+    /**
+     * The user's own server has a pool of calls that still holds some (SettingsStore.poolPanelOf and vkPoolOf, which a
+     * run asks too): «Через API» connects through it with no account — the pool is kept, and only a new call needs
+     * one (the operator, 2026-12-01: «Pool counts»). As stored: a call VK has ended since is known only to a run.
+     */
+    val pool: Boolean = false,
 ) {
     /**
-     * Whether a run has calls to connect with, or the account that makes them. A link's token makes them; a link's set
-     * is used as it stands, and nothing else is — not a stored account, whatever the modes say; else an auto mode
-     * ([autoMode]: «Авто ВК» as the creds mode, or a hash mode that is not manual) needs the stored account
-     * ([storedToken]), and the manual one a hash.
+     * Whether a run has calls to connect with, or the account that makes them. A link's token makes them, whatever the
+     * profile holds ([VkAccess.ofRun]); else an account's way ([stored]) needs the stored account ([storedToken]) —
+     * «Через API» of an own server can do with its pool — and a way by hashes needs a hash: a link's owner's set with
+     * the participant's own, as the list stands, or an own server's.
      */
-    fun ready(autoMode: Boolean, storedToken: Boolean): Boolean = when {
+    fun ready(stored: VkAccess, storedToken: Boolean): Boolean = when {
         tokenFromLink -> true
-        hashesFromLink -> hashes.isNotEmpty()
-        autoMode -> storedToken
+        stored.account -> storedToken || (pool && stored == VkAccess.Api)
         else -> hashes.isNotEmpty()
     }
 
@@ -83,16 +84,13 @@ internal class SourceCalls(
             val tokenFromLink = linkToken && received.isEmpty()
             return SourceCalls(
                 hashes = if (tokenFromLink) emptyList() else hashesAStartUses(participantHashes(ownerSet, removed, own).split(","), results),
-                // a link with hashes hides the hash mode, so the participant's list (the owner's kept + their own) is
-                // used as is — even with every owner hash taken out — never through a stored hash mode they cannot see
-                hashesFromLink = ownerSet.isNotEmpty(),
                 tokenFromLink = tokenFromLink,
             )
         }
 
-        /** The user's own server: its own hashes. */
-        fun ofOwn(own: String, results: Map<String, VkHashValidationStatus>): SourceCalls =
-            SourceCalls(hashesAStartUses(own.split(Regex("[,\\s\\n]+")), results), hashesFromLink = false, tokenFromLink = false)
+        /** The user's own server: its own hashes, and whether its pool holds calls ([pool]; the hashes do not depend on it). */
+        fun ofOwn(own: String, results: Map<String, VkHashValidationStatus>, pool: Boolean = false): SourceCalls =
+            SourceCalls(hashesAStartUses(own.split(Regex("[,\\s\\n]+")), results), tokenFromLink = false, pool = pool)
     }
 }
 
@@ -115,7 +113,6 @@ suspend fun resolveConnectionSource(store: SettingsStore): ConnectionSource? {
             peer = link.peerAddress(),
             password = link.password,
             hashes = calls.hashes.joinToString(","),
-            hashesFromLink = calls.hashesFromLink,
             vkAccessToken = if (calls.tokenFromLink) link.vkAccessToken else "",
             tokenFromLink = calls.tokenFromLink,
         )
@@ -133,7 +130,6 @@ suspend fun resolveConnectionSource(store: SettingsStore): ConnectionSource? {
         peer = peer,
         password = password,
         hashes = SourceCalls.ofOwn(store.vkHashes.first(), invalidHashes).hashes.joinToString(","),
-        hashesFromLink = false,
         vkAccessToken = "",
         tokenFromLink = false,
     )

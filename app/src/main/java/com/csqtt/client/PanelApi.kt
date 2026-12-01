@@ -179,7 +179,7 @@ internal object VkPoolHandOver {
 
     /**
      * A deploy's end on [vps] from [profile]: the fresh server has no default hashes and may have a new self-signed leaf,
-     * so the record of both is cleared (the SSH session just pinned the host). An owner in «Авто API» then gets a pool,
+     * so the record of both is cleared (the SSH session just pinned the host). An owner in «Через API» then gets a pool,
      * minted if missing, and it is sent; the panel may still be starting, so up to three tries, 5 s apart.
      */
     suspend fun atDeployEnd(context: Context, store: SettingsStore, profile: Int, vps: Int): Pair<Boolean, String>? {

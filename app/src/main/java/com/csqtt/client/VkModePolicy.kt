@@ -1,101 +1,71 @@
 package com.csqtt.client
 
-internal data class VkModeSelection(
-    val authMode: String,
-    val hashMode: String,
-)
+/**
+ * «Доступ к VK» (card p3-vk-access; the operator, 2026-11-29: «One field», «По хешам, Через API, В обход API, Капча»):
+ * the four ways a profile gets into VK's calls, in the one order its list and its «?» name them. The store and the core
+ * still hold two keys — where the calls come from ([hashMode]) and how a stream enters one ([authMode]) — and a way is
+ * a pair of them: nothing else is chosen, stored by a screen, or run.
+ */
+internal enum class VkAccess(val hashMode: String, val authMode: String) {
+    /** The hashes — a link's owner's set with the participant's own, or an own server's — entered as a guest. */
+    Hashes(CsqttConstants.VkAutoHash.MODE_MANUAL, CsqttConstants.VkAuth.MODE_CALLS),
 
-internal fun normalizeVkModeSelection(
-    requestedAuthMode: String?,
-    requestedHashMode: String?,
-    hasVkToken: Boolean,
-): VkModeSelection {
-    val authMode = when (requestedAuthMode) {
-        CsqttConstants.VkAuth.MODE_CAPTCHA -> CsqttConstants.VkAuth.MODE_CAPTCHA
-        CsqttConstants.VkAuth.MODE_AUTO_JS -> CsqttConstants.VkAuth.MODE_AUTO_JS
-        else -> CsqttConstants.VkAuth.MODE_CALLS
-    }
-    val hashMode = when (requestedHashMode) {
-        "auto", CsqttConstants.VkAutoHash.MODE_AUTO_API -> CsqttConstants.VkAutoHash.MODE_AUTO_API
-        CsqttConstants.VkAutoHash.MODE_AUTO_JS -> CsqttConstants.VkAutoHash.MODE_AUTO_JS
-        else -> CsqttConstants.VkAutoHash.MODE_MANUAL
-    }
-    return when {
-        authMode == CsqttConstants.VkAuth.MODE_AUTO_JS ||
-            hashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS ->
-            VkModeSelection(
-                authMode = CsqttConstants.VkAuth.MODE_AUTO_JS,
-                hashMode = CsqttConstants.VkAutoHash.MODE_AUTO_JS,
-            )
-        else -> VkModeSelection(authMode = authMode, hashMode = hashMode)
-    }
-}
+    /** The account makes the calls through VK's API (`calls.start`); the streams enter them as guests. */
+    Api(CsqttConstants.VkAutoHash.MODE_AUTO_API, CsqttConstants.VkAuth.MODE_CALLS),
 
-internal fun vkHashModeForAuthMode(
-    requestedAuthMode: String,
-    currentHashMode: String?,
-    hasVkToken: Boolean,
-): String = when (requestedAuthMode) {
-    CsqttConstants.VkAuth.MODE_AUTO_JS -> CsqttConstants.VkAutoHash.MODE_AUTO_JS
-    CsqttConstants.VkAuth.MODE_CALLS -> if (currentHashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS) {
-        if (hasVkToken) CsqttConstants.VkAutoHash.MODE_AUTO_API else CsqttConstants.VkAutoHash.MODE_MANUAL
-    } else {
-        normalizeVkModeSelection(requestedAuthMode, currentHashMode, hasVkToken).hashMode
-    }
-    else -> normalizeVkModeSelection(requestedAuthMode, currentHashMode, hasVkToken).hashMode
-}
+    /** The account makes one call as VK's site does and enters it itself. */
+    Around(CsqttConstants.VkAutoHash.MODE_AUTO_JS, CsqttConstants.VkAuth.MODE_AUTO_JS),
 
-internal fun vkAuthModeForHashMode(requestedHashMode: String, currentAuthMode: String?): String =
-    when (requestedHashMode) {
-        CsqttConstants.VkAutoHash.MODE_AUTO_JS -> CsqttConstants.VkAuth.MODE_AUTO_JS
-        CsqttConstants.VkAutoHash.MODE_AUTO_API -> CsqttConstants.VkAuth.MODE_CALLS
-        else -> if (currentAuthMode == CsqttConstants.VkAuth.MODE_AUTO_JS) {
-            CsqttConstants.VkAuth.MODE_CALLS
-        } else {
-            normalizeVkModeSelection(currentAuthMode, requestedHashMode, false).authMode
+    /** The hashes, entered by the oldest path, which can ask for a captcha. */
+    Captcha(CsqttConstants.VkAutoHash.MODE_MANUAL, CsqttConstants.VkAuth.MODE_CAPTCHA);
+
+    /** A VK account makes the calls: the hashes — a link's owner's too — are not used. */
+    val account: Boolean get() = this == Api || this == Around
+
+    companion object {
+        /**
+         * The way two stored keys are: either one `auto_js` is «В обход API» (the core takes its creds only with its
+         * hash mode, and the app always started the hash mode with the creds), else `auto_api` is «Через API» —
+         * with the captcha's creds too: an account's calls entered with a captcha are gone — else the captcha's creds
+         * are «Капча», else «По хешам». A start reads its profile through this, so what a screen shows of any pair is
+         * what runs.
+         */
+        fun of(hashMode: String?, authMode: String?): VkAccess = when {
+            hashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS || authMode == CsqttConstants.VkAuth.MODE_AUTO_JS -> Around
+            hashMode == CsqttConstants.VkAutoHash.MODE_AUTO_API || hashMode == "auto" -> Api
+            authMode == CsqttConstants.VkAuth.MODE_CAPTCHA -> Captcha
+            else -> Hashes
+        }
+
+        /**
+         * The way a run takes of a profile that holds [stored]. An old link's own token, while it is in force
+         * ([tokenFromLink]: the server has sent no hashes yet), makes the calls through the API whatever is stored — the
+         * token is the owner's, and it is not for «В обход API» to sign in with (the operator, 2026-12-01). Derived
+         * here and never stored: once the server's hashes replace the token, the profile runs what it holds.
+         */
+        fun ofRun(stored: VkAccess, tokenFromLink: Boolean): VkAccess = if (tokenFromLink) Api else stored
+
+        /**
+         * What the store's step 12 makes of a profile's two keys. A link with an owner's set or an owner's token
+         * ([ownerLink]) ran its hashes whatever hash mode it held — one it could not see — so it keeps what it ran:
+         * «Капча» with the captcha's creds, else «По хешам» (the operator, 2026-12-01: «Как работает сейчас»). Every
+         * other profile is the way its keys are ([of]).
+         */
+        fun settled(hashMode: String?, authMode: String?, ownerLink: Boolean): VkAccess = when {
+            !ownerLink -> of(hashMode, authMode)
+            authMode == CsqttConstants.VkAuth.MODE_CAPTCHA -> Captcha
+            else -> Hashes
         }
     }
+}
 
 internal fun shouldReplaceUnavailableVkHash(hashMode: String): Boolean =
     hashMode != CsqttConstants.VkAutoHash.MODE_MANUAL
 
-/** What «Туннель» stores for a link whose stored modes the link cannot run with ([linkModeCorrection]). */
-internal enum class LinkModeCorrection {
-    /** The link's hashes rule «Авто ВК» out: the creds mode is stored as «Авто». */
-    AuthCalls,
-
-    /** The link's own token rules the manual hashes out: the hash mode is stored as «Авто API». */
-    HashAutoApi,
-}
-
 /**
- * The modes a participant's link pins are stored as they are in force, so that a run reads what the screen shows:
- * which of the two «Туннель» writes now, null for neither. Not while the tunnel is on for the profile ([runsHere]): a
- * correction written under a running tunnel reads as a change of the user's that waits for a reconnect (card
- * p3-apply-bar). And not before the run was read once ([runKnown]): for the first moments of a screen «no run» and «not
- * read yet» are the same null, and the correction was then written under a running tunnel all the same. Nothing is
- * lost by waiting: a run takes the modes in force from the link, whatever is stored.
+ * «В обход API» is asked about before it is taken — once for the app, the first time it is picked (the operator,
+ * 2026-11-29: «Keep it once»; 2026-12-01: once for the app, [acknowledged] being the app's one key). A way that is
+ * already the profile's is not picked.
  */
-internal fun linkModeCorrection(
-    linkMode: Boolean,
-    runKnown: Boolean,
-    runsHere: Boolean,
-    ownerHashes: Boolean,
-    linkToken: Boolean,
-    authMode: String,
-    hashMode: String,
-): LinkModeCorrection? = when {
-    !linkMode || !runKnown || runsHere -> null
-    ownerHashes && authMode == CsqttConstants.VkAuth.MODE_AUTO_JS -> LinkModeCorrection.AuthCalls
-    linkToken && hashMode == CsqttConstants.VkAutoHash.MODE_MANUAL -> LinkModeCorrection.HashAutoApi
-    else -> null
-}
-
-internal fun shouldConfirmAutoJsMode(
-    currentMode: String,
-    requestedMode: String,
-    warningAcknowledged: Boolean,
-): Boolean =
-    !warningAcknowledged &&
-        currentMode != CsqttConstants.VkAuth.MODE_AUTO_JS &&
-        requestedMode == CsqttConstants.VkAuth.MODE_AUTO_JS
+internal fun shouldAskBeforeAround(current: VkAccess, requested: VkAccess, acknowledged: Boolean): Boolean =
+    !acknowledged && requested == VkAccess.Around && current != VkAccess.Around

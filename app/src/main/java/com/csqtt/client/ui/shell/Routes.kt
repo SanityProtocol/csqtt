@@ -48,6 +48,9 @@ internal object Routes {
     const val HASHES = "hashes"
     const val VK_ACCOUNTS = "vk-accounts"
     const val VK_SIGN_IN = "vk-sign-in"
+
+    /** The sign-in's second argument: once it is through, the profile is put on «Через API» (a link's note asks for it). */
+    const val THEN_API = "api"
     const val VK_POOL = "vk-pool"
     const val TURN_SUBNETS = "turn-subnets"
     const val RISK = "risk"
@@ -84,7 +87,10 @@ internal object Routes {
     fun vkAccounts(profile: Int) = Dest(VK_ACCOUNTS, Layer.Sheet, profile.toString())
 
     /** The sign-in is a window of its own: VK's page needs the height and the keyboard. */
-    fun vkSignIn(profile: Int) = Dest(VK_SIGN_IN, Layer.Dialog, profile.toString())
+    fun vkSignIn(profile: Int, thenApi: Boolean = false) = Dest(VK_SIGN_IN, Layer.Dialog, if (thenApi) "$profile|$THEN_API" else profile.toString())
+
+    /** A sign-in's argument taken apart: the profile it is for (null for one that names none) and whether «Через API» follows it. */
+    fun vkSignInArg(arg: String): Pair<Int?, Boolean> = arg.split('|').let { it[0].toIntOrNull() to (it.getOrNull(1) == THEN_API) }
     fun vkPool(profile: Int) = Dest(VK_POOL, Layer.Sheet, profile.toString())
     fun turnSubnets(profile: Int) = Dest(TURN_SUBNETS, Layer.Sheet, profile.toString())
 

@@ -652,7 +652,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         private val uiCacheStarted = java.util.concurrent.atomic.AtomicBoolean(false)
 
         private val STORE_SCHEMA_VERSION = intPreferencesKey("store_schema_version")
-        internal const val STORE_SCHEMA = 11
+        internal const val STORE_SCHEMA = 12
 
         /** Runs before the process's first read or write of the store, so nothing sees half-migrated data. */
         private object StoreMigrations : DataMigration<Preferences> {
@@ -770,7 +770,36 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                     prefs.remove(booleanPreferencesKey(slotKeyName("accept_server_hashes", profile)))
                 }
             }
+            if (from < 12) {
+                // 2.6.0, P3: «Доступ к VK» is one field of four ways in place of «Режим хешей» and «Режим кредов»
+                // (the operator, 2026-11-29). Every profile's two keys become the pair of one way, the one it ran
+                // ([settleVkAccess]); a backup and a settings file written before this step get the same on their way in
+                for (profile in CsqttConstants.Profiles.MIN_INDEX..CsqttConstants.Profiles.MAX_INDEX) {
+                    step { settleVkAccess(prefs, profile, asItRan = true) }
+                }
+            }
             prefs[STORE_SCHEMA_VERSION] = STORE_SCHEMA
+        }
+
+        /**
+         * A profile's two mode keys as the pair of one way of «Доступ к VK»; one that holds neither is left so (it reads
+         * as «По хешам»). [asItRan], for keys written before the store's step 12: a link with an owner's set — the
+         * link's hashes or the ones its server sent — or with an owner's token ran its hashes whatever hash mode it
+         * held, and keeps that ([VkAccess.settled]). Keys written since are the user's own choice of a way.
+         */
+        internal fun settleVkAccess(prefs: MutablePreferences, profile: Int, asItRan: Boolean) {
+            val hashKey = getProfileKey(VK_HASH_MODE, profile)
+            val authKey = getProfileKey(VK_AUTH_MODE, profile)
+            if (prefs[hashKey] == null && prefs[authKey] == null) return
+            val ownerLink = asItRan && prefs[getProfileKey(CSQTT_LINK_MODE, profile)] == true && (
+                !prefs[getProfileKey(RECEIVED_HASHES, profile)].isNullOrBlank() ||
+                    parseCsqttLink(prefs[getProfileKey(CSQTT_LINK, profile)].orEmpty())
+                        ?.let { it.hashes.isNotEmpty() || it.vkAccessToken.isNotEmpty() } == true
+                )
+            val access = VkAccess.settled(prefs[hashKey], prefs[authKey], ownerLink)
+            // a key the profile never held is written only where the way is not that key's default
+            if (prefs[hashKey] != null || access.hashMode != CsqttConstants.VkAutoHash.MODE_MANUAL) prefs[hashKey] = access.hashMode
+            if (prefs[authKey] != null || access.authMode != CsqttConstants.VkAuth.MODE_CALLS) prefs[authKey] = access.authMode
         }
 
         /**
@@ -1525,7 +1554,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                         ?.let { it.copy(text = "«${profileDisplayName(prefs, other)}»: ${it.text}") }
                 }
 
-        /** [profile]'s own server, in «Авто API», with a hand-over on record: its last result. */
+        /** [profile]'s own server, in «Через API», with a hand-over on record: its last result. */
         private fun handOverOfProfile(prefs: Preferences, profile: Int): HandOverResult? {
             if (prefs[getProfileKey(CSQTT_LINK_MODE, profile)] == true) return null
             val mode = prefs[getProfileKey(VK_HASH_MODE, profile)]
@@ -2003,7 +2032,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         prefs[getProfileKey(SECONDARY_VK_HASH, profile)] ?: ""
     }
     /**
-     * The most workers the selected profile may use: what the core takes, in «Авто ВК» that mode's own limit; a
+     * The most workers the selected profile may use: what the core takes, in «В обход API» that mode's own limit; a
      * subscription can lower it. «Экстра потоки», which lifted 70 to 100, is gone (P3 B3): what is recommended is a
      * count per hash, which the slider marks and warns of, and caps nothing.
      */
@@ -2210,6 +2239,12 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             else -> CsqttConstants.VkAutoHash.MODE_MANUAL
         }
     }
+
+    /** «Доступ к VK»: the way the selected profile's two keys are ([VkAccess.of]). */
+    internal val vkAccess: Flow<VkAccess> = dataStore.data.map { prefs ->
+        val profile = selectedProfile(prefs)
+        VkAccess.of(prefs[getProfileKey(VK_HASH_MODE, profile)], prefs[getProfileKey(VK_AUTH_MODE, profile)])
+    }.distinctUntilChanged()
     val vkAccessToken: Flow<String> = dataStore.data.map { prefs ->
         val profile = selectedProfile(prefs)
         readSecret(prefs, VK_ACCESS_TOKEN_ENCRYPTED, VK_ACCESS_TOKEN, profile)
@@ -2692,6 +2727,9 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         )
     }.onIo()
 
+    /** The selected profile's own server has a pool that holds calls: «Через API» connects through it (SourceCalls.pool). */
+    internal val poolHoldsCalls: Flow<Boolean> = vkPoolState.map { it?.pool?.isNotEmpty() == true }.distinctUntilChanged()
+
     internal suspend fun saveVkPool(vps: Int, pool: List<String>) {
         dataStore.edit { prefs -> writeVkPool(prefs, vps, pool) }
     }
@@ -2713,7 +2751,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         return newFailure
     }
 
-    /** B5h2: the open profile's own server, in «Авто API», with a hand-over on record: its last result. */
+    /** B5h2: the open profile's own server, in «Через API», with a hand-over on record: its last result. */
     internal val handOverNotice: Flow<HandOverResult?> =
         dataStore.data.map { prefs -> handOverNoticeOf(prefs, selectedProfile(prefs)) }.distinctUntilChanged()
 
@@ -3356,20 +3394,12 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             putSecret(DEPLOY_WEB_PASSWORD_ENCRYPTED, DEPLOY_WEB_PASSWORD, webPass, vps)
         }
 
-    suspend fun saveVkAuthMode(mode: String) {
+    /** «Доступ к VK»: the one writer of a profile's two mode keys, always as the pair of one way. */
+    internal suspend fun saveVkAccess(access: VkAccess) {
         dataStore.edit { prefs ->
             val profile = selectedProfile(prefs)
-            val normalized = when (mode) {
-                CsqttConstants.VkAuth.MODE_CAPTCHA -> CsqttConstants.VkAuth.MODE_CAPTCHA
-                CsqttConstants.VkAuth.MODE_AUTO_JS -> CsqttConstants.VkAuth.MODE_AUTO_JS
-                else -> CsqttConstants.VkAuth.MODE_CALLS
-            }
-            prefs[getProfileKey(VK_AUTH_MODE, profile)] = normalized
-            prefs[getProfileKey(VK_HASH_MODE, profile)] = vkHashModeForAuthMode(
-                requestedAuthMode = normalized,
-                currentHashMode = prefs[getProfileKey(VK_HASH_MODE, profile)],
-                hasVkToken = readSecret(prefs, VK_ACCESS_TOKEN_ENCRYPTED, VK_ACCESS_TOKEN, profile).isNotBlank(),
-            )
+            prefs[getProfileKey(VK_HASH_MODE, profile)] = access.hashMode
+            prefs[getProfileKey(VK_AUTH_MODE, profile)] = access.authMode
         }
     }
 
@@ -3490,21 +3520,6 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             if (prefs[getProfileKey(CAPTCHA_MODE, profile)] == "wv") {
                 prefs[getProfileKey(CAPTCHA_SOLVE_METHOD, profile)] = method
             }
-        }
-    }
-
-    suspend fun saveVkHashMode(mode: String) {
-        dataStore.edit { prefs ->
-            val profile = selectedProfile(prefs)
-            val currentAuthMode = prefs[getProfileKey(VK_AUTH_MODE, profile)]
-            val nextAuthMode = vkAuthModeForHashMode(mode, currentAuthMode)
-            val selection = normalizeVkModeSelection(
-                requestedAuthMode = nextAuthMode,
-                requestedHashMode = mode,
-                hasVkToken = readSecret(prefs, VK_ACCESS_TOKEN_ENCRYPTED, VK_ACCESS_TOKEN, profile).isNotBlank(),
-            )
-            prefs[getProfileKey(VK_AUTH_MODE, profile)] = selection.authMode
-            prefs[getProfileKey(VK_HASH_MODE, profile)] = selection.hashMode
         }
     }
 
@@ -3890,6 +3905,8 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         val root = JSONObject()
         root.put("version", 1)
         root.put("exported_at", System.currentTimeMillis())
+        // what the store's numbered steps had made of the values: an import gives an older file what it lacks
+        root.put("store_schema", STORE_SCHEMA)
 
         if (includeTunnel) {
             val tunnel = JSONObject()
@@ -4057,6 +4074,9 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                     }
                     if (deploy.has("csqtt_link")) writeLinkKeys(mutable, p, deploy.getString("csqtt_link"))
                     if (deploy.has("csqtt_link_mode")) mutable[getProfileKey(CSQTT_LINK_MODE, p)] = deploy.getBoolean("csqtt_link_mode")
+                    // the two modes are one way of «Доступ к VK»: a file written before the store's step 12 names
+                    // them as such a store held them, and gets the step's rule
+                    settleVkAccess(mutable, p, asItRan = root.optInt("store_schema", 0) < 12)
                 }
                 if (includeExceptions && root.has("exceptions")) {
                     val exc = root.getJSONObject("exceptions")

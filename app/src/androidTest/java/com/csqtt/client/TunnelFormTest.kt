@@ -456,7 +456,7 @@ class TunnelFormTest {
             slot.saveFormAddress("203.0.113.1", null, store.profileEpoch.first())
             slot.saveVkHashesOnly("H".repeat(20))
             // «Капча»: its block of choices is on screen, which was held too
-            slot.saveVkAuthMode(CsqttConstants.VkAuth.MODE_CAPTCHA)
+            slot.saveVkAccess(VkAccess.Captcha)
             slot.saveCaptchaMode("wv")
         }
         val standing = "Туннель включён: изменения применятся при следующем подключении."

@@ -47,7 +47,7 @@ class RunPendingTest {
         account: String = accountA,
         usesAccount: Boolean = true,
         accountOwn: Boolean = true,
-    ) = RunTaken(read, authMode = read.settings.vkAuthMode, usesAccount = usesAccount, account = account, accountOwn = accountOwn)
+    ) = RunTaken(read, access = read.access, usesAccount = usesAccount, account = account, accountOwn = accountOwn)
 
     private fun pending(taken: RunTaken, now: RunRead, nowAccount: String = accountA) = RunPending.of(taken, now, nowAccount)
 
@@ -74,14 +74,21 @@ class RunPendingTest {
         assertEquals(setOf(RunKey.STREAMS), only(settings(streams = 40)))
         assertEquals(setOf(RunKey.FINGERPRINT), only(settings().copy(fingerprint = "chrome")))
         assertEquals(setOf(RunKey.TURN), only(settings().copy(customTurnIps = "198.51.100.1,198.51.100.2")))
-        assertEquals(setOf(RunKey.AUTH_MODE), only(settings(authMode = captcha)))
         assertEquals(setOf(RunKey.CAPTCHA_MODE), only(settings().copy(captchaMode = "rjs")))
         assertEquals(setOf(RunKey.CAPTCHA_SOLVE), only(settings().copy(captchaSolveMethod = "manual")))
         assertEquals(setOf(RunKey.DPI), only(settings(dpi = DpiSplitMode.MEDIUM)))
         // what no control sets and the core takes all the same: a config import can write them
         assertEquals(setOf(RunKey.OTHER), only(settings().copy(obfsMode = "other")))
         assertEquals(setOf(RunKey.OTHER), only(settings().copy(clientIds = "1,2")))
-        assertEquals(setOf(RunKey.HASH_MODE), pending(run, read(hashMode = manual)))
+        // «Доступ к VK» is one field: one thing waits, whichever of its two keys moved
+        assertEquals(setOf(RunKey.ACCESS), pending(run, read(hashMode = manual)))
+        assertEquals(setOf(RunKey.ACCESS), pending(run, read(settings = settings(authMode = captcha), hashMode = manual)))
+        assertEquals(setOf(RunKey.ACCESS), pending(run, read(settings = settings(authMode = autoJs), hashMode = js)))
+        // «По хешам» to «Капча»: the hash mode is the same one, the way is another
+        val byHashes = taken(read(hashMode = manual), account = "", usesAccount = false)
+        assertEquals(setOf(RunKey.ACCESS), pending(byHashes, read(settings = settings(authMode = captcha), hashMode = manual)))
+        // a key that moved without the way moving (a file's import can write such a pair) is no change of the way
+        assertEquals(emptySet<RunKey>(), only(settings(authMode = captcha)))
     }
 
     @Test
@@ -189,11 +196,11 @@ class RunPendingTest {
         val tokenRun = taken(read(link), account = accountA, accountOwn = false)
         assertEquals(emptySet<RunKey>(), pending(tokenRun, read(link), nowAccount = accountB))
         // and with manual hashes stored for the next connection, the account picked beside them is not used by it
-        assertEquals(setOf(RunKey.HASH_MODE), pending(taken(), read(hashMode = manual), nowAccount = accountB))
+        assertEquals(setOf(RunKey.ACCESS), pending(taken(), read(hashMode = manual), nowAccount = accountB))
     }
 
     @Test
-    fun `«Авто ВК» stored makes the account count whatever the hash mode says`() {
+    fun `the way around the API stored makes the account count whatever the hash mode says`() {
         val run = taken(read(settings = settings(authMode = autoJs), hashMode = js))
         assertEquals(setOf(RunKey.ACCOUNT), pending(run, read(settings = settings(authMode = autoJs), hashMode = js), nowAccount = accountB))
         // the two modes stored apart (an older store, a config file): the creds mode alone says an account is used
@@ -202,19 +209,6 @@ class RunPendingTest {
     }
 
     // ---- what the app writes itself
-
-    @Test
-    fun `a start's own correction of the creds mode is the record's too`() {
-        // a link's hashes cannot run in «Авто ВК»: the start runs the plain calls and stores that mode
-        val asRead = read(link, settings(authMode = autoJs), hashMode = js)
-        val record = asRead.withModes(authMode = calls, hashMode = manual)
-        assertEquals(calls, record.settings.vkAuthMode)
-        assertEquals(manual, record.hashMode)
-        val stored = read(link, settings(authMode = calls), hashMode = manual)
-        assertEquals(emptySet<RunKey>(), pending(taken(record, usesAccount = false, account = ""), stored))
-        // without it the store, as the start itself left it, would read as a change
-        assertTrue(pending(taken(asRead, usesAccount = false, account = ""), stored).containsAll(setOf(RunKey.AUTH_MODE, RunKey.HASH_MODE)))
-    }
 
     @Test
     fun `a subscription's refresh of the run's node moves the record, and only what it wrote`() {
@@ -277,18 +271,22 @@ class RunPendingTest {
     // ---- what the screens are given of a run
 
     @Test
-    fun `a run is published with the mode it is in and the account it has`() {
+    fun `a run is published with the way it is on and the account it has`() {
         val params = TunnelParams(
             peer = "203.0.113.5:46000", vkHashes = "h".repeat(20), workersPerHash = 20, port = 0,
             vkAuthMode = autoJs, vkHashMode = js, vkAccessToken = accountA,
         )
         val run = RunTaken.of(read(), params)
-        assertEquals(autoJs, run.authMode)
+        assertEquals(VkAccess.Around, run.access)
         assertTrue(run.usesAccount)
         assertTrue(run.accountOwn)
         assertEquals(accountA, run.account)
-        // «Авто ВК» as a creds mode with hashes of another kind is started as the plain calls
-        assertEquals(calls, RunTaken.of(read(), params.copy(vkHashMode = manual)).authMode)
+        // the creds of «В обход API» with hashes of another kind are started as the plain calls
+        assertEquals(VkAccess.Hashes, RunTaken.of(read(), params.copy(vkHashMode = manual)).access)
+        // an old link's own token runs through the API whatever its profile holds: the run's way, not the record's
+        val onToken = RunTaken.of(read(link, hashMode = manual), params.copy(vkAuthMode = calls, vkHashMode = api, vkTokenFromLink = true))
+        assertEquals(VkAccess.Hashes, onToken.read.access)
+        assertEquals(VkAccess.Api, onToken.access)
         assertFalse(RunTaken.of(read(), params.copy(vkHashMode = manual)).usesAccount)
         assertFalse(RunTaken.of(read(), params.copy(vkTokenFromLink = true)).accountOwn)
     }

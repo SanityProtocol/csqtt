@@ -175,8 +175,12 @@ class SubscriptionTwinsMergeTest {
             val before = asMap(prefs)
             SettingsStore.migrateStore(prefs)
             // the same step takes «Экстра потоки» out, where a store holds it, and makes of a count what it ran as: 75
-            // was 70, and the owner's 18, here as a settings file would have left it, was 10
-            assertEquals(setOf("store_schema_version"), changedKeys(before, asMap(prefs)) - "extra_workers" - "workers_per_hash_2" - "workers_per_hash")
+            // was 70, and the owner's 18, here as a settings file would have left it, was 10. And step 12 makes each
+            // profile's two VK modes the pair of one way: the owner's «auto» and a creds mode no build wrote
+            assertEquals(
+                setOf("store_schema_version"),
+                changedKeys(before, asMap(prefs)) - "extra_workers" - "workers_per_hash_2" - "workers_per_hash" - "vk_hash_mode" - "vk_auth_mode_2",
+            )
         }
         val two = store(metaJson(Record(https, minutes = 60), Record("https://other.example.invalid/s/abc")), mapOf(1 to https, 2 to "https://other.example.invalid/s/abc"))
         val before = asMap(two)

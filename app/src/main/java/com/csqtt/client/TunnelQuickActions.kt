@@ -35,7 +35,6 @@ internal suspend fun buildTunnelStartIntent(
         action = QuickTunnelAction.START
         putExtra("peer", source.peer)
         putExtra("vk_hashes", source.hashes)
-        putExtra("vk_hashes_from_link", source.hashesFromLink)
         putExtra("vk_access_token", source.vkAccessToken)
         putExtra("vk_token_from_link", source.tokenFromLink)
         putExtra("connection_password", source.password)
@@ -50,13 +49,13 @@ internal suspend fun buildTunnelStartIntent(
 internal fun connectionStore(context: Context): SettingsStore = SettingsStore(context.applicationContext, ProfileScope.Connection)
 
 /**
- * The connection's hash mode, VK token and the hashes its server sent, as last read in this process: «Главная» is made
+ * The connection's way to VK, its VK token, the hashes its server sent and whether its pool holds calls, as last read in this process: «Главная» is made
  * again at every return to its tab, and what a start needs of these it has in its first frame — the hint under the time with it (the review's
  * F6). The screens' own caches of them were the open profile's, which need not be the connection. Followed from the
  * first «Главная» on; a store built for the connection follows it through every pick.
  */
 internal object ConnectionStartCache {
-    @Volatile var hashMode: String? = null
+    @Volatile var access: VkAccess? = null
         private set
 
     @Volatile var token: String? = null
@@ -64,14 +63,18 @@ internal object ConnectionStartCache {
 
     @Volatile var received: List<String>? = null
         private set
+
+    @Volatile var pool: Boolean? = null
+        private set
     private val followed = java.util.concurrent.atomic.AtomicBoolean(false)
 
     fun follow(context: Context) {
         if (!followed.compareAndSet(false, true)) return
         val store = connectionStore(context)
-        TunnelManager.scope.launch { store.vkHashMode.collect { hashMode = it } }
+        TunnelManager.scope.launch { store.vkAccess.collect { access = it } }
         TunnelManager.scope.launch { store.vkAccessToken.collect { token = it } }
         TunnelManager.scope.launch { store.receivedHashes.collect { received = it } }
+        TunnelManager.scope.launch { store.poolHoldsCalls.collect { pool = it } }
     }
 }
 

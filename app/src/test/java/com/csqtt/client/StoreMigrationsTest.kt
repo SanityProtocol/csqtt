@@ -175,6 +175,89 @@ class StoreMigrationsTest {
     }
 
     @Test
+    fun `step 12 makes every profile's two VK modes one way, and a link with an owner's set keeps what it ran`() {
+        // card p3-vk-access (the operator, 2026-11-29: «One field»; 2026-12-01: «Как работает сейчас»)
+        fun link(hashes: List<String> = emptyList(), token: String = "") =
+            com.csqtt.client.ui.legacy.utils.formatCsqttLink("home.example.net", 46000, "pw", hashes, token)
+        val withHashes = link(hashes = listOf("o".repeat(20)))
+        val withToken = link(token = "vk1.a." + "T".repeat(40))
+        val (before, after) = migrate(
+            """{"strings": {
+                "peer_1": "203.0.113.1", "vk_hash_mode_1": "auto_api", "vk_auth_mode_1": "legacy",
+                "peer_2": "203.0.113.2", "vk_hash_mode_2": "manual", "vk_auth_mode_2": "auto_js",
+                "csqtt_link_3": "$withHashes", "vk_hash_mode_3": "auto_api", "vk_auth_mode_3": "vkcalls",
+                "csqtt_link_4": "$withHashes", "vk_hash_mode_4": "auto_js", "vk_auth_mode_4": "auto_js",
+                "csqtt_link_5": "$withHashes", "vk_hash_mode_5": "auto_api", "vk_auth_mode_5": "legacy",
+                "csqtt_link_6": "${link()}", "received_hashes_6": "${"s".repeat(20)}", "vk_hash_mode_6": "auto_api",
+                "csqtt_link_7": "$withToken", "vk_hash_mode_7": "auto_api", "vk_auth_mode_7": "auto_js",
+                "csqtt_link_8": "${link()}", "vk_hash_mode_8": "auto_api", "vk_auth_mode_8": "vkcalls",
+                "peer_9": "203.0.113.9", "vk_hash_mode_9": "manual",
+                "peer_10": "203.0.113.10",
+                "peer_11": "203.0.113.11", "vk_hash_mode_11": "auto_js", "vk_auth_mode_11": "vkcalls",
+                "peer_12": "203.0.113.12", "csqtt_link_12": "$withHashes", "vk_hash_mode_12": "auto_api", "vk_auth_mode_12": "vkcalls",
+                "peer_13": "203.0.113.13", "vk_auth_mode_13": "auto_js"},
+                "ints": {"store_schema_version": 11},
+                "booleans": {"default_role_decided": true, "auto_js_risk_acknowledged": true,
+                    "csqtt_link_mode_3": true, "csqtt_link_mode_4": true, "csqtt_link_mode_5": true, "csqtt_link_mode_6": true,
+                    "csqtt_link_mode_7": true, "csqtt_link_mode_8": true}}""",
+        )
+        fun way(profile: Int) = (after["vk_hash_mode_$profile"] to after["vk_auth_mode_$profile"])
+        // the user's own server: the way its keys are — an account's calls with a captcha's creds are the API's, and
+        // the creds of «В обход API» bring its hash mode, as every start had run them
+        assertEquals("auto_api" to "vkcalls", way(1))
+        assertEquals("auto_js" to "auto_js", way(2))
+        assertEquals("auto_js" to "auto_js", way(11))
+        // a link with its owner's hashes ran them whatever hash mode it held, and «В обход API» as the plain calls
+        assertEquals("manual" to "vkcalls", way(3))
+        assertEquals("manual" to "vkcalls", way(4))
+        assertEquals("manual" to "legacy", way(5))
+        // the owner's set can be the one the server sent; a key the profile never held is not made up
+        assertEquals("manual" to null, way(6))
+        // an old link's own token: what it runs once the server's hashes replace it
+        assertEquals("manual" to "vkcalls", way(7))
+        // a link with neither goes by its keys, as an own server does
+        assertEquals("auto_api" to "vkcalls", way(8))
+        // a profile of the user's own server that holds a link too is an own server
+        assertEquals("auto_api" to "vkcalls", way(12))
+        assertEquals("auto_js" to "auto_js", way(13))
+        assertEquals(
+            setOf(
+                "vk_auth_mode_1", "vk_hash_mode_2", "vk_hash_mode_3", "vk_hash_mode_4", "vk_auth_mode_4", "vk_hash_mode_5",
+                "vk_hash_mode_6", "vk_hash_mode_7", "vk_auth_mode_7", "vk_auth_mode_11", "vk_hash_mode_13", "store_schema_version",
+            ),
+            changedKeys(before, after),
+        )
+        // the question before «В обход API» stays answered: its key is the app's, not a profile's
+        assertEquals(true, after["auto_js_risk_acknowledged"])
+        // every profile is one of the four now, and reads back as the pair it holds
+        for (profile in 1..13) {
+            val (hash, auth) = way(profile)
+            val read = VkAccess.of(hash as String?, auth as String?)
+            assertEquals("profile $profile", read.hashMode to read.authMode, (hash ?: "manual") to (auth ?: "vkcalls"))
+        }
+    }
+
+    @Test
+    fun `step 12 runs once, so a way picked on a link since is the user's own`() {
+        val link = com.csqtt.client.ui.legacy.utils.formatCsqttLink("home.example.net", 46000, "pw", listOf("o".repeat(20)), "")
+        val prefs = load(
+            """{"strings": {"csqtt_link_3": "$link", "vk_hash_mode_3": "auto_api", "vk_auth_mode_3": "vkcalls"},
+                "ints": {"store_schema_version": 11}, "booleans": {"csqtt_link_mode_3": true, "default_role_decided": true}}""",
+        )
+        SettingsStore.migrateStore(prefs)
+        assertEquals("manual", prefs[stringPreferencesKey("vk_hash_mode_3")])
+        // «Через API» picked on the link's profile (item 19): the participant's own account makes the calls
+        prefs[stringPreferencesKey("vk_hash_mode_3")] = "auto_api"
+        SettingsStore.migrateStore(prefs)
+        assertEquals("auto_api", prefs[stringPreferencesKey("vk_hash_mode_3")])
+        // a file of this build names its keys as a way: they are settled as such, never «as it ran»
+        SettingsStore.settleVkAccess(prefs, 3, asItRan = false)
+        assertEquals("auto_api", prefs[stringPreferencesKey("vk_hash_mode_3")])
+        SettingsStore.settleVkAccess(prefs, 3, asItRan = true)
+        assertEquals("manual", prefs[stringPreferencesKey("vk_hash_mode_3")])
+    }
+
+    @Test
     fun `a profile that never held a count keeps the 10 it ran, and only a new one starts at 20`() {
         // P3 B3 (the operator, 2026-11-27): a new profile starts at 20 from now on; until then none stored meant 10
         val prefs = load(

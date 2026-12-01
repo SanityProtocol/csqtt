@@ -186,6 +186,10 @@ internal object StoreBackup {
                 }
             }
         }
+        // and before its step 12 the two VK modes as such a store held them: each profile's become one way of «Доступ к
+        // VK», the one it ran (settleVkAccess); a later file's are a way already
+        val asItRan = root.optInt("store_schema", 0) < 12
+        for (index in indices) SettingsStore.settleVkAccess(prefs, index, asItRan)
         SettingsStore.bumpProfileEpoch(prefs)
         val activeKey = intPreferencesKey("active_profile")
         prefs[activeKey]?.let { if (it !in indices) prefs[activeKey] = CsqttConstants.Profiles.MIN_INDEX }

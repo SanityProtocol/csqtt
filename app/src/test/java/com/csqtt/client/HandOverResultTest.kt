@@ -17,7 +17,7 @@ class HandOverResultTest {
     private val ok = HandOverResult(true, "Хеши звонков переданы серверу (6)", 1_000L)
     private val refused = HandOverResult(false, "Сервер не принял хеши: пароль панели не подошёл", 2_000L)
 
-    /** Profile 2, own server on VPS record 2, in «Авто API». */
+    /** Profile 2, own server on VPS record 2, in «Через API». */
     private fun owner() = load(
         """{"strings": {"peer_2": "203.0.113.2", "deploy_ip_2": "203.0.113.2",
             "vk_hash_mode_2": "${CsqttConstants.VkAutoHash.MODE_AUTO_API}"},

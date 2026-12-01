@@ -29,14 +29,14 @@ class RunStartLineTest {
     )
 
     @Test
-    fun `a UDP connection says its transport, streams, SRTP and creds mode`() {
-        assertEquals("[ЗАПУСК] UDP · потоки: 20 · SRTP: авто · креды: авто", runStartLine(params(), 20))
+    fun `a UDP connection says its transport, streams, SRTP and way to VK`() {
+        assertEquals("[ЗАПУСК] UDP · потоки: 20 · SRTP: авто · доступ к VK: по хешам", runStartLine(params(), 20))
     }
 
     @Test
     fun `a TCP connection says its DPI level too, whichever it is`() {
         assertEquals(
-            "[ЗАПУСК] TCP · обход DPI: средняя · потоки: 40 · SRTP: авто · креды: авто",
+            "[ЗАПУСК] TCP · обход DPI: средняя · потоки: 40 · SRTP: авто · доступ к VK: по хешам",
             runStartLine(params(transport = tcp, dpi = DpiSplitMode.MEDIUM), 40),
         )
         assertTrue(runStartLine(params(transport = tcp), 20).contains("обход DPI: выкл"))
@@ -47,14 +47,15 @@ class RunStartLineTest {
     }
 
     @Test
-    fun `SRTP and the creds mode are named as the screen names them`() {
+    fun `SRTP and the way to VK are named as the screen names them`() {
         assertTrue(runStartLine(params(srtp = CsqttConstants.SrtpMode.WRAP), 20).contains("SRTP: WRAP-SRTP"))
         assertTrue(runStartLine(params(srtp = CsqttConstants.SrtpMode.DTLS), 20).contains("SRTP: DTLS-SRTP"))
-        assertTrue(runStartLine(params(authMode = CsqttConstants.VkAuth.MODE_CAPTCHA), 20).endsWith("креды: капча"))
-        val autoVk = params(authMode = CsqttConstants.VkAuth.MODE_AUTO_JS, hashMode = CsqttConstants.VkAutoHash.MODE_AUTO_JS)
-        assertTrue(runStartLine(autoVk, 20).endsWith("креды: Авто ВК"))
-        // «Авто ВК» as a creds mode over hashes of another kind is started as the plain calls, and said so
-        assertTrue(runStartLine(params(authMode = CsqttConstants.VkAuth.MODE_AUTO_JS), 20).endsWith("креды: авто"))
+        assertTrue(runStartLine(params(authMode = CsqttConstants.VkAuth.MODE_CAPTCHA), 20).endsWith("доступ к VK: капча"))
+        assertTrue(runStartLine(params(hashMode = CsqttConstants.VkAutoHash.MODE_AUTO_API), 20).endsWith("доступ к VK: через API"))
+        val around = params(authMode = CsqttConstants.VkAuth.MODE_AUTO_JS, hashMode = CsqttConstants.VkAutoHash.MODE_AUTO_JS)
+        assertTrue(runStartLine(around, 20).endsWith("доступ к VK: в обход API"))
+        // the creds of «В обход API» over hashes of another kind are started as the plain calls (coreAuthMode), and said so
+        assertTrue(runStartLine(params(authMode = CsqttConstants.VkAuth.MODE_AUTO_JS), 20).endsWith("доступ к VK: по хешам"))
     }
 
     @Test
@@ -75,7 +76,7 @@ class RunStartLineTest {
             WorkerCountPolicy.normalizeForHashValues(40, coreHashes(two), false),
             coreStreams(two),
         )
-        // «Авто ВК» has one call of its own, whatever the list holds
+        // «В обход API» has one call of its own, whatever the list holds
         val autoVk = params(hashes = "", hashMode = CsqttConstants.VkAutoHash.MODE_AUTO_JS, streams = 30)
         assertEquals(WorkerCountPolicy.normalizeForHashValues(30, emptyList(), true), coreStreams(autoVk))
         assertEquals(CsqttConstants.Tunnel.MAX_VK_HASHES, coreHashes(params(hashes = (1..12).joinToString(",") { "hash$it".padEnd(20, 'x') })).size)

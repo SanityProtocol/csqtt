@@ -118,6 +118,27 @@ class StoreBackupTest {
     }
 
     @Test
+    fun `a backup from before «Доступ к VK» is restored as its profiles ran, and this build's own as it is`() {
+        // card p3-vk-access: the store's step 12 does not run again on a restore, so its rule runs there
+        val source = phone()
+        source[stringPreferencesKey("vk_hash_mode_3")] = "auto_api"   // the link's profile: a hash mode it could not see
+        source[stringPreferencesKey("vk_hash_mode")] = "auto_api"
+        source[stringPreferencesKey("vk_auth_mode")] = "legacy"
+        val file = JSONObject(StoreBackup.encode(source, serverSecrets = false, decrypt = decrypt, exportedAt = 1L))
+        // this build's own file: «Через API» on a link's profile is the participant's choice of a way
+        val same = otherPhone().also { StoreBackup.restore(it, file.toString(), encrypt, decrypt) }
+        assertEquals("auto_api", same[stringPreferencesKey("vk_hash_mode_3")])
+        // the own server's pair is one way all the same: the API's, with its own creds
+        assertEquals("auto_api" to "vkcalls", same[stringPreferencesKey("vk_hash_mode")] to same[stringPreferencesKey("vk_auth_mode")])
+        // an older build's file: the link ran its owner's hashes whatever hash mode it held
+        file.put("store_schema", 11)
+        val old = otherPhone().also { StoreBackup.restore(it, file.toString(), encrypt, decrypt) }
+        assertEquals("manual", old[stringPreferencesKey("vk_hash_mode_3")])
+        assertNull("a key the profile never held is not made up", old[stringPreferencesKey("vk_auth_mode_3")])
+        assertEquals("auto_api" to "vkcalls", old[stringPreferencesKey("vk_hash_mode")] to old[stringPreferencesKey("vk_auth_mode")])
+    }
+
+    @Test
     fun `a backup without server secrets carries no keystore secret, ciphertext or VK token`() {
         val json = StoreBackup.encode(phone(), serverSecrets = false, decrypt = decrypt, exportedAt = 1L)
         for (secret in listOf("ssh-pass", "KEY", "web-pass", "vk-token", "enc:")) assertFalse(secret, secret in json)

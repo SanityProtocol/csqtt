@@ -70,7 +70,7 @@ private data class ResolvedVkHashes(
     val value: String,
     val allowWorkerRedistribution: Boolean,
     val mode: String = CsqttConstants.VkAutoHash.MODE_MANUAL,
-    /** The account these calls were made with, or «Авто ВК»'s core makes them with: the run's from here on (TunnelParams). */
+    /** The account these calls were made with, or «В обход API»'s core makes them with: the run's from here on (TunnelParams). */
     val accessToken: String = "",
     /** B5e4: calls a recovery made, not yet the run's: it takes them where its restart is scheduled. */
     val minted: VkAutoCallsManager.StartResult? = null,
@@ -208,57 +208,31 @@ class TunnelService : Service() {
                         // card p3-apply-bar: what this start read of its profile, as its intent carries it — the run
                         // keeps it beside its parameters, and the screens compare the store with it (RunRead). An
                         // intent with none is read here, from the same store
-                        var read = intent.runRead() ?: store.runRead()
+                        val read = intent.runRead() ?: store.runRead()
                         val requestedWorkers = intent.getIntExtra("workers_per_hash", CsqttConstants.Tunnel.DEFAULT_WORKERS)
                         val requestedVkAuthMode = sanitizeVkAuthMode(intent.getStringExtra("vk_auth_mode"))
                         val intentHashes = intent.getStringExtra("vk_hashes") ?: ""
-                        val hashesFromLink = intent.getBooleanExtra("vk_hashes_from_link", false)
                         val linkAccessToken = intent.getStringExtra("vk_access_token")
                             .orEmpty()
                             .takeIf { intent.getBooleanExtra("vk_token_from_link", false) && it.isNotBlank() }
-                        // the hash mode is read once, with the rest: it was read again after the wait for a network,
-                        // and one changed meanwhile ran with the creds mode read before it
-                        val configuredHashMode = read.hashMode
-                        val vkAuthMode = when {
-                            hashesFromLink && requestedVkAuthMode == CsqttConstants.VkAuth.MODE_AUTO_JS -> CsqttConstants.VkAuth.MODE_CALLS
-                            linkAccessToken != null -> {
-                                if (configuredHashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS) {
-                                    CsqttConstants.VkAuth.MODE_AUTO_JS
-                                } else {
-                                    if (requestedVkAuthMode == CsqttConstants.VkAuth.MODE_AUTO_JS) CsqttConstants.VkAuth.MODE_CALLS else requestedVkAuthMode
-                                }
-                            }
-                            else -> requestedVkAuthMode
-                        }
-                        val accountAutoJs = vkAuthMode == CsqttConstants.VkAuth.MODE_AUTO_JS
-                        val maxWorkers = WorkerCountPolicy.maximum(accountAutoJs)
-                        val workersPerHash = WorkerCountPolicy.normalize(requestedWorkers, maximum = maxWorkers)
-                        val corrected = when {
-                            accountAutoJs -> CsqttConstants.VkAuth.MODE_AUTO_JS
-                            hashesFromLink && requestedVkAuthMode == CsqttConstants.VkAuth.MODE_AUTO_JS -> CsqttConstants.VkAuth.MODE_CALLS
-                            else -> null
-                        }
-                        if (corrected != null) {
-                            store.saveVkAuthMode(corrected)
-                            // the start's own correction of the modes is no change of the user's: the record says
-                            // what the store says after it
-                            read = read.withModes(store.vkAuthMode.first(), store.vkHashMode.first())
-                        }
+                        // «Доступ к VK»: the way the profile holds, read once with the rest — or, on an old link's
+                        // own token, the API whatever it holds (VkAccess.ofRun). The run's two modes are that way's
+                        // pair; nothing is corrected in the store
+                        val access = VkAccess.ofRun(VkAccess.of(read.hashMode, requestedVkAuthMode), tokenFromLink = linkAccessToken != null)
+                        val vkAuthMode = access.authMode
+                        val workersPerHash = WorkerCountPolicy.normalize(
+                            requestedWorkers, maximum = WorkerCountPolicy.maximum(access == VkAccess.Around),
+                        )
                         awaitVkNetwork()
                         if (!isCurrentStart(requestGeneration)) return@launch
-                        val resolution = if (hashesFromLink && linkAccessToken == null && !accountAutoJs) {
+                        // by hashes — a link's owner's set with the participant's own, or an own server's — the list
+                        // goes to the core as it is; an account's way makes the calls, on a link's profile too (the
+                        // participant's own account: a link's profile has no pool, SettingsStore.poolPanelOf)
+                        val resolution = if (!access.account) {
                             HashResolution.Ok(ResolvedVkHashes(intentHashes, false))
                         } else {
                             resolveAutoHashes(
-                                store,
-                                intentHashes,
-                                workersPerHash,
-                                when {
-                                    accountAutoJs -> CsqttConstants.VkAutoHash.MODE_AUTO_JS
-                                    linkAccessToken != null -> CsqttConstants.VkAutoHash.MODE_AUTO_API
-                                    else -> configuredHashMode
-                                },
-                                linkAccessToken,
+                                store, intentHashes, workersPerHash, access.hashMode, linkAccessToken,
                                 tokenFromLink = linkAccessToken != null,
                             )
                         }
@@ -266,7 +240,7 @@ class TunnelService : Service() {
                             TunnelManager.starting.value = false
                             TunnelManager.updateLog(
                                 "vk_auto_calls_error",
-                                "Авто-режим: не удалось создать звонки VK (нет access token или ошибка VK)",
+                                "Доступ к VK: не удалось создать звонки VK (нет access token или ошибка VK)",
                                 99,
                                 true,
                             )
@@ -515,38 +489,20 @@ class TunnelService : Service() {
                 // one by one after the wait for a network, and the hash mode a second time there
                 val read = store.runRead()
                 val settings = read.settings
-                val requestedVkAuthMode = sanitizeVkAuthMode(settings.vkAuthMode)
-                val configuredHashMode = read.hashMode
-                val vkAuthMode = when {
-                    source.hashesFromLink && requestedVkAuthMode == CsqttConstants.VkAuth.MODE_AUTO_JS -> CsqttConstants.VkAuth.MODE_CALLS
-                    source.tokenFromLink -> {
-                        if (configuredHashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS) {
-                            CsqttConstants.VkAuth.MODE_AUTO_JS
-                        } else {
-                            if (requestedVkAuthMode == CsqttConstants.VkAuth.MODE_AUTO_JS) CsqttConstants.VkAuth.MODE_CALLS else requestedVkAuthMode
-                        }
-                    }
-                    else -> requestedVkAuthMode
-                }
-                val accountAutoJs = vkAuthMode == CsqttConstants.VkAuth.MODE_AUTO_JS
+                // «Доступ к VK», as a START reads it: the way the profile holds, or the API on an old link's own token
+                val access = VkAccess.ofRun(VkAccess.of(read.hashMode, sanitizeVkAuthMode(settings.vkAuthMode)), source.tokenFromLink)
+                val vkAuthMode = access.authMode
                 val workersPerHash = WorkerCountPolicy.normalize(
                     settings.workersPerHash,
-                    maximum = WorkerCountPolicy.maximum(accountAutoJs),
+                    maximum = WorkerCountPolicy.maximum(access == VkAccess.Around),
                 )
                 awaitVkNetwork()
                 if (!isCurrentStart(requestGeneration)) return@launch
-                val resolution = when {
-                    source.hashesFromLink && !source.tokenFromLink && !accountAutoJs ->
-                        HashResolution.Ok(ResolvedVkHashes(source.hashes, false))
-                    else -> resolveAutoHashes(
-                        store,
-                        source.hashes,
-                        workersPerHash,
-                        when {
-                            accountAutoJs -> CsqttConstants.VkAutoHash.MODE_AUTO_JS
-                            source.tokenFromLink -> CsqttConstants.VkAutoHash.MODE_AUTO_API
-                            else -> configuredHashMode
-                        },
+                val resolution = if (!access.account) {
+                    HashResolution.Ok(ResolvedVkHashes(source.hashes, false))
+                } else {
+                    resolveAutoHashes(
+                        store, source.hashes, workersPerHash, access.hashMode,
                         source.vkAccessToken.takeIf { source.tokenFromLink },
                         tokenFromLink = source.tokenFromLink,
                     )
@@ -789,8 +745,8 @@ class TunnelService : Service() {
                 if (vkHashMode == CsqttConstants.VkAutoHash.MODE_MANUAL && !source.tokenFromLink) {
                     return@launch
                 }
-                val accountAutoJs = previous.vkAuthMode == CsqttConstants.VkAuth.MODE_AUTO_JS ||
-                    (source.tokenFromLink && vkHashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS)
+                // a link's own token makes its calls through the API, whatever its profile holds (VkAccess.ofRun)
+                val accountAutoJs = previous.vkAuthMode == CsqttConstants.VkAuth.MODE_AUTO_JS
                 val workers = WorkerCountPolicy.normalize(basis.workers, maximum = WorkerCountPolicy.maximum(accountAutoJs))
                 val account = basis.account
                 val resolution = when {

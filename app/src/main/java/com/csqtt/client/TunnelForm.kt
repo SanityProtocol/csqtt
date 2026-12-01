@@ -179,8 +179,8 @@ internal object StreamsPlan {
     /**
      * Over how many calls a profile's streams go. With the user's own hashes or a link's, the ones a start would use
      * ([manual], see [hashesAStartUses]), no more than the core takes; a profile with no hash yet is judged as with
-     * one, the fewest it will have. In «Авто API» the app makes a call for every ten streams, and the core takes that
-     * same count of them at most. «Авто ВК» has one call, the account's own.
+     * one, the fewest it will have. In «Через API» the app makes a call for every ten streams, and the core takes that
+     * same count of them at most. «В обход API» has one call, the account's own.
      */
     fun calls(autoVk: Boolean, autoApi: Boolean, manual: Int): Int = when {
         autoVk -> 1
@@ -277,26 +277,31 @@ internal object FormRefusal {
 }
 
 /** What a participant's link is short of, said on a card of its own (the canvas, F-TunnelLinkStates). */
-internal enum class LinkNote { OwnerToken, NeedsHashes, Outdated }
+internal enum class LinkNote { OwnerToken, NeedsHashes, AllRemoved, Outdated }
 
 /**
  * The note for a link that parses. [ownerHashes] is the owner's set the profile connects with (what the server last
- * sent, else the link's own), [removed] the ones the participant took out, [results] the last check's. [ownReady]: the
- * participant has hashes of their own, or a VK account in a mode that makes them.
+ * sent, else the link's own), [removed] the ones the participant took out, [results] the last check's. [linkToken]: an
+ * old link's own token is in force, and makes the calls whatever else the link or the profile holds. [access]: the
+ * profile's way to VK — in an account's way the owner's hashes are not used, so nothing is said of them (a missing
+ * account is said at the field, with its «Войти в VK»). [ownHashes]: the participant has hashes of their own.
  */
 internal fun linkNote(
     ownerHashes: List<String>,
     removed: Set<String>,
     results: Map<String, VkHashValidationStatus>,
     linkToken: Boolean,
-    ownReady: Boolean,
+    access: VkAccess,
+    ownHashes: Boolean,
 ): LinkNote? {
     val inUse = ownerHashes.filterNot { it in removed }
     return when {
         // an owner's token in the link serves by itself; such links are no longer made (S1), which the card says
-        ownerHashes.isEmpty() && linkToken -> LinkNote.OwnerToken
-        ownReady -> null
-        inUse.isEmpty() -> LinkNote.NeedsHashes
+        linkToken -> LinkNote.OwnerToken
+        access.account || ownHashes -> null
+        ownerHashes.isEmpty() -> LinkNote.NeedsHashes
+        // the owner gave hashes and the participant took every one out: they come back where they went
+        inUse.isEmpty() -> LinkNote.AllRemoved
         // every hash the owner gave was checked and none answers: only a new link brings working ones
         inUse.all { results[it] == VkHashValidationStatus.Invalid } -> LinkNote.Outdated
         else -> null

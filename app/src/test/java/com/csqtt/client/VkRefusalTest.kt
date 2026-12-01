@@ -8,8 +8,8 @@ import org.junit.Test
 import java.io.File
 
 /**
- * Card p3-vk-refusal-codes (the operator, 2026-11-28): what VK says of an account means the same in «Авто API», where
- * the app asks VK, and in «Авто ВК», where the core does. One table: a dead token is erased and asks for a sign-in; an
+ * Card p3-vk-refusal-codes (the operator, 2026-11-28): what VK says of an account means the same in «Через API», where
+ * the app asks VK, and in «В обход API», where the core does. One table: a dead token is erased and asks for a sign-in; an
  * account to confirm (17) and a blocked page (18) are kept, and each says what to do.
  */
 class VkRefusalTest {

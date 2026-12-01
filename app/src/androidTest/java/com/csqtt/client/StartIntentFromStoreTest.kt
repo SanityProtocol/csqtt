@@ -73,7 +73,7 @@ class StartIntentFromStoreTest {
             store.saveCsqttParticipantLink(link)
             store.saveVkHashesOnly("P".repeat(20))
             store.saveLinkHashesRemoved(setOf(taken))
-            store.saveVkHashMode(CsqttConstants.VkAutoHash.MODE_AUTO_API)
+            store.saveVkAccess(VkAccess.Api)
             store.saveSelectedTurnSubnet(subnet.id, ipLimit = "3")
             store.saveSrtpMode(CsqttConstants.SrtpMode.DTLS)
             store.saveCaptchaMode("rjs")
@@ -105,10 +105,7 @@ class StartIntentFromStoreTest {
         }
     }
 
-    /**
-     * The creds mode another than its default, which a link's auto hash mode does not allow beside it (the store keeps
-     * the two modes paired): an own server on «Капча», with its port.
-     */
+    /** The creds mode another than its default — «Капча», whose pair is the manual hashes — on an own server, with its port. */
     @Test
     fun theStartCarriesAnOwnServersCredsModeAndPort() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -119,7 +116,7 @@ class StartIntentFromStoreTest {
             shared.clearProfile(slot)
             shared.saveProfileConnectionSettings(slot, peer = "203.0.113.24", serverPeerPort = 46001, connectionPassword = "pw-twenty-four", workersPerHash = 10)
             store.saveVkHashesOnly("K".repeat(20))
-            store.saveVkAuthMode(CsqttConstants.VkAuth.MODE_CAPTCHA)
+            store.saveVkAccess(VkAccess.Captcha)
 
             val intent = buildTunnelStartIntent(context, store, generationId = 79L, sessionSalt = "salt")!!
             val read = intent.runRead()!!

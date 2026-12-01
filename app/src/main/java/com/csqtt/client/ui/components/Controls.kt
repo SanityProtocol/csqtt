@@ -274,7 +274,7 @@ internal fun Seg(options: List<String>, selected: Int, onSelect: (Int) -> Unit, 
 
 /**
  * One of several, the others out of sight until asked for: the value in its box, the choices in a menu under it.
- * [description] says what it sets («Режим хешей»): TalkBack reads it with the value.
+ * [description] says what it sets («Доступ к VK»): TalkBack reads it with the value.
  */
 @Composable
 internal fun <T> Select(

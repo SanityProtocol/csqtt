@@ -88,7 +88,7 @@ impl std::fmt::Display for VkRateLimitError {
         match self.limit_type {
             VkRateLimitType::FloodControl => write!(
                 formatter,
-                "Ваш IP-адрес сети получил Flood ограничение (error_code={}) — режимы работы Капча и Авто временно заблокированы VK. Пауза {} секунд до следующей попытки. Пожалуйста, включите пока что режим Авто ВК. ({})",
+                "Ваш IP-адрес получил ограничение Flood от VK (error_code={}): способы «По хешам» и «Капча» временно заблокированы. Пауза {} с до следующей попытки. Пока можно выбрать «В обход API». ({})",
                 self.code,
                 self.cooldown.as_secs(),
                 self.message
@@ -198,19 +198,19 @@ impl VkAuth {
                 Ok(credentials) => Ok(credentials),
                 Err(auto_js_error) => {
                     crate::log_error!(
-                        "[VK JS] Креды аккаунта {credential_id}/{MAX_ACCOUNT_CREDENTIALS} недоступны: {auto_js_error:#} · переход на Авто"
+                        "[VK JS] Креды аккаунта {credential_id}/{MAX_ACCOUNT_CREDENTIALS} недоступны: {auto_js_error:#} · переход на гостевой вход"
                     );
                     match self.vk_calls_with_retries(link, stream_id).await {
                         Ok(credentials) => {
-                            crate::log_error!("[VK JS] Переход на Авто #{credential_id} выполнен");
+                            crate::log_error!("[VK JS] Переход на гостевой вход #{credential_id} выполнен");
                             Ok(credentials)
                         }
                         Err(auto_error) => {
                             crate::log_error!(
-                                "[VK JS] Переход на Авто #{credential_id} не выполнен: {auto_error:#}"
+                                "[VK JS] Переход на гостевой вход #{credential_id} не выполнен: {auto_error:#}"
                             );
                             Err(anyhow::anyhow!(
-                                "Auto JS: {auto_js_error:#}; fallback Авто: {auto_error:#}"
+                                "Auto JS: {auto_js_error:#}; fallback гостевой вход: {auto_error:#}"
                             ))
                         }
                     }

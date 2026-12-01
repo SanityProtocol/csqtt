@@ -105,7 +105,7 @@ class StreamsMarkTest {
         assertEquals(listOf(60, 100, 100), listOf(20, 50, 70).map { StreamsPlan.totalWithin(it, hashes = 3, maximum = 100) })
         assertEquals(listOf(80, 100, 100), listOf(20, 50, 70).map { StreamsPlan.totalWithin(it, hashes = 4, maximum = 100) })
         assertEquals(listOf(100, 100, 100), listOf(20, 50, 70).map { StreamsPlan.totalWithin(it, hashes = 5, maximum = 100) })
-        assertEquals("«Авто ВК»: one call, up to its 70", listOf(20, 50, 70), listOf(20, 50, 70).map { StreamsPlan.totalWithin(it, hashes = 1, maximum = 70) })
+        assertEquals("«В обход API»: one call, up to its 70", listOf(20, 50, 70), listOf(20, 50, 70).map { StreamsPlan.totalWithin(it, hashes = 1, maximum = 70) })
         assertEquals("a subscription's node capped at 40", listOf(40, 40, 40), listOf(20, 50, 70).map { StreamsPlan.totalWithin(it, hashes = 3, maximum = 40) })
         // the line's zones are the counts' zones: every stop up to a zone's end is in it or below, the next is above
         for (hashes in 1..6) {
