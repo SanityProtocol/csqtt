@@ -210,7 +210,7 @@ internal fun HashesSheet(profileArg: String, close: () -> Unit) {
                 val again = forgotten.filter { it in toCheck }.toSet()
                 if (VkHashCheck.start(context, profile, toCheck, fingerprint, clientIds, enteredAgain = again)) rechecking.addAll(again)
             },
-            modifier = Modifier.fillMaxWidth(), kind = BtnKind.Tonal, icon = if (checking) Icons.loader else Icons.activity,
+            modifier = Modifier.fillMaxWidth(), kind = BtnKind.Tonal, icon = Icons.activity, busy = checking,
             enabled = !checkBusy && toCheck.isNotEmpty(),
         )
         if (checking) {

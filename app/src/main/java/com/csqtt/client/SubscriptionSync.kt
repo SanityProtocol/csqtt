@@ -23,7 +23,8 @@ internal object SubscriptionSync {
 
     private val locks = mutableMapOf<String, Mutex>()
 
-    private fun lockFor(url: String): Mutex = synchronized(locks) {
+    /** The lock of [url]'s refreshes. Internal: a device test holds it, to look at the screens while a refresh is under way. */
+    internal fun lockFor(url: String): Mutex = synchronized(locks) {
         locks.getOrPut(url) { Mutex() }
     }
 

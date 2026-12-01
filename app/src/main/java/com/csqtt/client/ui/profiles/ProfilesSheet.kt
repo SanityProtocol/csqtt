@@ -239,7 +239,7 @@ private fun SubscriptionHeading(
             },
         ) {
             IconBtn(
-                if (refreshing) Icons.loader else Icons.refresh,
+                Icons.refresh,
                 stringResource(if (refreshing) R.string.sub_refreshing else R.string.sub_refresh),
                 {
                     if (!refreshing) {
@@ -253,7 +253,7 @@ private fun SubscriptionHeading(
                         }
                     }
                 },
-                small = true, tint = colors.muted,
+                small = true, tint = colors.muted, busy = refreshing,
             )
             IconBtn(Icons.pencil, stringResource(R.string.sub_settings), { nav.open(Routes.subEdit(url)) }, small = true, tint = colors.muted)
         }

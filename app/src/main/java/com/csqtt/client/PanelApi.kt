@@ -91,7 +91,8 @@ internal data class PoolRefresh(val made: Int, val refusal: VkRefusal?, val hand
 
 internal object VkPoolHandOver {
     private val lock = Mutex()
-    private val refreshing = MutableStateFlow(false)
+    // internal: a device test holds it, to look at the sheet's button while a refresh is under way
+    internal val refreshing = MutableStateFlow(false)
 
     /** Whether [refresh] runs now: «Пул звонков VK» holds its buttons meanwhile, made again or not. */
     val working: StateFlow<Boolean> = refreshing

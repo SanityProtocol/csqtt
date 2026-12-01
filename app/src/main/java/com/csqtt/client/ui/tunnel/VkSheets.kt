@@ -593,7 +593,7 @@ internal fun VkPoolSheet(profileArg: String, close: () -> Unit) {
                     )
                     Btn(
                         stringResource(if (working) R.string.vk_pool_working else R.string.vk_pool_refresh), { refresh(oneMore = false) },
-                        modifier = Modifier.weight(1f).fillMaxHeight(), icon = if (working) Icons.loader else Icons.refresh, enabled = !working,
+                        modifier = Modifier.weight(1f).fillMaxHeight(), icon = Icons.refresh, busy = working, enabled = !working,
                     )
                 }
             }

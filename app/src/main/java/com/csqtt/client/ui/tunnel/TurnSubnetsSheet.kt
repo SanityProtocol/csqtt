@@ -1,17 +1,11 @@
 package com.csqtt.client.ui.tunnel
 
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -25,7 +19,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -34,6 +27,7 @@ import com.csqtt.client.TunnelManager
 import com.csqtt.client.TurnSubnetRegistry
 import com.csqtt.client.measureSubnetRtt
 import com.csqtt.client.ui.components.Btn
+import com.csqtt.client.ui.components.Loader
 import com.csqtt.client.ui.components.BtnKind
 import com.csqtt.client.ui.components.Card
 import com.csqtt.client.ui.components.Cell
@@ -131,7 +125,8 @@ internal fun TurnSubnetsSheet(profileArg: String, close: () -> Unit) {
                     trailing = {
                         val ping = pings[item.id]
                         when {
-                            pinging == item.id -> Turning()
+                            // a subnet being measured
+                            pinging == item.id -> Loader(18.dp, colors.accentText)
                             ping != null -> MsPill(ping.takeIf { it > 0 })
                         }
                     },
@@ -180,9 +175,3 @@ internal fun TurnSubnetsSheet(profileArg: String, close: () -> Unit) {
     }
 }
 
-/** A subnet being measured. */
-@Composable
-private fun Turning() {
-    val turn by rememberInfiniteTransition(label = "ping").animateFloat(0f, 360f, infiniteRepeatable(tween(900, easing = LinearEasing)), label = "turn")
-    Icon(Icons.loader, contentDescription = null, modifier = Modifier.size(18.dp).rotate(turn), tint = Csq.colors.accentText)
-}

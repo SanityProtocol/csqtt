@@ -1,5 +1,10 @@
 package com.csqtt.client.ui.components
 
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -19,7 +24,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -28,15 +35,40 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.csqtt.client.ui.design.Csq
+import com.csqtt.client.ui.design.Icons
 import com.csqtt.client.ui.design.Shape
 import com.csqtt.client.ui.design.Type
+
+/**
+ * The loader, turning: something is being done right now. One turn in 900 ms, at one speed — the one piece every
+ * control that is busy draws (a button, an icon button, a check's running step, a subnet being measured), so that
+ * none of them shows it standing still (the operator, 2026-12-01: «now it is not circling»). The turn is read where
+ * the icon is drawn, so a frame of it composes nothing again.
+ */
+@Composable
+internal fun Loader(size: Dp, tint: Color, modifier: Modifier = Modifier) {
+    val turn = rememberInfiniteTransition(label = "loader").animateFloat(
+        0f, 360f, infiniteRepeatable(tween(LOADER_TURN_MS, easing = LinearEasing)), label = "turn",
+    )
+    Icon(
+        Icons.loader, contentDescription = null, tint = tint,
+        modifier = modifier.size(size).graphicsLayer { rotationZ = turn.value }.testTag(LOADER_TAG),
+    )
+}
+
+/** One turn of the [Loader]. */
+internal const val LOADER_TURN_MS = 900
+
+/** The [Loader] on screen, for a device test that looks whether it turns. */
+internal const val LOADER_TAG = "loader"
 
 /** [Danger] is an action that removes, among others; [Destroy] is the one button of a dialog that confirms the removal. */
 internal enum class BtnKind { Plain, Primary, Tonal, Danger, Destroy }
 
 /**
  * A pill button. One primary per surface; [small] for a card's own actions, drawn at 36 dp: Compose widens a smaller
- * target's touch area to 48 dp by itself, so the rows stay as tight as they are drawn.
+ * target's touch area to 48 dp by itself, so the rows stay as tight as they are drawn. [busy]: what the button starts
+ * is being done — the [Loader] turns in its icon's place; whether it can be tapped meanwhile is [enabled]'s to say.
  */
 @Composable
 internal fun Btn(
@@ -47,6 +79,7 @@ internal fun Btn(
     small: Boolean = false,
     enabled: Boolean = true,
     icon: ImageVector? = null,
+    busy: Boolean = false,
 ) {
     val colors = Csq.colors
     val ground = when (kind) {
@@ -78,7 +111,7 @@ internal fun Btn(
         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (icon != null) Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp), tint = ink)
+        if (busy) Loader(18.dp, ink) else if (icon != null) Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp), tint = ink)
         Text(
             text, style = if (small) Type.buttonSmall else Type.button, color = ink, textAlign = TextAlign.Center,
             maxLines = 2, overflow = TextOverflow.Ellipsis,
@@ -103,7 +136,8 @@ internal fun TextBtn(text: String, onClick: () -> Unit, modifier: Modifier = Mod
 /**
  * An icon alone always says what it does: [description] is read by TalkBack. [outlined] is the icon beside a row of
  * buttons, drawn as one of them (an instance's «ещё»). [glyph] draws the icon at another size in the same target: a
- * row's actions at the size of the row's own marks.
+ * row's actions at the size of the row's own marks. [busy]: what the icon starts is being done — the [Loader] turns in
+ * its place.
  */
 @Composable
 internal fun IconBtn(
@@ -115,6 +149,7 @@ internal fun IconBtn(
     outlined: Boolean = false,
     tint: Color = Csq.colors.text,
     glyph: Dp = if (small) 18.dp else 22.dp,
+    busy: Boolean = false,
 ) {
     val frame = when {
         outlined -> Modifier.size(44.dp, 40.dp).clip(Shape.pill).border(1.dp, Csq.colors.line, Shape.pill)
@@ -127,6 +162,6 @@ internal fun IconBtn(
             .semantics { contentDescription = description },
         contentAlignment = Alignment.Center,
     ) {
-        Icon(icon, contentDescription = null, modifier = Modifier.size(glyph), tint = tint)
+        if (busy) Loader(glyph, tint) else Icon(icon, contentDescription = null, modifier = Modifier.size(glyph), tint = tint)
     }
 }

@@ -1,10 +1,5 @@
 package com.csqtt.client.ui.components
 
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -26,12 +21,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
@@ -237,13 +230,8 @@ private fun StepMark(state: StepState) {
             StepState.Done -> Icon(Icons.check, null, Modifier.size(16.dp), tint = ink)
             StepState.Failed -> Icon(Icons.close, null, Modifier.size(16.dp), tint = ink)
             StepState.Warn -> Icon(Icons.warning, null, Modifier.size(16.dp), tint = ink)
-            StepState.Active -> {
-                // the one moving thing on the screen: the step that runs
-                val turn by rememberInfiniteTransition(label = "step").animateFloat(
-                    0f, 360f, infiniteRepeatable(tween(900, easing = LinearEasing)), label = "turn",
-                )
-                Icon(Icons.loader, null, Modifier.size(16.dp).rotate(turn), tint = ink)
-            }
+            // the one moving thing on the screen: the step that runs
+            StepState.Active -> Loader(16.dp, ink)
             StepState.Pending -> Unit
         }
     }
