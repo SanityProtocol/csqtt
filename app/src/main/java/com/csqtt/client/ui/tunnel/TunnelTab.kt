@@ -892,22 +892,29 @@ private fun HashesControls(view: TunnelView) {
 /**
  * The VK account an account's way makes its calls with. With none to show or to pick — the profile holds no account and
  * the app no signed-in one — the sign-in is one tap, right here (the canvas, F-TunnelAccessSignIn; the operator,
- * 2026-11-29: «"Войти в VK" button»), and «Вставить токен» under it opens the accounts' sheet, where a token is
- * pasted; else the row, which leads to the accounts.
+ * 2026-11-29: «"Войти в VK" button»), and «Токен» beside it opens the accounts' sheet, where a token is pasted;
+ * else the row, which leads to the accounts.
  */
 @Composable
 private fun AccountControls(view: TunnelView) {
     val colors = Csq.colors
     val nav = LocalNav.current
     if (!view.vkTokenActive && !view.accountsListed) {
-        Btn(
-            stringResource(R.string.tunnel_note_sign_in), { openVkSignIn(nav, view.profile) },
-            modifier = Modifier.fillMaxWidth(), icon = Icons.user, kind = BtnKind.Primary,
-        )
+        // the other way to give the profile an account, a token of one, is in the accounts' sheet: with no row to open
+        // it from, «Токен» beside the sign-in does, on the same line (the operator, 2026-12-01, after the rendered
+        // variants: «Paste icon + Токен»); TalkBack names what it does
+        val paste = stringResource(R.string.tunnel_paste_token)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Btn(
+                stringResource(R.string.tunnel_note_sign_in), { openVkSignIn(nav, view.profile) },
+                modifier = Modifier.weight(1f), icon = Icons.user, kind = BtnKind.Primary,
+            )
+            Btn(
+                stringResource(R.string.tunnel_token), { nav.open(Routes.vkAccounts(view.profile)) },
+                modifier = Modifier.semantics { contentDescription = paste }, icon = Icons.clipboard, kind = BtnKind.Tonal,
+            )
+        }
         if (view.issues.hashes) Text(stringResource(R.string.tunnel_account_missing), style = Type.sub, color = colors.danger)
-        // the other way to give the profile an account, a token of one, is in the accounts' sheet: with no row to
-        // open it from, a text action under the button does (the operator, 2026-12-01: «Ссылка под кнопкой»)
-        TextBtn(stringResource(R.string.tunnel_paste_token), { nav.open(Routes.vkAccounts(view.profile)) })
     } else {
         NavRow(
             stringResource(R.string.tunnel_account),

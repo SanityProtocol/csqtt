@@ -47,6 +47,7 @@ class VkAccessTest {
         private const val LINK = 26
         private const val FIELD = "Доступ к VK"
         private const val SIGN_IN = "Войти в VK"
+        private const val TOKEN = "Токен"
         private const val PASTE = "Вставить токен"
         private const val ACCOUNT = "Аккаунт VK"
         private const val UNUSED = "Хеши владельца не используются."
@@ -99,6 +100,7 @@ class VkAccessTest {
 
     /** Where the one node that says [text] stands, from the top of the screen. */
     private fun top(text: String): Float = compose.onNodeWithText(text).fetchSemanticsNode().boundsInRoot.top
+    private fun bounds(text: String) = compose.onNodeWithText(text).fetchSemanticsNode().boundsInRoot
 
     private fun openTunnel(wait: String = FIELD) {
         compose.waitUntil(10_000) { shown("Туннель") }
@@ -150,9 +152,15 @@ class VkAccessTest {
             assertFalse(shown(ACCOUNT))
             assertFalse(shown("Хеши звонков VK", substring = true))
             assertEquals(ConnectionStartBlocker.Hashes, runBlocking { own.startBlocker() })
-            // a token is pasted in the accounts' sheet: with no row to open it from, «Вставить токен» under the button does
-            assertTrue(top(SIGN_IN) < top(PASTE))
-            compose.onNodeWithText(PASTE).performScrollTo().performClick()
+            // a token is pasted in the accounts' sheet: with no row to open it from, «Токен» beside the button does — on
+            // the same line, to its right, and TalkBack says what it does
+            val signInBox = bounds(SIGN_IN)
+            val tokenBox = bounds(TOKEN)
+            assertTrue("one line", tokenBox.top < signInBox.bottom && signInBox.top < tokenBox.bottom)
+            assertTrue("to the right", signInBox.right <= tokenBox.left)
+            assertTrue(tokenBox.width < signInBox.width)
+            compose.onNode(hasContentDescription(PASTE) and hasText(TOKEN)).assertExists()
+            compose.onNodeWithText(TOKEN).performScrollTo().performClick()
             compose.waitUntil(5_000) { shown("Или вставьте токен") }
             assertTrue(shown("Аккаунты VK"))
             compose.onNodeWithText("Готово").performScrollTo().performClick()
@@ -166,7 +174,7 @@ class VkAccessTest {
             runBlocking { link.saveVkAccessToken(token('a'), ID) }
             compose.waitUntil(5_000) { shown(ACCOUNT) && shown("Не подключён") }
             assertFalse(shown(SIGN_IN))
-            assertFalse(shown(PASTE))
+            assertFalse(shown(TOKEN))
             assertEquals(ConnectionStartBlocker.Hashes, runBlocking { own.startBlocker() })
             runBlocking { store.removeVkAccount(ID) }
             compose.waitUntil(5_000) { shown(SIGN_IN) && !shown(ACCOUNT) }
