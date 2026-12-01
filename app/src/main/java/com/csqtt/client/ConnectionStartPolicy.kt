@@ -10,20 +10,6 @@ internal enum class ConnectionStartBlocker(val message: String) {
 }
 
 internal object ConnectionStartPolicy {
-    fun hasReadyVkCredentials(
-        linkMode: Boolean,
-        linkHashCount: Int,
-        linkTokenPresent: Boolean,
-        autoHashMode: Boolean,
-        storedTokenPresent: Boolean,
-        manualHashCount: Int,
-    ): Boolean = when {
-        linkMode -> linkHashCount > 0 || linkTokenPresent || manualHashCount > 0 ||
-            (autoHashMode && storedTokenPresent)
-        autoHashMode -> storedTokenPresent
-        else -> manualHashCount > 0
-    }
-
     fun blocker(
         linkMode: Boolean,
         linkValid: Boolean,

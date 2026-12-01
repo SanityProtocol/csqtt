@@ -59,21 +59,25 @@ internal class Drafts {
     }
 }
 
-/** A profile's settings refused something asked of them: «Туннель» marks what [profile]'s form lacks. */
-internal data class Refusal(val profile: Int, val id: Long)
+/** What was asked and refused for a profile's settings: «Туннель» says it in the line over the form. */
+internal enum class RefusalKind { Reconnect, Pick }
+
+/** A profile's settings refused something asked of them ([kind]): «Туннель» marks what [profile]'s form lacks. */
+internal data class Refusal(val profile: Int, val id: Long, val kind: RefusalKind)
 
 /**
  * Where a refusal that was not asked from a tab is kept until «Туннель» has taken it: «Переподключить» sits in the
  * shell, and with settings a start would refuse it opens the form on what is missing (the operator, 2026-11-28: «Keep
- * the tunnel, show what is missing»). [Refusal.id] tells one refusal from the next, of the same profile too, and from
+ * the tunnel, show what is missing»); a pick from a list that would end the tunnel is not made, and «Открыть» of its
+ * message does the same (2026-11-29). [Refusal.id] tells one refusal from the next, of the same profile too, and from
  * one a screen made again has already taken.
  */
 internal class Refusals(private val id: () -> Long = { System.nanoTime() }) {
     private val last = MutableStateFlow<Refusal?>(null)
     val current: StateFlow<Refusal?> = last.asStateFlow()
 
-    fun refuse(profile: Int) {
-        last.value = Refusal(profile, id())
+    fun refuse(profile: Int, kind: RefusalKind) {
+        last.value = Refusal(profile, id(), kind)
     }
 }
 

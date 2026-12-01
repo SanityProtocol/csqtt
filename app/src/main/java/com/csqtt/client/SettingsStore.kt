@@ -555,7 +555,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             prefs[CONNECTION_PROFILE]?.takeIf { it in profileIndices } ?: prefs[ACTIVE_PROFILE] ?: CsqttConstants.Profiles.MIN_INDEX
 
         /**
-         * A pick — on «Главная», in «Профили» opened from it, by «Выбрать»: [profile] is the connection and the profile
+         * A pick — on «Главная», in «Профили» opened from it, by «Сменить»: [profile] is the connection and the profile
          * the screens show. The connection is always on the main screen, so one that was off it comes onto it.
          */
         internal fun pickProfileKeys(prefs: MutablePreferences, profile: Int) {

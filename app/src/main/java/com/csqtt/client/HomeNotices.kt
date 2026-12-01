@@ -114,6 +114,16 @@ internal object TunnelStart {
     }
 
     /** «Переподключить» was refused for what the run's profile holds: «Логи» say why, as they do of a start. */
+    /** A pick that would have ended the tunnel was not made (pickUnlessItEndsTheTunnel). */
+    fun logPickBlocked(blocker: ConnectionStartBlocker) {
+        TunnelManager.updateLog(
+            "pick_configuration_${blocker.name}",
+            "[ПОДКЛЮЧЕНИЕ] Профиль не выбран: ${blocker.message}",
+            99,
+            true,
+        )
+    }
+
     fun logReconnectBlocked(blocker: ConnectionStartBlocker) {
         TunnelManager.updateLog(
             "reconnect_configuration_${blocker.name}",

@@ -53,9 +53,11 @@ import com.csqtt.client.QuestionPlace
 import com.csqtt.client.R
 import com.csqtt.client.RunView
 import com.csqtt.client.ReconnectTap
+import com.csqtt.client.RefusalKind
 import com.csqtt.client.SettingsStore
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.TunnelStart
+import com.csqtt.client.pickUnlessItEndsTheTunnel
 import com.csqtt.client.reconnectRun
 import com.csqtt.client.reconnectTap
 import com.csqtt.client.runViewFlow
@@ -223,12 +225,35 @@ internal fun applyBarTap(context: Context, nav: NavModel, owners: AppOwners, sto
         )
         if (tap !is ReconnectTap.Blocked) return@launch
         TunnelStart.logReconnectBlocked(tap.blocker)
-        // «Туннель» shows the run's profile: a look, nothing is picked
-        store.saveActiveProfile(tap.profile)
-        nav.stack.filter { it.layer == Layer.Sheet }.forEach(nav::close)
-        nav.select(Tab.Tunnel)
-        owners.refusals.refuse(tap.profile)
+        showRefused(nav, owners, store, tap.profile, RefusalKind.Reconnect)
     }
+}
+
+/**
+ * Where a refusal for a profile's settings leads ([kind]: a reconnect, a pick): «Туннель» shows [profile] — a look,
+ * nothing is picked — the sheets over the form close, and the form marks what it lacks under the line that says what
+ * was refused ([Refusals]).
+ */
+internal suspend fun showRefused(nav: NavModel, owners: AppOwners, store: SettingsStore, profile: Int, kind: RefusalKind) {
+    store.saveActiveProfile(profile)
+    nav.stack.filter { it.layer == Layer.Sheet }.forEach(nav::close)
+    nav.select(Tab.Tunnel)
+    owners.refusals.refuse(profile, kind)
+}
+
+/**
+ * A pick of [profile] from a list — a row of «Главная» or of «Профили» opened from it, «Выбрать» of the message after
+ * a link is added (card p3-list-pick; the operator, 2026-11-29: «Keep the tunnel»). A pick that would end the tunnel
+ * is not made ([pickUnlessItEndsTheTunnel]): nothing changes, and a message says so, with «Открыть» — «Туннель» on
+ * that profile, with what it lacks marked ([showRefused]). True: the pick was made.
+ */
+internal suspend fun pickOrSay(context: Context, nav: NavModel, owners: AppOwners, store: SettingsStore, profile: Int): Boolean {
+    pickUnlessItEndsTheTunnel(context, store, profile) ?: return true
+    owners.messages.show(context.getString(R.string.pick_refused), context.getString(R.string.action_open)) {
+        // on the app's scope: asked for, it is done whatever becomes of the screen the message stood on
+        TunnelManager.scope.launch(Dispatchers.Main) { showRefused(nav, owners, store, profile, RefusalKind.Pick) }
+    }
+    return false
 }
 
 private const val TABS = "tabs"

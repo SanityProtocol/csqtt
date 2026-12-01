@@ -28,6 +28,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -53,7 +54,6 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.csqtt.client.AddressIssue
-import com.csqtt.client.ConnectionStartPolicy
 import com.csqtt.client.CsqttConstants
 import com.csqtt.client.LinkIssue
 import com.csqtt.client.LinkModeCorrection
@@ -69,6 +69,7 @@ import com.csqtt.client.RunKey
 import com.csqtt.client.RunUses
 import com.csqtt.client.RunView
 import com.csqtt.client.SettingsStore
+import com.csqtt.client.SourceCalls
 import com.csqtt.client.TunnelAuthSnapshot
 import com.csqtt.client.TunnelIssues
 import com.csqtt.client.TunnelManager
@@ -113,7 +114,7 @@ import com.csqtt.client.ui.shell.NavModel
 import com.csqtt.client.ui.shell.Routes
 import com.csqtt.client.ui.shell.SecretDrafts
 import com.csqtt.client.vkAuthModeForHashMode
-import com.csqtt.client.pickFromForm
+import com.csqtt.client.pickUnlessItEndsTheTunnel
 import com.csqtt.client.ui.profiles.profileKindIcon
 import com.csqtt.client.ui.profiles.profileKindName
 import kotlinx.coroutines.Dispatchers
@@ -217,7 +218,8 @@ internal class TunnelView(
  * left, a choice when it is made. [epoch] is the store's count of replaced profiles the tab was mounted under (the tab
  * is mounted anew when it moves). [left] holds the notes of the drafts that left with their screen ([addressLeftKey]),
  * kept by the shell. [validationRequest] grows each time a start was refused for this profile's settings (0: never for
- * this one): from then on what the form lacks is said, not only what it holds wrongly.
+ * this one): from then on what the form lacks is said, not only what it holds wrongly. [validationPick]: the last of
+ * them was a pick from a list, not a start.
  */
 @Composable
 internal fun TunnelTab(
@@ -225,6 +227,7 @@ internal fun TunnelTab(
     epoch: Int,
     left: MutableMap<String, String>,
     validationRequest: Int,
+    validationPick: Boolean,
     moreOpen: Boolean,
     onMoreOpen: (Boolean) -> Unit,
 ) {
@@ -282,8 +285,32 @@ internal fun TunnelTab(
     val passwordBase = SecretDrafts.typed(draftBaseKey(passwordKey))
     val linkDraft = SecretDrafts.typed(linkKey)
     val linkBase = SecretDrafts.typed(draftBaseKey(linkKey))
-    var required by rememberSaveable { mutableStateOf(false) }
-    LaunchedEffect(validationRequest) { if (validationRequest > 0) required = true }
+    // Something was refused for what the form holds ([refused]), and it was a pick ([pickRefused]): «Сменить» here
+    // (pickUnlessItEndsTheTunnel), or a tap in a list, whose message's «Открыть» led here ([validationPick]). The marks
+    // and the line over the form say so
+    var refused by rememberSaveable { mutableStateOf(false) }
+    var pickRefused by rememberSaveable { mutableStateOf(false) }
+    // A refusal the shell keeps for this form is taken once ([requestTaken]): «Сменить» may have been refused, or
+    // taken, since — and the form made again must not put back what that left
+    var requestTaken by rememberSaveable { mutableIntStateOf(0) }
+    LaunchedEffect(validationRequest) {
+        if (validationRequest != 0 && validationRequest != requestTaken) {
+            requestTaken = validationRequest
+            refused = true
+            pickRefused = validationPick
+        }
+    }
+    // A pick's refusal stands while the profile is still not the connection. Once it is — picked here, or in a list
+    // with no tunnel to end — nothing of the refusal is left over the form: the start that follows says what the
+    // profile lacks. The states are read as they are when this runs: a start refused since is not a pick's refusal
+    val isConnection = connectionIndex == profile
+    LaunchedEffect(isConnection) {
+        if (isConnection && pickRefused) {
+            refused = false
+            pickRefused = false
+        }
+    }
+    val required = refused && !(pickRefused && isConnection)
 
     val linkMode = auth.csqttLinkMode
     // a draft that left with its screen, written then, is not shown when the screen is back (draftLeft)
@@ -313,14 +340,16 @@ internal fun TunnelTab(
     }
     val autoHash = authMode == CsqttConstants.VkAuth.MODE_AUTO_JS || hashMode != CsqttConstants.VkAutoHash.MODE_MANUAL
     val vkTokenActive = token.isNotBlank()
-    val hashesReady = ConnectionStartPolicy.hasReadyVkCredentials(
-        linkMode = linkMode,
-        linkHashCount = ownerHashes.count { it !in removedOwner },
-        linkTokenPresent = linkTokenActive,
-        autoHashMode = autoHash,
-        storedTokenPresent = vkTokenActive,
-        manualHashCount = ownCount,
-    )
+    // what a run of the profile connects through, read as the switch reads it — and as the check before a start, a
+    // reconnect and a pick does: a refusal of theirs for the hashes always has its mark here (SourceCalls)
+    val calls = remember(linkMode, storedLink, received, removedOwner, hashesRaw, results) {
+        if (linkMode) {
+            SourceCalls.ofLink(storedLink?.hashes.orEmpty(), storedLink?.vkAccessToken?.isNotEmpty() == true, received, removedOwner, hashesRaw, results)
+        } else {
+            SourceCalls.ofOwn(hashesRaw, results)
+        }
+    }
+    val hashesReady = calls.ready(autoMode = autoHash, storedToken = vkTokenActive)
     val issues = tunnelIssues(
         linkMode = linkMode, address = address, port = portText, password = password, link = linkText,
         linkValid = shownLink != null, hashesReady = hashesReady, required = required,
@@ -381,8 +410,6 @@ internal fun TunnelTab(
     val modeAction = profileModeAction(emptyMode, field = if (linkMode) linkText else address)
     val entry = entries.firstOrNull { it.index == profile }
     val connection = entries.firstOrNull { it.index == connectionIndex }?.takeIf { shownIsNotConnection(profile, connectionIndex) }
-    // «Выбрать» was refused for what the form holds (pickFromForm): the marks and the line over the form say so
-    var pickRefused by rememberSaveable { mutableStateOf(false) }
     val context = LocalContext.current.applicationContext
     val shell = LocalStore.current
     val owners = LocalOwners.current
@@ -404,15 +431,16 @@ internal fun TunnelTab(
                         // asked: it is stored first, so the check reads it, as «Переподключить» does (the verify's
                         // N2: a form whole on screen was refused until its last field was left)
                         owners.drafts.storeAll()
-                        val refused = pickFromForm(context, shell, profile) != null
+                        val kept = pickUnlessItEndsTheTunnel(context, shell, profile) != null
                         // a refusal marks what the form lacks; a pick that is taken leaves no mark of an earlier one
-                        if (refused || pickRefused) required = refused
-                        pickRefused = refused
+                        if (kept || pickRefused) refused = kept
+                        pickRefused = kept
                     }
                 }
             }
-            // What was refused for what the form holds: a reconnect, under a running tunnel on this profile; «Выбрать»,
-            // while the profile is still not the connection; else a start. One line, over the form (the verify's N4)
+            // What was refused for what the form holds: a reconnect, under a running tunnel on this profile; a pick —
+            // «Сменить», or a tap in a list — while the profile is still not the connection; else a start. One line,
+            // over the form (the verify's N4)
             if (required && issues.any) {
                 InvalidBanner(
                     when {
@@ -554,8 +582,8 @@ internal fun shownIsNotConnection(shown: Int, connection: Int?): Boolean = conne
  * The profile the tab shows, and the way to another (the canvas, F-Tunnel, F-TunnelLook): its type as an icon, its name,
  * where it connects; a tap opens «Профили» to LOOK at another one — nothing is picked there (the operator, 2026-11-29:
  * «when changing connection in tunnel - don't reconnect me»). While the profile shown is not the connection, a second
- * line says which one is, [connection], and «Выбрать» ([onPick]) makes this one the connection: a pick, as a tap on
- * «Главная» is — unless it would end a tunnel (pickFromForm).
+ * line says which one is, [connection], and «Сменить» ([onPick]; «Выбрать» until 2026-11-29) makes this one the
+ * connection: a pick, as a tap on «Главная» is — unless it would end a tunnel (pickUnlessItEndsTheTunnel).
  */
 @Composable
 private fun ProfileContext(entry: ProfileEntry, connection: ProfileEntry?, onPick: () -> Unit) {
@@ -595,13 +623,13 @@ private fun ProfileContext(entry: ProfileEntry, connection: ProfileEntry?, onPic
                     stringResource(R.string.home_picked, connection.name), style = Type.sub, color = colors.muted,
                     maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
                 )
-                TextBtn(stringResource(R.string.link_pick), onPick)
+                TextBtn(stringResource(R.string.tunnel_switch), onPick)
             }
         }
     }
 }
 
-/** Said over the form once a start, a reconnect or «Выбрать» was refused for what it holds (the canvas, F-TunnelInvalid). */
+/** Said over the form once a start, a reconnect or a pick was refused for what it holds (the canvas, F-TunnelInvalid, F-TunnelPickRefused). */
 @Composable
 private fun InvalidBanner(@StringRes text: Int) {
     val colors = Csq.colors

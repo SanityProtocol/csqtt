@@ -88,6 +88,8 @@
     <string name="profile_kind_link">По ссылке</string>
     <string name="profile_subscription_named">Подписка «%1$s»</string>
     <string name="profile_pinned">Закреплён</string>
+    <string name="profile_state_connection">Подключение</string>
+    <string name="profile_state_shown">Открыт на «Туннеле»</string>
     <string name="profile_pin">Закрепить</string>
     <string name="profile_unpin">Открепить</string>
     <string name="profile_open_tunnel">Открыть в «Туннеле»</string>
@@ -98,6 +100,7 @@
     <string name="action_delete">Удалить</string>
     <string name="action_add">Добавить</string>
     <string name="action_restore">Вернуть</string>
+    <string name="action_open">Открыть</string>
     <string name="restore_failed">Не удалось вернуть: после удаления были изменения</string>
     <string name="home_add_link">QR-код или буфер</string>
     <string name="home_all_profiles">Все профили и подписки · %1$d</string>
@@ -105,6 +108,7 @@
     <string name="profiles_mine">Мои профили</string>
     <string name="profiles_add">Добавить профиль</string>
     <string name="profiles_look">Подключение не изменится</string>
+    <string name="pick_refused">Профиль не выбран: не хватает настроек</string>
     <string name="profiles_foot">Выбор профиля переключает туннель. Активный профиль не удалить, пока VPN включён.</string>
     <string name="profiles_none_free">Нет свободных профилей</string>
     <string name="profiles_none_free_hint">Нет свободных профилей: удалите ненужный, чтобы добавить этот.</string>
@@ -269,6 +273,7 @@
 
     <string name="tunnel_ctx_description">Профиль «%1$s». Показать другой</string>
     <string name="tunnel_ctx_own_empty">не заполнен</string>
+    <string name="tunnel_switch">Сменить</string>
     <string name="tunnel_invalid_banner">Запуск не начат: исправьте поля ниже</string>
     <string name="tunnel_reconnect_refused">Переподключение не начато: исправьте поля ниже</string>
     <string name="tunnel_pick_refused">Профиль не выбран: исправьте поля ниже</string>

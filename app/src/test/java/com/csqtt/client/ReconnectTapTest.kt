@@ -85,10 +85,11 @@ class ReconnectTapTest {
         authMode: String = CsqttConstants.VkAuth.MODE_CALLS,
         hashChecks: String = "{}",
         removedOwner: Set<String> = emptySet(),
+        received: List<String> = emptyList(),
     ) = StartCheck(
         linkMode = linkMode, link = link, peer = peer, manualPorts = false, peerPort = 46000, password = password,
         passwordReadable = true, ownHashes = hashes, hashChecks = hashChecks, authMode = authMode,
-        hashMode = hashMode, tokenPresent = token, removedOwner = removedOwner,
+        hashMode = hashMode, tokenPresent = token, removedOwner = removedOwner, received = received,
     )
 
     private val ownerHash = "o".repeat(20)
@@ -151,6 +152,42 @@ class ReconnectTapTest {
         assertNull(startBlocker(check(linkMode = true, link = link(token = "vk1.a." + "T".repeat(40)), hashes = "")))
         // a link with neither, and nothing of the participant's
         assertEquals(ConnectionStartBlocker.Hashes, startBlocker(check(linkMode = true, link = link(), hashes = "")))
+    }
+
+    /**
+     * Card p3-list-pick (the operator, 2026-11-29: «Count hashes as the switch does»): what the check passes is what
+     * the switch connects. The check counted the link's own hashes, the link's token whatever the server had sent and a
+     * stored account beside a link's hashes; the switch counts the set the server sent once one came, the token only
+     * until then, and never a stored account beside an owner's set.
+     */
+    @Test
+    fun `the check counts a link's hashes as the switch does`() {
+        val sent = "s".repeat(20)
+        val withHashes = link(hashes = listOf(ownerHash))
+        // the server's set is the owner's once it came: the link's own, all taken out, no longer refuse the start…
+        assertNull(startBlocker(check(linkMode = true, link = withHashes, hashes = "", removedOwner = setOf(ownerHash), received = listOf(sent))))
+        // …and with the server's set taken out the link's own no longer pass it: the switch would end the tunnel
+        assertEquals(
+            ConnectionStartBlocker.Hashes,
+            startBlocker(check(linkMode = true, link = withHashes, hashes = "", removedOwner = setOf(sent), received = listOf(sent))),
+        )
+        // an old link's token is used only until the server has sent hashes
+        val withToken = link(token = "vk1.a." + "T".repeat(40))
+        assertEquals(
+            ConnectionStartBlocker.Hashes,
+            startBlocker(check(linkMode = true, link = withToken, hashes = "", removedOwner = setOf(sent), received = listOf(sent))),
+        )
+        assertNull(startBlocker(check(linkMode = true, link = withToken, hashes = "", received = listOf(sent))))
+        // beside an owner's set a stored account is never used, whatever the modes say
+        assertEquals(
+            ConnectionStartBlocker.Hashes,
+            startBlocker(check(linkMode = true, link = withHashes, hashes = "", removedOwner = setOf(ownerHash), hashMode = api, token = true)),
+        )
+        // a link with no set of its owner's goes by the modes, as the user's own server does: an auto mode makes its
+        // calls with the account, and hashes typed beside it are not what it connects with
+        assertNull(startBlocker(check(linkMode = true, link = link(), hashes = "", hashMode = api, token = true)))
+        assertEquals(ConnectionStartBlocker.Hashes, startBlocker(check(linkMode = true, link = link(), hashes = hash, hashMode = api)))
+        assertNull(startBlocker(check(linkMode = true, link = link(), hashes = hash, hashMode = manual)))
     }
 
     // ---- what the screens are given
@@ -226,10 +263,14 @@ class ReconnectTapTest {
         var clock = 100L
         val refusals = Refusals { clock++ }
         assertNull(refusals.current.value)
-        refusals.refuse(3)
+        refusals.refuse(3, RefusalKind.Reconnect)
         val first = refusals.current.value
-        refusals.refuse(3)
+        refusals.refuse(3, RefusalKind.Reconnect)
         assertEquals(3, refusals.current.value?.profile)
         assertTrue(first != refusals.current.value)
+        // and it says what was refused: the line over the form is worded by it
+        assertEquals(RefusalKind.Reconnect, first?.kind)
+        refusals.refuse(3, RefusalKind.Pick)
+        assertEquals(RefusalKind.Pick, refusals.current.value?.kind)
     }
 }

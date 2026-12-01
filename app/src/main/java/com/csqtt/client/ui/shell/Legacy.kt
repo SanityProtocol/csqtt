@@ -32,6 +32,7 @@ import com.csqtt.client.TunnelAuthSnapshot
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.connectionStore
 import com.csqtt.client.pickProfile
+import com.csqtt.client.RefusalKind
 import com.csqtt.client.RefusedProfile
 import com.csqtt.client.ui.design.Csq
 import com.csqtt.client.ui.home.HomeTab
@@ -107,6 +108,8 @@ internal fun LegacyTab(tab: Tab, homeLayout: HomeLayout) {
     var tunnelValidationAdded by rememberSaveable { mutableLongStateOf(0L) }
     var tunnelValidationInUse by rememberSaveable { mutableStateOf(false) }
     var tunnelValidationEpoch by rememberSaveable { mutableIntStateOf(0) }
+    // what was refused was a pick (the message of a list's refused pick, «Открыть»): the line over the form says so
+    var tunnelValidationPick by rememberSaveable { mutableStateOf(false) }
     val marked = auth.isLoaded && tunnelValidationProfile == auth.profile
     val refused = if (marked) {
         RefusedProfile(tunnelValidationAdded, tunnelValidationInUse, tunnelValidationEpoch).seenAs(auth.addedAt, auth.inUse, auth.epoch)
@@ -129,8 +132,9 @@ internal fun LegacyTab(tab: Tab, homeLayout: HomeLayout) {
         }
     }
     // A refusal that was not asked from Home: «Переподключить», in the shell, with settings a start would refuse (card
-    // p3-apply-bar). It marks the open profile's form as Home's refused start does, once that profile is the one it
-    // names; one this screen has taken already — before it was made again — is not taken twice
+    // p3-apply-bar), and a pick from a list that would have ended the tunnel (card p3-list-pick). It marks the open
+    // profile's form as Home's refused start does, once that profile is the one it names; one this screen has taken
+    // already — before it was made again — is not taken twice
     val refusal by LocalOwners.current.refusals.current.collectAsStateWithLifecycle()
     var refusalTaken by rememberSaveable { mutableLongStateOf(0L) }
     LaunchedEffect(refusal, auth.isLoaded, auth.profile) {
@@ -141,6 +145,7 @@ internal fun LegacyTab(tab: Tab, homeLayout: HomeLayout) {
         tunnelValidationAdded = auth.addedAt
         tunnelValidationInUse = auth.inUse
         tunnelValidationEpoch = auth.epoch
+        tunnelValidationPick = asked.kind == RefusalKind.Pick
         tunnelValidationRequest += 1
     }
     // «Дополнительно» of «Туннель» stays open from one profile to the next: it is how the screen is read, not a profile's
@@ -164,6 +169,7 @@ internal fun LegacyTab(tab: Tab, homeLayout: HomeLayout) {
                         tunnelValidationAdded = refusedFor.addedAt
                         tunnelValidationInUse = refusedFor.inUse
                         tunnelValidationEpoch = refusedFor.epoch
+                        tunnelValidationPick = false
                         tunnelValidationRequest += 1
                         // the store is told before the tab is shown (the review's F6); the screens learn of it from the
                         // store's own flow, a moment later
@@ -180,6 +186,7 @@ internal fun LegacyTab(tab: Tab, homeLayout: HomeLayout) {
                     auth, auth.epoch,
                     left = tunnelLeft,
                     validationRequest = if (refused != null) tunnelValidationRequest else 0,
+                    validationPick = tunnelValidationPick,
                     moreOpen = tunnelMoreOpen, onMoreOpen = { tunnelMoreOpen = it },
                 )
             }

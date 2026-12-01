@@ -165,24 +165,24 @@ internal data class StartCheck(
     val hashMode: String,
     val tokenPresent: Boolean,
     val removedOwner: Set<String>,
+    /** The owner's hashes the server sent for a link's profile (S8): once there, they are the set a run counts. */
+    val received: List<String>,
 )
 
 /** Why a start of a profile that holds [check] would be refused; null when it would not. */
 internal fun startBlocker(check: StartCheck): ConnectionStartBlocker? {
     val link = com.csqtt.client.ui.legacy.utils.parseCsqttLink(check.link)
-    // the owner's hashes still in use: the ones the participant took out do not count
-    val linkHashes = link?.hashes.orEmpty().filterNot { it in check.removedOwner }
-    val typedHashes = check.ownHashes.split(Regex("[,\\s\\n]+")).map(String::trim).filter { it.length >= 16 }.distinct()
-    val liveHashes = VkHashValidationCodec.active(typedHashes, VkHashValidationCodec.decode(check.hashChecks))
+    val results = VkHashValidationCodec.decode(check.hashChecks)
+    // the calls as the switch and a start read them: one reading for the check and for them (SourceCalls)
+    val calls = if (check.linkMode) {
+        SourceCalls.ofLink(
+            link?.hashes.orEmpty(), link?.vkAccessToken?.isNotEmpty() == true, check.received, check.removedOwner, check.ownHashes, results,
+        )
+    } else {
+        SourceCalls.ofOwn(check.ownHashes, results)
+    }
     val autoHashes = check.authMode == CsqttConstants.VkAuth.MODE_AUTO_JS || check.hashMode != CsqttConstants.VkAutoHash.MODE_MANUAL
-    val hashesReady = ConnectionStartPolicy.hasReadyVkCredentials(
-        linkMode = check.linkMode,
-        linkHashCount = linkHashes.size,
-        linkTokenPresent = check.linkMode && link?.vkAccessToken?.isNotEmpty() == true,
-        autoHashMode = autoHashes,
-        storedTokenPresent = check.tokenPresent,
-        manualHashCount = liveHashes.ifEmpty { typedHashes }.size,
-    )
+    val hashesReady = calls.ready(autoMode = autoHashes, storedToken = check.tokenPresent)
     val peer = check.peer.trim()
     return ConnectionStartPolicy.blocker(
         linkMode = check.linkMode,
@@ -213,6 +213,7 @@ internal suspend fun SettingsStore.startBlocker(): ConnectionStartBlocker? {
             hashMode = vkHashMode.first(),
             tokenPresent = vkAccessToken.first().isNotBlank(),
             removedOwner = linkHashesRemoved.first(),
+            received = receivedHashes.first(),
         ),
     )
 }

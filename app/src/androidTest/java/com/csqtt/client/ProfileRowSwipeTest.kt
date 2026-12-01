@@ -32,7 +32,7 @@ import org.junit.runner.RunWith
  * A profile row's swipe on a device (the operator, 2026-11-28, on a recording of their phone: «it needs to slide easier,
  * and when sliding back - it stops not at the end at the right border as it should»). A short flick opens the strip of
  * actions and a short flick shuts it, and a lift is a flick from 125 dp a second; a slow drag goes on once it has
- * covered a third of the way from the end it began at; the strip is exactly as wide as its way, 44 dp an action (the
+ * covered a third of the way from the end it began at; the strip is exactly as wide as its way, 40 dp an action (the
  * canvas, F-HomeSwipe), so on the way back it is at the row's end when it goes, and it goes without frames that have
  * nothing of it to show; a row whose actions change under an open strip keeps the strip in its place, and one whose
  * actions change while its strip shuts is left shut.
@@ -70,8 +70,8 @@ class ProfileRowSwipeTest {
     /** How much of the strip is shown, in px: from its first action's edge to the row's end. Null with no strip. */
     private fun stripShown(name: String = "Бета"): Float? = actions().lastOrNull()?.let { rowRight(name) - it.positionInRoot.x }
 
-    /** One action's cell, in px: 44 dp, laid out in whole pixels. */
-    private val cell: Float get() = Math.round(44 * density).toFloat()
+    /** One action's cell, in px: 40 dp, laid out in whole pixels. */
+    private val cell: Float get() = Math.round(40 * density).toFloat()
 
     /** The strip's way on a row of [profile], in px: a cell for each of its actions. */
     private fun way(profile: Int = beta, selected: Boolean = false): Float =
@@ -280,7 +280,7 @@ class ProfileRowSwipeTest {
             compose.waitUntil(10_000) { shown("Бета") }
             row().performTouchInput { swipeLeft() }
             compose.waitForIdle()
-            // as wide as its way: each action 44 dp
+            // as wide as its way: each action 40 dp
             assertEquals("the open strip is not as wide as its way", way(), stripShown() ?: 0f, 0.5f)
 
             // a tap on the row shuts it; frame by frame, how much of the strip is still shown

@@ -33,7 +33,7 @@ import org.junit.runner.RunWith
  * Card p3-list-notes (the operator, 2026-11-29: «when changing connection in tunnel - don't reconnect me, I am selecting
  * a new one in tunnel screen to configure or check config», «Still A — looking never chooses»): a profile opened on
  * «Туннель» is looked at. The connection — the row «Главная» tints, what a start connects, what a running tunnel is on —
- * changes only by a pick; «Выбрать» in the tab's top row is one. And the tab shows the connection again when the profile
+ * changes only by a pick; «Сменить» in the tab's top row is one. And the tab shows the connection again when the profile
  * it showed is deleted, and at a fresh start of the app.
  */
 @RunWith(AndroidJUnit4::class)
@@ -131,7 +131,7 @@ class ConnectionLookTest {
             compose.waitUntil(5_000) { !shown(SHEET) }
 
             // «Туннель» shows «Бета»; the tunnel was asked nothing, and the connection is where it was
-            compose.waitUntil(5_000) { onScreen() == beta && shown(CONNECTION) && shown("Выбрать") }
+            compose.waitUntil(5_000) { onScreen() == beta && shown(CONNECTION) && shown("Сменить") }
             assertEquals(SLOT, connection())
             assertTrue("a look asked the tunnel to reconnect: ${sent.map { it.action }}", sent.isEmpty())
             assertNull(TunnelManager.switchTarget)
@@ -143,10 +143,10 @@ class ConnectionLookTest {
             compose.waitUntil(5_000) { tinted("Альфа") }
             assertFalse(tinted("Бета"))
 
-            // «Выбрать» in the tab's top row is a pick: the connection is «Бета», and the tunnel is asked onto it
+            // «Сменить» in the tab's top row is a pick: the connection is «Бета», and the tunnel is asked onto it
             compose.onNodeWithText("Туннель").performClick()
-            compose.waitUntil(5_000) { shown("Выбрать") }
-            last("Выбрать").performClick()
+            compose.waitUntil(5_000) { shown("Сменить") }
+            last("Сменить").performClick()
             compose.waitUntil(5_000) { connection() == beta && sent.size == 1 }
             assertEquals(CsqttConstants.General.ACTION_SWITCH_PROFILE, sent.single().action)
             assertEquals(beta, TunnelManager.switchTarget)
@@ -208,7 +208,7 @@ class ConnectionLookTest {
     }
 
     /**
-     * The review's F3: «Выбрать» stands on the form of a profile that need not be whole yet. With the tunnel on, a pick
+     * The review's F3: «Сменить» stands on the form of a profile that need not be whole yet. With the tunnel on, a pick
      * of a profile that cannot start would end the tunnel: it is kept, and the form says what is missing — as for
      * «Переподключить» (the operator, 2026-11-28: «Keep the tunnel, show what is missing»). With no tunnel it is a pick.
      */
@@ -222,8 +222,8 @@ class ConnectionLookTest {
                 openTunnelTab()
                 // a fresh start shows the connection: the new profile is looked at from here
                 runBlocking { store.saveActiveProfile(empty) }
-                compose.waitUntil(5_000) { onScreen() == empty && shown(CONNECTION) && shown("Выбрать") }
-                last("Выбрать").performClick()
+                compose.waitUntil(5_000) { onScreen() == empty && shown(CONNECTION) && shown("Сменить") }
+                last("Сменить").performClick()
                 compose.waitUntil(5_000) { shown("Профиль не выбран: исправьте поля ниже") }
                 compose.waitForIdle()
                 // said once, over the form — not in a message as well
@@ -235,7 +235,7 @@ class ConnectionLookTest {
                 // with no tunnel the same tap is a pick: the start that follows says what the profile lacks — and no
                 // line of the refusal, nor of a start nobody asked for, is left over the form
                 ShellTestKit.tunnelOff()
-                last("Выбрать").performClick()
+                last("Сменить").performClick()
                 compose.waitUntil(5_000) { connection() == empty }
                 compose.waitUntil(5_000) { !shown("исправьте поля ниже") }
                 assertTrue(sent.isEmpty())
@@ -249,7 +249,7 @@ class ConnectionLookTest {
     }
 
     /**
-     * The verify's N2: the last field of the form is typed and still in focus — not stored yet — when «Выбрать» is
+     * The verify's N2: the last field of the form is typed and still in focus — not stored yet — when «Сменить» is
      * tapped. What the form holds is part of what is asked: it is stored first, and the pick is made.
      */
     @Test
@@ -266,12 +266,12 @@ class ConnectionLookTest {
             ActivityScenario.launch(MainActivity::class.java).use {
                 openTunnelTab()
                 runBlocking { store.saveActiveProfile(empty) }
-                compose.waitUntil(5_000) { onScreen() == empty && shown(CONNECTION) && shown("Выбрать") }
+                compose.waitUntil(5_000) { onScreen() == empty && shown(CONNECTION) && shown("Сменить") }
                 // all it lacks is the password: typed, and the field not left
                 compose.onNode(hasSetTextAction() and hasText("Пароль подключения")).performScrollTo().performTextReplacement("pw-typed")
                 compose.waitForIdle()
                 assertEquals("typed and not left: not stored yet", "", runBlocking { SettingsStore(context, ProfileScope.Fixed(empty)).connectionPassword.first() })
-                last("Выбрать").performScrollTo().performClick()
+                last("Сменить").performScrollTo().performClick()
                 compose.waitUntil(5_000) { connection() == empty && sent.size == 1 }
                 assertEquals(CsqttConstants.General.ACTION_SWITCH_PROFILE, sent.single().action)
                 assertFalse(shown("Профиль не выбран"))

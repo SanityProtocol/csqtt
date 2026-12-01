@@ -28,6 +28,7 @@ import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
@@ -51,8 +52,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
@@ -69,6 +72,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
@@ -86,7 +90,6 @@ import com.csqtt.client.R
 import com.csqtt.client.RowSwipe
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.deleteRefusal
-import com.csqtt.client.pickProfile
 import com.csqtt.client.ui.components.Card
 import com.csqtt.client.ui.components.IconBtn
 import com.csqtt.client.ui.components.Menu
@@ -100,6 +103,7 @@ import com.csqtt.client.ui.shell.LocalOwners
 import com.csqtt.client.ui.shell.LocalStore
 import com.csqtt.client.ui.shell.Routes
 import com.csqtt.client.ui.shell.Tab
+import com.csqtt.client.ui.shell.pickOrSay
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineStart
@@ -130,23 +134,31 @@ internal class ProfileActs(
 /**
  * The rows' actions for a list. [look]: the sheet opened from «Туннель» — a tap on a row shows that profile there and
  * leaves the connection (the operator, 2026-11-29: «when changing connection in tunnel - don't reconnect me»);
- * everywhere else a tap is a pick. [afterPick] runs once the tap is stored: the sheet closes itself there, in the same
- * coroutine, so it is never cut short by its own sheet going (M-97).
+ * everywhere else a tap is a pick — unless it would end the tunnel: then nothing is picked, the list stays as it is and
+ * a message says so, with the way to what the profile lacks (pickOrSay). [afterPick] runs once the tap is stored: the
+ * sheet closes itself there, in the same coroutine, so it is never cut short by its own sheet going (M-97).
  */
 @Composable
 internal fun profileActs(look: Boolean = false, afterPick: (ProfileEntry) -> Unit = {}): ProfileActs {
     val store = LocalStore.current
     val nav = LocalNav.current
     val context = LocalContext.current.applicationContext
-    val messages = LocalOwners.current.messages
+    val owners = LocalOwners.current
+    val messages = owners.messages
     // on the app's scope, whatever becomes of the screen: a reconnect asked for by a pick goes out, an eye is stored
     val scope = TunnelManager.scope
     return ProfileActs(
         look = look,
         pick = { entry ->
             scope.launch(Dispatchers.Main) {
-                if (look) store.saveActiveProfile(entry.index) else pickProfile(context, store, entry.index)
-                afterPick(entry)
+                val taken = if (look) {
+                    store.saveActiveProfile(entry.index)
+                    true
+                } else {
+                    pickOrSay(context, nav, owners, store, entry.index)
+                }
+                // a pick that was not made leaves its sheet open: nothing was chosen, and the message stands in it
+                if (taken) afterPick(entry)
             }
         },
         // one tap, and nothing said: the eye itself says it, and the row moves to its part of the list. The connection
@@ -216,9 +228,22 @@ private fun look(action: ProfileAction): ActionLook = when (action) {
  * One action's place in a swiped row's strip (the canvas, F-HomeSwipe). The row slides by exactly this for each action
  * and each is laid out exactly this wide: laid out wider (they were 48 dp, Material's least size for a button), the
  * strip was wider than its own way, and on the way back it stood with that much of itself still shown until it was
- * taken away (the operator, 2026-11-28: «it stops not at the end at the right border as it should»).
+ * taken away (the operator, 2026-11-28: «it stops not at the end at the right border as it should»). 40 dp since
+ * 2026-11-29 («the space between the icons needs to be a bit smaller»; it was 44).
  */
-private val ActionWidth = 44.dp
+private val ActionWidth = 40.dp
+
+/**
+ * A swiped row's strip (the operator, 2026-11-29, on sketches: «i like B», «Rounded on the left»): it stands on the
+ * row's own ground, its actions on a tray as high as the row — square at the row's end, rounded this much on the left.
+ */
+private val TrayShape = RoundedCornerShape(topStart = 12.dp, bottomStart = 12.dp)
+
+/**
+ * Left of the strip the row's ground comes in over this much, so the name goes under the strip instead of being cut by
+ * it. Beside the strip, not of it: the strip's way is its actions' width alone.
+ */
+private val StripFade = 32.dp
 
 /** A lift faster than this is a flick, and its direction alone says where the strip goes. */
 private val Flick = 125.dp
@@ -256,10 +281,17 @@ internal fun dotsTag(profile: Int) = "profile-dots-$profile"
 /** The tag a row carries while it is marked as just added. */
 internal fun freshTag(profile: Int) = "profile-fresh-$profile"
 
+/** The tag of a swiped row's strip — its ground and its tray, without the fade beside it — and of the row it is of. */
+internal fun stripTag(profile: Int) = "profile-strip-$profile"
+
+internal fun rowTag(profile: Int) = "profile-row-$profile"
+
 /**
  * One profile's row. [menu]: the ⋮ with the row's actions — on both lists since 2026-11-29. [eye]: the eye at the row's
- * left, in «Профили». [fresh]: the row was just added — it is brought into sight and marked. [more] are further actions
- * TalkBack is given: moving the row. [swipe] false holds the swipe back.
+ * left, in «Профили». [selected]: the connection. [shown]: in the list opened from «Туннель», the profile shown there
+ * while it is not the connection — a grey of its own and the bold name (the operator, 2026-11-29: «A — grey»). [fresh]:
+ * the row was just added — it is brought into sight and marked; the mark is a plain row's alone. [more] are further
+ * actions TalkBack is given: moving the row. [swipe] false holds the swipe back.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -272,12 +304,29 @@ internal fun ProfileRow(
     modifier: Modifier = Modifier,
     menu: Boolean = true,
     eye: Boolean = false,
+    shown: Boolean = false,
     fresh: Boolean = false,
     swipe: Boolean = true,
     more: List<CustomAccessibilityAction> = emptyList(),
 ) {
     val colors = Csq.colors
     val scope = rememberCoroutineScope()
+    // The row's ground: the connection's tint, the shown profile's, a new row's — else none of its own, and the card's
+    // shows. A chosen row is its tint and its bold name alone (the operator, 2026-11-28); a row just added is marked
+    // for a moment, with nothing that moves
+    val tint = when {
+        selected -> colors.accentSoft
+        shown -> colors.shown
+        fresh -> colors.okSoft
+        else -> null
+    }
+    // in the list opened from «Туннель» two rows are tinted, and TalkBack hears which is which in words
+    val state = when {
+        !acts.look -> null
+        selected -> stringResource(R.string.profile_state_connection)
+        shown -> stringResource(R.string.profile_state_shown)
+        else -> null
+    }
     val items = remember(entry, selected, acts.look, eye) { ProfileMenu.items(entry, selected, acts.look, eye) }
     val labels = items.map { stringResource(look(it).label) }
     // in whole pixels an action, as each is laid out: the strip's way is the strip's own width to the pixel
@@ -316,25 +365,23 @@ internal fun ProfileRow(
             onDragStopped = { velocity ->
                 slide.animateTo(RowSwipe.rest(dragFrom.floatValue, slide.value, open, velocity, flick), Settle)
             },
-        ),
+        )
+            // the hairline to the row above, over the row and over its strip: an open strip does not take it away
+            .drawWithContent {
+                drawContent()
+                if (divided) drawLine(colors.lineSoft, Offset(0f, 0f), Offset(size.width, 0f), 1.dp.toPx())
+            }
+            .testTag(rowTag(entry.index)),
     ) {
         Row(
             Modifier
                 .fillMaxWidth()
                 .defaultMinSize(minHeight = 56.dp)
-                // the chosen row is its tint and its bold name alone (the operator, 2026-11-28); a row just added is
-                // marked for a moment, with nothing that moves
-                .background(
-                    when {
-                        selected -> colors.accentSoft
-                        fresh -> colors.okSoft
-                        else -> Color.Transparent
-                    },
-                )
-                .drawBehind { if (divided) drawLine(colors.lineSoft, Offset(0f, 0f), Offset(size.width, 0f), 1.dp.toPx()) }
+                .background(tint ?: Color.Transparent)
                 .then(if (fresh) Modifier.testTag(freshTag(entry.index)) else Modifier)
                 .selectable(selected = selected, role = Role.RadioButton, onClick = { if (slide.value < 0f) close() else acts.pick(entry) })
                 .semantics {
+                    if (state != null) stateDescription = state
                     customActions = items.mapIndexed { index, action ->
                         CustomAccessibilityAction(labels[index]) { acts.run(action, entry); true }
                     } + more
@@ -347,7 +394,7 @@ internal fun ProfileRow(
         ) {
             if (eye) Eye(entry, acts)
             Column(Modifier.weight(1f).padding(vertical = 8.dp)) {
-                Text(entry.name, style = if (selected) Type.bodyStrong else Type.body, color = colors.text)
+                Text(entry.name, style = if (selected || shown) Type.bodyStrong else Type.body, color = colors.text)
                 Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
                     // the type, at the text's own height, where its words stood (the operator, 2026-11-29: «Same
                     // place, same size, just icon instead of text»); TalkBack hears it in words
@@ -377,16 +424,28 @@ internal fun ProfileRow(
         }
         // the row keeps its place and its name; the actions come in from the right, over the end of it
         if (stripShown) {
-            Box(
+            // The strip stands on the row's own ground — the card's, the connection's tint, the shown profile's — and
+            // casts no shadow: one under it made an open row look a pixel thicker than the rest (the operator,
+            // 2026-11-29). It is as high as the row and ends where the row ends
+            val ground = tint ?: colors.surface
+            val fade = remember(ground) { Brush.horizontalGradient(listOf(ground.copy(alpha = 0f), ground)) }
+            Row(
                 // never left of its place: with fewer actions than it was opened with, a strip on its way out is at the row's end
                 Modifier.matchParentSize().offset { IntOffset((slide.value - open).roundToInt().coerceAtLeast(0), 0) },
-                contentAlignment = Alignment.CenterEnd,
+                horizontalArrangement = Arrangement.End,
             ) {
+                // The name goes under the strip instead of being cut by it. As strong as the strip is far out — read
+                // where it is drawn, not composed — so on the way back it does not stand over the row's end, the ⋮ there
+                Box(
+                    Modifier.width(StripFade).fillMaxHeight().drawBehind {
+                        if (open < 0f) drawRect(fade, alpha = (slide.value / open).coerceIn(0f, 1f))
+                    },
+                )
                 // each action is its cell and nothing more: Material's 48 dp around a button, squeezed into the cell, put the
                 // button a pixel off it on screens where the two differ by an odd number of pixels (2.75×)
                 CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
                     Row(
-                        Modifier.fillMaxHeight().shadow(4.dp).background(colors.raised),
+                        Modifier.fillMaxHeight().background(ground).background(colors.tray, TrayShape).testTag(stripTag(entry.index)),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         items.forEachIndexed { index, action ->
@@ -492,7 +551,8 @@ private fun ActionItem(drawn: ActionLook, onClick: () -> Unit) {
  * One card of rows that can be put in order, on «Главная» and in «Профили» alike (the operator, 2026-11-29: «Also allow
  * long-press and drag to re-position on main screen»): a long press lifts a row, and it is dropped among the rows of
  * its own part of the card — never past a row whose pin or whose eye differs (the canvas, F-HomeReorder,
- * F-ProfilesReorder). A move makes the order the user's own, and says nothing (the operator, 2026-11-28). [flat] is the
+ * F-ProfilesReorder). A move makes the order the user's own, and says nothing (the operator, 2026-11-28). [shown]: the
+ * profile «Туннель» shows, where the list marks it — the one opened from there; -1 elsewhere. [flat] is the
  * list the stored order is made from: every profile, as the lists order them now, [rows] among them — also those this
  * screen does not draw, so they keep the order they were shown in. [footer] is drawn under the rows, in the same card.
  */
@@ -505,6 +565,7 @@ internal fun ProfileGroup(
     connection: Int,
     acts: ProfileActs,
     eye: Boolean,
+    shown: Int = -1,
     fresh: Set<Int> = emptySet(),
     footer: (@Composable () -> Unit)? = null,
     line: @Composable (ProfileEntry) -> ProfileLine,
@@ -589,6 +650,8 @@ internal fun ProfileGroup(
                     divided = position > 0,
                     acts = guarded,
                     eye = eye,
+                    // on a row that is both, the connection's tint alone
+                    shown = entry.index == shown && entry.index != connection,
                     fresh = entry.index in fresh,
                     swipe = lifted == null,
                     // offered where the move does something: a neighbour of the same part

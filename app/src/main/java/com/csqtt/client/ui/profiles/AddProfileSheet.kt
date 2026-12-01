@@ -58,7 +58,7 @@ internal fun AddProfileSheet(close: () -> Unit) {
                 // scope: the profile is made, and the tab opened on it, whatever becomes of the sheet
                 TunnelManager.scope.launch(Dispatchers.Main) {
                     // the new profile is only shown (the operator, 2026-11-29): the connection stays, and «Туннель»'s
-                    // top row says which one it is, with «Выбрать» for when this one is filled
+                    // top row says which one it is, with «Сменить» for when this one is filled
                     if (store.addManualProfile() == null) {
                         messages.show(context.getString(R.string.profiles_none_free))
                         return@launch

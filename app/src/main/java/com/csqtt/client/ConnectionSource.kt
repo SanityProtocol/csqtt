@@ -39,9 +39,65 @@ internal fun participantHashes(linkHashes: List<String>, removed: Set<String>, o
     (linkHashes.filterNot { it in removed } + ownHashes.split(Regex("[,\\s\\n]+")))
         .map(String::trim).filter(String::isNotEmpty).distinct().joinToString(",")
 
+/**
+ * The VK calls a profile connects through, as a start and a switch read them ([resolveConnectionSource], then the
+ * service's choice of how the calls are made) — the one reading (card p3-list-pick; the operator, 2026-11-29: «Count
+ * hashes as the switch does»). The check before a start, a reconnect and a pick ([startBlocker]) and the marks of
+ * «Туннель»'s form ask [ready] of it, so a profile the check passes is one the switch connects, and one it refuses has
+ * its mark. Before, the check counted the link's own hashes where the switch counts the set the server sent, a link's
+ * token whatever the server had sent since, and a stored account beside a link's hashes, which the switch never uses.
+ */
+internal class SourceCalls(
+    /** The hashes the run is given: the owner's in use and the profile's own ([hashesAStartUses]); none with [tokenFromLink]. */
+    val hashes: List<String>,
+    /** A link's profile has an owner's set — the server's, else the link's: its list is used as it is, with every owner hash taken out too. */
+    val hashesFromLink: Boolean,
+    /** An old link's own token makes the calls: only until the server has sent hashes, which replace it. */
+    val tokenFromLink: Boolean,
+) {
+    /**
+     * Whether a run has calls to connect with, or the account that makes them. A link's token makes them; a link's set
+     * is used as it stands, and nothing else is — not a stored account, whatever the modes say; else an auto mode
+     * ([autoMode]: «Авто ВК» as the creds mode, or a hash mode that is not manual) needs the stored account
+     * ([storedToken]), and the manual one a hash.
+     */
+    fun ready(autoMode: Boolean, storedToken: Boolean): Boolean = when {
+        tokenFromLink -> true
+        hashesFromLink -> hashes.isNotEmpty()
+        autoMode -> storedToken
+        else -> hashes.isNotEmpty()
+    }
+
+    companion object {
+        /** A link's profile: the link's hashes and whether it has a token, what the server sent, what was taken out, the profile's own. */
+        fun ofLink(
+            linkHashes: List<String>,
+            linkToken: Boolean,
+            received: List<String>,
+            removed: Set<String>,
+            own: String,
+            results: Map<String, VkHashValidationStatus>,
+        ): SourceCalls {
+            val ownerSet = ReceivedHashes.ownerSet(linkHashes, received)
+            // hashes the server sent replace an old link's token too (S1: no link carries the owner's token any more)
+            val tokenFromLink = linkToken && received.isEmpty()
+            return SourceCalls(
+                hashes = if (tokenFromLink) emptyList() else hashesAStartUses(participantHashes(ownerSet, removed, own).split(","), results),
+                // a link with hashes hides the hash mode, so the participant's list (the owner's kept + their own) is
+                // used as is — even with every owner hash taken out — never through a stored hash mode they cannot see
+                hashesFromLink = ownerSet.isNotEmpty(),
+                tokenFromLink = tokenFromLink,
+            )
+        }
+
+        /** The user's own server: its own hashes. */
+        fun ofOwn(own: String, results: Map<String, VkHashValidationStatus>): SourceCalls =
+            SourceCalls(hashesAStartUses(own.split(Regex("[,\\s\\n]+")), results), hashesFromLink = false, tokenFromLink = false)
+    }
+}
+
 suspend fun resolveConnectionSource(store: SettingsStore): ConnectionSource? {
     val invalidHashes = VkHashValidationCodec.decode(store.vkHashCheckResults.first())
-    fun activeHashes(raw: String): String = hashesAStartUses(raw.split(Regex("[,\\s\\n]+")), invalidHashes).joinToString(",")
 
     // S8: hashes the server sends during this run belong to the profile it started from, whatever is active by then
     TunnelManager.sourceProfile = store.selectedProfileIndex.first()
@@ -51,20 +107,17 @@ suspend fun resolveConnectionSource(store: SettingsStore): ConnectionSource? {
         val link = parseCsqttLink(rawLink) ?: return null
         TunnelManager.sourceLink = rawLink
         val received = store.receivedHashes.first()
-        val ownerSet = ReceivedHashes.ownerSet(link.hashes, received)
         TunnelManager.ownerHashes = (link.hashes + received).distinct()
-        val removed = store.linkHashesRemoved.first()
-        // hashes the server sent replace an old link's token too (S1: no link carries the owner's token any more)
-        val tokenFromLink = link.vkAccessToken.isNotEmpty() && received.isEmpty()
+        val calls = SourceCalls.ofLink(
+            link.hashes, link.vkAccessToken.isNotEmpty(), received, store.linkHashesRemoved.first(), store.vkHashes.first(), invalidHashes,
+        )
         return ConnectionSource(
             peer = link.peerAddress(),
             password = link.password,
-            hashes = if (tokenFromLink) "" else activeHashes(participantHashes(ownerSet, removed, store.vkHashes.first())),
-            // a link with hashes hides the hash mode, so the participant's list (the owner's kept + their own) is used as
-            // is — even with every owner hash taken out — never through a stored hash mode they cannot see
-            hashesFromLink = ownerSet.isNotEmpty(),
-            vkAccessToken = if (tokenFromLink) link.vkAccessToken else "",
-            tokenFromLink = tokenFromLink,
+            hashes = calls.hashes.joinToString(","),
+            hashesFromLink = calls.hashesFromLink,
+            vkAccessToken = if (calls.tokenFromLink) link.vkAccessToken else "",
+            tokenFromLink = calls.tokenFromLink,
         )
     }
 
@@ -79,7 +132,7 @@ suspend fun resolveConnectionSource(store: SettingsStore): ConnectionSource? {
     return ConnectionSource(
         peer = peer,
         password = password,
-        hashes = activeHashes(store.vkHashes.first()),
+        hashes = SourceCalls.ofOwn(store.vkHashes.first(), invalidHashes).hashes.joinToString(","),
         hashesFromLink = false,
         vkAccessToken = "",
         tokenFromLink = false,

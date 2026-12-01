@@ -7,7 +7,7 @@ import android.content.Intent
  * The operator (2026-11-21): a run stays on its profile until the user picks another one. A pick of another profile
  * while the tunnel is on reconnects onto it; «Добавить профиль» opens the new profile for editing and leaves the run where
  * it is; a run paused on Wi-Fi resumes on its own profile. Since 2026-11-29 a pick is made on «Главная» alone (and by
- * «Выбрать»): a profile opened on «Туннель» is looked at, and the connection — what a start connects — stays. The run's profile is the persisted run_profile (a Run-scoped
+ * «Сменить»): a profile opened on «Туннель» is looked at, and the connection — what a start connects — stays. The run's profile is the persisted run_profile (a Run-scoped
  * store reads it); TunnelManager.sourceProfile is its in-memory copy, with switchTarget a pick still under way.
  */
 internal object ProfileSwitch {
@@ -19,11 +19,19 @@ internal object ProfileSwitch {
     fun pickReconnects(runOn: Boolean, picked: Int, runProfile: Int): Boolean = runOn && picked != runProfile
 
     /**
-     * «Выбрать» on «Туннель» stands on the form of a profile that need not be whole yet (the review's F3). A pick that
-     * moves a tunnel — one that is on, or paused on its Wi-Fi and coming back by itself — onto a profile that cannot
-     * start would end that tunnel: it is not made. The tunnel is kept and the form shows what is missing, as for
-     * «Переподключить» (the operator, 2026-11-28: «Keep the tunnel, show what is missing»). With no tunnel to move the
-     * pick is always taken: the start that follows says what the profile lacks.
+     * Whether a pick of [picked] moves a tunnel: one that is on reconnects onto it ([pickReconnects]), one paused on
+     * its Wi-Fi comes back on it by itself. A pick of the profile the run is already on, or going to, moves nothing.
+     */
+    fun pickMoves(runOn: Boolean, pausedOnWifi: Boolean, picked: Int, runProfile: Int): Boolean =
+        (runOn || pausedOnWifi) && picked != runProfile
+
+    /**
+     * A pick need not be of a profile that is whole: «Сменить» on «Туннель» stands on a form being filled in (the
+     * review's F3), and a row of a list is tapped whatever its profile holds. A pick that moves a tunnel ([pickMoves])
+     * onto a profile that cannot start would end that tunnel: it is not made. The tunnel is kept and the form shows
+     * what is missing, as for «Переподключить» (the operator, 2026-11-28: «Keep the tunnel, show what is missing»;
+     * 2026-11-29, of the lists: «Keep the tunnel»). With no tunnel to move the pick is always taken: the start that
+     * follows says what the profile lacks.
      */
     fun pickKeepsTunnel(movesTunnel: Boolean, blocker: ConnectionStartBlocker?): Boolean = movesTunnel && blocker != null
 
@@ -76,26 +84,31 @@ internal fun reconnectRun(context: Context, send: (Intent) -> Unit = { reconnect
 }
 
 /**
- * «Выбрать» on «Туннель»: a pick of [profile], unless it would end a tunnel ([ProfileSwitch.pickKeepsTunnel]) — then
- * nothing is written, and what a start of that profile lacks is the answer. Null: the pick was made.
+ * A pick of [profile] as every screen of the new design makes it — a row of «Главная» or of «Профили» opened from it,
+ * «Выбрать» of the message after a link is added, «Сменить» on «Туннель» — unless it would end a tunnel
+ * ([ProfileSwitch.pickKeepsTunnel]): then nothing is written, and what a start of that profile lacks is the answer.
+ * Null: the pick was made ([pickProfile]). One rule for all of them (card p3-list-pick): a pick the check passes is one
+ * the switch connects, for the check reads a profile's calls as the switch does ([SourceCalls]).
  */
-internal suspend fun pickFromForm(context: Context, store: SettingsStore, profile: Int): ConnectionStartBlocker? {
-    val runOn = ProfileSwitch.runIsOn(
-        TunnelManager.running.value, TunnelManager.starting.value,
-        TunnelManager.stopping.value, TunnelManager.autoPausedForWifi.value,
-    )
-    val moves = ProfileSwitch.pickReconnects(runOn, profile, TunnelManager.runTargetProfile()) || TunnelManager.autoPausedForWifi.value
+internal suspend fun pickUnlessItEndsTheTunnel(context: Context, store: SettingsStore, profile: Int): ConnectionStartBlocker? {
+    val paused = TunnelManager.autoPausedForWifi.value
+    val runOn = ProfileSwitch.runIsOn(TunnelManager.running.value, TunnelManager.starting.value, TunnelManager.stopping.value, paused)
+    val moves = ProfileSwitch.pickMoves(runOn, paused, profile, TunnelManager.runTargetProfile())
     val blocker = if (moves) SettingsStore(context, ProfileScope.Fixed(profile)).startBlocker() else null
-    if (ProfileSwitch.pickKeepsTunnel(moves, blocker)) return blocker
+    if (blocker != null && ProfileSwitch.pickKeepsTunnel(moves, blocker)) {
+        TunnelStart.logPickBlocked(blocker)
+        return blocker
+    }
     pickProfile(context, store, profile)
     return null
 }
 
 /**
- * A pick of [profile] — a row of «Главная», of «Профили» opened from it, or «Выбрать»: it becomes the connection, and the
- * profile the screens show; a run on another profile reconnects onto it, and a run paused on Wi-Fi takes it at its
- * resume. Looking at a profile is not this (the operator, 2026-11-29): «Туннель»'s own list, «Открыть в «Туннеле»» and
- * «Вручную» only change what the screens show ([SettingsStore.saveActiveProfile]).
+ * The pick itself: [profile] becomes the connection, and the profile the screens show; a run on another profile
+ * reconnects onto it, and a run paused on Wi-Fi takes it at its resume. The screens ask [pickUnlessItEndsTheTunnel]
+ * first; only classic's header picker comes here straight. Looking at a profile is not a pick (the operator,
+ * 2026-11-29): «Туннель»'s own list, «Открыть в «Туннеле»» and «Вручную» only change what the screens show
+ * ([SettingsStore.saveActiveProfile]).
  */
 internal suspend fun pickProfile(context: Context, store: SettingsStore, profile: Int) {
     store.pickConnection(profile)

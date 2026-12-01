@@ -77,6 +77,11 @@ internal fun ProfilesSheet(close: () -> Unit, look: Boolean = false) {
     val order by store.profileOrder.collectAsStateWithLifecycle(initialValue = emptyList())
     // the tinted row is the connection, wherever the sheet was opened from
     val active by store.connectionProfile.collectAsStateWithLifecycle(initialValue = -1)
+    // Opened from «Туннель», the profile shown there is marked too, in a grey of its own, while it is not the
+    // connection (the operator, 2026-11-29: «so that the user sees which one is currently chosen»). Elsewhere a tap
+    // picks, and the one tint is the connection's
+    val onTunnel by store.activeProfile.collectAsStateWithLifecycle(initialValue = -1)
+    val shown = if (look) onTunnel else -1
     val metas by store.subscriptionMeta.collectAsStateWithLifecycle(initialValue = emptyMap())
     val listed = remember(entries, sort, order) { ProfileOrder.listed(entries, sort, order) }
     val context = LocalContext.current.applicationContext
@@ -106,14 +111,14 @@ internal fun ProfilesSheet(close: () -> Unit, look: Boolean = false) {
     ) {
         if (own.isNotEmpty()) {
             Heading(stringResource(R.string.profiles_mine), sortControl)
-            ProfileGroup(own, listed, order, sort, active, acts, eye = true, fresh = fresh) { profileSheetLine(it) }
+            ProfileGroup(own, listed, order, sort, active, acts, eye = true, shown = shown, fresh = fresh) { profileSheetLine(it) }
         }
         var first = own.isEmpty()
         for ((url, nodes) in subscriptions) {
             SubscriptionHeading(url, nodes, metas[url], active, if (first) sortControl else null)
             first = false
             val rows = listed.filter { it.kind == ProfileKind.Subscription && it.subscriptionUrl == url }
-            if (rows.isNotEmpty()) ProfileGroup(rows, listed, order, sort, active, acts, eye = true, fresh = fresh) { profileSheetLine(it) }
+            if (rows.isNotEmpty()) ProfileGroup(rows, listed, order, sort, active, acts, eye = true, shown = shown, fresh = fresh) { profileSheetLine(it) }
         }
         Btn(
             // this sheet stays open under «Добавить профиль»: after a link, a QR code or a subscription the user is back

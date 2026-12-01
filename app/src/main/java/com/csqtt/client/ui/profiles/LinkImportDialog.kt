@@ -39,7 +39,6 @@ import com.csqtt.client.LinkImport
 import com.csqtt.client.LinkImportState
 import com.csqtt.client.R
 import com.csqtt.client.TunnelManager
-import com.csqtt.client.pickProfile
 import com.csqtt.client.ui.components.Btn
 import com.csqtt.client.ui.components.BtnKind
 import com.csqtt.client.ui.components.DialogFrame
@@ -52,9 +51,11 @@ import com.csqtt.client.ui.design.Icons
 import com.csqtt.client.ui.design.Shape
 import com.csqtt.client.ui.design.Type
 import com.csqtt.client.ui.legacy.utils.parseCsqttLink
+import com.csqtt.client.ui.shell.LocalNav
 import com.csqtt.client.ui.shell.LocalOwners
 import com.csqtt.client.ui.shell.LocalStore
 import com.csqtt.client.ui.shell.PendingLink
+import com.csqtt.client.ui.shell.pickOrSay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -68,7 +69,9 @@ import kotlinx.coroutines.launch
 @Composable
 internal fun LinkImportDialog(id: String, close: () -> Unit) {
     val store = LocalStore.current
-    val messages = LocalOwners.current.messages
+    val nav = LocalNav.current
+    val owners = LocalOwners.current
+    val messages = owners.messages
     val context = LocalContext.current.applicationContext
     val colors = Csq.colors
     val raw = remember(id) { PendingLink.get(context, id) }
@@ -117,9 +120,9 @@ internal fun LinkImportDialog(id: String, close: () -> Unit) {
                 update -> messages.show(context.getString(R.string.link_updated, written.second))
                 // the connection held nothing and took the link: it is the chosen one already
                 written.first == connection -> messages.show(context.getString(R.string.link_added, written.second))
-                // a new profile is never picked by itself: one tap on the message picks it
+                // a new profile is never picked by itself: one tap on the message picks it — as a tap on its row does
                 else -> messages.show(context.getString(R.string.link_added, written.second), context.getString(R.string.link_pick)) {
-                    TunnelManager.scope.launch(Dispatchers.Main) { pickProfile(context, store, written.first) }
+                    TunnelManager.scope.launch(Dispatchers.Main) { pickOrSay(context, nav, owners, store, written.first) }
                 }
             }
         }

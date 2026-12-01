@@ -22,6 +22,10 @@ class Palette(
     val text: Color, val muted: Color, val faint: Color, val track: Color,
     val accent: Color, val onAccent: Color, val accentText: Color, val accentSoft: Color,
     val ok: Color, val okSoft: Color, val warn: Color, val warnSoft: Color, val danger: Color, val dangerSoft: Color,
+    /** The row of the profile «Туннель» shows, in the list opened from it: a grey apart from the connection's [accentSoft]. */
+    val shown: Color,
+    /** The tint of the tray a swiped row's actions sit on, over the row's own ground whatever its colour. */
+    val tray: Color,
     val scrim: Color, val isDark: Boolean,
 ) {
     // What is drawn on a ground filled with a state's colour (a badge, the C's roundel, the button that deletes): white
@@ -37,7 +41,7 @@ internal val LightPalette = Palette(
     track = Color(0xFF7A8494), accent = Color(0xFF1A73E8), onAccent = Color(0xFFFFFFFF), accentText = Color(0xFF1663CC),
     accentSoft = Color(0xFFE6F0FD), ok = Color(0xFF187C42), okSoft = Color(0xFFE3F4EA), warn = Color(0xFFA54C06),
     warnSoft = Color(0xFFFFF1E5), danger = Color(0xFFC62828), dangerSoft = Color(0xFFFDECEC),
-    scrim = Color(0x6B101216), isDark = false,
+    shown = Color(0xFFECEFF3), tray = Color(0x0F101216), scrim = Color(0x6B101216), isDark = false,
 )
 
 internal val DarkPalette = Palette(
@@ -46,7 +50,7 @@ internal val DarkPalette = Palette(
     track = Color(0xFF6B7382), accent = Color(0xFF1F6FE0), onAccent = Color(0xFFFFFFFF), accentText = Color(0xFF7DB1FF),
     accentSoft = Color(0xFF16294A), ok = Color(0xFF73D497), okSoft = Color(0xFF173326), warn = Color(0xFFFFAD68),
     warnSoft = Color(0xFF3A2716), danger = Color(0xFFFF8A80), dangerSoft = Color(0xFF3A1C1C),
-    scrim = Color(0x99000000), isDark = true,
+    shown = Color(0xFF2A2F38), tray = Color(0x14FFFFFF), scrim = Color(0x99000000), isDark = true,
 )
 
 internal val LocalPalette = staticCompositionLocalOf { LightPalette }

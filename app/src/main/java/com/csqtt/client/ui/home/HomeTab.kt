@@ -289,14 +289,16 @@ private fun rememberHomeStart(auth: TunnelAuthSnapshot, onInvalidConfiguration: 
     val hashMode by store.vkHashMode.collectAsStateWithLifecycle(initialValue = ConnectionStartCache.hashMode)
     val vkToken by store.vkAccessToken.collectAsStateWithLifecycle(initialValue = ConnectionStartCache.token)
     val linkHashesRemoved by store.linkHashesRemoved.collectAsStateWithLifecycle(initialValue = emptySet())
+    // the set the server sent is the one a link's run counts (SourceCalls): read with the two above
+    val received by store.receivedHashes.collectAsStateWithLifecycle(initialValue = ConnectionStartCache.received)
 
     val link = remember(auth.csqttLink) { parseCsqttLink(auth.csqttLink) }
-    val hashSettingsLoaded = hashMode != null && vkToken != null
+    val hashSettingsLoaded = hashMode != null && vkToken != null && received != null
     // What a start checks of the profile's settings: one function, which «Переподключить» asks too (startBlocker). Until
     // the hash settings are read the hashes are not ready
     val blocker = remember(
         auth.csqttLinkMode, auth.csqttLink, auth.connectionPassword, auth.connectionPasswordState, storedPeer, manualPorts,
-        peerPort, vkHashes, checkResults, vkAuthMode, hashMode, vkToken, linkHashesRemoved,
+        peerPort, vkHashes, checkResults, vkAuthMode, hashMode, vkToken, linkHashesRemoved, received,
     ) {
         if (!hashSettingsLoaded) {
             ConnectionStartBlocker.Hashes
@@ -316,6 +318,7 @@ private fun rememberHomeStart(auth: TunnelAuthSnapshot, onInvalidConfiguration: 
                     hashMode = hashMode.orEmpty(),
                     tokenPresent = vkToken?.isNotBlank() == true,
                     removedOwner = linkHashesRemoved,
+                    received = received.orEmpty(),
                 ),
             )
         }
