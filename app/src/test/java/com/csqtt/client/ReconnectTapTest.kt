@@ -115,7 +115,11 @@ class ReconnectTapTest {
         // operator, 2026-12-01: «Pool counts»): the run connects through it, so the check passes it
         assertNull(startBlocker(check(hashes = "", hashMode = api, pool = true)))
         val around = CsqttConstants.VkAutoHash.MODE_AUTO_JS
-        assertEquals("the pool is the API's", ConnectionStartBlocker.Hashes, startBlocker(check(hashes = "", hashMode = around, pool = true)))
+        val aroundCreds = CsqttConstants.VkAuth.MODE_AUTO_JS
+        assertEquals(
+            "the pool is the API's", ConnectionStartBlocker.Hashes,
+            startBlocker(check(hashes = "", hashMode = around, authMode = aroundCreds, pool = true)),
+        )
         assertEquals("a pool is no hash", ConnectionStartBlocker.Hashes, startBlocker(check(hashes = "", pool = true)))
         assertEquals(ConnectionStartBlocker.Link, startBlocker(check(linkMode = true, link = "not a link")))
     }

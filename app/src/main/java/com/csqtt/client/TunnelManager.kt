@@ -932,7 +932,7 @@ object TunnelManager {
                                 updateProcessLog(
                                     identity,
                                     "server_hashes",
-                                    "[СЕРВЕР] Владелец сменил хеши звонков: ${event.hashes.size} — применятся при следующем подключении",
+                                    ownerHashesLine(event.hashes.size, currentParams),
                                     40,
                                     false,
                                     LogLevel.OK,

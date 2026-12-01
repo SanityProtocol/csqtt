@@ -40,8 +40,10 @@ class VkModePolicyTest {
             // an account's calls entered with a captcha are gone
             (api to captcha) to VkAccess.Api,
             (api to autoJs) to VkAccess.Around,
-            (js to calls) to VkAccess.Around,
-            (js to captcha) to VkAccess.Around,
+            // the hash mode of «Авто ВК» under other creds — the old «Режим кредов» left it under «Капча» — ran the
+            // account's call with a guest's entry: the API's way, not the account's own sessions (the operator, 2026-12-01)
+            (js to calls) to VkAccess.Api,
+            (js to captcha) to VkAccess.Api,
             (js to autoJs) to VkAccess.Around,
         )
         for ((pair, way) in expected) assertEquals("$pair", way, VkAccess.of(pair.first, pair.second))
@@ -50,6 +52,8 @@ class VkModePolicyTest {
         assertEquals(VkAccess.Hashes, VkAccess.of("other", "other"))
         assertEquals(VkAccess.Captcha, VkAccess.of(null, captcha))
         assertEquals(VkAccess.Api, VkAccess.of("auto", null))
+        assertEquals(VkAccess.Api, VkAccess.of(js, null))
+        assertEquals(VkAccess.Around, VkAccess.of(null, autoJs))
     }
 
     @Test

@@ -202,13 +202,26 @@ internal fun runStartLine(params: TunnelParams, streams: Int): String {
         CsqttConstants.SrtpMode.DTLS -> "DTLS-SRTP"
         else -> "авто"
     }
-    parts += "доступ к VK: " + when (VkAccess.of(params.vkHashMode, coreAuthMode(params))) {
-        VkAccess.Hashes -> "по хешам"
-        VkAccess.Api -> "через API"
-        VkAccess.Around -> "в обход API"
-        VkAccess.Captcha -> "капча"
-    }
+    parts += "доступ к VK: " + accessLogName(VkAccess.of(params.vkHashMode, coreAuthMode(params)))
     return "[ЗАПУСК] " + parts.joinToString(" · ")
+}
+
+private fun accessLogName(access: VkAccess): String = when (access) {
+    VkAccess.Hashes -> "по хешам"
+    VkAccess.Api -> "через API"
+    VkAccess.Around -> "в обход API"
+    VkAccess.Captcha -> "капча"
+}
+
+/**
+ * «Логи», when the server of a link's run sends its owner's hashes ([count] of them): they are stored for the next
+ * connection — and a run on the participant's own VK account says that its way does not use them, as the card does
+ * (the review's F5 of p3-vk-access). A run on an old link's own token goes over to them with its next connection.
+ */
+internal fun ownerHashesLine(count: Int, run: TunnelParams?): String {
+    val access = run?.takeIf { !it.vkTokenFromLink }?.let { VkAccess.of(it.vkHashMode, coreAuthMode(it)) }
+    val what = if (access?.account == true) "доступ к VK ${accessLogName(access)} их не использует" else "применятся при следующем подключении"
+    return "[СЕРВЕР] Владелец сменил хеши звонков: $count — $what"
 }
 
 /** The part of a start's record its intent carries beside the settings ([putTunnelSettings]) and the run's profile. */

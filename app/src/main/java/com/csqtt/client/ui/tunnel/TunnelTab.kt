@@ -809,9 +809,18 @@ private fun LinkNoteCard(view: TunnelView) {
                 Btn(stringResource(R.string.tunnel_note_own_hashes), { nav.open(Routes.hashes(view.profile)) }, small = true)
                 if (note == LinkNote.NeedsHashes || note == LinkNote.AllRemoved) {
                     // the sign-in from here is for an account to make the calls: once it is through, the profile is
-                    // on «Через API» — never «В обход API», which is asked about before it is taken
+                    // on «Через API» — never «В обход API», which is asked about before it is taken. A profile that
+                    // holds an account already (a way by hashes shows none) is put there at once, with no second
+                    // sign-in: the account's row then stands under the field (the review's F4 of p3-vk-access)
                     Btn(
-                        stringResource(R.string.tunnel_note_sign_in), { openVkSignIn(nav, view.profile, thenApi = true) },
+                        stringResource(R.string.tunnel_note_sign_in),
+                        {
+                            if (view.vkTokenActive) {
+                                TunnelManager.scope.launch { view.store.saveVkAccess(VkAccess.Api) }
+                            } else {
+                                openVkSignIn(nav, view.profile, thenApi = true)
+                            }
+                        },
                         kind = BtnKind.Tonal, small = true,
                     )
                 }
@@ -883,7 +892,8 @@ private fun HashesControls(view: TunnelView) {
 /**
  * The VK account an account's way makes its calls with. With none to show or to pick — the profile holds no account and
  * the app no signed-in one — the sign-in is one tap, right here (the canvas, F-TunnelAccessSignIn; the operator,
- * 2026-11-29: «"Войти в VK" button»); else the row, which leads to the accounts.
+ * 2026-11-29: «"Войти в VK" button»), and «Вставить токен» under it opens the accounts' sheet, where a token is
+ * pasted; else the row, which leads to the accounts.
  */
 @Composable
 private fun AccountControls(view: TunnelView) {
@@ -895,6 +905,9 @@ private fun AccountControls(view: TunnelView) {
             modifier = Modifier.fillMaxWidth(), icon = Icons.user, kind = BtnKind.Primary,
         )
         if (view.issues.hashes) Text(stringResource(R.string.tunnel_account_missing), style = Type.sub, color = colors.danger)
+        // the other way to give the profile an account, a token of one, is in the accounts' sheet: with no row to
+        // open it from, a text action under the button does (the operator, 2026-12-01: «Ссылка под кнопкой»)
+        TextBtn(stringResource(R.string.tunnel_paste_token), { nav.open(Routes.vkAccounts(view.profile)) })
     } else {
         NavRow(
             stringResource(R.string.tunnel_account),

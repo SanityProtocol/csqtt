@@ -195,7 +195,9 @@ class StoreMigrationsTest {
                 "peer_10": "203.0.113.10",
                 "peer_11": "203.0.113.11", "vk_hash_mode_11": "auto_js", "vk_auth_mode_11": "vkcalls",
                 "peer_12": "203.0.113.12", "csqtt_link_12": "$withHashes", "vk_hash_mode_12": "auto_api", "vk_auth_mode_12": "vkcalls",
-                "peer_13": "203.0.113.13", "vk_auth_mode_13": "auto_js"},
+                "peer_13": "203.0.113.13", "vk_auth_mode_13": "auto_js",
+                "peer_14": "203.0.113.14", "vk_hash_mode_14": "auto_js", "vk_auth_mode_14": "legacy",
+                "peer_31": "203.0.113.31", "vk_hash_mode_31": "auto_api", "vk_auth_mode_31": "legacy"},
                 "ints": {"store_schema_version": 11},
                 "booleans": {"default_role_decided": true, "auto_js_risk_acknowledged": true,
                     "csqtt_link_mode_3": true, "csqtt_link_mode_4": true, "csqtt_link_mode_5": true, "csqtt_link_mode_6": true,
@@ -206,7 +208,13 @@ class StoreMigrationsTest {
         // the creds of «В обход API» bring its hash mode, as every start had run them
         assertEquals("auto_api" to "vkcalls", way(1))
         assertEquals("auto_js" to "auto_js", way(2))
-        assertEquals("auto_js" to "auto_js", way(11))
+        // the hash mode of «Авто ВК» under other creds — the old «Режим кредов» could leave «Капча» there — ran the
+        // account's one call with a guest's entry: «Через API», whose entry is a guest's too, and not the account's
+        // own sessions, which that user had left (the operator, 2026-12-01)
+        assertEquals("auto_api" to "vkcalls", way(11))
+        assertEquals("auto_api" to "vkcalls", way(14))
+        // the last slot is a profile like any other
+        assertEquals("auto_api" to "vkcalls", way(31))
         // a link with its owner's hashes ran them whatever hash mode it held, and «В обход API» as the plain calls
         assertEquals("manual" to "vkcalls", way(3))
         assertEquals("manual" to "vkcalls", way(4))
@@ -223,14 +231,15 @@ class StoreMigrationsTest {
         assertEquals(
             setOf(
                 "vk_auth_mode_1", "vk_hash_mode_2", "vk_hash_mode_3", "vk_hash_mode_4", "vk_auth_mode_4", "vk_hash_mode_5",
-                "vk_hash_mode_6", "vk_hash_mode_7", "vk_auth_mode_7", "vk_auth_mode_11", "vk_hash_mode_13", "store_schema_version",
+                "vk_hash_mode_6", "vk_hash_mode_7", "vk_auth_mode_7", "vk_hash_mode_11", "vk_hash_mode_13", "vk_hash_mode_14",
+                "vk_auth_mode_14", "vk_auth_mode_31", "store_schema_version",
             ),
             changedKeys(before, after),
         )
         // the question before «В обход API» stays answered: its key is the app's, not a profile's
         assertEquals(true, after["auto_js_risk_acknowledged"])
         // every profile is one of the four now, and reads back as the pair it holds
-        for (profile in 1..13) {
+        for (profile in (1..14) + 31) {
             val (hash, auth) = way(profile)
             val read = VkAccess.of(hash as String?, auth as String?)
             assertEquals("profile $profile", read.hashMode to read.authMode, (hash ?: "manual") to (auth ?: "vkcalls"))

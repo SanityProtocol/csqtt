@@ -1217,8 +1217,10 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
          * carries peer, port and password), and its stored hashes follow 2.5.3's refresh rule (the operator, 2026-11-20):
          * a link with hashes means the stored ones were the node's, so they go (a hash the owner revoked meanwhile must not
          * survive as the participant's own); a link without hashes means they are the participant's own, so they stay.
+         * The first link of a profile also settles its way to VK ([settleVkAccess]).
          */
         private fun useParticipantLink(prefs: MutablePreferences, profile: Int, link: String) {
+            val heldNoLink = prefs[getProfileKey(CSQTT_LINK_MODE, profile)] != true || prefs[getProfileKey(CSQTT_LINK, profile)].isNullOrBlank()
             if (prefs[getProfileKey(CSQTT_LINK_MODE, profile)] != true) {
                 listOf(
                     PEER, SERVER_PEER_PORT, CONNECTION_PASSWORD_LOCAL, CONNECTION_PASSWORD,
@@ -1228,6 +1230,10 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             }
             writeLinkKeys(prefs, profile, link)
             prefs[getProfileKey(CSQTT_LINK_MODE, profile)] = true
+            // a way to VK picked while the profile held no link was not picked for this one: with an owner's hashes (or
+            // token) in it the link starts by them, as a link always did — an account's way gives place to «По хешам»,
+            // «Капча» stays (the review's F2 of p3-vk-access). A link's profile that takes a new link keeps its way
+            if (heldNoLink) settleVkAccess(prefs, profile, asItRan = true)
         }
 
         /**
@@ -3394,7 +3400,11 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             putSecret(DEPLOY_WEB_PASSWORD_ENCRYPTED, DEPLOY_WEB_PASSWORD, webPass, vps)
         }
 
-    /** «Доступ к VK»: the one writer of a profile's two mode keys, always as the pair of one way. */
+    /**
+     * «Доступ к VK»: the one writer a screen has of a profile's two mode keys, always as the pair of one way. A
+     * settings file, a backup, a profile's first link and the store's steps write them too, and settle them
+     * ([settleVkAccess]).
+     */
     internal suspend fun saveVkAccess(access: VkAccess) {
         dataStore.edit { prefs ->
             val profile = selectedProfile(prefs)

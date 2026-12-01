@@ -10,7 +10,7 @@ import org.junit.Test
 /**
  * Card p3-vk-run-account: a run keeps what it started with. A call recovery takes the VK account, the hash mode, the
  * address, the password and the stream count from the run, not from what was stored since; VK refusing the run's own
- * account, the run goes on with the account stored by now when that is another (the operator, 2026-11-28) — in «Авто
+ * account, the run goes on with the account stored by now when that is another (the operator, 2026-11-28) — in «Через
  * API» within the recovery, in «В обход API» at the exit of the core that said so.
  */
 class RunKeepsTest {

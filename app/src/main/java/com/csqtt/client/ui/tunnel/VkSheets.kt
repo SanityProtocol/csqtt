@@ -105,7 +105,7 @@ import kotlinx.coroutines.launch
 private fun tokenDraftKey(profile: Int) = "vk:$profile:token"
 
 /** The pool as read from the store: null inside means the profile's run uses none; no [PoolRead] yet, not read yet. */
-internal class PoolRead(val pool: VkPoolState?)
+internal data class PoolRead(val pool: VkPoolState?)
 
 /** Whether a deletion waits for the tunnel to stop, as the tunnel stands now ([RunKeeps.deletionWaits]). */
 internal fun vkDeleteWaits(): Boolean = RunKeeps.deletionWaits(

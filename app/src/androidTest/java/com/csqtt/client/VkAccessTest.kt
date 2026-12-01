@@ -18,6 +18,7 @@ import com.csqtt.client.ui.shell.Routes
 import com.csqtt.client.ui.tunnel.storeSignIn
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -46,6 +47,7 @@ class VkAccessTest {
         private const val LINK = 26
         private const val FIELD = "Доступ к VK"
         private const val SIGN_IN = "Войти в VK"
+        private const val PASTE = "Вставить токен"
         private const val ACCOUNT = "Аккаунт VK"
         private const val UNUSED = "Хеши владельца не используются."
         private const val POOL_ALONE = "Подключение идёт через пул, пока в нём есть звонки: без входа в VK новые не создаются."
@@ -148,6 +150,13 @@ class VkAccessTest {
             assertFalse(shown(ACCOUNT))
             assertFalse(shown("Хеши звонков VK", substring = true))
             assertEquals(ConnectionStartBlocker.Hashes, runBlocking { own.startBlocker() })
+            // a token is pasted in the accounts' sheet: with no row to open it from, «Вставить токен» under the button does
+            assertTrue(top(SIGN_IN) < top(PASTE))
+            compose.onNodeWithText(PASTE).performScrollTo().performClick()
+            compose.waitUntil(5_000) { shown("Или вставьте токен") }
+            assertTrue(shown("Аккаунты VK"))
+            compose.onNodeWithText("Готово").performScrollTo().performClick()
+            compose.waitUntil(5_000) { !shown("Или вставьте токен") && shown(SIGN_IN) }
             // «В обход API»: the same, and with an account the row that leads to the accounts
             pick("Через API", "В обход API")
             compose.waitUntil(5_000) { runBlocking { own.vkAccess.first() } == VkAccess.Around }
@@ -157,6 +166,7 @@ class VkAccessTest {
             runBlocking { link.saveVkAccessToken(token('a'), ID) }
             compose.waitUntil(5_000) { shown(ACCOUNT) && shown("Не подключён") }
             assertFalse(shown(SIGN_IN))
+            assertFalse(shown(PASTE))
             assertEquals(ConnectionStartBlocker.Hashes, runBlocking { own.startBlocker() })
             runBlocking { store.removeVkAccount(ID) }
             compose.waitUntil(5_000) { shown(SIGN_IN) && !shown(ACCOUNT) }
@@ -257,6 +267,15 @@ class VkAccessTest {
                 storeSignIn(link, VkAuthPayload(token('d'), ID, 0L), thenApi = false)
             }
             assertEquals(VkAccess.Hashes, runBlocking { link.vkAccess.first() })
+
+            // the profile holds an account now and is by hashes, with none: the note is back, and its «Войти в VK»
+            // asks for no second sign-in — the profile goes to «Через API» on the account it holds (the review's F4)
+            compose.waitUntil(5_000) { shown(REMOVED) }
+            compose.onNodeWithText(SIGN_IN).performScrollTo().performClick()
+            compose.waitUntil(5_000) { !shown(REMOVED) && shown(ACCOUNT) }
+            assertEquals(VkAccess.Api, runBlocking { link.vkAccess.first() })
+            scenario.onActivity { activity -> assertFalse(activity.nav.stack.any { it.route == Routes.VK_SIGN_IN }) }
+            assertNull(runBlocking { link.startBlocker() })
         }
     }
 
@@ -316,6 +335,8 @@ class VkAccessTest {
             assertTrue(top(SIGN_IN) < top("Пул звонков · 2"))
             assertTrue(top("Пул звонков · 2") < top(POOL_ALONE))
             assertNull("the run connects through the pool, so the check passes it", runBlocking { own.startBlocker() })
+            // and what a tap on «Главная», the tile or the widget checks with before the store is read
+            compose.waitUntil(5_000) { ConnectionStartCache.pool == true }
 
             // «В обход API» has one call of its own: the pool is nothing to it
             runBlocking {
@@ -340,6 +361,29 @@ class VkAccessTest {
             compose.waitUntil(5_000) { !shown(POOL_ALONE) }
             assertTrue(shown("Пул звонков · 0"))
             assertEquals(ConnectionStartBlocker.Hashes, runBlocking { own.startBlocker() })
+            compose.waitUntil(5_000) { ConnectionStartCache.pool == false }
         }
+    }
+
+    @Test
+    fun aSettingsFileOfThisBuildBringsItsWayBackAndOneFromBeforeTheFieldIsSettledAsItRan() = runBlocking {
+        // the open profile is the link's, with its owner's hashes, on the participant's own account
+        store.pickConnection(LINK)
+        link.saveVkAccess(VkAccess.Api)
+        suspend fun import(json: String) = assertTrue(store.importConfigJson(json, false, true, false, false))
+        val file = store.exportConfigJson(false, true, false, false)
+        assertTrue("the file names the store's step it was written at", JSONObject(file).getInt("store_schema") >= 12)
+        link.saveVkAccess(VkAccess.Hashes)
+        import(file)
+        assertEquals("this build's file names a way, and the way comes back", VkAccess.Api, link.vkAccess.first())
+
+        // the same keys in a file from before the field: such a link ran its owner's hashes whatever hash mode it
+        // held, and with the captcha's creds it ran them with the captcha
+        val before = JSONObject(file).apply { remove("store_schema") }
+        import(before.toString())
+        assertEquals(VkAccess.Hashes, link.vkAccess.first())
+        link.saveVkAccess(VkAccess.Api)
+        import(before.apply { getJSONObject("deploy").put("vk_auth_mode", "legacy") }.toString())
+        assertEquals(VkAccess.Captcha, link.vkAccess.first())
     }
 }

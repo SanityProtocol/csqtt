@@ -350,6 +350,7 @@
     <string name="tunnel_note_removed">Верните их, добавьте свои или войдите в VK — иначе подключение не начнётся.</string>
     <string name="tunnel_note_own_hashes">Свои хеши</string>
     <string name="tunnel_note_sign_in">Войти в VK</string>
+    <string name="tunnel_paste_token">Вставить токен</string>
     <string name="tunnel_note_old_title">Устаревшая ссылка</string>
     <string name="tunnel_note_old_chip">попросите новую</string>
     <string name="tunnel_note_old">Хеши из ссылки перестали работать. Попросите у владельца новую ссылку или добавьте свои хеши.</string>

@@ -88,7 +88,7 @@ impl std::fmt::Display for VkRateLimitError {
         match self.limit_type {
             VkRateLimitType::FloodControl => write!(
                 formatter,
-                "Ваш IP-адрес получил ограничение Flood от VK (error_code={}): способы «По хешам» и «Капча» временно заблокированы. Пауза {} с до следующей попытки. Пока можно выбрать «В обход API». ({})",
+                "Ваш IP-адрес получил ограничение Flood от VK (error_code={}): способы «По хешам», «Через API» и «Капча» временно заблокированы. Пауза {} с до следующей попытки. Пока можно выбрать «В обход API». ({})",
                 self.code,
                 self.cooldown.as_secs(),
                 self.message

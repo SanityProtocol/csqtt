@@ -29,6 +29,25 @@ class RunStartLineTest {
     )
 
     @Test
+    fun `the owner's new hashes are for the next connection, and a run on the participant's own account says it does not use them`() {
+        val js = CsqttConstants.VkAutoHash.MODE_AUTO_JS
+        val next = "[СЕРВЕР] Владелец сменил хеши звонков: 3 — применятся при следующем подключении"
+        assertEquals(next, ownerHashesLine(3, params()))
+        assertEquals(next, ownerHashesLine(3, params(authMode = CsqttConstants.VkAuth.MODE_CAPTCHA)))
+        assertEquals(next, ownerHashesLine(3, null))
+        assertEquals(
+            "[СЕРВЕР] Владелец сменил хеши звонков: 3 — доступ к VK через API их не использует",
+            ownerHashesLine(3, params(hashMode = CsqttConstants.VkAutoHash.MODE_AUTO_API)),
+        )
+        assertEquals(
+            "[СЕРВЕР] Владелец сменил хеши звонков: 1 — доступ к VK в обход API их не использует",
+            ownerHashesLine(1, params(hashMode = js, authMode = CsqttConstants.VkAuth.MODE_AUTO_JS)),
+        )
+        // an old link's own token runs through the API until its server's hashes replace it: they are its next connection's
+        assertEquals(next, ownerHashesLine(3, params(hashMode = CsqttConstants.VkAutoHash.MODE_AUTO_API).copy(vkTokenFromLink = true)))
+    }
+
+    @Test
     fun `a UDP connection says its transport, streams, SRTP and way to VK`() {
         assertEquals("[ЗАПУСК] UDP · потоки: 20 · SRTP: авто · доступ к VK: по хешам", runStartLine(params(), 20))
     }

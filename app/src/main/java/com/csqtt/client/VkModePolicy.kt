@@ -24,15 +24,18 @@ internal enum class VkAccess(val hashMode: String, val authMode: String) {
 
     companion object {
         /**
-         * The way two stored keys are: either one `auto_js` is «В обход API» (the core takes its creds only with its
-         * hash mode, and the app always started the hash mode with the creds), else `auto_api` is «Через API» —
-         * with the captcha's creds too: an account's calls entered with a captcha are gone — else the captcha's creds
-         * are «Капча», else «По хешам». A start reads its profile through this, so what a screen shows of any pair is
-         * what runs.
+         * The way two stored keys are. The creds `auto_js` are «В обход API», whatever the hash mode: the app always
+         * started them with their own hash mode. Else an account's hash mode — `auto_api`, the old «auto», and
+         * `auto_js` under other creds — is «Через API»: an account's calls entered with a captcha are gone, and the
+         * hash mode of «Авто ВК» that the old «Режим кредов» left under «Капча» ran the account's call with a guest's
+         * entry, which is the API's way, not the account's own sessions (the operator, 2026-12-01: «Через API»). Else
+         * the captcha's creds are «Капча», else «По хешам». A start reads its profile through this, so what a screen
+         * shows of any pair is what runs.
          */
         fun of(hashMode: String?, authMode: String?): VkAccess = when {
-            hashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS || authMode == CsqttConstants.VkAuth.MODE_AUTO_JS -> Around
-            hashMode == CsqttConstants.VkAutoHash.MODE_AUTO_API || hashMode == "auto" -> Api
+            authMode == CsqttConstants.VkAuth.MODE_AUTO_JS -> Around
+            hashMode == CsqttConstants.VkAutoHash.MODE_AUTO_API || hashMode == "auto" ||
+                hashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS -> Api
             authMode == CsqttConstants.VkAuth.MODE_CAPTCHA -> Captcha
             else -> Hashes
         }
