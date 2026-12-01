@@ -20,7 +20,8 @@ class QuestionsInBothLayoutsTest {
         subscription: SubscriptionMeta? = null,
         handOver: HandOverResult? = null,
         accounts: List<VkAccounts.Entry> = emptyList(),
-    ) = homeNotices(state, notifications, wifi, linkMissing, subscription, handOver, accounts)
+        accountSelected: Boolean = false,
+    ) = homeNotices(state, notifications, wifi, linkMissing, subscription, handOver, accounts, accountSelected)
 
     @Test
     fun aWorkingTunnelWithNothingToSayHasNoNotice() {
@@ -67,6 +68,18 @@ class QuestionsInBothLayoutsTest {
         assertEquals(
             listOf(HomeNotice.Stopped(StopCause.VK_ACCOUNT_REFUSED, vkSignIn = false, appSettings = false, vkChoose = true)),
             notices(ConnectionState.Failed(StopCause.VK_ACCOUNT_REFUSED), accounts = listOf(VkAccounts.Entry("12345", 0L))),
+        )
+        // an account selected since — another, or the refused one picked again, which clears its mark: the latest mark
+        // may be an older account's, so none is named (the review's F5)
+        assertEquals(
+            listOf(HomeNotice.Stopped(StopCause.VK_ACCOUNT_REFUSED, vkSignIn = false, appSettings = false, vkChoose = true)),
+            notices(ConnectionState.Failed(StopCause.VK_ACCOUNT_REFUSED), accounts = accounts, accountSelected = true),
+        )
+        // accounts on the phone and none selected, VK not asked (a start from the tile; the review's F3): the list is
+        // the way out, and no account is named — none was refused by this stop
+        assertEquals(
+            listOf(HomeNotice.Stopped(StopCause.VK_CHOOSE_ACCOUNT, vkSignIn = false, appSettings = false, vkChoose = true)),
+            notices(ConnectionState.Failed(StopCause.VK_CHOOSE_ACCOUNT), accounts = accounts),
         )
         // any other stop names no account, whatever the list holds
         assertEquals(

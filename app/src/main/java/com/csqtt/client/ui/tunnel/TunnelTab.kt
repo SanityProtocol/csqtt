@@ -72,6 +72,7 @@ import com.csqtt.client.RunView
 import com.csqtt.client.SettingsStore
 import com.csqtt.client.SourceCalls
 import com.csqtt.client.VkAccess
+import com.csqtt.client.VkAccounts
 import com.csqtt.client.TunnelAuthSnapshot
 import com.csqtt.client.TunnelIssues
 import com.csqtt.client.TunnelManager
@@ -998,14 +999,18 @@ internal fun accessName(access: VkAccess): String = stringResource(
 )
 
 /**
- * The VK account the run is on, for «Сейчас: …»: its id when it is one of the signed-in accounts; a token pasted by
- * hand names none; a pool can serve with no account at all.
+ * The VK account the run is on, for «Сейчас: …»: its VK id when it has one. A token pasted with no id names none —
+ * its key in the phone's list is the list's own and is never shown (the review's F1 of p3-vk-phone-account) — nor
+ * does an account the list no longer holds: «прежний аккаунт»; a pool can serve with no account at all.
  */
 @Composable
-internal fun runAccountName(uses: RunUses): String = when {
-    !uses.hasAccount -> stringResource(R.string.now_account_none)
-    uses.accountId.isEmpty() -> stringResource(R.string.now_account_old)
-    else -> stringResource(R.string.now_account_id, uses.accountId)
+internal fun runAccountName(uses: RunUses): String {
+    val id = VkAccounts.userId(uses.accountId)
+    return when {
+        !uses.hasAccount -> stringResource(R.string.now_account_none)
+        id.isEmpty() -> stringResource(R.string.now_account_old)
+        else -> stringResource(R.string.now_account_id, id)
+    }
 }
 
 /** «Сейчас: прежние хеши», where the profile's own hashes or the owner's taken out are not the ones the run started with. */

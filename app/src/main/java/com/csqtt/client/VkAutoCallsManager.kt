@@ -27,8 +27,8 @@ object VkAutoCallsManager {
     }
 
     /**
-     * B5h1 (B3): [result] is null when no call was made; [refusal] then says VK will not have the account ([VkRefusal];
-     * no token at all counts as a dead one), so no retry can make a call until its owner acts. [error]: VK's or the
+     * B5h1 (B3): [result] is null when no call was made; [refusal] then says VK will not have the account, or that
+     * there was none to ask with ([VkRefusal]), so no retry can make a call until its owner acts. [error]: VK's or the
      * network's last answer (B5e4).
      */
     internal data class StartAttempt(val result: StartResult?, val refusal: VkRefusal? = null, val error: String? = null) {
@@ -96,7 +96,7 @@ object VkAutoCallsManager {
         tokenStore: SettingsStore,
         clearStoredTokenOnInvalid: Boolean = true,
     ): StartAttempt {
-        if (token.isBlank()) return StartAttempt(null, refusal = VkRefusal.NoAccount)
+        if (token.isBlank()) return StartAttempt(null, refusal = tokenStore.noAccountRefusal())
 
         val count = callCountForWorkers(workers)
         val hashes = ArrayList<String>(count)

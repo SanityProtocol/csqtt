@@ -477,9 +477,9 @@
     <string name="vk_pool_working">Обновляем…</string>
     <string name="vk_pool_full">В пуле уже %1$d: больше сервер не берёт</string>
     <string name="vk_pool_no_token">Сначала войдите в аккаунт VK</string>
+    <string name="vk_pool_choose_account">Сначала выберите аккаунт VK</string>
     <string name="vk_pool_unused">Этот профиль пулом не пользуется</string>
     <string name="vk_pool_none_made">Звонок не создан: VK не ответил или отказал</string>
-    <string name="vk_pool_token_refused">VK отклонил токен: войдите в аккаунт снова</string>
 
     <string name="turn_title">TURN-подсети</string>
     <string name="turn_sub">Через какие серверы VK идёт туннель</string>

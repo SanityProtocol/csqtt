@@ -25,8 +25,14 @@ internal enum class VkRefusal(val dead: Boolean, val cause: String) {
      */
     Blocked(dead = false, cause = StopCause.VK_ACCOUNT_BLOCKED),
 
-    /** VK was not asked: no account is selected on this phone. Not one of VK's answers ([of] never gives it). */
-    NoAccount(dead = false, cause = StopCause.VK_SIGN_IN_AGAIN);
+    /** VK was not asked: the phone holds no VK account. Not one of VK's answers ([of] never gives it). */
+    NoAccount(dead = false, cause = StopCause.VK_SIGN_IN_AGAIN),
+
+    /**
+     * VK was not asked: the phone holds accounts and none of them is selected — VK refused the one that was, or it
+     * was deleted. The list is where one is picked (the review's F3 of p3-vk-phone-account); not one of VK's answers.
+     */
+    NotSelected(dead = false, cause = StopCause.VK_CHOOSE_ACCOUNT);
 
     /** The log's line of the refusal, for the user's own account. */
     val logLine: String get() = if (this == TokenDead) "[ERR] Токен VK недействителен · выберите другой аккаунт VK" else "[ERR] $cause"

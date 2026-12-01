@@ -15,7 +15,7 @@ internal sealed interface HomeNotice {
      * The run ended by itself, with its [cause]. [vkSignIn]: a new sign-in to VK is the way out. [appSettings]: the phone
      * ended it, and its reasons are on the app's page of Android's settings. [vkChoose]: VK refused the selected
      * account, and another is picked in «Аккаунты VK» (card p3-vk-phone-account) — [refused] is that account as the
-     * list holds it, with when; null when the list no longer has it.
+     * list holds it, with when; null when the list no longer has it, or an account has been selected since.
      */
     data class Stopped(
         val cause: String,
@@ -58,6 +58,12 @@ internal fun homeNotices(
     handOver: HandOverResult?,
     /** The phone's VK accounts: the one VK refused last is named under a stop for it. */
     accounts: List<VkAccounts.Entry> = emptyList(),
+    /**
+     * The phone has a selected VK account. A refusal leaves none selected, so while none is, the account marked last
+     * is the one the stop was for; once one is selected again — another, or the refused one, whose mark the pick
+     * clears — the mark that is the latest may be an older one's, and no account is named (the review's F5).
+     */
+    accountSelected: Boolean = false,
 ): List<HomeNotice> = buildList {
     if (!notificationsEnabled) add(HomeNotice.NotificationsOff)
     if (state is ConnectionState.Failed) {
@@ -68,7 +74,7 @@ internal fun homeNotices(
                 appSettings = state.reason == StopCause.SYSTEM_KILLED || state.reason == StopCause.STOPPED_OUTSIDE,
                 vkChoose = StopCause.accountChoiceHelps(state.reason),
                 refused = accounts.filter { it.refusedAt > 0L }.maxByOrNull { it.refusedAt }
-                    .takeIf { StopCause.accountChoiceHelps(state.reason) },
+                    .takeIf { state.reason == StopCause.VK_ACCOUNT_REFUSED && !accountSelected },
             ),
         )
     }

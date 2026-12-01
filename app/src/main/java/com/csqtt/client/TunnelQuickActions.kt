@@ -49,7 +49,7 @@ internal suspend fun buildTunnelStartIntent(
 internal fun connectionStore(context: Context): SettingsStore = SettingsStore(context.applicationContext, ProfileScope.Connection)
 
 /**
- * The connection's way to VK, its VK token, the hashes its server sent and whether its pool holds calls, as last read in this process: «Главная» is made
+ * The connection's way to VK, the phone's VK account and list of accounts, the hashes its server sent and whether its pool holds calls, as last read in this process: «Главная» is made
  * again at every return to its tab, and what a start needs of these it has in its first frame — the hint under the time with it (the review's
  * F6). The screens' own caches of them were the open profile's, which need not be the connection. Followed from the
  * first «Главная» on; a store built for the connection follows it through every pick.
@@ -66,6 +66,10 @@ internal object ConnectionStartCache {
 
     @Volatile var pool: Boolean? = null
         private set
+
+    /** The phone's VK accounts: what «Главная» names under a stop for a refused one (the review's F6 of p3-vk-phone-account). */
+    @Volatile var accounts: List<VkAccounts.Entry>? = null
+        private set
     private val followed = java.util.concurrent.atomic.AtomicBoolean(false)
 
     fun follow(context: Context) {
@@ -75,6 +79,7 @@ internal object ConnectionStartCache {
         TunnelManager.scope.launch { store.vkAccessToken.collect { token = it } }
         TunnelManager.scope.launch { store.receivedHashes.collect { received = it } }
         TunnelManager.scope.launch { store.poolHoldsCalls.collect { pool = it } }
+        TunnelManager.scope.launch { store.vkAccounts.collect { accounts = it } }
     }
 }
 

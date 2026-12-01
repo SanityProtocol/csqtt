@@ -795,23 +795,31 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         /**
          * Step 13, the selection: the phone's account is the one the connection's profile holds, else the one the list
          * took last ([VkAccounts.last]). Before that, every token a profile holds that the list does not — one pasted
-         * with no id, or an account since taken off the list — is put into the list, the connection's first: no account
-         * a profile was using leaves the phone with the profile's keys. A profile's token under an id the list holds is
-         * that account: the list's own token of it, the newer sign-in, is the one kept. Nothing is decrypted here (a
-         * step has no key): a token moves as it is stored, and one that names no id is keyed by what is stored.
+         * with no id, or an account the list does not name — is put into the list, the connection's first: no account
+         * a profile was using leaves the phone with the profile's keys. A profile's token under an id the list of a
+         * 2.6.0 build names is that account: such a list took every sign-in, so its own token of it is the newer one,
+         * and is the one kept. 2.5.3 kept no list, and each profile signed in by itself: two profiles on one account
+         * hold two tokens, and which is the newer the step cannot know — so the second stays too, under a key of its
+         * own (the review's F2: with only the first kept, a profile whose own token still worked could be left with
+         * one that does not). Nothing is decrypted here (a step has no key): a token moves as it is stored, and one
+         * with no id of its own is keyed by what is stored — so one token two profiles hold can be two rows.
          */
         internal fun vkAccountToPhone(prefs: MutablePreferences) {
             fun held(name: String, profile: Int) = prefs[stringPreferencesKey(slotKeyName(name, profile))]?.takeIf { it.isNotBlank() }
             val connection = connectionOf(prefs)
             var list = prefs[VK_ACCOUNTS].orEmpty()
             var selected: String? = null
+            // what the step itself put under each key: an id it put from another profile is no newer sign-in
+            val put = HashMap<String, String>()
             for (profile in listOf(connection) + (profileIndices - connection)) {
                 val encrypted = held(PROFILE_VK_TOKEN_KEYS[0], profile)
                 val plain = held(PROFILE_VK_TOKEN_KEYS[1], profile)
                 val stored = encrypted ?: plain ?: continue
-                val key = VkAccounts.userId(held(PROFILE_VK_TOKEN_KEYS[2], profile).orEmpty()).ifEmpty { VkAccounts.tokenKey(stored) }
+                var key = VkAccounts.userId(held(PROFILE_VK_TOKEN_KEYS[2], profile).orEmpty()).ifEmpty { VkAccounts.tokenKey(stored) }
+                if (put[key]?.let { it != stored } == true) key = VkAccounts.tokenKey(stored)
                 if (key !in VkAccounts.ids(list)) {
                     list = if (encrypted != null) VkAccounts.put(list, key, encrypted, 0L) else VkAccounts.putPlain(list, key, stored)
+                    put[key] = stored
                 }
                 if (profile == connection) selected = key
             }
@@ -2293,6 +2301,13 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
 
     /** The selected account's VK user id; "" when none is selected, or for a token that names no account. */
     val vkAccessTokenUserId: Flow<String> = dataStore.data.map { prefs -> VkAccounts.userId(selectedVkAccount(prefs).orEmpty()) }
+
+    /**
+     * What a start with no selected account is told (VK is not asked): that the phone holds no account, so a sign-in
+     * is the way to one — or that it holds some and none is selected, so the list is.
+     */
+    internal suspend fun noAccountRefusal(): VkRefusal =
+        if (vkAccounts.first().isEmpty()) VkRefusal.NoAccount else VkRefusal.NotSelected
 
     /** The selected account's key in [vkAccounts]; "" when none is selected. */
     internal val vkSelectedAccount: Flow<String> = dataStore.data.map { prefs -> selectedVkAccount(prefs).orEmpty() }

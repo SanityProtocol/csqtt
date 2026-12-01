@@ -27,7 +27,8 @@ class RunOutcomeTest {
     @Test
     fun `every cause is short and a start error carries its message`() {
         val causes = listOf(
-            StopCause.VK_CALLS_NOT_CREATED, StopCause.VK_SIGN_IN_AGAIN, StopCause.VK_ACCOUNT_REFUSED, StopCause.LINK_TOKEN_EXPIRED,
+            StopCause.VK_CALLS_NOT_CREATED, StopCause.VK_SIGN_IN_AGAIN, StopCause.VK_ACCOUNT_REFUSED, StopCause.VK_CHOOSE_ACCOUNT,
+            StopCause.LINK_TOKEN_EXPIRED,
             StopCause.ALL_HASHES_DEAD, StopCause.NO_HASHES_LEFT, StopCause.NO_CONNECTION_SOURCE,
             StopCause.PASSWORD_UNREADABLE, StopCause.NO_HASHES_OR_TOKEN, StopCause.FOREGROUND_REFUSED,
             StopCause.VPN_REVOKED, StopCause.VK_CONFIRM_ACCOUNT, StopCause.VK_ACCOUNT_BLOCKED,

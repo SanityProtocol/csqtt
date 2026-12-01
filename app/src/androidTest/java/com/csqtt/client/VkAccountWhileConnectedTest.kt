@@ -188,6 +188,18 @@ class VkAccountWhileConnectedTest {
             compose.waitUntil(5_000) { account() == FIRST }
             assertEquals("one account for every connection", token('a'), runBlocking { other.vkAccessToken.first() })
             compose.waitUntil(5_000) { shown(NOW_SECOND) && bars() == 2 }
+            // and the form's row, of that other profile's tunnel
+            compose.waitUntil(5_000) { shown("Сейчас: id $SECOND") }
+
+            // a tunnel on the token pasted with no id: the row names no id for it — the list's own key for such a
+            // token is never shown (the review's F1) — and the sheet says which row it is
+            ShellTestKit.tunnelOff()
+            ShellTestKit.tunnelOn(OTHER, account = token('c'))
+            compose.waitUntil(5_000) { shown("Сейчас: Аккаунт 3") && shown("Сейчас: прежний аккаунт") }
+            assertFalse(shown("Сейчас: id t", substring = true))
+            ShellTestKit.tunnelOff()
+            ShellTestKit.tunnelOn(OTHER, account = token('b'))
+            compose.waitUntil(5_000) { shown(NOW_SECOND) }
             compose.waitUntil(8_000) { !shown(STOP_TO_DELETE) }
             tapTheLastTrash()
             compose.waitUntil(5_000) { shown(STOP_TO_DELETE) }

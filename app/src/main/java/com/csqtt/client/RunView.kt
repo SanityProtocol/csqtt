@@ -31,7 +31,10 @@ internal data class RunUses(
     val fingerprint: String,
     val turnSubnet: String,
     val turnLimit: String,
-    /** The run has a VK account, and its id among the signed-in ones ("" for a token pasted by hand). */
+    /**
+     * The run has a VK account, and its key in the phone's list of accounts: a VK user id, or the list's own key of a
+     * token pasted with no id (VkAccounts.userId tells them apart); "" when the list does not hold it.
+     */
     val hasAccount: Boolean,
     val accountId: String,
 ) {

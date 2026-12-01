@@ -185,7 +185,7 @@ internal object VkPoolHandOver {
      */
     suspend fun atDeployEnd(context: Context, store: SettingsStore, profile: Int, vps: Int): Pair<Boolean, String>? {
         store.clearHandOver(vps)
-        // the token, mode and workers are read for the active profile, the one the deploy ran from
+        // the mode and workers are read for the active profile, the one the deploy ran from; the account is the phone's
         if (store.activeProfile.first() != profile) return null
         val panel = store.activePoolPanel(profile)?.takeIf { it.vps == vps } ?: return null
         if (store.vkHashMode.first() != CsqttConstants.VkAutoHash.MODE_AUTO_API) return null

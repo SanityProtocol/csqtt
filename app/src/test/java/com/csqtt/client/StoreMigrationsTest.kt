@@ -308,6 +308,34 @@ class StoreMigrationsTest {
     }
 
     @Test
+    fun `step 13 on a store with no list keeps both tokens two profiles hold of one account, the connection's under its id`() {
+        // 2.5.3 kept no list: each profile signed in by itself. Which of two tokens of one account is the newer the
+        // step cannot know, so neither leaves the phone (the review's F2). And an id that is no VK id names nothing
+        fun stores(connection: Int) = atStep12(
+            """"vk_access_token_encrypted": "c-first", "vk_access_token_user_id": "42",
+               "vk_access_token_encrypted_2": "c-second", "vk_access_token_user_id_2": "42",
+               "vk_access_token_encrypted_5": "c-odd", "vk_access_token_user_id_5": "not-an-id"""",
+            ints = """"connection_profile": $connection""",
+        ).also(SettingsStore::migrateStore)
+        val first = asMap(stores(connection = 0))
+        val list = first["vk_accounts_v1"] as String
+        assertEquals(setOf("42", VkAccounts.tokenKey("c-second"), VkAccounts.tokenKey("c-odd")), VkAccounts.ids(list).toSet())
+        assertEquals("c-first", VkAccounts.token(list, "42") { it })
+        assertEquals("c-second", VkAccounts.token(list, VkAccounts.tokenKey("c-second")) { it })
+        assertEquals("c-odd", VkAccounts.token(list, VkAccounts.tokenKey("c-odd")) { it })
+        assertEquals("42", first["vk_account_selected"])
+
+        // the connection's profile first: its token is the one under the id, and the selected one
+        val second = asMap(stores(connection = 2))
+        assertEquals("c-second", VkAccounts.token(second["vk_accounts_v1"] as String, "42") { it })
+        assertEquals("c-first", VkAccounts.token(second["vk_accounts_v1"] as String, VkAccounts.tokenKey("c-first")) { it })
+        assertEquals("42", second["vk_account_selected"])
+
+        // a profile on the odd token as the connection: its own key is the selected one
+        assertEquals(VkAccounts.tokenKey("c-odd"), asMap(stores(connection = 5))["vk_account_selected"])
+    }
+
+    @Test
     fun `step 13 with no account on the connection selects the one the list took last`() {
         // one account on the phone, used by no profile (the connection goes by hashes): it is the phone's
         val listed = atStep12(""""peer": "192.0.2.1"""", list = VkAccounts.put("", "12345", "c-a", 0L))

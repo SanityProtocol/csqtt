@@ -124,8 +124,10 @@ internal fun HomeTab(
     val connection = remember(context) { connectionStore(context) }
     val subscription by connection.subscriptionNotice.collectAsStateWithLifecycle(initialValue = null)
     val handOver by connection.handOverNotice.collectAsStateWithLifecycle(initialValue = null)
-    val vkAccounts by connection.vkAccounts.collectAsStateWithLifecycle(initialValue = emptyList())
     val start = rememberHomeStart(auth, onInvalidConfiguration)
+    // from what this process last read of them (rememberHomeStart follows the cache): «Главная» is made again at every
+    // return to its tab, and a stop's card names its account in its first frame (the review's F6)
+    val vkAccounts by connection.vkAccounts.collectAsStateWithLifecycle(initialValue = ConnectionStartCache.accounts.orEmpty())
     val notifications = rememberNotificationsEnabled()
     SideEffect { homeLayoutProbe?.invoke(layout) }
     // true from the frame after the one that was drawn from the stored values
@@ -137,7 +139,7 @@ internal fun HomeTab(
         state = state,
         visuals = connectionVisuals(state, cooldown, configurationValid = start.blocker == null),
         stage = startStage(state, progress, tunconf),
-        notices = homeNotices(state, notifications, wifi, start.linkMissing, subscription, handOver, vkAccounts),
+        notices = homeNotices(state, notifications, wifi, start.linkMissing, subscription, handOver, vkAccounts, start.accountSelected),
         actions = HomeActions(
             tap = start.tap,
             openCaptcha = { openCaptcha(context) },
@@ -262,6 +264,8 @@ internal class HomeStart(
     /** The profile's settings were read from the store: [blocker] speaks of them, not of values not given yet. */
     val loaded: Boolean,
     val tap: () -> Unit,
+    /** The phone has a selected VK account, as last read. */
+    val accountSelected: Boolean,
 )
 
 /**
@@ -397,5 +401,8 @@ private fun rememberHomeStart(auth: TunnelAuthSnapshot, onInvalidConfiguration: 
             }
         }
     }
-    return HomeStart(blocker, linkMissing = auth.isLoaded && auth.csqttLinkMode && link == null, loaded = loaded, tap = tap)
+    return HomeStart(
+        blocker, linkMissing = auth.isLoaded && auth.csqttLinkMode && link == null, loaded = loaded, tap = tap,
+        accountSelected = vkToken?.isNotBlank() == true,
+    )
 }

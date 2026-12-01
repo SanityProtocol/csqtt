@@ -205,6 +205,11 @@ class VkAccessTest {
             assertFalse("«Не подключён» is said nowhere", shown("Не подключён"))
             assertNull(runBlocking { own.startBlocker() })
             assertEquals(token('a'), runBlocking { link.vkAccessToken.first() })
+            // a token with no id is the phone's account too; the row names no id for it
+            runBlocking { own.saveVkAccessToken(token('z'), "") }
+            compose.waitUntil(5_000) { shown("Подключён") && !shown("id $ID · подключён") }
+            assertEquals("", runBlocking { own.vkAccessTokenUserId.first() })
+            assertNull(runBlocking { own.startBlocker() })
         }
     }
 
@@ -227,6 +232,10 @@ class VkAccessTest {
             // VK calls the selected account's token dead: it stays on the phone, none is selected, and the row says to
             // choose — the two buttons do not come back, the phone still holds accounts
             assertEquals(ID, runBlocking { own.refuseVkToken(token('a')) })
+            // a start that asks nobody (the tile, the widget): with accounts on the phone and none selected the list
+            // is the way out, not a sign-in (the review's F3; the operator, 2026-12-01: «Выберите аккаунт VK»)
+            assertEquals(VkRefusal.NotSelected, runBlocking { VkAutoCallsManager.startAutoCalls(context, "", 20, own) }.refusal)
+            assertEquals(VkRefusal.NotSelected, runBlocking { link.noAccountRefusal() })
             compose.waitUntil(5_000) { shown("Выберите аккаунт") }
             assertTrue(shown(ACCOUNT))
             assertFalse(shown(SIGN_IN))
@@ -262,6 +271,8 @@ class VkAccessTest {
             compose.onNodeWithText("Удалить").performClick()
             compose.waitUntil(5_000) { !shown("Аккаунты VK") && shown(SIGN_IN) && shown(TOKEN) }
             assertFalse(shown("На этом телефоне нет аккаунтов VK."))
+            // and with no account on the phone a start that asks nobody is told to sign in
+            assertEquals(VkRefusal.NoAccount, runBlocking { VkAutoCallsManager.startAutoCalls(context, "", 20, own) }.refusal)
         }
     }
 
@@ -292,6 +303,17 @@ class VkAccessTest {
                     assertFalse("$layout", shown(SIGN_IN))
                     compose.onNodeWithText("Выбрать аккаунт").performClick()
                     compose.waitUntil(5_000) { shown("Аккаунты VK") && shown("id $ID · VK не принял, ", substring = true) }
+                }
+                // the next start, from the tile: VK is not asked, and the stop says to choose an account — its own
+                // words in both layouts, the way to the list, no account named and no sign-in offered
+                TunnelManager.beginStartRequest(context)
+                TunnelManager.starting.value = false
+                TunnelManager.recordRunFailure(StopCause.VK_CHOOSE_ACCOUNT, context)
+                ActivityScenario.launch(MainActivity::class.java).use {
+                    compose.waitUntil(10_000) { shown("Выбрать аккаунт") && shown("Выберите аккаунт VK") }
+                    assertFalse("$layout", shown("Выберите другой аккаунт VK"))
+                    assertFalse("$layout", shown("VK не принял", substring = true))
+                    assertFalse("$layout", shown(SIGN_IN))
                 }
             }
         } finally {
@@ -476,6 +498,16 @@ class VkAccessTest {
             runBlocking { own.saveVkAccessToken(token('e'), ID) }
             compose.waitUntil(5_000) { !shown(POOL_ALONE) && shown(ACCOUNT) }
             assertTrue(shown("Пул звонков · 2"))
+            // VK refused it: the pool's sheet asks for an account to be chosen, not for a sign-in (the review's F4)
+            runBlocking { own.refuseVkToken(token('e')) }
+            compose.waitUntil(5_000) { shown("Выберите аккаунт") }
+            compose.onNodeWithText("Пул звонков · 2").performScrollTo().performClick()
+            compose.waitUntil(5_000) { shown("Пул звонков VK") && shown("Обновить") }
+            compose.onNodeWithText("Обновить").performClick()
+            compose.waitUntil(5_000) { shown("Сначала выберите аккаунт VK") }
+            assertFalse(shown("Сначала войдите в аккаунт VK"))
+            compose.onNodeWithText("Закрыть").performClick()
+            compose.waitUntil(5_000) { !shown("Пул звонков VK") }
             runBlocking { store.removeVkAccount(ID) }
             compose.waitUntil(5_000) { shown(POOL_ALONE) }
 
@@ -508,5 +540,14 @@ class VkAccessTest {
         link.saveVkAccess(VkAccess.Api)
         import(before.apply { getJSONObject("deploy").put("vk_auth_mode", "legacy") }.toString())
         assertEquals(VkAccess.Captcha, link.vkAccess.first())
+
+        // a file that names a token (a build before the exports stopped carrying one): its account is the phone's,
+        // for every connection; a file that names none leaves the phone's account alone
+        assertEquals("", own.vkAccessToken.first())
+        import(before.apply { getJSONObject("deploy").put("vk_access_token", token('f')) }.toString())
+        assertEquals(token('f'), own.vkAccessToken.first())
+        assertEquals(listOf(VkAccounts.tokenKey(token('f'))), store.vkAccounts.first().map { it.key })
+        import(file)
+        assertEquals(token('f'), link.vkAccessToken.first())
     }
 }

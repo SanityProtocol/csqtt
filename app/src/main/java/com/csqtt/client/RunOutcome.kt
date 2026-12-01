@@ -21,6 +21,8 @@ internal object StopCause {
     const val VK_SIGN_IN_AGAIN = "Войдите в VK заново"
     /** VK called the selected account's token dead (VkRefusal.TokenDead): it stays on the phone, marked, and none is selected. */
     const val VK_ACCOUNT_REFUSED = "VK не принял аккаунт: выберите другой аккаунт VK"
+    /** The phone holds VK accounts and none is selected (VkRefusal.NotSelected): VK was not asked. */
+    const val VK_CHOOSE_ACCOUNT = "Выберите аккаунт VK"
     /** VK's answers 17 and 18 of the account a call was asked with (VkRefusal): the account is kept, its owner acts. */
     const val VK_CONFIRM_ACCOUNT = "VK требует подтвердить аккаунт: откройте VK и подтвердите вход"
     const val VK_ACCOUNT_BLOCKED = "Аккаунт VK удалён или заблокирован: войдите в другой аккаунт"
@@ -113,8 +115,11 @@ internal object StopCause {
     /** Home's «Войти в VK» under a stop: for the causes a sign-in is the way out of — no account selected, a page that is gone. */
     fun signInHelps(cause: String): Boolean = cause == VK_SIGN_IN_AGAIN || cause == VK_ACCOUNT_BLOCKED
 
-    /** Home's «Выбрать аккаунт» under a stop: VK refused the selected account, and «Аккаунты VK» is where another is picked. */
-    fun accountChoiceHelps(cause: String): Boolean = cause == VK_ACCOUNT_REFUSED
+    /**
+     * Home's «Выбрать аккаунт» under a stop: VK refused the selected account, or none is selected, and «Аккаунты VK»
+     * is where one is picked.
+     */
+    fun accountChoiceHelps(cause: String): Boolean = cause == VK_ACCOUNT_REFUSED || cause == VK_CHOOSE_ACCOUNT
 
     /** A notification of its own only while the app is not in front; in front, «Подключение» shows the cause. */
     fun announces(appInFront: Boolean): Boolean = !appInFront
@@ -171,8 +176,8 @@ internal fun emptyPoolRefusal(said: VkRefusal?, account: String): VkRefusal? = s
 
 /**
  * What a call recovery works from ([RunKeeps.recoveryBasis]): [source] is where the run goes on and with which
- * password, [hashMode] and [workers] what it runs as, [account] the token its calls are made with (null: the one its
- * profile holds), [forceApi] whether «Через API» is told to the resolver instead of read from the profile once more.
+ * password, [hashMode] and [workers] what it runs as, [account] the token its calls are made with (null: the phone's
+ * selected one), [forceApi] whether «Через API» is told to the resolver instead of read from the profile once more.
  * [own]: all of it is the run's own, and the run never leaves its identity.
  */
 internal data class RecoveryBasis(
@@ -237,8 +242,8 @@ internal object RunKeeps {
 
     /**
      * What a recovery of [run] works from. A run that did not start on a link's token: its own address, password,
-     * hash mode, stream count and account — with no account of its own (a pool that served without one) the one its
-     * profile holds; [profile] is not read. A run on a link's token: what [profile] holds, as before the card — null
+     * hash mode, stream count and account — with no account of its own (a pool that served without one) the phone's
+     * selected one; [profile] is not read. A run on a link's token: what [profile] holds, as before the card — null
      * when the profile resolves to nothing, and the recovery gives up.
      */
     fun recoveryBasis(run: TunnelParams, profile: ProfileReading?): RecoveryBasis? {

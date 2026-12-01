@@ -76,7 +76,7 @@ private data class ResolvedVkHashes(
     val minted: VkAutoCallsManager.StartResult? = null,
 )
 
-/** B5h1: hashes, or none and what VK said of the account (VkRefusal; no account at all is a dead one), so no retry can help. */
+/** B5h1: hashes, or none and what VK said of the account — or that none is selected (VkRefusal) — so no retry can help. */
 private sealed class HashResolution {
     data class Ok(val hashes: ResolvedVkHashes) : HashResolution()
     /** [refusal]: null when VK said nothing of the account. [reason]: VK's or the network's last answer, for the cause of a stop (B5e4). */
@@ -641,7 +641,9 @@ class TunnelService : Service() {
                     val fill = minted.made
                     // a pool with live hashes serves on without a token (B5e3b); an empty one needs an account to refill
                     if (fill.hashes.isEmpty()) {
-                        return HashResolution.Failed(emptyPoolRefusal(fill.refusal, minted.account), fill.errors.lastOrNull())
+                        // with no account to ask: whether the phone holds none, or holds some and none is selected
+                        val refusal = emptyPoolRefusal(fill.refusal, minted.account)
+                        return HashResolution.Failed(if (refusal == VkRefusal.NoAccount) store.noAccountRefusal() else refusal, fill.errors.lastOrNull())
                     }
                     // the server's default follows the pool: once, in the background; a failure waits for the next run
                     serviceScope.launch {
@@ -684,7 +686,7 @@ class TunnelService : Service() {
 
             CsqttConstants.VkAutoHash.MODE_AUTO_JS -> {
                 val token = accessTokenOverride ?: store.vkAccessToken.first()
-                if (token.isBlank()) return HashResolution.Failed(VkRefusal.NoAccount)
+                if (token.isBlank()) return HashResolution.Failed(store.noAccountRefusal())
                 HashResolution.Ok(ResolvedVkHashes("", true, mode, token))
             }
 

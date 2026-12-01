@@ -35,12 +35,16 @@ class VkRefusalTest {
         assertFalse(VkRefusal.Blocked.dead)
         // no account to ask with is no answer of VK's: nothing to mark
         assertFalse(VkRefusal.NoAccount.dead)
+        assertFalse(VkRefusal.NotSelected.dead)
+        for (code in -1..3700) assertFalse("code $code", VkRefusal.of(code) in setOf(VkRefusal.NoAccount, VkRefusal.NotSelected))
     }
 
     @Test
     fun `each says what to do, and a link's token is its owner's to renew`() {
         assertEquals("VK не принял аккаунт: выберите другой аккаунт VK", VkRefusal.TokenDead.cause)
         assertEquals("Войдите в VK заново", VkRefusal.NoAccount.cause)
+        // accounts on the phone and none selected (the operator, 2026-12-01: «Выберите аккаунт VK»)
+        assertEquals("Выберите аккаунт VK", VkRefusal.NotSelected.cause)
         assertEquals("VK требует подтвердить аккаунт: откройте VK и подтвердите вход", VkRefusal.ConfirmNeeded.cause)
         assertEquals("Аккаунт VK удалён или заблокирован: войдите в другой аккаунт", VkRefusal.Blocked.cause)
         for (refusal in VkRefusal.entries) {
@@ -58,6 +62,7 @@ class VkRefusalTest {
     fun `the log's line names the instruction`() {
         assertEquals("[ERR] Токен VK недействителен · выберите другой аккаунт VK", VkRefusal.TokenDead.logLine)
         assertEquals("[ERR] ${StopCause.VK_SIGN_IN_AGAIN}", VkRefusal.NoAccount.logLine)
+        assertEquals("[ERR] ${StopCause.VK_CHOOSE_ACCOUNT}", VkRefusal.NotSelected.logLine)
         assertEquals("[ERR] ${StopCause.VK_CONFIRM_ACCOUNT}", VkRefusal.ConfirmNeeded.logLine)
         assertEquals("[ERR] ${StopCause.VK_ACCOUNT_BLOCKED}", VkRefusal.Blocked.logLine)
     }
@@ -67,8 +72,11 @@ class VkRefusalTest {
         // a dead token: the account stays on the phone, and the list is where another is picked — not a sign-in
         assertFalse(StopCause.signInHelps(VkRefusal.TokenDead.cause))
         assertTrue(StopCause.accountChoiceHelps(VkRefusal.TokenDead.cause))
-        for (refusal in VkRefusal.entries - VkRefusal.TokenDead) assertFalse(refusal.name, StopCause.accountChoiceHelps(refusal.cause))
-        assertTrue("no account selected: a sign-in gives one", StopCause.signInHelps(VkRefusal.NoAccount.cause))
+        // accounts on the phone and none selected: the list too, and no sign-in
+        assertTrue(StopCause.accountChoiceHelps(VkRefusal.NotSelected.cause))
+        assertFalse(StopCause.signInHelps(VkRefusal.NotSelected.cause))
+        for (refusal in VkRefusal.entries - VkRefusal.TokenDead - VkRefusal.NotSelected) assertFalse(refusal.name, StopCause.accountChoiceHelps(refusal.cause))
+        assertTrue("no account on the phone: a sign-in gives one", StopCause.signInHelps(VkRefusal.NoAccount.cause))
         assertTrue("a page that is gone: another account", StopCause.signInHelps(VkRefusal.Blocked.cause))
         assertFalse("to confirm is done at VK, not by a new sign-in", StopCause.signInHelps(VkRefusal.ConfirmNeeded.cause))
         for (cause in listOf(StopCause.LINK_TOKEN_EXPIRED, StopCause.VK_CALLS_NOT_CREATED, StopCause.NO_HASHES_LEFT, "")) {

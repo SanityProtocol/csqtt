@@ -71,7 +71,6 @@ import com.csqtt.client.VkHashValidationCodec
 import com.csqtt.client.VkHashValidationStatus
 import com.csqtt.client.VkPoolHandOver
 import com.csqtt.client.VkPoolState
-import com.csqtt.client.VkRefusal
 import com.csqtt.client.VkTokenParse
 import com.csqtt.client.handOverNoticeLine
 import com.csqtt.client.handOverNoticeText
@@ -505,6 +504,8 @@ internal fun VkPoolSheet(profileArg: String, close: () -> Unit) {
     // so that «пулом не пользуется» is not said of a pool not yet read
     val read by remember(store) { store.vkPoolState.map { PoolRead(it) } }.collectAsStateWithLifecycle(initialValue = null)
     val storedToken by store.vkAccessToken.collectAsStateWithLifecycle(initialValue = "")
+    val storedAccounts by store.vkAccounts.collectAsStateWithLifecycle(initialValue = emptyList())
+    val accountsHeld = storedAccounts.isNotEmpty()
     val resultsJson by store.vkHashCheckResults.collectAsStateWithLifecycle(initialValue = "{}")
     val results = remember(resultsJson) { VkHashValidationCodec.decode(resultsJson) }
     // above the screens: calls being made are shown as being made after the screen was made again too
@@ -516,7 +517,8 @@ internal fun VkPoolSheet(profileArg: String, close: () -> Unit) {
     fun refresh(oneMore: Boolean) {
         val pool = state?.pool.orEmpty()
         when {
-            token.isBlank() -> messages.show(context.getString(R.string.vk_pool_no_token))
+            // no account to make a call with: the phone holds none, or holds some and none is selected
+            token.isBlank() -> messages.show(context.getString(if (accountsHeld) R.string.vk_pool_choose_account else R.string.vk_pool_no_token))
             oneMore && pool.size >= PanelApi.MAX_DEFAULT_HASHES ->
                 messages.show(context.getString(R.string.vk_pool_full, PanelApi.MAX_DEFAULT_HASHES))
             else -> {
@@ -528,8 +530,8 @@ internal fun VkPoolSheet(profileArg: String, close: () -> Unit) {
                     // with «переданы серверу»
                     val said = when {
                         done == null -> null
-                        done.refusal == VkRefusal.TokenDead -> context.getString(R.string.vk_pool_token_refused)
-                        // an account VK asks to confirm, or a blocked page: what VK said and what to do, as a stop says it
+                        // a token VK calls dead — its account is kept, marked and unselected by now — an account VK
+                        // asks to confirm, a blocked page: what VK said and what to do, as a stop says it
                         done.refusal != null -> done.refusal.cause
                         oneMore && done.made == 0 -> context.getString(R.string.vk_pool_none_made)
                         done.handOver != null -> handOverNoticeText(done.handOver.second)
