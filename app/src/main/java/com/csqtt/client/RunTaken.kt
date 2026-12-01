@@ -122,9 +122,9 @@ internal object RunPending {
      * them and nothing reads them); the hashes the server sent and what a check found of a hash (the app's and the
      * server's own writes).
      *
-     * The VK account ([nowAccount]: the profile's token now) waits only when the run makes its calls with an account
-     * of the user's and another one is stored: a blank one is a token VK refused and the app erased, the same one is
-     * what the run already has — also after it moved to it by itself (RunKeeps).
+     * The VK account ([nowAccount]: the token of the phone's selected one now) waits only when the run makes its calls
+     * with an account of the user's and another one is selected: a blank one is none selected — VK refused the one
+     * that was — and the same one is what the run already has, also after it moved to it by itself (RunKeeps).
      */
     fun of(taken: RunTaken, now: RunRead, nowAccount: String): Set<RunKey> {
         val was = taken.read

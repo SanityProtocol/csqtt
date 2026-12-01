@@ -18,8 +18,9 @@ import org.json.JSONObject
  *
  * Secrets: a keystore ciphertext is never written (another phone cannot read it). The connection password is part of the
  * profile (every link carries it) and always goes in, decrypted. The servers' secrets (SSH password, key, passphrase,
- * certificate, the panel's and the tunnel's server passwords) go in decrypted only with [encode]'s `serverSecrets`. The VK
- * access token and its user id never do: a VK account credential that a sign-in renews (#6's rule).
+ * certificate, the panel's and the tunnel's server passwords) go in decrypted only with [encode]'s `serverSecrets`. The
+ * phone's VK accounts and which of them is selected never do: an account credential that a sign-in renews (#6's rule),
+ * kept outside the profiles (SettingsStore.notBackedUpGlobalKeys) — a restore leaves this phone's as they are.
  */
 internal object StoreBackup {
     const val FORMAT = "csqtt-backup"
@@ -28,8 +29,6 @@ internal object StoreBackup {
     private const val ENCRYPTED = "_encrypted"
     private const val CONNECTION_PASSWORD = "connection_password"
     private const val CONNECTION_PASSWORD_LOCAL = "connection_password_local"
-    private const val VK_TOKEN = "vk_access_token"
-    private const val VK_TOKEN_USER = "vk_access_token_user_id"
     private val indices = CsqttConstants.Profiles.MIN_INDEX..CsqttConstants.Profiles.MAX_INDEX
 
     private val declarations get() = SettingsStore.perProfileDeclarations
@@ -39,10 +38,9 @@ internal object StoreBackup {
         declarations.keys.filter { it.endsWith(ENCRYPTED) }.mapTo(HashSet()) { it.removeSuffix(ENCRYPTED) }
     }
 
-    /** Keys the generic copy skips: ciphertexts, their plain twins and the token's user id (each handled by name). */
+    /** Keys the generic copy skips: ciphertexts and their plain twins (each handled by name). */
     private val notCopied: Set<String> by lazy {
-        declarations.keys.filterTo(HashSet()) { it.endsWith(ENCRYPTED) || it in secretNames } +
-            setOf(CONNECTION_PASSWORD_LOCAL, VK_TOKEN_USER)
+        declarations.keys.filterTo(HashSet()) { it.endsWith(ENCRYPTED) || it in secretNames } + CONNECTION_PASSWORD_LOCAL
     }
 
     fun isBackup(json: String): Boolean =
@@ -68,7 +66,6 @@ internal object StoreBackup {
                     CONNECTION_PASSWORD -> resolveTunnelPasswordStorage(
                         value(CONNECTION_PASSWORD_LOCAL, index) as? String, plain, encrypted, decrypt,
                     ).value.takeIf { it.isNotBlank() }?.let { entry.put(CONNECTION_PASSWORD_LOCAL, it) }
-                    VK_TOKEN -> Unit
                     else -> if (serverSecrets) {
                         resolveStoredSecret(encrypted, plain, decrypt).value.takeIf { it.isNotBlank() }?.let { entry.put(name, it) }
                     }
@@ -134,9 +131,7 @@ internal object StoreBackup {
                     ) {
                         prefs[key(name)] = raw
                     }
-                    name in secretNames -> if (name != CONNECTION_PASSWORD && name != VK_TOKEN &&
-                        declarations[name]?.group == group && raw is String
-                    ) {
+                    name in secretNames -> if (name != CONNECTION_PASSWORD && declarations[name]?.group == group && raw is String) {
                         prefs.putSecretValue(key(name + ENCRYPTED), key(name), raw, encrypt, decrypt)
                     }
                     name in notCopied -> Unit

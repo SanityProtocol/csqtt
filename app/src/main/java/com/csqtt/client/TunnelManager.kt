@@ -2129,10 +2129,11 @@ object TunnelManager {
                             refused = held?.refusal, wanted = lifecycleWantsRestart, fatal = identity.fatal.cause != null,
                             runAccount = runParams?.vkAccessToken.orEmpty(), stored = storedAccount,
                         )
-                        // the core's own word about the account, once, where this exit decides; and a token VK calls
-                        // dead goes from where it is still held, as after the app's own calls (card p3-vk-refusal-codes)
+                        // the core's own word about the account, once, where this exit decides; and the account of a
+                        // token VK calls dead is marked and unselected, as after the app's own calls (card
+                        // p3-vk-phone-account)
                         if (held != null && accountExit !is AccountExit.None) updateLog("vk_account_refused", held.word, 99, true)
-                        accountExit.erase?.let { dropRefusedRunAccount(restartContext, it) }
+                        accountExit.dead?.let { refuseRunAccount(restartContext, it) }
                         if (accountExit is AccountExit.Stop && identity.fatal.record(withoutLogStickers(accountExit.cause))) {
                             recordRunFailure(accountExit.cause)
                             updateLog("circuit_breaker", "[СТОП] ${accountExit.cause}", -1, true)
@@ -2299,7 +2300,7 @@ object TunnelManager {
     }
 
     /**
-     * The account the run's profile holds by now, for the exit of a core whose account VK refused; none when it cannot
+     * The account the phone has selected by now, for the exit of a core whose account VK refused; none when it cannot
      * be read — also by an exit that is being cancelled, which finishes with what it has, as it does below for the new
      * session.
      */
@@ -2309,13 +2310,13 @@ object TunnelManager {
     }
 
     /**
-     * «В обход API»: the run's own [token], which VK called dead at the core's start, goes from the run's profile if that
-     * still holds it, and from the list of accounts — the erase «Через API» makes after its own calls
-     * (SettingsStore.dropRefusedVkToken). A store that cannot be written leaves it for the next start to find.
+     * «В обход API»: the run's own [token], which VK called dead at the core's start — its account stays in the list of
+     * accounts, marked, and is no longer the selected one if it still was: what «Через API» does after its own calls
+     * (SettingsStore.refuseVkToken). A store that cannot be written leaves it for the next start to find.
      */
-    private suspend fun dropRefusedRunAccount(context: Context?, token: String) {
+    private suspend fun refuseRunAccount(context: Context?, token: String) {
         val store = activeSettingsStore ?: context?.let { SettingsStore(it, ProfileScope.Run) } ?: return
-        runCatching { store.dropRefusedVkToken(token) }
+        runCatching { store.refuseVkToken(token) }
     }
 
     private suspend fun TunnelParams.withNewSession(context: Context): TunnelParams {

@@ -170,6 +170,7 @@ internal fun HomeOne(view: HomeView) {
                                 is HomeNotice.Stopped -> {
                                     NoteLine(notice.cause, colors.danger)
                                     if (notice.vkSignIn) TextBtn(stringResource(R.string.home_stopped_vk), view.actions.vkSignIn)
+                                    if (notice.vkChoose) TextBtn(stringResource(R.string.home_stopped_choose), view.actions.vkChoose)
                                     // the cause asks for a setting, so it carries the way there
                                     if (notice.appSettings) TextBtn(stringResource(R.string.home_app_settings), view.actions.appSettings)
                                 }

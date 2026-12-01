@@ -75,6 +75,7 @@ import com.csqtt.client.VkRefusal
 import com.csqtt.client.VkTokenParse
 import com.csqtt.client.handOverNoticeLine
 import com.csqtt.client.handOverNoticeText
+import com.csqtt.client.noticeTime
 import com.csqtt.client.ui.components.Btn
 import com.csqtt.client.ui.components.BtnKind
 import com.csqtt.client.ui.components.Card
@@ -120,48 +121,20 @@ private fun RowMark(content: @Composable () -> Unit) {
 }
 
 /**
- * «Аккаунты VK» (the canvas, F-VkAccounts; M-79, D30): the accounts signed in on this phone, the one this profile is
- * on, and the ways to another — a sign-in, or a permanent token pasted by hand. What is done here is done at once:
- * «Готово» only closes. With the tunnel on for this profile the run keeps the account it started with (RunKeeps), so
- * another one taken here is for the next connection: the sheet says which account the tunnel is on now, under the
- * list, and the bar on its foot offers the reconnect (card p3-apply-bar). A deletion waits for the stop of a tunnel on
- * any profile ([vkDeleteWaits]), and takes the account from every profile that holds it: «удалён с этого телефона»
- * (card p3-vk-refusal-codes).
+ * The field a token is pasted into, in «Аккаунты VK» and in «Токен VK» ([label] is each sheet's own): a permanent
+ * token, or the address the sign-in ends on (M-82, D30). A token that reads is stored at once — its account is in the
+ * phone's list and is the selected one from there — and [taken] is told.
  */
 @Composable
-internal fun VkAccountsSheet(profileArg: String, close: () -> Unit) {
-    val profile = profileArg.toIntOrNull()
-    if (profile == null) {
-        LaunchedEffect(Unit) { close() }
-        return
-    }
+private fun TokenField(profile: Int, store: SettingsStore, label: String, taken: () -> Unit = {}) {
     val colors = Csq.colors
-    val nav = LocalNav.current
     val messages = LocalOwners.current.messages
     val context = LocalContext.current.applicationContext
-    val store = rememberProfileStore(profile)
-    // null until the store has answered: «ещё не входили» is not said of accounts not yet read (§4.2 rule 3)
-    val storedAccounts by store.vkAccounts.collectAsStateWithLifecycle(initialValue = null)
-    val storedToken by store.vkAccessToken.collectAsStateWithLifecycle(initialValue = null)
-    val storedUserId by store.vkAccessTokenUserId.collectAsStateWithLifecycle(initialValue = "")
-    val userId = storedUserId
-    // the account the run is on, while it is not the one this profile holds: null when nothing of it waits
-    val runAccount = LocalRun.current?.takeIf { it.waits(profile, RunKey.ACCOUNT) }?.uses
     val key = tokenDraftKey(profile)
     val typed = SecretDrafts[key]
     var tokenError by rememberSaveable { mutableStateOf<String?>(null) }
-    // the account asked to be deleted, until the question is answered: its id, or "" for a token that has none
-    var deleting by rememberSaveable { mutableStateOf<String?>(null) }
     val badToken = stringResource(R.string.vk_token_bad)
     val expiringToken = stringResource(R.string.vk_token_expiring)
-    // a token being typed is dropped when the sheet is left, not when the screen is made again under it
-    val leave = {
-        SecretDrafts.clear(key)
-        close()
-    }
-
-    /** Whether an account may be deleted now; says why not. */
-    fun mayDelete(): Boolean = !vkDeleteWaits().also { waits -> if (waits) messages.show(context.getString(R.string.vk_delete_running)) }
 
     fun useToken(text: String) {
         val parsed = VkTokenParse.parse(text)
@@ -176,98 +149,178 @@ internal fun VkAccountsSheet(profileArg: String, close: () -> Unit) {
                     store.saveVkAccessToken(parsed.token, parsed.userId, 0L)
                     messages.show(context.getString(R.string.vk_token_saved))
                 }
+                taken()
             }
         }
     }
+
+    Field(
+        label, typed,
+        {
+            SecretDrafts[key] = it.trim()
+            tokenError = null
+        },
+        placeholder = stringResource(R.string.vk_token_placeholder), mono = true, error = tokenError,
+        hint = stringResource(R.string.vk_token_hint).takeIf { tokenError == null },
+        trailing = {
+            // a paste is the whole token at once: taken there and then
+            IconBtn(Icons.clipboard, stringResource(R.string.action_paste), { useToken(copiedText(context)) }, small = true, tint = colors.muted)
+        },
+    )
+    if (typed.isNotEmpty()) Btn(stringResource(R.string.vk_token_use), { useToken(typed) }, kind = BtnKind.Tonal, modifier = Modifier.fillMaxWidth())
+}
+
+/** A sheet's last line: «Готово», which only closes — what is done in the sheet is done at once. */
+@Composable
+private fun DoneRow(leave: () -> Unit) {
+    Hairline()
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+        Btn(stringResource(R.string.action_done), leave, kind = BtnKind.Primary, modifier = Modifier.widthIn(min = 140.dp))
+    }
+}
+
+/**
+ * «Токен VK» (the canvas, F-VkToken; card p3-vk-phone-account, the operator, 2026-12-01: «If I click on token - only
+ * display token»): what «Токен» beside «Войти в VK» opens — the token's field alone. The phone holds no account
+ * there, so there is no list; the sign-in is the button behind the sheet. A token taken closes it: the form then shows
+ * the account's row.
+ */
+@Composable
+internal fun VkTokenSheet(profileArg: String, close: () -> Unit) {
+    val profile = profileArg.toIntOrNull()
+    if (profile == null) {
+        LaunchedEffect(Unit) { close() }
+        return
+    }
+    val store = rememberProfileStore(profile)
+    // a token being typed is dropped when the sheet is left, not when the screen is made again under it
+    val leave = {
+        SecretDrafts.clear(tokenDraftKey(profile))
+        close()
+    }
+    Sheet(
+        onDismiss = leave, title = stringResource(R.string.vk_token_title), subtitle = stringResource(R.string.vk_accounts_sub),
+        messages = LocalOwners.current.messages,
+    ) {
+        TokenField(profile, store, stringResource(R.string.vk_token_field_alone), taken = leave)
+        DoneRow(leave)
+    }
+}
+
+/**
+ * «Аккаунты VK» (the canvas, F-VkAccounts, F-VkAccountsRefused; M-79, D30): the VK accounts of this phone, the one
+ * selected — for every connection (card p3-vk-phone-account) — and the ways to another: a sign-in, or a permanent token
+ * pasted by hand. What is done here is done at once: «Готово» only closes. An account VK refused stays in the list, its
+ * line in red with when; none is selected after it until the user picks one, and it may be picked again. With the
+ * tunnel on — for whichever profile: the account is every connection's — the run keeps the account it started with
+ * (RunKeeps), so another one taken here is for the next connection: the sheet says which account the tunnel is on now, under the list, and the bar on its foot
+ * offers the reconnect (card p3-apply-bar). A deletion waits for the stop of a tunnel on any profile
+ * ([vkDeleteWaits]) and takes the account from the phone (card p3-vk-refusal-codes); the last one deleted, the sheet
+ * has nothing left to show and closes — the form behind it offers the sign-in and the token.
+ */
+@Composable
+internal fun VkAccountsSheet(profileArg: String, close: () -> Unit) {
+    val profile = profileArg.toIntOrNull()
+    if (profile == null) {
+        LaunchedEffect(Unit) { close() }
+        return
+    }
+    val colors = Csq.colors
+    val nav = LocalNav.current
+    val messages = LocalOwners.current.messages
+    val context = LocalContext.current.applicationContext
+    val store = rememberProfileStore(profile)
+    // null until the store has answered: «нет аккаунтов» is not said of accounts not yet read (§4.2 rule 3)
+    val storedAccounts by store.vkAccounts.collectAsStateWithLifecycle(initialValue = null)
+    val storedSelected by store.vkSelectedAccount.collectAsStateWithLifecycle(initialValue = null)
+    // the account the run is on, while it is not the selected one: null when nothing of it waits. The account is the
+    // phone's, so a tunnel on any profile is the one it waits for
+    val runAccount = LocalRun.current?.takeIf { RunKey.ACCOUNT in it.keys }?.uses
+    // the account asked to be deleted, until the question is answered: its key in the list
+    var deleting by rememberSaveable { mutableStateOf<String?>(null) }
+    // a token being typed is dropped when the sheet is left, not when the screen is made again under it
+    val leave = {
+        SecretDrafts.clear(tokenDraftKey(profile))
+        close()
+    }
+
+    /** Whether an account may be deleted now; says why not. */
+    fun mayDelete(): Boolean = !vkDeleteWaits().also { waits -> if (waits) messages.show(context.getString(R.string.vk_delete_running)) }
 
     // The sheet is made at once and its content when the store has answered: a sheet made later than the sign-in opened
     // over it would lie over that sign-in once the screen is made again (windows stack in the order they are made).
     // The two answers are read here and handed in
     val accountsNow = storedAccounts
-    val tokenNow = storedToken
+    val selectedNow = storedSelected
     Sheet(
         onDismiss = leave, title = stringResource(R.string.vk_accounts_title), subtitle = stringResource(R.string.vk_accounts_sub),
         messages = messages,
     ) {
         val accounts = accountsNow ?: return@Sheet
-        val token = tokenNow ?: return@Sheet
-        // a token pasted by hand may name no account: the profile is on it all the same
-        val unlisted = token.isNotBlank() && userId !in accounts
-        if (accounts.isEmpty() && !unlisted) {
+        val selectedKey = selectedNow ?: return@Sheet
+        if (accounts.isEmpty()) {
             Text(stringResource(R.string.vk_accounts_none), style = Type.fact, color = colors.muted)
         } else {
             Card(flush = true) {
-                if (unlisted) {
-                    val name = stringResource(R.string.vk_account_pasted_title)
+                accounts.forEachIndexed { index, account ->
+                    val name = stringResource(R.string.vk_account_n, index + 1)
                     // The chosen account is the tinted row, with no mark before it and no word after it (the operator,
                     // 2026-11-28: «just row selection with no first part», and of «выбран»: «only one account is
-                    // allowed to be selected, so if the row is selected - why do we need that word»). The rows under
-                    // this one say «selected» to TalkBack as the choices they are (Cell). This row is no choice to
-                    // tap, so it says it itself — as one item with its name: a state on a row that does not gather
-                    // its texts is on nothing TalkBack stops at. Its «Удалить» stays an item of its own
+                    // allowed to be selected, so if the row is selected - why do we need that word»). The rows say
+                    // «selected» to TalkBack as the choices they are (Cell)
+                    val selected = account.key == selectedKey
                     Cell(
-                        // a token pasted by hand names no account; one whose account was since taken off the list
-                        // (from another profile's sheet) still names its id
                         title = name,
-                        modifier = Modifier.semantics(mergeDescendants = true) { selected = true },
-                        sub = if (userId.isEmpty()) stringResource(R.string.vk_account_pasted) else stringResource(R.string.vk_account_unlisted, userId),
-                        selected = true,
-                        trailing = {
-                            IconBtn(Icons.trash, stringResource(R.string.vk_account_delete, name), { if (mayDelete()) deleting = "" }, small = true, tint = colors.muted)
+                        // an account VK refused says so in place of its token's kind, with when (the row turns red);
+                        // a token pasted with no address around it names no id
+                        sub = when {
+                            account.refusedAt > 0L && account.userId.isEmpty() ->
+                                stringResource(R.string.vk_account_refused, noticeTime(account.refusedAt))
+                            account.refusedAt > 0L -> stringResource(R.string.vk_account_refused_id, account.userId, noticeTime(account.refusedAt))
+                            account.userId.isEmpty() -> stringResource(R.string.vk_account_pasted)
+                            else -> stringResource(R.string.vk_account_id, account.userId)
                         },
-                    )
-                }
-                accounts.forEachIndexed { index, id ->
-                    val name = stringResource(R.string.vk_account_n, index + 1)
-                    val selected = token.isNotBlank() && id == userId
-                    Cell(
-                        title = name, sub = stringResource(R.string.vk_account_id, id), selected = selected, divided = index > 0 || unlisted,
+                        subColor = colors.danger.takeIf { account.refusedAt > 0L },
+                        selected = selected, divided = index > 0,
                         onClick = {
                             if (!selected) {
                                 TunnelManager.scope.launch(Dispatchers.Main) {
-                                    if (!store.selectVkAccount(id)) messages.show(context.getString(R.string.vk_account_unreadable))
+                                    if (!store.selectVkAccount(account.key)) messages.show(context.getString(R.string.vk_account_unreadable))
                                 }
                             }
                         },
                         trailing = {
-                            IconBtn(Icons.trash, stringResource(R.string.vk_account_delete, name), { if (mayDelete()) deleting = id }, small = true, tint = colors.muted)
+                            IconBtn(
+                                Icons.trash, stringResource(R.string.vk_account_delete, name), { if (mayDelete()) deleting = account.key },
+                                small = true, tint = colors.muted,
+                            )
                         },
                     )
                 }
             }
         }
-        // the tunnel keeps the account it started with: which one that is, while this profile holds another
+        // the tunnel keeps the account it started with: which one that is, while another is selected
         runAccount?.let { used ->
-            val listed = accounts.indexOf(used.accountId)
-            NowLine(if (listed >= 0) stringResource(R.string.now_account_n, listed + 1, used.accountId) else runAccountName(used))
+            val listed = accounts.indexOfFirst { it.key == used.accountId }
+            NowLine(
+                when {
+                    listed < 0 -> runAccountName(used)
+                    accounts[listed].userId.isEmpty() -> stringResource(R.string.vk_account_n, listed + 1)
+                    else -> stringResource(R.string.now_account_n, listed + 1, accounts[listed].userId)
+                },
+            )
         }
         Btn(
-            stringResource(if (accounts.isEmpty() && !unlisted) R.string.vk_sign_in_first else R.string.vk_sign_in_other),
+            stringResource(if (accounts.isEmpty()) R.string.vk_sign_in_first else R.string.vk_sign_in_other),
             { openVkSignIn(nav, profile) },
             modifier = Modifier.fillMaxWidth(), icon = Icons.user,
-            kind = if (token.isBlank()) BtnKind.Primary else BtnKind.Plain,
+            kind = if (selectedKey.isEmpty()) BtnKind.Primary else BtnKind.Plain,
         )
-        Field(
-            stringResource(R.string.vk_token_field), typed,
-            {
-                SecretDrafts[key] = it.trim()
-                tokenError = null
-            },
-            placeholder = stringResource(R.string.vk_token_placeholder), mono = true, error = tokenError,
-            hint = stringResource(R.string.vk_token_hint).takeIf { tokenError == null },
-            trailing = {
-                // a paste is the whole token at once: taken there and then
-                IconBtn(Icons.clipboard, stringResource(R.string.action_paste), { useToken(copiedText(context)) }, small = true, tint = colors.muted)
-            },
-        )
-        if (typed.isNotEmpty()) Btn(stringResource(R.string.vk_token_use), { useToken(typed) }, kind = BtnKind.Tonal, modifier = Modifier.fillMaxWidth())
-        Hairline()
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-            Btn(stringResource(R.string.action_done), leave, kind = BtnKind.Primary, modifier = Modifier.widthIn(min = 140.dp))
-        }
+        TokenField(profile, store, stringResource(R.string.vk_token_field))
+        DoneRow(leave)
     }
 
-    deleting?.let { id ->
+    deleting?.let { key ->
         DialogFrame(
             title = stringResource(R.string.vk_delete_title), onDismiss = { deleting = null },
             actions = {
@@ -278,17 +331,21 @@ internal fun VkAccountsSheet(profileArg: String, close: () -> Unit) {
                         deleting = null
                         // asked again: the tunnel may have been started while the question was open
                         if (mayDelete()) {
-                            // the profile's own account goes with its VK session in the app, so that the next sign-in
-                            // does not quietly bring the same account back
-                            if (id.isEmpty() || id == userId) VkAuthWebViewManager.clearVkSessionCookies()
+                            // the selected account goes with its VK session in the app, so that the next sign-in does
+                            // not quietly bring the same account back
+                            if (key == storedSelected) VkAuthWebViewManager.clearVkSessionCookies()
+                            // the last account of the list: the sheet has nothing left to show, and the form behind it
+                            // offers the sign-in and the token
+                            val last = storedAccounts?.singleOrNull()?.key == key
                             TunnelManager.scope.launch(Dispatchers.Main) {
-                                val removed = if (id.isEmpty()) store.clearVkAccessToken() else store.removeVkAccount(id)
-                                // «Вернуть» (the operator, 2026-11-29): the account comes back to the list and to every
-                                // profile that held it. The app's own VK session is not brought back: the token is what a
+                                val removed = store.removeVkAccount(key)
+                                // «Вернуть» (the operator, 2026-11-29): the account comes back to the list, selected
+                                // again when it was. The app's own VK session is not brought back: the token is what a
                                 // tunnel uses
                                 messages.show(context.getString(R.string.vk_account_removed), context.getString(R.string.action_restore)) {
                                     restoreRemoved(context, store, messages, removed)
                                 }
+                                if (last) leave()
                             }
                         }
                     },
@@ -302,9 +359,9 @@ internal fun VkAccountsSheet(profileArg: String, close: () -> Unit) {
 }
 
 /**
- * What a sign-in that is through stores for its profile ([store]): the account's token, and — asked for where no way of
- * the profile had calls to connect with ([thenApi]: a link's note) — «Через API», so that the account just signed in
- * to makes the calls. Never «В обход API»: that way is asked about before it is taken.
+ * What a sign-in that is through stores: the account's token, for the phone — its account is the selected one of every
+ * connection — and, asked for where no way of [store]'s profile had calls to connect with ([thenApi]: a link's note),
+ * «Через API» for that profile, so that the account just signed in to makes the calls. Never «В обход API»: that way is asked about before it is taken.
  */
 internal suspend fun storeSignIn(store: SettingsStore, payload: VkAuthPayload, thenApi: Boolean) {
     store.saveVkAccessToken(payload.token, payload.userId, payload.expiresIn)
@@ -314,9 +371,9 @@ internal suspend fun storeSignIn(store: SettingsStore, payload: VkAuthPayload, t
 /**
  * The sign-in to VK (the canvas, F-VkSignIn), in a window of its own: VK's page needs the height and the keyboard. It
  * is a route of the shell, so it is still there after the screen was made again (U4); the page then starts over, with
- * VK's own session kept in its cookies. The token it ends on is stored for the profile it was opened for — and, opened
- * from a link's note that says no way has calls to connect with (the argument's second part, Routes.THEN_API), that
- * profile is then put on «Через API»: the account just signed in to makes its calls.
+ * VK's own session kept in its cookies. The token it ends on is stored for the phone — and, opened from a link's note
+ * that says no way has calls to connect with (the argument's second part, Routes.THEN_API), the profile it was opened
+ * for is then put on «Через API»: the account just signed in to makes its calls.
  */
 @Composable
 internal fun VkSignInDialog(profileArg: String, close: () -> Unit) {

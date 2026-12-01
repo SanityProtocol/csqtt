@@ -33,9 +33,10 @@ import org.junit.runner.RunWith
  * the account the tunnel is on now (card p3-apply-bar; the operator, 2026-11-28: «The same bar on the sheet») — not a
  * message that goes after four seconds, and not a line that stood there before anything was touched. A deletion asks
  * for the tunnel to be stopped, on whichever profile it is: the accounts are the phone's, and the run would go on using
- * an account the phone no longer has. Not while it stops. And a deletion takes the account from the phone: from every
- * profile that is on it, not from the open one alone (card p3-vk-refusal-codes; the operator, 2026-11-28: «Every
- * profile»).
+ * an account the phone no longer has. Not while it stops. And a deletion takes the account from the phone (card
+ * p3-vk-refusal-codes; the operator, 2026-11-28). The selected account is the phone's, one for every connection (card
+ * p3-vk-phone-account; the operator, 2026-12-01): a pick made from one profile's sheet is every profile's, and waits for
+ * a tunnel on whichever profile.
  */
 @RunWith(AndroidJUnit4::class)
 class VkAccountWhileConnectedTest {
@@ -85,6 +86,7 @@ class VkAccountWhileConnectedTest {
         TunnelManager.stopping.value = false
         slot.removeVkAccount(FIRST)
         slot.removeVkAccount(SECOND)
+        slot.removeVkAccount(VkAccounts.tokenKey(token('c')))
         store.pickConnection(0)
         store.deleteProfile(SLOT)
         store.deleteProfile(OTHER)
@@ -100,7 +102,7 @@ class VkAccountWhileConnectedTest {
 
     private fun account(): String = runBlocking { slot.vkAccessTokenUserId.first() }
     private fun stored(): String = runBlocking { slot.vkAccessToken.first() }
-    private fun accounts(): List<String> = runBlocking { slot.vkAccounts.first() }.filter { it == FIRST || it == SECOND }.sorted()
+    private fun accounts(): List<String> = runBlocking { slot.vkAccounts.first() }.map { it.key }.filter { it == FIRST || it == SECOND }.sorted()
 
     /** An account's row in the list, by its own line: «Сейчас: … id …» names an account too, and is no row. */
     private fun row(id: String) = compose.onNodeWithText("id $id · постоянный токен", substring = true)
@@ -157,10 +159,11 @@ class VkAccountWhileConnectedTest {
             assertFalse(shown(NEXT))
             assertEquals(2, bars())
             assertTrue(shown(NOW_SECOND))
-            // a pasted token names no account of the list: its row is the chosen one, and is read as one item that
-            // says so (the row is no choice to tap, so it has to say it itself)
-            compose.waitUntil(5_000) { saidSelected("Аккаунт этого профиля") }
+            // a token pasted with no address around it names no id: it is an account of the list all the same, the
+            // chosen one, and the two signed in to stay beside it
+            compose.waitUntil(5_000) { saidSelected("токен вставлен вручную") }
             assertFalse(saidSelected("id $FIRST"))
+            assertEquals(listOf(FIRST, SECOND), accounts())
 
             // a new sign-in is opened with the tunnel on: the run keeps the account it started with, whatever is signed
             // in to meanwhile
@@ -175,17 +178,16 @@ class VkAccountWhileConnectedTest {
             compose.waitUntil(5_000) { account() == SECOND }
             compose.waitUntil(5_000) { bars() == 0 && !shown("Сейчас", substring = true) }
 
-            // the tunnel on for another profile: an account taken here is this profile's own next start, with nothing
-            // to say — but a deletion waits all the same: the accounts are the phone's, and that tunnel may be on the
-            // one to delete
+            // the tunnel on for ANOTHER profile, on the second account: the account is the phone's, so the one taken
+            // here waits for that tunnel too — the line and the bar say so on this profile's sheet. And a deletion
+            // waits: that tunnel may be on the one to delete
             ShellTestKit.tunnelOff()
-            ShellTestKit.tunnelOn(0)
+            runBlocking { other.saveVkAccess(VkAccess.Api) }
+            ShellTestKit.tunnelOn(OTHER, account = token('b'))
             row(FIRST).performScrollTo().performClick()
             compose.waitUntil(5_000) { account() == FIRST }
-            compose.waitForIdle()
-            Thread.sleep(300)
-            assertEquals(0, bars())
-            assertFalse(shown("Сейчас", substring = true))
+            assertEquals("one account for every connection", token('a'), runBlocking { other.vkAccessToken.first() })
+            compose.waitUntil(5_000) { shown(NOW_SECOND) && bars() == 2 }
             compose.waitUntil(8_000) { !shown(STOP_TO_DELETE) }
             tapTheLastTrash()
             compose.waitUntil(5_000) { shown(STOP_TO_DELETE) }
@@ -227,11 +229,10 @@ class VkAccountWhileConnectedTest {
             assertEquals(0, bars())
             assertEquals(token('b'), stored())
 
-            // «Удалить» takes the account from the phone, as its message says: from the list, from this profile, and
-            // from another profile that is on the same account. The other account, and the profile on it, stay
-            runBlocking { assertTrue(other.selectVkAccount(SECOND)) }
+            // «Удалить» takes the account from the phone, as its message says: from the list, and — it was the selected
+            // one — from every connection: none is selected after it, and the app picks no other by itself
             assertEquals(token('b'), runBlocking { other.vkAccessToken.first() })
-            val second = runBlocking { slot.vkAccounts.first() }.indexOf(SECOND) + 1
+            val second = runBlocking { slot.vkAccounts.first() }.indexOfFirst { it.key == SECOND } + 1
             compose.onNode(hasContentDescription("Удалить: Аккаунт $second")).performScrollTo().performClick()
             compose.waitUntil(5_000) { shown(DELETE_QUESTION) }
             compose.onNodeWithText("Удалить").performClick()
@@ -239,28 +240,25 @@ class VkAccountWhileConnectedTest {
             compose.waitUntil(5_000) { accounts() == listOf(FIRST) }
             assertEquals("", stored())
             assertEquals("", account())
-            assertEquals("another profile on the deleted account", "", runBlocking { other.vkAccessToken.first() })
+            assertEquals("every connection", "", runBlocking { other.vkAccessToken.first() })
             assertEquals("", runBlocking { other.vkAccessTokenUserId.first() })
             // a pick of the account that is left works as before
             row(FIRST).performScrollTo().performClick()
             compose.waitUntil(5_000) { stored() == token('a') }
 
-            // the row of a token with no listed account goes the same way: from this profile and from another one that
-            // had the same token pasted — the sheet's other «Удалить». The listed account is not touched
-            runBlocking {
-                slot.saveVkAccessToken(token('c'), "")
-                other.saveVkAccessToken(token('c'), "")
-            }
-            compose.waitUntil(5_000) { saidSelected("Аккаунт этого профиля") }
+            // the account of the token pasted with no id is deleted as any other of the list: by its own row's
+            // «Удалить». The account signed in to is not touched, and stays the selected one
+            val pasted = runBlocking { slot.vkAccounts.first() }.indexOfFirst { it.key == VkAccounts.tokenKey(token('c')) } + 1
+            assertTrue("it stayed in the list through the picks of other accounts", pasted > 0)
             // the message has «Вернуть» since card p3-list-notes, and one with a button stays 8 s of the test's clock
             compose.waitUntil(20_000) { !shown(REMOVED) }
-            compose.onNode(hasContentDescription("Удалить: Аккаунт этого профиля")).performScrollTo().performClick()
+            compose.onNode(hasContentDescription("Удалить: Аккаунт $pasted")).performScrollTo().performClick()
             compose.waitUntil(5_000) { shown(DELETE_QUESTION) }
             compose.onNodeWithText("Удалить").performClick()
             compose.waitUntil(5_000) { shown(REMOVED) }
-            compose.waitUntil(5_000) { stored() == "" }
-            assertEquals("another profile on the same pasted token", "", runBlocking { other.vkAccessToken.first() })
+            compose.waitUntil(5_000) { runBlocking { slot.vkAccounts.first() }.map { it.key } .none { it == VkAccounts.tokenKey(token('c')) } }
             assertEquals("the listed account is as it was", listOf(FIRST), accounts())
+            assertEquals(token('a'), stored())
         }
     }
 }

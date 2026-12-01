@@ -40,14 +40,14 @@ class ProfileListTest {
     fun `adding a profile takes the first free slot, clean, with the current role, and makes it active`() {
         val prefs = load(
             """{"strings": {"peer": "p", "vk_hashes_2": "${"H".repeat(20)}", "excluded_apps_2": "a.b",
-                            "vk_access_token_encrypted_2": "c"},
+                            "vk_hash_check_results_2": "{}"},
                 "ints": {"vps_ref_1": 1, "active_profile": 0},
                 "booleans": {"csqtt_link_mode_2": false}}""",
         )
         assertEquals(2, SettingsStore.addProfileKeys(prefs, linkMode = true))
         assertEquals(2, prefs[intPreferencesKey("active_profile")])
         assertEquals(true, prefs[booleanPreferencesKey("csqtt_link_mode_2")])
-        for (name in listOf("vk_hashes_2", "excluded_apps_2", "vk_access_token_encrypted_2")) {
+        for (name in listOf("vk_hashes_2", "excluded_apps_2", "vk_hash_check_results_2")) {
             assertNull(name, prefs[stringPreferencesKey(name)])
         }
 

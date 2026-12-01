@@ -7,24 +7,29 @@ package com.csqtt.client
  * failure that may pass (flood control, a busy server) and is asked again. The core's list is the same six codes
  * (rust-client/vk_js_calls.rs, `VkAccountUnusable`): VkRefusalTest reads it there.
  *
- * [erases]: the token can never work again, and goes from where it is still held. [cause]: what the run stops with
- * when it has no other account to go on with — what happened and what to do (StopCause).
+ * [dead]: the token can never work again. Its account stays on the phone, marked in «Аккаунты VK», and is no longer
+ * the selected one: the user picks another (card p3-vk-phone-account; the operator, 2026-12-01: «keep it, flag red …
+ * ask the user to select a different account»). [cause]: what the run stops with — what happened and what to do
+ * (StopCause).
  */
-internal enum class VkRefusal(val erases: Boolean, val cause: String) {
-    /** 4, 5, 27, 28: the token is dead, or is no user's. Only a new sign-in gives one that works. Also: no token at all. */
-    TokenDead(erases = true, cause = StopCause.VK_SIGN_IN_AGAIN),
+internal enum class VkRefusal(val dead: Boolean, val cause: String) {
+    /** 4, 5, 27, 28: the token is dead, or is no user's. Another account, or a new sign-in to this one, is the way on. */
+    TokenDead(dead = true, cause = StopCause.VK_ACCOUNT_REFUSED),
 
-    /** 17: VK asks the account's owner to confirm it. The account is theirs still: never erased. */
-    ConfirmNeeded(erases = false, cause = StopCause.VK_CONFIRM_ACCOUNT),
+    /** 17: VK asks the account's owner to confirm it. The account is theirs still, and stays the selected one. */
+    ConfirmNeeded(dead = false, cause = StopCause.VK_CONFIRM_ACCOUNT),
 
     /**
-     * 18: the page is deleted or blocked. Kept (the operator: «Keep it»): an erase cannot be undone, and a page its
-     * owner restores may answer to the same token; if VK then calls the token dead, that answer erases it.
+     * 18: the page is deleted or blocked. It stays the selected one (the operator, 2026-11-28: «Keep it»): a page its
+     * owner restores may answer to the same token; if VK then calls the token dead, that answer marks it.
      */
-    Blocked(erases = false, cause = StopCause.VK_ACCOUNT_BLOCKED);
+    Blocked(dead = false, cause = StopCause.VK_ACCOUNT_BLOCKED),
+
+    /** VK was not asked: no account is selected on this phone. Not one of VK's answers ([of] never gives it). */
+    NoAccount(dead = false, cause = StopCause.VK_SIGN_IN_AGAIN);
 
     /** The log's line of the refusal, for the user's own account. */
-    val logLine: String get() = if (this == TokenDead) "[ERR] Токен VK недействителен · войдите снова" else "[ERR] $cause"
+    val logLine: String get() = if (this == TokenDead) "[ERR] Токен VK недействителен · выберите другой аккаунт VK" else "[ERR] $cause"
 
     companion object {
         /** The core's ERROR event code is this and VK's number: `VK_ACCOUNT_18`. */

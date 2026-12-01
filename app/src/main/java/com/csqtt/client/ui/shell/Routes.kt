@@ -21,6 +21,7 @@ import com.csqtt.client.ui.tunnel.InfoDialog
 import com.csqtt.client.ui.tunnel.RiskDialog
 import com.csqtt.client.ui.tunnel.TurnSubnetsSheet
 import com.csqtt.client.ui.tunnel.VkAccountsSheet
+import com.csqtt.client.ui.tunnel.VkTokenSheet
 import com.csqtt.client.ui.tunnel.VkPoolSheet
 import com.csqtt.client.ui.tunnel.VkSignInDialog
 import java.util.UUID
@@ -47,6 +48,7 @@ internal object Routes {
     const val SUB_CERT = "sub-cert"
     const val HASHES = "hashes"
     const val VK_ACCOUNTS = "vk-accounts"
+    const val VK_TOKEN = "vk-token"
     const val VK_SIGN_IN = "vk-sign-in"
 
     /** The sign-in's second argument: once it is through, the profile is put on «Через API» (a link's note asks for it). */
@@ -86,6 +88,9 @@ internal object Routes {
     fun hashes(profile: Int) = Dest(HASHES, Layer.Sheet, profile.toString())
     fun vkAccounts(profile: Int) = Dest(VK_ACCOUNTS, Layer.Sheet, profile.toString())
 
+    /** «Токен VK»: the token's field alone, from «Токен» beside «Войти в VK» (card p3-vk-phone-account). */
+    fun vkToken(profile: Int) = Dest(VK_TOKEN, Layer.Sheet, profile.toString())
+
     /** The sign-in is a window of its own: VK's page needs the height and the keyboard. */
     fun vkSignIn(profile: Int, thenApi: Boolean = false) = Dest(VK_SIGN_IN, Layer.Dialog, if (thenApi) "$profile|$THEN_API" else profile.toString())
 
@@ -116,6 +121,7 @@ internal object Routes {
         SUB_CERT to { dest, close -> SubCertChangedDialog(dest.arg, close) },
         HASHES to { dest, close -> HashesSheet(dest.arg, close) },
         VK_ACCOUNTS to { dest, close -> VkAccountsSheet(dest.arg, close) },
+        VK_TOKEN to { dest, close -> VkTokenSheet(dest.arg, close) },
         VK_SIGN_IN to { dest, close -> VkSignInDialog(dest.arg, close) },
         VK_POOL to { dest, close -> VkPoolSheet(dest.arg, close) },
         TURN_SUBNETS to { dest, close -> TurnSubnetsSheet(dest.arg, close) },

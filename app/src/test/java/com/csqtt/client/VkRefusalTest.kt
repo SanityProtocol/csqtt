@@ -9,8 +9,9 @@ import java.io.File
 
 /**
  * Card p3-vk-refusal-codes (the operator, 2026-11-28): what VK says of an account means the same in «Через API», where
- * the app asks VK, and in «В обход API», where the core does. One table: a dead token is erased and asks for a sign-in; an
- * account to confirm (17) and a blocked page (18) are kept, and each says what to do.
+ * the app asks VK, and in «В обход API», where the core does. One table: a dead token's account is marked in the list and
+ * unselected (card p3-vk-phone-account), and the stop asks for another account; an account to confirm (17) and a
+ * blocked page (18) stay as they are, and each says what to do.
  */
 class VkRefusalTest {
     /** The six codes, as the table reads them. */
@@ -27,16 +28,19 @@ class VkRefusalTest {
     }
 
     @Test
-    fun `only a dead token is erased`() {
-        assertTrue(VkRefusal.TokenDead.erases)
+    fun `only a dead token unselects its account`() {
+        assertTrue(VkRefusal.TokenDead.dead)
         // the operator: on 17 never, on 18 «Keep it»
-        assertFalse(VkRefusal.ConfirmNeeded.erases)
-        assertFalse(VkRefusal.Blocked.erases)
+        assertFalse(VkRefusal.ConfirmNeeded.dead)
+        assertFalse(VkRefusal.Blocked.dead)
+        // no account to ask with is no answer of VK's: nothing to mark
+        assertFalse(VkRefusal.NoAccount.dead)
     }
 
     @Test
     fun `each says what to do, and a link's token is its owner's to renew`() {
-        assertEquals("Войдите в VK заново", VkRefusal.TokenDead.cause)
+        assertEquals("VK не принял аккаунт: выберите другой аккаунт VK", VkRefusal.TokenDead.cause)
+        assertEquals("Войдите в VK заново", VkRefusal.NoAccount.cause)
         assertEquals("VK требует подтвердить аккаунт: откройте VK и подтвердите вход", VkRefusal.ConfirmNeeded.cause)
         assertEquals("Аккаунт VK удалён или заблокирован: войдите в другой аккаунт", VkRefusal.Blocked.cause)
         for (refusal in VkRefusal.entries) {
@@ -52,14 +56,19 @@ class VkRefusalTest {
 
     @Test
     fun `the log's line names the instruction`() {
-        assertEquals("[ERR] Токен VK недействителен · войдите снова", VkRefusal.TokenDead.logLine)
+        assertEquals("[ERR] Токен VK недействителен · выберите другой аккаунт VK", VkRefusal.TokenDead.logLine)
+        assertEquals("[ERR] ${StopCause.VK_SIGN_IN_AGAIN}", VkRefusal.NoAccount.logLine)
         assertEquals("[ERR] ${StopCause.VK_CONFIRM_ACCOUNT}", VkRefusal.ConfirmNeeded.logLine)
         assertEquals("[ERR] ${StopCause.VK_ACCOUNT_BLOCKED}", VkRefusal.Blocked.logLine)
     }
 
     @Test
     fun `a sign-in is offered where it is the way out`() {
-        assertTrue(StopCause.signInHelps(VkRefusal.TokenDead.cause))
+        // a dead token: the account stays on the phone, and the list is where another is picked — not a sign-in
+        assertFalse(StopCause.signInHelps(VkRefusal.TokenDead.cause))
+        assertTrue(StopCause.accountChoiceHelps(VkRefusal.TokenDead.cause))
+        for (refusal in VkRefusal.entries - VkRefusal.TokenDead) assertFalse(refusal.name, StopCause.accountChoiceHelps(refusal.cause))
+        assertTrue("no account selected: a sign-in gives one", StopCause.signInHelps(VkRefusal.NoAccount.cause))
         assertTrue("a page that is gone: another account", StopCause.signInHelps(VkRefusal.Blocked.cause))
         assertFalse("to confirm is done at VK, not by a new sign-in", StopCause.signInHelps(VkRefusal.ConfirmNeeded.cause))
         for (cause in listOf(StopCause.LINK_TOKEN_EXPIRED, StopCause.VK_CALLS_NOT_CREATED, StopCause.NO_HASHES_LEFT, "")) {
@@ -86,9 +95,9 @@ class VkRefusalTest {
             assertEquals(refusal, emptyPoolRefusal(refusal, account))
             assertEquals(refusal, emptyPoolRefusal(refusal, ""))
         }
-        // nobody to ask: the same as a dead token
-        assertEquals(VkRefusal.TokenDead, emptyPoolRefusal(null, ""))
-        assertEquals(VkRefusal.TokenDead, emptyPoolRefusal(null, "  "))
+        // nobody to ask: no account is selected, and no account is called refused
+        assertEquals(VkRefusal.NoAccount, emptyPoolRefusal(null, ""))
+        assertEquals(VkRefusal.NoAccount, emptyPoolRefusal(null, "  "))
         // a failure that may pass (flood control, the network) with an account to ask again: no word of the account,
         // so the run waits and asks again instead of stopping with «Войдите в VK заново»
         assertNull(emptyPoolRefusal(null, account))

@@ -93,21 +93,29 @@ class ListNotesTest {
         assertEquals(6, SettingsStore.connectionOf(prefs))
     }
 
-    @Test fun `a deleted VK account comes back to the list and to every profile that held it`() {
+    @Test fun `a deleted VK account comes back to the list, selected again when it was`() {
         val prefs = mutablePreferencesOf()
         prefs[archive] = VkAccounts.put(VkAccounts.put("", "12345", enc("token-a"), 0L), "777", enc("token-b"), 0L)
-        SettingsStore.selectVkAccountKeys(prefs, 4, "777", ::enc, ::dec)
-        SettingsStore.selectVkAccountKeys(prefs, 5, "777", ::enc, ::dec)
-        SettingsStore.selectVkAccountKeys(prefs, 6, "12345", ::enc, ::dec)
+        SettingsStore.selectVkAccountKeys(prefs, "777", ::dec)
         val before = HashMap(prefs.asMap())
 
-        val removed = SettingsStore.removing(prefs, emptySet()) { SettingsStore.removeVkAccountKeys(it, "777", "", ::dec) }
+        val removed = SettingsStore.removing(prefs, emptySet()) { SettingsStore.removeVkAccountKeys(it, "777", ::dec) }
         assertEquals(listOf("12345"), VkAccounts.ids(prefs[archive]!!))
-        assertNull(prefs[stringPreferencesKey("vk_access_token_encrypted_4")])
+        assertNull(SettingsStore.selectedVkAccount(prefs))
 
         assertTrue(SettingsStore.restoreRemovedKeys(prefs, removed))
         assertEquals(before, prefs.asMap())
-        assertEquals(enc("token-b"), prefs[stringPreferencesKey("vk_access_token_encrypted_5")])
+        assertEquals("777", SettingsStore.selectedVkAccount(prefs))
+    }
+
+    @Test fun `an account picked since the deletion stays the phone's - the deleted one is not written back`() {
+        val prefs = mutablePreferencesOf()
+        prefs[archive] = VkAccounts.put(VkAccounts.put("", "12345", enc("token-a"), 0L), "777", enc("token-b"), 0L)
+        SettingsStore.selectVkAccountKeys(prefs, "777", ::dec)
+        val removed = SettingsStore.removing(prefs, emptySet()) { SettingsStore.removeVkAccountKeys(it, "777", ::dec) }
+        SettingsStore.selectVkAccountKeys(prefs, "12345", ::dec)
+        assertFalse(SettingsStore.restoreRemovedKeys(prefs, removed))
+        assertEquals("12345", SettingsStore.selectedVkAccount(prefs))
     }
 
     @Test fun `what a deletion left has changed since - nothing is written back`() {

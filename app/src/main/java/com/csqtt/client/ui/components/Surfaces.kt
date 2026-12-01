@@ -83,6 +83,8 @@ internal fun Cell(
     onClick: (() -> Unit)? = null,
     leading: (@Composable () -> Unit)? = null,
     trailing: (@Composable RowScope.() -> Unit)? = null,
+    /** The second line's colour where it says something is wrong with the row; the words say it too. */
+    subColor: Color? = null,
 ) {
     val colors = Csq.colors
     val press = when {
@@ -106,7 +108,7 @@ internal fun Cell(
         leading?.invoke()
         Column(Modifier.weight(1f)) {
             Text(title, style = if (selected == true) Type.bodyStrong else Type.body, color = colors.text)
-            if (sub != null) Text(sub, style = Type.sub, color = colors.muted)
+            if (sub != null) Text(sub, style = Type.sub, color = subColor ?: colors.muted)
         }
         trailing?.invoke(this)
     }

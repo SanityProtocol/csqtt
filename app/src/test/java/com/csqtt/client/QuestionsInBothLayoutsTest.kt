@@ -19,7 +19,8 @@ class QuestionsInBothLayoutsTest {
         linkMissing: Boolean = false,
         subscription: SubscriptionMeta? = null,
         handOver: HandOverResult? = null,
-    ) = homeNotices(state, notifications, wifi, linkMissing, subscription, handOver)
+        accounts: List<VkAccounts.Entry> = emptyList(),
+    ) = homeNotices(state, notifications, wifi, linkMissing, subscription, handOver, accounts)
 
     @Test
     fun aWorkingTunnelWithNothingToSayHasNoNotice() {
@@ -49,6 +50,28 @@ class QuestionsInBothLayoutsTest {
         assertEquals(
             listOf(HomeNotice.Stopped(StopCause.VK_CONFIRM_ACCOUNT, vkSignIn = false, appSettings = false)),
             notices(ConnectionState.Failed(StopCause.VK_CONFIRM_ACCOUNT)),
+        )
+    }
+
+    @Test
+    fun aStopForARefusedAccountLeadsToTheListAndNamesTheAccount() {
+        // card p3-vk-phone-account: VK refused the selected account — it stays on the phone, marked, and the way out is
+        // the list, where another is picked; the account VK refused last is the one named
+        val refused = VkAccounts.Entry("777", 2_000L)
+        val accounts = listOf(VkAccounts.Entry("12345", 0L), VkAccounts.Entry("555", 1_000L), refused)
+        assertEquals(
+            listOf(HomeNotice.Stopped(StopCause.VK_ACCOUNT_REFUSED, vkSignIn = false, appSettings = false, vkChoose = true, refused = refused)),
+            notices(ConnectionState.Failed(StopCause.VK_ACCOUNT_REFUSED), accounts = accounts),
+        )
+        // the account was deleted since: the cause and the way out are still said
+        assertEquals(
+            listOf(HomeNotice.Stopped(StopCause.VK_ACCOUNT_REFUSED, vkSignIn = false, appSettings = false, vkChoose = true)),
+            notices(ConnectionState.Failed(StopCause.VK_ACCOUNT_REFUSED), accounts = listOf(VkAccounts.Entry("12345", 0L))),
+        )
+        // any other stop names no account, whatever the list holds
+        assertEquals(
+            listOf(HomeNotice.Stopped(StopCause.VK_SIGN_IN_AGAIN, vkSignIn = true, appSettings = false)),
+            notices(ConnectionState.Failed(StopCause.VK_SIGN_IN_AGAIN), accounts = accounts),
         )
     }
 

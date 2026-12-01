@@ -26,7 +26,7 @@ class StoreBackupTest {
     /** 3 profiles (an owner with a VPS, a participant, a subscription node), 2 VPS records (one VPS-only), settings. */
     private fun phone(): MutablePreferences = load(
         """{"strings": {"peer": "203.0.113.5", "connection_password_encrypted": "enc:owner-pass", "vk_hashes": "$hash",
-                        "vk_access_token_encrypted": "enc:vk-token", "vk_access_token_user_id": "42",
+                        "vk_accounts_v1": "{\"42\":{\"t\":\"enc:vk-token\",\"e\":0}}", "vk_account_selected": "42",
                         "deploy_ip": "203.0.113.5", "deploy_login": "root", "deploy_password_encrypted": "enc:ssh-pass",
                         "ssh_private_key_encrypted": "enc:KEY", "deploy_main_password_encrypted": "enc:owner-pass",
                         "deploy_web_password_encrypted": "enc:web-pass", "deploy_server_name": "Main",
@@ -46,6 +46,7 @@ class StoreBackupTest {
     /** Another phone with data of its own, which a restore replaces. */
     private fun otherPhone(): MutablePreferences = load(
         """{"strings": {"peer_12": "192.0.2.99", "vk_hashes_12": "${"X".repeat(20)}", "deploy_ip_20": "h",
+                        "vk_accounts_v1": "{\"7\":{\"t\":\"enc:other-token\",\"e\":0}}", "vk_account_selected": "7",
                         "theme_mode": "light", "update_latest_version": "2.5.3"},
             "ints": {"active_profile": 12, "vps_ref_12": 20, "store_schema_version": 2},
             "booleans": {"default_role_decided": true}}""",
@@ -80,9 +81,10 @@ class StoreBackupTest {
         assertEquals("enc:ssh-pass", restored["deploy_password_encrypted"])
         assertEquals("enc:KEY", restored["ssh_private_key_encrypted"])
         assertEquals("enc:web-pass", restored["deploy_web_password_encrypted"])
-        // never: the VK token, its user id, this device's state
-        assertNull(restored["vk_access_token_encrypted"])
-        assertNull(restored["vk_access_token_user_id"])
+        // never: the VK accounts and the selected one — this phone's own stay as they were — and this device's state
+        assertEquals(listOf("7"), VkAccounts.ids(restored["vk_accounts_v1"] as String))
+        assertEquals("7", restored["vk_account_selected"])
+        assertFalse("vk_account" in json)
         assertNull(restored["connection_generation"])
         assertNull(restored["client_id_check_results"])
         assertEquals(setOf(0, 3, 5, 9), (0..31).filter { SettingsStore.profileInUse(target, it) }.toSet())
@@ -147,8 +149,8 @@ class StoreBackupTest {
             root.getJSONArray(section).let { a -> (0 until a.length()).flatMap { a.getJSONObject(it).keys().asSequence().toList() } }
         }
         assertTrue(names.none { it.endsWith("_encrypted") })
-        for (name in listOf("deploy_password", "ssh_private_key", "vk_access_token", "vk_access_token_user_id",
-            "deploy_web_password", "deploy_main_password")) {
+        assertFalse("the phone's VK accounts are no part of a backup", "vk_account" in json)
+        for (name in listOf("deploy_password", "ssh_private_key", "deploy_web_password", "deploy_main_password")) {
             assertFalse(name, name in names)
         }
         // the connection data are the profile: always in

@@ -38,8 +38,10 @@ class PastedTokenParseTest {
     }
 }
 
-/** M-79: accounts archived by user id; a removal drops only that account; a non-numeric id is never archived. */
-class VkAccountArchiveTest {
+/** M-79: the phone's list of VK accounts, by user id; a token that names none has a key of its own. */
+class VkAccountListTest {
+    private fun dec(value: String?) = value?.removePrefix("enc(")?.removeSuffix(")")
+
     @Test fun accountsAreKeptByUserIdAndRemovedOneByOne() {
         var json = ""
         json = VkAccounts.put(json, "12345", "enc-a", 0L)
@@ -47,286 +49,269 @@ class VkAccountArchiveTest {
         json = VkAccounts.put(json, "12345", "enc-a2", 0L)   // a new sign-in replaces the account's token
         assertEquals(listOf("12345", "777"), VkAccounts.ids(json))
         assertEquals("enc-a2", org.json.JSONObject(json).getJSONObject("12345").getString("t"))
-        json = VkAccounts.remove(json, "777")
+        json = VkAccounts.remove(json, listOf("777", "not there"))
         assertEquals(listOf("12345"), VkAccounts.ids(json))
+        assertEquals("nothing named, nothing rewritten", json, VkAccounts.remove(json, listOf("999")))
         assertEquals(json, VkAccounts.put(json, "", "x", 0L))
         assertEquals(json, VkAccounts.put(json, "id12", "x", 0L))
         assertEquals(emptyList<String>(), VkAccounts.ids("not json"))
+        assertNull(VkAccounts.last(""))
+        assertEquals("12345", VkAccounts.last(json))
     }
 
-    // P3 B3, «Аккаунты VK»: a profile takes an archived account without a new sign-in
-    private val archive = stringPreferencesKey("vk_accounts_v1")
+    @Test fun aTokenThatNamesNoAccountHasAKeyOfItsOwnAfterTheAccounts() {
+        val key = VkAccounts.tokenKey(TOKEN)
+        assertEquals("the same token, the same key", key, VkAccounts.tokenKey(TOKEN))
+        assertFalse(key == VkAccounts.tokenKey(TOKEN + "x"))
+        assertEquals("never read as a user id", "", VkAccounts.userId(key))
+        assertEquals("777", VkAccounts.userId("777"))
+        val json = VkAccounts.put(VkAccounts.put("", key, "enc(a)", 0L), "777", "enc(b)", 0L)
+        assertEquals(listOf("777", key), VkAccounts.ids(json))
+        assertEquals(listOf(VkAccounts.Entry("777", 0L), VkAccounts.Entry(key, 0L)), VkAccounts.entries(json))
+        assertEquals("", VkAccounts.entries(json)[1].userId)
+    }
+
+    @Test fun aTokenIsReadByItsKeyAndFoundByItsValue() {
+        val json = VkAccounts.put(VkAccounts.put("", "12345", "enc(a)", 0L), "777", "enc(b)", 0L)
+        assertEquals("b", VkAccounts.token(json, "777", ::dec))
+        assertEquals("", VkAccounts.token(json, "999", ::dec))
+        assertEquals("the keystore lost its key", "", VkAccounts.token(json, "777") { null })
+        assertEquals("", VkAccounts.token(json, "777") { error("keystore") })
+        assertEquals(listOf("777"), VkAccounts.holding(json, "b", ::dec))
+        assertEquals(emptyList<String>(), VkAccounts.holding(json, "c", ::dec))
+        assertEquals("a blank token is nobody's", emptyList<String>(), VkAccounts.holding(json, "", ::dec))
+        assertEquals("an entry that cannot be read holds nothing", emptyList<String>(), VkAccounts.holding(json, "b") { null })
+    }
+
+    @Test fun aTokenKeptFromBeforeEncryptionIsReadAsItIs() {
+        val json = VkAccounts.putPlain("", "42", "old-plain")
+        assertEquals("old-plain", VkAccounts.token(json, "42") { null })
+        assertEquals(listOf("42"), VkAccounts.holding(json, "old-plain") { null })
+    }
+
+    @Test fun aRefusalIsMarkedWithItsTimeAndAChoiceOrANewTokenUnmarksIt() {
+        val json = VkAccounts.put(VkAccounts.put("", "12345", "enc(a)", 0L), "777", "enc(b)", 0L)
+        val refused = VkAccounts.refused(json, listOf("777", "999"), 1_700_000_000_000L)
+        assertEquals(listOf(VkAccounts.Entry("12345", 0L), VkAccounts.Entry("777", 1_700_000_000_000L)), VkAccounts.entries(refused))
+        assertEquals("the token stays", "b", VkAccounts.token(refused, "777", ::dec))
+        assertEquals("nobody named, nothing rewritten", json, VkAccounts.refused(json, listOf("999"), 1L))
+        assertEquals(0L, VkAccounts.entries(VkAccounts.chosen(refused, "777"))[1].refusedAt)
+        assertEquals("not marked: nothing rewritten", json, VkAccounts.chosen(json, "777"))
+        assertEquals("a new sign-in is a new entry", 0L, VkAccounts.entries(VkAccounts.put(refused, "777", "enc(b2)", 0L))[1].refusedAt)
+    }
+}
+
+/**
+ * Card p3-vk-phone-account (the operator, 2026-12-01: «vk profiles are per phone, not per server or per connection»):
+ * the phone has one list of VK accounts and one selected account, which every connection uses. A sign-in or a pasted
+ * token adds its account and selects it; a pick selects for the phone; «Удалить» takes the account from the phone.
+ */
+class PhoneAccountTest {
+    private val list = stringPreferencesKey("vk_accounts_v1")
+    private val selected = stringPreferencesKey("vk_account_selected")
     private fun enc(value: String) = "enc($value)"
     private fun dec(value: String?) = value?.removePrefix("enc(")?.removeSuffix(")")
 
-    private fun archived(): androidx.datastore.preferences.core.MutablePreferences = mutablePreferencesOf().also { prefs ->
-        prefs[archive] = VkAccounts.put(VkAccounts.put("", "12345", enc("token-a"), 0L), "777", enc("token-b"), 0L)
+    // two accounts on the phone: 12345 holds token-a, 777 holds token-b; 12345 is the selected one
+    private fun phone(): androidx.datastore.preferences.core.MutablePreferences = mutablePreferencesOf().also { prefs ->
+        prefs[list] = VkAccounts.put(VkAccounts.put("", "12345", enc("token-a"), 0L), "777", enc("token-b"), 0L)
+        prefs[selected] = "12345"
     }
 
-    @Test fun aProfileTakesAnArchivedAccountsTokenAndItsId() {
-        val prefs = archived()
-        assertTrue(SettingsStore.selectVkAccountKeys(prefs, 4, "777", ::enc, ::dec))
-        assertEquals(enc("token-b"), prefs[stringPreferencesKey("vk_access_token_encrypted_4")])
-        assertEquals("777", prefs[stringPreferencesKey("vk_access_token_user_id_4")])
-        assertNull("another profile is not touched", prefs[stringPreferencesKey("vk_access_token_encrypted")])
-        assertEquals("the archive is as it was", listOf("12345", "777"), VkAccounts.ids(prefs[archive]!!))
+    @Test fun aSignInIsInTheListAndIsThePhonesAccount() {
+        val prefs = mutablePreferencesOf()
+        SettingsStore.saveVkAccountKeys(prefs, "token-a", "12345", 0L, ::enc, ::dec)
+        assertEquals("12345", SettingsStore.selectedVkAccount(prefs))
+        assertEquals("token-a", VkAccounts.token(prefs[list]!!, "12345", ::dec))
+        // a sign-in to another account: both are on the phone, the new one selected
+        SettingsStore.saveVkAccountKeys(prefs, "token-b", "777", 0L, ::enc, ::dec)
+        assertEquals(listOf("12345", "777"), VkAccounts.ids(prefs[list]!!))
+        assertEquals("777", SettingsStore.selectedVkAccount(prefs))
+        assertTrue("no profile keeps a token of its own", prefs.asMap().keys.none { it.name.contains("vk_access_token") })
+        // nothing to keep: a blank token writes nothing
+        val before = HashMap(prefs.asMap())
+        SettingsStore.saveVkAccountKeys(prefs, " ", "5", 0L, ::enc, ::dec)
+        assertEquals(before, prefs.asMap())
+    }
+
+    @Test fun aTokenPastedWithNoIdIsAnAccountOfTheListToo() {
+        val prefs = phone()
+        SettingsStore.saveVkAccountKeys(prefs, TOKEN, "", 0L, ::enc, ::dec)
+        val key = VkAccounts.tokenKey(TOKEN)
+        assertEquals(listOf("12345", "777", key), VkAccounts.ids(prefs[list]!!))
+        assertEquals(key, SettingsStore.selectedVkAccount(prefs))
+        // a pick of another account does not take it off the phone
+        assertTrue(SettingsStore.selectVkAccountKeys(prefs, "777", ::dec))
+        assertEquals(TOKEN, VkAccounts.token(prefs[list]!!, key, ::dec))
+    }
+
+    @Test fun oneTokenIsOneAccount() {
+        // pasted bare, then with the address that names its id: one entry, under the id
+        val prefs = mutablePreferencesOf()
+        SettingsStore.saveVkAccountKeys(prefs, TOKEN, "", 0L, ::enc, ::dec)
+        SettingsStore.saveVkAccountKeys(prefs, TOKEN, "42", 0L, ::enc, ::dec)
+        assertEquals(listOf("42"), VkAccounts.ids(prefs[list]!!))
+        assertEquals("42", SettingsStore.selectedVkAccount(prefs))
+        // the token of a listed account pasted bare is that account, not a second one
+        SettingsStore.saveVkAccountKeys(prefs, "token-b", "777", 0L, ::enc, ::dec)
+        SettingsStore.saveVkAccountKeys(prefs, TOKEN, "", 0L, ::enc, ::dec)
+        assertEquals(listOf("42", "777"), VkAccounts.ids(prefs[list]!!))
+        assertEquals("42", SettingsStore.selectedVkAccount(prefs))
+    }
+
+    @Test fun aPickSelectsForThePhone() {
+        val prefs = phone()
+        assertTrue(SettingsStore.selectVkAccountKeys(prefs, "777", ::dec))
+        assertEquals("777", SettingsStore.selectedVkAccount(prefs))
+        assertEquals("the list is as it was", listOf("12345", "777"), VkAccounts.ids(prefs[list]!!))
     }
 
     @Test fun anAccountThatIsNotThereOrCannotBeReadChangesNothing() {
-        val prefs = archived()
-        val before = prefs.asMap()
-        assertFalse(SettingsStore.selectVkAccountKeys(prefs, 4, "999", ::enc, ::dec))
-        assertFalse("the keystore lost its key", SettingsStore.selectVkAccountKeys(prefs, 4, "777", ::enc) { null })
-        assertFalse(SettingsStore.selectVkAccountKeys(prefs, 4, "777", ::enc) { error("keystore") })
+        val prefs = phone()
+        val before = HashMap(prefs.asMap())
+        assertFalse(SettingsStore.selectVkAccountKeys(prefs, "999", ::dec))
+        assertFalse("the keystore lost its key", SettingsStore.selectVkAccountKeys(prefs, "777") { null })
+        assertFalse(SettingsStore.selectVkAccountKeys(prefs, "777") { error("keystore") })
         assertEquals(before, prefs.asMap())
+    }
+
+    @Test fun aSelectionTheListNoLongerHoldsIsNone() {
+        val prefs = phone()
+        prefs[selected] = "999"
+        assertNull(SettingsStore.selectedVkAccount(prefs))
+        prefs.remove(list)
+        prefs[selected] = "12345"
+        assertNull(SettingsStore.selectedVkAccount(prefs))
+    }
+
+    @Test fun aDeletedAccountLeavesThePhoneAndTheAppPicksNoOther() {
+        val prefs = phone()
+        SettingsStore.removeVkAccountKeys(prefs, "12345", ::dec)
+        assertEquals(listOf("777"), VkAccounts.ids(prefs[list]!!))
+        assertNull("the selected one went: none is selected", SettingsStore.selectedVkAccount(prefs))
+        assertNull(prefs[selected])
+    }
+
+    @Test fun deletingAnotherAccountLeavesTheSelectionAlone() {
+        val prefs = phone()
+        SettingsStore.removeVkAccountKeys(prefs, "777", ::dec)
+        assertEquals(listOf("12345"), VkAccounts.ids(prefs[list]!!))
+        assertEquals("12345", SettingsStore.selectedVkAccount(prefs))
+        // one that is not there, or a store with no list: nothing happens
+        val before = HashMap(prefs.asMap())
+        SettingsStore.removeVkAccountKeys(prefs, "999", ::dec)
+        assertEquals(before, prefs.asMap())
+        SettingsStore.removeVkAccountKeys(mutablePreferencesOf(), "12345", ::dec)
+    }
+
+    @Test fun anEntryThatHoldsTheDeletedAccountsTokenGoesWithIt() {
+        // the store's step 13 can leave one token under two keys (it cannot read them): an account is its token too
+        val prefs = phone()
+        val twin = VkAccounts.tokenKey("stored")
+        prefs[list] = VkAccounts.put(prefs[list]!!, twin, enc("token-a"), 0L)
+        prefs[selected] = twin
+        SettingsStore.removeVkAccountKeys(prefs, "12345", ::dec)
+        assertEquals(listOf("777"), VkAccounts.ids(prefs[list]!!))
+        assertNull(SettingsStore.selectedVkAccount(prefs))
+    }
+
+    @Test fun anAccountThatCannotBeReadIsStillDeletedByItsKey() {
+        val prefs = phone()
+        SettingsStore.removeVkAccountKeys(prefs, "12345") { null }
+        assertEquals(listOf("777"), VkAccounts.ids(prefs[list]!!))
+        assertNull(SettingsStore.selectedVkAccount(prefs))
     }
 }
 
 /**
- * Card p3-vk-refusal-codes (the operator, 2026-11-28: «Every profile»): «Удалить» takes the account from the phone — the
- * list and every profile that holds it — so that «Аккаунт VK удалён с этого телефона» is so. An account is its id and
- * its token: a profile is found by either.
+ * Card p3-vk-phone-account (the operator, 2026-12-01: «don't delete the account from the phone if rejected by VK. keep
+ * it, flag red … ask the user to select a different account»): a token VK calls dead keeps its account in the list,
+ * marked with when, and the phone has no selected account after it. A running tunnel makes its calls with the account
+ * it started with, so another may be selected by the time VK refuses the run's: that one stays.
  */
-class DeletedAccountTest {
-    private val archive = stringPreferencesKey("vk_accounts_v1")
+class RefusedAccountTest {
+    private val list = stringPreferencesKey("vk_accounts_v1")
+    private val selected = stringPreferencesKey("vk_account_selected")
     private fun enc(value: String) = "enc($value)"
     private fun dec(value: String?) = value?.removePrefix("enc(")?.removeSuffix(")")
-    private fun held(profile: Int) = stringPreferencesKey("vk_access_token_encrypted_$profile")
-    private fun id(profile: Int) = stringPreferencesKey("vk_access_token_user_id_$profile")
+    private val at = 1_764_621_660_000L
 
-    // two accounts signed in on the phone: 12345 holds token-a, 777 holds token-b
-    private fun archived(): androidx.datastore.preferences.core.MutablePreferences = mutablePreferencesOf().also { prefs ->
-        prefs[archive] = VkAccounts.put(VkAccounts.put("", "12345", enc("token-a"), 0L), "777", enc("token-b"), 0L)
+    // two accounts on the phone: 12345 holds token-a, 777 holds token-b; 777 is the selected one
+    private fun phone(): androidx.datastore.preferences.core.MutablePreferences = mutablePreferencesOf().also { prefs ->
+        prefs[list] = VkAccounts.put(VkAccounts.put("", "12345", enc("token-a"), 0L), "777", enc("token-b"), 0L)
+        prefs[selected] = "777"
     }
 
-    @Test fun aDeletedAccountLeavesTheListAndEveryProfileThatIsOnIt() {
-        val prefs = archived()
-        SettingsStore.selectVkAccountKeys(prefs, 4, "777", ::enc, ::dec)
-        SettingsStore.selectVkAccountKeys(prefs, 5, "777", ::enc, ::dec)
-        SettingsStore.selectVkAccountKeys(prefs, 6, "12345", ::enc, ::dec)
-        SettingsStore.selectVkAccountKeys(prefs, CsqttConstants.Profiles.MAX_INDEX, "777", ::enc, ::dec)
-        // the first profile, the one most users are on: its keys carry no number
-        SettingsStore.selectVkAccountKeys(prefs, CsqttConstants.Profiles.MIN_INDEX, "777", ::enc, ::dec)
-        val firstHeld = stringPreferencesKey("vk_access_token_encrypted")
-        val firstId = stringPreferencesKey("vk_access_token_user_id")
-        assertEquals(enc("token-b"), prefs[firstHeld])
-
-        SettingsStore.removeVkAccountKeys(prefs, "777", "", ::dec)
-        assertEquals(listOf("12345"), VkAccounts.ids(prefs[archive]!!))
-        for (profile in listOf(4, 5, CsqttConstants.Profiles.MAX_INDEX)) {
-            assertNull("profile $profile", prefs[held(profile)])
-            assertNull("profile $profile", prefs[id(profile)])
-        }
-        assertNull("the first profile", prefs[firstHeld])
-        assertNull("the first profile", prefs[firstId])
-        assertEquals("a profile on another account keeps it", enc("token-a"), prefs[held(6)])
-        assertEquals("12345", prefs[id(6)])
+    @Test fun theRefusedAccountStaysMarkedAndNoneIsSelected() {
+        val prefs = phone()
+        assertEquals("777", SettingsStore.refuseVkTokenKeys(prefs, "token-b", at, ::dec))
+        assertEquals(listOf(VkAccounts.Entry("12345", 0L), VkAccounts.Entry("777", at)), VkAccounts.entries(prefs[list]!!))
+        assertEquals("its token is kept", "token-b", VkAccounts.token(prefs[list]!!, "777", ::dec))
+        assertNull("the app picks no other by itself", SettingsStore.selectedVkAccount(prefs))
     }
 
-    @Test fun aProfileOnAnOlderTokenOfTheAccountLosesItToo() {
-        // 777 was signed in to again elsewhere: the list holds its newer token, profile 4 the older one, under its id —
-        // and so does the first profile, whose keys carry no number: found by the id alone
-        val prefs = archived()
-        prefs[held(4)] = enc("token-old")
-        prefs[id(4)] = "777"
-        prefs[stringPreferencesKey("vk_access_token_encrypted")] = enc("token-older")
-        prefs[stringPreferencesKey("vk_access_token_user_id")] = "777"
-        SettingsStore.removeVkAccountKeys(prefs, "777", "", ::dec)
-        assertNull(prefs[held(4)])
-        assertNull(prefs[id(4)])
-        assertNull("the first profile, by its id", prefs[stringPreferencesKey("vk_access_token_encrypted")])
-        assertNull(prefs[stringPreferencesKey("vk_access_token_user_id")])
+    @Test fun theOnlyAccountIsKeptTheSame() {
+        val prefs = mutablePreferencesOf()
+        SettingsStore.saveVkAccountKeys(prefs, "token-b", "777", 0L, ::enc, ::dec)
+        assertEquals("777", SettingsStore.refuseVkTokenKeys(prefs, "token-b", at, ::dec))
+        assertEquals(listOf(VkAccounts.Entry("777", at)), VkAccounts.entries(prefs[list]!!))
+        assertNull(SettingsStore.selectedVkAccount(prefs))
     }
 
-    @Test fun aProfileThatHoldsTheAccountsTokenUnderNoIdLosesItToo() {
-        // the same token pasted by hand names no account: found by the token, encrypted or stored before encryption
-        val prefs = archived()
-        prefs[held(4)] = enc("token-b")
-        prefs[stringPreferencesKey("vk_access_token_5")] = "token-b"
-        prefs[held(6)] = enc("token-c")   // another pasted token: not this account's
-        prefs[stringPreferencesKey("vk_access_token_encrypted")] = enc("token-b")   // the first profile, by the token alone
-        SettingsStore.removeVkAccountKeys(prefs, "777", "", ::dec)
-        assertNull(prefs[held(4)])
-        assertNull(prefs[stringPreferencesKey("vk_access_token_5")])
-        assertEquals(enc("token-c"), prefs[held(6)])
-        assertNull("the first profile, by the token", prefs[stringPreferencesKey("vk_access_token_encrypted")])
+    @Test fun anAccountPickedUnderTheTunnelStaysSelectedWhenVkRefusesTheOneTheTunnelRanOn() {
+        val prefs = phone()
+        SettingsStore.selectVkAccountKeys(prefs, "12345", ::dec)
+        assertEquals("777", SettingsStore.refuseVkTokenKeys(prefs, "token-b", at, ::dec))
+        assertEquals("12345", SettingsStore.selectedVkAccount(prefs))
+        assertEquals(at, VkAccounts.entries(prefs[list]!!).single { it.key == "777" }.refusedAt)
     }
 
-    @Test fun theRowOfATokenWithNoListedAccountGoesFromEveryProfileThatHoldsThatToken() {
-        // profile 4's token was pasted by hand, and profile 5 had the same one pasted; the list never held it
-        val prefs = archived()
-        prefs[held(4)] = enc("token-c")
-        prefs[held(5)] = enc("token-c")
-        SettingsStore.selectVkAccountKeys(prefs, 6, "777", ::enc, ::dec)
-        prefs[held(7)] = enc("token-d")   // another token pasted by hand: it names no id either, and is not this one
-        SettingsStore.clearVkAccessTokenKeys(prefs, 4, ::dec)
-        assertNull(prefs[held(4)])
-        assertNull(prefs[held(5)])
-        assertEquals(enc("token-b"), prefs[held(6)])
-        assertEquals(enc("token-d"), prefs[held(7)])
-        assertEquals("the list is as it was", listOf("12345", "777"), VkAccounts.ids(prefs[archive]!!))
+    @Test fun aTokenPastedWithNoIdIsKeptAndMarkedToo() {
+        val prefs = phone()
+        SettingsStore.saveVkAccountKeys(prefs, "token-c", "", 0L, ::enc, ::dec)
+        val key = VkAccounts.tokenKey("token-c")
+        assertEquals(key, SettingsStore.refuseVkTokenKeys(prefs, "token-c", at, ::dec))
+        assertEquals(at, VkAccounts.entries(prefs[list]!!).single { it.key == key }.refusedAt)
+        assertNull(SettingsStore.selectedVkAccount(prefs))
     }
 
-    @Test fun aTokenWhoseAccountLeftTheListStillNamesItsIdAndGoesByBoth() {
-        // 900 left the list when VK refused a token of it; profiles 4 and 5 still name it, each on a token of its own
-        val prefs = archived()
-        prefs[held(4)] = enc("token-x")
-        prefs[id(4)] = "900"
-        prefs[held(5)] = enc("token-y")
-        prefs[id(5)] = "900"
-        SettingsStore.clearVkAccessTokenKeys(prefs, 4, ::dec)
-        for (profile in listOf(4, 5)) {
-            assertNull("profile $profile", prefs[held(profile)])
-            assertNull("profile $profile", prefs[id(profile)])
-        }
-        assertEquals(listOf("12345", "777"), VkAccounts.ids(prefs[archive]!!))
+    @Test fun pickedAgainItIsSelectedAndNoLongerMarked() {
+        val prefs = phone()
+        SettingsStore.refuseVkTokenKeys(prefs, "token-b", at, ::dec)
+        assertTrue(SettingsStore.selectVkAccountKeys(prefs, "777", ::dec))
+        assertEquals("777", SettingsStore.selectedVkAccount(prefs))
+        assertEquals(0L, VkAccounts.entries(prefs[list]!!).single { it.key == "777" }.refusedAt)
+        // and VK refusing it again marks it again, with the new time
+        SettingsStore.refuseVkTokenKeys(prefs, "token-b", at + 60_000L, ::dec)
+        assertEquals(at + 60_000L, VkAccounts.entries(prefs[list]!!).single { it.key == "777" }.refusedAt)
     }
 
-    @Test fun aPastedTokenThatIsAListedAccountsTakesThatAccountFromTheListToo() {
-        // the token the list holds for 777, pasted by hand into profile 4: deleted there, no copy of it stays on the phone
-        val prefs = archived()
-        prefs[held(4)] = enc("token-b")
-        SettingsStore.selectVkAccountKeys(prefs, 5, "777", ::enc, ::dec)
-        SettingsStore.clearVkAccessTokenKeys(prefs, 4, ::dec)
-        assertEquals(listOf("12345"), VkAccounts.ids(prefs[archive]!!))
-        assertNull(prefs[held(4)])
-        assertNull(prefs[held(5)])
-        assertNull(prefs[id(5)])
-    }
+    @Test fun aNewSignInToItOrItsTokenPastedUnmarksItAndSelectsIt() {
+        val signedIn = phone()
+        SettingsStore.refuseVkTokenKeys(signedIn, "token-b", at, ::dec)
+        SettingsStore.saveVkAccountKeys(signedIn, "token-b2", "777", 0L, ::enc, ::dec)
+        assertEquals(VkAccounts.Entry("777", 0L), VkAccounts.entries(signedIn[list]!!).single { it.key == "777" })
+        assertEquals("777", SettingsStore.selectedVkAccount(signedIn))
 
-    @Test fun aTokenThatCannotBeReadIsFoundByNothingAndItsOwnProfileIsClearedAllTheSame() {
-        val prefs = archived()
-        prefs[held(4)] = enc("token-c")
-        prefs[held(5)] = enc("token-c")
-        SettingsStore.clearVkAccessTokenKeys(prefs, 4) { error("keystore") }
-        assertNull(prefs[held(4)])
-        assertEquals("nothing says profile 5 holds the same", enc("token-c"), prefs[held(5)])
-        // a listed account whose entry cannot be read is found by its id alone
-        SettingsStore.selectVkAccountKeys(prefs, 6, "777", ::enc, ::dec)
-        prefs[held(7)] = enc("token-b")
-        SettingsStore.removeVkAccountKeys(prefs, "777", "") { null }
-        assertEquals(listOf("12345"), VkAccounts.ids(prefs[archive]!!))
-        assertNull(prefs[held(6)])
-        assertEquals("under no id, and its token unread, it is not the one", enc("token-b"), prefs[held(7)])
-    }
-
-    @Test fun nothingNamedTakesNothing() {
-        val prefs = archived()
-        SettingsStore.selectVkAccountKeys(prefs, 4, "777", ::enc, ::dec)
-        prefs[held(5)] = enc("token-c")
-        val before = prefs.asMap()
-        SettingsStore.removeVkAccountKeys(prefs, "", "", ::dec)
-        SettingsStore.removeVkAccountKeys(prefs, " ", "  ", ::dec)
-        assertEquals(before, prefs.asMap())
-        // an account that is not there: the list and the profiles keep what they have
-        SettingsStore.removeVkAccountKeys(prefs, "999", "", ::dec)
-        assertEquals(listOf("12345", "777"), VkAccounts.ids(prefs[archive]!!))
-        assertEquals(enc("token-b"), prefs[held(4)])
-        assertEquals("777", prefs[id(4)])
-        assertEquals(enc("token-c"), prefs[held(5)])
-    }
-}
-
-/**
- * Card p3-vk-run-account: a token VK refused is cleared where it is still held, and nowhere else. A running tunnel makes
- * its calls with the account it started with, so its profile may hold another account by the time VK refuses the run's.
- */
-class RefusedTokenTest {
-    private val archive = stringPreferencesKey("vk_accounts_v1")
-    private fun enc(value: String) = "enc($value)"
-    private fun dec(value: String?) = value?.removePrefix("enc(")?.removeSuffix(")")
-    private fun held(profile: Int) = stringPreferencesKey("vk_access_token_encrypted_$profile")
-    private fun id(profile: Int) = stringPreferencesKey("vk_access_token_user_id_$profile")
-
-    // two accounts signed in on the phone: 12345 holds token-a, 777 holds token-b
-    private fun archived(): androidx.datastore.preferences.core.MutablePreferences = mutablePreferencesOf().also { prefs ->
-        prefs[archive] = VkAccounts.put(VkAccounts.put("", "12345", enc("token-a"), 0L), "777", enc("token-b"), 0L)
-    }
-
-    @Test fun theProfileThatStillHoldsTheRefusedTokenLosesItAndTheAccountLeavesTheArchive() {
-        val prefs = archived()
-        SettingsStore.selectVkAccountKeys(prefs, 4, "777", ::enc, ::dec)
-        SettingsStore.dropRefusedVkTokenKeys(prefs, 4, "token-b", ::dec)
-        assertNull(prefs[held(4)])
-        assertNull(prefs[id(4)])
-        assertEquals("the other account is as it was", listOf("12345"), VkAccounts.ids(prefs[archive]!!))
-    }
-
-    @Test fun anAccountPickedUnderTheTunnelStaysWhenVkRefusesTheOneTheTunnelRanOn() {
-        // the run started on 777; with the tunnel on the user picked 12345 for the next connection
-        val prefs = archived()
-        SettingsStore.selectVkAccountKeys(prefs, 4, "12345", ::enc, ::dec)
-        SettingsStore.dropRefusedVkTokenKeys(prefs, 4, "token-b", ::dec)
-        assertEquals("the profile keeps the account it holds by now", enc("token-a"), prefs[held(4)])
-        assertEquals("12345", prefs[id(4)])
-        assertEquals("the refused account is not offered again, the stored one is", listOf("12345"), VkAccounts.ids(prefs[archive]!!))
-    }
-
-    @Test fun aPastedTokenWithNoAccountGoesFromItsProfileAlone() {
-        val prefs = archived()
-        prefs[held(4)] = enc("token-c")
-        val before = prefs[archive]
-        SettingsStore.dropRefusedVkTokenKeys(prefs, 4, "token-c", ::dec)
-        assertNull(prefs[held(4)])
-        assertEquals(before, prefs[archive])
-    }
-
-    @Test fun aTokenStoredBeforeEncryptionIsTheRefusedOneToo() {
-        val prefs = archived()
-        prefs[stringPreferencesKey("vk_access_token_4")] = "token-b"
-        prefs[id(4)] = "777"
-        SettingsStore.dropRefusedVkTokenKeys(prefs, 4, "token-b", ::dec)
-        assertNull(prefs[stringPreferencesKey("vk_access_token_4")])
-        assertNull(prefs[id(4)])
-        assertEquals(listOf("12345"), VkAccounts.ids(prefs[archive]!!))
-    }
-
-    @Test fun aProfileOnAnOlderTokenLosesItAndTheAccountsNewerTokenStaysInTheArchive() {
-        // account 777 was signed in to again from another profile: the archive holds its newer token, this profile the
-        // older one. VK refuses the older: it goes from the profile, and the account is still offered with its newer one
-        val prefs = archived()
-        prefs[held(4)] = enc("token-old")
-        prefs[id(4)] = "777"
-        SettingsStore.dropRefusedVkTokenKeys(prefs, 4, "token-old", ::dec)
-        assertNull(prefs[held(4)])
-        assertNull(prefs[id(4)])
-        assertEquals(listOf("12345", "777"), VkAccounts.ids(prefs[archive]!!))
-        assertEquals(enc("token-b"), VkAccounts.encryptedToken(prefs[archive]!!, "777"))
-    }
-
-    @Test fun anotherProfileOnTheSameAccountKeepsTheTokenItHolds() {
-        val prefs = archived()
-        SettingsStore.selectVkAccountKeys(prefs, 4, "777", ::enc, ::dec)
-        SettingsStore.selectVkAccountKeys(prefs, 5, "777", ::enc, ::dec)
-        SettingsStore.dropRefusedVkTokenKeys(prefs, 4, "token-b", ::dec)
-        assertEquals(enc("token-b"), prefs[held(5)])
-        assertEquals("777", prefs[id(5)])
+        val pasted = phone()
+        SettingsStore.refuseVkTokenKeys(pasted, "token-b", at, ::dec)
+        SettingsStore.saveVkAccountKeys(pasted, "token-b", "", 0L, ::enc, ::dec)
+        assertEquals(listOf(VkAccounts.Entry("12345", 0L), VkAccounts.Entry("777", 0L)), VkAccounts.entries(pasted[list]!!))
+        assertEquals("777", SettingsStore.selectedVkAccount(pasted))
     }
 
     @Test fun whatIsNotTheRefusedTokenIsNotTouched() {
-        val prefs = archived()
-        SettingsStore.selectVkAccountKeys(prefs, 4, "777", ::enc, ::dec)
-        val before = prefs.asMap()
-        SettingsStore.dropRefusedVkTokenKeys(prefs, 4, "token-z", ::dec)
-        SettingsStore.dropRefusedVkTokenKeys(prefs, 4, "", ::dec)
-        SettingsStore.dropRefusedVkTokenKeys(prefs, 4, "  ", ::dec)
-        // an entry the keystore cannot read is not the refused one, whether it answers nothing or fails
-        SettingsStore.dropRefusedVkTokenKeys(prefs, 4, "token-b") { null }
-        SettingsStore.dropRefusedVkTokenKeys(prefs, 4, "token-b") { error("keystore") }
-        // no token is no refused token: a profile that holds none keeps what it has
-        prefs[id(6)] = "777"
-        val withSix = prefs.asMap()
-        SettingsStore.dropRefusedVkTokenKeys(prefs, 6, "", ::dec)
-        assertEquals(withSix, prefs.asMap())
-        prefs.remove(id(6))
-        assertEquals(before, prefs.asMap())
-    }
-
-    @Test fun theArchiveLosesOnlyTheAccountsThatHoldTheNamedToken() {
-        var json = VkAccounts.put(VkAccounts.put("", "12345", "enc-a", 0L), "777", "enc-b", 0L)
-        json = VkAccounts.put(json, "900", "enc-b", 0L)   // the same token under two ids
-        assertEquals(listOf("12345"), VkAccounts.ids(VkAccounts.removeHolding(json) { it == "enc-b" }))
-        assertEquals("nothing named: the stored text itself comes back", json, VkAccounts.removeHolding(json) { false })
-        assertEquals("not json", VkAccounts.removeHolding("not json") { true })
+        for (token in listOf("", " ", "token-of-a-link")) {
+            val prefs = phone()
+            val before = HashMap(prefs.asMap())
+            assertNull(token, SettingsStore.refuseVkTokenKeys(prefs, token, at, ::dec))
+            assertEquals(token, before, prefs.asMap())
+        }
+        // an entry that cannot be read is not the refused one; a store with no list has nothing to mark
+        val unreadable = phone()
+        val before = HashMap(unreadable.asMap())
+        assertNull(SettingsStore.refuseVkTokenKeys(unreadable, "token-b", at) { null })
+        assertEquals(before, unreadable.asMap())
+        assertNull(SettingsStore.refuseVkTokenKeys(mutablePreferencesOf(), "token-b", at, ::dec))
     }
 }

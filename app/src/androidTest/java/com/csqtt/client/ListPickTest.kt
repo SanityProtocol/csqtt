@@ -53,7 +53,7 @@ class ListPickTest {
         private const val OVER_FORM = "Профиль не выбран: исправьте поля ниже"
         private const val CONNECTION = "Подключение: Альфа"
         private const val READY = "Нажмите, чтобы подключиться"
-        private const val ACCOUNT = "list-pick-test"
+        private val ACCOUNT_TOKEN = "vk1.a." + "g".repeat(40)
         private const val ZETA = "zeta.example.net"
         private val HASH = "E".repeat(20)
         private val SENT = "S".repeat(20)
@@ -101,7 +101,7 @@ class ListPickTest {
         // nothing to connect it with
         gamma = store.importLink(link("gamma"), target = null, name = "Гамма")!!.first
         slot(gamma).saveLinkHashesRemoved(setOf(HASH))
-        slot(gamma).saveVkAccessToken("vk1.a." + "g".repeat(40), ACCOUNT)
+        slot(gamma).saveVkAccessToken(ACCOUNT_TOKEN, "")
         // the link's own hashes taken out too — and a set its server sent since, which is the one a run counts
         delta = store.importLink(link("delta"), target = null, name = "Дельта")!!.first
         slot(delta).saveLinkHashesRemoved(setOf(HASH))
@@ -116,7 +116,7 @@ class ListPickTest {
         reconnectSend = sendBefore
         TunnelManager.autoPausedForWifi.value = false
         ShellTestKit.tunnelOff()
-        slot(gamma).removeVkAccount(ACCOUNT)
+        store.removeVkAccount(VkAccounts.tokenKey(ACCOUNT_TOKEN))
         store.pickConnection(0)
         listOf(SLOT, beta, gamma, delta).forEach { store.deleteProfile(it) }
         store.profileEntries.first().filter { it.name == ZETA }.forEach { store.deleteProfile(it.index) }

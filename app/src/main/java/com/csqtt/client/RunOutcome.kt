@@ -19,6 +19,8 @@ import androidx.core.content.ContextCompat
 internal object StopCause {
     const val VK_CALLS_NOT_CREATED = "Не удалось создать звонки VK"
     const val VK_SIGN_IN_AGAIN = "Войдите в VK заново"
+    /** VK called the selected account's token dead (VkRefusal.TokenDead): it stays on the phone, marked, and none is selected. */
+    const val VK_ACCOUNT_REFUSED = "VK не принял аккаунт: выберите другой аккаунт VK"
     /** VK's answers 17 and 18 of the account a call was asked with (VkRefusal): the account is kept, its owner acts. */
     const val VK_CONFIRM_ACCOUNT = "VK требует подтвердить аккаунт: откройте VK и подтвердите вход"
     const val VK_ACCOUNT_BLOCKED = "Аккаунт VK удалён или заблокирован: войдите в другой аккаунт"
@@ -108,8 +110,11 @@ internal object StopCause {
         else -> refusal.cause
     }
 
-    /** Home's «Войти в VK» under a stop: for the causes a sign-in is the way out of — a dead token, a page that is gone. */
+    /** Home's «Войти в VK» under a stop: for the causes a sign-in is the way out of — no account selected, a page that is gone. */
     fun signInHelps(cause: String): Boolean = cause == VK_SIGN_IN_AGAIN || cause == VK_ACCOUNT_BLOCKED
+
+    /** Home's «Выбрать аккаунт» under a stop: VK refused the selected account, and «Аккаунты VK» is where another is picked. */
+    fun accountChoiceHelps(cause: String): Boolean = cause == VK_ACCOUNT_REFUSED
 
     /** A notification of its own only while the app is not in front; in front, «Подключение» shows the cause. */
     fun announces(appInFront: Boolean): Boolean = !appInFront
@@ -159,10 +164,10 @@ internal fun recoveryOutcome(
 
 /**
  * An owner's pool that is empty after its fill: what the run is told of its account. What VK [said] of the one asked;
- * with none to ask ([account] blank) the same as a dead token, since a sign-in is the way to one; null for a failure
- * that may pass, which the run asks again.
+ * with none to ask ([account] blank) that none is selected, since a sign-in or a pick is the way to one; null for a
+ * failure that may pass, which the run asks again.
  */
-internal fun emptyPoolRefusal(said: VkRefusal?, account: String): VkRefusal? = said ?: VkRefusal.TokenDead.takeIf { account.isBlank() }
+internal fun emptyPoolRefusal(said: VkRefusal?, account: String): VkRefusal? = said ?: VkRefusal.NoAccount.takeIf { account.isBlank() }
 
 /**
  * What a call recovery works from ([RunKeeps.recoveryBasis]): [source] is where the run goes on and with which
@@ -192,26 +197,26 @@ internal sealed class CoreFatal {
 }
 
 /**
- * What the exit of a core that said «the account is refused» comes to ([RunKeeps.atExit]). [erase]: the token that
- * goes from where it is still held, as after the app's own calls — the run's own, when VK called it dead
- * ([VkRefusal.erases]); null when nothing is erased.
+ * What the exit of a core that said «the account is refused» comes to ([RunKeeps.atExit]). [dead]: the token whose
+ * account is marked in the list and unselected, as after the app's own calls — the run's own, when VK called it dead
+ * ([VkRefusal.dead]); null when VK said no such thing.
  */
 internal sealed class AccountExit {
-    abstract val erase: String?
+    abstract val dead: String?
 
     /** The word was not said, or it is not this exit's to decide: the run is no longer wanted, or another cause ended it. */
     data object None : AccountExit() {
-        override val erase: String? = null
+        override val dead: String? = null
     }
 
-    /** Another account is stored: the run goes on, on [account]. */
-    data class GoOn(val account: String, override val erase: String?) : AccountExit()
+    /** Another account is selected: the run goes on, on [account]. */
+    data class GoOn(val account: String, override val dead: String?) : AccountExit()
 
-    /** No other account: the run stops with [cause] — what VK said of the account and what to do, as «Через API» says it. */
-    data class Stop(val cause: String, override val erase: String?) : AccountExit()
+    /** No other account is selected: the run stops with [cause] — what VK said of the account and what to do, as «Через API» says it. */
+    data class Stop(val cause: String, override val dead: String?) : AccountExit()
 }
 
-/** What a «Через API» recovery made ([RunKeeps.mint]), and the [account] that is the run's from here: none when the last one tried was erased. */
+/** What a «Через API» recovery made ([RunKeeps.mint]), and the [account] that is the run's from here: none when VK called the last one tried dead. */
 internal class Minted<T>(val made: T, val account: String)
 
 /**
@@ -220,9 +225,11 @@ internal class Minted<T>(val made: T, val account: String)
  * the run's VK calls again in the middle of a run, takes the VK account, the hash mode, the address, the password and
  * the stream count from the run and not from its profile. The owner's pool of calls, and the panel it is handed to,
  * are still read where they are kept. A run on a link's own token is the exception it always was: its recovery reads
- * the link and the stored mode. VK refusing the run's own account, the run goes on with the account its profile holds
- * by then, when that is another ([next]): in «Через API» within the recovery ([mint]), in «В обход API» at the exit of the
- * core that said so ([atExit]).
+ * the link and the stored mode. VK refusing the run's own account, the run goes on with the account the phone has
+ * selected by then, when that is another — one the user picked, pasted or signed in to under the tunnel ([next]): in
+ * «Через API» within the recovery ([mint]), in «В обход API» at the exit of the core that said so ([atExit]). The app
+ * picks no account by itself (card p3-vk-phone-account; the operator, 2026-12-01: «Остановиться и сказать»): VK
+ * refusing the selected one, none is selected after it, and the run stops and says so.
  */
 internal object RunKeeps {
     /** The log's line where a run goes on with the stored account ([next]), in either auto mode. */
@@ -260,21 +267,21 @@ internal object RunKeeps {
     }
 
     /**
-     * VK refused the run's own account ([refused]) and [stored] is the one its profile holds by now. The operator:
-     * the run goes on with the stored one. Null when there is none to go on with — nothing stored, or the same account,
-     * which then ends the run as it always did.
+     * VK refused the run's own account ([refused]) and [stored] is the one the phone has selected by now. The operator:
+     * the run goes on with the selected one. Null when there is none to go on with — none selected (the refused one
+     * was, and VK called it dead), or the same account — which then ends the run.
      */
     fun next(refused: String, stored: String): String? = stored.takeIf { it.isNotBlank() && it != refused }
 
     /**
      * The calls of a «Через API» recovery. [make] makes them with [first]; when VK refuses that account ([refusal]:
      * what it said of it, null when it said nothing) and it is the run's own ([own]: not a link's token, and not the
-     * stored account of a start), once more with the account the profile holds by then — [stored] is asked only after
-     * the refusal: a dead token has been cleared from where it was held by then, an account VK asks to confirm or has
-     * blocked is still stored, and [next] takes no account twice. The second time [make] is given what the first left,
+     * stored account of a start), once more with the account the phone has selected by then — [stored] is asked only
+     * after the refusal: a dead token's account is no longer the selected one by then, an account VK asks to confirm
+     * or has blocked still is, and [next] takes no account twice. The second time [make] is given what the first left,
      * to go on from it.
      *
-     * The run's account from here is the one the last attempt was made with — none only when that token was erased.
+     * The run's account from here is the one the last attempt was made with — none only when VK called that token dead.
      * An account that is kept stays the run's: the run and its profile go on naming the same one, and nothing waits
      * for a reconnect that the user did not change (RunPending.of; the review of card p3-vk-refusal-codes, F1).
      */
@@ -288,9 +295,9 @@ internal object RunKeeps {
         val made = make(first, null)
         val said = refusal(made)
         val other = if (own && said != null) next(first, stored()) else null
-        if (other == null) return Minted(made, first.takeUnless { said?.erases == true }.orEmpty())
+        if (other == null) return Minted(made, first.takeUnless { said?.dead == true }.orEmpty())
         val again = make(other, made)
-        return Minted(again, other.takeUnless { refusal(again)?.erases == true }.orEmpty())
+        return Minted(again, other.takeUnless { refusal(again)?.dead == true }.orEmpty())
     }
 
     /**
@@ -318,10 +325,10 @@ internal object RunKeeps {
      */
     fun atExit(refused: VkRefusal?, wanted: Boolean, fatal: Boolean, runAccount: String, stored: String): AccountExit {
         if (refused == null || !wanted || fatal) return AccountExit.None
-        // the run's own token, and only a dead one: the account the run goes on with is never the one erased
-        val erase = runAccount.takeIf { refused.erases }
-        return next(runAccount, stored)?.let { AccountExit.GoOn(it, erase) }
-            ?: AccountExit.Stop(StopCause.vkCallsNotCreated(refused, tokenFromLink = false), erase)
+        // the run's own token, and only a dead one: the account the run goes on with is never the one marked
+        val dead = runAccount.takeIf { refused.dead }
+        return next(runAccount, stored)?.let { AccountExit.GoOn(it, dead) }
+            ?: AccountExit.Stop(StopCause.vkCallsNotCreated(refused, tokenFromLink = false), dead)
     }
 
     /**

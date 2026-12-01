@@ -86,6 +86,7 @@ import com.csqtt.client.TrafficSnapshot
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.WifiCopy
 import com.csqtt.client.formatBytes
+import com.csqtt.client.noticeTime
 import com.csqtt.client.ui.components.Btn
 import com.csqtt.client.ui.components.BtnKind
 import com.csqtt.client.ui.components.TextBtn
@@ -507,9 +508,20 @@ private fun ListNotice(notice: HomeNotice, view: HomeView) {
             Text(stringResource(R.string.home_notifications_off), style = Type.fact, color = colors.text, modifier = Modifier.weight(1f))
             Btn(stringResource(R.string.home_notifications_enable), actions.notificationSettings, small = true)
         }
-        is HomeNotice.Stopped -> NoticeCard(Icons.alert, colors.danger, notice.cause, stringResource(R.string.home_stopped_itself), edge = colors.danger) {
+        is HomeNotice.Stopped -> NoticeCard(
+            Icons.alert, colors.danger,
+            // VK refused the selected account (the canvas, F-HomeStoppedChoose): what to do, then which account and when
+            if (notice.vkChoose) stringResource(R.string.home_stopped_choose_title) else notice.cause,
+            notice.refused?.let { refused ->
+                val at = noticeTime(refused.refusedAt)
+                if (refused.userId.isEmpty()) stringResource(R.string.home_stopped_refused, at)
+                else stringResource(R.string.home_stopped_refused_id, refused.userId, at)
+            } ?: stringResource(R.string.home_stopped_itself),
+            edge = colors.danger,
+        ) {
             Btn(stringResource(R.string.home_stopped_logs), actions.openLogs, small = true)
             if (notice.vkSignIn) Btn(stringResource(R.string.home_stopped_vk), actions.vkSignIn, kind = BtnKind.Primary, small = true)
+            if (notice.vkChoose) Btn(stringResource(R.string.home_stopped_choose), actions.vkChoose, kind = BtnKind.Primary, small = true)
             if (notice.appSettings) Btn(stringResource(R.string.home_app_settings), actions.appSettings, kind = BtnKind.Primary, small = true)
         }
         is HomeNotice.WifiOffer -> NoticeCard(Icons.wifi, colors.accentText, WifiCopy.offer(notice.network), notice.rule.rememberEffect, ground = colors.accentSoft) {

@@ -84,10 +84,10 @@ object VkAutoCallsManager {
         }
 
     /**
-     * [tokenStore]: the store of the profile [token] is for — a token VK calls dead is cleared there, not in another
-     * profile, and only if that profile still holds it: a recovery makes its calls with the run's own account, and the
-     * profile may hold another by now (card p3-vk-run-account). An account VK only asks to confirm, or has blocked,
-     * is kept ([VkRefusal.erases]). The first call VK refuses the account at ends the attempt.
+     * [tokenStore]: where the phone's accounts are kept — the account of a token VK calls dead is marked there and,
+     * when it is the selected one, unselected (SettingsStore.refuseVkToken): a recovery makes its calls with the run's
+     * own account, and another may be selected by now (card p3-vk-run-account), which stays. An account VK only asks to
+     * confirm, or has blocked, stays as it is ([VkRefusal.dead]). The first call VK refuses the account at ends the attempt.
      */
     internal suspend fun startAutoCalls(
         context: Context,
@@ -96,7 +96,7 @@ object VkAutoCallsManager {
         tokenStore: SettingsStore,
         clearStoredTokenOnInvalid: Boolean = true,
     ): StartAttempt {
-        if (token.isBlank()) return StartAttempt(null, refusal = VkRefusal.TokenDead)
+        if (token.isBlank()) return StartAttempt(null, refusal = VkRefusal.NoAccount)
 
         val count = callCountForWorkers(workers)
         val hashes = ArrayList<String>(count)
@@ -141,8 +141,8 @@ object VkAutoCallsManager {
                         )
                         val refusal = VkRefusal.of(result.code)
                         if (refusal != null) {
-                            if (clearStoredTokenOnInvalid && refusal.erases) {
-                                runCatching { tokenStore.dropRefusedVkToken(token) }
+                            if (clearStoredTokenOnInvalid && refusal.dead) {
+                                runCatching { tokenStore.refuseVkToken(token) }
                             }
                             log(
                                 "vk_token_invalidated",
@@ -199,8 +199,8 @@ object VkAutoCallsManager {
 
     /**
      * D6 (a1): fills the owner's pool (B5e3b) to one call per 10 of [workers]. Unlike [startAutoCalls], its calls are not
-     * registered here, so a stop does not end them. A dead token is cleared as there — from [tokenStore]'s profile if
-     * it still holds that token — an account VK asks to confirm or has blocked is kept, and the live pool still serves.
+     * registered here, so a stop does not end them. A dead token's account is marked and unselected as there, an
+     * account VK asks to confirm or has blocked stays as it is, and the live pool still serves.
      * [extra] calls are made beyond what the pool holds («Пул звонков VK», P3 B3).
      */
     internal suspend fun fillPool(
@@ -230,7 +230,7 @@ object VkAutoCallsManager {
         }
         fill.errors.forEach { log("vk_auto_call_error", "[ERR] Звонок VK не создан · $it", 90, true) }
         fill.refusal?.let { refusal ->
-            if (refusal.erases) runCatching { tokenStore.dropRefusedVkToken(token) }
+            if (refusal.dead) runCatching { tokenStore.refuseVkToken(token) }
             log("vk_token_invalidated", refusal.logLine, 95, true)
         }
         if (fill.hashes.isNotEmpty()) {

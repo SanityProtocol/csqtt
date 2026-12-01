@@ -8,6 +8,7 @@ import com.csqtt.client.Store253Snapshots.changedKeys
 import com.csqtt.client.Store253Snapshots.load
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** B5b1: the version-1 steps on stores as 2.5.3 left them; every key a step does not name stays as it was. */
@@ -87,13 +88,17 @@ class StoreMigrationsTest {
             setOf(
                 "vk_auth_mode_2", "workers_per_hash_2", "store_schema_version",
                 "peer_5", "connection_password_local_5", "csqtt_link_5", "csqtt_link_mode_5",
+                // step 13 (card p3-vk-phone-account): the profile's token is the phone's account from here
+                "vk_access_token_encrypted_2", "vk_access_token_user_id_2", "vk_accounts_v1", "vk_account_selected",
             ),
             changedKeys(before, after),
         )
         assertEquals(CsqttConstants.VkAuth.MODE_CALLS, after["vk_auth_mode_2"])
         assertEquals(70, after["workers_per_hash_2"])
         assertEquals(40, after["workers_per_hash_5"])
-        assertEquals("c3", after["vk_access_token_encrypted_2"])
+        // the token as it was stored, under its id, and the only account there is: the phone's selected one
+        assertEquals("c3", org.json.JSONObject(after["vk_accounts_v1"] as String).getJSONObject("42").getString("t"))
+        assertEquals("42", after["vk_account_selected"])
         assertEquals(true, after["csqtt_link_mode_5"])
         val link = com.csqtt.client.ui.legacy.utils.parseCsqttLink(after["csqtt_link_5"] as String)!!
         assertEquals("192.0.2.10", link.host)
@@ -244,6 +249,99 @@ class StoreMigrationsTest {
             val read = VkAccess.of(hash as String?, auth as String?)
             assertEquals("profile $profile", read.hashMode to read.authMode, (hash ?: "manual") to (auth ?: "vkcalls"))
         }
+    }
+
+    /** A store at step 12: the profiles' own tokens as given, and the list of accounts the phone holds. */
+    private fun atStep12(strings: String, ints: String = "", list: String? = null) = load(
+        """{"strings": {$strings}, "ints": {"store_schema_version": 12${if (ints.isEmpty()) "" else ", $ints"}}}""",
+    ).also { prefs -> list?.let { prefs[stringPreferencesKey("vk_accounts_v1")] = it } }
+
+    private val twoAccounts = VkAccounts.put(VkAccounts.put("", "12345", "c-a", 0L), "777", "c-b", 0L)
+
+    @Test
+    fun `step 13 makes the connection's account the phone's, and every profile's own token goes`() {
+        // the connection (profile 4) is on 777; profile 0 on 12345, profile 9 on 777 too
+        val prefs = atStep12(
+            """"vk_access_token_encrypted": "c-a", "vk_access_token_user_id": "12345",
+               "vk_access_token_encrypted_4": "c-b-older", "vk_access_token_user_id_4": "777",
+               "vk_access_token_encrypted_9": "c-b", "vk_access_token_user_id_9": "777", "peer_9": "192.0.2.9"""",
+            ints = """"connection_profile": 4, "active_profile": 0""", list = twoAccounts,
+        )
+        val before = asMap(prefs)
+        SettingsStore.migrateStore(prefs)
+        val after = asMap(prefs)
+        assertEquals(
+            setOf(
+                "vk_access_token_encrypted", "vk_access_token_user_id", "vk_access_token_encrypted_4", "vk_access_token_user_id_4",
+                "vk_access_token_encrypted_9", "vk_access_token_user_id_9", "vk_account_selected", "store_schema_version",
+            ),
+            changedKeys(before, after),
+        )
+        assertEquals("777", after["vk_account_selected"])
+        assertEquals("777", SettingsStore.selectedVkAccount(prefs))
+        // the list's own token of the account, the newer sign-in, is the one kept
+        assertEquals("c-b", VkAccounts.token(after["vk_accounts_v1"] as String, "777") { it })
+        assertEquals(13, after["store_schema_version"])
+        assertEquals("nothing else of a profile changes", "192.0.2.9", after["peer_9"])
+    }
+
+    @Test
+    fun `step 13 puts a token no list entry names into the list - one pasted with no id, an account taken off the list`() {
+        // the connection (profile 0) holds a token pasted bare; profile 3 an account the list no longer names; profile 5
+        // a token from before tokens were encrypted
+        val prefs = atStep12(
+            """"vk_access_token_encrypted": "c-bare",
+               "vk_access_token_encrypted_3": "c-gone", "vk_access_token_user_id_3": "555",
+               "vk_access_token_5": "plain-old", "vk_access_token_user_id_5": "888"""",
+            list = twoAccounts,
+        )
+        SettingsStore.migrateStore(prefs)
+        val after = asMap(prefs)
+        val list = after["vk_accounts_v1"] as String
+        val bare = VkAccounts.tokenKey("c-bare")
+        assertEquals(setOf("12345", "777", "555", "888", bare), VkAccounts.ids(list).toSet())
+        assertEquals("the connection's is the phone's", bare, after["vk_account_selected"])
+        assertEquals("c-bare", VkAccounts.token(list, bare) { it })
+        assertEquals("c-gone", VkAccounts.token(list, "555") { it })
+        assertEquals("read as it was stored, with no key to read it by", "plain-old", VkAccounts.token(list, "888") { null })
+        assertTrue(after.keys.none { it.startsWith("vk_access_token") })
+    }
+
+    @Test
+    fun `step 13 with no account on the connection selects the one the list took last`() {
+        // one account on the phone, used by no profile (the connection goes by hashes): it is the phone's
+        val listed = atStep12(""""peer": "192.0.2.1"""", list = VkAccounts.put("", "12345", "c-a", 0L))
+        SettingsStore.migrateStore(listed)
+        assertEquals("12345", asMap(listed)["vk_account_selected"])
+        assertEquals(VkAccounts.put("", "12345", "c-a", 0L), asMap(listed)["vk_accounts_v1"])
+
+        // another profile's account, which no list names: put into the list, and so the one it took last
+        val other = atStep12(""""peer": "192.0.2.1", "vk_access_token_encrypted_7": "c-x", "vk_access_token_user_id_7": "42"""")
+        SettingsStore.migrateStore(other)
+        assertEquals("42", asMap(other)["vk_account_selected"])
+        assertEquals(listOf("42"), VkAccounts.ids(asMap(other)["vk_accounts_v1"] as String))
+
+        // one of the list's, whichever the list names last
+        val two = atStep12(""""peer": "192.0.2.1"""", list = twoAccounts)
+        SettingsStore.migrateStore(two)
+        assertEquals(VkAccounts.last(twoAccounts), asMap(two)["vk_account_selected"])
+    }
+
+    @Test
+    fun `step 13 on a phone with no VK account writes nothing of one, and runs once`() {
+        val none = atStep12(""""peer": "192.0.2.1"""")
+        val before = asMap(none)
+        SettingsStore.migrateStore(none)
+        assertEquals(setOf("store_schema_version"), changedKeys(before, asMap(none)))
+
+        // a store past the step: a profile key of that name is nobody's, and the phone's account stays as picked
+        val past = load("""{"strings": {"vk_access_token_encrypted_4": "c-b", "vk_access_token_user_id_4": "777"},
+                            "ints": {"store_schema_version": 13, "connection_profile": 4}}""")
+        past[stringPreferencesKey("vk_accounts_v1")] = twoAccounts
+        past[stringPreferencesKey("vk_account_selected")] = "12345"
+        val pastBefore = asMap(past)
+        SettingsStore.migrateStore(past)
+        assertEquals(pastBefore, asMap(past))
     }
 
     @Test

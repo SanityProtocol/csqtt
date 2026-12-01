@@ -4,12 +4,15 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isSelected
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextReplacement
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -75,7 +78,7 @@ class VkAccessTest {
     fun anOwnServerAndALinkWithNoAccountOnThePhone() = runBlocking {
         answeredBefore = store.autoJsRiskAcknowledged.first()
         // the phone holds no signed-in account: what a test needs of them it signs in itself
-        accountsBefore = store.vkAccounts.first().map { store.removeVkAccount(it) }
+        accountsBefore = store.vkAccounts.first().map { store.removeVkAccount(it.key) }
         store.clearProfile(OWN)
         store.clearProfile(LINK)
         store.saveProfileConnectionSettings(OWN, peer = "203.0.113.25", serverPeerPort = 46000, connectionPassword = "pw-twenty-five", workersPerHash = 20)
@@ -90,8 +93,9 @@ class VkAccessTest {
         store.pickConnection(0)
         store.deleteProfile(OWN)
         store.deleteProfile(LINK)
-        store.removeVkAccount(ID)
-        accountsBefore.forEach { store.restoreRemoved(it) }
+        store.vkAccounts.first().forEach { store.removeVkAccount(it.key) }
+        // the last one taken comes back first: each comes back onto what its own deletion left
+        accountsBefore.asReversed().forEach { store.restoreRemoved(it) }
         store.saveAutoJsRiskAcknowledged(answeredBefore)
     }
 
@@ -152,8 +156,8 @@ class VkAccessTest {
             assertFalse(shown(ACCOUNT))
             assertFalse(shown("Хеши звонков VK", substring = true))
             assertEquals(ConnectionStartBlocker.Hashes, runBlocking { own.startBlocker() })
-            // a token is pasted in the accounts' sheet: with no row to open it from, «Токен» beside the button does — on
-            // the same line, to its right, and TalkBack says what it does
+            // «Токен» beside the button — on the same line, to its right, and TalkBack says what it does — opens the
+            // token's field alone (card p3-vk-phone-account; the canvas, F-VkToken): no list, no sentence, no sign-in
             val signInBox = bounds(SIGN_IN)
             val tokenBox = bounds(TOKEN)
             assertTrue("one line", tokenBox.top < signInBox.bottom && signInBox.top < tokenBox.bottom)
@@ -161,28 +165,139 @@ class VkAccessTest {
             assertTrue(tokenBox.width < signInBox.width)
             compose.onNode(hasContentDescription(PASTE) and hasText(TOKEN)).assertExists()
             compose.onNodeWithText(TOKEN).performScrollTo().performClick()
-            compose.waitUntil(5_000) { shown("Или вставьте токен") }
-            assertTrue(shown("Аккаунты VK"))
+            compose.waitUntil(5_000) { shown("Токен VK") && shown("Вставьте токен") }
+            assertTrue(shown("Временные токены не принимаются"))
+            for (gone in listOf("Аккаунты VK", "Или вставьте токен", "На этом телефоне нет аккаунтов VK.", "Войти в аккаунт VK", "Войти в другой аккаунт")) {
+                assertFalse(gone, shown(gone))
+            }
+            assertEquals("the sign-in is the button behind the sheet, and no second one", 1, compose.onAllNodes(hasText(SIGN_IN)).fetchSemanticsNodes().size)
+            // «Готово» only closes
             compose.onNodeWithText("Готово").performScrollTo().performClick()
-            compose.waitUntil(5_000) { !shown("Или вставьте токен") && shown(SIGN_IN) }
-            // «В обход API»: the same, and with an account the row that leads to the accounts
+            compose.waitUntil(5_000) { !shown("Токен VK") && shown(SIGN_IN) }
+            assertEquals(emptyList<VkAccounts.Entry>(), runBlocking { store.vkAccounts.first() })
+            // a text that is no token says so and stays; a token taken closes the sheet, and the card shows the row
+            compose.onNodeWithText(TOKEN).performScrollTo().performClick()
+            compose.waitUntil(5_000) { shown("Вставьте токен") }
+            compose.onAllNodes(hasSetTextAction()).onLast().performTextReplacement("not-a-token")
+            compose.onNodeWithText("Подключить").performScrollTo().performClick()
+            compose.waitUntil(5_000) { shown("Это не токен VK и не адрес со страницы входа") }
+            assertTrue(shown("Токен VK"))
+            compose.onAllNodes(hasSetTextAction()).onLast()
+                .performTextReplacement("https://oauth.vk.com/blank.html#access_token=${token('a')}&expires_in=0&user_id=$ID")
+            compose.onNodeWithText("Подключить").performScrollTo().performClick()
+            compose.waitUntil(5_000) { !shown("Токен VK") && shown(ACCOUNT) && shown("id $ID · подключён") }
+            assertFalse(shown(SIGN_IN))
+            assertFalse(shown(TOKEN))
+            assertNull(runBlocking { own.startBlocker() })
+            runBlocking { store.removeVkAccount(ID) }
+            compose.waitUntil(5_000) { shown(SIGN_IN) && !shown(ACCOUNT) }
+
+            // «В обход API»: the same two buttons
             pick("Через API", "В обход API")
             compose.waitUntil(5_000) { runBlocking { own.vkAccess.first() } == VkAccess.Around }
             assertTrue(shown(SIGN_IN))
-            // an account the phone holds and this profile does not (another profile signed in to it): the row, which
-            // leads to the accounts — not a new sign-in
+            // ONE account for the phone: signed in to from another profile, it is this connection's too — the row
+            // names it, and the profile can start
             runBlocking { link.saveVkAccessToken(token('a'), ID) }
-            compose.waitUntil(5_000) { shown(ACCOUNT) && shown("Не подключён") }
-            assertFalse(shown(SIGN_IN))
-            assertFalse(shown(TOKEN))
-            assertEquals(ConnectionStartBlocker.Hashes, runBlocking { own.startBlocker() })
-            runBlocking { store.removeVkAccount(ID) }
-            compose.waitUntil(5_000) { shown(SIGN_IN) && !shown(ACCOUNT) }
-            // signed in: the row names the account, and the profile can start
-            runBlocking { own.saveVkAccessToken(token('a'), ID) }
             compose.waitUntil(5_000) { shown(ACCOUNT) && shown("id $ID · подключён") }
             assertFalse(shown(SIGN_IN))
+            assertFalse(shown(TOKEN))
+            assertFalse("«Не подключён» is said nowhere", shown("Не подключён"))
             assertNull(runBlocking { own.startBlocker() })
+            assertEquals(token('a'), runBlocking { link.vkAccessToken.first() })
+        }
+    }
+
+    @Test
+    fun anAccountVkRefusedStaysInTheListInRedAndTheUserPicksAnother() {
+        // card p3-vk-phone-account (the operator, 2026-12-01: «keep it, flag red … ask the user to select a different
+        // account»; the canvas, F-TunnelAccountChoose, F-VkAccountsRefused)
+        val second = "7700078"
+        runBlocking {
+            store.saveAutoJsRiskAcknowledged(true)
+            own.saveVkAccess(VkAccess.Api)
+            own.saveVkAccessToken(token('b'), second)
+            own.saveVkAccessToken(token('a'), ID)
+        }
+        ActivityScenario.launch(MainActivity::class.java).use {
+            openTunnel()
+            compose.waitUntil(5_000) { shown("id $ID · подключён") }
+            assertNull(runBlocking { own.startBlocker() })
+
+            // VK calls the selected account's token dead: it stays on the phone, none is selected, and the row says to
+            // choose — the two buttons do not come back, the phone still holds accounts
+            assertEquals(ID, runBlocking { own.refuseVkToken(token('a')) })
+            compose.waitUntil(5_000) { shown("Выберите аккаунт") }
+            assertTrue(shown(ACCOUNT))
+            assertFalse(shown(SIGN_IN))
+            assertFalse(shown("Не подключён"))
+            assertEquals(ConnectionStartBlocker.Hashes, runBlocking { own.startBlocker() })
+            assertEquals("", runBlocking { own.vkAccessToken.first() })
+            assertEquals("for every connection", "", runBlocking { link.vkAccessToken.first() })
+
+            // the list: the refused account is there, its line says so with the time, and no row is the chosen one
+            compose.onNodeWithText(ACCOUNT).performScrollTo().performClick()
+            compose.waitUntil(5_000) { shown("Аккаунты VK") && shown("id $ID · VK не принял, ", substring = true) }
+            assertTrue(shown("id $second · постоянный токен"))
+            assertTrue(compose.onAllNodes(hasText("id ", substring = true) and isSelected()).fetchSemanticsNodes().isEmpty())
+            assertEquals(listOf(ID, second), runBlocking { store.vkAccounts.first() }.map { it.key })
+
+            // another account picked: it is the phone's from here, and the refused one keeps its mark
+            compose.onNodeWithText("id $second · постоянный токен").performClick()
+            compose.waitUntil(5_000) { runBlocking { link.vkAccessToken.first() } == token('b') }
+            assertTrue(shown("id $ID · VK не принял, ", substring = true))
+            assertNull(runBlocking { own.startBlocker() })
+
+            // the refused one may be picked again, and is then no longer marked
+            compose.onNodeWithText("id $ID · VK не принял, ", substring = true).performClick()
+            compose.waitUntil(5_000) { runBlocking { own.vkAccessToken.first() } == token('a') && shown("id $ID · постоянный токен") }
+            assertFalse(shown("VK не принял", substring = true))
+
+            // the last account deleted from the open list: the sheet has nothing left to show and closes, and the card
+            // offers the sign-in and the token again
+            runBlocking { store.removeVkAccount(second) }
+            compose.waitUntil(5_000) { !shown("id $second", substring = true) }
+            compose.onNode(hasContentDescription("Удалить: Аккаунт 1")).performClick()
+            compose.waitUntil(5_000) { shown("Удалить аккаунт VK?") }
+            compose.onNodeWithText("Удалить").performClick()
+            compose.waitUntil(5_000) { !shown("Аккаунты VK") && shown(SIGN_IN) && shown(TOKEN) }
+            assertFalse(shown("На этом телефоне нет аккаунтов VK."))
+        }
+    }
+
+    @Test
+    fun aStopForARefusedAccountSaysOnHomeToChooseAnotherAndOpensTheList() {
+        // the canvas, F-HomeStoppedChoose: what to do, which account VK refused and when, and the way to the list — in
+        // both layouts of «Главная»; «Войти в VK» is not what is offered, the phone still holds the account
+        val layoutBefore = runBlocking { store.homeLayout.first() }
+        runBlocking {
+            own.saveVkAccess(VkAccess.Api)
+            own.saveVkAccessToken(token('a'), ID)
+            own.refuseVkToken(token('a'))
+        }
+        try {
+            for (layout in listOf(HomeLayout.List, HomeLayout.One)) {
+                runBlocking { store.saveHomeLayout(layout) }
+                TunnelManager.beginStartRequest(context)
+                TunnelManager.starting.value = false
+                TunnelManager.recordRunFailure(StopCause.VK_ACCOUNT_REFUSED, context)
+                ActivityScenario.launch(MainActivity::class.java).use {
+                    compose.waitUntil(10_000) { shown("Выбрать аккаунт") }
+                    if (layout == HomeLayout.List) {
+                        assertTrue(shown("Выберите другой аккаунт VK"))
+                        assertTrue(shown("VK не принял аккаунт id $ID. Туннель остановлен сам, ", substring = true))
+                    } else {
+                        assertTrue(shown(StopCause.VK_ACCOUNT_REFUSED))
+                    }
+                    assertFalse("$layout", shown(SIGN_IN))
+                    compose.onNodeWithText("Выбрать аккаунт").performClick()
+                    compose.waitUntil(5_000) { shown("Аккаунты VK") && shown("id $ID · VK не принял, ", substring = true) }
+                }
+            }
+        } finally {
+            TunnelManager.beginStartRequest(context)
+            TunnelManager.starting.value = false
+            runBlocking { store.saveHomeLayout(layoutBefore) }
         }
     }
 

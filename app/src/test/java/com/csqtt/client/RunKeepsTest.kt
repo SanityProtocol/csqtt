@@ -161,8 +161,8 @@ class RunKeepsTest {
 
     @Test
     fun `an account VK asks to confirm or has blocked is kept, and stays the run's own`() = runTest {
-        // card p3-vk-refusal-codes, the review's F1: only an erased token leaves the run with no account. A run whose
-        // account is kept still names the one its profile holds, so nothing waits for a reconnect nobody asked for
+        // card p3-vk-refusal-codes, the review's F1: only a dead token leaves the run with no account. A run whose
+        // account stays selected still names the one the phone holds, so nothing waits for a reconnect nobody asked for
         for (kept in listOf(VkRefusal.ConfirmNeeded, VkRefusal.Blocked)) {
             // no other account stored: the refusal stands, and the account is still the run's
             val alone = Vk(own, with = kept)
@@ -185,7 +185,7 @@ class RunKeepsTest {
 
     @Test
     fun `each account's own answer decides whether it stays the run's`() = runTest {
-        // the run's account is kept (blocked) and the one that took over is dead: that one was erased, the run has none
+        // the run's account stays (blocked) and the one that took over is dead: that one is unselected, the run has none
         val keptThenDead = mint(Vk(own, other, each = mapOf(own to VkRefusal.Blocked, other to VkRefusal.TokenDead)), first = own, own = true, stored = other)
         assertEquals("refused:$other after(refused:$own)", keptThenDead.made)
         assertEquals("", keptThenDead.account)
@@ -252,24 +252,24 @@ class RunKeepsTest {
 
     @Test
     fun `the exit of a core whose account VK refused goes on with the stored account`() {
-        // a dead token goes — the run's own, the refused one, never the account the run goes on with
-        assertEquals(AccountExit.GoOn(other, erase = own), exit())
-        assertEquals(AccountExit.GoOn(own, erase = other), exit(runAccount = other, stored = own))
-        // an account to confirm and a blocked page the same, and neither is erased (the operator, 2026-11-28)
-        assertEquals(AccountExit.GoOn(other, erase = null), exit(refused = VkRefusal.ConfirmNeeded))
-        assertEquals(AccountExit.GoOn(other, erase = null), exit(refused = VkRefusal.Blocked))
+        // a dead token is marked — the run's own, the refused one, never the account the run goes on with
+        assertEquals(AccountExit.GoOn(other, dead = own), exit())
+        assertEquals(AccountExit.GoOn(own, dead = other), exit(runAccount = other, stored = own))
+        // an account to confirm and a blocked page the same, and neither is marked (the operator, 2026-11-28)
+        assertEquals(AccountExit.GoOn(other, dead = null), exit(refused = VkRefusal.ConfirmNeeded))
+        assertEquals(AccountExit.GoOn(other, dead = null), exit(refused = VkRefusal.Blocked))
     }
 
     @Test
     fun `with no other account the run stops with what VK said, in the words Auto API stops with`() {
         for (stored in listOf(own, "", "  ")) {
-            assertEquals(AccountExit.Stop("Войдите в VK заново", erase = own), exit(stored = stored))
+            assertEquals(AccountExit.Stop("VK не принял аккаунт: выберите другой аккаунт VK", dead = own), exit(stored = stored))
             assertEquals(
-                AccountExit.Stop("VK требует подтвердить аккаунт: откройте VK и подтвердите вход", erase = null),
+                AccountExit.Stop("VK требует подтвердить аккаунт: откройте VK и подтвердите вход", dead = null),
                 exit(refused = VkRefusal.ConfirmNeeded, stored = stored),
             )
             assertEquals(
-                AccountExit.Stop("Аккаунт VK удалён или заблокирован: войдите в другой аккаунт", erase = null),
+                AccountExit.Stop("Аккаунт VK удалён или заблокирован: войдите в другой аккаунт", dead = null),
                 exit(refused = VkRefusal.Blocked, stored = stored),
             )
         }
@@ -279,11 +279,11 @@ class RunKeepsTest {
     fun `the run goes on once - the stored account refused too stops it`() {
         // after a go-on the stored account is the run's own: the same exit again finds no other
         val first = exit(runAccount = own, stored = other) as AccountExit.GoOn
-        assertEquals(AccountExit.Stop("Войдите в VK заново", erase = other), exit(runAccount = first.account, stored = other))
+        assertEquals(AccountExit.Stop("VK не принял аккаунт: выберите другой аккаунт VK", dead = other), exit(runAccount = first.account, stored = other))
     }
 
     @Test
-    fun `an exit that is not the word's to decide decides nothing, and erases nothing`() {
+    fun `an exit that is not the word's to decide decides nothing, and marks nothing`() {
         // the core said no such word: an ordinary exit
         assertEquals(AccountExit.None, exit(refused = null))
         // the run is no longer wanted: a stop, a switch
@@ -291,7 +291,7 @@ class RunKeepsTest {
         // another cause ended it meanwhile: the first cause is the one that counts
         assertEquals(AccountExit.None, exit(fatal = true))
         assertEquals(AccountExit.None, exit(fatal = true, stored = own))
-        assertNull(AccountExit.None.erase)
+        assertNull(AccountExit.None.dead)
     }
 
     @Test

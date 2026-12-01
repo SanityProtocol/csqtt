@@ -94,6 +94,7 @@ internal class HomeActions(
     val addProfile: () -> Unit,
     val reviewCertificate: (String) -> Unit,
     val vkSignIn: () -> Unit,
+    val vkChoose: () -> Unit,
     val appSettings: () -> Unit,
     val notificationSettings: () -> Unit,
     val wifiLater: (String) -> Unit,
@@ -123,6 +124,7 @@ internal fun HomeTab(
     val connection = remember(context) { connectionStore(context) }
     val subscription by connection.subscriptionNotice.collectAsStateWithLifecycle(initialValue = null)
     val handOver by connection.handOverNotice.collectAsStateWithLifecycle(initialValue = null)
+    val vkAccounts by connection.vkAccounts.collectAsStateWithLifecycle(initialValue = emptyList())
     val start = rememberHomeStart(auth, onInvalidConfiguration)
     val notifications = rememberNotificationsEnabled()
     SideEffect { homeLayoutProbe?.invoke(layout) }
@@ -135,7 +137,7 @@ internal fun HomeTab(
         state = state,
         visuals = connectionVisuals(state, cooldown, configurationValid = start.blocker == null),
         stage = startStage(state, progress, tunconf),
-        notices = homeNotices(state, notifications, wifi, start.linkMissing, subscription, handOver),
+        notices = homeNotices(state, notifications, wifi, start.linkMissing, subscription, handOver, vkAccounts),
         actions = HomeActions(
             tap = start.tap,
             openCaptcha = { openCaptcha(context) },
@@ -151,6 +153,7 @@ internal fun HomeTab(
             addProfile = { nav.open(Routes.addProfile()) },
             reviewCertificate = { url -> nav.open(Routes.subCert(url)) },
             vkSignIn = { openVkSignIn(nav, auth.profile) },
+            vkChoose = { nav.open(Routes.vkAccounts(auth.profile)) },
             appSettings = {
                 runCatching {
                     context.startActivity(

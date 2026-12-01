@@ -68,11 +68,10 @@ class VkSignInSurvivesTest {
             compose.waitUntil(10_000) { shown("Туннель") }
             compose.onNodeWithText("Туннель").performClick()
             compose.waitUntil(10_000) { shown("Доступ к VK") }
-            // an account's way with no account: where this device has signed in before, the row that leads to the
-            // accounts; where it never has, the sign-in itself, right under the field (VkAccessTest holds both)
+            // an account's way: where this phone holds an account, the row that leads to the accounts; where it holds
+            // none, the sign-in itself, right under the field (VkAccessTest holds both)
             val listed = runBlocking { store.vkAccounts.first() }.isNotEmpty()
             if (listed) {
-                assertTrue("no account yet", shown("Не подключён"))
                 compose.onNodeWithText("Аккаунт VK").performScrollTo().performClick()
                 compose.waitUntil(5_000) { shown(ACCOUNTS) }
                 compose.onAllNodes(hasText("Войти в другой аккаунт")).onLast().performClick()

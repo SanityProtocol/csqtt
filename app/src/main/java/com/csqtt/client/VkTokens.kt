@@ -44,41 +44,94 @@ internal object VkTokenParse {
 }
 
 /**
- * M-79: VK accounts archived by numeric user id, each token encrypted on its own, so «Аккаунты VK» can list and
- * select them without a new sign-in. A link's token is never archived. Stored as one JSON object:
- * `{"<user id>": {"t": "<encrypted token>", "e": <expiry ms, 0 = permanent>}}`; never in a backup.
+ * The VK accounts of this phone (M-79; card p3-vk-phone-account, the operator, 2026-12-01: «vk profiles are per phone,
+ * not per server or per connection»): one list for every connection, each token encrypted on its own. An account is
+ * kept under its numeric user id; a token that names none — pasted bare, with no address around it — under a key made
+ * for it ([tokenKey]). A link's token is never kept here. Stored as one JSON object:
+ * `{"<key>": {"t": "<encrypted token>", "e": <expiry ms, 0 = permanent>, "r": <when VK refused it, ms>}}`, with `"p"`,
+ * the token as it was, in place of `"t"` for one the store kept from before tokens were encrypted (the store's step
+ * 13 cannot encrypt). Never in a backup.
  */
 internal object VkAccounts {
-    fun put(json: String, userId: String, encryptedToken: String, expiresAtMs: Long): String {
-        if (userId.isBlank() || !userId.all(Char::isDigit)) return json
+    /** An account of the list: its [key], and when VK refused it ([refusedAt], ms; 0 when it did not, or not since it was last chosen). */
+    data class Entry(val key: String, val refusedAt: Long) {
+        /** The account's VK user id; "" for a token that names none. */
+        val userId: String get() = userId(key)
+    }
+
+    /** A new account, or a new token of one the list holds: it takes the place of the old entry, and of its refusal. */
+    fun put(json: String, key: String, encryptedToken: String, expiresAtMs: Long): String {
+        if (!isKey(key)) return json
         val root = parse(json)
-        root.put(userId, JSONObject().put("t", encryptedToken).put("e", expiresAtMs))
+        root.put(key, JSONObject().put("t", encryptedToken).put("e", expiresAtMs))
         return root.toString()
     }
 
-    fun remove(json: String, userId: String): String {
-        if (userId.isBlank()) return json
+    /** As [put], for a token the store held unencrypted (step 13 alone). */
+    fun putPlain(json: String, key: String, token: String): String {
+        if (!isKey(key)) return json
         val root = parse(json)
-        root.remove(userId)
+        root.put(key, JSONObject().put("p", token).put("e", 0L))
         return root.toString()
     }
 
-    /** The archive without the accounts whose encrypted token [holds] names; [json] itself when it names none. */
-    fun removeHolding(json: String, holds: (encryptedToken: String) -> Boolean): String {
+    fun remove(json: String, keys: Collection<String>): String {
         val root = parse(json)
-        val gone = root.keys().asSequence().toList().filter { id ->
-            root.optJSONObject(id)?.optString("t")?.let { it.isNotEmpty() && holds(it) } == true
-        }
-        if (gone.isEmpty()) return json
-        gone.forEach { root.remove(it) }
+        val there = keys.filter(root::has)
+        if (there.isEmpty()) return json
+        there.forEach { root.remove(it) }
         return root.toString()
     }
 
+    /** The keys of the list, in one order for every screen: the accounts by their id, then the tokens that name none. */
     fun ids(json: String): List<String> = parse(json).keys().asSequence().toList().sorted()
 
-    /** The archived account's token as stored, encrypted; null when the account is not there. */
-    fun encryptedToken(json: String, userId: String): String? =
-        parse(json).optJSONObject(userId)?.optString("t")?.takeIf { it.isNotEmpty() }
+    fun entries(json: String): List<Entry> {
+        val root = parse(json)
+        return root.keys().asSequence().toList().sorted().map { Entry(it, root.optJSONObject(it)?.optLong("r") ?: 0L) }
+    }
+
+    /** The token of the account [key], as [decrypt] reads it; "" when the account is not there or its token cannot be read. */
+    fun token(json: String, key: String, decrypt: (String?) -> String?): String {
+        val entry = parse(json).optJSONObject(key) ?: return ""
+        return resolveStoredSecret(
+            entry.optString("t").takeIf { it.isNotEmpty() }, entry.optString("p").takeIf { it.isNotEmpty() },
+        ) { runCatching { decrypt(it) }.getOrNull() }.value
+    }
+
+    /** The keys of the accounts whose token is [token]; an entry that cannot be read holds nothing. */
+    fun holding(json: String, token: String, decrypt: (String?) -> String?): List<String> =
+        if (token.isBlank()) emptyList() else ids(json).filter { token(json, it, decrypt) == token }
+
+    /** VK refused the accounts [keys] at [atMs]: each stays in the list, and says so. */
+    fun refused(json: String, keys: Collection<String>, atMs: Long): String = marked(json, keys) { it.put("r", atMs) }
+
+    /** The account [key] is chosen again: what VK said of it before is no longer said. */
+    fun chosen(json: String, key: String): String = marked(json, listOf(key)) { if (it.has("r")) it.remove("r") else null }
+
+    private fun marked(json: String, keys: Collection<String>, mark: (JSONObject) -> Any?): String {
+        val root = parse(json)
+        val changed = keys.count { key -> root.optJSONObject(key)?.let(mark) != null }
+        return if (changed == 0) json else root.toString()
+    }
+
+    /**
+     * The account the list took last, null for an empty list. On a phone the list keeps the order its accounts came in
+     * (Android's JSONObject), so this is the one signed in to last for the first time; where the order is not kept (a
+     * unit test's JSON) it is one of them.
+     */
+    fun last(json: String): String? = parse(json).keys().asSequence().lastOrNull()
+
+    /** The key of a token that names no account: made of [seed], the token or what stands for it, and never a user id. */
+    fun tokenKey(seed: String): String = TOKEN_KEY +
+        java.security.MessageDigest.getInstance("SHA-256").digest(seed.toByteArray()).take(5).joinToString("") { "%02x".format(it) }
+
+    /** The VK user id [key] is; "" for a token's key. */
+    fun userId(key: String): String = key.takeIf { it.isNotEmpty() && it.all(Char::isDigit) }.orEmpty()
+
+    private fun isKey(key: String): Boolean = userId(key).isNotEmpty() || (key.startsWith(TOKEN_KEY) && key.length > TOKEN_KEY.length)
+
+    private const val TOKEN_KEY = "t"
 
     private fun parse(json: String): JSONObject = runCatching { JSONObject(json) }.getOrElse { JSONObject() }
 }

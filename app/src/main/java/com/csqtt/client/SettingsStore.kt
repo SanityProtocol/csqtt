@@ -403,8 +403,10 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         private val DEFAULT_ROLE_DECIDED = booleanPreferencesKey("default_role_decided")
         // M-75's role (B5e1, written by store step 4); step 5 removes it
         private val UI_OWNER_MODE = booleanPreferencesKey("ui_owner_mode")
-        // M-79: VK accounts by user id, each token encrypted (VkAccounts); a device credential, never in a backup
+        // The phone's VK accounts, each token encrypted (VkAccounts; M-79), and the one of them every connection uses:
+        // its key in that list (card p3-vk-phone-account). Device credentials and this phone's choice, never in a backup
         private val VK_ACCOUNTS = stringPreferencesKey("vk_accounts_v1")
+        private val VK_ACCOUNT_SELECTED = stringPreferencesKey("vk_account_selected")
         private val DEPLOY_LOGIN = profileString("deploy_login", VPS)
         private val DEPLOY_PASSWORD = profileString("deploy_password", VPS)
         private val DEPLOY_PASSWORD_ENCRYPTED = profileString("deploy_password_encrypted", VPS)
@@ -463,9 +465,6 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         private val CAPTCHA_WBV_SOLVE_METHOD = profileString("captcha_wbv_solve_method")
 
         private val VK_HASH_MODE = profileString("vk_hash_mode")
-        private val VK_ACCESS_TOKEN = profileString("vk_access_token")
-        private val VK_ACCESS_TOKEN_ENCRYPTED = profileString("vk_access_token_encrypted")
-        private val VK_ACCESS_TOKEN_USER_ID = profileString("vk_access_token_user_id")
 
         private val IS_WHITELIST = profileBoolean("is_whitelist")
         private val SPLIT_TUNNEL_WHITELIST_MIGRATED = booleanPreferencesKey("split_tunnel_whitelist_migrated")
@@ -652,7 +651,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         private val uiCacheStarted = java.util.concurrent.atomic.AtomicBoolean(false)
 
         private val STORE_SCHEMA_VERSION = intPreferencesKey("store_schema_version")
-        internal const val STORE_SCHEMA = 12
+        internal const val STORE_SCHEMA = 13
 
         /** Runs before the process's first read or write of the store, so nothing sees half-migrated data. */
         private object StoreMigrations : DataMigration<Preferences> {
@@ -778,7 +777,46 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                     step { settleVkAccess(prefs, profile, asItRan = true) }
                 }
             }
+            if (from < 13) {
+                // 2.6.0, P3: ONE VK account for the whole phone (the operator, 2026-12-01: «vk profiles are per phone,
+                // not per server or per connection»). Each profile kept a token of its own; the phone now has one
+                // selected account, and the profiles' keys go ([vkAccountToPhone])
+                step { vkAccountToPhone(prefs) }
+                for (profile in CsqttConstants.Profiles.MIN_INDEX..CsqttConstants.Profiles.MAX_INDEX) {
+                    PROFILE_VK_TOKEN_KEYS.forEach { prefs.remove(stringPreferencesKey(slotKeyName(it, profile))) }
+                }
+            }
             prefs[STORE_SCHEMA_VERSION] = STORE_SCHEMA
+        }
+
+        /** A profile's own VK token as the store kept it until step 13: encrypted, from before encryption, and the id it named. */
+        private val PROFILE_VK_TOKEN_KEYS = listOf("vk_access_token_encrypted", "vk_access_token", "vk_access_token_user_id")
+
+        /**
+         * Step 13, the selection: the phone's account is the one the connection's profile holds, else the one the list
+         * took last ([VkAccounts.last]). Before that, every token a profile holds that the list does not — one pasted
+         * with no id, or an account since taken off the list — is put into the list, the connection's first: no account
+         * a profile was using leaves the phone with the profile's keys. A profile's token under an id the list holds is
+         * that account: the list's own token of it, the newer sign-in, is the one kept. Nothing is decrypted here (a
+         * step has no key): a token moves as it is stored, and one that names no id is keyed by what is stored.
+         */
+        internal fun vkAccountToPhone(prefs: MutablePreferences) {
+            fun held(name: String, profile: Int) = prefs[stringPreferencesKey(slotKeyName(name, profile))]?.takeIf { it.isNotBlank() }
+            val connection = connectionOf(prefs)
+            var list = prefs[VK_ACCOUNTS].orEmpty()
+            var selected: String? = null
+            for (profile in listOf(connection) + (profileIndices - connection)) {
+                val encrypted = held(PROFILE_VK_TOKEN_KEYS[0], profile)
+                val plain = held(PROFILE_VK_TOKEN_KEYS[1], profile)
+                val stored = encrypted ?: plain ?: continue
+                val key = VkAccounts.userId(held(PROFILE_VK_TOKEN_KEYS[2], profile).orEmpty()).ifEmpty { VkAccounts.tokenKey(stored) }
+                if (key !in VkAccounts.ids(list)) {
+                    list = if (encrypted != null) VkAccounts.put(list, key, encrypted, 0L) else VkAccounts.putPlain(list, key, stored)
+                }
+                if (profile == connection) selected = key
+            }
+            if (list != prefs[VK_ACCOUNTS].orEmpty()) prefs[VK_ACCOUNTS] = list
+            (selected ?: VkAccounts.last(list))?.let { prefs[VK_ACCOUNT_SELECTED] = it }
         }
 
         /**
@@ -958,6 +996,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 UPDATE_DIALOG_LAST_ACTION_VERSION, UPDATE_DIALOG_LAST_ACTION, UPDATE_DIALOG_LAST_ACTION_AT,
                 CLIENT_ID_CHECK_RESULTS, CONNECTION_GENERATION, TUNNEL_LAST_DIAGNOSTIC, TUNNEL_LAST_DIAGNOSTIC_AT,
                 TUNNEL_WAS_RUNNING, TUNNEL_WAS_RUNNING_BOOT, TUNNEL_WAS_RUNNING_UPDATE, PROFILE_EPOCH, VK_ACCOUNTS,
+                VK_ACCOUNT_SELECTED,
                 UI_OWNER_MODE, LAST_STOP_CAUSE, RUN_PROFILE, DEVICE_KEY,
                 // B5f2 (F7): the Wi-Fi rule and the networks' names stay on this phone; a choice to carry them is P3's
                 WIFI_RULE, WIFI_CHECKED, WIFI_SAVED, WIFI_DISMISSED,
@@ -1344,84 +1383,76 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             return changed
         }
 
+        /** The phone's selected VK account: its key in the list; null when none is selected, or the list no longer holds it. */
+        internal fun selectedVkAccount(prefs: Preferences): String? =
+            prefs[VK_ACCOUNT_SELECTED]?.takeIf { it in VkAccounts.ids(prefs[VK_ACCOUNTS].orEmpty()) }
+
         /**
-         * «Аккаунты VK» (M-79, P3 B3): the archived account [userId] becomes [profile]'s, with no new sign-in. False when
-         * the account is not in the archive or its token cannot be read; nothing is written then.
+         * A sign-in's token, or one pasted by hand: its account is in the list from here, and is the phone's selected one
+         * (card p3-vk-phone-account: «a sign-in or a pasted token adds the account and selects it»). Under [userId]
+         * when it names one; else under the key the list already holds this [token] by, or a new one. A token is one
+         * account: any other entry that holds it gives way. What VK said of the account before is no longer said — it
+         * has a token again.
          */
-        internal fun selectVkAccountKeys(
+        internal fun saveVkAccountKeys(
             prefs: MutablePreferences,
-            profile: Int,
+            token: String,
             userId: String,
+            expiresAtMs: Long,
             encrypt: (String) -> String,
             decrypt: (String?) -> String?,
-        ): Boolean {
-            val token = VkAccounts.encryptedToken(prefs[VK_ACCOUNTS].orEmpty(), userId)
-                ?.let { runCatching { decrypt(it) }.getOrNull() }?.takeIf { it.isNotBlank() } ?: return false
-            prefs.putSecretValue(
-                getProfileKey(VK_ACCESS_TOKEN_ENCRYPTED, profile), getProfileKey(VK_ACCESS_TOKEN, profile), token, encrypt, decrypt,
-            )
-            prefs[getProfileKey(VK_ACCESS_TOKEN_USER_ID, profile)] = userId
+        ) {
+            if (token.isBlank()) return
+            val list = prefs[VK_ACCOUNTS].orEmpty()
+            val holds = VkAccounts.holding(list, token, decrypt)
+            val key = VkAccounts.userId(userId).ifEmpty { holds.firstOrNull() ?: VkAccounts.tokenKey(token) }
+            prefs[VK_ACCOUNTS] = VkAccounts.put(VkAccounts.remove(list, holds), key, encrypt(token), expiresAtMs)
+            prefs[VK_ACCOUNT_SELECTED] = key
+        }
+
+        /**
+         * «Аккаунты VK»: the account [key] of the list becomes the phone's selected one — for every connection. False
+         * when it is not in the list or its token cannot be read; nothing is written then. An account VK refused may be
+         * chosen again, and is then no longer marked: the mark says what VK said of an account the user has not
+         * chosen since.
+         */
+        internal fun selectVkAccountKeys(prefs: MutablePreferences, key: String, decrypt: (String?) -> String?): Boolean {
+            val list = prefs[VK_ACCOUNTS].orEmpty()
+            if (VkAccounts.token(list, key, decrypt).isBlank()) return false
+            VkAccounts.chosen(list, key).let { if (it != list) prefs[VK_ACCOUNTS] = it }
+            prefs[VK_ACCOUNT_SELECTED] = key
             return true
         }
 
-        /** The VK token [profile] holds, "" when it holds none or it cannot be read. */
-        private fun heldVkToken(prefs: Preferences, profile: Int, reads: (String?) -> String?): String = resolveStoredSecret(
-            prefs[getProfileKey(VK_ACCESS_TOKEN_ENCRYPTED, profile)], prefs[getProfileKey(VK_ACCESS_TOKEN, profile)], reads,
-        ).value
-
-        private fun clearVkTokenKeys(prefs: MutablePreferences, profile: Int) =
-            listOf(VK_ACCESS_TOKEN_ENCRYPTED, VK_ACCESS_TOKEN, VK_ACCESS_TOKEN_USER_ID).forEach { prefs.remove(getProfileKey(it, profile)) }
-
         /**
-         * «Удалить» in «Аккаунты VK» (card p3-vk-refusal-codes; the operator, 2026-11-28: «Every profile»): the account
-         * leaves the phone — the archive and every profile that holds it — so that «удалён с этого телефона» is so. An
-         * account is its id and its token. [userId]'s entry leaves the archive, with any entry that holds the same
-         * token; a profile loses its token when it is on [userId], on an older token of it too, or when it holds
-         * [token] or the token the archive had for [userId], whatever id it names (a token pasted by hand names
-         * none). A blank [userId] or [token] names nothing; an entry that cannot be read is not the one.
+         * «Удалить» in «Аккаунты VK» (card p3-vk-refusal-codes; the operator, 2026-11-28): the account leaves the phone,
+         * so that «удалён с этого телефона» is so. An account is its key and its token: the entry [key] goes, with any
+         * other entry that holds the same token. When the selected account went with them, none is selected: the app
+         * picks no other by itself.
          */
-        internal fun removeVkAccountKeys(prefs: MutablePreferences, userId: String, token: String, decrypt: (String?) -> String?) {
-            fun reads(encrypted: String?): String? = runCatching { decrypt(encrypted) }.getOrNull()
-            val archive = prefs[VK_ACCOUNTS]
-            val tokens = setOfNotNull(token, archive?.let { VkAccounts.encryptedToken(it, userId) }?.let(::reads)).filter { it.isNotBlank() }
-            if (archive != null) {
-                val kept = VkAccounts.removeHolding(VkAccounts.remove(archive, userId)) { reads(it) in tokens }
-                if (kept != archive) prefs[VK_ACCOUNTS] = kept
-            }
-            for (profile in profileIndices) {
-                val onIt = userId.isNotBlank() && prefs[getProfileKey(VK_ACCESS_TOKEN_USER_ID, profile)] == userId
-                if (onIt || (tokens.isNotEmpty() && heldVkToken(prefs, profile, ::reads) in tokens)) clearVkTokenKeys(prefs, profile)
-            }
+        internal fun removeVkAccountKeys(prefs: MutablePreferences, key: String, decrypt: (String?) -> String?) {
+            val list = prefs[VK_ACCOUNTS] ?: return
+            val gone = VkAccounts.holding(list, VkAccounts.token(list, key, decrypt), decrypt) + key
+            val kept = VkAccounts.remove(list, gone)
+            if (kept != list) prefs[VK_ACCOUNTS] = kept
+            if (prefs[VK_ACCOUNT_SELECTED] in gone) prefs.remove(VK_ACCOUNT_SELECTED)
         }
 
         /**
-         * «Удалить» on [profile]'s token when no account of the list is its: the same ([removeVkAccountKeys]), by the
-         * token it holds and the id it names, if any. A token that cannot be read is found by nothing: [profile]'s own
-         * keys go all the same.
+         * VK refused [token], calling it dead (card p3-vk-phone-account; the operator, 2026-12-01: «don't delete the
+         * account from the phone if rejected by VK. keep it, flag red»): the account that holds it stays in the list,
+         * marked with the time ([atMs]), and when it was the selected one, none is selected — the user picks another.
+         * A running tunnel makes its calls with the account it started with, so another may be selected by now —
+         * picked, pasted or signed in to under the tunnel: that one stays selected. The key of the account marked,
+         * null when the list holds no such token (a link's own is never there).
          */
-        internal fun clearVkAccessTokenKeys(prefs: MutablePreferences, profile: Int, decrypt: (String?) -> String?) {
-            val held = heldVkToken(prefs, profile) { runCatching { decrypt(it) }.getOrNull() }
-            removeVkAccountKeys(prefs, prefs[getProfileKey(VK_ACCESS_TOKEN_USER_ID, profile)].orEmpty(), held, decrypt)
-            clearVkTokenKeys(prefs, profile)
-        }
-
-        /**
-         * VK refused [token] (card p3-vk-run-account): the account that holds it leaves the archive, and [profile] loses
-         * its token when that is still the refused one. A running tunnel makes its calls with the account it started
-         * with, so [profile] may hold another by now — picked, pasted or signed in to under the tunnel: that one stays,
-         * with its account in the archive. An entry that cannot be read is not the refused one.
-         */
-        internal fun dropRefusedVkTokenKeys(prefs: MutablePreferences, profile: Int, token: String, decrypt: (String?) -> String?) {
-            if (token.isBlank()) return
-            fun reads(encrypted: String?): String? = runCatching { decrypt(encrypted) }.getOrNull()
-            prefs[VK_ACCOUNTS]?.let { archive ->
-                val kept = VkAccounts.removeHolding(archive) { reads(it) == token }
-                if (kept != archive) prefs[VK_ACCOUNTS] = kept
-            }
-            val held = heldVkToken(prefs, profile, ::reads)
-            if (held == token) {
-                clearVkTokenKeys(prefs, profile)
-            }
+        internal fun refuseVkTokenKeys(prefs: MutablePreferences, token: String, atMs: Long, decrypt: (String?) -> String?): String? {
+            val list = prefs[VK_ACCOUNTS] ?: return null
+            val keys = VkAccounts.holding(list, token, decrypt)
+            if (keys.isEmpty()) return null
+            prefs[VK_ACCOUNTS] = VkAccounts.refused(list, keys, atMs)
+            if (prefs[VK_ACCOUNT_SELECTED] in keys) prefs.remove(VK_ACCOUNT_SELECTED)
+            return keys.first()
         }
 
         private const val RECEIVED_HASHES_STAMP_EVERY_MS = 10 * 60_000L
@@ -2251,14 +2282,20 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         val profile = selectedProfile(prefs)
         VkAccess.of(prefs[getProfileKey(VK_HASH_MODE, profile)], prefs[getProfileKey(VK_AUTH_MODE, profile)])
     }.distinctUntilChanged()
+
+    /**
+     * The token of the phone's selected VK account, "" when none is selected: the one account every connection makes
+     * its calls with (card p3-vk-phone-account), whichever profile this store reads.
+     */
     val vkAccessToken: Flow<String> = dataStore.data.map { prefs ->
-        val profile = selectedProfile(prefs)
-        readSecret(prefs, VK_ACCESS_TOKEN_ENCRYPTED, VK_ACCESS_TOKEN, profile)
+        selectedVkAccount(prefs)?.let { VkAccounts.token(prefs[VK_ACCOUNTS].orEmpty(), it, secureStore::decrypt) }.orEmpty()
     }.onIo()
-    val vkAccessTokenUserId: Flow<String> = dataStore.data.map { prefs ->
-        val profile = selectedProfile(prefs)
-        prefs[getProfileKey(VK_ACCESS_TOKEN_USER_ID, profile)] ?: ""
-    }
+
+    /** The selected account's VK user id; "" when none is selected, or for a token that names no account. */
+    val vkAccessTokenUserId: Flow<String> = dataStore.data.map { prefs -> VkAccounts.userId(selectedVkAccount(prefs).orEmpty()) }
+
+    /** The selected account's key in [vkAccounts]; "" when none is selected. */
+    internal val vkSelectedAccount: Flow<String> = dataStore.data.map { prefs -> selectedVkAccount(prefs).orEmpty() }
 
     val isWhitelist: Flow<Boolean> = dataStore.data.map { prefs ->
         val profile = selectedProfile(prefs)
@@ -2788,19 +2825,16 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         prefs[getProfileKey(RECEIVED_HASHES_AT, selectedProfile(prefs))] ?: 0L
     }
 
-    /** M-79: the VK accounts signed in on this phone, by user id; their tokens stay encrypted in the store. */
-    val vkAccounts: Flow<List<String>> = dataStore.data.map { prefs -> VkAccounts.ids(prefs[VK_ACCOUNTS].orEmpty()) }
+    /** The VK accounts of this phone (M-79), in the list's one order, each with when VK refused it; their tokens stay encrypted in the store. */
+    internal val vkAccounts: Flow<List<VkAccounts.Entry>> =
+        dataStore.data.map { prefs -> VkAccounts.entries(prefs[VK_ACCOUNTS].orEmpty()) }.distinctUntilChanged()
 
     /**
-     * The id of the signed-in account whose token is [token]; "" when none holds it — a token pasted by hand names no
-     * account. For a screen that says which account a running tunnel is on (card p3-apply-bar).
+     * The key in [vkAccounts] of the account whose token is [token]; "" when none holds it (a link's own token). For a
+     * screen that says which account a running tunnel is on (card p3-apply-bar).
      */
     internal suspend fun vkAccountIdOf(token: String): String = withContext(Dispatchers.IO) {
-        if (token.isBlank()) return@withContext ""
-        val archive = dataStore.data.first()[VK_ACCOUNTS].orEmpty()
-        VkAccounts.ids(archive).firstOrNull { id ->
-            runCatching { secureStore.decrypt(VkAccounts.encryptedToken(archive, id)) }.getOrNull() == token
-        }.orEmpty()
+        VkAccounts.holding(dataStore.data.first()[VK_ACCOUNTS].orEmpty(), token, secureStore::decrypt).firstOrNull().orEmpty()
     }
 
     /**
@@ -2809,22 +2843,20 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
      */
     internal val writes: Flow<Unit> = dataStore.data.map { }
 
-    /** The selected profile takes the archived account [userId] (selectVkAccountKeys); false when it could not. */
-    suspend fun selectVkAccount(userId: String): Boolean {
+    /** The account [key] of the list becomes the phone's selected one ([selectVkAccountKeys]); false when it could not. */
+    internal suspend fun selectVkAccount(key: String): Boolean {
         var selected = false
-        dataStore.edit { prefs ->
-            selected = selectVkAccountKeys(prefs, selectedProfile(prefs), userId, secureStore::encrypt, secureStore::decrypt)
-        }
+        dataStore.edit { prefs -> selected = selectVkAccountKeys(prefs, key, secureStore::decrypt) }
         return selected
     }
 
     /**
-     * «Удалить» on an account of the list («Аккаунты VK»): it leaves the phone, every profile that holds it too
-     * ([removeVkAccountKeys]). What went comes back, for «Вернуть».
+     * «Удалить» on an account of the list («Аккаунты VK»): it leaves the phone ([removeVkAccountKeys]). What went comes
+     * back, for «Вернуть» — the selection with it, when it was the selected one.
      */
-    internal suspend fun removeVkAccount(userId: String): Removed {
+    internal suspend fun removeVkAccount(key: String): Removed {
         var removed = Removed.NOTHING
-        dataStore.edit { prefs -> removed = removing(prefs, emptySet()) { removeVkAccountKeys(it, userId, "", secureStore::decrypt) } }
+        dataStore.edit { prefs -> removed = removing(prefs, emptySet()) { removeVkAccountKeys(it, key, secureStore::decrypt) } }
         return removed
     }
 
@@ -3533,31 +3565,22 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         }
     }
 
-    /** A sign-in's token for the active profile; archived by its user id (M-79) with its expiry (0 = permanent). */
+    /** A sign-in's token, or a pasted one: its account is the phone's selected one from here ([saveVkAccountKeys]); 0 = permanent. */
     suspend fun saveVkAccessToken(token: String, userId: String, expiresInSeconds: Long = 0L) {
         dataStore.edit { prefs ->
-            val profile = selectedProfile(prefs)
-            prefs.putSecret(VK_ACCESS_TOKEN_ENCRYPTED, VK_ACCESS_TOKEN, token, profile)
-            prefs[getProfileKey(VK_ACCESS_TOKEN_USER_ID, profile)] = userId
             val expiresAt = if (expiresInSeconds > 0) System.currentTimeMillis() + expiresInSeconds * 1000 else 0L
-            prefs[VK_ACCOUNTS] = VkAccounts.put(prefs[VK_ACCOUNTS].orEmpty(), userId, secureStore.encrypt(token), expiresAt)
+            saveVkAccountKeys(prefs, token, userId, expiresAt, secureStore::encrypt, secureStore::decrypt)
         }
     }
 
-    /** A token VK refused goes from this store's profile, if it still holds it, and from the archive ([dropRefusedVkTokenKeys]). */
-    suspend fun dropRefusedVkToken(token: String) {
-        dataStore.edit { prefs -> dropRefusedVkTokenKeys(prefs, selectedProfile(prefs), token, secureStore::decrypt) }
-    }
-
     /**
-     * «Удалить» on this profile's token with no account in the list («Аккаунты VK»): the token leaves the phone — this
-     * profile, every other one that holds it, and the archive, by the token and by the id it names, if any
-     * ([removeVkAccountKeys]). A token that cannot be read is found by nothing: this profile's keys go all the same.
+     * VK called [token] dead: its account stays on the phone, marked, and is no longer the selected one
+     * ([refuseVkTokenKeys]). The key of the account marked, null when the phone holds no such token.
      */
-    internal suspend fun clearVkAccessToken(): Removed {
-        var removed = Removed.NOTHING
-        dataStore.edit { prefs -> removed = removing(prefs, emptySet()) { clearVkAccessTokenKeys(it, selectedProfile(it), secureStore::decrypt) } }
-        return removed
+    internal suspend fun refuseVkToken(token: String): String? {
+        var marked: String? = null
+        dataStore.edit { prefs -> marked = refuseVkTokenKeys(prefs, token, System.currentTimeMillis(), secureStore::decrypt) }
+        return marked
     }
 
     suspend fun saveIsWhitelist(enabled: Boolean) {
@@ -4072,9 +4095,10 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                     if (deploy.has("secondary_vk_hash")) mutable[getProfileKey(SECONDARY_VK_HASH, p)] = deploy.getString("secondary_vk_hash")
                     if (deploy.has("vk_auth_mode")) mutable[getProfileKey(VK_AUTH_MODE, p)] = deploy.getString("vk_auth_mode")
                     if (deploy.has("vk_hash_mode")) mutable[getProfileKey(VK_HASH_MODE, p)] = deploy.getString("vk_hash_mode")
-                    // blank (every export before 2.5.2) leaves the stored token alone; exports no longer carry it
+                    // blank (every export before 2.5.2) leaves the phone's account alone; exports no longer carry it.
+                    // A file that names a token gives it as a paste does: its account is the phone's from here
                     deploy.optString("vk_access_token").takeIf { it.isNotBlank() }?.let {
-                        mutable.putSecret(VK_ACCESS_TOKEN_ENCRYPTED, VK_ACCESS_TOKEN, it, p)
+                        saveVkAccountKeys(mutable, it, "", 0L, secureStore::encrypt, secureStore::decrypt)
                     }
                     if (deploy.has("workers_per_hash")) {
                         val count = deploy.getInt("workers_per_hash")

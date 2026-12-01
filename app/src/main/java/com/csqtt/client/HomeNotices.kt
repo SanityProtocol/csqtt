@@ -13,9 +13,17 @@ internal sealed interface HomeNotice {
 
     /**
      * The run ended by itself, with its [cause]. [vkSignIn]: a new sign-in to VK is the way out. [appSettings]: the phone
-     * ended it, and its reasons are on the app's page of Android's settings.
+     * ended it, and its reasons are on the app's page of Android's settings. [vkChoose]: VK refused the selected
+     * account, and another is picked in «Аккаунты VK» (card p3-vk-phone-account) — [refused] is that account as the
+     * list holds it, with when; null when the list no longer has it.
      */
-    data class Stopped(val cause: String, val vkSignIn: Boolean, val appSettings: Boolean) : HomeNotice
+    data class Stopped(
+        val cause: String,
+        val vkSignIn: Boolean,
+        val appSettings: Boolean,
+        val vkChoose: Boolean = false,
+        val refused: VkAccounts.Entry? = null,
+    ) : HomeNotice
 
     /** VK asks for a check before the run can go on. */
     data object Captcha : HomeNotice
@@ -48,6 +56,8 @@ internal fun homeNotices(
     linkMissing: Boolean,
     subscription: SubscriptionMeta?,
     handOver: HandOverResult?,
+    /** The phone's VK accounts: the one VK refused last is named under a stop for it. */
+    accounts: List<VkAccounts.Entry> = emptyList(),
 ): List<HomeNotice> = buildList {
     if (!notificationsEnabled) add(HomeNotice.NotificationsOff)
     if (state is ConnectionState.Failed) {
@@ -56,6 +66,9 @@ internal fun homeNotices(
                 cause = state.reason,
                 vkSignIn = StopCause.signInHelps(state.reason),
                 appSettings = state.reason == StopCause.SYSTEM_KILLED || state.reason == StopCause.STOPPED_OUTSIDE,
+                vkChoose = StopCause.accountChoiceHelps(state.reason),
+                refused = accounts.filter { it.refusedAt > 0L }.maxByOrNull { it.refusedAt }
+                    .takeIf { StopCause.accountChoiceHelps(state.reason) },
             ),
         )
     }

@@ -22,8 +22,10 @@ class TokenInvalidStopsRunTest {
     ) = recoveryOutcome(hashes, autoJs, refusal, tokenFromLink, runHasLiveHashes)
 
     @Test
-    fun `an invalid token with no live call left stops the run with a sign-in`() {
-        assertEquals(RecoveryOutcome.Stop("Войдите в VK заново"), outcome(hashes = null, refusal = VkRefusal.TokenDead))
+    fun `an invalid token with no live call left stops the run and asks for another account`() {
+        assertEquals(RecoveryOutcome.Stop("VK не принял аккаунт: выберите другой аккаунт VK"), outcome(hashes = null, refusal = VkRefusal.TokenDead))
+        // no account to ask with: a sign-in is the way to one
+        assertEquals(RecoveryOutcome.Stop("Войдите в VK заново"), outcome(hashes = null, refusal = VkRefusal.NoAccount))
     }
 
     @Test

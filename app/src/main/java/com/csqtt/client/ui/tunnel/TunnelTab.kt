@@ -171,9 +171,10 @@ internal class TunnelView(
     val store: SettingsStore,
     val linkMode: Boolean,
     val access: VkAccess,
+    /** The phone has a selected VK account: the one every connection makes its calls with. */
     val vkTokenActive: Boolean,
     val vkUserId: String,
-    /** The app holds signed-in VK accounts to pick from, whether or not the profile is on one. */
+    /** The phone holds VK accounts, whether or not one of them is selected (VK refused the one that was). */
     val accountsListed: Boolean,
     /** The owner's set a participant connects with: what the server last sent, else the link's own. */
     val ownerHashes: List<String>,
@@ -890,19 +891,21 @@ private fun HashesControls(view: TunnelView) {
 }
 
 /**
- * The VK account an account's way makes its calls with. With none to show or to pick — the profile holds no account and
- * the app no signed-in one — the sign-in is one tap, right here (the canvas, F-TunnelAccessSignIn; the operator,
- * 2026-11-29: «"Войти в VK" button»), and «Токен» beside it opens the accounts' sheet, where a token is pasted;
- * else the row, which leads to the accounts.
+ * The VK account an account's way makes its calls with: the phone's one, for every connection (card
+ * p3-vk-phone-account). While the phone holds none, the sign-in is one tap, right here (the canvas,
+ * F-TunnelAccessSignIn; the operator, 2026-11-29: «"Войти в VK" button»), and «Токен» beside it opens «Токен VK», the
+ * token's field alone. With any account on the phone, the row: it names the selected one and leads to the list — or,
+ * with none selected (VK refused the one that was, or it was deleted), says in red to choose one
+ * (F-TunnelAccountChoose).
  */
 @Composable
 private fun AccountControls(view: TunnelView) {
     val colors = Csq.colors
     val nav = LocalNav.current
-    if (!view.vkTokenActive && !view.accountsListed) {
-        // the other way to give the profile an account, a token of one, is in the accounts' sheet: with no row to open
-        // it from, «Токен» beside the sign-in does, on the same line (the operator, 2026-12-01, after the rendered
-        // variants: «Paste icon + Токен»); TalkBack names what it does
+    if (!view.accountsListed) {
+        // the other way to an account, a token of one: «Токен» beside the sign-in, on the same line (the operator,
+        // 2026-12-01, after the rendered variants: «Paste icon + Токен»), opens its field alone (the operator, the
+        // same day: «If I click on token - only display token»); TalkBack names what it does
         val paste = stringResource(R.string.tunnel_paste_token)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             Btn(
@@ -910,7 +913,7 @@ private fun AccountControls(view: TunnelView) {
                 modifier = Modifier.weight(1f), icon = Icons.user, kind = BtnKind.Primary,
             )
             Btn(
-                stringResource(R.string.tunnel_token), { nav.open(Routes.vkAccounts(view.profile)) },
+                stringResource(R.string.tunnel_token), { nav.open(Routes.vkToken(view.profile)) },
                 modifier = Modifier.semantics { contentDescription = paste }, icon = Icons.clipboard, kind = BtnKind.Tonal,
             )
         }
@@ -919,13 +922,13 @@ private fun AccountControls(view: TunnelView) {
         NavRow(
             stringResource(R.string.tunnel_account),
             when {
-                view.issues.hashes -> stringResource(R.string.tunnel_account_missing)
-                !view.vkTokenActive -> stringResource(R.string.tunnel_account_off)
+                !view.vkTokenActive -> stringResource(R.string.tunnel_account_choose)
                 view.vkUserId.isNotEmpty() -> stringResource(R.string.tunnel_account_on, view.vkUserId)
                 else -> stringResource(R.string.tunnel_account_on_plain)
             },
-            danger = view.issues.hashes,
-            now = view.now(RunKey.ACCOUNT) { it }?.let { runAccountName(it) },
+            danger = !view.vkTokenActive,
+            // the account is the phone's: a tunnel on any profile is the one another account waits for
+            now = LocalRun.current?.takeIf { RunKey.ACCOUNT in it.keys }?.let { runAccountName(it.uses) },
         ) { nav.open(Routes.vkAccounts(view.profile)) }
     }
     if (view.poolSize != null && view.access == VkAccess.Api) {

@@ -598,10 +598,10 @@ class TunnelService : Service() {
     /**
      * [accessTokenOverride]: the account the calls are made with instead of the stored one — a link's token
      * ([tokenFromLink]), or at a recovery the run's own account (RunKeeps.recoveryBasis). VK refusing the run's own —
-     * a dead token, an account to confirm, a blocked page (VkRefusal) — the run goes on with the account stored by now
-     * when that is another (RunKeeps.mint; the operator, 2026-11-28). The account the run is on from then is
-     * [ResolvedVkHashes.accessToken]: the one that made the calls — or, with a pool that serves on, the one VK refused
-     * and the app keeps.
+     * a dead token, an account to confirm, a blocked page (VkRefusal) — the run goes on with the account the phone has
+     * selected by now when that is another (RunKeeps.mint; the operator, 2026-11-28). The account the run is on from
+     * then is [ResolvedVkHashes.accessToken]: the one that made the calls — or, with a pool that serves on, the one VK
+     * refused without calling its token dead.
      */
     private suspend fun resolveAutoHashes(
         store: SettingsStore,
@@ -684,7 +684,7 @@ class TunnelService : Service() {
 
             CsqttConstants.VkAutoHash.MODE_AUTO_JS -> {
                 val token = accessTokenOverride ?: store.vkAccessToken.first()
-                if (token.isBlank()) return HashResolution.Failed(VkRefusal.TokenDead)
+                if (token.isBlank()) return HashResolution.Failed(VkRefusal.NoAccount)
                 HashResolution.Ok(ResolvedVkHashes("", true, mode, token))
             }
 

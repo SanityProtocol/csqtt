@@ -84,8 +84,8 @@ internal object PanelApi {
 /** D6 (a1): hands the owner's pool to its server, once per try, no retry loop and no timer (B5e3b). */
 /**
  * What a refresh of the pool did («Пул звонков VK»): the calls it made, what VK said of the account if it will not
- * have it (VkRefusal: a dead token is cleared then), and the hand-over's outcome and line — null when there was
- * nothing to hand over.
+ * have it (VkRefusal: a dead token's account is marked and unselected then), and the hand-over's outcome and line —
+ * null when there was nothing to hand over.
  */
 internal data class PoolRefresh(val made: Int, val refusal: VkRefusal?, val handOver: Pair<Boolean, String>?)
 
