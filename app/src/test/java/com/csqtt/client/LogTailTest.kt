@@ -111,7 +111,14 @@ class LogTailTest {
         book.beginConnection()
         book.append("new", "this process", 50, false, null)
         val unread = book.unreadErrors.value
-        book.restore(listOf(entry(1, "old one"), entry(2, "old two"))) { "Причина: системе не хватило памяти" }
+        var since = -1L
+        val asked = book.restore(listOf(entry(1, "old one"), entry(2, "old two"))) {
+            since = it
+            "Причина: системе не хватило памяти"
+        }
+        // asked with the time of the newest record that process left: an end older than it is another process's
+        assertTrue(asked)
+        assertEquals(entry(2, "old two").timeMs, since)
         val shown = book.snapshot()
         assertEquals(
             listOf(
@@ -126,10 +133,12 @@ class LogTailTest {
         assertFalse(reason.separator || reason.isError)
         assertEquals(unread, book.unreadErrors.value)
         assertEquals(shown.map { it.id }.distinct(), shown.map { it.id })
-        // Android keeps no reason, or gives no words: the heading alone
+        assertTrue(shown.all { it.id > 0 })
+        // Android keeps no end of that process (a phone restarted), or gives no words: the heading alone — and it was
+        // asked all the same, which is what the tail is written at once for
         for (nothing in listOf<String?>(null, "")) {
             val bare = LogBook(capacity = 10, clock = { 5_000L })
-            bare.restore(listOf(entry(1, "old one"))) { nothing }
+            assertTrue(bare.restore(listOf(entry(1, "old one"))) { nothing })
             assertEquals(listOf("old one", LogBook.RESTART_LABEL), bare.snapshot().map { it.message })
         }
     }
@@ -139,18 +148,20 @@ class LogTailTest {
         var file = LogTail.encode(listOf(entry(1, "old one"), entry(2, "old two")))
         var now = 10_000L
         var asked = 0
-        repeat(3) { life ->
+        val wasAsked = (1..3).map { life ->
             val book = LogBook(capacity = 10, clock = { now })
-            book.restore(LogTail.decode(file)) {
+            val askedNow = book.restore(LogTail.decode(file)) {
                 asked += 1
-                "Причина: ${life + 1}"
+                "Причина: $life"
             }
-            file = LogTail.encode(book.snapshot()) // the app leaves the screen: the tail is written
+            file = LogTail.encode(book.snapshot()) // the tail is written: at once when asked, else when the app is left
             now += 60_000
+            askedNow
         }
         val back = LogTail.decode(file)
         assertEquals(listOf("old one", "old two", LogBook.RESTART_LABEL, "Причина: 1"), back.map { it.message })
         assertEquals(1, asked)
+        assertEquals(listOf(true, false, false), wasAsked)
         assertEquals(130_000L, back[2].timeMs) // the newest start's heading
         assertEquals(10_000L, back[3].timeMs) // the reason, as it was said at the first start after that end
         // the next process records something and ends: the one after it says why
@@ -168,12 +179,15 @@ class LogTailTest {
         // is not the one that has just ended
         var asked = 0
         val book = LogBook(capacity = 10, clock = { 7_000L })
-        book.restore(listOf(entry(1, "old one"), entry(2, LogBook.RESTART_LABEL, separator = true))) {
+        val wasAsked = book.restore(listOf(entry(1, "old one"), entry(2, LogBook.RESTART_LABEL, separator = true))) {
             asked += 1
             "Причина: не та"
         }
         assertEquals(listOf("old one", LogBook.RESTART_LABEL), book.snapshot().map { it.message })
         assertEquals(0, asked)
+        assertFalse(wasAsked)
+        // nothing to restore: nothing asked
+        assertFalse(book.restore(emptyList()) { "Причина: не та" })
         // its heading fell off the front of a full log: what is left is the last process's own record
         val cut = LogBook(capacity = 10, clock = { 7_000L })
         cut.restore(listOf(entry(3, "Причина: старая").copy(key = LogBook.EXIT_KEY))) { "Причина: новая" }

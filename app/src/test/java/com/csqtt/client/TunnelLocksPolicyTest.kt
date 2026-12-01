@@ -82,4 +82,13 @@ class TunnelLocksPolicyTest {
         // a run and a check of the server at once
         assertEquals(both, policy.at(30 * 60 + 4, deploying = true, screenOn = true))
     }
+
+    @Test
+    fun `the night's record says what the phone is kept awake for, and a transfer is not among it`() {
+        assertEquals("[СОН] Туннель в покое: телефон может спать", sleepLockLine(held = false, deploying = false))
+        assertEquals("[СОН] Туннель в покое: телефон может спать", sleepLockLine(held = false, deploying = true))
+        assertEquals("[СОН] Телефон не засыпает: идёт установка", sleepLockLine(held = true, deploying = true))
+        // held, and no deploy: the policy holds the CPU for a start or a repair alone
+        assertEquals("[СОН] Телефон не засыпает: идёт подключение", sleepLockLine(held = true, deploying = false))
+    }
 }

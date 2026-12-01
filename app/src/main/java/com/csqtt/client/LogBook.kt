@@ -74,23 +74,25 @@ internal class LogBook(
 
     /**
      * B5g: the records an earlier process left (LogTail) go in front of this one's, under «Перезапуск приложения»; they
-     * count as read. The newest are kept when they all do not fit. [lastExit] says why that process ended (LastExit):
-     * one record under the heading, and nothing when it gives nothing. A process that recorded nothing left its own
-     * heading last, with the reason under it: this one's heading takes its place and the reason stays, since it is
-     * the end of the process that wrote the records above it — so opening the app again and again adds no row of
-     * headings (the device check), and [lastExit], which would then speak of a process that recorded nothing, is not
-     * asked.
+     * count as read. The newest are kept when they all do not fit. [lastExit] says why that process ended (LastExit),
+     * given the time of the newest record it left: one record under the heading, and nothing when it gives nothing. A
+     * process that recorded nothing left its own heading last, with the reason under it: this one's heading takes its
+     * place and the reason stays, since it is the end of the process that wrote the records above it — so opening the
+     * app again and again adds no row of headings (the device check), and [lastExit], which would then speak of a
+     * process that recorded nothing, is not asked. True when it was asked, whatever it said.
      */
-    fun restore(earlier: List<LogEntry>, lastExit: () -> String? = { null }) {
+    fun restore(earlier: List<LogEntry>, lastExit: (sinceMs: Long) -> String? = { null }): Boolean {
         val carried = earlier.lastOrNull()
             ?.takeIf { it.key == EXIT_KEY && earlier.getOrNull(earlier.size - 2).isRestart() }
         val body = if (carried == null) earlier else earlier.dropLast(1)
         val kept = body.dropLastWhile { it.isRestart() }
-        if (kept.isEmpty()) return
+        if (kept.isEmpty()) return false
         val now = clock()
+        val asked = kept.size == body.size
         val reason = when {
-            kept.size < body.size -> carried
-            else -> lastExit()?.take(MAX_TEXT)?.takeIf(String::isNotEmpty)?.let { LogEntry(0, now, EXIT_KEY, it) }
+            !asked -> carried
+            else -> lastExit(kept.last().timeMs)?.take(MAX_TEXT)?.takeIf(String::isNotEmpty)
+                ?.let { LogEntry(0, now, EXIT_KEY, it) }
         }
         synchronized(lock) {
             val current = records.toList()
@@ -102,6 +104,7 @@ internal class LogBook(
             while (records.size > capacity) records.removeFirst()
             versionState.value += 1
         }
+        return asked
     }
 
     private fun LogEntry?.isRestart() = this != null && separator && message == RESTART_LABEL

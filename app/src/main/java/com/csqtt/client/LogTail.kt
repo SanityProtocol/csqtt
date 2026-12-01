@@ -43,7 +43,10 @@ internal object LogTail {
         val app = context.applicationContext
         TunnelManager.scope.launch(writer) {
             val earlier = runCatching { decode(File(directory, FILE).readText()) }.getOrDefault(emptyList())
-            LogBook.app.restore(earlier) { LastExit.read(app) }
+            // asked, whatever the answer: the tail is written at once, so that it ends in this start's heading. This
+            // process may be ended in its turn before anything else writes the tail, and the next one would then say
+            // this process's end under the older records
+            if (LogBook.app.restore(earlier) { since -> LastExit.read(app, since) }) saveNow()
         }
     }
 

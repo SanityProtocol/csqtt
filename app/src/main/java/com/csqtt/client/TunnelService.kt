@@ -1760,13 +1760,7 @@ class TunnelService : Service() {
         // the night's record: when the phone was kept awake for the tunnel behind a dark screen, and what for
         val held = locks.holdsCpu
         if (held != heldBefore && TunnelManager.running.value && !screenOn) {
-            val line = when {
-                !held -> "[СОН] Туннель в покое: телефон может спать"
-                deploying -> "[СОН] Телефон не засыпает: идёт установка"
-                // held, and no deploy: a start or a repair (TunnelLockPolicy holds the CPU for nothing else)
-                else -> "[СОН] Телефон не засыпает: идёт подключение"
-            }
-            TunnelManager.updateLog("sleep_lock", line, 26, false, LogLevel.NET)
+            TunnelManager.updateLog("sleep_lock", sleepLockLine(held, deploying), 26, false, LogLevel.NET)
         }
     }
 
