@@ -635,9 +635,6 @@ object TunnelManager {
         activeScope.launch { writeProcessCommand(identity, "WAKE", "wake_command_error") }
     }
 
-    /** P3 §1.9: all the run's processes have carried so far, up and down, for the lock policy (TunnelLocks). */
-    internal fun trafficBytes(): Long = traffic.value?.let { it.totalUp + it.totalDown } ?: 0L
-
     /** B5f2: a crash restart scheduled while offline, and the job that waits the longest delay for it. */
     private class OfflineRestart(val job: Job, val context: Context, val params: TunnelParams, val epoch: Long)
 

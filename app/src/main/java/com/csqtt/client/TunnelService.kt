@@ -1735,7 +1735,7 @@ class TunnelService : Service() {
 
     /**
      * P3 §1.9: the locks follow what the tunnel is doing. Asked on every change of the connection state and of a deploy,
-     * on the screen going on or off, and every 2 s the tunnel loop runs (a transfer's window, a repair's time limit).
+     * on the screen going on or off, and every 2 s the tunnel loop runs (a repair's time limit).
      * M-50: the lock operations are serialized (the Wi-Fi pause and the stop run off Main), and a stopping service
      * holds nothing, so a late call after the stop's release cannot leave a lock held.
      */
@@ -1755,7 +1755,6 @@ class TunnelService : Service() {
                 screenOn = screenOn,
                 work = state.isWork,
                 deploying = deploying,
-                totalBytes = TunnelManager.trafficBytes(),
             ),
         )
         // the night's record: when the phone was kept awake for the tunnel behind a dark screen, and what for
@@ -1764,8 +1763,8 @@ class TunnelService : Service() {
             val line = when {
                 !held -> "[СОН] Туннель в покое: телефон может спать"
                 deploying -> "[СОН] Телефон не засыпает: идёт установка"
-                state.isWork -> "[СОН] Телефон не засыпает: идёт подключение"
-                else -> "[СОН] Телефон не засыпает: идёт передача данных"
+                // held, and no deploy: a start or a repair (TunnelLockPolicy holds the CPU for nothing else)
+                else -> "[СОН] Телефон не засыпает: идёт подключение"
             }
             TunnelManager.updateLog("sleep_lock", line, 26, false, LogLevel.NET)
         }

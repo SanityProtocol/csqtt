@@ -10,31 +10,28 @@ import android.os.SystemClock
  * connection, because the relay path died within minutes of the phone's sleep, and the phone's battery service said
  * «CSQTT is draining battery in the background». The 2.6 core keeps that path on the phone's own wakes (clock.rs), so
  * the locks are held only while they buy something:
- * - the CPU while the tunnel carries a transfer, while a start or a repair is under way, and for a deploy or a check;
- * - the Wi-Fi radio out of its power save for the same, and while the screen is on (a tap is answered without the
- *   radio's wake-up delay).
- * An idle tunnel behind a dark screen holds neither, and the phone sleeps as it does without the app. The CPU is not
- * held for the screen: a lit screen keeps it awake by itself, and a lock that buys nothing is still counted against
- * the app.
+ * - the CPU while a start or a repair is under way, and for a deploy or a check;
+ * - the Wi-Fi radio out of its power save for a start or a repair, and while the screen is on (a tap is answered
+ *   without the radio's wake-up delay).
+ * A tunnel behind a dark screen holds neither, whatever it carries, and the phone sleeps as it does without the app.
+ * Neither lock follows a transfer (card p3-battery-locks; until 2026-12-01 both did, from 64 KB in 10 s): an app that
+ * plays or downloads behind a dark screen holds the phone awake itself, and the tunnel's lock beside it buys nothing
+ * and is counted against the app. That night the lock was held beside a player's while an audiobook played, and the
+ * battery service's warning came back. An app with no lock of its own gets its traffic at the phone's wakes, as it
+ * does without the VPN. The CPU is not held for the screen: a lit screen keeps it awake by itself.
  *
  * Not thread-safe: the service calls it under its own lock.
  */
 internal class TunnelLockPolicy(
-    private val windowMs: Long = TRANSFER_WINDOW_MS,
-    private val transferBytes: Long = TRANSFER_BYTES,
     private val workMaxMs: Long = WORK_HOLD_MAX_MS,
 ) {
     data class Locks(val cpu: Boolean, val wifi: Boolean)
 
-    private var windowStartMs = Long.MIN_VALUE
-    private var windowStartBytes = 0L
-    private var carrying = false
     private var workSinceMs = Long.MIN_VALUE
 
     /**
      * [nowMs] counts the phone's sleep (elapsedRealtime). [run]: a tunnel run is on and not paused on Wi-Fi. [work]: a
      * start or a repair is under way ([ConnectionState.isWork]). [deploying]: a deploy or a server check runs.
-     * [totalBytes]: all the run has carried so far, up and down.
      */
     fun decide(
         nowMs: Long,
@@ -42,44 +39,19 @@ internal class TunnelLockPolicy(
         screenOn: Boolean,
         work: Boolean,
         deploying: Boolean,
-        totalBytes: Long,
     ): Locks {
-        // both are followed whatever [run] says: a start right after a Wi-Fi pause has its own ten minutes, and the
-        // bytes a pause sat on are no transfer
-        val transfer = carries(nowMs, totalBytes) && run
+        // followed whatever [run] says: a start right after a Wi-Fi pause has its own two minutes
         val working = worksOn(nowMs, work && run)
         return Locks(
-            cpu = deploying || transfer || working,
-            wifi = run && (screenOn || transfer || working),
+            cpu = deploying || working,
+            wifi = run && (screenOn || working),
         )
     }
 
     /**
-     * A transfer, not a heartbeat: at least [transferBytes] within [windowMs]. A lock that followed every byte would be
-     * held for good by any app's ping that comes more often than the lock's tail, and the awake phone lets more of
-     * such timers run; a ping, a push or a keepalive is a few hundred bytes and never reaches the mark. It ends with
-     * the first whole window that did not carry it. A window a sleep fell into ends at the wake.
-     */
-    private fun carries(nowMs: Long, totalBytes: Long): Boolean {
-        if (windowStartMs == Long.MIN_VALUE || totalBytes < windowStartBytes) {
-            // the first look, or a new run's counters
-            windowStartMs = nowMs
-            windowStartBytes = totalBytes
-            carrying = false
-        } else if (nowMs - windowStartMs >= windowMs) {
-            carrying = totalBytes - windowStartBytes >= transferBytes
-            windowStartMs = nowMs
-            windowStartBytes = totalBytes
-        } else if (totalBytes - windowStartBytes >= transferBytes) {
-            carrying = true
-        }
-        return carrying
-    }
-
-    /**
-     * A start or a repair holds the phone awake until it is done, but not for a night: a server that is down keeps the
-     * state at «Переподключение…», and after [workMaxMs] of it the phone may sleep. The core then waits for the tunnel
-     * to be wanted (a packet, the screen) before it tries again.
+     * A start or a repair holds the phone awake until it is done, but not for long: a server that is down, or a Wi-Fi
+     * that is connected and has no internet, keeps the state at «Переподключение…», and after [workMaxMs] of it the
+     * phone may sleep. The core then waits for the tunnel to be wanted (a packet, the screen) before it tries again.
      */
     private fun worksOn(nowMs: Long, work: Boolean): Boolean {
         if (!work) {
@@ -91,10 +63,8 @@ internal class TunnelLockPolicy(
     }
 
     companion object {
-        const val TRANSFER_WINDOW_MS = 10_000L
-        /** 64 KB in 10 s: a voice call (about 10 KB/s) is a transfer, a page of pushes is not. */
-        const val TRANSFER_BYTES = 64 * 1024L
-        const val WORK_HOLD_MAX_MS = 10 * 60_000L
+        /** The slowest start or repair seen on a phone took about 45 s (card p3-battery-locks; ten minutes until then). */
+        const val WORK_HOLD_MAX_MS = 2 * 60_000L
     }
 }
 
@@ -144,7 +114,7 @@ internal class TunnelLocks(context: Context) {
     }
 
     // LOW_LATENCY acts only with the screen on and the app in front, so the deprecated HIGH_PERF mode is kept: it is the
-    // one that keeps a transfer behind a dark screen out of the radio's power save
+    // one that acts with another app in front, and for a start or a repair behind a dark screen
     @Suppress("DEPRECATION")
     private fun holdWifi() {
         if (wifi?.isHeld == true) return

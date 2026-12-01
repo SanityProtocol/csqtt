@@ -10,17 +10,16 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * P3 §1.9: what Android itself holds for the app (`dumpsys power`, `dumpsys wifi`) follows the lock policy. An idle tunnel
- * behind a dark screen holds no wake lock and no Wi-Fi lock; a transfer, a start and a repair hold both; a lit screen
- * holds the radio alone. The 2.5 app held four locks for the whole connection, which is what the phone's battery service
- * reported.
+ * P3 §1.9: what Android itself holds for the app (`dumpsys power`, `dumpsys wifi`) follows the lock policy. A tunnel
+ * behind a dark screen holds no wake lock and no Wi-Fi lock, whatever it carries; a start and a repair hold both, for two
+ * minutes at most; a lit screen holds the radio alone, a deploy the CPU alone. The 2.5 app held four locks for the whole
+ * connection, which is what the phone's battery service reported; until card p3-battery-locks a transfer held both.
  */
 @RunWith(AndroidJUnit4::class)
-class LocksFollowTrafficTest {
+class LocksFollowWorkTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val locks = TunnelLocks(instrumentation.targetContext)
     private val policy = TunnelLockPolicy()
-    private var bytes = 0L
 
     private fun dumpsys(service: String): String =
         ParcelFileDescriptor.AutoCloseInputStream(instrumentation.uiAutomation.executeShellCommand("dumpsys $service"))
@@ -37,17 +36,17 @@ class LocksFollowTrafficTest {
         .any { TunnelLocks.WIFI_TAG in it && "WifiLock{" in it }
 
     private fun at(seconds: Long, screenOn: Boolean = false, work: Boolean = false, deploying: Boolean = false) =
-        locks.hold(policy.decide(seconds * 1_000L, run = true, screenOn = screenOn, work = work, deploying = deploying, totalBytes = bytes))
+        locks.hold(policy.decide(seconds * 1_000L, run = true, screenOn = screenOn, work = work, deploying = deploying))
 
     @After
     fun letGo() = locks.release()
 
     @Test
-    fun anIdleTunnelHoldsNothingAndATransferHoldsBoth() {
-        // idle, screen off: Android holds nothing of ours
+    fun aTunnelHoldsNothingAndAStartOrARepairHoldsBoth() {
+        // connected, screen off: Android holds nothing of ours
         at(0)
-        assertFalse("a wake lock for an idle tunnel", cpuHeld())
-        assertFalse("a Wi-Fi lock for an idle tunnel", wifiHeld())
+        assertFalse("a wake lock for a tunnel that is not at work", cpuHeld())
+        assertFalse("a Wi-Fi lock for a tunnel that is not at work", wifiHeld())
         assertFalse(locks.holdsCpu || locks.holdsWifi)
 
         // the screen: the radio alone
@@ -57,23 +56,23 @@ class LocksFollowTrafficTest {
         at(4)
         assertFalse(wifiHeld())
 
-        // a transfer: both, until a whole window carried nothing
-        bytes += 300 * 1024L
-        at(6)
-        assertTrue("no wake lock for a transfer", cpuHeld())
-        assertTrue("no Wi-Fi lock for a transfer", wifiHeld())
-        at(12)
-        assertTrue(cpuHeld())
-        at(22)
-        assertFalse("the wake lock outlived the transfer", cpuHeld())
-        assertFalse("the Wi-Fi lock outlived the transfer", wifiHeld())
-
-        // a repair, then a deploy (the CPU alone), then nothing again
-        at(24, work = true)
+        // a repair that does not end: both, for two minutes
+        at(6, work = true)
+        assertTrue("no wake lock for a repair", cpuHeld())
+        assertTrue("no Wi-Fi lock for a repair", wifiHeld())
+        at(6 + 118, work = true)
         assertTrue(cpuHeld() && wifiHeld())
-        at(26)
+        at(6 + 120, work = true)
+        assertFalse("the wake lock outlived the repair's two minutes", cpuHeld())
+        assertFalse("the Wi-Fi lock outlived the repair's two minutes", wifiHeld())
+
+        // connected, a new repair that is done in two seconds, then a deploy (the CPU alone), then nothing again
+        at(130)
+        at(132, work = true)
+        assertTrue(cpuHeld() && wifiHeld())
+        at(134)
         assertFalse(cpuHeld() || wifiHeld())
-        at(28, deploying = true)
+        at(136, deploying = true)
         assertTrue(cpuHeld())
         assertFalse(wifiHeld())
         locks.release()

@@ -5,7 +5,7 @@ package com.csqtt.client
  * has wanted the tunnel since: streams the relay dropped in the sleep are made again only when a packet, the screen or a
  * network asks for them. Meanwhile a stream count of zero is no fault, so the app restarts nothing over it, and a tunnel
  * that had streams when it went to rest is shown as connected. One that had none (a repair that had failed before the
- * phone slept) keeps its real state: «Переподключение…» is never painted over, and its ten minutes of held locks are
+ * phone slept) keeps its real state: «Переподключение…» is never painted over, and its two minutes of held locks are
  * not given again (TunnelLockPolicy).
  */
 internal class TunnelRest {

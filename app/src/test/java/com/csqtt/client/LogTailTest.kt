@@ -1,6 +1,7 @@
 package com.csqtt.client
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -101,6 +102,84 @@ class LogTailTest {
         assertEquals(
             listOf("older", LogBook.RESTART_LABEL, "later", LogBook.RESTART_LABEL),
             book.snapshot().map { it.message },
+        )
+    }
+
+    @Test
+    fun `why the last process ended is said once, right under the restart heading`() {
+        val book = LogBook(capacity = 10, clock = { 5_000L })
+        book.beginConnection()
+        book.append("new", "this process", 50, false, null)
+        val unread = book.unreadErrors.value
+        book.restore(listOf(entry(1, "old one"), entry(2, "old two"))) { "Причина: системе не хватило памяти" }
+        val shown = book.snapshot()
+        assertEquals(
+            listOf(
+                "old one", "old two", LogBook.RESTART_LABEL, "Причина: системе не хватило памяти", "Подключение #1",
+                "this process",
+            ),
+            shown.map { it.message },
+        )
+        val reason = shown[3]
+        assertEquals(LogBook.EXIT_KEY, reason.key)
+        assertEquals(5_000L, reason.timeMs)
+        assertFalse(reason.separator || reason.isError)
+        assertEquals(unread, book.unreadErrors.value)
+        assertEquals(shown.map { it.id }.distinct(), shown.map { it.id })
+        // Android keeps no reason, or gives no words: the heading alone
+        for (nothing in listOf<String?>(null, "")) {
+            val bare = LogBook(capacity = 10, clock = { 5_000L })
+            bare.restore(listOf(entry(1, "old one"))) { nothing }
+            assertEquals(listOf("old one", LogBook.RESTART_LABEL), bare.snapshot().map { it.message })
+        }
+    }
+
+    @Test
+    fun `a process that recorded nothing leaves the reason where it was, and its own end is not asked`() {
+        var file = LogTail.encode(listOf(entry(1, "old one"), entry(2, "old two")))
+        var now = 10_000L
+        var asked = 0
+        repeat(3) { life ->
+            val book = LogBook(capacity = 10, clock = { now })
+            book.restore(LogTail.decode(file)) {
+                asked += 1
+                "Причина: ${life + 1}"
+            }
+            file = LogTail.encode(book.snapshot()) // the app leaves the screen: the tail is written
+            now += 60_000
+        }
+        val back = LogTail.decode(file)
+        assertEquals(listOf("old one", "old two", LogBook.RESTART_LABEL, "Причина: 1"), back.map { it.message })
+        assertEquals(1, asked)
+        assertEquals(130_000L, back[2].timeMs) // the newest start's heading
+        assertEquals(10_000L, back[3].timeMs) // the reason, as it was said at the first start after that end
+        // the next process records something and ends: the one after it says why
+        val book = LogBook(capacity = 10, clock = { now })
+        book.restore(back + entry(9, "later")) { "Причина: 4" }
+        assertEquals(
+            listOf("old one", "old two", LogBook.RESTART_LABEL, "Причина: 1", "later", LogBook.RESTART_LABEL, "Причина: 4"),
+            book.snapshot().map { it.message },
+        )
+    }
+
+    @Test
+    fun `a tail that ends in a bare heading gets no reason, and a reason with no heading is a record like any other`() {
+        // written by a build before the reason, or on an Android that keeps none: the process that left the records
+        // is not the one that has just ended
+        var asked = 0
+        val book = LogBook(capacity = 10, clock = { 7_000L })
+        book.restore(listOf(entry(1, "old one"), entry(2, LogBook.RESTART_LABEL, separator = true))) {
+            asked += 1
+            "Причина: не та"
+        }
+        assertEquals(listOf("old one", LogBook.RESTART_LABEL), book.snapshot().map { it.message })
+        assertEquals(0, asked)
+        // its heading fell off the front of a full log: what is left is the last process's own record
+        val cut = LogBook(capacity = 10, clock = { 7_000L })
+        cut.restore(listOf(entry(3, "Причина: старая").copy(key = LogBook.EXIT_KEY))) { "Причина: новая" }
+        assertEquals(
+            listOf("Причина: старая", LogBook.RESTART_LABEL, "Причина: новая"),
+            cut.snapshot().map { it.message },
         )
     }
 

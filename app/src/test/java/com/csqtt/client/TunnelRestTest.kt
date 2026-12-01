@@ -33,7 +33,7 @@ class TunnelRestTest {
     @Test
     fun `a tunnel whose repair had failed before the phone slept keeps its real state at rest`() {
         val rest = TunnelRest()
-        // «Переподключение…» for ten minutes, no stream; then the phone sleeps
+        // «Переподключение…» for two minutes, no stream; then the phone sleeps
         assertFalse(rest.onStats(activeBefore = 0, active = 0, dormant = true))
         assertTrue(rest.dormant)
         assertFalse("a repair that failed is shown as connected", rest.connected)
@@ -41,7 +41,7 @@ class TunnelRestTest {
         // the same through every later reading of the rest
         assertFalse(rest.onStats(activeBefore = 0, active = 0, dormant = true))
         assertFalse(rest.connected)
-        // and the state the screens derive from it stays «Переподключение…», which is the work the locks' ten minutes
+        // and the state the screens derive from it stays «Переподключение…», which is the work the locks' two minutes
         // are counted through, so they are not given again
         val state = deriveConnectionState(
             ConnectionInputs(running = true, tunconf = true, vpnReady = true, everConnected = true, dormant = rest.connected),

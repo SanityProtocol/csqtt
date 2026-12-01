@@ -37,12 +37,13 @@ internal object LogTail {
     private val delayedSavePending = AtomicBoolean(false)
     private val errorGate = ErrorWriteGate(ERROR_GAP_MS)
 
-    /** At the process's start: what the last process left goes in front of this one's records. */
+    /** At the process's start: what the last process left goes in front of this one's records, with why it ended. */
     fun restore(context: Context) {
         val directory = context.filesDir.also { dir = it }
+        val app = context.applicationContext
         TunnelManager.scope.launch(writer) {
             val earlier = runCatching { decode(File(directory, FILE).readText()) }.getOrDefault(emptyList())
-            LogBook.app.restore(earlier)
+            LogBook.app.restore(earlier) { LastExit.read(app) }
         }
     }
 
