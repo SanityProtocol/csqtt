@@ -66,7 +66,7 @@ internal object LastExit {
             ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "остановлено системой за расход ресурсов"
             // «Остановить» in the system settings and a swipe out of the recents, whoever asked: a maker's battery
             // service stops an app the same way, and Android records it the same. Before Android 14 it recorded an
-            // update of the app so too
+            // update of the app so too (and a change of its components' state, which this app never makes)
             ApplicationExitInfo.REASON_USER_REQUESTED ->
                 if (sdk >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     "остановлено или закрыто в недавних"

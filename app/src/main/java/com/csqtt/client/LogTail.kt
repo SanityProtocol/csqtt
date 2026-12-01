@@ -16,13 +16,18 @@ import java.util.concurrent.atomic.AtomicBoolean
  * process's death, so the lines before a crash, a kill or a reboot are there when the app is opened again. Written whole
  * (a temp file renamed over the last), never per line: after a run's stop, when the app leaves the screen, at a crash,
  * and after an error record at most once a minute — that one covers Android ending the process while the tunnel runs in
- * the background. Nothing is written when nothing changed; an empty log removes the file. The records are redacted
+ * the background. And for the record of why the last process ended (card p3-battery-locks): at a start that asked
+ * Android for it, and once a connection's first lines are in, so that a run restored behind a dark screen leaves
+ * records of its own. Nothing is written when nothing changed; an empty log removes the file. The records are redacted
  * before they are recorded, and the app's files are excluded from every backup (data_extraction_rules).
  */
 internal object LogTail {
     const val RECORDS = 300
     const val ERROR_GAP_MS = 60_000L
-    /** A stop's own last lines (the VPN's, the app's; the core's are dropped once its run ends) come just after it. */
+    /**
+     * A stop's own last lines (the VPN's, the app's; the core's are dropped once its run ends) come just after it, and
+     * a start's first lines just after its heading.
+     */
     const val STOP_SETTLE_MS = 2_000L
     private const val FILE = "log-tail.json"
 

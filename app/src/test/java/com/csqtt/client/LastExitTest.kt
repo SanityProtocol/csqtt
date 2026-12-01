@@ -112,7 +112,8 @@ class LastExitTest {
         val exits = listOf(exit(renderer, 5_010), exit(own, 5_000), exit(own, 1_000))
         assertNull(LastExit.pick(exits, own, sinceMs = 9_000))
         assertNull(LastExit.pick(exits, own, sinceMs = 5_001))
-        // the newest of the app's own is the one judged: no older one is taken in its place, in whatever order
+        // the first of the app's own in Android's list (its newest, as Android sorts it) is the one judged: no other
+        // is taken in its place
         assertNull(LastExit.pick(listOf(exit(own, 100), exit(own, 500)), own, sinceMs = 200))
     }
 }

@@ -476,6 +476,10 @@ object TunnelManager {
     internal fun beginStartRequest(context: Context) {
         // B5g: the log keeps the last connection; this one starts under its own heading, before its VK calls are made
         LogBook.app.beginConnection()
+        // card p3-battery-locks: its first lines go into the tail. A run restored behind a dark screen writes the tail
+        // at no other moment (no stop, no error line, the screen never on): ended there, it left no record of its own,
+        // and the next start could not say its end under them
+        LogTail.requestSave(LogTail.STOP_SETTLE_MS)
         probeState.value = null
         runFatal.set(FirstFatal())
         failure.value = null
