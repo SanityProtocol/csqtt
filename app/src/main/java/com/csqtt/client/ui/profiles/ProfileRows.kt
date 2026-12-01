@@ -51,12 +51,13 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
@@ -437,12 +438,19 @@ internal fun ProfileRow(
                 Modifier.matchParentSize().offset { IntOffset((slide.value - open).roundToInt().coerceAtLeast(0), 0) },
                 horizontalArrangement = Arrangement.End,
             ) {
-                // The name goes under the strip instead of being cut by it. As strong as the strip is far out — read
-                // where it is drawn, not composed — so on the way back it does not stand over the row's end, the ⋮ there
+                // The name goes under the strip instead of being cut by it. As strong as the strip is far out, so on
+                // the way back it does not stand over the row's end, the ⋮ there. The strength is a layer's property:
+                // read where the fade is drawn, it had the whole strip drawn anew at every frame of a swipe (measured:
+                // an eighth more of the main thread's time than the build before)
                 Box(
-                    Modifier.width(StripFade).fillMaxHeight().drawBehind {
-                        if (open < 0f) drawRect(fade, alpha = (slide.value / open).coerceIn(0f, 1f))
-                    },
+                    Modifier
+                        .width(StripFade)
+                        .fillMaxHeight()
+                        .graphicsLayer {
+                            alpha = if (open < 0f) (slide.value / open).coerceIn(0f, 1f) else 0f
+                            compositingStrategy = CompositingStrategy.ModulateAlpha
+                        }
+                        .background(fade),
                 )
                 // each action is its cell and nothing more: Material's 48 dp around a button, squeezed into the cell, put the
                 // button a pixel off it on screens where the two differ by an odd number of pixels (2.75×)

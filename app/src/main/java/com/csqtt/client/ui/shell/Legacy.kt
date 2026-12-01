@@ -134,9 +134,9 @@ internal fun LegacyTab(tab: Tab, homeLayout: HomeLayout) {
         }
     }
     // A refusal that was not asked from Home: «Переподключить», in the shell, with settings a start would refuse (card
-    // p3-apply-bar), and a pick from a list that would have ended the tunnel (card p3-list-pick). It marks the open
-    // profile's form as Home's refused start does, once that profile is the one it names; one this screen has taken
-    // already — before it was made again — is not taken twice
+    // p3-apply-bar), and a pick the check refused, a list's, «Сменить»'s (card p3-list-pick). It marks the open
+    // profile's form as Home's refused start does, once that profile is the one named. Taken, the owner drops it;
+    // one taken before the screen was made again is not taken twice
     val refusals = LocalOwners.current.refusals
     val refusal by refusals.current.collectAsStateWithLifecycle()
     var refusalTaken by rememberSaveable { mutableLongStateOf(0L) }

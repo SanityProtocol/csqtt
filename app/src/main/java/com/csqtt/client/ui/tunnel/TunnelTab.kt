@@ -566,7 +566,7 @@ internal fun shownIsNotConnection(shown: Int, connection: Int?): Boolean = conne
  * where it connects; a tap opens «Профили» to LOOK at another one — nothing is picked there (the operator, 2026-11-29:
  * «when changing connection in tunnel - don't reconnect me»). While the profile shown is not the connection, a second
  * line says which one is, [connection], and «Сменить» ([onPick]; «Выбрать» until 2026-11-29) makes this one the
- * connection: a pick, as a tap on «Главная» is — unless it would end a tunnel (pickUnlessItEndsTheTunnel).
+ * connection: a pick, as a tap on «Главная» is — unless the start check fails (pickUnlessItEndsTheTunnel).
  */
 @Composable
 private fun ProfileContext(entry: ProfileEntry, connection: ProfileEntry?, onPick: () -> Unit) {
