@@ -52,6 +52,7 @@ class ListPickTest {
         private const val OPEN = "Открыть"
         private const val OVER_FORM = "Профиль не выбран: исправьте поля ниже"
         private const val CONNECTION = "Подключение: Альфа"
+        private const val READY = "Нажмите, чтобы подключиться"
         private const val ACCOUNT = "list-pick-test"
         private const val ZETA = "zeta.example.net"
         private val HASH = "E".repeat(20)
@@ -125,6 +126,7 @@ class ListPickTest {
 
     @Test
     fun aTapOnARowThatCannotConnectKeepsTheTunnelAndItsMessageOpensTheForm() {
+        LogBook.app.clear()
         ShellTestKit.tunnelOn(SLOT)
         ActivityScenario.launch(MainActivity::class.java).use {
             compose.waitUntil(10_000) { shown("Гамма") && tinted("Альфа") }
@@ -136,6 +138,10 @@ class ListPickTest {
             assertEquals("the screens were moved onto the profile", SLOT, onScreen())
             assertTrue(tinted("Альфа") && !tinted("Гамма"))
             nothingAskedOfTheTunnel()
+            assertTrue(
+                "«Логи» do not say why the pick was not made",
+                LogBook.app.snapshot().any { it.key == "pick_configuration_Hashes" && "Профиль не выбран" in it.message },
+            )
 
             // «Открыть»: «Туннель» on that profile — a look — with what it lacks marked under the pick's own line
             last(OPEN).performClick()
@@ -146,23 +152,17 @@ class ListPickTest {
             assertEquals(SLOT, connection())
             nothingAskedOfTheTunnel()
 
-            // with no tunnel to end the same tap is a pick — and nothing of the refusal is left over the form: the
-            // start that follows says what the profile lacks
+            // With no tunnel to end the same tap is a pick. Made on «Главная», with the form out of sight, it ends the
+            // refusal all the same: the connection moves on, the profile is looked at again, and nothing of the
+            // refusal comes back with its form (the review's F2)
             ShellTestKit.tunnelOff()
             compose.onNodeWithText("Главная").performClick()
             compose.waitUntil(5_000) { shown("Гамма") && tinted("Альфа") }
             row("Гамма").performScrollTo().performClick()
             compose.waitUntil(5_000) { connection() == gamma && tinted("Гамма") }
+            compose.waitForIdle()
             assertFalse("a pick that was made is said as refused", shown(REFUSED))
             assertTrue(sent.isEmpty())
-            compose.onNodeWithText("Туннель").performClick()
-            compose.waitUntil(5_000) { shown("Дополнительно") && onScreen() == gamma }
-            compose.waitForIdle()
-            assertFalse("a refusal's line is left over the form of a profile that was picked since", shown("исправьте поля ниже"))
-
-            // gone for good: the connection moves on, the profile is looked at again, and its form has no refusal to show
-            compose.onNodeWithText("Главная").performClick()
-            compose.waitUntil(5_000) { shown("Альфа") && tinted("Гамма") }
             row("Альфа").performScrollTo().performClick()
             compose.waitUntil(5_000) { connection() == SLOT && tinted("Альфа") }
             runBlocking { store.saveActiveProfile(gamma) }
@@ -193,6 +193,55 @@ class ListPickTest {
             compose.waitUntil(5_000) { !shown(SHEET) && shown("Дополнительно") && onScreen() == gamma && shown(OVER_FORM) }
             assertEquals(SLOT, connection())
             nothingAskedOfTheTunnel()
+
+            // with no tunnel to end the same tap is a pick, and the form it leads back to has no line of a refusal
+            ShellTestKit.tunnelOff()
+            compose.onNodeWithText("Главная").performClick()
+            compose.waitUntil(5_000) { shown("Гамма") && tinted("Альфа") }
+            row("Гамма").performScrollTo().performClick()
+            compose.waitUntil(5_000) { connection() == gamma && tinted("Гамма") }
+            compose.onNodeWithText("Туннель").performClick()
+            compose.waitUntil(5_000) { shown("Дополнительно") && onScreen() == gamma }
+            compose.waitForIdle()
+            assertFalse("a refusal's line is left over the form of a profile that was picked since", shown("исправьте поля ниже"))
+        }
+    }
+
+    /**
+     * A refusal is taken by the screen once and kept no longer: the app opened anew under the same tunnel — swiped
+     * away and started again, the process still there — does not mark the form for it a second time.
+     */
+    @Test
+    fun aRefusalTakenIsNotTakenAgainByTheAppOpenedAnew() {
+        ShellTestKit.tunnelOn(SLOT)
+        ActivityScenario.launch(MainActivity::class.java).use {
+            compose.waitUntil(10_000) { shown("Гамма") && tinted("Альфа") }
+            row("Гамма").performScrollTo().performClick()
+            compose.waitUntil(5_000) { shown(REFUSED) && shown(OPEN) }
+            last(OPEN).performClick()
+            compose.waitUntil(5_000) { shown("Дополнительно") && onScreen() == gamma && shown(OVER_FORM) }
+        }
+        ActivityScenario.launch(MainActivity::class.java).use {
+            compose.waitUntil(10_000) { shown("Главная") }
+            runBlocking { store.saveActiveProfile(gamma) }
+            compose.onNodeWithText("Туннель").performClick()
+            compose.waitUntil(5_000) { shown("Дополнительно") && onScreen() == gamma && shown("Сменить") }
+            compose.waitForIdle()
+            assertFalse("the refusal of before was taken again", shown("исправьте поля ниже"))
+        }
+    }
+
+    /**
+     * «Главная» counts the set the server sent, as a start does: a connection whose link's own hashes were all taken
+     * out is ready to start on the server's — and one with nothing to connect with is not.
+     */
+    @Test
+    fun homeCountsTheSetTheServerSentForItsConnection() {
+        runBlocking { store.pickConnection(delta) }
+        ActivityScenario.launch(MainActivity::class.java).use {
+            compose.waitUntil(10_000) { tinted("Дельта") && shown(READY) }
+            runBlocking { store.pickConnection(gamma) }
+            compose.waitUntil(5_000) { tinted("Гамма") && !shown(READY) }
         }
     }
 

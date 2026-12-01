@@ -79,6 +79,13 @@ internal class Refusals(private val id: () -> Long = { System.nanoTime() }) {
     fun refuse(profile: Int, kind: RefusalKind) {
         last.value = Refusal(profile, id(), kind)
     }
+
+    /**
+     * «Туннель» has taken the refusal [id], and it is kept no longer: left here, a screen made anew in the same process
+     * — the app swiped away under a running tunnel and opened again — took it once more for whatever profile stood in
+     * that slot by then. One raised since stays.
+     */
+    fun taken(id: Long) = last.update { if (it?.id == id) null else it }
 }
 
 /** Where a question is answered: the tab its badge sits on. */

@@ -273,4 +273,18 @@ class ReconnectTapTest {
         refusals.refuse(3, RefusalKind.Pick)
         assertEquals(RefusalKind.Pick, refusals.current.value?.kind)
     }
+
+    @Test
+    fun `a refusal that was taken is kept no longer, and one raised since stays`() {
+        var clock = 100L
+        val refusals = Refusals { clock++ }
+        refusals.refuse(3, RefusalKind.Pick)
+        val first = refusals.current.value!!
+        refusals.refuse(5, RefusalKind.Reconnect)
+        // the one taken was the first; a second came before the screen said so
+        refusals.taken(first.id)
+        assertEquals(5, refusals.current.value?.profile)
+        refusals.taken(refusals.current.value!!.id)
+        assertNull("a screen made anew would take it again", refusals.current.value)
+    }
 }

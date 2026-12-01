@@ -252,6 +252,30 @@ internal data class RefusedProfile(val added: Long, val inUse: Boolean, val epoc
     }
 }
 
+/** What was refused for what the form holds, as the line over the form says it. */
+internal enum class RefusalLine { Reconnect, Pick, Start }
+
+/** A refusal over «Туннель»'s form: when a pick's is over, and which line says it (card p3-list-pick). */
+internal object FormRefusal {
+    /**
+     * A pick's refusal ([pick]) for the profile [refused] is over once that profile is the connection — picked on
+     * «Туннель», or in a list with no tunnel to end: nothing that was refused still stands, and the start that
+     * follows says what the profile lacks. The shell asks this, under every tab, so the refusal goes whichever screen
+     * the pick is made on and does not come back with the form (the review's F2).
+     */
+    fun pickIsOver(pick: Boolean, refused: Int, connection: Int?): Boolean = pick && refused >= 0 && connection == refused
+
+    /**
+     * The one line over the form: a reconnect's under a running tunnel on this profile ([runsHere]); a pick's while
+     * one is kept for the profile and it is still not the connection ([pickHeld]); else a start's.
+     */
+    fun line(runsHere: Boolean, pickHeld: Boolean): RefusalLine = when {
+        runsHere -> RefusalLine.Reconnect
+        pickHeld -> RefusalLine.Pick
+        else -> RefusalLine.Start
+    }
+}
+
 /** What a participant's link is short of, said on a card of its own (the canvas, F-TunnelLinkStates). */
 internal enum class LinkNote { OwnerToken, NeedsHashes, Outdated }
 

@@ -134,8 +134,8 @@ internal class ProfileActs(
 /**
  * The rows' actions for a list. [look]: the sheet opened from «Туннель» — a tap on a row shows that profile there and
  * leaves the connection (the operator, 2026-11-29: «when changing connection in tunnel - don't reconnect me»);
- * everywhere else a tap is a pick — unless it would end the tunnel: then nothing is picked, the list stays as it is and
- * a message says so, with the way to what the profile lacks (pickOrSay). [afterPick] runs once the tap is stored: the
+ * everywhere else a tap is a pick — unless it would move the tunnel onto a profile a start would refuse: then nothing
+ * is picked, the list stays as it is and a message says so, with the way to what the profile lacks (pickOrSay). [afterPick] runs once the tap is stored: the
  * sheet closes itself there, in the same coroutine, so it is never cut short by its own sheet going (M-97).
  */
 @Composable
@@ -290,7 +290,8 @@ internal fun rowTag(profile: Int) = "profile-row-$profile"
  * One profile's row. [menu]: the ⋮ with the row's actions — on both lists since 2026-11-29. [eye]: the eye at the row's
  * left, in «Профили». [selected]: the connection. [shown]: in the list opened from «Туннель», the profile shown there
  * while it is not the connection — a grey of its own and the bold name (the operator, 2026-11-29: «A — grey»). [fresh]:
- * the row was just added — it is brought into sight and marked; the mark is a plain row's alone. [more] are further
+ * the row was just added — it is brought into sight and marked; the mark is a plain row's alone. [lifted]: the row is
+ * held to be moved, on the raised ground its list draws under it. [more] are further
  * actions TalkBack is given: moving the row. [swipe] false holds the swipe back.
  */
 @OptIn(ExperimentalFoundationApi::class)
@@ -306,6 +307,7 @@ internal fun ProfileRow(
     eye: Boolean = false,
     shown: Boolean = false,
     fresh: Boolean = false,
+    lifted: Boolean = false,
     swipe: Boolean = true,
     more: List<CustomAccessibilityAction> = emptyList(),
 ) {
@@ -427,7 +429,8 @@ internal fun ProfileRow(
             // The strip stands on the row's own ground — the card's, the connection's tint, the shown profile's — and
             // casts no shadow: one under it made an open row look a pixel thicker than the rest (the operator,
             // 2026-11-29). It is as high as the row and ends where the row ends
-            val ground = tint ?: colors.surface
+            // a row lifted to be moved is drawn on the raised ground: its open strip with it (the review's F3)
+            val ground = tint ?: if (lifted) colors.raised else colors.surface
             val fade = remember(ground) { Brush.horizontalGradient(listOf(ground.copy(alpha = 0f), ground)) }
             Row(
                 // never left of its place: with fewer actions than it was opened with, a strip on its way out is at the row's end
@@ -653,6 +656,7 @@ internal fun ProfileGroup(
                     // on a row that is both, the connection's tint alone
                     shown = entry.index == shown && entry.index != connection,
                     fresh = entry.index in fresh,
+                    lifted = isLifted,
                     swipe = lifted == null,
                     // offered where the move does something: a neighbour of the same part
                     more = listOfNotNull(

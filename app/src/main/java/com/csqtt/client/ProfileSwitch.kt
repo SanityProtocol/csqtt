@@ -85,8 +85,9 @@ internal fun reconnectRun(context: Context, send: (Intent) -> Unit = { reconnect
 
 /**
  * A pick of [profile] as every screen of the new design makes it — a row of «Главная» or of «Профили» opened from it,
- * «Выбрать» of the message after a link is added, «Сменить» on «Туннель» — unless it would end a tunnel
- * ([ProfileSwitch.pickKeepsTunnel]): then nothing is written, and what a start of that profile lacks is the answer.
+ * «Выбрать» of the message after a link is added, «Сменить» on «Туннель» — unless it would move a tunnel onto a profile
+ * a start would refuse ([ProfileSwitch.pickKeepsTunnel]): then nothing is written, and what a start of that profile
+ * lacks is the answer.
  * Null: the pick was made ([pickProfile]). One rule for all of them (card p3-list-pick): a pick the check passes is one
  * the switch connects, for the check reads a profile's calls as the switch does ([SourceCalls]).
  */

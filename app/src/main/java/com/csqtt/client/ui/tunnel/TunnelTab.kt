@@ -28,7 +28,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -55,6 +54,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.csqtt.client.AddressIssue
 import com.csqtt.client.CsqttConstants
+import com.csqtt.client.FormRefusal
 import com.csqtt.client.LinkIssue
 import com.csqtt.client.LinkModeCorrection
 import com.csqtt.client.LinkNote
@@ -64,6 +64,8 @@ import com.csqtt.client.ProfileKind
 import com.csqtt.client.ProfileModeAction
 import com.csqtt.client.ProfileScope
 import com.csqtt.client.R
+import com.csqtt.client.RefusalKind
+import com.csqtt.client.RefusalLine
 import com.csqtt.client.ReceivedHashes
 import com.csqtt.client.RunKey
 import com.csqtt.client.RunUses
@@ -218,8 +220,9 @@ internal class TunnelView(
  * left, a choice when it is made. [epoch] is the store's count of replaced profiles the tab was mounted under (the tab
  * is mounted anew when it moves). [left] holds the notes of the drafts that left with their screen ([addressLeftKey]),
  * kept by the shell. [validationRequest] grows each time a start was refused for this profile's settings (0: never for
- * this one): from then on what the form lacks is said, not only what it holds wrongly. [validationPick]: the last of
- * them was a pick from a list, not a start.
+ * this one): from then on what the form lacks is said, not only what it holds wrongly. [validationPick]: what the shell
+ * keeps for this profile is a pick's refusal — a list's, or «Сменить»'s — which marks the form only while the shell
+ * keeps it.
  */
 @Composable
 internal fun TunnelTab(
@@ -285,32 +288,13 @@ internal fun TunnelTab(
     val passwordBase = SecretDrafts.typed(draftBaseKey(passwordKey))
     val linkDraft = SecretDrafts.typed(linkKey)
     val linkBase = SecretDrafts.typed(draftBaseKey(linkKey))
-    // Something was refused for what the form holds ([refused]), and it was a pick ([pickRefused]): «Сменить» here
-    // (pickUnlessItEndsTheTunnel), or a tap in a list, whose message's «Открыть» led here ([validationPick]). The marks
-    // and the line over the form say so
-    var refused by rememberSaveable { mutableStateOf(false) }
-    var pickRefused by rememberSaveable { mutableStateOf(false) }
-    // A refusal the shell keeps for this form is taken once ([requestTaken]): «Сменить» may have been refused, or
-    // taken, since — and the form made again must not put back what that left
-    var requestTaken by rememberSaveable { mutableIntStateOf(0) }
-    LaunchedEffect(validationRequest) {
-        if (validationRequest != 0 && validationRequest != requestTaken) {
-            requestTaken = validationRequest
-            refused = true
-            pickRefused = validationPick
-        }
-    }
-    // A pick's refusal stands while the profile is still not the connection. Once it is — picked here, or in a list
-    // with no tunnel to end — nothing of the refusal is left over the form: the start that follows says what the
-    // profile lacks. The states are read as they are when this runs: a start refused since is not a pick's refusal
-    val isConnection = connectionIndex == profile
-    LaunchedEffect(isConnection) {
-        if (isConnection && pickRefused) {
-            refused = false
-            pickRefused = false
-        }
-    }
-    val required = refused && !(pickRefused && isConnection)
+    // A start or a reconnect was refused for what the form holds: from then on what it lacks is said ([required], kept
+    // with the form). A pick's refusal — a tap in a list, «Сменить» here — is the shell's to keep ([validationPick]):
+    // it marks the form while the profile is still not the connection, and is over with the pick that is made,
+    // whichever screen makes it (FormRefusal.pickIsOver)
+    var required by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(validationRequest, validationPick) { if (validationRequest > 0 && !validationPick) required = true }
+    val pickHeld = validationRequest != 0 && validationPick && shownIsNotConnection(profile, connectionIndex)
 
     val linkMode = auth.csqttLinkMode
     // a draft that left with its screen, written then, is not shown when the screen is back (draftLeft)
@@ -352,7 +336,7 @@ internal fun TunnelTab(
     val hashesReady = calls.ready(autoMode = autoHash, storedToken = vkTokenActive)
     val issues = tunnelIssues(
         linkMode = linkMode, address = address, port = portText, password = password, link = linkText,
-        linkValid = shownLink != null, hashesReady = hashesReady, required = required,
+        linkValid = shownLink != null, hashesReady = hashesReady, required = required || pickHeld,
     )
     val view = TunnelView(
         profile = profile, epoch = epoch, store = store, linkMode = linkMode, hashMode = hashMode, authMode = authMode,
@@ -431,22 +415,21 @@ internal fun TunnelTab(
                         // asked: it is stored first, so the check reads it, as «Переподключить» does (the verify's
                         // N2: a form whole on screen was refused until its last field was left)
                         owners.drafts.storeAll()
-                        val kept = pickUnlessItEndsTheTunnel(context, shell, profile) != null
-                        // a refusal marks what the form lacks; a pick that is taken leaves no mark of an earlier one
-                        if (kept || pickRefused) refused = kept
-                        pickRefused = kept
+                        // a refusal marks what the form lacks, as a list's does: the shell keeps it, and the pick
+                        // that is made ends it
+                        if (pickUnlessItEndsTheTunnel(context, shell, profile) != null) owners.refusals.refuse(profile, RefusalKind.Pick)
                     }
                 }
             }
             // What was refused for what the form holds: a reconnect, under a running tunnel on this profile; a pick —
             // «Сменить», or a tap in a list — while the profile is still not the connection; else a start. One line,
             // over the form (the verify's N4)
-            if (required && issues.any) {
+            if ((required || pickHeld) && issues.any) {
                 InvalidBanner(
-                    when {
-                        view.runsHere -> R.string.tunnel_reconnect_refused
-                        pickRefused && connection != null -> R.string.tunnel_pick_refused
-                        else -> R.string.tunnel_invalid_banner
+                    when (FormRefusal.line(view.runsHere, pickHeld)) {
+                        RefusalLine.Reconnect -> R.string.tunnel_reconnect_refused
+                        RefusalLine.Pick -> R.string.tunnel_pick_refused
+                        RefusalLine.Start -> R.string.tunnel_invalid_banner
                     },
                 )
             }

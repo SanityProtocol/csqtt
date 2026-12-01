@@ -32,6 +32,7 @@ import com.csqtt.client.TunnelAuthSnapshot
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.connectionStore
 import com.csqtt.client.pickProfile
+import com.csqtt.client.FormRefusal
 import com.csqtt.client.RefusalKind
 import com.csqtt.client.RefusedProfile
 import com.csqtt.client.ui.design.Csq
@@ -108,7 +109,8 @@ internal fun LegacyTab(tab: Tab, homeLayout: HomeLayout) {
     var tunnelValidationAdded by rememberSaveable { mutableLongStateOf(0L) }
     var tunnelValidationInUse by rememberSaveable { mutableStateOf(false) }
     var tunnelValidationEpoch by rememberSaveable { mutableIntStateOf(0) }
-    // what was refused was a pick (the message of a list's refused pick, «Открыть»): the line over the form says so
+    // what was refused was a pick (a list's, whose message's «Открыть» led here, or «Сменить»'s): the line over the form
+    // says so, and the refusal is over once that profile is picked
     var tunnelValidationPick by rememberSaveable { mutableStateOf(false) }
     val marked = auth.isLoaded && tunnelValidationProfile == auth.profile
     val refused = if (marked) {
@@ -135,7 +137,8 @@ internal fun LegacyTab(tab: Tab, homeLayout: HomeLayout) {
     // p3-apply-bar), and a pick from a list that would have ended the tunnel (card p3-list-pick). It marks the open
     // profile's form as Home's refused start does, once that profile is the one it names; one this screen has taken
     // already — before it was made again — is not taken twice
-    val refusal by LocalOwners.current.refusals.current.collectAsStateWithLifecycle()
+    val refusals = LocalOwners.current.refusals
+    val refusal by refusals.current.collectAsStateWithLifecycle()
     var refusalTaken by rememberSaveable { mutableLongStateOf(0L) }
     LaunchedEffect(refusal, auth.isLoaded, auth.profile) {
         val asked = refusal ?: return@LaunchedEffect
@@ -147,6 +150,16 @@ internal fun LegacyTab(tab: Tab, homeLayout: HomeLayout) {
         tunnelValidationEpoch = auth.epoch
         tunnelValidationPick = asked.kind == RefusalKind.Pick
         tunnelValidationRequest += 1
+        refusals.taken(asked.id)
+    }
+    // A pick's refusal is over once its profile is the connection (FormRefusal.pickIsOver). Asked here, under every
+    // tab, so it goes whichever screen the pick is made on: a tap on «Главная» with the form out of sight too
+    val connectionProfile by store.connectionProfile.collectAsStateWithLifecycle(initialValue = null)
+    LaunchedEffect(connectionProfile, tunnelValidationPick, tunnelValidationProfile) {
+        if (FormRefusal.pickIsOver(tunnelValidationPick, tunnelValidationProfile, connectionProfile)) {
+            tunnelValidationProfile = -1
+            tunnelValidationPick = false
+        }
     }
     // «Дополнительно» of «Туннель» stays open from one profile to the next: it is how the screen is read, not a profile's
     var tunnelMoreOpen by rememberSaveable { mutableStateOf(false) }

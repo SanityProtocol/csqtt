@@ -243,6 +243,39 @@ class RowStripLookTest {
         }
     }
 
+    /**
+     * A row held to be moved is drawn on the raised ground, and its open strip stands on that ground too: on the
+     * card's own it was a patch of another colour in the lifted row (the review's F3).
+     */
+    @Test
+    fun aLiftedRowsOpenStripStandsOnTheLiftedRowsGround() {
+        ActivityScenario.launch(MainActivity::class.java).use {
+            compose.waitUntil(10_000) { shown("Гамма") }
+            compose.waitForIdle()
+            val colors = palette(screen()[bounds(rowTag(beta)).right.toInt() - inset, bounds(rowTag(beta)).center.y.toInt()])
+            row("Бета").performTouchInput { swipeLeft() }
+            compose.waitForIdle()
+            assertTrue(stripOpen(beta))
+            // held, not moved: the row is lifted where it stands
+            tagged(rowTag(beta)).performTouchInput {
+                down(centerLeft + androidx.compose.ui.geometry.Offset(40 * density, 0f))
+                advanceEventTime(viewConfiguration.longPressTimeoutMillis + 100)
+                // a pixel's move: the hold's time passes for the app with the next event it is sent
+                moveBy(androidx.compose.ui.geometry.Offset(0f, 1f))
+            }
+            compose.waitForIdle()
+            val strip = bounds(stripTag(beta))
+            val held = screen()
+            // the row's own ground at its start, and the strip's lower left corner — outside the tray's rounding: the strip's ground
+            val rowGround = held[bounds(rowTag(beta)).left.toInt() + 2 * inset, strip.top.toInt() + 4]
+            val ground = held[strip.left.toInt() + 1, strip.bottom.toInt() - 5]
+            tagged(rowTag(beta)).performTouchInput { up() }
+            // (the held row's own ground is the raised one under the press's shade: only that it is not the card's is told)
+            assertFalse("the row was not lifted: its ground is the card's, $rowGround", near(rowGround, colors.surface, by = 8))
+            assertTrue("a lifted row's open strip is not on the raised ground: $ground", near(ground, colors.raised))
+        }
+    }
+
     /** A point of a row's ground: above its text, in the middle of its width. */
     private fun groundOf(profile: Int): Color {
         val image = tagged(rowTag(profile)).captureToImage().toPixelMap()

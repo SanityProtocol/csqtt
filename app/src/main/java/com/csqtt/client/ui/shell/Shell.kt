@@ -243,9 +243,9 @@ internal suspend fun showRefused(nav: NavModel, owners: AppOwners, store: Settin
 
 /**
  * A pick of [profile] from a list — a row of «Главная» or of «Профили» opened from it, «Выбрать» of the message after
- * a link is added (card p3-list-pick; the operator, 2026-11-29: «Keep the tunnel»). A pick that would end the tunnel
- * is not made ([pickUnlessItEndsTheTunnel]): nothing changes, and a message says so, with «Открыть» — «Туннель» on
- * that profile, with what it lacks marked ([showRefused]). True: the pick was made.
+ * a link is added (card p3-list-pick; the operator, 2026-11-29: «Keep the tunnel»). A pick that would move the tunnel
+ * onto a profile a start would refuse is not made ([pickUnlessItEndsTheTunnel]): nothing changes, and a message says
+ * so, with «Открыть» — «Туннель» on that profile, with what it lacks marked ([showRefused]). True: the pick was made.
  */
 internal suspend fun pickOrSay(context: Context, nav: NavModel, owners: AppOwners, store: SettingsStore, profile: Int): Boolean {
     pickUnlessItEndsTheTunnel(context, store, profile) ?: return true
