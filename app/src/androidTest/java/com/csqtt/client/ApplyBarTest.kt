@@ -256,19 +256,26 @@ class ApplyBarTest {
                 slot.saveFormAddress("198.51.100.9", 47012, epoch)
                 slot.saveFormPassword("pw-other", epoch)
                 slot.saveVkHashesOnly("H".repeat(20) + "," + "N".repeat(20))
-                slot.saveVkAccess(VkAccess.Captcha)
+                slot.saveCaptchaChoice(CaptchaChoice.Rjs)
                 slot.saveSrtpMode(CsqttConstants.SrtpMode.DTLS)
                 slot.saveFingerprint("chrome")
                 slot.saveSelectedTurnSubnet(TurnSubnetRegistry.subnets.first().id, ipLimit = "3")
             }
             val lines = listOf(
                 "Сейчас: 203.0.113.1", "Сейчас: $port", "Сейчас: прежний пароль", "Сейчас: прежние хеши", "Сейчас: Firefox",
-                "Сейчас: Все подсети · все IP", "Сейчас: По хешам",
+                "Сейчас: Все подсети · все IP",
             )
             for (line in lines) compose.waitUntil(5_000) { shown(line) }
-            // SRTP was «Авто»: its own line, beside the one of «Доступ к VK» above
-            compose.waitUntil(5_000) { count("Сейчас: Авто") == 1 }
+            // SRTP was «Авто», and «Капча» was: a line each, under its own row
+            compose.waitUntil(5_000) { count("Сейчас: Авто") == 2 }
             assertEquals(1, bars())
+            // nothing is said of the way to VK, which was not changed; changed, it says the run's (the hashes'
+            // row gives place to the account's then, so it is taken back before the rest)
+            assertFalse(shown("Сейчас: По хешам"))
+            runBlocking { slot.saveVkAccess(VkAccess.Api) }
+            compose.waitUntil(5_000) { shown("Сейчас: По хешам") }
+            runBlocking { slot.saveVkAccess(VkAccess.Hashes) }
+            compose.waitUntil(5_000) { !shown("Сейчас: По хешам") && shown("Сейчас: прежние хеши") }
             // the transport and the streams were not touched: nothing is said of them
             assertFalse(shown("Сейчас: UDP"))
             assertFalse(shown("Сейчас: 20"))
@@ -278,7 +285,7 @@ class ApplyBarTest {
                 slot.saveFormAddress("203.0.113.1", port, epoch)
                 slot.saveFormPassword("pw-run", epoch)
                 slot.saveVkHashesOnly("H".repeat(20))
-                slot.saveVkAccess(VkAccess.Hashes)
+                slot.saveCaptchaChoice(CaptchaChoice.Auto)
                 slot.saveSrtpMode(CsqttConstants.SrtpMode.AUTO)
                 slot.saveFingerprint("firefox")
                 slot.saveSelectedTurnSubnet("", ipLimit = "")

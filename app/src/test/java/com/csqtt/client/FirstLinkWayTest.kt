@@ -49,8 +49,8 @@ class FirstLinkWayTest {
     }
 
     @Test
-    fun `the captcha's way is one by hashes and stays, and a profile that picked nothing holds no key after`() {
-        assertEquals("manual" to "legacy", way(taken(empty("manual", "legacy"), owners)))
+    fun `the creds of the way «Капча» that is gone are «По хешам»'s, and a profile that picked nothing holds no key after`() {
+        assertEquals("manual" to "vkcalls", way(taken(empty("manual", "legacy"), owners)))
         assertEquals(null to null, way(taken(empty(null, null), owners)))
     }
 

@@ -88,7 +88,7 @@ impl std::fmt::Display for VkRateLimitError {
         match self.limit_type {
             VkRateLimitType::FloodControl => write!(
                 formatter,
-                "Ваш IP-адрес получил ограничение Flood от VK (error_code={}): способы «По хешам», «Через API» и «Капча» временно заблокированы. Пауза {} с до следующей попытки. Пока можно выбрать «В обход API». ({})",
+                "Ваш IP-адрес получил ограничение Flood от VK (error_code={}): способы «По хешам» и «Через API» временно заблокированы. Пауза {} с до следующей попытки. Пока можно выбрать «В обход API». ({})",
                 self.code,
                 self.cooldown.as_secs(),
                 self.message
@@ -184,38 +184,23 @@ impl VkAuth {
     pub async fn get_credentials(&self, link: &str, stream_id: usize) -> Result<TurnCredentials> {
         if self.mode.as_ref() == "auto_js" {
             let credential_id = stream_id / 100;
-            let auto_js_result = match self.auto_js.as_ref() {
-                _ if self.auto_js_account_dead.load(Ordering::Acquire) => {
-                    Err(anyhow::anyhow!("аккаунт VK недоступен"))
-                }
-                Some(broker) => broker.get_credentials(credential_id).await,
-                None => Err(anyhow::anyhow!("Auto JS credential broker отсутствует")),
-            };
-            if let Err(error) = &auto_js_result {
-                self.note_auto_js_failure(error);
-            }
-            return match auto_js_result {
-                Ok(credentials) => Ok(credentials),
-                Err(auto_js_error) => {
-                    crate::log_error!(
-                        "[VK JS] Креды аккаунта {credential_id}/{MAX_ACCOUNT_CREDENTIALS} недоступны: {auto_js_error:#} · переход на гостевой вход"
-                    );
-                    match self.vk_calls_with_retries(link, stream_id).await {
-                        Ok(credentials) => {
-                            crate::log_error!("[VK JS] Переход на гостевой вход #{credential_id} выполнен");
-                            Ok(credentials)
-                        }
-                        Err(auto_error) => {
-                            crate::log_error!(
-                                "[VK JS] Переход на гостевой вход #{credential_id} не выполнен: {auto_error:#}"
-                            );
-                            Err(anyhow::anyhow!(
-                                "Auto JS: {auto_js_error:#}; fallback гостевой вход: {auto_error:#}"
-                            ))
-                        }
+            let account = async {
+                let result = match self.auto_js.as_ref() {
+                    _ if self.auto_js_account_dead.load(Ordering::Acquire) => {
+                        Err(anyhow::anyhow!("аккаунт VK недоступен"))
                     }
+                    Some(broker) => broker.get_credentials(credential_id).await,
+                    None => Err(anyhow::anyhow!("Auto JS credential broker отсутствует")),
+                };
+                if let Err(error) = &result {
+                    self.note_auto_js_failure(error);
                 }
+                result
             };
+            let guest = self.vk_calls_with_retries(link, stream_id);
+            if let Some(credentials) = account_then_guest(credential_id, account, guest).await? {
+                return Ok(credentials);
+            }
         }
         let now = unix_seconds();
         let rate_lockout = self.rate_limit_lockout_until.load(Ordering::Acquire);
@@ -243,22 +228,16 @@ impl VkAuth {
         if self.mode.as_ref() == "vkcalls" {
             match self.vk_calls_with_retries(link, stream_id).await {
                 Ok(credentials) => return Ok(credentials),
-                Err(error) if error.downcast_ref::<CallUnavailable>().is_some() => {
-                    return Err(error);
-                }
-                Err(error) if error.downcast_ref::<VkRateLimitError>().is_some() => {
+                Err(error) if !captcha_entry_follows(&error) => {
                     return Err(error);
                 }
                 Err(error) => {
-                    if is_network_or_dns_error(&error) {
-                        return Err(error);
-                    }
                     crate::log_error!(
                         "[STREAM {stream_id}] [VK Auth] VK Calls path failed after {VK_CALLS_ATTEMPTS} attempts ({error}), falling back to auto captcha"
                     );
                 }
             }
-        } else {
+        } else if self.mode.as_ref() == "legacy" {
             crate::log_error!(
                 "[STREAM {stream_id}] [VK Auth] Legacy mode selected, skipping VK Calls path"
             );
@@ -854,6 +833,51 @@ fn is_vk_rate_limit(code: i64, message: &str) -> bool {
         || message.to_ascii_lowercase().contains("rate limit")
 }
 
+/// «В обход API»: the account's own sessions, then VK's guest entry. `Some` — the credentials of
+/// whichever gave them; `None` — both failed, and the stream goes on to the old entry, where VK's
+/// captcha is solved, as the other two ways do (`captcha_entry_follows`); an error — the stream's
+/// failure, the guest entry's dead call, rate limit or network failure.
+async fn account_then_guest<T>(
+    credential_id: usize,
+    account: impl Future<Output = Result<T>>,
+    guest: impl Future<Output = Result<T>>,
+) -> Result<Option<T>> {
+    let account_error = match account.await {
+        Ok(credentials) => return Ok(Some(credentials)),
+        Err(error) => error,
+    };
+    crate::log_error!(
+        "[VK JS] Креды аккаунта {credential_id}/{MAX_ACCOUNT_CREDENTIALS} недоступны: {account_error:#} · переход на гостевой вход"
+    );
+    let guest_error = match guest.await {
+        Ok(credentials) => {
+            crate::log_error!("[VK JS] Переход на гостевой вход #{credential_id} выполнен");
+            return Ok(Some(credentials));
+        }
+        Err(error) => error,
+    };
+    crate::log_error!(
+        "[VK JS] Переход на гостевой вход #{credential_id} не выполнен: {guest_error:#}"
+    );
+    if !captcha_entry_follows(&guest_error) {
+        return Err(anyhow::anyhow!(
+            "Auto JS: {account_error:#}; fallback гостевой вход: {guest_error:#}"
+        ));
+    }
+    crate::log_error!("[VK JS] Переход на вход с капчей #{credential_id}");
+    Ok(None)
+}
+
+/// Whether a stream whose guest entry (the VK Calls path) failed with `error` goes on to the old
+/// entry, where VK's captcha is solved. Not after a dead call, a rate limit or a network failure:
+/// the old entry would meet the same. The one rule of every way that tries the guest entry —
+/// «По хешам», «Через API», and «В обход API» once its account's own sessions have failed.
+fn captcha_entry_follows(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<CallUnavailable>().is_none()
+        && error.downcast_ref::<VkRateLimitError>().is_none()
+        && !is_network_or_dns_error(error)
+}
+
 fn is_network_or_dns_error(error: &anyhow::Error) -> bool {
     let lower = format!("{error:#}").to_ascii_lowercase();
     [
@@ -1190,6 +1214,48 @@ mod tests {
         assert_eq!(payload["code"], "VK_ACCOUNT_18");
         assert_eq!(payload["fatal"], false);
         assert!(payload["message"].as_str().unwrap().contains("API 18"));
+    }
+
+    /// «В обход API» with both of its entries refusing (card p3-captcha-more): the stream goes on
+    /// to the entry with the captcha — but not after a dead call, a rate limit or a network failure.
+    #[tokio::test]
+    async fn around_api_falls_through_to_the_captcha_entry() {
+        fn refused<T>(error: anyhow::Error) -> impl Future<Output = Result<T>> {
+            async move { Err(error) }
+        }
+        let account = || refused::<u8>(anyhow::anyhow!("API 14: Captcha needed"));
+        // both refuse, the guest entry with an answer of VK's that may pass: the captcha entry follows
+        let both = account_then_guest(1, account(), refused(anyhow::anyhow!("VK error 14: Captcha needed")));
+        assert!(matches!(both.await, Ok(None)));
+        // the guest entry's dead call, rate limit and network failure are the stream's failure
+        let dead = CallUnavailable { code: 9000, message: "Call not found".to_owned() };
+        let limit = VkRateLimitError {
+            limit_type: VkRateLimitType::FloodControl,
+            code: 9,
+            message: "Flood control".to_owned(),
+            cooldown: Duration::from_secs(60),
+        };
+        for error in [anyhow::Error::from(dead), limit.into(), anyhow::anyhow!("dns error: no route")] {
+            let failed = account_then_guest(1, account(), refused(error)).await;
+            let text = format!("{:#}", failed.err().expect("the stream fails"));
+            assert!(text.starts_with("Auto JS: API 14: Captcha needed; fallback гостевой вход: "), "{text}");
+        }
+        // either entry's credentials are the stream's; the guest entry is not asked when the account gave them
+        let asked = AtomicBool::new(false);
+        let guest = async {
+            asked.store(true, Ordering::Release);
+            Ok(2u8)
+        };
+        assert!(matches!(account_then_guest(1, async { Ok(1u8) }, guest).await, Ok(Some(1))));
+        assert!(!asked.load(Ordering::Acquire));
+        assert!(matches!(account_then_guest(1, account(), async { Ok(2u8) }).await, Ok(Some(2))));
+    }
+
+    #[test]
+    fn captcha_entry_follows_only_a_failure_that_may_pass() {
+        assert!(captcha_entry_follows(&anyhow::anyhow!("VK error 14: Captcha needed")));
+        assert!(!captcha_entry_follows(&CallUnavailable { code: 9000, message: String::new() }.into()));
+        assert!(!captcha_entry_follows(&anyhow::anyhow!("connection reset by peer")));
     }
 
     #[test]

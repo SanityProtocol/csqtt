@@ -36,6 +36,7 @@ internal object InfoTopic {
     const val TRANSPORT = "transport"
     const val STREAMS = "streams"
     const val SRTP = "srtp"
+    const val CAPTCHA = "captcha"
 }
 
 /**
@@ -117,8 +118,13 @@ internal fun accessInfo(access: VkAccess): Int = when (access) {
     VkAccess.Hashes -> R.string.info_access_hashes
     VkAccess.Api -> R.string.info_access_api
     VkAccess.Around -> R.string.info_access_around
-    VkAccess.Captcha -> R.string.info_access_captcha
 }
+
+/**
+ * «?» of «Капча» (the canvas, F-TunnelCaptchaInfo; the operator, 2026-12-01: «explaining what each option does
+ * briefly»): what the setting is for, then its choices in the order its list has them.
+ */
+internal val CaptchaInfo = listOf(R.string.info_captcha, R.string.info_captcha_auto, R.string.info_captcha_rjs, R.string.info_captcha_wbv)
 
 /** What a setting's choices mean, one paragraph a choice. */
 @Composable
@@ -128,6 +134,7 @@ internal fun InfoDialog(topic: String, close: () -> Unit) {
         InfoTopic.TRANSPORT -> R.string.info_transport_title to listOf(R.string.info_transport_udp, R.string.info_transport_tcp, R.string.info_transport_when)
         InfoTopic.STREAMS -> R.string.info_streams_title to listOf(R.string.info_streams, R.string.info_streams_hashes, R.string.info_streams_server)
         InfoTopic.SRTP -> R.string.info_srtp_title to SrtpChoices.map { it.info }
+        InfoTopic.CAPTCHA -> R.string.tunnel_captcha to CaptchaInfo
         else -> {
             LaunchedEffect(Unit) { close() }
             return

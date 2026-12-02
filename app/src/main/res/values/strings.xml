@@ -295,8 +295,6 @@
     <string name="now_account_old">прежний аккаунт</string>
     <string name="now_account_id">id %1$s</string>
     <string name="now_account_n">Аккаунт %1$d · id %2$s</string>
-    <string name="now_captcha_on">включена</string>
-    <string name="now_captcha_off">выключена</string>
     <string name="tunnel_address">Адрес сервера</string>
     <string name="tunnel_address_hint">IP или домен</string>
     <string name="tunnel_address_missing">Укажите адрес сервера</string>
@@ -315,7 +313,6 @@
     <string name="access_hashes">По хешам</string>
     <string name="access_api">Через API</string>
     <string name="access_around">В обход API</string>
-    <string name="access_captcha">Капча</string>
     <string name="tunnel_hashes_button">Хеши звонков VK · %1$d из %2$d</string>
     <string name="tunnel_hashes_add">Хеши звонков VK · добавить</string>
     <string name="tunnel_hashes_missing">Добавьте хотя бы один хеш звонка</string>
@@ -365,9 +362,8 @@
     <string name="tunnel_more_unfold">Показать «Дополнительно»</string>
     <string name="tunnel_more_fold">Свернуть «Дополнительно»</string>
     <string name="tunnel_work_auto">Авто</string>
-    <string name="tunnel_captcha_auto">Авто капча</string>
-    <string name="tunnel_captcha_method">Метод обхода капчи</string>
-    <string name="tunnel_captcha_mode">Режим обхода</string>
+    <string name="tunnel_captcha">Капча</string>
+    <string name="tunnel_captcha_path">Путь обхода</string>
     <string name="tunnel_captcha_manual">Ручной</string>
     <string name="tunnel_srtp">Режим SRTP</string>
     <string name="tunnel_transport">Транспорт</string>
@@ -515,7 +511,10 @@
     <string name="info_access_hashes">По хешам. Звонки берутся по хешам — из ссылки владельца или ваши. Приложение входит в них гостем, почти всегда без капчи. Подходит большинству.</string>
     <string name="info_access_api">Через API. Звонки создаёт ваш аккаунт VK через официальный VK API, а приложение входит в них гостем. Нужен вход в VK. Звонки создаются автоматически, и VK может это заметить. Для своего сервера звонки получает и сервер: ими пользуются те, кому вы дали ссылку.</string>
     <string name="info_access_around">В обход API. Приложение повторяет шаги сайта VK: ваш аккаунт сам создаёт звонок и сам входит в него. Нужен вход в VK. Самый стабильный способ, но неофициальный: VK может принять это за автоматические действия и ограничить аккаунт, поэтому лучше создать отдельный аккаунт VK для этих целей. Если VK не даст доступ, потоки войдут в звонок гостем.</string>
-    <string name="info_access_captcha">Капча. Тоже по хешам, но вход по самой старой схеме: приложение выдаёт себя за браузер. VK может потребовать капчу; если решить её автоматически не выйдет, приложение попросит решить её вручную. Для постоянной работы не советуем.</string>
+    <string name="info_captcha">Если VK попросит капчу, приложение решает её так, как выбрано здесь.</string>
+    <string name="info_captcha_auto">Авто. Приложение пробует само, несколькими способами по очереди, и только если ни один не сработал, покажет капчу вам. Подходит большинству.</string>
+    <string name="info_captcha_rjs">RJS. Приложение решает капчу само, без браузера. Если не вышло — ещё одна попытка во встроенном браузере.</string>
+    <string name="info_captcha_wbv">WBV. Капча открывается во встроенном браузере. «Путь обхода»: «Авто» — браузер проходит её сам, «Ручной» — капчу решаете вы, на это есть две минуты.</string>
 
     <string name="info_transport_title">Транспорт</string>
     <string name="info_transport_udp">UDP — обычный и рекомендуемый путь от телефона до серверов VK: наименьшая задержка, лучше для игр, звонков и коротких пакетов.</string>

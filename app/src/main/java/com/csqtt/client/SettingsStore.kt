@@ -651,7 +651,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         private val uiCacheStarted = java.util.concurrent.atomic.AtomicBoolean(false)
 
         private val STORE_SCHEMA_VERSION = intPreferencesKey("store_schema_version")
-        internal const val STORE_SCHEMA = 13
+        internal const val STORE_SCHEMA = 14
 
         /** Runs before the process's first read or write of the store, so nothing sees half-migrated data. */
         private object StoreMigrations : DataMigration<Preferences> {
@@ -786,6 +786,16 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                     PROFILE_VK_TOKEN_KEYS.forEach { prefs.remove(stringPreferencesKey(slotKeyName(it, profile))) }
                 }
             }
+            if (from < 14) {
+                // 2.6.0, P3: «Капча» is no way of «Доступ к VK» any more (the operator, 2026-12-01: «we will have 3
+                // options - hashes, via api and bypass api»). A profile on it is on «По хешам» from here («Да,
+                // становятся «По хешам»»): its creds become that way's ([settleVkAccess]). How it solved a captcha —
+                // its `captcha_mode`, `captcha_solve_method` and the WBV path — stays as it is: those are the row
+                // «Капча» of «Дополнительно» now, for every way
+                for (profile in CsqttConstants.Profiles.MIN_INDEX..CsqttConstants.Profiles.MAX_INDEX) {
+                    step { settleVkAccess(prefs, profile, asItRan = false) }
+                }
+            }
             prefs[STORE_SCHEMA_VERSION] = STORE_SCHEMA
         }
 
@@ -828,10 +838,23 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         }
 
         /**
+         * «Капча» of «Дополнительно» as a run reads it: the mode, and the path its captcha takes — the app's own for
+         * «Авто» and «RJS»; for «WBV» the one «Путь обхода» holds, which stays the profile's while «Капча» is on
+         * another choice.
+         */
+        internal fun captchaChoiceKeys(prefs: MutablePreferences, profile: Int, choice: CaptchaChoice) {
+            prefs[getProfileKey(CAPTCHA_MODE, profile)] = choice.mode
+            val wbvManual = (prefs[getProfileKey(CAPTCHA_WBV_SOLVE_METHOD, profile)] ?: "auto") != "auto"
+            prefs[getProfileKey(CAPTCHA_SOLVE_METHOD, profile)] = if (choice == CaptchaChoice.Wbv && wbvManual) "manual" else "auto"
+        }
+
+        /**
          * A profile's two mode keys as the pair of one way of «Доступ к VK»; one that holds neither is left so (it reads
          * as «По хешам»). [asItRan], for keys written before the store's step 12: a link with an owner's set — the
          * link's hashes or the ones its server sent — or with an owner's token ran its hashes whatever hash mode it
-         * held, and keeps that ([VkAccess.settled]). Keys written since are the user's own choice of a way.
+         * held, and keeps that ([VkAccess.settled]). Keys written since are the user's own choice of a way — and the
+         * creds of «Капча», a way until the store's step 14, are «По хешам»'s from wherever they come: that step, a
+         * backup, a settings file.
          */
         internal fun settleVkAccess(prefs: MutablePreferences, profile: Int, asItRan: Boolean) {
             val hashKey = getProfileKey(VK_HASH_MODE, profile)
@@ -2192,7 +2215,6 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
     val vkAuthMode: Flow<String> = dataStore.data.map { prefs ->
         val profile = selectedProfile(prefs)
         when (prefs[getProfileKey(VK_AUTH_MODE, profile)]) {
-            CsqttConstants.VkAuth.MODE_CAPTCHA -> CsqttConstants.VkAuth.MODE_CAPTCHA
             CsqttConstants.VkAuth.MODE_AUTO_JS -> CsqttConstants.VkAuth.MODE_AUTO_JS
             else -> CsqttConstants.VkAuth.MODE_CALLS
         }
@@ -3556,20 +3578,12 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         dataStore.edit { prefs -> dismissWifi(prefs, name) }
     }
 
-    suspend fun saveCaptchaMode(mode: String) {
-        dataStore.edit { prefs ->
-            val profile = selectedProfile(prefs)
-            prefs[getProfileKey(CAPTCHA_MODE, profile)] = mode
-        }
+    /** «Капча» of «Дополнительно»: the choice, with the path a run takes with it ([captchaChoiceKeys]). */
+    internal suspend fun saveCaptchaChoice(choice: CaptchaChoice) {
+        dataStore.edit { prefs -> captchaChoiceKeys(prefs, selectedProfile(prefs), choice) }
     }
 
-    suspend fun saveCaptchaSolveMethod(method: String) {
-        dataStore.edit { prefs ->
-            val profile = selectedProfile(prefs)
-            prefs[getProfileKey(CAPTCHA_SOLVE_METHOD, profile)] = method
-        }
-    }
-
+    /** «Путь обхода» of «WBV»: kept for «WBV» whatever «Капча» is on, and the run's own while it is on «WBV». */
     suspend fun saveWbvCaptchaSolveMethod(method: String) {
         dataStore.edit { prefs ->
             val profile = selectedProfile(prefs)

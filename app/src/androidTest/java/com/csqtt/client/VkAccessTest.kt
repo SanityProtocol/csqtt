@@ -35,9 +35,10 @@ import org.junit.runner.RunWith
 
 /**
  * Card p3-vk-access (plan §0 items 19 and 20; the operator, 2026-11-29 and 2026-12-01): «Доступ к VK» is one field of
- * four ways on every profile, in the profile's card — an own server's and a link's — with what the chosen way works
- * from under it. The canvas: F-Tunnel, F-TunnelParticipant, F-TunnelParticipantAccount, F-TunnelAccessList,
- * F-TunnelAccessInfo, F-TunnelCaptcha, F-TunnelAccessSignIn, F-TunnelPoolNoAccount, F-TunnelLinkStates.
+ * three ways on every profile (four until card p3-captcha-more: «Капча» is a row of «Дополнительно» now,
+ * CaptchaMoreTest), in the profile's card — an own server's and a link's — with what the chosen way works from under
+ * it. The canvas: F-Tunnel, F-TunnelParticipant, F-TunnelParticipantAccount, F-TunnelAccessList, F-TunnelAccessInfo,
+ * F-TunnelAccessSignIn, F-TunnelPoolNoAccount, F-TunnelLinkStates.
  */
 @RunWith(AndroidJUnit4::class)
 class VkAccessTest {
@@ -57,7 +58,7 @@ class VkAccessTest {
         private const val POOL_ALONE = "Подключение идёт через пул, пока в нём есть звонки: без входа в VK новые не создаются."
         private const val REMOVED = "Все хеши владельца убраны"
         private const val ID = "7700077"
-        private val WAYS = listOf("По хешам", "Через API", "В обход API", "Капча")
+        private val WAYS = listOf("По хешам", "Через API", "В обход API")
         private val OWNER = "o".repeat(20)
     }
 
@@ -131,7 +132,7 @@ class VkAccessTest {
     }
 
     @Test
-    fun anOwnServerHasTheFieldInItsCardWithTheFourWaysAndWhatEachWorksFrom() {
+    fun anOwnServerHasTheFieldInItsCardWithTheThreeWaysAndWhatEachWorksFrom() {
         runBlocking { store.saveAutoJsRiskAcknowledged(true) }
         ActivityScenario.launch(MainActivity::class.java).use {
             openTunnel()
@@ -142,17 +143,12 @@ class VkAccessTest {
             assertTrue(top(FIELD) < top("Хеши звонков VK · 1 из 6"))
             assertTrue(top("Хеши звонков VK · 1 из 6") < top("Дополнительно"))
 
-            // «Капча»: its own settings stand under the field, over the hashes — in the card, not in «Дополнительно»
-            pick("По хешам", "Капча")
-            compose.waitUntil(5_000) { runBlocking { own.vkAccess.first() } == VkAccess.Captcha && shown("Авто капча") }
-            assertTrue(top(FIELD) < top("Авто капча"))
-            assertTrue(top("Авто капча") < top("Хеши звонков VK · 1 из 6"))
-            assertTrue(top("Хеши звонков VK · 1 из 6") < top("Дополнительно"))
+            // «Капча» is no way, and the card holds none of its settings: they are a row of «Дополнительно»
+            for (gone in listOf("Авто капча", "Метод обхода капчи", "Режим обхода")) assertFalse(gone, shown(gone))
 
             // «Через API» with no account on the phone: the sign-in is one tap, right under the field
-            pick("Капча", "Через API")
+            pick("По хешам", "Через API")
             compose.waitUntil(5_000) { runBlocking { own.vkAccess.first() } == VkAccess.Api && shown(SIGN_IN) }
-            assertFalse(shown("Авто капча"))
             assertFalse(shown(ACCOUNT))
             assertFalse(shown("Хеши звонков VK", substring = true))
             assertEquals(ConnectionStartBlocker.Hashes, runBlocking { own.startBlocker() })
@@ -324,7 +320,7 @@ class VkAccessTest {
     }
 
     @Test
-    fun theQuestionMarkSaysTheFourWaysInTheListsOrderAndNamesNoOtherField() {
+    fun theQuestionMarkSaysTheThreeWaysInTheListsOrderAndNamesNoOtherField() {
         ActivityScenario.launch(MainActivity::class.java).use {
             openTunnel()
             compose.onNode(hasContentDescription("Подробнее: $FIELD")).performScrollTo().performClick()
@@ -332,6 +328,8 @@ class VkAccessTest {
             val starts = WAYS.map { way -> top(compose.onAllNodes(hasText("$way. ", substring = true)).fetchSemanticsNodes().single().config[SemanticsProperties.Text].first().text) }
             assertEquals("one order in the list and under «?»", starts.sorted(), starts)
             for (gone in listOf("режимом хешей", "до 100 потоков", "Авто ВК", "Авто API", "второстепенный")) assertFalse(gone, shown(gone, substring = true))
+            // «Капча»'s paragraph is gone with the way (card p3-captcha-more): three paragraphs, each a way's
+            for (gone in listOf("Капча. ", "по самой старой схеме")) assertFalse(gone, shown(gone, substring = true))
             assertTrue(shown("создать отдельный аккаунт VK для этих целей", substring = true))
         }
     }
@@ -533,13 +531,14 @@ class VkAccessTest {
         assertEquals("this build's file names a way, and the way comes back", VkAccess.Api, link.vkAccess.first())
 
         // the same keys in a file from before the field: such a link ran its owner's hashes whatever hash mode it
-        // held, and with the captcha's creds it ran them with the captcha
+        // held — and with the creds of «Капча», a way until card p3-captcha-more, it is on «По хешам» too
         val before = JSONObject(file).apply { remove("store_schema") }
         import(before.toString())
         assertEquals(VkAccess.Hashes, link.vkAccess.first())
         link.saveVkAccess(VkAccess.Api)
         import(before.apply { getJSONObject("deploy").put("vk_auth_mode", "legacy") }.toString())
-        assertEquals(VkAccess.Captcha, link.vkAccess.first())
+        assertEquals(VkAccess.Hashes, link.vkAccess.first())
+        assertEquals("the creds of the way that is gone are not stored", CsqttConstants.VkAuth.MODE_CALLS, link.vkAuthMode.first())
 
         // a file that names a token (a build before the exports stopped carrying one): its account is the phone's,
         // for every connection; a file that names none leaves the phone's account alone

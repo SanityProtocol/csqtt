@@ -76,8 +76,8 @@ class StartIntentFromStoreTest {
             store.saveVkAccess(VkAccess.Api)
             store.saveSelectedTurnSubnet(subnet.id, ipLimit = "3")
             store.saveSrtpMode(CsqttConstants.SrtpMode.DTLS)
-            store.saveCaptchaMode("rjs")
-            store.saveCaptchaSolveMethod("manual")
+            store.saveWbvCaptchaSolveMethod("manual")
+            store.saveCaptchaChoice(CaptchaChoice.Wbv)
             store.saveFingerprint("chrome")
             // (the obfs mode has one value: whatever is stored reads «unified»)
             store.saveActiveClientIds("1111111,2222222")
@@ -94,7 +94,7 @@ class StartIntentFromStoreTest {
             assertEquals(subnet.id, read.turnSubnet)
             assertEquals("3", read.turnLimit)
             assertEquals(CsqttConstants.SrtpMode.DTLS, read.settings.srtpMode)
-            assertEquals("rjs", read.settings.captchaMode)
+            assertEquals("wv", read.settings.captchaMode)
             assertEquals("manual", read.settings.captchaSolveMethod)
             assertEquals("chrome", read.settings.fingerprint)
             assertEquals("1111111,2222222", read.settings.clientIds)
@@ -105,7 +105,7 @@ class StartIntentFromStoreTest {
         }
     }
 
-    /** The creds mode another than its default — «Капча», whose pair is the manual hashes — on an own server, with its port. */
+    /** An own server's way, «По хешам», with its port: the two keys of the way and the server's own, as the start carries them. */
     @Test
     fun theStartCarriesAnOwnServersCredsModeAndPort() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -116,13 +116,13 @@ class StartIntentFromStoreTest {
             shared.clearProfile(slot)
             shared.saveProfileConnectionSettings(slot, peer = "203.0.113.24", serverPeerPort = 46001, connectionPassword = "pw-twenty-four", workersPerHash = 10)
             store.saveVkHashesOnly("K".repeat(20))
-            store.saveVkAccess(VkAccess.Captcha)
+            store.saveVkAccess(VkAccess.Hashes)
 
             val intent = buildTunnelStartIntent(context, store, generationId = 79L, sessionSalt = "salt")!!
             val read = intent.runRead()!!
             assertEquals(store.runRead(), read)
-            assertEquals(CsqttConstants.VkAuth.MODE_CAPTCHA, read.settings.vkAuthMode)
-            assertEquals(CsqttConstants.VkAuth.MODE_CAPTCHA, intent.getStringExtra("vk_auth_mode"))
+            assertEquals(CsqttConstants.VkAuth.MODE_CALLS, read.settings.vkAuthMode)
+            assertEquals(CsqttConstants.VkAuth.MODE_CALLS, intent.getStringExtra("vk_auth_mode"))
             assertEquals(CsqttConstants.VkAutoHash.MODE_MANUAL, read.hashMode)
             assertEquals(false, read.source.linkMode)
             assertEquals("203.0.113.24", read.source.address)

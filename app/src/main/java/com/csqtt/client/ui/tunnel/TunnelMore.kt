@@ -47,6 +47,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.csqtt.client.CaptchaChoice
 import com.csqtt.client.CsqttConstants
 import com.csqtt.client.DpiSplitMode
 import com.csqtt.client.R
@@ -65,7 +66,6 @@ import com.csqtt.client.ui.components.NowLine
 import com.csqtt.client.ui.components.Seg
 import com.csqtt.client.ui.components.Select
 import com.csqtt.client.ui.components.SettingRow
-import com.csqtt.client.ui.components.SwitchRow
 import com.csqtt.client.ui.design.Csq
 import com.csqtt.client.ui.design.Icons
 import com.csqtt.client.ui.design.Shape
@@ -80,8 +80,9 @@ private val Fingerprints = listOf("chrome" to "Chrome", "safari" to "Safari", "f
 private val Inset = RoundedCornerShape(14.dp)
 
 /**
- * «Дополнительно» (the canvas, F-TunnelMore, F-TunnelMoreTcp): how the tunnel is made — SRTP, the transport, the
- * streams, the MTU. The way to VK is not here: «Доступ к VK» stands in the profile's card (card p3-vk-access). Folded until asked for; open, it stays open on every
+ * «Дополнительно» (the canvas, F-TunnelMore, F-TunnelMoreTcp, F-TunnelMoreCaptcha): how the tunnel is made — SRTP, the
+ * transport, the streams, the MTU, the fingerprint, how a captcha is solved. The way to VK is not here: «Доступ к VK»
+ * stands in the profile's card (card p3-vk-access). Folded until asked for; open, it stays open on every
  * profile. Nothing is held while the tunnel runs (the operator, 2026-11-27). All but one of the rows are read when a run
  * starts, so a change is for the next connection: the row then says what the tunnel uses now, under its choice, and the
  * bar over the tabs offers the reconnect (card p3-apply-bar; the operator, 2026-11-28). The MTU is the VPN
@@ -128,12 +129,16 @@ private fun More(view: TunnelView) {
     val storedFingerprint by store.selectedFingerprint.collectAsStateWithLifecycle(initialValue = null)
     val storedSubnet by store.selectedTurnSubnet.collectAsStateWithLifecycle(initialValue = null)
     val storedLimit by store.turnSubnetIpLimit.collectAsStateWithLifecycle(initialValue = null)
+    val storedCaptcha by store.captchaMode.collectAsStateWithLifecycle(initialValue = null)
+    val storedCaptchaPath by store.captchaWbvSolveMethod.collectAsStateWithLifecycle(initialValue = null)
     val transport = storedTransport ?: return
     val dpi = storedDpi ?: return
     val srtp = storedSrtp ?: return
     val fingerprint = storedFingerprint ?: return
     val subnet = storedSubnet ?: return
     val ipLimit = storedLimit ?: return
+    val captcha = CaptchaChoice.of(storedCaptcha ?: return)
+    val captchaManual = (storedCaptchaPath ?: return) != "auto"
 
     SettingRow(stringResource(R.string.tunnel_srtp), onInfo = { nav.open(Routes.info(InfoTopic.SRTP)) }) {
         Select(
@@ -177,6 +182,7 @@ private fun More(view: TunnelView) {
         Select(fingerprint, Fingerprints, { scope.launch { store.saveFingerprint(it) } }, stringResource(R.string.tunnel_fingerprint))
     }
     view.now(RunKey.FINGERPRINT) { it.fingerprint }?.let { used -> NowLine(Fingerprints.firstOrNull { it.first == used }?.second ?: used, end = true) }
+    Captcha(view, captcha, captchaManual)
     // which of VK's servers carry the tunnel is the choice of whoever runs the server
     if (!view.linkMode) {
         NavRow(
@@ -237,74 +243,45 @@ private const val WBV = "WBV"
 private const val RJS = "RJS"
 
 /**
- * «Капча»'s own choices, under «Доступ к VK» in the profile's card (the canvas, F-TunnelCaptcha): solved by the app,
- * or by which method and by whom. A choice with no effect is not drawn.
+ * «Капча» (the canvas, F-TunnelMore, F-TunnelMoreCaptcha; card p3-captcha-more, the operator, 2026-12-01: «the capcha
+ * goes into "dopolnitelno" and will have 3 options: auto, rjs and wbv. if wbv is selected - one more option - auto or
+ * manual»): how a captcha VK asks a stream for is solved, on every way of «Доступ к VK» — each can come to the entry
+ * that asks for one. With «WBV» the next row, drawn as this one is: «Путь обхода», by the browser itself or by the
+ * user. A run reads both when it starts: under each, what the tunnel uses now where that is another.
  */
 @Composable
-internal fun Captcha(view: TunnelView) {
-    val colors = Csq.colors
+private fun Captcha(view: TunnelView, choice: CaptchaChoice, manual: Boolean) {
+    val nav = LocalNav.current
     val store = view.store
     val scope = TunnelManager.scope
-    val storedMode by store.captchaMode.collectAsStateWithLifecycle(initialValue = null)
-    val storedMethod by store.captchaWbvSolveMethod.collectAsStateWithLifecycle(initialValue = null)
-    val mode = storedMode ?: return
-    val wbvMethod = storedMethod ?: return
-    val auto = mode == "auto"
-    val webView = mode != "rjs"
-    val wbvManual = wbvMethod != "auto"
-    // the run's own choices, where one of them is not the profile's any more: said under the control it differs in
-    val used = view.run?.takeIf { RunKey.CAPTCHA_MODE in it.keys || RunKey.CAPTCHA_SOLVE in it.keys }?.uses
-    val usedAuto = used?.let { it.captchaMode == "auto" }
-    Column(
-        Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 6.dp).background(colors.raised, Inset)
-            .padding(start = 12.dp, top = 4.dp, end = 12.dp, bottom = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        SwitchRow(
-            stringResource(R.string.tunnel_captcha_auto), auto,
-            { on ->
-                scope.launch {
-                    if (on) {
-                        store.saveCaptchaMode("auto")
-                        store.saveCaptchaSolveMethod("auto")
-                    } else {
-                        store.saveCaptchaMode("wv")
-                        store.saveCaptchaSolveMethod(if (wbvManual) "manual" else "auto")
-                    }
-                }
-            },
-        )
-        if (usedAuto != null && usedAuto != auto) {
-            NowLine(stringResource(if (usedAuto) R.string.now_captcha_on else R.string.now_captcha_off))
-        }
-        if (!auto) {
-            Text(stringResource(R.string.tunnel_captcha_method), style = Type.label, color = colors.muted)
-            Seg(listOf(WBV, RJS), if (webView) 0 else 1, { index ->
-                scope.launch {
-                    if (index == 0) {
-                        store.saveCaptchaMode("wv")
-                        store.saveCaptchaSolveMethod(if (wbvManual) "manual" else "auto")
-                    } else {
-                        store.saveCaptchaMode("rjs")
-                        store.saveCaptchaSolveMethod("auto")
-                    }
-                }
-            })
-            // a run that solves by itself («Авто капча») is on neither method: the switch above says so
-            if (used != null && usedAuto == false && (used.captchaMode != "rjs") != webView) NowLine(if (used.captchaMode == "rjs") RJS else WBV)
-            // RJS solves by itself: only the web view has a manual mode
-            if (webView) {
-                Text(stringResource(R.string.tunnel_captcha_mode), style = Type.label, color = colors.muted)
-                Seg(
-                    listOf(stringResource(R.string.tunnel_captcha_manual), stringResource(R.string.tunnel_work_auto)), if (wbvManual) 0 else 1,
-                    { index -> scope.launch { store.saveWbvCaptchaSolveMethod(if (index == 0) "manual" else "auto") } },
-                )
-                if (used != null && (used.captchaSolve != "auto") != wbvManual) {
-                    NowLine(stringResource(if (used.captchaSolve != "auto") R.string.tunnel_captcha_manual else R.string.tunnel_work_auto))
-                }
-            }
-        }
+    val name = stringResource(R.string.tunnel_captcha)
+    SettingRow(name, onInfo = { nav.open(Routes.info(InfoTopic.CAPTCHA)) }) {
+        Select(choice, CaptchaChoice.entries.map { it to captchaName(it) }, { scope.launch { store.saveCaptchaChoice(it) } }, name)
     }
+    view.now(RunKey.CAPTCHA_MODE) { CaptchaChoice.of(it.captchaMode) }?.takeIf { it != choice }?.let { NowLine(captchaName(it), end = true) }
+    if (choice != CaptchaChoice.Wbv) return
+    val path = stringResource(R.string.tunnel_captcha_path)
+    SettingRow(path) {
+        Select(
+            selected = manual,
+            options = listOf(false to stringResource(R.string.tunnel_work_auto), true to stringResource(R.string.tunnel_captcha_manual)),
+            onSelect = { scope.launch { store.saveWbvCaptchaSolveMethod(if (it) "manual" else "auto") } },
+            description = path,
+        )
+    }
+    // only «WBV» has a path: a run on another choice is said by the row above, and has none to say here
+    view.now(RunKey.CAPTCHA_SOLVE) { it }?.takeIf { CaptchaChoice.of(it.captchaMode) == CaptchaChoice.Wbv }?.let { used ->
+        val usedManual = used.captchaSolve != "auto"
+        if (usedManual != manual) NowLine(stringResource(if (usedManual) R.string.tunnel_captcha_manual else R.string.tunnel_work_auto), end = true)
+    }
+}
+
+/** A choice of «Капча» as its list names it: «Авто», or what the method is called in every language. */
+@Composable
+private fun captchaName(choice: CaptchaChoice): String = when (choice) {
+    CaptchaChoice.Auto -> stringResource(R.string.tunnel_work_auto)
+    CaptchaChoice.Rjs -> RJS
+    CaptchaChoice.Wbv -> WBV
 }
 
 /** A zone's colour, and the ground of a pill in it: as a chip of the same kind pairs them. */

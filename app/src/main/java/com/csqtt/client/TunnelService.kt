@@ -1677,7 +1677,6 @@ class TunnelService : Service() {
 
     private fun sanitizeVkAuthMode(mode: String?): String {
         return when (mode?.lowercase()) {
-            CsqttConstants.VkAuth.MODE_CAPTCHA -> CsqttConstants.VkAuth.MODE_CAPTCHA
             CsqttConstants.VkAuth.MODE_AUTO_JS -> CsqttConstants.VkAuth.MODE_AUTO_JS
             else -> CsqttConstants.VkAuth.MODE_CALLS
         }

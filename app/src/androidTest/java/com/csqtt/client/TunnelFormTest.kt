@@ -455,9 +455,8 @@ class TunnelFormTest {
         runBlocking {
             slot.saveFormAddress("203.0.113.1", null, store.profileEpoch.first())
             slot.saveVkHashesOnly("H".repeat(20))
-            // «Капча»: its block of choices is on screen, which was held too
-            slot.saveVkAccess(VkAccess.Captcha)
-            slot.saveCaptchaMode("wv")
+            // «Капча» of «Дополнительно», on «WBV»: its row and the row of its path, which were held too
+            slot.saveCaptchaChoice(CaptchaChoice.Wbv)
         }
         val standing = "Туннель включён: изменения применятся при следующем подключении."
         val atOnce = "Меняется сразу, без переподключения."
@@ -488,10 +487,11 @@ class TunnelFormTest {
                 assertFalse("the standing line is gone", shown(standing))
                 assertFalse(shown("Сейчас", substring = true))
 
-                // «Авто капча», of the block that was held: taken, and the row says what the tunnel is on
-                compose.onNodeWithText("Авто капча").performScrollTo().performClick()
-                compose.waitUntil(5_000) { runBlocking { slot.captchaMode.first() } == "auto" }
-                compose.waitUntil(5_000) { bars() == 1 && shown("Сейчас: выключена") }
+                // «Капча», which was held: another choice is taken, and the row says what the tunnel is on
+                compose.onNode(hasContentDescription("Капча")).performScrollTo().performClick()
+                compose.onAllNodes(hasText("RJS")).onLast().performClick()
+                compose.waitUntil(5_000) { runBlocking { slot.captchaMode.first() } == "rjs" }
+                compose.waitUntil(5_000) { bars() == 1 && shown("Сейчас: WBV") }
                 // the count of streams, by a finger on the line at 30
                 tapStreams(30)
                 compose.waitUntil(5_000) { runBlocking { slot.workersPerHash.first() } == 30 }
@@ -510,7 +510,9 @@ class TunnelFormTest {
                 compose.waitUntil(5_000) { runBlocking { slot.workersPerHash.first() } == 20 }
                 compose.waitUntil(5_000) { !shown("Сейчас: 20") }
                 assertEquals("the captcha's choice still waits", 1, bars())
-                compose.onNodeWithText("Авто капча").performScrollTo().performClick()
+                compose.onNode(hasContentDescription("Капча")).performScrollTo().performClick()
+                // the row's line says «Сейчас: WBV»; the list's own «WBV» is the last node with the text alone
+                compose.onAllNodes(hasText("WBV")).onLast().performClick()
                 compose.waitUntil(5_000) { runBlocking { slot.captchaMode.first() } == "wv" }
                 compose.waitUntil(5_000) { bars() == 0 }
                 assertFalse(shown("Сейчас", substring = true))

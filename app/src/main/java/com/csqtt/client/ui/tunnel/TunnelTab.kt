@@ -835,9 +835,9 @@ private data class Quad(val title: Int, val chip: Int, val kind: ChipKind, val t
 
 /**
  * «Доступ к VK» (the canvas, F-Tunnel, F-TunnelParticipant, F-TunnelAccessList; card p3-vk-access): the profile's way
- * into VK's calls, one of four on every profile, and under it what that way works from — the hashes, with «Капча» its
- * own settings above them; or the VK account, and for the user's own server «Через API» the pool of calls the server
- * hands out.
+ * into VK's calls, one of three on every profile, and under it what that way works from — the hashes; or the VK
+ * account, and for the user's own server «Через API» the pool of calls the server hands out. How a captcha is solved
+ * is a row of «Дополнительно», for every way (card p3-captcha-more).
  */
 @Composable
 private fun AccessControls(view: TunnelView) {
@@ -853,7 +853,6 @@ private fun AccessControls(view: TunnelView) {
     }
     // the way the run is on, where the profile's is another by now
     view.now(RunKey.ACCESS) { it.access }?.takeIf { it != view.access }?.let { NowLine(accessName(it), end = true) }
-    if (view.access == VkAccess.Captcha) Captcha(view)
     if (view.access.account) AccountControls(view) else HashesControls(view)
 }
 
@@ -994,7 +993,6 @@ internal fun accessName(access: VkAccess): String = stringResource(
         VkAccess.Hashes -> R.string.access_hashes
         VkAccess.Api -> R.string.access_api
         VkAccess.Around -> R.string.access_around
-        VkAccess.Captcha -> R.string.access_captcha
     },
 )
 

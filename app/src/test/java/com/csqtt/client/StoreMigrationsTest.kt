@@ -223,7 +223,8 @@ class StoreMigrationsTest {
         // a link with its owner's hashes ran them whatever hash mode it held, and «В обход API» as the plain calls
         assertEquals("manual" to "vkcalls", way(3))
         assertEquals("manual" to "vkcalls", way(4))
-        assertEquals("manual" to "legacy", way(5))
+        // … and the creds of «Капча», a way until step 14, are «По хешам»'s (card p3-captcha-more)
+        assertEquals("manual" to "vkcalls", way(5))
         // the owner's set can be the one the server sent; a key the profile never held is not made up
         assertEquals("manual" to null, way(6))
         // an old link's own token: what it runs once the server's hashes replace it
@@ -236,6 +237,7 @@ class StoreMigrationsTest {
         assertEquals(
             setOf(
                 "vk_auth_mode_1", "vk_hash_mode_2", "vk_hash_mode_3", "vk_hash_mode_4", "vk_auth_mode_4", "vk_hash_mode_5",
+                "vk_auth_mode_5",
                 "vk_hash_mode_6", "vk_hash_mode_7", "vk_auth_mode_7", "vk_hash_mode_11", "vk_hash_mode_13", "vk_hash_mode_14",
                 "vk_auth_mode_14", "vk_auth_mode_31", "store_schema_version",
             ),
@@ -243,12 +245,65 @@ class StoreMigrationsTest {
         )
         // the question before «В обход API» stays answered: its key is the app's, not a profile's
         assertEquals(true, after["auto_js_risk_acknowledged"])
-        // every profile is one of the four now, and reads back as the pair it holds
+        // every profile is one of the three now, and reads back as the pair it holds
         for (profile in (1..14) + 31) {
             val (hash, auth) = way(profile)
             val read = VkAccess.of(hash as String?, auth as String?)
             assertEquals("profile $profile", read.hashMode to read.authMode, (hash ?: "manual") to (auth ?: "vkcalls"))
         }
+    }
+
+    @Test
+    fun `step 14 puts a profile of the way «Капча» on «По хешам», and how it solved a captcha stays`() {
+        // card p3-captcha-more (the operator, 2026-12-01: «we will have 3 options - hashes, via api and bypass api»,
+        // «Да, становятся «По хешам»»): a store past step 12 holds the creds «legacy» only beside the hash mode «manual»
+        val (before, after) = migrate(
+            """{"strings": {
+                "peer_1": "203.0.113.1", "vk_hash_mode_1": "manual", "vk_auth_mode_1": "legacy",
+                "captcha_mode_1": "wv", "captcha_solve_method_1": "manual", "captcha_wbv_solve_method_1": "manual",
+                "peer_2": "203.0.113.2", "vk_auth_mode_2": "legacy", "captcha_mode_2": "rjs", "captcha_solve_method_2": "auto",
+                "peer_3": "203.0.113.3", "vk_hash_mode_3": "manual", "vk_auth_mode_3": "vkcalls", "captcha_mode_3": "wv",
+                "peer_4": "203.0.113.4", "vk_hash_mode_4": "auto_api", "vk_auth_mode_4": "vkcalls",
+                "peer_5": "203.0.113.5", "vk_hash_mode_5": "auto_js", "vk_auth_mode_5": "auto_js",
+                "peer_6": "203.0.113.6",
+                "peer_31": "203.0.113.31", "vk_hash_mode_31": "manual", "vk_auth_mode_31": "legacy"},
+                "ints": {"store_schema_version": 13}, "booleans": {"default_role_decided": true}}""",
+        )
+        fun way(profile: Int) = (after["vk_hash_mode_$profile"] to after["vk_auth_mode_$profile"])
+        assertEquals("manual" to "vkcalls", way(1))
+        // a key the profile never held is not made up
+        assertEquals(null to "vkcalls", way(2))
+        assertEquals("manual" to "vkcalls", way(31))
+        // the three ways stay as they are, and a profile that holds neither key
+        assertEquals("manual" to "vkcalls", way(3))
+        assertEquals("auto_api" to "vkcalls", way(4))
+        assertEquals("auto_js" to "auto_js", way(5))
+        assertEquals(null to null, way(6))
+        // nothing else moved: the captcha keys are «Капча» of «Дополнительно» now, as they were held
+        assertEquals(setOf("vk_auth_mode_1", "vk_auth_mode_2", "vk_auth_mode_31", "store_schema_version"), changedKeys(before, after))
+        assertEquals(listOf("wv", "manual", "manual"), listOf("captcha_mode_1", "captcha_solve_method_1", "captcha_wbv_solve_method_1").map { after[it] })
+        assertEquals("rjs" to "auto", after["captcha_mode_2"] to after["captcha_solve_method_2"])
+        for (profile in listOf(1, 2, 31)) assertEquals("profile $profile", VkAccess.Hashes, VkAccess.of(way(profile).first as String?, way(profile).second as String?))
+    }
+
+    @Test
+    fun `«Капча» stores its choice with the path a run takes, and «WBV» keeps its own`() {
+        val prefs = load("""{"strings": {"captcha_wbv_solve_method_3": "manual"}, "ints": {"store_schema_version": 14}}""")
+        fun held(profile: Int) = listOf("captcha_mode", "captcha_solve_method", "captcha_wbv_solve_method")
+            .map { prefs[stringPreferencesKey("${it}_$profile")] }
+        // «WBV» runs with its «Путь обхода»; «Авто» and «RJS» solve by themselves, and the path stays the profile's
+        SettingsStore.captchaChoiceKeys(prefs, 3, CaptchaChoice.Wbv)
+        assertEquals(listOf("wv", "manual", "manual"), held(3))
+        SettingsStore.captchaChoiceKeys(prefs, 3, CaptchaChoice.Rjs)
+        assertEquals(listOf("rjs", "auto", "manual"), held(3))
+        SettingsStore.captchaChoiceKeys(prefs, 3, CaptchaChoice.Auto)
+        assertEquals(listOf("auto", "auto", "manual"), held(3))
+        SettingsStore.captchaChoiceKeys(prefs, 3, CaptchaChoice.Wbv)
+        assertEquals(listOf("wv", "manual", "manual"), held(3))
+        // a profile that never set a path: «WBV» by the browser itself
+        SettingsStore.captchaChoiceKeys(prefs, 5, CaptchaChoice.Wbv)
+        assertEquals(listOf("wv", "auto", null), held(5))
+        assertEquals(listOf(null, null, null), held(4))
     }
 
     /** A store at step 12: the profiles' own tokens as given, and the list of accounts the phone holds. */
@@ -281,7 +336,7 @@ class StoreMigrationsTest {
         assertEquals("777", SettingsStore.selectedVkAccount(prefs))
         // the list's own token of the account, the newer sign-in, is the one kept
         assertEquals("c-b", VkAccounts.token(after["vk_accounts_v1"] as String, "777") { it })
-        assertEquals(13, after["store_schema_version"])
+        assertEquals(SettingsStore.STORE_SCHEMA, after["store_schema_version"])
         assertEquals("nothing else of a profile changes", "192.0.2.9", after["peer_9"])
     }
 
@@ -369,7 +424,8 @@ class StoreMigrationsTest {
         past[stringPreferencesKey("vk_account_selected")] = "12345"
         val pastBefore = asMap(past)
         SettingsStore.migrateStore(past)
-        assertEquals(pastBefore, asMap(past))
+        // only the later steps' own mark moves (step 14 finds no profile on «Капча» here)
+        assertEquals(setOf("store_schema_version"), changedKeys(pastBefore, asMap(past)))
     }
 
     @Test

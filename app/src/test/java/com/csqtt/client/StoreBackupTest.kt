@@ -126,6 +126,9 @@ class StoreBackupTest {
         source[stringPreferencesKey("vk_hash_mode_3")] = "auto_api"   // the link's profile: a hash mode it could not see
         source[stringPreferencesKey("vk_hash_mode")] = "auto_api"
         source[stringPreferencesKey("vk_auth_mode")] = "legacy"
+        // a subscription's profile on the way «Капча», gone since the store's step 14, with how it solved one
+        source[stringPreferencesKey("vk_auth_mode_5")] = "legacy"
+        source[stringPreferencesKey("captcha_mode_5")] = "wv"
         val file = JSONObject(StoreBackup.encode(source, serverSecrets = false, decrypt = decrypt, exportedAt = 1L))
         // this build's own file: «Через API» on a link's profile is the participant's choice of a way
         val same = otherPhone().also { StoreBackup.restore(it, file.toString(), encrypt, decrypt) }
@@ -138,6 +141,12 @@ class StoreBackupTest {
         assertEquals("manual", old[stringPreferencesKey("vk_hash_mode_3")])
         assertNull("a key the profile never held is not made up", old[stringPreferencesKey("vk_auth_mode_3")])
         assertEquals("auto_api" to "vkcalls", old[stringPreferencesKey("vk_hash_mode")] to old[stringPreferencesKey("vk_auth_mode")])
+        // card p3-captcha-more: a file of either age that names the creds of «Капча» is restored on «По хешам», and
+        // the captcha's own choice comes with it
+        for (restored in listOf(same, old)) {
+            assertEquals("vkcalls", restored[stringPreferencesKey("vk_auth_mode_5")])
+            assertEquals("wv", restored[stringPreferencesKey("captcha_mode_5")])
+        }
     }
 
     @Test

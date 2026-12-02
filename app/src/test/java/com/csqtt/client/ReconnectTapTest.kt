@@ -238,10 +238,10 @@ class ReconnectTapTest {
             hashMode = CsqttConstants.VkAutoHash.MODE_AUTO_API,
         )
         // the way the run is on is the run's, not the stored one
-        val run = RunTaken(read, access = VkAccess.Captcha, usesAccount = true, account = "", accountOwn = true)
+        val run = RunTaken(read, access = VkAccess.Hashes, usesAccount = true, account = "", accountOwn = true)
         val uses = RunUses.of(run, accountId = "")
         assertTrue(uses.linkMode)
-        assertEquals(VkAccess.Captcha, uses.access)
+        assertEquals(VkAccess.Hashes, uses.access)
         assertEquals("rjs", uses.captchaMode)
         assertEquals("manual", uses.captchaSolve)
         assertEquals(CsqttConstants.SrtpMode.DTLS, uses.srtp)

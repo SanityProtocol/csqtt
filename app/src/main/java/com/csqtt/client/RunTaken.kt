@@ -210,7 +210,6 @@ private fun accessLogName(access: VkAccess): String = when (access) {
     VkAccess.Hashes -> "по хешам"
     VkAccess.Api -> "через API"
     VkAccess.Around -> "в обход API"
-    VkAccess.Captcha -> "капча"
 }
 
 /**

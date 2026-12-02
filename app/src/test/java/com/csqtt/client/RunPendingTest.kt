@@ -84,9 +84,9 @@ class RunPendingTest {
         assertEquals(setOf(RunKey.ACCESS), pending(run, read(hashMode = manual)))
         assertEquals(setOf(RunKey.ACCESS), pending(run, read(settings = settings(authMode = captcha), hashMode = manual)))
         assertEquals(setOf(RunKey.ACCESS), pending(run, read(settings = settings(authMode = autoJs), hashMode = js)))
-        // «По хешам» to «Капча»: the hash mode is the same one, the way is another
+        // the creds of «Капча», a way until the store's step 14, are «По хешам»'s: beside a run by hashes no way waits
         val byHashes = taken(read(hashMode = manual), account = "", usesAccount = false)
-        assertEquals(setOf(RunKey.ACCESS), pending(byHashes, read(settings = settings(authMode = captcha), hashMode = manual)))
+        assertEquals(emptySet<RunKey>(), pending(byHashes, read(settings = settings(authMode = captcha), hashMode = manual)))
         // a key that moved without the way moving (a file's import can write such a pair) is no change of the way
         assertEquals(emptySet<RunKey>(), only(settings(authMode = captcha)))
     }

@@ -69,7 +69,9 @@ class RunStartLineTest {
     fun `SRTP and the way to VK are named as the screen names them`() {
         assertTrue(runStartLine(params(srtp = CsqttConstants.SrtpMode.WRAP), 20).contains("SRTP: WRAP-SRTP"))
         assertTrue(runStartLine(params(srtp = CsqttConstants.SrtpMode.DTLS), 20).contains("SRTP: DTLS-SRTP"))
-        assertTrue(runStartLine(params(authMode = CsqttConstants.VkAuth.MODE_CAPTCHA), 20).endsWith("доступ к VK: капча"))
+        // the creds of «Капча», a way until the store's step 14, are «По хешам»: no line says «капча» of a way
+        assertTrue(runStartLine(params(authMode = CsqttConstants.VkAuth.MODE_CAPTCHA), 20).endsWith("доступ к VK: по хешам"))
+        assertTrue(runStartLine(params(), 20).endsWith("доступ к VK: по хешам"))
         assertTrue(runStartLine(params(hashMode = CsqttConstants.VkAutoHash.MODE_AUTO_API), 20).endsWith("доступ к VK: через API"))
         val around = params(authMode = CsqttConstants.VkAuth.MODE_AUTO_JS, hashMode = CsqttConstants.VkAutoHash.MODE_AUTO_JS)
         assertTrue(runStartLine(around, 20).endsWith("доступ к VK: в обход API"))

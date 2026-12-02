@@ -120,10 +120,6 @@ class TunnelFormValidationTest {
         // an old link's token in force makes the calls, whatever else the link carries or the profile holds
         assertEquals(LinkNote.OwnerToken, note(listOf(a), token = true))
         for (way in VkAccess.entries) assertEquals("$way", LinkNote.OwnerToken, note(emptyList(), token = true, access = way))
-        // «Капча» is a way by hashes, and says what «По хешам» says
-        assertEquals(LinkNote.NeedsHashes, note(emptyList(), access = VkAccess.Captcha))
-        assertEquals(LinkNote.AllRemoved, note(listOf(a), removed = setOf(a), access = VkAccess.Captcha))
-        assertEquals(LinkNote.Outdated, note(listOf(a, b), results = dead, access = VkAccess.Captcha))
         // in an account's way the owner's hashes are not used: nothing is said of them, with an account or without
         // one (a missing account is said at the field)
         for (way in listOf(VkAccess.Api, VkAccess.Around)) {

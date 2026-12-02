@@ -17,7 +17,7 @@ class SourceCallsTest {
     private val sent = "s".repeat(20)
     private val own = "h".repeat(20)
     private val none = emptyMap<String, VkHashValidationStatus>()
-    private val byHashes = listOf(VkAccess.Hashes, VkAccess.Captcha)
+    private val byHashes = listOf(VkAccess.Hashes)
     private val byAccount = listOf(VkAccess.Api, VkAccess.Around)
 
     private fun link(
