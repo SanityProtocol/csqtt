@@ -182,23 +182,25 @@ internal object VkPoolHandOver {
     }
 
     /**
-     * A deploy's end from [profile], once the profile took the server (saveDeployedServer): the fresh server has no
-     * default hashes and may have a new self-signed leaf, so the profile's record of both is cleared (the SSH session
-     * just pinned the host). An owner in «Через API» then gets a pool, minted if missing, and it is sent; the panel
-     * may still be starting, so up to three tries, 5 s apart.
+     * A server installed again for [profile], once the profile was written from its read-back (saveReadBack with
+     * `fresh`: what it recorded of the pool it last sent is gone, and the leaf it trusts the panel with is the one the
+     * box holds). An owner in «Через API» whose phone holds a VK account then gets a pool, made if missing, and it is
+     * sent; the panel may still be starting, so up to three tries, 5 s apart. [store] is [profile]'s own — the mode
+     * and the workers are that profile's, whichever profile the screens show (P3 B4b-1: until then only the open
+     * profile's deploy got its pool). Null when there is nothing to send.
      */
     suspend fun atDeployEnd(context: Context, store: SettingsStore, profile: Int): Pair<Boolean, String>? {
-        store.clearHandOver(profile)
-        // the mode and workers are read for the active profile, the one the deploy ran from; the account is the phone's
-        if (store.activeProfile.first() != profile) return null
         val panel = store.activePoolPanel(profile) ?: return null
         if (store.vkHashMode.first() != CsqttConstants.VkAutoHash.MODE_AUTO_API) return null
-        val workers = WorkerCountPolicy.normalize(store.workersPerHash.first())
         val token = store.vkAccessToken.first()
-        VkHashPool.fillLock.withLock {
-            val pool = store.vkPool(profile)
-            val fill = VkAutoCallsManager.fillPool(context, token, pool, null, workers, tokenStore = store)
-            if (fill.hashes != pool) store.saveVkPool(profile, fill.hashes)
+        // no account on the phone: nothing makes a call, and a pool the profile holds already is sent as it is
+        val workers = WorkerCountPolicy.normalize(store.workersPerHash.first())
+        if (token.isNotBlank()) {
+            VkHashPool.fillLock.withLock {
+                val pool = store.vkPool(profile)
+                val fill = VkAutoCallsManager.fillPool(context, token, pool, null, workers, tokenStore = store)
+                if (fill.hashes != pool) store.saveVkPool(profile, fill.hashes)
+            }
         }
         var result: Pair<Boolean, String>? = null
         for (attempt in 1..3) {

@@ -20,6 +20,7 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <!-- B5f2: the Wi-Fi rules «В отмеченных» / «Кроме отмеченных» need the network's name, which Android gives only with
          precise location: asked for only when one of them is chosen, the location type held only while it is on -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
@@ -80,6 +81,12 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="persistent_vpn_tunnel_transport" />
         </service>
+
+        <!-- P3 B4b-1: a run on the user's VPS keeps the app alive while it is followed: started with it, stopped at its end -->
+        <service
+            android:name=".DeployService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
 
         <service
             android:name=".QuickToggleTileService"

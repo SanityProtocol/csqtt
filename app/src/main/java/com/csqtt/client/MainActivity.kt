@@ -146,6 +146,7 @@ class MainActivity : ComponentActivity() {
             // the next day's start should find (card p3-list-notes)
             TunnelManager.scope.launch { runCatching { appSettingsStore.showConnection() } }
             importCsqttLink(intent)
+            openServer(intent)
         }
 
         TunnelManager.initObservers(this)
@@ -264,6 +265,15 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         importCsqttLink(intent)
+        openServer(intent)
+    }
+
+    /** A notification of «Сервер» was tapped (a run's progress, «Требуется ваше внимание»): the tab, on that VPS. */
+    private fun openServer(intent: Intent?) {
+        val vps = intent?.getIntExtra(ServerNotices.EXTRA_VPS, -1)?.takeIf { it >= 0 } ?: return
+        // read once: a recreate must not bring the user back to the tab
+        intent.removeExtra(ServerNotices.EXTRA_VPS)
+        com.csqtt.client.ui.server.openServerQuestion(owners.deploy, nav, vps)
     }
 
     private fun importCsqttLink(intent: Intent?) {

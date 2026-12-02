@@ -58,6 +58,7 @@ class BusyLoaderTest {
     private val release = CompletableDeferred<Unit>()
     private val subscriptionLock = SubscriptionSync.lockFor(URL)
     private var layoutBefore: HomeLayout? = null
+    private var vps = -1
 
     @After
     fun restore(): Unit = runBlocking {
@@ -69,6 +70,7 @@ class BusyLoaderTest {
         store.pickConnection(0)
         store.clearSubscription(URL)
         store.deleteProfile(SLOT)
+        if (vps >= 0) store.deleteVps(vps, withProfiles = false)
         layoutBefore?.let { store.saveHomeLayout(it) }
     }
 
@@ -151,8 +153,7 @@ class BusyLoaderTest {
             store.clearProfile(SLOT)
             store.saveProfileConnectionSettings(SLOT, peer = "203.0.113.27", serverPeerPort = 46000, connectionPassword = "pw-twenty-seven", workersPerHash = 20)
             store.pickConnection(SLOT)
-            store.saveDeploy("203.0.113.27")
-            store.saveDeploySecrets(mainPass = "pw-twenty-seven", sshLogin = "root", sshPass = "ssh", webLogin = "admin", webPass = "web-pass")
+            vps = ShellTestKit.aServerFor(store, SLOT, "203.0.113.27", mainPassword = "pw-twenty-seven")
             slot.saveVkAccess(VkAccess.Api)
             slot.activePoolPanel(SLOT)!!.profile.also { store.saveVkPool(it, listOf("p".repeat(20), "q".repeat(20))) }
         }

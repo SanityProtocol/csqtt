@@ -79,17 +79,6 @@ private fun rememberVps(arg: String, close: () -> Unit): VpsEntry? {
     return entry
 }
 
-/** A sheet's last row: the buttons that end it, at the right; where they do not fit side by side, one under the other. */
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun EndRow(content: @Composable () -> Unit) {
-    Hairline()
-    FlowRow(
-        Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-        verticalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically,
-    ) { content() }
-}
-
 /** A value too long for a row beside its label goes under it, whole: a path is read, not guessed from its start. */
 private const val LONG_VALUE = 24
 
@@ -248,6 +237,11 @@ private fun deleteVps(
         // the tunnel may run on a profile that would go with the VPS: it is not deleted from under its run
         if (TunnelManager.connectionState.value.powerIsOn && TunnelManager.runTargetProfile() in goes) {
             messages.show(context.getString(R.string.profile_delete_running))
+            return@launch
+        }
+        // a run on it goes on at the server whatever the phone forgets: its result needs the record
+        if (owners.deploy.active.value == entry.index) {
+            messages.show(context.getString(R.string.server_delete_running))
             return@launch
         }
         // a check of it still under way ends here: there is no record left for its result; nor a form for its access
@@ -417,12 +411,10 @@ internal fun SshKeysSheet(target: String, close: () -> Unit) {
  * phone connects to — how its panel is opened: the link, the login and the password as that profile holds them (the
  * operator, 2026-12-01: «Показать доступ»). Nothing here changes the server.
  */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun InstanceDetailsSheet(arg: String, close: () -> Unit) {
     val store = LocalStore.current
     val deploy = LocalOwners.current.deploy
-    val context = LocalContext.current
     val messages = LocalOwners.current.messages
     val ready by deploy.ready.collectAsStateWithLifecycle()
     val states by deploy.states.collectAsStateWithLifecycle()
@@ -433,7 +425,12 @@ internal fun InstanceDetailsSheet(arg: String, close: () -> Unit) {
     val phone = profiles ?: return
     val index = arg.substringBefore('|').toIntOrNull()
     val entry = list.firstOrNull { it.index == index }
-    val box = (states[index] as? VpsState.Checked)?.box
+    // the list it was opened from: a check's, or the one under a run's result
+    val box = when (val state = states[index]) {
+        is VpsState.Checked -> state.box
+        is VpsState.Ended -> state.box
+        else -> null
+    }
     val view = if (entry == null || box == null) null else remember(box, entry, phone) {
         InstanceViews.of(box, entry.index, entry.host, phone).firstOrNull { it.key == arg.substringAfter('|') }
     }
@@ -444,53 +441,61 @@ internal fun InstanceDetailsSheet(arg: String, close: () -> Unit) {
     }
     val holder = view.panelHolder?.index
     val panel by produceState<PanelAccess?>(null, holder) { value = holder?.let { store.panelAccess(it) } }
-    // shown until the screen is made again, and no longer: as a password's field does
-    var shown by remember { mutableStateOf(false) }
     Sheet(onDismiss = close, title = view.title, subtitle = view.name, messages = messages) {
         ValueBox {
             instanceDetails(view.entry.installation).forEachIndexed { at, (label, value) -> DetailRow(label, value, divided = at > 0) }
         }
-        panel?.let { access ->
-            ValueBox {
-                Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(stringResource(R.string.server_panel_title), style = Type.cardTitle, color = Csq.colors.text)
-                    // whole: it is the address the user types or checks against the browser's
-                    Text(access.url, style = Type.mono, color = Csq.colors.accentText)
-                    // side by side where they fit, one under the other on a narrow screen: a word is never cut
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        val notOpened = stringResource(R.string.link_not_opened)
-                        Btn(
-                            stringResource(R.string.server_panel_open),
-                            {
-                                runCatching {
-                                    context.startActivity(Intent(Intent.ACTION_VIEW, access.url.toUri()).apply { addCategory(Intent.CATEGORY_BROWSABLE) })
-                                }.onFailure { messages.show(notOpened) }
-                            },
-                            small = true,
-                        )
-                        val copied = stringResource(R.string.server_panel_copied)
-                        Btn(
-                            stringResource(R.string.action_copy),
-                            // the link carries the panel's secret path: copied as a password is
-                            { if (context.copySensitive("panel", access.url)) messages.show(copied) },
-                            small = true, icon = Icons.copy,
-                        )
-                    }
-                }
-                ValueRow(stringResource(R.string.server_panel_login), access.login, mono = true)
-                Row(
-                    Modifier.fillMaxWidth().padding(start = 14.dp, end = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(stringResource(R.string.server_panel_password), style = Type.fact, color = Csq.colors.muted)
-                    Text(
-                        if (shown) access.password else "••••••••", style = Type.mono, color = Csq.colors.text, textAlign = TextAlign.End,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TextBtn(stringResource(if (shown) R.string.server_panel_hide else R.string.server_panel_show), { shown = !shown })
-                }
-            }
-        }
+        panel?.let { access -> ValueBox { PanelAccessRows(access) } }
         EndRow { Btn(stringResource(R.string.action_close), close, modifier = Modifier.widthIn(min = 140.dp)) }
+    }
+}
+
+/**
+ * How a server's panel is opened, as a profile holds it: the link — whole —, «Открыть» and «Копировать», the login and
+ * the password behind «Показать». In «Подробнее», and under a result that wrote the profile.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun PanelAccessRows(access: PanelAccess) {
+    val context = LocalContext.current
+    val messages = LocalOwners.current.messages
+    // shown until the screen is made again, and no longer: as a password's field does
+    var shown by remember { mutableStateOf(false) }
+    Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(stringResource(R.string.server_panel_title), style = Type.cardTitle, color = Csq.colors.text)
+        // whole: it is the address the user types or checks against the browser's
+        Text(access.url, style = Type.mono, color = Csq.colors.accentText)
+        // side by side where they fit, one under the other on a narrow screen: a word is never cut
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            val notOpened = stringResource(R.string.link_not_opened)
+            Btn(
+                stringResource(R.string.server_panel_open),
+                {
+                    runCatching {
+                        context.startActivity(Intent(Intent.ACTION_VIEW, access.url.toUri()).apply { addCategory(Intent.CATEGORY_BROWSABLE) })
+                    }.onFailure { messages.show(notOpened) }
+                },
+                small = true,
+            )
+            val copied = stringResource(R.string.server_panel_copied)
+            Btn(
+                stringResource(R.string.action_copy),
+                // the link carries the panel's secret path: copied as a password is
+                { if (context.copySensitive("panel", access.url)) messages.show(copied) },
+                small = true, icon = Icons.copy,
+            )
+        }
+    }
+    ValueRow(stringResource(R.string.server_panel_login), access.login, mono = true)
+    Row(
+        Modifier.fillMaxWidth().padding(start = 14.dp, end = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(stringResource(R.string.server_panel_password), style = Type.fact, color = Csq.colors.muted)
+        Text(
+            if (shown) access.password else "••••••••", style = Type.mono, color = Csq.colors.text, textAlign = TextAlign.End,
+            modifier = Modifier.weight(1f),
+        )
+        TextBtn(stringResource(if (shown) R.string.server_panel_hide else R.string.server_panel_show), { shown = !shown })
     }
 }

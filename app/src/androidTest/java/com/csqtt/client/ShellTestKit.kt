@@ -147,4 +147,15 @@ internal object ShellTestKit {
         return """{"format": "${StoreBackup.FORMAT}", "version": ${StoreBackup.VERSION}, "vps": [],
             "profiles": [{"index": 0, "csqtt_link_mode": true}$server], "settings": {"active_profile": 0}}"""
     }
+
+    /**
+     * [profile] holds a server of the user's own at [host], as a read-back writes one (P3 B4b-1: a profile is written
+     * only from that): a VPS record for it, the panel's sign-in and path, the connection password. The record's index,
+     * for the test to forget it by (`deleteVps`).
+     */
+    suspend fun aServerFor(store: SettingsStore, profile: Int, host: String, mainPassword: String, webPassword: String = "web-pass", path: String = "secret-path-0000"): Int {
+        val vps = checkNotNull(store.saveVpsAccess(null, VpsAccess(host = host, sshPort = "22", login = "root", password = "ssh")))
+        checkNotNull(store.saveReadBack(vps, profile, ServerRecord(host, 46000, 46002, host, mainPassword, "admin", webPassword, path, null), fresh = true))
+        return vps
+    }
 }

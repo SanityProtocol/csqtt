@@ -1,0 +1,503 @@
+package com.csqtt.client.ui.server
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.csqtt.client.AppOwners
+import com.csqtt.client.Confirmation
+import com.csqtt.client.Confirmations
+import com.csqtt.client.InstanceViews
+import com.csqtt.client.PanelAccess
+import com.csqtt.client.R
+import com.csqtt.client.RowState
+import com.csqtt.client.RunEnd
+import com.csqtt.client.RunRequest
+import com.csqtt.client.RunStep
+import com.csqtt.client.RunTexts
+import com.csqtt.client.RunProgress
+import com.csqtt.client.ServerBox
+import com.csqtt.client.TunnelManager
+import com.csqtt.client.VpsEntry
+import com.csqtt.client.VpsState
+import com.csqtt.client.Work
+import com.csqtt.client.cancelled
+import com.csqtt.client.ui.components.Btn
+import com.csqtt.client.ui.components.BtnKind
+import com.csqtt.client.ui.components.Card
+import com.csqtt.client.ui.components.CheckRow
+import com.csqtt.client.ui.components.DialogFrame
+import com.csqtt.client.ui.components.FactKind
+import com.csqtt.client.ui.components.Facts
+import com.csqtt.client.ui.components.Field
+import com.csqtt.client.ui.components.Loader
+import com.csqtt.client.ui.components.Sheet
+import com.csqtt.client.ui.components.Step
+import com.csqtt.client.ui.components.StepState
+import com.csqtt.client.ui.components.Steps
+import com.csqtt.client.ui.components.Term
+import com.csqtt.client.ui.components.TermLine
+import com.csqtt.client.ui.components.TextBtn
+import com.csqtt.client.ui.components.ValueBox
+import com.csqtt.client.ui.design.Csq
+import com.csqtt.client.ui.design.Icons
+import com.csqtt.client.ui.design.Shape
+import com.csqtt.client.ui.design.Type
+import com.csqtt.client.ui.shell.LocalNav
+import com.csqtt.client.ui.shell.LocalOwners
+import com.csqtt.client.ui.shell.LocalStore
+import com.csqtt.client.ui.shell.Routes
+import com.csqtt.client.ui.shell.Tab
+import com.csqtt.client.ui.shell.pickOrSay
+import com.csqtt.client.ui.tunnel.Hairline
+import com.csqtt.deploy.plan.Action
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+/**
+ * «Сервер»'s runs as the tab draws them (P3 B4b-1; the canvas, F-Deploying, F-DeployDone, F-DeployFailed,
+ * F-DeployInterrupted and the confirmations): the question before a run, the run's card in place, and what it ended
+ * in. The run itself, and what is kept of it, live in DeployOwner: this only draws, and asks.
+ */
+
+/**
+ * Asks the owner for [request] on VPS [vps]. One run goes on in the app at a time (D32): a second is not started,
+ * and the message says where the first one runs.
+ */
+internal fun startRun(context: Context, owners: AppOwners, vps: Int, request: RunRequest) {
+    if (owners.deploy.run(vps, request)) return
+    val where = owners.deploy.vpsTitle(owners.deploy.active.value)
+    owners.messages.show(
+        if (where.isEmpty()) context.getString(R.string.server_run_wait) else context.getString(R.string.server_run_busy, where),
+    )
+}
+
+private fun RunStep.step() = Step(
+    title,
+    when (state) {
+        RowState.Done -> StepState.Done
+        RowState.Active -> StepState.Active
+        RowState.Pending -> StepState.Pending
+        RowState.Failed -> StepState.Failed
+    },
+    fact,
+)
+
+/** The last lines of a run, in the terminal's own colours. */
+@Composable
+private fun RunLog(lines: List<String>) {
+    Term { for (line in lines) TermLine(line) }
+}
+
+/**
+ * A run under way (F-Deploying): what is done, the step that turns, how far it is and what it waits for; its own
+ * lines folded under it; «Отменить» while the engine can still stop it. The card is there on every return to the tab.
+ */
+@Composable
+internal fun RunCard(index: Int, run: RunProgress) {
+    val colors = Csq.colors
+    val deploy = LocalOwners.current.deploy
+    var log by rememberSaveable(run.startedAtMs) { mutableStateOf(false) }
+    val elapsed by produceState(0L, run.startedAtMs) {
+        while (true) {
+            value = System.currentTimeMillis() - run.startedAtMs
+            delay(1_000)
+        }
+    }
+    Column(
+        Modifier.fillMaxWidth().clip(Shape.card).background(colors.surface).border(1.dp, colors.accent, Shape.card).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(RunTexts.running(run.request.work), style = Type.cardTitle, color = colors.text, modifier = Modifier.semantics { heading() })
+                if (run.name.isNotEmpty()) Text(run.name, style = Type.mono, color = colors.muted)
+            }
+            if (run.percent > 0) Text("${run.percent} %", style = Type.title, color = colors.accentText)
+        }
+        if (run.percent > 0) {
+            Box(Modifier.fillMaxWidth().height(6.dp).clip(Shape.context).background(colors.raised)) {
+                Box(Modifier.fillMaxWidth(run.percent.coerceIn(0, 100) / 100f).fillMaxHeight().background(colors.accent))
+            }
+        }
+        Steps(run.steps.map { it.step() })
+        Text(
+            listOfNotNull(
+                stringResource(R.string.server_run_elapsed, durationText(elapsed)),
+                run.waitingFor?.let { stringResource(R.string.server_run_waiting, it) },
+            ).joinToString(" · "),
+            style = Type.sub, color = colors.muted,
+        )
+        if (run.lost) Text(stringResource(R.string.server_run_lost), style = Type.sub, color = colors.warn)
+        if (run.log.isNotEmpty()) {
+            Row(
+                Modifier.fillMaxWidth().defaultMinSize(minHeight = 44.dp).clickable(role = Role.Button) { log = !log },
+                horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(stringResource(R.string.server_run_log), style = Type.bodyStrong, color = colors.accentText)
+                Icon(if (log) Icons.chevronUp else Icons.chevronDown, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.muted)
+            }
+            // the last of it: the whole is in «Журнал» of a result, and in its report
+            if (log) RunLog(run.log.takeLast(RUN_LOG_SHOWN))
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                when {
+                    run.cancelling -> stringResource(R.string.server_run_cancelling)
+                    run.phase == "switch" -> stringResource(R.string.server_run_no_cancel)
+                    else -> ""
+                },
+                style = Type.sub, color = colors.muted, modifier = Modifier.weight(1f),
+            )
+            Btn(stringResource(R.string.server_run_cancel), { deploy.cancelRun(index) }, small = true, enabled = run.cancellable)
+        }
+    }
+    Text(stringResource(R.string.server_run_leave), style = Type.sub, color = colors.muted, modifier = Modifier.padding(horizontal = 6.dp))
+}
+
+private const val RUN_LOG_SHOWN = 12
+
+private fun Context.copyPlain(label: String, text: String): Boolean {
+    val clipboard = getSystemService(ClipboardManager::class.java) ?: return false
+    return runCatching { clipboard.setPrimaryClip(ClipData.newPlainText(label, text)) }.isSuccess
+}
+
+/**
+ * What a run ended in (F-DeployDone, F-DeployFailed, F-DeployInterrupted): it stays until it is put away, with the
+ * list as the server is now under it. A run that ended well says what was written on the phone; one that did not says
+ * where it stopped and what the server is left as; one that was cut off or lost offers the way on.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun ResultCard(entry: VpsEntry, state: VpsState.Ended) {
+    val colors = Csq.colors
+    val owners = LocalOwners.current
+    val deploy = owners.deploy
+    val store = LocalStore.current
+    val nav = LocalNav.current
+    val context = LocalContext.current.applicationContext
+    val end = state.end
+    val close = { deploy.closeResult(entry.index) }
+    if (end.kind == RunEnd.INTERRUPTED || end.kind == RunEnd.LOST) {
+        NoteCard(
+            Icons.warning, colors.warn, RunTexts.title(end),
+            listOfNotNull(
+                end.step.takeIf { it.isNotEmpty() }?.let { stringResource(R.string.server_result_at_step, RunTexts.phase(it) ?: it) },
+                end.cause.takeIf { it.isNotEmpty() }, RunTexts.left(end),
+            ).joinToString(" "),
+        ) {
+            Btn(stringResource(R.string.server_check), { deploy.check(entry.index) }, small = true)
+            when {
+                end.kind == RunEnd.LOST -> Btn(stringResource(R.string.server_result_again), { deploy.followAgain(entry.index) }, kind = BtnKind.Primary, small = true)
+                end.resumable -> Btn(
+                    stringResource(R.string.server_result_resume),
+                    { startRun(context, owners, entry.index, RunRequest(Work.Resume, profile = end.request.profile, resumeOf = end.runId)) },
+                    kind = BtnKind.Primary, small = true,
+                )
+            }
+        }
+        return
+    }
+    val tint = if (end.ok) colors.ok else if (end.cancelled) colors.muted else colors.danger
+    Column(
+        Modifier.fillMaxWidth().clip(Shape.card).background(colors.surface).border(1.dp, tint, Shape.card).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Icon(if (end.ok) Icons.check else Icons.alert, contentDescription = null, modifier = Modifier.size(22.dp), tint = tint)
+            Column(Modifier.weight(1f)) {
+                Text(RunTexts.title(end), style = Type.bodyStrong, color = colors.text, modifier = Modifier.semantics { heading() })
+                Text(listOf(end.name, RunTexts.took(end.tookMs)).filter { it.isNotEmpty() }.joinToString(" · "), style = Type.sub, color = colors.muted)
+            }
+        }
+        if (!end.ok) {
+            if (end.steps.isNotEmpty()) Steps(end.steps.map { it.step() })
+            // a refusal of the app's own is its sentence; the installer's cause is given as the installer said it
+            if (end.cause.isNotEmpty() && !end.cancelled) {
+                if (end.kind == RunEnd.NOT_STARTED) Text(end.cause, style = Type.body, color = colors.text)
+                else {
+                    Text(stringResource(R.string.server_result_cause), style = Type.sub, color = colors.muted)
+                    Text(end.cause, style = Type.mono, color = colors.text)
+                }
+            }
+            RunTexts.left(end)?.let { Text(it, style = Type.sub, color = colors.text) }
+            if (end.kind != RunEnd.NOT_STARTED && !end.cancelled) Text(stringResource(R.string.server_result_no_profile), style = Type.sub, color = colors.muted)
+        } else {
+            RunTexts.profile(end)?.let { line ->
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(Icons.check, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.ok)
+                    Text(line, style = Type.sub, color = colors.text, modifier = Modifier.weight(1f))
+                }
+            }
+        }
+        for (note in end.notes) Text(note, style = Type.sub, color = colors.text)
+        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (!end.ok) {
+                val copied = stringResource(R.string.server_result_copied)
+                val version = com.csqtt.client.BuildConfig.VERSION_NAME
+                Btn(
+                    stringResource(R.string.server_result_copy),
+                    { if (context.copyPlain("CSQTT", RunTexts.report(end, entry.title, version))) owners.messages.show(copied) },
+                    small = true, icon = Icons.copy,
+                )
+                if (end.log.isNotEmpty()) Btn(stringResource(R.string.server_result_log), { nav.open(Routes.runLog(entry.index)) }, small = true)
+            }
+            Btn(stringResource(if (state.box != null) R.string.server_result_to_list else R.string.action_close), close, small = true)
+            if (!end.ok && !end.cancelled) {
+                Btn(stringResource(R.string.server_retry), { startRun(context, owners, entry.index, end.request) }, kind = BtnKind.Primary, small = true)
+            }
+            // the profile is there to be connected: a pick, as a row of «Главная» makes it — never by itself (I15)
+            end.profile?.takeIf { end.ok }?.let { profile ->
+                Btn(
+                    stringResource(R.string.server_result_connect),
+                    {
+                        TunnelManager.scope.launch(Dispatchers.Main) {
+                            if (pickOrSay(context, nav, owners, store, profile)) nav.select(Tab.Home)
+                        }
+                    },
+                    kind = BtnKind.Primary, small = true,
+                )
+            }
+        }
+    }
+    end.outside?.takeIf { end.ok }?.let { cause ->
+        NoteCard(Icons.warning, colors.warn, stringResource(R.string.server_outside_title), "$cause. ${stringResource(R.string.server_outside_text)}") {
+            Btn(stringResource(R.string.server_check_again), { deploy.recheckOutside(entry.index) }, small = true, busy = state.rechecking)
+        }
+    }
+    end.profile?.takeIf { end.ok }?.let { profile ->
+        val panel by produceState<PanelAccess?>(null, profile, end) { value = store.panelAccess(profile) }
+        panel?.let { ValueBox { PanelAccessRows(it) } }
+    }
+}
+
+/** The lines «Будет» and «Не изменится» of a run's question, as the engine words them. */
+@Composable
+private fun WillBox(confirmation: Confirmation) {
+    ValueBox {
+        Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(stringResource(R.string.server_confirm_will), style = Type.bodyStrong, color = Csq.colors.text)
+            for (line in confirmation.will) Text(line, style = Type.sub, color = Csq.colors.text)
+            if (confirmation.unchanged.isNotEmpty()) {
+                Text(stringResource(R.string.server_confirm_unchanged), style = Type.bodyStrong, color = Csq.colors.text, modifier = Modifier.padding(top = 6.dp))
+                for (line in confirmation.unchanged) Text(line, style = Type.sub, color = Csq.colors.text)
+            }
+        }
+    }
+}
+
+/** What a run's question is asked about: the list it was opened from, while that list still stands. */
+@Composable
+private fun rememberConfirmation(arg: String, close: () -> Unit): Triple<VpsEntry, ServerBox, Confirmation>? {
+    val store = LocalStore.current
+    val deploy = LocalOwners.current.deploy
+    val ready by deploy.ready.collectAsStateWithLifecycle()
+    val states by deploy.states.collectAsStateWithLifecycle()
+    val entries by store.vpsEntries.collectAsStateWithLifecycle(initialValue = null)
+    val profiles by store.serverProfiles.collectAsStateWithLifecycle(initialValue = null)
+    if (!ready) return null
+    val list = entries ?: return null
+    val phone = profiles ?: return null
+    val parts = arg.split('|')
+    val entry = list.firstOrNull { it.index == parts.getOrNull(0)?.toIntOrNull() }
+    val box = when (val state = states[entry?.index]) {
+        is VpsState.Checked -> state.box
+        is VpsState.Ended -> state.box
+        else -> null
+    }
+    val kind = parts.getOrNull(1).orEmpty()
+    val target = parts.getOrNull(2).orEmpty()
+    val seed = parts.getOrNull(3)?.toLongOrNull() ?: 0L
+    val confirmation = if (entry == null || box == null) null else remember(box, entry, phone, arg) {
+        when (kind) {
+            Routes.CONFIRM_CREATE -> Confirmations.create(box, entry.host)
+            Routes.CONFIRM_FIX -> Confirmations.fix(box, target)
+            else -> Action.entries.firstOrNull { it.name == kind }?.let { action ->
+                InstanceViews.of(box, entry.index, entry.host, phone).firstOrNull { it.key == target }
+                    ?.let { Confirmations.of(box, it, action, seed, entry.host) }
+            }
+        }
+    }
+    // the list it was opened from is gone (a new check, a run, the VPS deleted), or no longer offers this: so is the question
+    if (entry == null || box == null || confirmation == null) {
+        LaunchedEffect(Unit) { close() }
+        return null
+    }
+    return Triple(entry, box, confirmation)
+}
+
+/**
+ * The question before a run (F-UpdateConfirm, F-RemoveServer, F-Uninstall): what it will change and what it will not,
+ * in the engine's own words; for a removal what goes and what stays, «Удалить и профили» over the profiles on that
+ * server, and — where clients or settings are lost — the phrase to type. Nothing is sent to the server before the
+ * answer.
+ */
+@Composable
+internal fun RunConfirm(arg: String, close: () -> Unit) {
+    val owners = LocalOwners.current
+    val context = LocalContext.current.applicationContext
+    val (entry, _, confirmation) = rememberConfirmation(arg, close) ?: return
+    val start = { request: RunRequest ->
+        startRun(context, owners, entry.index, request)
+        close()
+    }
+    if (!confirmation.danger) {
+        Sheet(onDismiss = close, title = confirmation.title, subtitle = confirmation.subtitle) {
+            WillBox(confirmation)
+            confirmation.warning?.let { NoteCard(Icons.warning, Csq.colors.warn, it, "") }
+            EndRow {
+                TextBtn(stringResource(R.string.action_cancel), close)
+                Btn(confirmation.button, { start(confirmation.request) }, kind = BtnKind.Primary, modifier = Modifier.widthIn(min = 140.dp))
+            }
+        }
+        return
+    }
+    var withProfiles by rememberSaveable { mutableStateOf(confirmation.dropByDefault) }
+    var typed by rememberSaveable { mutableStateOf("") }
+    val phrase = confirmation.phrase
+    val names = confirmation.profiles.joinToString(", ") { "«${it.name}»" }
+    val running = stringResource(R.string.profile_delete_running)
+    DialogFrame(
+        title = confirmation.title,
+        onDismiss = close,
+        actions = {
+            TextBtn(stringResource(R.string.action_cancel), close)
+            Btn(
+                confirmation.button,
+                {
+                    val drop = if (withProfiles) confirmation.profiles.map { it.index } else emptyList()
+                    // the tunnel may run on a profile that would go with the server: it is not deleted from under its run
+                    if (TunnelManager.connectionState.value.powerIsOn && TunnelManager.runTargetProfile() in drop) owners.messages.show(running)
+                    else start(confirmation.request.copy(dropProfiles = drop))
+                },
+                kind = BtnKind.Destroy, enabled = phrase == null || typed.trim().equals(phrase, ignoreCase = true),
+            )
+        },
+    ) {
+        confirmation.lead?.let { Text(it, style = Type.body, color = Csq.colors.text) }
+        confirmation.warning?.let { Text(it, style = Type.fact, color = Csq.colors.warn) }
+        Facts(
+            confirmation.facts.map { (kept, line) -> (if (kept) FactKind.Kept else FactKind.Gone) to line } + confirmation.profiles.map { profile ->
+                if (withProfiles) FactKind.Gone to stringResource(R.string.server_delete_gone_profile, profile.name)
+                else FactKind.Kept to stringResource(R.string.server_remove_kept_profile, profile.name)
+            },
+        )
+        if (confirmation.profiles.isNotEmpty()) {
+            ValueBox {
+                CheckRow(
+                    stringResource(R.string.server_delete_with_profiles), withProfiles, { withProfiles = it },
+                    Modifier.padding(horizontal = 14.dp), sub = stringResource(R.string.server_remove_with_profiles_sub, names),
+                )
+            }
+        }
+        if (phrase != null) {
+            Text(stringResource(R.string.server_confirm_type), style = Type.sub, color = Csq.colors.muted)
+            // whole, to be typed as it stands
+            Text(phrase, style = Type.mono, color = Csq.colors.text)
+            Field(stringResource(R.string.server_confirm_typed), typed, { typed = it }, mono = true)
+        }
+    }
+}
+
+/** A log in a sheet: its lines in the terminal, «Копировать» for the whole of it. */
+@Composable
+private fun LogSheet(title: String, subtitle: String?, lines: List<String>?, failure: String?, close: () -> Unit) {
+    val context = LocalContext.current.applicationContext
+    val messages = LocalOwners.current.messages
+    val copied = stringResource(R.string.server_log_copied)
+    Sheet(onDismiss = close, title = title, subtitle = subtitle, messages = messages) {
+        when {
+            failure != null -> Text(failure, style = Type.body, color = Csq.colors.danger)
+            lines == null -> Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Loader(18.dp, Csq.colors.accentText)
+                Text(stringResource(R.string.server_log_reading), style = Type.body, color = Csq.colors.muted)
+            }
+            lines.isEmpty() -> Text(stringResource(R.string.server_log_empty), style = Type.body, color = Csq.colors.muted)
+            else -> RunLog(lines)
+        }
+        EndRow {
+            if (!lines.isNullOrEmpty()) {
+                Btn(stringResource(R.string.action_copy), { if (context.copyPlain("CSQTT", lines.joinToString("\n"))) messages.show(copied) }, icon = Icons.copy)
+            }
+            Btn(stringResource(R.string.action_close), close, modifier = Modifier.widthIn(min = 140.dp))
+        }
+    }
+}
+
+/** «Журнал» of an installation (the engine's JOURNAL): its unit's last lines, read when the sheet opens. */
+@Composable
+internal fun JournalSheet(close: () -> Unit) {
+    val deploy = LocalOwners.current.deploy
+    val journal by deploy.journal.collectAsStateWithLifecycle()
+    val view = journal
+    // nothing was asked for (the process died with the sheet open): there is nothing to show
+    if (view == null) {
+        LaunchedEffect(Unit) { close() }
+        return
+    }
+    DisposableEffect(Unit) { onDispose { deploy.closeJournal() } }
+    LogSheet(stringResource(R.string.server_journal_title), view.name, view.lines, view.failure, close)
+}
+
+/** «Журнал» of a run that ended: the lines its card kept. */
+@Composable
+internal fun RunLogSheet(arg: String, close: () -> Unit) {
+    val deploy = LocalOwners.current.deploy
+    val ready by deploy.ready.collectAsStateWithLifecycle()
+    val states by deploy.states.collectAsStateWithLifecycle()
+    if (!ready) return
+    val end = (states[arg.toIntOrNull()] as? VpsState.Ended)?.end
+    if (end == null) {
+        LaunchedEffect(Unit) { close() }
+        return
+    }
+    LogSheet(stringResource(R.string.server_run_log), RunTexts.named(end.request.work, end.name), end.log, null, close)
+}
+
+/** A sheet's last row: the buttons that end it, at the right; where they do not fit side by side, one under the other. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun EndRow(content: @Composable () -> Unit) {
+    Hairline()
+    FlowRow(
+        Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+        verticalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically,
+    ) { content() }
+}

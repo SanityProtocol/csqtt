@@ -18,8 +18,9 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * The roles batch (review F1): a deploy that ends while the Туннель tab shows its empty link profile turns the profile
- * into an own-server one, and the open tab shows the server just installed, so a later save of the form keeps it.
+ * The roles batch (review F1), since P3 B4b-1 by a read-back: a server installed while the «Туннель» tab shows the
+ * new install's empty link profile turns that profile into an own-server one on it — the empty connection takes its
+ * first server — and the open tab shows the server just installed, so a later save of the form keeps it.
  */
 @RunWith(AndroidJUnit4::class)
 class DeployEndOnOpenTunnelTabTest {
@@ -50,20 +51,32 @@ class DeployEndOnOpenTunnelTabTest {
             store.clearProfile(slot)
             store.pickConnection(slot)
             store.saveCsqttLinkMode(true)
-            store.activeVpsForDeploy()!!
+            checkNotNull(store.saveVpsAccess(null, VpsAccess(name = "Сервер 44", host = host, sshPort = "22", login = "root", password = "ssh")))
         }
-        ActivityScenario.launch(MainActivity::class.java).use {
-            compose.waitUntil(10_000) { shown("Туннель") }
-            compose.onNodeWithText("Туннель").performClick()
-            compose.waitUntil(10_000) { shown("Ввести сервер вручную") }
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use {
+                compose.waitUntil(10_000) { shown("Туннель") }
+                compose.onNodeWithText("Туннель").performClick()
+                compose.waitUntil(10_000) { shown("Ввести сервер вручную") }
 
-            assertTrue(runBlocking { store.saveDeployedServer(slot, vps, host, 46000, 46002, null) })
-            compose.waitUntil(10_000) { shown(host) }
-            assertFalse(runBlocking { store.csqttLinkMode.first() })
-            assertFalse("the empty link profile's action is still shown", shown("Ввести сервер вручную"))
-            assertFalse(shown("Подключиться по ссылке csqtt://"))
-            assertEquals(host, runBlocking { store.peer.first() })
+                // the run's end: the connection read back from the new server, with no profile named for it
+                val written = runBlocking {
+                    store.saveReadBack(vps, null, ServerRecord(host, 46000, 46002, host, "pw-forty-four", "admin", "web-pass", "secret-path-0044", null), fresh = true)
+                }
+                assertEquals("the empty connection is the profile the server takes", slot to true, written?.let { it.profile to it.made })
+                compose.waitUntil(10_000) { shown(host) }
+                assertFalse(runBlocking { store.csqttLinkMode.first() })
+                assertFalse("the empty link profile's action is still shown", shown("Ввести сервер вручную"))
+                assertFalse(shown("Подключиться по ссылке csqtt://"))
+                assertEquals(host, runBlocking { store.peer.first() })
+                assertEquals("the connection is the same profile", slot, runBlocking { store.connectionProfile.first() })
+            }
+        } finally {
+            runBlocking {
+                store.deleteProfile(slot)
+                store.deleteVps(vps, withProfiles = false)
+                store.pickConnection(0)
+            }
         }
-        runBlocking { store.deleteProfile(slot) }
     }
 }

@@ -50,6 +50,12 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.csqtt.client.CheckProgress
 import com.csqtt.client.DeployOwner
+import com.csqtt.client.RunRequest
+import com.csqtt.client.Work
+import com.csqtt.deploy.plan.Action
+import com.csqtt.deploy.run.Maintenance
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import kotlin.random.Random
 import com.csqtt.client.InstanceView
 import com.csqtt.client.InstanceViews
 import com.csqtt.client.R
@@ -102,8 +108,8 @@ import java.time.format.DateTimeFormatter
 /**
  * «Сервер» (P3 B4a; the canvas's F-Server and its row): the user's VPS records, each with what a check found on it.
  * One button on a new VPS — «Проверить сервер», which changes nothing there; then the list of what is installed, each
- * with only the actions that fit it. The check itself, and what it ended in, live in [DeployOwner]: this only draws.
- * The actions that run something on a server are drawn here and wired with B4b.
+ * with only the actions that fit it. The check and the runs, and what they ended in, live in [DeployOwner]: this only
+ * draws, and asks (ServerRun.kt has a run's question, its card and its result).
  */
 @Composable
 internal fun ServerTab() {
@@ -136,6 +142,12 @@ internal fun ServerTab() {
                 current == null -> EmptyCard { deploy.showForm(DeployOwner.NEW_VPS) }
                 else -> {
                     val state = states[current.index] ?: VpsState.Unchecked
+                    // the VPS whose list is looked at: its questions need no notification meanwhile
+                    val seen = current.index.takeIf { form == null }
+                    LifecycleResumeEffect(seen) {
+                        deploy.onScreen.value = seen
+                        onPauseOrDispose { if (deploy.onScreen.value == seen) deploy.onScreen.value = null }
+                    }
                     VpsHead(current, state)
                     when {
                         form == current.index.toString() -> AccessForm(current, canLeave = state !is VpsState.Unchecked)
@@ -169,6 +181,12 @@ private fun VpsBody(entry: VpsEntry, state: VpsState, profiles: List<ServerProfi
             stringResource(R.string.server_key_refused_text),
         ) { Btn(stringResource(R.string.server_check_again), { deploy.check(entry.index) }, kind = BtnKind.Primary, small = true) }
         is VpsState.Checked -> Found(entry, state.box, profiles)
+        is VpsState.Running -> RunCard(entry.index, state.run)
+        // a run's result stays until it is put away, over the list as the server is now
+        is VpsState.Ended -> {
+            ResultCard(entry, state)
+            state.box?.let { Found(entry, it, profiles) }
+        }
     }
 }
 
@@ -223,7 +241,8 @@ private fun VpsHead(entry: VpsEntry, state: VpsState) {
                 contentAlignment = Alignment.Center,
             ) { Icon(Icons.more, contentDescription = stringResource(R.string.server_vps_actions), modifier = Modifier.size(22.dp), tint = colors.text) }
             Menu(menu, { menu = false }) {
-                val checking = state is VpsState.Checking
+                // a check while a run goes on here would take the run's place on the screen: it waits for the run's end
+                val checking = state is VpsState.Checking || state is VpsState.Running
                 MenuRow(Icons.refresh, stringResource(R.string.server_menu_recheck), null, enabled = !checking) {
                     menu = false
                     deploy.showForm(null)
@@ -474,7 +493,7 @@ private fun CheckCard(index: Int, progress: CheckProgress, sinceMs: Long?, tookM
 /** A card that tells of one thing and offers what to do about it: a title, its text, its buttons at the right. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun NoteCard(icon: ImageVector, tint: Color, title: String, text: String, actions: (@Composable () -> Unit)? = null) {
+internal fun NoteCard(icon: ImageVector, tint: Color, title: String, text: String, actions: (@Composable () -> Unit)? = null) {
     val colors = Csq.colors
     Column(
         Modifier.fillMaxWidth().clip(Shape.card).background(colors.surface).border(1.dp, tint, Shape.card).padding(horizontal = 16.dp, vertical = 14.dp),
@@ -484,7 +503,7 @@ private fun NoteCard(icon: ImageVector, tint: Color, title: String, text: String
             Icon(icon, contentDescription = null, modifier = Modifier.size(22.dp), tint = tint)
             Column(Modifier.weight(1f)) {
                 Text(title, style = Type.bodyStrong, color = colors.text)
-                Text(text, style = Type.sub, color = colors.text)
+                if (text.isNotEmpty()) Text(text, style = Type.sub, color = colors.text)
             }
         }
         if (actions != null) {
@@ -501,8 +520,8 @@ private fun NoteCard(icon: ImageVector, tint: Color, title: String, text: String
 @Composable
 private fun Found(entry: VpsEntry, box: ServerBox, profiles: List<ServerProfile>) {
     val nav = LocalNav.current
-    val messages = LocalOwners.current.messages
-    val later = stringResource(R.string.server_action_later)
+    val owners = LocalOwners.current
+    val context = LocalContext.current.applicationContext
     val views = remember(box, entry, profiles) { InstanceViews.of(box, entry.index, entry.host, profiles) }
     // what also stops an update is the stop to name: the card's second sentence is about it
     (box.coreStops.firstOrNull() ?: box.stops.firstOrNull())?.let { stop ->
@@ -516,16 +535,44 @@ private fun Found(entry: VpsEntry, box: ServerBox, profiles: List<ServerProfile>
         val (title, text) = ServerTexts.issue(issue)
         NoteCard(
             Icons.warning, Csq.colors.warn, title, text,
-            if (issue.repairable) ({ Btn(stringResource(R.string.server_issue_fix), { messages.show(later) }, small = true) }) else null,
+            if (issue.repairable) ({ Btn(stringResource(R.string.server_issue_fix), { nav.open(Routes.runConfirm(entry.index, Routes.CONFIRM_FIX, issue.code)) }, small = true) }) else null,
         )
     }
-    for (view in views) Instance(view, onAction = { messages.show(later) }, onDetails = { nav.open(Routes.instanceDetails(entry.index, view.key)) })
+    for (view in views) {
+        Instance(
+            view,
+            onAction = { shown ->
+                when (shown.action) {
+                    // what changes nothing on the server asks nothing first: the journal is read, the connection is read back
+                    Action.JOURNAL -> runCatching { Maintenance.idOf(view.entry.installation) }.getOrNull()?.let { id ->
+                        owners.deploy.readJournal(entry.index, view.name, id)
+                        nav.open(Routes.journal())
+                    }
+                    Action.CONNECT -> startRun(context, owners, entry.index, RunRequest(Work.Connect, view.key, profile = view.recordProfile?.index))
+                    // the draw of a move's new instance rides in the route: the question names it, and the run makes that one
+                    else -> nav.open(Routes.runConfirm(entry.index, shown.action.name, view.key, Random.nextLong()))
+                }
+            },
+            onDetails = { nav.open(Routes.instanceDetails(entry.index, view.key)) },
+        )
+    }
     if (box.canCreate) {
-        Btn(stringResource(R.string.server_create), { messages.show(later) }, Modifier.fillMaxWidth(), kind = BtnKind.Tonal, icon = Icons.plus)
+        Btn(
+            stringResource(R.string.server_create), { nav.open(Routes.runConfirm(entry.index, Routes.CONFIRM_CREATE)) }, Modifier.fillMaxWidth(),
+            kind = BtnKind.Tonal, icon = Icons.plus,
+        )
         Text(
             stringResource(R.string.server_create_note), style = Type.sub, color = Csq.colors.muted, textAlign = TextAlign.Center,
             modifier = Modifier.fillMaxWidth(),
         )
+    } else if (box.stops.isEmpty()) {
+        // why no new server can be put here, in the engine's own words (a seventh of ours, no free subnet)
+        box.noDraft?.let { reason ->
+            Text(
+                stringResource(R.string.server_no_create, reason), style = Type.sub, color = Csq.colors.muted, textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
     }
 }
 

@@ -251,6 +251,8 @@ internal class ServerBox private constructor(
      * refuses to propose one.
      */
     val draft: Proposal?,
+    /** Why the engine proposes no new server here, in its own words (a seventh instance of ours, no free subnet); null where it does. */
+    val noDraft: String? = null,
 ) {
     /** What stops a new install on this VPS. */
     val stops: List<Verdict> = PreflightRules.stops(verdicts)
@@ -286,9 +288,17 @@ internal class ServerBox private constructor(
             val preflight = Preflight.from(lines)
             val inventory = Inventory.from(lines)
             val classification = Classifier.classify(inventory)
+            // with no proposal kept, the engine is asked whether it would make one: its refusal is what the list says
+            // where «Создать новый» would stand (a refusal comes of the box's facts, never of the draw)
+            val noDraft = if (draft != null) null else try {
+                Proposer.propose(classification, inventory)
+                null
+            } catch (refused: ProposalRefused) {
+                refused.reason
+            }
             return ServerBox(
                 report, preflight, PreflightRules.verdicts(preflight, nowEpochSeconds), inventory, classification,
-                Manager.entries(classification, carried, inventory), Manager.boxIssues(classification), carried, draft,
+                Manager.entries(classification, carried, inventory), Manager.boxIssues(classification), carried, draft, noDraft,
             )
         }
 
@@ -411,7 +421,15 @@ internal class InstanceView(
      */
     val panelHolder: ServerProfile?,
     val entry: Entry,
-)
+    /** The profile the check proved out of date against this server («профиль устарел»), if one. */
+    val stale: ServerProfile? = null,
+) {
+    /**
+     * The profile a read-back of this server is written into (D2): the one proved out of date, else the first that
+     * connects to it, else the one that holds its panel's sign-in; null: a new profile is added.
+     */
+    val recordProfile: ServerProfile? get() = stale ?: profiles.firstOrNull() ?: panelHolder
+}
 
 internal object InstanceViews {
     /** The cards of [box] on VPS [vps] at [vpsHost], with the phone's [profiles] put on the servers they connect to. */
@@ -498,6 +516,7 @@ internal object InstanceViews {
             profiles = profiles,
             panelHolder = panelHolder,
             entry = entry,
+            stale = stale,
         )
     }
 
@@ -617,6 +636,7 @@ internal fun serverQuestionTitle(name: String, host: String): String =
     if (name.isBlank()) "Проверка $host готова" else "Проверка «${name.trim()}» готова"
 
 internal fun serverQuestionText(box: ServerBox): String = when {
+    box.entries.isEmpty() && !box.canCreate -> "Серверов CSQTT на нём нет."
     box.entries.isEmpty() -> "Серверов CSQTT на нём нет. Можно создать новый."
     box.servers == box.entries.size ->
         "${ServerTexts.plural(box.servers, "Нашёлся", "Нашлось", "Нашлось")} ${box.servers} " +
@@ -629,11 +649,18 @@ internal fun serverQuestionText(box: ServerBox): String = when {
 
 /**
  * The VPS «Сервер» shows (the session's choice is never stored): the one the picker chose while it is still there;
- * else one with a question; else the connection's own; else the first record.
+ * else one with a run under way; else one with a question; else the connection's own; else the first record.
  */
 internal fun serverTabVps(entries: List<VpsEntry>, states: Map<Int, VpsState>, picked: Int?, connectionVps: Int?): VpsEntry? =
     entries.firstOrNull { it.index == picked }
-        ?: entries.firstOrNull { states[it.index] is VpsState.Checked || states[it.index] is VpsState.KeyChanged }
+        ?: entries.firstOrNull { states[it.index] is VpsState.Running }
+        ?: entries.firstOrNull { entry ->
+            when (val state = states[entry.index]) {
+                is VpsState.Checked -> state.asked
+                is VpsState.KeyChanged, is VpsState.Ended -> true
+                else -> false
+            }
+        }
         ?: entries.firstOrNull { it.index == connectionVps }
         ?: entries.firstOrNull()
 
@@ -646,6 +673,10 @@ internal fun vpsLine(entry: VpsEntry, state: VpsState, time: (Long) -> String): 
         is VpsState.KeyChanged -> "SSH-ключ изменился"
         VpsState.KeyRefused -> "проверка остановлена"
         is VpsState.Checked -> "${state.box.countText()} · проверено ${time(state.atSeconds * 1000)}"
+        is VpsState.Running -> RunTexts.running(state.run.request.work).replaceFirstChar { it.lowercase() }
+        // under a result the list is as the server was inspected right after; with no list, the result says what is known
+        is VpsState.Ended -> state.box?.let { "${it.countText()} · проверено ${time(state.atSeconds * 1000)}" }
+            ?: RunTexts.title(state.end).replaceFirstChar { it.lowercase() }
     }
     // a VPS without a name of its own is called by its address: the line does not say the address twice
     return listOfNotNull("VPS", entry.host.takeIf { entry.name.isNotBlank() }, known).joinToString(" · ")

@@ -74,29 +74,27 @@ class ProfileModeFollowsContentTest {
     }
 
     @Test
-    fun `a deploy's end turns an empty link profile into one on the server just installed, a link stays`() {
+    fun `a read-back turns an empty link profile that waits for this server into one on it, a link stays`() {
         val prefs = load(
-            """{"strings": {"peer_1": "192.0.2.1", "csqtt_link_2": "${Store253Snapshots.participantLink}",
+            """{"strings": {"csqtt_link_2": "${Store253Snapshots.participantLink}",
                             "deploy_ip_1": "203.0.113.9", "deploy_ip_2": "203.0.113.9"},
-                "ints": {"vps_ref_1": 1, "vps_ref_2": 2},
-                "booleans": {"csqtt_link_mode_1": true, "csqtt_link_mode_2": true}}""",
+                "ints": {"vps_ref_1": 1, "vps_ref_2": 2, "active_profile": 5, "connection_profile": 5},
+                "booleans": {"csqtt_link_mode_1": true, "csqtt_link_mode_2": true, "profile_added_5": true}}""",
         )
-        assertTrue(SettingsStore.applyDeployedServer(prefs, 1, 1, "203.0.113.9", 46000, 46002, "new-pass"))
+        prefs[stringPreferencesKey("peer_5")] = "198.51.100.5"
+        val record = ServerRecord("203.0.113.9", 46000, 46002, "203.0.113.9", "new-pass", "admin", "web-pass", "path", null)
+        // profile 1: a link profile that holds no link, linked to the record — the slot that waited for this server
+        val first = SettingsStore.recordFromReadBack(prefs, 1, 1, record, fresh = true, { it }, { it })!!
+        assertEquals(1 to false, first.profile to first.made)
         assertFalse(mode(prefs, 1))
-        assertEquals("the hidden older address is replaced", "203.0.113.9", prefs[stringPreferencesKey("peer_1")])
+        assertEquals("203.0.113.9", prefs[stringPreferencesKey("peer_1")])
         assertEquals("new-pass", prefs[stringPreferencesKey("connection_password_local_1")])
 
-        assertTrue(SettingsStore.applyDeployedServer(prefs, 2, 2, "203.0.113.9", 46000, 46002, "new-pass"))
+        // profile 2 holds a participant's link: it is nobody's server profile, and the server gets a profile of its own
+        val second = SettingsStore.recordFromReadBack(prefs, 2, 2, record, fresh = true, { it }, { it })!!
+        assertTrue(second.made && second.profile != 2)
         assertTrue(mode(prefs, 2))
         assertEquals(Store253Snapshots.participantLink, prefs[stringPreferencesKey("csqtt_link_2")])
-
-        // an own-server profile keeps the address it dials (a domain, say) as before
-        val own = load(
-            """{"strings": {"peer_3": "vpn.example.invalid", "deploy_ip_3": "203.0.113.9"}, "ints": {"vps_ref_3": 3}}""",
-        )
-        assertTrue(SettingsStore.applyDeployedServer(own, 3, 3, "203.0.113.9", 46000, 46002, null))
-        assertEquals("vpn.example.invalid", own[stringPreferencesKey("peer_3")])
-        assertFalse(mode(own, 3))
     }
 
     @Test

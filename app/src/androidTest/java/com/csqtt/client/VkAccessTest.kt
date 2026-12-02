@@ -71,6 +71,7 @@ class VkAccessTest {
     private val link by lazy { SettingsStore(context, ProfileScope.Fixed(LINK)) }
     private var answeredBefore = false
     private var accountsBefore = emptyList<Removed>()
+    private var vps = -1
 
     private fun linkOf(hashes: List<String> = listOf(OWNER), token: String = "") = formatCsqttLink("home.example.net", 56000, "pw", hashes, token)
     private fun token(tail: Char) = "vk1.a." + tail.toString().repeat(40)
@@ -94,6 +95,7 @@ class VkAccessTest {
         store.pickConnection(0)
         store.deleteProfile(OWN)
         store.deleteProfile(LINK)
+        if (vps >= 0) store.deleteVps(vps, withProfiles = false)
         store.vkAccounts.first().forEach { store.removeVkAccount(it.key) }
         // the last one taken comes back first: each comes back onto what its own deletion left
         accountsBefore.asReversed().forEach { store.restoreRemoved(it) }
@@ -503,8 +505,7 @@ class VkAccessTest {
     fun anOwnServersPoolThatHoldsCallsConnectsThroughTheApiWithNoAccountAndTheCardSaysSo() {
         // the review's F1 of p3-list-pick (the operator, 2026-12-01: «Pool counts + line»; the canvas, F-TunnelPoolNoAccount)
         val holder = runBlocking {
-            store.saveDeploy("203.0.113.25")
-            store.saveDeploySecrets(mainPass = "pw-twenty-five", sshLogin = "root", sshPass = "ssh", webLogin = "admin", webPass = "web-pass")
+            vps = ShellTestKit.aServerFor(store, OWN, "203.0.113.25", mainPassword = "pw-twenty-five")
             own.saveVkAccess(VkAccess.Api)
             own.activePoolPanel(OWN)!!.profile.also { store.saveVkPool(it, listOf("p".repeat(20), "q".repeat(20))) }
         }
@@ -559,41 +560,33 @@ class VkAccessTest {
     }
 
     /**
-     * Card p3-server-data: what the classic form and a settings file write of a server — its address, its panel's
-     * sign-in and secret path — is the profile's own: the pool's panel is read from it, and a file brings it back.
+     * Card p3-server-data, and since P3 B4b-1 from a read-back: what a read-back and a settings file write of a
+     * server — its address, its panel's sign-in and secret path — is the profile's own: the pool's panel is read from
+     * it, a file brings it back, and it stays the profile's when the phone forgets the VPS.
      */
     @Test
-    fun theFormsAddressAndSecretsAndASettingsFilesAreTheProfilesPanel() = runBlocking {
+    fun aReadBacksAndASettingsFilesServerAreTheProfilesPanel() = runBlocking {
         assertNull("no server on the profile yet", own.activePoolPanel(OWN))
-        // opening classic's form on a profile with no record writes nothing: no path is made for it (the review's F1)
-        store.ensureDeploySecretPathUuid()
-        assertEquals("", store.deploySettingsSnapshot.first().secretPathUuid)
-        store.saveDeploy("203.0.113.25")
-        store.saveDeploySecrets(mainPass = "pw-twenty-five", sshLogin = "root", sshPass = "ssh", webLogin = "admin", webPass = "web-pass")
+        vps = ShellTestKit.aServerFor(store, OWN, "203.0.113.25", mainPassword = "pw-twenty-five")
         val panel = own.activePoolPanel(OWN)!!
-        assertEquals(listOf<Any>(OWN, "203.0.113.25", "web-pass"), listOf(panel.profile, panel.host, panel.webPassword))
-        assertEquals("the path the profile was given with its record", 36, panel.secretPath.length)
-        val form = store.deploySettingsSnapshot.first()
-        assertEquals(listOf("203.0.113.25", "admin", "web-pass", "pw-twenty-five", panel.secretPath), listOf(form.ip, form.webLogin, form.webPassword, form.mainPassword, form.secretPathUuid))
-        // «перегенерировать»
-        store.regenerateDeploySecretPathUuid()
-        val again = own.activePoolPanel(OWN)!!.secretPath
-        assertTrue(again != panel.secretPath && again.length == 36)
+        assertEquals(listOf<Any>(OWN, "203.0.113.25", "web-pass", "secret-path-0000"), listOf(panel.profile, panel.host, panel.webPassword, panel.secretPath))
+        assertEquals("the address it dialled before the read-back is its own", "203.0.113.25", own.peer.first())
 
         // a settings file names the path, and takes another server's address and path into the profile
         val file = JSONObject(store.exportConfigJson(false, true, false, false))
-        assertEquals(again, file.getJSONObject("deploy").getString("secret_path_uuid"))
+        assertEquals("secret-path-0000", file.getJSONObject("deploy").getString("secret_path_uuid"))
         file.getJSONObject("deploy").put("deploy_ip", "203.0.113.99").put("secret_path_uuid", "other-path")
         assertTrue(store.importConfigJson(file.toString(), false, true, false, false))
         val imported = own.activePoolPanel(OWN)!!
         assertEquals("203.0.113.99" to "other-path", imported.host to imported.secretPath)
-        assertEquals("203.0.113.99", store.deploySettingsSnapshot.first().ip)
+        assertEquals("203.0.113.99", store.vpsAccess(vps)!!.host)
 
-        // the address taken out of the form: no panel, and nothing of a pool is written for it
-        store.saveDeploy("")
-        assertNull(own.activePoolPanel(OWN))
+        // the VPS forgotten: the panel and its pool stay the profile's
+        store.deleteVps(vps, withProfiles = false)
+        vps = -1
+        assertEquals("203.0.113.99", own.activePoolPanel(OWN)!!.host)
         store.saveVkPool(OWN, listOf("p".repeat(20)))
-        assertTrue(store.vkPool(OWN).isEmpty())
+        assertEquals(1, store.vkPool(OWN).size)
     }
 
     @Test

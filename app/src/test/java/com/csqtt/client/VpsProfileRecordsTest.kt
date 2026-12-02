@@ -172,8 +172,7 @@ class VpsProfileRecordsTest {
         assertTrue(SettingsStore.vpsEntries(prefs).isEmpty())
     }
 
-    // vpsForWrite, putDeployDraftPorts: classic's deploy form, whose screen went with P3 B4a; its store writers stay
-    // until B4b's read-back takes the place of what the device tests set up with them
+    // vpsForWrite: where a settings file's server goes (classic's deploy form wrote through it too, until P3 B4b-1)
     @Test
     fun `the first deploy write creates a record, the profile's own index, else the first free one, leftovers cleared`() {
         val prefs = load("""{"strings": {"peer_3": "198.51.100.3", "deploy_secret_path_uuid_3": "old"}, "ints": {}}""")
@@ -204,39 +203,21 @@ class VpsProfileRecordsTest {
     }
 
     @Test
-    fun `drafts never move the port the tunnel dials, a deploy that succeeds does`() {
-        val prefs = twoProfilesOneVps()
-        SettingsStore.putDeployDraftPorts(prefs, 2, 46200, 46202, "2222")
-        assertEquals(46100, prefs[intKey("server_peer_port", 2)])
-        assertEquals(46102, prefs[intKey("server_web_port", 2)])
-        assertEquals(46200, prefs[intKey("deploy_peer_port", 2)])
-
-        assertTrue(SettingsStore.applyDeployedServer(prefs, 2, 2, "203.0.113.9", 46200, 46202, "new-pass"))
-        assertEquals(46200, prefs[intKey("server_peer_port", 2)])
-        assertEquals(46202, prefs[intKey("server_web_port", 2)])
-        assertEquals("203.0.113.2", prefs[key("peer", 2)])
-        assertEquals("new-pass", prefs[key("connection_password_local", 2)])
-        assertNull(prefs[intKey("deploy_peer_port", 2)])
-        assertNull(prefs[intKey("deploy_web_port", 2)])
-        assertEquals(true, prefs[booleanPreferencesKey("manual_ports_enabled_2")])
-
-        // a password the tunnel cannot carry is not synced
-        SettingsStore.applyDeployedServer(prefs, 2, 2, "", 46200, 46202, "bad|pass")
-        assertEquals("new-pass", prefs[key("connection_password_local", 2)])
-    }
-
-    @Test
-    fun `a deploy's end writes nothing into a profile deleted or relinked meanwhile`() {
-        val deleted = twoProfilesOneVps()
-        SettingsStore.deleteProfileKeys(deleted, 2)
-        val before = asMap(deleted)
-        assertFalse(SettingsStore.applyDeployedServer(deleted, 2, 2, "203.0.113.2", 46000, 46002, "pw"))
-        assertEquals(before, asMap(deleted))
-
-        val relinked = twoProfilesOneVps()
-        relinked[intKey("vps_ref", 2)] = 7
-        val relinkedBefore = asMap(relinked)
-        assertFalse(SettingsStore.applyDeployedServer(relinked, 2, 2, "203.0.113.2", 46000, 46002, "pw"))
-        assertEquals(relinkedBefore, asMap(relinked))
+    fun `a record with no address goes with the last profile that linked it, one with an address stays`() {
+        // an older build's half-filled form: a login and a password, no address — in no list of «Сервер»
+        val prefs = load(
+            """{"strings": {"peer_2": "203.0.113.2", "peer_6": "203.0.113.2", "deploy_login_4": "root", "deploy_password_encrypted_4": "c",
+                            "peer_7": "203.0.113.7", "deploy_ip_8": "203.0.113.8", "deploy_login_8": "root"},
+                "ints": {"vps_ref_2": 4, "vps_ref_6": 4, "vps_ref_7": 8, "active_profile": 2}}""",
+        )
+        SettingsStore.deleteProfileKeys(prefs, 2)
+        assertEquals("another profile still links it", "c", prefs[key("deploy_password_encrypted", 4)])
+        SettingsStore.deleteProfileKeys(prefs, 6)
+        assertNull(prefs[key("deploy_password_encrypted", 4)])
+        assertNull(prefs[key("deploy_login", 4)])
+        assertTrue("the slot is free for a VPS again", SettingsStore.freeVpsIndex(prefs) != null && !SettingsStore.vpsRecordExists(prefs, 4))
+        // a record that «Сервер» lists is deleted there, never with a profile (M-41)
+        SettingsStore.deleteProfileKeys(prefs, 7)
+        assertEquals("203.0.113.8", prefs[key("deploy_ip", 8)])
     }
 }

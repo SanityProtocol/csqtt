@@ -18,6 +18,9 @@ import com.csqtt.client.ui.profiles.SubEditSheet
 import com.csqtt.client.ui.profiles.SubImportSheet
 import com.csqtt.client.ui.server.HostKeyDialog
 import com.csqtt.client.ui.server.InstanceDetailsSheet
+import com.csqtt.client.ui.server.JournalSheet
+import com.csqtt.client.ui.server.RunConfirm
+import com.csqtt.client.ui.server.RunLogSheet
 import com.csqtt.client.ui.server.SshKeysSheet
 import com.csqtt.client.ui.server.VpsDeleteDialog
 import com.csqtt.client.ui.server.VpsListSheet
@@ -69,6 +72,13 @@ internal object Routes {
     const val SSH_KEYS = "ssh-keys"
     const val HOST_KEY = "host-key"
     const val INSTANCE_DETAILS = "instance-details"
+    const val RUN_CONFIRM = "run-confirm"
+    const val RUN_LOG = "run-log"
+    const val JOURNAL = "journal"
+
+    /** A run's question that is no offer of an installation's: «Создать новый», and «Исправить» a problem of the box. */
+    const val CONFIRM_CREATE = "create"
+    const val CONFIRM_FIX = "fix"
 
     /** A csqtt:// link waiting for the user's answer (M-70, M-71), by the id [PendingLink] keeps it under. */
     fun linkImport(id: String) = Dest(LINK_IMPORT, Layer.Dialog, id)
@@ -131,6 +141,20 @@ internal object Routes {
     /** «Подробнее» of the installation [key] names in the list of VPS [vps]. */
     fun instanceDetails(vps: Int, key: String) = Dest(INSTANCE_DETAILS, Layer.Sheet, "$vps|$key")
 
+    /**
+     * The question before a run on VPS [vps] (B4b-1): [kind] is the engine's action by its name, or [CONFIRM_CREATE],
+     * or [CONFIRM_FIX]; [target] the installation's key in the list (the problem's code for a fix); [seed] the draw of
+     * the instance a move becomes. A removal's question is a dialog, the rest a sheet.
+     */
+    fun runConfirm(vps: Int, kind: String, target: String = "", seed: Long = 0) =
+        Dest(RUN_CONFIRM, if (kind.startsWith("REMOVE")) Layer.Dialog else Layer.Sheet, "$vps|$kind|$target|$seed")
+
+    /** «Журнал» of the run that ended on VPS [vps]: the lines its card kept. */
+    fun runLog(vps: Int) = Dest(RUN_LOG, Layer.Sheet, vps.toString())
+
+    /** «Журнал» of an installation: what DeployOwner is reading for it. */
+    fun journal() = Dest(JOURNAL, Layer.Sheet)
+
     /** What stands for a subscription's URL where the URL itself must not be written. */
     fun subscriptionKey(url: String): String = url.trim().hashCode().toString()
 
@@ -159,6 +183,9 @@ internal object Routes {
         SSH_KEYS to { dest, close -> SshKeysSheet(dest.arg, close) },
         HOST_KEY to { dest, close -> HostKeyDialog(dest.arg, close) },
         INSTANCE_DETAILS to { dest, close -> InstanceDetailsSheet(dest.arg, close) },
+        RUN_CONFIRM to { dest, close -> RunConfirm(dest.arg, close) },
+        RUN_LOG to { dest, close -> RunLogSheet(dest.arg, close) },
+        JOURNAL to { _, close -> JournalSheet(close) },
     )
 
     /** Set by instrumented tests only: routes of their own beside the app's. */

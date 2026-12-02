@@ -383,6 +383,8 @@ private fun tabBadges(): Map<Tab, TabBadge> {
     when {
         servers.values.any { it is VpsState.Failed } ->
             badges[Tab.Server] = TabBadge(QUESTION_MARK, warn = true, description = stringResource(R.string.server_badge_failed))
+        servers.values.any { it is VpsState.Running } ->
+            badges[Tab.Server] = TabBadge(RUNNING_MARK, warn = false, description = stringResource(R.string.server_badge_running))
         servers.values.any { it is VpsState.Checking } ->
             badges[Tab.Server] = TabBadge(RUNNING_MARK, warn = false, description = stringResource(R.string.server_badge_checking))
     }

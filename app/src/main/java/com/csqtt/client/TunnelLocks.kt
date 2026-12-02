@@ -31,7 +31,7 @@ internal class TunnelLockPolicy(
 
     /**
      * [nowMs] counts the phone's sleep (elapsedRealtime). [run]: a tunnel run is on and not paused on Wi-Fi. [work]: a
-     * start or a repair is under way ([ConnectionState.isWork]). [deploying]: a deploy or a server check runs.
+     * start or a repair is under way ([ConnectionState.isWork]). [deploying]: a server's check or a run on it goes on.
      */
     fun decide(
         nowMs: Long,
@@ -71,7 +71,7 @@ internal class TunnelLockPolicy(
 /** The night's record of the CPU lock behind a dark screen: whether it is [held] after a change, and what for. */
 internal fun sleepLockLine(held: Boolean, deploying: Boolean): String = when {
     !held -> "[СОН] Туннель в покое: телефон может спать"
-    deploying -> "[СОН] Телефон не засыпает: идёт проверка сервера"
+    deploying -> "[СОН] Телефон не засыпает: идёт проверка сервера или работа на нём"
     // held, and no check of a server: a start or a repair (TunnelLockPolicy holds the CPU for nothing else)
     else -> "[СОН] Телефон не засыпает: идёт подключение"
 }

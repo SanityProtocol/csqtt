@@ -1,0 +1,275 @@
+package com.csqtt.client
+
+import com.csqtt.deploy.bundle.Bundle
+import com.csqtt.deploy.plan.Action
+import com.csqtt.deploy.plan.Proposal
+import com.csqtt.deploy.run.Core
+import com.csqtt.deploy.run.CreateRun
+import com.csqtt.deploy.run.Credentials
+import com.csqtt.deploy.run.RunInfo
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * «Сервер»'s runs, the pure part (P3 B4b-1): the run a request becomes on a box as it is now — deploy-cli's own drive
+ * path, with its refusals —, the words of a run's card and result, what is kept of a run beside the engine's state,
+ * the questions before a run, and when the attention notification stands.
+ */
+class DeployRunsTest {
+    private val host = "203.0.113.5"
+    private val core = Core(ByteArray(16) { it.toByte() }, "2.6.0")
+    private val cores: (String) -> Core? = { arch -> core.takeIf { arch == "amd64" } }
+    private val credentials = { Credentials("MainPass16chars00", "admin", "WebPass20characters0", "abcdef123456") }
+
+    private fun plan(request: RunRequest, box: ServerBox, cut: CutRun? = null) = DeployPlans.of(request, box, host, cores, cut, credentials)
+
+    private fun refused(request: RunRequest, box: ServerBox, cut: CutRun? = null): String = try {
+        plan(request, box, cut)
+        throw AssertionError("a plan was made")
+    } catch (refusal: PlanRefused) {
+        refusal.reason
+    }
+
+    private val oursOld = Reports.box(Reports.report(more = Reports.ours("0a1b2c", 1, version = "2.5.9")))
+    private val oursNow = Reports.box(Reports.report(more = Reports.ours("0a1b2c", 1)))
+    private val ours = "sanity-csqtt-0a1b2c.service"
+    private val stock = Reports.box(Reports.fixture("v253main-systemd-noble"))
+    private val stockName get() = stock.entries.single().installation.name
+
+    @Test
+    fun `a create is the engine's own - the proposal the list showed, the server's address for both, a certificate after it`() {
+        val box = Reports.box(Reports.report())
+        val draft = box.draft!!
+        val planned = plan(RunRequest(Work.Create), box)
+        val run = planned.plan!!
+        assertEquals("create", run.action)
+        assertEquals(draft.id to "${draft.udpPort}", run.values["id"] to run.values["udp"])
+        val own = CreateRun.publicAddress(box.preflight, host)
+        assertEquals(own to own, run.values["public_ip"] to run.values["panel_host"])
+        assertEquals("the passwords go apart from the plan, which is readable", "MainPass16chars00", run.secrets["main_password"])
+        assertFalse(run.values.values.any { "MainPass" in it || "WebPass" in it })
+        assertEquals(listOf<Any?>(draft.id, true, true, draft.instance, "2.6.0"), listOf(planned.readBack, planned.certificate, planned.fresh, planned.name, planned.version))
+    }
+
+    @Test
+    fun `a create is refused before anything is sent - a stop, a port taken since the check, no core for the box`() {
+        assertTrue(refused(RunRequest(Work.Create), Reports.box(Reports.debian10())).contains("не поддерживается"))
+        // the list showed a proposal on a port that a server holds by now: held to the box as it is, never run blind
+        val taken = Reports.report(more = Reports.ours("0a1b2c", 1))
+        val stale = ServerBox.from(taken, Reports.CARRIED, Reports.NOW, Proposal("aaaaaa", "sqc5", "10.77.5.0/24", 41111, 41300, 3))!!
+        val reason = refused(RunRequest(Work.Create), stale)
+        assertTrue(reason, reason.startsWith("Сервер изменился с последней проверки: порт UDP"))
+        // a build that carries no core for the box (a bench build carries none at all)
+        val none = try {
+            DeployPlans.of(RunRequest(Work.Create), Reports.box(Reports.report()), host, { null })
+            ""
+        } catch (refusal: PlanRefused) {
+            refusal.reason
+        }
+        assertEquals("В этой сборке приложения нет сервера для архитектуры x86_64", none)
+    }
+
+    @Test
+    fun `each offer of an instance of ours becomes its own run, and says what follows it`() {
+        val update = plan(RunRequest(Work.Update, ours), oursOld)
+        assertEquals(listOf<Any?>("update", "0a1b2c", ours), update.plan!!.let { listOf(it.action, it.values["id"], it.values["expect_unit"]) })
+        assertEquals(listOf<Any?>("0a1b2c", false, true), listOf(update.readBack, update.certificate, update.fresh))
+
+        val connect = plan(RunRequest(Work.Connect, ours), oursNow)
+        assertNull("«Подключиться» runs nothing on the server", connect.plan)
+        assertEquals("0a1b2c" to false, connect.readBack to connect.fresh)
+
+        val restart = plan(RunRequest(Work.Restart, ours), oursNow)
+        assertEquals("restart" to "0a1b2c", restart.plan!!.action to restart.readBack)
+        assertFalse(restart.fresh || restart.certificate)
+
+        val remove = plan(RunRequest(Work.Remove, ours), oursNow)
+        assertEquals(listOf<Any?>("remove", "0", null), remove.plan!!.let { listOf(it.action, it.values["purge"], remove.readBack) })
+        assertEquals("1", plan(RunRequest(Work.RemoveWithStore, ours), oursNow).plan!!.values["purge"])
+    }
+
+    @Test
+    fun `an offer the box no longer makes is refused, and so is an installation that is gone`() {
+        // the list offered «Обновить»; the server was updated from another phone meanwhile
+        val reason = refused(RunRequest(Work.Update, ours), oursNow)
+        assertTrue(reason, reason.contains("для $ours это действие больше не предлагается"))
+        assertTrue(refused(RunRequest(Work.Restart, "sanity-csqtt-ffffff.service"), oursNow).contains("на нём больше нет"))
+    }
+
+    @Test
+    fun `a stock server's update is its move into our layout, as the instance the question named`() {
+        val view = InstanceViews.of(stock, 3, host, emptyList()).single()
+        val asked = Confirmations.of(stock, view, Action.UPDATE, seed = 77, vpsHost = host)!!
+        val planned = plan(asked.request, stock)
+        val run = planned.plan!!
+        assertEquals("create", run.action)
+        assertEquals("main", run.values["move_role"])
+        // the draw rides in the request: the question's «переедет … как sqc-<id>» is the instance the run makes
+        assertTrue(asked.will.first(), asked.will.first().contains("как sqc-${run.values["id"]}"))
+        assertEquals(listOf<Any?>(run.values["id"], true, true), listOf(planned.readBack, planned.certificate, planned.fresh))
+        assertEquals("2.5.3 → 2.6.0", asked.subtitle)
+        // its removal is the engine's own listing, typed
+        val removal = plan(RunRequest(Work.Remove, stockName), stock)
+        assertEquals("remove-foreign" to "0", removal.plan!!.let { it.action to it.values["purge"] })
+    }
+
+    @Test
+    fun `a box problem's repair and a cut-off create's continuation are runs too`() {
+        val broken = Reports.box(Reports.fixture("v253main-systemd-noble+B14"))
+        val code = broken.issues.first { it.repairable }.code
+        assertEquals("repair-box", plan(RunRequest(Work.FixBox, code), broken).plan!!.action)
+        assertNotNull(Confirmations.fix(broken, code))
+        assertTrue(refused(RunRequest(Work.FixBox, code), Reports.box(Reports.report())).contains("этой проблемы на нём больше нет"))
+
+        val box = Reports.box(Reports.report())
+        val kept = "action=create\nid=abc123\niface=sqc0\nsubnet=10.77.0.0/24\nudp=41000\nweb=41002\nslot=2\nweb_bind=\npublic_ip=vpn.example.net\npanel_host=panel.example.net\n"
+        val cut = CutRun(RunInfo("20261202190000-0a0a", active = false, result = "", action = "create"), kept)
+        val resumed = plan(RunRequest(Work.Resume, resumeOf = "20261202190000-0a0a"), box, cut).plan!!
+        assertEquals(listOf("1", "20261202190000-0a0a", "abc123"), listOf(resumed.values["resume"], resumed.values["resume_of"], resumed.values["id"]))
+        // what the user had typed for the two addresses is the cut run's own, never the server's again
+        assertEquals("vpn.example.net" to "panel.example.net", resumed.values["public_ip"] to resumed.values["panel_host"])
+        // a run that ended, or is live, is not continued
+        val ended = CutRun(RunInfo("20261202190000-0a0a", active = false, result = "ok", action = "create"), kept)
+        assertTrue(refused(RunRequest(Work.Resume, resumeOf = "20261202190000-0a0a"), box, ended).contains("прерванной установки на нём больше нет"))
+    }
+
+    @Test
+    fun `the inspection before a run that may fetch Docker's root filesystem checks the release's reach`() {
+        assertEquals(listOf("github.com"), DeployPlans.reach(Work.Update))
+        assertEquals(listOf("github.com"), DeployPlans.reach(Work.Restore))
+        assertTrue(DeployPlans.reach(Work.Restart).isEmpty() && DeployPlans.reach(Work.Create).isEmpty())
+    }
+
+    @Test
+    fun `every phase run_sh names has its words`() {
+        val script = String(Bundle.bytes("run.sh"))
+        val names = Regex("""run_phase (?:"([^"$]+)"|([a-z]+)) """).findAll(script).map { it.groupValues[1].ifEmpty { it.groupValues[2] } }.toSet()
+        assertTrue("the script's phases are read: $names", names.containsAll(setOf("recheck", "stage", "switch", "verify", "roll back", "done")))
+        for (name in names - "done") {
+            assertTrue("«$name» is shown by its own name: it has no words", RunTexts.phase(name) != name)
+        }
+        assertNull("«done» is no step", RunTexts.phase("done"))
+        assertEquals("Сертификат: получение", RunTexts.phase("issue", certificate = true))
+        assertEquals("Сертификат: проверка плана на сервере", RunTexts.phase("recheck", certificate = true))
+        assertEquals("a phase a later bundle adds is shown as it is named", "defrost", RunTexts.phase("defrost"))
+    }
+
+    @Test
+    fun `a run's card moves step by step, keeps its last lines, and cannot be cancelled inside the switch`() {
+        var view = RunProgress(RunRequest(Work.Create), "sqc-abc123", 0).step(RunTexts.SIGN_IN).step("Переключение", "x")
+        assertEquals(listOf(RowState.Done, RowState.Active), view.steps.map { it.state })
+        view = view.end(RowState.Failed, "причина")
+        assertEquals(RunStep("Переключение", RowState.Failed, "причина"), view.steps.last())
+        repeat(RunTexts.LOG_LINES + 50) { view = view.line("line $it") }
+        assertEquals(RunTexts.LOG_LINES to "line ${RunTexts.LOG_LINES + 49}", view.log.size to view.log.last())
+        assertTrue(view.cancellable)
+        assertFalse(view.copy(phase = "switch").cancellable)
+        assertFalse(view.copy(cancelling = true).cancellable)
+    }
+
+    @Test
+    fun `a result says what happened by its kind, and what the server is left as`() {
+        val request = RunRequest(Work.Create)
+        fun end(kind: String, step: String = "", cause: String = "") = RunEnd(request, "sqc-abc123", kind, step, cause, version = "2.6.0")
+        assertEquals("Установлено: CSQTT 2.6.0", RunTexts.title(end("ok")))
+        assertEquals("Не удалось: шаг «Проверка службы»", RunTexts.title(end("failed-rolled-back", "verify")))
+        assertEquals("Сервер возвращён к прежней сборке, его база не тронута.", RunTexts.left(end("failed-rolled-back", "verify")))
+        assertEquals("Отменено", RunTexts.title(end("failed-cleaned", "stage", "cancelled")))
+        assertEquals("Сервер остался таким, каким был до начала.", RunTexts.left(end("failed-cleaned", "stage", "cancelled")))
+        assertEquals("Не начато" to "На сервере ничего не изменено.", RunTexts.title(end(RunEnd.NOT_STARTED)) to RunTexts.left(end(RunEnd.NOT_STARTED)))
+        assertEquals("Установка прервана", RunTexts.title(end(RunEnd.INTERRUPTED)))
+        assertTrue(RunTexts.left(end(RunEnd.INTERRUPTED).copy(resumable = true))!!.contains("«Продолжить»"))
+        assertFalse(RunTexts.left(end(RunEnd.INTERRUPTED))!!.contains("«Продолжить»"))
+        assertEquals("Связь с сервером потеряна", RunTexts.title(end(RunEnd.LOST)))
+        assertNull(RunTexts.left(end("ok")))
+        // «Подключиться»'s result is the profile itself
+        val connected = RunEnd(RunRequest(Work.Connect, "x"), "x", "ok", profile = 4, profileName = "Хельсинки", profileMade = true)
+        assertEquals("Профиль «Хельсинки» создан", RunTexts.title(connected))
+        assertNull(RunTexts.profile(connected))
+        assertEquals("Профиль «Хельсинки» обновлён с сервера", RunTexts.profile(end("ok").copy(profileName = "Хельсинки")))
+        assertEquals("2 мин 10 с" to "45 с", RunTexts.took(130_000) to RunTexts.took(45_900))
+        val report = RunTexts.report(
+            end("failed-cleaned", "stage", "the uploaded core is damaged").copy(runId = "20261202-0a0a", steps = listOf(RunStep("Загрузка сервера на VPS", RowState.Failed)), log = listOf("stage: sha256sum")),
+            "Хельсинки", "2.6.0",
+        )
+        for (part in listOf("CSQTT 2.6.0 · Установка sqc-abc123 · Хельсинки", "failed-cleaned · шаг stage · 20261202-0a0a", "the uploaded core is damaged", "✗ Загрузка сервера на VPS", "stage: sha256sum")) {
+            assertTrue("$part in:\n$report", part in report)
+        }
+    }
+
+    @Test
+    fun `what is kept of a run reads back as it was written, and nothing is read from a damaged file`() {
+        val request = RunRequest(Work.Remove, "sanity-csqtt-0a1b2c.service", seed = -42, profile = 6, dropProfiles = listOf(6, 9))
+        val end = RunEnd(
+            request, "sanity-csqtt-0a1b2c.service", "ok", tookMs = 61_000, profile = 6, profileName = "Хельсинки", outside = "UDP 41111 не отвечает",
+            notes = listOf("Профиль «Хельсинки» удалён из приложения"), instance = "0a1b2c", version = "2.6.0", runId = "20261202-0a0a",
+            steps = listOf(RunStep("Удаление", RowState.Done), RunStep("Список установок", RowState.Failed, "нет связи")), log = listOf("a|b", "строка \"два\""), resumable = true,
+        )
+        val record = RunRecord(request, end.name, 1_795_501_700_000, "20261202-0a0a", RunRecord.CERTIFICATE, "0a1b2c", certificate = true, fresh = true,
+            version = "2.6.0", action = "remove", end = end, report = "CSQTT_END|0\n", checkedAt = Reports.NOW, closed = true)
+        assertEquals(record, RunRecord.decode(record.encode()))
+        // a run under way: no end yet, no profile named, a reachable server has no outside cause
+        val live = RunRecord(RunRequest(Work.Create), "sqc-abc123", 5, runId = "r1")
+        assertEquals(live, RunRecord.decode(live.encode()))
+        assertNull(RunRecord.decode(live.encode()).let { it!!.request.profile })
+        assertNull(RunRecord.decode("{\"request\": 3"))
+        assertNull(RunRecord.decode(""))
+    }
+
+    @Test
+    fun `the question before a run says what will change in the engine's words, a removal what goes and what stays`() {
+        val clean = Reports.box(Reports.report())
+        val create = Confirmations.create(clean, host)!!
+        assertTrue(create.will.first(), create.will.first().startsWith(clean.draft!!.let { "Новый сервер ${it.instance}: UDP ${it.udpPort}" }))
+        assertTrue(create.will.any { it.startsWith("Адрес для клиентов и для панели:") })
+        assertEquals(listOf("Других серверов CSQTT на этом VPS нет."), create.unchanged)
+        assertNull("no new server is asked about where none can be put", Confirmations.create(Reports.box(Reports.debian10(Reports.ours("0a1b2c", 1))), host))
+
+        val profile = ServerProfile(6, "Хельсинки", host, 41111, 3)
+        val view = InstanceViews.of(oursNow, 3, host, listOf(profile)).single()
+        val remove = Confirmations.of(oursNow, view, Action.REMOVE, 0, host)!!
+        assertEquals("Удалить $ours?", remove.title)
+        assertEquals("Сервер на $host остановится. Все, кто подключён через него, отключатся.", remove.lead)
+        assertEquals(listOf(false to "Служба, правила файрвола и сертификат", true to "База клиентов: «Восстановить» вернёт сервер с ними"), remove.facts)
+        assertNull("the base stays: nothing to type", remove.phrase)
+        assertEquals(listOf(profile) to false, remove.profiles to remove.dropByDefault)
+        assertEquals("the read-back, were there one, goes to the profile on that server", 6, remove.request.profile)
+
+        val purge = Confirmations.of(oursNow, view, Action.REMOVE_WITH_STORE, 0, host)!!
+        assertEquals("удалить $ours вместе с базой", purge.phrase)
+        assertTrue(purge.dropByDefault)
+        purge.lead!!.let { lead -> assertTrue(lead, lead.contains("его база клиентов удалится") && lead.contains("вернуть их будет нельзя")) }
+        assertEquals(false to "База клиентов: пароли и ссылки всех клиентов", purge.facts.last())
+        // what changes nothing asks nothing; nor is there a question for what the installation is not offered
+        assertNull(Confirmations.of(oursNow, view, Action.UPDATE, 0, host))
+        val restart = Confirmations.of(oursNow, view, Action.RESTART, 0, host)!!
+        assertEquals("Перезапустить $ours" to false, restart.title to restart.danger)
+    }
+
+    @Test
+    fun `a VPS the engine will put no new server on says why, where «Создать новый» would stand`() {
+        // six servers of ours: the slots 2–7 are all taken
+        val full = Reports.box(Reports.report(more = (2..7).flatMap { Reports.ours("0a1b2${it}", it) }))
+        assertFalse(full.canCreate)
+        full.noDraft!!.let { assertTrue(it, it.contains("наших экземпляров")) }
+        assertNull(Confirmations.create(full, host))
+        assertTrue(refused(RunRequest(Work.Create), full).contains("наших экземпляров"))
+        assertNull("a box that takes one names no reason", Reports.box(Reports.report()).noDraft)
+    }
+
+    @Test
+    fun `the attention notification stands for the questions of a VPS whose list is not on the screen`() {
+        val list = Question(DeployOwner.questionId(3), QuestionPlace.Server, "Проверка «Хельсинки» готова")
+        val result = Question(DeployOwner.questionId(5), QuestionPlace.Server, "Установлено: CSQTT 2.6.0")
+        val other = Question("vk", QuestionPlace.Tunnel, "Капча")
+        val all = listOf(list, other, result)
+        assertEquals(listOf(list, result), attentionFor(all, onScreen = null))
+        assertEquals("the list the user looks at needs no notification", listOf(result), attentionFor(all, onScreen = 3))
+        assertEquals(listOf(list), attentionFor(all, onScreen = 5))
+        assertTrue(attentionFor(listOf(other), null).isEmpty())
+    }
+}

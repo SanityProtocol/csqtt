@@ -1,0 +1,639 @@
+package com.csqtt.client
+
+import com.csqtt.deploy.run.Attached
+import com.csqtt.deploy.run.CancelOutcome
+import com.csqtt.deploy.run.Connection
+import com.csqtt.deploy.run.Core
+import com.csqtt.deploy.run.OutsideCheck
+import com.csqtt.deploy.run.PanelAnswer
+import com.csqtt.deploy.run.ReadBackFailed
+import com.csqtt.deploy.run.RunEvent
+import com.csqtt.deploy.run.RunInfo
+import com.csqtt.deploy.run.RunPlan
+import com.csqtt.deploy.run.RunResult
+import com.csqtt.deploy.run.StartOutcome
+import com.csqtt.deploy.ssh.HostKeyChanged
+import com.csqtt.deploy.ssh.HostKeyPins
+import com.csqtt.deploy.ssh.SshError
+import com.csqtt.deploy.ssh.SshFailure
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+/**
+ * The owner's runs (P3 B4b-1), against a box that answers as the engine's does: a run is started by an id kept first
+ * and followed to its result, then the certificate, the read-back, the profile and the list as the box is; one run in
+ * the app at a time; «Отменить» never leaves a run going with nobody to stop it; a lost link is made again, and a run
+ * is found again by its id after the process died; a result is there until it is put away.
+ */
+class DeployOwnerRunTest {
+    private val dir = kotlin.io.path.createTempDirectory("csqtt-runs").toFile()
+    private val questions = Questions()
+    private val record = VpsEntry(3, "Хельсинки", "203.0.113.5", 22, "root", byKey = false, profiles = emptyList())
+    private val access = VpsAccess(name = "Хельсинки", host = "203.0.113.5", sshPort = "22", login = "root", password = "ssh-secret-word")
+    private val core = Core(ByteArray(8), "2.6.0")
+    private val ours = "sanity-csqtt-0a1b2c.service"
+
+    @After
+    fun clean() {
+        dir.deleteRecursively()
+    }
+
+    private object NoPins : HostKeyPins {
+        override fun pinned(host: String, port: Int): String? = null
+        override fun pin(host: String, port: Int, fingerprint: String) {}
+    }
+
+    private class Lines : DeployLog {
+        val all = java.util.concurrent.CopyOnWriteArrayList<String>()
+        override fun begin(line: String) = all.add(line).let {}
+        override fun info(line: String) = all.add(line).let {}
+        override fun ok(line: String) = all.add(line).let {}
+        override fun error(line: String) = all.add("ERR $line").let {}
+    }
+
+    private val log = Lines()
+
+    private class Writes : RunWrites {
+        val records = ArrayList<Triple<Int, Int?, Boolean>>()
+        val servers = ArrayList<ServerRecord>()
+        val dropped = ArrayList<List<Int>>()
+        val installed = ArrayList<Int>()
+        var written: RecordWritten? = RecordWritten(7, "Хельсинки", made = true)
+        var stays = emptyList<Int>()
+
+        override suspend fun record(vps: Int, into: Int?, record: ServerRecord, fresh: Boolean): RecordWritten? {
+            records += Triple(vps, into, fresh)
+            servers += record
+            return written
+        }
+
+        override suspend fun dropProfiles(profiles: List<Int>): List<String> {
+            dropped += profiles
+            return (profiles - stays.toSet()).map { "Профиль $it" }
+        }
+
+        override fun installed(profile: Int) {
+            installed += profile
+        }
+    }
+
+    private val writes = Writes()
+
+    /** A VPS as the engine's Box sees one: what it answers is set by the test; what it was asked is kept. */
+    private inner class Server : Opener {
+        val opens = java.util.concurrent.atomic.AtomicInteger()
+        val closes = java.util.concurrent.atomic.AtomicInteger()
+        val started = java.util.concurrent.CopyOnWriteArrayList<Pair<String, RunPlan>>()
+        val cancels = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val readBacks = java.util.concurrent.CopyOnWriteArrayList<String>()
+        var reports = ArrayDeque(listOf(Reports.report()))
+        var open: () -> Unit = {}
+        var inspect: () -> Unit = {}
+        var start: (String, RunPlan) -> StartOutcome = { id, _ -> StartOutcome.Started(id) }
+        var result: (RunPlan?) -> RunResult = { RunResult("ok", "done", "", "") }
+        var attach: ((String, (RunEvent) -> Unit) -> Attached)? = null
+        var cancel: CancelOutcome = CancelOutcome.Requested
+        var runs: List<RunInfo> = emptyList()
+        var keptPlan: String? = null
+        var connection: () -> Connection = {
+            Connection("203.0.113.5", 41111, 41222, null, "MainPass16chars00", "admin", "WebPass20characters0", "abcdef123456", "ab".repeat(32), panelHost = "203.0.113.5")
+        }
+        var journal: List<String> = listOf("line one", "line two")
+
+        override fun open(access: VpsAccess, pins: HostKeyPins, stage: (CheckStage, RootWay?) -> Unit): Box {
+            opens.incrementAndGet()
+            open()
+            return object : Box {
+                override fun inspect(reach: List<String>): String {
+                    this@Server.inspect()
+                    return if (reports.size > 1) reports.removeFirst() else reports.first()
+                }
+
+                override fun start(runId: String, plan: RunPlan): StartOutcome = this@Server.start(runId, plan).also { if (it is StartOutcome.Started) started += runId to plan }
+
+                override fun attach(runId: String, onEvent: (RunEvent) -> Unit): Attached {
+                    attach?.let { return it(runId, onEvent) }
+                    val plan = started.firstOrNull { it.first == runId }?.second
+                    val phases = if (plan?.action == "le") listOf("prepare", "issue", "install", "verify") else listOf("recheck", "stage", "switch", "verify")
+                    phases.forEachIndexed { at, name ->
+                        onEvent(RunEvent.Phase(name))
+                        onEvent(RunEvent.Percent((at + 1) * 20))
+                        onEvent(RunEvent.Output("$name: done"))
+                    }
+                    val result = this@Server.result(plan)
+                    if (result.ok) onEvent(RunEvent.Phase("done"))
+                    onEvent(RunEvent.Result(result))
+                    return Attached.Done(result)
+                }
+
+                override fun cancel(runId: String): CancelOutcome = cancel.also { cancels += runId }
+                override fun runs(): List<RunInfo> = runs
+                override fun keptPlan(runId: String): String? = keptPlan
+                override fun readBack(id: String, fallbackHost: String): Connection = connection().also { readBacks += id }
+                override fun journal(id: String): List<String> = journal
+                override fun close() {
+                    closes.incrementAndGet()
+                }
+            }
+        }
+    }
+
+    private val server = Server()
+    private var reachable: String? = null
+
+    /** What a process of the app holds, from [dir]: with [Dispatchers.Unconfined] a run goes to its end inside `run`. */
+    private fun owner(scope: CoroutineScope = CoroutineScope(Dispatchers.Unconfined), entries: List<VpsEntry> = listOf(record)): DeployOwner =
+        DeployOwner(questions, dir, NoPins, { access }, { Reports.CARRIED }, log, scope, now = { Reports.NOW * 1000 }, writes = writes, core = { core })
+            .also { owner ->
+                owner.opener = server
+                owner.retryPausesMs = listOf(0, 0)
+                owner.outside = { OutsideCheck(udp = reachable == null, panel = PanelAnswer.Status(200)) }
+                owner.checker = Checker { _, _, _, _ -> server.reports.first() }
+                owner.records(entries)
+            }
+
+    /** An owner with VPS 3 checked: [report] is what its list shows, and what the box answers from then on. */
+    private fun checked(report: String = Reports.report(), scope: CoroutineScope = CoroutineScope(Dispatchers.Unconfined)): DeployOwner {
+        server.reports = ArrayDeque(listOf(report))
+        return owner(scope).also { it.check(3) }
+    }
+
+    private val stateFile get() = File(dir, "3.state")
+    private val runFile get() = File(dir, "3.run")
+    private fun question() = questions.pending.value.singleOrNull { it.id == "deploy:3" }
+    private fun ended(owner: DeployOwner) = owner.states.value[3] as VpsState.Ended
+
+    private fun await(what: String, check: () -> Boolean) {
+        val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+        while (!check()) {
+            if (System.nanoTime() > until) throw AssertionError("not within 10 s: $what")
+            Thread.sleep(5)
+        }
+    }
+
+    @Test
+    fun `a create goes to its result, a profile is written from the read-back, and the result is there after the process died`() {
+        val owner = checked()
+        val draft = (owner.states.value[3] as VpsState.Checked).box.draft!!
+        // the box as it is inspected before the run, and with the new server after it
+        server.reports = ArrayDeque(listOf(Reports.report(), Reports.report(more = Reports.ours(draft.id, 2))))
+        assertTrue(owner.run(3, RunRequest(Work.Create)))
+
+        // the engine's own order: the create, then the certificate's run for the address the panel is opened at
+        assertEquals(listOf("create", "le"), server.started.map { it.second.action })
+        assertEquals(draft.id, server.started[0].second.values["id"])
+        assertEquals("203.0.113.5", server.started[1].second.values["panel_host"])
+        val state = ended(owner)
+        val end = state.end
+        assertTrue(end.ok)
+        assertEquals("Установлено: CSQTT 2.6.0", RunTexts.title(end))
+        assertEquals(listOf<Any?>(7, "Хельсинки", true, null, draft.id), listOf(end.profile, end.profileName, end.profileMade, end.outside, end.instance))
+        assertEquals(listOf("Сертификат Let's Encrypt получен"), end.notes)
+        // a profile only from the read-back: into a new one (none was named), the server installed anew
+        assertEquals(listOf(Triple(3, null as Int?, true)), writes.records)
+        assertEquals(listOf<Any?>("203.0.113.5", 41111, 41222, "MainPass16chars00", "ab".repeat(32)), writes.servers.single().let { listOf(it.host, it.udpPort, it.webPort, it.mainPassword, it.certSha256) })
+        assertEquals(listOf(7), writes.installed)
+        // the run's own rows, then the app's
+        val titles = end.steps.map { it.title }
+        assertEquals(listOf("Подключение по SSH", "Проверка сервера", "Запуск на сервере", "Проверка плана на сервере"), titles.take(4))
+        assertEquals(listOf("Сертификат: проверка", "Чтение настроек с сервера", "Проверка снаружи", "Список установок"), titles.takeLast(4))
+        assertTrue(end.steps.all { it.state == RowState.Done })
+        assertEquals("the certificate's own rows, worded as its", listOf("Сертификат: подготовка"), titles.filter { it.startsWith("Сертификат: п") }.take(1))
+        // the list under the result is the box as it is now, and asks nothing: the result is the question
+        assertEquals(1, state.box!!.entries.size)
+        assertEquals(Question("deploy:3", QuestionPlace.Server, "Установлено: CSQTT 2.6.0", "Установка ${draft.instance} · Хельсинки", "Открыть"), question())
+        assertFalse(owner.busy.value)
+        assertNull(owner.active.value)
+        assertEquals("one session for the whole of it, closed at its end", 1 to 1, server.opens.get() to server.closes.get())
+        // nothing of a password is kept beside the result
+        for (secret in listOf("MainPass16chars00", "WebPass20characters0", "abcdef123456", access.password)) {
+            assertFalse(secret, runFile.readText().contains(secret) || stateFile.readText().contains(secret))
+        }
+
+        // another process: the files alone
+        questions.settle("deploy:3")
+        val second = owner()
+        val restored = ended(second)
+        assertEquals(end, restored.end)
+        assertEquals(1, restored.box!!.entries.size)
+        assertEquals("Установлено: CSQTT 2.6.0", question()?.title)
+        assertEquals("nothing is asked of the server for it", 1, server.opens.get())
+
+        // put away: the list stays, and asks nothing — in this process and in the next
+        second.closeResult(3)
+        assertEquals(false, (second.states.value[3] as VpsState.Checked).asked)
+        assertNull(question())
+        val third = owner()
+        assertEquals(false to 1, (third.states.value[3] as VpsState.Checked).let { it.asked to it.box.entries.size })
+        assertNull(question())
+        // and a check of it starts it all anew
+        third.check(3)
+        assertTrue((third.states.value[3] as VpsState.Checked).asked)
+        assertFalse(runFile.exists())
+    }
+
+    @Test
+    fun `a server that does not answer from outside still gets its profile, and is asked again without a run`() {
+        reachable = "no"
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        assertTrue(owner.run(3, RunRequest(Work.Restart, ours, profile = 6)))
+        val end = ended(owner).end
+        assertTrue(end.ok)
+        end.outside!!.let { assertTrue(it, it.contains("UDP 41111 не отвечает снаружи")) }
+        assertEquals("the profile on that server is the one written, as it is: not installed anew", listOf(Triple(3, 6 as Int?, false)), writes.records)
+        assertTrue(writes.installed.isEmpty())
+        assertTrue(log.all.toString(), log.all.any { it.startsWith("ERR Снаружи не отвечает") })
+        // «Проверить снова»: a read-back and the question from outside, nothing started
+        reachable = null
+        val startedBefore = server.started.size
+        owner.recheckOutside(3)
+        assertNull(ended(owner).end.outside)
+        assertFalse(ended(owner).rechecking)
+        assertEquals(startedBefore, server.started.size)
+        assertEquals("kept with the result", null, (owner().states.value[3] as VpsState.Ended).end.outside)
+    }
+
+    @Test
+    fun `a run that fails writes no profile, says where it stopped, and can be asked again`() {
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1, version = "2.5.9")))
+        server.result = { RunResult("failed-rolled-back", "verify", "the panel answered 502", "the build it ran before runs again, its store as it was") }
+        assertTrue(owner.run(3, RunRequest(Work.Update, ours, profile = 6)))
+        val end = ended(owner).end
+        assertEquals(listOf("failed-rolled-back", "verify", "the panel answered 502"), listOf(end.kind, end.step, end.cause))
+        assertEquals("Не удалось: шаг «Проверка службы»", question()?.title)
+        assertEquals(RunStep("Проверка службы", RowState.Failed), end.steps.single { it.state == RowState.Failed })
+        assertTrue("nothing is read back from a run that failed", writes.records.isEmpty() && server.readBacks.isEmpty())
+        assertTrue(end.log.any { it == "verify: done" })
+        assertTrue(stateFile.readText().contains("state=finished"))
+        // «Повторить» is the same request, from a fresh inspection
+        server.result = { RunResult("ok", "done", "", "") }
+        assertTrue(owner.run(3, end.request))
+        assertTrue(ended(owner).end.ok)
+        assertEquals(listOf(Triple(3, 6 as Int?, true)), writes.records)
+    }
+
+    @Test
+    fun `a request the box no longer answers to starts nothing, and the list under the refusal is the box as it is now`() {
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1, version = "2.5.9")))
+        // updated from another phone since the check
+        server.reports = ArrayDeque(listOf(Reports.report(more = Reports.ours("0a1b2c", 1))))
+        assertTrue(owner.run(3, RunRequest(Work.Update, ours)))
+        val state = ended(owner)
+        assertEquals(RunEnd.NOT_STARTED, state.end.kind)
+        assertTrue(state.end.cause, state.end.cause.contains("это действие больше не предлагается"))
+        assertTrue(server.started.isEmpty())
+        assertEquals("2.6.0", state.box!!.entries.single().installation.build?.version)
+        assertTrue("the check's question is what stays kept: nothing was done", stateFile.readText().contains("state=choosing"))
+        assertFalse(runFile.exists())
+        owner.closeResult(3)
+        assertTrue(owner.states.value[3] is VpsState.Checked)
+    }
+
+    @Test
+    fun `a box that another run holds, and one that refuses the plan, start nothing and keep what was kept`() {
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        server.start = { _, _ -> StartOutcome.Busy("20261202190000-ffff") }
+        assertTrue(owner.run(3, RunRequest(Work.Restart, ours)))
+        assertEquals(RunEnd.NOT_STARTED, ended(owner).end.kind)
+        assertTrue(ended(owner).end.cause, ended(owner).end.cause.contains("уже идёт другая работа (20261202190000-ffff)"))
+        assertTrue(stateFile.readText().contains("state=choosing"))
+        assertFalse(runFile.exists())
+        server.start = { _, _ -> StartOutcome.Refused("no room in /var") }
+        assertTrue(owner.run(3, RunRequest(Work.Restart, ours)))
+        assertEquals("Сервер не начал работу: no room in /var", ended(owner).end.cause)
+        assertTrue(stateFile.readText().contains("state=choosing"))
+    }
+
+    @Test
+    fun `«Подключиться» runs nothing - the connection is read back into the profile the list named`() {
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        writes.written = RecordWritten(6, "Мой сервер", made = false)
+        assertTrue(owner.run(3, RunRequest(Work.Connect, ours, profile = 6)))
+        assertTrue(server.started.isEmpty())
+        assertEquals(listOf("0a1b2c"), server.readBacks.toList())
+        assertEquals(listOf(Triple(3, 6 as Int?, false)), writes.records)
+        assertEquals("Профиль «Мой сервер» обновлён", question()?.title)
+        assertTrue(stateFile.readText().contains("state=finished"))
+        // a read-back that fails writes none, and says how to ask again
+        server.connection = { throw ReadBackFailed("the read-back has no udp_port") }
+        assertTrue(owner.run(3, RunRequest(Work.Connect, ours, profile = 6)))
+        assertEquals(1, writes.records.size)
+        assertTrue(ended(owner).end.notes.single(), ended(owner).end.notes.single().contains("профиль не записан"))
+    }
+
+    @Test
+    fun `a removal takes the profiles it was told to, and only when it ended well`() {
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        server.result = { RunResult("failed-cleaned", "stop", "cannot keep its flags", "check the box's disk") }
+        assertTrue(owner.run(3, RunRequest(Work.Remove, ours, dropProfiles = listOf(6, 9))))
+        assertTrue(writes.dropped.isEmpty())
+        server.result = { RunResult("ok", "done", "", "") }
+        writes.stays = listOf(9)
+        assertTrue(owner.run(3, RunRequest(Work.Remove, ours, dropProfiles = listOf(6, 9))))
+        assertEquals(listOf(listOf(6, 9)), writes.dropped)
+        assertEquals(listOf("Профиль «Профиль 6» удалён из приложения", "Профиль, на котором сейчас работает туннель, оставлен"), ended(owner).end.notes)
+        assertTrue("a removal reads nothing back", server.readBacks.isEmpty() && writes.records.isEmpty())
+        assertEquals("Удалено", question()?.title)
+    }
+
+    @Test
+    fun `a certificate that cannot be had is a note beside a result that stands`() {
+        val owner = checked()
+        server.result = { plan -> if (plan?.action == "le") RunResult("ok", "done", "the panel keeps its own certificate: TCP 80 is held by nginx", "") else RunResult("ok", "done", "", "") }
+        assertTrue(owner.run(3, RunRequest(Work.Create)))
+        assertTrue(ended(owner).end.ok)
+        assertEquals(listOf("Сертификат Let's Encrypt не получен, панель осталась на своём: TCP 80 is held by nginx"), ended(owner).end.notes)
+        assertEquals(1, writes.records.size)
+        // one the box would not start is a note too
+        server.start = { id, plan -> if (plan.action == "le") StartOutcome.Refused("no systemd-run") else StartOutcome.Started(id) }
+        owner.closeResult(3)
+        assertTrue(owner.run(3, RunRequest(Work.Create)))
+        assertEquals(listOf("Сертификат Let's Encrypt не запрошен: no systemd-run"), ended(owner).end.notes)
+        assertTrue(ended(owner).end.ok)
+    }
+
+    @Test
+    fun `one run in the app at a time, and a check of that VPS waits for it`() {
+        val release = CountDownLatch(1)
+        val following = CountDownLatch(1)
+        server.attach = { _, _ ->
+            following.countDown()
+            release.await(10, TimeUnit.SECONDS)
+            Attached.Done(RunResult("ok", "done", "", ""))
+        }
+        val other = record.copy(index = 4, name = "Берлин", host = "198.51.100.4")
+        server.reports = ArrayDeque(listOf(Reports.report(more = Reports.ours("0a1b2c", 1))))
+        val owner = owner(CoroutineScope(Dispatchers.IO), listOf(record, other))
+        owner.check(3)
+        owner.check(4)
+        await("both checked") { owner.states.value[3] is VpsState.Checked && owner.states.value[4] is VpsState.Checked }
+        assertTrue(owner.run(3, RunRequest(Work.Restart, ours)))
+        assertTrue(following.await(10, TimeUnit.SECONDS))
+        assertFalse("a second run is not started", owner.run(4, RunRequest(Work.Restart, ours)))
+        assertEquals(3 to "Хельсинки", owner.active.value to owner.vpsTitle(owner.active.value))
+        assertTrue(owner.busy.value)
+        assertNull("a run under way asks nothing", question())
+        owner.check(3)
+        assertTrue("the run keeps its place", owner.states.value[3] is VpsState.Running)
+        // the record of a VPS a run goes on is never dropped under it
+        owner.records(listOf(other))
+        assertTrue(owner.states.value[3] is VpsState.Running)
+        release.countDown()
+        await("the run's end") { owner.states.value[3] is VpsState.Ended }
+        assertNull(owner.active.value)
+        assertTrue(owner.run(4, RunRequest(Work.Restart, ours)))
+    }
+
+    @Test
+    fun `«Отменить» before anything was sent ends the work at once, and the session is closed under it`() {
+        val inspecting = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val owner = checked(scope = CoroutineScope(Dispatchers.IO))
+        await("checked") { owner.states.value[3] is VpsState.Checked }
+        server.inspect = {
+            inspecting.countDown()
+            release.await(10, TimeUnit.SECONDS)
+        }
+        assertTrue(owner.run(3, RunRequest(Work.Create)))
+        assertTrue(inspecting.await(10, TimeUnit.SECONDS))
+        owner.cancelRun(3)
+        // the list, and its question, are back: the choice was not made after all
+        assertTrue((owner.states.value[3] as VpsState.Checked).asked)
+        assertEquals("Проверка «Хельсинки» готова", question()?.title)
+        assertNull(owner.active.value)
+        assertEquals(1, server.closes.get())
+        release.countDown()
+        Thread.sleep(200)
+        assertTrue("nothing is started over a session that was left", server.started.isEmpty())
+        assertTrue(owner.states.value[3] is VpsState.Checked)
+        assertTrue(stateFile.readText().contains("state=choosing"))
+    }
+
+    @Test
+    fun `«Отменить» while the plan is on its way never closes the session - the run is told to stop the moment it has an id`() {
+        val sending = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val owner = checked(scope = CoroutineScope(Dispatchers.IO))
+        await("checked") { owner.states.value[3] is VpsState.Checked }
+        server.start = { id, _ ->
+            sending.countDown()
+            release.await(10, TimeUnit.SECONDS)
+            StartOutcome.Started(id)
+        }
+        server.result = { RunResult("failed-cleaned", "stage", "cancelled", "nothing to do: the box is as before this run") }
+        assertTrue(owner.run(3, RunRequest(Work.Create)))
+        assertTrue(sending.await(10, TimeUnit.SECONDS))
+        owner.cancelRun(3)
+        val run = (owner.states.value[3] as VpsState.Running).run
+        assertTrue("asked, and shown as asked", run.cancelling && !run.cancellable)
+        assertEquals("the session stays: a run that started over it must be told", 0, server.closes.get())
+        assertTrue(server.cancels.isEmpty())
+        release.countDown()
+        await("the run's end") { owner.states.value[3] is VpsState.Ended }
+        assertEquals("told by its id as soon as it had one", listOf(server.started.single().first), server.cancels.toList())
+        val end = ended(owner).end
+        assertTrue(end.cancelled)
+        assertEquals("Отменено" to "Сервер остался таким, каким был до начала.", RunTexts.title(end) to RunTexts.left(end))
+        assertTrue(writes.records.isEmpty())
+    }
+
+    @Test
+    fun `«Отменить» of a run under way tells the run, and inside its switch is refused`() {
+        val following = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        server.attach = { _, emit ->
+            emit(RunEvent.Phase("stage"))
+            following.countDown()
+            release.await(10, TimeUnit.SECONDS)
+            Attached.Done(RunResult("ok", "done", "", ""))
+        }
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)), CoroutineScope(Dispatchers.IO))
+        await("checked") { owner.states.value[3] is VpsState.Checked }
+        server.cancel = CancelOutcome.Refused("the switch has begun: the run finishes or undoes itself")
+        assertTrue(owner.run(3, RunRequest(Work.Restart, ours)))
+        assertTrue(following.await(10, TimeUnit.SECONDS))
+        owner.cancelRun(3)
+        await("the refusal") { server.cancels.size == 1 && !(owner.states.value[3] as VpsState.Running).run.cancelling }
+        assertTrue(log.all.toString(), log.all.any { it.startsWith("Отменить уже нельзя") })
+        server.cancel = CancelOutcome.Requested
+        owner.cancelRun(3)
+        await("the request") { server.cancels.size == 2 }
+        assertTrue((owner.states.value[3] as VpsState.Running).run.cancelling)
+        assertEquals(0, server.closes.get())
+        release.countDown()
+        await("the run's end") { owner.states.value[3] is VpsState.Ended }
+    }
+
+    @Test
+    fun `a lost link is made again and the run followed from its first line - its rows are not doubled`() {
+        var drops = 2
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        server.attach = { _, emit ->
+            emit(RunEvent.Phase("switch"))
+            if (drops-- > 0) throw SshError(SshFailure.CLOSED, "the link dropped")
+            emit(RunEvent.Phase("verify"))
+            emit(RunEvent.Result(RunResult("ok", "done", "", "")))
+            Attached.Done(RunResult("ok", "done", "", ""))
+        }
+        assertTrue(owner.run(3, RunRequest(Work.Restart, ours)))
+        val end = ended(owner).end
+        assertTrue(end.ok)
+        assertEquals("a session for each try", 3, server.opens.get())
+        assertEquals(1, end.steps.count { it.title == "Переключение" })
+        assertEquals(1, server.started.size)
+    }
+
+    @Test
+    fun `a link that cannot be made again leaves the run as lost - it is followed again by its id, at once or by the next process`() {
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        var down = true
+        server.attach = { _, emit ->
+            if (down) throw SshError(SshFailure.TIMEOUT, "no answer")
+            emit(RunEvent.Result(RunResult("ok", "done", "", "")))
+            Attached.Done(RunResult("ok", "done", "", ""))
+        }
+        assertTrue(owner.run(3, RunRequest(Work.Restart, ours, profile = 6)))
+        val lost = ended(owner)
+        assertEquals(RunEnd.LOST, lost.end.kind)
+        assertEquals("Связь с сервером потеряна", question()?.title)
+        assertEquals("the first try and the two after it", 3, server.opens.get())
+        val runId = server.started.single().first
+        assertTrue("the run is still the VPS's: its id is kept", stateFile.readText().contains("run_id=$runId"))
+        assertTrue(writes.records.isEmpty())
+        // it is not put away while it may still go on
+        owner.closeResult(3)
+        assertEquals(RunEnd.LOST, ended(owner).end.kind)
+
+        // the next process finds it by its id, by itself
+        down = false
+        questions.settle("deploy:3")
+        val second = owner()
+        assertTrue(ended(second).end.ok)
+        assertEquals(listOf(Triple(3, 6 as Int?, false)), writes.records)
+        assertEquals("nothing is started twice", 1, server.started.size)
+
+        // and «Подключиться снова» does the same in the process that lost it
+        down = true
+        val third = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        assertTrue(third.run(3, RunRequest(Work.Restart, ours)))
+        assertEquals(RunEnd.LOST, ended(third).end.kind)
+        down = false
+        third.followAgain(3)
+        assertTrue(ended(third).end.ok)
+    }
+
+    @Test
+    fun `a refused sign-in is never tried again, and a changed host key is the user's question`() {
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        server.open = { throw SshError(SshFailure.AUTH, "permission denied") }
+        assertTrue(owner.run(3, RunRequest(Work.Restart, ours)))
+        assertEquals(RunEnd.NOT_STARTED, ended(owner).end.kind)
+        assertTrue(ended(owner).end.cause, ended(owner).end.cause.startsWith("root@203.0.113.5:22 отверг пароль или ключ"))
+        assertEquals("the check and the one try", 1, server.opens.get())
+        owner.closeResult(3)
+        server.open = { throw HostKeyChanged("203.0.113.5", 22, "SHA256:old", "SHA256:new") }
+        assertTrue(owner.run(3, RunRequest(Work.Restart, ours)))
+        assertEquals(VpsState.KeyChanged("203.0.113.5", 22, "SHA256:old", "SHA256:new"), owner.states.value[3])
+        assertEquals("SSH-ключ сервера изменился", question()?.title)
+        assertNull(owner.active.value)
+    }
+
+    @Test
+    fun `a run the server cut off is kept as that - a create is continued from the plan its run kept`() {
+        val owner = checked()
+        server.attach = { _, emit ->
+            emit(RunEvent.Phase("stage"))
+            Attached.Interrupted
+        }
+        assertTrue(owner.run(3, RunRequest(Work.Create)))
+        val cut = ended(owner).end
+        assertEquals(listOf<Any>(RunEnd.INTERRUPTED, "stage", true), listOf(cut.kind, cut.step, cut.resumable))
+        assertEquals("Установка прервана", question()?.title)
+        assertTrue(stateFile.readText().contains("state=interrupted"))
+        assertTrue(writes.records.isEmpty())
+        // the next process shows the same, and asks nothing of the server
+        questions.settle("deploy:3")
+        val second = owner()
+        assertEquals(RunEnd.INTERRUPTED to cut.runId, ended(second).end.let { it.kind to it.runId })
+        assertEquals(1, server.opens.get())
+
+        // «Продолжить»: the cut run's own plan again, with resume
+        server.attach = null
+        server.runs = listOf(RunInfo(cut.runId, active = false, result = "", action = "create"))
+        server.keptPlan = "action=create\nid=abc123\niface=sqc0\nsubnet=10.77.0.0/24\nudp=41000\nweb=41002\nslot=2\nweb_bind=\npublic_ip=203.0.113.5\npanel_host=203.0.113.5\n"
+        assertTrue(second.run(3, RunRequest(Work.Resume, resumeOf = cut.runId)))
+        val resumed = server.started.first { it.second.action == "create" && it.second.values["resume"] == "1" }.second
+        assertEquals(cut.runId to "abc123", resumed.values["resume_of"] to resumed.values["id"])
+        assertTrue(ended(second).end.ok)
+
+        // a restart cut off is not continued: the server is checked instead
+        val third = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        server.attach = { _, _ -> Attached.Interrupted }
+        assertTrue(third.run(3, RunRequest(Work.Restart, ours)))
+        assertFalse(ended(third).end.resumable)
+    }
+
+    @Test
+    fun `a run whose start never reached the box is said as not started`() {
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        // the link drops while the plan is sent; the box, asked by the id, has no such run
+        server.start = { _, _ -> throw SshError(SshFailure.CLOSED, "the link dropped") }
+        server.attach = { _, _ -> Attached.NotFound }
+        assertTrue(owner.run(3, RunRequest(Work.Restart, ours)))
+        assertEquals(RunEnd.NOT_STARTED, ended(owner).end.kind)
+        assertTrue(ended(owner).end.cause.startsWith("Работа на сервере не началась"))
+        // what was kept before the run's id is kept again: the check's list and its question
+        assertFalse(runFile.exists())
+        assertTrue(stateFile.readText().contains("state=choosing"))
+        assertEquals(1, ended(owner).box!!.entries.size)
+
+        // a later process that finds only the id of a run the box does not have keeps nothing
+        val asked = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        var hold = true
+        server.start = { id, _ -> StartOutcome.Started(id) }
+        server.attach = { _, _ -> if (hold) throw SshError(SshFailure.AUTH, "denied") else Attached.NotFound }
+        assertTrue(asked.run(3, RunRequest(Work.Restart, ours)))
+        assertEquals(RunEnd.LOST, ended(asked).end.kind)
+        hold = false
+        questions.settle("deploy:3")
+        val later = owner()
+        assertEquals(RunEnd.NOT_STARTED, ended(later).end.kind)
+        assertFalse(runFile.exists() || stateFile.exists())
+    }
+
+    @Test
+    fun `a process that died between a result's two writes shows the result, and follows nothing`() {
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        assertTrue(owner.run(3, RunRequest(Work.Restart, ours)))
+        val end = ended(owner).end
+        // the record holds the result; the engine's state is made the run's again, as a death in between leaves it
+        stateFile.writeText("state=running\nrun_id=${end.runId}\nphase=verify\npercent=80\nwaiting_for=\n")
+        val opens = server.opens.get()
+        questions.settle("deploy:3")
+        val later = owner()
+        assertEquals(end, ended(later).end)
+        assertEquals(opens, server.opens.get())
+        assertTrue(stateFile.readText().contains("state=finished"))
+    }
+
+    @Test
+    fun `«Журнал» reads an installation's lines, or says why it could not`() {
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        owner.readJournal(3, ours, "0a1b2c")
+        assertEquals(JournalView(3, ours, lines = listOf("line one", "line two")), owner.journal.value)
+        server.open = { throw SshError(SshFailure.TIMEOUT, "no answer") }
+        owner.readJournal(3, ours, "0a1b2c")
+        assertTrue(owner.journal.value!!.failure!!, owner.journal.value!!.failure!!.startsWith("203.0.113.5:22 не отвечает"))
+        owner.closeJournal()
+        assertNull(owner.journal.value)
+    }
+}
