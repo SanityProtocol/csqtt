@@ -151,4 +151,26 @@ class StreamsMarkTest {
         assertFalse(StreamsPlan.saidPerHash(autoVk = false, autoApi = false, manual = 0))
         assertFalse(StreamsPlan.saidPerHash(autoVk = true, autoApi = false, manual = 3))
     }
+
+    /**
+     * Card p3-check-icon (the operator, 2026-12-02: «Вариант 1»): in «Через API» the «?» of «Потоки» speaks of the
+     * calls the account makes, in place of the paragraph on hashes. Its numbers are the model's: a call for every
+     * ten streams, six calls at most in the count, so ten on a call up to 60 streams and twenty from 70.
+     */
+    @Test
+    fun `what the help of the count says of the API way's calls is what the pill counts`() {
+        val calls = StreamsPlan.calls(autoVk = false, autoApi = true, manual = 0)
+        assertEquals("«30 потоков — это три звонка»", 3, VkAutoCallsManager.callCountForWorkers(30))
+        assertEquals("«по 10 на звонок»", 10, StreamsPlan.perHash(30, calls))
+        assertEquals("«не больше чем в шесть звонков»", 6, calls)
+        assertEquals("«от 70 потоков на звонок приходится до 20»", listOf(10, 20, 20), listOf(60, 70, 100).map { StreamsPlan.perHash(it, calls) })
+        // the line is green up to the last stop there: the paragraph has nothing to say of its colours
+        assertEquals(StreamZone.Green, StreamsPlan.zone(CsqttConstants.Tunnel.MAX_WORKERS, calls))
+        val strings = java.io.File("src/main/res/values/strings.xml")
+        assertTrue("the test runs from the app module: ${strings.absolutePath}", strings.isFile)
+        val text = strings.readText().substringAfter("name=\"info_streams_api\">").substringBefore("</string>")
+        for (said in listOf("на каждые 10 потоков", "30 потоков — это три звонка, по 10 на звонок", "в шесть звонков", "от 70 потоков на звонок приходится до 20")) {
+            assertTrue("the paragraph says «$said»: $text", said in text)
+        }
+    }
 }

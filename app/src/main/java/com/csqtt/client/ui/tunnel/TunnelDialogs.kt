@@ -35,6 +35,9 @@ internal object InfoTopic {
     const val ACCESS = "access"
     const val TRANSPORT = "transport"
     const val STREAMS = "streams"
+
+    /** «Потоки» in «Через API»: the account makes the calls there, and the count is said of a call, not of a hash. */
+    const val STREAMS_API = "streams-api"
     const val SRTP = "srtp"
     const val CAPTCHA = "captcha"
 }
@@ -133,6 +136,7 @@ internal fun InfoDialog(topic: String, close: () -> Unit) {
         InfoTopic.ACCESS -> R.string.tunnel_access to VkAccess.entries.map(::accessInfo)
         InfoTopic.TRANSPORT -> R.string.info_transport_title to listOf(R.string.info_transport_udp, R.string.info_transport_tcp, R.string.info_transport_when)
         InfoTopic.STREAMS -> R.string.info_streams_title to listOf(R.string.info_streams, R.string.info_streams_hashes, R.string.info_streams_server)
+        InfoTopic.STREAMS_API -> R.string.info_streams_title to listOf(R.string.info_streams, R.string.info_streams_api, R.string.info_streams_server)
         InfoTopic.SRTP -> R.string.info_srtp_title to SrtpChoices.map { it.info }
         InfoTopic.CAPTCHA -> R.string.tunnel_captcha to CaptchaInfo
         else -> {

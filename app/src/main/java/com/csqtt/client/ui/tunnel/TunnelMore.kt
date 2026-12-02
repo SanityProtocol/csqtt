@@ -346,7 +346,11 @@ private fun Streams(view: TunnelView) {
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(name, style = Type.body, color = colors.text)
-            IconBtn(Icons.help, stringResource(R.string.setting_about, name), { nav.open(Routes.info(InfoTopic.STREAMS)) }, small = true, tint = colors.faint)
+            // the «?» speaks of what the pill counts: of calls where the account makes them, of hashes elsewhere
+            IconBtn(
+                Icons.help, stringResource(R.string.setting_about, name),
+                { nav.open(Routes.info(if (autoApi) InfoTopic.STREAMS_API else InfoTopic.STREAMS)) }, small = true, tint = colors.faint,
+            )
         }
         // the count in its pill, as the canvas has it, in its zone's colours: the total, which the thumb sets, and
         // after it what one hash carries of it — with one call that is the same number, and is not said twice. In

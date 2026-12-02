@@ -40,6 +40,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
@@ -485,6 +486,18 @@ internal fun VkSignInDialog(profileArg: String, close: () -> Unit) {
 }
 
 /**
+ * The mark before the line of the pool's hand-over ([ok]: how the last one went, null while there was none): the plain
+ * check once the server took the hashes, the alert when it did not, and «i» while nothing was sent — a check beside
+ * «ещё ничего не передано» would say it was. The circled check that stood here is gone from the app (the operator,
+ * 2026-12-02: «Don't use this icon anywhere … This one is a Sberbank icon», «Просто галочка без круга», «А: серый «i»»).
+ */
+internal fun handOverMark(ok: Boolean?): ImageVector = when (ok) {
+    true -> Icons.check
+    false -> Icons.alert
+    null -> Icons.info
+}
+
+/**
  * «Пул звонков VK» (the canvas, F-VkPool; D6): the calls the owner's account keeps for its server's participants, what
  * the server's panel last took, and the two things to do with them. The pool fills itself at every connect: this sheet
  * shows it, and does the same on demand.
@@ -574,7 +587,7 @@ internal fun VkPoolSheet(profileArg: String, close: () -> Unit) {
                 val handOver = pool.handOver
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                     Icon(
-                        if (handOver?.ok == false) Icons.alert else Icons.checkCircle, contentDescription = null, modifier = Modifier.size(18.dp),
+                        handOverMark(handOver?.ok), contentDescription = null, modifier = Modifier.size(18.dp),
                         tint = when (handOver?.ok) {
                             true -> colors.ok
                             false -> colors.danger

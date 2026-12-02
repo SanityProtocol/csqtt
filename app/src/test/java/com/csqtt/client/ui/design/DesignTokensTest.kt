@@ -3,7 +3,9 @@ package com.csqtt.client.ui.design
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import com.csqtt.client.CsqttConstants
+import com.csqtt.client.ui.tunnel.handOverMark
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -38,7 +40,7 @@ class DesignTokensTest {
     @Test
     fun `every icon builds`() {
         // each is built on first use: a mistyped path would throw when its screen opens
-        assertEquals(43, Icons.all.size)
+        assertEquals(42, Icons.all.size)
         for (icon in Icons.all) assertTrue(icon.root.size > 0)
     }
 
@@ -50,5 +52,16 @@ class DesignTokensTest {
             assertEquals(systemDark, isDarkMode(CsqttConstants.Theme.MODE_SYSTEM, systemDark))
             assertEquals("an unknown stored mode follows the system", systemDark, isDarkMode("sepia", systemDark))
         }
+    }
+
+    /**
+     * «Пул звонков VK», the line of the hand-over (card p3-check-icon; the operator, 2026-12-02: «Просто галочка без
+     * круга», «А: серый «i»»): a check only once the server took the hashes.
+     */
+    @Test
+    fun `the pool's hand-over line has a check only once the hashes were handed over`() {
+        assertSame(Icons.check, handOverMark(true))
+        assertSame(Icons.alert, handOverMark(false))
+        assertSame(Icons.info, handOverMark(null))
     }
 }

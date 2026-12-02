@@ -137,6 +137,43 @@ class TunnelFormTest {
     }
 
     /**
+     * The «?» of «Потоки» speaks of what the count's pill counts (card p3-check-icon; the operator, 2026-12-02:
+     * «Вариант 1»): with hashes, of hashes, as it did; in «Через API», where the pill reads «на звонок» and the
+     * profile has no hashes, of the calls the account makes — in place of the paragraph on hashes.
+     */
+    @Test
+    fun theHelpOfStreamsSpeaksOfCallsInTheApiWayAndOfHashesWhereTheProfileHasThem() {
+        runBlocking {
+            slot.saveFormAddress("203.0.113.1", null, store.profileEpoch.first())
+            slot.saveVkHashesOnly("H".repeat(20))
+            slot.saveWorkersPerHash(30)
+        }
+        val help = hasContentDescription("Подробнее: Потоки")
+        val ofHashes = "Потоки идут на хеши десятками"
+        val ofCalls = "Звонки создаёт ваш аккаунт VK: по одному на каждые 10 потоков"
+        // what is true of every way stands in both
+        val everyWay = listOf("Один поток даёт около 2 Мбит/с", "Сервер может разрешить меньше")
+        ActivityScenario.launch(MainActivity::class.java).use {
+            openTunnel()
+            compose.onNodeWithText("Дополнительно").performScrollTo().performClick()
+            compose.onNode(help).performScrollTo().performClick()
+            compose.waitUntil(5_000) { shown(ofHashes, substring = true) }
+            assertFalse(shown(ofCalls, substring = true))
+            for (common in everyWay) assertTrue(common, shown(common, substring = true))
+            compose.onNodeWithText("Понятно").performClick()
+            compose.waitUntil(5_000) { !shown("Понятно") }
+
+            runBlocking { slot.saveVkAccess(VkAccess.Api) }
+            compose.waitUntil(5_000) { shown("30 (10 на звонок)") }
+            compose.onNode(help).performScrollTo().performClick()
+            compose.waitUntil(5_000) { shown(ofCalls, substring = true) }
+            assertTrue(shown("от 70 потоков на звонок приходится до 20", substring = true))
+            assertFalse("no hashes in this way: nothing is said of them", shown(ofHashes, substring = true))
+            for (common in everyWay) assertTrue(common, shown(common, substring = true))
+        }
+    }
+
+    /**
      * The operator, 2026-11-27: the count of streams is said per hash; the line has four zones, counted per hash
      * (green to 20, blue to 50, orange to 70, red above), and a thumb let go in the orange or the red zone, from a zone
      * below it, is asked about before the count is stored. It moves in tens, from ten (2026-12-01: «make the step by
