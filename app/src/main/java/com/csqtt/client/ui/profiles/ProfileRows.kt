@@ -80,7 +80,6 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import com.csqtt.client.DeleteRefusal
-import com.csqtt.client.DeployManager
 import com.csqtt.client.ProfileAction
 import com.csqtt.client.ProfileEntry
 import com.csqtt.client.ProfileKind
@@ -196,7 +195,7 @@ internal fun profileActs(look: Boolean = false, afterPick: (ProfileEntry) -> Uni
                 ProfileAction.Delete -> {
                     val refused = deleteRefusal(
                         runsOnIt = TunnelManager.connectionState.value.powerIsOn && TunnelManager.runTargetProfile() == entry.index,
-                        deploying = DeployManager.isDeploying.value,
+                        deploying = owners.deploy.busy.value,
                     )
                     when (refused) {
                         DeleteRefusal.Running -> messages.show(context.getString(R.string.profile_delete_running))

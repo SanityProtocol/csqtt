@@ -27,14 +27,17 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.csqtt.client.R
 import com.csqtt.client.ui.design.Csq
 import com.csqtt.client.ui.design.Icons
 import com.csqtt.client.ui.design.Ink
@@ -141,7 +144,15 @@ internal fun Facts(items: List<Pair<FactKind, String>>, modifier: Modifier = Mod
     val colors = Csq.colors
     Column(modifier.padding(vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         for ((kind, text) in items) {
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            // TalkBack hears what the mark says: a cross and a tick are pictures (P3 B0's carry)
+            val said = stringResource(
+                when (kind) {
+                    FactKind.Gone -> R.string.fact_gone
+                    FactKind.Kept -> R.string.fact_kept
+                    FactKind.Info -> R.string.fact_info
+                },
+            )
+            Row(Modifier.semantics(mergeDescendants = true) { stateDescription = said }, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 val (icon, tint) = when (kind) {
                     FactKind.Gone -> Icons.close to colors.danger
                     FactKind.Kept -> Icons.check to colors.ok
@@ -192,8 +203,18 @@ internal fun Steps(steps: List<Step>, modifier: Modifier = Modifier) {
     val colors = Csq.colors
     Column(modifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
         for (step in steps) {
+            // TalkBack hears where the step stands: its mark is a picture (P3 B0's carry)
+            val said = stringResource(
+                when (step.state) {
+                    StepState.Done -> R.string.step_done
+                    StepState.Active -> R.string.step_active
+                    StepState.Pending -> R.string.step_pending
+                    StepState.Failed -> R.string.step_failed
+                    StepState.Warn -> R.string.step_warn
+                },
+            )
             Row(
-                Modifier.defaultMinSize(minHeight = 30.dp).padding(vertical = 3.dp),
+                Modifier.defaultMinSize(minHeight = 30.dp).padding(vertical = 3.dp).semantics(mergeDescendants = true) { stateDescription = said },
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 StepMark(step.state)

@@ -52,6 +52,7 @@ import com.csqtt.client.ProfileScope
 import com.csqtt.client.QuestionPlace
 import com.csqtt.client.R
 import com.csqtt.client.RunView
+import com.csqtt.client.VpsState
 import com.csqtt.client.ReconnectTap
 import com.csqtt.client.RefusalKind
 import com.csqtt.client.SettingsStore
@@ -376,6 +377,15 @@ private fun tabBadges(): Map<Tab, TabBadge> {
         // TalkBack still reads the count
         badges[Tab.Logs] = TabBadge(if (unread > 99) MANY else unread.toString(), warn = !running, description = spoken)
     }
+    // «Сервер» says a check that runs, and one that failed (the canvas, F-ServerChecking, F-ServerCheckError); a
+    // question waiting there comes over both
+    val servers by LocalOwners.current.deploy.states.collectAsStateWithLifecycle()
+    when {
+        servers.values.any { it is VpsState.Failed } ->
+            badges[Tab.Server] = TabBadge(QUESTION_MARK, warn = true, description = stringResource(R.string.server_badge_failed))
+        servers.values.any { it is VpsState.Checking } ->
+            badges[Tab.Server] = TabBadge(RUNNING_MARK, warn = false, description = stringResource(R.string.server_badge_checking))
+    }
     for (question in questions.asReversed()) {
         badges[question.place.tab()] = TabBadge(QUESTION_MARK, warn = true, description = question.title)
     }
@@ -383,4 +393,5 @@ private fun tabBadges(): Map<Tab, TabBadge> {
 }
 
 private const val QUESTION_MARK = "!"
+private const val RUNNING_MARK = "…"
 private const val MANY = "99+"

@@ -74,6 +74,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.csqtt.client.ConnectionState
 import com.csqtt.client.Disc
 import com.csqtt.client.HomeNotice
+import com.csqtt.client.ui.server.ServerQuestionCard
 import com.csqtt.client.HomeRooms
 import com.csqtt.client.ProfileEntry
 import com.csqtt.client.ProfileKind
@@ -563,6 +564,7 @@ private fun ListNotice(notice: HomeNotice, view: HomeView) {
                 if (certOf != null) Icon(Icons.chevronRight, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.faint)
             }
         }
+        is HomeNotice.ServerQuestion -> ServerQuestionCard(notice.title, notice.text, notice.action, { actions.openServer(notice.vps) })
         // drawn in the state's own block: the button under the status, the network in the timer's place
         HomeNotice.Captcha, is HomeNotice.PausedOn -> Unit
     }

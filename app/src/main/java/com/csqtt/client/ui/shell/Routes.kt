@@ -16,6 +16,12 @@ import com.csqtt.client.ui.profiles.SubCertChangedDialog
 import com.csqtt.client.ui.profiles.SubDeleteDialog
 import com.csqtt.client.ui.profiles.SubEditSheet
 import com.csqtt.client.ui.profiles.SubImportSheet
+import com.csqtt.client.ui.server.HostKeyDialog
+import com.csqtt.client.ui.server.InstanceDetailsSheet
+import com.csqtt.client.ui.server.SshKeysSheet
+import com.csqtt.client.ui.server.VpsDeleteDialog
+import com.csqtt.client.ui.server.VpsListSheet
+import com.csqtt.client.ui.server.VpsRenameDialog
 import com.csqtt.client.ui.tunnel.HashesSheet
 import com.csqtt.client.ui.tunnel.InfoDialog
 import com.csqtt.client.ui.tunnel.RiskDialog
@@ -57,6 +63,12 @@ internal object Routes {
     const val TURN_SUBNETS = "turn-subnets"
     const val RISK = "risk"
     const val INFO = "info"
+    const val VPS_LIST = "vps-list"
+    const val VPS_RENAME = "vps-rename"
+    const val VPS_DELETE = "vps-delete"
+    const val SSH_KEYS = "ssh-keys"
+    const val HOST_KEY = "host-key"
+    const val INSTANCE_DETAILS = "instance-details"
 
     /** A csqtt:// link waiting for the user's answer (M-70, M-71), by the id [PendingLink] keeps it under. */
     fun linkImport(id: String) = Dest(LINK_IMPORT, Layer.Dialog, id)
@@ -105,6 +117,20 @@ internal object Routes {
     /** What a setting's choices mean: [topic] of InfoTopic. */
     fun info(topic: String) = Dest(INFO, Layer.Dialog, topic)
 
+    // «Сервер»'s sheets and questions (B4a) carry the VPS record they are about, by its index
+    fun vpsList() = Dest(VPS_LIST, Layer.Sheet)
+    fun vpsRename(vps: Int) = Dest(VPS_RENAME, Layer.Dialog, vps.toString())
+    fun vpsDelete(vps: Int) = Dest(VPS_DELETE, Layer.Dialog, vps.toString())
+
+    /** «Ключ SSH» of the access form of [target]: a record's index, or DeployOwner.NEW_VPS for a VPS not stored yet. */
+    fun sshKeys(target: String) = Dest(SSH_KEYS, Layer.Sheet, target)
+
+    /** D1's question about VPS [vps]: it is in the saved navigation, so it is asked again after the process died. */
+    fun hostKey(vps: Int) = Dest(HOST_KEY, Layer.Dialog, vps.toString())
+
+    /** «Подробнее» of the installation [key] names in the list of VPS [vps]. */
+    fun instanceDetails(vps: Int, key: String) = Dest(INSTANCE_DETAILS, Layer.Sheet, "$vps|$key")
+
     /** What stands for a subscription's URL where the URL itself must not be written. */
     fun subscriptionKey(url: String): String = url.trim().hashCode().toString()
 
@@ -127,6 +153,12 @@ internal object Routes {
         TURN_SUBNETS to { dest, close -> TurnSubnetsSheet(dest.arg, close) },
         RISK to { dest, close -> RiskDialog(dest.arg, close) },
         INFO to { dest, close -> InfoDialog(dest.arg, close) },
+        VPS_LIST to { _, close -> VpsListSheet(close) },
+        VPS_RENAME to { dest, close -> VpsRenameDialog(dest.arg, close) },
+        VPS_DELETE to { dest, close -> VpsDeleteDialog(dest.arg, close) },
+        SSH_KEYS to { dest, close -> SshKeysSheet(dest.arg, close) },
+        HOST_KEY to { dest, close -> HostKeyDialog(dest.arg, close) },
+        INSTANCE_DETAILS to { dest, close -> InstanceDetailsSheet(dest.arg, close) },
     )
 
     /** Set by instrumented tests only: routes of their own beside the app's. */

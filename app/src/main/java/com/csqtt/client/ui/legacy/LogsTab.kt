@@ -40,7 +40,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.csqtt.client.BuildConfig
-import com.csqtt.client.DeployManager
 import com.csqtt.client.LogBook
 import com.csqtt.client.LogEntry
 import com.csqtt.client.LogText
@@ -86,7 +85,7 @@ private fun LogsTerminal() {
     }.collectAsStateWithLifecycle(initialValue = remember { book.snapshot() })
     val listState = rememberLazyListState()
     val copiedMessage = stringResource(R.string.logs_copied)
-    val isDeploying by DeployManager.isDeploying.collectAsStateWithLifecycle()
+    val isDeploying by com.csqtt.client.ui.shell.LocalOwners.current.deploy.busy.collectAsStateWithLifecycle()
 
     // follows the newest record unless the user dragged the list up to read; a drag that ends at the bottom follows
     // again. Only the user's drags decide it: the tab's own scroll to the end never does

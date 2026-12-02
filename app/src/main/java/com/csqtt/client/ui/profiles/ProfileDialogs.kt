@@ -91,8 +91,8 @@ internal fun ProfileRenameDialog(profile: Int?, close: () -> Unit) {
 
 /**
  * «Удалить профиль?» (the canvas, F-ProfileDelete, F-ProfileDeleted; I11: a local delete is confirmed by a dialog, never
- * by typed text). The question stays, and the message after it has «Вернуть» (the operator, 2026-11-29).
- * Until «Сервер» lists the server records (B4a), the record only this profile links goes with it, and the dialog says so.
+ * by typed text). The question stays, and the message after it has «Вернуть» (the operator, 2026-11-29). The profile
+ * alone goes: a VPS record it links stays in «Сервер» (B4a).
  */
 @Composable
 internal fun ProfileDeleteDialog(profile: Int?, close: () -> Unit) {
@@ -100,7 +100,6 @@ internal fun ProfileDeleteDialog(profile: Int?, close: () -> Unit) {
     val context = LocalContext.current.applicationContext
     val messages = LocalOwners.current.messages
     val entry = rememberProfile(profile, close) ?: return
-    val takesServerRecord by produceState(false, entry.index) { value = store.profileHoldsOnlyLinkToVps(entry.index) }
     DialogFrame(
         title = stringResource(R.string.profile_delete_title, entry.name),
         onDismiss = close,
@@ -128,9 +127,6 @@ internal fun ProfileDeleteDialog(profile: Int?, close: () -> Unit) {
         },
     ) {
         Text(stringResource(R.string.profile_delete_text), style = Type.body, color = Csq.colors.text)
-        if (takesServerRecord) {
-            Text(stringResource(R.string.profile_delete_server_record), style = Type.fact, color = Csq.colors.muted, modifier = Modifier.padding(top = 2.dp))
-        }
     }
 }
 

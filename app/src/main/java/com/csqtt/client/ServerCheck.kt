@@ -1,0 +1,615 @@
+package com.csqtt.client
+
+import com.csqtt.deploy.inspect.Classification
+import com.csqtt.deploy.inspect.Classifier
+import com.csqtt.deploy.inspect.Finding
+import com.csqtt.deploy.inspect.InstallState
+import com.csqtt.deploy.inspect.Installation
+import com.csqtt.deploy.inspect.Inventory
+import com.csqtt.deploy.inspect.Owner
+import com.csqtt.deploy.inspect.Preflight
+import com.csqtt.deploy.inspect.PreflightRules
+import com.csqtt.deploy.inspect.ProtocolLine
+import com.csqtt.deploy.inspect.Runtime
+import com.csqtt.deploy.inspect.Verdict
+import com.csqtt.deploy.plan.Action
+import com.csqtt.deploy.plan.BoxIssue
+import com.csqtt.deploy.plan.Compatibility
+import com.csqtt.deploy.plan.Entry
+import com.csqtt.deploy.plan.Manager
+import com.csqtt.deploy.plan.Offer
+import com.csqtt.deploy.plan.Proposal
+import com.csqtt.deploy.plan.ProposalRefused
+import com.csqtt.deploy.plan.Proposer
+import com.csqtt.deploy.plan.Version
+import com.csqtt.deploy.ssh.PrivilegeFailure
+import com.csqtt.deploy.ssh.SshFailure
+import com.csqtt.deploy.wire.LineCodec
+import com.csqtt.deploy.wire.Report
+
+/**
+ * «Сервер» (P3 B4a) as the screens read it, from what deploy v3's engine found on a VPS: the check's six rows, what each
+ * finding says, the list's cards and which profile is on which server. Pure: the engine's types in, words out, nothing
+ * of Android — the owner (DeployOwner) runs the check, the tab draws this.
+ */
+
+/** A check's rows (the operator, 2026-12-01, variant B): two steps of the connection, then the inspection's four. */
+internal enum class CheckRowId(val title: String) {
+    Ssh("Подключение по SSH"),
+    Root("Права root / sudo"),
+    System("Система и архитектура"),
+    Installs("Поиск установок"),
+    Ports("Свободные порты"),
+    Environment("Среда: пересылка, NAT, TUN, файрвол"),
+}
+
+internal enum class RowState { Done, Active, Pending, Failed }
+
+internal data class CheckRow(val id: CheckRowId, val state: RowState, val fact: String? = null)
+
+internal enum class CheckStage { Connecting, Elevating, Inspecting, Ended }
+
+/** How the check became root, for its row: «root», «через sudo». */
+internal enum class RootWay(val text: String) { Root("root"), Sudo("через sudo") }
+
+/**
+ * A check as far as it went. [login] is who signs in where («deploy@198.51.100.20:22»), [byKey] how. A failure ends it
+ * where it happened: [ssh], [privilege], a report cut short ([broken]), or a complete report ([box]) the environment
+ * stops.
+ */
+internal data class CheckProgress(
+    val login: String,
+    val byKey: Boolean,
+    val stage: CheckStage,
+    val root: RootWay? = null,
+    val ssh: SshFailure? = null,
+    val privilege: PrivilegeFailure? = null,
+    val broken: Boolean = false,
+    val box: ServerBox? = null,
+) {
+    val failed: Boolean get() = ssh != null || privilege != null || broken || (stage == CheckStage.Ended && box?.opensList == false)
+}
+
+/** What a finding says on its row, and what to do about it. */
+internal class Said(val fact: String, val help: String)
+
+internal object ServerTexts {
+    private const val SUPPORTED = "Нужен Debian 11, Ubuntu 20.04, AlmaLinux, Rocky или RHEL 8, Fedora 40 — или новее."
+
+    fun ssh(kind: SshFailure, login: String): Said {
+        val where = login.substringAfter('@')
+        return when (kind) {
+            SshFailure.DNS -> Said("Адрес ${where.substringBeforeLast(':')} не найден", "Проверьте адрес сервера и интернет на телефоне.")
+            SshFailure.REFUSED -> Said("$where отклоняет соединение", "Порт SSH закрыт или указан не тот: проверьте его в письме хостера.")
+            SshFailure.NO_ROUTE -> Said("До $where не добраться", "Проверьте адрес сервера и интернет на телефоне.")
+            SshFailure.TIMEOUT -> Said("$where не отвечает", "Сервер выключен, адрес не тот или порт закрыт файрволом.")
+            SshFailure.NOT_SSH -> Said(
+                "На $where отвечает не SSH",
+                "Проверьте порт. Так же выглядит блокировка адреса защитой сервера (fail2ban): тогда повторите позже.",
+            )
+            SshFailure.KEX -> Said("Не удалось договориться о шифровании", "SSH на сервере слишком старый или настроен необычно.")
+            SshFailure.AUTH -> Said(
+                "$login отверг пароль или ключ",
+                "Повторять сами не будем: fail2ban мог бы заблокировать адрес. Проверьте логин и пароль из письма хостера, " +
+                    "вход по паролю в sshd (PasswordAuthentication), а для ключа — что он добавлен на сервер.",
+            )
+            SshFailure.KEY_FORMAT -> Said("Ключ SSH не распознан", "Нужен приватный ключ: OpenSSH, RSA PEM, EC, PKCS#8 или PuTTY (.ppk).")
+            SshFailure.KEY_PASSPHRASE -> Said("Ключ зашифрован, а пароль ключа не подошёл", "Укажите пароль ключа в «Ключ SSH».")
+            SshFailure.CLOSED -> Said("Соединение оборвалось", "Сервер закрыл соединение. Проверьте снова.")
+            // a changed key is a question of its own (DeployState.HostKeyChanged), never this row's
+            SshFailure.HOST_KEY_CHANGED, SshFailure.OTHER -> Said("Не удалось подключиться", "Что ответил сервер, записано в «Логах».")
+        }
+    }
+
+    fun privilege(kind: PrivilegeFailure, login: String): Said = when (kind) {
+        PrivilegeFailure.NO_SUDO -> Said("На сервере нет sudo", "Войдите как root или установите sudo и дайте его этому пользователю.")
+        PrivilegeFailure.SUDO_PASSWORD_NEEDED -> Said("sudo просит пароль", "Укажите «Пароль sudo» в доступе по SSH.")
+        PrivilegeFailure.SUDO_PASSWORD_WRONG -> Said(
+            "sudo не принял пароль",
+            "Проверьте пароль sudo. Повторять сами не будем: sudo считает неудачные попытки.",
+        )
+        PrivilegeFailure.NOT_IN_SUDOERS -> Said(
+            "Пользователю ${login.substringBefore('@')} sudo не разрешён",
+            "Добавьте его в sudoers или войдите как root.",
+        )
+    }
+
+    /** The row a finding is said on. Every finding has one: a new one does not compile until it is placed. */
+    fun rowOf(finding: Finding): CheckRowId = when (finding) {
+        Finding.NOT_ROOT -> CheckRowId.Root
+        Finding.OS_UNKNOWN, Finding.OS_UNSUPPORTED, Finding.OS_ROLLING, Finding.NO_SYSTEMD, Finding.NO_SYSTEMD_RUN,
+        Finding.DECLARATIVE, Finding.ARCH_UNSUPPORTED, Finding.NOT_A_VPS, Finding.CONTAINER, Finding.DISK_LOW,
+        Finding.RAM_LOW, Finding.CLOCK_SKEW, Finding.PKG_BUSY, Finding.PKG_HALF_CONFIGURED, Finding.TOOLS_MISSING,
+        Finding.RUNDIR_NOEXEC -> CheckRowId.System
+        Finding.DEPLOY_RUNNING, Finding.DOCKER_UNSUPPORTED -> CheckRowId.Installs
+        Finding.PORT80_TAKEN -> CheckRowId.Ports
+        Finding.TUN_DEVICE_MISSING, Finding.NO_TUN, Finding.TUN_UNTESTED, Finding.NO_NAT, Finding.NAT_UNTESTED,
+        Finding.FORWARDING_LOCKED, Finding.NO_IPV4, Finding.UPLINK_LIKE_DOCKER_BRIDGE, Finding.BEHIND_NAT,
+        Finding.FORWARD_DROPPED_BY_NFT, Finding.MIXED_IPTABLES, Finding.NFTABLES_FLUSHES, Finding.FIREWALLD, Finding.UFW,
+        Finding.HOST_UNREACHABLE -> CheckRowId.Environment
+    }
+
+    /** What a finding that stops a new install says. The rest (warnings, notes) are the create form's to say. */
+    fun stop(verdict: Verdict): Said {
+        val detail = verdict.detail
+        return when (verdict.finding) {
+            Finding.NOT_ROOT -> Said("Проверка шла без прав root", "Войдите как root или дайте пользователю sudo.")
+            Finding.OS_UNKNOWN -> Said("Система не определена: нет /etc/os-release", SUPPORTED)
+            Finding.OS_UNSUPPORTED -> Said("$detail не поддерживается", "$SUPPORTED Обновите систему на VPS или возьмите другой.")
+            Finding.NO_SYSTEMD -> Said("На сервере нет systemd", "Серверу нужен systemd: возьмите обычный VPS с Debian или Ubuntu.")
+            Finding.NO_SYSTEMD_RUN -> Said("На сервере нет systemd-run", "Без этой команды установка не запускается: поставьте пакет systemd целиком.")
+            Finding.DECLARATIVE -> Said(
+                "Система собирается из своей конфигурации" + if (detail.isEmpty()) "" else " ($detail)",
+                "На такой системе установщик ничего менять не может.",
+            )
+            Finding.ARCH_UNSUPPORTED -> Said("Архитектура $detail не поддерживается", "Нужен x86_64, aarch64 или armv7.")
+            Finding.NOT_A_VPS -> Said("Это WSL, а не сервер", "Сервер ставится на обычный Linux-сервер.")
+            Finding.TUN_DEVICE_MISSING -> Said(
+                "Нет /dev/net/tun: без него сервер не создаст туннель",
+                "Включите TUN в панели хостера (часто это галочка «TUN/TAP» у VPS на OpenVZ/LXC) и проверьте снова.",
+            )
+            Finding.NO_TUN -> Said("Ядро не даёт создать TUN", "Включить TUN может только хостер: галочка «TUN/TAP» в панели VPS или запрос в поддержку.")
+            Finding.NO_NAT -> Said("NAT на сервере не работает", "Без NAT клиенты не выйдут в интернет. На OpenVZ/LXC его включает хостер.")
+            Finding.FORWARDING_LOCKED -> Said("Пересылку пакетов включить нельзя", "ip_forward выключен и закрыт для записи: его включает хостер.")
+            Finding.NO_IPV4 -> Said("У сервера нет выхода в интернет по IPv4", "Серверу нужен адрес IPv4 и маршрут по умолчанию.")
+            Finding.UPLINK_LIKE_DOCKER_BRIDGE -> Said(
+                "Сетевой интерфейс $detail назван как мост Docker",
+                "Сервер отбрасывает трафик на интерфейсы с именем br-…: переименуйте интерфейс или возьмите другой VPS.",
+            )
+            Finding.FORWARD_DROPPED_BY_NFT -> Said(
+                "Файрвол сервера отбрасывает пересылку" + if (detail.isEmpty()) "" else " ($detail)",
+                "В nftables есть цепочка forward с политикой drop: разрешите пересылку или уберите эту таблицу.",
+            )
+            Finding.MIXED_IPTABLES -> Said(
+                "Правила файрвола лежат сразу в iptables-legacy и в nft",
+                "Оставьте одну систему: update-alternatives --config iptables.",
+            )
+            Finding.DISK_LOW -> Said(
+                "Мало места на диске" + (Regex("^(\\d+) MB").find(detail)?.let { ": свободно ${it.groupValues[1]} МБ" } ?: ""),
+                "Нужно не меньше 300 МБ свободного места.",
+            )
+            Finding.RUNDIR_NOEXEC -> Said("Из $detail нельзя запускать файлы (noexec)", "Установщик запускается оттуда: снимите noexec с этого каталога.")
+            // not stops: said here only so that a finding raised to a stop later is still named
+            else -> Said(verdict.finding.name + if (detail.isEmpty()) "" else ": $detail", "")
+        }
+    }
+
+    /** A box problem in words: its title and what it means. The engine's code and detail stay for the ones without words. */
+    fun issue(issue: BoxIssue): Pair<String, String> = when (issue.code) {
+        "B9" -> "Два сервера на одном UDP-порту" to "Работает только один (${issue.detail}). Какой убрать, выбирается действиями у самой установки."
+        "B10" -> "Порт сервера занят другой программой" to "${issue.detail}. Пока порт занят, сервер на нём не запустится."
+        "B11" -> "Прежняя установка не дошла до конца" to issue.detail
+        "B14", "B24" -> "Проблема сервера" to "Служба ${issue.subject} без своего помощника оставит Docker выключенным после перезагрузки."
+        "B15" -> "Проблема сервера" to "Сервер перешёл под swg-panel, а таймер сертификата прежней установки всё ещё работает."
+        "S1" -> "Проблема сервера" to "От нашей установки осталась настройка, которая включает пересылку пакетов при каждой загрузке."
+        "B17" -> "Интерфейс csqtt1 занят другой программой" to "Сервер из приложения 2.5 удалит его при своём следующем запуске (${issue.detail})."
+        else -> "Проблема сервера" to "${issue.code}: ${issue.detail}"
+    }
+
+    fun plural(count: Int, one: String, few: String, many: String): String {
+        val n = count % 100
+        return when {
+            n in 11..14 -> many
+            n % 10 == 1 -> one
+            n % 10 in 2..4 -> few
+            else -> many
+        }
+    }
+
+    /** «3 дня», «4 ч», «12 мин»: one unit, the largest that fits. */
+    fun uptime(seconds: Long): String = when {
+        seconds >= 86_400 -> (seconds / 86_400).toInt().let { "$it ${plural(it, "день", "дня", "дней")}" }
+        seconds >= 3_600 -> "${seconds / 3_600} ч"
+        seconds >= 60 -> "${seconds / 60} мин"
+        else -> "меньше минуты"
+    }
+
+    private val SYSTEMS = mapOf(
+        "ubuntu" to "Ubuntu", "debian" to "Debian", "raspbian" to "Raspbian", "almalinux" to "AlmaLinux", "rocky" to "Rocky Linux",
+        "rhel" to "RHEL", "ol" to "Oracle Linux", "centos" to "CentOS", "fedora" to "Fedora",
+    )
+
+    /** «Ubuntu 24.04 · x86_64 · свободно 12 ГБ», from what the inspection read; a fact it did not read is left out. */
+    fun system(preflight: Preflight): String {
+        val os = preflight.facts("os")
+        val name = SYSTEMS[os["id"]]?.let { "$it ${os["version"]}".trim() } ?: os["name"]
+        val disk = preflight.facts("disk")
+        val freeKb = listOfNotNull(disk["varlib_kb"].toLongOrNull(), disk["opt_kb"].toLongOrNull()).minOrNull()
+        val free = freeKb?.let { kb -> if (kb >= 1_048_576) "свободно ${kb / 1_048_576} ГБ" else "свободно ${kb / 1024} МБ" }
+        return listOfNotNull(name.takeIf { it.isNotEmpty() }, preflight.facts("arch")["machine"].takeIf { it.isNotEmpty() }, free).joinToString(" · ")
+    }
+}
+
+/**
+ * A VPS as a complete inspection found it: the report read once, into everything the screens ask of it. The list's
+ * actions are worked out here, from the report, every time — never kept — so an app update cannot show a stale list.
+ */
+internal class ServerBox private constructor(
+    val report: String,
+    val preflight: Preflight,
+    val verdicts: List<Verdict>,
+    val inventory: Inventory,
+    val classification: Classification,
+    val entries: List<Entry>,
+    val issues: List<BoxIssue>,
+    val carried: Version,
+    /**
+     * «Создать новый» as the engine would start it, worked out once at the check's end and kept with the choice: its
+     * ports are drawn at random, and the ones the check named are the ones the form opens with. Null where the engine
+     * refuses to propose one.
+     */
+    val draft: Proposal?,
+) {
+    /** What stops a new install on this VPS. */
+    val stops: List<Verdict> = PreflightRules.stops(verdicts)
+
+    /** What stops an update or a repair of what is installed, too. */
+    val coreStops: List<Verdict> = PreflightRules.stopsACoreRun(verdicts)
+
+    /**
+     * Whether the check ends in the list (the operator, 2026-12-02): it does when nothing stops a new install, and also
+     * when something does and servers were found — they are acted on whatever stops a new one, as the engine has it. A
+     * stop with nothing found is the check's failure.
+     */
+    val opensList: Boolean get() = stops.isEmpty() || entries.isNotEmpty()
+
+    /** Whether a new server can be put here: nothing stops one, and the engine has a place for it. */
+    val canCreate: Boolean get() = stops.isEmpty() && draft != null
+
+    /** The servers among the entries: what «Нашлось N серверов CSQTT» counts — not leftovers, not another protocol's. */
+    val servers: Int
+        get() = entries.count { it.installation.state != InstallState.LEFTOVER && it.compatibility != Compatibility.OTHER_PROTOCOL }
+
+    /** «1 сервер CSQTT», «8 записей» (leftovers and other protocols among them), «серверов CSQTT нет». */
+    fun countText(): String = when {
+        entries.isEmpty() -> "серверов CSQTT нет"
+        servers == entries.size -> "$servers ${ServerTexts.plural(servers, "сервер", "сервера", "серверов")} CSQTT"
+        else -> "${entries.size} ${ServerTexts.plural(entries.size, "запись", "записи", "записей")}"
+    }
+
+    companion object {
+        /** Null for a report that is not whole: nothing is read from a part of one. */
+        fun from(report: String, carried: Version, nowEpochSeconds: Long, draft: Proposal?): ServerBox? {
+            val lines = (LineCodec.parse(report) as? Report.Complete)?.lines ?: return null
+            val preflight = Preflight.from(lines)
+            val inventory = Inventory.from(lines)
+            val classification = Classifier.classify(inventory)
+            return ServerBox(
+                report, preflight, PreflightRules.verdicts(preflight, nowEpochSeconds), inventory, classification,
+                Manager.entries(classification, carried, inventory), Manager.boxIssues(classification), carried, draft,
+            )
+        }
+
+        /** A report just received, with its proposal made now: free ports, the first free interface and subnet. */
+        fun checked(report: String, carried: Version, nowEpochSeconds: Long): ServerBox? {
+            val box = from(report, carried, nowEpochSeconds, null) ?: return null
+            val draft = try {
+                Proposer.propose(box.classification, box.inventory)
+            } catch (_: ProposalRefused) {
+                null
+            }
+            return from(report, carried, nowEpochSeconds, draft)
+        }
+    }
+}
+
+/** The six rows of [progress]: where it stands, and at its end each row's own result. */
+internal fun checkRows(progress: CheckProgress): List<CheckRow> {
+    val how = if (progress.byKey) "ключ" else "пароль"
+    val box = progress.box
+    val rows = ArrayList<CheckRow>(6)
+    rows += when {
+        progress.ssh != null -> CheckRow(CheckRowId.Ssh, RowState.Failed, ServerTexts.ssh(progress.ssh, progress.login).fact)
+        progress.stage == CheckStage.Connecting -> CheckRow(CheckRowId.Ssh, RowState.Active, progress.login)
+        else -> CheckRow(CheckRowId.Ssh, RowState.Done, "${progress.login} · $how")
+    }
+    val notRoot = box?.stops?.firstOrNull { ServerTexts.rowOf(it.finding) == CheckRowId.Root }
+    rows += when {
+        progress.ssh != null || progress.stage == CheckStage.Connecting -> CheckRow(CheckRowId.Root, RowState.Pending)
+        progress.privilege != null -> CheckRow(CheckRowId.Root, RowState.Failed, ServerTexts.privilege(progress.privilege, progress.login).fact)
+        notRoot != null -> CheckRow(CheckRowId.Root, RowState.Failed, ServerTexts.stop(notRoot).fact)
+        progress.stage == CheckStage.Elevating -> CheckRow(CheckRowId.Root, RowState.Active)
+        else -> CheckRow(CheckRowId.Root, RowState.Done, progress.root?.text)
+    }
+    val inspection = listOf(CheckRowId.System, CheckRowId.Installs, CheckRowId.Ports, CheckRowId.Environment)
+    when {
+        // one script, about a second: its four rows turn together
+        box == null && !progress.broken && progress.stage == CheckStage.Inspecting -> inspection.forEach { rows += CheckRow(it, RowState.Active) }
+        progress.broken -> {
+            rows += CheckRow(CheckRowId.System, RowState.Failed, "Сервер ответил не полностью")
+            inspection.drop(1).forEach { rows += CheckRow(it, RowState.Pending) }
+        }
+        box == null -> inspection.forEach { rows += CheckRow(it, RowState.Pending) }
+        else -> for (id in inspection) {
+            val stop = box.stops.firstOrNull { ServerTexts.rowOf(it.finding) == id }
+            rows += if (stop != null) CheckRow(id, RowState.Failed, ServerTexts.stop(stop).fact) else CheckRow(
+                id, RowState.Done,
+                when (id) {
+                    CheckRowId.System -> ServerTexts.system(box.preflight)
+                    CheckRowId.Installs -> if (box.entries.isEmpty()) "не найдено" else "найдено ${box.entries.size}"
+                    CheckRowId.Ports -> box.draft?.let { "UDP ${it.udpPort} · панель ${it.webPort}" }
+                    else -> "в порядке"
+                },
+            )
+        }
+    }
+    return rows
+}
+
+/** What to do about a failed check: the words under its rows. Null while it has not failed. */
+internal fun checkHelp(progress: CheckProgress): String? = when {
+    progress.ssh != null -> ServerTexts.ssh(progress.ssh, progress.login).help
+    progress.privilege != null -> ServerTexts.privilege(progress.privilege, progress.login).help
+    progress.broken -> "Ответ сервера оборвался на полпути. Проверьте снова; если повторится — что пришло, записано в «Логах»."
+    progress.stage == CheckStage.Ended && progress.box?.opensList == false ->
+        progress.box.stops.first().let { ServerTexts.stop(it).help }
+    else -> null
+}
+
+/** Whether a failed check is cured in «Доступ по SSH» (the sign-in or its rights), so its card offers the way there. */
+internal fun checkAsksForAccess(progress: CheckProgress): Boolean = progress.ssh != null || progress.privilege != null
+
+internal enum class Tone { Ok, Warn, Danger, Accent, Muted }
+
+/** One action of a card or of its «Ещё»: what it is called, and in the menu what it does to the server. */
+internal class ShownAction(val action: Action, val text: String, val sub: String?, val primary: Boolean, val danger: Boolean)
+
+/** A profile of the phone as «Сервер» needs it: where it connects, and the VPS record it links. */
+internal data class ServerProfile(val index: Int, val name: String, val host: String, val port: Int, val vps: Int?)
+
+/** One installation as its card says it. [key] names it within its report. */
+internal class InstanceView(
+    val key: String,
+    val title: String,
+    val sub: String,
+    val name: String,
+    val state: Pair<String, Tone>,
+    val live: Boolean,
+    val qualifier: Pair<String, Tone>?,
+    val note: String?,
+    /** In the card's row, the recommended first: two at most, the row never wraps. */
+    val actions: List<ShownAction>,
+    /** Behind ⋮. */
+    val more: List<ShownAction>,
+    /** The profiles that connect to it. */
+    val profiles: List<ServerProfile>,
+    val entry: Entry,
+)
+
+internal object InstanceViews {
+    /** The cards of [box] on VPS [vps] at [vpsHost], with the phone's [profiles] put on the servers they connect to. */
+    fun of(box: ServerBox, vps: Int, vpsHost: String, profiles: List<ServerProfile>): List<InstanceView> {
+        val on = profilesOn(box, vps, vpsHost, profiles)
+        val drift = drift(box, vps, profiles, on)
+        return box.entries.map { entry -> view(entry, box, on[entry.installation.name].orEmpty(), drift?.takeIf { it.first === entry }?.second) }
+    }
+
+    /**
+     * Which profile connects to which installation: one that dials the installation's UDP port, and either links this
+     * VPS record or dials the address the record signs in to.
+     */
+    internal fun profilesOn(box: ServerBox, vps: Int, vpsHost: String, profiles: List<ServerProfile>): Map<String, List<ServerProfile>> =
+        box.entries.associate { entry ->
+            val port = entry.installation.claims.udpPort
+            entry.installation.name to profiles.filter { p ->
+                port != null && p.port == port && (p.vps == vps || (p.host.isNotEmpty() && p.host.equals(vpsHost, ignoreCase = true)))
+            }
+        }
+
+    /**
+     * A proof that a profile is out of date (the operator, 2026-12-01: only on proof, never for an outage): a profile
+     * that links this VPS dials a port no installation here listens on, and exactly one server here that can be
+     * connected to has no profile on it — that server is the profile's, and its port has changed.
+     */
+    internal fun drift(box: ServerBox, vps: Int, profiles: List<ServerProfile>, on: Map<String, List<ServerProfile>>): Pair<Entry, ServerProfile>? {
+        val ports = box.entries.mapNotNull { it.installation.claims.udpPort }.toSet()
+        val stale = profiles.filter { it.vps == vps && it.port !in ports }
+        val free = box.entries.filter { e ->
+            e.installation.claims.udpPort != null && on[e.installation.name].isNullOrEmpty() && e.offers.any { it.action == Action.CONNECT }
+        }
+        return if (stale.size == 1 && free.size == 1) free.single() to stale.single() else null
+    }
+
+    private fun view(entry: Entry, box: ServerBox, profiles: List<ServerProfile>, stale: ServerProfile?): InstanceView {
+        val install = entry.installation
+        val shown = entry.offers.filterNot { it.folded }
+        // removal is never one tap from the list: behind ⋮, with its question. Leftovers are the exception — removing
+        // them is what their card is for
+        val row = shown.filter { it.action != Action.REMOVE && it.action != Action.REMOVE_WITH_STORE }.take(2)
+        val rest = entry.offers.filterNot { it in row }
+        val connectable = entry.offers.any { it.action == Action.CONNECT }
+        val actions = row.map { shownAction(it, box.carried) }.let { list ->
+            // «Обновить с сервера» reads the connection back, as «Подключиться» does: first, and the row keeps two
+            if (stale == null) list
+            else (listOf(ShownAction(Action.CONNECT, "Обновить с сервера", null, primary = true, danger = false)) +
+                list.map { ShownAction(it.action, it.text, it.sub, primary = false, danger = it.danger) }).take(2)
+        }
+        return InstanceView(
+            key = install.name,
+            title = title(install),
+            sub = sub(install),
+            name = install.name,
+            state = state(install.state),
+            live = install.state == InstallState.RUNNING,
+            qualifier = qualifier(entry, stale),
+            note = note(entry, box.carried, profiles, stale, connectable),
+            actions = actions,
+            more = rest.map { shownAction(it, box.carried) },
+            profiles = profiles,
+            entry = entry,
+        )
+    }
+
+    private fun title(install: Installation): String {
+        if (install.state == InstallState.LEFTOVER) {
+            return if (install.owner == Owner.OURS) "CSQTT · остатки нашей установки" else "Остатки прежней установки csqtt"
+        }
+        val mrtt = install.owner == Owner.MRTT || install.owner == Owner.MRTT_BETA || install.build?.line == ProtocolLine.MRTT
+        // a build whose version the inspection could not read is named without one
+        val version = install.build?.version?.takeIf { it.isNotBlank() }?.let { Version.parse(it)?.toString() ?: it }
+        val product = listOfNotNull(if (mrtt) "MRTT" else "CSQTT", version).joinToString(" ")
+        val whose = when (install.owner) {
+            Owner.OURS -> "сборка SanityProtocol"
+            Owner.SWG_BARE, Owner.SWG_DOCKER -> install.claims.iface ?: "swgPanel"
+            Owner.APP_STANDARD, Owner.APP_SIDE, Owner.SIDE_TOOL -> if (install.build?.sanityBuild == true) "сборка SanityProtocol" else "amurcanov"
+            Owner.MRTT, Owner.MRTT_BETA -> "ttrroyy"
+            Owner.HANDMADE, Owner.UNKNOWN -> "установлен вручную"
+        }
+        return "$product · $whose"
+    }
+
+    private fun sub(install: Installation): String {
+        if (install.state == InstallState.LEFTOVER) {
+            return if (Manager.hasDatabase(install)) "служба удалена · база клиентов сохранена"
+            else "файлы в ${install.stores.firstOrNull()?.dir ?: install.name} · службы нет"
+        }
+        val runs = when (install.runtime) {
+            Runtime.SYSTEMD -> "systemd"
+            Runtime.DOCKER -> "Docker"
+            Runtime.PROCESS -> "процесс без службы"
+            Runtime.NONE -> null
+        }
+        val restarts = Regex("(\\d+) restarts").find(install.detail)?.groupValues?.get(1)?.toIntOrNull()
+        val how = when (install.state) {
+            InstallState.RUNNING -> "работает" + (install.uptimeSeconds?.let { " " + ServerTexts.uptime(it) } ?: "")
+            InstallState.CRASH_LOOPING ->
+                restarts?.let { "$it ${ServerTexts.plural(it, "перезапуск", "перезапуска", "перезапусков")}" } ?: install.detail
+            else -> install.detail.takeIf { it.isNotEmpty() }
+        }
+        val swg = "на swgPanel".takeIf { install.owner == Owner.SWG_BARE || install.owner == Owner.SWG_DOCKER }
+        return listOfNotNull(
+            swg, runs, how, install.claims.udpPort?.let { "UDP $it" }, install.claims.webPort?.let { "панель $it" },
+        ).joinToString(" · ")
+    }
+
+    private fun state(state: InstallState): Pair<String, Tone> = when (state) {
+        InstallState.RUNNING -> "работает" to Tone.Ok
+        InstallState.CRASH_LOOPING -> "перезапускается" to Tone.Danger
+        InstallState.FAILED -> "не запускается" to Tone.Danger
+        InstallState.STOPPED -> "остановлен" to Tone.Muted
+        InstallState.DORMANT -> "выключен" to Tone.Muted
+        InstallState.LEFTOVER -> "остатки" to Tone.Muted
+    }
+
+    private fun qualifier(entry: Entry, stale: ServerProfile?): Pair<String, Tone>? = when {
+        entry.compatibility == Compatibility.OUTDATED_21 -> "2.1 — устарел" to Tone.Warn
+        entry.compatibility == Compatibility.OTHER_PROTOCOL -> "другой протокол" to Tone.Warn
+        entry.compatibility == Compatibility.NEWER_THAN_APP -> "новее приложения" to Tone.Warn
+        stale != null -> "профиль устарел" to Tone.Warn
+        entry.installation.owner == Owner.SWG_BARE || entry.installation.owner == Owner.SWG_DOCKER -> "swgPanel" to Tone.Accent
+        else -> null
+    }
+
+    private fun note(entry: Entry, carried: Version, profiles: List<ServerProfile>, stale: ServerProfile?, connectable: Boolean): String? {
+        entry.note?.let { return it }
+        if (stale != null) {
+            return "На сервере UDP ${entry.installation.claims.udpPort}, в профиле «${stale.name}» — ${stale.port}. " +
+                "«Обновить с сервера» прочитает данные с сервера"
+        }
+        val first = entry.offers.firstOrNull { !it.folded }?.action
+        return when {
+            first == Action.UPDATE_FROM_21 -> "После обновления клиенты 2.1 перестанут подключаться: им нужна новая ссылка"
+            first == Action.REPAIR && entry.installation.owner == Owner.OURS -> "«Починить» ставит тот же выпуск заново, база клиентов остаётся"
+            first == Action.REPAIR -> "«Починить» перенесёт сервер на $carried с клиентами и паролями"
+            first == Action.RESTORE -> "«Восстановить» вернёт сервер под тем же именем, с паролями клиентов"
+            first == Action.UPDATE && entry.installation.owner != Owner.OURS ->
+                "Переедет на $carried с клиентами и паролями; клиенты 2.5 подключатся как раньше"
+            profiles.size == 1 -> "Профиль «${profiles.single().name}» подключён к этому серверу"
+            profiles.size > 1 -> "К этому серверу подключены профили: " + profiles.joinToString(", ") { "«${it.name}»" }
+            connectable -> "Профиля для него на этом телефоне нет: «Подключиться» создаст его"
+            else -> null
+        }
+    }
+
+    internal fun shownAction(offer: Offer, carried: Version): ShownAction {
+        val (text, sub) = when (offer.action) {
+            Action.CREATE -> "Создать новый" to null
+            Action.CONNECT -> "Подключиться" to null
+            Action.UPDATE -> "Обновить" to null
+            Action.UPDATE_FROM_21 -> "Обновить до ${carried.major}.${carried.minor}" to null
+            Action.RESTART -> "Перезапустить" to null
+            Action.START -> "Запустить" to null
+            Action.REPAIR, Action.REBUILD_MANIFEST -> "Починить" to null
+            Action.JOURNAL -> "Журнал" to "на сервере ничего не меняется"
+            Action.REMOVE -> "Удалить" to "база останется: «Восстановить» вернёт клиентов"
+            Action.REMOVE_WITH_STORE -> "Удалить вместе с базой" to "набранное подтверждение"
+            Action.REINSTALL_CLEAN -> "Переустановить начисто" to "на его месте — новый, пустой"
+            Action.RESTORE -> "Восстановить" to null
+            Action.REMOVE_LEFTOVERS -> "Удалить остатки" to null
+        }
+        val destroys = offer.action in setOf(Action.REMOVE, Action.REMOVE_WITH_STORE, Action.REINSTALL_CLEAN, Action.REMOVE_LEFTOVERS)
+        return ShownAction(offer.action, text, sub, primary = offer.recommended && !destroys, danger = destroys)
+    }
+}
+
+/**
+ * The question a checked VPS asks (K0; the operator, 2026-12-01: «итог и вопрос»): its title names the VPS — by its own
+ * name in quotes, else by its address — and its line says what was found.
+ */
+internal fun serverQuestionTitle(name: String, host: String): String =
+    if (name.isBlank()) "Проверка $host готова" else "Проверка «${name.trim()}» готова"
+
+internal fun serverQuestionText(box: ServerBox): String = when {
+    box.entries.isEmpty() -> "Серверов CSQTT на нём нет. Можно создать новый."
+    box.servers == box.entries.size ->
+        "${ServerTexts.plural(box.servers, "Нашёлся", "Нашлось", "Нашлось")} ${box.servers} " +
+            "${ServerTexts.plural(box.servers, "сервер", "сервера", "серверов")} CSQTT. " +
+            "Что с ${ServerTexts.plural(box.servers, "ним", "ними", "ними")} сделать?"
+    else -> "${ServerTexts.plural(box.entries.size, "Нашлась", "Нашлось", "Нашлось")} ${box.entries.size} " +
+        "${ServerTexts.plural(box.entries.size, "запись", "записи", "записей")}. Что с ними сделать?"
+}
+
+/**
+ * The VPS «Сервер» shows (the session's choice is never stored): the one the picker chose while it is still there;
+ * else one with a question; else the connection's own; else the first record.
+ */
+internal fun serverTabVps(entries: List<VpsEntry>, states: Map<Int, VpsState>, picked: Int?, connectionVps: Int?): VpsEntry? =
+    entries.firstOrNull { it.index == picked }
+        ?: entries.firstOrNull { states[it.index] is VpsState.Checked || states[it.index] is VpsState.KeyChanged }
+        ?: entries.firstOrNull { it.index == connectionVps }
+        ?: entries.firstOrNull()
+
+/** The line under a VPS's name: where it is, and what is known of it. [time] words a moment (epoch milliseconds). */
+internal fun vpsLine(entry: VpsEntry, state: VpsState, time: (Long) -> String): String {
+    val known = when (state) {
+        VpsState.Unchecked -> "ещё не проверен"
+        is VpsState.Checking -> "проверяется"
+        is VpsState.Failed -> "проверка не удалась ${time(state.atMs)}"
+        is VpsState.KeyChanged -> "SSH-ключ изменился"
+        VpsState.KeyRefused -> "проверка остановлена"
+        is VpsState.Checked -> "${state.box.countText()} · проверено ${time(state.atSeconds * 1000)}"
+    }
+    // a VPS without a name of its own is called by its address: the line does not say the address twice
+    return listOfNotNull("VPS", entry.host.takeIf { entry.name.isNotBlank() }, known).joinToString(" · ")
+}
+
+/** «Подробнее»: what the inspection read of one installation, a label and a value each; what it did not read is left out. */
+internal fun instanceDetails(install: Installation): List<Pair<String, String>> {
+    val unit = install.units.firstOrNull()
+    val proc = install.procs.firstOrNull()
+    val store = install.stores.firstOrNull()
+    val base = store?.files?.firstOrNull { it == "csqtt.db" || it == "passwords.json" }
+    val restarts = unit?.restarts ?: install.containers.firstOrNull()?.restarts
+    return listOfNotNull(
+        unit?.let { "Служба" to it.id },
+        install.containers.firstOrNull()?.let { "Контейнер" to it.name },
+        (unit?.exec?.takeIf { it.isNotEmpty() } ?: proc?.exe)?.let { "Бинарник" to it },
+        install.build?.let { build ->
+            "Сборка" to listOfNotNull(build.version, proc?.sha?.takeIf { it.isNotEmpty() }?.let { "sha256 ${it.take(7)}…" }).joinToString(" · ")
+        },
+        (install.claims.configDir ?: store?.dir)?.let { "Каталог" to it },
+        base?.let { file ->
+            "База" to listOfNotNull(
+                file, install.clients?.let { "$it ${ServerTexts.plural(it, "клиент", "клиента", "клиентов")}" },
+            ).joinToString(" · ")
+        },
+        install.claims.iface?.let { "Интерфейс" to listOfNotNull(it, install.claims.subnet).joinToString(" · ") },
+        listOfNotNull(install.claims.udpPort?.let { "UDP $it" }, install.claims.webPort?.let { "панель $it" })
+            .takeIf { it.isNotEmpty() }?.let { "Порты" to it.joinToString(" · ") },
+        install.uptimeSeconds?.let { up ->
+            "Запущен" to listOfNotNull(
+                ServerTexts.uptime(up), restarts?.let { "$it ${ServerTexts.plural(it, "перезапуск", "перезапуска", "перезапусков")}" },
+            ).joinToString(" · ")
+        },
+    )
+}

@@ -112,6 +112,7 @@ internal object Icons {
     )
     val chevrons by stroke("m7 15 5 5 5-5", "m7 9 5-5 5 5")
     val help by stroke(circle(12f, 12f, 10f), "M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3", "M12 17h.01")
+    val search by stroke(circle(11f, 11f, 8f), "m21 21-4.3-4.3")
     val phone by stroke(rect(5f, 2f, 14f, 20f, 2f), "M12 18h.01")
     val user by stroke("M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2", circle(12f, 7f, 4f))
     val activity by stroke("M22 12h-4l-3 9L9 3l-3 9H2")
@@ -130,7 +131,7 @@ internal object Icons {
             key, cloud, terminal, list, arrowLeft, close, check, loader, warning, info, chevronRight, eye, eyeOff, more,
             viewList, viewOne, sort, pin, bellOff, wifi, alert, shield, c,
             pencil, trash, plus, qr, clipboard, server, image, refresh, copy, chevronUp, chevronDown, lock,
-            switch, link, chevrons, help, phone, user, activity,
+            switch, link, chevrons, help, phone, user, activity, search,
         )
 }
 

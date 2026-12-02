@@ -7,7 +7,7 @@ built the cores (M-161: never typed by hand, never committed).
 <cores dir> holds csqtt-linux-{amd64,arm64,armv7}; the manifest and SHA256SUMS are written next to them.
 
 `version` is the server's own (rust-server/Cargo.toml) and `wireProtocolRevision` its WIRE_PROTOCOL_REVISION; the app reads
-`version` (bundledServerVersion). `buildInputSha256` covers every server build input with line endings normalised, the
+`version` (DeployOwner.carriedServerVersion). `buildInputSha256` covers every server build input with line endings normalised, the
 rustflags (`.cargo/`) and the toolchain file included, plus this build's own recipe (ci/Dockerfile.server, ci/build-server.sh)
 — the inputs the 2.5.x manifest left out.
 """

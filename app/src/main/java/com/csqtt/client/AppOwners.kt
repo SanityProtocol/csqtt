@@ -1,5 +1,6 @@
 package com.csqtt.client
 
+import android.content.Context
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -13,13 +14,15 @@ import kotlinx.coroutines.launch
 /**
  * What outlives the screens (APP-PLAN §4.2 rules 8 and 9), made once with the process: work the user started runs in an
  * owner here, its state a StateFlow the screens only draw, and a question for the user stays in [questions] until it is
- * answered. The deploy, hash-check, VK sign-in, ping and notice owners join with their screens' cards.
+ * answered. The deploy's owner is here since P3 B4a; the hash-check, VK sign-in, ping and notice owners join with their
+ * screens' cards.
  */
-internal class AppOwners {
+internal class AppOwners(context: Context) {
     val questions = Questions()
     val messages = Messages()
     val refusals = Refusals()
     val drafts = Drafts()
+    val deploy = DeployOwner.of(context, questions)
 }
 
 /**
@@ -91,8 +94,11 @@ internal class Refusals(private val id: () -> Long = { System.nanoTime() }) {
 /** Where a question is answered: the tab its badge sits on. */
 internal enum class QuestionPlace { Home, Tunnel, Server }
 
-/** A question the app cannot go on without (a deploy choice, a changed host key): [id] names it in its owner. */
-internal data class Question(val id: String, val place: QuestionPlace, val title: String)
+/**
+ * A question the app cannot go on without (a deploy choice, a changed host key): [id] names it in its owner. [text] is
+ * its second line where it is drawn as a card («Главная», «Логи»), [action] the card's button.
+ */
+internal data class Question(val id: String, val place: QuestionPlace, val title: String, val text: String = "", val action: String = "")
 
 /**
  * Rule 9: a question lives here from the moment its owner asks until it is answered or no longer stands, whatever screen

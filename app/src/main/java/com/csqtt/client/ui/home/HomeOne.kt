@@ -180,6 +180,12 @@ internal fun HomeOne(view: HomeView) {
                                     TextBtn(stringResource(R.string.home_add_link), view.actions.addProfile)
                                     TextBtn(stringResource(R.string.home_open_tunnel), view.actions.openTunnel)
                                 }
+                                // the layout's every question is said here, between the state and the time: what was
+                                // checked, and the way to the choice (the canvas, F-HomeOneQuestion)
+                                is HomeNotice.ServerQuestion -> {
+                                    NoteLine(notice.title, colors.accentText)
+                                    TextBtn(stringResource(R.string.server_question_go), { view.actions.openServer(notice.vps) })
+                                }
                                 HomeNotice.NotificationsOff, is HomeNotice.Outcome -> Unit
                             }
                         }
@@ -230,7 +236,7 @@ internal fun HomeOne(view: HomeView) {
                             }
                         }
                         is HomeNotice.PausedOn, HomeNotice.WifiNameUnknown, is HomeNotice.WifiOffer, is HomeNotice.Stopped,
-                        HomeNotice.Captcha, HomeNotice.NeedLink -> Unit
+                        HomeNotice.Captcha, HomeNotice.NeedLink, is HomeNotice.ServerQuestion -> Unit
                     }
                 }
             }

@@ -157,7 +157,7 @@ class RunnerTest {
             val states = listOf(
                 DeployState.HostKeyChanged("SHA256:old", "SHA256:new"),
                 DeployState.Choosing("CSQTT_PRE|os|id=debian|name=a|b%\nCSQTT_END|1\n",
-                    Proposal("1a2b3c", "sqc0", "10.77.0.0/24", 41234, 52345, 2, "127.0.0.1")),
+                    Proposal("1a2b3c", "sqc0", "10.77.0.0/24", 41234, 52345, 2, "127.0.0.1"), checkedAt = 1_795_501_695),
                 DeployState.Running("20261124071500-0001", "step 1", 40, "apt: unattended-upgr (812)"),
                 DeployState.Finished(RunResult("ok-unreachable-from-outside", "verify", "UDP 41234 closed outside", "open it in the hoster's panel")),
                 DeployState.Interrupted("20261124071500-0001"),
@@ -180,5 +180,13 @@ class RunnerTest {
         val restored = StateCodec.decode(StateCodec.encode(DeployState.Choosing(report, null))) as DeployState.Choosing
         val inventory = Inventory.from((LineCodec.parse(restored.report) as Report.Complete).lines)
         assertEquals(Owner.APP_STANDARD, Classifier.classify(inventory).installations.single().owner)
+    }
+
+    @Test
+    fun aChoiceKeptBeforeItsTimeWasRecordedReadsAsNoTime() {
+        val kept = "state=choosing\nreport=${LineCodec.escape("CSQTT_END|0\n")}\n"
+        assertEquals(DeployState.Choosing("CSQTT_END|0\n", null, checkedAt = 0), StateCodec.decode(kept))
+        val timed = StateCodec.decode(StateCodec.encode(DeployState.Choosing("CSQTT_END|0\n", null, checkedAt = 1_795_501_695)))
+        assertEquals(1_795_501_695, (timed as DeployState.Choosing).checkedAt)
     }
 }

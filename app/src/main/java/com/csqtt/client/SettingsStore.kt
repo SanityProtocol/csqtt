@@ -73,6 +73,52 @@ internal data class PoolPanel(
     override fun toString(): String = "PoolPanel(profile=$profile, host=$host, webPort=$webPort)"
 }
 
+/** A VPS record as «Сервер» lists it (P3 B4a): where the phone signs in by SSH and as whom — never a secret. */
+internal data class VpsEntry(
+    val index: Int,
+    /** Its own label («Название»); blank: it is called by its address (the operator, 2026-12-01). */
+    val name: String,
+    val host: String,
+    val sshPort: Int,
+    val login: String,
+    val byKey: Boolean,
+    /** The profiles that link it. */
+    val profiles: List<Int>,
+) {
+    val title: String get() = name.ifBlank { host }
+}
+
+/**
+ * A VPS record's sign-in, secrets and all: what a check signs in with and what «Доступ по SSH» opens with. With a key,
+ * [password] is sudo's; without one it is the one password of the login, SSH's and sudo's alike (as 2.5.3 used it).
+ */
+internal data class VpsAccess(
+    val name: String = "",
+    val host: String = "",
+    val sshPort: String = CsqttConstants.Network.DEFAULT_SSH_PORT.toString(),
+    val login: String = "",
+    val password: String = "",
+    val byKey: Boolean = false,
+    val privateKey: String = "",
+    val keyPassphrase: String = "",
+    val certificate: String = "",
+) {
+    override fun toString(): String = "VpsAccess(host=$host, sshPort=$sshPort, login=$login, byKey=$byKey)"
+}
+
+/** What «Удалить VPS из приложения» would do to the profiles that link the record (deleteVpsKeysAndProfiles). */
+internal data class VpsDeletePreview(
+    /** Connect as before without the record; «Удалить и профили» takes them too. */
+    val keep: List<Int>,
+    /** Held nothing but the record (2.5.3's deploy-only slot): they go with it. */
+    val shadows: List<Int>,
+)
+
+/** The panel of a profile's server as the profile holds it, for «Подробнее»: its address, sign-in and password. */
+internal data class PanelAccess(val url: String, val login: String, val password: String) {
+    override fun toString(): String = "PanelAccess(url=…)"
+}
+
 internal data class DeploySettingsSnapshot(
     val profile: Int = -1,
     /** See PROFILE_EPOCH: the deploy tab's saved form state is keyed on it. */
@@ -1287,6 +1333,58 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             }
         }
 
+        /** P3 B4a: the VPS records «Сервер» lists — those with an address to sign in to — in the order of their slots. */
+        internal fun vpsEntries(prefs: Preferences): List<VpsEntry> = profileIndices.mapNotNull { index ->
+            val host = prefs[getProfileKey(DEPLOY_IP, index)]?.trim().orEmpty()
+            if (host.isEmpty()) return@mapNotNull null
+            VpsEntry(
+                index = index,
+                name = prefs[getProfileKey(DEPLOY_SERVER_NAME, index)]?.trim().orEmpty(),
+                host = host,
+                sshPort = prefs[getProfileKey(DEPLOY_SSH_PORT, index)]?.trim()?.toIntOrNull() ?: CsqttConstants.Network.DEFAULT_SSH_PORT,
+                login = prefs[getProfileKey(DEPLOY_LOGIN, index)]?.trim().orEmpty(),
+                byKey = prefs[getProfileKey(SSH_KEYS_MODE, index)] == true,
+                profiles = profileIndices.filter { linkedVps(prefs, it) == index },
+            )
+        }
+
+        /**
+         * The slot a new VPS record takes: one that holds no record and that no profile links. A record is nobody's
+         * shadow any more — it takes no profile's index for itself and gives no profile a link («Добавить VPS» adds a
+         * VPS, not a profile). Null when all 32 are taken.
+         */
+        internal fun freeVpsIndex(prefs: Preferences): Int? {
+            val linked = profileIndices.mapNotNullTo(HashSet()) { linkedVps(prefs, it) }
+            return profileIndices.firstOrNull { it !in linked && !vpsRecordExists(prefs, it) }
+        }
+
+        /** What deleting VPS record [index] does to the profiles that link it (see [deleteVpsKeysAndProfiles]). */
+        internal fun vpsDeletePreview(prefs: Preferences, index: Int): VpsDeletePreview {
+            val linked = profileIndices.filter { linkedVps(prefs, it) == index }
+            // as it will stand once the link is gone: the link alone makes a slot a profile (profileInUse)
+            val (keep, shadows) = linked.partition { profile ->
+                listOf(PEER, CSQTT_LINK, SUBSCRIPTION_URL, PROFILE_NAME, PROFILE_NAME_OVERRIDE)
+                    .any { !prefs[getProfileKey(it, profile)].isNullOrBlank() } || prefs[getProfileKey(PROFILE_ADDED, profile)] == true
+            }
+            return VpsDeletePreview(keep, shadows)
+        }
+
+        /**
+         * «Удалить VPS из приложения» (the operator, 2026-12-01): the phone forgets how it signs in to the VPS — record
+         * [index] and every link to it. A profile that connects by itself stays and connects as before: its server's
+         * data are its own (the store's step 15). [withProfiles] («Удалить и профили», for a server that is gone) takes
+         * those too. A profile that held nothing but the record (2.5.3's deploy-only slot) goes with it either way:
+         * left behind it would be an empty slot still holding the old server's panel sign-in and pool, for the next
+         * profile to take that slot (card p3-server-data's carry). Returns the profiles deleted.
+         */
+        internal fun deleteVpsKeysAndProfiles(prefs: MutablePreferences, index: Int, withProfiles: Boolean): Set<Int> {
+            val preview = vpsDeletePreview(prefs, index)
+            val gone = (preview.shadows + if (withProfiles) preview.keep else emptyList()).toSet()
+            deleteVpsKeys(prefs, index)
+            for (profile in gone) deleteProfileKeys(prefs, profile, gone)
+            return gone
+        }
+
         /**
          * A subscription node into its slot (M-170): the owner's link as served, in link mode, so its hashes stay the owner's
          * («от владельца», masked, never the profile's own) and a token link connects from the link. A slot that held the
@@ -1424,12 +1522,6 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             }
         }
 
-        /** Whether [profile] links a VPS record no other profile links. */
-        internal fun isOnlyLinkToVps(prefs: Preferences, profile: Int): Boolean {
-            val vps = linkedVps(prefs, profile) ?: return false
-            return profileIndices.none { it != profile && linkedVps(prefs, it) == vps }
-        }
-
         /** The profiles that are nodes of the subscription [url]. */
         internal fun subscriptionSlots(prefs: Preferences, url: String): Set<Int> =
             profileIndices.filter { prefs[getProfileKey(SUBSCRIPTION_URL, it)].orEmpty() == url }.toSet()
@@ -1444,13 +1536,6 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             val key = url.trim()
             val meta = decodeSubscriptionMeta(prefs[SUBSCRIPTION_META]).toMutableMap()
             if (key.isNotEmpty() && meta.remove(key) != null) prefs[SUBSCRIPTION_META] = encodeSubscriptionMeta(meta)
-        }
-
-        /** Classic's delete: the profile, and its VPS record when nothing else links it (classic has no VPS list). */
-        internal fun deleteProfileWithLoneVps(prefs: MutablePreferences, profile: Int) {
-            val lone = if (isOnlyLinkToVps(prefs, profile)) linkedVps(prefs, profile) else null
-            deleteProfileKeys(prefs, profile)
-            lone?.let { deleteVpsKeys(prefs, it) }
         }
 
         /** The deploy form's ports with «Ручные порты» on, as drafts on [profile]'s VPS record: its own ports stay. */
@@ -2707,18 +2792,97 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
     }
 
     /**
-     * «Удалить профиль»: the profile, and its VPS record when no other profile links it — until «Сервер» lists the
-     * records (P3 B4a) there is nowhere to reach a record without a profile from. The server itself is not touched.
+     * «Удалить профиль»: the profile alone. Its VPS record stays (M-41) — «Сервер» lists the records since P3 B4a, and
+     * a record is deleted there.
      */
     internal suspend fun deleteProfile(profile: Int): Removed {
         var removed = Removed.NOTHING
-        dataStore.edit { prefs -> removed = removing(prefs, setOf(profile)) { deleteProfileWithLoneVps(it, profile) } }
+        dataStore.edit { prefs -> removed = removing(prefs, setOf(profile)) { deleteProfileKeys(it, profile) } }
         return removed
     }
 
-    /** Whether [profile] is the only one linking its VPS record (the delete dialog says the SSH data go too). */
-    internal suspend fun profileHoldsOnlyLinkToVps(profile: Int): Boolean =
-        dataStore.data.map { prefs -> isOnlyLinkToVps(prefs, profile) }.first()
+    /** P3 B4a: the VPS records, for «Сервер». */
+    internal val vpsEntries: Flow<List<VpsEntry>> = dataStore.data.map(::vpsEntries).distinctUntilChanged()
+
+    /** The VPS record the connection's profile links, or null: the one «Сервер» opens on. */
+    internal val connectionVps: Flow<Int?> = dataStore.data.map { prefs -> linkedVps(prefs, connectionOf(prefs)) }.distinctUntilChanged()
+
+    /** The profiles that dial a server of the user's own, for «Сервер»: which of them is on which server of a VPS. */
+    internal val serverProfiles: Flow<List<ServerProfile>> = dataStore.data.map { prefs ->
+        profileEntries(prefs).filter { it.kind == ProfileKind.OwnServer }
+            .map { ServerProfile(it.index, it.name, it.peer, it.port, linkedVps(prefs, it.index)) }
+    }.distinctUntilChanged()
+
+    /** VPS record [index]'s sign-in with its secrets; null when there is no such record. */
+    internal suspend fun vpsAccess(index: Int): VpsAccess? = withContext(Dispatchers.IO) {
+        val prefs = dataStore.data.first()
+        val entry = vpsEntries(prefs).firstOrNull { it.index == index } ?: return@withContext null
+        VpsAccess(
+            name = entry.name,
+            host = entry.host,
+            sshPort = prefs[getProfileKey(DEPLOY_SSH_PORT, index)]?.trim()?.ifEmpty { null } ?: CsqttConstants.Network.DEFAULT_SSH_PORT.toString(),
+            login = entry.login,
+            password = readSecret(prefs, DEPLOY_PASSWORD_ENCRYPTED, DEPLOY_PASSWORD, index),
+            byKey = entry.byKey,
+            privateKey = readSecret(prefs, SSH_PRIVATE_KEY_ENCRYPTED, SSH_PRIVATE_KEY, index),
+            keyPassphrase = readSecret(prefs, SSH_KEY_PASSPHRASE_ENCRYPTED, SSH_KEY_PASSPHRASE, index),
+            certificate = readSecret(prefs, SSH_CERTIFICATE_ENCRYPTED, SSH_CERTIFICATE, index),
+        )
+    }
+
+    /**
+     * «Проверить сервер» stores the form whole, in one write (never a field at a time): into record [index], or with
+     * null into a new record (freeVpsIndex). Returns the record's index; null when a new one found no free slot.
+     */
+    internal suspend fun saveVpsAccess(index: Int?, access: VpsAccess): Int? {
+        var saved: Int? = null
+        dataStore.edit { prefs ->
+            val vps = index ?: (freeVpsIndex(prefs) ?: return@edit).also { clearProfileKeys(prefs, it, VPS) }
+            prefs[getProfileKey(DEPLOY_SERVER_NAME, vps)] = access.name.trim()
+            prefs[getProfileKey(DEPLOY_IP, vps)] = access.host.trim()
+            prefs[getProfileKey(DEPLOY_SSH_PORT, vps)] = access.sshPort.trim()
+            prefs[getProfileKey(DEPLOY_LOGIN, vps)] = access.login.trim()
+            prefs[getProfileKey(SSH_KEYS_MODE, vps)] = access.byKey
+            prefs.putSecret(DEPLOY_PASSWORD_ENCRYPTED, DEPLOY_PASSWORD, access.password, vps)
+            prefs.putSecret(SSH_PRIVATE_KEY_ENCRYPTED, SSH_PRIVATE_KEY, access.privateKey, vps)
+            prefs.putSecret(SSH_KEY_PASSPHRASE_ENCRYPTED, SSH_KEY_PASSPHRASE, access.keyPassphrase, vps)
+            prefs.putSecret(SSH_CERTIFICATE_ENCRYPTED, SSH_CERTIFICATE, access.certificate, vps)
+            saved = vps
+        }
+        return saved
+    }
+
+    /** «Переименовать VPS»: its own label; blank, it is called by its address again. */
+    internal suspend fun renameVps(index: Int, name: String) {
+        dataStore.edit { prefs -> if (vpsRecordExists(prefs, index)) prefs[getProfileKey(DEPLOY_SERVER_NAME, index)] = name.trim() }
+    }
+
+    /** What deleting VPS record [index] does to the profiles that link it, with their names. */
+    internal fun vpsDeletePreview(index: Int): Flow<Pair<VpsDeletePreview, Map<Int, String>>> = dataStore.data.map { prefs ->
+        val preview = vpsDeletePreview(prefs, index)
+        preview to (preview.keep + preview.shadows).associateWith { profileDisplayName(prefs, it) }
+    }.distinctUntilChanged()
+
+    /** «Удалить VPS из приложения» (deleteVpsKeysAndProfiles); what went comes back whole, for «Вернуть». */
+    internal suspend fun deleteVps(index: Int, withProfiles: Boolean): Removed {
+        var removed = Removed.NOTHING
+        dataStore.edit { prefs ->
+            val gone = vpsDeletePreview(prefs, index).let { (it.shadows + if (withProfiles) it.keep else emptyList()).toSet() }
+            removed = removing(prefs, gone) { deleteVpsKeysAndProfiles(it, index, withProfiles) }
+        }
+        return removed
+    }
+
+    /**
+     * The panel of [profile]'s server as the profile holds it; null for a profile that holds none (a link's, or one
+     * whose server was never read back).
+     */
+    internal suspend fun panelAccess(profile: Int): PanelAccess? = withContext(Dispatchers.IO) {
+        val prefs = dataStore.data.first()
+        val panel = poolPanelOf(prefs, profile) { holder -> readSecret(prefs, SERVER_WEB_PASSWORD_ENCRYPTED, SERVER_WEB_PASSWORD, holder) }
+            ?: return@withContext null
+        PanelAccess(PanelApi.panelUrl(panel), prefs[getProfileKey(SERVER_WEB_LOGIN, profile)].orEmpty(), panel.webPassword)
+    }
 
     /** «Вручную» of «Добавить профиль» (manualProfileKeys): the profile opened for editing; null when all 32 are in use. */
     internal suspend fun addManualProfile(): Int? {

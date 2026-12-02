@@ -38,7 +38,7 @@ class ListNotesTest {
 
     /** A profile's deletion as the store makes it (deleteProfile): the slot it empties is watched whole. */
     private fun deleting(prefs: MutablePreferences, profile: Int) =
-        SettingsStore.removing(prefs, setOf(profile)) { SettingsStore.deleteProfileWithLoneVps(it, profile) }
+        SettingsStore.removing(prefs, setOf(profile)) { SettingsStore.deleteProfileKeys(it, profile) }
 
     /** Every key and value, but the epoch: a deletion and its way back each move it on. */
     private fun MutablePreferences.held() = asMap().filterKeys { it.name != "profile_records_epoch" }
@@ -62,14 +62,15 @@ class ListNotesTest {
         assertEquals("the profiles changed twice: a form drawn in between is nobody's", epoch + 2, SettingsStore.epochOf(prefs))
     }
 
-    @Test fun `the server record that went with a profile comes back with it`() {
+    @Test fun `a deleted profile leaves its server record in place, and comes back linked to it`() {
         val prefs = store()
         // the owner's profile links its server's record, as a store of this build holds it
         prefs[intPreferencesKey("vps_ref")] = 0
-        assertTrue(SettingsStore.isOnlyLinkToVps(prefs, 0))
         val before = HashMap(prefs.held())
         val removed = deleting(prefs, 0)
-        assertNull(prefs[stringPreferencesKey("deploy_ip")])
+        // the record is «Сервер»'s to list and to delete (P3 B4a): the profile's deletion takes the link alone
+        assertEquals(before[stringPreferencesKey("deploy_ip")], prefs[stringPreferencesKey("deploy_ip")])
+        assertNull(prefs[intPreferencesKey("vps_ref")])
         assertNull(prefs[stringPreferencesKey("peer")])
         assertTrue(SettingsStore.restoreRemovedKeys(prefs, removed))
         assertEquals(before, prefs.held())

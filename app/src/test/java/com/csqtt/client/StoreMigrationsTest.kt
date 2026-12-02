@@ -403,7 +403,7 @@ class StoreMigrationsTest {
         ).map { "server_${it}_1" }
         val held = asMap(prefs).filterKeys { it in names }
         assertEquals(names.toSet(), held.keys)
-        val removed = SettingsStore.removing(prefs, setOf(1)) { SettingsStore.deleteProfileWithLoneVps(it, 1) }
+        val removed = SettingsStore.removing(prefs, setOf(1)) { SettingsStore.deleteProfileKeys(it, 1) }
         assertTrue(asMap(prefs).keys.none { it in names })
         assertTrue(SettingsStore.restoreRemovedKeys(prefs, removed))
         assertEquals(held, asMap(prefs).filterKeys { it in names })

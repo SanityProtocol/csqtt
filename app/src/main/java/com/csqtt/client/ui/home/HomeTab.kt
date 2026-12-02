@@ -57,6 +57,7 @@ import com.csqtt.client.ui.components.IconBtn
 import com.csqtt.client.ui.design.Icons
 import com.csqtt.client.ui.legacy.utils.parseCsqttLink
 import com.csqtt.client.ui.shell.LocalNav
+import com.csqtt.client.ui.server.openServerQuestion
 import com.csqtt.client.ui.shell.LocalOwners
 import com.csqtt.client.ui.shell.LocalStore
 import com.csqtt.client.ui.shell.Routes
@@ -99,6 +100,8 @@ internal class HomeActions(
     val notificationSettings: () -> Unit,
     val wifiLater: (String) -> Unit,
     val wifiRemember: (String, WifiRule) -> Unit,
+    /** «Сервер», on the VPS a question is about. */
+    val openServer: (Int?) -> Unit,
 )
 
 /**
@@ -130,6 +133,8 @@ internal fun HomeTab(
     val vkAccounts by connection.vkAccounts.collectAsStateWithLifecycle(initialValue = ConnectionStartCache.accounts.orEmpty())
     val vkRefused by connection.vkAccountRefused.collectAsStateWithLifecycle(initialValue = ConnectionStartCache.refused.orEmpty())
     val notifications = rememberNotificationsEnabled()
+    val owners = LocalOwners.current
+    val questions by owners.questions.pending.collectAsStateWithLifecycle()
     SideEffect { homeLayoutProbe?.invoke(layout) }
     // true from the frame after the one that was drawn from the stored values
     var settled by remember { mutableStateOf(false) }
@@ -140,9 +145,10 @@ internal fun HomeTab(
         state = state,
         visuals = connectionVisuals(state, cooldown, configurationValid = start.blocker == null),
         stage = startStage(state, progress, tunconf),
-        notices = homeNotices(state, notifications, wifi, start.linkMissing, subscription, handOver, vkAccounts, start.accountSelected, vkRefused),
+        notices = homeNotices(state, notifications, wifi, start.linkMissing, subscription, handOver, vkAccounts, start.accountSelected, vkRefused, questions),
         actions = HomeActions(
             tap = start.tap,
+            openServer = { vps -> openServerQuestion(owners.deploy, nav, vps) },
             openCaptcha = { openCaptcha(context) },
             openLogs = { nav.select(Tab.Logs) },
             // the card that offers it speaks of the connection («Нужна ссылка…»): «Туннель» shows that profile, whichever

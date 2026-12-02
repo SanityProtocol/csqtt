@@ -71,8 +71,8 @@ internal class TunnelLockPolicy(
 /** The night's record of the CPU lock behind a dark screen: whether it is [held] after a change, and what for. */
 internal fun sleepLockLine(held: Boolean, deploying: Boolean): String = when {
     !held -> "[СОН] Туннель в покое: телефон может спать"
-    deploying -> "[СОН] Телефон не засыпает: идёт установка"
-    // held, and no deploy: a start or a repair (TunnelLockPolicy holds the CPU for nothing else)
+    deploying -> "[СОН] Телефон не засыпает: идёт проверка сервера"
+    // held, and no check of a server: a start or a repair (TunnelLockPolicy holds the CPU for nothing else)
     else -> "[СОН] Телефон не засыпает: идёт подключение"
 }
 

@@ -328,47 +328,6 @@ class TunnelService : Service() {
                     intent.getStringExtra(CsqttConstants.General.EXTRA_UNAVAILABLE_VK_HASH).orEmpty(),
                 )
             }
-            "DEPLOY_START" -> {
-                try {
-                    isStopping = false
-                    resourcesReleased = false
-                    val notification = createNotification("Установка на сервер...", "DEPLOY_CANCEL", "Отменить")
-                    startPersistentForeground(notification, forRun = false)
-                    prepareForDeploy()
-                    reconcileLocks()
-                } catch (e: Exception) {
-                    DeployManager.writeError(
-                        "Deploy foreground service error (${e.javaClass.simpleName}): ${e.message}\n" +
-                            e.stackTraceToString().take(1200)
-                    )
-                    TunnelManager.addDeployErrorLog(
-                        "Не удалось запустить сервис установки: ${e.message?.take(120) ?: e.javaClass.simpleName}"
-                    )
-                    DeployManager.stopDeploy("Не удалось запустить сервис установки: ${e.message?.take(120)}")
-                    runCatching { releaseTunnelResources() }
-                    runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
-                    foregroundStarted = false
-                    stopSelf()
-                    return START_NOT_STICKY
-                }
-            }
-            "DEPLOY_CANCEL" -> {
-                com.csqtt.client.DeployManager.writeError("✗ Установка отменена пользователем")
-                com.csqtt.client.DeployManager.stopDeploy("error: Отменена пользователем")
-                if (TunnelManager.running.value) {
-                    notificationThrottle.invalidate()
-                    postTunnelStatus()
-                } else {
-                    stopTunnel()
-                }
-            }
-            "DEPLOY_STOP" -> {
-                if (!TunnelManager.running.value) {
-                    stopTunnel()
-                } else {
-                    updateNotification("Туннель активен")
-                }
-            }
             "RESTORE_NOTIFICATION" -> {
                 if (foregroundStarted && !isStopping) {
                     notificationThrottle.invalidate()
@@ -1321,50 +1280,6 @@ class TunnelService : Service() {
         }
     }
 
-    /**
-     * A deploy stops the tunnel completely (M-45, Fikisq-slim): a pending start, the Wi-Fi auto-pause and its watch, the
-     * network and VK recovery jobs and the VK calls all end, and the tunnel is not restored after it. Otherwise a racing
-     * start or a Wi-Fi resume brought the tunnel back mid-deploy. The service stays: it carries the deploy's foreground.
-     */
-    private fun prepareForDeploy() {
-        startJob?.cancel()
-        startJob = null
-        startGeneration++
-        autoPauseRequested = false
-        stopWifiAutoPauseWatch()
-        updateJob?.cancel()
-        updateJob = null
-        networkSwapJob?.cancel()
-        networkSwapJob = null
-        networkLossJob?.cancel()
-        networkLossJob = null
-        vkRecoveryJob?.cancel()
-        vkRecoveryJob = null
-        synchronized(vkProbeLock) {
-            vkProbeJobs.values.forEach(Job::cancel)
-            vkProbeJobs.clear()
-        }
-        CaptchaWebViewManager.onTunnelStop()
-        val wasActive = TunnelManager.running.value || TunnelManager.starting.value || autoPausedForWifi
-        autoPausedForWifi = false
-        TunnelManager.leaveWifiAutoPause()
-        TunnelManager.wifiStatus.value = null
-        serviceScope.launch { autoPauseMutex.withLock { syncOfferNotice(null) } }
-        TunnelManager.starting.value = false
-        if (wasActive) {
-            VkAutoCallsManager.finishActiveCalls()
-            TunnelManager.stop(finishVkCalls = true, notifyController = false)
-        }
-        serviceScope.launch {
-            runCatching {
-                val store = SettingsStore(applicationContext)
-                store.saveTunnelWasRunning(false)
-                store.clearRunProfile()
-            }
-        }
-        reconcileLocks()
-    }
-
     private fun releaseTunnelResources(finishVkCalls: Boolean = false) {
         if (resourcesReleased) return
         resourcesReleased = true
@@ -1703,7 +1618,7 @@ class TunnelService : Service() {
             return
         }
         val state = TunnelManager.currentConnectionState()
-        val deploying = DeployManager.isDeploying.value
+        val deploying = (application as CsqttApplication).owners.deploy.busy.value
         val heldBefore = locks.holdsCpu
         locks.hold(
             lockPolicy.decide(
@@ -1741,7 +1656,7 @@ class TunnelService : Service() {
             )
         }.onSuccess { screenReceiver = receiver }
         lockWatchJob = serviceScope.launch {
-            combine(TunnelManager.connectionState, DeployManager.isDeploying) { _, _ -> }.collect { reconcileLocks() }
+            combine(TunnelManager.connectionState, (application as CsqttApplication).owners.deploy.busy) { _, _ -> }.collect { reconcileLocks() }
         }
     }
 

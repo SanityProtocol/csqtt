@@ -1,7 +1,10 @@
 package com.csqtt.client.ui.shell
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -22,10 +25,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.csqtt.client.CSQTTTypography
 import com.csqtt.client.CsqttConstants
-import com.csqtt.client.DeploySettingsSnapshot
 import com.csqtt.client.HomeLayout
 import com.csqtt.client.SettingsStore
 import com.csqtt.client.TunnelAuthSnapshot
@@ -37,7 +40,6 @@ import com.csqtt.client.RefusalKind
 import com.csqtt.client.RefusedProfile
 import com.csqtt.client.ui.design.Csq
 import com.csqtt.client.ui.home.HomeTab
-import com.csqtt.client.ui.legacy.DeployTab
 import com.csqtt.client.ui.legacy.ExceptionsTab
 import com.csqtt.client.ui.legacy.FloatingToolbar
 import com.csqtt.client.ui.legacy.LogsTab
@@ -45,6 +47,8 @@ import com.csqtt.client.ui.legacy.design.CsqttDarkExtendedColors
 import com.csqtt.client.ui.legacy.design.CsqttLightExtendedColors
 import com.csqtt.client.ui.legacy.design.CsqttMaterialShapes
 import com.csqtt.client.ui.legacy.design.LocalCsqttExtendedColors
+import com.csqtt.client.ui.server.ServerQuestionCards
+import com.csqtt.client.ui.server.ServerTab
 import com.csqtt.client.ui.tunnel.TunnelTab
 import com.csqtt.client.ui.tunnel.leftNoteEpoch
 import kotlinx.coroutines.Dispatchers
@@ -71,13 +75,13 @@ internal fun LegacyFrame(content: @Composable () -> Unit) {
     }
 }
 
-/** A tab's screen: the new design's where its card is done, else classic's in its frame. */
 /** A map of short texts in the screen's saved state, key and value in turn. */
 private val StringMapSaver = listSaver<SnapshotStateMap<String, String>, String>(
     save = { map -> map.flatMap { (key, value) -> listOf(key, value) } },
     restore = { saved -> mutableStateMapOf<String, String>().apply { saved.chunked(2).forEach { (key, value) -> put(key, value) } } },
 )
 
+/** A tab's screen: the new design's where its card is done, else classic's in its frame. */
 @Composable
 internal fun LegacyTab(tab: Tab, homeLayout: HomeLayout) {
     val store = LocalStore.current
@@ -206,17 +210,20 @@ internal fun LegacyTab(tab: Tab, homeLayout: HomeLayout) {
         }
         return
     }
-    LegacyFrame {
-        when (tab) {
-            Tab.Home, Tab.Tunnel -> Unit
-            Tab.Server -> {
-                val deploy by store.deploySettingsSnapshot.collectAsStateWithLifecycle(initialValue = DeploySettingsSnapshot())
-                forms.SaveableStateProvider("deploy:${deploy.profile}:${deploy.epoch}") { DeployTab(store, deploy) }
-            }
-            Tab.Logs -> forms.SaveableStateProvider("logs") { LogsTab() }
-            Tab.Routes -> forms.SaveableStateProvider("routes") { LegacyRoutes(store) }
-        }
+    // «Сервер» is the new design's too (B4a): the VPS records, whichever profile is open
+    if (tab == Tab.Server) {
+        forms.SaveableStateProvider("server") { ServerTab() }
+        return
     }
+    if (tab == Tab.Logs) {
+        // K0: a question of «Сервер» is seen from «Логи» too (the canvas, F-PendingChoice), over classic's tab until B6a
+        Column(Modifier.fillMaxSize()) {
+            ServerQuestionCards(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 10.dp))
+            Box(Modifier.weight(1f)) { LegacyFrame { forms.SaveableStateProvider("logs") { LogsTab() } } }
+        }
+        return
+    }
+    LegacyFrame { forms.SaveableStateProvider("routes") { LegacyRoutes(store) } }
 }
 
 @Composable

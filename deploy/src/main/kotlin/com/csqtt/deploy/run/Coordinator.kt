@@ -21,8 +21,11 @@ sealed interface DeployState {
     /** D1: the question stays until it is answered. */
     data class HostKeyChanged(val pinned: String, val presented: String) : DeployState
 
-    /** K0: the pending choice; [report] is the inspection's report as received, [draft] the user's edits. */
-    data class Choosing(val report: String, val draft: Proposal?) : DeployState
+    /**
+     * K0: the pending choice; [report] is the inspection's report as received, [draft] the user's edits, [checkedAt] when
+     * the inspection ended (epoch seconds; 0: not recorded) — the list says how old what it shows is.
+     */
+    data class Choosing(val report: String, val draft: Proposal?, val checkedAt: Long = 0) : DeployState
 
     /** [runId] is §4.7's pendingRunId: persisted the moment a run starts, so a process death re-attaches by it. */
     data class Running(val runId: String, val phase: String = "", val percent: Int = 0, val waitingFor: String? = null) : DeployState
@@ -70,7 +73,7 @@ object StateCodec {
     fun encode(state: DeployState): String {
         val fields: List<Pair<String, String>> = when (state) {
             is DeployState.HostKeyChanged -> listOf("state" to "host-key-changed", "pinned" to state.pinned, "presented" to state.presented)
-            is DeployState.Choosing -> listOf("state" to "choosing", "report" to state.report) + (state.draft?.let { d ->
+            is DeployState.Choosing -> listOf("state" to "choosing", "report" to state.report, "checked_at" to "${state.checkedAt}") + (state.draft?.let { d ->
                 listOf("draft_id" to d.id, "draft_iface" to d.iface, "draft_subnet" to d.subnet, "draft_udp" to "${d.udpPort}",
                     "draft_web" to "${d.webPort}", "draft_slot" to "${d.slot}", "draft_web_bind" to (d.webBind ?: ""))
             } ?: emptyList())
@@ -92,7 +95,7 @@ object StateCodec {
             "choosing" -> DeployState.Choosing(f["report"].orEmpty(), f["draft_id"]?.let {
                 Proposal(it, f["draft_iface"].orEmpty(), f["draft_subnet"].orEmpty(), int("draft_udp") ?: 0, int("draft_web") ?: 0,
                     int("draft_slot") ?: 0, f["draft_web_bind"]?.takeIf { b -> b.isNotEmpty() })
-            })
+            }, f["checked_at"]?.toLongOrNull() ?: 0)
             "running" -> DeployState.Running(f["run_id"].orEmpty(), f["phase"].orEmpty(), int("percent") ?: 0,
                 f["waiting_for"]?.takeIf { it.isNotEmpty() })
             "finished" -> DeployState.Finished(RunResult(f["kind"].orEmpty(), f["step"].orEmpty(), f["cause"].orEmpty(), f["next"].orEmpty()))

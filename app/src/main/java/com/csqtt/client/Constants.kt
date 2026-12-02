@@ -27,9 +27,6 @@ object CsqttConstants {
         const val DEFAULT_SERVER_PEER_PORT = 46000
         const val DEFAULT_SSH_PORT = 22
         const val DEFAULT_SERVER_WEB_PORT = 46002
-        // «Рядом с 2.1.9»: the second server's own ports (deploy.sh CSQTT_INSTANCE=side)
-        const val DEFAULT_SIDE_SERVER_PEER_PORT = 46100
-        const val DEFAULT_SIDE_SERVER_WEB_PORT = 46102
     }
 
     object Tunnel {
@@ -84,9 +81,6 @@ object CsqttConstants {
         const val LOG_READER_RESET_INTERVAL_MS = 60_000L
 
         const val VPN_PERMISSION_COOLDOWN_MS = 300L
-
-        const val DEPLOY_CMD_TIMEOUT_MS = 900_000L
-        const val DEPLOY_STALL_TIMEOUT_MS = 30 * 60 * 1000L
 
         const val UPDATE_RATE_LIMIT_COOLDOWN_MS = 30L * 60L * 1000L
     }

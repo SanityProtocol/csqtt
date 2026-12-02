@@ -46,6 +46,13 @@ internal sealed interface HomeNotice {
      * the notice is then the way to the question about it (P3 B2).
      */
     data class Outcome(val text: String, val bad: Boolean, val warn: Boolean, val certOf: String? = null) : HomeNotice
+
+    /**
+     * A question of «Сервер» that waits for its answer (K0; P3 B4a): a checked VPS's choice, a changed host key. It
+     * stands here from the check's end until an action is chosen, the VPS is deleted or a new check takes its place
+     * (the operator, 2026-12-01). [vps]: the VPS record it is about.
+     */
+    data class ServerQuestion(val title: String, val text: String, val action: String, val vps: Int?) : HomeNotice
 }
 
 internal fun homeNotices(
@@ -70,8 +77,15 @@ internal fun homeNotices(
      * account is named, never another one that VK had refused earlier (the verify's N1 of p3-vk-phone-account).
      */
     refusedKey: String = "",
+    /** The questions that wait for an answer (Questions.pending): those of «Сервер» are told here. */
+    questions: List<Question> = emptyList(),
 ): List<HomeNotice> = buildList {
     if (!notificationsEnabled) add(HomeNotice.NotificationsOff)
+    for (question in questions) {
+        if (question.place == QuestionPlace.Server) {
+            add(HomeNotice.ServerQuestion(question.title, question.text, question.action, DeployOwner.vpsOf(question)))
+        }
+    }
     if (state is ConnectionState.Failed) {
         add(
             HomeNotice.Stopped(

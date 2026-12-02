@@ -9,7 +9,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 class CsqttApplication : Application() {
     /** What outlives the screens (§4.2 rules 8 and 9): made once, with the process. */
-    internal val owners = AppOwners()
+    internal val owners by lazy { AppOwners(this) }
 
     override fun onCreate() {
         super.onCreate()
@@ -28,7 +28,11 @@ class CsqttApplication : Application() {
             }
             crashHandler?.uncaughtException(thread, error)
         }
-        DeployManager.init(this)
+        // the 2.5 deploy's own log, in the app's external files: nothing writes it since P3 B4a, and what it held of
+        // a server's output is not left behind
+        runCatching { java.io.File(getExternalFilesDir(null) ?: filesDir, "errors.log").delete() }
+        // made with the process: what the deploy kept for a VPS — a question — stands before any screen is drawn
+        owners
 
         // The QS tile and the widgets follow the tunnel from process start, not from MainActivity:
         // a tile or widget tap starts the process too, and the tile is refreshed only on request.

@@ -1,0 +1,139 @@
+package com.csqtt.client
+
+import com.csqtt.deploy.plan.Action
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * «Сервер»'s cards (P3 B4a): for every kind of installation the engine tells apart, what its card says and which
+ * actions it offers — the recommended one first, two in the row at most, removal behind ⋮ — and which profile of the
+ * phone is on which server.
+ */
+class InstanceActionsTest {
+    private val vps = 3
+    private val host = "203.0.113.5"
+
+    private fun views(report: String, profiles: List<ServerProfile> = emptyList()) =
+        InstanceViews.of(Reports.box(report), vps, host, profiles)
+
+    private fun InstanceView.row() = actions.map { it.text }
+    private fun InstanceView.menu() = more.map { it.text }
+
+    @Test
+    fun `a running server of ours is connected to and restarted, and removed only from its menu`() {
+        val view = views(Reports.report(more = Reports.ours("0a1b2c", 1))).single()
+        assertEquals("CSQTT 2.6.0 · сборка SanityProtocol", view.title)
+        assertEquals("systemd · работает · UDP 41111 · панель 41222", view.sub)
+        assertEquals("sanity-csqtt-0a1b2c.service", view.name)
+        assertEquals("работает" to Tone.Ok, view.state)
+        assertTrue(view.live)
+        assertNull(view.qualifier)
+        assertEquals(listOf("Подключиться", "Перезапустить"), view.row())
+        assertTrue("the recommended one is the primary button", view.actions[0].primary)
+        assertFalse(view.actions[1].primary)
+        assertEquals(listOf("Удалить", "Удалить вместе с базой", "Переустановить начисто"), view.menu())
+        assertTrue(view.more.all { it.danger && !it.primary })
+        assertEquals("набранное подтверждение", view.more[1].sub)
+        assertEquals("Профиля для него на этом телефоне нет: «Подключиться» создаст его", view.note)
+    }
+
+    @Test
+    fun `an older server of ours offers the update first`() {
+        val view = views(Reports.report(more = Reports.ours("0a1b2c", 1, version = "2.5.9"))).single()
+        assertEquals(listOf("Обновить", "Подключиться"), view.row())
+        assertEquals(Action.UPDATE, view.actions[0].action)
+        assertTrue(view.actions[0].primary)
+        assertTrue("Перезапустить" in view.menu())
+    }
+
+    @Test
+    fun `a server of ours that keeps restarting is repaired, and says how often it restarted`() {
+        val view = views(Reports.report(more = Reports.ours("0a1b2c", 1, state = "activating"))).single()
+        assertEquals("перезапускается" to Tone.Danger, view.state)
+        assertFalse(view.live)
+        assertTrue(view.sub, view.sub.startsWith("systemd · 7 перезапусков"))
+        assertEquals(listOf("Починить", "Журнал"), view.row())
+        assertEquals("«Починить» ставит тот же выпуск заново, база клиентов остаётся", view.note)
+    }
+
+    @Test
+    fun `a 2_5_3 user's own server is found with «Обновить», and no warning about 2_1 clients`() {
+        val view = views(Reports.fixture("v253main-systemd-noble")).single()
+        assertEquals("CSQTT 2.5.3 · сборка SanityProtocol", view.title)
+        assertEquals("csqtt.service", view.name)
+        assertEquals(listOf("Обновить", "Подключиться"), view.row())
+        assertEquals(listOf("Удалить"), view.menu())
+        assertNull(view.qualifier)
+        assertEquals("Переедет на 2.6.0 с клиентами и паролями; клиенты 2.5 подключатся как раньше", view.note)
+        assertTrue(view.sub, view.sub.contains("UDP 46000 · панель 46002"))
+    }
+
+    @Test
+    fun `a 2_1 server is updated to this line, and its card says what that costs`() {
+        val view = views(Reports.fixture("v219-systemd-noble")).single()
+        assertEquals("2.1 — устарел" to Tone.Warn, view.qualifier)
+        assertEquals(listOf("Обновить до 2.6"), view.row())
+        assertEquals("После обновления клиенты 2.1 перестанут подключаться: им нужна новая ссылка", view.note)
+    }
+
+    @Test
+    fun `another protocol's server is named and never acted on`() {
+        val view = views(Reports.fixture("mrtt-systemd-noble")).first { it.title.startsWith("MRTT") }
+        assertEquals("a build without a version read is named without one", "MRTT · ttrroyy", view.title)
+        assertEquals("другой протокол" to Tone.Warn, view.qualifier)
+        assertTrue(view.actions.isEmpty() && view.more.isEmpty())
+        assertEquals("Другой протокол (MRTT)", view.note)
+    }
+
+    @Test
+    fun `a profile is on the server whose port it dials, by the record it links or by the address it dials`() {
+        val report = Reports.report(more = Reports.ours("0a1b2c", 1) + Reports.ours("0d4e5f", 2))
+        val linked = ServerProfile(0, "Хельсинки", "vpn.example.net", 41111, vps)
+        val byAddress = ServerProfile(1, "Запасной", "203.0.113.5", 42111, null)
+        val elsewhere = ServerProfile(2, "Чужой", "198.51.100.9", 41111, null)
+        val (first, second) = views(report, listOf(linked, byAddress, elsewhere))
+        assertEquals(listOf(linked), first.profiles)
+        assertEquals("Профиль «Хельсинки» подключён к этому серверу", first.note)
+        assertEquals(listOf(byAddress), second.profiles)
+        assertNull(first.qualifier)
+    }
+
+    @Test
+    fun `a profile out of date is a proof, not a guess - one stale profile and one server without a profile`() {
+        val one = Reports.report(more = Reports.ours("0a1b2c", 1))
+        val stale = ServerProfile(0, "Хельсинки", host, 55645, vps)
+        val view = views(one, listOf(stale)).single()
+        assertEquals("профиль устарел" to Tone.Warn, view.qualifier)
+        assertEquals(listOf("Обновить с сервера", "Подключиться"), view.row())
+        assertTrue(view.actions[0].primary)
+        assertFalse(view.actions[1].primary)
+        assertEquals("На сервере UDP 41111, в профиле «Хельсинки» — 55645. «Обновить с сервера» прочитает данные с сервера", view.note)
+
+        // two servers without a profile: which of them the profile was for is not known, and nothing is claimed
+        val two = Reports.report(more = Reports.ours("0a1b2c", 1) + Reports.ours("0d4e5f", 2))
+        assertTrue(views(two, listOf(stale)).all { it.qualifier == null && it.row().first() == "Подключиться" })
+        // a profile that does not link this VPS is no proof of anything here
+        assertNull(views(one, listOf(stale.copy(vps = null, host = "198.51.100.9"))).single().qualifier)
+        // and a profile on the server's own port is in date
+        assertNull(views(one, listOf(stale.copy(port = 41111))).single().qualifier)
+    }
+
+    @Test
+    fun `«Подробнее» lists what the inspection read, the client count of a server of ours with it`() {
+        val box = Reports.box(Reports.report(more = Reports.ours("0a1b2c", 1, clients = 14)))
+        val details = instanceDetails(box.entries.single().installation).toMap()
+        assertEquals("sanity-csqtt-0a1b2c.service", details["Служба"])
+        assertEquals("/opt/sanityprotocol/csqtt/0a1b2c/current/csqtt-server", details["Бинарник"])
+        assertEquals("/var/lib/sanityprotocol/csqtt/0a1b2c", details["Каталог"])
+        assertEquals("csqtt.db · 14 клиентов", details["База"])
+        assertEquals("UDP 41111 · панель 41222", details["Порты"])
+        assertTrue(details["Интерфейс"]!!.startsWith("sqc1"))
+        // no process seen: no uptime to say
+        assertNull(details["Запущен"])
+        val stock = Reports.box(Reports.fixture("v253main-systemd-noble")).entries.single().installation
+        assertEquals("a stock server's clients are not counted", "csqtt.db", instanceDetails(stock).toMap()["База"])
+    }
+}

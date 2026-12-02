@@ -159,6 +159,10 @@ android {
         getByName("main") {
             jniLibs.directories.add("src/main/jniLibs")
         }
+        // the inspection's reports the zoo recorded (the engine's own test data): what a device test's check answers with
+        getByName("androidTest") {
+            assets.directories.add("../deploy/src/test/resources/com/csqtt/deploy/inspect")
+        }
     }
 }
 
@@ -202,11 +206,9 @@ dependencies {
     // NavModel (P3 B0): the ViewModel with a SavedStateHandle; androidx.activity brings it already, named here as it is used
     implementation("androidx.lifecycle:lifecycle-viewmodel-savedstate:2.11.0")
     implementation("androidx.datastore:datastore-preferences:1.2.1")
-    implementation("com.hierynomus:sshj:0.38.0") {
-        exclude(group = "org.bouncycastle", module = "bcprov-jdk18on")
-        exclude(group = "org.bouncycastle", module = "bcpkix-jdk18on")
-        exclude(group = "org.bouncycastle", module = "bcutil-jdk18on")
-    }
+    // deploy v3's engine (P3 B4a): SSH, the inspection and its reading, the same code deploy-cli runs. It brings sshj;
+    // Bouncy Castle is named here too, as the app puts its provider first (Android's own lacks what sshj asks for)
+    implementation(project(":deploy"))
     implementation("org.bouncycastle:bcprov-jdk18on:1.85")
     implementation("org.bouncycastle:bcpkix-jdk18on:1.85")
     implementation("org.bouncycastle:bcutil-jdk18on:1.85")

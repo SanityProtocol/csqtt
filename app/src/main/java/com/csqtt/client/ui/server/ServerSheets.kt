@@ -1,0 +1,491 @@
+package com.csqtt.client.ui.server
+
+import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.core.net.toUri
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.csqtt.client.DeployOwner
+import com.csqtt.client.InstanceViews
+import com.csqtt.client.PanelAccess
+import com.csqtt.client.R
+import com.csqtt.client.TunnelManager
+import com.csqtt.client.VpsAccess
+import com.csqtt.client.VpsDeletePreview
+import com.csqtt.client.VpsEntry
+import com.csqtt.client.VpsState
+import com.csqtt.client.copySensitive
+import com.csqtt.client.instanceDetails
+import com.csqtt.client.ui.components.Btn
+import com.csqtt.client.ui.components.BtnKind
+import com.csqtt.client.ui.components.Card
+import com.csqtt.client.ui.components.Cell
+import com.csqtt.client.ui.components.CheckRow
+import com.csqtt.client.ui.components.DialogFrame
+import com.csqtt.client.ui.components.FactKind
+import com.csqtt.client.ui.components.Facts
+import com.csqtt.client.ui.components.Field
+import com.csqtt.client.ui.components.IconBtn
+import com.csqtt.client.ui.components.SecretField
+import com.csqtt.client.ui.components.Sheet
+import com.csqtt.client.ui.components.TextBtn
+import com.csqtt.client.ui.components.ValueBox
+import com.csqtt.client.ui.components.ValueRow
+import com.csqtt.client.ui.design.Csq
+import com.csqtt.client.ui.design.Icons
+import com.csqtt.client.ui.design.Type
+import com.csqtt.client.ui.profiles.restoreRemoved
+import com.csqtt.client.ui.shell.LocalNav
+import com.csqtt.client.ui.shell.LocalOwners
+import com.csqtt.client.ui.shell.LocalStore
+import com.csqtt.client.ui.shell.Routes
+import com.csqtt.client.ui.shell.SecretDrafts
+import com.csqtt.client.ui.tunnel.Hairline
+import com.csqtt.client.vpsLine
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/** The VPS record a dialog is about, once the store has answered; one that is gone closes the dialog. */
+@Composable
+private fun rememberVps(arg: String, close: () -> Unit): VpsEntry? {
+    val entries by LocalStore.current.vpsEntries.collectAsStateWithLifecycle(initialValue = null)
+    val loaded = entries ?: return null
+    val entry = loaded.firstOrNull { it.index == arg.toIntOrNull() }
+    if (entry == null) LaunchedEffect(Unit) { close() }
+    return entry
+}
+
+/** A sheet's last row: the buttons that end it, at the right; where they do not fit side by side, one under the other. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun EndRow(content: @Composable () -> Unit) {
+    Hairline()
+    FlowRow(
+        Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+        verticalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically,
+    ) { content() }
+}
+
+/** A value too long for a row beside its label goes under it, whole: a path is read, not guessed from its start. */
+private const val LONG_VALUE = 24
+
+@Composable
+private fun DetailRow(label: String, value: String, divided: Boolean) {
+    if (value.length <= LONG_VALUE) {
+        ValueRow(label, value, mono = true, divided = divided)
+        return
+    }
+    if (divided) Hairline()
+    Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp)) {
+        Text(label, style = Type.fact, color = Csq.colors.muted)
+        Text(value, style = Type.mono, color = Csq.colors.text)
+    }
+}
+
+/**
+ * «Серверы (VPS)» (F-VpsList): every VPS record, the one the tab is on marked; a tap goes to one, the pencil renames
+ * it, «Добавить VPS» opens the access form of a new one. A VPS is not a profile: deleting one leaves the profiles.
+ */
+@Composable
+internal fun VpsListSheet(close: () -> Unit) {
+    val store = LocalStore.current
+    val nav = LocalNav.current
+    val deploy = LocalOwners.current.deploy
+    val entries by store.vpsEntries.collectAsStateWithLifecycle(initialValue = null)
+    val states by deploy.states.collectAsStateWithLifecycle()
+    val picked by deploy.picked.collectAsStateWithLifecycle()
+    Sheet(onDismiss = close, title = stringResource(R.string.server_list_title)) {
+        val list = entries ?: return@Sheet
+        if (list.isNotEmpty()) {
+            Card(flush = true, gap = 0.dp) {
+                list.forEachIndexed { at, entry ->
+                    Cell(
+                        entry.title,
+                        sub = vpsLine(entry, states[entry.index] ?: VpsState.Unchecked, ::clockText),
+                        selected = entry.index == picked,
+                        divided = at > 0,
+                        onClick = {
+                            deploy.form.value = null
+                            deploy.picked.value = entry.index
+                            close()
+                        },
+                        trailing = {
+                            IconBtn(
+                                Icons.pencil, stringResource(R.string.server_rename_description, entry.title), { nav.open(Routes.vpsRename(entry.index)) },
+                                small = true, tint = Csq.colors.muted,
+                            )
+                        },
+                    )
+                }
+            }
+        }
+        Btn(
+            stringResource(R.string.server_add_vps),
+            {
+                deploy.form.value = DeployOwner.NEW_VPS
+                close()
+            },
+            Modifier.fillMaxWidth(), icon = Icons.plus,
+        )
+        Text(
+            stringResource(R.string.server_list_note), style = Type.sub, color = Csq.colors.muted, textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+}
+
+/** «Переименовать VPS» (F-VpsRename): its own label; left empty, the VPS is called by its address. */
+@Composable
+internal fun VpsRenameDialog(arg: String, close: () -> Unit) {
+    val store = LocalStore.current
+    val entry = rememberVps(arg, close) ?: return
+    // null until something is typed: the field shows the name as it stands
+    var typed by rememberSaveable { mutableStateOf<String?>(null) }
+    DialogFrame(
+        title = stringResource(R.string.server_rename_title),
+        onDismiss = close,
+        actions = {
+            TextBtn(stringResource(R.string.action_cancel), close)
+            Btn(
+                stringResource(R.string.action_save),
+                {
+                    // on the app's scope: the name is stored even if the dialog's own scope ends with it
+                    TunnelManager.scope.launch { store.renameVps(entry.index, typed ?: entry.name) }
+                    close()
+                },
+                kind = BtnKind.Primary,
+            )
+        },
+    ) {
+        Field(stringResource(R.string.server_field_name), typed ?: entry.name, { typed = it }, hint = stringResource(R.string.server_field_name_hint))
+    }
+}
+
+/**
+ * «Удалить VPS из приложения» (F-VpsDelete, F-VpsDeleteChecked; the operator, 2026-12-01): the phone forgets how it
+ * signs in to the VPS, and nothing changes on it. The profiles that connect to its servers stay and connect as before;
+ * «Удалить и профили» is for a server that is gone, and turns their lines from kept to gone. The message after it has
+ * «Вернуть» (F-VpsDeleted).
+ */
+@Composable
+internal fun VpsDeleteDialog(arg: String, close: () -> Unit) {
+    val store = LocalStore.current
+    val owners = LocalOwners.current
+    val context = LocalContext.current.applicationContext
+    val entry = rememberVps(arg, close) ?: return
+    val read by remember(entry.index) { store.vpsDeletePreview(entry.index) }.collectAsStateWithLifecycle(initialValue = null)
+    val (preview, names) = read ?: return
+    var withProfiles by rememberSaveable { mutableStateOf(false) }
+    fun quoted(profiles: List<Int>) = profiles.joinToString(", ") { "«${names[it].orEmpty()}»" }
+    DialogFrame(
+        title = stringResource(if (entry.name.isBlank()) R.string.server_delete_title_address else R.string.server_delete_title, entry.title),
+        onDismiss = close,
+        actions = {
+            TextBtn(stringResource(R.string.action_cancel), close)
+            Btn(stringResource(R.string.action_delete), { deleteVps(context, owners, store, entry, preview, withProfiles); close() }, kind = BtnKind.Destroy)
+        },
+    ) {
+        Text(stringResource(R.string.server_delete_text), style = Type.body, color = Csq.colors.text)
+        Facts(
+            listOf(
+                FactKind.Gone to stringResource(R.string.server_delete_gone_ssh),
+                FactKind.Kept to stringResource(R.string.server_delete_kept_server),
+            ) + preview.keep.map { profile ->
+                if (withProfiles) FactKind.Gone to stringResource(R.string.server_delete_gone_profile, names[profile].orEmpty())
+                else FactKind.Kept to stringResource(R.string.server_delete_kept_profile, names[profile].orEmpty())
+            },
+        )
+        if (preview.keep.isNotEmpty()) {
+            ValueBox {
+                CheckRow(
+                    stringResource(R.string.server_delete_with_profiles), withProfiles, { withProfiles = it },
+                    Modifier.padding(horizontal = 14.dp), sub = stringResource(R.string.server_delete_with_profiles_sub, quoted(preview.keep)),
+                )
+            }
+        }
+    }
+}
+
+private fun deleteVps(
+    context: android.content.Context,
+    owners: com.csqtt.client.AppOwners,
+    store: com.csqtt.client.SettingsStore,
+    entry: VpsEntry,
+    preview: VpsDeletePreview,
+    withProfiles: Boolean,
+) {
+    val messages = owners.messages
+    TunnelManager.scope.launch(Dispatchers.Main) {
+        val goes = preview.shadows + if (withProfiles) preview.keep else emptyList()
+        // the tunnel may run on a profile that would go with the VPS: it is not deleted from under its run
+        if (TunnelManager.connectionState.value.powerIsOn && TunnelManager.runTargetProfile() in goes) {
+            messages.show(context.getString(R.string.profile_delete_running))
+            return@launch
+        }
+        // a check of it still under way ends here: there is no record left for its result
+        owners.deploy.cancel(entry.index)
+        val removed = store.deleteVps(entry.index, withProfiles)
+        val text = context.getString(if (entry.name.isBlank()) R.string.server_deleted_address else R.string.server_deleted, entry.title)
+        // what went is kept while the message stands: «Вернуть» writes the record back whole, and the profiles with it
+        messages.show(text, context.getString(R.string.action_restore)) { restoreRemoved(context, store, messages, removed) }
+    }
+}
+
+/**
+ * «SSH-ключ сервера изменился» (F-HostKeyChanged; D1): both fingerprints, whole, and the two answers. It is a question
+ * until it is answered — it comes back with the screen and with the process — and closing it is «Отмена»: the new key is
+ * taken only by «Доверять новому ключу», and exactly the one shown.
+ */
+@Composable
+internal fun HostKeyDialog(arg: String, close: () -> Unit) {
+    val deploy = LocalOwners.current.deploy
+    val ready by deploy.ready.collectAsStateWithLifecycle()
+    val states by deploy.states.collectAsStateWithLifecycle()
+    val index = arg.toIntOrNull()
+    // what was kept is read first: a question restored with the process is not closed for want of its state
+    if (!ready) return
+    val question = states[index] as? VpsState.KeyChanged
+    if (index == null || question == null) {
+        LaunchedEffect(Unit) { close() }
+        return
+    }
+    val refuse = {
+        deploy.refuseKey(index)
+        close()
+    }
+    DialogFrame(
+        title = stringResource(R.string.server_key_changed_title),
+        onDismiss = refuse,
+        dismissOnOutside = false,
+        actions = {
+            TextBtn(stringResource(R.string.action_cancel), refuse)
+            Btn(
+                stringResource(R.string.server_key_trust),
+                {
+                    deploy.trustKey(index)
+                    close()
+                },
+                kind = BtnKind.Primary,
+            )
+        },
+    ) {
+        Text(stringResource(R.string.server_key_changed_text, "${question.host}:${question.port}"), style = Type.body, color = Csq.colors.text)
+        Text(stringResource(R.string.server_key_changed_warn), style = Type.fact, color = Csq.colors.muted)
+        ValueBox {
+            Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                for ((label, print) in listOf(R.string.server_key_was to question.pinned, R.string.server_key_now to question.presented)) {
+                    Column {
+                        Text(stringResource(label), style = Type.sub, color = Csq.colors.muted)
+                        // whole, never cut: it is there to be compared
+                        Text(print, style = Type.mono, color = Csq.colors.text)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private const val MAX_KEY_FILE = 64 * 1024
+
+/**
+ * «Ключ SSH» (F-SshKeys): the private key the access form signs in with, pasted or read from a file, its passphrase
+ * and an OpenSSH certificate where the server asks for one. In memory only until «Проверить сервер» stores the form;
+ * «Сохранить» puts it into the form's draft, any other way out drops what was typed here.
+ */
+@Composable
+internal fun SshKeysSheet(target: String, close: () -> Unit) {
+    val store = LocalStore.current
+    val context = LocalContext.current.applicationContext
+    val messages = LocalOwners.current.messages
+    val index = target.toIntOrNull()
+    val stored by produceState<VpsAccess?>(if (index == null) VpsAccess() else null, index) {
+        if (index != null) value = store.vpsAccess(index) ?: VpsAccess()
+    }
+    val record = stored ?: return
+    fun own(field: String) = AccessDraft.key(target, "sheet-$field")
+    fun form(field: String, kept: String) = SecretDrafts.typed(AccessDraft.key(target, field)) ?: kept
+    val holdsKey = form(AccessDraft.PRIVATE_KEY, record.privateKey).isNotBlank()
+    val byKey = AccessDraft.byKey(target, record.byKey)
+    var asked by rememberSaveable { mutableStateOf(false) }
+    val typedKey = SecretDrafts[own(AccessDraft.PRIVATE_KEY)]
+    val leave = {
+        SecretDrafts.clear(AccessDraft.key(target, "sheet-"))
+        close()
+    }
+    val fileFailed = stringResource(R.string.server_keys_file_failed)
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            TunnelManager.scope.launch(Dispatchers.Main) {
+                val text = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openInputStream(uri)?.use { input ->
+                            // a key is a few kilobytes: whatever else was picked is not read into memory whole
+                            val bytes = ByteArray(MAX_KEY_FILE)
+                            var size = 0
+                            while (size < bytes.size) {
+                                val read = input.read(bytes, size, bytes.size - size)
+                                if (read < 0) break
+                                size += read
+                            }
+                            String(bytes, 0, size, Charsets.UTF_8)
+                        }
+                    }.getOrNull()
+                }
+                if (text.isNullOrBlank()) messages.show(fileFailed) else SecretDrafts.type(own(AccessDraft.PRIVATE_KEY), text)
+            }
+        }
+    }
+    Sheet(onDismiss = leave, title = stringResource(R.string.server_keys_title), subtitle = stringResource(R.string.server_keys_sub), messages = messages) {
+        Field(
+            stringResource(R.string.server_keys_private), typedKey, { SecretDrafts.type(own(AccessDraft.PRIVATE_KEY), it) },
+            placeholder = stringResource(if (holdsKey) R.string.server_keys_private_stored else R.string.server_keys_private_placeholder),
+            error = stringResource(R.string.server_err_key).takeIf { asked && typedKey.isBlank() && !holdsKey },
+            hint = stringResource(R.string.server_keys_private_hint), mono = true, lines = 5,
+        )
+        Row { Btn(stringResource(R.string.server_keys_file), { pick.launch(arrayOf("*/*")) }, small = true, icon = Icons.clipboard) }
+        SecretField(
+            stringResource(R.string.server_keys_passphrase), own(AccessDraft.PASSPHRASE),
+            placeholder = stringResource(R.string.server_keys_passphrase_placeholder), stored = form(AccessDraft.PASSPHRASE, record.keyPassphrase),
+        )
+        Field(
+            stringResource(R.string.server_keys_cert),
+            SecretDrafts.typed(own(AccessDraft.CERTIFICATE)) ?: form(AccessDraft.CERTIFICATE, record.certificate),
+            { SecretDrafts.type(own(AccessDraft.CERTIFICATE), it) },
+            placeholder = stringResource(R.string.server_keys_cert_placeholder), mono = true, lines = 3,
+        )
+        EndRow {
+            if (byKey) {
+                TextBtn(
+                    stringResource(R.string.server_keys_remove),
+                    {
+                        SecretDrafts.type(AccessDraft.key(target, AccessDraft.BY_KEY), "0")
+                        leave()
+                    },
+                    danger = true,
+                )
+            }
+            Btn(
+                stringResource(R.string.action_save),
+                {
+                    asked = true
+                    if (typedKey.isNotBlank() || holdsKey) {
+                        if (typedKey.isNotBlank()) SecretDrafts.type(AccessDraft.key(target, AccessDraft.PRIVATE_KEY), typedKey.trim() + "\n")
+                        for (field in listOf(AccessDraft.PASSPHRASE, AccessDraft.CERTIFICATE)) {
+                            SecretDrafts.typed(own(field))?.let { SecretDrafts.type(AccessDraft.key(target, field), it) }
+                        }
+                        SecretDrafts.type(AccessDraft.key(target, AccessDraft.BY_KEY), "1")
+                        leave()
+                    }
+                },
+                kind = BtnKind.Primary, modifier = Modifier.widthIn(min = 140.dp),
+            )
+        }
+    }
+}
+
+/**
+ * «Подробнее» (F-InstanceDetails): what the inspection read of one installation, and — for a server a profile of this
+ * phone connects to — how its panel is opened: the link, the login and the password as that profile holds them (the
+ * operator, 2026-12-01: «Показать доступ»). Nothing here changes the server.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun InstanceDetailsSheet(arg: String, close: () -> Unit) {
+    val store = LocalStore.current
+    val deploy = LocalOwners.current.deploy
+    val context = LocalContext.current
+    val messages = LocalOwners.current.messages
+    val ready by deploy.ready.collectAsStateWithLifecycle()
+    val states by deploy.states.collectAsStateWithLifecycle()
+    val entries by store.vpsEntries.collectAsStateWithLifecycle(initialValue = null)
+    val profiles by store.serverProfiles.collectAsStateWithLifecycle(initialValue = null)
+    if (!ready) return
+    val list = entries ?: return
+    val phone = profiles ?: return
+    val index = arg.substringBefore('|').toIntOrNull()
+    val entry = list.firstOrNull { it.index == index }
+    val box = (states[index] as? VpsState.Checked)?.box
+    val view = if (entry == null || box == null) null else remember(box, entry, phone) {
+        InstanceViews.of(box, entry.index, entry.host, phone).firstOrNull { it.key == arg.substringAfter('|') }
+    }
+    // the list it was opened from is gone (a new check, the VPS deleted): so is what it showed
+    if (view == null) {
+        LaunchedEffect(Unit) { close() }
+        return
+    }
+    val holder = view.profiles.firstOrNull()?.index
+    val panel by produceState<PanelAccess?>(null, holder) { value = holder?.let { store.panelAccess(it) } }
+    // shown until the screen is made again, and no longer: as a password's field does
+    var shown by remember { mutableStateOf(false) }
+    Sheet(onDismiss = close, title = view.title, subtitle = view.name, messages = messages) {
+        ValueBox {
+            instanceDetails(view.entry.installation).forEachIndexed { at, (label, value) -> DetailRow(label, value, divided = at > 0) }
+        }
+        panel?.let { access ->
+            ValueBox {
+                Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(stringResource(R.string.server_panel_title), style = Type.cardTitle, color = Csq.colors.text)
+                    // whole: it is the address the user types or checks against the browser's
+                    Text(access.url, style = Type.mono, color = Csq.colors.accentText)
+                    // side by side where they fit, one under the other on a narrow screen: a word is never cut
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val notOpened = stringResource(R.string.link_not_opened)
+                        Btn(
+                            stringResource(R.string.server_panel_open),
+                            {
+                                runCatching {
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, access.url.toUri()).apply { addCategory(Intent.CATEGORY_BROWSABLE) })
+                                }.onFailure { messages.show(notOpened) }
+                            },
+                            small = true,
+                        )
+                        val copied = stringResource(R.string.server_panel_copied)
+                        Btn(
+                            stringResource(R.string.action_copy),
+                            // the link carries the panel's secret path: copied as a password is
+                            { if (context.copySensitive("panel", access.url)) messages.show(copied) },
+                            small = true, icon = Icons.copy,
+                        )
+                    }
+                }
+                ValueRow(stringResource(R.string.server_panel_login), access.login, mono = true)
+                Row(
+                    Modifier.fillMaxWidth().padding(start = 14.dp, end = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(stringResource(R.string.server_panel_password), style = Type.fact, color = Csq.colors.muted)
+                    Text(
+                        if (shown) access.password else "••••••••", style = Type.mono, color = Csq.colors.text, textAlign = TextAlign.End,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextBtn(stringResource(if (shown) R.string.server_panel_hide else R.string.server_panel_show), { shown = !shown })
+                }
+            }
+        }
+        EndRow { Btn(stringResource(R.string.action_close), close, modifier = Modifier.widthIn(min = 140.dp)) }
+    }
+}

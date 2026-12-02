@@ -1,0 +1,563 @@
+package com.csqtt.client.ui.server
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.csqtt.client.CheckProgress
+import com.csqtt.client.DeployOwner
+import com.csqtt.client.InstanceView
+import com.csqtt.client.InstanceViews
+import com.csqtt.client.R
+import com.csqtt.client.RowState
+import com.csqtt.client.ServerBox
+import com.csqtt.client.ServerProfile
+import com.csqtt.client.ServerTexts
+import com.csqtt.client.ShownAction
+import com.csqtt.client.Tone
+import com.csqtt.client.TunnelManager
+import com.csqtt.client.VpsAccess
+import com.csqtt.client.VpsEntry
+import com.csqtt.client.VpsState
+import com.csqtt.client.checkAsksForAccess
+import com.csqtt.client.checkHelp
+import com.csqtt.client.checkRows
+import com.csqtt.client.serverTabVps
+import com.csqtt.client.ui.components.Btn
+import com.csqtt.client.ui.components.BtnKind
+import com.csqtt.client.ui.components.Card
+import com.csqtt.client.ui.components.ChipKind
+import com.csqtt.client.ui.components.Field
+import com.csqtt.client.ui.components.IconBtn
+import com.csqtt.client.ui.components.InstanceAction
+import com.csqtt.client.ui.components.InstanceCard
+import com.csqtt.client.ui.components.Menu
+import com.csqtt.client.ui.components.SecretField
+import com.csqtt.client.ui.components.Step
+import com.csqtt.client.ui.components.StepState
+import com.csqtt.client.ui.components.Steps
+import com.csqtt.client.ui.components.TextBtn
+import com.csqtt.client.ui.design.Csq
+import com.csqtt.client.ui.design.Icons
+import com.csqtt.client.ui.design.Shape
+import com.csqtt.client.ui.design.Type
+import com.csqtt.client.ui.shell.LocalNav
+import com.csqtt.client.ui.shell.LocalOwners
+import com.csqtt.client.ui.shell.LocalStore
+import com.csqtt.client.ui.shell.Routes
+import com.csqtt.client.ui.shell.SecretDrafts
+import com.csqtt.client.vpsLine
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+
+/**
+ * «Сервер» (P3 B4a; the canvas's F-Server and its row): the user's VPS records, each with what a check found on it.
+ * One button on a new VPS — «Проверить сервер», which changes nothing there; then the list of what is installed, each
+ * with only the actions that fit it. The check itself, and what it ended in, live in [DeployOwner]: this only draws.
+ * The actions that run something on a server are drawn here and wired with B4b.
+ */
+@Composable
+internal fun ServerTab() {
+    val store = LocalStore.current
+    val deploy = LocalOwners.current.deploy
+    val entries by store.vpsEntries.collectAsStateWithLifecycle(initialValue = null)
+    val ready by deploy.ready.collectAsStateWithLifecycle()
+    val states by deploy.states.collectAsStateWithLifecycle()
+    val picked by deploy.picked.collectAsStateWithLifecycle()
+    val form by deploy.form.collectAsStateWithLifecycle()
+    val connectionVps by store.connectionVps.collectAsStateWithLifecycle(initialValue = null)
+    val profiles by store.serverProfiles.collectAsStateWithLifecycle(initialValue = emptyList())
+
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {
+        Column(
+            Modifier.widthIn(max = 720.dp).fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                stringResource(R.string.tab_server), style = Type.title, color = Csq.colors.text,
+                modifier = Modifier.padding(start = 4.dp, top = 2.dp).semantics { heading() },
+            )
+            // nothing is drawn from half of what is known: a VPS with a question would read as never checked
+            val list = entries?.takeIf { ready } ?: return@Column
+            val current = serverTabVps(list, states, picked, connectionVps)
+            // the VPS the tab shows stays the one shown: a check that ends on another does not move the screen
+            LaunchedEffect(current?.index) { if (current != null && picked != current.index) deploy.picked.value = current.index }
+            when {
+                form == DeployOwner.NEW_VPS -> AccessForm(null, canLeave = true)
+                current == null -> EmptyCard { deploy.form.value = DeployOwner.NEW_VPS }
+                else -> {
+                    val state = states[current.index] ?: VpsState.Unchecked
+                    VpsHead(current, state)
+                    when {
+                        form == current.index.toString() -> AccessForm(current, canLeave = state !is VpsState.Unchecked)
+                        else -> VpsBody(current, state, profiles)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VpsBody(entry: VpsEntry, state: VpsState, profiles: List<ServerProfile>) {
+    val deploy = LocalOwners.current.deploy
+    val nav = LocalNav.current
+    when (state) {
+        // a VPS nothing is known of is its access and the one button (F-ServerNew)
+        VpsState.Unchecked -> AccessForm(entry, canLeave = false)
+        is VpsState.Checking -> CheckCard(entry.index, state.progress, sinceMs = state.startedAtMs, tookMs = null)
+        is VpsState.Failed -> CheckCard(entry.index, state.progress, sinceMs = null, tookMs = state.tookMs)
+        is VpsState.KeyChanged -> {
+            // D1: the question opens by itself where it arose, and stays one tap away until it is answered
+            LaunchedEffect(state) { if (nav.stack.none { it.route == Routes.HOST_KEY }) nav.open(Routes.hostKey(entry.index)) }
+            NoteCard(
+                Icons.warning, Csq.colors.warn, stringResource(R.string.server_key_changed_title),
+                stringResource(R.string.server_key_card_text),
+            ) { Btn(stringResource(R.string.server_key_answer), { nav.open(Routes.hostKey(entry.index)) }, kind = BtnKind.Primary, small = true) }
+        }
+        VpsState.KeyRefused -> NoteCard(
+            Icons.warning, Csq.colors.warn, stringResource(R.string.server_key_refused_title),
+            stringResource(R.string.server_key_refused_text),
+        ) { Btn(stringResource(R.string.server_check_again), { deploy.check(entry.index) }, kind = BtnKind.Primary, small = true) }
+        is VpsState.Checked -> Found(entry, state.box, profiles)
+    }
+}
+
+/** F-ServerEmpty: no VPS yet, and the three steps to one. */
+@Composable
+private fun EmptyCard(onAdd: () -> Unit) {
+    val colors = Csq.colors
+    Card(gap = 10.dp) {
+        Column(Modifier.fillMaxWidth().padding(vertical = 12.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Box(Modifier.size(52.dp).clip(Shape.context).background(colors.accentSoft), contentAlignment = Alignment.Center) {
+                Icon(Icons.cloud, contentDescription = null, modifier = Modifier.size(24.dp), tint = colors.accentText)
+            }
+            Text(stringResource(R.string.server_empty_title), style = Type.cardTitle, color = colors.text, textAlign = TextAlign.Center)
+            Text(stringResource(R.string.server_empty_text), style = Type.fact, color = colors.muted)
+            Btn(stringResource(R.string.server_add_vps), onAdd, Modifier.fillMaxWidth(), kind = BtnKind.Primary, icon = Icons.plus)
+        }
+    }
+}
+
+/**
+ * The VPS the tab is on: its name (its own, else its address) and what is known of it; a tap opens the list of them,
+ * ⋮ its actions (F-VpsMenu).
+ */
+@Composable
+private fun VpsHead(entry: VpsEntry, state: VpsState) {
+    val colors = Csq.colors
+    val nav = LocalNav.current
+    val deploy = LocalOwners.current.deploy
+    var menu by rememberSaveable { mutableStateOf(false) }
+    val line = vpsLine(entry, state, ::clockText)
+    val description = stringResource(R.string.server_vps_description, entry.title)
+    Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            Modifier.weight(1f).defaultMinSize(minHeight = 56.dp).clip(Shape.context).background(colors.surface)
+                .border(1.dp, colors.line, Shape.context)
+                .clickable(role = Role.Button, onClickLabel = description) { nav.open(Routes.vpsList()) }
+                .padding(start = 14.dp, top = 10.dp, end = 10.dp, bottom = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(Icons.cloud, contentDescription = null, modifier = Modifier.size(22.dp), tint = colors.muted)
+            Column(Modifier.weight(1f)) {
+                Text(entry.title, style = Type.bodyStrong, color = colors.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                // the line wraps: what is known of the VPS is not cut at a narrow screen's edge
+                Text(line, style = Type.sub, color = colors.muted)
+            }
+            Icon(Icons.chevrons, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.muted)
+        }
+        Box(Modifier.fillMaxHeight()) {
+            Box(
+                Modifier.width(52.dp).fillMaxHeight().clip(Shape.context).background(colors.raised)
+                    .clickable(role = Role.Button, onClickLabel = stringResource(R.string.server_vps_actions)) { menu = true },
+                contentAlignment = Alignment.Center,
+            ) { Icon(Icons.more, contentDescription = stringResource(R.string.server_vps_actions), modifier = Modifier.size(22.dp), tint = colors.text) }
+            Menu(menu, { menu = false }) {
+                val checking = state is VpsState.Checking
+                MenuRow(Icons.refresh, stringResource(R.string.server_menu_recheck), null, enabled = !checking) {
+                    menu = false
+                    deploy.form.value = null
+                    deploy.check(entry.index)
+                }
+                MenuRow(Icons.key, stringResource(R.string.server_menu_access), stringResource(R.string.server_menu_access_sub), enabled = !checking) {
+                    menu = false
+                    deploy.form.value = entry.index.toString()
+                }
+                MenuRow(Icons.pencil, stringResource(R.string.server_menu_rename), null) {
+                    menu = false
+                    nav.open(Routes.vpsRename(entry.index))
+                }
+                MenuRow(Icons.trash, stringResource(R.string.server_menu_delete), stringResource(R.string.server_menu_delete_sub), danger = true) {
+                    menu = false
+                    nav.open(Routes.vpsDelete(entry.index))
+                }
+            }
+        }
+    }
+}
+
+/** A menu's row with a line under its name; a long line wraps, and the menu never runs past the screen (F-VpsMenu360). */
+@Composable
+internal fun MenuRow(icon: ImageVector?, title: String, sub: String?, enabled: Boolean = true, danger: Boolean = false, onClick: () -> Unit) {
+    val colors = Csq.colors
+    val ink = if (danger) colors.danger else colors.text
+    DropdownMenuItem(
+        enabled = enabled,
+        leadingIcon = icon?.let { { Icon(it, contentDescription = null, modifier = Modifier.size(20.dp), tint = if (danger) colors.danger else colors.muted) } },
+        text = {
+            Column(Modifier.padding(vertical = 6.dp).widthIn(max = 260.dp)) {
+                Text(title, style = Type.body, color = ink)
+                if (sub != null) Text(sub, style = Type.sub, color = colors.muted)
+            }
+        },
+        onClick = onClick,
+    )
+}
+
+private const val DRAFT = "vps:"
+
+/** The memory-only half of the access form of [target] (a record's index, or [DeployOwner.NEW_VPS]): its secrets. */
+internal object AccessDraft {
+    fun key(target: String, field: String) = "$DRAFT$target:$field"
+    const val PASSWORD = "password"
+    const val PRIVATE_KEY = "key"
+    const val PASSPHRASE = "passphrase"
+    const val CERTIFICATE = "certificate"
+
+    /** "1": sign in with the key; "0": with the password; untouched: as the record has it. */
+    const val BY_KEY = "by-key"
+
+    fun byKey(target: String, stored: Boolean): Boolean = SecretDrafts.typed(key(target, BY_KEY))?.let { it == "1" } ?: stored
+    fun clear(target: String) = SecretDrafts.clear("$DRAFT$target:")
+}
+
+/**
+ * «Доступ по SSH» (F-ServerNew, F-ServerNewPassword): the VPS's address and who signs in, with the one button. Nothing
+ * is stored while it is typed: «Проверить сервер» stores the form whole and checks. A password login has one password,
+ * SSH's and sudo's alike; with a key the field is sudo's password, for a login that is not root.
+ */
+@Composable
+private fun AccessForm(entry: VpsEntry?, canLeave: Boolean) {
+    val store = LocalStore.current
+    val owners = LocalOwners.current
+    val deploy = owners.deploy
+    val nav = LocalNav.current
+    val context = LocalContext.current.applicationContext
+    val target = entry?.index?.toString() ?: DeployOwner.NEW_VPS
+    // what the record holds, secrets and all; nothing is drawn until it is read (a new VPS holds nothing)
+    val stored by produceState<VpsAccess?>(if (entry == null) VpsAccess() else null, entry?.index) {
+        if (entry != null) value = store.vpsAccess(entry.index) ?: VpsAccess()
+    }
+    val record = stored ?: return
+    var name by rememberSaveable(target) { mutableStateOf<String?>(null) }
+    var host by rememberSaveable(target) { mutableStateOf<String?>(null) }
+    var port by rememberSaveable(target) { mutableStateOf<String?>(null) }
+    var login by rememberSaveable(target) { mutableStateOf<String?>(null) }
+    var asked by rememberSaveable(target) { mutableStateOf(false) }
+    val byKey = AccessDraft.byKey(target, record.byKey)
+    fun secret(field: String, kept: String): String = SecretDrafts.typed(AccessDraft.key(target, field)) ?: kept
+    val access = VpsAccess(
+        name = name ?: record.name, host = host ?: record.host, sshPort = port ?: record.sshPort, login = login ?: record.login,
+        password = secret(AccessDraft.PASSWORD, record.password), byKey = byKey,
+        privateKey = secret(AccessDraft.PRIVATE_KEY, record.privateKey), keyPassphrase = secret(AccessDraft.PASSPHRASE, record.keyPassphrase),
+        certificate = secret(AccessDraft.CERTIFICATE, record.certificate),
+    )
+    val hostError = stringResource(R.string.server_err_host).takeIf { asked && access.host.isBlank() }
+    val portError = stringResource(R.string.server_err_port).takeIf { asked && access.sshPort.trim().toIntOrNull()?.let { it in 1..65535 } != true }
+    val loginError = stringResource(R.string.server_err_login).takeIf { asked && access.login.isBlank() }
+    val passwordError = stringResource(R.string.server_err_password).takeIf { asked && !byKey && access.password.isEmpty() }
+    val keyError = stringResource(R.string.server_err_key).takeIf { asked && byKey && access.privateKey.isBlank() }
+    fun leave() {
+        AccessDraft.clear(target)
+        deploy.form.value = null
+    }
+    Card {
+        Text(stringResource(R.string.server_access_title), style = Type.cardTitle, color = Csq.colors.text, modifier = Modifier.semantics { heading() })
+        Field(
+            stringResource(R.string.server_field_name), access.name, { name = it },
+            placeholder = stringResource(R.string.server_field_name_placeholder), hint = stringResource(R.string.server_field_name_hint),
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Field(
+                stringResource(R.string.server_field_host), access.host, { host = it.trim() }, Modifier.weight(2f), error = hostError,
+                keyboard = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false),
+            )
+            Field(
+                stringResource(R.string.server_field_port), access.sshPort, { typed -> port = typed.filter(Char::isDigit).take(5) }, Modifier.weight(1f),
+                error = portError, keyboard = KeyboardOptions(keyboardType = KeyboardType.Number),
+            )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Field(
+                stringResource(R.string.server_field_login), access.login, { login = it.trim() }, Modifier.weight(1f), error = loginError,
+                keyboard = KeyboardOptions(keyboardType = KeyboardType.Ascii, autoCorrectEnabled = false),
+            )
+            SecretField(
+                stringResource(if (byKey) R.string.server_field_sudo else R.string.server_field_password),
+                AccessDraft.key(target, AccessDraft.PASSWORD), Modifier.weight(1f),
+                error = passwordError, hint = stringResource(R.string.server_field_sudo_hint).takeIf { byKey }, stored = record.password,
+            )
+        }
+        Row(Modifier.fillMaxWidth().defaultMinSize(minHeight = 44.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(stringResource(R.string.server_key_row), style = Type.body, color = Csq.colors.text)
+                Text(
+                    keyError ?: stringResource(if (byKey) R.string.server_key_set else R.string.server_key_none),
+                    style = Type.sub, color = if (keyError != null) Csq.colors.danger else Csq.colors.muted,
+                )
+            }
+            Btn(stringResource(if (byKey) R.string.server_key_change else R.string.action_add), { nav.open(Routes.sshKeys(target)) }, small = true)
+        }
+    }
+    Btn(
+        stringResource(R.string.server_check),
+        {
+            asked = true
+            val whole = access.host.isNotBlank() && access.login.isNotBlank() && access.sshPort.trim().toIntOrNull()?.let { it in 1..65535 } == true &&
+                if (byKey) access.privateKey.isNotBlank() else access.password.isNotEmpty()
+            if (whole) {
+                // on the app's scope: asked for, the record is stored and its check runs whatever becomes of the screen
+                TunnelManager.scope.launch(Dispatchers.Main) {
+                    val index = store.saveVpsAccess(entry?.index, access)
+                    if (index == null) {
+                        owners.messages.show(context.getString(R.string.server_no_slot))
+                    } else {
+                        leave()
+                        deploy.picked.value = index
+                        deploy.check(index)
+                    }
+                }
+            }
+        },
+        Modifier.fillMaxWidth(), kind = BtnKind.Primary, icon = Icons.search,
+    )
+    Text(
+        stringResource(R.string.server_check_note), style = Type.sub, color = Csq.colors.muted, textAlign = TextAlign.Center,
+        modifier = Modifier.fillMaxWidth(),
+    )
+    if (canLeave) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) { TextBtn(stringResource(R.string.action_cancel), ::leave) }
+    }
+}
+
+/**
+ * The check (F-ServerChecking, F-ServerCheckError, F-ServerCheckProblem; the operator, 2026-12-01, variant B): six rows,
+ * the first two in turn, the inspection's four together; at its end each row says its own result. A failed check is the
+ * same card in the error colour, with what to do and the way to do it.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun CheckCard(index: Int, progress: CheckProgress, sinceMs: Long?, tookMs: Long?) {
+    val colors = Csq.colors
+    val deploy = LocalOwners.current.deploy
+    val failed = progress.failed
+    val elapsed by produceState(tookMs ?: 0L, sinceMs, tookMs) {
+        if (sinceMs != null) {
+            while (true) {
+                value = System.currentTimeMillis() - sinceMs
+                delay(1_000)
+            }
+        }
+    }
+    Column(
+        Modifier.fillMaxWidth().clip(Shape.card).background(colors.surface).border(1.dp, if (failed) colors.danger else colors.accent, Shape.card)
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                stringResource(if (failed) R.string.server_check_failed_title else R.string.server_checking_title),
+                style = Type.cardTitle, color = colors.text, modifier = Modifier.semantics { heading() },
+            )
+            Text(durationText(elapsed), style = Type.sub, color = colors.muted)
+        }
+        Steps(
+            checkRows(progress).map { row ->
+                Step(
+                    row.id.title,
+                    when (row.state) {
+                        RowState.Done -> StepState.Done
+                        RowState.Active -> StepState.Active
+                        RowState.Pending -> StepState.Pending
+                        RowState.Failed -> StepState.Failed
+                    },
+                    row.fact,
+                )
+            },
+        )
+        if (!failed) {
+            Btn(stringResource(R.string.server_check_cancel), { deploy.cancel(index) }, small = true)
+            return@Column
+        }
+        checkHelp(progress)?.let { help ->
+            // a failure before the inspection's script ran has touched nothing either, and the card says so once
+            Text("$help ${stringResource(R.string.server_unchanged)}", style = Type.sub, color = colors.text)
+        }
+        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (checkAsksForAccess(progress)) {
+                Btn(stringResource(R.string.server_edit_access), { deploy.form.value = index.toString() }, small = true)
+                Btn(stringResource(R.string.server_retry), { deploy.check(index) }, kind = BtnKind.Primary, small = true)
+            } else {
+                Btn(stringResource(R.string.server_check_again), { deploy.check(index) }, kind = BtnKind.Primary, small = true)
+            }
+        }
+    }
+    if (!failed) Text(stringResource(R.string.server_check_leave), style = Type.sub, color = colors.muted, modifier = Modifier.padding(horizontal = 6.dp))
+}
+
+/** A card that tells of one thing and offers what to do about it: a title, its text, its buttons at the right. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun NoteCard(icon: ImageVector, tint: Color, title: String, text: String, actions: (@Composable () -> Unit)? = null) {
+    val colors = Csq.colors
+    Column(
+        Modifier.fillMaxWidth().clip(Shape.card).background(colors.surface).border(1.dp, tint, Shape.card).padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Icon(icon, contentDescription = null, modifier = Modifier.size(22.dp), tint = tint)
+            Column(Modifier.weight(1f)) {
+                Text(title, style = Type.bodyStrong, color = colors.text)
+                Text(text, style = Type.sub, color = colors.text)
+            }
+        }
+        if (actions != null) {
+            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End), verticalArrangement = Arrangement.spacedBy(8.dp)) { actions() }
+        }
+    }
+}
+
+/**
+ * What the check found (F-Server, F-ServerSwg, F-ServerFoundOurs, F-ServerFound253, F-ServerBroken, F-ServerDrift): what
+ * stops a new server here, if anything does (the operator, 2026-12-02: the list opens all the same); the box's own
+ * problems; every installation as a card; and «Создать новый» where one can be made.
+ */
+@Composable
+private fun Found(entry: VpsEntry, box: ServerBox, profiles: List<ServerProfile>) {
+    val nav = LocalNav.current
+    val messages = LocalOwners.current.messages
+    val later = stringResource(R.string.server_action_later)
+    val views = remember(box, entry, profiles) { InstanceViews.of(box, entry.index, entry.host, profiles) }
+    box.stops.firstOrNull()?.let { stop ->
+        NoteCard(
+            Icons.warning, Csq.colors.warn, stringResource(R.string.server_stop_title),
+            ServerTexts.stop(stop).fact + ". " +
+                stringResource(if (box.coreStops.isEmpty()) R.string.server_stop_works else R.string.server_stop_core),
+        )
+    }
+    for (issue in box.issues) {
+        val (title, text) = ServerTexts.issue(issue)
+        NoteCard(
+            Icons.warning, Csq.colors.warn, title, text,
+            if (issue.repairable) ({ Btn(stringResource(R.string.server_issue_fix), { messages.show(later) }, small = true) }) else null,
+        )
+    }
+    for (view in views) Instance(view, onAction = { messages.show(later) }, onDetails = { nav.open(Routes.instanceDetails(entry.index, view.key)) })
+    if (box.canCreate) {
+        Btn(stringResource(R.string.server_create), { messages.show(later) }, Modifier.fillMaxWidth(), kind = BtnKind.Tonal, icon = Icons.plus)
+        Text(
+            stringResource(R.string.server_create_note), style = Type.sub, color = Csq.colors.muted, textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+}
+
+internal fun Tone.chip(): ChipKind = when (this) {
+    Tone.Ok -> ChipKind.Ok
+    Tone.Warn -> ChipKind.Warn
+    Tone.Danger -> ChipKind.Danger
+    Tone.Accent -> ChipKind.Accent
+    Tone.Muted -> ChipKind.Muted
+}
+
+@Composable
+private fun Instance(view: InstanceView, onAction: (ShownAction) -> Unit, onDetails: () -> Unit) {
+    var menu by rememberSaveable(view.key) { mutableStateOf(false) }
+    Box {
+        InstanceCard(
+            title = view.title,
+            sub = view.sub,
+            state = view.state.first to view.state.second.chip(),
+            name = view.name,
+            stateLive = view.live,
+            qualifier = view.qualifier?.let { it.first to it.second.chip() },
+            note = view.note,
+            actions = view.actions.map { action -> InstanceAction(action.text, action.primary, action.danger) { onAction(action) } },
+            onMore = if (view.more.isEmpty()) null else ({ menu = true }),
+            onDetails = onDetails,
+        )
+        // the menu opens at the card's own ⋮, at its right edge
+        Box(Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = 56.dp)) {
+            Menu(menu, { menu = false }) {
+                for (action in view.more) {
+                    MenuRow(null, action.text, action.sub, danger = action.danger) {
+                        menu = false
+                        onAction(action)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** «0:04»: how long a check has run, or ran. */
+internal fun durationText(ms: Long): String = (ms / 1000).let { "${it / 60}:${(it % 60).toString().padStart(2, '0')}" }
+
+private val CLOCK = DateTimeFormatter.ofPattern("HH:mm")
+private val DAY_CLOCK = DateTimeFormatter.ofPattern("dd.MM HH:mm")
+
+/** «20:33» of today; a day's date with it for an older moment. */
+internal fun clockText(epochMs: Long): String {
+    val at = Instant.ofEpochMilli(epochMs).atZone(ZoneId.systemDefault())
+    return at.format(if (at.toLocalDate() == LocalDate.now()) CLOCK else DAY_CLOCK)
+}

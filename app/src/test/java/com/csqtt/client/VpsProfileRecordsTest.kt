@@ -63,18 +63,98 @@ class VpsProfileRecordsTest {
     }
 
     @Test
-    fun `classic's delete takes the record only when no other profile links it`() {
-        val shared = twoProfilesOneVps()
-        assertFalse(SettingsStore.isOnlyLinkToVps(shared, 2))
-        SettingsStore.deleteProfileWithLoneVps(shared, 2)
-        assertEquals("203.0.113.2", shared[key("deploy_ip", 2)])
-        assertTrue(SettingsStore.isOnlyLinkToVps(shared, 6))
-        SettingsStore.deleteProfileWithLoneVps(shared, 6)
-        assertNull(shared[key("deploy_ip", 2)])
-        assertNull(shared[key("deploy_password_encrypted", 2)])
-        assertEquals(Store253Snapshots.participantLink, shared[key("csqtt_link", 5)])
+    fun `«Сервер» lists the records with an address, each with who signs in and the profiles that link it`() {
+        val prefs = twoProfilesOneVps()
+        // a slot that holds only what an older form left, and no address: not a VPS to list
+        prefs[key("deploy_login", 9)] = "root"
+        prefs[key("deploy_server_name", 2)] = " Хельсинки "
+        prefs[key("deploy_ssh_port", 2)] = "2222"
+        assertEquals(
+            listOf(VpsEntry(2, "Хельсинки", "203.0.113.2", 2222, "root", byKey = false, profiles = listOf(2, 6))),
+            SettingsStore.vpsEntries(prefs),
+        )
+        assertEquals("Хельсинки", SettingsStore.vpsEntries(prefs).single().title)
+        prefs.remove(key("deploy_server_name", 2))
+        prefs.remove(key("deploy_ssh_port", 2))
+        // no name of its own: called by its address; no port stored: 22
+        assertEquals("203.0.113.2", SettingsStore.vpsEntries(prefs).single().title)
+        assertEquals(22, SettingsStore.vpsEntries(prefs).single().sshPort)
     }
 
+    @Test
+    fun `a new VPS takes a slot that holds no record and that no profile links`() {
+        val prefs = twoProfilesOneVps()
+        // 0 and 1 are free; 2 holds the record
+        assertEquals(0, SettingsStore.freeVpsIndex(prefs))
+        prefs[key("deploy_ip", 0)] = "198.51.100.1"
+        // a profile's link to a slot whose record is not written yet keeps the slot
+        prefs[intKey("vps_ref", 9)] = 1
+        assertEquals(3, SettingsStore.freeVpsIndex(prefs))
+        for (index in 0 until CsqttConstants.Profiles.MAX_INDEX + 1) prefs[key("deploy_login", index)] = "root"
+        assertNull(SettingsStore.freeVpsIndex(prefs))
+    }
+
+    @Test
+    fun `«Удалить VPS» forgets the sign-in, and the profiles that connect by themselves stay`() {
+        val prefs = twoProfilesOneVps()
+        val before = asMap(prefs)
+        assertEquals(VpsDeletePreview(keep = listOf(2, 6), shadows = emptyList()), SettingsStore.vpsDeletePreview(prefs, 2))
+        assertEquals(emptySet<Int>(), SettingsStore.deleteVpsKeysAndProfiles(prefs, 2, withProfiles = false))
+        val after = asMap(prefs)
+        assertTrue(after.keys.none { it in groupKeys(2, ProfileKeyGroup.VPS) })
+        assertEquals(before - groupKeys(2, ProfileKeyGroup.VPS) - setOf("vps_ref_2", "vps_ref_6"), after)
+        assertTrue(SettingsStore.vpsEntries(prefs).isEmpty())
+    }
+
+    @Test
+    fun `«Удалить и профили» takes the profiles that linked the VPS, and no other`() {
+        val prefs = twoProfilesOneVps()
+        assertEquals(setOf(2, 6), SettingsStore.deleteVpsKeysAndProfiles(prefs, 2, withProfiles = true))
+        val after = asMap(prefs)
+        for (gone in listOf(2, 6)) assertTrue("profile $gone", after.keys.none { it in groupKeys(gone, ProfileKeyGroup.CONNECTION) })
+        assertEquals(Store253Snapshots.participantLink, after["csqtt_link_5"])
+        assertEquals("the connection moved to the profile that is left", 5, after["active_profile"])
+    }
+
+    @Test
+    fun `a profile that held nothing but the record goes with it, its server's data too`() {
+        // 2.5.3's deploy-only slot: no address to dial, no link, no name — only the record's link and, since the
+        // store's step 15, the panel's sign-in and the pool. Left behind, the next profile to take the slot would
+        // inherit them (card p3-server-data's carry)
+        val prefs = load(
+            """{"strings": {"deploy_ip_3": "203.0.113.3", "deploy_login_3": "root", "server_panel_host_3": "203.0.113.3",
+                            "server_web_password_encrypted_3": "w", "server_vk_pool_3": "${"P".repeat(20)}",
+                            "peer_4": "203.0.113.3", "connection_password_local_4": "pw4"},
+                "ints": {"vps_ref_3": 3, "vps_ref_4": 3, "active_profile": 4}, "booleans": {}}""",
+        )
+        assertEquals(VpsDeletePreview(keep = listOf(4), shadows = listOf(3)), SettingsStore.vpsDeletePreview(prefs, 3))
+        assertEquals(setOf(3), SettingsStore.deleteVpsKeysAndProfiles(prefs, 3, withProfiles = false))
+        val after = asMap(prefs)
+        assertTrue(after.keys.none { it in groupKeys(3, ProfileKeyGroup.CONNECTION) || it in groupKeys(3, ProfileKeyGroup.VPS) })
+        assertFalse(SettingsStore.profileInUse(prefs, 3))
+        assertEquals("203.0.113.3", after["peer_4"])
+        assertEquals("pw4", after["connection_password_local_4"])
+    }
+
+    @Test
+    fun `a deleted VPS comes back whole by «Вернуть», with the profiles that went with it`() {
+        val prefs = twoProfilesOneVps()
+        val before = HashMap(asMap(prefs)).apply { remove("profile_records_epoch") }
+        val gone = setOf(2, 6)
+        val removed = SettingsStore.removing(prefs, gone) { SettingsStore.deleteVpsKeysAndProfiles(it, 2, withProfiles = true) }
+        assertTrue(SettingsStore.vpsEntries(prefs).isEmpty())
+        assertTrue(SettingsStore.restoreRemovedKeys(prefs, removed))
+        assertEquals(before, HashMap(asMap(prefs)).apply { remove("profile_records_epoch") })
+
+        // a profile added into a slot the deletion emptied since: nothing is written over it
+        val again = SettingsStore.removing(prefs, gone) { SettingsStore.deleteVpsKeysAndProfiles(it, 2, withProfiles = true) }
+        prefs[key("peer", 6)] = "198.51.100.66"
+        assertFalse(SettingsStore.restoreRemovedKeys(prefs, again))
+        assertTrue(SettingsStore.vpsEntries(prefs).isEmpty())
+    }
+
+    // vpsForWrite, putDeployDraftPorts: classic's deploy form, whose screen went with P3 B4a; its store writers stay
+    // until B4b's read-back takes the place of what the device tests set up with them
     @Test
     fun `the first deploy write creates a record, the profile's own index, else the first free one, leftovers cleared`() {
         val prefs = load("""{"strings": {"peer_3": "198.51.100.3", "deploy_secret_path_uuid_3": "old"}, "ints": {}}""")

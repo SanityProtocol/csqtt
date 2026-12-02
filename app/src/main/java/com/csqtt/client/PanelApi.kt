@@ -35,10 +35,13 @@ internal object PanelApi {
     /** [observed]: the leaf trusted by a successful call, to be recorded. */
     data class Result(val outcome: Outcome, val observed: SubscriptionCertRecord?)
 
-    fun settingsUrl(panel: PoolPanel): String {
+    /** The panel's own page, as a browser opens it. */
+    fun panelUrl(panel: PoolPanel): String {
         val host = if (':' in panel.host && !panel.host.startsWith("[")) "[${panel.host}]" else panel.host
-        return "https://$host:${panel.webPort}/${panel.secretPath}/api/settings"
+        return "https://$host:${panel.webPort}/${panel.secretPath}/"
     }
+
+    fun settingsUrl(panel: PoolPanel): String = panelUrl(panel) + "api/settings"
 
     fun setDefaultHashes(
         panel: PoolPanel,

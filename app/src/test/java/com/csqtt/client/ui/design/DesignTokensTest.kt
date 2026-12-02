@@ -40,7 +40,7 @@ class DesignTokensTest {
     @Test
     fun `every icon builds`() {
         // each is built on first use: a mistyped path would throw when its screen opens
-        assertEquals(42, Icons.all.size)
+        assertEquals(43, Icons.all.size)
         for (icon in Icons.all) assertTrue(icon.root.size > 0)
     }
 

@@ -125,6 +125,8 @@ internal fun Field(
     labelEnd: (@Composable () -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null,
     now: String? = null,
+    /** More than one: a text of several lines (a pasted key), the field that many lines high and growing to twice that. */
+    lines: Int = 1,
 ) {
     val colors = Csq.colors
     Column(modifier.alpha(if (enabled) 1f else 0.5f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -132,7 +134,9 @@ internal fun Field(
             value = value,
             onValueChange = onValueChange,
             enabled = enabled,
-            singleLine = true,
+            singleLine = lines == 1,
+            minLines = lines,
+            maxLines = if (lines == 1) 1 else lines * 2,
             textStyle = (if (mono) Type.mono else Type.body).copy(color = colors.text),
             cursorBrush = SolidColor(colors.accent),
             keyboardOptions = keyboard,
@@ -151,9 +155,10 @@ internal fun Field(
                     Row(
                         Modifier.fillMaxWidth().defaultMinSize(minHeight = 46.dp).clip(Shape.field).background(colors.raised)
                             .border(1.dp, if (error != null) colors.danger else colors.line, Shape.field)
-                            .padding(start = 14.dp, end = if (trailing != null) 4.dp else 14.dp),
+                            .padding(start = 14.dp, end = if (trailing != null) 4.dp else 14.dp)
+                            .padding(vertical = if (lines == 1) 0.dp else 10.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalAlignment = if (lines == 1) Alignment.CenterVertically else Alignment.Top,
                     ) {
                         Box(Modifier.weight(1f)) {
                             if (value.isEmpty()) {
@@ -363,9 +368,9 @@ internal fun RadioMark(selected: Boolean, modifier: Modifier = Modifier) {
     }
 }
 
-/** A choice that is ticked or not, said in a line: «Не напоминать». The whole row is the control. */
+/** A choice that is ticked or not, said in a line: «Не напоминать»; [sub] says when it is for. The whole row is the control. */
 @Composable
-internal fun CheckRow(title: String, checked: Boolean, onChange: (Boolean) -> Unit, modifier: Modifier = Modifier) {
+internal fun CheckRow(title: String, checked: Boolean, onChange: (Boolean) -> Unit, modifier: Modifier = Modifier, sub: String? = null) {
     val colors = Csq.colors
     Row(
         modifier.fillMaxWidth().defaultMinSize(minHeight = 44.dp)
@@ -373,7 +378,10 @@ internal fun CheckRow(title: String, checked: Boolean, onChange: (Boolean) -> Un
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(title, style = Type.body, color = colors.text, modifier = Modifier.weight(1f))
+        Column(Modifier.weight(1f).padding(vertical = if (sub != null) 8.dp else 0.dp)) {
+            Text(title, style = Type.body, color = colors.text)
+            if (sub != null) Text(sub, style = Type.sub, color = colors.muted)
+        }
         Box(
             Modifier.size(20.dp).clip(RoundedCornerShape(6.dp))
                 .background(if (checked) colors.accent else Color.Transparent)
