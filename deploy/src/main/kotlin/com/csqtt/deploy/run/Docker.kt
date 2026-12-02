@@ -20,7 +20,9 @@ object Rootfs {
     }
 
     private val pins: Map<String, Pin> by lazy {
-        val text = checkNotNull(Rootfs::class.java.getResource("rootfs.pins")) { "rootfs.pins is missing" }.readText()
+        // by its absolute path, as Bundle reads its files: a minified app (R8) moves this class out of its package, and a
+        // lookup relative to the class found nothing there (card p3-b4b1-runs, the review's F1)
+        val text = checkNotNull(Rootfs::class.java.classLoader.getResource("com/csqtt/deploy/run/rootfs.pins")) { "rootfs.pins is missing" }.readText()
         text.lines().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") && !it.startsWith("alpine ") }
             .map { it.split(Regex("\\s+")) }.associate { (arch, sha, bytes) -> arch to Pin(arch, sha, bytes.toLong()) }
     }

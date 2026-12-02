@@ -154,6 +154,8 @@ internal object DeployPlans {
                 return Planned(fix.run, null, certificate = false, fresh = false, name = problem.subject)
             }
             Work.Resume -> {
+                // as a create is, and as deploy-cli's `create … resume=` is: before anything (the review's F11)
+                box.stops.firstOrNull()?.let { refuse(ServerTexts.stop(it).fact) }
                 val info = cut?.info?.takeIf { it.interrupted && it.action == "create" } ?: refuse("$CHANGED: прерванной установки на нём больше нет")
                 val text = cut.keptPlan ?: refuse("План прерванной установки на сервере не сохранился")
                 val kept = text.lines().filter { '=' in it }.associate { it.substringBefore('=') to it.substringAfter('=') }
@@ -251,9 +253,11 @@ internal data class RunProgress(
     val log: List<String> = emptyList(),
     val cancelling: Boolean = false,
     val lost: Boolean = false,
+    /** The server's work is over; the app's own last steps go on. */
+    val over: Boolean = false,
 ) {
-    /** The engine cannot stop a run inside its switch (run.sh: «the run finishes or undoes itself»). */
-    val cancellable: Boolean get() = !cancelling && phase != "switch"
+    /** The engine cannot stop a run inside its switch (run.sh: «the run finishes or undoes itself»), nor one that ended. */
+    val cancellable: Boolean get() = !cancelling && !over && phase != "switch"
 
     /** The step that turns is done, and [title] turns after it. */
     fun step(title: String, fact: String? = null): RunProgress =
@@ -606,7 +610,8 @@ internal object Confirmations {
         val installed = install.build?.version?.takeIf { it.isNotBlank() }
         val shown = InstanceViews.shownAction(offer, box.carried, ours, com.csqtt.deploy.plan.Manager.hasDatabase(install))
         val request = RunRequest(work, install.name, seed, profile = view.recordProfile?.index)
-        val host = if (move) plan.proposal?.let { CreateRun.hostChanges(box.preflight, it) }.orEmpty() else emptyList()
+        val docker = dockerLines(box, work, install)
+        val host = (if (move) plan.proposal?.let { CreateRun.hostChanges(box.preflight, it.copy(docker = docker.isNotEmpty())) }.orEmpty() else emptyList()) + docker
         if (!work.removes) {
             return Confirmation(
                 request, "${shown.text} ${install.name}", if (move || work == Work.Update) installed?.let { "$it → ${box.carried}" } else null,
@@ -635,6 +640,25 @@ internal object Confirmations {
     }
 
     private fun unchanged(lines: List<String>): List<String> = lines.ifEmpty { listOf("Других серверов CSQTT на этом VPS нет.") }
+
+    /**
+     * What Docker mode changes, for a run that takes its root filesystem — as DeployPlans decides it (an update, a
+     * repair, a restore of ours in Docker; a stock Docker install moved where the box allows Docker) — in deploy-cli's
+     * words (the review's F8). Empty for any other run.
+     */
+    private fun dockerLines(box: ServerBox, work: Work, install: com.csqtt.deploy.inspect.Installation): List<String> {
+        val ours = install.owner == Owner.OURS
+        val takes = when (work) {
+            Work.Update, Work.UpdateFrom21, Work.Repair ->
+                if (ours) UpdateRun.inDocker(install) else MoveRun.inDocker(install) && DockerMode.refusal(box.preflight) == null
+            Work.Restore -> UpdateRun.inDocker(install)
+            else -> false
+        }
+        if (!takes) return emptyList()
+        val pin = Rootfs.archOf(box.preflight.facts("arch")["machine"])?.let { Rootfs.pin(it) } ?: return emptyList()
+        val source = DockerMode.source(pin, Rootfs.url(box.carried.toString(), pin), box.preflight, box.inventory, copy = null)
+        return DockerMode.hostChanges(box.preflight) + listOfNotNull(source?.let { DockerMode.sourceWill(RootfsChoice(pin, it)) })
+    }
 }
 
 /**

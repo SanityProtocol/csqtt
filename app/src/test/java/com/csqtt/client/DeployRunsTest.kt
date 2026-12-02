@@ -169,6 +169,7 @@ class DeployRunsTest {
         assertTrue(view.cancellable)
         assertFalse(view.copy(phase = "switch").cancellable)
         assertFalse(view.copy(cancelling = true).cancellable)
+        assertFalse("nothing to stop once the server's work is over", view.copy(over = true).cancellable)
     }
 
     @Test
@@ -271,5 +272,28 @@ class DeployRunsTest {
         assertEquals("the list the user looks at needs no notification", listOf(result), attentionFor(all, onScreen = 3))
         assertEquals(listOf(list), attentionFor(all, onScreen = 5))
         assertTrue(attentionFor(listOf(other), null).isEmpty())
+    }
+
+    @Test
+    fun `what is left of a server of ours goes with its base, and a cut-off create is held to the stops a create is`() {
+        // red-green P4 and the review's F11
+        val leftover = Reports.box(Reports.report(more = Reports.ours("0a1b2c", 1).filter { it.startsWith("CSQTT_INV|store|") }))
+        val name = leftover.entries.single().installation.name
+        assertEquals("remove" to "1", plan(RunRequest(Work.RemoveLeftovers, name), leftover).plan!!.let { it.action to it.values["purge"] })
+        val kept = "action=create\nid=abc123\niface=sqc0\nsubnet=10.77.0.0/24\nudp=41000\nweb=41002\nslot=2\nweb_bind=\n"
+        val cut = CutRun(RunInfo("r1", active = false, result = "", action = "create"), kept)
+        assertTrue(refused(RunRequest(Work.Resume, resumeOf = "r1"), Reports.box(Reports.debian10()), cut).contains("не поддерживается"))
+    }
+
+    @Test
+    fun `a run that takes Docker's root filesystem says what Docker mode changes, as deploy-cli does`() {
+        // the review's F8: «Обновить» of a 2.5.3 stock install in Docker moves it into our Docker mode
+        val docker = Reports.box(Reports.fixture("v253main-docker-noble"))
+        val view = InstanceViews.of(docker, 3, host, emptyList()).single()
+        val asked = Confirmations.of(docker, view, Action.UPDATE, seed = 5, vpsHost = host)!!
+        assertTrue(asked.will.toString(), asked.will.any { it.startsWith("Соберёт образ sanity-csqtt") })
+        // and a server of ours outside Docker says none of it
+        val plain = InstanceViews.of(oursOld, 3, host, emptyList()).single()
+        assertFalse(Confirmations.of(oursOld, plain, Action.UPDATE, 0, host)!!.will.any { "Docker" in it || "образ" in it })
     }
 }

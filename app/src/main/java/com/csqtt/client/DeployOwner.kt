@@ -391,7 +391,9 @@ internal class DeployOwner(
             shown.value = next
             ask()
             loaded.value = true
-            // a run that was under way when the process died goes on at the server: it is found again by its id
+            // a run that was under way when the process died goes on at the server: it is found again by its id. One is
+            // followed at a time; another is shown as lost, with «Подключиться снова» (the review's F4)
+            attach.drop(1).forEach { (index, record) -> set(index, VpsState.Ended(lostEnd(record), null, now() / 1000)) }
             attach.firstOrNull()?.let { (index, record) -> follow(index, record) }
         }
     }
@@ -755,8 +757,11 @@ internal class DeployOwner(
             val planned = try {
                 DeployPlans.of(request, fresh, host, core, cut)
             } catch (refused: PlanRefused) {
-                // under the refusal, the list as the box is now, with a proposal of its own
-                notStarted(run, refused.reason, ServerBox.checked(report, carried(), at)?.takeIf { it.opensList }, at)
+                // under the refusal, the list as the box is now, with a proposal of its own — and that list is what is
+                // kept, so the next process does not ask about the one the user saw before (the review's F7)
+                val now = ServerBox.checked(report, carried(), at)?.takeIf { it.opensList }
+                if (now != null) synchronized(lock) { if (live === run) coordinator(index).move(DeployState.Choosing(report, now.draft, at)) }
+                notStarted(run, refused.reason, now, at)
                 return
             }
             update(run) { it.copy(name = planned.name) }
@@ -880,6 +885,9 @@ internal class DeployOwner(
     private suspend fun chain(run: Live, access: VpsAccess, started: RunRecord) {
         var record = started
         var failures = 0
+        // the runs followed to their end: reaching one is progress, and gives the tries back — once a run, so a step
+        // after the end that keeps failing (a read-back that times out) is not tried for ever (the review's F3)
+        val reached = HashSet<String>()
         while (true) {
             try {
                 val box = run.box ?: open(run, access) ?: return
@@ -887,7 +895,7 @@ internal class DeployOwner(
                 if (run.cancelAsked && run.cancelTold != record.runId) sendCancel(run, box, record.runId)
                 val certificate = record.stage == RunRecord.CERTIFICATE
                 val attached = followRun(run, box, record.runId, certificate)
-                failures = 0
+                if (reached.add(record.runId)) failures = 0
                 val request = record.request
                 val took = now() - run.view.startedAtMs
                 when {
@@ -944,8 +952,17 @@ internal class DeployOwner(
         }
         val outcome = try {
             box.start(next.runId, LeRun.plan(record.readBack, panelHost))
+        } catch (_: SshError) {
+            // the link dropped while the plan was sent: whether the run began is asked by its id over a new session —
+            // never a second certificate run beside one that may go on (the review's F2)
+            null
         } finally {
             run.starting = false
+        }
+        if (outcome == null) {
+            runCatching { box.close() }
+            run.box = null
+            return next
         }
         if (outcome is StartOutcome.Started) return next
         run.notes += "Сертификат Let's Encrypt не запрошен: " + ((outcome as? StartOutcome.Refused)?.reason ?: "на сервере идёт другая работа")
@@ -961,7 +978,7 @@ internal class DeployOwner(
             if (run.followed != runId) {
                 run.followed = runId
                 // (the percent is the main run's own: the certificate's run after it does not take the bar back)
-                run.base = run.view.end(RowState.Done).copy(percent = if (certificate) run.view.percent else 0, phase = "", waitingFor = null)
+                run.base = run.view.end(RowState.Done).copy(percent = if (certificate) run.view.percent else 0, phase = "", waitingFor = null, lost = false)
             }
             val base = run.base ?: run.view
             if (live === run) {
@@ -974,7 +991,7 @@ internal class DeployOwner(
                 if (live !== run) return@synchronized
                 val view = run.view
                 run.view = when (event) {
-                    is RunEvent.Phase -> (RunTexts.phase(event.name, certificate)?.let { view.step(it) } ?: view).copy(phase = event.name, waitingFor = null)
+                    is RunEvent.Phase -> (RunTexts.phase(event.name, certificate)?.let { view.step(it) } ?: view).copy(phase = event.name, waitingFor = null, lost = false)
                     is RunEvent.Percent -> if (certificate) view else view.copy(percent = event.value)
                     is RunEvent.Beat -> view.copy(waitingFor = RunTexts.waiting(event.waitingFor))
                     is RunEvent.Step -> view.line("${event.name}: ${event.command}")
@@ -998,6 +1015,8 @@ internal class DeployOwner(
         val index = run.index
         val request = record.request
         var end = result
+        // the server's work is over: what is left is the app's own, and there is nothing to stop (the review's F10)
+        update(run) { it.copy(over = true) }
         if (!end.ok) update(run) { it.end(RowState.Failed) }
         if (end.ok && record.readBack.isNotEmpty()) {
             update(run) { it.step(RunTexts.READ_BACK).copy(phase = "", waitingFor = null) }
@@ -1025,6 +1044,11 @@ internal class DeployOwner(
                     instance = record.readBack,
                 )
             }
+        }
+        // «Подключиться» is the profile: one it could not write is no result (the review's F5)
+        if (end.ok && request.work.readsOnly && end.profile == null) {
+            end = end.copy(kind = RunEnd.NOT_STARTED, cause = run.notes.lastOrNull().orEmpty())
+            run.notes.clear()
         }
         if (end.ok && request.dropProfiles.isNotEmpty()) {
             val gone = writes.dropProfiles(request.dropProfiles)
@@ -1089,6 +1113,9 @@ internal class DeployOwner(
             runId = record.runId, version = record.version, steps = view.steps, log = view.log)
         if (leave(run, VpsState.Ended(end, null, now() / 1000))) log.error("${RunTexts.named(record.request.work, record.name)}: связь с сервером потеряна ($why)")
     }
+
+    /** A run kept as going on that nobody follows yet: «Подключиться снова» follows it. */
+    private fun lostEnd(record: RunRecord) = RunEnd(record.request, record.name, RunEnd.LOST, runId = record.runId, version = record.version)
 
     /** Under the lock: a run that goes on at the server with nobody following it is followed again, by its id. */
     private fun follow(index: Int, record: RunRecord) {
@@ -1172,7 +1199,9 @@ internal class DeployOwner(
         val state = shown.value[index] as? VpsState.Ended ?: return@synchronized
         val kind = state.end.kind
         if (kind == RunEnd.LOST || kind == RunEnd.INTERRUPTED || state.rechecking) return@synchronized
-        if (kind != RunEnd.NOT_STARTED) {
+        // a refusal before the run kept nothing of its own; one the run's end made (a «Подключиться» that wrote no
+        // profile) is in the record, and is put away there
+        if (kind != RunEnd.NOT_STARTED || kept(index)?.end == state.end) {
             val record = kept(index)
             if (state.box == null || record == null) {
                 keep(index, null)

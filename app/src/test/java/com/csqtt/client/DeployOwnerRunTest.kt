@@ -296,6 +296,9 @@ class DeployOwnerRunTest {
         assertFalse(runFile.exists())
         owner.closeResult(3)
         assertTrue(owner.states.value[3] is VpsState.Checked)
+        // what is kept is the box as the refusal found it, not the list the user saw before (the review's F7)
+        questions.settle("deploy:3")
+        assertEquals("2.6.0", (owner().states.value[3] as VpsState.Checked).box.entries.single().installation.build?.version)
     }
 
     @Test
@@ -323,11 +326,24 @@ class DeployOwnerRunTest {
         assertEquals(listOf(Triple(3, 6 as Int?, false)), writes.records)
         assertEquals("Профиль «Мой сервер» обновлён", question()?.title)
         assertTrue(stateFile.readText().contains("state=finished"))
-        // a read-back that fails writes none, and says how to ask again
+        // a read-back that fails writes none, and is no result: «Не начато», saying why (the review's F5)
         server.connection = { throw ReadBackFailed("the read-back has no udp_port") }
         assertTrue(owner.run(3, RunRequest(Work.Connect, ours, profile = 6)))
         assertEquals(1, writes.records.size)
-        assertTrue(ended(owner).end.notes.single(), ended(owner).end.notes.single().contains("профиль не записан"))
+        val failed = ended(owner).end
+        assertEquals(RunEnd.NOT_STARTED, failed.kind)
+        assertTrue(failed.cause, failed.cause.contains("прочитать не удалось (the read-back has no udp_port)"))
+        assertEquals("Не начато", question()?.title)
+        // nor one with no slot left for the profile
+        server.connection = { Connection("203.0.113.5", 41111, 41222, null, "MainPass16chars00", "admin", "w", "p", null) }
+        writes.written = null
+        assertTrue(owner.run(3, RunRequest(Work.Connect, ours, profile = 6)))
+        assertEquals(RunEnd.NOT_STARTED to "Профиль не записан: свободных мест для профилей нет", ended(owner).end.let { it.kind to it.cause })
+        // put away, it stays away in the next process
+        owner.closeResult(3)
+        questions.settle("deploy:3")
+        assertFalse(owner().states.value[3] is VpsState.Ended)
+        assertNull(question())
     }
 
     @Test
@@ -383,7 +399,9 @@ class DeployOwnerRunTest {
         assertTrue(owner.busy.value)
         assertNull("a run under way asks nothing", question())
         owner.check(3)
+        Thread.sleep(300)
         assertTrue("the run keeps its place", owner.states.value[3] is VpsState.Running)
+        assertTrue("and what is kept of it", runFile.isFile && stateFile.readText().contains("state=running"))
         // the record of a VPS a run goes on is never dropped under it
         owner.records(listOf(other))
         assertTrue(owner.states.value[3] is VpsState.Running)
@@ -540,6 +558,16 @@ class DeployOwnerRunTest {
         assertTrue(ended(owner).end.cause, ended(owner).end.cause.startsWith("root@203.0.113.5:22 отверг пароль или ключ"))
         assertEquals("the check and the one try", 1, server.opens.get())
         owner.closeResult(3)
+        // refused while the run is followed (its session lost and signed in to again): lost at once, never tried again
+        server.open = {}
+        var signIns = 0
+        server.attach = { _, _ -> signIns++; throw SshError(SshFailure.AUTH, "permission denied") }
+        assertTrue(owner.run(3, RunRequest(Work.Restart, ours)))
+        assertEquals(RunEnd.LOST to 1, ended(owner).end.kind to signIns)
+        assertEquals(2, server.opens.get())
+        server.attach = null
+        owner.followAgain(3)
+        owner.closeResult(3)
         server.open = { throw HostKeyChanged("203.0.113.5", 22, "SHA256:old", "SHA256:new") }
         assertTrue(owner.run(3, RunRequest(Work.Restart, ours)))
         assertEquals(VpsState.KeyChanged("203.0.113.5", 22, "SHA256:old", "SHA256:new"), owner.states.value[3])
@@ -635,5 +663,112 @@ class DeployOwnerRunTest {
         assertTrue(owner.journal.value!!.failure!!, owner.journal.value!!.failure!!.startsWith("203.0.113.5:22 не отвечает"))
         owner.closeJournal()
         assertNull(owner.journal.value)
+    }
+    @Test
+    fun `a step after the run's end that keeps failing is tried a bounded number of times`() {
+        // the review's F3: a read-back that times out after every attach was signed in to again for ever
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        server.connection = { throw SshError(SshFailure.TIMEOUT, "no answer") }
+        assertTrue(owner.run(3, RunRequest(Work.Restart, ours)))
+        assertEquals(RunEnd.LOST, ended(owner).end.kind)
+        assertEquals("the first session and the two tries the test allows", 3, server.opens.get())
+    }
+
+    @Test
+    fun `the certificate's plan sent over a link that drops is followed by its id - never sent twice`() {
+        // the review's F2
+        val owner = checked()
+        var leStarts = 0
+        server.start = { id, plan ->
+            if (plan.action == "le" && ++leStarts == 1) throw SshError(SshFailure.CLOSED, "the link dropped")
+            StartOutcome.Started(id)
+        }
+        assertTrue(owner.run(3, RunRequest(Work.Create)))
+        assertTrue(ended(owner).end.ok)
+        assertEquals(1, leStarts)
+        assertEquals(1, writes.records.size)
+    }
+
+    @Test
+    fun `two runs kept as going on at a start - one is followed, the other is said as lost and followed on asking`() {
+        // the review's F4
+        val other = record.copy(index = 4, name = "Берлин", host = "198.51.100.4")
+        server.reports = ArrayDeque(listOf(Reports.report(more = Reports.ours("0a1b2c", 1))))
+        val first = owner(entries = listOf(record, other))
+        first.check(3)
+        first.check(4)
+        var down = true
+        server.attach = { _, _ -> if (down) throw SshError(SshFailure.TIMEOUT, "no answer") else Attached.Done(RunResult("ok", "done", "", "")) }
+        assertTrue(first.run(3, RunRequest(Work.Restart, ours)))
+        assertTrue(first.run(4, RunRequest(Work.Restart, ours)))
+        assertEquals(RunEnd.LOST to RunEnd.LOST, (first.states.value[3] as VpsState.Ended).end.kind to (first.states.value[4] as VpsState.Ended).end.kind)
+        down = false
+        val later = owner(entries = listOf(record, other))
+        val states = listOf(later.states.value[3], later.states.value[4])
+        assertEquals("one followed to its end", 1, states.count { it is VpsState.Ended && it.end.ok })
+        val waiting = listOf(3, 4).single { (later.states.value[it] as VpsState.Ended).end.kind == RunEnd.LOST }
+        later.followAgain(waiting)
+        assertTrue((later.states.value[waiting] as VpsState.Ended).end.ok)
+    }
+
+    @Test
+    fun `a run followed again is drawn as followed once its lines come, and «Отменить» goes once the server's work is over`() {
+        // the review's F6 and F10
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)), CoroutineScope(Dispatchers.IO))
+        await("checked") { owner.states.value[3] is VpsState.Checked }
+        var down = true
+        val following = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        server.attach = { _, emit ->
+            if (down) throw SshError(SshFailure.TIMEOUT, "no answer")
+            emit(RunEvent.Phase("verify"))
+            following.countDown()
+            release.await(10, TimeUnit.SECONDS)
+            Attached.Done(RunResult("ok", "done", "", ""))
+        }
+        val reading = CountDownLatch(1)
+        val readRelease = CountDownLatch(1)
+        assertTrue(owner.run(3, RunRequest(Work.Restart, ours)))
+        await("lost") { (owner.states.value[3] as? VpsState.Ended)?.end?.kind == RunEnd.LOST }
+        down = false
+        server.connection = {
+            reading.countDown()
+            readRelease.await(10, TimeUnit.SECONDS)
+            Connection("203.0.113.5", 41111, 41222, null, "MainPass16chars00", "admin", "w", "p", null)
+        }
+        owner.followAgain(3)
+        assertTrue(following.await(10, TimeUnit.SECONDS))
+        await("the run's line") { (owner.states.value[3] as? VpsState.Running)?.run?.phase == "verify" }
+        assertFalse((owner.states.value[3] as VpsState.Running).run.lost)
+        assertTrue((owner.states.value[3] as VpsState.Running).run.cancellable)
+        release.countDown()
+        assertTrue(reading.await(10, TimeUnit.SECONDS))
+        assertFalse("the server's work is over", (owner.states.value[3] as VpsState.Running).run.cancellable)
+        readRelease.countDown()
+        await("the end") { owner.states.value[3] is VpsState.Ended }
+        assertTrue(server.cancels.isEmpty())
+    }
+
+    @Test
+    fun `a run cancelled while its session opens - the session is closed the moment it opens, and nothing is done over it`() {
+        // red-green R17
+        val opening = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)), CoroutineScope(Dispatchers.IO))
+        await("checked") { owner.states.value[3] is VpsState.Checked }
+        var inspected = 0
+        server.open = {
+            opening.countDown()
+            release.await(10, TimeUnit.SECONDS)
+        }
+        server.inspect = { inspected++ }
+        assertTrue(owner.run(3, RunRequest(Work.Restart, ours)))
+        assertTrue(opening.await(10, TimeUnit.SECONDS))
+        owner.cancelRun(3)
+        assertTrue(owner.states.value[3] is VpsState.Checked)
+        release.countDown()
+        await("closed") { server.closes.get() == 1 }
+        Thread.sleep(200)
+        assertEquals(0 to 0, inspected to server.started.size)
     }
 }
