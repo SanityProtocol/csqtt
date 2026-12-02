@@ -560,7 +560,7 @@ private fun addressesOf(remote: com.csqtt.deploy.ssh.Remote, preflight: Prefligh
     val facts = Addresses.lookup(remote, listOfNotNull(connect, panel))
     if (!facts.checked) println("warning: the box has no getent: the domains were not checked there")
     val found = listOfNotNull(connect?.let { a -> Addresses.connectionProblem(a, facts)?.let { "connect_address" to it } },
-        panel?.let { a -> Addresses.panelProblem(a, facts, setOfNotNull(own, sshHost, reachedAt))?.let { "panel_address" to it } })
+        panel?.let { a -> Addresses.panelProblem(a, facts, Addresses.leadsHere(own, sshHost, reachedAt))?.let { "panel_address" to it } })
     if (found.isNotEmpty()) return null.also { found.forEach { println("problem ${it.first}: ${it.second}") } }
     return (connect ?: own) to (panel ?: own)
 }

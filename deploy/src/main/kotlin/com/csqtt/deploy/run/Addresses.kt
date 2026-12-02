@@ -13,6 +13,8 @@ import com.csqtt.deploy.ssh.Remote
 import com.csqtt.deploy.ssh.RemoteCommand
 import com.csqtt.deploy.wire.LineCodec
 import com.csqtt.deploy.wire.Report
+import java.net.InetAddress
+import java.net.UnknownHostException
 
 /**
  * What the box says of names (run.sh `names`, as the login user; nothing changes there): each name's addresses as the box's
@@ -80,18 +82,37 @@ object Addresses {
     }
 
     /**
+     * What is known to lead to the box from where the engine is, for [panelProblem]'s `here`: the public address the engine
+     * found ([CreateRun.publicAddress]), the host it signed in to with every address the engine's own resolver gives for it,
+     * and the address its SSH session reached (SshSession.reachedAt). Behind NAT the box holds no public address itself,
+     * and signed in to by a name the engine has no other (the review's F4); a session that went over IPv6 reached an
+     * address that says nothing of the box's IPv4 one, which the name's other addresses do (the verify's N2). One function,
+     * so that deploy-cli and the app make the set the same way (N1).
+     */
+    fun leadsHere(own: String, sshHost: String, reachedAt: String?, all: (String) -> Array<InetAddress> = InetAddress::getAllByName): Set<String> {
+        val resolved = if (!isName(sshHost)) emptyList() else try {
+            all(sshHost).mapNotNull { it.hostAddress }
+        } catch (_: UnknownHostException) {
+            emptyList()
+        }
+        return (listOfNotNull(own, sshHost, reachedAt) + resolved).filter { it.isNotEmpty() }.toSet()
+    }
+
+    /** An IPv6 address in one spelling (the JVM writes 2001:db8:0:0:0:0:0:5 where getent and ip write 2001:db8::5). */
+    private fun spelled(address: String): String =
+        if (':' !in address) address else runCatching { InetAddress.getByName(address.substringBefore('%')).hostAddress }.getOrNull() ?: address
+
+    /**
      * «Адрес панели»: a name must lead to this box, by every address it has. [here]: what is known to lead to the box
-     * beside its own addresses ([NameFacts.own]): the public one the engine found, the host it signed in to (a name among
-     * them leads here by itself: the engine came through it), and the address its SSH session reached
-     * (SshSession.reachedAt) — behind NAT the box holds no public address, and signed in to by a name the engine has no
-     * other (the review's F4). An address typed as numbers is not asked about: the box cannot tell whether a public address
-     * in front of it is its own.
+     * beside its own addresses ([NameFacts.own]), as [leadsHere] makes it (a name among them leads here by itself: the
+     * engine came through it). An address typed as numbers is not asked about: the box cannot tell whether a public
+     * address in front of it is its own.
      */
     fun panelProblem(address: String, facts: NameFacts, here: Set<String>): String? {
         if (!isName(address) || !facts.checked || here.any { it.equals(address, ignoreCase = true) }) return null
-        val found = leadsTo(address, facts) ?: return null
+        val found = leadsTo(address, facts)?.map { spelled(it) } ?: return null
         if (found.isEmpty()) return "Домен не найден"
-        val ours = facts.own + here
+        val ours = (facts.own + here).map { spelled(it) }.toSet()
         val (v6, v4) = found.partition { ':' in it }
         v4.firstOrNull { it !in ours }?.let { return "Домен ведёт на другой адрес ($it)" }
         if (v6.any { it !in ours }) return "У домена есть адрес IPv6, который ведёт не сюда"

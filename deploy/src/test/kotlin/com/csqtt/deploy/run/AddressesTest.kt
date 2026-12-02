@@ -104,9 +104,32 @@ class AddressesTest {
         // leads from outside: not checked, never «другой адрес (127.0.1.1)» (the review's F3); a real address beside it is
         assertNull(panel("self.example.net"))
         assertEquals("Домен ведёт на другой адрес (198.51.100.9)", panel("selfaway.example.net"))
-        // behind NAT, signed in to by a name: the address the SSH session reached leads here (the review's F4)
-        assertNull(panel("nat.example.net", setOf("ssh.example.net", "192.0.2.44")))
-        assertEquals("Домен ведёт на другой адрес (192.0.2.44)", panel("nat.example.net", setOf("ssh.example.net")))
+    }
+
+    @Test
+    fun whatLeadsToABoxBehindNatIsWhatTheEngineCameThrough() {
+        // the review's F4, the verify's N1 and N2: behind NAT the box holds no public address, and signed in to by a name
+        // the engine's own address is that name. What leads here is then the address the SSH session reached and every
+        // address the engine's resolver gives for the sign-in name — made in one place, for deploy-cli and the app alike
+        fun panel(here: Set<String>) = Addresses.panelProblem("nat.example.net", facts, here)
+        val v4 = InetAddress.getByName("192.0.2.44")
+        val v6 = InetAddress.getByName("2001:db8::5")
+        val unknown: (String) -> Array<InetAddress> = { throw java.net.UnknownHostException(it) }
+        // the session went over IPv4: its address is the public one the panel's domain names
+        assertEquals(setOf("ssh.example.net", "192.0.2.44"), Addresses.leadsHere("ssh.example.net", "ssh.example.net", "192.0.2.44", unknown))
+        assertNull(panel(Addresses.leadsHere("ssh.example.net", "ssh.example.net", "192.0.2.44", unknown)))
+        // the session went over IPv6 (a phone on an IPv6 network): the sign-in name's IPv4 address still leads here
+        val over6 = Addresses.leadsHere("ssh.example.net", "ssh.example.net", v6.hostAddress) { arrayOf(v6, v4) }
+        assertTrue(over6.toString(), "192.0.2.44" in over6)
+        assertNull(panel(over6))
+        // with neither, nothing says the public address is the box's: refused, as a name that leads elsewhere is
+        assertEquals("Домен ведёт на другой адрес (192.0.2.44)", panel(Addresses.leadsHere("ssh.example.net", "ssh.example.net", null, unknown)))
+        assertEquals("Домен ведёт на другой адрес (192.0.2.44)", panel(Addresses.leadsHere("ssh.example.net", "ssh.example.net", v6.hostAddress) { arrayOf(v6) }))
+        // signed in to by an address: nothing is looked up, and that address leads here
+        assertEquals(setOf("192.0.2.44"), Addresses.leadsHere("192.0.2.44", "192.0.2.44", "192.0.2.44") { throw AssertionError("looked $it up") })
+        // an IPv6 address is one address however it is written (the JVM's long form, getent's short one)
+        assertNull(Addresses.panelProblem("six.example.net", facts, setOf("2001:db8:0:0:0:0:0:99")))
+        assertEquals("У домена есть адрес IPv6, который ведёт не сюда", Addresses.panelProblem("six.example.net", facts, setOf("2001:db8:0:0:0:0:0:98")))
     }
 
     @Test
