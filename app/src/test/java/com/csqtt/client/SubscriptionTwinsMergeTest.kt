@@ -177,10 +177,10 @@ class SubscriptionTwinsMergeTest {
             // the same step takes «Экстра потоки» out, where a store holds it, and makes of a count what it ran as: 75
             // was 70, and the owner's 18, here as a settings file would have left it, was 10. And step 12 makes each
             // profile's two VK modes the pair of one way: the owner's «auto» and a creds mode no build wrote. And step
-            // 13 makes the token a profile holds the phone's account
+            // 13 makes the token a profile holds the phone's account. (The participant's count of five is ten.)
             assertEquals(
                 setOf("store_schema_version"),
-                changedKeys(before, asMap(prefs)) - "extra_workers" - "workers_per_hash_2" - "workers_per_hash" - "vk_hash_mode" - "vk_auth_mode_2" -
+                changedKeys(before, asMap(prefs)) - "extra_workers" - "workers_per_hash_2" - "workers_per_hash" - "workers_per_hash_3" - "vk_hash_mode" - "vk_auth_mode_2" -
                     setOf("vk_access_token_encrypted_2", "vk_access_token_user_id_2", "vk_accounts_v1", "vk_account_selected"),
             )
         }

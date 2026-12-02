@@ -7,45 +7,48 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * P3 B3, the canvas's F-TunnelMore: the «Потоки» slider stops at every five (the operator, 2026-11-27), the server's
- * limit is marked on its track (S10's hint), and its four zones are counts per hash.
+ * P3 B3, the canvas's F-TunnelMore: the «Потоки» slider stops at every ten (the operator, 2026-12-01: «make the step
+ * by 10, not by 5»), the server's limit is marked on its track (S10's hint), its four zones are counts per hash, and a
+ * line under it says how many of the hashes the count reaches.
  */
 class StreamsMarkTest {
     @Test
-    fun `the stops are the fives up to the profile's maximum`() {
-        assertEquals((5..70 step 5).toList(), StreamsSlider.stops(70))
-        assertEquals((5..100 step 5).toList(), StreamsSlider.stops(100))
-        assertEquals("a subscription's node capped at 40", listOf(5, 10, 15, 20, 25, 30, 35, 40), StreamsSlider.stops(40))
-        assertEquals("a cap between two stops", listOf(5, 10, 15), StreamsSlider.stops(18))
-        assertEquals(listOf(5), StreamsSlider.stops(5))
-        assertEquals("never fewer than one stop", listOf(5), StreamsSlider.stops(3))
+    fun `the stops are the tens from ten up to the profile's maximum`() {
+        assertEquals(listOf(10, 20, 30, 40, 50, 60, 70), StreamsSlider.stops(70))
+        assertEquals(listOf(10, 20, 30, 40, 50, 60, 70, 80, 90, 100), StreamsSlider.stops(100))
+        assertEquals("a subscription's node capped at 40", listOf(10, 20, 30, 40), StreamsSlider.stops(40))
+        assertEquals("a cap between two stops", listOf(10, 20), StreamsSlider.stops(28))
+        assertEquals(listOf(10), StreamsSlider.stops(10))
+        assertEquals("never fewer than one stop", listOf(10), StreamsSlider.stops(3))
+        // every stop is a count a profile holds, and a start runs, as it is
+        for (stop in StreamsSlider.stops(100)) assertEquals(stop, WorkerCountPolicy.normalize(stop))
     }
 
     @Test
     fun `a value stands where its share of the track is`() {
-        assertEquals(0f, StreamsSlider.fraction(5, 65))
-        assertEquals(1f, StreamsSlider.fraction(65, 65))
-        assertEquals(0.5f, StreamsSlider.fraction(35, 65))
-        assertEquals("a track of one stop has one place", 0f, StreamsSlider.fraction(5, 5))
+        assertEquals(0f, StreamsSlider.fraction(10, 70))
+        assertEquals(1f, StreamsSlider.fraction(70, 70))
+        assertEquals(0.5f, StreamsSlider.fraction(40, 70))
+        assertEquals("a track of one stop has one place", 0f, StreamsSlider.fraction(10, 10))
     }
 
     @Test
     fun `a touch lands on the nearest stop`() {
-        assertEquals(5, StreamsSlider.valueAt(0f, 65))
-        assertEquals(65, StreamsSlider.valueAt(1f, 65))
-        assertEquals(35, StreamsSlider.valueAt(0.5f, 65))
-        assertEquals(15, StreamsSlider.valueAt(0.2f, 65))
-        assertEquals(5, StreamsSlider.valueAt(-3f, 70))
+        assertEquals(10, StreamsSlider.valueAt(0f, 70))
+        assertEquals(70, StreamsSlider.valueAt(1f, 70))
+        assertEquals(40, StreamsSlider.valueAt(0.5f, 70))
+        assertEquals(20, StreamsSlider.valueAt(0.2f, 70))
+        assertEquals(10, StreamsSlider.valueAt(-3f, 70))
         assertEquals(100, StreamsSlider.valueAt(7f, 100))
-        assertEquals(5, StreamsSlider.valueAt(0.9f, 5))
+        assertEquals(10, StreamsSlider.valueAt(0.9f, 10))
         for (stop in StreamsSlider.stops(100)) assertEquals(stop, StreamsSlider.valueAt(StreamsSlider.fraction(stop, 100), 100))
     }
 
     @Test
     fun `the server's limit is marked where it lies, and at the end it lies beyond`() {
-        assertNull("the server named none", StreamsSlider.mark(null, 65))
-        assertEquals(0.5f, StreamsSlider.mark(35, 65))
-        assertEquals("between two stops", 0.25f, StreamsSlider.mark(20, 65))
+        assertNull("the server named none", StreamsSlider.mark(null, 70))
+        assertEquals(0.5f, StreamsSlider.mark(40, 70))
+        assertEquals("between two stops", 0.25f, StreamsSlider.mark(25, 70))
         assertEquals("fewer than the first stop", 0f, StreamsSlider.mark(3, 70))
         assertEquals("more than this profile runs", 1f, StreamsSlider.mark(100, 70))
     }
@@ -63,7 +66,7 @@ class StreamsMarkTest {
         assertEquals("seven tens over six hashes: the first carries two", 20, StreamsPlan.perHash(total = 70, hashes = 6))
         assertEquals(30, StreamsPlan.perHash(total = 100, hashes = 4))
         assertEquals(40, StreamsPlan.perHash(total = 100, hashes = 3))
-        // a count in fives: the core runs it as it is, and its last group is a half
+        // a count that is no whole ten (none a profile holds: the server's own limit may be one): its last group is a part
         assertEquals(5, StreamsPlan.perHash(total = 5, hashes = 3))
         assertEquals(15, StreamsPlan.perHash(total = 15, hashes = 1))
         assertEquals("ten on the first hash, five on the second", 10, StreamsPlan.perHash(total = 15, hashes = 2))
@@ -73,6 +76,21 @@ class StreamsMarkTest {
         for (hashes in 1..6) for (total in StreamsSlider.stops(100)) {
             val most = StreamsPlan.perHash(total, hashes)
             assertTrue("$total over $hashes", most * hashes >= total && most <= total)
+        }
+    }
+
+    @Test
+    fun `the count reaches as many hashes as it has tens, and no more than there are`() {
+        // the operator, 2026-12-01: «I have 5 hashes, and when I set connections to 10 I see 10 per hash» — ten streams
+        // are one group, on the first hash; the line under the track says «В работе 1 из 5 хешей»
+        assertEquals(listOf(1, 3, 5, 5, 5), listOf(10, 30, 50, 70, 100).map { StreamsPlan.inUse(it, hashes = 5) })
+        assertEquals(listOf(1, 2, 2), listOf(10, 20, 100).map { StreamsPlan.inUse(it, hashes = 2) })
+        assertEquals("«Через API»: a call for every ten, of the six the core takes", listOf(1, 3, 6, 6), listOf(10, 30, 60, 100).map { StreamsPlan.inUse(it, hashes = 6) })
+        assertEquals(1, StreamsPlan.inUse(100, hashes = 1))
+        // it is the count of hashes that carry a stream, as the streams are dealt (perHash's own order)
+        for (hashes in 1..6) for (total in StreamsSlider.stops(100)) {
+            val carrying = (0 until hashes).count { hash -> (0 until total / 10).any { group -> group % hashes == hash } }
+            assertEquals("$total over $hashes", carrying, StreamsPlan.inUse(total, hashes))
         }
     }
 

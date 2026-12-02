@@ -99,8 +99,8 @@ internal fun tunnelIssues(
 }
 
 /**
- * The «Потоки» slider (the canvas, F-TunnelMore): it stops at every five, from five to the profile's maximum (the
- * operator, 2026-11-27), and the server's limit, when the server named one, is marked on its track (S10's hint).
+ * The «Потоки» slider (the canvas, F-TunnelMore): it stops at every ten, from ten to the profile's maximum (the
+ * operator, 2026-12-01), and the server's limit, when the server named one, is marked on its track (S10's hint).
  */
 internal object StreamsSlider {
     private const val STEP = WorkerCountPolicy.STEP
@@ -135,7 +135,8 @@ internal enum class StreamZone { Green, Blue, Orange, Red }
  * How a profile's streams land on its calls, and what that load is called (the operator, 2026-11-27: the count is
  * said per hash, and the zones are counts per hash — a hash is a call, and two calls with twenty streams each are no
  * worse off than one call with twenty). The core deals the streams out in tens — each ten on one VK credential, which
- * is one more guest in the call — a ten to a hash in turn (`group_hash_index`); the last ten may be a part of one.
+ * is one more guest in the call — a ten to a hash in turn (`group_hash_index`). A count a profile holds is whole tens
+ * (WorkerCountPolicy); for any other total the last ten is a part of one.
  */
 internal object StreamsPlan {
     private const val GROUP = CsqttConstants.Tunnel.WORKERS_PER_GROUP
@@ -187,6 +188,13 @@ internal object StreamsPlan {
         autoApi -> CsqttConstants.Tunnel.CORE_VK_HASHES
         else -> manual.coerceIn(1, CsqttConstants.Tunnel.CORE_VK_HASHES)
     }
+
+    /**
+     * How many of [hashes] calls [total] streams reach: a ten to each in turn, so no more of them than there are tens
+     * (the operator, 2026-12-01: «I have 5 hashes, and when I set connections to 10 I see 10 per hash» — ten streams
+     * are one group, all on the first hash). What «В работе N из M хешей» says.
+     */
+    fun inUse(total: Int, hashes: Int): Int = minOf((total + GROUP - 1) / GROUP, hashes.coerceAtLeast(1)).coerceAtLeast(1)
 
     /** Whether the count is said per hash: where the profile has hashes to say it of. */
     fun saidPerHash(autoVk: Boolean, autoApi: Boolean, manual: Int): Boolean = !autoVk && (autoApi || manual > 0)

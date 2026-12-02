@@ -7,7 +7,7 @@ import org.junit.Test
 class WorkerCountPolicyTest {
 
     @Test
-    fun everySupportedTotalRemainsAnExactMultipleOfFive() {
+    fun everySupportedTotalRemainsAnExactMultipleOfTen() {
         val supported = (1..CsqttConstants.Tunnel.MAX_WORKERS / CsqttConstants.Tunnel.WORKERS_PER_GROUP)
             .map { it * CsqttConstants.Tunnel.WORKERS_PER_GROUP }
         for ((groups, workers) in supported.withIndex()) {
@@ -19,11 +19,12 @@ class WorkerCountPolicyTest {
     }
 
     @Test
-    fun aCountStoredBeforeFivesIsWhatItRanAs() {
-        // 2.5.3 ran fewer than ten as five and the rest in whole tens, so its stored default of 18 ran as 10: the
-        // store's first step, step 9, an older backup and an older settings file keep to that
+    fun aCountStoredByAnOlderBuildIsWhatItRanAs() {
+        // 2.5.3 ran a count in whole tens, so its stored default of 18 ran as 10: the store's first step, step 9, an
+        // older backup and an older settings file keep to that. Fewer than ten it ran as five, which no profile
+        // holds any more (the operator, 2026-12-01): ten, the fewest
         for (requested in listOf(Int.MIN_VALUE, 0, 3, 5, 9)) {
-            assertEquals("requested $requested", 5, WorkerCountPolicy.wholeGroups(requested))
+            assertEquals("requested $requested", 10, WorkerCountPolicy.wholeGroups(requested))
         }
         for (requested in listOf(10, 18, 19)) {
             assertEquals("requested $requested", 10, WorkerCountPolicy.wholeGroups(requested))
@@ -32,7 +33,7 @@ class WorkerCountPolicyTest {
         assertEquals(100, WorkerCountPolicy.wholeGroups(250))
         // and with «Экстра потоки» off, or never touched, no more than 70
         assertEquals("a settings file of 2.5.3 holds 18", 10, SettingsStore.countAsItRan(18, extra = false))
-        assertEquals(5, SettingsStore.countAsItRan(5, extra = null))
+        assertEquals(10, SettingsStore.countAsItRan(5, extra = null))
         assertEquals(70, SettingsStore.countAsItRan(100, extra = null))
         assertEquals(100, SettingsStore.countAsItRan(100, extra = true))
         assertEquals(90, SettingsStore.countAsItRan(95, extra = true))
@@ -47,14 +48,16 @@ class WorkerCountPolicyTest {
     }
 
     @Test
-    fun aCountIsHeldInFivesFromFiveUp() {
-        // the operator, 2026-11-27: the slider moves in fives, and the count held is the count that runs
-        for ((requested, held) in listOf(Int.MIN_VALUE to 5, 0 to 5, 3 to 5, 5 to 5, 9 to 5, 10 to 10, 14 to 10, 15 to 15, 18 to 15, 99 to 95, 100 to 100, 250 to 100)) {
+    fun aCountIsHeldInTensFromTenUp() {
+        // the operator, 2026-12-01: «make the step by 10, not by 5» — a ten is the core's group, one VK entry on one
+        // hash. A count stored off the tens (a 5 or a 15 of the builds that stepped by five) reads as the plain
+        // rule makes it: the ten under it, ten at least («Doesn't matter, nobody using the app yet»)
+        for ((requested, held) in listOf(Int.MIN_VALUE to 10, 0 to 10, 3 to 10, 5 to 10, 9 to 10, 10 to 10, 14 to 10, 15 to 10, 18 to 10, 25 to 20, 95 to 90, 99 to 90, 100 to 100, 250 to 100)) {
             assertEquals("requested $requested", held, WorkerCountPolicy.normalize(requested))
         }
-        assertEquals("a subscription's node capped at 37", 35, WorkerCountPolicy.normalize(100, maximum = 37))
-        assertEquals("a cap below the first stop", 5, WorkerCountPolicy.normalize(100, maximum = 3))
-        assertEquals(5, WorkerCountPolicy.STEP)
+        assertEquals("a subscription's node capped at 37", 30, WorkerCountPolicy.normalize(100, maximum = 37))
+        assertEquals("a cap below the first stop", 10, WorkerCountPolicy.normalize(100, maximum = 3))
+        assertEquals(CsqttConstants.Tunnel.WORKERS_PER_GROUP, WorkerCountPolicy.STEP)
         assertEquals("a new profile starts at the top of the green zone", StreamsPlan.GREEN_PER_HASH, CsqttConstants.Tunnel.DEFAULT_WORKERS)
     }
 

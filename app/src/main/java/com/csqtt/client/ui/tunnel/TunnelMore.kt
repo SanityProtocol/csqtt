@@ -45,6 +45,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.csqtt.client.CaptchaChoice
@@ -297,11 +298,13 @@ private fun StreamZone.colors(): Pair<Color, Color> {
 }
 
 /**
- * «Потоки» (the operator, 2026-11-27): the count the profile asks for, in fives, said as the total and, with more
- * than one hash, the most one of them carries. The line has four zones, counted per hash — green to 20, blue to 50,
- * orange to 70, red above — so with more hashes they stretch along it. A thumb let go in the orange or the red zone,
- * from a zone below it, is asked about before the count is stored; nothing caps a count. The server's limit, when the
- * server named one, is marked on the track (S10).
+ * «Потоки» (the operator, 2026-11-27; in tens since 2026-12-01): the count the profile asks for, said as the total
+ * and, with more than one hash, the most one of them carries — and under the track, at its end, how many of the hashes
+ * the count reaches, «В работе 1 из 5 хешей»: the streams go to the hashes a ten at a time, in turn, so ten streams
+ * are on one hash whatever the profile holds (the operator, 2026-12-02, on renders: «A, align right»). The line has
+ * four zones, counted per hash — green to 20, blue to 50, orange to 70, red above — so with more hashes they stretch
+ * along it. A thumb let go in the orange or the red zone, from a zone below it, is asked about before the count is
+ * stored; nothing caps a count. The server's limit, when the server named one, is marked on the track (S10).
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -368,6 +371,13 @@ private fun Streams(view: TunnelView) {
             }
         },
     )
+    // how many of the hashes the count reaches, where the pill says «на хеш»: never with one call
+    if (perHashSaid && calls > 1) {
+        Text(
+            stringResource(R.string.tunnel_streams_in_use, StreamsPlan.inUse(value, calls), calls),
+            style = Type.sub, color = colors.muted, textAlign = TextAlign.End, modifier = Modifier.fillMaxWidth(),
+        )
+    }
     // the count the run asked for, while the one picked here waits for a reconnect
     view.now(RunKey.STREAMS) { it.streams }?.let { NowLine(it.toString()) }
     // what is recommended, said while the line has a part above it; in that part, and above it, what the count is

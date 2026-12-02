@@ -58,7 +58,8 @@ class VpsProfileSplitMigrationTest {
         val before = asMap(prefs)
         SettingsStore.migrateStore(prefs)
         assertNull(SettingsStore.linkedVps(prefs, 3))
-        assertEquals(setOf("store_schema_version"), changedKeys(before, asMap(prefs)))
+        // (step 9 makes the participant's count of five the ten it is held as now)
+        assertEquals(setOf("workers_per_hash_3", "store_schema_version"), changedKeys(before, asMap(prefs)))
     }
 
     @Test

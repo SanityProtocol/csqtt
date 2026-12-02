@@ -1,12 +1,17 @@
 package com.csqtt.client
 
 internal object WorkerCountPolicy {
-    /** The slider's step, and the fewest streams a profile runs (the operator, 2026-11-27). */
-    const val STEP = 5
+    /**
+     * The slider's step, and the fewest streams a profile runs: ten, the core's group — each ten is one VK entry on
+     * one hash (the operator, 2026-12-01: «make the step by 10, not by 5»; five, of 2026-11-27, ran half a group).
+     */
+    const val STEP = 10
 
     /**
-     * What a profile may hold: a whole number of fives, from one five up to [maximum]. The core is started with
-     * `-exact-workers`, so the count held is the count that runs: its last group of ten may be half a group.
+     * What a profile may hold: a whole number of tens, from ten up to [maximum]. The core is started with
+     * `-exact-workers`, so the count held is the count that runs. A count stored off the tens — a 5 or a 15 of the
+     * builds that stepped by five — reads as the ten under it, ten at least, wherever it is read (the operator,
+     * 2026-12-01: «Doesn't matter, nobody using the app yet»): no store step rewrites it.
      */
     fun normalize(
         requested: Int,
@@ -17,9 +22,10 @@ internal object WorkerCountPolicy {
     }
 
     /**
-     * What a count ran as before the core was given exact counts: 2.5.3 ran fewer than ten as five and the rest in
-     * whole tens, so 18, its stored default, ran as 10. The store's first step and everything that takes in a count
-     * stored then (step 9, an older backup, an older settings file) keep to it: a profile runs what it ran.
+     * What a count ran as before the core was given exact counts: 2.5.3 ran the rest in whole tens, so 18, its
+     * stored default, ran as 10 — and fewer than ten as five, which no profile holds any more: ten, the fewest. The
+     * store's first step and everything that takes in a count stored then (step 9, an older backup, an older settings
+     * file) keep to it: a profile runs what it ran.
      */
     fun wholeGroups(requested: Int): Int {
         val group = CsqttConstants.Tunnel.WORKERS_PER_GROUP

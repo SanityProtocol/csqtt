@@ -57,7 +57,8 @@ class ImportKeepsParticipantTest {
         assertEquals(20, started(hashes = 0, power = 100))
         assertEquals(20, started(hashes = 2, power = 20))
         assertEquals("a power below it is the count", 10, started(hashes = 1, power = 10))
-        assertEquals("in fives", 15, started(hashes = 1, power = 17))
+        assertEquals("in tens", 10, started(hashes = 1, power = 17))
+        assertEquals("a power below the fewest a profile runs", 10, started(hashes = 1, power = 4))
 
         // refreshed in its slot, a node keeps the count the user set, within its power
         val prefs = mutablePreferencesOf()

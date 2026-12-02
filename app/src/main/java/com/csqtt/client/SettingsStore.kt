@@ -1983,7 +1983,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                     subscriptionUrl = subscription,
                     originalName = profileOriginalName(prefs, profile),
                     port = prefs[getProfileKey(SERVER_PEER_PORT, profile)] ?: CsqttConstants.Network.DEFAULT_SERVER_PEER_PORT,
-                    workers = prefs[getProfileKey(WORKERS_PER_HASH, profile)] ?: CsqttConstants.Tunnel.DEFAULT_WORKERS,
+                    workers = WorkerCountPolicy.normalize(prefs[getProfileKey(WORKERS_PER_HASH, profile)] ?: CsqttConstants.Tunnel.DEFAULT_WORKERS),
                     pinned = prefs[getProfileKey(PROFILE_PINNED, profile)] == true,
                     hidden = prefs[getProfileKey(PROFILE_HIDDEN, profile)] == true,
                     lastConnectedAt = prefs[getProfileKey(PROFILE_LAST_CONNECTED, profile)] ?: 0L,
@@ -4144,7 +4144,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                         val count = deploy.getInt("workers_per_hash")
                         // a file written before «Экстра потоки» went names the switch: its count is what it ran as
                         mutable[getProfileKey(WORKERS_PER_HASH, p)] =
-                            if (deploy.has("extra_workers")) countAsItRan(count, deploy.optBoolean("extra_workers")) else count
+                            if (deploy.has("extra_workers")) countAsItRan(count, deploy.optBoolean("extra_workers")) else WorkerCountPolicy.normalize(count)
                     }
                     if (deploy.has("csqtt_link")) writeLinkKeys(mutable, p, deploy.getString("csqtt_link"))
                     if (deploy.has("csqtt_link_mode")) mutable[getProfileKey(CSQTT_LINK_MODE, p)] = deploy.getBoolean("csqtt_link_mode")
