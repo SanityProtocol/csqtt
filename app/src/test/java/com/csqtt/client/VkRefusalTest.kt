@@ -9,9 +9,10 @@ import java.io.File
 
 /**
  * Card p3-vk-refusal-codes (the operator, 2026-11-28): what VK says of an account means the same in «Через API», where
- * the app asks VK, and in «В обход API», where the core does. One table: a dead token's account is marked in the list and
- * unselected (card p3-vk-phone-account), and the stop asks for another account; an account to confirm (17) and a
- * blocked page (18) stay as they are, and each says what to do.
+ * the app asks VK, and in «В обход API», where the core does. One table: the account of a dead token, and of a page
+ * that is deleted or blocked (18; the operator, 2026-12-01: «Красным, как недействительный»), is marked in the list
+ * and unselected (card p3-vk-phone-account), and the stop asks for another account; an account to confirm (17) stays
+ * as it is, and says what to do.
  */
 class VkRefusalTest {
     /** The six codes, as the table reads them. */
@@ -28,11 +29,12 @@ class VkRefusalTest {
     }
 
     @Test
-    fun `only a dead token unselects its account`() {
+    fun `a dead token and a blocked page unselect their account, and an account to confirm stays`() {
         assertTrue(VkRefusal.TokenDead.dead)
-        // the operator: on 17 never, on 18 «Keep it»
+        // the operator, 2026-12-01: 18 «Красным, как недействительный»; on 17 never
+        assertTrue(VkRefusal.Blocked.dead)
         assertFalse(VkRefusal.ConfirmNeeded.dead)
-        assertFalse(VkRefusal.Blocked.dead)
+        assertEquals(setOf(4, 5, 18, 27, 28), (-1..3700).filter { VkRefusal.of(it)?.dead == true }.toSet())
         // no account to ask with is no answer of VK's: nothing to mark
         assertFalse(VkRefusal.NoAccount.dead)
         assertFalse(VkRefusal.NotSelected.dead)
@@ -46,7 +48,8 @@ class VkRefusalTest {
         // accounts on the phone and none selected (the operator, 2026-12-01: «Выберите аккаунт VK»)
         assertEquals("Выберите аккаунт VK", VkRefusal.NotSelected.cause)
         assertEquals("VK требует подтвердить аккаунт: откройте VK и подтвердите вход", VkRefusal.ConfirmNeeded.cause)
-        assertEquals("Аккаунт VK удалён или заблокирован: войдите в другой аккаунт", VkRefusal.Blocked.cause)
+        // a blocked page stops the run in the dead token's words (the operator, 2026-12-01: «Как у недействительного»)
+        assertEquals(VkRefusal.TokenDead.cause, VkRefusal.Blocked.cause)
         for (refusal in VkRefusal.entries) {
             assertEquals(refusal.cause, StopCause.vkCallsNotCreated(refusal, tokenFromLink = false))
             assertEquals(StopCause.LINK_TOKEN_EXPIRED, StopCause.vkCallsNotCreated(refusal, tokenFromLink = true))
@@ -59,25 +62,30 @@ class VkRefusalTest {
     }
 
     @Test
-    fun `the log's line names the instruction`() {
+    fun `the log's line names the reason and the instruction`() {
         assertEquals("[ERR] Токен VK недействителен · выберите другой аккаунт VK", VkRefusal.TokenDead.logLine)
         assertEquals("[ERR] ${StopCause.VK_SIGN_IN_AGAIN}", VkRefusal.NoAccount.logLine)
         assertEquals("[ERR] ${StopCause.VK_CHOOSE_ACCOUNT}", VkRefusal.NotSelected.logLine)
         assertEquals("[ERR] ${StopCause.VK_CONFIRM_ACCOUNT}", VkRefusal.ConfirmNeeded.logLine)
-        assertEquals("[ERR] ${StopCause.VK_ACCOUNT_BLOCKED}", VkRefusal.Blocked.logLine)
+        // the stop's words are the dead token's; which of the two it was stays in «Логи»
+        assertEquals("[ERR] Аккаунт VK удалён или заблокирован · выберите другой аккаунт VK", VkRefusal.Blocked.logLine)
+        assertEquals("each refusal has a line of its own", VkRefusal.entries.size, VkRefusal.entries.map { it.logLine }.toSet().size)
     }
 
     @Test
     fun `a sign-in is offered where it is the way out`() {
-        // a dead token: the account stays on the phone, and the list is where another is picked — not a sign-in
-        assertFalse(StopCause.signInHelps(VkRefusal.TokenDead.cause))
-        assertTrue(StopCause.accountChoiceHelps(VkRefusal.TokenDead.cause))
+        // a dead token, a blocked page: the account stays on the phone, and the list is where another is picked — not a sign-in
+        for (refusal in listOf(VkRefusal.TokenDead, VkRefusal.Blocked)) {
+            assertFalse(refusal.name, StopCause.signInHelps(refusal.cause))
+            assertTrue(refusal.name, StopCause.accountChoiceHelps(refusal.cause))
+        }
         // accounts on the phone and none selected: the list too, and no sign-in
         assertTrue(StopCause.accountChoiceHelps(VkRefusal.NotSelected.cause))
         assertFalse(StopCause.signInHelps(VkRefusal.NotSelected.cause))
-        for (refusal in VkRefusal.entries - VkRefusal.TokenDead - VkRefusal.NotSelected) assertFalse(refusal.name, StopCause.accountChoiceHelps(refusal.cause))
+        for (refusal in listOf(VkRefusal.ConfirmNeeded, VkRefusal.NoAccount)) assertFalse(refusal.name, StopCause.accountChoiceHelps(refusal.cause))
         assertTrue("no account on the phone: a sign-in gives one", StopCause.signInHelps(VkRefusal.NoAccount.cause))
-        assertTrue("a page that is gone: another account", StopCause.signInHelps(VkRefusal.Blocked.cause))
+        // the cause a build before this one stored for a blocked page reads as it was, and offers no sign-in
+        assertFalse(StopCause.signInHelps("Аккаунт VK удалён или заблокирован: войдите в другой аккаунт"))
         assertFalse("to confirm is done at VK, not by a new sign-in", StopCause.signInHelps(VkRefusal.ConfirmNeeded.cause))
         for (cause in listOf(StopCause.LINK_TOKEN_EXPIRED, StopCause.VK_CALLS_NOT_CREATED, StopCause.NO_HASHES_LEFT, "")) {
             assertFalse(cause, StopCause.signInHelps(cause))

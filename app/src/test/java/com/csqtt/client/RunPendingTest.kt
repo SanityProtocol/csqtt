@@ -159,11 +159,11 @@ class RunPendingTest {
 
     @Test
     fun `a pool run whose account VK refuses and the app keeps has nothing waiting`() = runTest {
-        // card p3-vk-refusal-codes, the review's F1: VK answers 17 or 18 at a fill of the owner's pool, the pool still
-        // has a live call, and the run goes on. Its account is the one its profile still holds, so nothing was changed
+        // card p3-vk-refusal-codes, the review's F1: VK answers 17 at a fill of the owner's pool, the pool still has a
+        // live call, and the run goes on. Its account is the one the phone still has selected, so nothing was changed
         // and the bar has nothing to offer — it could not be cleared: a reconnect is refused the same way
         val live = "L".repeat(20)
-        for (code in listOf(17, 18)) {
+        for (code in listOf(17)) {
             val minted = RunKeeps.mint(accountA, own = true, refusal = VkHashPool.Fill::refusal, stored = { accountA }) { _, _ ->
                 VkHashPool.fill(listOf(live), dead = null, target = 2) { VkApiResult.ApiError(code, "refused") }
             }
@@ -171,12 +171,15 @@ class RunPendingTest {
             assertEquals(accountA, minted.account)
             assertEquals("code $code", emptySet<RunKey>(), pending(taken(account = minted.account), read(), nowAccount = accountA))
         }
-        // a dead token is erased from the profile: the run and its profile both have none, and nothing waits either
-        val dead = RunKeeps.mint(accountA, own = true, refusal = VkHashPool.Fill::refusal, stored = { "" }) { _, _ ->
-            VkHashPool.fill(listOf(live), dead = null, target = 2) { VkApiResult.ApiError(5, "User authorization failed") }
+        // a dead token's account, and a blocked page's (18; the operator, 2026-12-01), is unselected: the run and the
+        // phone both have none, and nothing waits either
+        for (code in listOf(5, 18)) {
+            val dead = RunKeeps.mint(accountA, own = true, refusal = VkHashPool.Fill::refusal, stored = { "" }) { _, _ ->
+                VkHashPool.fill(listOf(live), dead = null, target = 2) { VkApiResult.ApiError(code, "refused") }
+            }
+            assertEquals("code $code", "", dead.account)
+            assertEquals("code $code", emptySet<RunKey>(), pending(taken(account = dead.account), read(), nowAccount = ""))
         }
-        assertEquals("", dead.account)
-        assertEquals(emptySet<RunKey>(), pending(taken(account = dead.account), read(), nowAccount = ""))
     }
 
     @Test

@@ -41,6 +41,12 @@ internal object VkTokenParse {
         val expiresIn = params["expires_in"]?.toLongOrNull() ?: 0L
         return VkTokenInput(token, params["user_id"].orEmpty().filter(Char::isDigit), expiresIn)
     }
+
+    /**
+     * What a settings file's token is taken as (the operator, 2026-12-01: «Проверять, как вставку»): read as a paste
+     * is, and under the paste's rule — a text that is no token is none, and neither is a token that expires (D30).
+     */
+    fun permanent(text: String): VkTokenInput? = parse(text)?.takeIf { it.expiresIn <= 0L }
 }
 
 /**

@@ -128,6 +128,7 @@ internal fun HomeTab(
     // from what this process last read of them (rememberHomeStart follows the cache): «Главная» is made again at every
     // return to its tab, and a stop's card names its account in its first frame (the review's F6)
     val vkAccounts by connection.vkAccounts.collectAsStateWithLifecycle(initialValue = ConnectionStartCache.accounts.orEmpty())
+    val vkRefused by connection.vkAccountRefused.collectAsStateWithLifecycle(initialValue = ConnectionStartCache.refused.orEmpty())
     val notifications = rememberNotificationsEnabled()
     SideEffect { homeLayoutProbe?.invoke(layout) }
     // true from the frame after the one that was drawn from the stored values
@@ -139,7 +140,7 @@ internal fun HomeTab(
         state = state,
         visuals = connectionVisuals(state, cooldown, configurationValid = start.blocker == null),
         stage = startStage(state, progress, tunconf),
-        notices = homeNotices(state, notifications, wifi, start.linkMissing, subscription, handOver, vkAccounts, start.accountSelected),
+        notices = homeNotices(state, notifications, wifi, start.linkMissing, subscription, handOver, vkAccounts, start.accountSelected, vkRefused),
         actions = HomeActions(
             tap = start.tap,
             openCaptcha = { openCaptcha(context) },

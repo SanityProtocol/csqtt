@@ -530,8 +530,8 @@ internal fun VkPoolSheet(profileArg: String, close: () -> Unit) {
                     // with «переданы серверу»
                     val said = when {
                         done == null -> null
-                        // a token VK calls dead — its account is kept, marked and unselected by now — an account VK
-                        // asks to confirm, a blocked page: what VK said and what to do, as a stop says it
+                        // a token VK calls dead or a blocked page — the account is kept, marked and unselected by
+                        // now — an account VK asks to confirm: what VK said and what to do, as a stop says it
                         done.refusal != null -> done.refusal.cause
                         oneMore && done.made == 0 -> context.getString(R.string.vk_pool_none_made)
                         done.handOver != null -> handOverNoticeText(done.handOver.second)

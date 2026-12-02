@@ -273,6 +273,44 @@ class VkAccessTest {
     }
 
     @Test
+    fun aStopNamesOnlyTheAccountItWasForAndNoneOnceThatOneIsDeleted() {
+        // the verify's N1 of p3-vk-phone-account (the operator, 2026-12-01: «Починить сейчас»): VK had refused another
+        // account earlier, which is still in the list, marked; the stop is for the one refused now. That one deleted
+        // before the next start, the card names no account — never the earlier one, with its older time
+        val earlier = "8800088"
+        val layoutBefore = runBlocking { store.homeLayout.first() }
+        runBlocking {
+            own.saveVkAccess(VkAccess.Api)
+            own.saveVkAccessToken(token('b'), earlier)
+            own.refuseVkToken(token('b'))
+            own.saveVkAccessToken(token('a'), ID)
+            own.refuseVkToken(token('a'))
+            store.saveHomeLayout(HomeLayout.List)
+        }
+        try {
+            TunnelManager.beginStartRequest(context)
+            TunnelManager.starting.value = false
+            TunnelManager.recordRunFailure(StopCause.VK_ACCOUNT_REFUSED, context)
+            ActivityScenario.launch(MainActivity::class.java).use {
+                compose.waitUntil(10_000) { shown("Выбрать аккаунт") && shown("VK не принял аккаунт id $ID. Туннель остановлен сам, ", substring = true) }
+                assertFalse(shown("id $earlier", substring = true))
+                runBlocking { store.removeVkAccount(ID) }
+                compose.waitUntil(5_000) { !shown("VK не принял аккаунт id", substring = true) }
+                compose.waitForIdle()
+                assertTrue("the stop is still said, with the way to the list", shown("Выберите другой аккаунт VK") && shown("Выбрать аккаунт"))
+                assertTrue(shown("Туннель остановлен сам.", substring = true))
+                assertFalse("the earlier refusal is not this stop's", shown("id $earlier", substring = true))
+            }
+            // and the earlier one is in the list still, marked
+            assertEquals(listOf(earlier), runBlocking { store.vkAccounts.first() }.filter { it.refusedAt > 0L }.map { it.key })
+        } finally {
+            TunnelManager.beginStartRequest(context)
+            TunnelManager.starting.value = false
+            runBlocking { store.saveHomeLayout(layoutBefore) }
+        }
+    }
+
+    @Test
     fun aStopForARefusedAccountSaysOnHomeToChooseAnotherAndOpensTheList() {
         // the canvas, F-HomeStoppedChoose: what to do, which account VK refused and when, and the way to the list — in
         // both layouts of «Главная»; «Войти в VK» is not what is offered, the phone still holds the account
@@ -548,5 +586,22 @@ class VkAccessTest {
         assertEquals(listOf(VkAccounts.tokenKey(token('f'))), store.vkAccounts.first().map { it.key })
         import(file)
         assertEquals(token('f'), link.vkAccessToken.first())
+
+        // a file's token is checked as a paste is (the operator, 2026-12-01: «Проверять, как вставку»): a text that is
+        // no token, and a token that expires, are passed over — the phone's account stays, the rest of the file is taken
+        val expiring = "https://oauth.vk.com/blank.html#access_token=${token('x')}&expires_in=86400&user_id=5500055"
+        for (bad in listOf("not-a-token", token('y') + " and more", expiring)) {
+            link.saveVkAccess(VkAccess.Hashes)
+            import(JSONObject(file).apply { getJSONObject("deploy").put("vk_access_token", bad) }.toString())
+            assertEquals(bad, token('f'), own.vkAccessToken.first())
+            assertEquals(bad, listOf(VkAccounts.tokenKey(token('f'))), store.vkAccounts.first().map { it.key })
+            assertEquals("the rest of the file is taken: $bad", VkAccess.Api, link.vkAccess.first())
+        }
+        // and a sign-in's address is read as a paste reads it: the token, under the id it names
+        import(JSONObject(file).apply {
+            getJSONObject("deploy").put("vk_access_token", "https://oauth.vk.com/blank.html#access_token=${token('g')}&expires_in=0&user_id=4400044")
+        }.toString())
+        assertEquals(token('g'), own.vkAccessToken.first())
+        assertEquals("4400044", store.vkSelectedAccount.first())
     }
 }

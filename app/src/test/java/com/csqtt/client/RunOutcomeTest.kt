@@ -31,7 +31,7 @@ class RunOutcomeTest {
             StopCause.LINK_TOKEN_EXPIRED,
             StopCause.ALL_HASHES_DEAD, StopCause.NO_HASHES_LEFT, StopCause.NO_CONNECTION_SOURCE,
             StopCause.PASSWORD_UNREADABLE, StopCause.NO_HASHES_OR_TOKEN, StopCause.FOREGROUND_REFUSED,
-            StopCause.VPN_REVOKED, StopCause.VK_CONFIRM_ACCOUNT, StopCause.VK_ACCOUNT_BLOCKED,
+            StopCause.VPN_REVOKED, StopCause.VK_CONFIRM_ACCOUNT,
         )
         assertEquals(causes.size, causes.toSet().size)
         // short enough to be read at a glance under «Отключено»; a notification cuts its one line where the phone's

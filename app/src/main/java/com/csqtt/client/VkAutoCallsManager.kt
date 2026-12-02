@@ -87,7 +87,7 @@ object VkAutoCallsManager {
      * [tokenStore]: where the phone's accounts are kept — the account of a token VK calls dead is marked there and,
      * when it is the selected one, unselected (SettingsStore.refuseVkToken): a recovery makes its calls with the run's
      * own account, and another may be selected by now (card p3-vk-run-account), which stays. An account VK only asks to
-     * confirm, or has blocked, stays as it is ([VkRefusal.dead]). The first call VK refuses the account at ends the attempt.
+     * confirm stays as it is ([VkRefusal.dead]). The first call VK refuses the account at ends the attempt.
      */
     internal suspend fun startAutoCalls(
         context: Context,
@@ -199,8 +199,8 @@ object VkAutoCallsManager {
 
     /**
      * D6 (a1): fills the owner's pool (B5e3b) to one call per 10 of [workers]. Unlike [startAutoCalls], its calls are not
-     * registered here, so a stop does not end them. A dead token's account is marked and unselected as there, an
-     * account VK asks to confirm or has blocked stays as it is, and the live pool still serves.
+     * registered here, so a stop does not end them. A dead token's account, or a blocked one, is marked and unselected
+     * as there, an account VK asks to confirm stays as it is, and the live pool still serves.
      * [extra] calls are made beyond what the pool holds («Пул звонков VK», P3 B3).
      */
     internal suspend fun fillPool(

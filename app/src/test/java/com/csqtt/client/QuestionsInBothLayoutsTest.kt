@@ -21,7 +21,8 @@ class QuestionsInBothLayoutsTest {
         handOver: HandOverResult? = null,
         accounts: List<VkAccounts.Entry> = emptyList(),
         accountSelected: Boolean = false,
-    ) = homeNotices(state, notifications, wifi, linkMissing, subscription, handOver, accounts, accountSelected)
+        refusedKey: String = "",
+    ) = homeNotices(state, notifications, wifi, linkMissing, subscription, handOver, accounts, accountSelected, refusedKey)
 
     @Test
     fun aWorkingTunnelWithNothingToSayHasNoNotice() {
@@ -42,11 +43,13 @@ class QuestionsInBothLayoutsTest {
             listOf(HomeNotice.Stopped(StopCause.DEVICE_LIMIT, vkSignIn = false, appSettings = false)),
             notices(ConnectionState.Failed(StopCause.DEVICE_LIMIT)),
         )
-        // card p3-vk-refusal-codes: a page VK has blocked — another account is a sign-in away; an account VK asks to
-        // confirm is confirmed at VK, and a new sign-in would not help
+        // card p3-vk-refusal-codes: an account VK asks to confirm is confirmed at VK, and a new sign-in would not
+        // help. A page VK has blocked stops the run as a dead token does (the test below); the cause a build before
+        // that stored for it reads as it was, with no sign-in under it
+        val blockedBefore = "Аккаунт VK удалён или заблокирован: войдите в другой аккаунт"
         assertEquals(
-            listOf(HomeNotice.Stopped(StopCause.VK_ACCOUNT_BLOCKED, vkSignIn = true, appSettings = false)),
-            notices(ConnectionState.Failed(StopCause.VK_ACCOUNT_BLOCKED)),
+            listOf(HomeNotice.Stopped(blockedBefore, vkSignIn = false, appSettings = false)),
+            notices(ConnectionState.Failed(blockedBefore)),
         )
         assertEquals(
             listOf(HomeNotice.Stopped(StopCause.VK_CONFIRM_ACCOUNT, vkSignIn = false, appSettings = false)),
@@ -57,34 +60,49 @@ class QuestionsInBothLayoutsTest {
     @Test
     fun aStopForARefusedAccountLeadsToTheListAndNamesTheAccount() {
         // card p3-vk-phone-account: VK refused the selected account — it stays on the phone, marked, and the way out is
-        // the list, where another is picked; the account VK refused last is the one named
+        // the list, where another is picked; the account the stop was for — the one the refusal unselected, by its
+        // key — is the one named
         val refused = VkAccounts.Entry("777", 2_000L)
-        val accounts = listOf(VkAccounts.Entry("12345", 0L), VkAccounts.Entry("555", 1_000L), refused)
+        val earlier = VkAccounts.Entry("555", 1_000L)
+        val accounts = listOf(VkAccounts.Entry("12345", 0L), earlier, refused)
+        val bare = HomeNotice.Stopped(StopCause.VK_ACCOUNT_REFUSED, vkSignIn = false, appSettings = false, vkChoose = true)
         assertEquals(
-            listOf(HomeNotice.Stopped(StopCause.VK_ACCOUNT_REFUSED, vkSignIn = false, appSettings = false, vkChoose = true, refused = refused)),
-            notices(ConnectionState.Failed(StopCause.VK_ACCOUNT_REFUSED), accounts = accounts),
+            listOf(bare.copy(refused = refused)),
+            notices(ConnectionState.Failed(StopCause.VK_ACCOUNT_REFUSED), accounts = accounts, refusedKey = "777"),
         )
-        // the account was deleted since: the cause and the way out are still said
+        // by the key, not by the latest mark: the stop was for the one marked earlier
         assertEquals(
-            listOf(HomeNotice.Stopped(StopCause.VK_ACCOUNT_REFUSED, vkSignIn = false, appSettings = false, vkChoose = true)),
-            notices(ConnectionState.Failed(StopCause.VK_ACCOUNT_REFUSED), accounts = listOf(VkAccounts.Entry("12345", 0L))),
+            listOf(bare.copy(refused = earlier)),
+            notices(ConnectionState.Failed(StopCause.VK_ACCOUNT_REFUSED), accounts = accounts, refusedKey = "555"),
         )
-        // an account selected since — another, or the refused one picked again, which clears its mark: the latest mark
-        // may be an older account's, so none is named (the review's F5)
+        // the account was deleted since: the cause and the way out are still said, and no account is named — never
+        // another one, which VK had refused earlier (the verify's N1 of p3-vk-phone-account)
         assertEquals(
-            listOf(HomeNotice.Stopped(StopCause.VK_ACCOUNT_REFUSED, vkSignIn = false, appSettings = false, vkChoose = true)),
-            notices(ConnectionState.Failed(StopCause.VK_ACCOUNT_REFUSED), accounts = accounts, accountSelected = true),
+            listOf(bare),
+            notices(ConnectionState.Failed(StopCause.VK_ACCOUNT_REFUSED), accounts = accounts - refused, refusedKey = "777"),
+        )
+        // no key (a store from before the key was kept), or the key's account no longer marked: none is named
+        assertEquals(listOf(bare), notices(ConnectionState.Failed(StopCause.VK_ACCOUNT_REFUSED), accounts = accounts))
+        assertEquals(
+            listOf(bare),
+            notices(ConnectionState.Failed(StopCause.VK_ACCOUNT_REFUSED), accounts = accounts, refusedKey = "12345"),
+        )
+        // an account selected since — another, or the refused one picked again, which clears its mark: the stop's
+        // account is no longer what to act on, so none is named (the review's F5)
+        assertEquals(
+            listOf(bare),
+            notices(ConnectionState.Failed(StopCause.VK_ACCOUNT_REFUSED), accounts = accounts, accountSelected = true, refusedKey = "777"),
         )
         // accounts on the phone and none selected, VK not asked (a start from the tile; the review's F3): the list is
         // the way out, and no account is named — none was refused by this stop
         assertEquals(
             listOf(HomeNotice.Stopped(StopCause.VK_CHOOSE_ACCOUNT, vkSignIn = false, appSettings = false, vkChoose = true)),
-            notices(ConnectionState.Failed(StopCause.VK_CHOOSE_ACCOUNT), accounts = accounts),
+            notices(ConnectionState.Failed(StopCause.VK_CHOOSE_ACCOUNT), accounts = accounts, refusedKey = "777"),
         )
         // any other stop names no account, whatever the list holds
         assertEquals(
             listOf(HomeNotice.Stopped(StopCause.VK_SIGN_IN_AGAIN, vkSignIn = true, appSettings = false)),
-            notices(ConnectionState.Failed(StopCause.VK_SIGN_IN_AGAIN), accounts = accounts),
+            notices(ConnectionState.Failed(StopCause.VK_SIGN_IN_AGAIN), accounts = accounts, refusedKey = "777"),
         )
     }
 

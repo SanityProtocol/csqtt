@@ -141,8 +141,9 @@ class RunKeepsTest {
 
     @Test
     fun `with no other account stored the refusal stands and the run has no account`() = runTest {
-        for (stored in listOf("", own)) {
-            val vk = Vk(own)
+        // a blocked page (18) as a dead token: its account is marked, and is the run's no more (the operator, 2026-12-01)
+        for (stored in listOf("", own)) for (dead in listOf(VkRefusal.TokenDead, VkRefusal.Blocked)) {
+            val vk = Vk(own, with = dead)
             val minted = mint(vk, first = own, own = true, stored = stored)
             assertEquals("refused:$own", minted.made)
             assertEquals("", minted.account)
@@ -160,10 +161,10 @@ class RunKeepsTest {
     }
 
     @Test
-    fun `an account VK asks to confirm or has blocked is kept, and stays the run's own`() = runTest {
-        // card p3-vk-refusal-codes, the review's F1: only a dead token leaves the run with no account. A run whose
+    fun `an account VK asks to confirm is kept, and stays the run's own`() = runTest {
+        // card p3-vk-refusal-codes, the review's F1: only a dead account leaves the run with no account. A run whose
         // account stays selected still names the one the phone holds, so nothing waits for a reconnect nobody asked for
-        for (kept in listOf(VkRefusal.ConfirmNeeded, VkRefusal.Blocked)) {
+        for (kept in listOf(VkRefusal.ConfirmNeeded)) {
             // no other account stored: the refusal stands, and the account is still the run's
             val alone = Vk(own, with = kept)
             val refused = mint(alone, first = own, own = true, stored = own)
@@ -185,10 +186,13 @@ class RunKeepsTest {
 
     @Test
     fun `each account's own answer decides whether it stays the run's`() = runTest {
-        // the run's account stays (blocked) and the one that took over is dead: that one is unselected, the run has none
-        val keptThenDead = mint(Vk(own, other, each = mapOf(own to VkRefusal.Blocked, other to VkRefusal.TokenDead)), first = own, own = true, stored = other)
-        assertEquals("refused:$other after(refused:$own)", keptThenDead.made)
-        assertEquals("", keptThenDead.account)
+        // the run's account stays (to confirm) and the one that took over is dead — its token, or its page: that one is
+        // unselected, the run has none
+        for (dead in listOf(VkRefusal.TokenDead, VkRefusal.Blocked)) {
+            val keptThenDead = mint(Vk(own, other, each = mapOf(own to VkRefusal.ConfirmNeeded, other to dead)), first = own, own = true, stored = other)
+            assertEquals("refused:$other after(refused:$own)", keptThenDead.made)
+            assertEquals("$dead", "", keptThenDead.account)
+        }
         // the run's account is dead and the one that took over is kept: it is the profile's still, and the run's
         val deadThenKept = mint(Vk(own, other, each = mapOf(own to VkRefusal.TokenDead, other to VkRefusal.ConfirmNeeded)), first = own, own = true, stored = other)
         assertEquals(other, deadThenKept.account)
@@ -255,9 +259,10 @@ class RunKeepsTest {
         // a dead token is marked — the run's own, the refused one, never the account the run goes on with
         assertEquals(AccountExit.GoOn(other, dead = own), exit())
         assertEquals(AccountExit.GoOn(own, dead = other), exit(runAccount = other, stored = own))
-        // an account to confirm and a blocked page the same, and neither is marked (the operator, 2026-11-28)
+        // a blocked page is marked as a dead token is (the operator, 2026-12-01)
+        assertEquals(AccountExit.GoOn(other, dead = own), exit(refused = VkRefusal.Blocked))
+        // an account to confirm goes on the same, and is not marked (the operator, 2026-11-28)
         assertEquals(AccountExit.GoOn(other, dead = null), exit(refused = VkRefusal.ConfirmNeeded))
-        assertEquals(AccountExit.GoOn(other, dead = null), exit(refused = VkRefusal.Blocked))
     }
 
     @Test
@@ -268,8 +273,9 @@ class RunKeepsTest {
                 AccountExit.Stop("VK требует подтвердить аккаунт: откройте VK и подтвердите вход", dead = null),
                 exit(refused = VkRefusal.ConfirmNeeded, stored = stored),
             )
+            // a blocked page: the dead token's words, and its account marked
             assertEquals(
-                AccountExit.Stop("Аккаунт VK удалён или заблокирован: войдите в другой аккаунт", dead = null),
+                AccountExit.Stop("VK не принял аккаунт: выберите другой аккаунт VK", dead = own),
                 exit(refused = VkRefusal.Blocked, stored = stored),
             )
         }

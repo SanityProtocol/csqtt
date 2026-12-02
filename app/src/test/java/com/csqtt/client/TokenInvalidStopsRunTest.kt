@@ -35,7 +35,7 @@ class TokenInvalidStopsRunTest {
             outcome(hashes = null, refusal = VkRefusal.ConfirmNeeded),
         )
         assertEquals(
-            RecoveryOutcome.Stop("Аккаунт VK удалён или заблокирован: войдите в другой аккаунт"),
+            RecoveryOutcome.Stop("VK не принял аккаунт: выберите другой аккаунт VK"),
             outcome(hashes = null, refusal = VkRefusal.Blocked),
         )
     }

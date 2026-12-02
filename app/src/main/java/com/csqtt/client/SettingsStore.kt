@@ -407,6 +407,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         // its key in that list (card p3-vk-phone-account). Device credentials and this phone's choice, never in a backup
         private val VK_ACCOUNTS = stringPreferencesKey("vk_accounts_v1")
         private val VK_ACCOUNT_SELECTED = stringPreferencesKey("vk_account_selected")
+        private val VK_ACCOUNT_REFUSED = stringPreferencesKey("vk_account_refused")
         private val DEPLOY_LOGIN = profileString("deploy_login", VPS)
         private val DEPLOY_PASSWORD = profileString("deploy_password", VPS)
         private val DEPLOY_PASSWORD_ENCRYPTED = profileString("deploy_password_encrypted", VPS)
@@ -1027,7 +1028,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 UPDATE_DIALOG_LAST_ACTION_VERSION, UPDATE_DIALOG_LAST_ACTION, UPDATE_DIALOG_LAST_ACTION_AT,
                 CLIENT_ID_CHECK_RESULTS, CONNECTION_GENERATION, TUNNEL_LAST_DIAGNOSTIC, TUNNEL_LAST_DIAGNOSTIC_AT,
                 TUNNEL_WAS_RUNNING, TUNNEL_WAS_RUNNING_BOOT, TUNNEL_WAS_RUNNING_UPDATE, PROFILE_EPOCH, VK_ACCOUNTS,
-                VK_ACCOUNT_SELECTED,
+                VK_ACCOUNT_SELECTED, VK_ACCOUNT_REFUSED,
                 UI_OWNER_MODE, LAST_STOP_CAUSE, RUN_PROFILE, DEVICE_KEY,
                 // B5f2 (F7): the Wi-Fi rule and the networks' names stay on this phone; a choice to carry them is P3's
                 WIFI_RULE, WIFI_CHECKED, WIFI_SAVED, WIFI_DISMISSED,
@@ -1474,15 +1475,20 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
          * account from the phone if rejected by VK. keep it, flag red»): the account that holds it stays in the list,
          * marked with the time ([atMs]), and when it was the selected one, none is selected — the user picks another.
          * A running tunnel makes its calls with the account it started with, so another may be selected by now —
-         * picked, pasted or signed in to under the tunnel: that one stays selected. The key of the account marked,
-         * null when the list holds no such token (a link's own is never there).
+         * picked, pasted or signed in to under the tunnel: that one stays selected. The account a refusal unselects is
+         * the one the stop that follows is for: its key is kept (`vk_account_refused`), so that «Главная» names that
+         * account under the stop and no other (the operator, 2026-12-01: «Починить сейчас»). The key of the account
+         * marked, null when the list holds no such token (a link's own is never there).
          */
         internal fun refuseVkTokenKeys(prefs: MutablePreferences, token: String, atMs: Long, decrypt: (String?) -> String?): String? {
             val list = prefs[VK_ACCOUNTS] ?: return null
             val keys = VkAccounts.holding(list, token, decrypt)
             if (keys.isEmpty()) return null
             prefs[VK_ACCOUNTS] = VkAccounts.refused(list, keys, atMs)
-            if (prefs[VK_ACCOUNT_SELECTED] in keys) prefs.remove(VK_ACCOUNT_SELECTED)
+            prefs[VK_ACCOUNT_SELECTED]?.takeIf { it in keys }?.let { selected ->
+                prefs[VK_ACCOUNT_REFUSED] = selected
+                prefs.remove(VK_ACCOUNT_SELECTED)
+            }
             return keys.first()
         }
 
@@ -2333,6 +2339,9 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
 
     /** The selected account's key in [vkAccounts]; "" when none is selected. */
     internal val vkSelectedAccount: Flow<String> = dataStore.data.map { prefs -> selectedVkAccount(prefs).orEmpty() }
+
+    /** The key of the account a refusal of VK's last unselected ([refuseVkTokenKeys]), "" when none ever was: the one a stop for a refused account is for. */
+    internal val vkAccountRefused: Flow<String> = dataStore.data.map { prefs -> prefs[VK_ACCOUNT_REFUSED].orEmpty() }.distinctUntilChanged()
 
     val isWhitelist: Flow<Boolean> = dataStore.data.map { prefs ->
         val profile = selectedProfile(prefs)
@@ -4125,9 +4134,11 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                     if (deploy.has("vk_auth_mode")) mutable[getProfileKey(VK_AUTH_MODE, p)] = deploy.getString("vk_auth_mode")
                     if (deploy.has("vk_hash_mode")) mutable[getProfileKey(VK_HASH_MODE, p)] = deploy.getString("vk_hash_mode")
                     // blank (every export before 2.5.2) leaves the phone's account alone; exports no longer carry it.
-                    // A file that names a token gives it as a paste does: its account is the phone's from here
-                    deploy.optString("vk_access_token").takeIf { it.isNotBlank() }?.let {
-                        saveVkAccountKeys(mutable, it, "", 0L, secureStore::encrypt, secureStore::decrypt)
+                    // A file that names a token gives it as a paste does, checked as a paste is (the operator,
+                    // 2026-12-01: «Проверять, как вставку»): its account is the phone's from here. A text that is no
+                    // token, or a token that expires (D30), is passed over, and the rest of the file is taken
+                    VkTokenParse.permanent(deploy.optString("vk_access_token"))?.let {
+                        saveVkAccountKeys(mutable, it.token, it.userId, 0L, secureStore::encrypt, secureStore::decrypt)
                     }
                     if (deploy.has("workers_per_hash")) {
                         val count = deploy.getInt("workers_per_hash")

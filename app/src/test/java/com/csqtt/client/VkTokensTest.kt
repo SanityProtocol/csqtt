@@ -30,6 +30,14 @@ class PastedTokenParseTest {
         assertEquals(86_400L, VkTokenParse.parse(expiring)?.expiresIn)
     }
 
+    @Test fun aSettingsFilesTokenIsTakenUnderThePastesRule() {
+        // the operator, 2026-12-01: «Проверять, как вставку» — a text that is no token is none, and a token that expires (D30)
+        assertEquals(VkTokenInput(TOKEN, "", 0), VkTokenParse.permanent(TOKEN))
+        assertEquals(VkTokenInput(TOKEN, "12345", 0), VkTokenParse.permanent("https://oauth.vk.com/blank.html#access_token=$TOKEN&expires_in=0&user_id=12345"))
+        assertNull(VkTokenParse.permanent("https://oauth.vk.ru/blank.html#access_token=$TOKEN&expires_in=86400&user_id=7"))
+        for (text in listOf("", "  ", "hello", "vk1.a.short", "$TOKEN extra")) assertNull(text, VkTokenParse.permanent(text))
+    }
+
     @Test fun anythingElseIsRefused() {
         for (text in listOf("", "hello", "vk1.a.short", "$TOKEN extra", "https://oauth.vk.com/blank.html#error=access_denied",
             "https://oauth.vk.com/blank.html#access_token=not-a-token&user_id=1")) {
@@ -232,6 +240,7 @@ class PhoneAccountTest {
 class RefusedAccountTest {
     private val list = stringPreferencesKey("vk_accounts_v1")
     private val selected = stringPreferencesKey("vk_account_selected")
+    private val refusedKey = stringPreferencesKey("vk_account_refused")
     private fun enc(value: String) = "enc($value)"
     private fun dec(value: String?) = value?.removePrefix("enc(")?.removeSuffix(")")
     private val at = 1_764_621_660_000L
@@ -248,6 +257,24 @@ class RefusedAccountTest {
         assertEquals(listOf(VkAccounts.Entry("12345", 0L), VkAccounts.Entry("777", at)), VkAccounts.entries(prefs[list]!!))
         assertEquals("its token is kept", "token-b", VkAccounts.token(prefs[list]!!, "777", ::dec))
         assertNull("the app picks no other by itself", SettingsStore.selectedVkAccount(prefs))
+        // the account the refusal unselected is the one the stop that follows is for: kept by its key
+        assertEquals("777", prefs[refusedKey])
+    }
+
+    @Test fun theStopsAccountIsTheOneARefusalUnselectedAndNoOther() {
+        // VK refuses 777, the selected one; the user then picks 12345, and VK refuses that too
+        val prefs = phone()
+        SettingsStore.refuseVkTokenKeys(prefs, "token-b", at, ::dec)
+        SettingsStore.selectVkAccountKeys(prefs, "12345", ::dec)
+        assertEquals("a pick writes nothing of a refusal", "777", prefs[refusedKey])
+        SettingsStore.refuseVkTokenKeys(prefs, "token-a", at + 60_000L, ::dec)
+        assertEquals("12345", prefs[refusedKey])
+        // deleted, the key names an account the list no longer holds: «Главная» then names none, not 777 (N1)
+        SettingsStore.removeVkAccountKeys(prefs, "12345", ::dec)
+        assertEquals("12345", prefs[refusedKey])
+        assertEquals(listOf(VkAccounts.Entry("777", at)), VkAccounts.entries(prefs[list]!!))
+        // the key is this phone's, as the list and the selection are: never in a backup
+        assertTrue("vk_account_refused" in SettingsStore.notBackedUpGlobalKeys)
     }
 
     @Test fun theOnlyAccountIsKeptTheSame() {
@@ -264,6 +291,8 @@ class RefusedAccountTest {
         assertEquals("777", SettingsStore.refuseVkTokenKeys(prefs, "token-b", at, ::dec))
         assertEquals("12345", SettingsStore.selectedVkAccount(prefs))
         assertEquals(at, VkAccounts.entries(prefs[list]!!).single { it.key == "777" }.refusedAt)
+        // nothing was unselected, and no stop follows for it: the run goes on with the picked one
+        assertNull(prefs[refusedKey])
     }
 
     @Test fun aTokenPastedWithNoIdIsKeptAndMarkedToo() {

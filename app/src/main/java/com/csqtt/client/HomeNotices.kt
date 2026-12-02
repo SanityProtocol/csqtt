@@ -15,7 +15,7 @@ internal sealed interface HomeNotice {
      * The run ended by itself, with its [cause]. [vkSignIn]: a new sign-in to VK is the way out. [appSettings]: the phone
      * ended it, and its reasons are on the app's page of Android's settings. [vkChoose]: VK refused the selected
      * account, and another is picked in «Аккаунты VK» (card p3-vk-phone-account) — [refused] is that account as the
-     * list holds it, with when; null when the list no longer has it, or an account has been selected since.
+     * list holds it, with when; null when the list no longer has it marked, or an account has been selected since.
      */
     data class Stopped(
         val cause: String,
@@ -56,14 +56,20 @@ internal fun homeNotices(
     linkMissing: Boolean,
     subscription: SubscriptionMeta?,
     handOver: HandOverResult?,
-    /** The phone's VK accounts: the one VK refused last is named under a stop for it. */
+    /** The phone's VK accounts: the one the stop was for is named under it, as the list holds it. */
     accounts: List<VkAccounts.Entry> = emptyList(),
     /**
-     * The phone has a selected VK account. A refusal leaves none selected, so while none is, the account marked last
-     * is the one the stop was for; once one is selected again — another, or the refused one, whose mark the pick
-     * clears — the mark that is the latest may be an older one's, and no account is named (the review's F5).
+     * The phone has a selected VK account. A refusal leaves none selected; once one is selected again — another, or
+     * the refused one, whose mark the pick clears — the stop's account is no longer what to act on, and no account is
+     * named (the review's F5 of p3-vk-phone-account).
      */
     accountSelected: Boolean = false,
+    /**
+     * The key of the account a refusal last unselected (SettingsStore.vkAccountRefused): the one a stop for a refused
+     * account was for. Only that account is named, and only while the list still holds it marked — deleted since, no
+     * account is named, never another one that VK had refused earlier (the verify's N1 of p3-vk-phone-account).
+     */
+    refusedKey: String = "",
 ): List<HomeNotice> = buildList {
     if (!notificationsEnabled) add(HomeNotice.NotificationsOff)
     if (state is ConnectionState.Failed) {
@@ -73,7 +79,7 @@ internal fun homeNotices(
                 vkSignIn = StopCause.signInHelps(state.reason),
                 appSettings = state.reason == StopCause.SYSTEM_KILLED || state.reason == StopCause.STOPPED_OUTSIDE,
                 vkChoose = StopCause.accountChoiceHelps(state.reason),
-                refused = accounts.filter { it.refusedAt > 0L }.maxByOrNull { it.refusedAt }
+                refused = accounts.firstOrNull { it.key == refusedKey && it.refusedAt > 0L }
                     .takeIf { state.reason == StopCause.VK_ACCOUNT_REFUSED && !accountSelected },
             ),
         )

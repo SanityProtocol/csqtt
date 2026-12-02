@@ -19,13 +19,12 @@ import androidx.core.content.ContextCompat
 internal object StopCause {
     const val VK_CALLS_NOT_CREATED = "Не удалось создать звонки VK"
     const val VK_SIGN_IN_AGAIN = "Войдите в VK заново"
-    /** VK called the selected account's token dead (VkRefusal.TokenDead): it stays on the phone, marked, and none is selected. */
+    /** VK called the selected account's token dead, or its page deleted or blocked (VkRefusal.TokenDead, Blocked): it stays on the phone, marked, and none is selected. */
     const val VK_ACCOUNT_REFUSED = "VK не принял аккаунт: выберите другой аккаунт VK"
     /** The phone holds VK accounts and none is selected (VkRefusal.NotSelected): VK was not asked. */
     const val VK_CHOOSE_ACCOUNT = "Выберите аккаунт VK"
-    /** VK's answers 17 and 18 of the account a call was asked with (VkRefusal): the account is kept, its owner acts. */
+    /** VK's answer 17 of the account a call was asked with (VkRefusal.ConfirmNeeded): the account stays selected, its owner acts. */
     const val VK_CONFIRM_ACCOUNT = "VK требует подтвердить аккаунт: откройте VK и подтвердите вход"
-    const val VK_ACCOUNT_BLOCKED = "Аккаунт VK удалён или заблокирован: войдите в другой аккаунт"
     const val LINK_TOKEN_EXPIRED = "Ссылка устарела: попросите у владельца новую"
     const val ALL_HASHES_DEAD = "Все VK-хеши недействительны: добавьте новые"
     const val NO_HASHES_LEFT = "Не осталось рабочих VK-хешей"
@@ -112,8 +111,8 @@ internal object StopCause {
         else -> refusal.cause
     }
 
-    /** Home's «Войти в VK» under a stop: for the causes a sign-in is the way out of — no account selected, a page that is gone. */
-    fun signInHelps(cause: String): Boolean = cause == VK_SIGN_IN_AGAIN || cause == VK_ACCOUNT_BLOCKED
+    /** Home's «Войти в VK» under a stop: for the cause a sign-in is the way out of — the phone holds no VK account. */
+    fun signInHelps(cause: String): Boolean = cause == VK_SIGN_IN_AGAIN
 
     /**
      * Home's «Выбрать аккаунт» under a stop: VK refused the selected account, or none is selected, and «Аккаунты VK»
@@ -283,7 +282,7 @@ internal object RunKeeps {
      * what it said of it, null when it said nothing) and it is the run's own ([own]: not a link's token, and not the
      * stored account of a start), once more with the account the phone has selected by then — [stored] is asked only
      * after the refusal: a dead token's account is no longer the selected one by then, an account VK asks to confirm
-     * or has blocked still is, and [next] takes no account twice. The second time [make] is given what the first left,
+     * still is, and [next] takes no account twice. The second time [make] is given what the first left,
      * to go on from it.
      *
      * The run's account from here is the one the last attempt was made with — none only when VK called that token dead.

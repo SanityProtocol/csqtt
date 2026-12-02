@@ -70,6 +70,10 @@ internal object ConnectionStartCache {
     /** The phone's VK accounts: what «Главная» names under a stop for a refused one (the review's F6 of p3-vk-phone-account). */
     @Volatile var accounts: List<VkAccounts.Entry>? = null
         private set
+
+    /** The key of the account a refusal last unselected: the one such a stop names (SettingsStore.vkAccountRefused). */
+    @Volatile var refused: String? = null
+        private set
     private val followed = java.util.concurrent.atomic.AtomicBoolean(false)
 
     fun follow(context: Context) {
@@ -80,6 +84,7 @@ internal object ConnectionStartCache {
         TunnelManager.scope.launch { store.receivedHashes.collect { received = it } }
         TunnelManager.scope.launch { store.poolHoldsCalls.collect { pool = it } }
         TunnelManager.scope.launch { store.vkAccounts.collect { accounts = it } }
+        TunnelManager.scope.launch { store.vkAccountRefused.collect { refused = it } }
     }
 }
 
