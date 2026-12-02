@@ -171,7 +171,12 @@ internal fun DialogFrame(
     }
 }
 
-/** A menu under its control: the theme's surface with an edge, so it stands off a sheet in the dark theme too. */
+/**
+ * A menu under its control: the theme's surface with an edge, so it stands off a sheet in the dark theme too. A menu
+ * that marks the chosen one of its rows marks it with a check at the row's END, after its text, in every menu of the
+ * app (the operator, 2026-12-01: «All the dropdown lists - the check mark must be aligned right - all screens»): its
+ * `trailingIcon`, tagged [MENU_CHECK_TAG].
+ */
 @Composable
 internal fun Menu(expanded: Boolean, onDismiss: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
     val colors = Csq.colors
@@ -180,6 +185,9 @@ internal fun Menu(expanded: Boolean, onDismiss: () -> Unit, content: @Composable
         border = BorderStroke(1.dp, colors.line), content = content,
     )
 }
+
+/** The check mark of a menu's chosen row, for a test that asks where it stands. */
+internal const val MENU_CHECK_TAG = "menu-check"
 
 /** A screen of its own over the tabs («Настройки»): the way back at the top, its title, and what it holds. */
 @Composable

@@ -27,6 +27,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -53,6 +54,7 @@ import com.csqtt.client.ui.components.ChipKind
 import com.csqtt.client.ui.components.DialogFrame
 import com.csqtt.client.ui.components.Field
 import com.csqtt.client.ui.components.IconBtn
+import com.csqtt.client.ui.components.MENU_CHECK_TAG
 import com.csqtt.client.ui.components.Menu
 import com.csqtt.client.ui.components.Sheet
 import com.csqtt.client.ui.components.SwitchRow
@@ -392,7 +394,7 @@ private fun IntervalSelect(minutes: Int, onPick: (Int) -> Unit) {
                     modifier = Modifier.semantics { selected = choice == minutes },
                     text = { Text(subscriptionIntervalLabel(choice).replaceFirstChar { it.titlecase() }, style = Type.body) },
                     trailingIcon = {
-                        if (choice == minutes) Icon(Icons.check, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.muted)
+                        if (choice == minutes) Icon(Icons.check, contentDescription = null, modifier = Modifier.size(18.dp).testTag(MENU_CHECK_TAG), tint = colors.muted)
                     },
                     onClick = {
                         open = false

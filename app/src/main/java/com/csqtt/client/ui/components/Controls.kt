@@ -26,6 +26,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.platform.testTag
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -311,8 +312,9 @@ internal fun <T> Select(
                     // TalkBack says which one is the chosen one: the check mark alone is a picture
                     modifier = Modifier.semantics { this.selected = value == selected },
                     text = { Text(label, style = Type.body) },
-                    leadingIcon = {
-                        if (value == selected) Icon(Icons.check, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.muted)
+                    // at the row's end; the rows not chosen keep its room, so the menu's width does not move with the choice
+                    trailingIcon = {
+                        if (value == selected) Icon(Icons.check, contentDescription = null, modifier = Modifier.size(18.dp).testTag(MENU_CHECK_TAG), tint = colors.muted)
                         else Spacer(Modifier.size(18.dp))
                     },
                     onClick = {

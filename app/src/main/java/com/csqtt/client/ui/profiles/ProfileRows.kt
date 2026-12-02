@@ -93,6 +93,7 @@ import com.csqtt.client.TunnelManager
 import com.csqtt.client.deleteRefusal
 import com.csqtt.client.ui.components.Card
 import com.csqtt.client.ui.components.IconBtn
+import com.csqtt.client.ui.components.MENU_CHECK_TAG
 import com.csqtt.client.ui.components.Menu
 import com.csqtt.client.ui.design.Csq
 import com.csqtt.client.ui.design.Icons
@@ -728,8 +729,8 @@ internal fun SortMenu(sort: ProfileSort, onPick: (ProfileSort) -> Unit) {
                     // TalkBack says which order is the chosen one: the check mark alone is a picture
                     modifier = Modifier.semantics { selected = choice == sort },
                     text = { Text(stringResource(label), style = Type.body) },
-                    leadingIcon = {
-                        if (choice == sort) Icon(Icons.check, contentDescription = null, modifier = Modifier.size(18.dp), tint = Csq.colors.muted)
+                    trailingIcon = {
+                        if (choice == sort) Icon(Icons.check, contentDescription = null, modifier = Modifier.size(18.dp).testTag(MENU_CHECK_TAG), tint = Csq.colors.muted)
                         else Spacer(Modifier.size(18.dp))
                     },
                     onClick = {
