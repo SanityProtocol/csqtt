@@ -165,7 +165,9 @@ class AddressesTest {
         val asked = kotlin.io.path.createTempFile("csqtt-asked").toFile()
         try {
             val stubs = mapOf(
-                "ip" to "echo '2: eth0    inet 203.0.113.7/24 brd 203.0.113.255 scope global eth0'; echo '2: eth0    inet6 2001:db8::7/64 scope global'",
+                // (as ip does: one family alone when asked for one — the box's addresses of both are wanted)
+                "ip" to "case \" $* \" in *' -4 '*) ;; *) six=1 ;; esac; echo '2: eth0    inet 203.0.113.7/24 brd 203.0.113.255 scope global eth0'; " +
+                    "[ -z \"${'$'}six\" ] || echo '2: eth0    inet6 2001:db8::7/64 scope global'",
                 "getent" to """
                     echo "$*" >>${asked.path}
                     case "$2" in
