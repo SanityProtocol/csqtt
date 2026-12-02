@@ -441,16 +441,19 @@ EOF
 }
 
 # View 1, processes: a csqtt or mrtt binary by name, and every TUN holder (a foreign one still claims its interface).
-# How long a process has run, in whole seconds: the box's uptime less its start (the 22nd field of its stat, in clock
-# ticks since the boot, read after the name's last «) »: a name may hold spaces and brackets). Nothing where either
-# cannot be read. A server in a unit or in a container is a process on the host all the same, so this one fact is the
-# uptime of both (card p3-inspect-facts).
+# How long a process has run, in whole seconds: its start against the start of the awk that asks — each the 22nd field
+# of a stat file, in clock ticks since the kernel's boot, read after the name's last «) » (a name may hold spaces and
+# brackets). Two starts on one clock, and not /proc/uptime: in an LXC container that file is the container's age
+# while a process's start stays the host kernel's (the review's F1). Nothing where either cannot be read. A server
+# in a unit or in a container is a process on the host all the same, so this one fact is the uptime of both (card
+# p3-inspect-facts).
 inv_tck=$(getconf CLK_TCK 2>/dev/null)
 case $inv_tck in '' | *[!0-9]* | 0) inv_tck=100 ;; esac
 inv_up() {  # inv_up <pid>
-	awk -v tck="$inv_tck" 'NR == FNR {up = $1; next}
-		{s = $0; sub(/^.*\) /, "", s); n = split(s, f, " "); if (n >= 20 && up > 0) {v = int(up - f[20] / tck); if (v >= 0) print v}}' \
-		/proc/uptime "/proc/$1/stat" 2>/dev/null | head -n 1
+	awk -v tck="$inv_tck" -v its="/proc/$1/stat" '
+		function started(file,   l, f, n) {if ((getline l < file) <= 0) return -1
+			close(file); sub(/^.*\) /, "", l); n = split(l, f, " "); return n >= 20 ? f[20] + 0 : -1}
+		BEGIN {now = started("/proc/self/stat"); was = started(its); if (was >= 0 && now >= was) print int((now - was) / tck)}' 2>/dev/null
 }
 
 inv_procs() {

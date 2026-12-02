@@ -50,12 +50,17 @@ data class Installation(
 
     /**
      * How long its server has run, in seconds: its longest-running process's, whether a unit or a container runs it.
-     * Null for one that is not running, and for a report from before the fact.
+     * Null for one that is not [InstallState.RUNNING] — a crash loop's server caught between two restarts has run a few
+     * seconds, and that is no uptime — and for a report from before the fact.
      */
-    val uptimeSeconds: Long? get() = procs.mapNotNull { it.up }.maxOrNull()
+    val uptimeSeconds: Long? get() = if (state == InstallState.RUNNING) procs.mapNotNull { it.up }.maxOrNull() else null
 
-    /** The clients its store holds, where its server says so ([Store.clients]: ours from 2.6.0, no other). */
-    val clients: Int? get() = stores.firstNotNullOfOrNull { it.clients }
+    /**
+     * The clients its store holds — of a server of ours alone ([Owner.OURS]; the operator, 2026-12-01: «Число только у
+     * наших серверов»): its core writes the count beside its store ([Store.clients]). A count's file left in another
+     * install's store — by a core of ours that served it once — is not that install's to show.
+     */
+    val clients: Int? get() = if (owner == Owner.OURS) stores.firstNotNullOfOrNull { it.clients } else null
 
     /** What the list calls it: its unit or container, else its config dir. */
     val name: String

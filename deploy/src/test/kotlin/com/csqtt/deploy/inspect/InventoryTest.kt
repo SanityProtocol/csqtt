@@ -110,7 +110,7 @@ class InventoryTest {
         CSQTT_INV|unit|id=sanity-csqtt-3f2a1c.service|load=loaded|active=active|sub=running|result=success|status=0|restarts=0|pid=41|file_state=enabled|fragment=/etc/systemd/system/sanity-csqtt-3f2a1c.service|exec=/opt/sanityprotocol/csqtt/3f2a1c/csqtt-server|exec_ok=1|flags=--listen 0.0.0.0:55645 --config-dir /var/lib/sanityprotocol/csqtt/3f2a1c|pre=|pre_status=|env=
         CSQTT_INV|ctr|id=0123456789ab|name=csqtt25|image=csqtt25:2.5.3|state=running|pid=977|restarts=0|exit=0|policy=unless-stopped|net=host|labels=|flags=--listen=0.0.0.0:46100 --config-dir /etc/csqtt25|mounts=/etc/csqtt25:/etc/csqtt25|runtime=docker
         CSQTT_INV|store|dir=/var/lib/sanityprotocol/csqtt/3f2a1c|files=csqtt.db,.server.lock|lock=held|schema=table:client_groups|env_keys=|public_ip=|domain=|clients=12
-        CSQTT_INV|store|dir=/etc/csqtt25|files=csqtt.db,.server.lock|lock=held|schema=table:client_groups|env_keys=|public_ip=|domain=|clients=
+        CSQTT_INV|store|dir=/etc/csqtt25|files=csqtt.db,.server.lock|lock=held|schema=table:client_groups|env_keys=|public_ip=|domain=|clients=4
         CSQTT_INV|store|dir=/etc/csqtt|files=csqtt.db|lock=none|schema=table:client_groups|env_keys=|public_ip=|domain=
         CSQTT_END|8
     """.trimIndent() + "\n"
@@ -119,15 +119,23 @@ class InventoryTest {
     fun aProcessesUptimeAndAStoresClientsAreReadAndAnInstallationCarriesBoth() {
         val inv = Inventory.from((LineCodec.parse(facts) as Report.Complete).lines)
         assertEquals(listOf(93784L, 20L, 61L), inv.procs.map { it.up })
-        assertEquals(listOf(12, null, null), inv.stores.map { it.clients })
+        assertEquals(listOf(12, 4, null), inv.stores.map { it.clients })
         val installs = Classifier.classify(inv).installations
         // a server of ours with a second process of its own, started later: the server's uptime is the longer
         val ours = installs.single { it.owner == Owner.OURS }
         assertEquals(2, ours.procs.size)
         assertEquals(93784L to 12, ours.uptimeSeconds to ours.clients)
-        // a stock server in its container: a process on the host like any other, and no count — its database is not read
+        // a stock server in its container: a process on the host like any other. And no count, though a file of one
+        // lies in its store (a core of ours served that store once): a count is a server of ours' alone
         val inContainer = installs.single { it.containers.isNotEmpty() }
+        assertEquals(4, inContainer.stores.single().clients)
         assertEquals(61L to null, inContainer.uptimeSeconds to inContainer.clients)
+        // the same container in a crash loop, its server caught alive between two restarts: those seconds are no uptime
+        val looping = Classifier.classify(Inventory.from((LineCodec.parse(facts.replace("state=running", "state=restarting")) as Report.Complete).lines))
+            .installations.single { it.containers.isNotEmpty() }
+        assertEquals(InstallState.CRASH_LOOPING, looping.state)
+        assertEquals(61L, looping.procs.single().up)
+        assertNull(looping.uptimeSeconds)
         // a store nothing runs has neither
         val leftover = installs.single { it.procs.isEmpty() }
         assertEquals(null to null, leftover.uptimeSeconds to leftover.clients)
