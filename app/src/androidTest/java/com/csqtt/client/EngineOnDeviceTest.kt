@@ -16,10 +16,11 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * deploy v3's engine is pure JVM, and until P3 B4a only deploy-cli ran it. On a phone it needs three things of the
- * app's build that no JVM test sees: the bundle's scripts packed into the APK as Java resources, a Bouncy Castle that
- * has what sshj asks for (Android's own does not: EngineChecker puts the full one first), and an SSH client that can be
- * made at all. The sign-in itself needs a server and is the zoo's to prove.
+ * deploy v3's engine is pure JVM, and until P3 B4a only deploy-cli ran it. On a phone it needs things of the app's
+ * build that no JVM test sees: the bundle's scripts packed into the APK as Java resources, a private key read by the
+ * providers the phone has, and an SSH client that can be made at all and whose refusal comes back as the engine's own
+ * kind. It does NOT hold EngineChecker's provider swap: on the bench's Android 16 it passes without it. The key
+ * exchange and the sign-in need a server and are not covered here.
  */
 @RunWith(AndroidJUnit4::class)
 class EngineOnDeviceTest {

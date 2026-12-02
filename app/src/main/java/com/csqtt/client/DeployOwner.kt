@@ -48,7 +48,12 @@ internal fun interface Checker {
 internal object EngineChecker : Checker {
     private val provider = AtomicBoolean(false)
 
-    /** Android's own Bouncy Castle lacks what sshj asks of it (X25519, Ed25519): the full one goes first, once. */
+    /**
+     * The full Bouncy Castle goes first among the providers, once — as the 2.5 app did before every SSH session of its
+     * deploy (Android's own «BC» is a cut-down one). Kept as it was; no test of this card shows that today's Android
+     * still needs it: on the bench's Android 16 an Ed25519 key reads and a client is made without it
+     * (EngineOnDeviceTest stays green), and the key exchange, where sshj asks for X25519, needs a server to meet.
+     */
     internal fun fullBouncyCastle() {
         if (provider.compareAndSet(false, true)) {
             Security.removeProvider("BC")
