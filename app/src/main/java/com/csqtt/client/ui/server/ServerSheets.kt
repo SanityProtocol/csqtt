@@ -442,7 +442,7 @@ internal fun InstanceDetailsSheet(arg: String, close: () -> Unit) {
         LaunchedEffect(Unit) { close() }
         return
     }
-    val holder = view.profiles.firstOrNull()?.index
+    val holder = view.panelHolder?.index
     val panel by produceState<PanelAccess?>(null, holder) { value = holder?.let { store.panelAccess(it) } }
     // shown until the screen is made again, and no longer: as a password's field does
     var shown by remember { mutableStateOf(false) }

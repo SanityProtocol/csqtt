@@ -312,15 +312,22 @@ internal class DeployOwner(
                 access, pins,
                 stage = { stage, root ->
                     progress = progress.copy(stage = stage, root = root ?: progress.root)
-                    if (stage == CheckStage.Elevating) log.info("SSH: вход " + if (access.byKey) "по ключу" else "по паролю")
                     synchronized(lock) {
                         if (runs[index] === run) {
+                            if (stage == CheckStage.Elevating) log.info("SSH: вход " + if (access.byKey) "по ключу" else "по паролю")
                             if (stage == CheckStage.Inspecting) coordinator(index).move(DeployState.Inspecting)
                             set(index, VpsState.Checking(progress, started))
                         }
                     }
                 },
-                opened = { session -> if (session == null) sessions.remove(index) else sessions[index] = session },
+                opened = { session ->
+                    val mine = synchronized(lock) {
+                        (runs[index] === run).also { if (it) { if (session == null) sessions.remove(index) else sessions[index] = session } }
+                    }
+                    // a check cancelled before its session was open: closed the moment it opens, so the check ends there
+                    // and never takes a later check's session out of the way
+                    if (!mine) session?.let { runCatching { it.close() } }
+                },
             )
             val at = now() / 1000
             val box = ServerBox.checked(report, carried(), at)
@@ -372,7 +379,10 @@ internal class DeployOwner(
         set(index, state)
     }
 
-    /** «Отменить проверку»: the session is closed under it, and nothing is kept. The server was not changed. */
+    /**
+     * «Отменить проверку»: the session is closed under it — at once, or the moment it opens — and nothing is kept. The
+     * server was not changed.
+     */
     fun cancel(index: Int) {
         synchronized(lock) {
             if (runs.remove(index) == null) return

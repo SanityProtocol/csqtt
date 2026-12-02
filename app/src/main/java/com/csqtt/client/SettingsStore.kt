@@ -2827,7 +2827,13 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
     /** The profiles that dial a server of the user's own, for «Сервер»: which of them is on which server of a VPS. */
     internal val serverProfiles: Flow<List<ServerProfile>> = dataStore.data.map { prefs ->
         profileEntries(prefs).filter { it.kind == ProfileKind.OwnServer }
-            .map { ServerProfile(it.index, it.name, it.peer, it.port, linkedVps(prefs, it.index)) }
+            .map {
+                ServerProfile(
+                    it.index, it.name, it.peer, it.port, linkedVps(prefs, it.index),
+                    panelHost = prefs[getProfileKey(SERVER_PANEL_HOST, it.index)]?.trim().orEmpty(),
+                    webPort = prefs[getProfileKey(SERVER_WEB_PORT, it.index)] ?: CsqttConstants.Network.DEFAULT_SERVER_WEB_PORT,
+                )
+            }
     }.distinctUntilChanged()
 
     /** VPS record [index]'s sign-in with its secrets; null when there is no such record. */

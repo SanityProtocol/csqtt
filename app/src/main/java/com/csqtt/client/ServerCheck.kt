@@ -375,8 +375,19 @@ internal enum class Tone { Ok, Warn, Danger, Accent, Muted }
 /** One action of a card or of its «Ещё»: what it is called, and in the menu what it does to the server. */
 internal class ShownAction(val action: Action, val text: String, val sub: String?, val primary: Boolean, val danger: Boolean)
 
-/** A profile of the phone as «Сервер» needs it: where it connects, and the VPS record it links. */
-internal data class ServerProfile(val index: Int, val name: String, val host: String, val port: Int, val vps: Int?)
+/**
+ * A profile of the phone as «Сервер» needs it: where it connects ([host] empty: it dials nothing itself), the VPS
+ * record it links, and the panel it holds a sign-in for ([panelHost] empty: none), at [webPort].
+ */
+internal data class ServerProfile(
+    val index: Int,
+    val name: String,
+    val host: String,
+    val port: Int,
+    val vps: Int?,
+    val panelHost: String = "",
+    val webPort: Int = 0,
+)
 
 /** One installation as its card says it. [key] names it within its report. */
 internal class InstanceView(
@@ -394,6 +405,11 @@ internal class InstanceView(
     val more: List<ShownAction>,
     /** The profiles that connect to it. */
     val profiles: List<ServerProfile>,
+    /**
+     * The profile that holds its panel's sign-in, for «Подробнее»: it need not connect to it — a slot that dials
+     * nothing holds its server's panel all the same (2.5.3's deploy-only slot).
+     */
+    val panelHolder: ServerProfile?,
     val entry: Entry,
 )
 
@@ -402,7 +418,20 @@ internal object InstanceViews {
     fun of(box: ServerBox, vps: Int, vpsHost: String, profiles: List<ServerProfile>): List<InstanceView> {
         val on = profilesOn(box, vps, vpsHost, profiles)
         val drift = drift(box, vps, profiles, on)
-        return box.entries.map { entry -> view(entry, box, on[entry.installation.name].orEmpty(), drift?.takeIf { it.first === entry }?.second) }
+        return box.entries.map { entry ->
+            view(entry, box, on[entry.installation.name].orEmpty(), drift?.takeIf { it.first === entry }?.second, panelHolder(entry, vps, vpsHost, profiles))
+        }
+    }
+
+    /**
+     * Whose panel sign-in is this installation's: a profile that holds one for the panel's port the installation
+     * listens on, and either links this VPS record or holds the record's address as its panel's. Whether the profile
+     * dials the server is not asked.
+     */
+    internal fun panelHolder(entry: Entry, vps: Int, vpsHost: String, profiles: List<ServerProfile>): ServerProfile? {
+        val web = entry.installation.claims.webPort ?: return null
+        if (!holdsProfiles(entry)) return null
+        return profiles.firstOrNull { p -> p.panelHost.isNotEmpty() && p.webPort == web && (p.vps == vps || p.panelHost.equals(vpsHost, ignoreCase = true)) }
     }
 
     /** An installation a profile can be for: a server of this protocol, there or stopped — never what is left of one. */
@@ -437,7 +466,7 @@ internal object InstanceViews {
         return if (stale.size == 1 && free.size == 1) free.single() to stale.single() else null
     }
 
-    private fun view(entry: Entry, box: ServerBox, profiles: List<ServerProfile>, stale: ServerProfile?): InstanceView {
+    private fun view(entry: Entry, box: ServerBox, profiles: List<ServerProfile>, stale: ServerProfile?, panelHolder: ServerProfile?): InstanceView {
         val install = entry.installation
         val shown = entry.offers.filterNot { it.folded }
         // the removal of a server is never one tap from the list: behind ⋮, with its question. Leftovers' own removal
@@ -446,7 +475,8 @@ internal object InstanceViews {
         val rest = entry.offers.filterNot { it in row }
         val connectable = entry.offers.any { it.action == Action.CONNECT }
         val ours = install.owner == Owner.OURS
-        val actions = row.map { shownAction(it, box.carried, ours) }.let { list ->
+        val base = Manager.hasDatabase(install)
+        val actions = row.map { shownAction(it, box.carried, ours, base) }.let { list ->
             // «Обновить с сервера» reads the connection back, as «Подключиться» does: first, and the row keeps two
             if (stale == null) list
             else (listOf(ShownAction(Action.CONNECT, "Обновить с сервера", null, primary = true, danger = false)) +
@@ -462,8 +492,9 @@ internal object InstanceViews {
             qualifier = qualifier(entry, stale),
             note = note(entry, box.carried, profiles, stale, connectable),
             actions = actions,
-            more = rest.map { shownAction(it, box.carried, ours) },
+            more = rest.map { shownAction(it, box.carried, ours, base) },
             profiles = profiles,
+            panelHolder = panelHolder,
             entry = entry,
         )
     }
@@ -551,7 +582,7 @@ internal object InstanceViews {
         }
     }
 
-    internal fun shownAction(offer: Offer, carried: Version, ours: Boolean = true): ShownAction {
+    internal fun shownAction(offer: Offer, carried: Version, ours: Boolean = true, base: Boolean = true): ShownAction {
         val (text, sub) = when (offer.action) {
             Action.CREATE -> "Создать новый" to null
             Action.CONNECT -> "Подключиться" to null
@@ -562,7 +593,11 @@ internal object InstanceViews {
             Action.REPAIR, Action.REBUILD_MANIFEST -> "Починить" to null
             Action.JOURNAL -> "Журнал" to "на сервере ничего не меняется"
             // only a server of ours comes back by «Восстановить»: what is left of another install is removed, no more
-            Action.REMOVE -> "Удалить" to if (ours) "база останется: «Восстановить» вернёт клиентов" else "база клиентов останется на сервере"
+            Action.REMOVE -> "Удалить" to when {
+                ours -> "база останется: «Восстановить» вернёт клиентов"
+                base -> "база клиентов останется на сервере"
+                else -> null
+            }
             Action.REMOVE_WITH_STORE -> "Удалить вместе с базой" to "набранное подтверждение"
             Action.REINSTALL_CLEAN -> "Переустановить начисто" to "на его месте — новый, пустой"
             Action.RESTORE -> "Восстановить" to null

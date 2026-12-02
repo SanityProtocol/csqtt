@@ -151,7 +151,13 @@ class DeployOwnerTest {
         owner.check(3)
         assertTrue(owner.states.value[3] is VpsState.Checked)
 
-        answer = { throw SshError(SshFailure.AUTH, "sign in as deploy: Exhausted available authentication methods") }
+        answer = {
+            // the older choice is gone from the moment the new check starts: a process that dies during it does not
+            // come back with a list from before
+            assertFalse("kept while the new check runs", stateFile.exists())
+            assertNull(question())
+            throw SshError(SshFailure.AUTH, "sign in as deploy: Exhausted available authentication methods")
+        }
         owner.check(3)
         val failed = owner.states.value[3] as VpsState.Failed
         assertEquals(SshFailure.AUTH, failed.progress.ssh)
@@ -267,6 +273,31 @@ class DeployOwnerTest {
         assertEquals(VpsState.Unchecked, owner.states.value[3])
         assertTrue(log.all.toString(), log.all.none { it.startsWith("ERR") })
         assertEquals("Проверка отменена", log.all.last())
+        assertFalse(stateFile.exists())
+    }
+
+    @Test
+    fun `a check cancelled before its session was open closes that session the moment it opens`() {
+        val connecting = CountDownLatch(1)
+        val cancelled = CountDownLatch(1)
+        val closed = CountDownLatch(1)
+        val owner = owner(scope = CoroutineScope(Dispatchers.IO)) { _, _, stage, opened ->
+            stage(CheckStage.Connecting, null)
+            connecting.countDown()
+            // the connection is still being made when «Отменить проверку» is tapped
+            cancelled.await(10, TimeUnit.SECONDS)
+            opened(Closeable { closed.countDown() })
+            stage(CheckStage.Elevating, null)
+            Reports.report()
+        }
+        owner.check(3)
+        assertTrue(connecting.await(10, TimeUnit.SECONDS))
+        owner.cancel(3)
+        cancelled.countDown()
+        assertTrue("the session a cancelled check opens is closed at once", closed.await(10, TimeUnit.SECONDS))
+        Thread.sleep(200)
+        assertEquals(VpsState.Unchecked, owner.states.value[3])
+        assertEquals("nothing is said of a check after its cancel", "Проверка отменена", log.all.last())
         assertFalse(stateFile.exists())
     }
 

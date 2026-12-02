@@ -41,6 +41,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalAccessibilityManager
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -120,9 +121,13 @@ internal fun Sheet(
     }
 }
 
+/** The screen height from which a dialog's answers stay in sight while its text scrolls. */
+private const val ANSWERS_IN_SIGHT_FROM_DP = 480
+
 /**
  * A question in the middle of the screen. Its [actions] end the row on the right: «Отмена», then the one that acts;
- * where they do not fit side by side they go one under the other. They stay in sight: only what is over them scrolls. A question that would be lost with its dialog is not
+ * where they do not fit side by side they go one under the other. They stay in sight — only what is over them scrolls — on a
+ * screen tall enough for that (a phone held upright). A question that would be lost with its dialog is not
  * closed by a tap beside it ([dismissOnOutside] false); Back and «Отмена» still close it.
  */
 @OptIn(ExperimentalLayoutApi::class)
@@ -144,6 +149,9 @@ internal fun DialogFrame(
         val window = (LocalView.current.parent as? DialogWindowProvider)?.window
         val dim = colors.scrim.alpha
         SideEffect { window?.setDimAmount(dim) }
+        // on a phone held on its side the answers would leave a field no room over the keyboard: there the whole
+        // dialog scrolls, answers and all, as it always did
+        val answersInSight = LocalConfiguration.current.screenHeightDp >= ANSWERS_IN_SIGHT_FROM_DP
         Column(
             modifier = Modifier
                 .padding(16.dp)
@@ -152,12 +160,16 @@ internal fun DialogFrame(
                 .clip(Shape.dialog)
                 .background(colors.surface)
                 .border(1.dp, colors.line, Shape.dialog)
+                .then(if (answersInSight) Modifier else Modifier.verticalScroll(rememberScrollState()))
                 .padding(start = 18.dp, end = 18.dp, top = 20.dp, bottom = 16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             // what a tall question says scrolls; its answers stay in sight under it (a narrow screen, a large font:
             // the button that acts was under the screen's edge, with nothing to say the dialog scrolls)
-            Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Column(
+                (if (answersInSight) Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()) else Modifier),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
                 Column {
                     Text(title, style = Type.dialogTitle, color = colors.text, modifier = Modifier.semantics { heading() })
                     if (subtitle != null) Text(subtitle, style = Type.sub, color = colors.muted)

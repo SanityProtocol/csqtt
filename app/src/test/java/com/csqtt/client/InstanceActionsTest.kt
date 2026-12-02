@@ -108,6 +108,8 @@ class InstanceActionsTest {
         // a stock install's leftovers are removed and no more: its removal leaves the base, and promises nothing of it
         val stock = views(Reports.fixture("v253main-systemd-noble")).single()
         assertEquals("база клиентов останется на сервере", stock.more.single { it.text == "Удалить" }.sub)
+        // where no base was found, none is promised to stay
+        assertNull(InstanceViews.shownAction(com.csqtt.deploy.plan.Offer(Action.REMOVE), Reports.CARRIED, ours = false, base = false).sub)
     }
 
     @Test
@@ -123,10 +125,20 @@ class InstanceActionsTest {
         val ours = views(Reports.report(more = Reports.ours("0a1b2c", 1)), listOf(slot)).single()
         assertNull("no proof: the slot dials nothing", ours.qualifier)
         assertTrue(ours.profiles.isEmpty())
-        assertTrue(views(Reports.fixture("v253main-systemd-noble"), listOf(slot)).single().profiles.isEmpty())
+        val stock = views(Reports.fixture("v253main-systemd-noble"), listOf(slot.copy(panelHost = host, webPort = 46002))).single()
+        assertTrue(stock.profiles.isEmpty())
+        // and still it holds its server's panel: «Подробнее» shows the sign-in from it (the panel's port is the server's)
+        assertEquals(3, stock.panelHolder?.index)
+        assertNull("no panel of a server that listens on another port", ours.panelHolder)
+        assertNull(views(Reports.fixture("v253main-systemd-noble"), listOf(slot.copy(panelHost = host, webPort = 46102))).single().panelHolder)
+        assertNull("a profile of another VPS", views(Reports.fixture("v253main-systemd-noble"), listOf(slot.copy(vps = null, panelHost = "198.51.100.9", webPort = 46002))).single().panelHolder)
+        assertNull("nothing holds the panel of leftovers", views(Reports.fixture("v253main-systemd-noble+B13"), listOf(slot.copy(panelHost = host, webPort = 46002))).single().panelHolder)
         // a server that does not run connects nobody: the profile is set for it
         val stopped = views(Reports.report(more = Reports.ours("0a1b2c", 1, state = "inactive")), listOf(ServerProfile(0, "Хельсинки", host, 41111, vps))).single()
         assertEquals("остановлен" to Tone.Muted, stopped.state)
+        // its removal is the engine's second offer, and still not a button of the row: behind ⋮, with its question
+        assertEquals(listOf("Запустить"), stopped.row())
+        assertTrue("Удалить" in stopped.menu())
         assertEquals("Профиль «Хельсинки» настроен на этот сервер", stopped.note)
     }
 
