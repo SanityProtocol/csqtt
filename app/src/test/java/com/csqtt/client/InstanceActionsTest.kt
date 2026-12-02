@@ -157,6 +157,13 @@ class InstanceActionsTest {
         // two servers without a profile: which of them the profile was for is not known, and nothing is claimed
         val two = Reports.report(more = Reports.ours("0a1b2c", 1) + Reports.ours("0d4e5f", 2))
         assertTrue(views(two, listOf(stale)).all { it.qualifier == null && it.row().first() == "Подключиться" })
+        // a stock server without a profile beside ours: the profile may be the stock one's (the app reads no connection from
+        // it, but a profile can be for it), so nothing is claimed of ours (card p3-engine-addresses, the review's F7)
+        val beside = Reports.report(base = "v253main-systemd-noble", more = Reports.ours("0a1b2c", 1))
+        assertEquals(2, views(beside, listOf(stale)).size)
+        assertTrue(views(beside, listOf(stale)).all { it.qualifier == null && it.row().none { text -> text == "Обновить с сервера" } })
+        // and a stock server alone is never called out of date: nothing would read its connection back
+        assertTrue(views(Reports.fixture("v253main-systemd-noble"), listOf(stale)).single().let { it.qualifier == null && it.row() == listOf("Обновить") })
         // a profile that does not link this VPS is no proof of anything here
         assertNull(views(one, listOf(stale.copy(vps = null, host = "198.51.100.9"))).single().qualifier)
         // and a profile on the server's own port is in date

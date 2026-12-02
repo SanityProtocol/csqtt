@@ -532,7 +532,7 @@ private fun create(session: SshSession, p: Properties, target: File, words: List
         com.csqtt.deploy.run.DockerMode.refusal(preflight)?.let { return 2.also { _ -> println("refused: Docker: $it; systemd is offered") } }
         rootfsChoice(preflight, inventory, core, p) ?: return 2
     } else null
-    val addresses = addressesOf(remote, preflight, p) ?: return 2
+    val addresses = addressesOf(remote, preflight, p, session.reachedAt) ?: return 2
     val plan = Proposer.createPlan(proposal, classification)
     val dockerWill = if (rootfs != null) {
         com.csqtt.deploy.run.DockerMode.hostChanges(preflight) + com.csqtt.deploy.run.DockerMode.sourceWill(rootfs)
@@ -548,7 +548,7 @@ private fun create(session: SshSession, p: Properties, target: File, words: List
  * server's own address when not set; held to the engine's rules, a domain asked on the box before anything is made. null, said
  * why, when one cannot stand.
  */
-private fun addressesOf(remote: com.csqtt.deploy.ssh.Remote, preflight: Preflight, p: Properties): Pair<String, String>? {
+private fun addressesOf(remote: com.csqtt.deploy.ssh.Remote, preflight: Preflight, p: Properties, reachedAt: String?): Pair<String, String>? {
     val sshHost = p.prop("host").orEmpty()
     val own = CreateRun.publicAddress(preflight, sshHost)
     // (the server's own address is the engine's, never typed: only a typed one is held to the form's rule and asked on the box)
@@ -560,7 +560,7 @@ private fun addressesOf(remote: com.csqtt.deploy.ssh.Remote, preflight: Prefligh
     val facts = Addresses.lookup(remote, listOfNotNull(connect, panel))
     if (!facts.checked) println("warning: the box has no getent: the domains were not checked there")
     val found = listOfNotNull(connect?.let { a -> Addresses.connectionProblem(a, facts)?.let { "connect_address" to it } },
-        panel?.let { a -> Addresses.panelProblem(a, facts, setOf(own, sshHost))?.let { "panel_address" to it } })
+        panel?.let { a -> Addresses.panelProblem(a, facts, setOfNotNull(own, sshHost, reachedAt))?.let { "panel_address" to it } })
     if (found.isNotEmpty()) return null.also { found.forEach { println("problem ${it.first}: ${it.second}") } }
     return (connect ?: own) to (panel ?: own)
 }

@@ -454,16 +454,18 @@ internal object InstanceViews {
 
     /**
      * A proof that a profile is out of date (the operator, 2026-12-01: only on proof, never for an outage): a profile
-     * that links this VPS dials a port no installation here listens on, and exactly one server here that can be
-     * connected to has no profile on it — that server is the profile's, and its port has changed.
+     * that links this VPS dials a port no installation here listens on, and exactly one server here that a profile can
+     * be for has no profile on it — that server is the profile's, and its port has changed. Every such server counts,
+     * also one the app cannot read a connection from (a stock one: «Подключиться» there is deferred): the profile may be
+     * its own, and then nothing is claimed of another (card p3-engine-addresses, the review's F7). The claim, and
+     * «Обновить с сервера» with it, is made only where that one server can be read.
      */
     internal fun drift(box: ServerBox, vps: Int, profiles: List<ServerProfile>, on: Map<String, List<ServerProfile>>): Pair<Entry, ServerProfile>? {
         val ports = box.entries.mapNotNull { it.installation.claims.udpPort }.toSet()
         val stale = profiles.filter { it.vps == vps && it.host.isNotEmpty() && it.port !in ports }
-        val free = box.entries.filter { e ->
-            e.installation.claims.udpPort != null && on[e.installation.name].isNullOrEmpty() && e.offers.any { it.action == Action.CONNECT }
-        }
-        return if (stale.size == 1 && free.size == 1) free.single() to stale.single() else null
+        val free = box.entries.filter { e -> e.installation.claims.udpPort != null && on[e.installation.name].isNullOrEmpty() && holdsProfiles(e) }
+        val readable = free.singleOrNull()?.takeIf { e -> e.offers.any { it.action == Action.CONNECT } }
+        return if (stale.size == 1 && readable != null) readable to stale.single() else null
     }
 
     private fun view(entry: Entry, box: ServerBox, profiles: List<ServerProfile>, stale: ServerProfile?, panelHolder: ServerProfile?): InstanceView {

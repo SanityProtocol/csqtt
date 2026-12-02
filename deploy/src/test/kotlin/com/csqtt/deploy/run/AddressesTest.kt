@@ -74,7 +74,9 @@ class AddressesTest {
         CSQTT_NAME|name=only6.example.net|addrs=2001:db8::7
         CSQTT_NAME|name=nat.example.net|addrs=192.0.2.44
         CSQTT_NAME|name=none.example.net|addrs=
-        CSQTT_END|9
+        CSQTT_NAME|name=self.example.net|addrs=127.0.1.1
+        CSQTT_NAME|name=selfaway.example.net|addrs=127.0.1.1,198.51.100.9
+        CSQTT_END|11
     """.trimIndent() + "\n")
 
     @Test
@@ -98,6 +100,13 @@ class AddressesTest {
         assertNull(panel("away.example.net", setOf("203.0.113.7", "Away.Example.net")))
         // an address typed as numbers is not asked about
         assertNull(panel("198.51.100.9"))
+        // the box's own hosts file naming itself (Debian and Ubuntu: `127.0.1.1 <its name>`) says nothing of where the name
+        // leads from outside: not checked, never «другой адрес (127.0.1.1)» (the review's F3); a real address beside it is
+        assertNull(panel("self.example.net"))
+        assertEquals("Домен ведёт на другой адрес (198.51.100.9)", panel("selfaway.example.net"))
+        // behind NAT, signed in to by a name: the address the SSH session reached leads here (the review's F4)
+        assertNull(panel("nat.example.net", setOf("ssh.example.net", "192.0.2.44")))
+        assertEquals("Домен ведёт на другой адрес (192.0.2.44)", panel("nat.example.net", setOf("ssh.example.net")))
     }
 
     @Test
@@ -108,6 +117,7 @@ class AddressesTest {
         assertNull(Addresses.connectionProblem("198.51.100.9", facts))
         assertEquals("Домен не найден", Addresses.connectionProblem("none.example.net", facts))
         assertEquals("Домен не найден", Addresses.connectionProblem("never.asked.example.net", facts))
+        assertNull(Addresses.connectionProblem("self.example.net", facts))
     }
 
     @Test
@@ -320,12 +330,131 @@ class AddressesTest {
     }
 
     @Test
+    fun aNameThatDoesNotResolveFromHereIsSaidAsThatNotAsAClosedPort() {
+        // the review's F6: the box resolved the name (its own hosts file, a record not yet through), the phone does not
+        val known = InetAddress.getByName("127.0.0.1")
+        fun resolver(gone: String): (String) -> Array<InetAddress> = { host -> if (host == gone) throw java.net.UnknownHostException(host) else arrayOf(known) }
+        // (ports nothing listens on: an answer comes at once, and were an unresolved name asked there, the cause would be the port's)
+        val udpPort = DatagramSocket(0, known).use { it.localPort }
+        val tcpPort = java.net.ServerSocket(0).use { it.localPort }
+        val c = connection("fwd.example.net", udpPort, "panel.example.net", tcpPort)
+        val noConnection = Outside.check(c, resolver("fwd.example.net"))
+        assertEquals("fwd.example.net", noConnection.unresolved)
+        assertFalse(noConnection.ok || noConnection.udp)
+        assertEquals("Домен fwd.example.net не найден", noConnection.cause(c))
+        val noPanel = Outside.check(c, resolver("panel.example.net"))
+        assertEquals("panel.example.net", noPanel.unresolved)
+        assertTrue(noPanel.panel is PanelAnswer.NoAnswer)
+        assertEquals("Домен panel.example.net не найден", noPanel.cause(c))
+        // both resolve: the ports are asked, and a silent one is the port's cause, named with its address
+        val silent = Outside.check(c, resolver("neither"))
+        assertNull(silent.unresolved)
+        assertEquals("fwd.example.net, UDP $udpPort не отвечает снаружи: откройте порт в файрволе хостера", silent.cause(c))
+        // a panel behind the user's own proxy is not asked about, so its name is not either
+        val local = connection("fwd.example.net", udpPort, "panel.example.net", tcpPort, "127.0.0.1")
+        assertNull(Outside.check(local, resolver("panel.example.net")).unresolved)
+    }
+
+    @Test
+    fun theCertificateRunAsksCertbotForThePanelsAddress() {
+        // run.sh's action_le run in sh up to its certbot call, the box's commands stubbed (python3 makes a venv whose
+        // certbot records what it is asked), with and without a wheelhouse named: the first form of this card asked for the
+        // wheelhouse's host, and no test that reads the run's text could see it (the zoo's cell-le did)
+        fun asked(panelHost: String, pip: String = "", acme: String = ""): String {
+            val dir = kotlin.io.path.createTempDirectory("csqtt-le-run").toFile()
+            try {
+                val state = File(dir, "state").apply { mkdirs() }
+                File(state, "env").writeText("CSQTT_WEB_USER=admin\n")
+                File(state, "docker").writeText("ExecStart=/opt/sanityprotocol/csqtt-server --web-port 52345\n")
+                File(dir, "plan").writeText("action=le\nid=0a1b2c\npanel_host=$panelHost\nacme_url=$acme\nacme_ca=\npip_find_links=$pip\n")
+                val record = File(dir, "certbot.args")
+                val certbot = "#!/bin/sh\ncase \"\$*\" in *--help*) echo '--ip-address' ;; *certonly*) echo \"\$*\" >${record.path}; exit 1 ;; esac\n"
+                val stubs = mapOf(
+                    "python3" to "case \"\$1 \$2\" in '-m venv') mkdir -p \"\$3/bin\"; printf '%s' \"\$CERTBOT\" >\"\$3/bin/certbot\"; printf '#!/bin/sh\\nexit 0\\n' >\"\$3/bin/pip\"; chmod 755 \"\$3/bin/certbot\" \"\$3/bin/pip\" ;; esac; exit 0",
+                    "ss" to "exit 0", "systemctl" to "echo inactive", "ufw" to "exit 1", "iptables" to "exit 1", "timeout" to "shift; exec \"\$@\"",
+                    "logger" to "exit 0", "unshare" to "exit 1", "openssl" to "exit 1",
+                )
+                val script = Bundle.bytes("lib/marker.sh").toString(Charsets.UTF_8) + """
+                    RUN_DIR=${dir.path} LE_DIR=${dir.path}/le LE_VENV=${dir.path}/venv LE_HOOK=${dir.path}/venv/le-hook.sh LE_CERTBOT=${LeRun.CERTBOT}
+                    export CERTBOT='$certbot' LE_DIR LE_VENV LE_HOST_INI=${dir.path}/no-cli.ini SQC_DIR=${dir.path}/sqc
+                    plan() { sed -n "s/^${'$'}1=//p" "${'$'}RUN_DIR/plan" | head -n 1; }
+                    run_phase() { :; }
+                    run_cmd() { "${'$'}@"; }
+                    run_result() { echo "result ${'$'}1: ${'$'}2"; exit 0; }
+                    inst_paths() { in_state=${state.path} in_unit=sanity-csqtt-${'$'}1.service; }
+                """.trimIndent() + "\n" +
+                    // (the hook's text is a here-document with functions of its own in it: taken whole, to its EOF)
+                    runSh.substring(runSh.indexOf("\nle_hook_text() {"), runSh.indexOf("\nEOF\n}\n", runSh.indexOf("\nle_hook_text() {")) + "\nEOF\n}\n".length) +
+                    listOf("le_venv", "le_keep", "le_kind", "le_signal", "action_le").joinToString("") { "$it() {" + body(it) + "\n}\n" } + "action_le\n"
+                val out = sh(script, stubs)
+                return (if (record.isFile) record.readText().trim() else "") + " | " + out.trim().lines().last()
+            } finally {
+                dir.deleteRecursively()
+            }
+        }
+        val name = asked("Panel.Example.NET")
+        assertTrue(name, " certonly --standalone " in name && " -d panel.example.net --cert-name dns-panel.example.net --keep-until-expiring" in name)
+        assertFalse(name, "--ip-address" in name || "--preferred-profile" in name)
+        val ip = asked("203.0.113.7")
+        assertTrue(ip, " --preferred-profile shortlived --ip-address 203.0.113.7 --cert-name ip-203-0-113-7 --keep-until-expiring" in ip)
+        assertFalse(ip, " -d " in ip)
+        // a wheelhouse named (the zoo's; never the app's plan): the address asked for is still the panel's
+        val zoo = asked("192.168.77.69", pip = "http://192.168.77.68:8069/wheels/", acme = "https://192.168.77.68:14069/dir")
+        assertTrue(zoo, " --ip-address 192.168.77.69 --cert-name ip-192-168-77-69 --keep-until-expiring --server https://192.168.77.68:14069/dir" in zoo)
+        val zooName = asked("panel.zoo.test", pip = "http://192.168.77.68:8069/wheels/", acme = "https://192.168.77.68:14069/dir")
+        assertTrue(zooName, " -d panel.zoo.test --cert-name dns-panel.zoo.test " in zooName)
+        // (the stub certbot gives none: the run ends ok with the panel on its own certificate, the cause said)
+        assertTrue(name, name.endsWith("| result ok: the panel keeps its own certificate: Let's Encrypt gave none:"))
+        // nothing certbot is asked for where there is nothing to certify: a private address with no directory named, an IPv6
+        // literal, a one-label name
+        for ((host, why) in listOf("192.168.77.69" to "192.168.77.69 is no public address (Let's Encrypt certifies public ones)",
+            "2001:db8::1" to "no public IPv4 address or domain name to certify", "localhost" to "no public IPv4 address or domain name to certify")) {
+            assertEquals(host, " | result ok: the panel keeps its own certificate: $why", asked(host))
+        }
+    }
+
+    @Test
+    fun aLineageNoInstanceFollowsGoesWithItsLastInstance() {
+        // the review's F5: a name beside an address on one box is a normal case now; a removed instance's lineage must not
+        // be renewed for nobody (and fail at every run once the name has moved away)
+        val dir = kotlin.io.path.createTempDirectory("csqtt-le-drop").toFile()
+        try {
+            fun lineage(name: String) = listOf("live/$name", "archive/$name").forEach { File(dir, "le/$it").mkdirs() }.also {
+                File(dir, "le/renewal").mkdirs(); File(dir, "le/renewal/$name.conf").writeText("x\n")
+            }
+            fun instance(id: String, name: String) = File(dir, "sqc/$id").apply { mkdirs(); File(this, "le").writeText("$name\n") }
+            lineage("dns-panel.example.net"); lineage("ip-203-0-113-7")
+            val byName = instance("aaaaaa", "dns-panel.example.net")
+            val byIp = instance("bbbbbb", "ip-203-0-113-7")
+            val alsoByIp = instance("cccccc", "ip-203-0-113-7")
+            fun drop(state: File) = sh("LE_DIR=${dir.path}/le LE_VENV=${dir.path}/venv LE_HOOK=${dir.path}/venv/le-hook.sh\nle_drop() {" +
+                body("le_drop").replace("/var/lib/sanityprotocol/csqtt/*/le", "${dir.path}/sqc/*/le") + "\n}\nle_drop ${state.path}\necho dropped\n",
+                mapOf("systemctl" to "echo systemctl \"\$@\""))
+            fun there(name: String) = File(dir, "le/live/$name").exists() || File(dir, "le/archive/$name").exists() || File(dir, "le/renewal/$name.conf").exists()
+            // the name's only instance goes: its lineage with it, the address's untouched, and the timer is not asked about
+            assertEquals("dropped\n", drop(byName))
+            assertFalse(File(byName, "le").exists() || there("dns-panel.example.net"))
+            assertTrue(there("ip-203-0-113-7"))
+            // one of two on the address goes: the other still follows the lineage
+            assertEquals("dropped\n", drop(byIp))
+            assertTrue(there("ip-203-0-113-7") && File(alsoByIp, "le").exists())
+            // the last one: everything of ours goes, the timer's units among it (their removal ends in a daemon-reload)
+            val last = drop(alsoByIp)
+            assertTrue(last, "systemctl daemon-reload" in last && last.endsWith("dropped\n"))
+            assertFalse(File(dir, "le").exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun theCertificateIsForThePanelsAddressAnIpOrAName() {
         val v = values(LeRun.plan("0a1b2c", "panel.example.net").planText())
         assertEquals(listOf("le", "0a1b2c", "panel.example.net", null), listOf(v["action"], v["id"], v["panel_host"], v["public_ip"]))
         // run.sh's own rule for what it certifies as what, run in sh: the engine's Addresses.isName and isIpv4, lowercase
         val kinds = "le_kind() {" + body("le_kind") + "\n}\nfor h in \"\$@\"; do printf '%s=%s\\n' \"\$h\" \"\$(le_kind \"\$h\")\"; done\n"
         val asked = listOf("203.0.113.7", "panel.example.net", "a.b", "1a.example", "xn--80ak6aa92e.com", "localhost", "a.123", "1-2.3",
+            "1.2.3", "1.2.3.4.5", "1234", "0.0.0.0",
             "a..b", ".a.b", "a.b.", "-a.b", "a-.b", "a.-b", "a.b-", "2001:db8::1", "a_b.example.net", "a b.example.net", "PANEL.example.net")
         val got = sh("set -- ${asked.joinToString(" ") { "'$it'" }} ''\n$kinds").trim().lines().associate { it.substringBefore('=') to it.substringAfter('=') }
         for (host in asked) {
@@ -359,11 +488,11 @@ class AddressesTest {
     }
 
     @Test
-    fun theCertificatesWillSaysHowLongItLives() {
+    fun theCertificatesWillNamesTheAddressAndHowItIsRenewed() {
         fun will(host: String) = LeRun.will(com.csqtt.deploy.inspect.Preflight.from((com.csqtt.deploy.wire.LineCodec.parse(
             "CSQTT_PRE|le|python=3.12|venv=1|certbot=${LeRun.CERTBOT}|timer=|lineages=\nCSQTT_PRE|port80|holder=|ss=1\nCSQTT_END|2\n")
             as com.csqtt.deploy.wire.Report.Complete).lines), host)
-        assertEquals(listOf("Получит сертификат Let's Encrypt на panel.example.net (на 90 дней): на время проверки откроет TCP 80",
+        assertEquals(listOf("Получит сертификат Let's Encrypt на panel.example.net: на время проверки откроет TCP 80",
             "Таймер sanity-csqtt-le.timer будет продлевать его заранее; сервер подхватит новый без перезапуска"), will("panel.example.net"))
         assertEquals(listOf("Получит сертификат Let's Encrypt на 203.0.113.7 (короткоживущий, около 6 дней): на время проверки откроет TCP 80",
             "Таймер sanity-csqtt-le.timer будет продлевать его дважды в день; сервер подхватит новый без перезапуска"), will("203.0.113.7"))

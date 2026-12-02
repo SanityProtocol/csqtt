@@ -57,6 +57,12 @@ data class SshTimeouts(
 )
 
 class SshSession private constructor(private val client: SSHClient) : Closeable {
+    /**
+     * The address this session's connection reached: what leads to the box from where the engine is, whatever name it was
+     * given. Behind NAT the box holds no such address itself (Addresses.panelProblem's `here`); null once closed.
+     */
+    val reachedAt: String? get() = client.socket?.inetAddress?.hostAddress?.substringBefore('%')
+
     val isConnected: Boolean get() = client.isConnected
 
     /**

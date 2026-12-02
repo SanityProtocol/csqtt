@@ -126,6 +126,10 @@ class CreateTest {
         val v = text.lines().filter { '=' in it }.associate { it.substringBefore('=') to it.substringAfter('=') }
         // it is a create on the stock ports, which the stock server holds until the switch
         assertEquals("create", v["action"])
+        // its two addresses (card p3-engine-addresses): the engine's own for both unless the panel's is given
+        assertEquals("203.0.113.7" to "203.0.113.7", v["public_ip"] to v["panel_host"])
+        assertTrue("\npanel_host=panel.example.net\n" in checkNotNull(MoveRun.plan(stock, c, inv, proposal, "203.0.113.7", Core(ByteArray(1), "2.6.0"),
+            Credentials.generate(), panelHost = "panel.example.net")).planText())
         assertEquals("46000" to "46002", v["udp"] to v["web"])
         assertEquals("46000,46002", v["own_ports"])
         assertEquals(Triple("main", "csqtt.service", "/etc/csqtt"), Triple(v["move_role"], v["move_unit"], v["move_store"]))

@@ -2294,12 +2294,28 @@ le_venv() {
 		{ rm -rf "$LE_VENV"; le_why="certbot $LE_CERTBOT has no --ip-address"; return 1; }
 }
 
-# le_drop <state dir>: the instance's lineage reference gone; with the last live one our timer, its units, the venv and the
-# ACME state go (as the drop-in's rule: nothing of ours stays behind for nobody). A kept store drops it too: «Восстановить»
-# gets its certificate again
+# le_drop <state dir>: the instance's lineage reference gone, and its lineage with it once no other instance follows that one;
+# with the last live one our timer, its units, the venv and the ACME state go (as the drop-in's rule: nothing of ours stays
+# behind for nobody). A kept store drops it too: «Восстановить» gets its certificate again
 le_drop() {
+	ld_n=$(cat "$1/le" 2>/dev/null)
 	rm -f "$1/le"
-	for ld_f in /var/lib/sanityprotocol/csqtt/*/le; do [ -f "$ld_f" ] && return 0; done
+	ld_live=0 ld_same=0
+	for ld_f in /var/lib/sanityprotocol/csqtt/*/le; do
+		[ -f "$ld_f" ] || continue
+		ld_live=1
+		[ "$(cat "$ld_f" 2>/dev/null)" != "$ld_n" ] || ld_same=1
+	done
+	if [ $ld_live = 1 ]; then
+		# another instance has a certificate, so the timer and the rest stay; this one's lineage goes when none of them follows
+		# it (two instances on two addresses: a name beside an address, CREATE-NEW-PLAN §1.3): the timer renews no certificate
+		# for nobody, and never fails at every run for a name that has moved away since
+		case $ld_same$ld_n in
+		*/*) ;;
+		0ip-* | 0dns-*) rm -rf "$LE_DIR/live/$ld_n" "$LE_DIR/archive/$ld_n" "$LE_DIR/renewal/$ld_n.conf" ;;
+		esac
+		return 0
+	fi
 	[ -e /etc/systemd/system/sanity-csqtt-le.timer ] || [ -e "$LE_VENV" ] || [ -e "$LE_DIR" ] || return 0
 	systemctl disable --now sanity-csqtt-le.timer >/dev/null 2>&1
 	systemctl stop sanity-csqtt-le.service >/dev/null 2>&1
@@ -2335,13 +2351,16 @@ le_keep() {
 	run_result ok "the panel keeps its own certificate: $1" "$2"
 }
 
-# le_kind <address, lowercase>: what it is certified as: `ip` an IPv4 address, `dns` a domain name (two labels or more, the
-# last no number: the engine's own rule, Addresses.isName); nothing, and a failure, for anything else
+# le_kind <address, lowercase>: what it is certified as: `ip` an IPv4 address (four numbers; one past 255 is certbot's to
+# refuse), `dns` a domain name (two labels or more, the last no number: the engine's own rule, Addresses.isName); nothing,
+# and a failure, for anything else
 le_kind() {
 	case $1 in
 	'' | *[!a-z0-9.-]* | *..* | .* | *. | -* | *.-* | *-.* | *-) return 1 ;;
 	*[!0-9.]*) case "$1 ${1##*.}" in *.*" "*[a-z]*) echo dns ;; *) return 1 ;; esac ;;
-	*) echo ip ;;
+	*.*.*.*.*) return 1 ;;
+	*.*.*.*) echo ip ;;
+	*) return 1 ;;
 	esac
 }
 

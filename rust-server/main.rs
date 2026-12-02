@@ -363,6 +363,10 @@ pub struct App {
     pub web_pass: String,
     pub web_secret_path: String,
     pub public_ip: Arc<RwLock<String>>,
+    /// `--public-ip` / CSQTT_PUBLIC_IP as the server was started with it (empty: none; `public_ip` then holds what was
+    /// detected). A configured address is what client links name, whatever address the panel was opened at
+    /// (web_panel::client_host).
+    pub configured_public_ip: String,
     pub secure_cookie: bool,
     pub sessions: DashMap<u64, Arc<Session>>,
     pub password_epochs: DashMap<String, Arc<protocol::PasswordEpochSlot>>,
@@ -1245,6 +1249,7 @@ async fn async_main() -> Result<()> {
         tokio::sync::watch::channel(db.auto_restart_interval_hours());
     let startup_main_password = db.main_password.clone();
     let initial_public_ip = args.public_ip.trim().to_string();
+    let configured_public_ip = initial_public_ip.clone();
     let public_ip_arc = Arc::new(RwLock::new(initial_public_ip));
     let app = Arc::new(App {
         db_persistence: DatabasePersistence::new(args.config_dir.clone())?,
@@ -1259,6 +1264,7 @@ async fn async_main() -> Result<()> {
         web_pass,
         web_secret_path: args.web_secret_path.trim().trim_matches('/').to_string(),
         public_ip: public_ip_arc.clone(),
+        configured_public_ip,
         secure_cookie: args.secure_cookie,
         sessions: DashMap::new(),
         password_epochs: DashMap::new(),

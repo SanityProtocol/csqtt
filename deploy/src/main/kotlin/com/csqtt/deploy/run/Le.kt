@@ -8,7 +8,7 @@ import java.util.Base64
 /**
  * «Сертификат» (P2 B14; P2-PLAN B14; M-119, M-135): the panel's certificate from Let's Encrypt for an instance of ours, for
  * the address its panel is opened at (CREATE-NEW-PLAN §1.3): an IP certificate on the short-lived profile, or, for a domain
- * name, one on the default profile (90 days); renewed by our timer, the server told to reload it (SIGUSR1: no client is cut). A
+ * name, one on Let's Encrypt's default profile (90 days in 2026); renewed by our timer, the server told to reload it (SIGUSR1: no client is cut). A
  * run of its own after a create, a move or a restore ended ok, so a cut in it never undoes a verified instance; where none can
  * be had the server keeps its own certificate and the run ends ok with the cause.
  */
@@ -45,7 +45,8 @@ object LeRun {
             // (ours there already stays, whatever its version: the pin is for a new install, which alone needs venv)
             if (le["certbot"].isEmpty() && le["venv"] != "1") "Установит python3-venv" else null,
             if (le["certbot"].isEmpty()) "Поставит certbot $CERTBOT с PyPI в /opt/sanityprotocol/certbot" else null,
-            if (Addresses.isName(panelHost)) "Получит сертификат Let's Encrypt на $panelHost (на 90 дней): на время проверки откроет TCP 80"
+            // (a name's lifetime is Let's Encrypt's default profile's, which it is shortening: no number here)
+            if (Addresses.isName(panelHost)) "Получит сертификат Let's Encrypt на $panelHost: на время проверки откроет TCP 80"
             else "Получит сертификат Let's Encrypt на $panelHost (короткоживущий, около 6 дней): на время проверки откроет TCP 80",
             if (Addresses.isName(panelHost)) "Таймер sanity-csqtt-le.timer будет продлевать его заранее; сервер подхватит новый без перезапуска"
             else "Таймер sanity-csqtt-le.timer будет продлевать его дважды в день; сервер подхватит новый без перезапуска",

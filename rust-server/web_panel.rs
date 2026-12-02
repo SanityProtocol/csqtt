@@ -1505,13 +1505,16 @@ fn parse_host_header(host: &str) -> Option<(String, Option<String>)> {
     Some((name, port))
 }
 
-async fn resolve_client_host(headers: &HeaderMap, state: &WebState) -> String {
-    let host_header = headers
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .and_then(parse_host_header)
-        .map(|(name, _)| name)
-        .unwrap_or_default();
+/// The host a client link names. An address the server was started with (`--public-ip`, CSQTT_PUBLIC_IP: the app's «Адрес
+/// подключения», which may be a forwarder in front of this server, or an address apart from the panel's) is the answer
+/// whatever address the panel was opened at: stock named the request's Host first, so a panel opened at its own address
+/// handed out links that went round the address set for clients. With none configured, as stock: the request's Host unless
+/// it is a local one, then the address detected at start, the listen address, the Host as it is.
+fn client_host(configured: &str, host_header: &str, detected: &str, listen_ip: &str) -> String {
+    let usable = |address: &str| !address.is_empty() && address != "0.0.0.0" && address != "127.0.0.1";
+    if usable(configured) {
+        return configured.to_string();
+    }
 
     let is_local_or_unspecified = host_header.is_empty()
         || host_header == "0.0.0.0"
@@ -1523,14 +1526,12 @@ async fn resolve_client_host(headers: &HeaderMap, state: &WebState) -> String {
         return host_header.to_string();
     }
 
-    let public_ip = state.app.public_ip.read().await.clone();
-    if !public_ip.is_empty() && public_ip != "0.0.0.0" && public_ip != "127.0.0.1" {
-        return public_ip;
+    if usable(detected) {
+        return detected.to_string();
     }
 
-    let listen_ip = state.app.listen.ip().to_string();
     if listen_ip != "0.0.0.0" && listen_ip != "127.0.0.1" {
-        return listen_ip;
+        return listen_ip.to_string();
     }
 
     if !host_header.is_empty() {
@@ -1538,6 +1539,22 @@ async fn resolve_client_host(headers: &HeaderMap, state: &WebState) -> String {
     }
 
     "0.0.0.0".to_string()
+}
+
+async fn resolve_client_host(headers: &HeaderMap, state: &WebState) -> String {
+    let host_header = headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .and_then(parse_host_header)
+        .map(|(name, _)| name)
+        .unwrap_or_default();
+    let detected = state.app.public_ip.read().await.clone();
+    client_host(
+        &state.app.configured_public_ip,
+        &host_header,
+        &detected,
+        &state.app.listen.ip().to_string(),
+    )
 }
 
 #[derive(Deserialize, Default)]
@@ -11542,6 +11559,26 @@ mod tests {
         make_entry_link, process_memory, process_memory_rollup, provider_dns, refuse_vk_token,
         validate_client_name, validate_proxy_profile_name, validate_workers,
     };
+
+    #[test]
+    fn a_client_link_names_the_configured_address_whatever_the_panel_was_opened_at() {
+        // «Адрес подключения» (card p3-engine-addresses, the review's F1): a forwarder in front of the server, or an address
+        // set apart from the panel's — the panel opened at its own address must not hand out links that go round it
+        assert_eq!(super::client_host("fwd.example.net", "panel.example.net", "", "0.0.0.0"), "fwd.example.net");
+        assert_eq!(super::client_host("203.0.113.7", "panel.example.net", "198.51.100.9", "0.0.0.0"), "203.0.113.7");
+        assert_eq!(super::client_host("fwd.example.net", "127.0.0.1", "", "0.0.0.0"), "fwd.example.net");
+        // none configured (a server started by hand, a stock env without the line): as stock — the request's Host unless it
+        // is a local one, then the address detected at start, the listen address, the Host as it is
+        assert_eq!(super::client_host("", "panel.example.net", "198.51.100.9", "0.0.0.0"), "panel.example.net");
+        assert_eq!(super::client_host("", "localhost", "198.51.100.9", "0.0.0.0"), "198.51.100.9");
+        assert_eq!(super::client_host("", "", "", "192.0.2.5"), "192.0.2.5");
+        assert_eq!(super::client_host("", "localhost", "", "0.0.0.0"), "localhost");
+        assert_eq!(super::client_host("", "", "", "0.0.0.0"), "0.0.0.0");
+        // an address that names nothing is no configured address
+        for nothing in ["0.0.0.0", "127.0.0.1"] {
+            assert_eq!(super::client_host(nothing, "panel.example.net", "", "0.0.0.0"), "panel.example.net");
+        }
+    }
 
     #[test]
     fn dns_provider_catalog_is_complete_and_has_exact_yandex_default() {

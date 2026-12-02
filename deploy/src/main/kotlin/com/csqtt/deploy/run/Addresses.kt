@@ -62,21 +62,34 @@ object Addresses {
         )
     }
 
+    /**
+     * What the box's resolver says a name leads to, or null when it says nothing of use: a loopback answer is the box's own
+     * hosts file naming itself (Debian and Ubuntu put `127.0.1.1 <its own name>` there), no fact about where the name
+     * leads from outside, so a name with nothing but such answers is not checked (the review's F3).
+     */
+    private fun leadsTo(address: String, facts: NameFacts): List<String>? {
+        val found = facts.names[address.lowercase()].orEmpty()
+        val real = found.filterNot { it.startsWith("127.") || it == "::1" }
+        return if (found.isNotEmpty() && real.isEmpty()) null else real
+    }
+
     /** «Адрес подключения»: a name must resolve; where it leads is the user's own business. */
     fun connectionProblem(address: String, facts: NameFacts): String? {
         if (!isName(address) || !facts.checked) return null
-        return if (facts.names[address.lowercase()].isNullOrEmpty()) "Домен не найден" else null
+        return if (leadsTo(address, facts)?.isEmpty() == true) "Домен не найден" else null
     }
 
     /**
      * «Адрес панели»: a name must lead to this box, by every address it has. [here]: what is known to lead to the box
-     * beside its own addresses ([NameFacts.own]): the public one the engine found, and the host it signed in to (a name
-     * among them leads here by itself: the engine came through it). An address typed as numbers is not asked about: the box
-     * cannot tell whether a public address in front of it is its own.
+     * beside its own addresses ([NameFacts.own]): the public one the engine found, the host it signed in to (a name among
+     * them leads here by itself: the engine came through it), and the address its SSH session reached
+     * (SshSession.reachedAt) — behind NAT the box holds no public address, and signed in to by a name the engine has no
+     * other (the review's F4). An address typed as numbers is not asked about: the box cannot tell whether a public address
+     * in front of it is its own.
      */
     fun panelProblem(address: String, facts: NameFacts, here: Set<String>): String? {
         if (!isName(address) || !facts.checked || here.any { it.equals(address, ignoreCase = true) }) return null
-        val found = facts.names[address.lowercase()].orEmpty()
+        val found = leadsTo(address, facts) ?: return null
         if (found.isEmpty()) return "Домен не найден"
         val ours = facts.own + here
         val (v6, v4) = found.partition { ':' in it }

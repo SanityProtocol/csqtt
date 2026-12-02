@@ -36,12 +36,16 @@ sealed interface PanelAnswer {
     data class NoAnswer(val reason: String) : PanelAnswer
 }
 
-/** What the outside check found; [panel] is null when the panel is local only (behind the user's own proxy). */
-data class OutsideCheck(val udp: Boolean, val panel: PanelAnswer?) {
+/**
+ * What the outside check found; [panel] is null when the panel is local only (behind the user's own proxy). [unresolved]: an
+ * address of the two that is a name nothing resolves from here; it was then asked nowhere, and no port is to blame.
+ */
+data class OutsideCheck(val udp: Boolean, val panel: PanelAnswer?, val unresolved: String? = null) {
     val ok: Boolean get() = udp && (panel == null || (panel is PanelAnswer.Status && panel.ok))
 
     /** Why the instance is not reachable from outside, in the user's words; null when it is. */
     fun cause(connection: Connection): String? = when {
+        unresolved != null -> "Домен $unresolved не найден"
         // (through the addresses as they are set, each named: one typed by the user may lead elsewhere, CREATE-NEW-PLAN §1.3)
         !udp -> "${connection.host}, UDP ${connection.udpPort} не отвечает снаружи: откройте порт в файрволе хостера"
         panel is PanelAnswer.WrongCertificate -> "панель отвечает с другим сертификатом"
@@ -53,11 +57,26 @@ data class OutsideCheck(val udp: Boolean, val panel: PanelAnswer?) {
 }
 
 object Outside {
-    fun check(connection: Connection): OutsideCheck = OutsideCheck(
-        udp = udp(connection.host, connection.udpPort),
-        panel = if (connection.panelLocalOnly) null
-        else panel(connection.panelHost, connection.webPort, connection.panelPath, connection.certSha256),
-    )
+    fun check(connection: Connection, all: (String) -> Array<InetAddress> = InetAddress::getAllByName): OutsideCheck {
+        // a name that does not resolve from here is said as that, never as a closed port (the review's F6)
+        val unresolved = listOfNotNull(connection.host, connection.panelHost.takeUnless { connection.panelLocalOnly }).firstOrNull { host ->
+            try {
+                addressOf(host, all)
+                false
+            } catch (_: java.net.UnknownHostException) {
+                true
+            }
+        }
+        return OutsideCheck(
+            udp = (unresolved != connection.host) && udp(connection.host, connection.udpPort, all = all),
+            panel = when {
+                connection.panelLocalOnly -> null
+                unresolved == connection.panelHost -> PanelAnswer.NoAnswer("$unresolved does not resolve")
+                else -> panel(connection.panelHost, connection.webPort, connection.panelPath, connection.certSha256, all = all)
+            },
+            unresolved = unresolved,
+        )
+    }
 
     /**
      * The address a host is tried at: of a name's, an IPv4 one first. The server and its panel listen on IPv4 (`--listen
@@ -72,7 +91,7 @@ object Outside {
      * HelloVerifyRequest) is an answer. Sent three times, 2 s apart, each from a socket of its own; an ICMP port-unreachable
      * ends it at once.
      */
-    fun udp(host: String, port: Int, tries: Int = 3, waitMs: Int = 2_000): Boolean {
+    fun udp(host: String, port: Int, tries: Int = 3, waitMs: Int = 2_000, all: (String) -> Array<InetAddress> = InetAddress::getAllByName): Boolean {
         val hello = clientHello(ByteArray(32).also { SecureRandom().nextBytes(it) })
         val buffer = ByteArray(4_096)
         repeat(tries) {
@@ -80,7 +99,7 @@ object Outside {
             // handshake for 10 s, so a retry from the same port would go unanswered after a lost answer
             DatagramSocket().use { socket ->
                 try {
-                    socket.connect(InetSocketAddress(addressOf(host), port))
+                    socket.connect(InetSocketAddress(addressOf(host, all), port))
                     socket.soTimeout = waitMs
                     socket.send(DatagramPacket(hello, hello.size))
                     val deadline = System.nanoTime() + waitMs * 1_000_000L
@@ -139,7 +158,8 @@ object Outside {
      * why there was none. No credential is sent; with no pin (the box's certificate was not readable) any certificate does,
      * since all this asks is whether the panel answers from outside.
      */
-    fun panel(host: String, port: Int, path: String, pinSha256: String?, timeoutMs: Int = 8_000): PanelAnswer {
+    fun panel(host: String, port: Int, path: String, pinSha256: String?, timeoutMs: Int = 8_000,
+        all: (String) -> Array<InetAddress> = InetAddress::getAllByName): PanelAnswer {
         var pinMismatch = false
         val trust = object : X509TrustManager {
             override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) =
@@ -158,7 +178,7 @@ object Outside {
         return try {
             val context = SSLContext.getInstance("TLS").apply { init(null, arrayOf(trust), SecureRandom()) }
             (context.socketFactory.createSocket() as SSLSocket).use { socket ->
-                socket.connect(InetSocketAddress(addressOf(host), port), timeoutMs)
+                socket.connect(InetSocketAddress(addressOf(host, all), port), timeoutMs)
                 socket.soTimeout = timeoutMs
                 socket.startHandshake()
                 val hostHeader = if (':' in host) "[$host]:$port" else "$host:$port"
