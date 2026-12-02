@@ -445,10 +445,10 @@ internal fun DeployTab(
                     } else if (syncedPassword != null) {
                         TunnelManager.addDeployInfoLog("Пароль подключения синхронизирован с паролем сервера")
                     }
-                    if (written && deployVps != null) {
+                    if (written) {
                         // D6 (a1): the new server's default hashes = the owner's pool, beside the deploy, not in its way
                         DeployManager.scope.launch {
-                            VkPoolHandOver.atDeployEnd(context.applicationContext, settingsStore, deployProfile, deployVps)
+                            VkPoolHandOver.atDeployEnd(context.applicationContext, settingsStore, deployProfile)
                                 ?.let { (ok, line) ->
                                     if (ok) TunnelManager.addDeploySuccessLog(line) else TunnelManager.addDeployErrorLog(line)
                                 }

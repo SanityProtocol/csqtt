@@ -17,8 +17,9 @@ import org.json.JSONObject
  * takes only declared keys of the matching type, so an edited or newer file can only skip a value, never mistype one.
  *
  * Secrets: a keystore ciphertext is never written (another phone cannot read it). The connection password is part of the
- * profile (every link carries it) and always goes in, decrypted. The servers' secrets (SSH password, key, passphrase,
- * certificate, the panel's and the tunnel's server passwords) go in decrypted only with [encode]'s `serverSecrets`. The
+ * profile (every link carries it) and always goes in, decrypted. The servers' secrets (a VPS record's SSH password,
+ * key, passphrase and certificate; a profile's panel password and its server's main password, which were the record's
+ * until the store's step 15) go in decrypted only with [encode]'s `serverSecrets`. The
  * phone's VK accounts and which of them is selected never do: an account credential that a sign-in renews (#6's rule),
  * kept outside the profiles (SettingsStore.notBackedUpGlobalKeys) — a restore leaves this phone's as they are.
  */
@@ -163,6 +164,10 @@ internal object StoreBackup {
             }
             putTyped(prefs, key, kind, settings.get(name))
         }
+        // a backup written before the store's step 15 holds a server's data in its VPS record: it goes to the profiles
+        // that link the record, as the step put it. A later file's profiles hold their own, and are left with it: a
+        // profile's panel address is not its record's SSH address again
+        if (root.optInt("store_schema", 0) < 15) SettingsStore.serverDataToProfiles(prefs)
         // a backup taken before the store's step 9 holds what such a store held, and the numbered steps do not run again
         // on a restore, so the step's rules run here: one subscription kept twice is one (harmless on any file), and
         // a profile runs the count of streams it ran — the one it holds as «Экстра потоки» left it, and 10 where it

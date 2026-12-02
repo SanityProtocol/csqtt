@@ -62,15 +62,15 @@ internal fun MutablePreferences.putSecretValue(
     remove(legacyKey)
 }
 
-/** D6 (a1): the server panel an owner's pool is handed to, and the VPS record that keeps the pool (B5e3b). */
+/** D6 (a1): the server panel an owner's pool is handed to, and the profile that keeps the pool (B5e3b; the store's step 15). */
 internal data class PoolPanel(
-    val vps: Int,
+    val profile: Int,
     val host: String,
     val webPort: Int,
     val secretPath: String,
     val webPassword: String,
 ) {
-    override fun toString(): String = "PoolPanel(vps=$vps, host=$host, webPort=$webPort)"
+    override fun toString(): String = "PoolPanel(profile=$profile, host=$host, webPort=$webPort)"
 }
 
 internal data class DeploySettingsSnapshot(
@@ -112,8 +112,8 @@ internal data class DeploySettingsSnapshot(
 }
 
 /**
- * The owner's pool of calls as «Пул звонков VK» shows it (D6; P3 B3): the server's record it belongs to, the calls'
- * hashes, the ones its panel last took, and how the last hand-over went.
+ * The owner's pool of calls as «Пул звонков VK» shows it (D6; P3 B3): the calls' hashes, the ones its server's panel
+ * last took, and how the last hand-over went.
  */
 internal data class VkPoolState(val pool: List<String>, val sent: List<String>, val handOver: HandOverResult?)
 
@@ -453,6 +453,26 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         // B5h2: the last hand-over's result (HandOverResult JSON), shown on «Подключение»
         private val DEPLOY_VK_POOL_HANDOVER = profileString("deploy_vk_pool_handover", VPS)
 
+        // The server's own data, on the profile that connects to that server (card p3-server-data, the store's step
+        // 15): its panel's address, sign-in and secret path, the certificate the panel was trusted with, the server's
+        // main password, and the owner's pool of calls with what the panel last took of it and how that went. Until
+        // step 15 they were the VPS record's — the DEPLOY_ keys of the same names above, which stay declared for the
+        // step and for a backup written before it — so a VPS forgotten took its server's pool and sign-in with it,
+        // and two servers on one VPS would have shared one panel sign-in. A VPS record is how the phone signs in to
+        // a box by SSH, and the form's drafts
+        private val SERVER_PANEL_HOST = profileString("server_panel_host")
+        private val SERVER_MAIN_PASSWORD = profileString("server_main_password")
+        private val SERVER_MAIN_PASSWORD_ENCRYPTED = profileString("server_main_password_encrypted")
+        private val SERVER_WEB_LOGIN = profileString("server_web_login")
+        private val SERVER_WEB_PASSWORD = profileString("server_web_password")
+        private val SERVER_WEB_PASSWORD_ENCRYPTED = profileString("server_web_password_encrypted")
+        private val SERVER_SECRET_PATH_ENABLED = profileBoolean("server_secret_path_enabled")
+        private val SERVER_SECRET_PATH_UUID = profileString("server_secret_path_uuid")
+        private val SERVER_VK_POOL = profileString("server_vk_pool")
+        private val SERVER_VK_POOL_SENT = profileString("server_vk_pool_sent")
+        private val SERVER_PANEL_CERT = profileString("server_panel_cert")
+        private val SERVER_VK_POOL_HANDOVER = profileString("server_vk_pool_handover")
+
 
         private val VK_AUTH_MODE = profileString("vk_auth_mode")
         private val OBFS_MODE = profileString("obfs_mode")
@@ -652,7 +672,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         private val uiCacheStarted = java.util.concurrent.atomic.AtomicBoolean(false)
 
         private val STORE_SCHEMA_VERSION = intPreferencesKey("store_schema_version")
-        internal const val STORE_SCHEMA = 14
+        internal const val STORE_SCHEMA = 15
 
         /** Runs before the process's first read or write of the store, so nothing sees half-migrated data. */
         private object StoreMigrations : DataMigration<Preferences> {
@@ -797,7 +817,58 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                     step { settleVkAccess(prefs, profile, asItRan = false) }
                 }
             }
+            if (from < 15) {
+                // 2.6.0, P3: a server's own data is the profile's that connects to it, not the VPS record's (the
+                // operator, 2026-12-01, of «Удалить VPS из приложения»: the phone forgets how to sign in to the box
+                // by SSH, and the profiles and their pool go on working) — [serverDataToProfiles]
+                step { serverDataToProfiles(prefs) }
+            }
             prefs[STORE_SCHEMA_VERSION] = STORE_SCHEMA
+        }
+
+        /** The server's data as a VPS record held it until step 15, each key with the profile's key it became. */
+        private val serverDataMoved: List<Pair<Preferences.Key<*>, Preferences.Key<*>>> by lazy {
+            listOf(
+                DEPLOY_MAIN_PASSWORD to SERVER_MAIN_PASSWORD, DEPLOY_MAIN_PASSWORD_ENCRYPTED to SERVER_MAIN_PASSWORD_ENCRYPTED,
+                DEPLOY_WEB_LOGIN to SERVER_WEB_LOGIN, DEPLOY_WEB_PASSWORD to SERVER_WEB_PASSWORD,
+                DEPLOY_WEB_PASSWORD_ENCRYPTED to SERVER_WEB_PASSWORD_ENCRYPTED,
+                DEPLOY_SECRET_PATH_ENABLED to SERVER_SECRET_PATH_ENABLED, DEPLOY_SECRET_PATH_UUID to SERVER_SECRET_PATH_UUID,
+                DEPLOY_VK_POOL to SERVER_VK_POOL, DEPLOY_VK_POOL_SENT to SERVER_VK_POOL_SENT,
+                DEPLOY_PANEL_CERT to SERVER_PANEL_CERT, DEPLOY_VK_POOL_HANDOVER to SERVER_VK_POOL_HANDOVER,
+            )
+        }
+
+        /**
+         * Step 15: what each VPS record holds of its server goes to every profile that links the record — the values
+         * as they are stored, a keystore ciphertext too (the key it was encrypted with is the phone's, not the
+         * record's) — with the record's address as the profile's panel address, and leaves the record. Two profiles
+         * of one record each get a copy, and from here each keeps its own (rare: 2.5.3 had one slot a server). A
+         * record no profile links has no profile to hold its server's data: there it is dropped — the record's SSH
+         * access stays. A backup written before the step gets the same on its way in (StoreBackup.restore).
+         */
+        @Suppress("UNCHECKED_CAST")
+        internal fun serverDataToProfiles(prefs: MutablePreferences) {
+            for (vps in profileIndices) {
+                val holders = profileIndices.filter { linkedVps(prefs, it) == vps }
+                val host = prefs[getProfileKey(DEPLOY_IP, vps)]
+                for (profile in holders) if (!host.isNullOrBlank()) putPanelHost(prefs, profile, host)
+                for ((was, now) in serverDataMoved) {
+                    val key = getProfileKey(was as Preferences.Key<Any>, vps)
+                    val value = prefs[key] ?: continue
+                    for (profile in holders) prefs[getProfileKey(now as Preferences.Key<Any>, profile)] = value
+                    prefs.remove(key)
+                }
+            }
+        }
+
+        /**
+         * Where [profile]'s server's panel answers: the address the app opens the panel at and hands the pool to. A
+         * blank one is none. Classic's form has one field for it and for the SSH address of the VPS, and writes
+         * both (saveDeploy); a settings file's `deploy_ip` likewise.
+         */
+        internal fun putPanelHost(prefs: MutablePreferences, profile: Int, host: String) {
+            val key = getProfileKey(SERVER_PANEL_HOST, profile)
+            if (host.isBlank()) prefs.remove(key) else prefs[key] = host.trim()
         }
 
         /** A profile's own VK token as the store kept it until step 13: encrypted, from before encryption, and the id it named. */
@@ -1093,7 +1164,8 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
 
         private val profileIndices = CsqttConstants.Profiles.MIN_INDEX..CsqttConstants.Profiles.MAX_INDEX
 
-        // opening the deploy tab writes the secret-path pair, so the pair alone is not a VPS record
+        // until the store's step 15 opening the deploy tab wrote the secret-path pair into the slot, so the pair alone
+        // is not a VPS record (what step 2 goes by on a 2.5.3 store; since step 15 the pair is the profile's)
         private val vpsPresenceIgnored = setOf("deploy_secret_path_enabled", "deploy_secret_path_uuid")
 
         /**
@@ -1131,7 +1203,8 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
 
         /**
          * The VPS record a deploy-form write of [profile] goes to: its own, or on the first write a free one (the profile's
-         * own index when free), cleared, linked and given a fresh secret path. Null only when all 32 are taken.
+         * own index when free), cleared and linked — and the profile, which is to hold a server now, is given a secret
+         * path for its panel when it has none. Null only when all 32 are taken.
          */
         internal fun vpsForWrite(prefs: MutablePreferences, profile: Int): Int? {
             linkedVps(prefs, profile)?.let { return it }
@@ -1139,7 +1212,8 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             val index = (sequenceOf(profile) + profileIndices.asSequence())
                 .firstOrNull { it !in linked && !vpsRecordExists(prefs, it) } ?: return null
             clearProfileKeys(prefs, index, VPS)
-            prefs[getProfileKey(DEPLOY_SECRET_PATH_UUID, index)] = UUID.randomUUID().toString()
+            val path = getProfileKey(SERVER_SECRET_PATH_UUID, profile)
+            if (prefs[path].isNullOrBlank()) prefs[path] = UUID.randomUUID().toString()
             prefs[getProfileKey(VPS_REF, profile)] = index
             return index
         }
@@ -1545,29 +1619,33 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         }
 
         /**
-         * D6 (a1): the VPS record whose pool an owner run of [profile] uses: an owner profile whose linked record has the
-         * server's IP, web password and secret path, the fields «Панель управления» opens it with. Null for every other
-         * run, which keeps per-connect calls ended at stop (B5e3b).
+         * D6 (a1): the panel an owner run of [profile] keeps a pool for: an owner profile that holds its server's panel
+         * address, web password and secret path, the fields «Панель управления» opens it with — its own (the store's
+         * step 15), so it has them with or without a VPS record. Null for every other run, which keeps per-connect
+         * calls ended at stop (B5e3b).
          */
         internal fun poolPanelOf(prefs: Preferences, profile: Int, webPassword: (Int) -> String): PoolPanel? {
             if (prefs[getProfileKey(CSQTT_LINK_MODE, profile)] == true) return null
-            val vps = linkedVps(prefs, profile) ?: return null
-            val host = prefs[getProfileKey(DEPLOY_IP, vps)].orEmpty().trim()
-            val path = prefs[getProfileKey(DEPLOY_SECRET_PATH_UUID, vps)].orEmpty().trim().trim('/')
+            val host = prefs[getProfileKey(SERVER_PANEL_HOST, profile)].orEmpty().trim()
+            val path = prefs[getProfileKey(SERVER_SECRET_PATH_UUID, profile)].orEmpty().trim().trim('/')
             if (host.isEmpty() || path.isEmpty()) return null
-            val password = webPassword(vps).takeIf { it.isNotEmpty() } ?: return null
+            val password = webPassword(profile).takeIf { it.isNotEmpty() } ?: return null
             val port = prefs[getProfileKey(SERVER_WEB_PORT, profile)] ?: CsqttConstants.Network.DEFAULT_SERVER_WEB_PORT
-            return PoolPanel(vps, host, port, path, password)
+            return PoolPanel(profile, host, port, path, password)
         }
 
-        internal fun vkPoolOf(prefs: Preferences, vps: Int): List<String> =
-            prefs[getProfileKey(DEPLOY_VK_POOL, vps)].orEmpty().split(",").map(String::trim).filter(String::isNotEmpty)
+        /** Whether [profile] holds a server whose pool and hand-over can be written: a deleted profile is not revived. */
+        private fun holdsServer(prefs: Preferences, profile: Int): Boolean =
+            profile in profileIndices && !prefs[getProfileKey(SERVER_PANEL_HOST, profile)].isNullOrBlank()
 
-        /** The pool of [vps], written only while the record still has its server (a deleted record is not revived). */
-        internal fun writeVkPool(prefs: MutablePreferences, vps: Int, pool: List<String>): Boolean {
-            if (vps !in profileIndices || prefs[getProfileKey(DEPLOY_IP, vps)].isNullOrBlank()) return false
-            if (pool.isEmpty()) prefs.remove(getProfileKey(DEPLOY_VK_POOL, vps))
-            else prefs[getProfileKey(DEPLOY_VK_POOL, vps)] = pool.joinToString(",")
+        internal fun vkPoolOf(prefs: Preferences, profile: Int): List<String> =
+            prefs[getProfileKey(SERVER_VK_POOL, profile)].orEmpty().split(",").map(String::trim).filter(String::isNotEmpty)
+
+        /** The pool of [profile]'s server, written only while the profile still holds that server ([holdsServer]). */
+        internal fun writeVkPool(prefs: MutablePreferences, profile: Int, pool: List<String>): Boolean {
+            if (!holdsServer(prefs, profile)) return false
+            if (pool.isEmpty()) prefs.remove(getProfileKey(SERVER_VK_POOL, profile))
+            else prefs[getProfileKey(SERVER_VK_POOL, profile)] = pool.joinToString(",")
             return true
         }
 
@@ -1585,32 +1663,32 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             )
         }.getOrNull()
 
-        /** What [vps]'s panel last accepted, and the leaf it was trusted with. */
-        internal fun handOverStateOf(prefs: Preferences, vps: Int): Pair<List<String>, SubscriptionCertRecord?> =
-            prefs[getProfileKey(DEPLOY_VK_POOL_SENT, vps)].orEmpty().split(",").filter(String::isNotBlank) to
-                decodePanelCert(prefs[getProfileKey(DEPLOY_PANEL_CERT, vps)])
+        /** What the panel of [profile]'s server last accepted, and the leaf it was trusted with. */
+        internal fun handOverStateOf(prefs: Preferences, profile: Int): Pair<List<String>, SubscriptionCertRecord?> =
+            prefs[getProfileKey(SERVER_VK_POOL_SENT, profile)].orEmpty().split(",").filter(String::isNotBlank) to
+                decodePanelCert(prefs[getProfileKey(SERVER_PANEL_CERT, profile)])
 
         /** A hand-over the panel accepted; a CA or first-use leaf becomes the one it is trusted with from now on. */
-        internal fun writeHandOver(prefs: MutablePreferences, vps: Int, sent: List<String>, cert: SubscriptionCertRecord?) {
-            if (vps !in profileIndices || prefs[getProfileKey(DEPLOY_IP, vps)].isNullOrBlank()) return
-            prefs[getProfileKey(DEPLOY_VK_POOL_SENT, vps)] = sent.joinToString(",")
-            if (cert != null) prefs[getProfileKey(DEPLOY_PANEL_CERT, vps)] = encodePanelCert(cert)
+        internal fun writeHandOver(prefs: MutablePreferences, profile: Int, sent: List<String>, cert: SubscriptionCertRecord?) {
+            if (!holdsServer(prefs, profile)) return
+            prefs[getProfileKey(SERVER_VK_POOL_SENT, profile)] = sent.joinToString(",")
+            if (cert != null) prefs[getProfileKey(SERVER_PANEL_CERT, profile)] = encodePanelCert(cert)
         }
 
         /** A deploy's end: a fresh install has no default hashes and may have a new self-signed leaf. */
-        internal fun clearHandOver(prefs: MutablePreferences, vps: Int) {
-            prefs.remove(getProfileKey(DEPLOY_VK_POOL_SENT, vps))
-            prefs.remove(getProfileKey(DEPLOY_PANEL_CERT, vps))
-            prefs.remove(getProfileKey(DEPLOY_VK_POOL_HANDOVER, vps))
+        internal fun clearHandOver(prefs: MutablePreferences, profile: Int) {
+            prefs.remove(getProfileKey(SERVER_VK_POOL_SENT, profile))
+            prefs.remove(getProfileKey(SERVER_PANEL_CERT, profile))
+            prefs.remove(getProfileKey(SERVER_VK_POOL_HANDOVER, profile))
         }
 
         /**
-         * B5h2: the hand-over's [result] for [vps], kept while the record has its server. True when it is a failure other
-         * than the one already stored: rule 10 announces only a new one.
+         * B5h2: the hand-over's [result] for [profile]'s server, kept while the profile holds that server. True when it
+         * is a failure other than the one already stored: rule 10 announces only a new one.
          */
-        internal fun writeHandOverResult(prefs: MutablePreferences, vps: Int, result: HandOverResult): Boolean {
-            if (vps !in profileIndices || prefs[getProfileKey(DEPLOY_IP, vps)].isNullOrBlank()) return false
-            val key = getProfileKey(DEPLOY_VK_POOL_HANDOVER, vps)
+        internal fun writeHandOverResult(prefs: MutablePreferences, profile: Int, result: HandOverResult): Boolean {
+            if (!holdsServer(prefs, profile)) return false
+            val key = getProfileKey(SERVER_VK_POOL_HANDOVER, profile)
             val previous = HandOverResult.decode(prefs[key])
             prefs[key] = result.encode()
             return !result.ok && (previous == null || previous.ok || failureKey(previous.text) != failureKey(result.text))
@@ -1633,8 +1711,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             if (prefs[getProfileKey(CSQTT_LINK_MODE, profile)] == true) return null
             val mode = prefs[getProfileKey(VK_HASH_MODE, profile)]
             if (mode != "auto" && mode != CsqttConstants.VkAutoHash.MODE_AUTO_API) return null
-            val vps = linkedVps(prefs, profile) ?: return null
-            return HandOverResult.decode(prefs[getProfileKey(DEPLOY_VK_POOL_HANDOVER, vps)])
+            return HandOverResult.decode(prefs[getProfileKey(SERVER_VK_POOL_HANDOVER, profile)])
         }
 
         /**
@@ -2145,7 +2222,11 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         prefs[getProfileKey(SNI, profile)] ?: ""
     }
 
-    /** The deploy tab's form: the active profile's VPS record (B5b2), its ports, and the defaults when it has none. */
+    /**
+     * The deploy tab's form: the active profile's VPS record (B5b2) — the SSH access and the form's drafts — with the
+     * profile's own ports and server data (the panel's sign-in and secret path, the main password: the store's step
+     * 15), and the defaults where it has none.
+     */
     internal val deploySettingsSnapshot: Flow<DeploySettingsSnapshot> = dataStore.data.map { prefs ->
         val profile = selectedProfile(prefs)
         val vps = linkedVps(prefs, profile)
@@ -2159,9 +2240,9 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             serverName = record(DEPLOY_SERVER_NAME) ?: "",
             sshLogin = record(DEPLOY_LOGIN) ?: "",
             sshPassword = secret(DEPLOY_PASSWORD_ENCRYPTED, DEPLOY_PASSWORD),
-            webLogin = record(DEPLOY_WEB_LOGIN) ?: "",
-            webPassword = secret(DEPLOY_WEB_PASSWORD_ENCRYPTED, DEPLOY_WEB_PASSWORD),
-            mainPassword = secret(DEPLOY_MAIN_PASSWORD_ENCRYPTED, DEPLOY_MAIN_PASSWORD),
+            webLogin = prefs[getProfileKey(SERVER_WEB_LOGIN, profile)] ?: "",
+            webPassword = readSecret(prefs, SERVER_WEB_PASSWORD_ENCRYPTED, SERVER_WEB_PASSWORD, profile),
+            mainPassword = readSecret(prefs, SERVER_MAIN_PASSWORD_ENCRYPTED, SERVER_MAIN_PASSWORD, profile),
             sshPort = record(DEPLOY_SSH_PORT)
                 ?.ifBlank { CsqttConstants.Network.DEFAULT_SSH_PORT.toString() }
                 ?: CsqttConstants.Network.DEFAULT_SSH_PORT.toString(),
@@ -2175,7 +2256,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             sshKeysMode = record(SSH_KEYS_MODE) ?: false,
             dockerInstall = record(DOCKER_INSTALL) ?: false,
             secretPathEnabled = true,
-            secretPathUuid = record(DEPLOY_SECRET_PATH_UUID) ?: "",
+            secretPathUuid = prefs[getProfileKey(SERVER_SECRET_PATH_UUID, profile)] ?: "",
             serverConfigured = record(DEPLOY_SERVER_CONFIGURED) ?: false,
             lastInspectionAtMs = record(DEPLOY_LAST_INSPECTION_AT) ?: 0L,
             lastInspectionOk = record(DEPLOY_LAST_INSPECTION_OK) ?: false,
@@ -2795,48 +2876,48 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         prefs[getProfileKey(RECEIVED_HASHES, selectedProfile(prefs))].orEmpty().split(",").filter(String::isNotBlank)
     }
 
-    /** D6: the pool record of [profile] (the active one by default), when its owner run uses one (B5e3b). */
+    /** D6: the pool's panel of [profile] (the active one by default), when its owner run uses one (B5e3b). */
     internal suspend fun activePoolPanel(profile: Int? = null): PoolPanel? = withContext(Dispatchers.IO) {
         val prefs = dataStore.data.first()
-        poolPanelOf(prefs, profile ?: selectedProfile(prefs)) { vps ->
-            readSecret(prefs, DEPLOY_WEB_PASSWORD_ENCRYPTED, DEPLOY_WEB_PASSWORD, vps)
+        poolPanelOf(prefs, profile ?: selectedProfile(prefs)) { holder ->
+            readSecret(prefs, SERVER_WEB_PASSWORD_ENCRYPTED, SERVER_WEB_PASSWORD, holder)
         }
     }
 
-    internal suspend fun vkPool(vps: Int): List<String> = vkPoolOf(dataStore.data.first(), vps)
+    internal suspend fun vkPool(profile: Int): List<String> = vkPoolOf(dataStore.data.first(), profile)
 
     /** The selected profile's pool, for its sheet; null when its run uses none (poolPanelOf). */
     internal val vkPoolState: Flow<VkPoolState?> = dataStore.data.map { prefs ->
-        val panel = poolPanelOf(prefs, selectedProfile(prefs)) { vps ->
-            readSecret(prefs, DEPLOY_WEB_PASSWORD_ENCRYPTED, DEPLOY_WEB_PASSWORD, vps)
+        val panel = poolPanelOf(prefs, selectedProfile(prefs)) { holder ->
+            readSecret(prefs, SERVER_WEB_PASSWORD_ENCRYPTED, SERVER_WEB_PASSWORD, holder)
         } ?: return@map null
         VkPoolState(
-            pool = vkPoolOf(prefs, panel.vps), sent = handOverStateOf(prefs, panel.vps).first,
-            handOver = HandOverResult.decode(prefs[getProfileKey(DEPLOY_VK_POOL_HANDOVER, panel.vps)]),
+            pool = vkPoolOf(prefs, panel.profile), sent = handOverStateOf(prefs, panel.profile).first,
+            handOver = HandOverResult.decode(prefs[getProfileKey(SERVER_VK_POOL_HANDOVER, panel.profile)]),
         )
     }.onIo()
 
     /** The selected profile's own server has a pool that holds calls: «Через API» connects through it (SourceCalls.pool). */
     internal val poolHoldsCalls: Flow<Boolean> = vkPoolState.map { it?.pool?.isNotEmpty() == true }.distinctUntilChanged()
 
-    internal suspend fun saveVkPool(vps: Int, pool: List<String>) {
-        dataStore.edit { prefs -> writeVkPool(prefs, vps, pool) }
+    internal suspend fun saveVkPool(profile: Int, pool: List<String>) {
+        dataStore.edit { prefs -> writeVkPool(prefs, profile, pool) }
     }
 
-    internal suspend fun handOverState(vps: Int) = handOverStateOf(dataStore.data.first(), vps)
+    internal suspend fun handOverState(profile: Int) = handOverStateOf(dataStore.data.first(), profile)
 
-    internal suspend fun recordHandOver(vps: Int, sent: List<String>, cert: SubscriptionCertRecord?) {
-        dataStore.edit { prefs -> writeHandOver(prefs, vps, sent, cert) }
+    internal suspend fun recordHandOver(profile: Int, sent: List<String>, cert: SubscriptionCertRecord?) {
+        dataStore.edit { prefs -> writeHandOver(prefs, profile, sent, cert) }
     }
 
-    internal suspend fun clearHandOver(vps: Int) {
-        dataStore.edit { prefs -> clearHandOver(prefs, vps) }
+    internal suspend fun clearHandOver(profile: Int) {
+        dataStore.edit { prefs -> clearHandOver(prefs, profile) }
     }
 
-    /** B5h2: the hand-over's [result] for [vps]; true for a new failure (rule 10 announces only that). */
-    internal suspend fun recordHandOverResult(vps: Int, result: HandOverResult): Boolean {
+    /** B5h2: the hand-over's [result] for [profile]'s server; true for a new failure (rule 10 announces only that). */
+    internal suspend fun recordHandOverResult(profile: Int, result: HandOverResult): Boolean {
         var newFailure = false
-        dataStore.edit { prefs -> newFailure = writeHandOverResult(prefs, vps, result) }
+        dataStore.edit { prefs -> newFailure = writeHandOverResult(prefs, profile, result) }
         return newFailure
     }
 
@@ -3369,15 +3450,20 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         this[getProfileKey(DOCKER_INSTALL, vps)] = enabled
     }
 
-    suspend fun regenerateDeploySecretPathUuid() = editVps { vps ->
-        this[getProfileKey(DEPLOY_SECRET_PATH_UUID, vps)] = UUID.randomUUID().toString()
+    /** The form's «перегенерировать»: the active profile's panel gets a new secret path (its record made first, as ever). */
+    suspend fun regenerateDeploySecretPathUuid() = editVps {
+        this[getProfileKey(SERVER_SECRET_PATH_UUID, this[ACTIVE_PROFILE] ?: 0)] = UUID.randomUUID().toString()
     }
 
-    /** A record without a panel secret path gets one; opening the tab of a profile without a record writes nothing. */
+    /**
+     * A profile that links a record and has no panel secret path gets one; opening the tab of a profile without a
+     * record writes nothing.
+     */
     suspend fun ensureDeploySecretPathUuid() {
         dataStore.edit { prefs ->
-            val vps = linkedVps(prefs, prefs[ACTIVE_PROFILE] ?: 0) ?: return@edit
-            val key = getProfileKey(DEPLOY_SECRET_PATH_UUID, vps)
+            val profile = prefs[ACTIVE_PROFILE] ?: 0
+            if (linkedVps(prefs, profile) == null) return@edit
+            val key = getProfileKey(SERVER_SECRET_PATH_UUID, profile)
             if (prefs[key].isNullOrBlank()) prefs[key] = UUID.randomUUID().toString()
         }
     }
@@ -3398,9 +3484,14 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         this[getProfileKey(DEPLOY_SSH_PORT, vps)] = sshPortStr
     }
 
+    /**
+     * The form's «IP сервера»: where the phone signs in to the VPS by SSH, and — the form has one field for both —
+     * where the active profile's panel answers ([putPanelHost]).
+     */
     suspend fun saveDeploy(ip: String) = editVps { vps ->
         val previous = this[getProfileKey(DEPLOY_IP, vps)]
         this[getProfileKey(DEPLOY_IP, vps)] = ip
+        putPanelHost(this, this[ACTIVE_PROFILE] ?: 0, ip)
         if (previous != ip) {
             this[getProfileKey(DEPLOY_SERVER_CONFIGURED, vps)] = false
             for (key in listOf(DEPLOY_LAST_INSPECTION_AT, DEPLOY_LAST_INSPECTION_OK, DEPLOY_LAST_INSPECTION_ARCH,
@@ -3469,13 +3560,15 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         return reset
     }
 
+    /** The form's secrets: the SSH sign-in into the active profile's VPS record, the server's own into the profile. */
     suspend fun saveDeploySecrets(mainPass: String, sshLogin: String, sshPass: String, webLogin: String, webPass: String) =
         editVps { vps ->
-            putSecret(DEPLOY_MAIN_PASSWORD_ENCRYPTED, DEPLOY_MAIN_PASSWORD, mainPass, vps)
+            val profile = this[ACTIVE_PROFILE] ?: 0
+            putSecret(SERVER_MAIN_PASSWORD_ENCRYPTED, SERVER_MAIN_PASSWORD, mainPass, profile)
             this[getProfileKey(DEPLOY_LOGIN, vps)] = sshLogin
             putSecret(DEPLOY_PASSWORD_ENCRYPTED, DEPLOY_PASSWORD, sshPass, vps)
-            this[getProfileKey(DEPLOY_WEB_LOGIN, vps)] = webLogin
-            putSecret(DEPLOY_WEB_PASSWORD_ENCRYPTED, DEPLOY_WEB_PASSWORD, webPass, vps)
+            this[getProfileKey(SERVER_WEB_LOGIN, profile)] = webLogin
+            putSecret(SERVER_WEB_PASSWORD_ENCRYPTED, SERVER_WEB_PASSWORD, webPass, profile)
         }
 
     /**
@@ -3818,8 +3911,9 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         dataStore.edit { prefs ->
             for (profile in CsqttConstants.Profiles.MIN_INDEX..CsqttConstants.Profiles.MAX_INDEX) {
                 prefs.migrateSecret(getProfileKey(DEPLOY_PASSWORD_ENCRYPTED, profile), getProfileKey(DEPLOY_PASSWORD, profile))
-                prefs.migrateSecret(getProfileKey(DEPLOY_MAIN_PASSWORD_ENCRYPTED, profile), getProfileKey(DEPLOY_MAIN_PASSWORD, profile))
-                prefs.migrateSecret(getProfileKey(DEPLOY_WEB_PASSWORD_ENCRYPTED, profile), getProfileKey(DEPLOY_WEB_PASSWORD, profile))
+                // the server's own two are the profile's since the store's step 15, which moved a plain one as it was
+                prefs.migrateSecret(getProfileKey(SERVER_MAIN_PASSWORD_ENCRYPTED, profile), getProfileKey(SERVER_MAIN_PASSWORD, profile))
+                prefs.migrateSecret(getProfileKey(SERVER_WEB_PASSWORD_ENCRYPTED, profile), getProfileKey(SERVER_WEB_PASSWORD, profile))
             }
         }
     }
@@ -4016,8 +4110,8 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             deploy.put("workers_per_hash", prefs[getProfileKey(WORKERS_PER_HASH, p)] ?: CsqttConstants.Tunnel.DEFAULT_WORKERS)
             deploy.put("csqtt_link", prefs[getProfileKey(CSQTT_LINK, p)] ?: "")
             deploy.put("csqtt_link_mode", prefs[getProfileKey(CSQTT_LINK_MODE, p)] ?: false)
-            deploy.put("secret_path_enabled", record(DEPLOY_SECRET_PATH_ENABLED) ?: false)
-            deploy.put("secret_path_uuid", record(DEPLOY_SECRET_PATH_UUID) ?: "")
+            deploy.put("secret_path_enabled", prefs[getProfileKey(SERVER_SECRET_PATH_ENABLED, p)] ?: false)
+            deploy.put("secret_path_uuid", prefs[getProfileKey(SERVER_SECRET_PATH_UUID, p)] ?: "")
             root.put("deploy", deploy)
         }
 
@@ -4120,13 +4214,17 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 if (includeDeploy && root.has("deploy")) {
                     val deploy = root.getJSONObject("deploy")
                     if (v != null) {
-                        if (deploy.has("deploy_ip")) mutable[getProfileKey(DEPLOY_IP, v)] = deploy.getString("deploy_ip")
+                        // the file's one address is the VPS's and the panel's, as the form's one field is (saveDeploy)
+                        if (deploy.has("deploy_ip")) {
+                            mutable[getProfileKey(DEPLOY_IP, v)] = deploy.getString("deploy_ip")
+                            putPanelHost(mutable, p, deploy.getString("deploy_ip"))
+                        }
                         if (deploy.has("deploy_login")) mutable[getProfileKey(DEPLOY_LOGIN, v)] = deploy.getString("deploy_login")
                         if (deploy.has("deploy_ssh_port")) mutable[getProfileKey(DEPLOY_SSH_PORT, v)] = deploy.getString("deploy_ssh_port")
                         if (deploy.has("docker_install")) mutable[getProfileKey(DOCKER_INSTALL, v)] = deploy.getBoolean("docker_install")
                         if (deploy.has("ssh_keys_mode")) mutable[getProfileKey(SSH_KEYS_MODE, v)] = deploy.getBoolean("ssh_keys_mode")
-                        if (deploy.has("secret_path_enabled")) mutable[getProfileKey(DEPLOY_SECRET_PATH_ENABLED, v)] = deploy.getBoolean("secret_path_enabled")
-                        if (deploy.has("secret_path_uuid")) mutable[getProfileKey(DEPLOY_SECRET_PATH_UUID, v)] = deploy.getString("secret_path_uuid")
+                        if (deploy.has("secret_path_enabled")) mutable[getProfileKey(SERVER_SECRET_PATH_ENABLED, p)] = deploy.getBoolean("secret_path_enabled")
+                        if (deploy.has("secret_path_uuid")) mutable[getProfileKey(SERVER_SECRET_PATH_UUID, p)] = deploy.getString("secret_path_uuid")
                     }
                     if (deploy.has("server_web_port")) mutable[getProfileKey(SERVER_WEB_PORT, p)] = deploy.getInt("server_web_port")
                     if (deploy.has("vk_hashes")) mutable[getProfileKey(VK_HASHES, p)] = deploy.getString("vk_hashes")

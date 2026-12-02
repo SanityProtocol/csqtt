@@ -627,7 +627,7 @@ class TunnelService : Service() {
                 val panel = if (tokenFromLink) null else store.activePoolPanel()
                 if (panel != null) {
                     val minted = VkHashPool.fillLock.withLock {
-                        val pool = store.vkPool(panel.vps)
+                        val pool = store.vkPool(panel.profile)
                         RunKeeps.mint(token, own, VkHashPool.Fill::refusal, { store.vkAccessToken.first() }) { account, left ->
                             goesOn(left)
                             // the pool with its dead call, or — after a refusal — what the first account left and what
@@ -636,7 +636,7 @@ class TunnelService : Service() {
                             VkAutoCallsManager.fillPool(
                                 applicationContext, account, ask.pool, ask.dead, workersPerHash, tokenStore = store, extra = ask.extra,
                             )
-                        }.also { if (it.made.hashes != pool) store.saveVkPool(panel.vps, it.made.hashes) }
+                        }.also { if (it.made.hashes != pool) store.saveVkPool(panel.profile, it.made.hashes) }
                     }
                     val fill = minted.made
                     // a pool with live hashes serves on without a token (B5e3b); an empty one needs an account to refill

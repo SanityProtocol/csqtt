@@ -13,6 +13,11 @@ import org.junit.Test
 
 /** B5b1: the version-1 steps on stores as 2.5.3 left them; every key a step does not name stays as it was. */
 class StoreMigrationsTest {
+    private companion object {
+        val POOL_A = "a".repeat(20)
+        val POOL_B = "b".repeat(20)
+    }
+
     private fun migrate(json: String): Pair<Map<String, Any>, Map<String, Any>> {
         val prefs = load(json)
         val before = asMap(prefs)
@@ -25,11 +30,14 @@ class StoreMigrationsTest {
         val (before, after) = migrate(Store253Snapshots.owner)
         assertEquals(
             // vps_ref: step 2 (B5b2) links its deploy data as record 0; the battery saver's two: step 8 (P3 B0s);
-            // «Экстра потоки»: step 9 (P3 B3)
+            // «Экстра потоки»: step 9 (P3 B3); the server's main password and its address as the panel's, on the
+            // profile: step 15 (card p3-server-data)
             setOf("ui_design", "workers_per_hash", "vk_hash_mode", "store_schema_version", "vps_ref",
-                "battery_saver_mode", "battery_saver_percent", "extra_workers"),
+                "battery_saver_mode", "battery_saver_percent", "extra_workers",
+                "deploy_main_password_encrypted", "server_main_password_encrypted", "server_panel_host"),
             changedKeys(before, after),
         )
+        assertEquals("c2" to "203.0.113.5", after["server_main_password_encrypted"] to after["server_panel_host"])
         assertNull(after["ui_design"])
         assertEquals(10, after["workers_per_hash"])
         assertEquals(CsqttConstants.VkAutoHash.MODE_AUTO_API, after["vk_hash_mode"])
@@ -287,6 +295,114 @@ class StoreMigrationsTest {
         assertEquals(listOf("wv", "manual", "manual"), listOf("captcha_mode_1", "captcha_solve_method_1", "captcha_wbv_solve_method_1").map { after[it] })
         assertEquals("rjs" to "auto", after["captcha_mode_2"] to after["captcha_solve_method_2"])
         for (profile in listOf(1, 2, 31)) assertEquals("profile $profile", VkAccess.Hashes, VkAccess.of(way(profile).first as String?, way(profile).second as String?))
+    }
+
+    /** A store at step 14: the VPS records hold their servers' data, as every build until card p3-server-data kept it. */
+    private fun recordsWithServers() = load(
+        """{"strings": {
+            "peer_1": "203.0.113.1", "deploy_ip_1": " 203.0.113.1 ", "deploy_login_1": "root",
+            "deploy_password_encrypted_1": "ssh1", "deploy_server_name_1": "Main",
+            "deploy_main_password_encrypted_1": "main1", "deploy_web_login_1": "admin",
+            "deploy_web_password_encrypted_1": "web1", "deploy_secret_path_uuid_1": "path-1",
+            "deploy_vk_pool_1": "$POOL_A,$POOL_B", "deploy_vk_pool_sent_1": "$POOL_A",
+            "deploy_panel_cert_1": "{\"sha256\":\"ab\",\"notAfter\":5,\"kind\":\"self\",\"names\":\"\"}",
+            "deploy_vk_pool_handover_1": "{\"ok\":true,\"text\":\"sent\",\"at\":7}",
+            "vk_hash_mode_1": "auto_api", "vk_auth_mode_1": "vkcalls",
+            "peer_4": "203.0.113.7", "csqtt_link_5": "${Store253Snapshots.participantLink}",
+            "deploy_ip_7": "203.0.113.7", "deploy_web_password_7": "plain", "deploy_secret_path_uuid_7": "path-7",
+            "deploy_ip_9": "203.0.113.9", "deploy_web_login_9": "nobody", "deploy_secret_path_uuid_9": "path-9",
+            "deploy_vk_pool_9": "$POOL_A",
+            "deploy_secret_path_uuid_11": "path-11",
+            "peer_12": "203.0.113.12", "deploy_login_13": "root", "deploy_main_password_encrypted_13": "main13"},
+            "ints": {"store_schema_version": 14, "vps_ref_1": 1, "vps_ref_4": 7, "vps_ref_5": 7, "vps_ref_12": 13,
+                     "server_web_port_1": 46102},
+            "booleans": {"default_role_decided": true, "deploy_secret_path_enabled_1": true, "manual_ports_enabled_1": true,
+                         "csqtt_link_mode_5": true}}""",
+    )
+
+    @Test
+    fun `step 15 gives a profile its server's data from the VPS record it links, and the record keeps its SSH access`() {
+        // card p3-server-data (the operator, 2026-12-01, of «Удалить VPS из приложения»: the phone forgets how to sign
+        // in to the box by SSH, and the profiles and their pool go on working)
+        val prefs = recordsWithServers()
+        val before = asMap(prefs)
+        SettingsStore.migrateStore(prefs)
+        val after = asMap(prefs)
+        // profile 1 holds what record 1 held of its server, each value as it was stored — a ciphertext too
+        val moved = listOf(
+            "main_password_encrypted", "web_login", "web_password_encrypted", "secret_path_uuid", "secret_path_enabled",
+            "vk_pool", "vk_pool_sent", "panel_cert", "vk_pool_handover",
+        )
+        for (name in moved) {
+            assertEquals(name, before["deploy_${name}_1"], after["server_${name}_1"])
+            assertNull(name, after["deploy_${name}_1"])
+        }
+        // …and the record's address as its panel's, trimmed as every reader of it trimmed it
+        assertEquals("203.0.113.1", after["server_panel_host_1"])
+        // the record is the SSH access and the form's drafts: all there
+        for (name in listOf("deploy_ip_1", "deploy_login_1", "deploy_password_encrypted_1", "deploy_server_name_1", "manual_ports_enabled_1", "vps_ref_1")) {
+            assertEquals(name, before[name], after[name])
+        }
+        // what the app reads of the server is what it read before the step
+        assertEquals(PoolPanel(1, "203.0.113.1", 46102, "path-1", "web-pass"), SettingsStore.poolPanelOf(prefs, 1) { "web-pass" })
+        assertEquals(listOf(POOL_A, POOL_B), SettingsStore.vkPoolOf(prefs, 1))
+        assertEquals(listOf(POOL_A), SettingsStore.handOverStateOf(prefs, 1).first)
+        assertEquals("ab", SettingsStore.handOverStateOf(prefs, 1).second?.sha256)
+        assertEquals(HandOverResult(true, "sent", 7L), SettingsStore.handOverNoticeOf(prefs, 1))
+
+        // two profiles of one record each hold a copy — a link's profile too, which has no panel of its own to show
+        for (profile in listOf(4, 5)) {
+            assertEquals("203.0.113.7", after["server_panel_host_$profile"])
+            assertEquals("a secret from before the keystore moves as it is", "plain", after["server_web_password_$profile"])
+            assertEquals("path-7", after["server_secret_path_uuid_$profile"])
+        }
+        assertNull(after["deploy_web_password_7"])
+        assertEquals("203.0.113.7", after["deploy_ip_7"])
+        assertEquals(PoolPanel(4, "203.0.113.7", 46002, "path-7", "w"), SettingsStore.poolPanelOf(prefs, 4) { "w" })
+        assertNull(SettingsStore.poolPanelOf(prefs, 5) { "w" })
+
+        // a record no profile links has no profile to hold its server: the data is dropped, the SSH access stays
+        assertEquals("203.0.113.9", after["deploy_ip_9"])
+        for (name in listOf("deploy_web_login_9", "deploy_secret_path_uuid_9", "deploy_vk_pool_9", "deploy_secret_path_uuid_11")) assertNull(name, after[name])
+        assertTrue(after.keys.none { it.startsWith("server_") && (it.endsWith("_9") || it.endsWith("_11")) })
+        // a record with no address gives its profile no panel address, and its server's password all the same
+        assertNull(after["server_panel_host_12"])
+        assertEquals("main13", after["server_main_password_encrypted_12"])
+        assertNull(after["deploy_main_password_encrypted_13"])
+
+        assertEquals(
+            (moved.map { "deploy_${it}_1" } + moved.map { "server_${it}_1" } + listOf("server_panel_host_1") +
+                listOf(4, 5).flatMap { listOf("server_panel_host_$it", "server_web_password_$it", "server_secret_path_uuid_$it") } +
+                listOf("deploy_web_password_7", "deploy_secret_path_uuid_7", "deploy_web_login_9", "deploy_secret_path_uuid_9",
+                    "deploy_vk_pool_9", "deploy_secret_path_uuid_11", "deploy_main_password_encrypted_13",
+                    "server_main_password_encrypted_12", "store_schema_version")).toSet(),
+            changedKeys(before, after),
+        )
+        // the step runs once
+        SettingsStore.migrateStore(prefs)
+        assertEquals(after, asMap(prefs))
+    }
+
+    @Test
+    fun `after step 15 a VPS forgotten leaves the profile its server, and a profile deleted takes its server's data along`() {
+        val prefs = recordsWithServers().also(SettingsStore::migrateStore)
+        SettingsStore.deleteVpsKeys(prefs, 1)
+        assertNull(prefs[stringPreferencesKey("deploy_ip_1")])
+        assertNull(SettingsStore.linkedVps(prefs, 1))
+        assertEquals(PoolPanel(1, "203.0.113.1", 46102, "path-1", "web-pass"), SettingsStore.poolPanelOf(prefs, 1) { "web-pass" })
+        assertEquals(listOf(POOL_A, POOL_B), SettingsStore.vkPoolOf(prefs, 1))
+        assertEquals("main1", prefs[stringPreferencesKey("server_main_password_encrypted_1")])
+        // «Удалить профиль» and «Вернуть»: the server's data goes with the profile and comes back with it
+        val names = listOf(
+            "panel_host", "main_password_encrypted", "web_login", "web_password_encrypted", "secret_path_uuid",
+            "secret_path_enabled", "vk_pool", "vk_pool_sent", "panel_cert", "vk_pool_handover",
+        ).map { "server_${it}_1" }
+        val held = asMap(prefs).filterKeys { it in names }
+        assertEquals(names.toSet(), held.keys)
+        val removed = SettingsStore.removing(prefs, setOf(1)) { SettingsStore.deleteProfileWithLoneVps(it, 1) }
+        assertTrue(asMap(prefs).keys.none { it in names })
+        assertTrue(SettingsStore.restoreRemovedKeys(prefs, removed))
+        assertEquals(held, asMap(prefs).filterKeys { it in names })
     }
 
     @Test

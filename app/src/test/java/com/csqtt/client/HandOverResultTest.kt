@@ -17,18 +17,18 @@ class HandOverResultTest {
     private val ok = HandOverResult(true, "Хеши звонков переданы серверу (6)", 1_000L)
     private val refused = HandOverResult(false, "Сервер не принял хеши: пароль панели не подошёл", 2_000L)
 
-    /** Profile 2, own server on VPS record 2, in «Через API». */
+    /** Profile 2, own server (its panel at the same address; VPS record 2), in «Через API». */
     private fun owner() = load(
-        """{"strings": {"peer_2": "203.0.113.2", "deploy_ip_2": "203.0.113.2",
+        """{"strings": {"peer_2": "203.0.113.2", "deploy_ip_2": "203.0.113.2", "server_panel_host_2": "203.0.113.2",
             "vk_hash_mode_2": "${CsqttConstants.VkAutoHash.MODE_AUTO_API}"},
             "ints": {"vps_ref_2": 2}}""",
     )
 
     @Test
-    fun keptOnlyWhileTheRecordHasItsServer() {
-        val prefs = load("""{"strings": {"peer_2": "203.0.113.2"}, "ints": {"vps_ref_2": 2}}""")
+    fun keptOnlyWhileTheProfileHoldsItsServer() {
+        val prefs = load("""{"strings": {"peer_2": "203.0.113.2", "deploy_ip_2": "203.0.113.2"}, "ints": {"vps_ref_2": 2}}""")
         assertFalse(SettingsStore.writeHandOverResult(prefs, 2, refused))
-        assertNull(prefs[stringPreferencesKey("deploy_vk_pool_handover_2")])
+        assertNull(prefs[stringPreferencesKey("server_vk_pool_handover_2")])
     }
 
     @Test

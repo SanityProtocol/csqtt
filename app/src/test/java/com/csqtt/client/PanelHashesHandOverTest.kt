@@ -82,8 +82,8 @@ class PanelHashesHandOverTest {
             PanelApi.settingsUrl(PoolPanel(0, "2001:db8::1", 46002, "p", "x")))
     }
 
-    @Test fun theStateIsKeptPerRecordAndADeployClearsIt() {
-        val prefs = load("""{"strings": {"deploy_ip_2": "203.0.113.2"}}""")
+    @Test fun theStateIsKeptPerProfileAndADeployClearsIt() {
+        val prefs = load("""{"strings": {"server_panel_host_2": "203.0.113.2"}}""")
         val cert = SubscriptionCertRecord("cd".repeat(32), 1_900_000_000_000L, CertKind.CA, setOf("203.0.113.2"))
         SettingsStore.writeHandOver(prefs, 2, pool.take(2), cert)
         assertEquals(pool.take(2) to cert, SettingsStore.handOverStateOf(prefs, 2))
@@ -92,9 +92,9 @@ class PanelHashesHandOverTest {
         assertEquals(pool.take(3) to cert, SettingsStore.handOverStateOf(prefs, 2))
         SettingsStore.clearHandOver(prefs, 2)
         assertEquals(emptyList<String>() to null, SettingsStore.handOverStateOf(prefs, 2))
-        // a record without its server is not revived
+        // a profile that holds no server is not given one
         SettingsStore.writeHandOver(prefs, 3, pool.take(1), cert)
-        assertNull(prefs[stringPreferencesKey("deploy_vk_pool_sent_3")])
+        assertNull(prefs[stringPreferencesKey("server_vk_pool_sent_3")])
         assertNull("a broken record is no record", SettingsStore.decodePanelCert("{"))
     }
 }

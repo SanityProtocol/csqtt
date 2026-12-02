@@ -167,37 +167,55 @@ class HashPoolMintTest {
         assertEquals(0, VkHashPool.owed(listOf(hash('A'), " ", hash('A')), listOf(hash('A'))))
     }
 
-    // An owner on profile 2 whose record 2 has the server's IP, web password and secret path (the panel button's fields).
+    // An owner on profile 2 that holds its server's panel address, web password and secret path (the panel button's
+    // fields) — its own since the store's step 15 — and links VPS record 2, the SSH access to the same box.
     private fun ownerWithPanel(extra: String = "") = load(
-        """{"strings": {"peer_2": "203.0.113.2", "deploy_ip_2": "203.0.113.2", "deploy_web_password_encrypted_2": "e",
-                        "deploy_secret_path_uuid_2": "/0f0e-uuid/" $extra},
+        """{"strings": {"peer_2": "203.0.113.2", "deploy_ip_2": "203.0.113.2", "server_panel_host_2": "203.0.113.2",
+                        "server_web_password_encrypted_2": "e", "server_secret_path_uuid_2": "/0f0e-uuid/" $extra},
             "ints": {"server_web_port_2": 46102, "vps_ref_2": 2, "active_profile": 2}}""",
     )
 
     private val webPassword = { _: Int -> "web-pass" }
 
-    @Test fun theOwnersRecordWithItsPanelFieldsGetsAPool() {
+    @Test fun theOwnersProfileWithItsPanelFieldsGetsAPool() {
         val panel = SettingsStore.poolPanelOf(ownerWithPanel(), 2, webPassword)
         assertEquals(PoolPanel(2, "203.0.113.2", 46102, "0f0e-uuid", "web-pass"), panel)
         assertFalse("the password is never printed", "web-pass" in panel.toString())
+        // the password asked for is the profile's own
+        assertEquals("of 2", SettingsStore.poolPanelOf(ownerWithPanel(), 2) { "of $it" }?.webPassword)
     }
 
-    @Test fun noPoolForALinkProfileOrARecordWithoutItsPanel() {
+    @Test fun noPoolForALinkProfileOrAProfileWithoutItsPanel() {
         val link = ownerWithPanel().apply { this[androidx.datastore.preferences.core.booleanPreferencesKey("csqtt_link_mode_2")] = true }
         assertNull(SettingsStore.poolPanelOf(link, 2, webPassword))
         assertNull(SettingsStore.poolPanelOf(ownerWithPanel(), 2) { "" })
-        assertNull(SettingsStore.poolPanelOf(ownerWithPanel().apply { remove(stringPreferencesKey("deploy_secret_path_uuid_2")) }, 2, webPassword))
-        assertNull("no linked record", SettingsStore.poolPanelOf(ownerWithPanel(), 3, webPassword))
+        assertNull(SettingsStore.poolPanelOf(ownerWithPanel().apply { remove(stringPreferencesKey("server_secret_path_uuid_2")) }, 2, webPassword))
+        assertNull(SettingsStore.poolPanelOf(ownerWithPanel().apply { remove(stringPreferencesKey("server_panel_host_2")) }, 2, webPassword))
+        assertNull("a profile that holds no server", SettingsStore.poolPanelOf(ownerWithPanel(), 3, webPassword))
+        // the VPS record's address is the SSH access, and no panel's: a profile is not given a panel by its record
+        val recordOnly = ownerWithPanel().apply { remove(stringPreferencesKey("server_panel_host_2")) }
+        assertEquals("203.0.113.2", recordOnly[stringPreferencesKey("deploy_ip_2")])
+        assertNull(SettingsStore.poolPanelOf(recordOnly, 2, webPassword))
     }
 
-    @Test fun thePoolIsKeptPerRecordAndNeverRevivesADeletedOne() {
+    @Test fun thePoolIsTheProfilesOutlivesItsVpsRecordAndNeverRevivesADeletedProfile() {
         val prefs = ownerWithPanel()
         assertTrue(SettingsStore.writeVkPool(prefs, 2, listOf(hash('A'), hash('B'))))
-        assertEquals("${hash('A')},${hash('B')}", prefs[stringPreferencesKey("deploy_vk_pool_2")])
+        assertEquals("${hash('A')},${hash('B')}", prefs[stringPreferencesKey("server_vk_pool_2")])
         assertEquals(listOf(hash('A'), hash('B')), SettingsStore.vkPoolOf(prefs, 2))
         assertTrue(SettingsStore.writeVkPool(prefs, 2, emptyList()))
-        assertNull(prefs[stringPreferencesKey("deploy_vk_pool_2")])
+        assertNull(prefs[stringPreferencesKey("server_vk_pool_2")])
+        // card p3-server-data: the VPS forgotten — the phone no longer signs in to the box by SSH — the profile still
+        // holds its server: the panel, the pool, the hand-over
+        assertTrue(SettingsStore.writeVkPool(prefs, 2, listOf(hash('A'))))
         SettingsStore.deleteVpsKeys(prefs, 2)
+        assertNull(SettingsStore.linkedVps(prefs, 2))
+        assertEquals(PoolPanel(2, "203.0.113.2", 46102, "0f0e-uuid", "web-pass"), SettingsStore.poolPanelOf(prefs, 2, webPassword))
+        assertEquals(listOf(hash('A')), SettingsStore.vkPoolOf(prefs, 2))
+        assertTrue(SettingsStore.writeVkPool(prefs, 2, listOf(hash('A'), hash('C'))))
+        // the profile deleted: its pool goes with it, and a fill that ends after the deletion does not bring it back
+        SettingsStore.deleteProfileKeys(prefs, 2)
+        assertNull(SettingsStore.poolPanelOf(prefs, 2, webPassword))
         assertFalse(SettingsStore.writeVkPool(prefs, 2, listOf(hash('A'))))
         assertTrue(SettingsStore.vkPoolOf(prefs, 2).isEmpty())
     }

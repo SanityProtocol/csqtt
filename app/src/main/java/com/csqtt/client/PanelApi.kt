@@ -108,14 +108,14 @@ internal object VkPoolHandOver {
         force: Boolean = false,
         lastTry: Boolean = true,
     ): Pair<Boolean, String>? = lock.withLock {
-        val pool = store.vkPool(panel.vps).take(PanelApi.MAX_DEFAULT_HASHES)
+        val pool = store.vkPool(panel.profile).take(PanelApi.MAX_DEFAULT_HASHES)
         if (pool.isEmpty()) return@withLock null
-        val (sent, cert) = store.handOverState(panel.vps)
+        val (sent, cert) = store.handOverState(panel.profile)
         if (!force && pool == sent) return@withLock null
         val result = withContext(Dispatchers.IO) { PanelApi.setDefaultHashes(panel, pool, cert) }
         val (ok, line) = when (val outcome = result.outcome) {
             PanelApi.Outcome.Ok -> {
-                store.recordHandOver(panel.vps, pool, result.observed)
+                store.recordHandOver(panel.profile, pool, result.observed)
                 true to "[OK] Хеши звонков переданы серверу (${pool.size}) ✓"
             }
             is PanelApi.Outcome.Refused -> false to when (outcome.code) {
@@ -129,7 +129,7 @@ internal object VkPoolHandOver {
             is PanelApi.Outcome.Failed ->
                 false to "[ERR] Хеши не переданы: панель не ответила (адрес, порт или секретный путь) · ${outcome.reason}"
         }
-        if (ok || lastTry) recordResult(store, panel.vps, ok, line)
+        if (ok || lastTry) recordResult(store, panel.profile, ok, line)
         ok to line
     }
 
@@ -138,11 +138,11 @@ internal object VkPoolHandOver {
      * start); a new failure is announced while the app is not in front, and a success withdraws it. Masked: the panel's
      * answer and a network error can carry anything.
      */
-    private suspend fun recordResult(store: SettingsStore, vps: Int, ok: Boolean, line: String) {
+    private suspend fun recordResult(store: SettingsStore, profile: Int, ok: Boolean, line: String) {
         val text = handOverNoticeText(line)
         val id = CsqttConstants.Notifications.HANDOVER_NOTIFICATION_ID
-        val tag = "handover:$vps"
-        if (store.recordHandOverResult(vps, HandOverResult(ok, text, System.currentTimeMillis()))) {
+        val tag = "handover:$profile"
+        if (store.recordHandOverResult(profile, HandOverResult(ok, text, System.currentTimeMillis()))) {
             BackgroundNotice.post(store.appContext, id, "Хеши звонков не переданы серверу", text, tag)
         } else if (ok) {
             BackgroundNotice.cancel(store.appContext, id, tag)
@@ -164,12 +164,12 @@ internal object VkPoolHandOver {
             val workers = WorkerCountPolicy.normalize(store.workersPerHash.first())
             val token = store.vkAccessToken.first()
             val (made, refusal) = VkHashPool.fillLock.withLock {
-                val pool = store.vkPool(panel.vps)
+                val pool = store.vkPool(panel.profile)
                 val live = pool.filterNot { it in dead }
                 // the pool never shrinks: each dead call is made again; a new one only while the server would take it
                 val more = (pool.size - live.size) + if (oneMore && pool.size < PanelApi.MAX_DEFAULT_HASHES) 1 else 0
                 val fill = VkAutoCallsManager.fillPool(context, token, live, null, workers, tokenStore = store, extra = more)
-                if (fill.hashes != pool) store.saveVkPool(panel.vps, fill.hashes)
+                if (fill.hashes != pool) store.saveVkPool(panel.profile, fill.hashes)
                 fill.hashes.count { it !in pool } to fill.refusal
             }
             return PoolRefresh(made, refusal, handOver(store, panel, force = true))
@@ -179,22 +179,23 @@ internal object VkPoolHandOver {
     }
 
     /**
-     * A deploy's end on [vps] from [profile]: the fresh server has no default hashes and may have a new self-signed leaf,
-     * so the record of both is cleared (the SSH session just pinned the host). An owner in «Через API» then gets a pool,
-     * minted if missing, and it is sent; the panel may still be starting, so up to three tries, 5 s apart.
+     * A deploy's end from [profile], once the profile took the server (saveDeployedServer): the fresh server has no
+     * default hashes and may have a new self-signed leaf, so the profile's record of both is cleared (the SSH session
+     * just pinned the host). An owner in «Через API» then gets a pool, minted if missing, and it is sent; the panel
+     * may still be starting, so up to three tries, 5 s apart.
      */
-    suspend fun atDeployEnd(context: Context, store: SettingsStore, profile: Int, vps: Int): Pair<Boolean, String>? {
-        store.clearHandOver(vps)
+    suspend fun atDeployEnd(context: Context, store: SettingsStore, profile: Int): Pair<Boolean, String>? {
+        store.clearHandOver(profile)
         // the mode and workers are read for the active profile, the one the deploy ran from; the account is the phone's
         if (store.activeProfile.first() != profile) return null
-        val panel = store.activePoolPanel(profile)?.takeIf { it.vps == vps } ?: return null
+        val panel = store.activePoolPanel(profile) ?: return null
         if (store.vkHashMode.first() != CsqttConstants.VkAutoHash.MODE_AUTO_API) return null
         val workers = WorkerCountPolicy.normalize(store.workersPerHash.first())
         val token = store.vkAccessToken.first()
         VkHashPool.fillLock.withLock {
-            val pool = store.vkPool(vps)
+            val pool = store.vkPool(profile)
             val fill = VkAutoCallsManager.fillPool(context, token, pool, null, workers, tokenStore = store)
-            if (fill.hashes != pool) store.saveVkPool(vps, fill.hashes)
+            if (fill.hashes != pool) store.saveVkPool(profile, fill.hashes)
         }
         var result: Pair<Boolean, String>? = null
         for (attempt in 1..3) {

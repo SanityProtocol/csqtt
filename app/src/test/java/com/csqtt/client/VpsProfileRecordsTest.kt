@@ -8,7 +8,6 @@ import com.csqtt.client.Store253Snapshots.asMap
 import com.csqtt.client.Store253Snapshots.load
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -82,16 +81,21 @@ class VpsProfileRecordsTest {
         assertNull(SettingsStore.linkedVps(prefs, 3))
         assertEquals(3, SettingsStore.vpsForWrite(prefs, 3))
         assertEquals(3, SettingsStore.linkedVps(prefs, 3))
-        assertNotEquals("old", prefs[key("deploy_secret_path_uuid", 3)])
+        assertNull("a leftover of the slot is cleared", prefs[key("deploy_secret_path_uuid", 3)])
+        // the profile is to hold a server: its panel gets a secret path, the profile's own (the store's step 15)
+        val path = prefs[key("server_secret_path_uuid", 3)]
+        assertTrue(path, path!!.length == 36)
         assertEquals(3, SettingsStore.vpsForWrite(prefs, 3))
+        assertEquals("a second write makes no second path", path, prefs[key("server_secret_path_uuid", 3)])
 
         // profile 0 links record 3, so profile 3's next write needs another index: record 0 holds only a secret path
         val taken = load(
-            """{"strings": {"deploy_ip_3": "203.0.113.3", "deploy_secret_path_uuid": "old0", "deploy_ip_1": "x"},
+            """{"strings": {"deploy_ip_3": "203.0.113.3", "server_secret_path_uuid_3": "kept", "deploy_ip_1": "x"},
                 "ints": {"vps_ref": 3}}""",
         )
         assertEquals(0, SettingsStore.vpsForWrite(taken, 3))
-        assertNotEquals("old0", taken[key("deploy_secret_path_uuid", 0)])
+        // a profile that holds a path already — its server's, whose VPS record was forgotten — keeps it
+        assertEquals("kept", taken[key("server_secret_path_uuid", 3)])
         assertEquals(3, SettingsStore.linkedVps(taken, 0))
 
         val full = load("""{"strings": {}, "ints": {}}""")

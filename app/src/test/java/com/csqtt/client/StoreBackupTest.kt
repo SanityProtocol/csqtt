@@ -23,8 +23,11 @@ class StoreBackupTest {
     private val decrypt = { stored: String? -> stored?.takeIf { it.startsWith("enc:") }?.removePrefix("enc:") }
     private val hash = "H".repeat(20)
 
-    /** 3 profiles (an owner with a VPS, a participant, a subscription node), 2 VPS records (one VPS-only), settings. */
-    private fun phone(): MutablePreferences = load(
+    /**
+     * 3 profiles (an owner with a VPS, a participant, a subscription node), 2 VPS records (one VPS-only), settings —
+     * with the owner's server data in its VPS record, as every store held it until the store's step 15.
+     */
+    private fun phoneBeforeStep15(): MutablePreferences = load(
         """{"strings": {"peer": "203.0.113.5", "connection_password_encrypted": "enc:owner-pass", "vk_hashes": "$hash",
                         "vk_accounts_v1": "{\"42\":{\"t\":\"enc:vk-token\",\"e\":0}}", "vk_account_selected": "42",
                         "deploy_ip": "203.0.113.5", "deploy_login": "root", "deploy_password_encrypted": "enc:ssh-pass",
@@ -43,6 +46,9 @@ class StoreBackupTest {
             "longs": {"deploy_last_inspection_at": 1761000000000, "connection_generation": 7}}""",
     )
 
+    /** The same phone as this build holds it: the server's own data on the profile that connects to it. */
+    private fun phone(): MutablePreferences = phoneBeforeStep15().also(SettingsStore::serverDataToProfiles)
+
     /** Another phone with data of its own, which a restore replaces. */
     private fun otherPhone(): MutablePreferences = load(
         """{"strings": {"peer_12": "192.0.2.99", "vk_hashes_12": "${"X".repeat(20)}", "deploy_ip_20": "h",
@@ -55,6 +61,8 @@ class StoreBackupTest {
     @Test
     fun `a backup with server secrets restores every profile, record and setting on another phone`() {
         val source = phone()
+        // the panel's address is the profile's own: it need not be the address the phone signs in to the VPS at
+        source[stringPreferencesKey("server_panel_host")] = "panel.example.net"
         val json = StoreBackup.encode(source, serverSecrets = true, decrypt = decrypt, exportedAt = 1L)
         assertTrue(StoreBackup.isBackup(json))
         val target = otherPhone()
@@ -73,14 +81,22 @@ class StoreBackupTest {
             "server_web_port", "vps_ref", "manual_ports_enabled", "deploy_last_inspection_at", "csqtt_link_3",
             "profile_name_3", "workers_per_hash_3", "vpn_mtu_3", "csqtt_link_mode_3", "peer_5", "subscription_url_5",
             "connection_password_local_5", "deploy_ip_9", "vps_ref_9", "theme_mode", "update_check_interval_hours",
-            "auto_pause_on_wifi", "active_profile", "subscription_meta_v1")) {
+            "auto_pause_on_wifi", "active_profile", "subscription_meta_v1", "server_panel_host", "server_panel_host_9")) {
             assertEquals(name, sourceMap[name], restored[name])
         }
+        assertEquals("panel.example.net", restored["server_panel_host"])
+        assertEquals("203.0.113.5", restored["deploy_ip"])
         // secrets come back encrypted with this phone's key; the connection password as a local value
         assertEquals("owner-pass", restored["connection_password_local"])
         assertEquals("enc:ssh-pass", restored["deploy_password_encrypted"])
         assertEquals("enc:KEY", restored["ssh_private_key_encrypted"])
-        assertEquals("enc:web-pass", restored["deploy_web_password_encrypted"])
+        // the server's own two are the profile's (card p3-server-data), in the file's profile and back on the profile
+        assertEquals("enc:web-pass", restored["server_web_password_encrypted"])
+        assertEquals("enc:owner-pass", restored["server_main_password_encrypted"])
+        val file = JSONObject(json)
+        val owner = (0 until file.getJSONArray("profiles").length()).map { file.getJSONArray("profiles").getJSONObject(it) }.single { it.getInt("index") == 0 }
+        assertEquals("web-pass" to "owner-pass", owner.getString("server_web_password") to owner.getString("server_main_password"))
+        assertFalse("no VPS record holds a server's data", "deploy_web_password" in json || "deploy_main_password" in json)
         // never: the VK accounts and the selected one — this phone's own stay as they were — and this device's state
         assertEquals(listOf("7"), VkAccounts.ids(restored["vk_accounts_v1"] as String))
         assertEquals("7", restored["vk_account_selected"])
@@ -88,6 +104,29 @@ class StoreBackupTest {
         assertNull(restored["connection_generation"])
         assertNull(restored["client_id_check_results"])
         assertEquals(setOf(0, 3, 5, 9), (0..31).filter { SettingsStore.profileInUse(target, it) }.toSet())
+    }
+
+    @Test
+    fun `a backup from before the store's step 15 restores a server's data to the profiles that link its record`() {
+        // card p3-server-data: the numbered steps do not run on a restore, so the step's move runs there
+        val file = JSONObject(StoreBackup.encode(phoneBeforeStep15(), serverSecrets = true, decrypt = decrypt, exportedAt = 1L))
+        file.put("store_schema", 14)
+        val record = (0 until file.getJSONArray("vps").length()).map { file.getJSONArray("vps").getJSONObject(it) }.single { it.getInt("index") == 0 }
+        assertEquals("such a file holds them in the record", "web-pass", record.getString("deploy_web_password"))
+        val restored = otherPhone().also { StoreBackup.restore(it, file.toString(), encrypt, decrypt) }
+        assertEquals("enc:web-pass", restored[stringPreferencesKey("server_web_password_encrypted")])
+        assertEquals("enc:owner-pass", restored[stringPreferencesKey("server_main_password_encrypted")])
+        assertEquals("203.0.113.5", restored[stringPreferencesKey("server_panel_host")])
+        assertEquals("198.51.100.9", restored[stringPreferencesKey("server_panel_host_9")])
+        for (gone in listOf("deploy_web_password_encrypted", "deploy_main_password_encrypted", "deploy_web_password", "deploy_main_password")) {
+            assertNull(gone, restored[stringPreferencesKey(gone)])
+        }
+        // the record keeps the SSH access
+        assertEquals("enc:ssh-pass", restored[stringPreferencesKey("deploy_password_encrypted")])
+        assertEquals("203.0.113.5", restored[stringPreferencesKey("deploy_ip")])
+        // …and it is the same store a restore of this build's own file gives
+        val own = otherPhone().also { StoreBackup.restore(it, StoreBackup.encode(phone(), serverSecrets = true, decrypt = decrypt, exportedAt = 1L), encrypt, decrypt) }
+        assertEquals(asMap(own), asMap(restored))
     }
 
     @Test
@@ -159,7 +198,7 @@ class StoreBackupTest {
         }
         assertTrue(names.none { it.endsWith("_encrypted") })
         assertFalse("the phone's VK accounts are no part of a backup", "vk_account" in json)
-        for (name in listOf("deploy_password", "ssh_private_key", "deploy_web_password", "deploy_main_password")) {
+        for (name in listOf("deploy_password", "ssh_private_key", "server_web_password", "server_main_password", "deploy_web_password", "deploy_main_password")) {
             assertFalse(name, name in names)
         }
         // the connection data are the profile: always in
@@ -173,6 +212,10 @@ class StoreBackupTest {
         assertNull(target[stringPreferencesKey("ssh_private_key_encrypted")])
         assertEquals("root", target[stringPreferencesKey("deploy_login")])
         assertEquals("owner-pass", target[stringPreferencesKey("connection_password_local")])
+        // the profile's server: its panel's address comes, its panel's password and the main password do not
+        assertEquals("203.0.113.5", target[stringPreferencesKey("server_panel_host")])
+        assertNull(target[stringPreferencesKey("server_web_password_encrypted")])
+        assertNull(target[stringPreferencesKey("server_main_password_encrypted")])
     }
 
     @Test

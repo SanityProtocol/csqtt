@@ -502,12 +502,14 @@ class VkAccessTest {
     @Test
     fun anOwnServersPoolThatHoldsCallsConnectsThroughTheApiWithNoAccountAndTheCardSaysSo() {
         // the review's F1 of p3-list-pick (the operator, 2026-12-01: «Pool counts + line»; the canvas, F-TunnelPoolNoAccount)
-        val vps = runBlocking {
+        val holder = runBlocking {
             store.saveDeploy("203.0.113.25")
             store.saveDeploySecrets(mainPass = "pw-twenty-five", sshLogin = "root", sshPass = "ssh", webLogin = "admin", webPass = "web-pass")
             own.saveVkAccess(VkAccess.Api)
-            own.activePoolPanel(OWN)!!.vps.also { store.saveVkPool(it, listOf("p".repeat(20), "q".repeat(20))) }
+            own.activePoolPanel(OWN)!!.profile.also { store.saveVkPool(it, listOf("p".repeat(20), "q".repeat(20))) }
         }
+        // the pool is the profile's own (card p3-server-data)
+        assertEquals(OWN, holder)
         ActivityScenario.launch(MainActivity::class.java).use {
             openTunnel()
             compose.waitUntil(5_000) { shown(POOL_ALONE) }
@@ -548,12 +550,47 @@ class VkAccessTest {
             compose.waitUntil(5_000) { shown(POOL_ALONE) }
 
             // an empty pool ends a run, and the check refuses it, as with no account at all
-            runBlocking { store.saveVkPool(vps, emptyList()) }
+            runBlocking { store.saveVkPool(holder, emptyList()) }
             compose.waitUntil(5_000) { !shown(POOL_ALONE) }
             assertTrue(shown("Пул звонков · 0"))
             assertEquals(ConnectionStartBlocker.Hashes, runBlocking { own.startBlocker() })
             compose.waitUntil(5_000) { ConnectionStartCache.pool == false }
         }
+    }
+
+    /**
+     * Card p3-server-data: what the classic form and a settings file write of a server — its address, its panel's
+     * sign-in and secret path — is the profile's own: the pool's panel is read from it, and a file brings it back.
+     */
+    @Test
+    fun theFormsAddressAndSecretsAndASettingsFilesAreTheProfilesPanel() = runBlocking {
+        assertNull("no server on the profile yet", own.activePoolPanel(OWN))
+        store.saveDeploy("203.0.113.25")
+        store.saveDeploySecrets(mainPass = "pw-twenty-five", sshLogin = "root", sshPass = "ssh", webLogin = "admin", webPass = "web-pass")
+        val panel = own.activePoolPanel(OWN)!!
+        assertEquals(listOf<Any>(OWN, "203.0.113.25", "web-pass"), listOf(panel.profile, panel.host, panel.webPassword))
+        assertEquals("the path the profile was given with its record", 36, panel.secretPath.length)
+        val form = store.deploySettingsSnapshot.first()
+        assertEquals(listOf("203.0.113.25", "admin", "web-pass", "pw-twenty-five", panel.secretPath), listOf(form.ip, form.webLogin, form.webPassword, form.mainPassword, form.secretPathUuid))
+        // «перегенерировать»
+        store.regenerateDeploySecretPathUuid()
+        val again = own.activePoolPanel(OWN)!!.secretPath
+        assertTrue(again != panel.secretPath && again.length == 36)
+
+        // a settings file names the path, and takes another server's address and path into the profile
+        val file = JSONObject(store.exportConfigJson(false, true, false, false))
+        assertEquals(again, file.getJSONObject("deploy").getString("secret_path_uuid"))
+        file.getJSONObject("deploy").put("deploy_ip", "203.0.113.99").put("secret_path_uuid", "other-path")
+        assertTrue(store.importConfigJson(file.toString(), false, true, false, false))
+        val imported = own.activePoolPanel(OWN)!!
+        assertEquals("203.0.113.99" to "other-path", imported.host to imported.secretPath)
+        assertEquals("203.0.113.99", store.deploySettingsSnapshot.first().ip)
+
+        // the address taken out of the form: no panel, and nothing of a pool is written for it
+        store.saveDeploy("")
+        assertNull(own.activePoolPanel(OWN))
+        store.saveVkPool(OWN, listOf("p".repeat(20)))
+        assertTrue(store.vkPool(OWN).isEmpty())
     }
 
     @Test

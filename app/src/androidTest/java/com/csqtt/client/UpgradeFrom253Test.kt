@@ -40,6 +40,11 @@ class UpgradeFrom253Test {
                 prefs[intPreferencesKey("server_peer_port")] = 46100
                 prefs[stringPreferencesKey("deploy_ip")] = "203.0.113.5"
                 prefs[stringPreferencesKey("deploy_ip_7")] = "203.0.113.7"
+                // the server's own data, the slot's in 2.5.3: the panel's sign-in and path, the main password
+                prefs[stringPreferencesKey("deploy_web_login")] = "admin"
+                prefs[stringPreferencesKey("deploy_web_password_encrypted")] = "cipher-web"
+                prefs[stringPreferencesKey("deploy_main_password_encrypted")] = "cipher-main"
+                prefs[stringPreferencesKey("deploy_secret_path_uuid")] = "0f0e-uuid"
                 prefs[intPreferencesKey("workers_per_hash")] = 18
                 prefs[stringPreferencesKey("vk_hash_mode")] = "auto"
                 prefs[stringPreferencesKey("ui_design")] = "v2"
@@ -86,6 +91,21 @@ class UpgradeFrom253Test {
             assertEquals("subpw", subscriptionLink.password)
             assertEquals(7, prefs[intPreferencesKey("vps_ref_7")])
             assertNull(prefs[intPreferencesKey("vps_ref_3")])
+            // card p3-server-data (step 15): the server's own data is the profile's, the record keeps the SSH address
+            assertEquals("203.0.113.5", prefs[stringPreferencesKey("deploy_ip")])
+            assertEquals("203.0.113.5", prefs[stringPreferencesKey("server_panel_host")])
+            assertEquals("203.0.113.7", prefs[stringPreferencesKey("server_panel_host_7")])
+            assertEquals("admin", prefs[stringPreferencesKey("server_web_login")])
+            assertEquals("cipher-web", prefs[stringPreferencesKey("server_web_password_encrypted")])
+            assertEquals("cipher-main", prefs[stringPreferencesKey("server_main_password_encrypted")])
+            assertEquals("0f0e-uuid", prefs[stringPreferencesKey("server_secret_path_uuid")])
+            for (gone in listOf("deploy_web_login", "deploy_web_password_encrypted", "deploy_main_password_encrypted", "deploy_secret_path_uuid")) {
+                assertNull(gone, prefs[stringPreferencesKey(gone)])
+            }
+            assertEquals(
+                PoolPanel(0, "203.0.113.5", CsqttConstants.Network.DEFAULT_SERVER_WEB_PORT, "0f0e-uuid", "web-pass"),
+                SettingsStore.poolPanelOf(prefs, 0) { "web-pass" },
+            )
             // the role and the tab switches are gone (the roles batch, P3 B0): «Сервер» follows what the store holds
             assertNull(prefs[booleanPreferencesKey("ui_owner_mode")])
             assertNull(prefs[booleanPreferencesKey("show_deploy_tab")])

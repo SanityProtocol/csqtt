@@ -25,11 +25,15 @@ class VpsProfileSplitMigrationTest {
         SettingsStore.migrateStore(prefs)
         // the battery saver's two keys: step 8 (P3 B0s) takes them out of a 2.5.3 store; «Экстра потоки» and the count
         // of 18 as it ran, 10: step 9 (P3 B3; the store is past step 1 here, which would have made it 10 already); the
-        // hash mode «auto», the API's, as that way's own word: step 12 (card p3-vk-access; step 1 would have made it so)
+        // hash mode «auto», the API's, as that way's own word: step 12 (card p3-vk-access; step 1 would have made it so);
+        // the server's main password and its address as the panel's, on the profile: step 15 (card p3-server-data)
         assertEquals(
-            setOf("vps_ref", "store_schema_version", "battery_saver_mode", "battery_saver_percent", "extra_workers", "workers_per_hash", "vk_hash_mode"),
+            setOf("vps_ref", "store_schema_version", "battery_saver_mode", "battery_saver_percent", "extra_workers", "workers_per_hash", "vk_hash_mode",
+                "deploy_main_password_encrypted", "server_main_password_encrypted", "server_panel_host"),
             changedKeys(before, asMap(prefs)),
         )
+        assertEquals("c2" to "203.0.113.5", prefs[stringPreferencesKey("server_main_password_encrypted")] to prefs[stringPreferencesKey("server_panel_host")])
+        assertEquals("the record keeps the SSH access", "203.0.113.5" to "c1", prefs[stringPreferencesKey("deploy_ip")] to prefs[stringPreferencesKey("deploy_password_encrypted")])
         assertEquals(0, SettingsStore.linkedVps(prefs, 0))
         assertEquals(SettingsStore.STORE_SCHEMA, prefs[intPreferencesKey("store_schema_version")])
         assertTrue(SettingsStore.profileInUse(prefs, 0))
@@ -58,8 +62,10 @@ class VpsProfileSplitMigrationTest {
         val before = asMap(prefs)
         SettingsStore.migrateStore(prefs)
         assertNull(SettingsStore.linkedVps(prefs, 3))
-        // (step 9 makes the participant's count of five the ten it is held as now)
-        assertEquals(setOf("workers_per_hash_3", "store_schema_version"), changedKeys(before, asMap(prefs)))
+        // (step 9 makes the participant's count of five the ten it is held as now; step 15 takes the pair out of the
+        // slot's VPS keys, where it is no record's and no profile's: the profile gets a path with its first record)
+        assertEquals(setOf("workers_per_hash_3", "store_schema_version", "deploy_secret_path_uuid_3"), changedKeys(before, asMap(prefs)))
+        assertNull(prefs[stringPreferencesKey("server_secret_path_uuid_3")])
     }
 
     @Test

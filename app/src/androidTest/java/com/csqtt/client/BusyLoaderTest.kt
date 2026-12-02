@@ -154,7 +154,7 @@ class BusyLoaderTest {
             store.saveDeploy("203.0.113.27")
             store.saveDeploySecrets(mainPass = "pw-twenty-seven", sshLogin = "root", sshPass = "ssh", webLogin = "admin", webPass = "web-pass")
             slot.saveVkAccess(VkAccess.Api)
-            slot.activePoolPanel(SLOT)!!.vps.also { store.saveVkPool(it, listOf("p".repeat(20), "q".repeat(20))) }
+            slot.activePoolPanel(SLOT)!!.profile.also { store.saveVkPool(it, listOf("p".repeat(20), "q".repeat(20))) }
         }
         ActivityScenario.launch(MainActivity::class.java).use {
             openTunnel("Пул звонков · 2")
