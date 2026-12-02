@@ -3,6 +3,7 @@ package com.csqtt.client
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -82,7 +83,7 @@ class ShellStartTest {
             compose.waitUntil(5_000) { shown("Установить свой сервер") }
             compose.onNodeWithText("Установить свой сервер").performClick()
             compose.waitUntil(5_000) { shown("Сервер") && !shown("Установить свой сервер") }
-            compose.onNodeWithText("Сервер").assertIsSelected()
+            compose.onNode(hasText("Сервер") and isSelectable()).assertIsSelected()
             // left with no server made: the tab leaves the bar
             compose.onNodeWithText("Логи").performClick()
             compose.waitUntil(5_000) { !shown("Сервер") }
@@ -95,7 +96,7 @@ class ShellStartTest {
             compose.waitUntil(5_000) { shown("Установить свой сервер") }
             compose.onNodeWithText("Установить свой сервер").performClick()
             compose.waitUntil(5_000) { shown("Сервер") && !shown("Установить свой сервер") }
-            compose.onNodeWithText("Сервер").assertIsSelected()
+            compose.onNode(hasText("Сервер") and isSelectable()).assertIsSelected()
             compose.onNodeWithText("Логи").performClick()
             compose.waitUntil(5_000) { !shown("Сервер") }
 
