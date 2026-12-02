@@ -340,19 +340,22 @@ class AddressesTest {
         assertEquals("", got[""])
         val le = body("action_le")
         // the plan's panel address, lowercased; never the connection's
-        assertTrue(le, "le_host=\$(plan panel_host | tr '[:upper:]' '[:lower:]')" in le)
+        assertTrue(le, "le_panel=\$(plan panel_host | tr '[:upper:]' '[:lower:]')" in le)
         assertFalse(le, "public_ip" in le)
+        // it is this run's own variable from its first line to its last: nothing the run calls on the way (le_venv has a
+        // wheelhouse host of its own) may set it — the zoo's cell-le found certbot asked for the wheelhouse's address
+        assertEquals(1, Regex("(^|[^a-z_])le_panel=").findAll(runSh).count())
         // an address: the short-lived profile and its own renewal margin; a name: `-d`, the default profile (90 days), the
         // lineage dns-<name>, certbot's own margin
-        assertTrue(le, "le_name=dns-\$le_host\n\t\tset -- -d \"\$le_host\"" in le)
-        assertTrue(le, "le_name=ip-\$(printf '%s' \"\$le_host\" | tr . -)\n\t\tset -- --preferred-profile shortlived --ip-address \"\$le_host\"" in le)
+        assertTrue(le, "le_name=dns-\$le_panel\n\t\tset -- -d \"\$le_panel\"" in le)
+        assertTrue(le, "le_name=ip-\$(printf '%s' \"\$le_panel\" | tr . -)\n\t\tset -- --preferred-profile shortlived --ip-address \"\$le_panel\"" in le)
         assertTrue(le, "\"\$@\" --cert-name \"\$le_name\" --keep-until-expiring" in le)
         assertTrue(le, "[ \$le_as = dns ] || grep -q '^renew_before_expiry'" in le)
         // a private address is refused for an address alone: a name's address is DNS's to say
         assertTrue(le, "\tdns/*) ;;\n\tip/10.* | ip/127.*" in le)
         // where none is got, the server's own fallback certificate names a domain as a DNS name, an address as an IP
         val keep = body("le_keep")
-        assertTrue(keep, "dns) lk_san=\"\$lk_san,DNS:\$le_host\" ;;" in keep && "ip) lk_san=\"\$lk_san,IP:\$le_host\" ;;" in keep)
+        assertTrue(keep, "dns) lk_san=\"\$lk_san,DNS:\$le_panel\" ;;" in keep && "ip) lk_san=\"\$lk_san,IP:\$le_panel\" ;;" in keep)
     }
 
     @Test

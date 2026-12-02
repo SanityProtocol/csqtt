@@ -2322,9 +2322,9 @@ le_keep() {
 		if [ -n "$lk_from" ] && [ "$lk_days" -lt 10 ]; then
 			# (the panel's address as what it is: a domain a DNS name, an IPv4 address an IP)
 			lk_san="subjectAltName=DNS:localhost,IP:127.0.0.1"
-			case $(le_kind "$le_host") in
-			dns) lk_san="$lk_san,DNS:$le_host" ;;
-			ip) lk_san="$lk_san,IP:$le_host" ;;
+			case $(le_kind "$le_panel") in
+			dns) lk_san="$lk_san,DNS:$le_panel" ;;
+			ip) lk_san="$lk_san,IP:$le_panel" ;;
 			esac
 			(umask 077 && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 -subj "/CN=rcgen self signed cert" \
 				-addext "$lk_san" -keyout "$in_state/web_key.pem.new" -out "$in_state/web_cert.pem.new" >/dev/null 2>&1) &&
@@ -2359,7 +2359,8 @@ le_signal() {
 }
 
 action_le() {
-	le_id=$(plan id) le_host=$(plan panel_host | tr '[:upper:]' '[:lower:]') le_url=$(plan acme_url)
+	# (le_panel: the panel's address, this run's alone; le_venv has a le_host of its own, the wheelhouse's)
+	le_id=$(plan id) le_panel=$(plan panel_host | tr '[:upper:]' '[:lower:]') le_url=$(plan acme_url)
 	inst_paths "$le_id"
 	le_def=/etc/systemd/system/$in_unit
 	[ -f "$le_def" ] || le_def=$in_state/docker
@@ -2368,12 +2369,12 @@ action_le() {
 	# a panel bound to loopback is reached through the tunnel alone: no certificate to get for it
 	! grep -q -- '--web-bind 127\.0\.0\.1' "$le_def" || run_result ok "the panel keeps its own certificate: the panel listens on 127.0.0.1 only" ""
 	# what is certified: an IPv4 address, or a domain name; anything else gets none
-	le_as=$(le_kind "$le_host") || le_keep "no public IPv4 address or domain name to certify" ""
-	case $le_as/$le_host in
+	le_as=$(le_kind "$le_panel") || le_keep "no public IPv4 address or domain name to certify" ""
+	case $le_as/$le_panel in
 	dns/*) ;;
 	ip/10.* | ip/127.* | ip/169.254.* | ip/192.168.* | ip/172.1[6-9].* | ip/172.2[0-9].* | ip/172.3[01].* | ip/100.6[4-9].* | ip/100.[7-9][0-9].* | ip/100.1[01][0-9].* | ip/100.12[0-7].*)
 		# (a private one only against a directory the plan names: the zoo's Pebble)
-		[ -n "$le_url" ] || le_keep "$le_host is no public address (Let's Encrypt certifies public ones)" "" ;;
+		[ -n "$le_url" ] || le_keep "$le_panel is no public address (Let's Encrypt certifies public ones)" "" ;;
 	esac
 	run_phase prepare 10
 	[ -z "$(ss -Hltn 'sport = :80' 2>/dev/null)" ] ||
@@ -2386,11 +2387,11 @@ action_le() {
 	run_phase issue 40
 	# an address: the short-lived profile, the only one Let's Encrypt issues IP certificates on; a name: its default one
 	if [ $le_as = dns ]; then
-		le_name=dns-$le_host
-		set -- -d "$le_host"
+		le_name=dns-$le_panel
+		set -- -d "$le_panel"
 	else
-		le_name=ip-$(printf '%s' "$le_host" | tr . -)
-		set -- --preferred-profile shortlived --ip-address "$le_host"
+		le_name=ip-$(printf '%s' "$le_panel" | tr . -)
+		set -- --preferred-profile shortlived --ip-address "$le_panel"
 	fi
 	"$LE_HOOK" open
 	# (through the hook, as the renewal: our certbot alone, the directory the plan names trusted through its CA, else Let's

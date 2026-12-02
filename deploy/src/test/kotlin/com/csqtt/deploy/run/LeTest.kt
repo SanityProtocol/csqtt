@@ -174,7 +174,7 @@ class LeTest {
         assertTrue(le, "\"\$LE_HOOK\" certbot certonly" in le && "\"\$0\" certbot renew" in hook)
         assertFalse(le, "\$LE_VENV/bin/certbot\" --config" in le)
         // an address: the short-lived profile, never a retry without it
-        assertTrue(le, "--preferred-profile shortlived --ip-address \"\$le_host\"" in le)
+        assertTrue(le, "--preferred-profile shortlived --ip-address \"\$le_panel\"" in le)
         // review F3: its venv made outside a subshell, so a cancel in the package lock's wait ends the run
         assertTrue(le, "le_venv || le_keep" in le)
         assertFalse(runSh.contains("\$(le_venv)"))
