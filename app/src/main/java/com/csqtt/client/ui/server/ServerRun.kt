@@ -281,15 +281,21 @@ internal fun ResultCard(entry: VpsEntry, state: VpsState.Ended) {
             }
             Btn(stringResource(if (state.box != null) R.string.server_result_to_list else R.string.action_close), close, small = true)
             if (!end.ok && !end.cancelled) {
-                // a create is asked again: its new server is proposed anew, and the question names it (the review's F9)
-                Btn(
-                    stringResource(R.string.server_retry),
-                    {
-                        if (end.request.work == Work.Create) nav.open(Routes.runConfirm(entry.index, Routes.CONFIRM_CREATE))
-                        else startRun(context, owners, entry.index, end.request)
-                    },
-                    kind = BtnKind.Primary, small = true,
-                )
+                // a create is asked again: its new server is proposed anew, and the question names it (the review's F9);
+                // where the list under the result can put none, the way on is a check of the server (the verify's N4)
+                val createsAgain = end.request.work == Work.Create
+                if (createsAgain && state.box?.canCreate != true) {
+                    Btn(stringResource(R.string.server_check), { deploy.check(entry.index) }, kind = BtnKind.Primary, small = true)
+                } else {
+                    Btn(
+                        stringResource(R.string.server_retry),
+                        {
+                            if (createsAgain) nav.open(Routes.runConfirm(entry.index, Routes.CONFIRM_CREATE))
+                            else startRun(context, owners, entry.index, end.request)
+                        },
+                        kind = BtnKind.Primary, small = true,
+                    )
+                }
             }
             // the profile is there to be connected: a pick, as a row of «Главная» makes it — never by itself (I15)
             end.profile?.takeIf { end.ok }?.let { profile ->

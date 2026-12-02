@@ -760,7 +760,10 @@ internal class DeployOwner(
                 // under the refusal, the list as the box is now, with a proposal of its own — and that list is what is
                 // kept, so the next process does not ask about the one the user saw before (the review's F7)
                 val now = ServerBox.checked(report, carried(), at)?.takeIf { it.opensList }
-                if (now != null) synchronized(lock) { if (live === run) coordinator(index).move(DeployState.Choosing(report, now.draft, at)) }
+                // (not over a run that was cut off: its «Продолжить» stays, refused for now or not — the verify's N3)
+                if (now != null && request.work != Work.Resume) {
+                    synchronized(lock) { if (live === run) coordinator(index).move(DeployState.Choosing(report, now.draft, at)) }
+                }
                 notStarted(run, refused.reason, now, at)
                 return
             }
@@ -978,7 +981,7 @@ internal class DeployOwner(
             if (run.followed != runId) {
                 run.followed = runId
                 // (the percent is the main run's own: the certificate's run after it does not take the bar back)
-                run.base = run.view.end(RowState.Done).copy(percent = if (certificate) run.view.percent else 0, phase = "", waitingFor = null, lost = false)
+                run.base = run.view.end(RowState.Done).copy(percent = if (certificate) run.view.percent else 0, phase = "", waitingFor = null)
             }
             val base = run.base ?: run.view
             if (live === run) {
@@ -991,6 +994,7 @@ internal class DeployOwner(
                 if (live !== run) return@synchronized
                 val view = run.view
                 run.view = when (event) {
+                    // (a run followed again is followed from its first line: its first phase says it is followed — the review's F6)
                     is RunEvent.Phase -> (RunTexts.phase(event.name, certificate)?.let { view.step(it) } ?: view).copy(phase = event.name, waitingFor = null, lost = false)
                     is RunEvent.Percent -> if (certificate) view else view.copy(percent = event.value)
                     is RunEvent.Beat -> view.copy(waitingFor = RunTexts.waiting(event.waitingFor))
@@ -1199,6 +1203,14 @@ internal class DeployOwner(
         val state = shown.value[index] as? VpsState.Ended ?: return@synchronized
         val kind = state.end.kind
         if (kind == RunEnd.LOST || kind == RunEnd.INTERRUPTED || state.rechecking) return@synchronized
+        // a refused «Продолжить» put away: the run it would have continued is still cut off, and is shown as that again,
+        // with its «Продолжить» (the verify's N3)
+        (coordinator(index).state as? DeployState.Interrupted)?.let { cut ->
+            kept(index)?.takeIf { it.runId == cut.runId }?.let { record ->
+                set(index, VpsState.Ended(cutOff(record, ""), null, now() / 1000))
+                return@synchronized
+            }
+        }
         // a refusal before the run kept nothing of its own; one the run's end made (a «Подключиться» that wrote no
         // profile) is in the record, and is put away there
         if (kind != RunEnd.NOT_STARTED || kept(index)?.end == state.end) {

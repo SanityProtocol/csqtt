@@ -154,11 +154,13 @@ internal object DeployPlans {
                 return Planned(fix.run, null, certificate = false, fresh = false, name = problem.subject)
             }
             Work.Resume -> {
-                // as a create is, and as deploy-cli's `create … resume=` is: before anything (the review's F11)
-                box.stops.firstOrNull()?.let { refuse(ServerTexts.stop(it).fact) }
                 val info = cut?.info?.takeIf { it.interrupted && it.action == "create" } ?: refuse("$CHANGED: прерванной установки на нём больше нет")
                 val text = cut.keptPlan ?: refuse("План прерванной установки на сервере не сохранился")
                 val kept = text.lines().filter { '=' in it }.associate { it.substringBefore('=') to it.substringAfter('=') }
+                // a create's continuation is held to the stops a create is, as deploy-cli's `create … resume=` (the review's
+                // F11); a move's to none, as its `move … resume=`: a move is offered on boxes a create is not (an older OS),
+                // and one cut off there must still be finished (the verify's N1)
+                if (kept["move_role"].isNullOrEmpty()) box.stops.firstOrNull()?.let { refuse(ServerTexts.stop(it).fact) }
                 val proposal = proposalOfKeptPlan(text) ?: refuse("План прерванной установки на сервере не читается")
                 val using = theCore()
                 val choice = if (proposal.docker) rootfs(using) else null
@@ -657,7 +659,13 @@ internal object Confirmations {
         if (!takes) return emptyList()
         val pin = Rootfs.archOf(box.preflight.facts("arch")["machine"])?.let { Rootfs.pin(it) } ?: return emptyList()
         val source = DockerMode.source(pin, Rootfs.url(box.carried.toString(), pin), box.preflight, box.inventory, copy = null)
-        return DockerMode.hostChanges(box.preflight) + listOfNotNull(source?.let { DockerMode.sourceWill(RootfsChoice(pin, it)) })
+        // an update or a repair of ours builds its image again and changes nothing of the host (run.sh's action_update,
+        // and deploy-cli says nothing more): only that line; a move and a restore prepare the host as a create does
+        // (the verify's N2)
+        val host = DockerMode.hostChanges(box.preflight).let { lines ->
+            if (ours && work != Work.Restore) lines.filter { it.startsWith("Соберёт образ") } else lines
+        }
+        return host + listOfNotNull(source?.let { DockerMode.sourceWill(RootfsChoice(pin, it)) })
     }
 }
 

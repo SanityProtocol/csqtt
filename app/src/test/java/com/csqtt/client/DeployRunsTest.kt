@@ -296,4 +296,42 @@ class DeployRunsTest {
         val plain = InstanceViews.of(oursOld, 3, host, emptyList()).single()
         assertFalse(Confirmations.of(oursOld, plain, Action.UPDATE, 0, host)!!.will.any { "Docker" in it || "образ" in it })
     }
+
+    @Test
+    fun `a cut-off move is continued on a box a create is refused on - as deploy-cli's move resume`() {
+        // the verify's N1: a 2.5.3 stock install on Debian 10 is moved («Обновить» is held to the core run's stops alone)
+        val debian10 = Reports.box(Reports.report(base = "v253main-systemd-noble") { line ->
+            if (line.startsWith("CSQTT_PRE|os|")) "CSQTT_PRE|os|id=debian|version=10|like=|name=Debian GNU/Linux 10 (buster)|kernel=4.19.0" else line
+        })
+        assertTrue(debian10.stops.isNotEmpty() && debian10.coreStops.isEmpty())
+        val view = InstanceViews.of(debian10, 3, host, emptyList()).single()
+        val move = plan(Confirmations.of(debian10, view, Action.UPDATE, seed = 77, vpsHost = host)!!.request, debian10).plan!!
+        val kept = "action=create\n" + move.values.entries.joinToString("") { "${it.key}=${it.value}\n" }
+        val cut = CutRun(RunInfo("r1", active = false, result = "", action = "create"), kept)
+        val resumed = plan(RunRequest(Work.Resume, resumeOf = "r1"), debian10, cut).plan!!
+        assertEquals("1" to "main", resumed.values["resume"] to resumed.values["move_role"])
+    }
+
+    @Test
+    fun `an update of ours in Docker says only what it does - its image built again, never the host's changes`() {
+        // the verify's N2
+        val id = "0a1b2c"
+        val report = Reports.report(more = listOf(
+            "CSQTT_INV|ctr|id=c0ffee|name=sanity-csqtt-$id|image=sanity-csqtt:2.5.9-0123abcd|state=running|pid=4242|restarts=0|exit=0|" +
+                "policy=unless-stopped|net=host|labels=net.sanityprotocol.csqtt.instance=sanity-csqtt-$id|flags=--listen 0.0.0.0:41234 --web-port 41236 " +
+                "--config-dir /var/lib/sanityprotocol/csqtt/$id --instance sqc-$id --iface sqc0 --instance-slot 2 --host-tuning off|" +
+                "mounts=/var/lib/sanityprotocol/csqtt/$id:/var/lib/sanityprotocol/csqtt/$id|runtime=docker",
+            "CSQTT_INV|store|dir=/var/lib/sanityprotocol/csqtt/$id|files=csqtt.db,env,manifest.json|lock=held|schema=table:client_groups|" +
+                "env_keys=CSQTT_WEB_PASS|public_ip=|domain=",
+            "CSQTT_PRE|reach|host=github.com|dns=1|https=ok",
+        )) { line ->
+            if (line.startsWith("CSQTT_PRE|docker|")) "CSQTT_PRE|docker|bin=/usr/bin/docker|version=29.1.3|flavour=docker|enabled=disabled|active=inactive|rootless=0" else line
+        }
+        val box = Reports.box(report)
+        val view = InstanceViews.of(box, 3, host, emptyList()).single()
+        val will = Confirmations.of(box, view, Action.UPDATE, 0, host)!!.will
+        assertTrue(will.toString(), will.any { it.startsWith("Соберёт образ sanity-csqtt") })
+        assertTrue(will.toString(), will.any { it.startsWith("Сервер скачает файловую систему образа") })
+        assertTrue(will.toString(), will.none { "Запустит Docker" in it || "Включит запуск Docker" in it || "Закрепит в /etc/sysctl.d" in it })
+    }
 }

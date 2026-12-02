@@ -110,7 +110,8 @@ class DeployOwnerRunTest {
         var journal: List<String> = listOf("line one", "line two")
 
         override fun open(access: VpsAccess, pins: HostKeyPins, stage: (CheckStage, RootWay?) -> Unit): Box {
-            opens.incrementAndGet()
+            // a bound for every test: a rule that signs in for ever fails the test instead of hanging the JVM
+            check(opens.incrementAndGet() <= 40) { "signed in more than 40 times" }
             open()
             return object : Box {
                 override fun inspect(reach: List<String>): String {
@@ -770,5 +771,31 @@ class DeployOwnerRunTest {
         await("closed") { server.closes.get() == 1 }
         Thread.sleep(200)
         assertEquals(0 to 0, inspected to server.started.size)
+    }
+
+    @Test
+    fun `a refused «Продолжить» leaves the run cut off - put away or the process dead, «Продолжить» is offered again`() {
+        // the verify's N3
+        val owner = checked()
+        server.attach = { _, emit ->
+            emit(RunEvent.Phase("stage"))
+            Attached.Interrupted
+        }
+        assertTrue(owner.run(3, RunRequest(Work.Create)))
+        val cut = ended(owner).end
+        server.attach = null
+        // the box now: the half-made instance listed, its disk full (a stop that is freed again)
+        server.reports = ArrayDeque(listOf(Reports.report(more = Reports.ours("abc123", 2)) { line ->
+            if (line.startsWith("CSQTT_PRE|disk|")) "CSQTT_PRE|disk|root_kb=1000|varlib_kb=1000|opt_kb=1000|docker_kb=" else line
+        }))
+        server.runs = listOf(RunInfo(cut.runId, active = false, result = "", action = "create"))
+        server.keptPlan = "action=create\nid=abc123\niface=sqc0\nsubnet=10.77.0.0/24\nudp=41000\nweb=41002\nslot=2\nweb_bind=\npublic_ip=203.0.113.5\npanel_host=203.0.113.5\n"
+        assertTrue(owner.run(3, RunRequest(Work.Resume, resumeOf = cut.runId)))
+        assertEquals(RunEnd.NOT_STARTED, ended(owner).end.kind)
+        assertTrue(stateFile.readText().contains("state=interrupted"))
+        owner.closeResult(3)
+        assertEquals(RunEnd.INTERRUPTED to true, ended(owner).end.let { it.kind to it.resumable })
+        questions.settle("deploy:3")
+        assertEquals(RunEnd.INTERRUPTED to true, ended(owner()).end.let { it.kind to it.resumable })
     }
 }
