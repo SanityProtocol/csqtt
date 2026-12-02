@@ -282,6 +282,13 @@ internal class DeployOwner(
             end(index, run, VpsState.Unchecked)
             return
         }
+        // a record that lacks what its login signs in with (an older form's half-filled slot) is not dialled with an
+        // empty password: its access form opens instead, and «Проверить сервер» there says what is missing
+        if (if (access.byKey) access.privateKey.isBlank() else access.password.isEmpty()) {
+            end(index, run, VpsState.Unchecked)
+            form.value = index.toString()
+            return
+        }
         var progress = CheckProgress("${access.login.trim()}@${access.host.trim()}:${access.sshPort.trim()}", access.byKey, CheckStage.Connecting)
         fun failed(with: CheckProgress, line: String) = synchronized(lock) {
             // a cancelled check ends in its session's closing: that is no failure to tell of
@@ -341,7 +348,13 @@ internal class DeployOwner(
                 }
             }
         } catch (error: SshError) {
-            failed(progress.copy(ssh = error.kind), "${ServerTexts.ssh(error.kind, progress.login).fact} (${error.detail})")
+            // before the sign-in was through it is the connection's failure; after it the server had answered, and the
+            // failure is said where the check stood
+            if (progress.stage == CheckStage.Connecting) {
+                failed(progress.copy(ssh = error.kind), "${ServerTexts.ssh(error.kind, progress.login).fact} (${error.detail})")
+            } else {
+                failed(progress.copy(lost = error.kind), "${ServerTexts.lost(error.kind).fact} (${error.detail})")
+            }
         } catch (error: PrivilegeError) {
             failed(progress.copy(privilege = error.kind), "${ServerTexts.privilege(error.kind, progress.login).fact} (${error.detail})")
         } catch (error: Exception) {

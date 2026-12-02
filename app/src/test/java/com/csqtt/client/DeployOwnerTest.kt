@@ -165,6 +165,21 @@ class DeployOwnerTest {
         owner.check(3)
         assertEquals(PrivilegeFailure.SUDO_PASSWORD_WRONG, (owner.states.value[3] as VpsState.Failed).progress.privilege)
 
+        // the session lost after the sign-in: the server had answered, and it is said where the check stood
+        answer = { throw SshError(SshFailure.TIMEOUT, "the command ran past its deadline") }
+        val lost = owner(check = Checker { _, _, stage, _ ->
+            stage(CheckStage.Connecting, null)
+            stage(CheckStage.Elevating, null)
+            stage(CheckStage.Inspecting, RootWay.Root)
+            answer()
+        })
+        lost.check(3)
+        val cut = (lost.states.value[3] as VpsState.Failed).progress
+        assertNull(cut.ssh)
+        assertEquals(SshFailure.TIMEOUT, cut.lost)
+        assertEquals(CheckStage.Inspecting, cut.stage)
+        assertTrue(log.all.last(), log.all.last().startsWith("ERR Сервер не ответил вовремя"))
+
         // a report cut short is no shorter truth
         answer = { Reports.report().lines().dropLast(2).joinToString("\n") }
         owner.check(3)
@@ -253,6 +268,32 @@ class DeployOwnerTest {
         assertTrue(log.all.toString(), log.all.none { it.startsWith("ERR") })
         assertEquals("Проверка отменена", log.all.last())
         assertFalse(stateFile.exists())
+    }
+
+    @Test
+    fun `a record that lacks what its login signs in with is not dialled - its access form opens`() {
+        var dialled = 0
+        fun owner(access: VpsAccess) = DeployOwner(questions, dir, pins, { access }, { Reports.CARRIED }, log, CoroutineScope(Dispatchers.Unconfined))
+            .also {
+                it.checker = Checker { _, _, _, _ -> dialled++; Reports.report() }
+                it.records(listOf(record))
+            }
+        // a password login with no password kept (an older form's half-filled slot): classic refused before connecting
+        val noPassword = owner(access.copy(byKey = false, password = ""))
+        noPassword.check(3)
+        assertEquals(0, dialled)
+        assertEquals(VpsState.Unchecked, noPassword.states.value[3])
+        assertEquals("3", noPassword.form.value)
+        assertFalse(noPassword.busy.value)
+        val noKey = owner(access.copy(byKey = true, privateKey = " "))
+        noKey.check(3)
+        assertEquals(0, dialled)
+        assertEquals("3", noKey.form.value)
+        // a key login needs no password: sudo's is asked for only where sudo asks
+        val keyOnly = owner(access.copy(byKey = true, password = ""))
+        keyOnly.check(3)
+        assertEquals(1, dialled)
+        assertNull(keyOnly.form.value)
     }
 
     @Test

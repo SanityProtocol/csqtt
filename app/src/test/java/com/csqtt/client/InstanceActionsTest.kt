@@ -102,6 +102,35 @@ class InstanceActionsTest {
     }
 
     @Test
+    fun `only a server of ours is promised back by «Восстановить»`() {
+        val ours = views(Reports.report(more = Reports.ours("0a1b2c", 1))).single()
+        assertEquals("база останется: «Восстановить» вернёт клиентов", ours.more.single { it.text == "Удалить" }.sub)
+        // a stock install's leftovers are removed and no more: its removal leaves the base, and promises nothing of it
+        val stock = views(Reports.fixture("v253main-systemd-noble")).single()
+        assertEquals("база клиентов останется на сервере", stock.more.single { it.text == "Удалить" }.sub)
+    }
+
+    @Test
+    fun `nothing is on leftovers, and a profile that dials nothing is on no server`() {
+        // what is left of the user's 2.5.3 server still claims its port: the profile that dialled it is not «подключён»
+        val left = views(Reports.fixture("v253main-systemd-noble+B13"), listOf(ServerProfile(0, "Мой", host, 46000, vps))).single()
+        assertEquals("остатки" to Tone.Muted, left.state)
+        assertTrue(left.profiles.isEmpty())
+        assertEquals(listOf("Удалить остатки"), left.row())
+        assertTrue("its own removal is its card's button, in the colour of what takes away", left.actions.single().danger)
+        // a slot that only held the VPS record dials nothing: 46000 is the default of a profile that holds no port
+        val slot = ServerProfile(3, "Дача", "", 46000, vps)
+        val ours = views(Reports.report(more = Reports.ours("0a1b2c", 1)), listOf(slot)).single()
+        assertNull("no proof: the slot dials nothing", ours.qualifier)
+        assertTrue(ours.profiles.isEmpty())
+        assertTrue(views(Reports.fixture("v253main-systemd-noble"), listOf(slot)).single().profiles.isEmpty())
+        // a server that does not run connects nobody: the profile is set for it
+        val stopped = views(Reports.report(more = Reports.ours("0a1b2c", 1, state = "inactive")), listOf(ServerProfile(0, "Хельсинки", host, 41111, vps))).single()
+        assertEquals("остановлен" to Tone.Muted, stopped.state)
+        assertEquals("Профиль «Хельсинки» настроен на этот сервер", stopped.note)
+    }
+
+    @Test
     fun `a profile out of date is a proof, not a guess - one stale profile and one server without a profile`() {
         val one = Reports.report(more = Reports.ours("0a1b2c", 1))
         val stale = ServerProfile(0, "Хельсинки", host, 55645, vps)
@@ -133,6 +162,8 @@ class InstanceActionsTest {
         assertTrue(details["Интерфейс"]!!.startsWith("sqc1"))
         // no process seen: no uptime to say
         assertNull(details["Запущен"])
+        // a build whose version was not read has no row that starts with a dot
+        assertTrue(instanceDetails(Reports.box(Reports.fixture("mrtt-systemd-noble")).entries.single().installation).none { it.second.isBlank() || it.second.startsWith(" ·") })
         val stock = Reports.box(Reports.fixture("v253main-systemd-noble")).entries.single().installation
         assertEquals("a stock server's clients are not counted", "csqtt.db", instanceDetails(stock).toMap()["База"])
     }

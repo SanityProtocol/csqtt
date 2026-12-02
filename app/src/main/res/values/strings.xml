@@ -551,6 +551,8 @@
     <string name="server_badge_checking">Идёт проверка сервера</string>
     <string name="server_badge_failed">Проверка сервера не удалась</string>
     <string name="server_question_go">Перейти</string>
+    <string name="server_questions_title">Ждут вашего выбора: %1$d</string>
+    <string name="server_questions_action">Выбрать</string>
     <string name="server_empty_title">Серверов пока нет</string>
     <string name="server_empty_text">1. Добавьте VPS: адрес и доступ по SSH.\n2. Приложение проверит, что на нём есть, и предложит действия.\n3. Установите сервер или подключитесь к найденному — профиль появится сам.</string>
     <string name="server_add_vps">Добавить VPS</string>
@@ -561,7 +563,7 @@
     <string name="server_menu_access_sub">адрес, логин, пароль или ключ</string>
     <string name="server_menu_rename">Переименовать</string>
     <string name="server_menu_delete">Удалить из приложения</string>
-    <string name="server_menu_delete_sub">SSH-данные удалятся; сервер и профили останутся</string>
+    <string name="server_menu_delete_sub">вход по SSH удалится; сервер и профили останутся</string>
     <string name="server_access_title">Доступ по SSH</string>
     <string name="server_field_name">Название</string>
     <string name="server_field_name_placeholder">например, Хельсинки</string>
@@ -587,7 +589,7 @@
     <string name="server_checking_title">Проверка сервера</string>
     <string name="server_check_failed_title">Проверка не удалась</string>
     <string name="server_check_cancel">Отменить проверку</string>
-    <string name="server_check_leave">Можно уйти: итог будет здесь и на «Главной».</string>
+    <string name="server_check_leave">Можно уйти: проверка дойдёт до конца, итог будет на этой вкладке.</string>
     <string name="server_unchanged">На сервере ничего не изменено.</string>
     <string name="server_edit_access">Изменить доступ</string>
     <string name="server_retry">Повторить</string>
@@ -619,6 +621,7 @@
     <string name="server_delete_gone_ssh">Логин, пароль и ключ SSH</string>
     <string name="server_delete_kept_server">Сервер и всё, что на нём установлено</string>
     <string name="server_delete_kept_profile">Профиль «%1$s»: подключается, как раньше</string>
+    <string name="server_delete_kept_holder">Профиль «%1$s» остаётся: вход в панель сервера хранит он</string>
     <string name="server_delete_gone_profile">Профиль «%1$s» удалится из приложения</string>
     <string name="server_delete_with_profiles">Удалить и профили</string>
     <string name="server_delete_with_profiles_sub">если сервера больше нет: %1$s</string>

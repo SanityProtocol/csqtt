@@ -54,8 +54,8 @@ internal enum class RootWay(val text: String) { Root("root"), Sudo("через s
 
 /**
  * A check as far as it went. [login] is who signs in where («deploy@198.51.100.20:22»), [byKey] how. A failure ends it
- * where it happened: [ssh], [privilege], a report cut short ([broken]), or a complete report ([box]) the environment
- * stops.
+ * where it happened: [ssh] before the sign-in was through, [privilege], the session lost after the sign-in ([lost],
+ * at the [stage] it had reached), a report cut short ([broken]), or a complete report ([box]) the environment stops.
  */
 internal data class CheckProgress(
     val login: String,
@@ -64,10 +64,12 @@ internal data class CheckProgress(
     val root: RootWay? = null,
     val ssh: SshFailure? = null,
     val privilege: PrivilegeFailure? = null,
+    val lost: SshFailure? = null,
     val broken: Boolean = false,
     val box: ServerBox? = null,
 ) {
-    val failed: Boolean get() = ssh != null || privilege != null || broken || (stage == CheckStage.Ended && box?.opensList == false)
+    val failed: Boolean
+        get() = ssh != null || privilege != null || lost != null || broken || (stage == CheckStage.Ended && box?.opensList == false)
 }
 
 /** What a finding says on its row, and what to do about it. */
@@ -99,6 +101,12 @@ internal object ServerTexts {
             // a changed key is a question of its own (DeployState.HostKeyChanged), never this row's
             SshFailure.HOST_KEY_CHANGED, SshFailure.OTHER -> Said("Не удалось подключиться", "Что ответил сервер, записано в «Логах».")
         }
+    }
+
+    /** The session was lost after the sign-in: the server did answer, so nothing here says it is down or unreachable. */
+    fun lost(kind: SshFailure): Said = when (kind) {
+        SshFailure.TIMEOUT -> Said("Сервер не ответил вовремя", "Сервер занят или связь с ним медленная. Проверьте снова.")
+        else -> Said("Соединение оборвалось", "Связь с сервером прервалась посреди проверки. Проверьте снова.")
     }
 
     fun privilege(kind: PrivilegeFailure, login: String): Said = when (kind) {
@@ -177,13 +185,17 @@ internal object ServerTexts {
     /** A box problem in words: its title and what it means. The engine's code and detail stay for the ones without words. */
     fun issue(issue: BoxIssue): Pair<String, String> = when (issue.code) {
         "B9" -> "Два сервера на одном UDP-порту" to "Работает только один (${issue.detail}). Какой убрать, выбирается действиями у самой установки."
-        "B10" -> "Порт сервера занят другой программой" to "${issue.detail}. Пока порт занят, сервер на нём не запустится."
-        "B11" -> "Прежняя установка не дошла до конца" to issue.detail
+        "B10" -> "Порт сервера занят другой программой" to "Пока порт занят, сервер на нём не запустится."
+        "B11" -> "Прежняя установка не дошла до конца" to "Она оборвалась на полпути; что от неё осталось, показано ниже."
         "B14", "B24" -> "Проблема сервера" to "Служба ${issue.subject} без своего помощника оставит Docker выключенным после перезагрузки."
         "B15" -> "Проблема сервера" to "Сервер перешёл под swg-panel, а таймер сертификата прежней установки всё ещё работает."
         "S1" -> "Проблема сервера" to "От нашей установки осталась настройка, которая включает пересылку пакетов при каждой загрузке."
-        "B17" -> "Интерфейс csqtt1 занят другой программой" to "Сервер из приложения 2.5 удалит его при своём следующем запуске (${issue.detail})."
-        else -> "Проблема сервера" to "${issue.code}: ${issue.detail}"
+        "B17" -> "Интерфейс csqtt1 занят другой программой" to "Сервер из приложения 2.5 удалит его при своём следующем запуске."
+        "B20" -> "Проблема сервера" to "От swg-panel остались службы сервера, а её агент (swg-noded) не работает."
+        "B21" -> "Проблема сервера" to "Переезд прежней установки на MRTT не дошёл до конца."
+        "B23" -> "Проблема сервера" to "Сервер из приложения всё ещё работает рядом с MRTT, в той же подсети."
+        // a problem the engine learns to name after this build: by its code, so that it can be looked up
+        else -> "Проблема сервера" to "Код ${issue.code}"
     }
 
     fun plural(count: Int, one: String, few: String, many: String): String {
@@ -304,15 +316,23 @@ internal fun checkRows(progress: CheckProgress): List<CheckRow> {
         else -> CheckRow(CheckRowId.Ssh, RowState.Done, "${progress.login} · $how")
     }
     val notRoot = box?.stops?.firstOrNull { ServerTexts.rowOf(it.finding) == CheckRowId.Root }
+    val lostAt = progress.lost?.let { ServerTexts.lost(it).fact }
     rows += when {
         progress.ssh != null || progress.stage == CheckStage.Connecting -> CheckRow(CheckRowId.Root, RowState.Pending)
         progress.privilege != null -> CheckRow(CheckRowId.Root, RowState.Failed, ServerTexts.privilege(progress.privilege, progress.login).fact)
+        lostAt != null && progress.stage == CheckStage.Elevating -> CheckRow(CheckRowId.Root, RowState.Failed, lostAt)
         notRoot != null -> CheckRow(CheckRowId.Root, RowState.Failed, ServerTexts.stop(notRoot).fact)
         progress.stage == CheckStage.Elevating -> CheckRow(CheckRowId.Root, RowState.Active)
         else -> CheckRow(CheckRowId.Root, RowState.Done, progress.root?.text)
     }
     val inspection = listOf(CheckRowId.System, CheckRowId.Installs, CheckRowId.Ports, CheckRowId.Environment)
     when {
+        // the session was lost while the inspection ran: said on its first row, the rest never came
+        lostAt != null && progress.stage == CheckStage.Inspecting -> {
+            rows += CheckRow(CheckRowId.System, RowState.Failed, lostAt)
+            inspection.drop(1).forEach { rows += CheckRow(it, RowState.Pending) }
+        }
+        lostAt != null -> inspection.forEach { rows += CheckRow(it, RowState.Pending) }
         // one script, about a second: its four rows turn together
         box == null && !progress.broken && progress.stage == CheckStage.Inspecting -> inspection.forEach { rows += CheckRow(it, RowState.Active) }
         progress.broken -> {
@@ -340,7 +360,8 @@ internal fun checkRows(progress: CheckProgress): List<CheckRow> {
 internal fun checkHelp(progress: CheckProgress): String? = when {
     progress.ssh != null -> ServerTexts.ssh(progress.ssh, progress.login).help
     progress.privilege != null -> ServerTexts.privilege(progress.privilege, progress.login).help
-    progress.broken -> "Ответ сервера оборвался на полпути. Проверьте снова; если повторится — что пришло, записано в «Логах»."
+    progress.lost != null -> ServerTexts.lost(progress.lost).help
+    progress.broken -> "Ответ сервера оборвался на полпути. Проверьте снова."
     progress.stage == CheckStage.Ended && progress.box?.opensList == false ->
         progress.box.stops.first().let { ServerTexts.stop(it).help }
     else -> null
@@ -384,15 +405,21 @@ internal object InstanceViews {
         return box.entries.map { entry -> view(entry, box, on[entry.installation.name].orEmpty(), drift?.takeIf { it.first === entry }?.second) }
     }
 
+    /** An installation a profile can be for: a server of this protocol, there or stopped — never what is left of one. */
+    private fun holdsProfiles(entry: Entry): Boolean =
+        entry.installation.state != InstallState.LEFTOVER && entry.compatibility != Compatibility.OTHER_PROTOCOL
+
     /**
-     * Which profile connects to which installation: one that dials the installation's UDP port, and either links this
-     * VPS record or dials the address the record signs in to.
+     * Which profile is for which installation: one that dials an address, to the installation's UDP port, and either
+     * links this VPS record or dials the address the record signs in to. A profile that dials nothing (a slot that only
+     * held the record) is on no server, and nothing is on leftovers or on another protocol's server, whatever port
+     * they claim.
      */
     internal fun profilesOn(box: ServerBox, vps: Int, vpsHost: String, profiles: List<ServerProfile>): Map<String, List<ServerProfile>> =
         box.entries.associate { entry ->
             val port = entry.installation.claims.udpPort
             entry.installation.name to profiles.filter { p ->
-                port != null && p.port == port && (p.vps == vps || (p.host.isNotEmpty() && p.host.equals(vpsHost, ignoreCase = true)))
+                port != null && holdsProfiles(entry) && p.host.isNotEmpty() && p.port == port && (p.vps == vps || p.host.equals(vpsHost, ignoreCase = true))
             }
         }
 
@@ -403,7 +430,7 @@ internal object InstanceViews {
      */
     internal fun drift(box: ServerBox, vps: Int, profiles: List<ServerProfile>, on: Map<String, List<ServerProfile>>): Pair<Entry, ServerProfile>? {
         val ports = box.entries.mapNotNull { it.installation.claims.udpPort }.toSet()
-        val stale = profiles.filter { it.vps == vps && it.port !in ports }
+        val stale = profiles.filter { it.vps == vps && it.host.isNotEmpty() && it.port !in ports }
         val free = box.entries.filter { e ->
             e.installation.claims.udpPort != null && on[e.installation.name].isNullOrEmpty() && e.offers.any { it.action == Action.CONNECT }
         }
@@ -413,12 +440,13 @@ internal object InstanceViews {
     private fun view(entry: Entry, box: ServerBox, profiles: List<ServerProfile>, stale: ServerProfile?): InstanceView {
         val install = entry.installation
         val shown = entry.offers.filterNot { it.folded }
-        // removal is never one tap from the list: behind ⋮, with its question. Leftovers are the exception — removing
-        // them is what their card is for
+        // the removal of a server is never one tap from the list: behind ⋮, with its question. Leftovers' own removal
+        // («Удалить остатки») is in the row — it is what their card is for
         val row = shown.filter { it.action != Action.REMOVE && it.action != Action.REMOVE_WITH_STORE }.take(2)
         val rest = entry.offers.filterNot { it in row }
         val connectable = entry.offers.any { it.action == Action.CONNECT }
-        val actions = row.map { shownAction(it, box.carried) }.let { list ->
+        val ours = install.owner == Owner.OURS
+        val actions = row.map { shownAction(it, box.carried, ours) }.let { list ->
             // «Обновить с сервера» reads the connection back, as «Подключиться» does: first, and the row keeps two
             if (stale == null) list
             else (listOf(ShownAction(Action.CONNECT, "Обновить с сервера", null, primary = true, danger = false)) +
@@ -434,7 +462,7 @@ internal object InstanceViews {
             qualifier = qualifier(entry, stale),
             note = note(entry, box.carried, profiles, stale, connectable),
             actions = actions,
-            more = rest.map { shownAction(it, box.carried) },
+            more = rest.map { shownAction(it, box.carried, ours) },
             profiles = profiles,
             entry = entry,
         )
@@ -514,14 +542,16 @@ internal object InstanceViews {
             first == Action.RESTORE -> "«Восстановить» вернёт сервер под тем же именем, с паролями клиентов"
             first == Action.UPDATE && entry.installation.owner != Owner.OURS ->
                 "Переедет на $carried с клиентами и паролями; клиенты 2.5 подключатся как раньше"
+            // a server that does not run connects nobody: the profile is set for it
+            profiles.size == 1 && entry.installation.state != InstallState.RUNNING -> "Профиль «${profiles.single().name}» настроен на этот сервер"
             profiles.size == 1 -> "Профиль «${profiles.single().name}» подключён к этому серверу"
-            profiles.size > 1 -> "К этому серверу подключены профили: " + profiles.joinToString(", ") { "«${it.name}»" }
+            profiles.size > 1 -> "На этот сервер настроены профили: " + profiles.joinToString(", ") { "«${it.name}»" }
             connectable -> "Профиля для него на этом телефоне нет: «Подключиться» создаст его"
             else -> null
         }
     }
 
-    internal fun shownAction(offer: Offer, carried: Version): ShownAction {
+    internal fun shownAction(offer: Offer, carried: Version, ours: Boolean = true): ShownAction {
         val (text, sub) = when (offer.action) {
             Action.CREATE -> "Создать новый" to null
             Action.CONNECT -> "Подключиться" to null
@@ -531,7 +561,8 @@ internal object InstanceViews {
             Action.START -> "Запустить" to null
             Action.REPAIR, Action.REBUILD_MANIFEST -> "Починить" to null
             Action.JOURNAL -> "Журнал" to "на сервере ничего не меняется"
-            Action.REMOVE -> "Удалить" to "база останется: «Восстановить» вернёт клиентов"
+            // only a server of ours comes back by «Восстановить»: what is left of another install is removed, no more
+            Action.REMOVE -> "Удалить" to if (ours) "база останется: «Восстановить» вернёт клиентов" else "база клиентов останется на сервере"
             Action.REMOVE_WITH_STORE -> "Удалить вместе с базой" to "набранное подтверждение"
             Action.REINSTALL_CLEAN -> "Переустановить начисто" to "на его месте — новый, пустой"
             Action.RESTORE -> "Восстановить" to null
@@ -556,7 +587,8 @@ internal fun serverQuestionText(box: ServerBox): String = when {
             "${ServerTexts.plural(box.servers, "сервер", "сервера", "серверов")} CSQTT. " +
             "Что с ${ServerTexts.plural(box.servers, "ним", "ними", "ними")} сделать?"
     else -> "${ServerTexts.plural(box.entries.size, "Нашлась", "Нашлось", "Нашлось")} ${box.entries.size} " +
-        "${ServerTexts.plural(box.entries.size, "запись", "записи", "записей")}. Что с ними сделать?"
+        "${ServerTexts.plural(box.entries.size, "запись", "записи", "записей")}. " +
+        "Что с ${ServerTexts.plural(box.entries.size, "ней", "ними", "ними")} сделать?"
 }
 
 /**
@@ -594,9 +626,8 @@ internal fun instanceDetails(install: Installation): List<Pair<String, String>> 
         unit?.let { "Служба" to it.id },
         install.containers.firstOrNull()?.let { "Контейнер" to it.name },
         (unit?.exec?.takeIf { it.isNotEmpty() } ?: proc?.exe)?.let { "Бинарник" to it },
-        install.build?.let { build ->
-            "Сборка" to listOfNotNull(build.version, proc?.sha?.takeIf { it.isNotEmpty() }?.let { "sha256 ${it.take(7)}…" }).joinToString(" · ")
-        },
+        listOfNotNull(install.build?.version?.takeIf { it.isNotBlank() }, proc?.sha?.takeIf { it.isNotEmpty() }?.let { "sha256 ${it.take(7)}…" })
+            .takeIf { it.isNotEmpty() }?.let { "Сборка" to it.joinToString(" · ") },
         (install.claims.configDir ?: store?.dir)?.let { "Каталог" to it },
         base?.let { file ->
             "База" to listOfNotNull(

@@ -97,6 +97,37 @@ class ServerCheckTest {
     }
 
     @Test
+    fun `a session lost after the sign-in is said where the check stood, never as a server that does not answer`() {
+        val sudo = CheckProgress(login, byKey = true, CheckStage.Elevating, lost = SshFailure.CLOSED)
+        assertTrue(sudo.failed)
+        assertEquals(
+            listOf(RowState.Done, RowState.Failed) + List(4) { RowState.Pending }, checkRows(sudo).map { it.state },
+        )
+        assertEquals("Соединение оборвалось", checkRows(sudo)[1].fact)
+        val inspecting = CheckProgress(login, byKey = true, CheckStage.Inspecting, root = RootWay.Sudo, lost = SshFailure.TIMEOUT)
+        assertEquals(
+            listOf(RowState.Done, RowState.Done, RowState.Failed) + List(3) { RowState.Pending }, checkRows(inspecting).map { it.state },
+        )
+        assertEquals("через sudo", checkRows(inspecting)[1].fact)
+        assertEquals("Сервер не ответил вовремя", checkRows(inspecting)[2].fact)
+        // the server answered and was signed in to: it is neither «выключен» nor to be reached by another access
+        assertFalse(checkHelp(inspecting)!!.contains("выключен"))
+        assertFalse(checkAsksForAccess(inspecting))
+        assertFalse(checkAsksForAccess(sudo))
+    }
+
+    @Test
+    fun `a box problem is said in words, with no English of the engine's inside them`() {
+        for (code in listOf("B10", "B11", "B14", "B15", "B17", "B20", "B21", "B23", "B24", "S1")) {
+            val (title, text) = ServerTexts.issue(com.csqtt.deploy.plan.BoxIssue(code, "UDP 46000 held by nginx did not finish", false, "csqtt-docker-prereq.service"))
+            assertFalse("$code: $text", text.contains("held by") || text.contains("did not finish") || text.startsWith(code))
+            assertTrue(code, title.isNotEmpty() && text.isNotEmpty())
+        }
+        // one the engine learns to name later is told by its code, never by a sentence that is not ours
+        assertEquals("Код B99", ServerTexts.issue(com.csqtt.deploy.plan.BoxIssue("B99", "something new", false)).second)
+    }
+
+    @Test
     fun `at its end each row says its own result`() {
         val box = Reports.box(Reports.report())
         val done = checkRows(CheckProgress(login, byKey = true, CheckStage.Ended, root = RootWay.Root, box = box))
@@ -178,6 +209,10 @@ class ServerCheckTest {
         val mixed = Reports.box(Reports.report("mrtt-systemd-noble", more = Reports.ours("0a1b2c", 1)))
         assertTrue(mixed.entries.size > mixed.servers)
         assertTrue(serverQuestionText(mixed), serverQuestionText(mixed).startsWith("Нашлось ${mixed.entries.size} запис"))
+        // one entry that is no server CSQTT: «с ней», not «с ними»
+        val other = Reports.box(Reports.fixture("mrtt-systemd-noble"))
+        assertEquals(1, other.entries.size)
+        assertEquals("Нашлась 1 запись. Что с ней сделать?", serverQuestionText(other))
         assertTrue(mixed.countText(), mixed.countText().startsWith("${mixed.entries.size} запис"))
     }
 

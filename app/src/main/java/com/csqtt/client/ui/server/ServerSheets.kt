@@ -129,8 +129,7 @@ internal fun VpsListSheet(close: () -> Unit) {
                         selected = entry.index == picked,
                         divided = at > 0,
                         onClick = {
-                            deploy.form.value = null
-                            deploy.picked.value = entry.index
+                            deploy.show(entry.index)
                             close()
                         },
                         trailing = {
@@ -146,7 +145,7 @@ internal fun VpsListSheet(close: () -> Unit) {
         Btn(
             stringResource(R.string.server_add_vps),
             {
-                deploy.form.value = DeployOwner.NEW_VPS
+                deploy.showForm(DeployOwner.NEW_VPS)
                 close()
             },
             Modifier.fillMaxWidth(), icon = Icons.plus,
@@ -214,16 +213,21 @@ internal fun VpsDeleteDialog(arg: String, close: () -> Unit) {
             listOf(
                 FactKind.Gone to stringResource(R.string.server_delete_gone_ssh),
                 FactKind.Kept to stringResource(R.string.server_delete_kept_server),
-            ) + preview.keep.map { profile ->
-                if (withProfiles) FactKind.Gone to stringResource(R.string.server_delete_gone_profile, names[profile].orEmpty())
-                else FactKind.Kept to stringResource(R.string.server_delete_kept_profile, names[profile].orEmpty())
+            ) + (preview.keep + preview.shadows).map { profile ->
+                when {
+                    withProfiles -> FactKind.Gone to stringResource(R.string.server_delete_gone_profile, names[profile].orEmpty())
+                    // a profile that dials nothing itself connects nobody: it stays as what holds the panel's sign-in
+                    profile in preview.shadows -> FactKind.Kept to stringResource(R.string.server_delete_kept_holder, names[profile].orEmpty())
+                    else -> FactKind.Kept to stringResource(R.string.server_delete_kept_profile, names[profile].orEmpty())
+                }
             },
         )
-        if (preview.keep.isNotEmpty()) {
+        if (preview.keep.isNotEmpty() || preview.shadows.isNotEmpty()) {
             ValueBox {
                 CheckRow(
                     stringResource(R.string.server_delete_with_profiles), withProfiles, { withProfiles = it },
-                    Modifier.padding(horizontal = 14.dp), sub = stringResource(R.string.server_delete_with_profiles_sub, quoted(preview.keep)),
+                    Modifier.padding(horizontal = 14.dp),
+                    sub = stringResource(R.string.server_delete_with_profiles_sub, quoted(preview.keep + preview.shadows)),
                 )
             }
         }
@@ -240,14 +244,15 @@ private fun deleteVps(
 ) {
     val messages = owners.messages
     TunnelManager.scope.launch(Dispatchers.Main) {
-        val goes = preview.shadows + if (withProfiles) preview.keep else emptyList()
+        val goes = if (withProfiles) preview.keep + preview.shadows else emptyList()
         // the tunnel may run on a profile that would go with the VPS: it is not deleted from under its run
         if (TunnelManager.connectionState.value.powerIsOn && TunnelManager.runTargetProfile() in goes) {
             messages.show(context.getString(R.string.profile_delete_running))
             return@launch
         }
-        // a check of it still under way ends here: there is no record left for its result
+        // a check of it still under way ends here: there is no record left for its result; nor a form for its access
         owners.deploy.cancel(entry.index)
+        owners.deploy.showForm(null)
         val removed = store.deleteVps(entry.index, withProfiles)
         val text = context.getString(if (entry.name.isBlank()) R.string.server_deleted_address else R.string.server_deleted, entry.title)
         // what went is kept while the message stands: «Вернуть» writes the record back whole, and the profiles with it

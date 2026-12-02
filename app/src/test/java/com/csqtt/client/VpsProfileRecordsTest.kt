@@ -8,6 +8,7 @@ import com.csqtt.client.Store253Snapshots.asMap
 import com.csqtt.client.Store253Snapshots.load
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -117,23 +118,41 @@ class VpsProfileRecordsTest {
     }
 
     @Test
-    fun `a profile that held nothing but the record goes with it, its server's data too`() {
+    fun `a profile that held nothing but the record stays, by its server's name, with its server's data`() {
         // 2.5.3's deploy-only slot: no address to dial, no link, no name — only the record's link and, since the
-        // store's step 15, the panel's sign-in and the pool. Left behind, the next profile to take the slot would
-        // inherit them (card p3-server-data's carry)
-        val prefs = load(
-            """{"strings": {"deploy_ip_3": "203.0.113.3", "deploy_login_3": "root", "server_panel_host_3": "203.0.113.3",
-                            "server_web_password_encrypted_3": "w", "server_vk_pool_3": "${"P".repeat(20)}",
-                            "peer_4": "203.0.113.3", "connection_password_local_4": "pw4"},
+        // store's step 15, the panel's sign-in and the pool. «Удалить VPS» forgets the SSH sign-in and nothing else
+        // (the operator, 2026-12-01): the slot stays a profile — named, so it is one by itself — and what it holds is
+        // neither lost nor left in an empty slot for the next profile to take (card p3-server-data's carry)
+        fun slot(recordName: String) = load(
+            """{"strings": {"deploy_ip_3": "203.0.113.3", "deploy_login_3": "root", "deploy_server_name_3": "$recordName",
+                            "server_panel_host_3": "203.0.113.3", "server_web_password_encrypted_3": "w",
+                            "server_vk_pool_3": "${"P".repeat(20)}", "peer_4": "203.0.113.3", "connection_password_local_4": "pw4"},
                 "ints": {"vps_ref_3": 3, "vps_ref_4": 3, "active_profile": 4}, "booleans": {}}""",
         )
+        val prefs = slot("Дача")
         assertEquals(VpsDeletePreview(keep = listOf(4), shadows = listOf(3)), SettingsStore.vpsDeletePreview(prefs, 3))
-        assertEquals(setOf(3), SettingsStore.deleteVpsKeysAndProfiles(prefs, 3, withProfiles = false))
+        assertEquals("Дача", SettingsStore.profileDisplayName(prefs, 3))
+        assertEquals(emptySet<Int>(), SettingsStore.deleteVpsKeysAndProfiles(prefs, 3, withProfiles = false))
         val after = asMap(prefs)
-        assertTrue(after.keys.none { it in groupKeys(3, ProfileKeyGroup.CONNECTION) || it in groupKeys(3, ProfileKeyGroup.VPS) })
-        assertFalse(SettingsStore.profileInUse(prefs, 3))
+        assertTrue(after.keys.none { it in groupKeys(3, ProfileKeyGroup.VPS) })
+        assertTrue("the slot is a profile by itself", SettingsStore.profileInUse(prefs, 3))
+        assertEquals("Дача", SettingsStore.profileDisplayName(prefs, 3))
+        for (name in listOf("server_panel_host_3", "server_web_password_encrypted_3", "server_vk_pool_3")) assertNotNull(name, after[name])
+        // a profile that was called by the record's name keeps the name too
+        assertEquals("Дача", SettingsStore.profileDisplayName(prefs, 4))
         assertEquals("203.0.113.3", after["peer_4"])
-        assertEquals("pw4", after["connection_password_local_4"])
+
+        // a record without a name of its own: the slot that dials nothing is called by the server's address, and a
+        // profile that dials by itself is left as it was
+        val bare = slot("")
+        SettingsStore.deleteVpsKeysAndProfiles(bare, 3, withProfiles = false)
+        assertEquals("203.0.113.3", SettingsStore.profileDisplayName(bare, 3))
+        assertNull(asMap(bare)["profile_name_4"])
+
+        // «Удалить и профили» takes both, and their servers' data with them
+        val gone = slot("Дача")
+        assertEquals(setOf(3, 4), SettingsStore.deleteVpsKeysAndProfiles(gone, 3, withProfiles = true))
+        assertTrue(asMap(gone).keys.none { it in groupKeys(3, ProfileKeyGroup.CONNECTION) || it in groupKeys(4, ProfileKeyGroup.CONNECTION) })
     }
 
     @Test

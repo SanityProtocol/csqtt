@@ -133,7 +133,7 @@ internal fun ServerTab() {
             LaunchedEffect(current?.index) { if (current != null && picked != current.index) deploy.picked.value = current.index }
             when {
                 form == DeployOwner.NEW_VPS -> AccessForm(null, canLeave = true)
-                current == null -> EmptyCard { deploy.form.value = DeployOwner.NEW_VPS }
+                current == null -> EmptyCard { deploy.showForm(DeployOwner.NEW_VPS) }
                 else -> {
                     val state = states[current.index] ?: VpsState.Unchecked
                     VpsHead(current, state)
@@ -226,12 +226,12 @@ private fun VpsHead(entry: VpsEntry, state: VpsState) {
                 val checking = state is VpsState.Checking
                 MenuRow(Icons.refresh, stringResource(R.string.server_menu_recheck), null, enabled = !checking) {
                     menu = false
-                    deploy.form.value = null
+                    deploy.showForm(null)
                     deploy.check(entry.index)
                 }
                 MenuRow(Icons.key, stringResource(R.string.server_menu_access), stringResource(R.string.server_menu_access_sub), enabled = !checking) {
                     menu = false
-                    deploy.form.value = entry.index.toString()
+                    deploy.showForm(entry.index.toString())
                 }
                 MenuRow(Icons.pencil, stringResource(R.string.server_menu_rename), null) {
                     menu = false
@@ -266,6 +266,22 @@ internal fun MenuRow(icon: ImageVector?, title: String, sub: String?, enabled: B
 
 private const val DRAFT = "vps:"
 
+/**
+ * The one way the access form is opened, changed or left ([target]: a record's index, [DeployOwner.NEW_VPS], or null
+ * for none): what was typed into the form it closes — its secrets, in memory — goes with it, so the next form, or
+ * the next VPS to take a record's slot, never opens with another's password.
+ */
+internal fun DeployOwner.showForm(target: String?) {
+    SecretDrafts.clear(DRAFT)
+    form.value = target
+}
+
+/** «Сервер» on VPS [vps]: whatever form stood is left. */
+internal fun DeployOwner.show(vps: Int) {
+    showForm(null)
+    picked.value = vps
+}
+
 /** The memory-only half of the access form of [target] (a record's index, or [DeployOwner.NEW_VPS]): its secrets. */
 internal object AccessDraft {
     fun key(target: String, field: String) = "$DRAFT$target:$field"
@@ -278,7 +294,6 @@ internal object AccessDraft {
     const val BY_KEY = "by-key"
 
     fun byKey(target: String, stored: Boolean): Boolean = SecretDrafts.typed(key(target, BY_KEY))?.let { it == "1" } ?: stored
-    fun clear(target: String) = SecretDrafts.clear("$DRAFT$target:")
 }
 
 /**
@@ -307,7 +322,8 @@ private fun AccessForm(entry: VpsEntry?, canLeave: Boolean) {
     val byKey = AccessDraft.byKey(target, record.byKey)
     fun secret(field: String, kept: String): String = SecretDrafts.typed(AccessDraft.key(target, field)) ?: kept
     val access = VpsAccess(
-        name = name ?: record.name, host = host ?: record.host, sshPort = port ?: record.sshPort, login = login ?: record.login,
+        // the name as the record has it now: «Переименовать» may have changed it while the form stood
+        name = name ?: entry?.name ?: record.name, host = host ?: record.host, sshPort = port ?: record.sshPort, login = login ?: record.login,
         password = secret(AccessDraft.PASSWORD, record.password), byKey = byKey,
         privateKey = secret(AccessDraft.PRIVATE_KEY, record.privateKey), keyPassphrase = secret(AccessDraft.PASSPHRASE, record.keyPassphrase),
         certificate = secret(AccessDraft.CERTIFICATE, record.certificate),
@@ -317,10 +333,9 @@ private fun AccessForm(entry: VpsEntry?, canLeave: Boolean) {
     val loginError = stringResource(R.string.server_err_login).takeIf { asked && access.login.isBlank() }
     val passwordError = stringResource(R.string.server_err_password).takeIf { asked && !byKey && access.password.isEmpty() }
     val keyError = stringResource(R.string.server_err_key).takeIf { asked && byKey && access.privateKey.isBlank() }
-    fun leave() {
-        AccessDraft.clear(target)
-        deploy.form.value = null
-    }
+    fun leave() = deploy.showForm(null)
+    // one «Проверить сервер» at a time: a second tap while the first is being stored would store a second record
+    var storing by remember(target) { mutableStateOf(false) }
     Card {
         Text(stringResource(R.string.server_access_title), style = Type.cardTitle, color = Csq.colors.text, modifier = Modifier.semantics { heading() })
         Field(
@@ -365,15 +380,16 @@ private fun AccessForm(entry: VpsEntry?, canLeave: Boolean) {
             asked = true
             val whole = access.host.isNotBlank() && access.login.isNotBlank() && access.sshPort.trim().toIntOrNull()?.let { it in 1..65535 } == true &&
                 if (byKey) access.privateKey.isNotBlank() else access.password.isNotEmpty()
-            if (whole) {
+            if (whole && !storing) {
+                storing = true
                 // on the app's scope: asked for, the record is stored and its check runs whatever becomes of the screen
                 TunnelManager.scope.launch(Dispatchers.Main) {
                     val index = store.saveVpsAccess(entry?.index, access)
                     if (index == null) {
+                        storing = false
                         owners.messages.show(context.getString(R.string.server_no_slot))
                     } else {
-                        leave()
-                        deploy.picked.value = index
+                        deploy.show(index)
                         deploy.check(index)
                     }
                 }
@@ -445,7 +461,7 @@ private fun CheckCard(index: Int, progress: CheckProgress, sinceMs: Long?, tookM
         }
         FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (checkAsksForAccess(progress)) {
-                Btn(stringResource(R.string.server_edit_access), { deploy.form.value = index.toString() }, small = true)
+                Btn(stringResource(R.string.server_edit_access), { deploy.showForm(index.toString()) }, small = true)
                 Btn(stringResource(R.string.server_retry), { deploy.check(index) }, kind = BtnKind.Primary, small = true)
             } else {
                 Btn(stringResource(R.string.server_check_again), { deploy.check(index) }, kind = BtnKind.Primary, small = true)
@@ -488,7 +504,8 @@ private fun Found(entry: VpsEntry, box: ServerBox, profiles: List<ServerProfile>
     val messages = LocalOwners.current.messages
     val later = stringResource(R.string.server_action_later)
     val views = remember(box, entry, profiles) { InstanceViews.of(box, entry.index, entry.host, profiles) }
-    box.stops.firstOrNull()?.let { stop ->
+    // what also stops an update is the stop to name: the card's second sentence is about it
+    (box.coreStops.firstOrNull() ?: box.stops.firstOrNull())?.let { stop ->
         NoteCard(
             Icons.warning, Csq.colors.warn, stringResource(R.string.server_stop_title),
             ServerTexts.stop(stop).fact + ". " +

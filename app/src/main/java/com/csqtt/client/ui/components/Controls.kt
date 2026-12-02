@@ -162,7 +162,7 @@ internal fun Field(
                     ) {
                         Box(Modifier.weight(1f)) {
                             if (value.isEmpty()) {
-                                Text(placeholder, style = Type.body, color = colors.faint, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(placeholder, style = Type.body, color = colors.faint, maxLines = lines, overflow = TextOverflow.Ellipsis)
                             }
                             text()
                         }

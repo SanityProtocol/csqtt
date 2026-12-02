@@ -14,10 +14,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.csqtt.client.DeployOwner
 import com.csqtt.client.QuestionPlace
+import com.csqtt.client.R
 import com.csqtt.client.ui.components.Btn
 import com.csqtt.client.ui.components.BtnKind
 import com.csqtt.client.ui.design.Csq
@@ -53,14 +55,14 @@ internal fun ServerQuestionCard(title: String, text: String, action: String, onO
 
 /** «Сервер», on the VPS a question is about. */
 internal fun openServerQuestion(deploy: DeployOwner, nav: com.csqtt.client.ui.shell.NavModel, vps: Int?) {
-    if (vps != null) {
-        deploy.form.value = null
-        deploy.picked.value = vps
-    }
+    if (vps != null) deploy.show(vps)
     nav.select(Tab.Server)
 }
 
-/** Every question of «Сервер» that stands, one card each: over «Логи», where a check's lines are read. */
+/**
+ * The questions of «Сервер» that stand, over «Логи», where a check's lines are read: the one question as its card;
+ * several as one card that counts and names them — the log under it keeps its room however many VPS wait.
+ */
 @Composable
 internal fun ServerQuestionCards(modifier: Modifier = Modifier) {
     val owners = LocalOwners.current
@@ -68,9 +70,14 @@ internal fun ServerQuestionCards(modifier: Modifier = Modifier) {
     val questions by owners.questions.pending.collectAsStateWithLifecycle()
     val asked = questions.filter { it.place == QuestionPlace.Server }
     if (asked.isEmpty()) return
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        for (question in asked) {
-            ServerQuestionCard(question.title, question.text, question.action, { openServerQuestion(owners.deploy, nav, DeployOwner.vpsOf(question)) })
-        }
+    val first = asked.first()
+    val open = { openServerQuestion(owners.deploy, nav, DeployOwner.vpsOf(first)) }
+    if (asked.size == 1) {
+        ServerQuestionCard(first.title, first.text, first.action, open, modifier)
+    } else {
+        ServerQuestionCard(
+            stringResource(R.string.server_questions_title, asked.size), asked.joinToString(" · ") { it.title },
+            stringResource(R.string.server_questions_action), open, modifier,
+        )
     }
 }
