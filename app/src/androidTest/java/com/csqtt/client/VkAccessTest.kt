@@ -565,6 +565,9 @@ class VkAccessTest {
     @Test
     fun theFormsAddressAndSecretsAndASettingsFilesAreTheProfilesPanel() = runBlocking {
         assertNull("no server on the profile yet", own.activePoolPanel(OWN))
+        // opening classic's form on a profile with no record writes nothing: no path is made for it (the review's F1)
+        store.ensureDeploySecretPathUuid()
+        assertEquals("", store.deploySettingsSnapshot.first().secretPathUuid)
         store.saveDeploy("203.0.113.25")
         store.saveDeploySecrets(mainPass = "pw-twenty-five", sshLogin = "root", sshPass = "ssh", webLogin = "admin", webPass = "web-pass")
         val panel = own.activePoolPanel(OWN)!!

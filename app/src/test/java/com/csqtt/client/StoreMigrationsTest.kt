@@ -309,7 +309,8 @@ class StoreMigrationsTest {
             "deploy_vk_pool_handover_1": "{\"ok\":true,\"text\":\"sent\",\"at\":7}",
             "vk_hash_mode_1": "auto_api", "vk_auth_mode_1": "vkcalls",
             "peer_4": "203.0.113.7", "csqtt_link_5": "${Store253Snapshots.participantLink}",
-            "deploy_ip_7": "203.0.113.7", "deploy_web_password_7": "plain", "deploy_secret_path_uuid_7": "path-7",
+            "deploy_ip_7": "203.0.113.7", "deploy_web_password_7": "plain", "deploy_main_password_7": "plain-main",
+            "deploy_secret_path_uuid_7": "path-7",
             "deploy_ip_9": "203.0.113.9", "deploy_web_login_9": "nobody", "deploy_secret_path_uuid_9": "path-9",
             "deploy_vk_pool_9": "$POOL_A",
             "deploy_secret_path_uuid_11": "path-11",
@@ -353,10 +354,13 @@ class StoreMigrationsTest {
         // two profiles of one record each hold a copy — a link's profile too, which has no panel of its own to show
         for (profile in listOf(4, 5)) {
             assertEquals("203.0.113.7", after["server_panel_host_$profile"])
-            assertEquals("a secret from before the keystore moves as it is", "plain", after["server_web_password_$profile"])
+            // the two secrets from before the keystore move as they are (the eleventh key: the review's F1)
+            assertEquals("plain", after["server_web_password_$profile"])
+            assertEquals("plain-main", after["server_main_password_$profile"])
             assertEquals("path-7", after["server_secret_path_uuid_$profile"])
         }
         assertNull(after["deploy_web_password_7"])
+        assertNull(after["deploy_main_password_7"])
         assertEquals("203.0.113.7", after["deploy_ip_7"])
         assertEquals(PoolPanel(4, "203.0.113.7", 46002, "path-7", "w"), SettingsStore.poolPanelOf(prefs, 4) { "w" })
         assertNull(SettingsStore.poolPanelOf(prefs, 5) { "w" })
@@ -372,8 +376,8 @@ class StoreMigrationsTest {
 
         assertEquals(
             (moved.map { "deploy_${it}_1" } + moved.map { "server_${it}_1" } + listOf("server_panel_host_1") +
-                listOf(4, 5).flatMap { listOf("server_panel_host_$it", "server_web_password_$it", "server_secret_path_uuid_$it") } +
-                listOf("deploy_web_password_7", "deploy_secret_path_uuid_7", "deploy_web_login_9", "deploy_secret_path_uuid_9",
+                listOf(4, 5).flatMap { listOf("server_panel_host_$it", "server_web_password_$it", "server_main_password_$it", "server_secret_path_uuid_$it") } +
+                listOf("deploy_web_password_7", "deploy_main_password_7", "deploy_secret_path_uuid_7", "deploy_web_login_9", "deploy_secret_path_uuid_9",
                     "deploy_vk_pool_9", "deploy_secret_path_uuid_11", "deploy_main_password_encrypted_13",
                     "server_main_password_encrypted_12", "store_schema_version")).toSet(),
             changedKeys(before, after),
