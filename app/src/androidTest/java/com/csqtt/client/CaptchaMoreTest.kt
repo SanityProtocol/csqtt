@@ -107,7 +107,11 @@ class CaptchaMoreTest {
         compose.waitUntil(10_000) { shown("Туннель") }
         compose.onNodeWithText("Туннель").performClick()
         compose.waitUntil(10_000) { shown("Дополнительно") }
-        if (!shown("MTU")) compose.onNodeWithText("Дополнительно").performScrollTo().performClick()
+        if (!shown("MTU")) {
+            // folded, the card names what it holds, in the rows' order: «капча» after «отпечаток» (the review's F2)
+            assertTrue(shown("SRTP, транспорт, потоки, MTU, отпечаток, капча, TURN-подсети"))
+            compose.onNodeWithText("Дополнительно").performScrollTo().performClick()
+        }
         compose.waitUntil(5_000) { shown("MTU") }
         list(CAPTCHA).performScrollTo()
     }
@@ -199,11 +203,15 @@ class CaptchaMoreTest {
             ShellTestKit.tunnelOff()
             compose.waitUntil(5_000) { bars() == 0 && !shown("Сейчас", substring = true) }
 
-            // a tunnel on «RJS» has no path: «WBV» picked under it says the run's choice, and nothing of a path
+            // a tunnel on «RJS» has no path: «WBV» picked under it, with the path «Ручной» — another than the run's own
+            // way of solving, which is by itself — says the run's choice, and nothing of a path (the review's F4: with
+            // the path «Авто» nothing of it would wait, and the line would be absent whatever the rule)
+            runBlocking { slot.saveWbvCaptchaSolveMethod("manual") }
             ShellTestKit.tunnelOn(SLOT)
             compose.waitForIdle()
             pick(CAPTCHA, "WBV", CHOICES)
-            compose.waitUntil(5_000) { shown("Сейчас: RJS") && shown(PATH) && bars() == 1 }
+            compose.waitUntil(5_000) { held() == listOf("wv", "manual", "manual") && shown("Сейчас: RJS") && value(PATH) == "Ручной" && bars() == 1 }
+            compose.waitForIdle()
             assertFalse(shown("Сейчас: Авто"))
             assertFalse(shown("Сейчас: Ручной"))
         }

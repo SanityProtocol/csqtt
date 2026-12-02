@@ -355,8 +355,8 @@
     <string name="tunnel_note_old_chip">попросите новую</string>
     <string name="tunnel_note_old">Хеши из ссылки перестали работать. Попросите у владельца новую ссылку или добавьте свои хеши.</string>
     <string name="tunnel_more">Дополнительно</string>
-    <string name="tunnel_more_sub_owner">SRTP, транспорт, потоки, MTU, отпечаток, TURN-подсети</string>
-    <string name="tunnel_more_sub">SRTP, транспорт, потоки, MTU, отпечаток</string>
+    <string name="tunnel_more_sub_owner">SRTP, транспорт, потоки, MTU, отпечаток, капча, TURN-подсети</string>
+    <string name="tunnel_more_sub">SRTP, транспорт, потоки, MTU, отпечаток, капча</string>
     <string name="tunnel_more_unfold">Показать «Дополнительно»</string>
     <string name="tunnel_more_fold">Свернуть «Дополнительно»</string>
     <string name="tunnel_work_auto">Авто</string>
@@ -377,6 +377,7 @@
     <string name="tunnel_streams">Потоки</string>
     <string name="tunnel_streams_limit">Лимит сервера — %1$d (отметка).</string>
     <string name="tunnel_streams_per_hash">%2$d (%1$d на хеш)</string>
+    <string name="tunnel_streams_per_call">%2$d (%1$d на звонок)</string>
     <string name="tunnel_streams_in_use">В работе %1$d из %2$d хешей</string>
     <string name="tunnel_streams_recommended">Рекомендуем не больше %1$d на хеш</string>
     <string name="tunnel_streams_recommended_plain">Рекомендуем не больше %1$d</string>

@@ -237,12 +237,21 @@ class TunnelFormTest {
             openTunnel()
             compose.onNodeWithText("Дополнительно").performScrollTo().performClick()
             compose.waitUntil(5_000) { shown("10 (10 на хеш)") && shown("В работе 1 из 5 хешей") }
-            // at the track's end, right under it: the line is as wide as the track and its text ends at its right edge
+            // at the track's end, under its line: the line is as wide as the track and its text ends at its right edge
             compose.onNode(track).performScrollTo()
             val line = compose.onNodeWithText("В работе 1 из 5 хешей").fetchSemanticsNode()
             val trackAt = compose.onNode(track).fetchSemanticsNode().boundsInRoot
             assertEquals(trackAt.right, line.boundsInRoot.right, 1f)
-            assertTrue("under the track", line.boundsInRoot.top >= trackAt.bottom - 1f)
+            // …under the thumb, and nearer to the track's line than to the row below it (the operator, 2026-12-02:
+            // «move the line closer to the slider bar away from the dropdown below it»)
+            val thumb = with(compose.density) { 10.dp.toPx() }
+            val next = compose.onNode(hasContentDescription("MTU")).fetchSemanticsNode().boundsInRoot
+            assertTrue("under the thumb", line.boundsInRoot.top >= trackAt.center.y + thumb)
+            assertTrue("over the next row", line.boundsInRoot.bottom <= next.top)
+            assertTrue(
+                "nearer the track's line than the list below: ${line.boundsInRoot}, $trackAt, $next",
+                line.boundsInRoot.top - trackAt.center.y < next.top - line.boundsInRoot.bottom,
+            )
             val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
             line.config[SemanticsActions.GetTextLayoutResult].action!!.invoke(layouts)
             val text = layouts.single()
@@ -267,13 +276,18 @@ class TunnelFormTest {
                 ShellTestKit.tunnelOff()
             }
 
-            // «Через API» counts its calls: one for every ten streams, of the six the core takes
+            // «Через API»: the account makes a call for every ten streams, and every one it makes is in use — there
+            // is nothing to count, and the six the core would take are no calls that exist (the review's F6; the
+            // operator, 2026-12-02: «Б»). The pill says the count on a call, as what it is: the profile has no hashes
+            // there («на звонок» только в «Через API»)
             runBlocking { slot.saveVkAccess(VkAccess.Api) }
-            compose.waitUntil(5_000) { shown("В работе 3 из 6 хешей") }
-            // «В обход API» has one call, the account's own, and one hash is nothing to count: no line, as no «на хеш»
-            runBlocking { slot.saveVkAccess(VkAccess.Around) }
-            compose.waitUntil(5_000) { !shown("В работе", substring = true) }
+            compose.waitUntil(5_000) { shown("30 (10 на звонок)") && !shown("В работе", substring = true) }
             assertFalse(shown("на хеш", substring = true))
+            // «В обход API» has one call, the account's own: the number alone, and no line
+            runBlocking { slot.saveVkAccess(VkAccess.Around) }
+            compose.waitUntil(5_000) { !shown("на звонок", substring = true) && shown("30") }
+            assertFalse(shown("на хеш", substring = true))
+            assertFalse(shown("В работе", substring = true))
             // and so with one hash of the profile's own
             runBlocking {
                 slot.saveVkAccess(VkAccess.Hashes)
@@ -636,6 +650,8 @@ class TunnelFormTest {
         assertEquals(90, imported(95, true))
         assertEquals("this build's own file", 30, imported(30, null))
         assertEquals("a count off the tens, of a build that stepped by five, is the ten under it", 10, imported(15, null))
+        // and is stored so: the next file names what the profile runs
+        assertEquals(10, JSONObject(store.exportConfigJson(false, true, false, false)).getJSONObject("deploy").getInt("workers_per_hash"))
     }
 
     @Test

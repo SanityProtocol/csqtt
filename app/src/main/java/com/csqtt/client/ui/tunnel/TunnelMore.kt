@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -285,6 +286,9 @@ private fun captchaName(choice: CaptchaChoice): String = when (choice) {
     CaptchaChoice.Wbv -> WBV
 }
 
+/** How far «В работе N из M хешей» is drawn up towards the track's line: the track keeps 22 dp under its line for a finger. */
+private val InUseRise = 10.dp
+
 /** A zone's colour, and the ground of a pill in it: as a chip of the same kind pairs them. */
 @Composable
 private fun StreamZone.colors(): Pair<Color, Color> {
@@ -299,8 +303,8 @@ private fun StreamZone.colors(): Pair<Color, Color> {
 
 /**
  * «Потоки» (the operator, 2026-11-27; in tens since 2026-12-01): the count the profile asks for, said as the total
- * and, with more than one hash, the most one of them carries — and under the track, at its end, how many of the hashes
- * the count reaches, «В работе 1 из 5 хешей»: the streams go to the hashes a ten at a time, in turn, so ten streams
+ * and, with more than one hash, the most one of them carries — and under the track, at its end, how many of the
+ * profile's hashes the count reaches, «В работе 1 из 5 хешей»: the streams go to the hashes a ten at a time, in turn, so ten streams
  * are on one hash whatever the profile holds (the operator, 2026-12-02, on renders: «A, align right»). The line has
  * four zones, counted per hash — green to 20, blue to 50, orange to 70, red above — so with more hashes they stretch
  * along it. A thumb let go in the orange or the red zone, from a zone below it, is asked about before the count is
@@ -345,9 +349,15 @@ private fun Streams(view: TunnelView) {
             IconBtn(Icons.help, stringResource(R.string.setting_about, name), { nav.open(Routes.info(InfoTopic.STREAMS)) }, small = true, tint = colors.faint)
         }
         // the count in its pill, as the canvas has it, in its zone's colours: the total, which the thumb sets, and
-        // after it what one hash carries of it — with one call that is the same number, and is not said twice
+        // after it what one hash carries of it — with one call that is the same number, and is not said twice. In
+        // «Через API» the profile has no hashes: the account makes the calls, and the count is said of a call (the
+        // operator, 2026-12-02, on renders: «на звонок» только в «Через API»)
         Text(
-            if (perHashSaid && calls > 1) stringResource(R.string.tunnel_streams_per_hash, StreamsPlan.perHash(value, calls), value) else value.toString(),
+            if (perHashSaid && calls > 1) {
+                stringResource(if (autoApi) R.string.tunnel_streams_per_call else R.string.tunnel_streams_per_hash, StreamsPlan.perHash(value, calls), value)
+            } else {
+                value.toString()
+            },
             style = Type.figure, color = zoneColor, softWrap = false,
             modifier = Modifier.background(zoneGround, Shape.pill).padding(horizontal = 10.dp, vertical = 5.dp),
         )
@@ -371,11 +381,16 @@ private fun Streams(view: TunnelView) {
             }
         },
     )
-    // how many of the hashes the count reaches, where the pill says «на хеш»: never with one call
-    if (perHashSaid && calls > 1) {
+    // how many of the hashes the count reaches: where the profile has hashes — its own, or a link's owner's — and
+    // more than one. Not where an account makes the calls: «Через API» makes one for every ten streams, so every one
+    // it makes is in use, and the six the core would take are no calls that exist (the operator, 2026-12-02: «Б»).
+    // The line is the track's: drawn up into the room under the track's line, nearer to it than to the row below
+    // (the operator, the same day: «move the line closer to the slider bar away from the dropdown below it»)
+    if (perHashSaid && calls > 1 && !autoApi) {
         Text(
             stringResource(R.string.tunnel_streams_in_use, StreamsPlan.inUse(value, calls), calls),
-            style = Type.sub, color = colors.muted, textAlign = TextAlign.End, modifier = Modifier.fillMaxWidth(),
+            style = Type.sub, color = colors.muted, textAlign = TextAlign.End,
+            modifier = Modifier.fillMaxWidth().offset(y = -InUseRise),
         )
     }
     // the count the run asked for, while the one picked here waits for a reconnect

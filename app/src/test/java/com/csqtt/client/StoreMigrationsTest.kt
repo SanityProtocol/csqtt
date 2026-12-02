@@ -290,6 +290,25 @@ class StoreMigrationsTest {
     }
 
     @Test
+    fun `step 14 leaves a link's profile on the way its user picked since step 12`() {
+        // the review's F5 of p3-captcha-more: step 12 put a link with an owner's set on «По хешам», as it ran; a way
+        // picked on it since is the user's own, and step 14 is not step 12 again — only the creds of «Капча» move
+        val link = com.csqtt.client.ui.legacy.utils.formatCsqttLink("home.example.net", 46000, "pw", listOf("o".repeat(20)), "")
+        val (before, after) = migrate(
+            """{"strings": {
+                "csqtt_link_3": "$link", "vk_hash_mode_3": "auto_api", "vk_auth_mode_3": "vkcalls",
+                "csqtt_link_4": "$link", "vk_hash_mode_4": "auto_js", "vk_auth_mode_4": "auto_js",
+                "csqtt_link_5": "$link", "vk_hash_mode_5": "manual", "vk_auth_mode_5": "legacy"},
+                "ints": {"store_schema_version": 13},
+                "booleans": {"default_role_decided": true, "csqtt_link_mode_3": true, "csqtt_link_mode_4": true, "csqtt_link_mode_5": true}}""",
+        )
+        assertEquals("auto_api" to "vkcalls", after["vk_hash_mode_3"] to after["vk_auth_mode_3"])
+        assertEquals("auto_js" to "auto_js", after["vk_hash_mode_4"] to after["vk_auth_mode_4"])
+        assertEquals("manual" to "vkcalls", after["vk_hash_mode_5"] to after["vk_auth_mode_5"])
+        assertEquals(setOf("vk_auth_mode_5", "store_schema_version"), changedKeys(before, after))
+    }
+
+    @Test
     fun `«Капча» stores its choice with the path a run takes, and «WBV» keeps its own`() {
         val prefs = load("""{"strings": {"captcha_wbv_solve_method_3": "manual"}, "ints": {"store_schema_version": 14}}""")
         fun held(profile: Int) = listOf("captcha_mode", "captcha_solve_method", "captcha_wbv_solve_method")

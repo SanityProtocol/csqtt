@@ -139,7 +139,7 @@ class VkAccessTest {
             // «По хешам»: the hashes' button under the field; the two old fields are gone, with their names
             assertTrue(shown("Хеши звонков VK · 1 из 6"))
             for (old in listOf("Режим хешей", "Режим кредов", "Ручной", "Авто API", "Авто ВК")) assertFalse(old, shown(old, substring = true))
-            assertTrue("«Дополнительно» no longer names it", shown("SRTP, транспорт, потоки, MTU, отпечаток, TURN-подсети") || shown("Свернуть «Дополнительно»") || shown("MTU"))
+            assertTrue("«Дополнительно» no longer names it", shown("SRTP, транспорт, потоки, MTU, отпечаток, капча, TURN-подсети") || shown("Свернуть «Дополнительно»") || shown("MTU"))
             assertTrue(top(FIELD) < top("Хеши звонков VK · 1 из 6"))
             assertTrue(top("Хеши звонков VK · 1 из 6") < top("Дополнительно"))
 

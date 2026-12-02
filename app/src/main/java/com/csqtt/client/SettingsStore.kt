@@ -1302,8 +1302,8 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             writeLinkKeys(prefs, profile, link)
             prefs[getProfileKey(CSQTT_LINK_MODE, profile)] = true
             // a way to VK picked while the profile held no link was not picked for this one: with an owner's hashes (or
-            // token) in it the link starts by them, as a link always did — an account's way gives place to «По хешам»,
-            // «Капча» stays (the review's F2 of p3-vk-access). A link's profile that takes a new link keeps its way
+            // token) in it the link starts by them, as a link always did — an account's way gives place to «По хешам»
+            // (the review's F2 of p3-vk-access). A link's profile that takes a new link keeps its way
             if (heldNoLink) settleVkAccess(prefs, profile, asItRan = true)
         }
 

@@ -32,6 +32,15 @@ import org.json.JSONObject
 
 import androidx.compose.runtime.Immutable
 
+/**
+ * The core's two lines of «В обход API» that «Логи» take, by how each begins (`rust-client/auth.rs`,
+ * `account_then_guest`): a stream leaves the account's own sessions for the guest entry, and that refusing too, for the
+ * entry where a captcha is solved. A core line no branch of the reader takes is not shown — the review's F1 of
+ * p3-captcha-more: CoreLogLinesTest reads both in the core.
+ */
+internal const val CORE_GUEST_ENTRY = "[VK JS] Переход на гостевой вход"
+internal const val CORE_CAPTCHA_ENTRY = "[VK JS] Переход на вход с капчей"
+
 @Immutable
 enum class LogLevel {
     OK,
@@ -2009,11 +2018,17 @@ object TunnelManager {
                         lineTrim.startsWith("[VK JS] Креды аккаунта") -> {
                             updateProcessLog(identity, "vk_js_account_credentials_progress", "[VK JS] Креды аккаунта готовы ✓", 17, false, LogLevel.OK)
                         }
-                        lineTrim.startsWith("[VK JS] Переход на гостевой вход") -> {
+                        lineTrim.startsWith(CORE_GUEST_ENTRY) -> {
                             val text = lineTrim.substringAfter("[VK JS]").trim()
                             val failed = text.contains("не выполнен")
                             val suffix = if (failed) "" else " ✓"
                             updateProcessLog(identity, "vk_js_account_fallback_progress", "[VK JS] $text$suffix", 17, failed, if (failed) LogLevel.ERR else LogLevel.OK)
+                        }
+                        // «В обход API», the account's sessions and the guest entry both refused: the stream goes on
+                        // to the entry where a captcha is solved (card p3-captcha-more). Said under a key of its own —
+                        // the guest entry's refusal above it stays — so that a captcha's lines have their reason
+                        lineTrim.startsWith(CORE_CAPTCHA_ENTRY) -> {
+                            updateProcessLog(identity, "vk_js_account_captcha_entry", lineTrim, 17, false, LogLevel.LOG)
                         }
                         lineTrim.contains("[WRAP]") -> {
                             updateProcessLog(identity, "wrap_status", "[WRAP] Ключ вычислен ✓", 10, false, LogLevel.OK)

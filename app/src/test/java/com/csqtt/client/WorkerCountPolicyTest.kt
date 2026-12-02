@@ -58,6 +58,12 @@ class WorkerCountPolicyTest {
         assertEquals("a subscription's node capped at 37", 30, WorkerCountPolicy.normalize(100, maximum = 37))
         assertEquals("a cap below the first stop", 10, WorkerCountPolicy.normalize(100, maximum = 3))
         assertEquals(CsqttConstants.Tunnel.WORKERS_PER_GROUP, WorkerCountPolicy.STEP)
+        // a profile's row in «Профили» says the count as it runs, not the number the store holds
+        val stored = Store253Snapshots.load(
+            """{"strings": {"peer_3": "203.0.113.3", "peer_4": "203.0.113.4", "peer_5": "203.0.113.5"},
+                "ints": {"workers_per_hash_3": 15, "workers_per_hash_4": 5, "store_schema_version": 14}}""",
+        )
+        assertEquals(mapOf(3 to 10, 4 to 10, 5 to 20), SettingsStore.profileEntries(stored).associate { it.index to it.workers }.filterKeys { it in 3..5 })
         assertEquals("a new profile starts at the top of the green zone", StreamsPlan.GREEN_PER_HASH, CsqttConstants.Tunnel.DEFAULT_WORKERS)
     }
 
