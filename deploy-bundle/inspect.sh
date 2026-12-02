@@ -441,6 +441,18 @@ EOF
 }
 
 # View 1, processes: a csqtt or mrtt binary by name, and every TUN holder (a foreign one still claims its interface).
+# How long a process has run, in whole seconds: the box's uptime less its start (the 22nd field of its stat, in clock
+# ticks since the boot, read after the name's last «) »: a name may hold spaces and brackets). Nothing where either
+# cannot be read. A server in a unit or in a container is a process on the host all the same, so this one fact is the
+# uptime of both (card p3-inspect-facts).
+inv_tck=$(getconf CLK_TCK 2>/dev/null)
+case $inv_tck in '' | *[!0-9]* | 0) inv_tck=100 ;; esac
+inv_up() {  # inv_up <pid>
+	awk -v tck="$inv_tck" 'NR == FNR {up = $1; next}
+		{s = $0; sub(/^.*\) /, "", s); n = split(s, f, " "); if (n >= 20 && up > 0) {v = int(up - f[20] / tck); if (v >= 0) print v}}' \
+		/proc/uptime "/proc/$1/stat" 2>/dev/null | head -n 1
+}
+
 inv_procs() {
 	# every process's exe in one ls (a readlink each would fork once per process); kernel threads have none
 	ip_exes=$(ls -l /proc/[0-9]*/exe 2>/dev/null | awk -v us="$inv_us" '{for (i = 2; i < NF; i++) if ($i == "->") {
@@ -489,7 +501,7 @@ inv_procs() {
 			;;
 		esac
 		csqtt_emit INV proc "pid=$ip_pid" "exe=$ip_exe" "deleted=${ip_del:-0}" "comm=$(readf "/proc/$ip_pid/comm")" \
-			"unit=$ip_unit" "ctr=$(printf '%.12s' "$ip_ctr")" "tun=$ip_tun" "sha=$inv_sha" "flags=$ip_flags"
+			"unit=$ip_unit" "ctr=$(printf '%.12s' "$ip_ctr")" "tun=$ip_tun" "sha=$inv_sha" "flags=$ip_flags" "up=$(inv_up "$ip_pid")"
 		[ -z "$ip_unit" ] || inv_proc_units="$inv_proc_units $ip_unit"
 		[ -z "$ip_ctr" ] || inv_proc_ctrs="$inv_proc_ctrs $ip_ctr"
 	done <<EOF
@@ -649,6 +661,10 @@ inv_stores() {
 				! grep -q '^# docker ' "$is_d/unit.saved" || is_kdock=1
 			fi ;;
 		esac
+		# the count of clients, where the store's server writes it beside the store (ours from 2.6.0, rust-server
+		# CLIENT_COUNT_FILE; no other does, and the database is not read here: card p3-inspect-facts)
+		is_clients=''
+		[ ! -f "$is_d/clients.count" ] || is_clients=$(head -n 1 "$is_d/clients.count" 2>/dev/null | tr -cd '0-9' | cut -c1-9)
 		# a config dir that is a link (moved to another disk, #5): its removal takes the link, never what it points to (B11b
 		# review F3: the listing says where the data stays)
 		is_link=''
@@ -657,7 +673,7 @@ inv_stores() {
 		is_moved=''
 		[ ! -f "$is_d/.sanity-moved" ] || is_moved=$(head -n 1 "$is_d/.sanity-moved" | tr -cd 'a-z0-9-')
 		csqtt_emit INV store "dir=$is_d" "files=$is_files" "lock=$is_lock" "schema=${is_schema%,}" "env_keys=${is_keys%,}" \
-			"public_ip=$is_ip" "domain=$is_domain" "kept_flags=$is_kflags" "kept_release=$is_krel" "link=$is_link" "moved=$is_moved" "kept_docker=$is_kdock" "docker_flags=$is_dflags"
+			"public_ip=$is_ip" "domain=$is_domain" "kept_flags=$is_kflags" "kept_release=$is_krel" "link=$is_link" "moved=$is_moved" "kept_docker=$is_kdock" "docker_flags=$is_dflags" "clients=$is_clients"
 	done
 }
 

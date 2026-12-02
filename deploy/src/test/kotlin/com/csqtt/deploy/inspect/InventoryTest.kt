@@ -98,6 +98,51 @@ class InventoryTest {
         assertNull(ServerFlags.parse("").udpPort)
     }
 
+    /**
+     * Card p3-inspect-facts: how long a process has run and how many clients a store holds, where the box reports them
+     * (inspect.sh's `up` and `clients`); and what an installation then says of itself. A server of ours in its unit, a
+     * stock one in a container, and a stock store nothing runs.
+     */
+    private val facts = """
+        CSQTT_INV|proc|pid=41|exe=/opt/sanityprotocol/csqtt/3f2a1c/csqtt-server|deleted=0|comm=csqtt-server|unit=sanity-csqtt-3f2a1c.service|ctr=|tun=sqc0|sha=ab|flags=--listen 0.0.0.0:55645 --config-dir /var/lib/sanityprotocol/csqtt/3f2a1c|up=93784
+        CSQTT_INV|proc|pid=58|exe=/opt/sanityprotocol/csqtt/3f2a1c/csqtt-server|deleted=0|comm=csqtt-server|unit=sanity-csqtt-3f2a1c.service|ctr=|tun=|sha=ab|flags=--config-dir /var/lib/sanityprotocol/csqtt/3f2a1c|up=20
+        CSQTT_INV|proc|pid=977|exe=/usr/local/bin/csqtt25|deleted=0|comm=csqtt25|unit=|ctr=0123456789ab|tun=csqtt25|sha=cd|flags=--listen=0.0.0.0:46100 --config-dir /etc/csqtt25|up=61
+        CSQTT_INV|unit|id=sanity-csqtt-3f2a1c.service|load=loaded|active=active|sub=running|result=success|status=0|restarts=0|pid=41|file_state=enabled|fragment=/etc/systemd/system/sanity-csqtt-3f2a1c.service|exec=/opt/sanityprotocol/csqtt/3f2a1c/csqtt-server|exec_ok=1|flags=--listen 0.0.0.0:55645 --config-dir /var/lib/sanityprotocol/csqtt/3f2a1c|pre=|pre_status=|env=
+        CSQTT_INV|ctr|id=0123456789ab|name=csqtt25|image=csqtt25:2.5.3|state=running|pid=977|restarts=0|exit=0|policy=unless-stopped|net=host|labels=|flags=--listen=0.0.0.0:46100 --config-dir /etc/csqtt25|mounts=/etc/csqtt25:/etc/csqtt25|runtime=docker
+        CSQTT_INV|store|dir=/var/lib/sanityprotocol/csqtt/3f2a1c|files=csqtt.db,.server.lock|lock=held|schema=table:client_groups|env_keys=|public_ip=|domain=|clients=12
+        CSQTT_INV|store|dir=/etc/csqtt25|files=csqtt.db,.server.lock|lock=held|schema=table:client_groups|env_keys=|public_ip=|domain=|clients=
+        CSQTT_INV|store|dir=/etc/csqtt|files=csqtt.db|lock=none|schema=table:client_groups|env_keys=|public_ip=|domain=
+        CSQTT_END|8
+    """.trimIndent() + "\n"
+
+    @Test
+    fun aProcessesUptimeAndAStoresClientsAreReadAndAnInstallationCarriesBoth() {
+        val inv = Inventory.from((LineCodec.parse(facts) as Report.Complete).lines)
+        assertEquals(listOf(93784L, 20L, 61L), inv.procs.map { it.up })
+        assertEquals(listOf(12, null, null), inv.stores.map { it.clients })
+        val installs = Classifier.classify(inv).installations
+        // a server of ours with a second process of its own, started later: the server's uptime is the longer
+        val ours = installs.single { it.owner == Owner.OURS }
+        assertEquals(2, ours.procs.size)
+        assertEquals(93784L to 12, ours.uptimeSeconds to ours.clients)
+        // a stock server in its container: a process on the host like any other, and no count — its database is not read
+        val inContainer = installs.single { it.containers.isNotEmpty() }
+        assertEquals(61L to null, inContainer.uptimeSeconds to inContainer.clients)
+        // a store nothing runs has neither
+        val leftover = installs.single { it.procs.isEmpty() }
+        assertEquals(null to null, leftover.uptimeSeconds to leftover.clients)
+        // the report of the first test is from before the two facts, as every fixture of the zoo is: neither is made up
+        val before = inventory()
+        assertNull(before.procs.single().up)
+        assertNull(before.stores.single().clients)
+        // …and a value that is no count is none
+        val odd = "CSQTT_INV|proc|pid=5|exe=/usr/local/bin/csqtt|up=soon\nCSQTT_INV|proc|pid=6|exe=/usr/local/bin/csqtt|up=-4\n" +
+            "CSQTT_INV|store|dir=/etc/csqtt|files=csqtt.db|clients=many\nCSQTT_END|3\n"
+        val oddInv = Inventory.from((LineCodec.parse(odd) as Report.Complete).lines)
+        assertEquals(listOf<Long?>(null, null), oddInv.procs.map { it.up })
+        assertNull(oddInv.stores.single().clients)
+    }
+
     @Test
     fun aLineInspectShDoesNotKnowYetIsSkipped() {
         val lines = (LineCodec.parse("CSQTT_INV|someday|x=1\nCSQTT_INV|proc|pid=x\nCSQTT_END|2\n") as Report.Complete).lines

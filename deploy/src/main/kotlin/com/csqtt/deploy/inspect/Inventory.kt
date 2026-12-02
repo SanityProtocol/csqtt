@@ -41,8 +41,9 @@ class ServerFlags(val values: Map<String, String?>) {
     }
 }
 
+/** [up]: how long the process has run, in seconds, where the box could say (a report from before the fact has none). */
 data class Proc(val pid: Int, val exe: String, val deleted: Boolean, val comm: String, val unit: String, val container: String,
-    val tuns: List<String>, val sha: String, val flags: ServerFlags)
+    val tuns: List<String>, val sha: String, val flags: ServerFlags, val up: Long? = null)
 
 /**
  * One distinct binary, by its sha256, with the strings that name its build (server-footprints.md §2). [path] is the first
@@ -69,11 +70,14 @@ data class Image(val ref: String, val id: String, val runtime: String)
  * when it is a symlink (a config dir moved to another disk, #5), "" otherwise. [movedTo]: a stock store a move of ours left
  * behind, the instance it went to (`sqc-<id>`, B12 review F5), "" otherwise. [keptDocker]: a kept store of an instance that ran in
  * Docker (P2 B13a). [dockerFlags]: a live instance of ours in Docker, the flags its container runs with, known while Docker is
- * stopped and its container unseen (P2 B13a review F4).
+ * stopped and its container unseen (P2 B13a review F4). [clients]: the count of clients the store holds, where its server
+ * writes it beside the store — ours from 2.6.0; a stock store's database is not read (no sqlite3 on the box, and the
+ * inspection installs nothing), so it has none.
  */
 data class Store(val dir: String, val files: Set<String>, val lock: String, val schema: Set<String>, val envKeys: Set<String>,
     val publicIp: String, val domain: String, val keptFlags: ServerFlags? = null, val keptRelease: String = "",
-    val linkTarget: String = "", val movedTo: String = "", val keptDocker: Boolean = false, val dockerFlags: ServerFlags? = null) {
+    val linkTarget: String = "", val movedTo: String = "", val keptDocker: Boolean = false, val dockerFlags: ServerFlags? = null,
+    val clients: Int? = null) {
     /** A live server holds this store's lock, whatever runs it. */
     val locked: Boolean get() = lock == "held"
 }
@@ -144,7 +148,7 @@ class Inventory(
                 fun int(key: String) = f[key].toIntOrNull()
                 when (line.fields[0]) {
                     "proc" -> procs += Proc(int("pid") ?: continue, f["exe"], f["deleted"] == "1", f["comm"], f["unit"], f["ctr"],
-                        list(f["tun"]), f["sha"], ServerFlags.parse(f["flags"]))
+                        list(f["tun"]), f["sha"], ServerFlags.parse(f["flags"]), f.long("up")?.takeIf { it >= 0 })
                     "exe" -> f["sha"].takeIf { it.isNotEmpty() }?.let { sha ->
                         exes[sha] = Exe(sha, f["path"], f.long("size"), f["label"], f["caption"] == "1", f["startup"], f["swg"] == "1",
                             f["mrtt"] == "1", f["ctr"] == "1")
@@ -165,7 +169,7 @@ class Inventory(
                     "store" -> stores += Store(f["dir"], list(f["files"]).toSet(), f["lock"], list(f["schema"]).toSet(),
                         list(f["env_keys"]).toSet(), f["public_ip"], f["domain"],
                         f["kept_flags"].takeIf { it.isNotEmpty() }?.let { ServerFlags.parse(it) }, f["kept_release"], f["link"], f["moved"], f["kept_docker"] == "1",
-                        f["docker_flags"].takeIf { it.isNotEmpty() }?.let { ServerFlags.parse(it) })
+                        f["docker_flags"].takeIf { it.isNotEmpty() }?.let { ServerFlags.parse(it) }, int("clients")?.takeIf { it >= 0 })
                     "tun" -> tuns += Tun(f["name"], f["state"], f["persist"] == "on")
                     "addr" -> addrs += Addr(f["dev"], f["cidr"])
                     "route" -> routes += Route(f["dst"], f["dev"], f["table"])

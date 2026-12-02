@@ -48,6 +48,15 @@ data class Installation(
     /** Nothing runs it that the inspection could see, and Docker, which may, was stopped (B5 review F1): B4, never a leftover. */
     val dockerUnseen: Boolean get() = "B4" in broken && containers.isEmpty() && units.isEmpty() && procs.isEmpty()
 
+    /**
+     * How long its server has run, in seconds: its longest-running process's, whether a unit or a container runs it.
+     * Null for one that is not running, and for a report from before the fact.
+     */
+    val uptimeSeconds: Long? get() = procs.mapNotNull { it.up }.maxOrNull()
+
+    /** The clients its store holds, where its server says so ([Store.clients]: ours from 2.6.0, no other). */
+    val clients: Int? get() = stores.firstNotNullOfOrNull { it.clients }
+
     /** What the list calls it: its unit or container, else its config dir. */
     val name: String
         get() = units.firstOrNull()?.id ?: containers.firstOrNull()?.name ?: stores.firstOrNull()?.dir ?: procs.firstOrNull()?.exe ?: "?"

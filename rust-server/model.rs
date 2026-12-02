@@ -961,6 +961,10 @@ pub fn resolve_session_ip(db: &Database, session_password: &str) -> Option<Strin
 }
 
 const DATABASE_FILE: &str = "csqtt.db";
+/// The count of clients the store holds, beside it: one line, a number (card p3-inspect-facts). The app's inspection of
+/// a VPS reads it (deploy-bundle/inspect.sh, the store's `clients`) to say how many clients a server has — it cannot
+/// read the database on a box with no sqlite3, and it installs nothing. A count and no more: no name, no password.
+const CLIENT_COUNT_FILE: &str = "clients.count";
 const LEGACY_DATABASE_FILE: &str = "passwords.json";
 const LEGACY_DATABASE_IMPORTED_FILE: &str = "passwords.json.imported";
 const LEGACY_DATABASE_FILES: [&str; 2] = [LEGACY_DATABASE_FILE, LEGACY_DATABASE_IMPORTED_FILE];
@@ -2046,6 +2050,21 @@ fn legacy_password_matches(sqlite: &PasswordEntry, legacy: &PasswordEntry) -> bo
         && sqlite.local_port == legacy.local_port
 }
 
+/// Writes [CLIENT_COUNT_FILE] when the count it holds is another: at every start (`save_database`) and with every
+/// snapshot of the store, under `DATABASE_SAVE_LOCK` as they are. A failure is said and nothing more: the store itself
+/// is written, and the inspection shows no count for a server whose file it cannot read.
+fn write_client_count(config_dir: &Path, clients: usize) {
+    let path = config_dir.join(CLIENT_COUNT_FILE);
+    let text = format!("{clients}\n");
+    if fs::read_to_string(&path).is_ok_and(|current| current == text) {
+        return;
+    }
+    let temporary = config_dir.join(format!("{CLIENT_COUNT_FILE}.tmp"));
+    if let Err(error) = fs::write(&temporary, &text).and_then(|()| fs::rename(&temporary, &path)) {
+        eprintln!("[DB] {CLIENT_COUNT_FILE}: {error}");
+    }
+}
+
 fn persist_database_update(
     config_dir: &Path,
     connection: &mut Option<Connection>,
@@ -2061,7 +2080,11 @@ fn persist_database_update(
         .as_mut()
         .expect("database connection initialized");
     match update {
-        PersistenceUpdate::Snapshot(snapshot) => write_database_snapshot(connection, &snapshot),
+        PersistenceUpdate::Snapshot(snapshot) => {
+            write_database_snapshot(connection, &snapshot)?;
+            write_client_count(config_dir, snapshot.passwords.len());
+            Ok(())
+        }
         PersistenceUpdate::Traffic(traffic) => write_traffic(connection, &traffic),
     }
 }
@@ -2071,7 +2094,9 @@ pub fn save_database(config_dir: &Path, db: &Database) -> Result<()> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut connection = open_database_connection(config_dir)?;
-    write_database_snapshot(&mut connection, db)
+    write_database_snapshot(&mut connection, db)?;
+    write_client_count(config_dir, db.passwords.len());
+    Ok(())
 }
 
 fn write_traffic(connection: &mut Connection, traffic: &TrafficSnapshot) -> Result<()> {
@@ -3041,6 +3066,55 @@ mod tests {
             .get("client1234567890")
             .expect("participant slot exists");
         assert_eq!(participant.ip, "10.66.67.3");
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    /// Card p3-inspect-facts: the count of clients stands beside the store, one line and a number, from the server's
+    /// start on, and follows the store wherever a snapshot of it is written.
+    #[cfg(unix)]
+    #[test]
+    fn the_count_of_clients_stands_beside_the_store_and_follows_it() {
+        use std::os::unix::fs::MetadataExt;
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("csqtt-clientcount-test-{unique}"));
+        let file = directory.join(super::CLIENT_COUNT_FILE);
+        let count = || std::fs::read_to_string(&file).expect("the count's file");
+        let mut database = Database::default();
+        // a start saves the store (main): a server with no client yet says so
+        save_database(&directory, &database).expect("save database");
+        assert_eq!(count(), "0\n");
+        for password in ["first-client-password", "second-client-password"] {
+            database.passwords.insert(password.to_owned(), PasswordEntry::default());
+        }
+        save_database(&directory, &database).expect("save database");
+        assert_eq!(count(), "2\n");
+        // the same count again is not written again: the file is the one it was
+        let written = std::fs::metadata(&file).unwrap().ino();
+        save_database(&directory, &database).expect("save database");
+        assert_eq!(std::fs::metadata(&file).unwrap().ino(), written);
+        // the panel's changes go through the persistence queue: a snapshot moves the count, traffic alone does not
+        database.passwords.remove("first-client-password");
+        let mut connection = None;
+        super::persist_database_update(
+            &directory,
+            &mut connection,
+            super::PersistenceUpdate::Snapshot(Box::new(database.clone())),
+        )
+        .expect("persist a snapshot");
+        assert_eq!(count(), "1\n");
+        super::persist_database_update(
+            &directory,
+            &mut connection,
+            super::PersistenceUpdate::Traffic(super::TrafficSnapshot::default()),
+        )
+        .expect("persist traffic");
+        assert_eq!(count(), "1\n");
+        // no name and no password of a client is in it, and nothing is left beside it
+        assert!(!directory.join(format!("{}.tmp", super::CLIENT_COUNT_FILE)).exists());
+        assert_eq!(load_database(&directory).expect("load database").passwords.len(), 1);
         let _ = std::fs::remove_dir_all(directory);
     }
 }
