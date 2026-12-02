@@ -8,6 +8,7 @@ import com.csqtt.deploy.inspect.Classifier
 import com.csqtt.deploy.inspect.Inventory
 import com.csqtt.deploy.plan.Proposer
 import com.csqtt.deploy.plan.ProposalRefused
+import com.csqtt.deploy.run.Addresses
 import com.csqtt.deploy.run.Attached
 import com.csqtt.deploy.run.Connection
 import com.csqtt.deploy.run.Core
@@ -74,6 +75,11 @@ private const val USAGE = """usage: deploy-cli <command>
                           mode=docker (B13a): the instance a container of our own image; its root filesystem the box
                           has, fetches (the release, or the target's rootfs_url=) or is given (the target's rootfs=<file>);
                           rootfs_source=fetch|upload forces one
+                          The target's connect_address= («Адрес подключения»: what clients dial) and panel_address=
+                          («Адрес панели»: where the panel is opened and what its certificate is for) set the two
+                          addresses, each an IPv4 address or a domain; without them both are the server's own. A domain
+                          is asked on the box first: one that does not resolve, and a panel's that leads elsewhere, stop
+                          the create (exit 2)
   readback <target> <id>  «Подключиться» to an instance of ours: its connection read back, then the same outside check
   remove <target> <id> [purge]   an instance of ours removed (B11): its store kept for «Восстановить», or with purge, gone
   restore <target> <id>   «Восстановить» a kept store with the target's core: its clients come back
@@ -90,7 +96,8 @@ private const val USAGE = """usage: deploy-cli <command>
                           checked from here. resume=<run id>: «Продолжить» a move a reboot or a kill cut off, with its kept plan
   update <target> <id>    an instance of ours to the target's core (B10): stage, switch, verify, rolled back on a failure;
                           then its connection read back (the same passwords and pin) and checked from here
-  le <target> <id>        «Сертификат» (B14): the panel's certificate from Let's Encrypt (renewed by our timer), then the
+  le <target> <id>        «Сертификат» (B14): the panel's certificate from Let's Encrypt (renewed by our timer) for the
+                          address the instance's panel is opened at (the read-back's: an IPv4 address, or a domain), then the
                           connection read back; run by itself after a create, a move or a restore unless the target says le=0.
                           The target's acme_url=, acme_ca=<file> and pip_find_links= point it elsewhere (the zoo's Pebble)
 exit: 0 done · 2 usage · 3 the host key changed (both fingerprints printed) · 4 an SSH failure (its kind printed)
@@ -492,11 +499,13 @@ private fun create(session: SshSession, p: Properties, target: File, words: List
             println("run $resumeOf is not a create the box lists as cut off: nothing to continue")
             return 2
         }
-        val proposal = runner.keptPlan(resumeOf)?.let { proposalOfKeptPlan(it) }
+        val kept = runner.keptPlan(resumeOf)
+        val proposal = kept?.let { proposalOfKeptPlan(it) }
             ?: return 2.also { println("no create plan kept for run $resumeOf on the box") }
         println("will: «Продолжить» ${proposal.instance} from run $resumeOf: what it left goes, the create runs again")
         val rootfs = if (proposal.docker) rootfsChoice(preflight, inventory, core, p) ?: return 2 else null
-        return runCreate(remote, root, runner, target, proposal, preflight, core, p, resumeOf = resumeOf, rootfs = rootfs)
+        // (its two addresses as that run had them: what the user typed is kept)
+        return runCreate(remote, root, runner, target, proposal, CreateRun.addressesOfKeptPlan(kept), core, p, resumeOf = resumeOf, rootfs = rootfs)
     }
     val proposed = try {
         Proposer.propose(classification, inventory)
@@ -523,13 +532,37 @@ private fun create(session: SshSession, p: Properties, target: File, words: List
         com.csqtt.deploy.run.DockerMode.refusal(preflight)?.let { return 2.also { _ -> println("refused: Docker: $it; systemd is offered") } }
         rootfsChoice(preflight, inventory, core, p) ?: return 2
     } else null
+    val addresses = addressesOf(remote, preflight, p) ?: return 2
     val plan = Proposer.createPlan(proposal, classification)
     val dockerWill = if (rootfs != null) {
         com.csqtt.deploy.run.DockerMode.hostChanges(preflight) + com.csqtt.deploy.run.DockerMode.sourceWill(rootfs)
     } else emptyList()
     (plan.will + CreateRun.hostChanges(preflight, proposal) + dockerWill).forEach { println("will: $it") }
+    println("will: clients dial ${addresses.first}; the panel is opened at ${addresses.second}")
     plan.unchanged.forEach { println("unchanged: $it") }
-    return runCreate(remote, root, runner, target, proposal, preflight, core, p, resumeOf = null, rootfs = rootfs)
+    return runCreate(remote, root, runner, target, proposal, addresses, core, p, resumeOf = null, rootfs = rootfs)
+}
+
+/**
+ * «Адрес подключения» and «Адрес панели» (CREATE-NEW-PLAN §1.3): the target's connect_address= and panel_address=, each the
+ * server's own address when not set; held to the engine's rules, a domain asked on the box before anything is made. null, said
+ * why, when one cannot stand.
+ */
+private fun addressesOf(remote: com.csqtt.deploy.ssh.Remote, preflight: Preflight, p: Properties): Pair<String, String>? {
+    val sshHost = p.prop("host").orEmpty()
+    val own = CreateRun.publicAddress(preflight, sshHost)
+    // (the server's own address is the engine's, never typed: only a typed one is held to the form's rule and asked on the box)
+    val connect = p.prop("connect_address")
+    val panel = p.prop("panel_address")
+    val shape = listOfNotNull(connect?.let { a -> Addresses.problem(a)?.let { "connect_address" to it } },
+        panel?.let { a -> Addresses.problem(a)?.let { "panel_address" to it } })
+    if (shape.isNotEmpty()) return null.also { shape.forEach { println("problem ${it.first}: ${it.second}") } }
+    val facts = Addresses.lookup(remote, listOfNotNull(connect, panel))
+    if (!facts.checked) println("warning: the box has no getent: the domains were not checked there")
+    val found = listOfNotNull(connect?.let { a -> Addresses.connectionProblem(a, facts)?.let { "connect_address" to it } },
+        panel?.let { a -> Addresses.panelProblem(a, facts, setOf(own, sshHost))?.let { "panel_address" to it } })
+    if (found.isNotEmpty()) return null.also { found.forEach { println("problem ${it.first}: ${it.second}") } }
+    return (connect ?: own) to (panel ?: own)
 }
 
 /**
@@ -553,11 +586,11 @@ private fun rootfsChoice(preflight: Preflight, inventory: Inventory, core: Core,
 }
 
 private fun runCreate(remote: com.csqtt.deploy.ssh.Remote, root: RootRunner, runner: Runner, target: File,
-    proposal: com.csqtt.deploy.plan.Proposal, preflight: Preflight, core: Core, p: Properties, resumeOf: String?,
+    proposal: com.csqtt.deploy.plan.Proposal, addresses: Pair<String, String>, core: Core, p: Properties, resumeOf: String?,
     rootfs: com.csqtt.deploy.run.RootfsChoice? = null): Int {
     val credentials = Credentials.generate()
     val sshHost = p.prop("host").orEmpty()
-    val runPlan = CreateRun.plan(proposal, CreateRun.publicAddress(preflight, sshHost), core, credentials, resumeOf, rootfs)
+    val runPlan = CreateRun.plan(proposal, addresses.first, core, credentials, resumeOf, rootfs, panelHost = addresses.second)
     val coordinator = coordinator(target)
     val runId = Runner.newRunId()
     val before = coordinator.state
@@ -603,18 +636,24 @@ private fun startAndFollow(runner: Runner, target: File, plan: RunPlan): Int {
 }
 
 /**
- * «Сертификат» (P2 B14): the box inspected again (its :80 and Python as they are now), its «Будет», the run. It ends ok when the
- * server keeps its own certificate, the cause in its result; the target's acme_url, acme_ca and pip_find_links for the zoo.
+ * «Сертификат» (P2 B14): the box inspected again (its :80 and Python as they are now), its «Будет», the run, for the address
+ * the instance's panel is opened at: the read-back's (CREATE-NEW-PLAN §1.3). It ends ok when the server keeps its own
+ * certificate, the cause in its result; the target's acme_url, acme_ca and pip_find_links for the zoo.
  */
 private fun runLe(root: RootRunner, runner: Runner, target: File, id: String, p: Properties): Int {
+    val panelHost = try {
+        ReadBack.read(root, id, p.prop("host").orEmpty()).panelHost
+    } catch (failed: ReadBackFailed) {
+        println("readback failed: ${failed.reason}")
+        return 7
+    }
     val result = root.runScript(Bundle.bytes("lib/marker.sh") + Bundle.bytes("inspect.sh"), emptyList(), deadlineMs = 60_000)
     val report = LineCodec.parse(result.stdoutText) as? Report.Complete ?: return 4.also { println("inspection: report broken") }
     val preflight = Preflight.from(report.lines)
-    val publicIp = CreateRun.publicAddress(preflight, p.prop("host").orEmpty())
-    com.csqtt.deploy.run.LeRun.will(preflight, publicIp).forEach { println("will: $it") }
+    com.csqtt.deploy.run.LeRun.will(preflight, panelHost).forEach { println("will: $it") }
     val acme = com.csqtt.deploy.run.LeRun.Acme(p.prop("acme_url").orEmpty(), p.prop("acme_ca")?.let { File(it).readBytes() },
         p.prop("pip_find_links").orEmpty())
-    return startAndFollow(runner, target, com.csqtt.deploy.run.LeRun.plan(id, publicIp, acme))
+    return startAndFollow(runner, target, com.csqtt.deploy.run.LeRun.plan(id, panelHost, acme))
 }
 
 /** The connection read back (never printed: its passwords are compared with what was set, if anything was), then the check. */

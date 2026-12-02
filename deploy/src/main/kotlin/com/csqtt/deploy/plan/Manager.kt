@@ -38,7 +38,11 @@ enum class Action {
     /** «Создать новый»: a new instance of ours, from a Proposal. */
     CREATE,
 
-    /** «Подключиться»: a small run that reads the connection back from a copy of the store and pushes nothing (M-148). */
+    /**
+     * «Подключиться»: a small run that reads the connection back from a copy of the store and pushes nothing (M-148). An
+     * instance of ours only: the read-back reads `sqc-<id>`, and a stock install's is a card of its own (the operator,
+     * 2026-12-02: deferred).
+     */
     CONNECT,
 
     /** «Обновить»: ours to the carried build; a stock 2.5 install moved into our layout (§1.7). */
@@ -63,7 +67,6 @@ enum class Action {
 
     /** «Удалить вместе с базой»: ours and its store, typed (M-134). */
     REMOVE_WITH_STORE,
-    REINSTALL_CLEAN,
 
     /** «Восстановить»: our leftovers brought back under the same id, the store kept. */
     RESTORE,
@@ -166,7 +169,7 @@ object Manager {
         return null
     }
 
-    /** A store with clients in it: what a move carries and «Подключиться» reads (B8's WAL without its database is none, F6). */
+    /** A store with clients in it: what a move carries (B8's WAL without its database is none, F6). */
     fun hasDatabase(install: Installation): Boolean =
         install.stores.any { store -> store.files.any { it in setOf("csqtt.db", "passwords.json", "passwords.json.imported") } }
 
@@ -203,7 +206,8 @@ object Manager {
         val installed = Version.parse(install.build?.version.orEmpty())
         val update = !newer && installed != null && carried > installed
         val purge = Offer(Action.REMOVE_WITH_STORE, folded = true, confirm = "удалить ${install.name} вместе с базой")
-        // a newer instance (another phone's app) is run, connected to and removed, never rebuilt from our older core (F4)
+        // a newer instance (another phone's app) is run, connected to and removed, never rebuilt from our older core (F4).
+        // No «Переустановить начисто» (the operator, 2026-12-02): «Удалить вместе с базой» and «Создать новый» do the same
         val offers = when (install.state) {
             InstallState.RUNNING -> listOfNotNull(
                 Offer(Action.CONNECT, recommended = !update),
@@ -211,7 +215,6 @@ object Manager {
                 Offer(Action.RESTART),
                 Offer(Action.REMOVE),
                 purge,
-                if (newer) null else Offer(Action.REINSTALL_CLEAN, folded = true, confirm = "удалить ${install.name} вместе с базой"),
             )
             InstallState.CRASH_LOOPING, InstallState.FAILED -> listOfNotNull(
                 if (newer) null else Offer(Action.REPAIR, recommended = true),
@@ -256,7 +259,7 @@ object Manager {
             install.broken.none { it in MOVABLE }) {
             return Entry(install, compatibility, listOf(Offer(Action.REMOVE_LEFTOVERS, recommended = true, confirm = confirm)), null)
         }
-        val connect = if (database) Offer(Action.CONNECT) else null
+        // no «Подключиться» on a stock install (the operator, 2026-12-02: deferred): nothing here reads its connection back
         // the server goes, the store stays (§6.10), typed: it is someone else's install
         val remove = Offer(Action.REMOVE, folded = true, confirm = confirm)
         val blocking = install.broken.filterNot { it in MOVABLE }
@@ -277,11 +280,9 @@ object Manager {
             }
         }
         return when (compatibility) {
-            // never downgrade (M-150): a newer build than ours is connected to or removed, never «updated»
-            Compatibility.NEWER_THAN_APP -> Entry(install, compatibility, listOfNotNull(connect?.copy(recommended = true), remove),
-                "Обновить нельзя: установлена более новая версия")
-            Compatibility.UNKNOWN -> Entry(install, compatibility, listOfNotNull(connect?.copy(recommended = true), remove),
-                "Сборка не определена: обновлять её не будем")
+            // never downgrade (M-150): a newer build than ours is removed, never «updated»
+            Compatibility.NEWER_THAN_APP -> Entry(install, compatibility, listOf(remove), "Обновить нельзя: установлена более новая версия")
+            Compatibility.UNKNOWN -> Entry(install, compatibility, listOf(remove), "Сборка не определена: обновлять её не будем")
             Compatibility.OUTDATED_21 -> Entry(install, compatibility, listOfNotNull(
                 if (noMove == null) Offer(Action.UPDATE_FROM_21, recommended = true, warning = "Клиенты 2.1 перестанут подключаться") else null,
                 remove,
@@ -293,7 +294,7 @@ object Manager {
                     broken -> Offer(Action.REPAIR, recommended = true)
                     else -> Offer(Action.UPDATE, recommended = true)
                 }
-                Entry(install, compatibility, listOfNotNull(move, connect?.copy(recommended = move == null), remove), noMove)
+                Entry(install, compatibility, listOfNotNull(move, remove), noMove)
             }
         }
     }

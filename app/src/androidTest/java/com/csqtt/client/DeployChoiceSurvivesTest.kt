@@ -110,7 +110,7 @@ class DeployChoiceSurvivesTest {
             // the list: what was found, with the actions that fit it
             compose.waitUntil(10_000) { shown(FOUND) }
             assertTrue(shown("1 сервер CSQTT · проверено", substring = true))
-            assertTrue(shown("Обновить") && shown("Подключиться"))
+            assertTrue(shown("Обновить") && !shown("Подключиться"))
             assertTrue(shown("Создать новый"))
             assertTrue(compose.onAllNodes(hasContentDescription(ASKED, substring = true)).fetchSemanticsNodes().isNotEmpty())
 

@@ -6,10 +6,11 @@ import com.csqtt.deploy.inspect.Preflight
 import java.util.Base64
 
 /**
- * «Сертификат» (P2 B14; P2-PLAN B14; M-119, M-135): the panel's certificate from Let's Encrypt for an instance of ours, an IP
- * certificate on the short-lived profile, renewed by our timer, the server told to reload it (SIGUSR1: no client is cut). A run
- * of its own after a create, a move or a restore ended ok, so a cut in it never undoes a verified instance; where none can be
- * had the server keeps its own certificate and the run ends ok with the cause.
+ * «Сертификат» (P2 B14; P2-PLAN B14; M-119, M-135): the panel's certificate from Let's Encrypt for an instance of ours, for
+ * the address its panel is opened at (CREATE-NEW-PLAN §1.3): an IP certificate on the short-lived profile, or, for a domain
+ * name, one on the default profile (90 days); renewed by our timer, the server told to reload it (SIGUSR1: no client is cut). A
+ * run of its own after a create, a move or a restore ended ok, so a cut in it never undoes a verified instance; where none can
+ * be had the server keeps its own certificate and the run ends ok with the cause.
  */
 object LeRun {
     /** certbot as pinned in our venv (run.sh's LE_CERTBOT): `--ip-address` came in 5.3; 5.x needs Python 3.10. */
@@ -21,14 +22,15 @@ object LeRun {
      */
     class Acme(val url: String = "", val caPem: ByteArray? = null, val pipFindLinks: String = "")
 
-    fun plan(id: String, publicIp: String, acme: Acme = Acme()): RunPlan = RunPlan("le", linkedMapOf(
-        "id" to id, "public_ip" to publicIp, "acme_url" to acme.url,
+    /** [panelHost]: the panel's address, as the create planned it or the read-back gives it ([Connection.panelHost]). */
+    fun plan(id: String, panelHost: String, acme: Acme = Acme()): RunPlan = RunPlan("le", linkedMapOf(
+        "id" to id, "panel_host" to panelHost, "acme_url" to acme.url,
         "acme_ca" to acme.caPem?.let { Base64.getEncoder().encodeToString(it) }.orEmpty(),
         "pip_find_links" to acme.pipFindLinks,
     ))
 
     /** What the run changes, for its «Будет», and why it would get none where the facts say so already. */
-    fun will(preflight: Preflight, publicIp: String): List<String> {
+    fun will(preflight: Preflight, panelHost: String): List<String> {
         val le = preflight.facts("le")
         val python = le["python"]
         val keep = "панель останется на своём сертификате"
@@ -43,8 +45,10 @@ object LeRun {
             // (ours there already stays, whatever its version: the pin is for a new install, which alone needs venv)
             if (le["certbot"].isEmpty() && le["venv"] != "1") "Установит python3-venv" else null,
             if (le["certbot"].isEmpty()) "Поставит certbot $CERTBOT с PyPI в /opt/sanityprotocol/certbot" else null,
-            "Получит сертификат Let's Encrypt на $publicIp (короткоживущий, около 6 дней): на время проверки откроет TCP 80",
-            "Таймер sanity-csqtt-le.timer будет продлевать его дважды в день; сервер подхватит новый без перезапуска",
+            if (Addresses.isName(panelHost)) "Получит сертификат Let's Encrypt на $panelHost (на 90 дней): на время проверки откроет TCP 80"
+            else "Получит сертификат Let's Encrypt на $panelHost (короткоживущий, около 6 дней): на время проверки откроет TCP 80",
+            if (Addresses.isName(panelHost)) "Таймер sanity-csqtt-le.timer будет продлевать его заранее; сервер подхватит новый без перезапуска"
+            else "Таймер sanity-csqtt-le.timer будет продлевать его дважды в день; сервер подхватит новый без перезапуска",
         )
     }
 }

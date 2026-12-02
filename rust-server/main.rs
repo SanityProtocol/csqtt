@@ -113,7 +113,7 @@ struct Args {
         long,
         env = "CSQTT_PUBLIC_IP",
         default_value = "",
-        help = "Внешний IPv4-адрес сервера для клиентских ссылок"
+        help = "Внешний адрес сервера для клиентских ссылок: IP-адрес или домен"
     )]
     public_ip: String,
 

@@ -34,7 +34,7 @@ class InstanceActionsTest {
         assertEquals(listOf("Подключиться", "Перезапустить"), view.row())
         assertTrue("the recommended one is the primary button", view.actions[0].primary)
         assertFalse(view.actions[1].primary)
-        assertEquals(listOf("Удалить", "Удалить вместе с базой", "Переустановить начисто"), view.menu())
+        assertEquals(listOf("Удалить", "Удалить вместе с базой"), view.menu())
         assertTrue(view.more.all { it.danger && !it.primary })
         assertEquals("набранное подтверждение", view.more[1].sub)
         assertEquals("Профиля для него на этом телефоне нет: «Подключиться» создаст его", view.note)
@@ -64,7 +64,8 @@ class InstanceActionsTest {
         val view = views(Reports.fixture("v253main-systemd-noble")).single()
         assertEquals("CSQTT 2.5.3 · сборка SanityProtocol", view.title)
         assertEquals("csqtt.service", view.name)
-        assertEquals(listOf("Обновить", "Подключиться"), view.row())
+        // no «Подключиться» on a stock server (card p3-engine-addresses: deferred): its profile comes with the move
+        assertEquals(listOf("Обновить"), view.row())
         assertEquals(listOf("Удалить"), view.menu())
         assertNull(view.qualifier)
         assertEquals("Переедет на 2.6.0 с клиентами и паролями; клиенты 2.5 подключатся как раньше", view.note)

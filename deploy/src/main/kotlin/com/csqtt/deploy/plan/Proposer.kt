@@ -158,9 +158,8 @@ object Proposer {
                 // its manifest lost: its openings are found by their names, a firewalld default-zone port cannot be (B11c verify)
                 if (Manager.manifestLost(install)) listOf("Порт, который он открыл в общей зоне firewalld (если такой есть), не отличить " +
                     "от открытого раньше: он останется открытым") else emptyList()
-            Action.REMOVE_WITH_STORE, Action.REINSTALL_CLEAN, Action.REMOVE_LEFTOVERS -> listOf("${install.name} будет удалён" +
-                if (install.stores.isNotEmpty()) " вместе с клиентами и настройками" else "") +
-                if (offer.action == Action.REINSTALL_CLEAN) listOf("на его месте — новый, пустой") else emptyList()
+            Action.REMOVE_WITH_STORE, Action.REMOVE_LEFTOVERS -> listOf("${install.name} будет удалён" +
+                if (install.stores.isNotEmpty()) " вместе с клиентами и настройками" else "")
             Action.RESTART -> listOf("${install.name} будет перезапущен: клиенты переподключатся")
             Action.START -> listOf("${install.name} будет запущен")
             Action.JOURNAL -> listOf("Журнал ${install.name} (на сервере ничего не меняется)")

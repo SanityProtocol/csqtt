@@ -1032,6 +1032,9 @@ action_create() {
 	cr_id=$(plan id) cr_iface=$(plan iface) cr_subnet=$(plan subnet) cr_udp=$(plan udp) cr_web=$(plan web)
 	cr_slot=$(plan slot) cr_bind=$(plan web_bind) cr_version=$(plan version) cr_sha=$(plan core_sha)
 	case $cr_id in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;; *) run_result failed-cleaned "bad instance id $cr_id" "update the app" ;; esac
+	# the two addresses («Адрес подключения», «Адрес панели»: CREATE-NEW-PLAN §1.3) are typed by the user and land in the env
+	# file systemd and Docker read: an address or a name's characters only
+	case "$(plan public_ip)$(plan panel_host)" in *[!A-Za-z0-9.:_-]*) run_result failed-cleaned "the plan's address is no address" "update the app" ;; esac
 	cr_root=/opt/sanityprotocol/csqtt/$cr_id cr_state=/var/lib/sanityprotocol/csqtt/$cr_id
 	cr_unit=sanity-csqtt-$cr_id.service
 	cr_release=$cr_root/releases/$cr_version-$(printf '%.8s' "$cr_sha")
@@ -1197,7 +1200,9 @@ action_create() {
 	install -m 755 "$RUN_DIR/core" "$cr_release/csqtt-server" && ln -sfn "$cr_release" "$cr_root/current" || cr_fail "cannot install the core"
 	run_phase "state and unit" 30
 	# env (0600): the panel login, its secret path, the public address; never the main password, which env would apply over
-	# the store at every start (undoing a change made in the panel): it goes in the one-shot overrides the server consumes
+	# the store at every start (undoing a change made in the panel): it goes in the one-shot overrides the server consumes.
+	# CSQTT_PANEL_HOST is ours alone (the server reads no such key): the address the panel is opened at, which the read-back
+	# returns and «Сертификат» certifies; it travels with the env through an update, a removal that keeps the store, a restore
 	if [ $cr_move = 1 ]; then
 		# a move: the stock install's own login, password, secret path and address, each value as its line had it (systemd reads
 		# both files alike); one missing (B5) is this plan's new one, which the app shows. Its main password is in its store
@@ -1206,12 +1211,14 @@ action_create() {
 			mv_line CSQTT_WEB_PASS "$(sed -n 's/^web_pass=//p' "$RUN_DIR/secrets")"
 			mv_line CSQTT_WEB_SECRET_PATH ""
 			mv_line CSQTT_PUBLIC_IP "$(plan public_ip)"
+			printf 'CSQTT_PANEL_HOST=%s\n' "$(plan panel_host)"
 		} >"$cr_state/env" && chmod 600 "$cr_state/env" || cr_fail "cannot write $cr_state/env"
 	else
 		{
 			printf 'CSQTT_WEB_USER=%s\n' "$(plan web_user)"
 			sed -n 's/^web_pass=/CSQTT_WEB_PASS=/p; s/^secret_path=/CSQTT_WEB_SECRET_PATH=/p' "$RUN_DIR/secrets"
 			printf 'CSQTT_PUBLIC_IP=%s\n' "$(plan public_ip)"
+			printf 'CSQTT_PANEL_HOST=%s\n' "$(plan panel_host)"
 		} >"$cr_state/env" && chmod 600 "$cr_state/env" || cr_fail "cannot write $cr_state/env"
 		( umask 077 && printf '{"main_password":"%s"}\n' "$(sed -n 's/^main_password=//p' "$RUN_DIR/secrets" | sed 's/[\\"]/\\&/g')" \
 			>"$cr_state/deploy-overrides.json" ) || cr_fail "cannot write the main password"
@@ -2150,10 +2157,12 @@ action_remove_foreign() {
 }
 
 # ── le: the panel's certificate from Let's Encrypt (P2 B14; P2-PLAN B14 "as designed"; M-119, M-135) ───────────────────────
-# An IP certificate on the short-lived profile for an instance's panel, in a run of its own after a create, a move or a restore
-# ended ok (a cut here never undoes a verified instance), and again at will. Our ACME state is ours alone: the distro's
-# certbot.timer renews /etc/letsencrypt with its own config and hooks, and a stock removal takes csqtt-ip-* there. One lineage
-# per IP for all our instances on it; our timer renews it, and the server reloads it on SIGUSR1: no client is cut.
+# A certificate for the address an instance's panel is opened at (the plan's panel_host; CREATE-NEW-PLAN §1.3): for an IPv4
+# address one on the short-lived profile (about 6 days, lineage ip-<a-b-c-d>), for a domain name one on the default profile
+# (90 days, lineage dns-<name>). In a run of its own after a create, a move or a restore ended ok (a cut here never undoes a
+# verified instance), and again at will. Our ACME state is ours alone: the distro's certbot.timer renews /etc/letsencrypt with
+# its own config and hooks, and a stock removal takes csqtt-ip-* there. One lineage per address for all our instances on it;
+# our timer renews it, and the server reloads it on SIGUSR1: no client is cut.
 LE_DIR=/var/lib/sanityprotocol/letsencrypt
 LE_VENV=/opt/sanityprotocol/certbot
 LE_HOOK=$LE_VENV/le-hook.sh
@@ -2311,8 +2320,12 @@ le_keep() {
 		lk_to=$(openssl x509 -noout -enddate -in "$in_state/web_cert.pem" 2>/dev/null | sed 's/^notAfter=//')
 		lk_days=$(( ($(date -d "$lk_to" +%s 2>/dev/null || echo 0) - $(date -d "$lk_from" +%s 2>/dev/null || echo 0)) / 86400 ))
 		if [ -n "$lk_from" ] && [ "$lk_days" -lt 10 ]; then
+			# (the panel's address as what it is: a domain a DNS name, an IPv4 address an IP)
 			lk_san="subjectAltName=DNS:localhost,IP:127.0.0.1"
-			case $le_ip in *[!0-9.]* | '') ;; *) lk_san="$lk_san,IP:$le_ip" ;; esac
+			case $(le_kind "$le_host") in
+			dns) lk_san="$lk_san,DNS:$le_host" ;;
+			ip) lk_san="$lk_san,IP:$le_host" ;;
+			esac
 			(umask 077 && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 -subj "/CN=rcgen self signed cert" \
 				-addext "$lk_san" -keyout "$in_state/web_key.pem.new" -out "$in_state/web_cert.pem.new" >/dev/null 2>&1) &&
 				chmod 644 "$in_state/web_cert.pem.new" && mv -f "$in_state/web_key.pem.new" "$in_state/web_key.pem" &&
@@ -2320,6 +2333,16 @@ le_keep() {
 		fi
 	fi
 	run_result ok "the panel keeps its own certificate: $1" "$2"
+}
+
+# le_kind <address, lowercase>: what it is certified as: `ip` an IPv4 address, `dns` a domain name (two labels or more, the
+# last no number: the engine's own rule, Addresses.isName); nothing, and a failure, for anything else
+le_kind() {
+	case $1 in
+	'' | *[!a-z0-9.-]* | *..* | .* | *. | -* | *.-* | *-.* | *-) return 1 ;;
+	*[!0-9.]*) case "$1 ${1##*.}" in *.*" "*[a-z]*) echo dns ;; *) return 1 ;; esac ;;
+	*) echo ip ;;
+	esac
 }
 
 # le_signal: the instance's server told to read its certificate again (SIGUSR1: no client is cut)
@@ -2336,7 +2359,7 @@ le_signal() {
 }
 
 action_le() {
-	le_id=$(plan id) le_ip=$(plan public_ip) le_url=$(plan acme_url)
+	le_id=$(plan id) le_host=$(plan panel_host | tr '[:upper:]' '[:lower:]') le_url=$(plan acme_url)
 	inst_paths "$le_id"
 	le_def=/etc/systemd/system/$in_unit
 	[ -f "$le_def" ] || le_def=$in_state/docker
@@ -2344,11 +2367,13 @@ action_le() {
 		run_result failed-cleaned "sqc-$le_id is not installed here" "check again"
 	# a panel bound to loopback is reached through the tunnel alone: no certificate to get for it
 	! grep -q -- '--web-bind 127\.0\.0\.1' "$le_def" || run_result ok "the panel keeps its own certificate: the panel listens on 127.0.0.1 only" ""
-	case $le_ip in
-	'' | *[!0-9.]* | *..* | .* | *.) le_keep "no public IPv4 address to certify" "" ;;
-	10.* | 127.* | 169.254.* | 192.168.* | 172.1[6-9].* | 172.2[0-9].* | 172.3[01].* | 100.6[4-9].* | 100.[7-9][0-9].* | 100.1[01][0-9].* | 100.12[0-7].*)
+	# what is certified: an IPv4 address, or a domain name; anything else gets none
+	le_as=$(le_kind "$le_host") || le_keep "no public IPv4 address or domain name to certify" ""
+	case $le_as/$le_host in
+	dns/*) ;;
+	ip/10.* | ip/127.* | ip/169.254.* | ip/192.168.* | ip/172.1[6-9].* | ip/172.2[0-9].* | ip/172.3[01].* | ip/100.6[4-9].* | ip/100.[7-9][0-9].* | ip/100.1[01][0-9].* | ip/100.12[0-7].*)
 		# (a private one only against a directory the plan names: the zoo's Pebble)
-		[ -n "$le_url" ] || le_keep "$le_ip is no public address (Let's Encrypt certifies public ones)" "" ;;
+		[ -n "$le_url" ] || le_keep "$le_host is no public address (Let's Encrypt certifies public ones)" "" ;;
 	esac
 	run_phase prepare 10
 	[ -z "$(ss -Hltn 'sport = :80' 2>/dev/null)" ] ||
@@ -2359,21 +2384,29 @@ action_le() {
 	if [ -n "$(plan acme_ca)" ]; then plan acme_ca | base64 -d >"$LE_DIR/acme-ca.pem" || run_result failed-cleaned "the plan's ACME CA is damaged" "update the app"
 	else rm -f "$LE_DIR/acme-ca.pem"; fi
 	run_phase issue 40
-	le_name=ip-$(printf '%s' "$le_ip" | tr . -)
+	# an address: the short-lived profile, the only one Let's Encrypt issues IP certificates on; a name: its default one
+	if [ $le_as = dns ]; then
+		le_name=dns-$le_host
+		set -- -d "$le_host"
+	else
+		le_name=ip-$(printf '%s' "$le_host" | tr . -)
+		set -- --preferred-profile shortlived --ip-address "$le_host"
+	fi
 	"$LE_HOOK" open
 	# (through the hook, as the renewal: our certbot alone, the directory the plan names trusted through its CA, else Let's
-	# Encrypt's own; short-lived: the only profile it issues IP certificates on)
+	# Encrypt's own)
 	# shellcheck disable=SC2086 # the server's two words when named
 	timeout 180 "$LE_HOOK" certbot certonly --standalone --non-interactive --agree-tos --register-unsafely-without-email \
-		--preferred-profile shortlived --ip-address "$le_ip" --cert-name "$le_name" --keep-until-expiring \
+		"$@" --cert-name "$le_name" --keep-until-expiring \
 		${le_url:+--server "$le_url"} >"$RUN_DIR/certbot.log" 2>&1
 	le_rc=$?
 	"$LE_HOOK" close
 	[ $le_rc = 0 ] && [ -s "$LE_DIR/live/$le_name/fullchain.pem" ] ||
 		le_keep "Let's Encrypt gave none: $(grep -v '^ *$' "$RUN_DIR/certbot.log" | tail -n 3 | tr '\n' ' ' | cut -c1-300)" \
 			"get the certificate again later"
-	# renewed below 3 days left (a short-lived certificate lives about 6: two days of retries on a 12-hour timer)
-	grep -q '^renew_before_expiry' "$LE_DIR/renewal/$le_name.conf" 2>/dev/null ||
+	# renewed below 3 days left (a short-lived certificate lives about 6: two days of retries on a 12-hour timer); a name's
+	# 90 days are renewed when certbot's own default says so
+	[ $le_as = dns ] || grep -q '^renew_before_expiry' "$LE_DIR/renewal/$le_name.conf" 2>/dev/null ||
 		sed -i '1i renew_before_expiry = 3 days' "$LE_DIR/renewal/$le_name.conf"
 	run_phase install 70
 	printf '%s\n' "$le_name" >"$in_state/le.new" && mv -f "$in_state/le.new" "$in_state/le" ||
@@ -2496,7 +2529,8 @@ EOF
 }
 
 # readback <instance id>: the connection to an instance of ours, for the engine alone (stdout; never a log): the ports and
-# the panel's bind from its unit, the panel's login from its env, the main password from a copy of its store read by its
+# the panel's bind from its unit, the panel's login and the two addresses (what clients dial, what the panel is opened at:
+# empty in an instance made before it had one) from its env, the main password from a copy of its store read by its
 # own binary (the panel may have changed it), and the sha256 of the panel's certificate (DER) for the app's pin.
 cmd_readback() {
 	rb_id=$1
@@ -2513,6 +2547,7 @@ cmd_readback() {
 	rb_exec=$(sed -n 's/^ExecStart=//p' "$rb_unit" | head -n 1)
 	rb_env() { inst_env "$rb_state" "$1"; }
 	csqtt_emit RB public_ip "$(rb_env CSQTT_PUBLIC_IP)"
+	csqtt_emit RB panel_host "$(rb_env CSQTT_PANEL_HOST)"
 	csqtt_emit RB udp_port "$(printf '%s\n' "$rb_exec" | sed -n 's/.*--listen [^ ]*:\([0-9]*\).*/\1/p')"
 	csqtt_emit RB web_port "$(printf '%s\n' "$rb_exec" | sed -n 's/.*--web-port \([0-9]*\).*/\1/p')"
 	csqtt_emit RB web_bind "$(printf '%s\n' "$rb_exec" | sed -n 's/.*--web-bind \([^ ]*\).*/\1/p')"
@@ -2542,6 +2577,25 @@ cmd_readback() {
 	else
 		csqtt_emit RB error "the main password could not be read from the store"
 	fi
+	csqtt_end
+}
+
+# names <name>…: what the box's own resolver gives for each name (every address, both families), and the box's own global
+# addresses, for the engine alone (the login user; nothing changes): the check of «Адрес подключения» and «Адрес панели»
+# before «Создать новый» (CREATE-NEW-PLAN §1.3). Facts only: whether a name leads here is the engine's to say. Each lookup is
+# bounded as the inspection's (one try of 2 s per nameserver, 8 s in all)
+cmd_names() {
+	nm_bound() { if command -v timeout >/dev/null 2>&1; then timeout 8 "$@"; else "$@"; fi; }
+	nm_have=0
+	command -v getent >/dev/null 2>&1 && nm_have=1
+	csqtt_emit BOX "getent=$nm_have" "addrs=$(ip -o addr show scope global 2>/dev/null | awk '{sub(/\/.*/, "", $4); printf "%s%s", s, $4; s = ","}')"
+	for nm_n in "$@"; do
+		case $nm_n in '' | -* | *[!A-Za-z0-9.-]*) continue ;; esac
+		nm_a=''
+		[ $nm_have = 0 ] || nm_a=$(nm_bound env RES_OPTIONS='timeout:2 attempts:1' getent ahosts "$nm_n" 2>/dev/null |
+			awk '!seen[$1]++ {printf "%s%s", s, $1; s = ","}')
+		csqtt_emit NAME "name=$nm_n" "addrs=$nm_a"
+	done
 	csqtt_end
 }
 
@@ -2576,5 +2630,6 @@ status) cmd_status ;;
 exec) cmd_exec "${2:?run id}" ;;
 readback) cmd_readback "${2:?instance id}" ;;
 journal) cmd_journal "${2:?instance id}" "${3:-200}" ;;
+names) shift; cmd_names "$@" ;;
 *) csqtt_emit RUN error "unknown verb: ${1:-}"; csqtt_end; exit 2 ;;
 esac

@@ -139,10 +139,9 @@ class DockerTest {
         val c = Classifier.classify(inv)
         val install = c.installations.single()
         assertEquals(Owner.OURS, install.owner)
-        // B13c: run, connected to, restarted, updated, removed, reinstalled clean, as a unit's
+        // B13c: run, connected to, restarted, updated, removed, as a unit's
         val actions = Manager.entries(c, Version(2, 7, 0), inv).single().offers.map { it.action }
-        assertTrue(actions.toString(), actions.containsAll(listOf(Action.CONNECT, Action.UPDATE, Action.RESTART, Action.REMOVE,
-            Action.REINSTALL_CLEAN)))
+        assertEquals(listOf(Action.UPDATE, Action.CONNECT, Action.RESTART, Action.REMOVE, Action.REMOVE_WITH_STORE), actions)
         assertEquals("0a1b2c", UpdateRun.idOf(install))
         // our drop-in stays for it (no S1), as for an instance of ours with a unit
         val dropIn = "CSQTT_INV|file|path=/etc/sysctl.d/99-sanity-csqtt.conf|type=f"

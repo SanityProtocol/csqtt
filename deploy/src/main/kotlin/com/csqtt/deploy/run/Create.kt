@@ -46,8 +46,9 @@ class Credentials(val mainPassword: String, val webUser: String, val webPass: St
 
 object CreateRun {
     /**
-     * The address clients and the panel's links use: the box's own public IPv4 (the preflight's uplink source), or, behind
-     * NAT, the address the engine signed in to.
+     * The server's own address: the box's public IPv4 (the preflight's uplink source), or, behind NAT, the address the engine
+     * signed in to. «Адрес подключения» and «Адрес панели» are both filled with it, and left so nothing differs from a create
+     * that had no such fields (CREATE-NEW-PLAN §1.3).
      */
     fun publicAddress(preflight: com.csqtt.deploy.inspect.Preflight, sshHost: String): String {
         val src = preflight.facts("ipv4")["src"]
@@ -83,13 +84,18 @@ object CreateRun {
      * [rootfs]: Docker mode's root filesystem and where the box gets it (C3), required with [Proposal.docker]: the run fetches
      * it from the URL, finds its image already there, or takes the client's copy uploaded with the run.
      */
+    /**
+     * [publicIp]: «Адрес подключения», what clients dial and the panel's links name (an address or a domain; the server's
+     * `--public-ip`). [panelHost]: «Адрес панели», what the panel is opened at and its certificate is for; kept with the
+     * instance, returned by the read-back.
+     */
     fun plan(p: Proposal, publicIp: String, core: Core, credentials: Credentials, resumeOf: String? = null,
-        rootfs: RootfsChoice? = null): RunPlan = RunPlan(
+        rootfs: RootfsChoice? = null, panelHost: String = publicIp): RunPlan = RunPlan(
         action = "create",
         values = linkedMapOf(
             "id" to p.id, "iface" to p.iface, "subnet" to p.subnet, "udp" to p.udpPort.toString(), "web" to p.webPort.toString(),
             "slot" to p.slot.toString(), "web_bind" to p.webBind.orEmpty(), "version" to core.version, "core_sha" to core.sha256,
-            "public_ip" to publicIp, "web_user" to credentials.webUser,
+            "public_ip" to plain(publicIp), "panel_host" to plain(panelHost), "web_user" to credentials.webUser,
             // what the run re-checks before it makes anything (§1.4): still free, or it fails cleaned
             "ports" to "${p.udpPort} ${p.webPort}",
         ) + (if (resumeOf != null) mapOf("resume" to "1", "resume_of" to resumeOf) else emptyMap()) +
@@ -99,6 +105,20 @@ object CreateRun {
         core = core.bytes,
         rootfs = (rootfs?.source as? DockerMode.Source.Upload)?.bytes?.takeIf { p.docker },
     )
+
+    /** The two addresses land in the env file systemd and Docker read: an address's or a name's characters only. */
+    private fun plain(address: String): String =
+        address.also { require(Addresses.plain(it)) { "the plan cannot carry the address $it" } }
+
+    /**
+     * The two addresses of a kept create plan («Продолжить» keeps what the user typed): the connection's and the panel's (the
+     * panel's is the connection's in a plan from before it had one).
+     */
+    fun addressesOfKeptPlan(text: String): Pair<String, String> {
+        val v = text.lines().filter { '=' in it }.associate { it.substringBefore('=') to it.substringAfter('=') }
+        val connection = v["public_ip"].orEmpty()
+        return connection to v["panel_host"].orEmpty().ifEmpty { connection }
+    }
 
     internal fun upload(rootfs: RootfsChoice): ByteArray? = (rootfs.source as? DockerMode.Source.Upload)?.bytes
 
@@ -120,7 +140,7 @@ object CreateRun {
 object MoveRun {
     fun plan(install: com.csqtt.deploy.inspect.Installation, classification: com.csqtt.deploy.inspect.Classification,
         inv: com.csqtt.deploy.inspect.Inventory, proposal: Proposal, publicIp: String, core: Core, credentials: Credentials,
-        rootfs: RootfsChoice? = null): RunPlan? {
+        rootfs: RootfsChoice? = null, panelHost: String = publicIp): RunPlan? {
         val listing = ForeignRemoval.listing(install, classification, inv, purge = false) ?: return null
         val role = listing.role
         val store = listing.store ?: return null
@@ -128,7 +148,9 @@ object MoveRun {
         val sha = unit?.let { inv.exeAt(it.exec)?.sha }
         // a stock Docker install (P2 B13b): its container's restart policy is the switch; ours in Docker with [rootfs], else a unit
         val container = listing.containers.firstOrNull()
-        val create = CreateRun.plan(proposal.copy(docker = rootfs != null), publicIp, core, credentials, rootfs = rootfs)
+        // (the stock install's own connection address stays, where its env has one: [publicIp] is the fallback; the panel's
+        // address is new with ours)
+        val create = CreateRun.plan(proposal.copy(docker = rootfs != null), publicIp, core, credentials, rootfs = rootfs, panelHost = panelHost)
         val move = linkedMapOf(
             "move_role" to role.word, "move_unit" to unit?.id.orEmpty(), "move_store" to store,
             "move_container" to container.orEmpty(),
@@ -286,13 +308,18 @@ object BoxRepair {
     }
 }
 
-/** What the app needs to connect to an instance and to open its panel; [certSha256] pins the panel (null: not readable). */
+/**
+ * What the app needs to connect to an instance and to open its panel; [certSha256] pins the panel (null: not readable).
+ * [host] is what clients dial, [panelHost] what the panel is opened at (CREATE-NEW-PLAN §1.3): the same unless the user set
+ * them apart, and the same in an instance made before it kept the panel's.
+ */
 class Connection(val host: String, val udpPort: Int, val webPort: Int, val webBind: String?, val mainPassword: String,
     val webUser: String, val webPass: String, val secretPath: String, val certSha256: String?,
     /** Who issued the panel's certificate and until when, and the Let's Encrypt lineage it follows (P2 B14): null when unknown. */
-    val certIssuer: String? = null, val certNotAfter: String? = null, val certLe: String? = null) {
+    val certIssuer: String? = null, val certNotAfter: String? = null, val certLe: String? = null,
+    val panelHost: String = host) {
     val panelPath: String get() = "/" + secretPath.trim('/').let { if (it.isEmpty()) "" else "$it/" }
-    val panelUrl: String get() = "https://${if (':' in host) "[$host]" else host}:$webPort$panelPath"
+    val panelUrl: String get() = "https://${if (':' in panelHost) "[$panelHost]" else panelHost}:$webPort$panelPath"
 
     /** Behind the user's own reverse proxy (D22): the panel is not meant to be reached from outside. */
     val panelLocalOnly: Boolean get() = webBind == "127.0.0.1"
@@ -315,8 +342,10 @@ object ReadBack {
         f["error"]?.let { throw ReadBackFailed(it) }
         fun need(key: String) = f[key]?.takeIf { it.isNotEmpty() } ?: throw ReadBackFailed("the read-back has no $key")
         fun port(key: String) = need(key).toIntOrNull()?.takeIf { it in 1..65_535 } ?: throw ReadBackFailed("the read-back's $key is not a port")
+        val host = f["public_ip"].orEmpty().ifEmpty { fallbackHost }
         return Connection(
-            host = f["public_ip"].orEmpty().ifEmpty { fallbackHost },
+            host = host,
+            panelHost = f["panel_host"].orEmpty().ifEmpty { host },
             udpPort = port("udp_port"),
             webPort = port("web_port"),
             webBind = f["web_bind"]?.takeIf { it.isNotEmpty() },

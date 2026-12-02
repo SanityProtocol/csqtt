@@ -26,9 +26,10 @@ class LeTest {
 
     @Test
     fun thePlanNamesTheInstanceItsAddressAndWhereTheCertificateComesFrom() {
+        // (its address is the panel's: card p3-engine-addresses, AddressesTest)
         val v = values(LeRun.plan("0a1b2c", "203.0.113.7").planText())
         assertEquals(listOf("le", "0a1b2c", "203.0.113.7", "", "", ""),
-            listOf(v["action"], v["id"], v["public_ip"], v["acme_url"], v["acme_ca"], v["pip_find_links"]))
+            listOf(v["action"], v["id"], v["panel_host"], v["acme_url"], v["acme_ca"], v["pip_find_links"]))
         // the zoo's Pebble: its directory, its CA (one line), its wheelhouse
         val zoo = values(LeRun.plan("0a1b2c", "192.168.77.70", LeRun.Acme("https://192.168.77.68:14000/dir",
             "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n".toByteArray(), "http://192.168.77.68:8068/wheels/")).planText())
@@ -172,8 +173,8 @@ class LeTest {
             "export XDG_CONFIG_HOME=\"\$LE_DIR\"" in certbot && "mount --bind /dev/null \"\$0\"" in certbot)
         assertTrue(le, "\"\$LE_HOOK\" certbot certonly" in le && "\"\$0\" certbot renew" in hook)
         assertFalse(le, "\$LE_VENV/bin/certbot\" --config" in le)
-        // the short-lived profile, never a retry without it
-        assertTrue(le, "--preferred-profile shortlived --ip-address \"\$le_ip\"" in le)
+        // an address: the short-lived profile, never a retry without it
+        assertTrue(le, "--preferred-profile shortlived --ip-address \"\$le_host\"" in le)
         // review F3: its venv made outside a subshell, so a cancel in the package lock's wait ends the run
         assertTrue(le, "le_venv || le_keep" in le)
         assertFalse(runSh.contains("\$(le_venv)"))

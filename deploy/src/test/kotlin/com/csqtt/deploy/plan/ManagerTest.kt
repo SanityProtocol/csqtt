@@ -41,10 +41,10 @@ class ManagerTest {
 
     @Test
     fun eachOwnerAndStateGetsItsActions() {
-        // a running stock 2.5: «Обновить» (the move) first, «Подключиться», and removal folded, typed
+        // a running stock 2.5: «Обновить» (the move), and removal folded, typed; no «Подключиться» (card p3-engine-addresses)
         offers("v253main-systemd-noble").let { (entry, actions) ->
             assertEquals(Compatibility.COMPATIBLE, entry.compatibility)
-            assertEquals(listOf(Action.UPDATE, Action.CONNECT, Action.REMOVE), actions)
+            assertEquals(listOf(Action.UPDATE, Action.REMOVE), actions)
             assertTrue(entry.offers.first().recommended)
             val remove = entry.offers.last()
             assertTrue(remove.folded)
@@ -228,16 +228,48 @@ class ManagerTest {
         for (label in listOf("v2.7.0", "v2.10.0", "v3.0.0")) {
             val entry = box(*stockMain(label = label)).let { (c, i) -> Manager.entries(c, carried, i) }.single()
             assertEquals(label, Compatibility.NEWER_THAN_APP, entry.compatibility)
-            assertEquals(label, listOf(Action.CONNECT, Action.REMOVE), entry.offers.map { it.action })
+            // (a stock build is not connected to: only its folded, typed removal is left)
+            assertEquals(label, listOf(Action.REMOVE), entry.offers.map { it.action })
+            assertTrue(label, entry.offers.single().folded && entry.offers.single().confirm != null)
         }
         // ours from another phone's newer app: run, read, removed; never repaired or reinstalled from our older core (F4)
         for ((state, sub) in listOf("activating" to "auto-restart", "active" to "running", "failed" to "failed")) {
             val entry = box(*ours("0a1b2c", 2, state, version = "2.6.1", sub = sub)).let { (c, i) -> Manager.entries(c, carried, i) }.single()
             val actions = entry.offers.map { it.action }
-            assertFalse(state, actions.any { it in setOf(Action.REPAIR, Action.UPDATE, Action.REINSTALL_CLEAN, Action.RESTORE) })
+            assertFalse(state, actions.any { it in setOf(Action.REPAIR, Action.UPDATE, Action.RESTORE) })
             assertEquals("Обновить нельзя: установлена более новая версия", entry.note)
         }
         assertEquals(null, Version.parse("99999999999.1"))
+    }
+
+    @Test
+    fun onlyAnInstanceOfOursIsConnectedToAndNoneIsReinstalledClean() {
+        // the operator, 2026-12-02 (card p3-engine-addresses): «Подключиться» on a stock install is deferred — the read-back
+        // reads sqc-<id> alone — and «Переустановить начисто» is gone («Удалить вместе с базой» and «Создать новый» do it)
+        val fixtures = java.io.File(checkNotNull(Classifier::class.java.getResource("fixtures")).toURI()).listFiles { f -> f.name.endsWith(".report") }
+        assertTrue(checkNotNull(fixtures).size > 30)
+        var stock = 0
+        for (file in fixtures) {
+            val name = file.name.removeSuffix(".report")
+            val (c, inv) = fixture(name)
+            for (version in listOf(carried, Version(2, 5, 0))) for (entry in Manager.entries(c, version, inv)) {
+                val actions = entry.offers.map { it.action }
+                if (entry.installation.owner != com.csqtt.deploy.inspect.Owner.OURS) {
+                    assertFalse("$name ${entry.installation.name}", Action.CONNECT in actions)
+                    if (entry.installation.owner == com.csqtt.deploy.inspect.Owner.APP_STANDARD) stock++
+                }
+            }
+        }
+        assertTrue("the fixtures hold stock installs", stock > 10)
+        // a stock build the app does not know keeps its folded removal alone, with the reason
+        val unknown = box(*stockMain(label = "v1.9.0")).let { (c, i) -> Manager.entries(c, carried, i) }.single()
+        assertEquals(Compatibility.UNKNOWN, unknown.compatibility)
+        assertEquals(listOf(Action.REMOVE), unknown.offers.map { it.action })
+        assertEquals("Сборка не определена: обновлять её не будем", unknown.note)
+        // ours, running: connected to, restarted, removed; nothing else, and nothing named a clean reinstall
+        val ours = box(*ours("0a1b2c", 2, "active")).let { (c, i) -> Manager.entries(c, carried, i) }.single()
+        assertEquals(listOf(Action.CONNECT, Action.RESTART, Action.REMOVE, Action.REMOVE_WITH_STORE), ours.offers.map { it.action })
+        assertFalse(Action.entries.any { it.name == "REINSTALL_CLEAN" })
     }
 
     private fun kept(id: String, slot: Int, release: String) =

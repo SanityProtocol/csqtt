@@ -11,6 +11,8 @@ package com.csqtt.deploy.run
 import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.PortUnreachableException
 import java.net.SocketTimeoutException
@@ -40,9 +42,11 @@ data class OutsideCheck(val udp: Boolean, val panel: PanelAnswer?) {
 
     /** Why the instance is not reachable from outside, in the user's words; null when it is. */
     fun cause(connection: Connection): String? = when {
-        !udp -> "UDP ${connection.udpPort} не отвечает снаружи: откройте его в файрволе хостера"
+        // (through the addresses as they are set, each named: one typed by the user may lead elsewhere, CREATE-NEW-PLAN §1.3)
+        !udp -> "${connection.host}, UDP ${connection.udpPort} не отвечает снаружи: откройте порт в файрволе хостера"
         panel is PanelAnswer.WrongCertificate -> "панель отвечает с другим сертификатом"
-        panel is PanelAnswer.NoAnswer -> "панель (TCP ${connection.webPort}) не отвечает снаружи: откройте порт в файрволе хостера"
+        panel is PanelAnswer.NoAnswer ->
+            "панель (${connection.panelHost}, TCP ${connection.webPort}) не отвечает снаружи: откройте порт в файрволе хостера"
         panel is PanelAnswer.Status && !panel.ok -> "панель ответила HTTP ${panel.code}"
         else -> null
     }
@@ -52,8 +56,16 @@ object Outside {
     fun check(connection: Connection): OutsideCheck = OutsideCheck(
         udp = udp(connection.host, connection.udpPort),
         panel = if (connection.panelLocalOnly) null
-        else panel(connection.host, connection.webPort, connection.panelPath, connection.certSha256),
+        else panel(connection.panelHost, connection.webPort, connection.panelPath, connection.certSha256),
     )
+
+    /**
+     * The address a host is tried at: of a name's, an IPv4 one first. The server and its panel listen on IPv4 (`--listen
+     * 0.0.0.0`), and the client's own resolver asks for A records; a phone on an IPv6 network would otherwise try a name's
+     * IPv6 address first and call a working server silent.
+     */
+    internal fun addressOf(host: String, all: (String) -> Array<InetAddress> = InetAddress::getAllByName): InetAddress =
+        all(host).let { found -> found.firstOrNull { it is Inet4Address } ?: found.first() }
 
     /**
      * Whether the server answers a ClientHello on its UDP port: any DTLS handshake record back (ServerHello, or a
@@ -68,7 +80,7 @@ object Outside {
             // handshake for 10 s, so a retry from the same port would go unanswered after a lost answer
             DatagramSocket().use { socket ->
                 try {
-                    socket.connect(InetSocketAddress(host, port))
+                    socket.connect(InetSocketAddress(addressOf(host), port))
                     socket.soTimeout = waitMs
                     socket.send(DatagramPacket(hello, hello.size))
                     val deadline = System.nanoTime() + waitMs * 1_000_000L
@@ -146,7 +158,7 @@ object Outside {
         return try {
             val context = SSLContext.getInstance("TLS").apply { init(null, arrayOf(trust), SecureRandom()) }
             (context.socketFactory.createSocket() as SSLSocket).use { socket ->
-                socket.connect(InetSocketAddress(host, port), timeoutMs)
+                socket.connect(InetSocketAddress(addressOf(host), port), timeoutMs)
                 socket.soTimeout = timeoutMs
                 socket.startHandshake()
                 val hostHeader = if (':' in host) "[$host]:$port" else "$host:$port"

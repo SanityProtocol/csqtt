@@ -599,11 +599,10 @@ internal object InstanceViews {
                 else -> null
             }
             Action.REMOVE_WITH_STORE -> "Удалить вместе с базой" to "набранное подтверждение"
-            Action.REINSTALL_CLEAN -> "Переустановить начисто" to "на его месте — новый, пустой"
             Action.RESTORE -> "Восстановить" to null
             Action.REMOVE_LEFTOVERS -> "Удалить остатки" to null
         }
-        val destroys = offer.action in setOf(Action.REMOVE, Action.REMOVE_WITH_STORE, Action.REINSTALL_CLEAN, Action.REMOVE_LEFTOVERS)
+        val destroys = offer.action in setOf(Action.REMOVE, Action.REMOVE_WITH_STORE, Action.REMOVE_LEFTOVERS)
         return ShownAction(offer.action, text, sub, primary = offer.recommended && !destroys, danger = destroys)
     }
 }
