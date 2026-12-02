@@ -56,8 +56,6 @@
     <string name="home_streams_figure">%1$d / %2$d</string>
     <string name="home_rate">%1$s/с</string>
     <string name="home_total">всего</string>
-    <string name="home_ping">Пинг</string>
-    <string name="home_ping_running">Пинг…</string>
     <string name="home_notifications_off">Уведомления выключены — капча не появится</string>
     <string name="home_notifications_enable">Включить</string>
     <string name="home_stopped_itself">Туннель остановлен сам.</string>

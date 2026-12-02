@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.BeforeClass
@@ -147,6 +148,30 @@ class HomeMotionTest {
             compose.waitUntil(10_000) { shown("Отключено") }
             val places = throughAConnection { middle(button) }
             assertEquals("the button moved: $places", 1, places.values.map { Math.round(it) }.toSet().size)
+        }
+    }
+
+    /**
+     * The main screen has no ping (plan §0 items 22 and 24; the operator, 2026-12-01: «I will live without ping until
+     * we build a proper one»): «Одно подключение», connected, has neither the «Пинг» action nor a line of its answer —
+     * also when the tunnel holds an answer, which «Логи» still write.
+     */
+    @Test
+    fun oneConnectionHasNoPingOfItsOwn() {
+        runBlocking { store.saveHomeLayout(HomeLayout.One) }
+        ActivityScenario.launch(MainActivity::class.java).use {
+            compose.waitUntil(10_000) { shown("Отключено") }
+            try {
+                connecting(); connectedWithStreamsComing()
+                TunnelManager.activeWorkers.value = 10
+                compose.waitUntil(5_000) { shown("Подключено") && shown("всего", substring = true) }
+                TunnelManager.probeState.value = TunnelProbe.Done("synack", 84, "77.88.8.8")
+                compose.waitForIdle()
+                assertFalse("the «Пинг» action", shown("Пинг", substring = true))
+                assertFalse("the answer's line", shown("через туннель", substring = true))
+            } finally {
+                TunnelManager.probeState.value = null
+            }
         }
     }
 

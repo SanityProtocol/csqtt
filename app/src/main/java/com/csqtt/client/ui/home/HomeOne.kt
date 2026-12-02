@@ -42,7 +42,6 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.lerp
@@ -55,11 +54,9 @@ import com.csqtt.client.StartStage
 import com.csqtt.client.StatusTone
 import com.csqtt.client.Tap
 import com.csqtt.client.TunnelManager
-import com.csqtt.client.TunnelProbe
 import com.csqtt.client.WifiCopy
 import com.csqtt.client.formatTraffic
 import com.csqtt.client.homePick
-import com.csqtt.client.probeLine
 import com.csqtt.client.ui.components.Btn
 import com.csqtt.client.ui.components.BtnKind
 import com.csqtt.client.ui.components.IconBtn
@@ -89,16 +86,17 @@ private val LineGap = 10.dp
 private val Rest = 292.dp
 
 /**
- * And its height with all a connection says: the speeds, the streams while they are news, the ping. On a screen too low
- * to hold that under the centred place, the card at rest sits that much higher, so that a connection still does not
- * move the button.
+ * And its height with all a connection says: the speeds, and the streams while they are news — a line each, 16 sp
+ * under [LineGap]. On a screen too low to hold that under the centred place, the card at rest sits that much higher,
+ * so that a connection still does not move the button. (386 dp until the ping's line went: the main screen has no ping
+ * until the lists get theirs — the operator, 2026-12-01.)
  */
-private val Full = 386.dp
+private val Full = 344.dp
 
 /**
  * «Одно подключение», Home's default layout (the operator, 2026-11-26): the screen the app had, as it was — the logo
  * button in its card, centred between the header and the bar, the status in its state's colour, the timer, the traffic,
- * the streams while they are news, the ping through the tunnel. What it tells or asks is said in the card, as lines.
+ * the streams while they are news. What it tells or asks is said in the card, as lines.
  *
  * How it moves (the operator, 2026-11-27, HomeMotion): no room is kept for a line that is not said. The card is placed
  * where it is centred at rest and stays there, so the button is under the finger through a connection; a line opens its
@@ -191,7 +189,7 @@ internal fun HomeOne(view: HomeView) {
 
             Clock(on, view.moves)
             // Under the time, one place for what a start is doing and for the speeds that follow it, then the streams
-            // while their count is news, then the ping while connected: the state and the time above them never move.
+            // while their count is news: the state and the time above them never move.
             val traffic = rememberShowsTraffic(state)
             HomeLine(if (traffic) Unit else view.stage, kind = { it::class }, moves = view.moves) { now ->
                 if (now is StartStage) {
@@ -206,7 +204,6 @@ internal fun HomeOne(view: HomeView) {
             HomeLine(streams, moves = view.moves) { (up, running) ->
                 NoteLine(stringResource(R.string.home_streams, up, running), colors.muted, Modifier.padding(top = LineGap))
             }
-            HomeLine(Unit.takeIf { state is ConnectionState.Connected }, moves = view.moves) { ProbeLine(Modifier.padding(top = LineGap)) }
 
             Notes(view.moves) {
                 for (notice in view.notices) {
@@ -347,31 +344,5 @@ private fun Traffic(modifier: Modifier = Modifier) {
     val text = last.value ?: return
     Box(modifier.fillMaxWidth().graphicsLayer(), contentAlignment = Alignment.TopCenter) {
         Text(text, style = Line, color = Csq.colors.muted, textAlign = TextAlign.Center)
-    }
-}
-
-/** M-86: the tunnel's own ping, on demand; its answer stays until the run ends. */
-@Composable
-private fun ProbeLine(modifier: Modifier = Modifier) {
-    val probe by TunnelManager.probeState.collectAsStateWithLifecycle()
-    val running = probe is TunnelProbe.Running
-    Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-        (probe as? TunnelProbe.Done)?.let { done ->
-            Text(
-                probeLine(done), style = Line, textAlign = TextAlign.Center,
-                color = if (done.failed) Csq.colors.danger else Csq.colors.muted,
-                // a long answer wraps instead of pushing «Пинг» off the card
-                modifier = Modifier.weight(1f, fill = false),
-            )
-        }
-        Text(
-            stringResource(if (running) R.string.home_ping_running else R.string.home_ping),
-            style = Line.copy(fontWeight = FontWeight.SemiBold),
-            color = if (running) Csq.colors.faint else Csq.colors.accentText,
-            modifier = Modifier
-                .clip(CircleShape)
-                .clickable(enabled = !running, role = Role.Button, onClick = TunnelManager::probe)
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-        )
     }
 }
