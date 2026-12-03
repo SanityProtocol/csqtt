@@ -216,7 +216,8 @@ internal object DeployPlans {
                 val own = CreateRun.publicAddress(box.preflight, sshHost)
                 spec?.connect?.let { a -> Addresses.problem(a)?.let { fields.putIfAbsent("connect", it) } }
                 spec?.panel?.let { a -> Addresses.problem(a)?.let { fields.putIfAbsent("panel", it) } }
-                val asked = spec?.typed.orEmpty().filter { Addresses.problem(it) == null && Addresses.isName(it) }
+                // (one name typed for both is asked, and said, once: the verify's N2)
+                val asked = spec?.typed.orEmpty().filter { Addresses.problem(it) == null && Addresses.isName(it) }.distinctBy { it.lowercase() }
                 val notes = ArrayList<String>()
                 if (asked.isNotEmpty()) {
                     val facts = names(asked)

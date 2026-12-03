@@ -132,6 +132,10 @@ class DeployRunsTest {
             names = { com.csqtt.deploy.run.NameFacts(checked = false, own = emptySet(), names = emptyMap()) })
         assertEquals("vpn.example.net", blind.plan!!.values["panel_host"])
         assertEquals(listOf("Домен vpn.example.net не проверен: на сервере нет getent"), blind.notes)
+        // one name typed for both addresses is said once (the verify's N2)
+        val both = DeployPlans.of(RunRequest(Work.Create, create = CreateSpec.of(draft).copy(connect = "VPN.example.net", panel = "vpn.example.net")), box, host,
+            cores, null, credentials, names = { com.csqtt.deploy.run.NameFacts(checked = false, own = emptySet(), names = emptyMap()) })
+        assertEquals(listOf("Домен VPN.example.net не проверен: на сервере нет getent"), both.notes)
         // the run's own line, where no form waits: each field named
         val line = FieldsRefused(mapOf("panel" to "Домен не найден", "udpPort" to "занят")).reason
         assertEquals("Адрес панели: Домен не найден; Порт (UDP): занят", line)

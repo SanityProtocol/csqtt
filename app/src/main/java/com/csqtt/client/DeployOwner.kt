@@ -1463,12 +1463,14 @@ internal class DeployOwner(
      * «Удалить из приложения» of a VPS the app signs in to by its own key (the operator, 2026-12-03: the key leaves with the
      * VPS): its line taken off the server first, over the key's own sign-in; then the record forgets the key, so that
      * «Вернуть» brings back a record that asks for the password, not a key the server no longer takes. False: the server
-     * did not answer, or refused — the line stays, which the deletion's message says.
+     * did not answer, or refused — the line stays, which the deletion's message says. Null: another key's sign-in goes on
+     * (a deletion tapped again, another VPS's): nothing was tried, and the VPS is not deleted yet (the verify's N1).
      */
-    suspend fun removeAppKey(index: Int): Boolean {
+    suspend fun removeAppKey(index: Int): Boolean? {
         val access = runCatching { access(index) }.getOrNull() ?: return false
+        if (access.appKeyPub.isEmpty()) return false
         // a key's work like the others: no check or run starts on the VPS while its line is being taken off (the review's F7)
-        if (access.appKeyPub.isEmpty() || !keyStarts(KeyWork(index, on = false))) return false
+        if (!keyStarts(KeyWork(index, on = false))) return null
         return try {
             kotlinx.coroutines.withContext(Dispatchers.IO) {
                 opener.open(access, pins) { _, _ -> }.use { box ->

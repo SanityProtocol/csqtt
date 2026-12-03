@@ -575,7 +575,7 @@
     <string name="server_key_off_title">Отключить вход без пароля?</string>
     <string name="server_key_on_button">Включить</string>
     <string name="server_key_off_button">Отключить</string>
-    <string name="server_key_wait">Подождите: с этим VPS уже идёт работа</string>
+    <string name="server_key_wait">Подождите: приложение ещё работает с SSH этого или другого VPS</string>
     <string name="server_key_on_text">Приложение сделает свой ключ SSH, добавит его на сервер для %1$s и дальше будет входить по нему.</string>
     <string name="server_key_on_root_password">Пароль root на телефоне: больше не нужен</string>
     <string name="server_key_on_sudo_password">Пароль %1$s на телефоне: он нужен для sudo, без него приложению не стать root</string>

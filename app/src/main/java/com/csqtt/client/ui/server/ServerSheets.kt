@@ -251,7 +251,13 @@ private fun deleteVps(
         owners.deploy.showForm(null)
         // the app's own key leaves the server with the VPS: taken off first, over its own sign-in (the operator, 2026-12-03)
         if (entry.appKey) messages.show(context.getString(R.string.server_delete_key_working))
-        val keyStays = entry.appKey && !owners.deploy.removeAppKey(entry.index)
+        val keyOff = if (entry.appKey) owners.deploy.removeAppKey(entry.index) else true
+        // another key's sign-in goes on: nothing was tried, and the VPS stays until it can be done whole (the verify's N1)
+        if (keyOff == null) {
+            messages.show(context.getString(R.string.server_key_wait))
+            return@launch
+        }
+        val keyStays = entry.appKey && !keyOff
         val removed = store.deleteVps(entry.index, withProfiles)
         val text = context.getString(if (entry.name.isBlank()) R.string.server_deleted_address else R.string.server_deleted, entry.title) +
             if (keyStays) context.getString(R.string.server_deleted_key_stays) else ""

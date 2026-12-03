@@ -886,6 +886,20 @@ class DeployOwnerRunTest {
     }
 
     @Test
+    fun `a waiting form is let go as soon as its run is on its way, not at the run's end`() {
+        val owner = checked(scope = CoroutineScope(Dispatchers.IO))
+        await("the check's list") { owner.states.value[3] is VpsState.Checked }
+        val draft = (owner.states.value[3] as VpsState.Checked).box.draft!!
+        val gate = CountDownLatch(1)
+        server.attach = { _, _ -> gate.await(10, TimeUnit.SECONDS); RunResult("ok", "done", "", "").let { Attached.Done(it) } }
+        assertTrue(owner.run(3, RunRequest(Work.Create, create = CreateSpec.of(draft)), formPasswords, waits = true))
+        await("the form is let go") { owner.createWait.value == CreateWait.Started(3) }
+        assertEquals("while the run goes on", 3, owner.active.value)
+        gate.countDown()
+        await("the run ends") { owner.active.value == null }
+    }
+
+    @Test
     fun `«Вход без пароля» saves the key first, signs in by it before the password goes, and a root login drops it`() {
         writes.order = java.util.concurrent.CopyOnWriteArrayList()
         val owner = owner()
@@ -952,8 +966,11 @@ class DeployOwnerRunTest {
         assertTrue(owner.keyOn(3))
         assertTrue(opened.await(10, TimeUnit.SECONDS))
         assertFalse("a run waits", owner.run(3, RunRequest(Work.Restart, ours)))
+        val checkerCalled = java.util.concurrent.atomic.AtomicBoolean()
+        owner.checker = Checker { _, _, _, _ -> checkerCalled.set(true); server.reports.first() }
         owner.check(3)
-        assertFalse("a check waits", owner.states.value[3] is VpsState.Checking)
+        Thread.sleep(300)
+        assertFalse("a check waits: it never signs in", checkerCalled.get())
         assertFalse("a second key's work waits", owner.keyOff(3, "pw"))
         gate.countDown()
         await("the key's work ends") { owner.keyWork.value?.busy == false }
@@ -966,6 +983,8 @@ class DeployOwnerRunTest {
         val removal = Thread { kotlinx.coroutines.runBlocking { owner.removeAppKey(3) } }.also { it.start() }
         assertTrue(inside.await(10, TimeUnit.SECONDS))
         assertFalse("a run waits for the deletion's sign-in", owner.run(3, RunRequest(Work.Restart, ours)))
+        // a deletion tapped again meanwhile tries nothing, and says so: its VPS is not deleted yet (the verify's N1)
+        assertNull(kotlinx.coroutines.runBlocking { owner.removeAppKey(3) })
         held.countDown()
         removal.join(10_000)
         assertNull("nothing is left marked as going on", owner.keyWork.value)
@@ -1002,12 +1021,12 @@ class DeployOwnerRunTest {
     fun `the VPS deleted from the app takes the app's key off the server first, and says when it could not`() {
         access = access.copy(byKey = true, privateKey = "app-key", password = "", appKeyPub = "AAAAC3NzaAPPKEY")
         val owner = owner()
-        assertTrue(kotlinx.coroutines.runBlocking { owner.removeAppKey(3) })
+        assertEquals(true, kotlinx.coroutines.runBlocking { owner.removeAppKey(3) })
         assertEquals(listOf("remove AAAAC3NzaAPPKEY"), server.keyLines)
         assertEquals("the record forgets the key: «Вернуть» brings back one that asks for the password", listOf("drop 3 kept"), writes.keys)
         server.refuse = { SshError(SshFailure.TIMEOUT, "no answer") }
         writes.keys.clear()
-        assertFalse(kotlinx.coroutines.runBlocking { owner.removeAppKey(3) })
+        assertEquals(false, kotlinx.coroutines.runBlocking { owner.removeAppKey(3) })
         assertTrue(writes.keys.isEmpty())
     }
 }
