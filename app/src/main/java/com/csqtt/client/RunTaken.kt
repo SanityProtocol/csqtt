@@ -10,11 +10,6 @@ import android.content.Intent
  * to say so at the moment of the change, whichever screen made it, a run keeps what its start read of the user's
  * stored values (RunRead), and what is stored now is compared with it (RunPending).
  *
- * The one run that does not keep them all: a run on an old link's own VK token. Its call recovery reads the link, the
- * stored hash mode and the stream count again (RunKeeps.recoveryBasis, TunnelService.recoverUnavailableVkCall), and
- * the record does not follow it: after such a recovery the bar can still stand for a value the recovery has applied,
- * until the next reconnect. No link is issued with a token any more.
- *
  * What the app or the server writes into a running profile is no change of the user's and never counts: the hashes the
  * server sends and what a hash check found are not compared at all; a token VK refused is told from a picked one
  * (RunPending.of); a subscription's refresh of the node the tunnel is on moves the record with it (RunRead.following).
@@ -44,13 +39,13 @@ internal data class RunRead(
     val profile: Int,
     val source: SourceRead,
     val settings: TunnelStartSettings,
-    /** The hash mode as stored: with the settings' creds mode, the profile's way of «Доступ к VK» ([access]). */
+    /** The hash mode as stored: with the settings' creds mode, the profile's way of «Звонки VK» ([access]). */
     val hashMode: String,
     /** The TURN subnet picked and how many of its addresses, for the row that says them; [settings] holds the addresses. */
     val turnSubnet: String = "",
     val turnLimit: String = "",
 ) {
-    /** «Доступ к VK» as stored: the way the two mode keys are. */
+    /** «Звонки VK» as stored: the way the two mode keys are. */
     val access: VkAccess get() = VkAccess.of(hashMode, settings.vkAuthMode)
 
     /**
@@ -87,22 +82,16 @@ internal data class RunRead(
 /** A run and what it took: [read] of its profile, and of its parameters what a comparison and a screen need. */
 internal data class RunTaken(
     val read: RunRead,
-    /** The way to VK the run is on: the profile's as its start read it, or the API on an old link's own token. */
+    /** The way to VK the run is on: the profile's as its start read it. */
     val access: VkAccess,
-    /** The run makes its VK calls with an account («Через API», «В обход API»). */
-    val usesAccount: Boolean,
-    /** The VK account the run is on NOW, "" for none: RunKeeps moves it when VK refuses one, a recovery when it had none. */
+    /** The key of the VK account the run is on NOW, "" for none: RunKeeps moves it when VK refuses one. */
     val account: String,
-    /** The account is the user's own, not a link's token. */
-    val accountOwn: Boolean,
 ) {
     companion object {
         fun of(read: RunRead, params: TunnelParams): RunTaken = RunTaken(
             read = read,
             access = VkAccess.of(params.vkHashMode, coreAuthMode(params)),
-            usesAccount = params.vkHashMode != CsqttConstants.VkAutoHash.MODE_MANUAL,
-            account = params.vkAccessToken,
-            accountOwn = !params.vkTokenFromLink,
+            account = params.vkAccount,
         )
     }
 }
@@ -122,9 +111,9 @@ internal object RunPending {
      * them and nothing reads them); the hashes the server sent and what a check found of a hash (the app's and the
      * server's own writes).
      *
-     * The VK account ([nowAccount]: the token of the phone's selected one now) waits only when the run makes its calls
-     * with an account of the user's and another one is selected: a blank one is none selected — VK refused the one
-     * that was — and the same one is what the run already has, also after it moved to it by itself (RunKeeps).
+     * The VK account ([nowAccount]: the key of the phone's selected one now) waits only when another one is selected: a
+     * blank one is none selected — VK refused the one that was — and the same one is what the run already has, also
+     * after it moved to it by itself (RunKeeps). Both ways run on the phone's account (card p3-vk-account-entry).
      */
     fun of(taken: RunTaken, now: RunRead, nowAccount: String): Set<RunKey> {
         val was = taken.read
@@ -146,7 +135,7 @@ internal object RunPending {
             differs(RunKey.PASSWORD, a.password != b.password)
         }
         differs(RunKey.OWN_HASHES, a.ownHashes != b.ownHashes)
-        // «Доступ к VK»: one field, so one thing that waits — the way, whichever of its two keys moved
+        // «Звонки VK»: one field, so one thing that waits — the way, whichever of its two keys moved
         differs(RunKey.ACCESS, was.access != now.access)
 
         val s = was.settings
@@ -156,16 +145,16 @@ internal object RunPending {
         differs(RunKey.SRTP, s.srtpMode != t.srtpMode)
         differs(RunKey.TRANSPORT, s.turnTransport != t.turnTransport)
         differs(RunKey.DPI, dpiInUse(s.turnTransport, s.dpiSplit) != dpiInUse(t.turnTransport, t.dpiSplit))
-        differs(RunKey.STREAMS, s.workersPerHash != t.workersPerHash)
+        // the slider of the way the run took: «Потоки на хеш» in «По хешам», the total in «Свой звонок»
+        differs(
+            RunKey.STREAMS,
+            if (was.access == VkAccess.Hashes) s.streamsPerHash != t.streamsPerHash else s.workersPerHash != t.workersPerHash,
+        )
         differs(RunKey.FINGERPRINT, s.fingerprint != t.fingerprint)
         differs(RunKey.TURN, s.customTurnIps != t.customTurnIps)
         differs(RunKey.OTHER, s.obfsMode != t.obfsMode || s.clientIds != t.clientIds)
 
-        val nowUsesAccount = now.access.account
-        differs(
-            RunKey.ACCOUNT,
-            taken.usesAccount && taken.accountOwn && nowUsesAccount && nowAccount.isNotBlank() && nowAccount != taken.account,
-        )
+        differs(RunKey.ACCOUNT, nowAccount.isNotBlank() && nowAccount != taken.account)
         return keys
     }
 
@@ -173,7 +162,7 @@ internal object RunPending {
     fun dpiInUse(transport: String, dpi: DpiSplitMode): DpiSplitMode = if (DpiSplitMode.isAvailable(transport)) dpi else DpiSplitMode.OFF
 }
 
-/** The creds mode the core is started in: «В обход API» needs its own hash mode, without it the calls are the plain ones. */
+/** The creds mode the core is started in: «Свой звонок» needs its own hash mode, without it the calls are the plain ones. */
 internal fun coreAuthMode(params: TunnelParams): String {
     val jsHashMode = params.vkHashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS
     val jsAuthMode = params.vkAuthMode == CsqttConstants.VkAuth.MODE_AUTO_JS
@@ -182,7 +171,7 @@ internal fun coreAuthMode(params: TunnelParams): String {
 
 /**
  * «Логи», under each «Подключение #N»: what the connection started with — the transport, the DPI level with TCP, the
- * [streams] the core is asked for, SRTP and the way to VK, as «Доступ к VK» names it. The log of a phone could not say which transport a
+ * [streams] the core is asked for, SRTP and the way to VK, as «Звонки VK» names it. The log of a phone could not say which transport a
  * connection ran on (the operator's second log, 2026-11-28).
  */
 internal fun runStartLine(params: TunnelParams, streams: Int): String {
@@ -202,25 +191,23 @@ internal fun runStartLine(params: TunnelParams, streams: Int): String {
         CsqttConstants.SrtpMode.DTLS -> "DTLS-SRTP"
         else -> "авто"
     }
-    parts += "доступ к VK: " + accessLogName(VkAccess.of(params.vkHashMode, coreAuthMode(params)))
+    parts += "звонки VK: " + accessLogName(VkAccess.of(params.vkHashMode, coreAuthMode(params)))
     return "[ЗАПУСК] " + parts.joinToString(" · ")
 }
 
 private fun accessLogName(access: VkAccess): String = when (access) {
+    VkAccess.Around -> "свой звонок"
     VkAccess.Hashes -> "по хешам"
-    VkAccess.Api -> "через API"
-    VkAccess.Around -> "в обход API"
 }
 
 /**
- * «Логи», when the server of a link's run sends its owner's hashes ([count] of them): they are stored for the next
- * connection — and a run on the participant's own VK account says that its way does not use them, as the card does
- * (the review's F5 of p3-vk-access). A run on an old link's own token goes over to them with its next connection.
+ * «Логи», when the server of a link's run sends its hashes ([count] of them): they are stored for the next connection —
+ * and a run of «Свой звонок» says that its way does not use them, as the card does (the review's F5 of p3-vk-access).
  */
 internal fun ownerHashesLine(count: Int, run: TunnelParams?): String {
-    val access = run?.takeIf { !it.vkTokenFromLink }?.let { VkAccess.of(it.vkHashMode, coreAuthMode(it)) }
-    val what = if (access?.account == true) "доступ к VK ${accessLogName(access)} их не использует" else "применятся при следующем подключении"
-    return "[СЕРВЕР] Владелец сменил хеши звонков: $count — $what"
+    val access = run?.let { VkAccess.of(it.vkHashMode, coreAuthMode(it)) }
+    val what = if (access == VkAccess.Around) "свой звонок их не использует" else "применятся при следующем подключении"
+    return "[СЕРВЕР] Новые хеши звонков с сервера: $count — $what"
 }
 
 /** The part of a start's record its intent carries beside the settings ([putTunnelSettings]) and the run's profile. */

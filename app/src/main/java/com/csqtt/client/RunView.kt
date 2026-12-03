@@ -19,7 +19,7 @@ internal data class RunUses(
     val linkMode: Boolean,
     val address: String,
     val port: Int,
-    /** The way to VK the run is on («Доступ к VK»). */
+    /** The way to VK the run is on («Звонки VK»). */
     val access: VkAccess,
     val captchaMode: String,
     val captchaSolve: String,
@@ -52,7 +52,7 @@ internal data class RunUses(
                 srtp = settings.srtpMode,
                 transport = settings.turnTransport,
                 dpi = RunPending.dpiInUse(settings.turnTransport, settings.dpiSplit),
-                streams = settings.workersPerHash,
+                streams = if (taken.access == VkAccess.Hashes) settings.streamsPerHash else settings.workersPerHash,
                 fingerprint = settings.fingerprint,
                 turnSubnet = read.turnSubnet,
                 turnLimit = read.turnLimit,
@@ -162,14 +162,13 @@ internal data class StartCheck(
     val passwordReadable: Boolean,
     val ownHashes: String,
     val hashChecks: String,
-    /** «Доступ к VK» as stored. */
+    /** «Звонки VK» as stored. */
     val access: VkAccess,
+    /** The phone has a selected VK account: both ways need it (card p3-vk-account-entry). */
     val tokenPresent: Boolean,
     val removedOwner: Set<String>,
     /** The owner's hashes the server sent for a link's profile (S8): once there, they are the set a run counts. */
     val received: List<String>,
-    /** The own server's pool holds calls (SettingsStore.poolHoldsCalls): «Через API» connects through it with no account. */
-    val pool: Boolean,
 )
 
 /** Why a start of a profile that holds [check] would be refused; null when it would not. */
@@ -178,13 +177,13 @@ internal fun startBlocker(check: StartCheck): ConnectionStartBlocker? {
     val results = VkHashValidationCodec.decode(check.hashChecks)
     // the calls as the switch and a start read them: one reading for the check and for them (SourceCalls)
     val calls = if (check.linkMode) {
-        SourceCalls.ofLink(
-            link?.hashes.orEmpty(), link?.vkAccessToken?.isNotEmpty() == true, check.received, check.removedOwner, check.ownHashes, results,
-        )
+        SourceCalls.ofLink(link?.hashes.orEmpty(), check.received, check.removedOwner, check.ownHashes, results)
     } else {
-        SourceCalls.ofOwn(check.ownHashes, results, check.pool)
+        SourceCalls.ofOwn(check.ownHashes, results)
     }
-    val hashesReady = calls.ready(check.access, storedToken = check.tokenPresent)
+    // VK lets only a signed-in account into its calls: with none on the phone no start is sent (plan VK-ACCOUNT-ENTRY §3.4)
+    if (!check.tokenPresent) return ConnectionStartBlocker.Account
+    val hashesReady = calls.ready(check.access, storedToken = true)
     val peer = check.peer.trim()
     return ConnectionStartPolicy.blocker(
         linkMode = check.linkMode,
@@ -215,7 +214,6 @@ internal suspend fun SettingsStore.startBlocker(): ConnectionStartBlocker? {
             tokenPresent = vkAccessToken.first().isNotBlank(),
             removedOwner = linkHashesRemoved.first(),
             received = receivedHashes.first(),
-            pool = poolHoldsCalls.first(),
         ),
     )
 }

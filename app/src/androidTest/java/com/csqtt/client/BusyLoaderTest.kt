@@ -19,6 +19,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.After
+import org.junit.AfterClass
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.BeforeClass
@@ -43,6 +44,15 @@ class BusyLoaderTest {
         @BeforeClass
         fun noSystemPromptsOverTheApp() = ShellTestKit.noSystemPromptsOverTheApp()
 
+        // the check asks VK as the phone's account (card p3-vk-account-entry): with none its button is the sign-in
+        @JvmStatic
+        @BeforeClass
+        fun aVkAccountOnThePhone() = ShellTestKit.aVkAccountOnThePhone()
+
+        @JvmStatic
+        @AfterClass
+        fun noTestAccount() = ShellTestKit.noTestAccount()
+
         private const val SLOT = 27
         private const val HASH = "BusyLoaderCheck_01234"
         private const val URL = "https://sub.example.net/c/busy-loader"
@@ -65,7 +75,6 @@ class BusyLoaderTest {
         compose.mainClock.autoAdvance = true
         release.complete(Unit)
         VkHashCheck.validator = realValidator
-        VkPoolHandOver.refreshing.value = false
         if (subscriptionLock.isLocked) subscriptionLock.unlock()
         store.pickConnection(0)
         store.clearSubscription(URL)
@@ -147,31 +156,6 @@ class BusyLoaderTest {
         }
     }
 
-    @Test
-    fun thePoolsRefreshButtonTurnsItsLoaderWhileThePoolIsFilled() {
-        runBlocking {
-            store.clearProfile(SLOT)
-            store.saveProfileConnectionSettings(SLOT, peer = "203.0.113.27", serverPeerPort = 46000, connectionPassword = "pw-twenty-seven", workersPerHash = 20)
-            store.pickConnection(SLOT)
-            vps = ShellTestKit.aServerFor(store, SLOT, "203.0.113.27", mainPassword = "pw-twenty-seven")
-            slot.saveVkAccess(VkAccess.Api)
-            slot.activePoolPanel(SLOT)!!.profile.also { store.saveVkPool(it, listOf("p".repeat(20), "q".repeat(20))) }
-        }
-        ActivityScenario.launch(MainActivity::class.java).use {
-            openTunnel("Пул звонков · 2")
-            compose.onNodeWithText("Пул звонков · 2").performScrollTo().performClick()
-            compose.waitUntil(5_000) { shown("Пул звонков VK") && shown("Обновить") }
-            assertTrue("nothing is busy yet", loaders().fetchSemanticsNodes().isEmpty())
-            stopTheClock()
-            // a refresh under way, as VkPoolHandOver.refresh holds it while it makes the calls
-            VkPoolHandOver.refreshing.value = true
-            framesUntil("the refresh is under way") { shown("Обновляем…") }
-            assertTheLoaderTurns("«Обновляем…»")
-            VkPoolHandOver.refreshing.value = false
-            compose.mainClock.autoAdvance = true
-            compose.waitUntil(5_000) { shown("Обновить") && loaders().fetchSemanticsNodes().isEmpty() }
-        }
-    }
 
     @Test
     fun aSubscriptionsRefreshIconTurnsItsLoaderWhileItRefreshes() {

@@ -17,6 +17,7 @@ import com.csqtt.client.ui.home.homeAboveProbe
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.After
+import org.junit.AfterClass
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -41,6 +42,14 @@ class HomeCentreTest {
         @JvmStatic
         @BeforeClass
         fun noSystemPromptsOverTheApp() = ShellTestKit.noSystemPromptsOverTheApp()
+
+        @JvmStatic
+        @BeforeClass
+        fun aVkAccountOnThePhone() = ShellTestKit.aVkAccountOnThePhone()
+
+        @JvmStatic
+        @AfterClass
+        fun noTestAccount() = ShellTestKit.noTestAccount()
 
         private const val SLOT = 9
         private const val ALL = "Все профили и подписки"

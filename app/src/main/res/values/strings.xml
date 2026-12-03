@@ -63,6 +63,7 @@
     <string name="home_notifications_off">Уведомления выключены — капча не появится</string>
     <string name="home_notifications_enable">Включить</string>
     <string name="home_stopped_itself">Туннель остановлен сам.</string>
+    <string name="home_stopped_no_account">VK пускает в звонки только вошедших в аккаунт. Туннель не запущен.</string>
     <string name="home_stopped_logs">Подробно в «Логах»</string>
     <string name="home_stopped_vk">Войти в VK</string>
     <string name="home_stopped_choose">Выбрать аккаунт</string>
@@ -167,8 +168,7 @@
     <string name="link_server">Сервер</string>
     <string name="link_streams">Потоков</string>
     <string name="link_hashes">Хешей звонков</string>
-    <string name="link_hashes_owner">%1$d от владельца</string>
-    <string name="link_hashes_token">нет, ссылка устарела: попросите новую</string>
+    <string name="link_hashes_owner">%1$d с сервера</string>
     <string name="link_hashes_none">нет, добавьте свои в «Туннеле»</string>
     <string name="link_same_server">Этот сервер уже есть в профиле «%1$s»</string>
     <string name="link_update">Обновить «%1$s»</string>
@@ -310,10 +310,9 @@
     <string name="tunnel_password_rule">Без пробелов и «|», не длиннее 128 байт (64 буквы кириллицей)</string>
     <string name="tunnel_use_link">Подключиться по ссылке</string>
     <string name="tunnel_enter_server">Ввести сервер вручную</string>
-    <string name="tunnel_access">Доступ к VK</string>
+    <string name="tunnel_access">Звонки VK</string>
     <string name="access_hashes">По хешам</string>
-    <string name="access_api">Через API</string>
-    <string name="access_around">В обход API</string>
+    <string name="access_around">Свой звонок</string>
     <string name="tunnel_hashes_button">Хеши звонков VK · %1$d из %2$d</string>
     <string name="tunnel_hashes_add">Хеши звонков VK · добавить</string>
     <string name="tunnel_hashes_missing">Добавьте хотя бы один хеш звонка</string>
@@ -321,35 +320,31 @@
     <string name="tunnel_account_on">id %1$s · подключён</string>
     <string name="tunnel_account_on_plain">Подключён</string>
     <string name="tunnel_account_choose">Выберите аккаунт</string>
-    <string name="tunnel_account_missing">Войдите в аккаунт VK</string>
+    <string name="tunnel_account_needed">VK пускает в звонки только вошедших в аккаунт.</string>
     <string name="tunnel_from_link">из ссылки</string>
-    <string name="tunnel_pool_button">Пул звонков · %1$d</string>
-    <string name="tunnel_pool_alone">Подключение идёт через пул, пока в нём есть звонки: без входа в VK новые не создаются.</string>
-    <string name="tunnel_owner_unused">Хеши владельца не используются.</string>
+    <string name="tunnel_owner_unused">Хеши сервера не используются.</string>
     <string name="tunnel_link">Ссылка csqtt://</string>
     <string name="tunnel_link_hint">csqtt://connect?v=2&amp;host=…</string>
     <string name="tunnel_link_invalid">Неверная ссылка CSQTT v2: нужен формат csqtt://connect?v=2&amp;host=…</string>
-    <string name="tunnel_link_missing">Вставьте ссылку от владельца сервера</string>
+    <string name="tunnel_link_missing">Вставьте ссылку с сервера</string>
     <string name="tunnel_link_scan">Сканировать QR-код</string>
     <string name="tunnel_server">Сервер</string>
     <string name="tunnel_owner_hashes">Хеши звонков VK</string>
-    <string name="tunnel_owner_hashes_sub">от владельца — %1$d (скрыты), свои — %2$d</string>
+    <string name="tunnel_owner_hashes_sub">с сервера — %1$d (скрыты), свои — %2$d</string>
     <string name="tunnel_hashes_received_at">Обновлены сервером в %1$s</string>
     <string name="tunnel_hashes_received_on">Обновлены сервером %1$s</string>
-    <string name="tunnel_accept_hint">Если все хеши перестанут работать, нужна новая ссылка от владельца.</string>
+    <string name="tunnel_accept_hint">Если все хеши перестанут работать, нужна новая ссылка с сервера.</string>
     <plurals name="hashes_count">
         <item quantity="one">%1$d хеш</item>
         <item quantity="few">%1$d хеша</item>
         <item quantity="many">%1$d хешей</item>
         <item quantity="other">%1$d хешей</item>
     </plurals>
-    <string name="tunnel_note_token_title">VK-токен владельца в ссылке</string>
-    <string name="tunnel_note_token">Звонки создаёт аккаунт владельца: доступ к VK не выбирается, свои хеши не нужны. Новые серверы таких ссылок не выдают: если подключение не начнётся, попросите у владельца новую.</string>
-    <string name="tunnel_note_need_title">Ссылка без хешей и токена</string>
+    <string name="tunnel_note_need_title">Ссылка без хешей</string>
     <string name="tunnel_note_need_chip">нужны хеши</string>
-    <string name="tunnel_note_need">Добавьте свои хеши звонков или войдите в VK — иначе подключение не начнётся.</string>
-    <string name="tunnel_note_removed_title">Все хеши владельца убраны</string>
-    <string name="tunnel_note_removed">Верните их, добавьте свои или войдите в VK — иначе подключение не начнётся.</string>
+    <string name="tunnel_note_need">Добавьте свои хеши звонков или выберите «Свой звонок» — иначе подключение не начнётся.</string>
+    <string name="tunnel_note_removed_title">Все хеши сервера убраны</string>
+    <string name="tunnel_note_removed">Верните их, добавьте свои или выберите «Свой звонок» — иначе подключение не начнётся.</string>
     <string name="tunnel_note_own_hashes">Свои хеши</string>
     <string name="tunnel_note_sign_in">Войти в VK</string>
     <string name="tunnel_paste_token">Вставить токен</string>
@@ -378,15 +373,13 @@
     <string name="tunnel_dpi_medium">Средняя</string>
     <string name="tunnel_dpi_heavy">Тяжёлая</string>
     <string name="tunnel_streams">Потоки</string>
+    <string name="tunnel_streams_per_hash_label">Потоки на хеш</string>
+    <!-- «6 хешей × 3 = 18 потоков»: the hashes a start uses, the streams on each, the total -->
+    <string name="tunnel_streams_total">%1$s × %2$d = %3$s</string>
+    <string name="tunnel_streams_per_hash_over">Больше 5: после смены сети (Wi-Fi ↔ мобильная) часть потоков вернётся только через несколько минут, до 10.</string>
     <string name="tunnel_streams_limit">Лимит сервера — %1$d (отметка).</string>
-    <string name="tunnel_streams_per_hash">%2$d (%1$d на хеш)</string>
-    <string name="tunnel_streams_per_call">%2$d (%1$d на звонок)</string>
-    <string name="tunnel_streams_in_use">В работе %1$d из %2$d хешей</string>
-    <string name="tunnel_streams_recommended">Рекомендуем не больше %1$d на хеш</string>
     <string name="tunnel_streams_recommended_plain">Рекомендуем не больше %1$d</string>
-    <string name="tunnel_streams_over">Больше рекомендуемого: не больше %1$d на хеш</string>
     <string name="tunnel_streams_over_plain">Больше рекомендуемого: не больше %1$d</string>
-    <string name="tunnel_streams_danger">Опасно: больше %1$d на хеш</string>
     <string name="tunnel_streams_danger_plain">Опасно: больше %1$d</string>
     <string name="tunnel_streams_state_over">%1$s, больше рекомендуемого</string>
     <string name="tunnel_streams_state_danger">%1$s, опасно</string>
@@ -403,7 +396,7 @@
 
     <string name="hashes_title">Хеши звонков VK</string>
     <string name="hashes_sub_owner">Хеш — часть ссылки на звонок VK. Нужен хотя бы один.</string>
-    <string name="hashes_sub_participant">Хеши владельца скрыты, но их можно проверить и убрать</string>
+    <string name="hashes_sub_participant">Хеши сервера скрыты, но их можно проверить и убрать</string>
     <string name="hashes_field">Хеш %1$d</string>
     <string name="hashes_field_main">Хеш %1$d (основной) *</string>
     <string name="hashes_placeholder">Ссылка звонка или хеш</string>
@@ -421,8 +414,8 @@
     <string name="hashes_check_count">Проверить актив (%1$d)</string>
     <string name="hashes_check_busy">Идёт проверка другого профиля</string>
     <string name="hashes_check_close">Можно закрыть — проверка продолжится</string>
-    <string name="hashes_from_owner">От владельца сервера</string>
-    <string name="hashes_owner_n">От владельца %1$d</string>
+    <string name="hashes_from_owner">С сервера</string>
+    <string name="hashes_owner_n">С сервера %1$d</string>
     <string name="hashes_owner_ok">работает</string>
     <string name="hashes_owner_off">убран</string>
     <string name="hashes_owner_new">не проверен</string>
@@ -432,12 +425,14 @@
     <string name="hashes_remove">Убрать</string>
     <string name="hashes_return">Вернуть</string>
     <string name="hashes_own">Свои хеши</string>
-    <string name="hashes_limit">Используются первые %1$d хешей: сначала владельца, потом ваши. Хеши владельца не показываются.</string>
+    <string name="hashes_own_hint">Нет хешей? В VK: Звонки → Создать звонок → Скопировать ссылку и вставьте её сюда. Окно звонка можно закрыть — только не нажимайте «Завершить».</string>
+    <string name="hashes_check_sign_in">Войдите в VK, чтобы проверить</string>
+    <string name="hashes_limit">Используются первые %1$d хешей: сначала с сервера, потом ваши. Хеши сервера не показываются.</string>
 
     <string name="vk_accounts_title">Аккаунты VK</string>
-    <string name="vk_accounts_sub">Для «Через API» и «В обход API»</string>
+    <string name="vk_accounts_sub">Для обоих способов</string>
     <string name="vk_account_n">Аккаунт %1$d</string>
-    <string name="vk_account_id">id %1$s · постоянный токен</string>
+    <string name="vk_account_id">id %1$s</string>
     <string name="vk_account_pasted">токен вставлен вручную</string>
     <string name="vk_account_refused_id">id %1$s · VK не принял, %2$s</string>
     <string name="vk_account_refused">VK не принял, %1$s</string>
@@ -457,28 +452,11 @@
     <string name="vk_delete_running">Чтобы удалить аккаунт, остановите туннель</string>
     <string name="vk_account_removed">Аккаунт VK удалён с этого телефона</string>
     <string name="vk_delete_title">Удалить аккаунт VK?</string>
-    <string name="vk_delete_text">Его токен будет удалён с этого телефона. Чтобы подключить аккаунт снова, понадобится войти в VK.</string>
+    <string name="vk_delete_text">Вход в этот аккаунт будет удалён с этого телефона. Чтобы подключить аккаунт снова, понадобится войти в VK.</string>
     <string name="vk_account_unreadable">Токен этого аккаунта не читается: войдите в него снова</string>
     <string name="vk_sign_in_title">Войдите в аккаунт VK</string>
     <string name="vk_sign_in_token">Получение токена…</string>
-    <string name="vk_sign_in_note">Войдите любым способом: токен приложение получит само. Нужен постоянный токен.</string>
-    <string name="vk_pool_title">Пул звонков VK</string>
-    <string name="vk_pool_call">Звонок %1$d · ••••%2$s</string>
-    <string name="vk_pool_sent">передан серверу</string>
-    <string name="vk_pool_not_sent">ещё не передан</string>
-    <string name="vk_pool_live">в работе</string>
-    <string name="vk_pool_dead">заменить</string>
-    <string name="vk_pool_empty">Звонков пока нет: приложение создаёт их при подключении.</string>
-    <string name="vk_pool_never_sent">Серверу ещё ничего не передано</string>
-    <string name="vk_pool_note">Звонки создаёт ваш аккаунт VK; участники получают хеши с сервера.</string>
-    <string name="vk_pool_create">Создать звонок</string>
-    <string name="vk_pool_refresh">Обновить</string>
-    <string name="vk_pool_working">Обновляем…</string>
-    <string name="vk_pool_full">В пуле уже %1$d: больше сервер не берёт</string>
-    <string name="vk_pool_no_token">Сначала войдите в аккаунт VK</string>
-    <string name="vk_pool_choose_account">Сначала выберите аккаунт VK</string>
-    <string name="vk_pool_unused">Этот профиль пулом не пользуется</string>
-    <string name="vk_pool_none_made">Звонок не создан: VK не ответил или отказал</string>
+    <string name="vk_sign_in_note">Войдите любым способом: токен приложение получит само.</string>
 
     <string name="turn_title">TURN-подсети</string>
     <string name="turn_sub">Через какие серверы VK идёт туннель</string>
@@ -504,16 +482,17 @@
     <string name="turn_pinging">Проверяем пинг…</string>
 
     <string name="risk_title">Внимание!</string>
-    <string name="risk_around">В этом режиме приложение повторяет шаги сайта VK и входит в звонки от имени вашего аккаунта. VK может принять это за автоматические действия и ограничить аккаунт. Если не хотите рисковать основным аккаунтом, создайте отдельный аккаунт VK для этих целей.</string>
     <string name="risk_danger_title">Опасно!</string>
-    <string name="risk_streams_over">Это больше рекомендуемого: %1$d потоков на один звонок VK при рекомендуемых до %2$d. Каждые десять потоков — ещё одно подключение к звонку с вашего телефона: чем их больше на одном звонке, тем вероятнее капча и отказы VK. Надёжнее добавить хеши звонков: потоки разойдутся по ним.</string>
-    <string name="risk_streams_danger">Опасная нагрузка: %1$d потоков на один звонок VK — больше %2$d. VK может отказывать в подключении и часто просить капчу. Добавьте хеши звонков или уменьшите число потоков.</string>
+    <string name="risk_sign_in_title">Вход в VK</string>
+    <string name="risk_sign_in">Приложение повторяет шаги сайта VK и входит в звонки от имени вашего аккаунта. VK может принять это за автоматические действия и ограничить аккаунт. Если не хотите рисковать основным аккаунтом, создайте отдельный аккаунт VK для этих целей.</string>
     <string name="risk_streams_over_plain">Это больше рекомендуемого: %1$d потоков на один звонок VK при рекомендуемых до %2$d. Каждые десять потоков — ещё одно подключение к звонку с вашего телефона: чем их больше на одном звонке, тем вероятнее капча и отказы VK.</string>
     <string name="risk_streams_danger_plain">Опасная нагрузка: %1$d потоков на один звонок VK — больше %2$d. VK может отказывать в подключении и часто просить капчу. Уменьшите число потоков.</string>
 
-    <string name="info_access_hashes">По хешам. Звонки берутся по хешам — из ссылки владельца или ваши. Приложение входит в них гостем, почти всегда без капчи. Подходит большинству.</string>
-    <string name="info_access_api">Через API. Звонки создаёт ваш аккаунт VK через официальный VK API, а приложение входит в них гостем. Нужен вход в VK. Звонки создаются автоматически, и VK может это заметить. Для своего сервера звонки получает и сервер: ими пользуются те, кому вы дали ссылку.</string>
-    <string name="info_access_around">В обход API. Приложение повторяет шаги сайта VK: ваш аккаунт сам создаёт звонок и сам входит в него. Нужен вход в VK. Самый стабильный способ, но неофициальный: VK может принять это за автоматические действия и ограничить аккаунт, поэтому лучше создать отдельный аккаунт VK для этих целей. Если VK не даст доступ, потоки войдут в звонок гостем.</string>
+    <string name="info_access">VK пускает в звонки только вошедших в аккаунт, поэтому оба способа требуют входа в VK.</string>
+    <string name="info_access_hashes">По хешам. Ваш аккаунт VK входит в звонки по хешам — с сервера или ваши, во все сразу. Нужны рабочие хеши.</string>
+    <string name="info_access_around">Свой звонок. Ваш аккаунт сам создаёт звонок и сам входит в него, как на сайте VK. Хеши не нужны. Подходит большинству.</string>
+    <string name="info_streams_per_hash">Сколько потоков ваш аккаунт VK открывает на каждом хеше. В одном звонке VK даёт аккаунту не больше 10. Больше 5: после смены сети (Wi-Fi ↔ мобильная) часть потоков вернётся только через несколько минут.</string>
+    <string name="info_access_risk">Оба способа неофициальные: VK может принять это за автоматические действия и ограничить аккаунт, поэтому лучше создать отдельный аккаунт VK для этих целей.</string>
     <string name="info_captcha">Если VK попросит капчу, приложение решает её так, как выбрано здесь.</string>
     <string name="info_captcha_auto">Авто. Приложение пробует само, несколькими способами по очереди, и только если ни один не сработал, покажет капчу вам. Подходит большинству.</string>
     <string name="info_captcha_rjs">RJS. Приложение решает капчу само, без браузера. Если не вышло — ещё одна попытка во встроенном браузере.</string>
@@ -526,7 +505,6 @@
     <string name="info_streams_title">Потоки</string>
     <string name="info_streams">Один поток даёт около 2 Мбит/с. Выбирайте число потоков по реальной скорости вашего интернета, не больше её: 10 потоков — для 20 Мбит/с, 20 — для 40 Мбит/с, 30 — для 60 Мбит/с и так далее.</string>
     <string name="info_streams_hashes">Потоки идут на хеши десятками, по очереди: первые 10 — на первый хеш, следующие 10 — на второй, и так по кругу. Поэтому 10 потоков — это один хеш в работе. Цвет линии — сколько потоков приходится на один хеш: до %1$d — зелёный, до %2$d — синий, это рекомендуемый предел; до %3$d — оранжевый, выше — красный. Больше хешей — больше потоков без риска.</string>
-    <string name="info_streams_api">Звонки создаёт ваш аккаунт VK: по одному на каждые 10 потоков. Поэтому 30 потоков — это три звонка, по 10 на звонок. Потоки идут не больше чем в шесть звонков: от 70 потоков на звонок приходится до 20.</string>
     <string name="info_streams_server">Сервер может разрешить меньше, чем выбрано: тогда работает его лимит.</string>
     <string name="info_srtp_title">Режим SRTP</string>
     <string name="info_srtp_auto">Авто. Сначала согласует ключи шифрования по DTLS, как в обычном звонке; если не получилось за 8 секунд — берёт ключи из пароля подключения (WRAP). Подходит почти всем: не меняйте, если туннель работает.</string>
@@ -663,7 +641,7 @@
     <string name="server_create_docker_on">сервер в своём контейнере; образ сервер скачает с github.com</string>
     <string name="server_create_docker_refused">%1$s: сервер встанет службой systemd</string>
     <string name="server_create_local">Панель только для своего прокси</string>
-    <string name="server_create_local_sub">снаружи закрыта; пул VK в неё не передастся</string>
+    <string name="server_create_local_sub">снаружи закрыта</string>
     <string name="server_create_le">Сертификат Let\'s Encrypt</string>
     <string name="server_create_le_sub">панель откроется без предупреждений</string>
     <string name="server_create_secrets">Пароли сервера</string>

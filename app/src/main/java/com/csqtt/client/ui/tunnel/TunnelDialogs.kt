@@ -21,12 +21,11 @@ import com.csqtt.client.ui.design.Type
 import kotlinx.coroutines.launch
 
 /**
- * What a risk question is about: «В обход API», the way to VK that is not its official API (its value: the way's
- * name), or a count of streams in the slider's orange or red zone (its value: the count picked, the most one hash
- * would carry and whether the profile could have more hashes, «60:60:1»).
+ * What a risk question is about: a count of streams in the slider's orange or red zone (its value: the count picked,
+ * the most one hash would carry and whether the profile could have more hashes, «60:60:1»). The question about acting
+ * as the user's VK account is asked at the first sign-in (VkSheets, card p3-vk-account-entry), not at a way's switch.
  */
 internal object RiskKind {
-    const val ACCESS = "access"
     const val STREAMS = "streams"
 }
 
@@ -36,8 +35,8 @@ internal object InfoTopic {
     const val TRANSPORT = "transport"
     const val STREAMS = "streams"
 
-    /** «Потоки» in «Через API»: the account makes the calls there, and the count is said of a call, not of a hash. */
-    const val STREAMS_API = "streams-api"
+    /** «Потоки на хеш» of «По хешам» (plan VK-ACCOUNT-ENTRY §3.6). */
+    const val STREAMS_PER_HASH = "streams-per-hash"
     const val SRTP = "srtp"
     const val CAPTCHA = "captcha"
 
@@ -46,14 +45,11 @@ internal object InfoTopic {
 }
 
 /**
- * The question before «В обход API» or a count of streams above the recommended one is taken (the canvas,
- * F-RiskDialog, F-RiskStreams): what is risked, a real «Отмена», and no timer. It is a route of the shell, with the
- * choice it was asked for in its argument, so the question and the choice are still there after the screen was made
- * again (U4). The choice is stored only on the answer — «Продолжить» for the way, «Понятно» for the streams.
- *
- * «В обход API» is asked about once for the app, the first time it is picked (the operator, 2026-11-29: «Keep it once,
- * but change the text»; 2026-12-01: once for the app): «Продолжить» is the answer that is kept, so there is nothing
- * to «Не напоминать». A count of streams is asked about every time it goes up into a zone.
+ * The question before a count of streams of «Свой звонок» above the recommended one is taken (the canvas,
+ * F-RiskStreams): what is risked, a real «Отмена», and no timer. It is a route of the shell, with the count it was
+ * asked for in its argument, so the question and the count are still there after the screen was made again (U4). The
+ * count is stored only on «Понятно», and asked about every time it goes up into a zone. (The question before the
+ * first VK sign-in is the sign-in's own, VkSheets' AfterRiskQuestion, card p3-vk-account-entry.)
  */
 @Composable
 internal fun RiskDialog(arg: String, close: () -> Unit) {
@@ -61,13 +57,10 @@ internal fun RiskDialog(arg: String, close: () -> Unit) {
     val profile = parts.getOrNull(0)?.toIntOrNull()
     val kind = parts.getOrNull(1)
     val value = parts.getOrNull(2).orEmpty()
-    // a count of streams comes with the most one hash would carry of it, which says the zone it is in, and with
-    // whether the profile has hashes of which it could have more (1) or one call that is the account's own (0)
-    val streams = value.split(':').mapNotNull(String::toIntOrNull).takeIf { kind == RiskKind.STREAMS && it.size == 3 }
-    val moreHashesHelp = streams?.get(2) == 1
-    val streamsZone = streams?.let { StreamsPlan.zone(it[1]) }
-    val around = kind == RiskKind.ACCESS && value == VkAccess.Around.name
-    val known = around || streamsZone == StreamZone.Orange || streamsZone == StreamZone.Red
+    // the count of streams on the account's one call, which says the zone it is in
+    val streams = value.toIntOrNull()?.takeIf { kind == RiskKind.STREAMS }
+    val streamsZone = streams?.let { StreamsPlan.zone(it) }
+    val known = streamsZone == StreamZone.Orange || streamsZone == StreamZone.Red
     if (profile == null || !known || value.isEmpty()) {
         LaunchedEffect(Unit) { close() }
         return
@@ -75,28 +68,15 @@ internal fun RiskDialog(arg: String, close: () -> Unit) {
     val store = rememberProfileStore(profile)
     val danger = streamsZone == StreamZone.Red
     DialogFrame(
-        title = stringResource(
-            when {
-                around -> R.string.access_around
-                danger -> R.string.risk_danger_title
-                else -> R.string.risk_title
-            },
-        ),
+        title = stringResource(if (danger) R.string.risk_danger_title else R.string.risk_title),
         onDismiss = close, dismissOnOutside = false,
         actions = {
             TextBtn(stringResource(R.string.action_cancel), close)
             Btn(
-                stringResource(if (around) R.string.action_continue else R.string.action_understood),
+                stringResource(R.string.action_understood),
                 {
                     // on the app's scope: the choice is stored even as the dialog goes
-                    TunnelManager.scope.launch {
-                        if (around) {
-                            store.saveVkAccess(VkAccess.Around)
-                            store.saveAutoJsRiskAcknowledged(true)
-                        } else {
-                            streams?.let { store.saveWorkersPerHash(it[0]) }
-                        }
-                    }
+                    TunnelManager.scope.launch { store.saveWorkersPerHash(streams) }
                     close()
                 },
                 // the danger zone's «Понятно» is drawn as what it is
@@ -106,25 +86,23 @@ internal fun RiskDialog(arg: String, close: () -> Unit) {
     ) {
         Text(
             when {
-                danger -> stringResource(
-                    if (moreHashesHelp) R.string.risk_streams_danger else R.string.risk_streams_danger_plain, streams[1], StreamsPlan.ORANGE_PER_HASH,
-                )
-                streams != null -> stringResource(
-                    if (moreHashesHelp) R.string.risk_streams_over else R.string.risk_streams_over_plain, streams[1], StreamsPlan.RECOMMENDED_PER_HASH,
-                )
-                else -> stringResource(R.string.risk_around)
+                danger -> stringResource(R.string.risk_streams_danger_plain, streams, StreamsPlan.ORANGE_PER_HASH)
+                else -> stringResource(R.string.risk_streams_over_plain, streams, StreamsPlan.RECOMMENDED_PER_HASH)
             },
             style = Type.fact, color = Csq.colors.text,
         )
     }
 }
 
-/** A way's paragraph under the «?» of «Доступ к VK» (the canvas, F-TunnelAccessInfo), in the order its list has them. */
+/** A way's paragraph under the «?» of «Звонки VK» (the canvas, vk-account-entry/final), in the order its list has them. */
 internal fun accessInfo(access: VkAccess): Int = when (access) {
-    VkAccess.Hashes -> R.string.info_access_hashes
-    VkAccess.Api -> R.string.info_access_api
     VkAccess.Around -> R.string.info_access_around
+    VkAccess.Hashes -> R.string.info_access_hashes
 }
+
+/** «?» of «Звонки VK»: why both ways need an account, the two ways in the list's order, and the risk they share. */
+internal val AccessInfo: List<Int>
+    get() = listOf(R.string.info_access) + VkAccess.entries.map(::accessInfo) + R.string.info_access_risk
 
 /**
  * «?» of «Капча» (the canvas, F-TunnelCaptchaInfo; the operator, 2026-12-01: «explaining what each option does
@@ -136,10 +114,10 @@ internal val CaptchaInfo = listOf(R.string.info_captcha, R.string.info_captcha_a
 @Composable
 internal fun InfoDialog(topic: String, close: () -> Unit) {
     val (title, paragraphs) = when (topic) {
-        InfoTopic.ACCESS -> R.string.tunnel_access to VkAccess.entries.map(::accessInfo)
+        InfoTopic.ACCESS -> R.string.tunnel_access to AccessInfo
         InfoTopic.TRANSPORT -> R.string.info_transport_title to listOf(R.string.info_transport_udp, R.string.info_transport_tcp, R.string.info_transport_when)
         InfoTopic.STREAMS -> R.string.info_streams_title to listOf(R.string.info_streams, R.string.info_streams_hashes, R.string.info_streams_server)
-        InfoTopic.STREAMS_API -> R.string.info_streams_title to listOf(R.string.info_streams, R.string.info_streams_api, R.string.info_streams_server)
+        InfoTopic.STREAMS_PER_HASH -> R.string.tunnel_streams_per_hash_label to listOf(R.string.info_streams_per_hash)
         InfoTopic.SRTP -> R.string.info_srtp_title to SrtpChoices.map { it.info }
         InfoTopic.CAPTCHA -> R.string.tunnel_captcha to CaptchaInfo
         InfoTopic.PAUSE -> R.string.server_pause to listOf(R.string.info_pause)

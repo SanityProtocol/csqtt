@@ -154,7 +154,6 @@ internal fun LinkImportDialog(id: String, close: () -> Unit) {
                 stringResource(R.string.link_hashes),
                 when {
                     link.hashes.isNotEmpty() -> stringResource(R.string.link_hashes_owner, link.hashes.size)
-                    link.vkAccessToken.isNotEmpty() -> stringResource(R.string.link_hashes_token)
                     else -> stringResource(R.string.link_hashes_none)
                 },
             )

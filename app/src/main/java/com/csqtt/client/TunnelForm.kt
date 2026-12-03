@@ -128,6 +128,33 @@ internal object StreamsSlider {
     fun mark(serverLimit: Int?, maximum: Int): Float? = serverLimit?.let { fraction(it, maximum) }
 }
 
+/**
+ * «Потоки на хеш» of «По хешам» (plan VK-ACCOUNT-ENTRY §3.6; the operator's Q3: «A + zones + count badge colour»): the
+ * streams the account opens on every hash, 1–10 — VK gives an account 10 relays on one joined call (M3). Green up to 5,
+ * orange from 6: after a network switch the dropped allocations hold their share of the 10 for up to 10 minutes (M13),
+ * so above 5 some streams come back only then. The total the line under the track says counts the hashes a start uses
+ * ([hashesAStartUses]), no more than the core takes.
+ */
+internal object PerHashStreams {
+    const val MIN = 1
+    const val MAX = CsqttConstants.Tunnel.STREAMS_PER_HASH_MAX
+    const val SAFE = CsqttConstants.Tunnel.STREAMS_PER_HASH_SAFE
+
+    /** Above [SAFE]: the orange part of the line, and its warning. */
+    fun orange(streams: Int): Boolean = streams > SAFE
+
+    /** Where [streams] stands on the track, from 0 at 1 to 1 at 10. */
+    fun fraction(streams: Int): Float = (streams.coerceIn(MIN, MAX) - MIN).toFloat() / (MAX - MIN)
+
+    /** The stop nearest to a touch at [fraction] of the track. */
+    fun valueAt(fraction: Float): Int = MIN + Math.round(fraction.coerceIn(0f, 1f) * (MAX - MIN))
+
+    /** The hashes the total counts: those a start uses, no more than the core takes (CORE_VK_HASHES). */
+    fun hashes(startHashes: Int): Int = startHashes.coerceIn(0, CsqttConstants.Tunnel.CORE_VK_HASHES)
+
+    fun total(streams: Int, startHashes: Int): Int = streams.coerceIn(MIN, MAX) * hashes(startHashes)
+}
+
 /** Where a count of streams on one hash stands (the operator, 2026-11-27): the slider's four colours. */
 internal enum class StreamZone { Green, Blue, Orange, Red }
 
@@ -176,28 +203,6 @@ internal object StreamsPlan {
      * whole tens); never above [maximum]. Where a zone ends on the slider's line.
      */
     fun totalWithin(perHashLimit: Int, hashes: Int, maximum: Int): Int = (hashes.coerceAtLeast(1) * perHashLimit).coerceAtMost(maximum)
-
-    /**
-     * Over how many calls a profile's streams go. With the user's own hashes or a link's, the ones a start would use
-     * ([manual], see [hashesAStartUses]), no more than the core takes; a profile with no hash yet is judged as with
-     * one, the fewest it will have. In «Через API» the app makes a call for every ten streams, and the core takes that
-     * same count of them at most. «В обход API» has one call, the account's own.
-     */
-    fun calls(autoVk: Boolean, autoApi: Boolean, manual: Int): Int = when {
-        autoVk -> 1
-        autoApi -> CsqttConstants.Tunnel.CORE_VK_HASHES
-        else -> manual.coerceIn(1, CsqttConstants.Tunnel.CORE_VK_HASHES)
-    }
-
-    /**
-     * How many of [hashes] calls [total] streams reach: a ten to each in turn, so no more of them than there are tens
-     * (the operator, 2026-12-01: «I have 5 hashes, and when I set connections to 10 I see 10 per hash» — ten streams
-     * are one group, all on the first hash). What «В работе N из M хешей» says.
-     */
-    fun inUse(total: Int, hashes: Int): Int = minOf((total + GROUP - 1) / GROUP, hashes.coerceAtLeast(1)).coerceAtLeast(1)
-
-    /** Whether the count is said per hash: where the profile has hashes to say it of. */
-    fun saidPerHash(autoVk: Boolean, autoApi: Boolean, manual: Int): Boolean = !autoVk && (autoApi || manual > 0)
 }
 
 /**
@@ -285,28 +290,24 @@ internal object FormRefusal {
 }
 
 /** What a participant's link is short of, said on a card of its own (the canvas, F-TunnelLinkStates). */
-internal enum class LinkNote { OwnerToken, NeedsHashes, AllRemoved, Outdated }
+internal enum class LinkNote { NeedsHashes, AllRemoved, Outdated }
 
 /**
  * The note for a link that parses. [ownerHashes] is the owner's set the profile connects with (what the server last
- * sent, else the link's own), [removed] the ones the participant took out, [results] the last check's. [linkToken]: an
- * old link's own token is in force, and makes the calls whatever else the link or the profile holds. [access]: the
- * profile's way to VK — in an account's way the owner's hashes are not used, so nothing is said of them (a missing
- * account is said at the field, with its «Войти в VK»). [ownHashes]: the participant has hashes of their own.
+ * sent, else the link's own), [removed] the ones the participant took out, [results] the last check's. [access]: the
+ * profile's way to VK — «Свой звонок» uses no hashes, so nothing is said of them (a missing account is said at the
+ * field, with its «Войти в VK»). [ownHashes]: the participant has hashes of their own.
  */
 internal fun linkNote(
     ownerHashes: List<String>,
     removed: Set<String>,
     results: Map<String, VkHashValidationStatus>,
-    linkToken: Boolean,
     access: VkAccess,
     ownHashes: Boolean,
 ): LinkNote? {
     val inUse = ownerHashes.filterNot { it in removed }
     return when {
-        // an owner's token in the link serves by itself; such links are no longer made (S1), which the card says
-        linkToken -> LinkNote.OwnerToken
-        access.account || ownHashes -> null
+        access == VkAccess.Around || ownHashes -> null
         ownerHashes.isEmpty() -> LinkNote.NeedsHashes
         // the owner gave hashes and the participant took every one out: they come back where they went
         inUse.isEmpty() -> LinkNote.AllRemoved

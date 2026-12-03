@@ -103,8 +103,8 @@ class UpgradeFrom253Test {
                 assertNull(gone, prefs[stringPreferencesKey(gone)])
             }
             assertEquals(
-                PoolPanel(0, "203.0.113.5", CsqttConstants.Network.DEFAULT_SERVER_WEB_PORT, "0f0e-uuid", "web-pass"),
-                SettingsStore.poolPanelOf(prefs, 0) { "web-pass" },
+                ServerPanel(0, "203.0.113.5", CsqttConstants.Network.DEFAULT_SERVER_WEB_PORT, "0f0e-uuid", "web-pass"),
+                SettingsStore.serverPanelOf(prefs, 0) { "web-pass" },
             )
             // the role and the tab switches are gone (the roles batch, P3 B0): «Сервер» follows what the store holds
             assertNull(prefs[booleanPreferencesKey("ui_owner_mode")])

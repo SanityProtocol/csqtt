@@ -39,13 +39,6 @@ class WorkerCountPolicyTest {
         assertEquals(90, SettingsStore.countAsItRan(95, extra = true))
     }
 
-    @Test
-    fun aPoolIsFilledToWhatTheStreamsNeedOrToOneMoreThanIsAlive() {
-        // «Пул звонков VK»: a dead call made again, «Создать звонок»
-        assertEquals(2, VkAutoCallsManager.poolTarget(workers = 20, alive = 2, extra = 0))
-        assertEquals("one call beyond the three that live", 4, VkAutoCallsManager.poolTarget(workers = 20, alive = 3, extra = 1))
-        assertEquals("never fewer than the streams need", 5, VkAutoCallsManager.poolTarget(workers = 50, alive = 1, extra = 1))
-    }
 
     @Test
     fun aCountIsHeldInTensFromTenUp() {
@@ -174,19 +167,6 @@ class WorkerCountPolicyTest {
         )
     }
 
-    @Test
-    fun automaticCallCountScalesToSevenHashes() {
-        assertEquals(1, VkAutoCallsManager.callCountForWorkers(10))
-        assertEquals(2, VkAutoCallsManager.callCountForWorkers(20))
-        assertEquals(3, VkAutoCallsManager.callCountForWorkers(30))
-        assertEquals(5, VkAutoCallsManager.callCountForWorkers(45))
-        assertEquals(6, VkAutoCallsManager.callCountForWorkers(60))
-        assertEquals(7, VkAutoCallsManager.callCountForWorkers(100))
-        assertEquals(CsqttConstants.VkAutoHash.AUTO_CALL_SMALL_DELAY_MS, VkAutoCallsManager.requestDelayForCallCount(1))
-        assertEquals(CsqttConstants.VkAutoHash.AUTO_CALL_SMALL_DELAY_MS, VkAutoCallsManager.requestDelayForCallCount(4))
-        assertEquals(CsqttConstants.VkAutoHash.AUTO_CALL_LARGE_DELAY_MS, VkAutoCallsManager.requestDelayForCallCount(5))
-        assertEquals(CsqttConstants.VkAutoHash.AUTO_CALL_LARGE_DELAY_MS, VkAutoCallsManager.requestDelayForCallCount(6))
-    }
 
     @Test
     fun automaticCallFailureCanRedistributeWholeGroupsAcrossCreatedHashes() {

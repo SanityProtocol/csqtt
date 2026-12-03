@@ -9,6 +9,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.flow.first
 import com.csqtt.client.ui.components.DialogFrame
 import com.csqtt.client.ui.components.Field
 import com.csqtt.client.ui.components.ScreenFrame
@@ -64,6 +65,23 @@ internal object ShellTestKit {
         instrumentation.uiAutomation.executeShellCommand("pm grant $pkg android.permission.POST_NOTIFICATIONS").close()
     }
 
+    /**
+     * VK lets only a signed-in account into its calls (card p3-vk-account-entry): with no account on the phone no profile
+     * starts, and «Главная» says so. A class whose tests start, reconnect or look at a profile that can connect puts
+     * one there before it runs — a pasted token's, [TEST_ACCOUNT] — where the phone has no selected account (the bench
+     * installs the app afresh), and takes it away after ([noTestAccount]). A test about having none removes them itself.
+     */
+    fun aVkAccountOnThePhone() = kotlinx.coroutines.runBlocking {
+        val store = SettingsStore(InstrumentationRegistry.getInstrumentation().targetContext)
+        if (store.vkSelectedAccount.first().isEmpty()) store.saveVkAccessToken("vk1.a." + "k".repeat(40), TEST_ACCOUNT)
+    }
+
+    fun noTestAccount() {
+        kotlinx.coroutines.runBlocking { SettingsStore(InstrumentationRegistry.getInstrumentation().targetContext).removeVkAccount(TEST_ACCOUNT) }
+    }
+
+    const val TEST_ACCOUNT = "990000001"
+
     /** Runs [command] as the shell user and waits for it to end. */
     fun shell(command: String) {
         val out = InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand(command)
@@ -106,11 +124,14 @@ internal object ShellTestKit {
 
     /**
      * The tunnel on for [profile] as the manager would say it, with no tunnel: a run that took the profile as it is
-     * stored now, on the VK account [account]. The screens read nothing else of a run.
+     * stored now, on the VK account [account] (its key in the phone's list, card p3-vk-account-entry; the selected one when
+     * not named). The screens read nothing else of a run.
      */
-    fun tunnelOn(profile: Int, account: String = "") {
+    fun tunnelOn(profile: Int, account: String? = null) {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val read = kotlinx.coroutines.runBlocking { SettingsStore(context, ProfileScope.Fixed(profile)).runRead() }
+        // a run takes the phone's selected account, as a start does (TunnelService.resolveAccount)
+        val account = account ?: kotlinx.coroutines.runBlocking { SettingsStore(context).vkSelectedAccount.first() }
         val settings = read.settings
         TunnelManager.applyRunIdentity(TunnelManager.RunIdentity(profile, null, emptyList()))
         TunnelManager.fakeRun(
@@ -120,7 +141,8 @@ internal object ShellTestKit {
                 workersPerHash = settings.workersPerHash, port = 0, connectionPassword = read.source.password,
                 vkAuthMode = settings.vkAuthMode, captchaMode = settings.captchaMode, captchaSolveMethod = settings.captchaSolveMethod,
                 fingerprint = settings.fingerprint, turnTransport = settings.turnTransport, dpiSplit = settings.dpiSplit,
-                srtpMode = settings.srtpMode, vkHashMode = read.hashMode, vkAccessToken = account, customTurnIps = settings.customTurnIps,
+                srtpMode = settings.srtpMode, vkHashMode = read.hashMode, vkAccessToken = account, vkAccount = account,
+                streamsPerHash = settings.streamsPerHash, customTurnIps = settings.customTurnIps,
             ),
         )
         TunnelManager.running.value = true

@@ -1,9 +1,11 @@
 package com.csqtt.client
 
 import android.content.Context
+import android.util.Base64
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -79,6 +81,23 @@ object VkHashValidator {
             CsqttConstants.Tunnel.BINARY_NAME,
         )
         if (!binary.isFile) return@withContext emptyMap()
+        // the check reads each link with a VK account (plan VK-ACCOUNT-ENTRY §3.8): VK lets no guest ask of a call any
+        // more — the one the tunnel is connected on while it is on, else the phone's selected one ([hashCheckAccount]).
+        // A mint with no answer asks with the last token held, as a start does; with no account there is nothing to ask
+        // with, and every hash stays unchecked
+        val store = SettingsStore(context)
+        val connected = TunnelManager.getCurrentParams()?.vkAccount
+            ?.takeIf { TunnelManager.running.value || TunnelManager.starting.value || TunnelManager.reconnecting.value }
+        val key = runCatching {
+            hashCheckAccount(connected, store.vkAccounts.first().map { it.key }, store.vkSelectedAccount.first())
+        }.getOrNull() ?: return@withContext emptyMap()
+        val token = when (val fresh = runCatching { store.freshVkToken(key) }.getOrNull()) {
+            is SettingsStore.FreshToken.Minted -> fresh.token
+            is SettingsStore.FreshToken.Held -> fresh.token
+            is SettingsStore.FreshToken.Unavailable -> store.vkAccountToken(key).ifBlank { return@withContext emptyMap() }
+            else -> return@withContext emptyMap()
+        }
+        val bootstrap = JSONObject().put("token", token).put("device_id", runCatching { store.vkDeviceId() }.getOrDefault("")).toString()
         val command = buildCommand(binary.absolutePath, fingerprint, clientIds)
         val process = runCatching {
             ProcessBuilder(command)
@@ -90,6 +109,11 @@ object VkHashValidator {
                 }
                 .start()
         }.getOrNull() ?: return@withContext emptyMap()
+        runCatching {
+            process.outputStream.use {
+                it.write("VK_JS_BOOTSTRAP:${Base64.encodeToString(bootstrap.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)}\n".toByteArray(Charsets.UTF_8))
+            }
+        }
         val completed = runCatching { process.waitFor(75, TimeUnit.SECONDS) }.getOrDefault(false)
         if (!completed) {
             process.destroyForcibly()
@@ -135,6 +159,15 @@ object VkHashValidator {
  * results of the profile it began on, so closing the dialog, a tab switch or a recreate lose nothing. A process death
  * mid-check loses that check; what was stored before stays.
  */
+/**
+ * The VK account the hash check asks with (the operator, 2026-12-03: «Since vk closed anonymous call access, hash health
+ * check must use the vk account user is currently connected to»): the running tunnel's own ([connected], its key) while
+ * the phone still holds it — the selected one may be another, picked for the next connection — else the phone's
+ * [selected] account.
+ */
+internal fun hashCheckAccount(connected: String?, onPhone: Collection<String>, selected: String): String =
+    connected?.takeIf { it.isNotBlank() && it in onPhone } ?: selected
+
 internal object VkHashCheck {
     sealed interface State {
         data object Idle : State

@@ -38,22 +38,6 @@ internal fun subscriptionOutcomeTexts(success: Boolean, message: String, skipped
     return error to skippedText
 }
 
-/** The hand-over's log line as «Подключение» and the notice say it: no log tags, masked. */
-internal fun handOverNoticeText(logLine: String): String =
-    LogRedaction.redact(logLine.removePrefix("[OK] ").removePrefix("[ERR] ").removeSuffix(" ✓")).trim()
-
-/** The D6 hand-over's last result for a server: what its panel was told, and when. */
-internal data class HandOverResult(val ok: Boolean, val text: String, val at: Long) {
-    fun encode(): String = JSONObject().put("ok", ok).put("text", text).put("at", at).toString()
-
-    companion object {
-        fun decode(raw: String?): HandOverResult? = runCatching {
-            val json = JSONObject(raw ?: return null)
-            HandOverResult(json.getBoolean("ok"), json.getString("text"), json.optLong("at", 0L))
-        }.getOrNull()
-    }
-}
-
 /** «Подключение»'s line for the open profile's subscription: only when its last refresh failed or skipped nodes. */
 internal fun subscriptionNoticeLine(meta: SubscriptionMeta, time: (Long) -> String = ::noticeTime): String? {
     val title = meta.title.ifBlank { "Подписка" }
@@ -64,10 +48,6 @@ internal fun subscriptionNoticeLine(meta: SubscriptionMeta, time: (Long) -> Stri
         else -> null
     }
 }
-
-/** «Подключение»'s line for the open profile's server: the last hand-over, a success too. */
-internal fun handOverNoticeLine(result: HandOverResult, time: (Long) -> String = ::noticeTime): String =
-    result.text + result.at.takeIf { it > 0L }?.let { " · ${time(it)}" }.orEmpty()
 
 /** «чч:мм» today, «дд.ММ чч:мм» before. */
 internal fun noticeTime(atMs: Long, nowMs: Long = System.currentTimeMillis(), zone: TimeZone = TimeZone.getDefault()): String {

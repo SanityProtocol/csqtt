@@ -106,23 +106,19 @@ class TunnelFormValidationTest {
         val dead = mapOf(a to VkHashValidationStatus.Invalid, b to VkHashValidationStatus.Invalid)
         fun note(
             owner: List<String>, removed: Set<String> = emptySet(), results: Map<String, VkHashValidationStatus> = emptyMap(),
-            token: Boolean = false, own: Boolean = false, access: VkAccess = VkAccess.Hashes,
-        ) = linkNote(owner, removed, results, token, access, own)
+            own: Boolean = false, access: VkAccess = VkAccess.Hashes,
+        ) = linkNote(owner, removed, results, access, own)
 
         assertNull("the owner's hashes serve", note(listOf(a, b)))
-        assertEquals(LinkNote.OwnerToken, note(emptyList(), token = true))
         assertEquals(LinkNote.NeedsHashes, note(emptyList()))
         assertNull(note(emptyList(), own = true))
         // item 19 (the operator's screen, 2026-11-29): a link whose owner's hashes were all taken out is not «a link
         // without hashes» — they come back where they went
         assertEquals("every one of the owner's was taken out", LinkNote.AllRemoved, note(listOf(a), removed = setOf(a)))
         assertNull("the participant's own carry it", note(listOf(a), removed = setOf(a), own = true))
-        // an old link's token in force makes the calls, whatever else the link carries or the profile holds
-        assertEquals(LinkNote.OwnerToken, note(listOf(a), token = true))
-        for (way in VkAccess.entries) assertEquals("$way", LinkNote.OwnerToken, note(emptyList(), token = true, access = way))
-        // in an account's way the owner's hashes are not used: nothing is said of them, with an account or without
-        // one (a missing account is said at the field)
-        for (way in listOf(VkAccess.Api, VkAccess.Around)) {
+        // the own call uses no hashes: nothing is said of them, with an account or without one (a missing account is
+        // said at the field)
+        for (way in listOf(VkAccess.Around)) {
             assertNull("$way", note(emptyList(), access = way))
             assertNull("$way", note(listOf(a), removed = setOf(a), access = way))
             assertNull("$way", note(listOf(a, b), results = dead, access = way))

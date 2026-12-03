@@ -351,6 +351,9 @@ impl<'de> serde::Deserialize<'de> for LocalProxyState {
     }
 }
 
+pub const VK_CALLS_OWN: &str = "own";
+pub const VK_CALLS_HASHES: &str = "hashes";
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Database {
@@ -378,6 +381,10 @@ pub struct Database {
     pub main_routing_rule_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main_workers: Option<u32>,
+    /// «Звонки VK» of the server (plan VK-ACCOUNT-ENTRY §4a): "hashes" = «По хешам», anything else (empty) = «Свой
+    /// звонок», the default; written into its links only when it is «По хешам» (`calls=hashes`)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub vk_calls: String,
     #[serde(default, alias = "slots")]
     pub passwords: BTreeMap<String, PasswordEntry>,
     pub web_sessions: BTreeMap<String, i64>,
@@ -433,6 +440,11 @@ impl Database {
             .and_then(|g| g.vk_hashes.as_deref())
             .filter(|h| !h.trim().is_empty())
             .unwrap_or(&self.vk_hashes)
+    }
+
+    /// «Звонки VK» as the links and the read-back say it: `hashes` or `own`.
+    pub fn vk_calls(&self) -> &'static str {
+        if self.vk_calls == VK_CALLS_HASHES { VK_CALLS_HASHES } else { VK_CALLS_OWN }
     }
 
     /// `link_hashes`'s inputs for the main password: its own hashes, else the server's default.
@@ -1290,6 +1302,7 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
         ("vk_access_token", db.vk_access_token.as_str()),
         ("vk_hashes", db.vk_hashes.as_str()),
         ("main_routing_rule_id", db.main_routing_rule_id.as_str()),
+        ("vk_calls", db.vk_calls.as_str()),
     ] {
         transaction
             .execute(
@@ -1573,6 +1586,7 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                 "vk_access_token" => db.vk_access_token = value,
                 "vk_hashes" => db.vk_hashes = value,
                 "main_routing_rule_id" => db.main_routing_rule_id = value,
+                "vk_calls" => db.vk_calls = value,
                 "main_workers" => {
                     db.main_workers = value
                         .parse::<u32>()

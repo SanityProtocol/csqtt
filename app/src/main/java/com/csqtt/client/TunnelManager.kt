@@ -33,13 +33,14 @@ import org.json.JSONObject
 import androidx.compose.runtime.Immutable
 
 /**
- * The core's two lines of «В обход API» that «Логи» take, by how each begins (`rust-client/auth.rs`,
- * `account_then_guest`): a stream leaves the account's own sessions for the guest entry, and that refusing too, for the
- * entry where a captcha is solved. A core line no branch of the reader takes is not shown — the review's F1 of
- * p3-captcha-more: CoreLogLinesTest reads both in the core.
+ * The core's lines of the VK account that «Логи» take, by how each begins (`rust-client/vk_account.rs`, card
+ * p3-vk-account-entry): its token called stale and a fresh one asked of the app, the fresh one taken, and VK's rate
+ * limit holding the account. A core line no branch of the reader takes is not shown — the review's F1 of
+ * p3-captcha-more: CoreLogLinesTest reads them in the core.
  */
-internal const val CORE_GUEST_ENTRY = "[VK JS] Переход на гостевой вход"
-internal const val CORE_CAPTCHA_ENTRY = "[VK JS] Переход на вход с капчей"
+internal const val CORE_TOKEN_STALE = "[VK] Токен устарел"
+internal const val CORE_TOKEN_FRESH = "[VK] Свежий токен получен"
+internal const val CORE_RATE_LIMIT = "[VK] Лимит запросов VK"
 
 @Immutable
 enum class LogLevel {
@@ -69,7 +70,7 @@ private var ownerHashMask: OwnerHashMask? = null
 
 /**
  * A participant's log never shows the server owner's VK hashes, not even the prefix displayVkHash or the client prints:
- * every piece of one (its first 8 characters and on, with a trailing … or ...) becomes «от владельца».
+ * every piece of one (its first 8 characters and on, with a trailing … or ...) becomes «с сервера».
  */
 internal fun maskOwnerHashes(text: String, ownerHashes: List<String>): String {
     if (ownerHashes.isEmpty()) return text
@@ -80,7 +81,7 @@ internal fun maskOwnerHashes(text: String, ownerHashes: List<String>): String {
                 Regex(Regex.escape(hash.take(8)) + "[A-Za-z0-9_-]*(?:…|\\.\\.\\.)?")
             },
         ).also { ownerHashMask = it }
-    return mask.patterns.fold(text) { out, pattern -> out.replace(pattern, "от владельца") }
+    return mask.patterns.fold(text) { out, pattern -> out.replace(pattern, "с сервера") }
 }
 
 internal fun displayVkHash(hash: String): String = hash.trim().let { value ->
@@ -155,6 +156,10 @@ internal fun coreBaseCommand(
     }
     add("-vk-auth-mode")
     add(effectiveAuthMode)
+    if (effectiveAuthMode == CsqttConstants.VkAuth.MODE_ACCOUNT) {
+        add("-streams-per-hash")
+        add(params.streamsPerHash.coerceIn(1, CsqttConstants.Tunnel.STREAMS_PER_HASH_MAX).toString())
+    }
     if (params.generationId > 0) {
         add("-gen")
         add(params.generationId.toString())
@@ -174,12 +179,21 @@ internal fun coreHashes(params: TunnelParams): List<String> = params.vkHashes
     .filter { it.isNotEmpty() }
     .take(CsqttConstants.Tunnel.MAX_VK_HASHES)
 
-/** The streams a run's core is asked for (`-n`): what its command line carries and what «Логи» say the run started with. */
-internal fun coreStreams(params: TunnelParams, hashes: List<String> = coreHashes(params)): Int = WorkerCountPolicy.normalizeForHashValues(
-    params.workersPerHash,
-    hashes,
-    params.allowHashRedistribution || params.vkHashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS,
-)
+/**
+ * The streams a run's core is asked for (`-n`): what its command line carries and what «Логи» say the run started with.
+ * «По хешам» by account: «Потоки на хеш» on every hash the core takes (it makes the total itself, rust-client run_streams).
+ */
+internal fun coreStreams(params: TunnelParams, hashes: List<String> = coreHashes(params)): Int =
+    if (coreAuthMode(params) == CsqttConstants.VkAuth.MODE_ACCOUNT) {
+        params.streamsPerHash.coerceIn(1, CsqttConstants.Tunnel.STREAMS_PER_HASH_MAX) *
+            hashes.size.coerceIn(1, CsqttConstants.Tunnel.CORE_VK_HASHES)
+    } else {
+        WorkerCountPolicy.normalizeForHashValues(
+            params.workersPerHash,
+            hashes,
+            params.allowHashRedistribution || params.vkHashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS,
+        )
+    }
 
 /** The core's secrets, for its environment (the core reads CSQTT_PASSWORD, CSQTT_VK_HASHES and, B6, CSQTT_DEVICE_KEY). */
 internal fun coreSecretEnv(password: String, hashes: List<String>, deviceKey: String = ""): Map<String, String> = buildMap {
@@ -256,6 +270,8 @@ object TunnelManager {
     // the core ends itself at once after it says its VK account is refused: still alive this long after, it is stopped
     // with that word
     private const val ACCOUNT_REFUSAL_EXIT_MS = 3_000L
+    // the core's line asking for a fresh VK token (rust-client vk_account.rs TOKEN_NEEDED_LINE)
+    private const val VK_TOKEN_NEEDED = "VK_TOKEN_NEEDED"
     private const val VPN_START_RETRY_MS = 10_000L
     // M-86: the server's DNS answers on 53 (or its kernel resets: the path works either way); the core gives up after 5 s
     private const val PROBE_PORT = 53
@@ -285,7 +301,7 @@ object TunnelManager {
         val unavailableHashes = mutableSetOf<String>()
         // set synchronously, before any stop is launched: the reader's exit then never restarts this process (M-47)
         val fatal = FirstFatal()
-        // «В обход API»: the core could not start its calls on the run's own VK account — what VK said of it, and the
+        // either way of «Звонки VK»: the core could not go on with the run's own VK account — what VK said of it, and the
         // core's own sentence for the log. Not a fatal cause yet: the exit decides whether the run goes on with the
         // account stored by now (RunKeeps.onFatal, RunKeeps.atExit)
         @Volatile
@@ -994,7 +1010,7 @@ object TunnelManager {
             is TunnelEventParser.Event.Error -> {
                 val params = currentParams
                 val fatal = if (event.fatal) {
-                    RunKeeps.onFatal(event.code, event.message, params?.vkHashMode, params?.vkTokenFromLink == true)
+                    RunKeeps.onFatal(event.code, event.message)
                 } else {
                     null
                 }
@@ -1547,7 +1563,7 @@ object TunnelManager {
     /**
      * The operator (2026-11-21): a run moved onto another profile in place, the VPN staying up while the core is
      * replaced. Unlike a recovery's restart (the same run on new hashes) it is a new connection: the old run's captcha is
-     * cancelled, its core ends the VK calls it made itself («В обход API»), [identity] becomes the run's only once its process
+     * cancelled, its core ends the VK calls it made itself («Свой звонок»), [identity] becomes the run's only once its process
      * starts, and every per-server state starts fresh, so the old server's address, DNS and rule are never replayed into
      * the new one (profile-switch review F4, F5, F7, H2). Decided under the lock: with no run desired any more it is a
      * plain start (review H1).
@@ -1629,7 +1645,13 @@ object TunnelManager {
 
     private suspend fun loadDeviceKey(context: Context) {
         if (deviceKey.isEmpty()) deviceKey = runCatching { SettingsStore(context).deviceKey() }.getOrDefault("")
+        if (vkDeviceId.isEmpty()) vkDeviceId = runCatching { SettingsStore(context).vkDeviceId() }.getOrDefault("")
     }
+
+    // the install's VK device id (SettingsStore.vkDeviceId): every VK session of the core is opened on it, read with the
+    // B6 key (a store that cannot be read leaves the core a random id for the run)
+    @Volatile
+    private var vkDeviceId: String = ""
 
     private fun startProcessLocked(context: Context, params: TunnelParams, epoch: Long) {
         // M-86 (review F1): a ping timed the core being replaced (a switch's old server, the network before a swap)
@@ -1655,8 +1677,10 @@ object TunnelManager {
             failStartLocked("hash_error", "Ошибка: Хеш не указан")
             return
         }
-        if (jsHashMode && params.vkAccessToken.isBlank()) {
-            failStartLocked("vk_token_error", "Ошибка: VK access token не указан")
+        // both ways enter as the phone's VK account (card p3-vk-account-entry): its token goes to the core in the bootstrap
+        val accountRun = jsHashMode || effectiveAuthMode == CsqttConstants.VkAuth.MODE_ACCOUNT
+        if (accountRun && params.vkAccessToken.isBlank()) {
+            failStartLocked("vk_token_error", "Ошибка: нет аккаунта VK")
             return
         }
 
@@ -1735,9 +1759,10 @@ object TunnelManager {
             failStartLocked("critical_start_error", "Критическая ошибка запуска: ${e.readableMessage()}")
             return
         }
-        if (jsHashMode) {
+        if (accountRun) {
             val bootstrap = JSONObject()
                 .put("token", params.vkAccessToken)
+                .put("device_id", vkDeviceId)
                 .toString()
             val encoded = Base64.encodeToString(
                 bootstrap.toByteArray(Charsets.UTF_8),
@@ -1753,7 +1778,7 @@ object TunnelManager {
                 lifecycleState.releaseReservation(ticket)
                 failStartLocked(
                     "vk_js_bootstrap_error",
-                    "Ошибка передачи данных Auto JS: ${e.readableMessage()}",
+                    "Ошибка передачи данных аккаунта VK: ${e.readableMessage()}",
                 )
                 return
             }
@@ -1872,6 +1897,7 @@ object TunnelManager {
                         lineTrim.startsWith("[СЕТЬ]") ||
                         lineTrim.startsWith("[ПОТОКИ]") ||
                         lineTrim.startsWith("[VK JS]") ||
+                        lineTrim.startsWith("[VK]") ||
                         lineTrim.contains("DENIED:", true) ||
                         lineTrim.contains("Ошибка", true) ||
                         lineTrim.contains("error", true) ||
@@ -1929,6 +1955,11 @@ object TunnelManager {
                             "🔁 Клиент и сервер используют разные версии протокола. Выполните деплой из этой версии приложения. Воркеры остановлены.",
                             identity,
                         )
+                        return@forEachLine
+                    }
+
+                    if (lineTrim == VK_TOKEN_NEEDED) {
+                        activeScope.launch { if (isCurrent(identity)) answerTokenNeeded(identity) }
                         return@forEachLine
                     }
 
@@ -2036,17 +2067,12 @@ object TunnelManager {
                         lineTrim.startsWith("[VK JS] Креды аккаунта") -> {
                             updateProcessLog(identity, "vk_js_account_credentials_progress", "[VK JS] Креды аккаунта готовы ✓", 17, false, LogLevel.OK)
                         }
-                        lineTrim.startsWith(CORE_GUEST_ENTRY) -> {
-                            val text = lineTrim.substringAfter("[VK JS]").trim()
-                            val failed = text.contains("не выполнен")
-                            val suffix = if (failed) "" else " ✓"
-                            updateProcessLog(identity, "vk_js_account_fallback_progress", "[VK JS] $text$suffix", 17, failed, if (failed) LogLevel.ERR else LogLevel.OK)
+                        // the account's web token lives 15 minutes: the core asks for a fresh one, and says when it has it
+                        lineTrim.startsWith(CORE_TOKEN_STALE) || lineTrim.startsWith(CORE_TOKEN_FRESH) -> {
+                            updateProcessLog(identity, "vk_account_token", lineTrim, 17, false, LogLevel.LOG)
                         }
-                        // «В обход API», the account's sessions and the guest entry both refused: the stream goes on
-                        // to the entry where a captcha is solved (card p3-captcha-more). Said under a key of its own —
-                        // the guest entry's refusal above it stays — so that a captcha's lines have their reason
-                        lineTrim.startsWith(CORE_CAPTCHA_ENTRY) -> {
-                            updateProcessLog(identity, "vk_js_account_captcha_entry", lineTrim, 17, false, LogLevel.LOG)
+                        lineTrim.startsWith(CORE_RATE_LIMIT) -> {
+                            updateProcessLog(identity, "vk_account_limit", lineTrim, 60, true, LogLevel.ERR)
                         }
                         lineTrim.contains("[WRAP]") -> {
                             updateProcessLog(identity, "wrap_status", "[WRAP] Ключ вычислен ✓", 10, false, LogLevel.OK)
@@ -2146,10 +2172,10 @@ object TunnelManager {
                         // a fatal cause (a dead VK account, a wrong password) ends the run, whichever of this exit and
                         // handleCriticalError's stop takes the lock first (M-47)
                         val restartContext = activeContext()
-                        // card p3-vk-run-account, «В обход API»: the core said it could not start on the run's own VK account
-                        // (holdAccountRefusal). With another account stored by now the run goes on with that one, as a
-                        // restart of the same run; with none it stops with what VK said of the account, in the words
-                        // «Через API» stops with (RunKeeps.atExit). The store is asked before the cause is read, so that
+                        // card p3-vk-run-account, both ways since p3-vk-account-entry: the core said it could not go on
+                        // with the run's own VK account (holdAccountRefusal). With another account stored by now the run
+                        // goes on with that one, as a restart of the same run; with none it stops with what VK said of the
+                        // account (RunKeeps.atExit). The store is asked before the cause is read, so that
                         // the one reading below holds for every branch; a cause recorded meanwhile is the one that counts
                         val runParams = currentParams
                         val held = identity.accountRefused
@@ -2160,7 +2186,7 @@ object TunnelManager {
                         }
                         val accountExit = RunKeeps.atExit(
                             refused = held?.refusal, wanted = lifecycleWantsRestart, fatal = identity.fatal.cause != null,
-                            runAccount = runParams?.vkAccessToken.orEmpty(), stored = storedAccount,
+                            runAccount = runParams?.vkAccount.orEmpty(), stored = storedAccount,
                         )
                         // the core's own word about the account, once, where this exit decides; and the account of a
                         // token VK calls dead is marked and unselected, as after the app's own calls (card
@@ -2181,7 +2207,10 @@ object TunnelManager {
                         // the account the run goes on with is the run's from here: every restart below starts from it
                         val nextAccount = (accountExit as? AccountExit.GoOn)?.account?.takeIf { fatalCause == null }
                         val goesOn = nextAccount != null && runParams != null
-                        if (nextAccount != null && runParams != null) currentParams = runParams.copy(vkAccessToken = nextAccount)
+                        // the next account's last token: a stale one the core renews through VK_TOKEN_NEEDED
+                        if (nextAccount != null && runParams != null) {
+                            currentParams = runParams.copy(vkAccount = nextAccount, vkAccessToken = storedAccountToken(restartContext, nextAccount))
+                        }
                         val restartParams = if (restartContext == null) {
                             null
                         } else {
@@ -2216,7 +2245,6 @@ object TunnelManager {
                         )
                         val nextStreak = plan.nextStreak
                         val crashLoop = plan.crashLoop
-                        if (plan.endCalls) VkAutoCallsManager.finishActiveCalls()
                         if (fatalCause != null && lifecycleWantsRestart) {
                             updateLog(
                                 "process_exit",
@@ -2315,7 +2343,7 @@ object TunnelManager {
     }
 
     /**
-     * Card p3-vk-run-account, «В обход API»: the core could not start its calls on the run's own VK account. It ends itself
+     * Card p3-vk-run-account, both ways since p3-vk-account-entry: the core could not go on with the run's own VK account. It ends itself
      * right after saying so, and its exit decides (RunKeeps.atExit): with another account stored by now the run goes on
      * with that one, with none it stops with what VK said of the account ([refusal]). A core that says the word and
      * does not end is stopped with the same; one that has ended is its exit's to decide, also while that exit waits
@@ -2327,7 +2355,7 @@ object TunnelManager {
             delay(ACCOUNT_REFUSAL_EXIT_MS)
             if (isCurrent(identity) && identity.process.isAlive) {
                 updateProcessLog(identity, "vk_account_refused", message, 99, true)
-                handleCriticalError(StopCause.vkCallsNotCreated(refusal, tokenFromLink = false), identity)
+                handleCriticalError(StopCause.vkCallsNotCreated(refusal), identity)
             }
         }
     }
@@ -2339,17 +2367,23 @@ object TunnelManager {
      */
     private suspend fun storedRunAccount(context: Context?): String {
         val store = activeSettingsStore ?: context?.let { SettingsStore(it, ProfileScope.Run) } ?: return ""
-        return runCatching { store.vkAccessToken.first() }.getOrDefault("")
+        return runCatching { store.vkSelectedAccount.first() }.getOrDefault("")
+    }
+
+    /** The last token the phone holds of the account [key] ("" when it cannot be read). */
+    private suspend fun storedAccountToken(context: Context?, key: String): String {
+        val store = activeSettingsStore ?: context?.let { SettingsStore(it, ProfileScope.Run) } ?: return ""
+        return runCatching { store.vkAccountToken(key) }.getOrDefault("")
     }
 
     /**
-     * «В обход API»: the run's own [token], which VK called dead at the core's start — its account stays in the list of
-     * accounts, marked, and is no longer the selected one if it still was: what «Через API» does after its own calls
-     * (SettingsStore.refuseVkToken). A store that cannot be written leaves it for the next start to find.
+     * The run's own account [key], which VK called unusable — it stays in the list of accounts, marked, and is no longer
+     * the selected one if it still was (SettingsStore.refuseVkAccount). A store that cannot be written leaves it for the
+     * next start to find.
      */
-    private suspend fun refuseRunAccount(context: Context?, token: String) {
+    private suspend fun refuseRunAccount(context: Context?, key: String) {
         val store = activeSettingsStore ?: context?.let { SettingsStore(it, ProfileScope.Run) } ?: return
-        runCatching { store.refuseVkToken(token) }
+        runCatching { store.refuseVkAccount(key) }
     }
 
     private suspend fun TunnelParams.withNewSession(context: Context): TunnelParams {
@@ -2460,10 +2494,9 @@ object TunnelManager {
                 sourceProfile = target
                 activeContext()?.let { ctx -> scope.launch { runCatching { SettingsStore(ctx).saveRunProfile(target) } } }
             }
-            // B5f2 (B5e4's backlog B2): the pause ends the run's VK calls, the core's own («В обход API») and the app's
-            // («Через API»), as a stop does; the resume makes new ones. The D6 pool is never the run's set
+            // B5f2 (B5e4's backlog B2): the pause ends the run's own VK call («Свой звонок»), as a stop does; the resume
+            // makes a new one
             stopLocked(processIdentity, finishVkCalls = true, preserveWifiAutoPause = true)
-            VkAutoCallsManager.finishActiveCalls()
             starting.value = false
             if (work == null) {
                 updateLog("wifi_auto_pause", "Ожидание. Автопауза при Wi-Fi", 2, false, LogLevel.NET)
@@ -2840,6 +2873,29 @@ object TunnelManager {
         )
     }
 
+    /**
+     * The core's `VK_TOKEN_NEEDED` (plan VK-ACCOUNT-ENTRY §2.1): VK called its token stale. A web token minted now from the
+     * run's account's cookies goes back on stdin (`VK_TOKEN:` + base64 of `{"token": …}`); a pasted token has nothing
+     * fresher, and an account whose web session ended (marked refused) none: an empty answer, and the core says the
+     * account is refused. A mint that got no answer sends nothing: the core takes its 20 s as a failure that may pass.
+     */
+    private suspend fun answerTokenNeeded(identity: ProcessIdentity) {
+        val params = currentParams ?: return
+        val context = activeContext() ?: return
+        val store = activeSettingsStore ?: SettingsStore(context, ProfileScope.Run)
+        val token = when (val fresh = runCatching { store.freshVkToken(params.vkAccount) }.getOrNull()) {
+            is SettingsStore.FreshToken.Minted -> fresh.token
+            is SettingsStore.FreshToken.Held, is SettingsStore.FreshToken.Refused -> ""
+            is SettingsStore.FreshToken.Unavailable -> {
+                updateProcessLog(identity, "vk_token_refresh", "[VK] Свежий токен не получен: ${fresh.reason}", 60, true)
+                return
+            }
+            null -> return
+        }
+        val answer = Base64.encodeToString(JSONObject().put("token", token).toString().toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        writeProcessCommand(identity, "VK_TOKEN:$answer", "vk_token_write_err")
+    }
+
     private fun writeCaptchaResult(result: String, identity: ProcessIdentity) {
         writeProcessCommand(identity, "CAPTCHA_RESULT|$result", "captcha_write_err")
     }
@@ -2907,11 +2963,14 @@ data class TunnelParams(
     val sessionSalt: String = "",
     val allowHashRedistribution: Boolean = false,
     val vkHashMode: String = CsqttConstants.VkAutoHash.MODE_MANUAL,
-    // The VK token this run's calls are made with, in «Через API» as in «В обход API» (only there does the core get it): the
-    // user's own account's, or a link's ([vkTokenFromLink]). Blank with manual hashes and for a pool that served with no
-    // account. The run keeps it for its call recoveries, whatever account is stored by then (RunKeeps)
+    // The VK token this run's core starts with (card p3-vk-account-entry: both ways run on the phone's account): a web
+    // token minted at the start, or a pasted one. The core asks for a fresher one when VK calls it stale (VK_TOKEN_NEEDED)
     val vkAccessToken: String = "",
-    val vkTokenFromLink: Boolean = false,
+    // The run's VK account: its key in the phone's list, what a fresh token is minted for and what RunKeeps names (a web
+    // token lives 15 minutes and names no account for long)
+    val vkAccount: String = "",
+    // «Потоки на хеш» of «По хешам»: the core opens this many streams on every hash it is given
+    val streamsPerHash: Int = CsqttConstants.Tunnel.STREAMS_PER_HASH_DEFAULT,
     val customTurnIps: String = "",
     val domainRoutingEnabled: Boolean = false,
     val domainIsWhitelist: Boolean = false,

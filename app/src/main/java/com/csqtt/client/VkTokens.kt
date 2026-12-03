@@ -54,9 +54,12 @@ internal object VkTokenParse {
  * not per server or per connection»): one list for every connection, each token encrypted on its own. An account is
  * kept under its numeric user id; a token that names none — pasted bare, with no address around it — under a key made
  * for it ([tokenKey]). A link's token is never kept here. Stored as one JSON object:
- * `{"<key>": {"t": "<encrypted token>", "e": <expiry ms, 0 = permanent>, "r": <when VK refused it, ms>}}`, with `"p"`,
- * the token as it was, in place of `"t"` for one the store kept from before tokens were encrypted (the store's step
- * 13 cannot encrypt). Never in a backup.
+ * `{"<key>": {"t": "<encrypted token>", "e": <expiry ms, 0 = permanent>, "r": <when VK refused it, ms>, "c": "<encrypted
+ * cookies>"}}`, with `"p"`, the token as it was, in place of `"t"` for one the store kept from before tokens were
+ * encrypted (the store's step 13 cannot encrypt). An account a sign-in made holds its `login.vk.ru` cookies (`"c"`, card
+ * p3-vk-account-entry, plan VK-ACCOUNT-ENTRY §3.2): its token is VK's web token, minted from them at every start and
+ * whenever the core asks (VkWebToken), so `"t"` is only the last one minted; a pasted token holds no cookies and is used
+ * as it is. Never in a backup.
  */
 internal object VkAccounts {
     /** An account of the list: its [key], and when VK refused it ([refusedAt], ms; 0 when it did not, or not since it was last chosen). */
@@ -65,12 +68,33 @@ internal object VkAccounts {
         val userId: String get() = userId(key)
     }
 
-    /** A new account, or a new token of one the list holds: it takes the place of the old entry, and of its refusal. */
-    fun put(json: String, key: String, encryptedToken: String, expiresAtMs: Long): String {
+    /**
+     * A new account, or a new token of one the list holds: it takes the place of the old entry, and of its refusal.
+     * [encryptedCookies]: a sign-in's cookies; none for a pasted token.
+     */
+    fun put(json: String, key: String, encryptedToken: String, expiresAtMs: Long, encryptedCookies: String? = null): String {
         if (!isKey(key)) return json
         val root = parse(json)
-        root.put(key, JSONObject().put("t", encryptedToken).put("e", expiresAtMs))
+        root.put(key, JSONObject().put("t", encryptedToken).put("e", expiresAtMs).apply { encryptedCookies?.let { put("c", it) } })
         return root.toString()
+    }
+
+    /**
+     * A mint from the account [key]'s cookies: its token, when it ends, and its cookies with what the mint rotated; the
+     * entry keeps everything else. Nothing when the list no longer holds the account (deleted meanwhile).
+     */
+    fun minted(json: String, key: String, encryptedToken: String, expiresAtMs: Long, encryptedCookies: String): String {
+        val root = parse(json)
+        val entry = root.optJSONObject(key) ?: return json
+        entry.put("t", encryptedToken).put("e", expiresAtMs).put("c", encryptedCookies)
+        entry.remove("p")
+        return root.toString()
+    }
+
+    /** The cookies of the account [key], as [decrypt] reads them; "" for a pasted token, an account not there, or one unreadable. */
+    fun cookies(json: String, key: String, decrypt: (String?) -> String?): String {
+        val sealed = parse(json).optJSONObject(key)?.optString("c").orEmpty().ifEmpty { return "" }
+        return runCatching { decrypt(sealed) }.getOrNull().orEmpty()
     }
 
     /** As [put], for a token the store held unencrypted (step 13 alone). */

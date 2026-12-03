@@ -1,5 +1,8 @@
 package com.csqtt.client.ui.tunnel
 
+import com.csqtt.client.PerHashStreams
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.ui.layout.Layout
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -83,7 +86,7 @@ private val Inset = RoundedCornerShape(14.dp)
 
 /**
  * «Дополнительно» (the canvas, F-TunnelMore, F-TunnelMoreTcp, F-TunnelMoreCaptcha): how the tunnel is made — SRTP, the
- * transport, the streams, the MTU, the fingerprint, how a captcha is solved. The way to VK is not here: «Доступ к VK»
+ * transport, the streams, the MTU, the fingerprint, how a captcha is solved. The way to VK is not here: «Звонки VK»
  * stands in the profile's card (card p3-vk-access). Folded until asked for; open, it stays open on every
  * profile. Nothing is held while the tunnel runs (the operator, 2026-11-27). All but one of the rows are read when a run
  * starts, so a change is for the next connection: the row then says what the tunnel uses now, under its choice, and the
@@ -177,7 +180,8 @@ private fun More(view: TunnelView) {
         }
     }
 
-    Streams(view)
+    // «Потоки на хеш» in «По хешам», the total in «Свой звонок» (plan VK-ACCOUNT-ENTRY §3.6)
+    if (view.access == VkAccess.Hashes) StreamsPerHash(view) else Streams(view)
     Mtu(view)
 
     SettingRow(stringResource(R.string.tunnel_fingerprint)) {
@@ -247,7 +251,7 @@ private const val RJS = "RJS"
 /**
  * «Капча» (the canvas, F-TunnelMore, F-TunnelMoreCaptcha; card p3-captcha-more, the operator, 2026-12-01: «the capcha
  * goes into "dopolnitelno" and will have 3 options: auto, rjs and wbv. if wbv is selected - one more option - auto or
- * manual»): how a captcha VK asks a stream for is solved, on every way of «Доступ к VK» — each can come to the entry
+ * manual»): how a captcha VK asks a stream for is solved, on every way of «Звонки VK» — each can come to the entry
  * that asks for one. With «WBV» the next row, drawn as this one is: «Путь обхода», by the browser itself or by the
  * user. A run reads both when it starts: under each, what the tunnel uses now where that is another.
  */
@@ -286,8 +290,8 @@ private fun captchaName(choice: CaptchaChoice): String = when (choice) {
     CaptchaChoice.Wbv -> WBV
 }
 
-/** How far «В работе N из M хешей» is drawn up towards the track's line: the track keeps 22 dp under its line for a finger. */
-private val InUseRise = 10.dp
+/** How far a line under a track (the total of «Потоки на хеш») is drawn up towards its line: the track keeps 22 dp under its line for a finger. */
+private val LineRise = 10.dp
 
 /** A zone's colour, and the ground of a pill in it: as a chip of the same kind pairs them. */
 @Composable
@@ -302,13 +306,11 @@ private fun StreamZone.colors(): Pair<Color, Color> {
 }
 
 /**
- * «Потоки» (the operator, 2026-11-27; in tens since 2026-12-01): the count the profile asks for, said as the total
- * and, with more than one hash, the most one of them carries — and under the track, at its end, how many of the
- * profile's hashes the count reaches, «В работе 1 из 5 хешей»: the streams go to the hashes a ten at a time, in turn, so ten streams
- * are on one hash whatever the profile holds (the operator, 2026-12-02, on renders: «A, align right»). The line has
- * four zones, counted per hash — green to 20, blue to 50, orange to 70, red above — so with more hashes they stretch
- * along it. A thumb let go in the orange or the red zone, from a zone below it, is asked about before the count is
- * stored; nothing caps a count. The server's limit, when the server named one, is marked on the track (S10).
+ * «Потоки» of «Свой звонок» (the operator, 2026-11-27; in tens since 2026-12-01; card p3-vk-account-entry: «По хешам»
+ * has «Потоки на хеш», [StreamsPerHash]): the count the profile asks for, on the account's one call. The line has its
+ * zones — green to 20, blue to 50, orange to 70 — and a thumb let go in the orange zone, from a zone below it, is asked
+ * about before the count is stored; nothing caps a count below the way's 70. The server's limit, when the server named
+ * one, is marked on the track (S10).
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -326,18 +328,13 @@ private fun Streams(view: TunnelView) {
     // while a finger moves the thumb the count follows it; the store gets the one it is let go on
     var dragged by remember(saved, maximum) { mutableStateOf<Int?>(null) }
     val value = dragged ?: saved
-    // the way in force: an account's has calls of its own making, and the hashes — a link's owner's too — carry nothing
-    val autoVk = view.access == VkAccess.Around
-    val autoApi = view.access == VkAccess.Api
-    // the hashes a start would connect with: one a check found dead is left out there, and so here
-    val manual = view.startHashes
-    val calls = StreamsPlan.calls(autoVk, autoApi, manual)
-    val perHashSaid = StreamsPlan.saidPerHash(autoVk, autoApi, manual)
+    // «Свой звонок» has one call, of the account's own making (this slider is shown for it alone)
+    val calls = 1
     val zone = StreamsPlan.zone(value, calls)
     val (zoneColor, zoneGround) = zone.colors()
 
-    // the count is long («90 (50 на хеш)»): where it does not fit beside the label — a narrow screen, a large
-    // font — it goes under the label, whole, and the label is never broken inside its word
+    // where the count does not fit beside the label — a narrow screen, a large font — it goes under the label, whole,
+    // and the label is never broken inside its word
     val name = stringResource(R.string.tunnel_streams)
     FlowRow(
         Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp),
@@ -346,22 +343,14 @@ private fun Streams(view: TunnelView) {
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(name, style = Type.body, color = colors.text)
-            // the «?» speaks of what the pill counts: of calls where the account makes them, of hashes elsewhere
             IconBtn(
                 Icons.help, stringResource(R.string.setting_about, name),
-                { nav.open(Routes.info(if (autoApi) InfoTopic.STREAMS_API else InfoTopic.STREAMS)) }, small = true, tint = colors.faint,
+                { nav.open(Routes.info(InfoTopic.STREAMS)) }, small = true, tint = colors.faint,
             )
         }
-        // the count in its pill, as the canvas has it, in its zone's colours: the total, which the thumb sets, and
-        // after it what one hash carries of it — with one call that is the same number, and is not said twice. In
-        // «Через API» the profile has no hashes: the account makes the calls, and the count is said of a call (the
-        // operator, 2026-12-02, on renders: «на звонок» только в «Через API»)
+        // the count in its pill, as the canvas has it, in its zone's colours
         Text(
-            if (perHashSaid && calls > 1) {
-                stringResource(if (autoApi) R.string.tunnel_streams_per_call else R.string.tunnel_streams_per_hash, StreamsPlan.perHash(value, calls), value)
-            } else {
-                value.toString()
-            },
+            value.toString(),
             style = Type.figure, color = zoneColor, softWrap = false,
             modifier = Modifier.background(zoneGround, Shape.pill).padding(horizontal = 10.dp, vertical = 5.dp),
         )
@@ -378,47 +367,150 @@ private fun Streams(view: TunnelView) {
                 // answer (the thumb goes back meanwhile)
                 into >= StreamZone.Orange && into > StreamsPlan.zone(saved, calls) -> {
                     dragged = null
-                    // with what one hash would carry, and whether more hashes would help («В обход API» takes none)
-                    nav.open(Routes.risk(view.profile, RiskKind.STREAMS, "$picked:${StreamsPlan.perHash(picked, calls)}:${if (autoVk) 0 else 1}"))
+                    nav.open(Routes.risk(view.profile, RiskKind.STREAMS, picked.toString()))
                 }
                 else -> TunnelManager.scope.launch { store.saveWorkersPerHash(picked) }
             }
         },
     )
-    // how many of the hashes the count reaches: where the profile has hashes — its own, or a link's owner's — and
-    // more than one. Not where an account makes the calls: «Через API» makes one for every ten streams, so every one
-    // it makes is in use, and the six the core would take are no calls that exist (the operator, 2026-12-02: «Б»).
-    // The line is the track's: drawn up into the room under the track's line, nearer to it than to the row below
-    // (the operator, the same day: «move the line closer to the slider bar away from the dropdown below it»)
-    if (perHashSaid && calls > 1 && !autoApi) {
-        Text(
-            stringResource(R.string.tunnel_streams_in_use, StreamsPlan.inUse(value, calls), calls),
-            style = Type.sub, color = colors.muted, textAlign = TextAlign.End,
-            modifier = Modifier.fillMaxWidth().offset(y = -InUseRise),
-        )
-    }
     // the count the run asked for, while the one picked here waits for a reconnect
     view.now(RunKey.STREAMS) { it.streams }?.let { NowLine(it.toString()) }
     // what is recommended, said while the line has a part above it; in that part, and above it, what the count is
     val recommended = StreamsPlan.totalWithin(StreamsPlan.RECOMMENDED_PER_HASH, calls, maximum)
     when {
         zone == StreamZone.Red -> Text(
-            stringResource(if (perHashSaid) R.string.tunnel_streams_danger else R.string.tunnel_streams_danger_plain, StreamsPlan.ORANGE_PER_HASH),
+            stringResource(R.string.tunnel_streams_danger_plain, StreamsPlan.ORANGE_PER_HASH),
             style = Type.sub, color = colors.danger,
         )
         zone == StreamZone.Orange -> Text(
-            stringResource(if (perHashSaid) R.string.tunnel_streams_over else R.string.tunnel_streams_over_plain, StreamsPlan.RECOMMENDED_PER_HASH),
+            stringResource(R.string.tunnel_streams_over_plain, StreamsPlan.RECOMMENDED_PER_HASH),
             style = Type.sub, color = colors.warn,
         )
         recommended < StreamsSlider.stops(maximum).last() -> Text(
-            stringResource(
-                if (perHashSaid) R.string.tunnel_streams_recommended else R.string.tunnel_streams_recommended_plain,
-                StreamsPlan.RECOMMENDED_PER_HASH,
-            ),
+            stringResource(R.string.tunnel_streams_recommended_plain, StreamsPlan.RECOMMENDED_PER_HASH),
             style = Type.sub, color = colors.muted,
         )
     }
     if (limit != null) Text(stringResource(R.string.tunnel_streams_limit, limit), style = Type.sub, color = colors.muted)
+}
+
+/**
+ * «Потоки на хеш» (plan VK-ACCOUNT-ENTRY §3.6; the canvas, vk-account-entry/streams-final): the streams «По хешам» opens
+ * on every hash, 1–10 in steps of one. The count's badge and the line take the zone's colour — green to 5, orange from 6,
+ * the colour changing at the notch between them — the scale says 1, 5 and 10 under their stops, and under it the total
+ * the account opens: the hashes a start uses × the count. Above 5 an orange line says what that costs after a network
+ * switch; nothing is asked. Stored when the thumb is let go.
+ */
+@Composable
+private fun StreamsPerHash(view: TunnelView) {
+    val colors = Csq.colors
+    val nav = LocalNav.current
+    val store = view.store
+    val stored by store.streamsPerHash.collectAsStateWithLifecycle(initialValue = null)
+    val saved = stored ?: return
+    var dragged by remember(saved) { mutableStateOf<Int?>(null) }
+    val value = dragged ?: saved
+    val orange = PerHashStreams.orange(value)
+    val (zoneColor, zoneGround) = if (orange) colors.warn to colors.warnSoft else colors.ok to colors.okSoft
+    val name = stringResource(R.string.tunnel_streams_per_hash_label)
+    Row(Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(name, style = Type.body, color = colors.text)
+        IconBtn(
+            Icons.help, stringResource(R.string.setting_about, name), { nav.open(Routes.info(InfoTopic.STREAMS_PER_HASH)) },
+            small = true, tint = colors.faint,
+        )
+        Spacer(Modifier.weight(1f))
+        Text(
+            value.toString(), style = Type.figure, color = zoneColor, softWrap = false,
+            modifier = Modifier.background(zoneGround, Shape.pill).padding(horizontal = 10.dp, vertical = 5.dp),
+        )
+    }
+    val change by rememberUpdatedState<(Int) -> Unit> { dragged = it }
+    val done by rememberUpdatedState {
+        val picked = dragged
+        if (picked != null && picked != saved) TunnelManager.scope.launch { store.saveStreamsPerHash(picked) } else dragged = null
+    }
+    val spoken = pluralText(R.plurals.profile_streams, value)
+    Canvas(
+        Modifier.fillMaxWidth().height(44.dp)
+            .semantics {
+                contentDescription = name
+                stateDescription = spoken
+                progressBarRangeInfo = ProgressBarRangeInfo(
+                    value.toFloat(), PerHashStreams.MIN.toFloat()..PerHashStreams.MAX.toFloat(), PerHashStreams.MAX - PerHashStreams.MIN - 1,
+                )
+                setProgress { wanted ->
+                    change(Math.round(wanted).coerceIn(PerHashStreams.MIN, PerHashStreams.MAX))
+                    done()
+                    true
+                }
+            }
+            .focusable()
+            .pointerInput(Unit) {
+                val inset = 10.dp.toPx()
+                detectTapGestures { offset ->
+                    change(PerHashStreams.valueAt((offset.x - inset) / (size.width - 2 * inset).coerceAtLeast(1f)))
+                    done()
+                }
+            }
+            .pointerInput(Unit) {
+                val inset = 10.dp.toPx()
+                detectHorizontalDragGestures(onDragEnd = { done() }, onDragCancel = { done() }) { touch, _ ->
+                    touch.consume()
+                    change(PerHashStreams.valueAt((touch.position.x - inset) / (size.width - 2 * inset).coerceAtLeast(1f)))
+                }
+            },
+    ) {
+        val inset = 10.dp.toPx()
+        val y = size.height / 2
+        val width = size.width - 2 * inset
+        val stroke = 4.dp.toPx()
+        val thumb = PerHashStreams.fraction(value)
+        // the colour changes at the notch between 5 and 6
+        val edge = (PerHashStreams.fraction(PerHashStreams.SAFE) + PerHashStreams.fraction(PerHashStreams.SAFE + 1)) / 2
+        listOf(0f to edge to colors.ok, edge to 1f to colors.warn).forEach { (span, color) ->
+            val (from, to) = span
+            drawLine(color.copy(alpha = 0.3f), Offset(inset + width * from, y), Offset(inset + width * to, y), stroke, StrokeCap.Butt)
+            val filled = minOf(to, thumb)
+            if (filled > from) drawLine(color, Offset(inset + width * from, y), Offset(inset + width * filled, y), stroke, StrokeCap.Butt)
+        }
+        drawRect(colors.surface, Offset(inset + width * edge - 1.dp.toPx(), y - stroke), Size(2.dp.toPx(), stroke * 2))
+        val at = inset + width * thumb
+        drawCircle(colors.surface, 10.dp.toPx(), Offset(at, y))
+        drawCircle(zoneColor, 7.dp.toPx(), Offset(at, y))
+    }
+    // the scale: 1, 5 under 5 itself, 10; and the total under it, at its end
+    Layout(
+        content = {
+            Text(PerHashStreams.MIN.toString(), style = Type.sub, color = colors.muted)
+            Text(PerHashStreams.SAFE.toString(), style = Type.sub, color = colors.muted)
+            Text(PerHashStreams.MAX.toString(), style = Type.sub, color = colors.muted)
+        },
+        modifier = Modifier.fillMaxWidth().offset(y = -LineRise),
+    ) { measurables, constraints ->
+        val placeables = measurables.map { it.measure(constraints.copy(minWidth = 0)) }
+        val inset = 10.dp.roundToPx()
+        val width = constraints.maxWidth - 2 * inset
+        val height = placeables.maxOf { it.height }
+        layout(constraints.maxWidth, height) {
+            listOf(PerHashStreams.MIN, PerHashStreams.SAFE, PerHashStreams.MAX).forEachIndexed { index, stop ->
+                val center = inset + (width * PerHashStreams.fraction(stop)).toInt()
+                val x = (center - placeables[index].width / 2).coerceIn(0, constraints.maxWidth - placeables[index].width)
+                placeables[index].place(x, 0)
+            }
+        }
+    }
+    val hashes = PerHashStreams.hashes(view.startHashes)
+    Text(
+        stringResource(
+            R.string.tunnel_streams_total, pluralText(R.plurals.hashes_count, hashes), value,
+            pluralText(R.plurals.profile_streams, PerHashStreams.total(value, view.startHashes)),
+        ),
+        style = Type.sub, color = colors.muted, textAlign = TextAlign.End,
+        modifier = Modifier.fillMaxWidth().offset(y = -LineRise),
+    )
+    view.now(RunKey.STREAMS) { it.streams }?.let { NowLine(it.toString()) }
+    if (orange) Text(stringResource(R.string.tunnel_streams_per_hash_over), style = Type.sub, color = colors.warn)
 }
 
 /** The track itself. A gesture outlives the composition it began in: what it reads, it reads through state. */

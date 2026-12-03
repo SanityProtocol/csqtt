@@ -97,7 +97,7 @@ class TunnelPauseTest {
         }
         val fix = PasswordFix.FromServer(3, 7)
         fun stopped(state: ConnectionState, fix: PasswordFix?) =
-            homeNotices(state, true, null, false, null, null, passwordFix = fix).filterIsInstance<HomeNotice.Stopped>().single()
+            homeNotices(state, true, null, false, null, passwordFix = fix).filterIsInstance<HomeNotice.Stopped>().single()
         assertEquals(fix, stopped(ConnectionState.Failed(StopCause.PASSWORD_REFUSED), fix).fix)
         assertEquals(PasswordFix.NoSsh, stopped(ConnectionState.Failed(StopCause.PASSWORD_REFUSED), PasswordFix.NoSsh).fix)
         assertNull("another stop's cause is not the password's", stopped(ConnectionState.Failed(StopCause.DEVICE_LIMIT), fix).fix)
@@ -107,14 +107,9 @@ class TunnelPauseTest {
     fun `the core's own refusal of the password is the run's cause in the app's words - the event comes first`() {
         // the core says it by its fatal event before any line of its log (rust-client session.rs: handshake_rejected), and
         // the run keeps its first cause: the review's F1 of p3-b4b2-pause
-        for (mode in listOf(null, CsqttConstants.VkAutoHash.MODE_AUTO_JS, CsqttConstants.VkAutoHash.MODE_MANUAL)) {
-            assertEquals(
-                "$mode", CoreFatal.Stop(StopCause.PASSWORD_REFUSED),
-                RunKeeps.onFatal("handshake_rejected", "FATAL_AUTH: неверный пароль подключения", mode, tokenFromLink = false),
-            )
-        }
-        assertEquals(CoreFatal.Stop(StopCause.DEVICE_LIMIT), RunKeeps.onFatal("handshake_rejected", "FATAL_AUTH: достигнут лимит устройств для этого пароля", null, false))
-        assertEquals(CoreFatal.Stop("FATAL_AUTH: срок действия пароля истёк"), RunKeeps.onFatal("handshake_rejected", "FATAL_AUTH: срок действия пароля истёк", null, false))
+        assertEquals(CoreFatal.Stop(StopCause.PASSWORD_REFUSED), RunKeeps.onFatal("handshake_rejected", "FATAL_AUTH: неверный пароль подключения"))
+        assertEquals(CoreFatal.Stop(StopCause.DEVICE_LIMIT), RunKeeps.onFatal("handshake_rejected", "FATAL_AUTH: достигнут лимит устройств для этого пароля"))
+        assertEquals(CoreFatal.Stop("FATAL_AUTH: срок действия пароля истёк"), RunKeeps.onFatal("handshake_rejected", "FATAL_AUTH: срок действия пароля истёк"))
     }
 
     @Test
@@ -131,10 +126,10 @@ class TunnelPauseTest {
     @Test
     fun `«Главная» says what a pause is for`() {
         val work = WorkPause("обновление", "Хельсинки")
-        assertEquals(listOf<HomeNotice>(HomeNotice.PausedFor(work)), homeNotices(ConnectionState.PausedForWork, true, null, false, null, null, pausedFor = work))
+        assertEquals(listOf<HomeNotice>(HomeNotice.PausedFor(work)), homeNotices(ConnectionState.PausedForWork, true, null, false, null, pausedFor = work))
         // a Wi-Fi's pause says its network, as before; a cause left over says nothing over another state
         val wifi = WifiStatus(WifiRule.ONLY_CHECKED, name = "Дом")
-        assertEquals(listOf<HomeNotice>(HomeNotice.PausedOn("Дом")), homeNotices(ConnectionState.PausedOnWifi, true, wifi, false, null, null, pausedFor = null))
-        assertEquals(emptyList<HomeNotice>(), homeNotices(ConnectionState.Connected(3), true, null, false, null, null, pausedFor = work))
+        assertEquals(listOf<HomeNotice>(HomeNotice.PausedOn("Дом")), homeNotices(ConnectionState.PausedOnWifi, true, wifi, false, null, pausedFor = null))
+        assertEquals(emptyList<HomeNotice>(), homeNotices(ConnectionState.Connected(3), true, null, false, null, pausedFor = work))
     }
 }

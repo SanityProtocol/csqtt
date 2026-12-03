@@ -19,6 +19,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.After
+import org.junit.AfterClass
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -42,6 +43,14 @@ class ConnectionLookTest {
         @JvmStatic
         @BeforeClass
         fun noSystemPromptsOverTheApp() = ShellTestKit.noSystemPromptsOverTheApp()
+
+        @JvmStatic
+        @BeforeClass
+        fun aVkAccountOnThePhone() = ShellTestKit.aVkAccountOnThePhone()
+
+        @JvmStatic
+        @AfterClass
+        fun noTestAccount() = ShellTestKit.noTestAccount()
 
         private const val SLOT = 9
         private const val SHEET = "Мои профили"

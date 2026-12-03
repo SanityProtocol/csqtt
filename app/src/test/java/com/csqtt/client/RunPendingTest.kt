@@ -1,6 +1,5 @@
 package com.csqtt.client
 
-import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -13,23 +12,25 @@ import org.junit.Test
  */
 class RunPendingTest {
     private val manual = CsqttConstants.VkAutoHash.MODE_MANUAL
-    private val api = CsqttConstants.VkAutoHash.MODE_AUTO_API
     private val js = CsqttConstants.VkAutoHash.MODE_AUTO_JS
     private val calls = CsqttConstants.VkAuth.MODE_CALLS
     private val captcha = CsqttConstants.VkAuth.MODE_CAPTCHA
     private val autoJs = CsqttConstants.VkAuth.MODE_AUTO_JS
     private val udp = CsqttConstants.Tunnel.DEFAULT_TURN_TRANSPORT
     private val tcp = CsqttConstants.Tunnel.TURN_TRANSPORT_TCP_TLS
-    private val accountA = "vk1.a." + "A".repeat(40)
-    private val accountB = "vk1.a." + "B".repeat(40)
+    private val account = CsqttConstants.VkAuth.MODE_ACCOUNT
+    // the run names its account by its key in the phone's list (card p3-vk-account-entry)
+    private val accountA = "111"
+    private val accountB = "222"
 
     private fun settings(
         transport: String = tcp,
         dpi: DpiSplitMode = DpiSplitMode.LIGHT,
-        authMode: String = calls,
+        authMode: String = account,
         streams: Int = 20,
+        perHash: Int = 3,
     ) = TunnelStartSettings(
-        secondaryVkHash = "", workersPerHash = streams, sni = "", protocol = "udp", vkAuthMode = authMode,
+        secondaryVkHash = "", workersPerHash = streams, streamsPerHash = perHash, sni = "", protocol = "udp", vkAuthMode = authMode,
         captchaMode = "auto", captchaSolveMethod = "auto", fingerprint = "firefox",
         clientIds = CsqttConstants.Tunnel.DEFAULT_CLIENT_IDS, obfsMode = CsqttConstants.Tunnel.DEFAULT_OBFS_MODE,
         turnTransport = transport, dpiSplit = dpi, srtpMode = CsqttConstants.SrtpMode.AUTO, customTurnIps = "",
@@ -38,16 +39,15 @@ class RunPendingTest {
     private val own = SourceRead(address = "203.0.113.5", port = 46000, password = "p-one", ownHashes = listOf("h1", "h2"))
     private val link = SourceRead(linkMode = true, link = "csqtt://connect?v=2&host=home.example.net", ownHashes = listOf("h1"))
 
-    private fun read(source: SourceRead = own, settings: TunnelStartSettings = settings(), hashMode: String = api) =
+    private fun read(source: SourceRead = own, settings: TunnelStartSettings = settings(), hashMode: String = manual) =
         RunRead(profile = 3, source = source, settings = settings, hashMode = hashMode)
 
-    /** A run that took [read]: on the user's own account [account] unless told otherwise. */
-    private fun taken(
-        read: RunRead = read(),
-        account: String = accountA,
-        usesAccount: Boolean = true,
-        accountOwn: Boolean = true,
-    ) = RunTaken(read, access = read.access, usesAccount = usesAccount, account = account, accountOwn = accountOwn)
+    /** A start of «Свой звонок» that read [source] and [settings]. */
+    private fun ownCall(source: SourceRead, settings: TunnelStartSettings) =
+        read(source, settings.copy(vkAuthMode = autoJs), hashMode = js)
+
+    /** A run that took [read]: on the phone's account [account] unless told otherwise. */
+    private fun taken(read: RunRead = read(), account: String = accountA) = RunTaken(read, access = read.access, account = account)
 
     private fun pending(taken: RunTaken, now: RunRead, nowAccount: String = accountA) = RunPending.of(taken, now, nowAccount)
 
@@ -71,7 +71,12 @@ class RunPendingTest {
         val run = taken()
         fun only(now: TunnelStartSettings) = pending(run, read(settings = now))
         assertEquals(setOf(RunKey.SRTP), only(settings().copy(srtpMode = CsqttConstants.SrtpMode.DTLS)))
-        assertEquals(setOf(RunKey.STREAMS), only(settings(streams = 40)))
+        // the slider of the way the run took: «Потоки на хеш» in «По хешам», the other one moved under it is not its
+        assertEquals(setOf(RunKey.STREAMS), only(settings(perHash = 5)))
+        assertEquals(emptySet<RunKey>(), only(settings(streams = 40)))
+        val ownCall = taken(read(settings = settings(authMode = autoJs), hashMode = js))
+        assertEquals(setOf(RunKey.STREAMS), pending(ownCall, read(settings = settings(authMode = autoJs, streams = 40), hashMode = js)))
+        assertEquals(emptySet<RunKey>(), pending(ownCall, read(settings = settings(authMode = autoJs, perHash = 5), hashMode = js)))
         assertEquals(setOf(RunKey.FINGERPRINT), only(settings().copy(fingerprint = "chrome")))
         assertEquals(setOf(RunKey.TURN), only(settings().copy(customTurnIps = "198.51.100.1,198.51.100.2")))
         assertEquals(setOf(RunKey.CAPTCHA_MODE), only(settings().copy(captchaMode = "rjs")))
@@ -80,13 +85,9 @@ class RunPendingTest {
         // what no control sets and the core takes all the same: a config import can write them
         assertEquals(setOf(RunKey.OTHER), only(settings().copy(obfsMode = "other")))
         assertEquals(setOf(RunKey.OTHER), only(settings().copy(clientIds = "1,2")))
-        // «Доступ к VK» is one field: one thing waits, whichever of its two keys moved
-        assertEquals(setOf(RunKey.ACCESS), pending(run, read(hashMode = manual)))
-        assertEquals(setOf(RunKey.ACCESS), pending(run, read(settings = settings(authMode = captcha), hashMode = manual)))
+        // «Звонки VK» is one field: one thing waits, whichever of its two keys moved
         assertEquals(setOf(RunKey.ACCESS), pending(run, read(settings = settings(authMode = autoJs), hashMode = js)))
-        // the creds of «Капча», a way until the store's step 14, are «По хешам»'s: beside a run by hashes no way waits
-        val byHashes = taken(read(hashMode = manual), account = "", usesAccount = false)
-        assertEquals(emptySet<RunKey>(), pending(byHashes, read(settings = settings(authMode = captcha), hashMode = manual)))
+        assertEquals(setOf(RunKey.ACCESS), pending(run, read(settings = settings(authMode = autoJs), hashMode = manual)))
         // a key that moved without the way moving (a file's import can write such a pair) is no change of the way
         assertEquals(emptySet<RunKey>(), only(settings(authMode = captcha)))
     }
@@ -158,57 +159,12 @@ class RunPendingTest {
     }
 
     @Test
-    fun `a pool run whose account VK refuses and the app keeps has nothing waiting`() = runTest {
-        // card p3-vk-refusal-codes, the review's F1: VK answers 17 at a fill of the owner's pool, the pool still has a
-        // live call, and the run goes on. Its account is the one the phone still has selected, so nothing was changed
-        // and the bar has nothing to offer — it could not be cleared: a reconnect is refused the same way
-        val live = "L".repeat(20)
-        for (code in listOf(17)) {
-            val minted = RunKeeps.mint(accountA, own = true, refusal = VkHashPool.Fill::refusal, stored = { accountA }) { _, _ ->
-                VkHashPool.fill(listOf(live), dead = null, target = 2) { VkApiResult.ApiError(code, "refused") }
-            }
-            assertEquals("the pool serves on its live call", listOf(live), minted.made.hashes)
-            assertEquals(accountA, minted.account)
-            assertEquals("code $code", emptySet<RunKey>(), pending(taken(account = minted.account), read(), nowAccount = accountA))
-        }
-        // a dead token's account, and a blocked page's (18; the operator, 2026-12-01), is unselected: the run and the
-        // phone both have none, and nothing waits either
-        for (code in listOf(5, 18)) {
-            val dead = RunKeeps.mint(accountA, own = true, refusal = VkHashPool.Fill::refusal, stored = { "" }) { _, _ ->
-                VkHashPool.fill(listOf(live), dead = null, target = 2) { VkApiResult.ApiError(code, "refused") }
-            }
-            assertEquals("code $code", "", dead.account)
-            assertEquals("code $code", emptySet<RunKey>(), pending(taken(account = dead.account), read(), nowAccount = ""))
-        }
-    }
-
-    @Test
-    fun `a pool run that started with no account waits for the one signed in to`() {
-        // it would take the account by itself at its next call recovery, which may never come
+    fun `both ways run on the phone's account, so another one picked waits in either`() {
+        val ownCall = taken(read(settings = settings(authMode = autoJs), hashMode = js))
+        assertEquals(setOf(RunKey.ACCOUNT), pending(ownCall, read(settings = settings(authMode = autoJs), hashMode = js), nowAccount = accountB))
+        assertEquals(setOf(RunKey.ACCOUNT), pending(taken(read(link)), read(link), nowAccount = accountB))
+        // a run that started with none (none was ever the case of a run: the check refuses it) waits for one signed in to
         assertEquals(setOf(RunKey.ACCOUNT), pending(taken(account = ""), read(), nowAccount = accountA))
-    }
-
-    @Test
-    fun `an account means nothing to a run that makes no calls with one`() {
-        // manual hashes, or a link's own hashes: the stored token is not this run's, whatever mode is stored beside it
-        val manualRun = taken(read(hashMode = manual), account = "", usesAccount = false)
-        assertEquals(emptySet<RunKey>(), pending(manualRun, read(hashMode = manual), nowAccount = accountB))
-        val linkRun = taken(read(link, hashMode = api), account = "", usesAccount = false)
-        assertEquals(emptySet<RunKey>(), pending(linkRun, read(link, hashMode = api), nowAccount = accountB))
-        // a link's token is not the user's account
-        val tokenRun = taken(read(link), account = accountA, accountOwn = false)
-        assertEquals(emptySet<RunKey>(), pending(tokenRun, read(link), nowAccount = accountB))
-        // and with manual hashes stored for the next connection, the account picked beside them is not used by it
-        assertEquals(setOf(RunKey.ACCESS), pending(taken(), read(hashMode = manual), nowAccount = accountB))
-    }
-
-    @Test
-    fun `the way around the API stored makes the account count whatever the hash mode says`() {
-        val run = taken(read(settings = settings(authMode = autoJs), hashMode = js))
-        assertEquals(setOf(RunKey.ACCOUNT), pending(run, read(settings = settings(authMode = autoJs), hashMode = js), nowAccount = accountB))
-        // the two modes stored apart (an older store, a config file): the creds mode alone says an account is used
-        val apart = taken(read(settings = settings(authMode = autoJs), hashMode = manual))
-        assertEquals(setOf(RunKey.ACCOUNT), pending(apart, read(settings = settings(authMode = autoJs), hashMode = manual), nowAccount = accountB))
     }
 
     // ---- what the app writes itself
@@ -225,26 +181,27 @@ class RunPendingTest {
         assertEquals(refreshed.source.link, followed.source.link)
         assertEquals(40, followed.settings.workersPerHash)
         // the transport is the user's: a change of it made meanwhile still waits
-        assertEquals(setOf(RunKey.TRANSPORT), pending(taken(followed, usesAccount = false, account = ""), refreshed))
+        assertEquals(setOf(RunKey.TRANSPORT), pending(taken(followed), refreshed))
     }
 
     @Test
     fun `a refresh does not take a change of the user's off the bar`() {
-        val node = read(link, settings(streams = 20, dpi = DpiSplitMode.OFF))
+        // the count a refresh caps is «Свой звонок»'s total: a run of that way
+        val node = ownCall(link, settings(streams = 20, dpi = DpiSplitMode.OFF))
         // the user picked 40 streams and pasted another link with the tunnel on: both wait
-        val before = read(link.copy(link = "csqtt://connect?v=2&host=mine.example.net"), settings(streams = 40, dpi = DpiSplitMode.OFF))
-        assertEquals(setOf(RunKey.LINK, RunKey.STREAMS), pending(taken(node, usesAccount = false, account = ""), before))
+        val before = ownCall(link.copy(link = "csqtt://connect?v=2&host=mine.example.net"), settings(streams = 40, dpi = DpiSplitMode.OFF))
+        assertEquals(setOf(RunKey.LINK, RunKey.STREAMS), pending(taken(node), before))
         // the refresh serves the node's link again and caps the count by the node's power
-        val refreshed = read(link.copy(link = "csqtt://connect?v=2&host=served.example.net"), settings(streams = 30, dpi = DpiSplitMode.OFF))
+        val refreshed = ownCall(link.copy(link = "csqtt://connect?v=2&host=served.example.net"), settings(streams = 30, dpi = DpiSplitMode.OFF))
         val followed = node.following(before, refreshed)
         assertEquals("the record keeps what the run took", node, followed)
-        assertEquals(setOf(RunKey.LINK, RunKey.STREAMS), pending(taken(followed, usesAccount = false, account = ""), refreshed))
+        assertEquals(setOf(RunKey.LINK, RunKey.STREAMS), pending(taken(followed), refreshed))
         // one of the two was the user's, the other not: each is told by itself
-        val onlyStreams = read(link, settings(streams = 40, dpi = DpiSplitMode.OFF))
+        val onlyStreams = ownCall(link, settings(streams = 40, dpi = DpiSplitMode.OFF))
         val mixed = node.following(onlyStreams, refreshed)
         assertEquals(refreshed.source.link, mixed.source.link)
         assertEquals(20, mixed.settings.workersPerHash)
-        assertEquals(setOf(RunKey.STREAMS), pending(taken(mixed, usesAccount = false, account = ""), refreshed))
+        assertEquals(setOf(RunKey.STREAMS), pending(taken(mixed), refreshed))
     }
 
     @Test
@@ -268,7 +225,7 @@ class RunPendingTest {
         val before = read(link, settings(transport = udp, dpi = DpiSplitMode.LIGHT).copy(fingerprint = "chrome"))
         val followed = node.following(before, before)
         assertEquals(node, followed)
-        assertEquals(setOf(RunKey.TRANSPORT, RunKey.DPI, RunKey.FINGERPRINT), pending(taken(followed, usesAccount = false, account = ""), before))
+        assertEquals(setOf(RunKey.TRANSPORT, RunKey.DPI, RunKey.FINGERPRINT), pending(taken(followed), before))
     }
 
     // ---- what the screens are given of a run
@@ -277,20 +234,13 @@ class RunPendingTest {
     fun `a run is published with the way it is on and the account it has`() {
         val params = TunnelParams(
             peer = "203.0.113.5:46000", vkHashes = "h".repeat(20), workersPerHash = 20, port = 0,
-            vkAuthMode = autoJs, vkHashMode = js, vkAccessToken = accountA,
+            vkAuthMode = autoJs, vkHashMode = js, vkAccessToken = "vk1.a." + "A".repeat(40), vkAccount = accountA,
         )
         val run = RunTaken.of(read(), params)
         assertEquals(VkAccess.Around, run.access)
-        assertTrue(run.usesAccount)
-        assertTrue(run.accountOwn)
-        assertEquals(accountA, run.account)
-        // the creds of «В обход API» with hashes of another kind are started as the plain calls
+        assertEquals("the key, never the token", accountA, run.account)
+        // the creds of «Свой звонок» with hashes of another kind are started as the plain calls
         assertEquals(VkAccess.Hashes, RunTaken.of(read(), params.copy(vkHashMode = manual)).access)
-        // an old link's own token runs through the API whatever its profile holds: the run's way, not the record's
-        val onToken = RunTaken.of(read(link, hashMode = manual), params.copy(vkAuthMode = calls, vkHashMode = api, vkTokenFromLink = true))
-        assertEquals(VkAccess.Hashes, onToken.read.access)
-        assertEquals(VkAccess.Api, onToken.access)
-        assertFalse(RunTaken.of(read(), params.copy(vkHashMode = manual)).usesAccount)
-        assertFalse(RunTaken.of(read(), params.copy(vkTokenFromLink = true)).accountOwn)
+        assertEquals(VkAccess.Hashes, RunTaken.of(read(), params.copy(vkHashMode = manual, vkAuthMode = account)).access)
     }
 }

@@ -1,72 +1,44 @@
 package com.csqtt.client
 
 /**
- * «Доступ к VK» (card p3-vk-access; the operator, 2026-11-29: «One field»; card p3-captcha-more, 2026-12-01: «we will
- * have 3 options - hashes, via api and bypass api»): the three ways a profile gets into VK's calls, in the one order
- * its list and its «?» name them. The store and the core still hold two keys — where the calls come from ([hashMode])
- * and how a stream enters one ([authMode]) — and a way is a pair of them: nothing else is chosen, stored by a screen,
- * or run. «Капча» is no way: how a captcha is solved is a setting of «Дополнительно», for all three.
+ * «Звонки VK» (card p3-vk-account-entry; the operator, 2026-12-03): the two ways a profile enters VK's calls, in the one
+ * order its list and its «?» name them — «Свой звонок» first, the default. VK closed guest entry on 2026-12-02, so both
+ * need the phone's VK account; «Через API» is gone. The store and the core hold two keys — where the calls come from
+ * ([hashMode]) and how a stream enters one ([authMode]) — and a way is a pair of them. «Капча» is no way: how a captcha
+ * is solved is a setting of «Дополнительно», for both.
  */
 internal enum class VkAccess(val hashMode: String, val authMode: String) {
-    /** The hashes — a link's owner's set with the participant's own, or an own server's — entered as a guest. */
-    Hashes(CsqttConstants.VkAutoHash.MODE_MANUAL, CsqttConstants.VkAuth.MODE_CALLS),
+    /** «Свой звонок»: the account makes one call as VK's site does and enters it itself. */
+    Around(CsqttConstants.VkAutoHash.MODE_AUTO_JS, CsqttConstants.VkAuth.MODE_AUTO_JS),
 
-    /** The account makes the calls through VK's API (`calls.start`); the streams enter them as guests. */
-    Api(CsqttConstants.VkAutoHash.MODE_AUTO_API, CsqttConstants.VkAuth.MODE_CALLS),
-
-    /** The account makes one call as VK's site does and enters it itself. */
-    Around(CsqttConstants.VkAutoHash.MODE_AUTO_JS, CsqttConstants.VkAuth.MODE_AUTO_JS);
-
-    /** A VK account makes the calls: the hashes — a link's owner's too — are not used. */
-    val account: Boolean get() = this == Api || this == Around
+    /** «По хешам»: the account joins the server's calls — every hash a start uses, «Потоки на хеш» streams on each. */
+    Hashes(CsqttConstants.VkAutoHash.MODE_MANUAL, CsqttConstants.VkAuth.MODE_ACCOUNT);
 
     companion object {
         /**
-         * The way two stored keys are. The creds `auto_js` are «В обход API», whatever the hash mode: the app always
-         * started them with their own hash mode. Else an account's hash mode — `auto_api`, the old «auto», and
-         * `auto_js` under other creds — is «Через API»: an account's calls entered with a captcha are gone, and the
-         * hash mode of «Авто ВК» that the old «Режим кредов» left under «Капча» ran the account's call with a guest's
-         * entry, which is the API's way, not the account's own sessions (the operator, 2026-12-01: «Через API»). Else
-         * «По хешам» — also for the creds `legacy` of the way «Капча» that is gone (the operator, 2026-12-01: «Да,
-         * становятся «По хешам»»): its streams entered the same hashes, by the oldest path at once. A start reads its
-         * profile through this, so what a screen shows of any pair is what runs.
+         * The way two stored keys are: the creds `auto_js` are «Свой звонок», whatever the hash mode; every other pair —
+         * one with no keys, and those of the ways that are gone — is «По хешам». No store step rewrites a stored pair (the
+         * operator, 2026-12-03: no migration of any kind), and a start reads its profile through this, so what a screen
+         * shows of any pair is what runs. A profile is made with its way WRITTEN ([ofCalls]), never read from its absence.
          */
-        fun of(hashMode: String?, authMode: String?): VkAccess = when {
-            authMode == CsqttConstants.VkAuth.MODE_AUTO_JS -> Around
-            hashMode == CsqttConstants.VkAutoHash.MODE_AUTO_API || hashMode == "auto" ||
-                hashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS -> Api
-            else -> Hashes
-        }
+        fun of(hashMode: String?, authMode: String?): VkAccess =
+            if (authMode == CsqttConstants.VkAuth.MODE_AUTO_JS) Around else Hashes
 
         /**
-         * The way a run takes of a profile that holds [stored]. An old link's own token, while it is in force
-         * ([tokenFromLink]: the server has sent no hashes yet), makes the calls through the API whatever is stored — the
-         * token is the owner's, and it is not for «В обход API» to sign in with (the operator, 2026-12-01). Derived
-         * here and never stored: once the server's hashes replace the token, the profile runs what it holds.
+         * The way a profile MADE from a link — a paste, a scan, an opened link, a subscription's node — or from a server's
+         * read-back takes: the link's `calls` (plan VK-ACCOUNT-ENTRY §4a.4), `hashes` for «По хешам»; none, or one this app
+         * does not know, for «Свой звонок», the default. A later link on that profile, and every refresh, keep the stored way.
          */
-        fun ofRun(stored: VkAccess, tokenFromLink: Boolean): VkAccess = if (tokenFromLink) Api else stored
+        fun ofCalls(calls: String?): VkAccess = if (calls == CALLS_HASHES) Hashes else Around
 
-        /**
-         * What the store's step 12 makes of a profile's two keys. A link with an owner's set or an owner's token
-         * ([ownerLink]) ran its hashes whatever hash mode it held — one it could not see — so it keeps what it ran,
-         * «По хешам» (the operator, 2026-12-01: «Как работает сейчас»). Every other profile is the way its keys are
-         * ([of]).
-         */
-        fun settled(hashMode: String?, authMode: String?, ownerLink: Boolean): VkAccess =
-            if (ownerLink) Hashes else of(hashMode, authMode)
+        /** A link's or a server's `calls` for «По хешам»; «Свой звонок» writes none. */
+        const val CALLS_HASHES = "hashes"
     }
 }
 
+/** A dead call is made again only in «Свой звонок»: its own call. In «По хешам» the dead hash is the server's, taken out. */
 internal fun shouldReplaceUnavailableVkHash(hashMode: String): Boolean =
-    hashMode != CsqttConstants.VkAutoHash.MODE_MANUAL
-
-/**
- * «В обход API» is asked about before it is taken — once for the app, the first time it is picked (the operator,
- * 2026-11-29: «Keep it once»; 2026-12-01: once for the app, [acknowledged] being the app's one key). A way that is
- * already the profile's is not picked.
- */
-internal fun shouldAskBeforeAround(current: VkAccess, requested: VkAccess, acknowledged: Boolean): Boolean =
-    !acknowledged && requested == VkAccess.Around && current != VkAccess.Around
+    hashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS
 
 /**
  * «Капча» of «Дополнительно» (card p3-captcha-more; the operator, 2026-12-01: «the capcha goes into "dopolnitelno" and

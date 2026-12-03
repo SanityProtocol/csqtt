@@ -86,16 +86,16 @@ class MenuCheckTest {
         ActivityScenario.launch(MainActivity::class.java).use {
             compose.waitUntil(10_000) { shown("Туннель") }
             compose.onNodeWithText("Туннель").performClick()
-            compose.waitUntil(10_000) { shown("Доступ к VK") }
-            compose.onNode(hasContentDescription("Доступ к VK")).performScrollTo().performClick()
-            compose.waitUntil(5_000) { shown("В обход API") }
-            assertTheCheckStandsRightOf("По хешам", "«Доступ к VK»")
+            compose.waitUntil(10_000) { shown("Звонки VK") }
+            compose.onNode(hasContentDescription("Звонки VK")).performScrollTo().performClick()
+            compose.waitUntil(5_000) { shown("Свой звонок") }
+            assertTheCheckStandsRightOf("По хешам", "«Звонки VK»")
             // another row chosen: the mark goes with the choice, to the same side
-            compose.onAllNodes(hasText("Через API")).onLast().performClick()
-            compose.waitUntil(5_000) { runBlocking { SettingsStore(context, ProfileScope.Fixed(SLOT)).vkAccess.first() } == VkAccess.Api }
-            compose.onNode(hasContentDescription("Доступ к VK")).performScrollTo().performClick()
-            compose.waitUntil(5_000) { shown("В обход API") }
-            assertTheCheckStandsRightOf("Через API", "«Доступ к VK», another choice")
+            compose.onAllNodes(hasText("Свой звонок")).onLast().performClick()
+            compose.waitUntil(5_000) { runBlocking { SettingsStore(context, ProfileScope.Fixed(SLOT)).vkAccess.first() } == VkAccess.Around }
+            compose.onNode(hasContentDescription("Звонки VK")).performScrollTo().performClick()
+            compose.waitUntil(5_000) { shown("По хешам") }
+            assertTheCheckStandsRightOf("Свой звонок", "«Звонки VK», another choice")
         }
     }
 

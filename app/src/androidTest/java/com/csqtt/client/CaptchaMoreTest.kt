@@ -28,7 +28,7 @@ import org.junit.runner.RunWith
 /**
  * Card p3-captcha-more (plan §0 item 24; the operator, 2026-12-01: «the capcha goes into "dopolnitelno" and will have 3
  * options: auto, rjs and wbv. if wbv is selected - one more option - auto or manual», «add "?" information popup to
- * capcha»): «Капча» is a row of «Дополнительно» on every way of «Доступ к VK», after «Отпечаток»; with «WBV» the row
+ * capcha»): «Капча» is a row of «Дополнительно» on every way of «Звонки VK», after «Отпечаток»; with «WBV» the row
  * «Путь обхода» stands under it; its «?» says what each choice does. The canvas: F-TunnelMore, F-TunnelMoreCaptcha,
  * F-TunnelCaptchaInfo.
  */

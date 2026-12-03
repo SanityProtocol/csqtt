@@ -65,9 +65,37 @@ class RecordFromReadBackTest {
         assertNull(prefs[key("server_web_password", p)])
         // the leaf the box holds is what the panel is trusted with
         assertEquals("ab".repeat(32), SettingsStore.decodePanelCert(prefs[key("server_panel_cert", p)])!!.sha256)
-        // the pool's panel reads as the profile's own
-        val panel = SettingsStore.poolPanelOf(prefs, p) { "WebPass20characters0" }!!
+        // the server's panel reads as the profile's own
+        val panel = SettingsStore.serverPanelOf(prefs, p) { "WebPass20characters0" }!!
         assertEquals(listOf<Any>("panel.example.net", 41222, "abcdef123456"), listOf(panel.host, panel.webPort, panel.secretPath))
+    }
+
+    /**
+     * «Звонки VK» of the server (plan VK-ACCOUNT-ENTRY §4a.5): a profile made for it takes the server's way, a server older
+     * than the setting giving the default; «Создать новый» and «Восстановить» ([ServerRecord.takesWay]) write it into the
+     * profile they keep too; any other run leaves the profile's own.
+     */
+    @Test
+    fun `a profile made for a server, and one a create or a restore writes, take the server's way`() {
+        fun way(prefs: MutablePreferences, p: Int) = prefs[key("vk_hash_mode", p)] to prefs[key("vk_auth_mode", p)]
+        val prefs = phone()
+        val byHashes = write(prefs, 4, null, ServerRecord(record.host, record.udpPort, record.webPort, record.panelHost, record.mainPassword,
+            record.webLogin, record.webPassword, record.secretPath, record.certSha256, vkCalls = "hashes"))!!
+        assertEquals("manual" to "account", way(prefs, byHashes.profile))
+        // an older server says nothing: the default, «Свой звонок»
+        val older = phone()
+        assertEquals("auto_js" to "auto_js", way(older, write(older, 4, null)!!.profile))
+        // a profile kept by «Подключиться» or «Обновить» keeps the way it holds, whatever the server says
+        SettingsStore.writeWayKeys(prefs, byHashes.profile, VkAccess.Around)
+        val ownServer = ServerRecord(record.host, record.udpPort, record.webPort, record.panelHost, record.mainPassword,
+            record.webLogin, record.webPassword, record.secretPath, record.certSha256, vkCalls = "hashes", takesWay = false)
+        assertEquals(byHashes.profile, write(prefs, 4, byHashes.profile, ownServer, fresh = false)!!.profile)
+        assertEquals("auto_js" to "auto_js", way(prefs, byHashes.profile))
+        // «Восстановить» writes the restored server's way
+        val restored = ServerRecord(record.host, record.udpPort, record.webPort, record.panelHost, record.mainPassword,
+            record.webLogin, record.webPassword, record.secretPath, record.certSha256, vkCalls = "hashes", takesWay = true)
+        assertEquals(byHashes.profile, write(prefs, 4, byHashes.profile, restored)!!.profile)
+        assertEquals("manual" to "account", way(prefs, byHashes.profile))
     }
 
     @Test
@@ -156,22 +184,6 @@ class RecordFromReadBackTest {
         assertTrue(third.made && third.profile != 2)
         assertEquals(Store253Snapshots.participantLink, link[key("csqtt_link", 2)])
         assertEquals(true, link[flag("csqtt_link_mode", 2)])
-    }
-
-    @Test
-    fun `a server installed again starts the pool's hand-over anew, a read-back alone keeps it`() {
-        val prefs = phone()
-        val p = write(prefs, 4, null)!!.profile
-        prefs[key("server_vk_pool", p)] = "h1,h2"
-        prefs[key("server_vk_pool_sent", p)] = "h1,h2"
-        prefs[key("server_vk_pool_handover", p)] = "kept"
-        write(prefs, 4, into = p, fresh = false)
-        assertEquals("h1,h2", prefs[key("server_vk_pool_sent", p)])
-        assertEquals("kept", prefs[key("server_vk_pool_handover", p)])
-        write(prefs, 4, into = p, fresh = true)
-        assertNull(prefs[key("server_vk_pool_sent", p)])
-        assertNull(prefs[key("server_vk_pool_handover", p)])
-        assertEquals("the pool itself is the profile's: it is sent again", "h1,h2", prefs[key("server_vk_pool", p)])
     }
 
     @Test

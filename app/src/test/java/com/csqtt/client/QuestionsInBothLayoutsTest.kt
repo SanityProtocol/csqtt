@@ -18,12 +18,11 @@ class QuestionsInBothLayoutsTest {
         wifi: WifiStatus? = null,
         linkMissing: Boolean = false,
         subscription: SubscriptionMeta? = null,
-        handOver: HandOverResult? = null,
         accounts: List<VkAccounts.Entry> = emptyList(),
         accountSelected: Boolean = false,
         refusedKey: String = "",
         questions: List<Question> = emptyList(),
-    ) = homeNotices(state, notifications, wifi, linkMissing, subscription, handOver, accounts, accountSelected, refusedKey, questions)
+    ) = homeNotices(state, notifications, wifi, linkMissing, subscription, accounts, accountSelected, refusedKey, questions)
 
     @Test
     fun aQuestionOfServerIsToldOnHomeWhileItStands() {
@@ -48,8 +47,8 @@ class QuestionsInBothLayoutsTest {
     @Test
     fun aStopTheUserDidNotAskForSaysItsCauseAndTheWayOut() {
         assertEquals(
-            listOf(HomeNotice.Stopped(StopCause.VK_SIGN_IN_AGAIN, vkSignIn = true, appSettings = false)),
-            notices(ConnectionState.Failed(StopCause.VK_SIGN_IN_AGAIN)),
+            listOf(HomeNotice.Stopped(StopCause.VK_SIGN_IN, vkSignIn = true, appSettings = false)),
+            notices(ConnectionState.Failed(StopCause.VK_SIGN_IN)),
         )
         for (cause in listOf(StopCause.SYSTEM_KILLED, StopCause.STOPPED_OUTSIDE)) {
             assertEquals(listOf(HomeNotice.Stopped(cause, vkSignIn = false, appSettings = true)), notices(ConnectionState.Failed(cause)))
@@ -116,8 +115,8 @@ class QuestionsInBothLayoutsTest {
         )
         // any other stop names no account, whatever the list holds
         assertEquals(
-            listOf(HomeNotice.Stopped(StopCause.VK_SIGN_IN_AGAIN, vkSignIn = true, appSettings = false)),
-            notices(ConnectionState.Failed(StopCause.VK_SIGN_IN_AGAIN), accounts = accounts, refusedKey = "777"),
+            listOf(HomeNotice.Stopped(StopCause.VK_SIGN_IN, vkSignIn = true, appSettings = false)),
+            notices(ConnectionState.Failed(StopCause.VK_SIGN_IN), accounts = accounts, refusedKey = "777"),
         )
     }
 
@@ -179,9 +178,6 @@ class QuestionsInBothLayoutsTest {
         assertTrue(warned.warn)
         // a refresh that went well says nothing
         assertEquals(emptyList<HomeNotice>(), notices(ConnectionState.Idle, subscription = SubscriptionMeta(title = "Мой VPN")))
-        val handed = notices(ConnectionState.Idle, handOver = HandOverResult(ok = true, text = "Хеши переданы серверу", at = 0L)).single() as HomeNotice.Outcome
-        assertFalse(handed.bad || handed.warn)
-        assertTrue((notices(ConnectionState.Idle, handOver = HandOverResult(false, "Сервер не принял хеши", 0L)).single() as HomeNotice.Outcome).bad)
     }
 
     @Test

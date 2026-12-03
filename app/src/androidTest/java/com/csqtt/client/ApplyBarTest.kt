@@ -20,6 +20,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.After
+import org.junit.AfterClass
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -42,6 +43,14 @@ class ApplyBarTest {
         @JvmStatic
         @BeforeClass
         fun noSystemPromptsOverTheApp() = ShellTestKit.noSystemPromptsOverTheApp()
+
+        @JvmStatic
+        @BeforeClass
+        fun aVkAccountOnThePhone() = ShellTestKit.aVkAccountOnThePhone()
+
+        @JvmStatic
+        @AfterClass
+        fun noTestAccount() = ShellTestKit.noTestAccount()
 
         private const val SLOT = 22
         private const val REFUSED = "Переподключение не начато: исправьте поля ниже"
@@ -272,7 +281,7 @@ class ApplyBarTest {
             // nothing is said of the way to VK, which was not changed; changed, it says the run's (the hashes'
             // row gives place to the account's then, so it is taken back before the rest)
             assertFalse(shown("Сейчас: По хешам"))
-            runBlocking { slot.saveVkAccess(VkAccess.Api) }
+            runBlocking { slot.saveVkAccess(VkAccess.Around) }
             compose.waitUntil(5_000) { shown("Сейчас: По хешам") }
             runBlocking { slot.saveVkAccess(VkAccess.Hashes) }
             compose.waitUntil(5_000) { !shown("Сейчас: По хешам") && shown("Сейчас: прежние хеши") }

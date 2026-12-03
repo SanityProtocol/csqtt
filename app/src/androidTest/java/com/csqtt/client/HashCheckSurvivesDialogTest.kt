@@ -15,6 +15,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.After
+import org.junit.AfterClass
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.BeforeClass
@@ -39,6 +40,15 @@ class HashCheckSurvivesDialogTest {
                 executeShellCommand("pm grant $pkg android.permission.POST_NOTIFICATIONS").close()
             }
         }
+
+        // the check asks VK as the phone's account (card p3-vk-account-entry): with none its button is the sign-in
+        @JvmStatic
+        @BeforeClass
+        fun aVkAccountOnThePhone() = ShellTestKit.aVkAccountOnThePhone()
+
+        @JvmStatic
+        @AfterClass
+        fun noTestAccount() = ShellTestKit.noTestAccount()
 
         private const val SLOT = 12
         private const val OTHER = 13

@@ -66,7 +66,6 @@ class DeployOwnerRunTest {
         val records = ArrayList<Triple<Int, Int?, Boolean>>()
         val servers = ArrayList<ServerRecord>()
         val dropped = ArrayList<List<Int>>()
-        val installed = ArrayList<Int>()
         var written: RecordWritten? = RecordWritten(7, "Хельсинки", made = true)
         var stays = emptyList<Int>()
 
@@ -81,9 +80,6 @@ class DeployOwnerRunTest {
             return (profiles - stays.toSet()).map { "Профиль $it" }
         }
 
-        override fun installed(profile: Int) {
-            installed += profile
-        }
 
         /** «Вход без пароля»'s writes, in the order made (with the box's own steps in [order]). */
         val keys = java.util.concurrent.CopyOnWriteArrayList<String>()
@@ -261,7 +257,6 @@ class DeployOwnerRunTest {
         // a profile only from the read-back: into a new one (none was named), the server installed anew
         assertEquals(listOf(Triple(3, null as Int?, true)), writes.records)
         assertEquals(listOf<Any?>("203.0.113.5", 41111, 41222, "MainPass16chars00", "ab".repeat(32)), writes.servers.single().let { listOf(it.host, it.udpPort, it.webPort, it.mainPassword, it.certSha256) })
-        assertEquals(listOf(7), writes.installed)
         // the run's own rows, then the app's
         val titles = end.steps.map { it.title }
         assertEquals(listOf("Подключение по SSH", "Проверка сервера", "Запуск на сервере", "Проверка плана на сервере"), titles.take(4))
@@ -310,7 +305,6 @@ class DeployOwnerRunTest {
         assertTrue(end.ok)
         end.outside!!.let { assertTrue(it, it.contains("UDP 41111 не отвечает снаружи")) }
         assertEquals("the profile on that server is the one written, as it is: not installed anew", listOf(Triple(3, 6 as Int?, false)), writes.records)
-        assertTrue(writes.installed.isEmpty())
         assertTrue(log.all.toString(), log.all.any { it.startsWith("ERR Снаружи не отвечает") })
         // «Проверить снова»: a read-back and the question from outside, nothing started
         reachable = null

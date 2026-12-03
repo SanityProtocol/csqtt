@@ -57,7 +57,7 @@ class LogRedactionTest {
     fun `ordinary lines stay as they are`() {
         listOf(
             "[КЛИЕНТ] Нужен пароль в переменной CSQTT_PASSWORD",
-            "[ВОРКЕР 3] Подключено, хеш: от владельца, порт 46000",
+            "[ВОРКЕР 3] Подключено, хеш: с сервера, порт 46000",
             "Токены обновлены: 3",
             "[VK] Хеш \"AbCdEfGh12…\" устарел",
             "tokens: 4",
@@ -69,7 +69,7 @@ class LogRedactionTest {
     fun `owner-hash masking still applies before redaction`() {
         val owner = "AbCdEfGh1234567890xyz"
         val line = redact(maskOwnerHashes("хеш $owner · password=p", listOf(owner)))
-        assertEquals("хеш от владельца · password=[скрыто]", line)
+        assertEquals("хеш с сервера · password=[скрыто]", line)
         assertFalse(line.contains(owner.take(8)))
     }
 }

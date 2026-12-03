@@ -236,6 +236,13 @@ class CreateTest {
         assertFalse("WebPass" in c.toString())
         // no public address on the box: the host the engine signed in to
         assertEquals("vps.example", ReadBack.parse(text.replace("public_ip|203.0.113.7", "public_ip|"), "vps.example").host)
+        // «Звонки VK» (plan VK-ACCOUNT-ENTRY §4a.5): the server's way, none from a server older than the setting
+        assertNull(c.vkCalls)
+        for (way in listOf("own", "hashes")) {
+            val said = text.replace("CSQTT_END|9", "CSQTT_RB|vk_calls|$way\nCSQTT_END|10")
+            assertEquals(way, ReadBack.parse(said, "vps.example").vkCalls)
+        }
+        assertNull(ReadBack.parse(text.replace("CSQTT_END|9", "CSQTT_RB|vk_calls|server\nCSQTT_END|10"), "vps.example").vkCalls)
         for ((broken, why) in listOf(
             "CSQTT_RB|error|sqc-0a1b2c is not installed\nCSQTT_END|1\n" to "sqc-0a1b2c is not installed",
             text.replace("CSQTT_END|9\n", "") to "the read-back was cut off",

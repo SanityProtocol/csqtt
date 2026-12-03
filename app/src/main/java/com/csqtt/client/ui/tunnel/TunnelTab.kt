@@ -84,7 +84,6 @@ import com.csqtt.client.hashesAStartUses
 import com.csqtt.client.linkNote
 import com.csqtt.client.noticeTime
 import com.csqtt.client.profileModeAction
-import com.csqtt.client.shouldAskBeforeAround
 import com.csqtt.client.splitHostPort
 import com.csqtt.client.tunnelIssues
 import com.csqtt.client.ui.components.Btn
@@ -180,8 +179,6 @@ internal class TunnelView(
     /** The owner's set a participant connects with: what the server last sent, else the link's own. */
     val ownerHashes: List<String>,
     val removedOwner: Set<String>,
-    /** An old link that carries its owner's VK token, in use. */
-    val linkTokenActive: Boolean,
     /** The profile's own hashes that count: long enough, not known dead. */
     val ownCount: Int,
     /** How many hashes a start would connect with ([hashesAStartUses]): what the «Потоки» zones are counted over. */
@@ -197,12 +194,7 @@ internal class TunnelView(
      */
     val run: RunView?,
     val issues: TunnelIssues,
-    val riskAcknowledged: Boolean,
-    /** The calls in the owner's pool; null when this profile's run uses none. */
-    val poolSize: Int?,
 ) {
-    /** An own server «Через API» with no account, whose pool still holds calls: it connects through the pool (SourceCalls.pool). */
-    val poolAlone: Boolean get() = access == VkAccess.Api && !vkTokenActive && (poolSize ?: 0) > 0
     val ownerInUse: Int get() = ownerHashes.count { it !in removedOwner }
 
     /** The tunnel is on for this profile. */
@@ -255,11 +247,7 @@ internal fun TunnelTab(
     val removedOwner by store.linkHashesRemoved.collectAsStateWithLifecycle(initialValue = emptySet())
     val vkUserId by store.vkAccessTokenUserId.collectAsStateWithLifecycle(initialValue = "")
     val emptyMode by store.emptyProfileMode.collectAsStateWithLifecycle(initialValue = null)
-    val riskAcknowledged by store.autoJsRiskAcknowledged.collectAsStateWithLifecycle(initialValue = false)
-    // the own server's pool, and the accounts the phone holds: what the hashes' mark and the account's place are drawn
-    // from, so null until the store has answered (for the pool, [PoolRead] tells «no pool» from «not read yet»)
-    val poolFlow = remember(store) { store.vkPoolState.map(::PoolRead) }
-    val storedPool by poolFlow.collectAsStateWithLifecycle(initialValue = null)
+    // the accounts the phone holds: what the account's place is drawn from, so null until the store has answered
     val storedAccounts by store.vkAccounts.collectAsStateWithLifecycle(initialValue = null)
     val running by TunnelManager.running.collectAsStateWithLifecycle()
     // the run, when it is this profile's: read from the shell's one state of it, so the form follows the run's profile
@@ -270,9 +258,8 @@ internal fun TunnelTab(
     val port = storedPort
     val savedAccess = storedAccess
     val token = storedToken
-    val pool = storedPool?.pool
     val accounts = storedAccounts
-    if (peer == null || port == null || savedAccess == null || token == null || storedPool == null || accounts == null) {
+    if (peer == null || port == null || savedAccess == null || token == null || accounts == null) {
         Spacer(Modifier.fillMaxSize())
         return
     }
@@ -314,18 +301,15 @@ internal fun TunnelTab(
     val own = remember(hashesRaw) { storedHashes(hashesRaw) }
     val ownCount = remember(own, results) { VkHashValidationCodec.active(own, results).size }
     val ownerHashes = if (linkMode) ReceivedHashes.ownerSet(storedLink?.hashes.orEmpty(), received) else emptyList()
-    val linkTokenActive = linkMode && storedLink?.vkAccessToken?.isNotEmpty() == true && received.isEmpty()
-    // an old link's own token makes the calls through the API whatever the profile holds: the card has no field then
-    val access = VkAccess.ofRun(savedAccess, linkTokenActive)
+    val access = savedAccess
     val vkTokenActive = token.isNotBlank()
     // what a run of the profile connects through, read as the switch reads it — and as the check before a start, a
     // reconnect and a pick does: a refusal of theirs for the hashes always has its mark here (SourceCalls)
-    val poolHolds = pool?.pool?.isNotEmpty() == true
-    val calls = remember(linkMode, storedLink, received, removedOwner, hashesRaw, results, poolHolds) {
+    val calls = remember(linkMode, storedLink, received, removedOwner, hashesRaw, results) {
         if (linkMode) {
-            SourceCalls.ofLink(storedLink?.hashes.orEmpty(), storedLink?.vkAccessToken?.isNotEmpty() == true, received, removedOwner, hashesRaw, results)
+            SourceCalls.ofLink(storedLink?.hashes.orEmpty(), received, removedOwner, hashesRaw, results)
         } else {
-            SourceCalls.ofOwn(hashesRaw, results, poolHolds)
+            SourceCalls.ofOwn(hashesRaw, results)
         }
     }
     val hashesReady = calls.ready(savedAccess, storedToken = vkTokenActive)
@@ -336,11 +320,10 @@ internal fun TunnelTab(
     val view = TunnelView(
         profile = profile, epoch = epoch, store = store, linkMode = linkMode, access = access,
         vkTokenActive = vkTokenActive, vkUserId = vkUserId, accountsListed = accounts.isNotEmpty(), ownerHashes = ownerHashes,
-        removedOwner = removedOwner, linkTokenActive = linkTokenActive, ownCount = ownCount,
+        removedOwner = removedOwner, ownCount = ownCount,
         startHashes = hashesAStartUses(ownerHashes.filterNot { it in removedOwner } + own, results).size, results = results,
         running = running, run = run,
-        issues = issues, riskAcknowledged = riskAcknowledged,
-        poolSize = pool?.pool?.size,
+        issues = issues,
     )
 
     // the password is typed inside the kit's field: the value it was typed over is noted once it has a draft
@@ -766,9 +749,8 @@ private fun LinkCard(
                 Text("${shown.host}:${shown.port}", style = Type.mono, color = colors.text)
             }
         }
-        // «Доступ к VK» stands on every link's profile (card p3-vk-access) but an old link's whose own token makes the
-        // calls: there nothing is chosen, and the note above the card says so
-        if (!view.linkTokenActive && (view.ownerHashes.isNotEmpty() || shown != null)) {
+        // «Звонки VK» stands on every link's profile (card p3-vk-access)
+        if (view.ownerHashes.isNotEmpty() || shown != null) {
             Hairline()
             AccessControls(view)
         }
@@ -788,11 +770,8 @@ internal fun receivedLine(at: String): Int = if (' ' in at) R.string.tunnel_hash
 private fun LinkNoteCard(view: TunnelView) {
     val colors = Csq.colors
     val nav = LocalNav.current
-    val note = linkNote(
-        view.ownerHashes, view.removedOwner, view.results, view.linkTokenActive, view.access, ownHashes = view.ownCount > 0,
-    ) ?: return
+    val note = linkNote(view.ownerHashes, view.removedOwner, view.results, view.access, ownHashes = view.ownCount > 0) ?: return
     val (title, chip, kind, text) = when (note) {
-        LinkNote.OwnerToken -> Quad(R.string.tunnel_note_token_title, R.string.tunnel_from_link, ChipKind.Accent, R.string.tunnel_note_token)
         LinkNote.NeedsHashes -> Quad(R.string.tunnel_note_need_title, R.string.tunnel_note_need_chip, ChipKind.Warn, R.string.tunnel_note_need)
         LinkNote.AllRemoved -> Quad(R.string.tunnel_note_removed_title, R.string.tunnel_note_need_chip, ChipKind.Warn, R.string.tunnel_note_removed)
         LinkNote.Outdated -> Quad(R.string.tunnel_note_old_title, R.string.tunnel_note_old_chip, ChipKind.Danger, R.string.tunnel_note_old)
@@ -806,26 +785,12 @@ private fun LinkNoteCard(view: TunnelView) {
             Chip(stringResource(chip), kind = kind)
         }
         Text(stringResource(text), style = Type.sub, color = colors.text)
-        if (note != LinkNote.OwnerToken) {
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Btn(stringResource(R.string.tunnel_note_own_hashes), { nav.open(Routes.hashes(view.profile)) }, small = true)
-                if (note == LinkNote.NeedsHashes || note == LinkNote.AllRemoved) {
-                    // the sign-in from here is for an account to make the calls: once it is through, the profile is
-                    // on «Через API» — never «В обход API», which is asked about before it is taken. A profile that
-                    // holds an account already (a way by hashes shows none) is put there at once, with no second
-                    // sign-in: the account's row then stands under the field (the review's F4 of p3-vk-access)
-                    Btn(
-                        stringResource(R.string.tunnel_note_sign_in),
-                        {
-                            if (view.vkTokenActive) {
-                                TunnelManager.scope.launch { view.store.saveVkAccess(VkAccess.Api) }
-                            } else {
-                                openVkSignIn(nav, view.profile, thenApi = true)
-                            }
-                        },
-                        kind = BtnKind.Tonal, small = true,
-                    )
-                }
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Btn(stringResource(R.string.tunnel_note_own_hashes), { nav.open(Routes.hashes(view.profile)) }, small = true)
+            // «Войти в VK» signs in and changes no way (plan VK-ACCOUNT-ENTRY §3.1: it put the profile on «Через API»,
+            // which is gone); with an account on the phone there is nothing to sign in to
+            if ((note == LinkNote.NeedsHashes || note == LinkNote.AllRemoved) && !view.vkTokenActive) {
+                Btn(stringResource(R.string.tunnel_note_sign_in), { openVkSignIn(nav, view.profile) }, kind = BtnKind.Tonal, small = true)
             }
         }
     }
@@ -834,10 +799,10 @@ private fun LinkNoteCard(view: TunnelView) {
 private data class Quad(val title: Int, val chip: Int, val kind: ChipKind, val text: Int)
 
 /**
- * «Доступ к VK» (the canvas, F-Tunnel, F-TunnelParticipant, F-TunnelAccessList; card p3-vk-access): the profile's way
- * into VK's calls, one of three on every profile, and under it what that way works from — the hashes; or the VK
- * account, and for the user's own server «Через API» the pool of calls the server hands out. How a captcha is solved
- * is a row of «Дополнительно», for every way (card p3-captcha-more).
+ * «Звонки VK» (card p3-vk-account-entry; the canvas, vk-account-entry/final): the profile's way into VK's calls, one of
+ * two on every profile — «Свой звонок» first, the default — and under it what that way works from: the phone's VK
+ * account, which both need since VK closed guest entry, and for «По хешам» the hashes. How a captcha is solved is a row
+ * of «Дополнительно», for both (card p3-captcha-more).
  */
 @Composable
 private fun AccessControls(view: TunnelView) {
@@ -847,13 +812,14 @@ private fun AccessControls(view: TunnelView) {
         Select(
             selected = view.access,
             options = VkAccess.entries.map { it to accessName(it) },
-            onSelect = { requestAccess(view, nav, it) },
+            onSelect = { requestAccess(view, it) },
             description = name,
         )
     }
     // the way the run is on, where the profile's is another by now
     view.now(RunKey.ACCESS) { it.access }?.takeIf { it != view.access }?.let { NowLine(accessName(it), end = true) }
-    if (view.access.account) AccountControls(view) else HashesControls(view)
+    AccountControls(view)
+    if (view.access == VkAccess.Hashes) HashesControls(view)
 }
 
 /** The hashes a way by hashes connects through: a link's owner's set with the participant's own, or the profile's own alone. */
@@ -891,11 +857,11 @@ private fun HashesControls(view: TunnelView) {
 }
 
 /**
- * The VK account an account's way makes its calls with: the phone's one, for every connection (card
- * p3-vk-phone-account). While the phone holds none, the sign-in is one tap, right here (the canvas,
- * F-TunnelAccessSignIn; the operator, 2026-11-29: «"Войти в VK" button»), and «Токен» beside it opens «Токен VK», the
- * token's field alone. With any account on the phone, the row: it names the selected one and leads to the list — or,
- * with none selected (VK refused the one that was, or it was deleted), says in red to choose one
+ * The VK account both ways enter calls with: the phone's one, for every connection (card p3-vk-phone-account). While
+ * the phone holds none, the sign-in is one tap, right here (the canvas, F-TunnelAccessSignIn; the operator, 2026-11-29:
+ * «"Войти в VK" button»), and «Токен» beside it opens «Токен VK», the token's field alone; one line under them says why
+ * (plan VK-ACCOUNT-ENTRY §3.4). With any account on the phone, the row: it names the selected one and leads to the list —
+ * or, with none selected (VK refused the one that was, or it was deleted), says in red to choose one
  * (F-TunnelAccountChoose).
  */
 @Composable
@@ -917,7 +883,10 @@ private fun AccountControls(view: TunnelView) {
                 modifier = Modifier.semantics { contentDescription = paste }, icon = Icons.clipboard, kind = BtnKind.Tonal,
             )
         }
-        if (view.issues.hashes) Text(stringResource(R.string.tunnel_account_missing), style = Type.sub, color = colors.danger)
+        Text(
+            stringResource(R.string.tunnel_account_needed), style = Type.sub,
+            color = if (view.issues.hashes) colors.danger else colors.muted,
+        )
     } else {
         NavRow(
             stringResource(R.string.tunnel_account),
@@ -931,26 +900,14 @@ private fun AccountControls(view: TunnelView) {
             now = LocalRun.current?.takeIf { RunKey.ACCOUNT in it.keys }?.let { runAccountName(it.uses) },
         ) { nav.open(Routes.vkAccounts(view.profile)) }
     }
-    if (view.poolSize != null && view.access == VkAccess.Api) {
-        Btn(
-            stringResource(R.string.tunnel_pool_button, view.poolSize), { nav.open(Routes.vkPool(view.profile)) },
-            modifier = Modifier.fillMaxWidth(), icon = Icons.phone,
-        )
-    }
-    // the pool still connects with no account (the canvas, F-TunnelPoolNoAccount; the operator, 2026-12-01)
-    if (view.poolAlone) Text(stringResource(R.string.tunnel_pool_alone), style = Type.sub, color = colors.muted)
-    if (view.linkMode && view.ownerHashes.isNotEmpty()) {
+    if (view.access == VkAccess.Around && view.linkMode && view.ownerHashes.isNotEmpty()) {
         Text(stringResource(R.string.tunnel_owner_unused), style = Type.sub, color = colors.muted)
     }
 }
 
-/** «В обход API» is asked about before it is taken, once for the app (the canvas, F-RiskDialog); any other way is stored at once. */
-private fun requestAccess(view: TunnelView, nav: NavModel, access: VkAccess) {
-    if (shouldAskBeforeAround(view.access, access, view.riskAcknowledged)) {
-        nav.open(Routes.risk(view.profile, RiskKind.ACCESS, access.name))
-    } else {
-        TunnelManager.scope.launch { view.store.saveVkAccess(access) }
-    }
+/** A way is stored at once: the risk is asked about at the first VK sign-in, not at a switch (the operator, 2026-12-03). */
+private fun requestAccess(view: TunnelView, access: VkAccess) {
+    TunnelManager.scope.launch { view.store.saveVkAccess(access) }
 }
 
 /** The empty profile's one way to the other kind: a text action under the field it is the alternative to. */
@@ -986,13 +943,12 @@ internal fun NavRow(title: String, sub: String?, danger: Boolean = false, now: S
     }
 }
 
-/** A way's name, as «Доступ к VK» lists it and its «?» begins its paragraph. */
+/** A way's name, as «Звонки VK» lists it and its «?» begins its paragraph. */
 @Composable
 internal fun accessName(access: VkAccess): String = stringResource(
     when (access) {
-        VkAccess.Hashes -> R.string.access_hashes
-        VkAccess.Api -> R.string.access_api
         VkAccess.Around -> R.string.access_around
+        VkAccess.Hashes -> R.string.access_hashes
     },
 )
 
@@ -1018,11 +974,10 @@ private fun TunnelView.hashesNow(): String? =
 
 /**
  * Opens the VK sign-in for [profile]; the last session's cookies go first, so that the sign-in can be to another
- * account. With the tunnel on too: a run makes its VK calls with the token it started with, never with these cookies
- * (card p3-vk-run-account), and the account signed in to is stored for the next connection. [thenApi]: the sign-in is
- * asked for where no way of the profile has calls to connect with (a link's note), so once it is through the profile
- * is put on «Через API».
+ * account (the account just signed in to keeps its own cookies in the phone's list). With the tunnel on too: a run
+ * enters its calls with the account it started with (card p3-vk-run-account), and the one signed in to is stored for
+ * the next connection. The first sign-in of the app is asked about first (VkSignInDialog).
  */
-internal fun openVkSignIn(nav: NavModel, profile: Int, thenApi: Boolean = false) {
-    com.csqtt.client.VkAuthWebViewManager.clearVkSessionCookies { nav.open(Routes.vkSignIn(profile, thenApi)) }
+internal fun openVkSignIn(nav: NavModel, profile: Int) {
+    com.csqtt.client.VkAuthWebViewManager.clearVkSessionCookies { nav.open(Routes.vkSignIn(profile)) }
 }

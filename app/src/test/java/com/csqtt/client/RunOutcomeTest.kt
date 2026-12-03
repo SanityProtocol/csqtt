@@ -14,21 +14,17 @@ import org.junit.Test
 class RunOutcomeTest {
     @Test
     fun `a stop that made no VK calls names what to do`() {
-        assertEquals(StopCause.VK_CALLS_NOT_CREATED, StopCause.vkCallsNotCreated(refusal = null, tokenFromLink = false))
-        assertEquals(StopCause.VK_CALLS_NOT_CREATED, StopCause.vkCallsNotCreated(refusal = null, tokenFromLink = true))
-        assertEquals("VK не принял аккаунт: выберите другой аккаунт VK", StopCause.vkCallsNotCreated(VkRefusal.TokenDead, tokenFromLink = false))
-        assertEquals("Войдите в VK заново", StopCause.vkCallsNotCreated(VkRefusal.NoAccount, tokenFromLink = false))
-        assertEquals(
-            "Ссылка устарела: попросите у владельца новую",
-            StopCause.vkCallsNotCreated(VkRefusal.TokenDead, tokenFromLink = true),
-        )
+        assertEquals(StopCause.VK_CALLS_NOT_CREATED, StopCause.vkCallsNotCreated(refusal = null))
+        assertEquals("VK не принял аккаунт: выберите другой аккаунт VK", StopCause.vkCallsNotCreated(VkRefusal.TokenDead))
+        // no account on the phone: both ways need one (card p3-vk-account-entry)
+        assertEquals("Войдите в VK", StopCause.vkCallsNotCreated(VkRefusal.NoAccount))
+        assertEquals("Выберите аккаунт VK", StopCause.vkCallsNotCreated(VkRefusal.NotSelected))
     }
 
     @Test
     fun `every cause is short and a start error carries its message`() {
         val causes = listOf(
-            StopCause.VK_CALLS_NOT_CREATED, StopCause.VK_SIGN_IN_AGAIN, StopCause.VK_ACCOUNT_REFUSED, StopCause.VK_CHOOSE_ACCOUNT,
-            StopCause.LINK_TOKEN_EXPIRED,
+            StopCause.VK_CALLS_NOT_CREATED, StopCause.VK_SIGN_IN, StopCause.VK_ACCOUNT_REFUSED, StopCause.VK_CHOOSE_ACCOUNT,
             StopCause.ALL_HASHES_DEAD, StopCause.NO_HASHES_LEFT, StopCause.NO_CONNECTION_SOURCE,
             StopCause.PASSWORD_UNREADABLE, StopCause.NO_HASHES_OR_TOKEN, StopCause.FOREGROUND_REFUSED,
             StopCause.VPN_REVOKED, StopCause.VK_CONFIRM_ACCOUNT,
@@ -58,7 +54,7 @@ class RunOutcomeTest {
 
     @Test
     fun `an earlier process's cause comes back only while nothing runs, starts or holds a cause`() {
-        val stored = StopCause.VK_SIGN_IN_AGAIN
+        val stored = StopCause.VK_SIGN_IN
         assertEquals(stored, StopCause.restored(stored, running = false, starting = false, current = null))
         assertNull(StopCause.restored(stored, running = true, starting = false, current = null))
         assertNull("a system restart's restore began", StopCause.restored(stored, running = false, starting = true, current = null))

@@ -72,7 +72,9 @@ class ListPickTest {
     private val sent = mutableListOf<Intent>()
     private val sendBefore = reconnectSend
 
-    private fun link(host: String, hashes: String = "&hashes=$HASH") = "csqtt://connect?v=2&host=$host.example.net&peer=46000&password=pw$hashes"
+    // a server on «По хешам» says so in its links (card p3-vk-account-entry, plan §4a): a profile made from one connects by
+    // the hashes, so one without a hash of its server's cannot connect — what these picks are refused for
+    private fun link(host: String, hashes: String = "&hashes=$HASH") = "csqtt://connect?v=2&host=$host.example.net&peer=46000&password=pw$hashes&calls=hashes"
     private fun slot(profile: Int) = SettingsStore(context, ProfileScope.Fixed(profile))
     private fun shown(text: String): Boolean = compose.onAllNodes(hasText(text, substring = true)).fetchSemanticsNodes().isNotEmpty()
     private fun last(text: String): SemanticsNodeInteraction = compose.onAllNodes(hasText(text, substring = true)).onLast()
@@ -97,8 +99,8 @@ class ListPickTest {
         store.pickConnection(SLOT)
         store.importLink(link("alpha"), target = SLOT, name = "Альфа")
         beta = store.importLink(link("beta"), target = null, name = "Бета")!!.first
-        // every hash of its owner taken out, and an account stored beside «По хешам», which uses none: the switch has
-        // nothing to connect it with
+        // every hash of its server taken out: on «По хешам» the switch has nothing to connect it with, though the phone
+        // holds the account both ways need (stored here)
         gamma = store.importLink(link("gamma"), target = null, name = "Гамма")!!.first
         slot(gamma).saveLinkHashesRemoved(setOf(HASH))
         slot(gamma).saveVkAccessToken(ACCOUNT_TOKEN, "")
@@ -313,15 +315,15 @@ class ListPickTest {
             val store = slot(profile)
             val start = buildTunnelStartIntent(context, store)!!
             val hashes = start.getStringExtra("vk_hashes").orEmpty()
-            assertFalse(start.getBooleanExtra("vk_token_from_link", true))
+
             assertEquals("profile $profile: the start's hashes", connects, hashes.isNotEmpty())
             assertEquals("profile $profile: the check", connects, store.startBlocker() == null)
         }
         assertEquals(SENT, buildTunnelStartIntent(context, slot(delta))!!.getStringExtra("vk_hashes"))
-        // «Через API» on the same profile (item 19): its stored account makes the calls, and the check passes it
-        slot(gamma).saveVkAccess(VkAccess.Api)
+        // «Свой звонок» on the same profile: its stored account makes the call, and the check passes it
+        slot(gamma).saveVkAccess(VkAccess.Around)
         assertNull(slot(gamma).startBlocker())
-        assertEquals(CsqttConstants.VkAutoHash.MODE_AUTO_API, buildTunnelStartIntent(context, slot(gamma))!!.runRead()!!.hashMode)
+        assertEquals(CsqttConstants.VkAutoHash.MODE_AUTO_JS, buildTunnelStartIntent(context, slot(gamma))!!.runRead()!!.hashMode)
         slot(gamma).saveVkAccess(VkAccess.Hashes)
         // resolving a start's source names its profile as the run's: put back, as no run is on
         ShellTestKit.tunnelOff()

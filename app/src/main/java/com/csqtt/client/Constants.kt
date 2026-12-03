@@ -49,7 +49,7 @@ object CsqttConstants {
         // what the core takes of the hashes it is handed (rust-client MAX_VK_HASHES): what a screen says of the
         // hashes in use goes by this. The app's own 7 above is upstream's, and its seventh is never used (backlog)
         const val CORE_VK_HASHES = 6
-        // the most «В обход API» runs (as V2 had it): its one call is held by the account
+        // the most «Свой звонок» runs (as V2 had it): its one call is held by the account
         const val AUTO_VK_MAX_WORKERS = 70
         // a new profile's streams (the operator, 2026-11-27): the top of the slider's green zone. Until P3 B3 it was
         // 10, what the old stored default of 18 ran as (M-84): the store's step 9 writes that 10 into every profile
@@ -57,12 +57,20 @@ object CsqttConstants {
         const val DEFAULT_WORKERS = 20
         const val WORKERS_BEFORE_DEFAULT_20 = 10
         const val MAX_WORKERS = 100
+        // «Потоки на хеш» of «По хешам» (plan VK-ACCOUNT-ENTRY §3.6): 1–10 on each hash, 3 for a new profile (the most
+        // hashes the core takes, 6, × 3 = 18, about «Свой звонок»'s 20); above 5 the line turns orange and warns (M13: after a
+        // network switch the account's dropped allocations hold that call's 10 for up to 10 minutes)
+        const val STREAMS_PER_HASH_DEFAULT = 3
+        const val STREAMS_PER_HASH_MAX = 10
+        const val STREAMS_PER_HASH_SAFE = 5
     }
 
     object VkAuth {
         const val MODE_CALLS = "vkcalls"
         const val MODE_CAPTCHA = "legacy"
         const val MODE_AUTO_JS = "auto_js"
+        /** «По хешам» since VK closed guest entry (card p3-vk-account-entry): the phone's account joins the server's calls. */
+        const val MODE_ACCOUNT = "account"
     }
 
     object SrtpMode {
@@ -149,6 +157,7 @@ object CsqttConstants {
 
     object VkAutoHash {
         const val MODE_MANUAL = "manual"
+        /** The hash mode of «Через API», gone with card p3-vk-account-entry: a value the store's old steps still spell. */
         const val MODE_AUTO_API = "auto_api"
         const val MODE_AUTO_JS = "auto_js"
         const val MAX_OAUTH_HOPS = 15

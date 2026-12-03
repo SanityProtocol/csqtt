@@ -2,10 +2,10 @@ package com.csqtt.client
 
 /**
  * Card p3-vk-refusal-codes (the operator, 2026-11-28): VK's answers that say the ACCOUNT cannot be used, and what each
- * means — the same whether the app asked VK (`calls.start`, «Через API») or the core did (`messages.getCallToken`,
- * «В обход API»: its fatal ERROR event `VK_ACCOUNT_<code>`). Asking again helps with none of them; every other code is a
+ * means. Since card p3-vk-account-entry only the core asks VK (`messages.getCallToken`, in both ways of «Звонки VK»: its
+ * fatal ERROR event `VK_ACCOUNT_<code>`); a web session that ended at a mint is a dead token too. Asking again helps with none of them; every other code is a
  * failure that may pass (flood control, a busy server) and is asked again. The core's list is the same six codes
- * (rust-client/vk_js_calls.rs, `VkAccountUnusable`): VkRefusalTest reads it there.
+ * (rust-client/vk_account.rs, `UNUSABLE_CODES`): VkRefusalTest reads it there.
  *
  * [dead]: the account cannot make the calls any more — its token is dead, or its page is gone. It stays on the phone,
  * marked in «Аккаунты VK», and is no longer the selected one: the user picks another (card p3-vk-phone-account; the
@@ -28,7 +28,7 @@ internal enum class VkRefusal(val dead: Boolean, val cause: String) {
     Blocked(dead = true, cause = StopCause.VK_ACCOUNT_REFUSED),
 
     /** VK was not asked: the phone holds no VK account. Not one of VK's answers ([of] never gives it). */
-    NoAccount(dead = false, cause = StopCause.VK_SIGN_IN_AGAIN),
+    NoAccount(dead = false, cause = StopCause.VK_SIGN_IN),
 
     /**
      * VK was not asked: the phone holds accounts and none of them is selected — VK refused the one that was, or it

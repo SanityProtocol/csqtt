@@ -66,21 +66,36 @@ private val VK_PROBE_URLS = listOf(
     "https://vk.ru/",
 )
 
-private data class ResolvedVkHashes(
-    val value: String,
-    val allowWorkerRedistribution: Boolean,
-    val mode: String = CsqttConstants.VkAutoHash.MODE_MANUAL,
-    /** The account these calls were made with, or «В обход API»'s core makes them with: the run's from here on (TunnelParams). */
-    val accessToken: String = "",
-    /** B5e4: calls a recovery made, not yet the run's: it takes them where its restart is scheduled. */
-    val minted: VkAutoCallsManager.StartResult? = null,
-)
+/**
+ * The VK account a run enters its calls with (card p3-vk-account-entry): the phone's selected one, a fresh token of it
+ * (SettingsStore.freshVkToken), and the hashes «По хешам» joins — none for «Свой звонок», whose core makes its own call.
+ */
+internal sealed class AccountResolution {
+    data class Ok(val hashes: String, val key: String, val token: String) : AccountResolution() {
+        override fun toString(): String = "Ok(key=$key)"
+    }
 
-/** B5h1: hashes, or none and what VK said of the account — or that none is selected (VkRefusal) — so no retry can help. */
-private sealed class HashResolution {
-    data class Ok(val hashes: ResolvedVkHashes) : HashResolution()
-    /** [refusal]: null when VK said nothing of the account. [reason]: VK's or the network's last answer, for the cause of a stop (B5e4). */
-    data class Failed(val refusal: VkRefusal?, val reason: String? = null) : HashResolution()
+    /** [refusal]: what VK said of the account, or that the phone holds none; null for a failure that may pass ([reason]). */
+    data class Failed(val refusal: VkRefusal?, val reason: String? = null) : AccountResolution()
+
+    companion object {
+        /**
+         * The account a start of [access] goes with, from what the store answered of the selected account [key] ([fresh]).
+         * A mint that got no answer — no network yet, VK out of reach for a moment — is no reason not to start: the run
+         * goes with the last token the phone holds of the account ([held]), and the core renews it through
+         * `VK_TOKEN_NEEDED` once VK answers (the way the run's restore and recovery start on the token they hold). Only
+         * with no token at all is it a failure that may pass.
+         */
+        fun of(access: VkAccess, hashes: String, key: String, fresh: SettingsStore.FreshToken, held: String): AccountResolution {
+            val calls = if (access == VkAccess.Around) "" else hashes
+            return when (fresh) {
+                is SettingsStore.FreshToken.Minted -> Ok(calls, key, fresh.token)
+                is SettingsStore.FreshToken.Held -> Ok(calls, key, fresh.token)
+                is SettingsStore.FreshToken.Refused -> Failed(fresh.refusal)
+                is SettingsStore.FreshToken.Unavailable -> if (held.isNotBlank()) Ok(calls, key, held) else Failed(null, fresh.reason)
+            }
+        }
+    }
 }
 
 class TunnelService : Service() {
@@ -222,61 +237,47 @@ class TunnelService : Service() {
                         val requestedWorkers = intent.getIntExtra("workers_per_hash", CsqttConstants.Tunnel.DEFAULT_WORKERS)
                         val requestedVkAuthMode = sanitizeVkAuthMode(intent.getStringExtra("vk_auth_mode"))
                         val intentHashes = intent.getStringExtra("vk_hashes") ?: ""
-                        val linkAccessToken = intent.getStringExtra("vk_access_token")
-                            .orEmpty()
-                            .takeIf { intent.getBooleanExtra("vk_token_from_link", false) && it.isNotBlank() }
-                        // «Доступ к VK»: the way the profile holds, read once with the rest — or, on an old link's
-                        // own token, the API whatever it holds (VkAccess.ofRun). The run's two modes are that way's
-                        // pair; nothing is corrected in the store
-                        val access = VkAccess.ofRun(VkAccess.of(read.hashMode, requestedVkAuthMode), tokenFromLink = linkAccessToken != null)
-                        val vkAuthMode = access.authMode
+                        // «Звонки VK»: the way the profile holds, read once with the rest. The run's two modes are that
+                        // way's pair; nothing is corrected in the store
+                        val access = VkAccess.of(read.hashMode, requestedVkAuthMode)
                         val workersPerHash = WorkerCountPolicy.normalize(
                             requestedWorkers, maximum = WorkerCountPolicy.maximum(access == VkAccess.Around),
                         )
                         awaitVkNetwork()
                         if (!isCurrentStart(requestGeneration)) return@launch
-                        // by hashes — a link's owner's set with the participant's own, or an own server's — the list
-                        // goes to the core as it is; an account's way makes the calls, on a link's profile too (the
-                        // participant's own account: a link's profile has no pool, SettingsStore.poolPanelOf)
-                        val resolution = if (!access.account) {
-                            HashResolution.Ok(ResolvedVkHashes(intentHashes, false))
-                        } else {
-                            resolveAutoHashes(
-                                store, intentHashes, workersPerHash, access.hashMode, linkAccessToken,
-                                tokenFromLink = linkAccessToken != null,
-                            )
-                        }
-                        if (resolution is HashResolution.Failed) {
+                        // both ways enter as the phone's VK account (VK closed guest entry on 2026-12-02): a fresh token
+                        // of it now, and by hashes the list — a link's owner's set with the participant's own, or an own
+                        // server's — as it is
+                        val resolution = resolveAccount(store, access, intentHashes)
+                        if (resolution is AccountResolution.Failed) {
                             TunnelManager.starting.value = false
                             TunnelManager.updateLog(
                                 "vk_auto_calls_error",
-                                "Доступ к VK: не удалось создать звонки VK (нет access token или ошибка VK)",
+                                resolution.refusal?.logLine
+                                    ?: "[ERR] Звонки VK: аккаунт VK не ответил${resolution.reason?.let { " · $it" }.orEmpty()}",
                                 99,
                                 true,
                             )
                             if (isCurrentStart(requestGeneration)) {
-                                TunnelManager.recordRunFailure(
-                                    StopCause.vkCallsNotCreated(resolution.refusal, tokenFromLink = linkAccessToken != null),
-                                    applicationContext,
-                                )
+                                TunnelManager.recordRunFailure(StopCause.vkCallsNotCreated(resolution.refusal), applicationContext)
                             }
                             launch(Dispatchers.Main) { if (isCurrentStart(requestGeneration)) stopTunnel(finishVkCalls = true) }
                             return@launch
                         }
-                        val resolvedHashes = (resolution as HashResolution.Ok).hashes
+                        val account = resolution as AccountResolution.Ok
 
                         val routing = store.routingSnapshot.first()   // M-57: one read, the same rule as every push
 
                         val params = TunnelParams(
                             peer = intent.getStringExtra("peer") ?: "",
-                            vkHashes = resolvedHashes.value,
+                            vkHashes = account.hashes,
                             secondaryVkHash = intent.getStringExtra("secondary_vk_hash") ?: "",
                             workersPerHash = workersPerHash,
                             port = intent.getIntExtra("port", 0),
                             sni = intent.getStringExtra("sni") ?: "",
                             connectionPassword = intent.getStringExtra("connection_password") ?: "",
                             protocol = intent.getStringExtra("protocol") ?: "udp",
-                            vkAuthMode = vkAuthMode,
+                            vkAuthMode = access.authMode,
                             captchaMode = sanitizeCaptchaMode(intent.getStringExtra("captcha_mode")),
                             captchaSolveMethod = intent.getStringExtra("captcha_solve_method") ?: "auto",
                             fingerprint = intent.getStringExtra("fingerprint") ?: "firefox",
@@ -292,10 +293,11 @@ class TunnelService : Service() {
                             customTurnIps = intent.getStringExtra("custom_turn_ips") ?: "",
                             generationId = genId,
                             sessionSalt = salt,
-                            allowHashRedistribution = resolvedHashes.allowWorkerRedistribution,
-                            vkHashMode = resolvedHashes.mode,
-                            vkAccessToken = resolvedHashes.accessToken,
-                            vkTokenFromLink = linkAccessToken != null,
+                            allowHashRedistribution = access == VkAccess.Around,
+                            vkHashMode = access.hashMode,
+                            vkAccessToken = account.token,
+                            vkAccount = account.key,
+                            streamsPerHash = read.settings.streamsPerHash,
                             domainRoutingEnabled = routing.hasDomainRules,
                             domainIsWhitelist = routing.domainIsWhitelist,
                             excludeRuZones = routing.useRuZones,
@@ -415,8 +417,7 @@ class TunnelService : Service() {
             TunnelManager.reconnecting.value = false
             return
         }
-        VkAutoCallsManager.finishActiveCalls()
-        // B5g: nothing is cleared; restoreTunnel opens the new connection's heading before its calls and pool are logged
+        // B5g: nothing is cleared; restoreTunnel opens the new connection's heading before its calls are logged
         if (!restoreTunnel(switching = true)) stopTunnel()
     }
 
@@ -504,30 +505,21 @@ class TunnelService : Service() {
                 // one by one after the wait for a network, and the hash mode a second time there
                 val read = store.runRead()
                 val settings = read.settings
-                // «Доступ к VK», as a START reads it: the way the profile holds, or the API on an old link's own token
-                val access = VkAccess.ofRun(VkAccess.of(read.hashMode, sanitizeVkAuthMode(settings.vkAuthMode)), source.tokenFromLink)
-                val vkAuthMode = access.authMode
+                // «Звонки VK», as a START reads it: the way the profile holds
+                val access = VkAccess.of(read.hashMode, sanitizeVkAuthMode(settings.vkAuthMode))
                 val workersPerHash = WorkerCountPolicy.normalize(
                     settings.workersPerHash,
                     maximum = WorkerCountPolicy.maximum(access == VkAccess.Around),
                 )
                 awaitVkNetwork()
                 if (!isCurrentStart(requestGeneration)) return@launch
-                val resolution = if (!access.account) {
-                    HashResolution.Ok(ResolvedVkHashes(source.hashes, false))
-                } else {
-                    resolveAutoHashes(
-                        store, source.hashes, workersPerHash, access.hashMode,
-                        source.vkAccessToken.takeIf { source.tokenFromLink },
-                        tokenFromLink = source.tokenFromLink,
-                    )
-                }
-                val restoredHashes = (resolution as? HashResolution.Ok)?.hashes
+                val resolution = resolveAccount(store, access, source.hashes)
+                val restored = resolution as? AccountResolution.Ok
                 val routing = store.routingSnapshot.first()   // M-57: one read, the same rule as every push
 
                 val params = TunnelParams(
                     peer = source.peer,
-                    vkHashes = restoredHashes?.value ?: "",
+                    vkHashes = restored?.hashes.orEmpty(),
                     secondaryVkHash = settings.secondaryVkHash,
                     workersPerHash = workersPerHash,
                     port = 0,
@@ -538,17 +530,18 @@ class TunnelService : Service() {
                     dpiSplit = settings.dpiSplit,
                     srtpMode = sanitizeSrtpMode(settings.srtpMode),
                     customTurnIps = settings.customTurnIps,
-                    vkAuthMode = vkAuthMode,
+                    vkAuthMode = access.authMode,
                     captchaMode = sanitizeCaptchaMode(settings.captchaMode),
                     captchaSolveMethod = settings.captchaSolveMethod,
                     fingerprint = settings.fingerprint,
                     clientIds = settings.clientIds,
                     generationId = genId,
                     sessionSalt = salt,
-                    allowHashRedistribution = restoredHashes?.allowWorkerRedistribution == true,
-                    vkHashMode = restoredHashes?.mode ?: CsqttConstants.VkAutoHash.MODE_MANUAL,
-                    vkAccessToken = restoredHashes?.accessToken.orEmpty(),
-                    vkTokenFromLink = source.tokenFromLink,
+                    allowHashRedistribution = access == VkAccess.Around,
+                    vkHashMode = access.hashMode,
+                    vkAccessToken = restored?.token.orEmpty(),
+                    vkAccount = restored?.key.orEmpty(),
+                    streamsPerHash = settings.streamsPerHash,
                     domainRoutingEnabled = routing.hasDomainRules,
                     domainIsWhitelist = routing.domainIsWhitelist,
                     excludeRuZones = routing.useRuZones,
@@ -559,7 +552,7 @@ class TunnelService : Service() {
                     directIps = routing.activeIps,
                 )
                 if (
-                    params.peer.isNotEmpty() &&
+                    params.peer.isNotEmpty() && restored != null &&
                     (
                         params.vkHashes.isNotEmpty() ||
                             params.vkHashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS
@@ -571,14 +564,16 @@ class TunnelService : Service() {
                 } else {
                     TunnelManager.updateLog(
                         "connection_credentials_error",
-                        "[ПОДКЛЮЧЕНИЕ] В ссылке и настройках нет действующих VK-хэшей или VK-токена.",
+                        (resolution as? AccountResolution.Failed)?.let { failed ->
+                            failed.refusal?.logLine ?: "[ERR] Звонки VK: аккаунт VK не ответил${failed.reason?.let { " · $it" }.orEmpty()}"
+                        } ?: "[ПОДКЛЮЧЕНИЕ] В ссылке и настройках нет действующих VK-хешей.",
                         99,
                         true,
                     )
                     if (isCurrentStart(requestGeneration)) {
                         TunnelManager.recordRunFailure(
-                            if (resolution is HashResolution.Failed) {
-                                StopCause.vkCallsNotCreated(resolution.refusal, source.tokenFromLink)
+                            if (resolution is AccountResolution.Failed) {
+                                StopCause.vkCallsNotCreated(resolution.refusal)
                             } else {
                                 StopCause.NO_HASHES_OR_TOKEN
                             },
@@ -611,278 +606,53 @@ class TunnelService : Service() {
     }
 
     /**
-     * [accessTokenOverride]: the account the calls are made with instead of the stored one — a link's token
-     * ([tokenFromLink]), or at a recovery the run's own account (RunKeeps.recoveryBasis). VK refusing the run's own —
-     * a dead token, an account to confirm, a blocked page (VkRefusal) — the run goes on with the account the phone has
-     * selected by now when that is another (RunKeeps.mint; the operator, 2026-11-28). The account the run is on from
-     * then is [ResolvedVkHashes.accessToken]: the one that made the calls — or, with a pool that serves on, the one VK
-     * refused without calling its token dead.
+     * The account a run of [access] enters its calls with: the phone's selected one — a fresh web token minted from its
+     * cookies, or its pasted token (SettingsStore.freshVkToken), or with no answer to the mint the last token it holds
+     * ([AccountResolution.of]) — and for «По хешам» the [hashes] as they are. With none selected, or one whose web session
+     * ended, the start says which (VkRefusal) and VK is not asked for calls.
      */
-    private suspend fun resolveAutoHashes(
-        store: SettingsStore,
-        fallbackHashes: String,
-        workersPerHash: Int,
-        forcedMode: String? = null,
-        accessTokenOverride: String? = null,
-        tokenFromLink: Boolean = false,
-        deadHash: String? = null,
-        // B5e4: a start's calls are the run's at once; a recovery's only once its restart is scheduled
-        takeAtOnce: Boolean = true,
-    ): HashResolution {
-        return when (val mode = forcedMode ?: store.vkHashMode.first()) {
-            CsqttConstants.VkAutoHash.MODE_AUTO_API -> {
-                val token = accessTokenOverride ?: store.vkAccessToken.first()
-                // the run's own account: the only one with another to go on with (a link has none, a start's is the stored one)
-                val own = accessTokenOverride != null && !tokenFromLink
-                // said where the second attempt begins: the first account was refused and another is there
-                fun goesOn(left: Any?) {
-                    if (left != null) TunnelManager.updateLog("vk_account_next", RunKeeps.NEXT_LOG, 50, true)
-                }
-                // D6 (a1): an owner whose server this app can reach runs on its pool, which outlives the tunnel (B5e3b)
-                val panel = if (tokenFromLink) null else store.activePoolPanel()
-                if (panel != null) {
-                    val minted = VkHashPool.fillLock.withLock {
-                        val pool = store.vkPool(panel.profile)
-                        RunKeeps.mint(token, own, VkHashPool.Fill::refusal, { store.vkAccessToken.first() }) { account, left ->
-                            goesOn(left)
-                            // the pool with its dead call, or — after a refusal — what the first account left and what
-                            // the pool is still owed: it never shrinks (VkHashPool.ask)
-                            val ask = VkHashPool.ask(pool, deadHash, left)
-                            VkAutoCallsManager.fillPool(
-                                applicationContext, account, ask.pool, ask.dead, workersPerHash, tokenStore = store, extra = ask.extra,
-                            )
-                        }.also { if (it.made.hashes != pool) store.saveVkPool(panel.profile, it.made.hashes) }
-                    }
-                    val fill = minted.made
-                    // a pool with live hashes serves on without a token (B5e3b); an empty one needs an account to refill
-                    if (fill.hashes.isEmpty()) {
-                        // with no account to ask: whether the phone holds none, or holds some and none is selected
-                        val refusal = emptyPoolRefusal(fill.refusal, minted.account)
-                        return HashResolution.Failed(if (refusal == VkRefusal.NoAccount) store.noAccountRefusal() else refusal, fill.errors.lastOrNull())
-                    }
-                    // the server's default follows the pool: once, in the background; a failure waits for the next run
-                    serviceScope.launch {
-                        VkPoolHandOver.handOver(store, panel)?.let { (ok, line) ->
-                            TunnelManager.updateLog("vk_pool_handover", line, if (ok) 30 else 70, !ok)
-                        }
-                    }
-                    return HashResolution.Ok(
-                        ResolvedVkHashes(
-                            fill.hashes.joinToString(","),
-                            fill.hashes.size < VkAutoCallsManager.callCountForWorkers(workersPerHash),
-                            mode,
-                            minted.account,
-                        ),
-                    )
-                }
-                val minted = RunKeeps.mint(token, own, VkAutoCallsManager.StartAttempt::refusedWith, { store.vkAccessToken.first() }) { account, left ->
-                    goesOn(left)
-                    VkAutoCallsManager.startAutoCalls(
-                        applicationContext,
-                        account,
-                        workersPerHash,
-                        tokenStore = store,
-                        clearStoredTokenOnInvalid = !tokenFromLink,
-                    )
-                }
-                val attempt = minted.made
-                val result = attempt.result ?: return HashResolution.Failed(attempt.refusal, attempt.error)
-                if (takeAtOnce) VkAutoCallsManager.take(result)
-                HashResolution.Ok(
-                    ResolvedVkHashes(
-                        result.hashes,
-                        result.needsWorkerRedistribution,
-                        mode,
-                        minted.account,
-                        minted = result.takeUnless { takeAtOnce },
-                    ),
-                )
-            }
-
-            CsqttConstants.VkAutoHash.MODE_AUTO_JS -> {
-                val token = accessTokenOverride ?: store.vkAccessToken.first()
-                if (token.isBlank()) return HashResolution.Failed(store.noAccountRefusal())
-                HashResolution.Ok(ResolvedVkHashes("", true, mode, token))
-            }
-
-            else -> HashResolution.Ok(ResolvedVkHashes(fallbackHashes, false))
-        }
+    private suspend fun resolveAccount(store: SettingsStore, access: VkAccess, hashes: String): AccountResolution {
+        val key = store.vkSelectedAccount.first()
+        val fresh = store.freshVkToken(key)
+        val held = if (fresh is SettingsStore.FreshToken.Unavailable) store.vkAccountToken(key) else ""
+        return AccountResolution.of(access, hashes, key, fresh, held)
     }
 
-    /** B5e4: the start generation whose refusal retry is waiting, or -1; one chain per run (review F3). */
-    @Volatile
-    private var refusalRetryGeneration = -1L
-
-    /** [retry]: B5e4's refusal backoff, counted from 0 for a dead-call event. */
-    private fun recoverUnavailableVkCall(hash: String, retry: Int = 0) {
+    /**
+     * A dead call of «Свой звонок» (shouldReplaceUnavailableVkHash): the run's own call ended, and the core is started
+     * again on the run's own parameters — its account and the token it holds (a stale one the core renews through
+     * VK_TOKEN_NEEDED) — and makes a new call (card p3-vk-run-account: a recovery changes nothing else of the run). In «По
+     * хешам» a dead hash is taken out by TunnelManager and nothing is made. The «Через API» recovery, which made calls
+     * through VK's own API, went with that way (plan VK-ACCOUNT-ENTRY §3.5: its 9005 loop ends here).
+     */
+    private fun recoverUnavailableVkCall(hash: String) {
         if (hash.isBlank()) {
             TunnelManager.completeVkCallRecovery()
             return
         }
-        // a dead-call event while this run's refusal retry waits (a transport restart reports the same dead call again)
-        // is that retry's: a second chain would mint beside it and end what the first one recovered (review F3)
-        if (retry == 0 && refusalRetryGeneration == startGeneration) return
         serviceScope.launch {
             var restartScheduled = false
-            // B5e4: a retry waiting on the refusal backoff keeps the recovery pending
-            var retryScheduled = false
-            // B5e4: calls this recovery made, until the restart that takes them is scheduled
-            var minted: VkAutoCallsManager.StartResult? = null
             // the run this recovery serves: a start, a restore (a switch, a resume), a stop bump the generation on Main; a
-            // restart of the same run (a crash, the transport, a session refresh) does not (profile-switch review F1, F2,
-            // F6). Every act below is checked against it on Main.
+            // restart of the same run does not (profile-switch review F1, F2, F6). Every act below is checked against it.
             val generation = startGeneration
             try {
                 val previous = TunnelManager.getCurrentParams() ?: return@launch
-                // the run's own identity: resolveConnectionSource writes the active profile's. It is put back at once (a
-                // recovery can outlive its run, B5h1 verify 2); the active one is applied only where the run restarts onto
-                // it — for S8's hashes and the log's masking
-                val runIdentity = TunnelManager.runIdentity()
-                // the run's own profile, whatever is open in the screens (the run reads its own profile)
-                val store = SettingsStore(applicationContext, ProfileScope.Run)
-                // a switch under way replaces this run: its own mint is the one that counts (switch verify 2)
+                // a switch under way replaces this run (switch verify 2)
                 if (TunnelManager.switchTarget != null) return@launch
-                // card p3-vk-run-account: a recovery makes the run's calls again and changes nothing else of the run
-                // (RunKeeps.recoveryBasis). A run that did not start on a link's token works from its own VK account,
-                // hash mode, address, password and stream count: what its profile holds by now — or no longer holds —
-                // is for the next connection, and is not read. A run on a link's token reads the link and the stored
-                // mode, as it did
-                var activeIdentity = runIdentity
-                val reading = if (previous.vkTokenFromLink) {
-                    val resolved = resolveConnectionSource(store)
-                    activeIdentity = TunnelManager.runIdentity()
-                    TunnelManager.applyRunIdentity(runIdentity)
-                    ProfileReading(resolved, store.vkHashMode.first(), store.workersPerHash.first())
-                } else {
-                    null
-                }
-                val basis = RunKeeps.recoveryBasis(previous, reading) ?: return@launch
-                val source = basis.source
-                val vkHashMode = basis.hashMode
-                if (vkHashMode == CsqttConstants.VkAutoHash.MODE_MANUAL && !source.tokenFromLink) {
-                    return@launch
-                }
-                // a link's own token makes its calls through the API, whatever its profile holds (VkAccess.ofRun)
-                val accountAutoJs = previous.vkAuthMode == CsqttConstants.VkAuth.MODE_AUTO_JS
-                val workers = WorkerCountPolicy.normalize(basis.workers, maximum = WorkerCountPolicy.maximum(accountAutoJs))
-                val account = basis.account
-                val resolution = when {
-                    accountAutoJs -> resolveAutoHashes(
-                        store,
-                        fallbackHashes = "",
-                        workersPerHash = workers,
-                        forcedMode = CsqttConstants.VkAutoHash.MODE_AUTO_JS,
-                        accessTokenOverride = account,
-                        tokenFromLink = source.tokenFromLink,
-                        takeAtOnce = false,
-                    )
-                    vkHashMode == CsqttConstants.VkAutoHash.MODE_AUTO_API || source.tokenFromLink -> resolveAutoHashes(
-                        store,
-                        fallbackHashes = source.hashes,
-                        workersPerHash = workers,
-                        // a run's own mode is told, not read from its profile a second time
-                        forcedMode = CsqttConstants.VkAutoHash.MODE_AUTO_API.takeIf { basis.forceApi },
-                        accessTokenOverride = account,
-                        tokenFromLink = source.tokenFromLink,
-                        deadHash = hash,
-                        takeAtOnce = false,
-                    )
-                    else -> HashResolution.Ok(ResolvedVkHashes(source.hashes, false))
-                }
-                val got = (resolution as? HashResolution.Ok)?.hashes
-                minted = got?.minted
-                // B5h1 (B3): an account VK refused mints no call however often it is asked, so the run stops with what to
-                // do instead of staying on a dead call; a transient failure leaves the run on, and the next dead call
-                // tries again
-                val outcome = recoveryOutcome(
-                    hashes = got?.value,
-                    autoJs = got?.mode == CsqttConstants.VkAutoHash.MODE_AUTO_JS,
-                    refusal = (resolution as? HashResolution.Failed)?.refusal,
-                    tokenFromLink = source.tokenFromLink,
-                    runHasLiveHashes = TunnelManager.runHasLiveHashes(),
-                )
-                if (outcome is RecoveryOutcome.Stop) {
-                    launch(Dispatchers.Main) {
-                        // B5h1 H1: a recovery that outlived its run (a stop, a Wi-Fi pause, a switch) acts on nothing
-                        if (startGeneration != generation) return@launch
-                        TunnelManager.recordRunFailure(outcome.cause, applicationContext)
-                        TunnelManager.stop()
-                    }
-                    return@launch
-                }
-                // B5e4: VK refuses new calls for a reason other than the token and the run has no live call left. The
-                // core reports a dead call once per process, so nothing would ask again: retry on a backoff, then stop
-                when (val step = refusalStep(outcome is RecoveryOutcome.KeepRunning, TunnelManager.runHasLiveHashes(), retry)) {
-                    RefusalStep.None -> Unit
-                    RefusalStep.Stop -> {
-                        launch(Dispatchers.Main) {
-                            if (startGeneration != generation) return@launch
-                            val reason = (resolution as? HashResolution.Failed)?.reason
-                            TunnelManager.recordRunFailure(StopCause.vkRefusesCalls(reason), applicationContext)
-                            TunnelManager.stop()
-                        }
-                        return@launch
-                    }
-                    is RefusalStep.Retry -> {
-                        retryScheduled = true
-                        refusalRetryGeneration = generation
-                        launch {
-                            delay(step.delayMs)
-                            withContext(Dispatchers.Main) {
-                                // a stop, a switch or a pause bumped the generation: the new run's flag is its own
-                                if (startGeneration != generation) return@withContext
-                                refusalRetryGeneration = -1L
-                                if (TunnelManager.running.value) {
-                                    recoverUnavailableVkCall(hash, retry + 1)
-                                } else {
-                                    TunnelManager.completeVkCallRecovery()
-                                }
-                            }
-                        }
-                        return@launch
-                    }
-                }
-                val resolved = got ?: return@launch
+                if (!shouldReplaceUnavailableVkHash(previous.vkHashMode)) return@launch
+                val store = SettingsStore(applicationContext, ProfileScope.Run)
                 val nextGeneration = store.reserveConnectionGeneration(
-                    proposed = if (previous.generationId == Long.MAX_VALUE) {
-                        Long.MAX_VALUE
-                    } else {
-                        previous.generationId + 1
-                    },
+                    proposed = if (previous.generationId == Long.MAX_VALUE) Long.MAX_VALUE else previous.generationId + 1,
                 )
-                val next = previous.copy(
-                    peer = source.peer,
-                    vkHashes = resolved.value,
-                    workersPerHash = workers,
-                    connectionPassword = source.password,
-                    vkAuthMode = if (accountAutoJs) CsqttConstants.VkAuth.MODE_AUTO_JS else previous.vkAuthMode,
-                    generationId = nextGeneration,
-                    sessionSalt = newTunnelSessionId(),
-                    allowHashRedistribution = resolved.allowWorkerRedistribution,
-                    vkHashMode = resolved.mode,
-                    vkAccessToken = resolved.accessToken,
-                    vkTokenFromLink = source.tokenFromLink,
-                )
+                val next = previous.copy(vkHashes = "", generationId = nextGeneration, sessionSalt = newTunnelSessionId())
                 launch(Dispatchers.Main) {
-                    // B5e4: the run takes the new calls here, and the set it was on ends; a replaced run never takes them
-                    if (startGeneration != generation) {
-                        VkAutoCallsManager.discard(resolved.minted)
-                        return@launch
-                    }
-                    VkAutoCallsManager.take(resolved.minted)
-                    // a run that works from its own never left its identity: nothing to apply, and nothing the server
-                    // sent meanwhile is put back by an older reading
-                    if (!basis.own) TunnelManager.applyRunIdentity(activeIdentity)
+                    if (startGeneration != generation) return@launch
                     TunnelManager.start(applicationContext, next, isSwitching = true)
                 }
                 restartScheduled = true
             } finally {
-                // calls made but never handed to a restart (an early return, a failure on the way) are ended (B5e4)
-                if (!restartScheduled) VkAutoCallsManager.discard(minted)
                 // a recovery whose run was replaced leaves the new run's own recovery flag alone (review H7)
-                if (!restartScheduled && !retryScheduled && startGeneration == generation) {
-                    TunnelManager.completeVkCallRecovery()
-                }
+                if (!restartScheduled && startGeneration == generation) TunnelManager.completeVkCallRecovery()
             }
         }
     }
@@ -1344,7 +1114,6 @@ class TunnelService : Service() {
         resourcesReleased = true
         stopWifiAutoPauseWatch()
         CaptchaWebViewManager.onTunnelStop()
-        if (finishVkCalls) VkAutoCallsManager.finishActiveCalls()
         TunnelManager.stop(finishVkCalls, notifyController = false)
         locks.release()
     }
@@ -1675,7 +1444,7 @@ class TunnelService : Service() {
     private fun sanitizeVkAuthMode(mode: String?): String {
         return when (mode?.lowercase()) {
             CsqttConstants.VkAuth.MODE_AUTO_JS -> CsqttConstants.VkAuth.MODE_AUTO_JS
-            else -> CsqttConstants.VkAuth.MODE_CALLS
+            else -> CsqttConstants.VkAuth.MODE_ACCOUNT
         }
     }
 

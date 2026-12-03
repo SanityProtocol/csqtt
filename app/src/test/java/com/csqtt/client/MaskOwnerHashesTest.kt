@@ -15,7 +15,7 @@ class MaskOwnerHashesTest {
             listOf(owner),
         )
         assertFalse(masked.contains(owner.take(8)))
-        assertEquals("[VK] Хеш \"от владельца\" устарел · [КРЕД #1] Запрос (хеш: от владельца) · от владельца", masked)
+        assertEquals("[VK] Хеш \"с сервера\" устарел · [КРЕД #1] Запрос (хеш: с сервера) · с сервера", masked)
     }
 
     @Test

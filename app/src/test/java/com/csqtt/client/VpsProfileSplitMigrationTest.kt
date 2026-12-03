@@ -25,10 +25,10 @@ class VpsProfileSplitMigrationTest {
         SettingsStore.migrateStore(prefs)
         // the battery saver's two keys: step 8 (P3 B0s) takes them out of a 2.5.3 store; «Экстра потоки» and the count
         // of 18 as it ran, 10: step 9 (P3 B3; the store is past step 1 here, which would have made it 10 already); the
-        // hash mode «auto», the API's, as that way's own word: step 12 (card p3-vk-access; step 1 would have made it so);
+        // hash mode stays as it is stored (card p3-vk-account-entry: no migration; «auto» reads as «По хешам»);
         // the server's main password and its address as the panel's, on the profile: step 15 (card p3-server-data)
         assertEquals(
-            setOf("vps_ref", "store_schema_version", "battery_saver_mode", "battery_saver_percent", "extra_workers", "workers_per_hash", "vk_hash_mode",
+            setOf("vps_ref", "store_schema_version", "battery_saver_mode", "battery_saver_percent", "extra_workers", "workers_per_hash",
                 "deploy_main_password_encrypted", "server_main_password_encrypted", "server_panel_host"),
             changedKeys(before, asMap(prefs)),
         )

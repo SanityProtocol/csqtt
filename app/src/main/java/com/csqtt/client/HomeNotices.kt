@@ -67,7 +67,6 @@ internal fun homeNotices(
     /** The open profile takes a csqtt:// link and has none that reads. */
     linkMissing: Boolean,
     subscription: SubscriptionMeta?,
-    handOver: HandOverResult?,
     /** The phone's VK accounts: the one the stop was for is named under it, as the list holds it. */
     accounts: List<VkAccounts.Entry> = emptyList(),
     /**
@@ -122,7 +121,6 @@ internal fun homeNotices(
             add(HomeNotice.Outcome(it, bad = meta.lastError.isNotEmpty(), warn = meta.lastError.isEmpty(), certOf = meta.url.takeIf { meta.refused != null }))
         }
     }
-    handOver?.let { add(HomeNotice.Outcome(handOverNoticeLine(it), bad = !it.ok, warn = false)) }
 }
 
 /**

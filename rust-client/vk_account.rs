@@ -398,6 +398,7 @@ impl Account {
         &self.gate
     }
 
+    #[cfg(test)]
     pub fn device_id(&self) -> &str {
         &self.device_id
     }

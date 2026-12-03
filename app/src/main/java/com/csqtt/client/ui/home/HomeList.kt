@@ -526,14 +526,17 @@ private fun ListNotice(notice: HomeNotice, view: HomeView) {
             Icons.alert, colors.danger,
             // VK refused the selected account (the canvas, F-HomeStoppedChoose): what to do, then which account and when
             if (notice.cause == StopCause.VK_ACCOUNT_REFUSED) stringResource(R.string.home_stopped_choose_title) else notice.cause,
-            notice.refused?.let { refused ->
+            // no VK account on the phone (the canvas's no-account card): why, and that nothing was started
+            if (notice.cause == StopCause.VK_SIGN_IN) stringResource(R.string.home_stopped_no_account) else notice.refused?.let { refused ->
                 val at = noticeTime(refused.refusedAt)
                 if (refused.userId.isEmpty()) stringResource(R.string.home_stopped_refused, at)
                 else stringResource(R.string.home_stopped_refused_id, refused.userId, at)
             } ?: (stringResource(R.string.home_stopped_itself) + if (notice.fix == PasswordFix.NoSsh) " ${stringResource(R.string.home_no_ssh)}." else ""),
             edge = colors.danger,
         ) {
-            Btn(stringResource(R.string.home_stopped_logs), actions.openLogs, small = true)
+            // a start refused for no account started nothing, so the logs have nothing of it (the canvas's no-account card:
+            // «Войти в VK» alone)
+            if (notice.cause != StopCause.VK_SIGN_IN) Btn(stringResource(R.string.home_stopped_logs), actions.openLogs, small = true)
             // the server refused the password (P3 B4b-2): read it from the server, or mend the profile by hand
             when (val fix = notice.fix) {
                 is PasswordFix.FromServer ->

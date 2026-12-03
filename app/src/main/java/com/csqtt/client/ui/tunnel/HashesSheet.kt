@@ -52,6 +52,7 @@ import com.csqtt.client.ui.design.Type
 import com.csqtt.client.ui.legacy.utils.parseCsqttLink
 import com.csqtt.client.ui.legacy.utils.stripVkUrlStatic
 import com.csqtt.client.ui.profiles.copiedText
+import com.csqtt.client.ui.shell.LocalNav
 import com.csqtt.client.ui.shell.LocalOwners
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -90,6 +91,9 @@ internal fun HashesSheet(profileArg: String, close: () -> Unit) {
     val fingerprint by store.selectedFingerprint.collectAsStateWithLifecycle(initialValue = CsqttConstants.Tunnel.DEFAULT_FINGERPRINT)
     val clientIds by store.activeClientIds.collectAsStateWithLifecycle(initialValue = CsqttConstants.Tunnel.DEFAULT_CLIENT_IDS)
     val check by VkHashCheck.state.collectAsStateWithLifecycle()
+    // the check asks VK with the phone's account (plan VK-ACCOUNT-ENTRY §3.8): with none, the button leads to the sign-in
+    val token by store.vkAccessToken.collectAsStateWithLifecycle(initialValue = null)
+    val nav = LocalNav.current
 
     // the fields as typed: the stored hashes once the store has answered, then the user's edits. The user's own hashes
     // only: the owner's never enter the saved state
@@ -168,8 +172,11 @@ internal fun HashesSheet(profileArg: String, close: () -> Unit) {
                     }
                 }
             }
-            Section(stringResource(R.string.hashes_own))
         }
+        // the own ones under their heading on every sheet — an own server's too — and how to make one, under the heading
+        // where its text starts (the operator, 2026-12-03; the canvas, vk-account-entry/hint: «Свой сервер без хешей — та же строка»)
+        Section(stringResource(R.string.hashes_own))
+        Text(stringResource(R.string.hashes_own_hint), style = Type.sub, color = colors.muted, modifier = Modifier.padding(start = 4.dp))
         val rows = if (ownerHashes.isEmpty()) FIELDS else ownHashRows(ownerInUse.size, fields)
         for (index in 0 until rows) {
             val value = fields[index]
@@ -198,20 +205,27 @@ internal fun HashesSheet(profileArg: String, close: () -> Unit) {
         if (last != null && last.unchecked > 0) {
             Text(stringResource(R.string.hashes_unchecked, last.unchecked), style = Type.sub, color = colors.muted)
         }
+        val signedOut = token?.isBlank() == true
         Btn(
             when {
                 checking -> stringResource(R.string.hashes_checking)
                 // one check at a time, whichever profile it is for
                 checkBusy -> stringResource(R.string.hashes_check_busy)
+                signedOut -> stringResource(R.string.hashes_check_sign_in)
                 ownerHashes.isNotEmpty() -> stringResource(R.string.hashes_check_count, toCheck.size)
                 else -> stringResource(R.string.hashes_check)
             },
             {
-                val again = forgotten.filter { it in toCheck }.toSet()
-                if (VkHashCheck.start(context, profile, toCheck, fingerprint, clientIds, enteredAgain = again)) rechecking.addAll(again)
+                if (signedOut) {
+                    save()
+                    openVkSignIn(nav, profile)
+                } else {
+                    val again = forgotten.filter { it in toCheck }.toSet()
+                    if (VkHashCheck.start(context, profile, toCheck, fingerprint, clientIds, enteredAgain = again)) rechecking.addAll(again)
+                }
             },
-            modifier = Modifier.fillMaxWidth(), kind = BtnKind.Tonal, icon = Icons.activity, busy = checking,
-            enabled = !checkBusy && toCheck.isNotEmpty(),
+            modifier = Modifier.fillMaxWidth(), kind = BtnKind.Tonal, icon = if (signedOut) Icons.user else Icons.activity, busy = checking,
+            enabled = !checkBusy && (signedOut || toCheck.isNotEmpty()) && token != null,
         )
         if (checking) {
             Text(

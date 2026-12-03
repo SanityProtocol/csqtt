@@ -191,110 +191,27 @@ class StoreMigrationsTest {
     }
 
     @Test
-    fun `step 12 makes every profile's two VK modes one way, and a link with an owner's set keeps what it ran`() {
-        // card p3-vk-access (the operator, 2026-11-29: «One field»; 2026-12-01: «Как работает сейчас»)
-        fun link(hashes: List<String> = emptyList(), token: String = "") =
-            com.csqtt.client.ui.legacy.utils.formatCsqttLink("home.example.net", 46000, "pw", hashes, token)
-        val withHashes = link(hashes = listOf("o".repeat(20)))
-        val withToken = link(token = "vk1.a." + "T".repeat(40))
+    fun `steps 12 and 14 leave every profile's two VK modes as they are, each read as one of the two ways`() {
+        // card p3-vk-access made one field of the two modes; card p3-vk-account-entry left two ways and no migration of
+        // any kind (the operator, 2026-12-03): no pair is rewritten — VkAccess.of reads each as the way it runs
+        val withHashes = com.csqtt.client.ui.legacy.utils.formatCsqttLink("home.example.net", 46000, "pw", listOf("o".repeat(20)))
         val (before, after) = migrate(
             """{"strings": {
                 "peer_1": "203.0.113.1", "vk_hash_mode_1": "auto_api", "vk_auth_mode_1": "legacy",
                 "peer_2": "203.0.113.2", "vk_hash_mode_2": "manual", "vk_auth_mode_2": "auto_js",
                 "csqtt_link_3": "$withHashes", "vk_hash_mode_3": "auto_api", "vk_auth_mode_3": "vkcalls",
-                "csqtt_link_4": "$withHashes", "vk_hash_mode_4": "auto_js", "vk_auth_mode_4": "auto_js",
-                "csqtt_link_5": "$withHashes", "vk_hash_mode_5": "auto_api", "vk_auth_mode_5": "legacy",
-                "csqtt_link_6": "${link()}", "received_hashes_6": "${"s".repeat(20)}", "vk_hash_mode_6": "auto_api",
-                "csqtt_link_7": "$withToken", "vk_hash_mode_7": "auto_api", "vk_auth_mode_7": "auto_js",
-                "csqtt_link_8": "${link()}", "vk_hash_mode_8": "auto_api", "vk_auth_mode_8": "vkcalls",
-                "peer_9": "203.0.113.9", "vk_hash_mode_9": "manual",
-                "peer_10": "203.0.113.10",
-                "peer_11": "203.0.113.11", "vk_hash_mode_11": "auto_js", "vk_auth_mode_11": "vkcalls",
-                "peer_12": "203.0.113.12", "csqtt_link_12": "$withHashes", "vk_hash_mode_12": "auto_api", "vk_auth_mode_12": "vkcalls",
-                "peer_13": "203.0.113.13", "vk_auth_mode_13": "auto_js",
-                "peer_14": "203.0.113.14", "vk_hash_mode_14": "auto_js", "vk_auth_mode_14": "legacy",
-                "peer_31": "203.0.113.31", "vk_hash_mode_31": "auto_api", "vk_auth_mode_31": "legacy"},
+                "peer_4": "203.0.113.4", "vk_hash_mode_4": "manual", "vk_auth_mode_4": "vkcalls",
+                "captcha_mode_4": "wv", "captcha_solve_method_4": "manual", "captcha_wbv_solve_method_4": "manual",
+                "peer_13": "203.0.113.13", "vk_auth_mode_13": "auto_js"},
                 "ints": {"store_schema_version": 11},
-                "booleans": {"default_role_decided": true, "auto_js_risk_acknowledged": true,
-                    "csqtt_link_mode_3": true, "csqtt_link_mode_4": true, "csqtt_link_mode_5": true, "csqtt_link_mode_6": true,
-                    "csqtt_link_mode_7": true, "csqtt_link_mode_8": true}}""",
+                "booleans": {"default_role_decided": true, "auto_js_risk_acknowledged": true, "csqtt_link_mode_3": true}}""",
         )
-        fun way(profile: Int) = (after["vk_hash_mode_$profile"] to after["vk_auth_mode_$profile"])
-        // the user's own server: the way its keys are — an account's calls with a captcha's creds are the API's, and
-        // the creds of «В обход API» bring its hash mode, as every start had run them
-        assertEquals("auto_api" to "vkcalls", way(1))
-        assertEquals("auto_js" to "auto_js", way(2))
-        // the hash mode of «Авто ВК» under other creds — the old «Режим кредов» could leave «Капча» there — ran the
-        // account's one call with a guest's entry: «Через API», whose entry is a guest's too, and not the account's
-        // own sessions, which that user had left (the operator, 2026-12-01)
-        assertEquals("auto_api" to "vkcalls", way(11))
-        assertEquals("auto_api" to "vkcalls", way(14))
-        // the last slot is a profile like any other
-        assertEquals("auto_api" to "vkcalls", way(31))
-        // a link with its owner's hashes ran them whatever hash mode it held, and «В обход API» as the plain calls
-        assertEquals("manual" to "vkcalls", way(3))
-        assertEquals("manual" to "vkcalls", way(4))
-        // … and the creds of «Капча», a way until step 14, are «По хешам»'s (card p3-captcha-more)
-        assertEquals("manual" to "vkcalls", way(5))
-        // the owner's set can be the one the server sent; a key the profile never held is not made up
-        assertEquals("manual" to null, way(6))
-        // an old link's own token: what it runs once the server's hashes replace it
-        assertEquals("manual" to "vkcalls", way(7))
-        // a link with neither goes by its keys, as an own server does
-        assertEquals("auto_api" to "vkcalls", way(8))
-        // a profile of the user's own server that holds a link too is an own server
-        assertEquals("auto_api" to "vkcalls", way(12))
-        assertEquals("auto_js" to "auto_js", way(13))
-        assertEquals(
-            setOf(
-                "vk_auth_mode_1", "vk_hash_mode_2", "vk_hash_mode_3", "vk_hash_mode_4", "vk_auth_mode_4", "vk_hash_mode_5",
-                "vk_auth_mode_5",
-                "vk_hash_mode_6", "vk_hash_mode_7", "vk_auth_mode_7", "vk_hash_mode_11", "vk_hash_mode_13", "vk_hash_mode_14",
-                "vk_auth_mode_14", "vk_auth_mode_31", "store_schema_version",
-            ),
-            changedKeys(before, after),
-        )
-        // the question before «В обход API» stays answered: its key is the app's, not a profile's
+        assertTrue(changedKeys(before, after).none { it.startsWith("vk_hash_mode") || it.startsWith("vk_auth_mode") || it.startsWith("captcha_") })
+        fun way(profile: Int) = VkAccess.of(after["vk_hash_mode_$profile"] as String?, after["vk_auth_mode_$profile"] as String?)
+        for (profile in listOf(1, 3, 4)) assertEquals("profile $profile", VkAccess.Hashes, way(profile))
+        for (profile in listOf(2, 13)) assertEquals("profile $profile", VkAccess.Around, way(profile))
+        // the question asked before a VK sign-in stays answered: its key is the app's
         assertEquals(true, after["auto_js_risk_acknowledged"])
-        // every profile is one of the three now, and reads back as the pair it holds
-        for (profile in (1..14) + 31) {
-            val (hash, auth) = way(profile)
-            val read = VkAccess.of(hash as String?, auth as String?)
-            assertEquals("profile $profile", read.hashMode to read.authMode, (hash ?: "manual") to (auth ?: "vkcalls"))
-        }
-    }
-
-    @Test
-    fun `step 14 puts a profile of the way «Капча» on «По хешам», and how it solved a captcha stays`() {
-        // card p3-captcha-more (the operator, 2026-12-01: «we will have 3 options - hashes, via api and bypass api»,
-        // «Да, становятся «По хешам»»): a store past step 12 holds the creds «legacy» only beside the hash mode «manual»
-        val (before, after) = migrate(
-            """{"strings": {
-                "peer_1": "203.0.113.1", "vk_hash_mode_1": "manual", "vk_auth_mode_1": "legacy",
-                "captcha_mode_1": "wv", "captcha_solve_method_1": "manual", "captcha_wbv_solve_method_1": "manual",
-                "peer_2": "203.0.113.2", "vk_auth_mode_2": "legacy", "captcha_mode_2": "rjs", "captcha_solve_method_2": "auto",
-                "peer_3": "203.0.113.3", "vk_hash_mode_3": "manual", "vk_auth_mode_3": "vkcalls", "captcha_mode_3": "wv",
-                "peer_4": "203.0.113.4", "vk_hash_mode_4": "auto_api", "vk_auth_mode_4": "vkcalls",
-                "peer_5": "203.0.113.5", "vk_hash_mode_5": "auto_js", "vk_auth_mode_5": "auto_js",
-                "peer_6": "203.0.113.6",
-                "peer_31": "203.0.113.31", "vk_hash_mode_31": "manual", "vk_auth_mode_31": "legacy"},
-                "ints": {"store_schema_version": 13}, "booleans": {"default_role_decided": true}}""",
-        )
-        fun way(profile: Int) = (after["vk_hash_mode_$profile"] to after["vk_auth_mode_$profile"])
-        assertEquals("manual" to "vkcalls", way(1))
-        // a key the profile never held is not made up
-        assertEquals(null to "vkcalls", way(2))
-        assertEquals("manual" to "vkcalls", way(31))
-        // the three ways stay as they are, and a profile that holds neither key
-        assertEquals("manual" to "vkcalls", way(3))
-        assertEquals("auto_api" to "vkcalls", way(4))
-        assertEquals("auto_js" to "auto_js", way(5))
-        assertEquals(null to null, way(6))
-        // nothing else moved: the captcha keys are «Капча» of «Дополнительно» now, as they were held
-        assertEquals(setOf("vk_auth_mode_1", "vk_auth_mode_2", "vk_auth_mode_31", "store_schema_version"), changedKeys(before, after))
-        assertEquals(listOf("wv", "manual", "manual"), listOf("captcha_mode_1", "captcha_solve_method_1", "captcha_wbv_solve_method_1").map { after[it] })
-        assertEquals("rjs" to "auto", after["captcha_mode_2"] to after["captcha_solve_method_2"])
-        for (profile in listOf(1, 2, 31)) assertEquals("profile $profile", VkAccess.Hashes, VkAccess.of(way(profile).first as String?, way(profile).second as String?))
     }
 
     /** A store at step 14: the VPS records hold their servers' data, as every build until card p3-server-data kept it. */
@@ -332,7 +249,7 @@ class StoreMigrationsTest {
         // profile 1 holds what record 1 held of its server, each value as it was stored — a ciphertext too
         val moved = listOf(
             "main_password_encrypted", "web_login", "web_password_encrypted", "secret_path_uuid", "secret_path_enabled",
-            "vk_pool", "vk_pool_sent", "panel_cert", "vk_pool_handover",
+            "panel_cert",
         )
         for (name in moved) {
             assertEquals(name, before["deploy_${name}_1"], after["server_${name}_1"])
@@ -345,11 +262,14 @@ class StoreMigrationsTest {
             assertEquals(name, before[name], after[name])
         }
         // what the app reads of the server is what it read before the step
-        assertEquals(PoolPanel(1, "203.0.113.1", 46102, "path-1", "web-pass"), SettingsStore.poolPanelOf(prefs, 1) { "web-pass" })
-        assertEquals(listOf(POOL_A, POOL_B), SettingsStore.vkPoolOf(prefs, 1))
-        assertEquals(listOf(POOL_A), SettingsStore.handOverStateOf(prefs, 1).first)
-        assertEquals("ab", SettingsStore.handOverStateOf(prefs, 1).second?.sha256)
-        assertEquals(HandOverResult(true, "sent", 7L), SettingsStore.handOverNoticeOf(prefs, 1))
+        assertEquals(ServerPanel(1, "203.0.113.1", 46102, "path-1", "web-pass"), SettingsStore.serverPanelOf(prefs, 1) { "web-pass" })
+        assertEquals("ab", SettingsStore.decodePanelCert(after["server_panel_cert_1"] as String?)?.sha256)
+        // the pool of calls went with «Через API» (card p3-vk-account-entry): its keys leave the record and go nowhere
+        val pool = listOf("vk_pool", "vk_pool_sent", "vk_pool_handover")
+        for (name in pool) {
+            assertNull(name, after["deploy_${name}_1"])
+            assertNull(name, after["server_${name}_1"])
+        }
 
         // two profiles of one record each hold a copy — a link's profile too, which has no panel of its own to show
         for (profile in listOf(4, 5)) {
@@ -362,8 +282,8 @@ class StoreMigrationsTest {
         assertNull(after["deploy_web_password_7"])
         assertNull(after["deploy_main_password_7"])
         assertEquals("203.0.113.7", after["deploy_ip_7"])
-        assertEquals(PoolPanel(4, "203.0.113.7", 46002, "path-7", "w"), SettingsStore.poolPanelOf(prefs, 4) { "w" })
-        assertNull(SettingsStore.poolPanelOf(prefs, 5) { "w" })
+        assertEquals(ServerPanel(4, "203.0.113.7", 46002, "path-7", "w"), SettingsStore.serverPanelOf(prefs, 4) { "w" })
+        assertNull(SettingsStore.serverPanelOf(prefs, 5) { "w" })
 
         // a record no profile links has no profile to hold its server: the data is dropped, the SSH access stays
         assertEquals("203.0.113.9", after["deploy_ip_9"])
@@ -375,7 +295,7 @@ class StoreMigrationsTest {
         assertNull(after["deploy_main_password_encrypted_13"])
 
         assertEquals(
-            (moved.map { "deploy_${it}_1" } + moved.map { "server_${it}_1" } + listOf("server_panel_host_1") +
+            (moved.map { "deploy_${it}_1" } + moved.map { "server_${it}_1" } + pool.map { "deploy_${it}_1" } + listOf("server_panel_host_1") +
                 listOf(4, 5).flatMap { listOf("server_panel_host_$it", "server_web_password_$it", "server_main_password_$it", "server_secret_path_uuid_$it") } +
                 listOf("deploy_web_password_7", "deploy_main_password_7", "deploy_secret_path_uuid_7", "deploy_web_login_9", "deploy_secret_path_uuid_9",
                     "deploy_vk_pool_9", "deploy_secret_path_uuid_11", "deploy_main_password_encrypted_13",
@@ -393,13 +313,12 @@ class StoreMigrationsTest {
         SettingsStore.deleteVpsKeys(prefs, 1)
         assertNull(prefs[stringPreferencesKey("deploy_ip_1")])
         assertNull(SettingsStore.linkedVps(prefs, 1))
-        assertEquals(PoolPanel(1, "203.0.113.1", 46102, "path-1", "web-pass"), SettingsStore.poolPanelOf(prefs, 1) { "web-pass" })
-        assertEquals(listOf(POOL_A, POOL_B), SettingsStore.vkPoolOf(prefs, 1))
+        assertEquals(ServerPanel(1, "203.0.113.1", 46102, "path-1", "web-pass"), SettingsStore.serverPanelOf(prefs, 1) { "web-pass" })
         assertEquals("main1", prefs[stringPreferencesKey("server_main_password_encrypted_1")])
         // «Удалить профиль» and «Вернуть»: the server's data goes with the profile and comes back with it
         val names = listOf(
             "panel_host", "main_password_encrypted", "web_login", "web_password_encrypted", "secret_path_uuid",
-            "secret_path_enabled", "vk_pool", "vk_pool_sent", "panel_cert", "vk_pool_handover",
+            "secret_path_enabled", "panel_cert",
         ).map { "server_${it}_1" }
         val held = asMap(prefs).filterKeys { it in names }
         assertEquals(names.toSet(), held.keys)
@@ -407,25 +326,6 @@ class StoreMigrationsTest {
         assertTrue(asMap(prefs).keys.none { it in names })
         assertTrue(SettingsStore.restoreRemovedKeys(prefs, removed))
         assertEquals(held, asMap(prefs).filterKeys { it in names })
-    }
-
-    @Test
-    fun `step 14 leaves a link's profile on the way its user picked since step 12`() {
-        // the review's F5 of p3-captcha-more: step 12 put a link with an owner's set on «По хешам», as it ran; a way
-        // picked on it since is the user's own, and step 14 is not step 12 again — only the creds of «Капча» move
-        val link = com.csqtt.client.ui.legacy.utils.formatCsqttLink("home.example.net", 46000, "pw", listOf("o".repeat(20)), "")
-        val (before, after) = migrate(
-            """{"strings": {
-                "csqtt_link_3": "$link", "vk_hash_mode_3": "auto_api", "vk_auth_mode_3": "vkcalls",
-                "csqtt_link_4": "$link", "vk_hash_mode_4": "auto_js", "vk_auth_mode_4": "auto_js",
-                "csqtt_link_5": "$link", "vk_hash_mode_5": "manual", "vk_auth_mode_5": "legacy"},
-                "ints": {"store_schema_version": 13},
-                "booleans": {"default_role_decided": true, "csqtt_link_mode_3": true, "csqtt_link_mode_4": true, "csqtt_link_mode_5": true}}""",
-        )
-        assertEquals("auto_api" to "vkcalls", after["vk_hash_mode_3"] to after["vk_auth_mode_3"])
-        assertEquals("auto_js" to "auto_js", after["vk_hash_mode_4"] to after["vk_auth_mode_4"])
-        assertEquals("manual" to "vkcalls", after["vk_hash_mode_5"] to after["vk_auth_mode_5"])
-        assertEquals(setOf("vk_auth_mode_5", "store_schema_version"), changedKeys(before, after))
     }
 
     @Test
@@ -571,23 +471,20 @@ class StoreMigrationsTest {
     }
 
     @Test
-    fun `step 12 runs once, so a way picked on a link since is the user's own`() {
+    fun `step 12 rewrites no way, before or after it ran`() {
+        // card p3-vk-account-entry: no migration of any kind (the operator, 2026-12-03) — a pair stays as it is stored
         val link = com.csqtt.client.ui.legacy.utils.formatCsqttLink("home.example.net", 46000, "pw", listOf("o".repeat(20)), "")
         val prefs = load(
             """{"strings": {"csqtt_link_3": "$link", "vk_hash_mode_3": "auto_api", "vk_auth_mode_3": "vkcalls"},
                 "ints": {"store_schema_version": 11}, "booleans": {"csqtt_link_mode_3": true, "default_role_decided": true}}""",
         )
         SettingsStore.migrateStore(prefs)
-        assertEquals("manual", prefs[stringPreferencesKey("vk_hash_mode_3")])
-        // «Через API» picked on the link's profile (item 19): the participant's own account makes the calls
-        prefs[stringPreferencesKey("vk_hash_mode_3")] = "auto_api"
-        SettingsStore.migrateStore(prefs)
         assertEquals("auto_api", prefs[stringPreferencesKey("vk_hash_mode_3")])
-        // a file of this build names its keys as a way: they are settled as such, never «as it ran»
-        SettingsStore.settleVkAccess(prefs, 3, asItRan = false)
-        assertEquals("auto_api", prefs[stringPreferencesKey("vk_hash_mode_3")])
-        SettingsStore.settleVkAccess(prefs, 3, asItRan = true)
-        assertEquals("manual", prefs[stringPreferencesKey("vk_hash_mode_3")])
+        for (asItRan in listOf(false, true)) {
+            SettingsStore.settleVkAccess(prefs, 3, asItRan)
+            assertEquals("auto_api", prefs[stringPreferencesKey("vk_hash_mode_3")])
+        }
+        assertEquals(VkAccess.Hashes, VkAccess.of("auto_api", "vkcalls"))
     }
 
     @Test

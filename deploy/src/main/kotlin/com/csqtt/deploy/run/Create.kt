@@ -317,7 +317,12 @@ class Connection(val host: String, val udpPort: Int, val webPort: Int, val webBi
     val webUser: String, val webPass: String, val secretPath: String, val certSha256: String?,
     /** Who issued the panel's certificate and until when, and the Let's Encrypt lineage it follows (P2 B14): null when unknown. */
     val certIssuer: String? = null, val certNotAfter: String? = null, val certLe: String? = null,
-    val panelHost: String = host) {
+    val panelHost: String = host,
+    /**
+     * The server's «Звонки VK» (plan VK-ACCOUNT-ENTRY §4a.5): `own` or `hashes`; null when the server is older than the
+     * setting and says nothing — the profile takes the app's default, «Свой звонок».
+     */
+    val vkCalls: String? = null) {
     val panelPath: String get() = "/" + secretPath.trim('/').let { if (it.isEmpty()) "" else "$it/" }
     val panelUrl: String get() = "https://${if (':' in panelHost) "[$panelHost]" else panelHost}:$webPort$panelPath"
 
@@ -357,6 +362,7 @@ object ReadBack {
             certIssuer = f["cert_issuer"]?.takeIf { it.isNotEmpty() },
             certNotAfter = f["cert_not_after"]?.takeIf { it.isNotEmpty() },
             certLe = f["cert_le"]?.takeIf { it.isNotEmpty() },
+            vkCalls = f["vk_calls"]?.takeIf { it == "own" || it == "hashes" },
         )
     }
 }

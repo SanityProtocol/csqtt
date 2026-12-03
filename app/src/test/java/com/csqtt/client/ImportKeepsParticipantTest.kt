@@ -94,10 +94,12 @@ class ImportKeepsParticipantTest {
     }
 
     @Test
-    fun `a token link keeps the token in the link and writes no token of the profile's own`() {
+    fun `a token link is kept as it came and writes no token of the profile's own`() {
         val prefs = mutablePreferencesOf()
         SettingsStore.writeSubscriptionNode(prefs, write(6, tokenLink))
-        assertEquals("vk1.a.owner", parseCsqttLink(prefs[s("csqtt_link", 6)]!!)!!.vkAccessToken)
+        // the link's own token is ignored since VK closed guest entry (plan VK-ACCOUNT-ENTRY §3.1): the link still reads
+        assertEquals(tokenLink, prefs[s("csqtt_link", 6)])
+        assertTrue(parseCsqttLink(prefs[s("csqtt_link", 6)]!!) != null)
         assertTrue(asMap(prefs).keys.none { it.contains("vk_access_token") })
     }
 

@@ -159,33 +159,26 @@ class StoreBackupTest {
     }
 
     @Test
-    fun `a backup from before «Доступ к VK» is restored as its profiles ran, and this build's own as it is`() {
-        // card p3-vk-access: the store's step 12 does not run again on a restore, so its rule runs there
+    fun `a backup of either age is restored with its ways as they were stored`() {
+        // card p3-vk-account-entry: no migration of any kind (the operator, 2026-12-03) — a restore rewrites no pair, and
+        // each reads as one of the two ways
         val source = phone()
-        source[stringPreferencesKey("vk_hash_mode_3")] = "auto_api"   // the link's profile: a hash mode it could not see
+        source[stringPreferencesKey("vk_hash_mode_3")] = "auto_api"
         source[stringPreferencesKey("vk_hash_mode")] = "auto_api"
         source[stringPreferencesKey("vk_auth_mode")] = "legacy"
-        // a subscription's profile on the way «Капча», gone since the store's step 14, with how it solved one
         source[stringPreferencesKey("vk_auth_mode_5")] = "legacy"
         source[stringPreferencesKey("captcha_mode_5")] = "wv"
         val file = JSONObject(StoreBackup.encode(source, serverSecrets = false, decrypt = decrypt, exportedAt = 1L))
-        // this build's own file: «Через API» on a link's profile is the participant's choice of a way
         val same = otherPhone().also { StoreBackup.restore(it, file.toString(), encrypt, decrypt) }
-        assertEquals("auto_api", same[stringPreferencesKey("vk_hash_mode_3")])
-        // the own server's pair is one way all the same: the API's, with its own creds
-        assertEquals("auto_api" to "vkcalls", same[stringPreferencesKey("vk_hash_mode")] to same[stringPreferencesKey("vk_auth_mode")])
-        // an older build's file: the link ran its owner's hashes whatever hash mode it held
         file.put("store_schema", 11)
         val old = otherPhone().also { StoreBackup.restore(it, file.toString(), encrypt, decrypt) }
-        assertEquals("manual", old[stringPreferencesKey("vk_hash_mode_3")])
-        assertNull("a key the profile never held is not made up", old[stringPreferencesKey("vk_auth_mode_3")])
-        assertEquals("auto_api" to "vkcalls", old[stringPreferencesKey("vk_hash_mode")] to old[stringPreferencesKey("vk_auth_mode")])
-        // card p3-captcha-more: a file of either age that names the creds of «Капча» is restored on «По хешам», and
-        // the captcha's own choice comes with it
         for (restored in listOf(same, old)) {
-            assertEquals("vkcalls", restored[stringPreferencesKey("vk_auth_mode_5")])
+            assertEquals("auto_api", restored[stringPreferencesKey("vk_hash_mode_3")])
+            assertEquals("auto_api" to "legacy", restored[stringPreferencesKey("vk_hash_mode")] to restored[stringPreferencesKey("vk_auth_mode")])
+            assertEquals("legacy", restored[stringPreferencesKey("vk_auth_mode_5")])
             assertEquals("wv", restored[stringPreferencesKey("captcha_mode_5")])
         }
+        assertEquals(VkAccess.Hashes, VkAccess.of("auto_api", "legacy"))
     }
 
     @Test

@@ -28,7 +28,7 @@ class ReconnectTapTest {
 
     private fun taken(profile: Int = 3, settings: TunnelStartSettings = settings()) = RunTaken(
         RunRead(profile, SourceRead(address = "203.0.113.5", port = 46000, password = "secret-password"), settings, api, "sub", "9"),
-        access = VkAccess.Api, usesAccount = true, account = "vk1.a." + "A".repeat(40), accountOwn = true,
+        access = VkAccess.Around, account = "777",
     )
 
     // ---- the tap
@@ -81,16 +81,16 @@ class ReconnectTapTest {
         password: String = "p",
         hashes: String = hash,
         hashMode: String = manual,
-        token: Boolean = false,
-        authMode: String = CsqttConstants.VkAuth.MODE_CALLS,
+        // the phone holds a VK account unless told otherwise: both ways need one (card p3-vk-account-entry)
+        token: Boolean = true,
+        authMode: String = CsqttConstants.VkAuth.MODE_ACCOUNT,
         hashChecks: String = "{}",
         removedOwner: Set<String> = emptySet(),
         received: List<String> = emptyList(),
-        pool: Boolean = false,
     ) = StartCheck(
         linkMode = linkMode, link = link, peer = peer, manualPorts = false, peerPort = 46000, password = password,
         passwordReadable = true, ownHashes = hashes, hashChecks = hashChecks, access = VkAccess.of(hashMode, authMode),
-        tokenPresent = token, removedOwner = removedOwner, received = received, pool = pool,
+        tokenPresent = token, removedOwner = removedOwner, received = received,
     )
 
     private val ownerHash = "o".repeat(20)
@@ -109,18 +109,13 @@ class ReconnectTapTest {
         assertEquals(ConnectionStartBlocker.Hashes, startBlocker(check(hashes = "")))
         assertEquals("a short hash is none", ConnectionStartBlocker.Hashes, startBlocker(check(hashes = "short")))
         assertEquals(ConnectionStartBlocker.Port, startBlocker(check().copy(manualPorts = true, peerPort = 0)))
-        assertEquals("an account's way needs an account", ConnectionStartBlocker.Hashes, startBlocker(check(hashes = "", hashMode = api)))
-        assertNull(startBlocker(check(hashes = "", hashMode = api, token = true)))
-        // …or, «Через API» on the user's own server, a pool that holds calls (the review's F1 of p3-list-pick; the
-        // operator, 2026-12-01: «Pool counts»): the run connects through it, so the check passes it
-        assertNull(startBlocker(check(hashes = "", hashMode = api, pool = true)))
+        // no VK account on the phone: no way starts, whatever else the profile holds (plan VK-ACCOUNT-ENTRY §3.4)
+        assertEquals(ConnectionStartBlocker.Account, startBlocker(check(token = false)))
         val around = CsqttConstants.VkAutoHash.MODE_AUTO_JS
         val aroundCreds = CsqttConstants.VkAuth.MODE_AUTO_JS
-        assertEquals(
-            "the pool is the API's", ConnectionStartBlocker.Hashes,
-            startBlocker(check(hashes = "", hashMode = around, authMode = aroundCreds, pool = true)),
-        )
-        assertEquals("a pool is no hash", ConnectionStartBlocker.Hashes, startBlocker(check(hashes = "", pool = true)))
+        assertEquals(ConnectionStartBlocker.Account, startBlocker(check(hashes = "", hashMode = around, authMode = aroundCreds, token = false)))
+        // the own call needs no hash
+        assertNull(startBlocker(check(hashes = "", hashMode = around, authMode = aroundCreds)))
         assertEquals(ConnectionStartBlocker.Link, startBlocker(check(linkMode = true, link = "not a link")))
     }
 
@@ -135,10 +130,10 @@ class ReconnectTapTest {
     }
 
     @Test
-    fun `the creds of the way around the API need an account whatever the hash mode says`() {
+    fun `the creds of the own call need no hash whatever the hash mode says`() {
         val autoVk = CsqttConstants.VkAuth.MODE_AUTO_JS
-        assertEquals(ConnectionStartBlocker.Hashes, startBlocker(check(authMode = autoVk, hashMode = manual)))
-        assertNull(startBlocker(check(authMode = autoVk, hashMode = manual, token = true)))
+        assertNull(startBlocker(check(authMode = autoVk, hashMode = manual, hashes = "")))
+        assertEquals(ConnectionStartBlocker.Account, startBlocker(check(authMode = autoVk, hashMode = manual, token = false)))
     }
 
     @Test
@@ -149,7 +144,7 @@ class ReconnectTapTest {
     }
 
     @Test
-    fun `a link starts on its owner's hashes still in use, on its token, or on the participant's own`() {
+    fun `a link starts on its owner's hashes still in use, or on the participant's own`() {
         // the owner's hashes
         assertNull(startBlocker(check(linkMode = true, link = link(hashes = listOf(ownerHash)), hashes = "")))
         // all of them taken out, and nothing else: no start
@@ -159,8 +154,8 @@ class ReconnectTapTest {
         )
         // …unless the participant has a hash of their own
         assertNull(startBlocker(check(linkMode = true, link = link(hashes = listOf(ownerHash)), hashes = hash, removedOwner = setOf(ownerHash))))
-        // an old link's own token
-        assertNull(startBlocker(check(linkMode = true, link = link(token = "vk1.a." + "T".repeat(40)), hashes = "")))
+        // an old link's own token is ignored (plan VK-ACCOUNT-ENTRY §3.1): by hashes it brings none
+        assertEquals(ConnectionStartBlocker.Hashes, startBlocker(check(linkMode = true, link = link(token = "vk1.a." + "T".repeat(40)), hashes = "")))
         // a link with neither, and nothing of the participant's
         assertEquals(ConnectionStartBlocker.Hashes, startBlocker(check(linkMode = true, link = link(), hashes = "")))
     }
@@ -182,25 +177,15 @@ class ReconnectTapTest {
             ConnectionStartBlocker.Hashes,
             startBlocker(check(linkMode = true, link = withHashes, hashes = "", removedOwner = setOf(sent), received = listOf(sent))),
         )
-        // an old link's token is used only until the server has sent hashes
-        val withToken = link(token = "vk1.a." + "T".repeat(40))
+        // by hashes the account is no hash: a set all taken out refuses the start; the own call starts on the account
         assertEquals(
             ConnectionStartBlocker.Hashes,
-            startBlocker(check(linkMode = true, link = withToken, hashes = "", removedOwner = setOf(sent), received = listOf(sent))),
+            startBlocker(check(linkMode = true, link = withHashes, hashes = "", removedOwner = setOf(ownerHash))),
         )
-        assertNull(startBlocker(check(linkMode = true, link = withToken, hashes = "", received = listOf(sent))))
-        // beside an owner's set a stored account is used only by an account's way (item 19): by hashes it is not
-        assertEquals(
-            ConnectionStartBlocker.Hashes,
-            startBlocker(check(linkMode = true, link = withHashes, hashes = "", removedOwner = setOf(ownerHash), token = true)),
-        )
-        assertNull(startBlocker(check(linkMode = true, link = withHashes, hashes = "", removedOwner = setOf(ownerHash), hashMode = api, token = true)))
-        // …and an account's way with no account is refused, whatever hashes the owner gave
-        assertEquals(ConnectionStartBlocker.Hashes, startBlocker(check(linkMode = true, link = withHashes, hashes = "", hashMode = api)))
-        // a link with no set of its owner's goes by the way too, as the user's own server does: an account's way makes
-        // its calls with the account, and hashes typed beside it are not what it connects with
-        assertNull(startBlocker(check(linkMode = true, link = link(), hashes = "", hashMode = api, token = true)))
-        assertEquals(ConnectionStartBlocker.Hashes, startBlocker(check(linkMode = true, link = link(), hashes = hash, hashMode = api)))
+        val js = CsqttConstants.VkAutoHash.MODE_AUTO_JS
+        val jsCreds = CsqttConstants.VkAuth.MODE_AUTO_JS
+        assertNull(startBlocker(check(linkMode = true, link = withHashes, hashes = "", removedOwner = setOf(ownerHash), hashMode = js, authMode = jsCreds)))
+        assertNull(startBlocker(check(linkMode = true, link = link(), hashes = "", hashMode = js, authMode = jsCreds)))
         assertNull(startBlocker(check(linkMode = true, link = link(), hashes = hash, hashMode = manual)))
     }
 
@@ -238,7 +223,7 @@ class ReconnectTapTest {
             hashMode = CsqttConstants.VkAutoHash.MODE_AUTO_API,
         )
         // the way the run is on is the run's, not the stored one
-        val run = RunTaken(read, access = VkAccess.Hashes, usesAccount = true, account = "", accountOwn = true)
+        val run = RunTaken(read, access = VkAccess.Hashes, account = "")
         val uses = RunUses.of(run, accountId = "")
         assertTrue(uses.linkMode)
         assertEquals(VkAccess.Hashes, uses.access)

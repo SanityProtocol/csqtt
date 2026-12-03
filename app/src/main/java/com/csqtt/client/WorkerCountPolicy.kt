@@ -45,7 +45,7 @@ internal object WorkerCountPolicy {
     ): Int = CsqttConstants.Tunnel.MAX_WORKERS
 
     /**
-     * The most streams a profile runs: what the core takes, and in «В обход API» ([accountAutoVk]) that mode's own limit.
+     * The most streams a profile runs: what the core takes, and in «Свой звонок» ([accountAutoVk]) that way's own limit.
      * Below it nothing caps a count: the zones of [StreamsPlan] colour the slider and warn.
      */
     fun maximum(accountAutoVk: Boolean): Int =

@@ -33,7 +33,6 @@ import com.csqtt.client.ui.tunnel.RiskDialog
 import com.csqtt.client.ui.tunnel.TurnSubnetsSheet
 import com.csqtt.client.ui.tunnel.VkAccountsSheet
 import com.csqtt.client.ui.tunnel.VkTokenSheet
-import com.csqtt.client.ui.tunnel.VkPoolSheet
 import com.csqtt.client.ui.tunnel.VkSignInDialog
 import java.util.UUID
 
@@ -62,9 +61,6 @@ internal object Routes {
     const val VK_TOKEN = "vk-token"
     const val VK_SIGN_IN = "vk-sign-in"
 
-    /** The sign-in's second argument: once it is through, the profile is put on «Через API» (a link's note asks for it). */
-    const val THEN_API = "api"
-    const val VK_POOL = "vk-pool"
     const val TURN_SUBNETS = "turn-subnets"
     const val RISK = "risk"
     const val INFO = "info"
@@ -118,11 +114,10 @@ internal object Routes {
     fun vkToken(profile: Int) = Dest(VK_TOKEN, Layer.Sheet, profile.toString())
 
     /** The sign-in is a window of its own: VK's page needs the height and the keyboard. */
-    fun vkSignIn(profile: Int, thenApi: Boolean = false) = Dest(VK_SIGN_IN, Layer.Dialog, if (thenApi) "$profile|$THEN_API" else profile.toString())
+    fun vkSignIn(profile: Int) = Dest(VK_SIGN_IN, Layer.Dialog, profile.toString())
 
-    /** A sign-in's argument taken apart: the profile it is for (null for one that names none) and whether «Через API» follows it. */
-    fun vkSignInArg(arg: String): Pair<Int?, Boolean> = arg.split('|').let { it[0].toIntOrNull() to (it.getOrNull(1) == THEN_API) }
-    fun vkPool(profile: Int) = Dest(VK_POOL, Layer.Sheet, profile.toString())
+    /** A sign-in's argument: the profile it is for (null for one that names none). */
+    fun vkSignInArg(arg: String): Int? = arg.substringBefore('|').toIntOrNull()
     fun turnSubnets(profile: Int) = Dest(TURN_SUBNETS, Layer.Sheet, profile.toString())
 
     /** The warning before a mode or a transport is taken: [kind] of RiskKind, and the [value] asked for (U4). */
@@ -183,7 +178,6 @@ internal object Routes {
         VK_ACCOUNTS to { dest, close -> VkAccountsSheet(dest.arg, close) },
         VK_TOKEN to { dest, close -> VkTokenSheet(dest.arg, close) },
         VK_SIGN_IN to { dest, close -> VkSignInDialog(dest.arg, close) },
-        VK_POOL to { dest, close -> VkPoolSheet(dest.arg, close) },
         TURN_SUBNETS to { dest, close -> TurnSubnetsSheet(dest.arg, close) },
         RISK to { dest, close -> RiskDialog(dest.arg, close) },
         INFO to { dest, close -> InfoDialog(dest.arg, close) },

@@ -7,9 +7,9 @@ import org.junit.Test
 
 /**
  * Card p3-list-pick (the operator, 2026-11-29: «Count hashes as the switch does»): the calls a profile connects through
- * are read once — by a start and a switch (resolveConnectionSource, then TunnelService's choice of how the calls are
- * made), by the check before them and by the form's marks. Card p3-vk-access: the reading goes by the ways of «Доступ к
- * VK». Each case names what the service does with such a profile.
+ * are read once — by a start and a switch (resolveConnectionSource), by the check before them and by the form's marks.
+ * Card p3-vk-account-entry: VK lets only a signed-in account into its calls, so both ways of «Звонки VK» need the
+ * phone's account, and «По хешам» a hash a start uses besides; «Свой звонок» needs no hash.
  */
 class SourceCallsTest {
     private val owner = "o".repeat(20)
@@ -17,17 +17,14 @@ class SourceCallsTest {
     private val sent = "s".repeat(20)
     private val own = "h".repeat(20)
     private val none = emptyMap<String, VkHashValidationStatus>()
-    private val byHashes = listOf(VkAccess.Hashes)
-    private val byAccount = listOf(VkAccess.Api, VkAccess.Around)
 
     private fun link(
         hashes: List<String> = emptyList(),
-        token: Boolean = false,
         received: List<String> = emptyList(),
         removed: Set<String> = emptySet(),
         own: String = "",
         results: Map<String, VkHashValidationStatus> = none,
-    ) = SourceCalls.ofLink(hashes, token, received, removed, own, results)
+    ) = SourceCalls.ofLink(hashes, received, removed, own, results)
 
     @Test
     fun `a link's set is the server's once one came, else the link's own`() {
@@ -41,88 +38,30 @@ class SourceCallsTest {
     }
 
     @Test
-    fun `by hashes a link connects with its list as it stands, and with nothing else`() {
+    fun `no way runs without the phone's account, whatever the hashes`() {
+        for (calls in listOf(link(hashes = listOf(owner)), link(own = own), SourceCalls.ofOwn(own, none), link(), SourceCalls.ofOwn("", none))) {
+            for (way in VkAccess.entries) assertFalse("$way", calls.ready(way, storedToken = false))
+        }
+    }
+
+    @Test
+    fun `by hashes a profile needs a hash a start uses, as the list stands`() {
         val emptied = link(hashes = listOf(owner), removed = setOf(owner))
-        for (way in byHashes) {
-            // the service hands the list to the core as it is
-            assertTrue("$way", link(hashes = listOf(owner)).ready(way, storedToken = false))
-            assertFalse("$way: every owner hash taken out", emptied.ready(way, storedToken = false))
-            assertFalse("$way: a stored account is not what a way by hashes connects with", emptied.ready(way, storedToken = true))
-            // the participant's own hash is part of the list
-            assertTrue("$way", link(hashes = listOf(owner), removed = setOf(owner), own = own).ready(way, storedToken = false))
-            // the set the server sent, with the link's own all taken out
-            assertTrue("$way", link(hashes = listOf(owner), removed = setOf(owner), received = listOf(sent)).ready(way, storedToken = false))
-            assertFalse("$way", link(hashes = listOf(owner), removed = setOf(sent), received = listOf(sent)).ready(way, storedToken = true))
-        }
+        assertTrue(link(hashes = listOf(owner)).ready(VkAccess.Hashes, storedToken = true))
+        assertFalse("every owner hash taken out", emptied.ready(VkAccess.Hashes, storedToken = true))
+        // the participant's own hash is part of the list, and so is the set the server sent
+        assertTrue(link(hashes = listOf(owner), removed = setOf(owner), own = own).ready(VkAccess.Hashes, storedToken = true))
+        assertTrue(link(hashes = listOf(owner), removed = setOf(owner), received = listOf(sent)).ready(VkAccess.Hashes, storedToken = true))
+        assertFalse(link(hashes = listOf(owner), removed = setOf(sent), received = listOf(sent)).ready(VkAccess.Hashes, storedToken = true))
+        assertTrue(SourceCalls.ofOwn(own, none).ready(VkAccess.Hashes, storedToken = true))
+        assertFalse(SourceCalls.ofOwn("", none).ready(VkAccess.Hashes, storedToken = true))
     }
 
     @Test
-    fun `by an account a link connects with the participant's own account, and the owner's hashes count for nothing`() {
-        // item 19 (the operator, 2026-11-29): «If a user chooses auto VK - he will need to login and instead of using
-        // hashes, he will use that»
-        val sets = listOf(
-            link(hashes = listOf(owner)),
-            link(hashes = listOf(owner), removed = setOf(owner)),
-            link(hashes = listOf(owner), received = listOf(sent)),
-            link(hashes = listOf(owner), received = listOf(sent), removed = setOf(sent), own = own),
-        )
-        for (way in byAccount) for ((index, calls) in sets.withIndex()) {
-            assertTrue("$way, set $index: the account makes the calls", calls.ready(way, storedToken = true))
-            assertFalse("$way, set $index: no account, and the hashes are not used", calls.ready(way, storedToken = false))
-            assertFalse("a link's profile has no pool", calls.pool)
+    fun `the own call needs no hash at all`() {
+        for (calls in listOf(link(), link(hashes = listOf(owner), removed = setOf(owner)), SourceCalls.ofOwn("", none), link(hashes = listOf(owner)))) {
+            assertTrue(calls.ready(VkAccess.Around, storedToken = true))
         }
-    }
-
-    @Test
-    fun `an old link's token makes the calls only until the server has sent hashes`() {
-        val old = link(token = true)
-        assertTrue(old.tokenFromLink)
-        // the calls are made with the link's token, through the API, whatever the profile holds (VkAccess.ofRun)
-        for (way in VkAccess.entries) assertTrue("$way", old.ready(way, storedToken = false))
-        assertTrue("with the token no hash is handed over", link(hashes = listOf(owner), token = true, own = own).hashes.isEmpty())
-        // the server's set replaces the token: from then on the profile runs what it holds
-        val replaced = link(token = true, received = listOf(sent))
-        assertFalse(replaced.tokenFromLink)
-        assertEquals(listOf(sent), replaced.hashes)
-        assertTrue(replaced.ready(VkAccess.Hashes, storedToken = false))
-        assertFalse(replaced.ready(VkAccess.Api, storedToken = false))
-        assertFalse(link(token = true, received = listOf(sent), removed = setOf(sent)).ready(VkAccess.Hashes, storedToken = true))
-    }
-
-    @Test
-    fun `a link with no set of its owner's and the user's own server go by the way alike`() {
-        for (calls in listOf(link(own = own), SourceCalls.ofOwn(own, none))) {
-            assertFalse(calls.tokenFromLink)
-            for (way in byHashes) assertTrue("$way connects with the hashes", calls.ready(way, storedToken = false))
-            // an account's way makes its calls with the stored account: the hashes beside it are not what it connects with
-            for (way in byAccount) {
-                assertFalse("$way", calls.ready(way, storedToken = false))
-                assertTrue("$way", calls.ready(way, storedToken = true))
-            }
-        }
-        for (calls in listOf(link(), SourceCalls.ofOwn("", none))) {
-            for (way in byHashes) {
-                assertFalse("$way", calls.ready(way, storedToken = false))
-                assertFalse("$way: a stored account is not used by hashes", calls.ready(way, storedToken = true))
-            }
-            for (way in byAccount) assertTrue("$way", calls.ready(way, storedToken = true))
-        }
-    }
-
-    @Test
-    fun `an own server's pool that holds calls connects through the API with no account`() {
-        // the review's F1 of p3-list-pick (the operator, 2026-12-01: «Pool counts»): the run fills the pool with no
-        // token, keeps its live calls and connects (TunnelService.resolveAutoHashes); only an empty pool ends it
-        val pool = SourceCalls.ofOwn("", none, pool = true)
-        assertTrue(pool.ready(VkAccess.Api, storedToken = false))
-        assertTrue(pool.ready(VkAccess.Api, storedToken = true))
-        // «В обход API» has one call, the account's own: a pool is nothing to it; nor to a way by hashes
-        assertFalse(pool.ready(VkAccess.Around, storedToken = false))
-        for (way in byHashes) assertFalse("$way", pool.ready(way, storedToken = false))
-        // no pool, or an empty one: an account's way needs its account, as ever
-        assertFalse(SourceCalls.ofOwn("", none, pool = false).ready(VkAccess.Api, storedToken = false))
-        // the hashes do not depend on the pool
-        assertEquals(SourceCalls.ofOwn(own, none).hashes, SourceCalls.ofOwn(own, none, pool = true).hashes)
     }
 
     @Test
@@ -134,6 +73,6 @@ class SourceCallsTest {
         assertEquals(listOf(owner), SourceCalls.ofOwn("$own $owner", oneDead).hashes)
         assertEquals(listOf(own), SourceCalls.ofOwn(own, oneDead).hashes)
         assertEquals(listOf(owner), link(hashes = listOf(owner), own = own, results = oneDead).hashes)
-        assertTrue(link(hashes = listOf(own), results = oneDead).ready(VkAccess.Hashes, storedToken = false))
+        assertTrue(link(hashes = listOf(own), results = oneDead).ready(VkAccess.Hashes, storedToken = true))
     }
 }

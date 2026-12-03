@@ -47,13 +47,18 @@ class CsqttLinkTest {
     }
 
     @Test
-    fun parsesV2WithVkToken() {
+    fun aLinksOwnVkTokenIsIgnoredAndItsCallsRead() {
+        // VK closed guest entry: a link's token is no way into calls (plan VK-ACCOUNT-ENTRY §3.1); the link still reads
         val link = parseCsqttLink(
             enc("connect?v=2&host=vps.example&peer=46000&password=secret&token=vk1.aBc-_%2B9"),
         )
         requireNotNull(link)
-        assertEquals("vk1.aBc-_+9", link.vkAccessToken)
         assertEquals(emptyList<String>(), link.hashes)
+        assertNull(link.calls)
+        // «Звонки VK» of the server: «По хешам» is said, «Свой звонок» is not; anything else this app does not know reads as none
+        assertEquals("hashes", parseCsqttLink(enc("connect?v=2&host=vps.example&peer=46000&calls=hashes"))!!.calls)
+        assertNull(parseCsqttLink(enc("connect?v=2&host=vps.example&peer=46000&calls=server"))!!.calls)
+        assertEquals("hashes", parseCsqttLink(formatCsqttLink("vps.example", 46000, "secret", calls = "hashes"))!!.calls)
     }
 
     @Test
@@ -159,12 +164,12 @@ class CsqttLinkTest {
         assertNull(parseCsqttLink(enc("connect?v=2&host=1.2.3.4&peer=0&password=secret")))
         assertNull(parseCsqttLink(enc("connect?v=2&host=1.2.3.4&peer=46000&password=secret&hashes=")))
         assertNull(parseCsqttLink(enc("connect?v=2&host=1.2.3.4&peer=46000&password=secret&hashes=short")))
-        assertNull(parseCsqttLink(enc("connect?v=2&host=1.2.3.4&peer=46000&password=secret&token=bad%20token")))
+        // a key given twice is no link, whichever key
         assertNull(parseCsqttLink(enc("connect?v=2&host=1.2.3.4&peer=46000&password=secret&token=one&token=two")))
-        assertNull(
-            parseCsqttLink(
-                enc("connect?v=2&host=1.2.3.4&peer=46000&password=secret&hashes=abcdefghijklmnop&token=token"),
-            ),
+        // a link's own token is ignored since VK closed guest entry (plan VK-ACCOUNT-ENTRY §3.1), however it reads
+        assertEquals(
+            listOf("abcdefghijklmnop"),
+            parseCsqttLink(enc("connect?v=2&host=1.2.3.4&peer=46000&password=secret&hashes=abcdefghijklmnop&token=bad%20token"))?.hashes,
         )
         assertNull(
             parseCsqttLink(

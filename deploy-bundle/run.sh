@@ -2589,13 +2589,20 @@ cmd_readback() {
 	for rb_f in csqtt.db csqtt.db-wal csqtt.db-shm passwords.json passwords.json.imported; do
 		[ ! -f "$rb_state/$rb_f" ] || cp -p "$rb_state/$rb_f" "$rb_copy/"
 	done
-	rb_main=$("$rb_bin" --read-store "$rb_copy" 2>/dev/null | grep '^CSQTT_RB|main_password|' | head -n 1)
+	rb_store=$("$rb_bin" --read-store "$rb_copy" 2>/dev/null)
 	rm -rf "$rb_copy"
+	rb_main=$(printf '%s\n' "$rb_store" | grep '^CSQTT_RB|main_password|' | head -n 1)
 	if [ -n "$rb_main" ]; then
 		printf '%s\n' "$rb_main"
 		csqtt_marker_count=$((csqtt_marker_count + 1))
 	else
 		csqtt_emit RB error "the main password could not be read from the store"
+	fi
+	# «Звонки VK» of the server (own | hashes): a binary older than the setting prints none, and the app takes the default
+	rb_calls=$(printf '%s\n' "$rb_store" | grep '^CSQTT_RB|vk_calls|' | head -n 1)
+	if [ -n "$rb_calls" ]; then
+		printf '%s\n' "$rb_calls"
+		csqtt_marker_count=$((csqtt_marker_count + 1))
 	fi
 	csqtt_end
 }

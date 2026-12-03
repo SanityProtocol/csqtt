@@ -57,24 +57,19 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.csqtt.client.PanelApi
 import com.csqtt.client.R
 import com.csqtt.client.RunKeeps
 import com.csqtt.client.RunKey
 import com.csqtt.client.TunnelManager
-import com.csqtt.client.VkAuthPayload
 import com.csqtt.client.VkAuthPhase
 import com.csqtt.client.VkAuthSession
+import com.csqtt.client.VkSignedIn
 import com.csqtt.client.SettingsStore
 import com.csqtt.client.VkAccess
 import com.csqtt.client.VkAuthWebViewManager
 import com.csqtt.client.VkHashValidationCodec
 import com.csqtt.client.VkHashValidationStatus
-import com.csqtt.client.VkPoolHandOver
-import com.csqtt.client.VkPoolState
 import com.csqtt.client.VkTokenParse
-import com.csqtt.client.handOverNoticeLine
-import com.csqtt.client.handOverNoticeText
 import com.csqtt.client.noticeTime
 import com.csqtt.client.ui.components.Btn
 import com.csqtt.client.ui.components.BtnKind
@@ -99,26 +94,16 @@ import com.csqtt.client.ui.shell.LocalRun
 import com.csqtt.client.ui.shell.Routes
 import com.csqtt.client.ui.shell.SecretDrafts
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.map
 import com.csqtt.client.ui.profiles.restoreRemoved
 import kotlinx.coroutines.launch
 
 private fun tokenDraftKey(profile: Int) = "vk:$profile:token"
-
-/** The pool as read from the store: null inside means the profile's run uses none; no [PoolRead] yet, not read yet. */
-internal data class PoolRead(val pool: VkPoolState?)
 
 /** Whether a deletion waits for the tunnel to stop, as the tunnel stands now ([RunKeeps.deletionWaits]). */
 internal fun vkDeleteWaits(): Boolean = RunKeeps.deletionWaits(
     running = TunnelManager.running.value, starting = TunnelManager.starting.value,
     paused = TunnelManager.autoPausedForWifi.value, stopping = TunnelManager.stopping.value,
 )
-
-/** The square at the head of a row of the pool's calls. An account's row has none: its choice is the row's own tint. */
-@Composable
-private fun RowMark(content: @Composable () -> Unit) {
-    Box(Modifier.size(32.dp).background(Csq.colors.raised, RoundedCornerShape(10.dp)), contentAlignment = Alignment.Center) { content() }
-}
 
 /**
  * The field a token is pasted into, in «Аккаунты VK» and in «Токен VK» ([label] is each sheet's own): a permanent
@@ -180,6 +165,34 @@ private fun DoneRow(leave: () -> Unit) {
 }
 
 /**
+ * The question before the first VK sign-in or pasted token (card p3-vk-account-entry; the operator, 2026-12-03: «At first
+ * VK sign-in»; the canvas, «Вход в VK»): both ways of «Звонки VK» act as the user's account, so the risk is said once for
+ * the app, before the account is first given. [content] follows the answer: «Продолжить» keeps it ([SettingsStore.
+ * autoJsRiskAcknowledged], the app's one key), «Отмена» closes. Nothing is drawn until the store has answered.
+ */
+@Composable
+private fun AfterRiskQuestion(store: SettingsStore, close: () -> Unit, content: @Composable () -> Unit) {
+    val acknowledged by store.autoJsRiskAcknowledged.collectAsStateWithLifecycle(initialValue = null)
+    when (acknowledged) {
+        null -> Unit
+        true -> content()
+        false -> DialogFrame(
+            title = stringResource(R.string.risk_sign_in_title), onDismiss = close, dismissOnOutside = false,
+            actions = {
+                TextBtn(stringResource(R.string.action_cancel), close)
+                Btn(
+                    stringResource(R.string.action_continue),
+                    { TunnelManager.scope.launch { store.saveAutoJsRiskAcknowledged(true) } },
+                    kind = BtnKind.Primary, modifier = Modifier.widthIn(min = 140.dp),
+                )
+            },
+        ) {
+            Text(stringResource(R.string.risk_sign_in), style = Type.fact, color = Csq.colors.text)
+        }
+    }
+}
+
+/**
  * «Токен VK» (the canvas, F-VkToken; card p3-vk-phone-account, the operator, 2026-12-01: «If I click on token - only
  * display token»): what «Токен» beside «Войти в VK» opens — the token's field alone. The phone holds no account
  * there, so there is no list; the sign-in is the button behind the sheet. A token taken closes it: the form then shows
@@ -198,12 +211,12 @@ internal fun VkTokenSheet(profileArg: String, close: () -> Unit) {
         SecretDrafts.clear(tokenDraftKey(profile))
         close()
     }
-    Sheet(
-        onDismiss = leave, title = stringResource(R.string.vk_token_title), subtitle = stringResource(R.string.vk_accounts_sub),
-        messages = LocalOwners.current.messages,
-    ) {
-        TokenField(profile, store, stringResource(R.string.vk_token_field_alone), taken = leave)
-        DoneRow(leave)
+    val messages = LocalOwners.current.messages
+    AfterRiskQuestion(store, leave) {
+        Sheet(onDismiss = leave, title = stringResource(R.string.vk_token_title), subtitle = stringResource(R.string.vk_accounts_sub), messages = messages) {
+            TokenField(profile, store, stringResource(R.string.vk_token_field_alone), taken = leave)
+            DoneRow(leave)
+        }
     }
 }
 
@@ -359,35 +372,37 @@ internal fun VkAccountsSheet(profileArg: String, close: () -> Unit) {
 }
 
 /**
- * What a sign-in that is through stores: the account's token, for the phone — its account is the selected one of every
- * connection — and, asked for where no way of [store]'s profile had calls to connect with ([thenApi]: a link's note),
- * «Через API» for that profile, so that the account just signed in to makes the calls. Never «В обход API»: that way is asked about before it is taken.
+ * What a sign-in that is through stores (plan VK-ACCOUNT-ENTRY §3.2): the account's cookies and the web token minted
+ * with them, for the phone — its account is the selected one of every connection. The profile's way is not touched.
  */
-internal suspend fun storeSignIn(store: SettingsStore, payload: VkAuthPayload, thenApi: Boolean) {
-    store.saveVkAccessToken(payload.token, payload.userId, payload.expiresIn)
-    if (thenApi) store.saveVkAccess(VkAccess.Api)
+internal suspend fun storeSignIn(store: SettingsStore, signedIn: VkSignedIn) {
+    store.saveVkCookieAccount(signedIn.cookies, signedIn.minted)
 }
 
 /**
  * The sign-in to VK (the canvas, F-VkSignIn), in a window of its own: VK's page needs the height and the keyboard. It
  * is a route of the shell, so it is still there after the screen was made again (U4); the page then starts over, with
- * VK's own session kept in its cookies. The token it ends on is stored for the phone — and, opened from a link's note
- * that says no way has calls to connect with (the argument's second part, Routes.THEN_API), the profile it was opened
- * for is then put on «Через API»: the account just signed in to makes its calls.
+ * VK's own session kept in its cookies. What it ends on — the account's cookies and the web token minted with them — is
+ * stored for the phone. The first sign-in of the app is asked about before it ([AfterRiskQuestion]).
  */
 @Composable
 internal fun VkSignInDialog(profileArg: String, close: () -> Unit) {
-    val (profile, thenApi) = Routes.vkSignInArg(profileArg)
+    val profile = Routes.vkSignInArg(profileArg)
     if (profile == null) {
         LaunchedEffect(Unit) { close() }
         return
     }
+    val store = rememberProfileStore(profile)
+    AfterRiskQuestion(store, close) { VkSignInPage(store, close) }
+}
+
+@Composable
+private fun VkSignInPage(store: SettingsStore, close: () -> Unit) {
     val colors = Csq.colors
     val context = LocalContext.current
     val app = context.applicationContext
     val messages = LocalOwners.current.messages
     val lifecycleOwner = LocalLifecycleOwner.current
-    val store = rememberProfileStore(profile)
     var ready by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var phase by remember { mutableStateOf(VkAuthPhase.LOGIN) }
@@ -396,14 +411,12 @@ internal fun VkSignInDialog(profileArg: String, close: () -> Unit) {
     val session = remember {
         VkAuthSession(
             onUiReady = { ready = true },
-            onToken = { payload: VkAuthPayload ->
+            onToken = { signedIn: VkSignedIn ->
                 close()
-                // on the app's scope: the token VK gave is stored whatever becomes of the window
+                // on the app's scope: the account is stored whatever becomes of the window. Under a running tunnel it is
+                // for the next connection: the run keeps the account it started with, and the bar says what waits
                 TunnelManager.scope.launch(Dispatchers.Main) {
-                    // only a permanent token reaches here (M-82 / D30: an expiring one is refused at sign-in). Under a
-                    // running tunnel it is stored for the next connection: the run keeps the account it started with,
-                    // and the bar says what waits
-                    storeSignIn(store, payload, thenApi)
+                    storeSignIn(store, signedIn)
                     messages.show(app.getString(R.string.vk_token_saved))
                 }
             },
@@ -481,140 +494,6 @@ internal fun VkSignInDialog(profileArg: String, close: () -> Unit) {
                     }
                 }
             }
-        }
-    }
-}
-
-/**
- * The mark before the line of the pool's hand-over ([ok]: how the last one went, null while there was none): the plain
- * check once the server took the hashes, the alert when it did not, and «i» while nothing was sent — a check beside
- * «ещё ничего не передано» would say it was. The circled check that stood here is gone from the app (the operator,
- * 2026-12-02: «Don't use this icon anywhere … This one is a Sberbank icon», «Просто галочка без круга», «А: серый «i»»).
- */
-internal fun handOverMark(ok: Boolean?): ImageVector = when (ok) {
-    true -> Icons.check
-    false -> Icons.alert
-    null -> Icons.info
-}
-
-/**
- * «Пул звонков VK» (the canvas, F-VkPool; D6): the calls the owner's account keeps for its server's participants, what
- * the server's panel last took, and the two things to do with them. The pool fills itself at every connect: this sheet
- * shows it, and does the same on demand.
- */
-@Composable
-internal fun VkPoolSheet(profileArg: String, close: () -> Unit) {
-    val profile = profileArg.toIntOrNull()
-    if (profile == null) {
-        LaunchedEffect(Unit) { close() }
-        return
-    }
-    val colors = Csq.colors
-    val messages = LocalOwners.current.messages
-    val context = LocalContext.current.applicationContext
-    val store = rememberProfileStore(profile)
-    // read here and handed to the sheet's content, which is made at once (see VkAccountsSheet). The pool comes wrapped,
-    // so that «пулом не пользуется» is not said of a pool not yet read
-    val read by remember(store) { store.vkPoolState.map { PoolRead(it) } }.collectAsStateWithLifecycle(initialValue = null)
-    val storedToken by store.vkAccessToken.collectAsStateWithLifecycle(initialValue = "")
-    val storedAccounts by store.vkAccounts.collectAsStateWithLifecycle(initialValue = emptyList())
-    val accountsHeld = storedAccounts.isNotEmpty()
-    val resultsJson by store.vkHashCheckResults.collectAsStateWithLifecycle(initialValue = "{}")
-    val results = remember(resultsJson) { VkHashValidationCodec.decode(resultsJson) }
-    // above the screens: calls being made are shown as being made after the screen was made again too
-    val working by VkPoolHandOver.working.collectAsStateWithLifecycle()
-    val loaded = read
-    val state = loaded?.pool
-    val token = storedToken
-
-    fun refresh(oneMore: Boolean) {
-        val pool = state?.pool.orEmpty()
-        when {
-            // no account to make a call with: the phone holds none, or holds some and none is selected
-            token.isBlank() -> messages.show(context.getString(if (accountsHeld) R.string.vk_pool_choose_account else R.string.vk_pool_no_token))
-            oneMore && pool.size >= PanelApi.MAX_DEFAULT_HASHES ->
-                messages.show(context.getString(R.string.vk_pool_full, PanelApi.MAX_DEFAULT_HASHES))
-            else -> {
-                val dead = pool.filterTo(HashSet()) { results[it] == VkHashValidationStatus.Invalid }
-                // on the app's scope: calls being made are kept, and handed over, whatever becomes of the sheet
-                TunnelManager.scope.launch(Dispatchers.Main) {
-                    val done = runCatching { VkPoolHandOver.refresh(context, store, profile, dead, oneMore) }.getOrNull()
-                    // what happened is said as it happened: a call that was asked for and not made is not answered
-                    // with «переданы серверу»
-                    val said = when {
-                        done == null -> null
-                        // a token VK calls dead or a blocked page — the account is kept, marked and unselected by
-                        // now — an account VK asks to confirm: what VK said and what to do, as a stop says it
-                        done.refusal != null -> done.refusal.cause
-                        oneMore && done.made == 0 -> context.getString(R.string.vk_pool_none_made)
-                        done.handOver != null -> handOverNoticeText(done.handOver.second)
-                        else -> context.getString(R.string.vk_pool_none_made)
-                    }
-                    said?.let(messages::show)
-                }
-            }
-        }
-    }
-
-    Sheet(onDismiss = close, title = stringResource(R.string.vk_pool_title), messages = messages) {
-        val pool = state
-        when {
-            loaded == null -> Unit
-            pool == null -> Text(stringResource(R.string.vk_pool_unused), style = Type.fact, color = colors.muted)
-            else -> {
-                if (pool.pool.isEmpty()) {
-                    Text(stringResource(R.string.vk_pool_empty), style = Type.fact, color = colors.muted)
-                } else {
-                    Card(flush = true) {
-                        pool.pool.forEachIndexed { index, hash ->
-                            val dead = results[hash] == VkHashValidationStatus.Invalid
-                            Cell(
-                                // a call is named by the end of its hash: enough to tell two apart, not enough to join it
-                                title = stringResource(R.string.vk_pool_call, index + 1, hash.takeLast(4)),
-                                sub = stringResource(if (hash in pool.sent) R.string.vk_pool_sent else R.string.vk_pool_not_sent),
-                                divided = index > 0,
-                                leading = { RowMark { Icon(Icons.phone, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.muted) } },
-                                trailing = {
-                                    Chip(
-                                        stringResource(if (dead) R.string.vk_pool_dead else R.string.vk_pool_live),
-                                        kind = if (dead) ChipKind.Warn else ChipKind.Ok, small = true,
-                                    )
-                                },
-                            )
-                        }
-                    }
-                }
-                val handOver = pool.handOver
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        handOverMark(handOver?.ok), contentDescription = null, modifier = Modifier.size(18.dp),
-                        tint = when (handOver?.ok) {
-                            true -> colors.ok
-                            false -> colors.danger
-                            null -> colors.faint
-                        },
-                    )
-                    Text(
-                        handOver?.let { remember(it) { handOverNoticeLine(it) } } ?: stringResource(R.string.vk_pool_never_sent),
-                        style = Type.fact, color = colors.text, modifier = Modifier.weight(1f),
-                    )
-                }
-                Text(stringResource(R.string.vk_pool_note), style = Type.sub, color = colors.muted)
-                // of one height, whichever label takes two lines on a narrow screen
-                Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Btn(
-                        stringResource(R.string.vk_pool_create), { refresh(oneMore = true) },
-                        modifier = Modifier.weight(1f).fillMaxHeight(), kind = BtnKind.Tonal, icon = Icons.plus, enabled = !working,
-                    )
-                    Btn(
-                        stringResource(if (working) R.string.vk_pool_working else R.string.vk_pool_refresh), { refresh(oneMore = false) },
-                        modifier = Modifier.weight(1f).fillMaxHeight(), icon = Icons.refresh, busy = working, enabled = !working,
-                    )
-                }
-            }
-        }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-            TextBtn(stringResource(R.string.action_close), close)
         }
     }
 }

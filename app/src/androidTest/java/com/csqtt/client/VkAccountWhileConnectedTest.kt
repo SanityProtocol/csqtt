@@ -67,14 +67,19 @@ class VkAccountWhileConnectedTest {
     private val other by lazy { SettingsStore(context, ProfileScope.Fixed(OTHER)) }
     private fun token(tail: Char) = "vk1.a." + tail.toString().repeat(40)
 
-    // an owner in «Через API» with two accounts signed in on the phone, on the second of them
+    // an owner on «Свой звонок» with two accounts signed in on the phone, on the second of them
+    private var answeredBefore = false
+
     @Before
     fun twoAccounts() = runBlocking {
+        // the question before the first sign-in is RiskDialogSurvivesTest's: answered here
+        answeredBefore = store.autoJsRiskAcknowledged.first()
+        store.saveAutoJsRiskAcknowledged(true)
         store.clearProfile(SLOT)
         store.clearProfile(OTHER)
         store.pickConnection(SLOT)
         store.saveCsqttLinkMode(false)
-        slot.saveVkAccess(VkAccess.Api)
+        slot.saveVkAccess(VkAccess.Around)
         slot.saveVkAccessToken(token('a'), FIRST)
         slot.saveVkAccessToken(token('b'), SECOND)
     }
@@ -90,6 +95,7 @@ class VkAccountWhileConnectedTest {
         store.pickConnection(0)
         store.deleteProfile(SLOT)
         store.deleteProfile(OTHER)
+        store.saveAutoJsRiskAcknowledged(answeredBefore)
     }
 
     private fun count(text: String): Int = compose.onAllNodes(hasText(text)).fetchSemanticsNodes().size
@@ -104,8 +110,11 @@ class VkAccountWhileConnectedTest {
     private fun stored(): String = runBlocking { slot.vkAccessToken.first() }
     private fun accounts(): List<String> = runBlocking { slot.vkAccounts.first() }.map { it.key }.filter { it == FIRST || it == SECOND }.sorted()
 
-    /** An account's row in the list, by its own line: «Сейчас: … id …» names an account too, and is no row. */
-    private fun row(id: String) = compose.onNodeWithText("id $id · постоянный токен", substring = true)
+    /**
+     * An account's row in the list, by its own line — the id alone since card p3-vk-account-entry (a sign-in's token
+     * lives 15 min: «постоянный токен» went): «Сейчас: … id …» names an account too, and is no row.
+     */
+    private fun row(id: String) = compose.onNodeWithText("id $id")
 
     /** The apply bars on screen: the one over the tabs, and with a sheet open the one on its foot too. */
     private fun bars(): Int = count(ShellTestKit.BAR)
@@ -122,7 +131,7 @@ class VkAccountWhileConnectedTest {
 
             // the tunnel on for this profile, on the account the profile holds: nothing waits, and nothing is said of
             // a change that was not made — on the tab or on the sheet
-            ShellTestKit.tunnelOn(SLOT, account = token('b'))
+            ShellTestKit.tunnelOn(SLOT, account = SECOND)
             compose.waitForIdle()
             compose.onNodeWithText("Аккаунт VK").performScrollTo().performClick()
             compose.waitUntil(5_000) { shown("Аккаунты VK") && shown("id $FIRST", substring = true) }
@@ -182,8 +191,8 @@ class VkAccountWhileConnectedTest {
             // here waits for that tunnel too — the line and the bar say so on this profile's sheet. And a deletion
             // waits: that tunnel may be on the one to delete
             ShellTestKit.tunnelOff()
-            runBlocking { other.saveVkAccess(VkAccess.Api) }
-            ShellTestKit.tunnelOn(OTHER, account = token('b'))
+            runBlocking { other.saveVkAccess(VkAccess.Around) }
+            ShellTestKit.tunnelOn(OTHER, account = SECOND)
             row(FIRST).performScrollTo().performClick()
             compose.waitUntil(5_000) { account() == FIRST }
             assertEquals("one account for every connection", token('a'), runBlocking { other.vkAccessToken.first() })
@@ -194,11 +203,11 @@ class VkAccountWhileConnectedTest {
             // a tunnel on the token pasted with no id: the row names no id for it — the list's own key for such a
             // token is never shown (the review's F1) — and the sheet says which row it is
             ShellTestKit.tunnelOff()
-            ShellTestKit.tunnelOn(OTHER, account = token('c'))
+            ShellTestKit.tunnelOn(OTHER, account = VkAccounts.tokenKey(token('c')))
             compose.waitUntil(5_000) { shown("Сейчас: Аккаунт 3") && shown("Сейчас: прежний аккаунт") }
             assertFalse(shown("Сейчас: id t", substring = true))
             ShellTestKit.tunnelOff()
-            ShellTestKit.tunnelOn(OTHER, account = token('b'))
+            ShellTestKit.tunnelOn(OTHER, account = SECOND)
             compose.waitUntil(5_000) { shown(NOW_SECOND) }
             compose.waitUntil(8_000) { !shown(STOP_TO_DELETE) }
             tapTheLastTrash()

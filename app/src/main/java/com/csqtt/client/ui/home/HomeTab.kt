@@ -140,7 +140,6 @@ internal fun HomeTab(
     // its server's hand-over — whichever profile «Туннель» is showing
     val connection = remember(context) { connectionStore(context) }
     val subscription by connection.subscriptionNotice.collectAsStateWithLifecycle(initialValue = null)
-    val handOver by connection.handOverNotice.collectAsStateWithLifecycle(initialValue = null)
     val start = rememberHomeStart(auth, onInvalidConfiguration)
     // from what this process last read of them (rememberHomeStart follows the cache): «Главная» is made again at every
     // return to its tab, and a stop's card names its account in its first frame (the review's F6)
@@ -166,7 +165,7 @@ internal fun HomeTab(
         visuals = connectionVisuals(state, cooldown, configurationValid = start.blocker == null),
         stage = startStage(state, progress, tunconf),
         notices = homeNotices(
-            state, notifications, wifi, start.linkMissing, subscription, handOver, vkAccounts, start.accountSelected, vkRefused, questions,
+            state, notifications, wifi, start.linkMissing, subscription, vkAccounts, start.accountSelected, vkRefused, questions,
             pausedFor, fix,
         ),
         actions = HomeActions(
@@ -337,16 +336,14 @@ private fun rememberHomeStart(auth: TunnelAuthSnapshot, onInvalidConfiguration: 
     val linkHashesRemoved by store.linkHashesRemoved.collectAsStateWithLifecycle(initialValue = emptySet())
     // the set the server sent is the one a link's run counts (SourceCalls): read with the two above
     val received by store.receivedHashes.collectAsStateWithLifecycle(initialValue = ConnectionStartCache.received)
-    // an own server's pool that holds calls connects «Через API» with no account: read with them
-    val pool by store.poolHoldsCalls.collectAsStateWithLifecycle(initialValue = ConnectionStartCache.pool)
 
     val link = remember(auth.csqttLink) { parseCsqttLink(auth.csqttLink) }
-    val hashSettingsLoaded = access != null && vkToken != null && received != null && pool != null
+    val hashSettingsLoaded = access != null && vkToken != null && received != null
     // What a start checks of the profile's settings: one function, which «Переподключить» asks too (startBlocker). Until
     // the hash settings are read the hashes are not ready
     val blocker = remember(
         auth.csqttLinkMode, auth.csqttLink, auth.connectionPassword, auth.connectionPasswordState, storedPeer, manualPorts,
-        peerPort, vkHashes, checkResults, access, vkToken, linkHashesRemoved, received, pool,
+        peerPort, vkHashes, checkResults, access, vkToken, linkHashesRemoved, received,
     ) {
         val way = access
         if (!hashSettingsLoaded || way == null) {
@@ -367,7 +364,6 @@ private fun rememberHomeStart(auth: TunnelAuthSnapshot, onInvalidConfiguration: 
                     tokenPresent = vkToken?.isNotBlank() == true,
                     removedOwner = linkHashesRemoved,
                     received = received.orEmpty(),
-                    pool = pool == true,
                 ),
             )
         }
@@ -426,7 +422,12 @@ private fun rememberHomeStart(auth: TunnelAuthSnapshot, onInvalidConfiguration: 
                 if (!loaded) return@tap
                 if (blocker != null) {
                     TunnelStart.logBlocked(blocker)
-                    if (blocker == ConnectionStartBlocker.StoredSecret) {
+                    if (blocker == ConnectionStartBlocker.Account) {
+                        // VK lets only a signed-in account into its calls: the start is not sent, and the cause card
+                        // says so with «Войти в VK» — or «Выбрать аккаунт» when the phone holds accounts and none is
+                        // selected (plan VK-ACCOUNT-ENTRY §3.4)
+                        scope.launch { TunnelManager.recordRunFailure(store.noAccountRefusal().cause, context) }
+                    } else if (blocker == ConnectionStartBlocker.StoredSecret) {
                         scope.launch {
                             if (store.resetUnreadableConnectionPassword()) messages.show(passwordReset)
                             invalid()

@@ -35,8 +35,6 @@ internal suspend fun buildTunnelStartIntent(
         action = QuickTunnelAction.START
         putExtra("peer", source.peer)
         putExtra("vk_hashes", source.hashes)
-        putExtra("vk_access_token", source.vkAccessToken)
-        putExtra("vk_token_from_link", source.tokenFromLink)
         putExtra("connection_password", source.password)
         putRunRead(read)
         putExtra("port", 0)
@@ -64,9 +62,6 @@ internal object ConnectionStartCache {
     @Volatile var received: List<String>? = null
         private set
 
-    @Volatile var pool: Boolean? = null
-        private set
-
     /** The phone's VK accounts: what «Главная» names under a stop for a refused one (the review's F6 of p3-vk-phone-account). */
     @Volatile var accounts: List<VkAccounts.Entry>? = null
         private set
@@ -82,7 +77,6 @@ internal object ConnectionStartCache {
         TunnelManager.scope.launch { store.vkAccess.collect { access = it } }
         TunnelManager.scope.launch { store.vkAccessToken.collect { token = it } }
         TunnelManager.scope.launch { store.receivedHashes.collect { received = it } }
-        TunnelManager.scope.launch { store.poolHoldsCalls.collect { pool = it } }
         TunnelManager.scope.launch { store.vkAccounts.collect { accounts = it } }
         TunnelManager.scope.launch { store.vkAccountRefused.collect { refused = it } }
     }
@@ -92,6 +86,8 @@ internal object ConnectionStartCache {
 internal data class TunnelStartSettings(
     val secondaryVkHash: String,
     val workersPerHash: Int,
+    /** «Потоки на хеш» of «По хешам» (plan VK-ACCOUNT-ENTRY §3.6). */
+    val streamsPerHash: Int = CsqttConstants.Tunnel.STREAMS_PER_HASH_DEFAULT,
     val sni: String,
     val protocol: String,
     val vkAuthMode: String,
@@ -109,6 +105,7 @@ internal data class TunnelStartSettings(
 internal suspend fun SettingsStore.tunnelStartSettings(): TunnelStartSettings = TunnelStartSettings(
     secondaryVkHash = secondaryVkHash.first(),
     workersPerHash = workersPerHash.first(),
+    streamsPerHash = streamsPerHash.first(),
     sni = sni.first(),
     protocol = protocol.first(),
     vkAuthMode = vkAuthMode.first(),
@@ -147,11 +144,12 @@ internal suspend fun SettingsStore.runRead(): RunRead = RunRead(
 /** The profile's reading and its VK account, now and after every write of the store: what a run's record is compared with. */
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 internal fun SettingsStore.runReadNow(): Flow<Pair<RunRead, String>> =
-    writes.conflate().mapLatest { runRead() to vkAccessToken.first() }.distinctUntilChanged()
+    writes.conflate().mapLatest { runRead() to vkSelectedAccount.first() }.distinctUntilChanged()
 
 internal fun Intent.putTunnelSettings(settings: TunnelStartSettings): Intent = apply {
     putExtra("secondary_vk_hash", settings.secondaryVkHash)
     putExtra("workers_per_hash", settings.workersPerHash)
+    putExtra("streams_per_hash", settings.streamsPerHash)
     putExtra("sni", settings.sni)
     putExtra("protocol", settings.protocol)
     putExtra("vk_auth_mode", settings.vkAuthMode)
@@ -170,9 +168,10 @@ internal fun Intent.putTunnelSettings(settings: TunnelStartSettings): Intent = a
 internal fun Intent.tunnelSettings(): TunnelStartSettings = TunnelStartSettings(
     secondaryVkHash = getStringExtra("secondary_vk_hash").orEmpty(),
     workersPerHash = getIntExtra("workers_per_hash", CsqttConstants.Tunnel.DEFAULT_WORKERS),
+    streamsPerHash = getIntExtra("streams_per_hash", CsqttConstants.Tunnel.STREAMS_PER_HASH_DEFAULT),
     sni = getStringExtra("sni").orEmpty(),
     protocol = getStringExtra("protocol") ?: "udp",
-    vkAuthMode = getStringExtra("vk_auth_mode") ?: CsqttConstants.VkAuth.MODE_CALLS,
+    vkAuthMode = getStringExtra("vk_auth_mode") ?: CsqttConstants.VkAuth.MODE_ACCOUNT,
     captchaMode = getStringExtra("captcha_mode") ?: "auto",
     captchaSolveMethod = getStringExtra("captcha_solve_method") ?: "auto",
     fingerprint = getStringExtra("fingerprint") ?: CsqttConstants.Tunnel.DEFAULT_FINGERPRINT,

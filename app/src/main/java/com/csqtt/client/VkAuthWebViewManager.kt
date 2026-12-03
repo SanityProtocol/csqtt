@@ -2,29 +2,69 @@ package com.csqtt.client
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.core.net.toUri
 import kotlinx.coroutines.launch
-import org.json.JSONObject
-import java.io.ByteArrayInputStream
-import java.net.URLDecoder
 import java.util.concurrent.atomic.AtomicInteger
 
-internal data class VkAuthPayload(
-    val token: String,
-    val userId: String,
-    val expiresIn: Long,
-)
+/**
+ * A sign-in that is through (card p3-vk-account-entry, plan VK-ACCOUNT-ENTRY §3.2): the account's `login.vk.ru` cookie
+ * header and the web token minted with it at once, which proved the cookies and named the account. No OAuth grant is
+ * scraped any more: both ways of «Звонки VK» enter calls with VK's web token, minted from the cookies whenever needed.
+ */
+internal class VkSignedIn(val cookies: String, val minted: VkWebToken.Mint.Minted) {
+    override fun toString(): String = "VkSignedIn(userId=${minted.userId})"
+}
 
 internal enum class VkAuthPhase { LOGIN, TOKEN }
+
+/**
+ * «Войти через приложение VK» on VK's login page (plan VK-ACCOUNT-ENTRY §3.2; the operator's Q17: «Try it, else a
+ * note»): the page asks Android for VK's own app by an `intent://` or a `vk://` link. Only VK's app is let through —
+ * an `intent://` from a web page can name any exported component and carry extras (Android's intent-redirection class,
+ * review 2's Round 6): its package must be VK's, it is made browsable, and its component and selector are cleared; a
+ * `vk://` / `vkontakte://` link goes to VK's app alone. Any other link is dropped, as every non-web link was (M-80).
+ */
+internal object VkAppLink {
+    const val PACKAGE = "com.vkontakte.android"
+
+    /** Whether a link of [scheme] naming [packageName] (an `intent://`'s package; null for the others) may be passed on. */
+    fun allowed(scheme: String?, packageName: String?): Boolean = when (scheme?.lowercase()) {
+        "intent" -> packageName == PACKAGE
+        "vk", "vkontakte" -> true
+        else -> false
+    }
+
+    /** The intent [url] becomes, or null when it is not VK's app's. */
+    fun intentFor(url: String): Intent? {
+        val scheme = url.substringBefore(':', "").lowercase()
+        return when (scheme) {
+            "intent" -> runCatching { Intent.parseUri(url, Intent.URI_INTENT_SCHEME) }.getOrNull()
+                ?.takeIf { allowed(scheme, it.`package`) }
+                ?.apply {
+                    addCategory(Intent.CATEGORY_BROWSABLE)
+                    component = null
+                    selector = null
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            "vk", "vkontakte" -> Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
+                setPackage(PACKAGE)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            else -> null
+        }
+    }
+}
 
 /** The VK login WebView's navigation rules (M-80), pure so they are tested without a WebView. */
 internal object VkLoginNavigation {
@@ -112,7 +152,7 @@ internal object VkAuthWebViewManager {
 @SuppressLint("SetJavaScriptEnabled")
 internal class VkAuthSession(
     private val onUiReady: () -> Unit,
-    private val onToken: (VkAuthPayload) -> Unit,
+    private val onToken: (VkSignedIn) -> Unit,
     private val onError: (String) -> Unit,
     private val onPhaseChange: (VkAuthPhase) -> Unit = {},
 ) {
@@ -120,25 +160,19 @@ internal class VkAuthSession(
 
     private var webView: WebView? = null
     private var finished = false
-    private var silentRetried = false
-    private var nonPermanentRetried = false
-    private var lastUrl: String? = null
+    private var mintRetried = false
     private var startedAt = 0L
     private var pausedAt = 0L
     private var uiReadyReported = false
     private var phase = VkAuthPhase.LOGIN
     private var paused = false
-    private var pendingAuthorizationRetry = false
-    private var handledToken: String? = null
+    private var pendingMint = false
 
     fun attach(view: WebView) {
         webView = view
         startedAt = System.currentTimeMillis()
         view.webViewClient = object : WebViewClient() {
             override fun onPageFinished(v: WebView, url: String) {
-                if (url.contains("access_token=")) {
-                    handleUrl(url)
-                }
                 if (!uiReadyReported) {
                     uiReadyReported = true
                     onUiReady()
@@ -153,10 +187,11 @@ internal class VkAuthSession(
             }
 
             override fun shouldOverrideUrlLoading(v: WebView, request: WebResourceRequest): Boolean {
-                if (!VkLoginNavigation.isWebScheme(request.url.scheme)) return true
-                val url = request.url.toString()
-                if (url.contains("access_token=")) {
-                    handleUrl(url)
+                if (!VkLoginNavigation.isWebScheme(request.url.scheme)) {
+                    // VK's own app only, sanitized (VkAppLink); every other non-web link is dropped
+                    VkAppLink.intentFor(request.url.toString())?.let { intent ->
+                        runCatching { v.context.startActivity(intent) }
+                    }
                     return true
                 }
                 val path = request.url.path ?: ""
@@ -166,21 +201,6 @@ internal class VkAuthSession(
                 }
                 return false
             }
-            override fun shouldInterceptRequest(v: WebView, request: WebResourceRequest): WebResourceResponse? {
-                val uri = request.url
-                if (uri.lastPathSegment == "blank.html") {
-                    return WebResourceResponse(
-                        "text/html",
-                        "utf-8",
-                        200,
-                        "OK",
-                        mapOf("Cache-Control" to "no-store"),
-                        ByteArrayInputStream(TOKEN_WAITING_HTML.toByteArray(Charsets.UTF_8)),
-                    )
-                }
-                return null
-            }
-
             override fun onReceivedError(v: WebView, request: WebResourceRequest, error: WebResourceError) {
                 if (!request.isForMainFrame) return
                 if (finished) return
@@ -233,9 +253,9 @@ internal class VkAuthSession(
         }
         paused = false
         webView?.onResume()
-        if (pendingAuthorizationRetry) {
-            pendingAuthorizationRetry = false
-            repeatAuthorization()
+        if (pendingMint) {
+            pendingMint = false
+            webView?.let(::switchToTokenPhase)
         }
         scheduleMonitor()
     }
@@ -247,46 +267,40 @@ internal class VkAuthSession(
         }
     }
 
+    /**
+     * Signed in: the page's `login.vk.ru` cookies mint VK's web token at once (VkWebToken), which proves them and names the
+     * account. A mint that got no answer is tried once more; VK saying the cookies sign no one in ends the sign-in.
+     */
     private fun switchToTokenPhase(view: WebView) {
+        if (paused) {
+            pendingMint = true
+            return
+        }
         phase = VkAuthPhase.TOKEN
         onPhaseChange(phase)
-        lastUrl = null
         view.stopLoading()
         view.loadDataWithBaseURL(null, TOKEN_WAITING_HTML, "text/html", "UTF-8", null)
-
-        val context = view.context.applicationContext
-        val cookieManager = CookieManager.getInstance()
-        val cookies = StringBuilder()
-        val domains = listOf(
-            "https://vk.com/", "https://vk.ru/", "https://id.vk.ru/", "https://id.vk.com/",
-            "https://login.vk.com/", "https://login.vk.ru/", "https://m.vk.com/", "https://m.vk.ru/"
-        )
-        domains.forEach { domain ->
-            val domainCookies = runCatching { cookieManager.getCookie(domain) }.getOrNull()
-            if (!domainCookies.isNullOrBlank()) {
-                if (cookies.isNotEmpty()) cookies.append("; ")
-                cookies.append(domainCookies)
-            }
-        }
-        
-        val cookieString = cookies.toString()
-        val userAgent = view.settings.userAgentString ?: "Mozilla/5.0 (Linux; Android 13; Mobile)"
-
+        val cookies = runCatching { CookieManager.getInstance().getCookie(VkWebToken.COOKIE_ORIGIN) }.getOrNull().orEmpty()
         kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
             if (finished) return@launch
-            
-            val result = VkTokenScraper.scrape(cookieString, userAgent)
-            
+            val mint = VkWebToken.mint(cookies)
             mainHandler.post {
                 if (finished) return@post
-                
-                result.fold(
-                    // the scraped token had no permanence check: an expiring one was taken as is (M-82)
-                    onSuccess = { payload -> acceptOrRetry(payload) },
-                    onFailure = {
-                        repeatAuthorization()
+                when (mint) {
+                    is VkWebToken.Mint.Minted -> {
+                        finished = true
+                        mainHandler.removeCallbacksAndMessages(null)
+                        runCatching { CookieManager.getInstance().flush() }
+                        onToken(VkSignedIn(cookies, mint))
                     }
-                )
+                    is VkWebToken.Mint.Refused -> finishWithError(SIGN_IN_REFUSED)
+                    is VkWebToken.Mint.Failed -> if (!mintRetried) {
+                        mintRetried = true
+                        mainHandler.postDelayed({ if (!finished) webView?.let(::switchToTokenPhase) }, CsqttConstants.VkAutoHash.AUTH_SILENT_RETRY_DELAY_MS)
+                    } else {
+                        finishWithError("Не удалось получить токен VK: ${mint.reason}")
+                    }
+                }
             }
         }
     }
@@ -335,99 +349,11 @@ internal class VkAuthSession(
                         }
                     }
                 }
-                VkAuthPhase.TOKEN -> {
-                    val url = view.url.orEmpty()
-                    if (url != lastUrl && url.isNotBlank()) {
-                        lastUrl = url
-                        handleUrl(url)
-                    }
-                }
+                VkAuthPhase.TOKEN -> Unit
             }
 
             scheduleMonitor()
         }
-    }
-
-    private fun handleUrl(url: String) {
-        if (finished) return
-        val uri = runCatching { url.toUri() }.getOrNull()
-        val raw = uri?.fragment ?: url.substringAfter("#", "").ifEmpty { url.substringAfter("?", "") }
-        val fragment = raw.substringAfter("#").substringAfter("?")
-        when {
-            fragment.contains("access_token=") || url.contains("access_token=") -> {
-                val target = if (fragment.contains("access_token=")) fragment else url.substringAfter("access_token=")
-                handleAccessToken(if (target.startsWith("access_token=")) target else "access_token=$target")
-            }
-            fragment.startsWith("payload=") -> {
-                val host = uri?.host.orEmpty()
-                if (host == "oauth.vk.com" || host == "oauth.vk.ru" || host == "vkhost.github.io") {
-                    handleSilentPayload(fragment)
-                }
-            }
-            fragment.contains("error=") -> handleOAuthError(fragment)
-        }
-    }
-
-    private fun handleAccessToken(fragment: String) {
-        val clean = fragment.substringAfter('#').substringAfter('?')
-        val params = parseFragmentParams(clean)
-        val token = params["access_token"]
-        if (token.isNullOrBlank()) {
-            finishWithError("Не удалось извлечь access_token из URL")
-            return
-        }
-        // the same token URL reaches here from shouldOverrideUrlLoading, onPageFinished and the monitor: handle it once
-        if (token == handledToken) return
-        handledToken = token
-        val expiresIn = params["expires_in"]?.toLongOrNull() ?: 0L
-        acceptOrRetry(VkAuthPayload(token = token, userId = params["user_id"].orEmpty(), expiresIn = expiresIn))
-    }
-
-    /** M-82 / D30, one rule for both sign-in paths: permanent taken, expiring asked again once, then refused. */
-    private fun acceptOrRetry(payload: VkAuthPayload) {
-        when (VkTokenPolicy.decide(payload.expiresIn, nonPermanentRetried)) {
-            VkTokenDecision.Accept -> {
-                finished = true
-                mainHandler.removeCallbacksAndMessages(null)
-                runCatching { CookieManager.getInstance().flush() }
-                onToken(payload)
-            }
-            VkTokenDecision.Retry -> {
-                nonPermanentRetried = true
-                repeatAuthorization()
-            }
-            VkTokenDecision.RefuseExpiring -> finishWithError(VkTokenPolicy.EXPIRING_REFUSED)
-        }
-    }
-
-    private fun handleSilentPayload(fragment: String) {
-        if (silentRetried) return
-        val payload = runCatching {
-            JSONObject(URLDecoder.decode(fragment.removePrefix("payload="), "UTF-8"))
-        }.getOrNull() ?: return
-        if (payload.optString("type") != "silent_token") return
-        if (payload.optString("token").isBlank()) return
-
-        silentRetried = true
-        mainHandler.postDelayed({
-            if (!finished) repeatAuthorization()
-        }, CsqttConstants.VkAutoHash.AUTH_SILENT_RETRY_DELAY_MS)
-    }
-
-    private fun handleOAuthError(fragment: String) {
-        val params = parseFragmentParams(fragment)
-        val message = params["error_description"] ?: params["error"] ?: "Ошибка VK"
-        finishWithError(message)
-    }
-
-    private fun repeatAuthorization() {
-        if (paused) {
-            pendingAuthorizationRetry = true
-            return
-        }
-        val view = webView ?: return
-        lastUrl = null
-        view.loadUrl(CsqttConstants.VkAutoHash.VK_OAUTH_AUTH_URL)
     }
 
     private fun finishWithError(message: String) {
@@ -437,19 +363,9 @@ internal class VkAuthSession(
         onError(message)
     }
 
-    private fun parseFragmentParams(fragment: String): Map<String, String> {
-        val result = HashMap<String, String>()
-        fragment.split('&').forEach { part ->
-            val eq = part.indexOf('=')
-            if (eq <= 0) return@forEach
-            val key = part.substring(0, eq)
-            val value = runCatching { URLDecoder.decode(part.substring(eq + 1), "UTF-8") }.getOrDefault("")
-            result[key] = value
-        }
-        return result
-    }
-
     companion object {
+        const val SIGN_IN_REFUSED = "VK не принял вход: войдите ещё раз"
+
         private val TOKEN_WAITING_HTML = """
             <!DOCTYPE html>
             <html>

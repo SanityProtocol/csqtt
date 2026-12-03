@@ -10,8 +10,12 @@ data class CsqttLink(
     val port: Int,
     val password: String = "",
     val hashes: List<String> = emptyList(),
-    val vkAccessToken: String = "",
     val power: Int? = null,
+    /**
+     * «Звонки VK» of the server (plan VK-ACCOUNT-ENTRY §4a.1): `hashes` for «По хешам», null for «Свой звонок» — what a
+     * link with none means, an older server's too. Read only when a profile is MADE from the link (VkAccess.ofCalls).
+     */
+    val calls: String? = null,
 )
 
 /** Power/thread limit from an untrusted link or subscription. */
@@ -174,15 +178,15 @@ private fun parseCsqttV2(uri: java.net.URI): CsqttLink? {
     if (password.isNotEmpty() && !isValidTunnelPassword(password)) return null
     val hashes = parameters["hashes"]?.let(::parseLinkHashes) ?: emptyList()
     if (parameters.containsKey("hashes") && hashes.isEmpty()) return null
-    val vkAccessToken = parameters["token"]?.let(::parseLinkVkAccessToken).orEmpty()
-    if (parameters.containsKey("token") && vkAccessToken.isEmpty()) return null
-    if (hashes.isNotEmpty() && vkAccessToken.isNotEmpty()) return null
+    // a link's own VK token (S1) is ignored since VK closed guest entry: the profile runs on the phone's account like any
+    // link (plan VK-ACCOUNT-ENTRY §3.1)
     val power = normalizeCsqttPower(
         (parameters["power"] ?: parameters["workers"])
             ?.let(::decodeQueryComponent)
             ?.toIntOrNull(),
     )
-    return CsqttLink(host, port, password, hashes, vkAccessToken, power)
+    val calls = parameters["calls"]?.let(::decodeQueryComponent)?.takeIf { it == "hashes" }
+    return CsqttLink(host, port, password, hashes, power, calls)
 }
 
 private fun parseRawQuery(rawQuery: String): Map<String, String>? {
@@ -232,11 +236,6 @@ private fun parseLinkHashes(rawHashes: String): List<String> {
     }
     if (hashes.any { it.length < 16 || it.any(Char::isWhitespace) }) return emptyList()
     return hashes.distinct().takeIf { it.size == hashes.size }.orEmpty()
-}
-
-private fun parseLinkVkAccessToken(rawToken: String): String? {
-    val token = decodeQueryComponent(rawToken)?.trim().orEmpty()
-    return token.takeIf { it.isNotEmpty() && it.length <= 4096 && it.none(Char::isWhitespace) }
 }
 
 private fun decodeQueryComponent(value: String): String? {
@@ -308,6 +307,8 @@ fun formatCsqttLink(
     hashes: List<String> = emptyList(),
     token: String = "",
     power: Int? = null,
+    /** «Звонки VK» of the server: `hashes`, or null for «Свой звонок», which a link says by saying nothing. */
+    calls: String? = null,
 ): String {
     val queryParts = mutableListOf(
         "v=2",
@@ -321,6 +322,7 @@ fun formatCsqttLink(
         queryParts.add("token=${encodeLinkComponent(token)}")
     }
     normalizeCsqttPower(power)?.let { queryParts.add("power=$it") }
+    calls?.let { queryParts.add("calls=${encodeLinkComponent(it)}") }
     val plain = "connect?" + queryParts.joinToString("&")
     return "csqtt://" + encryptCsqttPayload(plain)
 }

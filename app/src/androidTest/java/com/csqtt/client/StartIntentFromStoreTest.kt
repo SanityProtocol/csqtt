@@ -73,7 +73,7 @@ class StartIntentFromStoreTest {
             store.saveCsqttParticipantLink(link)
             store.saveVkHashesOnly("P".repeat(20))
             store.saveLinkHashesRemoved(setOf(taken))
-            store.saveVkAccess(VkAccess.Api)
+            store.saveVkAccess(VkAccess.Around)
             store.saveSelectedTurnSubnet(subnet.id, ipLimit = "3")
             store.saveSrtpMode(CsqttConstants.SrtpMode.DTLS)
             store.saveWbvCaptchaSolveMethod("manual")
@@ -90,7 +90,7 @@ class StartIntentFromStoreTest {
             assertEquals(link, read.source.link)
             assertEquals(listOf("P".repeat(20)), read.source.ownHashes)
             assertEquals(setOf(taken), read.source.removedOwner)
-            assertEquals(CsqttConstants.VkAutoHash.MODE_AUTO_API, read.hashMode)
+            assertEquals(CsqttConstants.VkAutoHash.MODE_AUTO_JS, read.hashMode)
             assertEquals(subnet.id, read.turnSubnet)
             assertEquals("3", read.turnLimit)
             assertEquals(CsqttConstants.SrtpMode.DTLS, read.settings.srtpMode)
@@ -121,8 +121,9 @@ class StartIntentFromStoreTest {
             val intent = buildTunnelStartIntent(context, store, generationId = 79L, sessionSalt = "salt")!!
             val read = intent.runRead()!!
             assertEquals(store.runRead(), read)
-            assertEquals(CsqttConstants.VkAuth.MODE_CALLS, read.settings.vkAuthMode)
-            assertEquals(CsqttConstants.VkAuth.MODE_CALLS, intent.getStringExtra("vk_auth_mode"))
+            // «По хешам» enters as the phone's account since card p3-vk-account-entry: the creds' key is «account»
+            assertEquals(CsqttConstants.VkAuth.MODE_ACCOUNT, read.settings.vkAuthMode)
+            assertEquals(CsqttConstants.VkAuth.MODE_ACCOUNT, intent.getStringExtra("vk_auth_mode"))
             assertEquals(CsqttConstants.VkAutoHash.MODE_MANUAL, read.hashMode)
             assertEquals(false, read.source.linkMode)
             assertEquals("203.0.113.24", read.source.address)

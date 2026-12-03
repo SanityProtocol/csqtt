@@ -62,15 +62,23 @@ internal fun MutablePreferences.putSecretValue(
     remove(legacyKey)
 }
 
-/** D6 (a1): the server panel an owner's pool is handed to, and the profile that keeps the pool (B5e3b; the store's step 15). */
-internal data class PoolPanel(
+/**
+ * The server panel of an owner's profile, and that profile (the store's step 15): «Панель управления» opens it. The pool
+ * of calls this app once handed to it went with «Через API» (card p3-vk-account-entry, plan VK-ACCOUNT-ENTRY §3.7): a
+ * server's hashes are its owner's to set in its own panel.
+ */
+internal data class ServerPanel(
     val profile: Int,
     val host: String,
     val webPort: Int,
     val secretPath: String,
     val webPassword: String,
 ) {
-    override fun toString(): String = "PoolPanel(profile=$profile, host=$host, webPort=$webPort)"
+    /** The panel's own page, as a browser opens it. */
+    val url: String
+        get() = "https://${if (':' in host && !host.startsWith("[")) "[$host]" else host}:$webPort/$secretPath/"
+
+    override fun toString(): String = "ServerPanel(profile=$profile, host=$host, webPort=$webPort)"
 }
 
 /** A VPS record as «Сервер» lists it (P3 B4a): where the phone signs in by SSH and as whom — never a secret. */
@@ -141,6 +149,10 @@ internal class ServerRecord(
     val webPassword: String,
     val secretPath: String,
     val certSha256: String?,
+    /** The server's «Звонки VK» from its read-back: `hashes`, `own`, or null when the server is older than the setting. */
+    val vkCalls: String? = null,
+    /** The run writes the server's way into a profile it did not make («Создать новый», «Восстановить»). */
+    val takesWay: Boolean = false,
 ) {
     override fun toString(): String = "ServerRecord($host, UDP $udpPort, panel $webPort)"
 }
@@ -151,12 +163,6 @@ internal data class RecordWritten(val profile: Int, val name: String, val made: 
 internal data class PanelAccess(val url: String, val login: String, val password: String) {
     override fun toString(): String = "PanelAccess(url=…)"
 }
-
-/**
- * The owner's pool of calls as «Пул звонков VK» shows it (D6; P3 B3): the calls' hashes, the ones its server's panel
- * last took, and how the last hand-over went.
- */
-internal data class VkPoolState(val pool: List<String>, val sent: List<String>, val handOver: HandOverResult?)
 
 /**
  * The open profile as the shell reads it, in one read of the store. [addedAt] and [inUse] say which profile holds the
@@ -404,6 +410,8 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         private val VK_HASHES = profileString("vk_hashes")
         private val SECONDARY_VK_HASH = profileString("secondary_vk_hash")
         private val WORKERS_PER_HASH = profileInt("workers_per_hash")
+        // «Потоки на хеш» of «По хешам» (plan VK-ACCOUNT-ENTRY §3.6), 1–10; the stored total above stays «Свой звонок»'s
+        private val STREAMS_PER_HASH = profileInt("streams_per_hash")
         private val PROTOCOL = profileString("protocol")
         private val LISTEN_PORT = profileInt("listen_port")
         private val MANUAL_PORTS_ENABLED = profileBoolean("manual_ports_enabled", VPS)
@@ -449,6 +457,9 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         private val VK_ACCOUNTS = stringPreferencesKey("vk_accounts_v1")
         private val VK_ACCOUNT_SELECTED = stringPreferencesKey("vk_account_selected")
         private val VK_ACCOUNT_REFUSED = stringPreferencesKey("vk_account_refused")
+        // the install's id every VK calls session is opened on (plan VK-ACCOUNT-ENTRY §3.3): one random UUID, made once,
+        // never ANDROID_ID; M8 showed two phones on one id do not disturb each other, so it goes wherever the store goes
+        private val VK_DEVICE_ID = stringPreferencesKey("vk_device_id")
         private val DEPLOY_LOGIN = profileString("deploy_login", VPS)
         private val DEPLOY_PASSWORD = profileString("deploy_password", VPS)
         private val DEPLOY_PASSWORD_ENCRYPTED = profileString("deploy_password_encrypted", VPS)
@@ -515,10 +526,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         private val SERVER_WEB_PASSWORD_ENCRYPTED = profileString("server_web_password_encrypted")
         private val SERVER_SECRET_PATH_ENABLED = profileBoolean("server_secret_path_enabled")
         private val SERVER_SECRET_PATH_UUID = profileString("server_secret_path_uuid")
-        private val SERVER_VK_POOL = profileString("server_vk_pool")
-        private val SERVER_VK_POOL_SENT = profileString("server_vk_pool_sent")
         private val SERVER_PANEL_CERT = profileString("server_panel_cert")
-        private val SERVER_VK_POOL_HANDOVER = profileString("server_vk_pool_handover")
 
 
         private val VK_AUTH_MODE = profileString("vk_auth_mode")
@@ -880,8 +888,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 DEPLOY_WEB_LOGIN to SERVER_WEB_LOGIN, DEPLOY_WEB_PASSWORD to SERVER_WEB_PASSWORD,
                 DEPLOY_WEB_PASSWORD_ENCRYPTED to SERVER_WEB_PASSWORD_ENCRYPTED,
                 DEPLOY_SECRET_PATH_ENABLED to SERVER_SECRET_PATH_ENABLED, DEPLOY_SECRET_PATH_UUID to SERVER_SECRET_PATH_UUID,
-                DEPLOY_VK_POOL to SERVER_VK_POOL, DEPLOY_VK_POOL_SENT to SERVER_VK_POOL_SENT,
-                DEPLOY_PANEL_CERT to SERVER_PANEL_CERT, DEPLOY_VK_POOL_HANDOVER to SERVER_VK_POOL_HANDOVER,
+                DEPLOY_PANEL_CERT to SERVER_PANEL_CERT,
             )
         }
 
@@ -905,6 +912,8 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                     for (profile in holders) prefs[getProfileKey(now as Preferences.Key<Any>, profile)] = value
                     prefs.remove(key)
                 }
+                // the pool of calls a record held went with «Через API» (card p3-vk-account-entry): it leaves the record
+                for (gone in listOf(DEPLOY_VK_POOL, DEPLOY_VK_POOL_SENT, DEPLOY_VK_POOL_HANDOVER)) prefs.remove(getProfileKey(gone, vps))
             }
         }
 
@@ -968,27 +977,12 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         }
 
         /**
-         * A profile's two mode keys as the pair of one way of «Доступ к VK»; one that holds neither is left so (it reads
-         * as «По хешам»). [asItRan], for keys written before the store's step 12: a link with an owner's set — the
-         * link's hashes or the ones its server sent — or with an owner's token ran its hashes whatever hash mode it
-         * held, and keeps that ([VkAccess.settled]). Keys written since are the user's own choice of a way — and the
-         * creds of «Капча», a way until the store's step 14, are «По хешам»'s from wherever they come: that step, a
-         * backup, a settings file.
+         * The store's steps 12 and 14, a backup and a settings file once settled a profile's two mode keys as the pair of
+         * one of three ways. Card p3-vk-account-entry left two ways and no migration of any kind (the operator,
+         * 2026-12-03): nothing is rewritten — every pair reads as the way [VkAccess.of] makes of it, the way it runs.
          */
-        internal fun settleVkAccess(prefs: MutablePreferences, profile: Int, asItRan: Boolean) {
-            val hashKey = getProfileKey(VK_HASH_MODE, profile)
-            val authKey = getProfileKey(VK_AUTH_MODE, profile)
-            if (prefs[hashKey] == null && prefs[authKey] == null) return
-            val ownerLink = asItRan && prefs[getProfileKey(CSQTT_LINK_MODE, profile)] == true && (
-                !prefs[getProfileKey(RECEIVED_HASHES, profile)].isNullOrBlank() ||
-                    parseCsqttLink(prefs[getProfileKey(CSQTT_LINK, profile)].orEmpty())
-                        ?.let { it.hashes.isNotEmpty() || it.vkAccessToken.isNotEmpty() } == true
-                )
-            val access = VkAccess.settled(prefs[hashKey], prefs[authKey], ownerLink)
-            // a key the profile never held is written only where the way is not that key's default
-            if (prefs[hashKey] != null || access.hashMode != CsqttConstants.VkAutoHash.MODE_MANUAL) prefs[hashKey] = access.hashMode
-            if (prefs[authKey] != null || access.authMode != CsqttConstants.VkAuth.MODE_CALLS) prefs[authKey] = access.authMode
-        }
+        @Suppress("UNUSED_PARAMETER")
+        internal fun settleVkAccess(prefs: MutablePreferences, profile: Int, asItRan: Boolean) = Unit
 
         /**
          * One subscription kept twice becomes one (P3 B3; the operator, 2026-11-27). Twins are the keys fetched at one
@@ -1086,6 +1080,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 prefs[authKey] = when (mode) {
                     CsqttConstants.VkAuth.MODE_CAPTCHA -> CsqttConstants.VkAuth.MODE_CAPTCHA
                     CsqttConstants.VkAuth.MODE_AUTO_JS -> CsqttConstants.VkAuth.MODE_AUTO_JS
+                    CsqttConstants.VkAuth.MODE_ACCOUNT -> CsqttConstants.VkAuth.MODE_ACCOUNT
                     else -> CsqttConstants.VkAuth.MODE_CALLS
                 }
             }
@@ -1130,6 +1125,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 ACTIVE_PROFILE to StoredKind.INT, CONNECTION_PROFILE to StoredKind.INT, SHOW_SYSTEM_APPS to StoredKind.BOOLEAN,
                 INFO_ACTIONS_EXPANDED to StoredKind.BOOLEAN, INFO_PROJECT_EXPANDED to StoredKind.BOOLEAN,
                 SUBSCRIPTION_META to StoredKind.STRING, AUTO_JS_RISK_ACKNOWLEDGED to StoredKind.BOOLEAN,
+                VK_DEVICE_ID to StoredKind.STRING,
                 AUTO_PAUSE_ON_WIFI to StoredKind.BOOLEAN,
                 THEME_MODE to StoredKind.STRING, IS_DYNAMIC_COLOR to StoredKind.BOOLEAN, THEME_PALETTE to StoredKind.STRING,
                 UPDATE_CHECK_INTERVAL_HOURS to StoredKind.INT,
@@ -1407,8 +1403,8 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         }
 
         /**
-         * A subscription node into its slot (M-170): the owner's link as served, in link mode, so its hashes stay the owner's
-         * («от владельца», masked, never the profile's own) and a token link connects from the link. A slot that held the
+         * A subscription node into its slot (M-170): the owner's link as served, in link mode, so its hashes stay the server's
+         * («с сервера», masked, never the profile's own); a link's token is not read (card p3-vk-account-entry). A slot that held the
          * node in owner mode (2.5.3) loses the peer and password the link now carries; its stored hashes go only when the
          * link carries hashes (2.5.3's rule: a node without hashes left the participant's own hashes there).
          */
@@ -1422,9 +1418,12 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             // a node that takes a free slot is added now; one refreshed in its slot keeps what it has, which for a node
             // from before the dates were kept is none
             val taken = !profileInUse(prefs, profile)
+            val made = holdsNoConnection(prefs, profile)
             startCleanIfFree(prefs, profile)
             if (taken) stampAdded(prefs, profile, now)
             useParticipantLink(prefs, profile, write.link.trim())
+            // a node that takes a slot is a profile MADE from its link: the way its `calls` names; a refresh keeps the stored one
+            if (made) writeWayKeys(prefs, profile, VkAccess.ofCalls(parseCsqttLink(write.link.trim())?.calls))
 
             val power = write.power?.coerceIn(1, CsqttConstants.Tunnel.MAX_WORKERS)
             val storedWorkers = prefs[getProfileKey(WORKERS_PER_HASH, profile)]
@@ -1481,10 +1480,10 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
          * carries peer, port and password), and its stored hashes follow 2.5.3's refresh rule (the operator, 2026-11-20):
          * a link with hashes means the stored ones were the node's, so they go (a hash the owner revoked meanwhile must not
          * survive as the participant's own); a link without hashes means they are the participant's own, so they stay.
-         * The first link of a profile also settles its way to VK ([settleVkAccess]).
+         * The way to VK is not touched here: a profile MADE from a link takes the link's `calls` where it is made
+         * ([writeWayKeys]; card p3-vk-account-entry — item 20's first-link rule went with «Через API»).
          */
         private fun useParticipantLink(prefs: MutablePreferences, profile: Int, link: String) {
-            val heldNoLink = prefs[getProfileKey(CSQTT_LINK_MODE, profile)] != true || prefs[getProfileKey(CSQTT_LINK, profile)].isNullOrBlank()
             if (prefs[getProfileKey(CSQTT_LINK_MODE, profile)] != true) {
                 listOf(
                     PEER, SERVER_PEER_PORT, CONNECTION_PASSWORD_LOCAL, CONNECTION_PASSWORD,
@@ -1494,10 +1493,6 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             }
             writeLinkKeys(prefs, profile, link)
             prefs[getProfileKey(CSQTT_LINK_MODE, profile)] = true
-            // a way to VK picked while the profile held no link was not picked for this one: with an owner's hashes (or
-            // token) in it the link starts by them, as a link always did — an account's way gives place to «По хешам»
-            // (the review's F2 of p3-vk-access). A link's profile that takes a new link keeps its way
-            if (heldNoLink) settleVkAccess(prefs, profile, asItRan = true)
         }
 
         /**
@@ -1587,6 +1582,11 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             return changed
         }
 
+        /** «Потоки на хеш» of [profile]: 1–10, 3 until it is set. */
+        internal fun streamsPerHashOf(prefs: Preferences, profile: Int): Int =
+            (prefs[getProfileKey(STREAMS_PER_HASH, profile)] ?: CsqttConstants.Tunnel.STREAMS_PER_HASH_DEFAULT)
+                .coerceIn(1, CsqttConstants.Tunnel.STREAMS_PER_HASH_MAX)
+
         /** The phone's selected VK account: its key in the list; null when none is selected, or the list no longer holds it. */
         internal fun selectedVkAccount(prefs: Preferences): String? =
             prefs[VK_ACCOUNT_SELECTED]?.takeIf { it in VkAccounts.ids(prefs[VK_ACCOUNTS].orEmpty()) }
@@ -1643,25 +1643,34 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         }
 
         /**
-         * VK refused [token], calling it dead (card p3-vk-phone-account; the operator, 2026-12-01: «don't delete the
-         * account from the phone if rejected by VK. keep it, flag red»): the account that holds it stays in the list,
-         * marked with the time ([atMs]), and when it was the selected one, none is selected — the user picks another.
-         * A running tunnel makes its calls with the account it started with, so another may be selected by now —
-         * picked, pasted or signed in to under the tunnel: that one stays selected. The account a refusal unselects is
-         * the one the stop that follows is for: its key is kept (`vk_account_refused`), so that «Главная» names that
-         * account under the stop and no other (the operator, 2026-12-01: «Починить сейчас»). The key of the account
-         * marked, null when the list holds no such token (a link's own is never there).
+         * The way a profile MADE now takes (card p3-vk-account-entry; plan VK-ACCOUNT-ENTRY §3.1, §4a.4): written, never
+         * read from the keys' absence — «Свой звонок» for «Вручную», a deploy's own profile on a server of the default,
+         * a link or a node that names none; «По хешам» for a link, a node or a server that says `calls=hashes`.
          */
-        internal fun refuseVkTokenKeys(prefs: MutablePreferences, token: String, atMs: Long, decrypt: (String?) -> String?): String? {
+        internal fun writeWayKeys(prefs: MutablePreferences, profile: Int, access: VkAccess) {
+            prefs[getProfileKey(VK_HASH_MODE, profile)] = access.hashMode
+            prefs[getProfileKey(VK_AUTH_MODE, profile)] = access.authMode
+        }
+
+        /** A profile that holds no connection yet: a link or a node written into it now makes it (its way from the link's `calls`). */
+        internal fun holdsNoConnection(prefs: Preferences, profile: Int): Boolean =
+            listOf(PEER, CSQTT_LINK, SUBSCRIPTION_URL).all { prefs[getProfileKey(it, profile)].isNullOrBlank() }
+
+        /**
+         * VK refused the account [key], or its web session ended (card p3-vk-account-entry: the account is named by its
+         * key, a web token by none for long): it stays in the list, marked with the time ([atMs]), and when it was the
+         * selected one, none is selected — the user picks another. Its key is kept (`vk_account_refused`), so that
+         * «Главная» names that account under the stop and no other. The key marked, null when the list holds none such.
+         */
+        internal fun refuseVkAccountKeys(prefs: MutablePreferences, key: String, atMs: Long): String? {
             val list = prefs[VK_ACCOUNTS] ?: return null
-            val keys = VkAccounts.holding(list, token, decrypt)
-            if (keys.isEmpty()) return null
-            prefs[VK_ACCOUNTS] = VkAccounts.refused(list, keys, atMs)
-            prefs[VK_ACCOUNT_SELECTED]?.takeIf { it in keys }?.let { selected ->
-                prefs[VK_ACCOUNT_REFUSED] = selected
+            if (key !in VkAccounts.ids(list)) return null
+            prefs[VK_ACCOUNTS] = VkAccounts.refused(list, listOf(key), atMs)
+            if (prefs[VK_ACCOUNT_SELECTED] == key) {
+                prefs[VK_ACCOUNT_REFUSED] = key
                 prefs.remove(VK_ACCOUNT_SELECTED)
             }
-            return keys.first()
+            return key
         }
 
         private const val RECEIVED_HASHES_STAMP_EVERY_MS = 10 * 60_000L
@@ -1717,34 +1726,18 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         }
 
         /**
-         * D6 (a1): the panel an owner run of [profile] keeps a pool for: an owner profile that holds its server's panel
-         * address, web password and secret path, the fields «Панель управления» opens it with — its own (the store's
-         * step 15), so it has them with or without a VPS record. Null for every other run, which keeps per-connect
-         * calls ended at stop (B5e3b).
+         * The panel of [profile]'s server: an owner profile that holds its server's panel address, web password and
+         * secret path, the fields «Панель управления» opens it with — its own (the store's step 15), so it has them with
+         * or without a VPS record. Null for every other profile.
          */
-        internal fun poolPanelOf(prefs: Preferences, profile: Int, webPassword: (Int) -> String): PoolPanel? {
+        internal fun serverPanelOf(prefs: Preferences, profile: Int, webPassword: (Int) -> String): ServerPanel? {
             if (prefs[getProfileKey(CSQTT_LINK_MODE, profile)] == true) return null
             val host = prefs[getProfileKey(SERVER_PANEL_HOST, profile)].orEmpty().trim()
             val path = prefs[getProfileKey(SERVER_SECRET_PATH_UUID, profile)].orEmpty().trim().trim('/')
             if (host.isEmpty() || path.isEmpty()) return null
             val password = webPassword(profile).takeIf { it.isNotEmpty() } ?: return null
             val port = prefs[getProfileKey(SERVER_WEB_PORT, profile)] ?: CsqttConstants.Network.DEFAULT_SERVER_WEB_PORT
-            return PoolPanel(profile, host, port, path, password)
-        }
-
-        /** Whether [profile] holds a server whose pool and hand-over can be written: a deleted profile is not revived. */
-        private fun holdsServer(prefs: Preferences, profile: Int): Boolean =
-            profile in profileIndices && !prefs[getProfileKey(SERVER_PANEL_HOST, profile)].isNullOrBlank()
-
-        internal fun vkPoolOf(prefs: Preferences, profile: Int): List<String> =
-            prefs[getProfileKey(SERVER_VK_POOL, profile)].orEmpty().split(",").map(String::trim).filter(String::isNotEmpty)
-
-        /** The pool of [profile]'s server, written only while the profile still holds that server ([holdsServer]). */
-        internal fun writeVkPool(prefs: MutablePreferences, profile: Int, pool: List<String>): Boolean {
-            if (!holdsServer(prefs, profile)) return false
-            if (pool.isEmpty()) prefs.remove(getProfileKey(SERVER_VK_POOL, profile))
-            else prefs[getProfileKey(SERVER_VK_POOL, profile)] = pool.joinToString(",")
-            return true
+            return ServerPanel(profile, host, port, path, password)
         }
 
         internal fun encodePanelCert(cert: SubscriptionCertRecord): String = JSONObject()
@@ -1760,57 +1753,6 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 names = json.optString("names").split(",").filter(String::isNotBlank).toSet(),
             )
         }.getOrNull()
-
-        /** What the panel of [profile]'s server last accepted, and the leaf it was trusted with. */
-        internal fun handOverStateOf(prefs: Preferences, profile: Int): Pair<List<String>, SubscriptionCertRecord?> =
-            prefs[getProfileKey(SERVER_VK_POOL_SENT, profile)].orEmpty().split(",").filter(String::isNotBlank) to
-                decodePanelCert(prefs[getProfileKey(SERVER_PANEL_CERT, profile)])
-
-        /** A hand-over the panel accepted; a CA or first-use leaf becomes the one it is trusted with from now on. */
-        internal fun writeHandOver(prefs: MutablePreferences, profile: Int, sent: List<String>, cert: SubscriptionCertRecord?) {
-            if (!holdsServer(prefs, profile)) return
-            prefs[getProfileKey(SERVER_VK_POOL_SENT, profile)] = sent.joinToString(",")
-            if (cert != null) prefs[getProfileKey(SERVER_PANEL_CERT, profile)] = encodePanelCert(cert)
-        }
-
-        /** A deploy's end: a fresh install has no default hashes and may have a new self-signed leaf. */
-        internal fun clearHandOver(prefs: MutablePreferences, profile: Int) {
-            prefs.remove(getProfileKey(SERVER_VK_POOL_SENT, profile))
-            prefs.remove(getProfileKey(SERVER_PANEL_CERT, profile))
-            prefs.remove(getProfileKey(SERVER_VK_POOL_HANDOVER, profile))
-        }
-
-        /**
-         * B5h2: the hand-over's [result] for [profile]'s server, kept while the profile holds that server. True when it
-         * is a failure other than the one already stored: rule 10 announces only a new one.
-         */
-        internal fun writeHandOverResult(prefs: MutablePreferences, profile: Int, result: HandOverResult): Boolean {
-            if (!holdsServer(prefs, profile)) return false
-            val key = getProfileKey(SERVER_VK_POOL_HANDOVER, profile)
-            val previous = HandOverResult.decode(prefs[key])
-            prefs[key] = result.encode()
-            return !result.ok && (previous == null || previous.ok || failureKey(previous.text) != failureKey(result.text))
-        }
-
-        /**
-         * B5h2: [profile]'s own server's last hand-over; else a failed one of another owner profile — the one its notice
-         * may have brought the user here for (review F3).
-         */
-        internal fun handOverNoticeOf(prefs: Preferences, profile: Int): HandOverResult? =
-            handOverOfProfile(prefs, profile)
-                ?: profileIndices.firstNotNullOfOrNull { other ->
-                    // named, since it is not the open profile's (verify N1)
-                    handOverOfProfile(prefs, other)?.takeIf { !it.ok }
-                        ?.let { it.copy(text = "«${profileDisplayName(prefs, other)}»: ${it.text}") }
-                }
-
-        /** [profile]'s own server, in «Через API», with a hand-over on record: its last result. */
-        private fun handOverOfProfile(prefs: Preferences, profile: Int): HandOverResult? {
-            if (prefs[getProfileKey(CSQTT_LINK_MODE, profile)] == true) return null
-            val mode = prefs[getProfileKey(VK_HASH_MODE, profile)]
-            if (mode != "auto" && mode != CsqttConstants.VkAutoHash.MODE_AUTO_API) return null
-            return HandOverResult.decode(prefs[getProfileKey(SERVER_VK_POOL_HANDOVER, profile)])
-        }
 
         /**
          * B5h2 (U3): the last refresh's outcome of [url]; a success clears the failure. [refused] is the certificate
@@ -1931,9 +1873,13 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         ): Int? {
             val open = prefs[ACTIVE_PROFILE] ?: CsqttConstants.Profiles.MIN_INDEX
             val profile = target ?: (addProfileKeys(prefs, linkMode = true, now) ?: return null).also { prefs[ACTIVE_PROFILE] = open }
+            // a profile that held no connection is MADE from this link: it takes the way the link's `calls` names (plan
+            // VK-ACCOUNT-ENTRY §4a.4); a link written over another keeps the stored way
+            val made = holdsNoConnection(prefs, profile)
             // a profile that held nothing until now is added now
             if (!profileInUse(prefs, profile)) stampAdded(prefs, profile, now)
             useParticipantLink(prefs, profile, link)
+            if (made) writeWayKeys(prefs, profile, VkAccess.ofCalls(parseCsqttLink(link)?.calls))
             prefs.remove(getProfileKey(LINK_HASHES_REMOVED, profile))
             dropReceivedHashes(prefs, profile)   // a new link brings its own set
             listOf(SUBSCRIPTION_URL, SUBSCRIPTION_TITLE, SUBSCRIPTION_UUID, SUBSCRIPTION_NODE).forEach {
@@ -1958,6 +1904,8 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             val free = profileIndices.firstOrNull { it != active && it != connection && !profileInUse(prefs, it) } ?: return null
             clearProfileKeys(prefs, free, CONNECTION)
             prefs[getProfileKey(CSQTT_LINK_MODE, free)] = linkMode
+            // a new profile starts on «Свой звонок» (the operator, 2026-12-03): written, so the default is what it holds
+            writeWayKeys(prefs, free, VkAccess.Around)
             prefs[getProfileKey(PROFILE_ADDED, free)] = true
             stampAdded(prefs, free, now)
             lookProfileKeys(prefs, free)
@@ -2022,6 +1970,9 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 }
             }
             prefs[getProfileKey(VPS_REF, profile)] = vps
+            // «Звонки VK» of the server (plan VK-ACCOUNT-ENTRY §4a.5): a profile made for it, and one «Создать новый» or
+            // «Восстановить» writes, take the server's way; one older than the setting says none, «Свой звонок»
+            if (kept == null || record.takesWay) writeWayKeys(prefs, profile, VkAccess.ofCalls(record.vkCalls))
             // the address a profile dials is the user's once it has one (their own domain for the box, say): the server's
             // is taken by a profile that has none. Ports, passwords and the panel are the server's, always
             if (prefs[getProfileKey(PEER, profile)].isNullOrBlank()) prefs[getProfileKey(PEER, profile)] = record.host
@@ -2038,11 +1989,6 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             val path = record.secretPath.trim().trim('/')
             prefs[getProfileKey(SERVER_SECRET_PATH_ENABLED, profile)] = path.isNotEmpty()
             if (path.isEmpty()) prefs.remove(getProfileKey(SERVER_SECRET_PATH_UUID, profile)) else prefs[getProfileKey(SERVER_SECRET_PATH_UUID, profile)] = path
-            if (fresh) {
-                // a server installed again has none of the pool the profile last sent it
-                prefs.remove(getProfileKey(SERVER_VK_POOL_SENT, profile))
-                prefs.remove(getProfileKey(SERVER_VK_POOL_HANDOVER, profile))
-            }
             // the leaf the box holds is the one the panel is trusted with: read over SSH, not taken on first use. One
             // the profile recorded already (with what a hand-over learned of it) stays as it is
             val leaf = getProfileKey(SERVER_PANEL_CERT, profile)
@@ -2062,6 +2008,8 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             val open = prefs[ACTIVE_PROFILE] ?: CsqttConstants.Profiles.MIN_INDEX
             if (!profileModeSwitchable(prefs, open)) return addProfileKeys(prefs, linkMode = false)
             prefs[getProfileKey(CSQTT_LINK_MODE, open)] = false
+            // «Вручную» makes the profile here: it takes the default way, as a new slot does
+            if (holdsNoConnection(prefs, open)) writeWayKeys(prefs, open, VkAccess.Around)
             return open
         }
 
@@ -2332,7 +2280,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         prefs[getProfileKey(SECONDARY_VK_HASH, profile)] ?: ""
     }
     /**
-     * The most workers the selected profile may use: what the core takes, in «В обход API» that mode's own limit; a
+     * The most workers the selected profile may use: what the core takes, in «Свой звонок» that way's own limit; a
      * subscription can lower it. «Экстра потоки», which lifted 70 to 100, is gone (P3 B3): what is recommended is a
      * count per hash, which the slider marks and warns of, and caps nothing.
      */
@@ -2400,12 +2348,10 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
     }.onIo()
     val connectionPassword: Flow<String> = connectionPasswordState.map { it.value }
 
+    /** The creds mode of the selected profile's way ([VkAccess.of]): `auto_js` for «Свой звонок», `account` for «По хешам». */
     val vkAuthMode: Flow<String> = dataStore.data.map { prefs ->
         val profile = selectedProfile(prefs)
-        when (prefs[getProfileKey(VK_AUTH_MODE, profile)]) {
-            CsqttConstants.VkAuth.MODE_AUTO_JS -> CsqttConstants.VkAuth.MODE_AUTO_JS
-            else -> CsqttConstants.VkAuth.MODE_CALLS
-        }
+        VkAccess.of(prefs[getProfileKey(VK_HASH_MODE, profile)], prefs[getProfileKey(VK_AUTH_MODE, profile)]).authMode
     }
     val obfsMode: Flow<String> = dataStore.data.map { prefs ->
         val profile = selectedProfile(prefs)
@@ -2487,15 +2433,13 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         val profile = selectedProfile(prefs)
         val mode = prefs[getProfileKey(VK_HASH_MODE, profile)]
         when (mode) {
-            "auto", CsqttConstants.VkAutoHash.MODE_AUTO_API ->
-                CsqttConstants.VkAutoHash.MODE_AUTO_API
             CsqttConstants.VkAutoHash.MODE_AUTO_JS ->
                 CsqttConstants.VkAutoHash.MODE_AUTO_JS
             else -> CsqttConstants.VkAutoHash.MODE_MANUAL
         }
     }
 
-    /** «Доступ к VK»: the way the selected profile's two keys are ([VkAccess.of]). */
+    /** «Звонки VK»: the way the selected profile's two keys are ([VkAccess.of]). */
     internal val vkAccess: Flow<VkAccess> = dataStore.data.map { prefs ->
         val profile = selectedProfile(prefs)
         VkAccess.of(prefs[getProfileKey(VK_HASH_MODE, profile)], prefs[getProfileKey(VK_AUTH_MODE, profile)])
@@ -2522,7 +2466,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
     /** The selected account's key in [vkAccounts]; "" when none is selected. */
     internal val vkSelectedAccount: Flow<String> = dataStore.data.map { prefs -> selectedVkAccount(prefs).orEmpty() }
 
-    /** The key of the account a refusal of VK's last unselected ([refuseVkTokenKeys]), "" when none ever was: the one a stop for a refused account is for. */
+    /** The key of the account a refusal of VK's last unselected ([refuseVkAccountKeys]), "" when none ever was: the one a stop for a refused account is for. */
     internal val vkAccountRefused: Flow<String> = dataStore.data.map { prefs -> prefs[VK_ACCOUNT_REFUSED].orEmpty() }.distinctUntilChanged()
 
     val isWhitelist: Flow<Boolean> = dataStore.data.map { prefs ->
@@ -2973,9 +2917,9 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
      */
     internal suspend fun panelAccess(profile: Int): PanelAccess? = withContext(Dispatchers.IO) {
         val prefs = dataStore.data.first()
-        val panel = poolPanelOf(prefs, profile) { holder -> readSecret(prefs, SERVER_WEB_PASSWORD_ENCRYPTED, SERVER_WEB_PASSWORD, holder) }
+        val panel = serverPanelOf(prefs, profile) { holder -> readSecret(prefs, SERVER_WEB_PASSWORD_ENCRYPTED, SERVER_WEB_PASSWORD, holder) }
             ?: return@withContext null
-        PanelAccess(PanelApi.panelUrl(panel), prefs[getProfileKey(SERVER_WEB_LOGIN, profile)].orEmpty(), panel.webPassword)
+        PanelAccess(panel.url, prefs[getProfileKey(SERVER_WEB_LOGIN, profile)].orEmpty(), panel.webPassword)
     }
 
     /**
@@ -3164,55 +3108,6 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         prefs[getProfileKey(RECEIVED_HASHES, selectedProfile(prefs))].orEmpty().split(",").filter(String::isNotBlank)
     }
 
-    /** D6: the pool's panel of [profile] (the active one by default), when its owner run uses one (B5e3b). */
-    internal suspend fun activePoolPanel(profile: Int? = null): PoolPanel? = withContext(Dispatchers.IO) {
-        val prefs = dataStore.data.first()
-        poolPanelOf(prefs, profile ?: selectedProfile(prefs)) { holder ->
-            readSecret(prefs, SERVER_WEB_PASSWORD_ENCRYPTED, SERVER_WEB_PASSWORD, holder)
-        }
-    }
-
-    internal suspend fun vkPool(profile: Int): List<String> = vkPoolOf(dataStore.data.first(), profile)
-
-    /** The selected profile's pool, for its sheet; null when its run uses none (poolPanelOf). */
-    internal val vkPoolState: Flow<VkPoolState?> = dataStore.data.map { prefs ->
-        val panel = poolPanelOf(prefs, selectedProfile(prefs)) { holder ->
-            readSecret(prefs, SERVER_WEB_PASSWORD_ENCRYPTED, SERVER_WEB_PASSWORD, holder)
-        } ?: return@map null
-        VkPoolState(
-            pool = vkPoolOf(prefs, panel.profile), sent = handOverStateOf(prefs, panel.profile).first,
-            handOver = HandOverResult.decode(prefs[getProfileKey(SERVER_VK_POOL_HANDOVER, panel.profile)]),
-        )
-    }.onIo()
-
-    /** The selected profile's own server has a pool that holds calls: «Через API» connects through it (SourceCalls.pool). */
-    internal val poolHoldsCalls: Flow<Boolean> = vkPoolState.map { it?.pool?.isNotEmpty() == true }.distinctUntilChanged()
-
-    internal suspend fun saveVkPool(profile: Int, pool: List<String>) {
-        dataStore.edit { prefs -> writeVkPool(prefs, profile, pool) }
-    }
-
-    internal suspend fun handOverState(profile: Int) = handOverStateOf(dataStore.data.first(), profile)
-
-    internal suspend fun recordHandOver(profile: Int, sent: List<String>, cert: SubscriptionCertRecord?) {
-        dataStore.edit { prefs -> writeHandOver(prefs, profile, sent, cert) }
-    }
-
-    internal suspend fun clearHandOver(profile: Int) {
-        dataStore.edit { prefs -> clearHandOver(prefs, profile) }
-    }
-
-    /** B5h2: the hand-over's [result] for [profile]'s server; true for a new failure (rule 10 announces only that). */
-    internal suspend fun recordHandOverResult(profile: Int, result: HandOverResult): Boolean {
-        var newFailure = false
-        dataStore.edit { prefs -> newFailure = writeHandOverResult(prefs, profile, result) }
-        return newFailure
-    }
-
-    /** B5h2: the open profile's own server, in «Через API», with a hand-over on record: its last result. */
-    internal val handOverNotice: Flow<HandOverResult?> =
-        dataStore.data.map { prefs -> handOverNoticeOf(prefs, selectedProfile(prefs)) }.distinctUntilChanged()
-
     /** B5h2 (U3): the last refresh's outcome of [url]; true for a new failure. */
     internal suspend fun trustRefusedCertificate(url: String, sha256: String): Boolean {
         var trusted = false
@@ -3245,11 +3140,11 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         dataStore.data.map { prefs -> VkAccounts.entries(prefs[VK_ACCOUNTS].orEmpty()) }.distinctUntilChanged()
 
     /**
-     * The key in [vkAccounts] of the account whose token is [token]; "" when none holds it (a link's own token). For a
-     * screen that says which account a running tunnel is on (card p3-apply-bar).
+     * The account [key] as [vkAccounts] holds it; "" when the list no longer does. For a screen that says which account a
+     * running tunnel is on (card p3-apply-bar): the run names its account by key (card p3-vk-account-entry).
      */
-    internal suspend fun vkAccountIdOf(token: String): String = withContext(Dispatchers.IO) {
-        VkAccounts.holding(dataStore.data.first()[VK_ACCOUNTS].orEmpty(), token, secureStore::decrypt).firstOrNull().orEmpty()
+    internal suspend fun vkAccountIdOf(key: String): String = withContext(Dispatchers.IO) {
+        key.takeIf { it in VkAccounts.ids(dataStore.data.first()[VK_ACCOUNTS].orEmpty()) }.orEmpty()
     }
 
     /**
@@ -3383,6 +3278,9 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
     /** K4: the user has a server (userHasServer), so «Сервер» is in the tab bar. */
     val hasServer: Flow<Boolean> = dataStore.data.map { prefs -> userHasServer(prefs) }.distinctUntilChanged()
         .onEach { cachedHasServer = it }
+
+    /** «Потоки на хеш» of the selected profile (plan VK-ACCOUNT-ENTRY §3.6): 1–10, 3 until it is set. */
+    val streamsPerHash: Flow<Int> = dataStore.data.map { prefs -> streamsPerHashOf(prefs, selectedProfile(prefs)) }
 
     init {
         // the cached values are the screens' (the active profile): only an Active store starts them
@@ -3757,7 +3655,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
     }
 
     /**
-     * «Доступ к VK»: the one writer a screen has of a profile's two mode keys, always as the pair of one way. A
+     * «Звонки VK»: the one writer a screen has of a profile's two mode keys, always as the pair of one way. A
      * settings file, a backup, a profile's first link and the store's steps write them too, and settle them
      * ([settleVkAccess]).
      */
@@ -3890,13 +3788,105 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
     }
 
     /**
-     * VK called [token] dead: its account stays on the phone, marked, and is no longer the selected one
-     * ([refuseVkTokenKeys]). The key of the account marked, null when the phone holds no such token.
+     * VK refused the account [key], or its web session ended: it stays on the phone, marked, and is no longer the
+     * selected one ([refuseVkAccountKeys]). The key marked, null when the phone holds no such account.
      */
-    internal suspend fun refuseVkToken(token: String): String? {
+    internal suspend fun refuseVkAccount(key: String): String? {
         var marked: String? = null
-        dataStore.edit { prefs -> marked = refuseVkTokenKeys(prefs, token, System.currentTimeMillis(), secureStore::decrypt) }
+        dataStore.edit { prefs -> marked = refuseVkAccountKeys(prefs, key, System.currentTimeMillis()) }
         return marked
+    }
+
+    /**
+     * A sign-in (card p3-vk-account-entry, plan VK-ACCOUNT-ENTRY §3.2): the account's `login.vk.ru` [cookies] and the web
+     * token minted with them at once ([minted], which proved them and named the account). Its account is in the list from
+     * here, with its cookies, and is the phone's selected one, as a pasted token's is ([saveVkAccountKeys]). The key.
+     */
+    internal suspend fun saveVkCookieAccount(cookies: String, minted: VkWebToken.Mint.Minted): String {
+        var key = ""
+        dataStore.edit { prefs ->
+            val list = prefs[VK_ACCOUNTS].orEmpty()
+            val holds = VkAccounts.holding(list, minted.token, secureStore::decrypt)
+            key = VkAccounts.userId(minted.userId).ifEmpty { holds.firstOrNull() ?: VkAccounts.tokenKey(minted.token) }
+            val merged = VkWebToken.merge(cookies, minted.setCookies)
+            prefs[VK_ACCOUNTS] = VkAccounts.put(
+                VkAccounts.remove(list, holds), key, secureStore.encrypt(minted.token), minted.expiresAtMs, secureStore.encrypt(merged),
+            )
+            prefs[VK_ACCOUNT_SELECTED] = key
+        }
+        return key
+    }
+
+    /** What a start, and the core's `VK_TOKEN_NEEDED`, get of an account ([freshVkToken]). */
+    internal sealed class FreshToken {
+        /** A web token minted from the account's cookies now. */
+        data class Minted(val token: String) : FreshToken() {
+            override fun toString(): String = "Minted"
+        }
+
+        /** A pasted token: there is nothing fresher than it, used as it is. */
+        data class Held(val token: String) : FreshToken() {
+            override fun toString(): String = "Held"
+        }
+
+        /** No account to ask with ([VkRefusal.NoAccount], [VkRefusal.NotSelected]), or its web session ended (marked, [VkRefusal.TokenDead]). */
+        data class Refused(val refusal: VkRefusal) : FreshToken()
+
+        /** The mint got no answer that says anything of the session: a failure that may pass. */
+        data class Unavailable(val reason: String) : FreshToken()
+    }
+
+    /**
+     * A token of the account [key] (plan VK-ACCOUNT-ENTRY §2.1, §3.2): an account a sign-in made holds its cookies, and
+     * a web token is minted from them (VkWebToken) — the rotated cookies merged into the stored ones inside one store
+     * edit, so two mints at once (a run's and a check's) cannot lose each other's; a session VK says ended
+     * (`unauthorized`) marks the account refused. A pasted token is the token itself.
+     */
+    internal suspend fun freshVkToken(key: String): FreshToken = withContext(Dispatchers.IO) {
+        val list = dataStore.data.first()[VK_ACCOUNTS].orEmpty()
+        if (key.isBlank() || key !in VkAccounts.ids(list)) return@withContext FreshToken.Refused(noAccountRefusal())
+        val cookies = VkAccounts.cookies(list, key, secureStore::decrypt)
+        if (cookies.isEmpty()) {
+            val token = VkAccounts.token(list, key, secureStore::decrypt)
+            return@withContext if (token.isBlank()) FreshToken.Refused(VkRefusal.TokenDead) else FreshToken.Held(token)
+        }
+        when (val mint = VkWebToken.mint(cookies)) {
+            is VkWebToken.Mint.Minted -> {
+                dataStore.edit { prefs ->
+                    val now = prefs[VK_ACCOUNTS].orEmpty()
+                    val stored = VkAccounts.cookies(now, key, secureStore::decrypt).ifEmpty { return@edit }
+                    val merged = VkWebToken.merge(stored, mint.setCookies)
+                    prefs[VK_ACCOUNTS] = VkAccounts.minted(now, key, secureStore.encrypt(mint.token), mint.expiresAtMs, secureStore.encrypt(merged))
+                }
+                FreshToken.Minted(mint.token)
+            }
+            is VkWebToken.Mint.Refused -> {
+                refuseVkAccount(key)
+                FreshToken.Refused(VkRefusal.TokenDead)
+            }
+            is VkWebToken.Mint.Failed -> FreshToken.Unavailable(mint.reason)
+        }
+    }
+
+    /** The last token the phone holds of the account [key]: minted or pasted; "" when it is not there or cannot be read. */
+    internal suspend fun vkAccountToken(key: String): String = withContext(Dispatchers.IO) {
+        VkAccounts.token(dataStore.data.first()[VK_ACCOUNTS].orEmpty(), key, secureStore::decrypt)
+    }
+
+    /** The install's VK device id ([VK_DEVICE_ID]), made the first time it is asked. */
+    internal suspend fun vkDeviceId(): String {
+        dataStore.data.first()[VK_DEVICE_ID]?.takeIf { it.isNotBlank() }?.let { return it }
+        var id = ""
+        dataStore.edit { prefs ->
+            id = prefs[VK_DEVICE_ID]?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString().also { prefs[VK_DEVICE_ID] = it }
+        }
+        return id
+    }
+
+    suspend fun saveStreamsPerHash(streams: Int) {
+        dataStore.edit { prefs ->
+            prefs[getProfileKey(STREAMS_PER_HASH, selectedProfile(prefs))] = streams.coerceIn(1, CsqttConstants.Tunnel.STREAMS_PER_HASH_MAX)
+        }
     }
 
     suspend fun saveIsWhitelist(enabled: Boolean) {
@@ -4431,7 +4421,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                     }
                     if (deploy.has("csqtt_link")) writeLinkKeys(mutable, p, deploy.getString("csqtt_link"))
                     if (deploy.has("csqtt_link_mode")) mutable[getProfileKey(CSQTT_LINK_MODE, p)] = deploy.getBoolean("csqtt_link_mode")
-                    // the two modes are one way of «Доступ к VK»: a file written before the store's step 12 names
+                    // the two modes are one way of «Звонки VK»: a file written before the store's step 12 names
                     // them as such a store held them, and gets the step's rule
                     settleVkAccess(mutable, p, asItRan = root.optInt("store_schema", 0) < 12)
                 }

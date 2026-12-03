@@ -30,6 +30,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.After
+import org.junit.AfterClass
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -50,6 +51,14 @@ class TunnelFormTest {
         @JvmStatic
         @BeforeClass
         fun noSystemPromptsOverTheApp() = ShellTestKit.noSystemPromptsOverTheApp()
+
+        @JvmStatic
+        @BeforeClass
+        fun aVkAccountOnThePhone() = ShellTestKit.aVkAccountOnThePhone()
+
+        @JvmStatic
+        @AfterClass
+        fun noTestAccount() = ShellTestKit.noTestAccount()
 
         private const val SLOT = 16
         private const val OTHER = 17
@@ -137,78 +146,63 @@ class TunnelFormTest {
     }
 
     /**
-     * The «?» of «Потоки» speaks of what the count's pill counts (card p3-check-icon; the operator, 2026-12-02:
-     * «Вариант 1»): with hashes, of hashes, as it did; in «Через API», where the pill reads «на звонок» and the
-     * profile has no hashes, of the calls the account makes — in place of the paragraph on hashes.
+     * The «?» of the streams' row speaks of its own slider (card p3-vk-account-entry, plan VK-ACCOUNT-ENTRY §3.6): «Потоки
+     * на хеш» in «По хешам», what the streams on each hash cost after a network switch; «Потоки» in «Свой звонок», the
+     * common paragraphs.
      */
     @Test
-    fun theHelpOfStreamsSpeaksOfCallsInTheApiWayAndOfHashesWhereTheProfileHasThem() {
+    fun theHelpOfTheStreamsRowSpeaksOfItsOwnSlider() {
         runBlocking {
             slot.saveFormAddress("203.0.113.1", null, store.profileEpoch.first())
             slot.saveVkHashesOnly("H".repeat(20))
-            slot.saveWorkersPerHash(30)
+            slot.saveVkAccess(VkAccess.Hashes)
         }
-        val help = hasContentDescription("Подробнее: Потоки")
-        val ofHashes = "Потоки идут на хеши десятками"
-        val ofCalls = "Звонки создаёт ваш аккаунт VK: по одному на каждые 10 потоков"
-        // what is true of every way stands in both
-        val everyWay = listOf("Один поток даёт около 2 Мбит/с", "Сервер может разрешить меньше")
+        val perHashHelp = hasContentDescription("Подробнее: Потоки на хеш")
+        val perHash = "Сколько потоков ваш аккаунт VK открывает на каждом хеше"
         ActivityScenario.launch(MainActivity::class.java).use {
             openTunnel()
             compose.onNodeWithText("Дополнительно").performScrollTo().performClick()
-            compose.onNode(help).performScrollTo().performClick()
-            compose.waitUntil(5_000) { shown(ofHashes, substring = true) }
-            assertFalse(shown(ofCalls, substring = true))
-            for (common in everyWay) assertTrue(common, shown(common, substring = true))
+            compose.onNode(perHashHelp).performScrollTo().performClick()
+            compose.waitUntil(5_000) { shown(perHash, substring = true) }
             compose.onNodeWithText("Понятно").performClick()
             compose.waitUntil(5_000) { !shown("Понятно") }
 
-            runBlocking { slot.saveVkAccess(VkAccess.Api) }
-            compose.waitUntil(5_000) { shown("30 (10 на звонок)") }
-            compose.onNode(help).performScrollTo().performClick()
-            compose.waitUntil(5_000) { shown(ofCalls, substring = true) }
-            assertTrue(shown("от 70 потоков на звонок приходится до 20", substring = true))
-            assertFalse("no hashes in this way: nothing is said of them", shown(ofHashes, substring = true))
-            for (common in everyWay) assertTrue(common, shown(common, substring = true))
+            runBlocking { slot.saveVkAccess(VkAccess.Around) }
+            compose.waitUntil(5_000) { !shown("Потоки на хеш") }
+            compose.onNode(hasContentDescription("Подробнее: Потоки")).performScrollTo().performClick()
+            compose.waitUntil(5_000) { shown("Один поток даёт около 2 Мбит/с", substring = true) }
+            assertFalse(shown(perHash, substring = true))
         }
     }
 
     /**
-     * The operator, 2026-11-27: the count of streams is said per hash; the line has four zones, counted per hash
-     * (green to 20, blue to 50, orange to 70, red above), and a thumb let go in the orange or the red zone, from a zone
-     * below it, is asked about before the count is stored. It moves in tens, from ten (2026-12-01: «make the step by
-     * 10, not by 5»).
+     * «Свой звонок» (the operator, 2026-11-27; tens since 2026-12-01): the total in tens, 10–70, one call, its zones as
+     * they were — and a thumb let go in the orange zone, from a zone below it, is asked about before the count is stored.
      */
     @Test
-    fun aCountIsAskedAboutWhenItGoesUpIntoTheOrangeOrTheRedZone() {
+    fun aCountOfTheOwnCallIsAskedAboutWhenItGoesUpIntoTheOrangeZone() {
         runBlocking {
             slot.saveFormAddress("203.0.113.1", null, store.profileEpoch.first())
-            slot.saveVkHashesOnly("H".repeat(20))
+            slot.saveVkAccess(VkAccess.Around)
         }
         fun streams() = runBlocking { slot.workersPerHash.first() }
         val track = hasContentDescription("Потоки")
-        // a finger on the line at a stop: the track's own arithmetic, a stop every ten from 10 to 100
+        // a finger on the line at a stop: the track's own arithmetic, a stop every ten from 10 to 70
         fun tap(stop: Int) = compose.onNode(track).performScrollTo().performTouchInput {
             val inset = 10.dp.toPx()
-            click(Offset(inset + (width - 2 * inset) * (stop - 10) / 90f, centerY))
+            click(Offset(inset + (width - 2 * inset) * (stop - 10) / 60f, centerY))
         }
-        // the thumb at a count: with one hash the pill says the number alone; ten stops, eight of them between the ends
         fun at(count: Int) = shown(count.toString()) &&
-            compose.onAllNodes(track and hasProgressBarRangeInfo(ProgressBarRangeInfo(count.toFloat(), 10f..100f, 8))).fetchSemanticsNodes().isNotEmpty()
+            compose.onAllNodes(track and hasProgressBarRangeInfo(ProgressBarRangeInfo(count.toFloat(), 10f..70f, 5))).fetchSemanticsNodes().isNotEmpty()
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             openTunnel()
             compose.onNodeWithText("Дополнительно").performScrollTo().performClick()
-            // a new profile starts at twenty, the top of the green zone
             compose.waitUntil(5_000) { at(20) }
-            assertTrue("one hash: fifty at most is recommended", shown("Рекомендуем не больше 50 на хеш"))
-
-            // the blue zone asks nothing; a touch between two stops lands on the nearer one — no count is held off the tens
-            tap(33)
-            compose.waitUntil(5_000) { streams() == 30 }
+            assertTrue(shown("Рекомендуем не больше 50"))
+            assertFalse("no hashes in this way: nothing is said of them", shown("на хеш", substring = true))
             tap(40)
             compose.waitUntil(5_000) { streams() == 40 }
             assertFalse(shown("Внимание!"))
-
             // up into the orange zone: asked about, and nothing stored yet
             tap(60)
             compose.waitUntil(5_000) { shown("Внимание!") }
@@ -216,122 +210,56 @@ class TunnelFormTest {
             compose.onNodeWithText("Отмена").performClick()
             compose.waitUntil(5_000) { !shown("Внимание!") }
             assertEquals(40, streams())
-            assertTrue("the thumb is back where the store has it", at(40))
-
-            // the same again; the question outlives the screen being made again, and «Понятно» stores the count
+            // the question outlives the screen being made again, and «Понятно» stores the count
             tap(60)
             compose.waitUntil(5_000) { shown("Внимание!") }
             scenario.recreateFromSavedStateAlone()
             compose.waitUntil(10_000) { shown("Внимание!") }
-            assertEquals(40, streams())
             compose.onNodeWithText("Понятно").performClick()
             compose.waitUntil(5_000) { streams() == 60 }
-            compose.waitUntil(5_000) { at(60) && shown("Больше рекомендуемого: не больше 50 на хеш") }
-
-            // up into the red zone: the danger question, and then within the zone nothing more is asked
-            tap(80)
-            compose.waitUntil(5_000) { shown("Опасно!") }
-            assertEquals(60, streams())
-            compose.onNodeWithText("Понятно").performClick()
-            compose.waitUntil(5_000) { streams() == 80 }
-            compose.waitUntil(5_000) { shown("Опасно: больше 70 на хеш") }
-            tap(100)
-            compose.waitUntil(5_000) { streams() == 100 }
-            assertFalse(shown("Опасно!"))
-            // and down a zone nothing is asked either
-            tap(60)
-            compose.waitUntil(5_000) { streams() == 60 }
-            assertFalse(shown("Внимание!"))
-
-            // a second hash: the zones are counts per hash, so they stretch — the whole line is green and blue now
-            runBlocking { slot.saveVkHashesOnly("H".repeat(20) + "," + "J".repeat(20)) }
-            compose.waitUntil(5_000) { shown("60 (30 на хеш)") }
-            assertFalse(shown("Больше рекомендуемого: не больше 50 на хеш"))
-            tap(100)
-            compose.waitUntil(5_000) { streams() == 100 }
-            assertFalse(shown("Внимание!") || shown("Опасно!"))
-            assertTrue(shown("100 (50 на хеш)"))
+            compose.waitUntil(5_000) { at(60) && shown("Больше рекомендуемого: не больше 50") }
         }
     }
 
     /**
-     * The operator, 2026-12-01: «I have 5 hashes, and when I set connections to 10 I see 10 per hash» — the streams go
-     * to the hashes a ten at a time, in turn, so ten streams are on one hash. Under the track, at its end, a line says
-     * how many of the hashes the count reaches (2026-12-02, on renders: «A, align right») — where the pill says «на
-     * хеш», never with one call; over the «Сейчас» line of a running tunnel.
+     * «Потоки на хеш» of «По хешам» (plan VK-ACCOUNT-ENTRY §3.6; the canvas, streams-final): 1–10 in steps of one, green
+     * to 5 and orange from 6 with its line, and under the scale the total over the hashes a start uses.
      */
     @Test
-    fun aLineUnderTheTrackSaysHowManyOfTheHashesTheCountReaches() {
+    fun aCountPerHashSaysItsTotalAndWarnsAboveFive() {
         val five = ('A'..'E').joinToString(",") { it.toString().repeat(20) }
         runBlocking {
             slot.saveFormAddress("203.0.113.1", null, store.profileEpoch.first())
             slot.saveVkHashesOnly(five)
-            slot.saveWorkersPerHash(10)
+            slot.saveVkAccess(VkAccess.Hashes)
         }
-        val track = hasContentDescription("Потоки")
-        fun said(count: Int) = runBlocking { slot.saveWorkersPerHash(count) }
+        fun perHash() = runBlocking { slot.streamsPerHash.first() }
+        val track = hasContentDescription("Потоки на хеш")
+        fun tap(stop: Int) = compose.onNode(track).performScrollTo().performTouchInput {
+            val inset = 10.dp.toPx()
+            click(Offset(inset + (width - 2 * inset) * (stop - 1) / 9f, centerY))
+        }
+        val over = "Больше 5: после смены сети (Wi-Fi ↔ мобильная) часть потоков вернётся только через несколько минут, до 10."
         ActivityScenario.launch(MainActivity::class.java).use {
             openTunnel()
             compose.onNodeWithText("Дополнительно").performScrollTo().performClick()
-            compose.waitUntil(5_000) { shown("10 (10 на хеш)") && shown("В работе 1 из 5 хешей") }
-            // at the track's end, under its line: the line is as wide as the track and its text ends at its right edge
-            compose.onNode(track).performScrollTo()
-            val line = compose.onNodeWithText("В работе 1 из 5 хешей").fetchSemanticsNode()
-            val trackAt = compose.onNode(track).fetchSemanticsNode().boundsInRoot
-            assertEquals(trackAt.right, line.boundsInRoot.right, 1f)
-            // …under the thumb, and nearer to the track's line than to the row below it (the operator, 2026-12-02:
-            // «move the line closer to the slider bar away from the dropdown below it»)
-            val thumb = with(compose.density) { 10.dp.toPx() }
-            val next = compose.onNode(hasContentDescription("MTU")).fetchSemanticsNode().boundsInRoot
-            assertTrue("under the thumb", line.boundsInRoot.top >= trackAt.center.y + thumb)
-            assertTrue("over the next row", line.boundsInRoot.bottom <= next.top)
-            assertTrue(
-                "nearer the track's line than the list below: ${line.boundsInRoot}, $trackAt, $next",
-                line.boundsInRoot.top - trackAt.center.y < next.top - line.boundsInRoot.bottom,
-            )
-            val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
-            line.config[SemanticsActions.GetTextLayoutResult].action!!.invoke(layouts)
-            val text = layouts.single()
-            assertEquals("the text ends at the line's right edge", text.size.width.toFloat(), text.getLineRight(0), 1f)
-            assertTrue("and does not fill it", text.getLineLeft(0) > text.size.width / 4f)
-
-            said(30)
-            compose.waitUntil(5_000) { shown("30 (10 на хеш)") && shown("В работе 3 из 5 хешей") }
-            said(70)
-            compose.waitUntil(5_000) { shown("70 (20 на хеш)") && shown("В работе 5 из 5 хешей") }
-
-            // under a running tunnel the line stays over what the tunnel uses now
-            try {
-                ShellTestKit.tunnelOn(SLOT)
-                said(30)
-                compose.waitUntil(5_000) { shown("Сейчас: 70") && shown("В работе 3 из 5 хешей") }
-                compose.onNode(track).performScrollTo()
-                // (its place in the form: what is below the screen's end has its bounds cut to nothing)
-                fun top(text: String) = compose.onNodeWithText(text).fetchSemanticsNode().positionInRoot.y
-                assertTrue(top("В работе 3 из 5 хешей") < top("Сейчас: 70"))
-            } finally {
-                ShellTestKit.tunnelOff()
-            }
-
-            // «Через API»: the account makes a call for every ten streams, and every one it makes is in use — there
-            // is nothing to count, and the six the core would take are no calls that exist (the review's F6; the
-            // operator, 2026-12-02: «Б»). The pill says the count on a call, as what it is: the profile has no hashes
-            // there («на звонок» только в «Через API»)
-            runBlocking { slot.saveVkAccess(VkAccess.Api) }
-            compose.waitUntil(5_000) { shown("30 (10 на звонок)") && !shown("В работе", substring = true) }
-            assertFalse(shown("на хеш", substring = true))
-            // «В обход API» has one call, the account's own: the number alone, and no line
-            runBlocking { slot.saveVkAccess(VkAccess.Around) }
-            compose.waitUntil(5_000) { !shown("на звонок", substring = true) && shown("30") }
-            assertFalse(shown("на хеш", substring = true))
-            assertFalse(shown("В работе", substring = true))
-            // and so with one hash of the profile's own
-            runBlocking {
-                slot.saveVkAccess(VkAccess.Hashes)
-                slot.saveVkHashesOnly("H".repeat(20))
-            }
-            compose.waitUntil(5_000) { shown("Рекомендуем не больше 50 на хеш") }
-            assertFalse(shown("В работе", substring = true))
+            // a new profile's 3, the green zone, and the total: five hashes × 3
+            compose.waitUntil(5_000) { shown("5 хешей × 3 = 15 потоков") }
+            assertFalse(shown(over))
+            tap(5)
+            compose.waitUntil(5_000) { perHash() == 5 && shown("5 хешей × 5 = 25 потоков") }
+            assertFalse("5 is still green", shown(over))
+            // from 6 the line is orange and says why; nothing is asked
+            tap(8)
+            compose.waitUntil(5_000) { perHash() == 8 && shown("5 хешей × 8 = 40 потоков") && shown(over) }
+            assertFalse(shown("Внимание!"))
+            tap(10)
+            compose.waitUntil(5_000) { perHash() == 10 && shown("5 хешей × 10 = 50 потоков") }
+            tap(1)
+            compose.waitUntil(5_000) { perHash() == 1 && shown("5 хешей × 1 = 5 потоков") && !shown(over) }
+            // the hashes a start uses: six at most, the server's and the own (CORE_VK_HASHES)
+            runBlocking { slot.saveVkHashesOnly(('A'..'G').joinToString(",") { it.toString().repeat(20) }) }
+            compose.waitUntil(5_000) { shown("6 хешей × 1 = 6 потоков") }
         }
     }
 
@@ -578,14 +506,17 @@ class TunnelFormTest {
             slot.saveVkHashesOnly("H".repeat(20))
             // «Капча» of «Дополнительно», on «WBV»: its row and the row of its path, which were held too
             slot.saveCaptchaChoice(CaptchaChoice.Wbv)
+            // «Потоки» is the own call's (card p3-vk-account-entry; «По хешам» has «Потоки на хеш»)
+            slot.saveVkAccess(VkAccess.Around)
         }
         val standing = "Туннель включён: изменения применятся при следующем подключении."
         val atOnce = "Меняется сразу, без переподключения."
         fun bars() = compose.onAllNodes(hasText(ShellTestKit.BAR)).fetchSemanticsNodes().size
         val track = hasContentDescription("Потоки")
+        // the own call's line: a stop every ten from 10 to 70
         fun tapStreams(count: Int) = compose.onNode(track).performScrollTo().performTouchInput {
             val inset = 10.dp.toPx()
-            click(Offset(inset + (width - 2 * inset) * (count - 10) / 90f, centerY))
+            click(Offset(inset + (width - 2 * inset) * (count - 10) / 60f, centerY))
         }
         ActivityScenario.launch(MainActivity::class.java).use {
             openTunnel()

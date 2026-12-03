@@ -100,6 +100,9 @@ struct SettingsRequest {
     vk_token: Option<String>,
     #[serde(default)]
     vk_hashes: Option<String>,
+    /// «Звонки VK»: `own` | `hashes` (plan VK-ACCOUNT-ENTRY §4a.2)
+    #[serde(default)]
+    vk_calls: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -455,6 +458,7 @@ fn make_client_link(
     vk_hashes: &str,
     vk_token: bool,
     owner_hashes: &str,
+    vk_calls: &str,
 ) -> String {
     let mut payload = format!(
         "connect?v=2&host={}&peer={}",
@@ -479,13 +483,18 @@ fn make_client_link(
                 .join("+"),
         );
     }
+    // «Звонки VK» (plan VK-ACCOUNT-ENTRY §4a.1): «Свой звонок» writes nothing — no parameter means it, the app's own default
+    // and what an older server's link means; «По хешам» is said
+    if vk_calls == model::VK_CALLS_HASHES {
+        payload.push_str("&calls=hashes");
+    }
     encrypt_csqtt_link(&payload)
 }
 
 #[inline]
 fn make_main_link(host: &str, port: u16, db: &model::Database) -> String {
     let (own, token_mode, owner) = db.main_link_inputs();
-    make_client_link(host, port, &db.main_password, own, token_mode, owner)
+    make_client_link(host, port, &db.main_password, own, token_mode, owner, db.vk_calls())
 }
 
 /// The owner's hashes a token-mode participant of `group_id` gets: the group's own, else the server's default.
@@ -502,7 +511,7 @@ fn make_entry_link(
     db: &model::Database,
 ) -> String {
     let (own, token_mode, owner) = db.entry_link_inputs(entry);
-    make_client_link(host, port, password, own, token_mode, owner)
+    make_client_link(host, port, password, own, token_mode, owner, db.vk_calls())
 }
 
 const CAESAR_SHIFT: u8 = 47;
@@ -1316,6 +1325,7 @@ async fn settings_get(State(state): State<WebState>) -> impl IntoResponse {
         "dns_secondary": secondary,
         "auto_restart_interval_hours": db.auto_restart_interval_hours(),
         "vk_hashes": vk_hashes,
+        "vk_calls": db.vk_calls(),
         "peer_port": state.app.listen.port(),
         "restart_required": db.main_password != state.app.startup_main_password
     }))
@@ -1377,6 +1387,12 @@ async fn settings_post(
         },
         None => None,
     };
+    let requested_vk_calls = match request.vk_calls.as_deref() {
+        None => None,
+        Some(model::VK_CALLS_OWN) => Some(String::new()),
+        Some(model::VK_CALLS_HASHES) => Some(model::VK_CALLS_HASHES.to_owned()),
+        Some(_) => return (StatusCode::BAD_REQUEST, "vk_calls must be own or hashes").into_response(),
+    };
     let requested_auto_restart_interval = request.auto_restart_interval_hours;
     let (revision, retired_main_password, applied_dns) = {
         let mut db = state.app.db.write().await;
@@ -1405,6 +1421,9 @@ async fn settings_post(
         }
         if let Some(hashes) = requested_vk_hashes {
             db.vk_hashes = hashes;
+        }
+        if let Some(calls) = requested_vk_calls {
+            db.vk_calls = calls;
         }
         (
             state.app.db_persistence.submit(db.clone()),
@@ -1919,6 +1938,7 @@ async fn clients_create(
             &vk_hashes,
             request.vk_token,
             owner_hashes(&db, &group_id),
+            db.vk_calls(),
         );
         let revision = state.app.db_persistence.submit(db.clone());
         (password, expires, revision, link, sub_uuid)
@@ -6609,9 +6629,9 @@ const GROUP_ADMIN_HTML: &str = concat!(
         <div class="settings-grid">
             <div class="card">
                 <h3>Хеши VK группы</h3>
-                <span class="s">Токен VK на сервере не хранится: клиенты в режиме «токен» получают хеши владельца.</span>
+                <span class="s">Токен VK на сервере не хранится: клиенты в режиме «токен» получают хеши сервера.</span>
                 <div class="btns">
-                    <button class="btn btn-sm" onclick="applyHubVkTokenDirect()">Хеши владельца</button>
+                    <button class="btn btn-sm" onclick="applyHubVkTokenDirect()">Хеши сервера</button>
                     <button class="btn btn-sm" onclick="promptBatchAction('clear-token')">Выключить «токен»</button>
                 </div>
                 <div class="input-group">
@@ -7208,7 +7228,7 @@ const GROUP_ADMIN_HTML: &str = concat!(
                 const c = item.client;
                 const link = c.link || '';
                 const hashes = String(c.vk_hashes || '').trim();
-                let chips = `<span class="chip sm">${c.vk_token ? 'хеши владельца' : hashes ? 'свои хеши' : 'без хешей'}</span>`;
+                let chips = `<span class="chip sm">${c.vk_token ? 'хеши сервера' : hashes ? 'свои хеши' : 'без хешей'}</span>`;
                 if (c.workers && c.workers >= 3) {
                     chips += `<span class="chip sm">потоки ${c.workers}</span>`;
                 }
@@ -7312,11 +7332,11 @@ const GROUP_ADMIN_HTML: &str = concat!(
             if (action === 'token') {
                 const ownerHashes = (document.getElementById('hubVkHashesInput')?.value || groupVkHashes || '').trim();
                 if (!ownerHashes) {
-                    showToast("Сначала укажите VK хеши владельца", true);
+                    showToast("Сначала укажите VK хеши сервера", true);
                     return;
                 }
-                titleEl.textContent = "Выдать хеши владельца";
-                msgEl.textContent = `Выбранные клиенты (${count} шт.) получат VK хеши владельца? Их индивидуальные VK хеши будут очищены.`;
+                titleEl.textContent = "Выдать хеши сервера";
+                msgEl.textContent = `Выбранные клиенты (${count} шт.) получат VK хеши сервера? Их индивидуальные VK хеши будут очищены.`;
                 submitBtn.textContent = "Выдать";
                 submitBtn.className = "btn btn-primary";
             } else if (action === 'clear-token') {
@@ -7755,7 +7775,7 @@ const PANEL_HTML: &str = concat!(
 
     <dialog id="vkTokenSettingsDlg">
         <h2>VK токен</h2>
-        <p>Сервер больше не хранит VK токен: ссылка расшифровывается любым участником, и токен владельца в ней был бы виден. Клиенты в режиме «токен» получают VK хеши владельца — хеши группы, иначе хеши сервера по умолчанию.</p>
+        <p>Сервер больше не хранит VK токен: ссылка расшифровывается любым участником, и токен владельца в ней был бы виден. Клиенты в режиме «токен» получают VK хеши сервера — хеши группы, иначе хеши сервера по умолчанию.</p>
         <div class="dlg-actions">
             <button class="btn btn-wide" onclick="document.getElementById('vkTokenSettingsDlg').close()">Понятно</button>
         </div>
@@ -8040,14 +8060,25 @@ const PANEL_HTML: &str = concat!(
         </div>
         <div class="settings-grid">
             <div class="card">
+                <h3>Звонки VK</h3>
+                <span class="s">Как приложение по ссылкам этого сервера входит в звонки VK. «Свой звонок»: каждый создаёт свой звонок под своим аккаунтом VK, хеши не нужны. «По хешам»: входит в хеши сервера.</span>
+                <div class="input-group">
+                    <label for="vkCallsSelect">Звонки VK</label>
+                    <select id="vkCallsSelect" onchange="saveVkCalls()">
+                        <option value="own">Свой звонок</option>
+                        <option value="hashes">По хешам</option>
+                    </select>
+                </div>
+            </div>
+            <div class="card">
                 <h3>Хеши VK</h3>
-                <span class="s">Токен VK на сервере не хранится: клиенты в режиме «токен» получают хеши владельца.</span>
+                <span class="s">Токен VK на сервере не хранится: клиенты в режиме «токен» получают хеши сервера.</span>
                 <div class="btns">
-                    <button class="btn btn-sm" onclick="applyHubVkTokenDirect()">Хеши владельца</button>
+                    <button class="btn btn-sm" onclick="applyHubVkTokenDirect()">Хеши сервера</button>
                     <button class="btn btn-sm" onclick="promptBatchAction('clear-token')">Выключить «токен»</button>
                 </div>
                 <div class="input-group">
-                    <label for="hubVkHashesInput">Хеши VK владельца (через запятую)</label>
+                    <label for="hubVkHashesInput">Хеши VK сервера (через запятую)</label>
                     <input id="hubVkHashesInput" placeholder="hash1,hash2,...,hash6" onchange="autoSaveHubVkHashes()" onblur="autoSaveHubVkHashes()">
                 </div>
                 <div class="btns">
@@ -9212,6 +9243,9 @@ const PANEL_HTML: &str = concat!(
                 ? Number(x.auto_restart_interval_hours)
                 : 0;
             sharedVkHashes = x.vk_hashes || '';
+            savedVkCalls = x.vk_calls === 'hashes' ? 'hashes' : 'own';
+            const vkCallsSelect = document.getElementById('vkCallsSelect');
+            if (vkCallsSelect) vkCallsSelect.value = savedVkCalls;
             document.getElementById('mainpass').value = savedMainPassword;
             document.getElementById('dns_provider').value = savedDnsProvider;
             document.getElementById('dns_manual').value = savedManualDns;
@@ -10818,6 +10852,26 @@ const PANEL_HTML: &str = concat!(
             document.getElementById('linksAndTokensDlg').showModal();
         }
 
+        let savedVkCalls = 'own';
+        // «Звонки VK» of the server: written into every link it makes from now on
+        async function saveVkCalls() {
+            const select = document.getElementById('vkCallsSelect');
+            const value = select && select.value === 'hashes' ? 'hashes' : 'own';
+            if (value === savedVkCalls) return;
+            const r = await api('/api/settings', {
+                method: 'POST',
+                body: JSON.stringify({ vk_calls: value })
+            });
+            if (r.ok) {
+                savedVkCalls = value;
+                showToast(value === 'hashes' ? 'Звонки VK: по хешам' : 'Звонки VK: свой звонок');
+                await loadClients();
+            } else {
+                if (select) select.value = savedVkCalls;
+                showToast('Не удалось сохранить «Звонки VK»', 'error');
+            }
+        }
+
         async function autoSaveHubVkHashes() {
             const input = document.getElementById('hubVkHashesInput');
             const raw = input ? input.value.trim() : '';
@@ -10973,7 +11027,7 @@ const PANEL_HTML: &str = concat!(
                 const groupName = item.groupName;
                 const link = c.link || '';
                 const hashes = String(c.vk_hashes || c.vk_hash || '').trim();
-                let chips = `<span class="chip sm">${c.vk_token ? 'хеши владельца' : hashes ? 'свои хеши' : 'без хешей'}</span>`;
+                let chips = `<span class="chip sm">${c.vk_token ? 'хеши сервера' : hashes ? 'свои хеши' : 'без хешей'}</span>`;
                 if (c.workers && c.workers >= 3) {
                     chips += `<span class="chip sm">потоки ${c.workers}</span>`;
                 }
@@ -11065,11 +11119,11 @@ const PANEL_HTML: &str = concat!(
             if (action === 'token') {
                 const ownerHashes = (document.getElementById('hubVkHashesInput')?.value || sharedVkHashes || '').trim();
                 if (!ownerHashes) {
-                    showToast("Сначала укажите VK хеши владельца", "error");
+                    showToast("Сначала укажите VK хеши сервера", "error");
                     return;
                 }
-                titleEl.textContent = "Выдать хеши владельца";
-                msgEl.textContent = `Выбранные клиенты (${count} шт.) получат VK хеши владельца? Их индивидуальные VK хеши будут очищены.`;
+                titleEl.textContent = "Выдать хеши сервера";
+                msgEl.textContent = `Выбранные клиенты (${count} шт.) получат VK хеши сервера? Их индивидуальные VK хеши будут очищены.`;
                 submitBtn.textContent = "Выдать";
                 submitBtn.className = "btn btn-primary";
             } else if (action === 'clear-token') {
@@ -11808,8 +11862,24 @@ mod tests {
     }
 
     #[test]
+    fn a_link_says_calls_only_for_the_hashes_way() {
+        let own = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", false, "h1", "own")).unwrap();
+        assert!(!own.contains("calls="), "{own}");
+        let hashes =
+            decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", false, "h1", "hashes")).unwrap();
+        assert!(hashes.ends_with("&calls=hashes"), "{hashes}");
+        let mut db = crate::model::Database::default();
+        assert_eq!(db.vk_calls(), "own");
+        db.vk_calls = "hashes".to_owned();
+        assert_eq!(db.vk_calls(), "hashes");
+        assert!(decrypt_csqtt_link(&super::make_main_link("1.2.3.4", 46000, &db)).unwrap().contains("&calls=hashes"));
+        db.vk_calls = "anything".to_owned();
+        assert_eq!(db.vk_calls(), "own");
+    }
+
+    #[test]
     fn make_client_link_contains_password_and_aes_roundtrip() {
-        let link = make_client_link("1.2.3.4", 46000, "abc1234567890123", "", false, "");
+        let link = make_client_link("1.2.3.4", 46000, "abc1234567890123", "", false, "", "own");
         assert!(link.starts_with("csqtt://"));
         let decrypted = decrypt_csqtt_link(&link).expect("must decrypt");
         assert!(decrypted.contains("password=abc1234567890123"));
@@ -11820,16 +11890,16 @@ mod tests {
     #[test]
     fn no_link_carries_a_token() {
         // M-169: token mode hands out the owner's hashes, never a token; own hashes win; no owner hashes → no credential
-        let token_mode = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", true, "h1,h2"))
+        let token_mode = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", true, "h1,h2", "own"))
             .expect("must decrypt");
         assert!(token_mode.contains("&hashes=h1+h2"), "{token_mode}");
-        let own = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "own1", true, "h1,h2"))
+        let own = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "own1", true, "h1,h2", "own"))
             .expect("must decrypt");
         assert!(own.contains("&hashes=own1") && !own.contains("h1"), "{own}");
-        let bare = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", true, ""))
+        let bare = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", true, "", "own"))
             .expect("must decrypt");
         assert!(!bare.contains("hashes=") && !bare.contains("token="), "{bare}");
-        let not_token_mode = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", false, "h1"))
+        let not_token_mode = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", false, "h1", "own"))
             .expect("must decrypt");
         assert!(!not_token_mode.contains("hashes="), "{not_token_mode}");
         for link in [token_mode, own, bare, not_token_mode] {
@@ -11877,7 +11947,7 @@ mod tests {
 
     #[test]
     fn owner_link_contains_owner_password_without_workers() {
-        let link = make_client_link("1.2.3.4", 46000, "ownerpass1234567", "", false, "");
+        let link = make_client_link("1.2.3.4", 46000, "ownerpass1234567", "", false, "", "own");
         let decrypted = decrypt_csqtt_link(&link).expect("must decrypt");
         assert!(decrypted.contains("password=ownerpass1234567"));
         assert!(!decrypted.contains("client="));
@@ -12297,6 +12367,7 @@ mod tests {
                 "saveMainPassword",
                 "saveProfileDlg",
                 "saveRoutingRule",
+                "saveVkCalls",
                 "selectAllRuleTargets",
                 "switchApiDocsTab",
                 "switchImportExportTab",

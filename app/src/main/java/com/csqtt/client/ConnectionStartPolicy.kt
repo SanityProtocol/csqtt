@@ -6,7 +6,9 @@ internal enum class ConnectionStartBlocker(val message: String) {
     Port("указан некорректный порт сервера"),
     Password("не указан пароль подключения"),
     StoredSecret("не удалось прочитать сохранённый пароль подключения; введите его заново"),
-    Hashes("нет действующих VK хешей или VK токена"),
+    Hashes("нет действующих VK хешей"),
+    /** VK lets only a signed-in account into its calls (card p3-vk-account-entry): the phone holds none, or none is selected. */
+    Account("нет аккаунта VK"),
 }
 
 internal object ConnectionStartPolicy {

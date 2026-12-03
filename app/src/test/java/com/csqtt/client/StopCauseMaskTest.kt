@@ -19,12 +19,12 @@ class StopCauseMaskTest {
         for (secret in listOf("SECRETTOKEN", "hunter2", "203.0.113.9", "Zz9yXwVuTs8rQp7o", ownerHash.take(8))) {
             assertFalse("$secret in «$masked»", masked.contains(secret))
         }
-        assertTrue(masked.contains("от владельца"))
+        assertTrue(masked.contains("с сервера"))
     }
 
     @Test
     fun anOrdinaryCauseIsKept() {
-        assertEquals(StopCause.VK_SIGN_IN_AGAIN, StopCause.masked(StopCause.VK_SIGN_IN_AGAIN, emptyList()))
+        assertEquals(StopCause.VK_SIGN_IN, StopCause.masked(StopCause.VK_SIGN_IN, emptyList()))
         assertEquals(StopCause.NO_CONNECTION_SOURCE, StopCause.masked(StopCause.NO_CONNECTION_SOURCE, listOf(ownerHash)))
     }
 }

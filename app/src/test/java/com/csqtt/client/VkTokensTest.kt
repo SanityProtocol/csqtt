@@ -253,7 +253,7 @@ class RefusedAccountTest {
 
     @Test fun theRefusedAccountStaysMarkedAndNoneIsSelected() {
         val prefs = phone()
-        assertEquals("777", SettingsStore.refuseVkTokenKeys(prefs, "token-b", at, ::dec))
+        assertEquals("777", SettingsStore.refuseVkAccountKeys(prefs, "777", at))
         assertEquals(listOf(VkAccounts.Entry("12345", 0L), VkAccounts.Entry("777", at)), VkAccounts.entries(prefs[list]!!))
         assertEquals("its token is kept", "token-b", VkAccounts.token(prefs[list]!!, "777", ::dec))
         assertNull("the app picks no other by itself", SettingsStore.selectedVkAccount(prefs))
@@ -264,10 +264,10 @@ class RefusedAccountTest {
     @Test fun theStopsAccountIsTheOneARefusalUnselectedAndNoOther() {
         // VK refuses 777, the selected one; the user then picks 12345, and VK refuses that too
         val prefs = phone()
-        SettingsStore.refuseVkTokenKeys(prefs, "token-b", at, ::dec)
+        SettingsStore.refuseVkAccountKeys(prefs, "777", at)
         SettingsStore.selectVkAccountKeys(prefs, "12345", ::dec)
         assertEquals("a pick writes nothing of a refusal", "777", prefs[refusedKey])
-        SettingsStore.refuseVkTokenKeys(prefs, "token-a", at + 60_000L, ::dec)
+        SettingsStore.refuseVkAccountKeys(prefs, "12345", at + 60_000L)
         assertEquals("12345", prefs[refusedKey])
         // deleted, the key names an account the list no longer holds: «Главная» then names none, not 777 (N1)
         SettingsStore.removeVkAccountKeys(prefs, "12345", ::dec)
@@ -280,7 +280,7 @@ class RefusedAccountTest {
     @Test fun theOnlyAccountIsKeptTheSame() {
         val prefs = mutablePreferencesOf()
         SettingsStore.saveVkAccountKeys(prefs, "token-b", "777", 0L, ::enc, ::dec)
-        assertEquals("777", SettingsStore.refuseVkTokenKeys(prefs, "token-b", at, ::dec))
+        assertEquals("777", SettingsStore.refuseVkAccountKeys(prefs, "777", at))
         assertEquals(listOf(VkAccounts.Entry("777", at)), VkAccounts.entries(prefs[list]!!))
         assertNull(SettingsStore.selectedVkAccount(prefs))
     }
@@ -288,7 +288,7 @@ class RefusedAccountTest {
     @Test fun anAccountPickedUnderTheTunnelStaysSelectedWhenVkRefusesTheOneTheTunnelRanOn() {
         val prefs = phone()
         SettingsStore.selectVkAccountKeys(prefs, "12345", ::dec)
-        assertEquals("777", SettingsStore.refuseVkTokenKeys(prefs, "token-b", at, ::dec))
+        assertEquals("777", SettingsStore.refuseVkAccountKeys(prefs, "777", at))
         assertEquals("12345", SettingsStore.selectedVkAccount(prefs))
         assertEquals(at, VkAccounts.entries(prefs[list]!!).single { it.key == "777" }.refusedAt)
         // nothing was unselected, and no stop follows for it: the run goes on with the picked one
@@ -299,48 +299,44 @@ class RefusedAccountTest {
         val prefs = phone()
         SettingsStore.saveVkAccountKeys(prefs, "token-c", "", 0L, ::enc, ::dec)
         val key = VkAccounts.tokenKey("token-c")
-        assertEquals(key, SettingsStore.refuseVkTokenKeys(prefs, "token-c", at, ::dec))
+        assertEquals(key, SettingsStore.refuseVkAccountKeys(prefs, key, at))
         assertEquals(at, VkAccounts.entries(prefs[list]!!).single { it.key == key }.refusedAt)
         assertNull(SettingsStore.selectedVkAccount(prefs))
     }
 
     @Test fun pickedAgainItIsSelectedAndNoLongerMarked() {
         val prefs = phone()
-        SettingsStore.refuseVkTokenKeys(prefs, "token-b", at, ::dec)
+        SettingsStore.refuseVkAccountKeys(prefs, "777", at)
         assertTrue(SettingsStore.selectVkAccountKeys(prefs, "777", ::dec))
         assertEquals("777", SettingsStore.selectedVkAccount(prefs))
         assertEquals(0L, VkAccounts.entries(prefs[list]!!).single { it.key == "777" }.refusedAt)
         // and VK refusing it again marks it again, with the new time
-        SettingsStore.refuseVkTokenKeys(prefs, "token-b", at + 60_000L, ::dec)
+        SettingsStore.refuseVkAccountKeys(prefs, "777", at + 60_000L)
         assertEquals(at + 60_000L, VkAccounts.entries(prefs[list]!!).single { it.key == "777" }.refusedAt)
     }
 
     @Test fun aNewSignInToItOrItsTokenPastedUnmarksItAndSelectsIt() {
         val signedIn = phone()
-        SettingsStore.refuseVkTokenKeys(signedIn, "token-b", at, ::dec)
+        SettingsStore.refuseVkAccountKeys(signedIn, "777", at)
         SettingsStore.saveVkAccountKeys(signedIn, "token-b2", "777", 0L, ::enc, ::dec)
         assertEquals(VkAccounts.Entry("777", 0L), VkAccounts.entries(signedIn[list]!!).single { it.key == "777" })
         assertEquals("777", SettingsStore.selectedVkAccount(signedIn))
 
         val pasted = phone()
-        SettingsStore.refuseVkTokenKeys(pasted, "token-b", at, ::dec)
+        SettingsStore.refuseVkAccountKeys(pasted, "777", at)
         SettingsStore.saveVkAccountKeys(pasted, "token-b", "", 0L, ::enc, ::dec)
         assertEquals(listOf(VkAccounts.Entry("12345", 0L), VkAccounts.Entry("777", 0L)), VkAccounts.entries(pasted[list]!!))
         assertEquals("777", SettingsStore.selectedVkAccount(pasted))
     }
 
-    @Test fun whatIsNotTheRefusedTokenIsNotTouched() {
-        for (token in listOf("", " ", "token-of-a-link")) {
+    @Test fun whatIsNotAnAccountOfTheListIsNotTouched() {
+        // a run names its account by key (card p3-vk-account-entry): a key the list does not hold marks nothing
+        for (key in listOf("", " ", "999")) {
             val prefs = phone()
             val before = HashMap(prefs.asMap())
-            assertNull(token, SettingsStore.refuseVkTokenKeys(prefs, token, at, ::dec))
-            assertEquals(token, before, prefs.asMap())
+            assertNull(key, SettingsStore.refuseVkAccountKeys(prefs, key, at))
+            assertEquals(key, before, prefs.asMap())
         }
-        // an entry that cannot be read is not the refused one; a store with no list has nothing to mark
-        val unreadable = phone()
-        val before = HashMap(unreadable.asMap())
-        assertNull(SettingsStore.refuseVkTokenKeys(unreadable, "token-b", at) { null })
-        assertEquals(before, unreadable.asMap())
-        assertNull(SettingsStore.refuseVkTokenKeys(mutablePreferencesOf(), "token-b", at, ::dec))
+        assertNull(SettingsStore.refuseVkAccountKeys(mutablePreferencesOf(), "777", at))
     }
 }

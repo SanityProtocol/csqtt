@@ -45,19 +45,24 @@ class VkSignInSurvivesTest {
 
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
     private val store by lazy { SettingsStore(context) }
+    private var answeredBefore = false
 
     @Before
-    fun anOwnerInAutoApi() = runBlocking {
+    fun anOwnerOnTheOwnCall() = runBlocking {
+        // the question before the first sign-in is RiskDialogSurvivesTest's: answered here
+        answeredBefore = store.autoJsRiskAcknowledged.first()
+        store.saveAutoJsRiskAcknowledged(true)
         store.clearProfile(SLOT)
         store.pickConnection(SLOT)
         store.saveCsqttLinkMode(false)
-        SettingsStore(context, ProfileScope.Fixed(SLOT)).saveVkAccess(VkAccess.Api)
+        SettingsStore(context, ProfileScope.Fixed(SLOT)).saveVkAccess(VkAccess.Around)
     }
 
     @After
     fun restore(): Unit = runBlocking {
         store.pickConnection(0)
         store.deleteProfile(SLOT)
+        store.saveAutoJsRiskAcknowledged(answeredBefore)
     }
 
     private fun shown(text: String): Boolean = compose.onAllNodes(hasText(text)).fetchSemanticsNodes().isNotEmpty()
@@ -67,8 +72,8 @@ class VkSignInSurvivesTest {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             compose.waitUntil(10_000) { shown("Туннель") }
             compose.onNodeWithText("Туннель").performClick()
-            compose.waitUntil(10_000) { shown("Доступ к VK") }
-            // an account's way: where this phone holds an account, the row that leads to the accounts; where it holds
+            compose.waitUntil(10_000) { shown("Звонки VK") }
+            // both ways stand on the account: where this phone holds an account, the row that leads to the accounts; where it holds
             // none, the sign-in itself, right under the field (VkAccessTest holds both)
             val listed = runBlocking { store.vkAccounts.first() }.isNotEmpty()
             if (listed) {

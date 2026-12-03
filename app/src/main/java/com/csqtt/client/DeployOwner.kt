@@ -209,9 +209,6 @@ internal interface RunWrites {
     /** «Удалить и профили»: the names of those that went (one a tunnel runs on stays). */
     suspend fun dropProfiles(profiles: List<Int>): List<String>
 
-    /** The server of [profile] was installed again: its pool is made and sent, where the profile's run uses one. */
-    fun installed(profile: Int)
-
     /** «Вход без пароля» (P3 B4b-2): the key made for VPS [vps], kept BEFORE it is installed (P2 B2). False: not kept. */
     suspend fun pendingKey(vps: Int, key: LoginKey): Boolean = true
 
@@ -224,7 +221,6 @@ internal interface RunWrites {
     object None : RunWrites {
         override suspend fun record(vps: Int, into: Int?, record: ServerRecord, fresh: Boolean): RecordWritten? = null
         override suspend fun dropProfiles(profiles: List<Int>): List<String> = emptyList()
-        override fun installed(profile: Int) {}
     }
 }
 
@@ -1195,11 +1191,14 @@ internal class DeployOwner(
                     ServerRecord(
                         connection.host, connection.udpPort, connection.webPort, connection.panelHost, connection.mainPassword, connection.webUser,
                         connection.webPass, connection.secretPath, connection.certSha256,
+                        // «Звонки VK» of the server (plan VK-ACCOUNT-ENTRY §4a.5): «Создать новый» and «Восстановить» write the
+                        // profile's way from it; a profile made by any run takes it too
+                        vkCalls = connection.vkCalls,
+                        takesWay = request.work == Work.Create || request.work == Work.Resume || request.work == Work.Restore,
                     ),
                     record.fresh,
                 )
                 if (written == null) run.notes += "Профиль не записан: свободных мест для профилей нет"
-                else if (record.fresh) writes.installed(written.profile)
                 end = end.copy(
                     outside = cause, profile = written?.profile, profileName = written?.name.orEmpty(), profileMade = written?.made == true,
                     instance = record.readBack,
@@ -1593,13 +1592,6 @@ internal class DeployOwner(
                 override suspend fun useKey(vps: Int, key: LoginKey, dropPassword: Boolean) = store.useLoginKey(vps, key.privateKey, key.publicBlob, dropPassword)
                 override suspend fun dropKey(vps: Int, password: String?) = store.dropLoginKey(vps, password)
 
-                // VK's calls and the panel's first answer take their time: after the result, not before it
-                override fun installed(profile: Int) {
-                    TunnelManager.scope.launch {
-                        runCatching { VkPoolHandOver.atDeployEnd(app, SettingsStore(app, ProfileScope.Fixed(profile)), profile) }.getOrNull()
-                            ?.let { (ok, line) -> if (ok) DeployLog.App.ok(line) else DeployLog.App.error(line) }
-                    }
-                }
             }
             return DeployOwner(
                 questions, File(app.filesDir, "deploy"), SshHostKeyStore(app), store::vpsAccess, { carried }, writes = writes,

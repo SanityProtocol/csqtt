@@ -23,10 +23,10 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * The question before «В обход API» (the canvas's F-RiskDialog, U4; card p3-vk-access — the operator, 2026-11-29: «Keep
- * it once, but change the text»; 2026-12-01: once for the app): asked the first time the way is picked; still there,
- * with the choice it was asked for, after the screen is made again; «Отмена» leaves everything as it was; «Продолжить»
- * stores the way and the answer, so it is not asked again. There is no «Не напоминать». TCP is taken with no question
+ * The question before the first VK sign-in (card p3-vk-account-entry; the operator, 2026-12-03: «At first VK sign-in»;
+ * the canvas, «Вход в VK»): both ways act as the user's account, so it is asked once for the app, before the account is
+ * first given; still there after the screen is made again; «Отмена» leaves everything as it was; «Продолжить» keeps the
+ * answer and opens the sign-in. A way is switched with no question. There is no «Не напоминать». TCP is taken with no question
  * (the operator, 2026-11-27: the pop-up made the transport read as unstable), and the line under «Обход DPI» says what
  * the picked level does.
  */
@@ -40,7 +40,7 @@ class RiskDialogSurvivesTest {
         private const val SLOT = 18
         private const val QUESTION = "входит в звонки от имени вашего аккаунта"
         private const val HASHES = "По хешам"
-        private const val AROUND = "В обход API"
+        private const val AROUND = "Свой звонок"
     }
 
     @get:Rule
@@ -50,11 +50,14 @@ class RiskDialogSurvivesTest {
     private val store by lazy { SettingsStore(context) }
     private val slot by lazy { SettingsStore(context, ProfileScope.Fixed(SLOT)) }
     private var autoVkBefore = false
+    private var accountsBefore = emptyList<Removed>()
 
     @Before
     fun aProfileThatWasNeverWarned() = runBlocking {
         autoVkBefore = store.autoJsRiskAcknowledged.first()
         store.saveAutoJsRiskAcknowledged(false)
+        // no account on the phone: the field offers the sign-in
+        accountsBefore = store.vkAccounts.first().map { store.removeVkAccount(it.key) }
         store.clearProfile(SLOT)
         store.pickConnection(SLOT)
         store.saveCsqttLinkMode(false)
@@ -65,6 +68,8 @@ class RiskDialogSurvivesTest {
         store.pickConnection(0)
         store.deleteProfile(SLOT)
         store.saveAutoJsRiskAcknowledged(autoVkBefore)
+        store.vkAccounts.first().forEach { store.removeVkAccount(it.key) }
+        accountsBefore.asReversed().forEach { store.restoreRemoved(it) }
     }
 
     private fun shown(text: String, substring: Boolean = false): Boolean =
@@ -86,40 +91,40 @@ class RiskDialogSurvivesTest {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             compose.waitUntil(10_000) { shown("Туннель") }
             compose.onNodeWithText("Туннель").performClick()
-            compose.waitUntil(10_000) { shown("Доступ к VK") }
+            compose.waitUntil(10_000) { shown("Звонки VK") }
 
-            // «В обход API» is asked about first; the screen is made again; nothing is stored until the answer
+            // a way is switched with nothing asked
             pick(HASHES, AROUND)
-            compose.waitUntil(5_000) { asked() }
-            assertEquals(VkAccess.Hashes, access())
-            // «once» has nothing to remember by a tick, and the answer is «Продолжить»
+            compose.waitUntil(5_000) { access() == VkAccess.Around }
+            assertFalse(asked())
+
+            // the first sign-in is asked about first; the screen is made again; nothing is kept until the answer
+            compose.onNodeWithText("Войти в VK").performScrollTo().performClick()
+            compose.waitUntil(5_000) { asked() && shown("Вход в VK") }
             assertFalse(shown("Не напоминать"))
             assertFalse(shown("Понятно"))
             scenario.recreateFromSavedStateAlone()
             compose.waitUntil(10_000) { asked() }
-            assertEquals(VkAccess.Hashes, access())
-
-            // «Отмена» leaves the way as it was, and the question unanswered
-            compose.onNodeWithText("Отмена").performClick()
-            compose.waitUntil(5_000) { !asked() }
-            assertEquals(VkAccess.Hashes, access())
             assertFalse(answered())
 
-            // «Продолжить»: the way is taken — both of its keys — and the answer kept
-            pick(HASHES, AROUND)
+            // «Отмена» closes it, and the question stays unanswered
+            compose.onNodeWithText("Отмена").performClick()
+            compose.waitUntil(5_000) { !asked() }
+            assertFalse(answered())
+
+            // «Продолжить» keeps the answer and the sign-in opens; asked once, it is not asked again
+            compose.onNodeWithText("Войти в VK").performScrollTo().performClick()
             compose.waitUntil(5_000) { asked() }
             compose.onNodeWithText("Продолжить").performClick()
-            compose.waitUntil(5_000) { access() == VkAccess.Around && answered() }
-            assertEquals(CsqttConstants.VkAutoHash.MODE_AUTO_JS, runBlocking { slot.vkHashMode.first() })
-            assertEquals(CsqttConstants.VkAuth.MODE_AUTO_JS, runBlocking { slot.vkAuthMode.first() })
-            compose.waitUntil(5_000) { !asked() }
-
-            // asked once: the way left and picked again is taken at once
-            pick(AROUND, HASHES)
-            compose.waitUntil(5_000) { access() == VkAccess.Hashes }
-            pick(HASHES, AROUND)
-            compose.waitUntil(5_000) { access() == VkAccess.Around }
+            compose.waitUntil(10_000) { answered() && shown("Войдите в аккаунт VK") }
             assertFalse(asked())
+            compose.onNode(androidx.compose.ui.test.hasContentDescription("Закрыть")).performClick()
+            compose.waitUntil(5_000) { !shown("Войдите в аккаунт VK") }
+            compose.onNodeWithText("Токен").performScrollTo().performClick()
+            compose.waitUntil(5_000) { shown("Токен VK") }
+            assertFalse(asked())
+            androidx.test.espresso.Espresso.pressBack()
+            compose.waitUntil(5_000) { !shown("Токен VK") }
             pick(AROUND, HASHES)
             compose.waitUntil(5_000) { access() == VkAccess.Hashes }
 
