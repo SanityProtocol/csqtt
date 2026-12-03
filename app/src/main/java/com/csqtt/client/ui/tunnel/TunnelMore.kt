@@ -466,8 +466,8 @@ private fun StreamsPerHash(view: TunnelView) {
         val width = size.width - 2 * inset
         val stroke = 4.dp.toPx()
         val thumb = PerHashStreams.fraction(value)
-        // the colour changes at the notch between 5 and 6
-        val edge = (PerHashStreams.fraction(PerHashStreams.SAFE) + PerHashStreams.fraction(PerHashStreams.SAFE + 1)) / 2
+        // the colour changes at the notch on 5, under the scale's «5»
+        val edge = PerHashStreams.edge()
         listOf(0f to edge to colors.ok, edge to 1f to colors.warn).forEach { (span, color) ->
             val (from, to) = span
             drawLine(color.copy(alpha = 0.3f), Offset(inset + width * from, y), Offset(inset + width * to, y), stroke, StrokeCap.Butt)

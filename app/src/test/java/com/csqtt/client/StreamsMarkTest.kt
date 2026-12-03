@@ -134,5 +134,7 @@ class StreamsMarkTest {
         assertEquals(0f, PerHashStreams.fraction(1), 0f)
         assertEquals(1f, PerHashStreams.fraction(10), 0f)
         assertEquals((1..10).toList(), (1..10).map { PerHashStreams.valueAt(PerHashStreams.fraction(it)) })
+        // the green ends on the 5 stop, under the scale's «5», no further (the operator, 2026-12-03)
+        assertEquals(PerHashStreams.fraction(5), PerHashStreams.edge(), 0f)
     }
 }

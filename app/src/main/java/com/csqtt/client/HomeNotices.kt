@@ -94,7 +94,11 @@ internal fun homeNotices(
             add(HomeNotice.ServerQuestion(question.title, question.text, question.action, DeployOwner.vpsOf(question)))
         }
     }
-    if (state is ConnectionState.Failed) {
+    // a stop for no VK account, or none selected, is over once the phone has a selected one: nothing is left to act on
+    // (the operator, 2026-12-03: «I logged in, it said "Аккаунт подключён", but I still see the login to vk message»)
+    val resolved = state is ConnectionState.Failed && accountSelected &&
+        (state.reason == StopCause.VK_SIGN_IN || state.reason == StopCause.VK_CHOOSE_ACCOUNT)
+    if (state is ConnectionState.Failed && !resolved) {
         add(
             HomeNotice.Stopped(
                 cause = state.reason,

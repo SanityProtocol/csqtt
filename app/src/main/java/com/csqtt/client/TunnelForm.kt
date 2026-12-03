@@ -146,6 +146,13 @@ internal object PerHashStreams {
     /** Where [streams] stands on the track, from 0 at 1 to 1 at 10. */
     fun fraction(streams: Int): Float = (streams.coerceIn(MIN, MAX) - MIN).toFloat() / (MAX - MIN)
 
+    /**
+     * Where the green part of the line ends and the orange begins, with its notch: at the [SAFE] stop itself, under the
+     * scale's «5» — no green past it (the operator, 2026-12-03, on the built screen: «the green bar colour does not end
+     * where it has to - it goes over 5»; it ended at the notch between 5 and 6).
+     */
+    fun edge(): Float = fraction(SAFE)
+
     /** The stop nearest to a touch at [fraction] of the track. */
     fun valueAt(fraction: Float): Int = MIN + Math.round(fraction.coerceIn(0f, 1f) * (MAX - MIN))
 

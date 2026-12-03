@@ -203,6 +203,12 @@ class VkAccessTest {
                 assertFalse("nothing was started", TunnelManager.running.value)
                 assertEquals(StopCause.VK_SIGN_IN, TunnelManager.failure.value)
             }
+            // the sign-in done, the card goes: nothing is left to act on (the operator, 2026-12-03)
+            runBlocking { own.saveVkAccessToken(token('a'), ID) }
+            ActivityScenario.launch(MainActivity::class.java).use {
+                compose.waitUntil(10_000) { compose.onAllNodes(hasContentDescription("Включить VPN")).fetchSemanticsNodes().isNotEmpty() }
+                assertFalse(shown("VK пускает в звонки только вошедших в аккаунт. Туннель не запущен."))
+            }
             // with accounts on the phone and none selected, the list is the way out
             runBlocking {
                 own.saveVkAccessToken(token('a'), ID)
