@@ -386,11 +386,17 @@ class TunnelService : Service() {
         return active.takeIf { hasPhysicalWifiCapability(capabilities) }
     }
 
-    /** «Возобновить» was tapped on the Wi-Fi the phone is on, and the phone has not left it since. */
+    /**
+     * «Возобновить» was tapped on the Wi-Fi the phone is on, and the phone has not left it since. A network is left once
+     * neither the callback reports it nor Android gives it as the default: Android can give a Wi-Fi as the default a
+     * moment after the callback lost it, and the mark forgotten at the loss alone paused the tunnel in that moment (the
+     * review's F2 of p3-b4b2-pause). The next visit — another network — pauses again.
+     */
     private fun resumedHere(): Boolean {
         val active = activeWifiNetwork()
         return synchronized(wifiNetworkLock) {
-            wifiResumedOn.isNotEmpty() && (physicalWifiNetworks.any { it in wifiResumedOn } || (active != null && active in wifiResumedOn))
+            wifiResumedOn.retainAll(marksKept(wifiResumedOn, physicalWifiNetworks, active))
+            wifiResumedOn.isNotEmpty()
         }
     }
 
@@ -1557,7 +1563,17 @@ class TunnelService : Service() {
             LogLevel.NET,
         )
         updateNotification("Подключение...")
-        if (!restoreTunnel()) stopTunnel()
+        if (!restoreTunnel()) {
+            stopTunnel()
+            return
+        }
+        // the network asked again once it has settled: a decision made in the moment the phone left its Wi-Fi (Android
+        // can give the lost Wi-Fi as the default then) is not left standing over the tunnel back on, which nothing else
+        // asks about while it runs (the operator's report on 2.6.0, 2026-12-03: «имя сети неизвестно» on mobile data)
+        serviceScope.launch {
+            delay(NETWORK_SWAP_SETTLE_MS)
+            reconcileWifiAutoPause()
+        }
     }
 
     private fun startWifiAutoPauseWatch() {
@@ -1594,7 +1610,6 @@ class TunnelService : Service() {
             } else {
                 physicalWifiNetworks.remove(network)
                 wifiNames.lost(network)
-                wifiResumedOn.remove(network)
             }
         }
     }
@@ -1613,8 +1628,6 @@ class TunnelService : Service() {
         synchronized(wifiNetworkLock) {
             physicalWifiNetworks.remove(network)
             wifiNames.lost(network)
-            // the phone left the network «Возобновить» was tapped on: the next visit pauses again (P3 B4b-2)
-            wifiResumedOn.remove(network)
         }
     }
 

@@ -448,7 +448,7 @@ internal fun RunConfirm(arg: String, close: () -> Unit) {
     val pauseRow = @Composable {
         tunnelOn?.let { profile ->
             ValueBox {
-                PauseSwitch(pause, { pause = it }, stringResource(R.string.server_pause_now, profile.name), Modifier.padding(horizontal = 14.dp))
+                PauseSwitch(pause, { pause = it }, stringResource(R.string.server_pause_now, profile.name), Modifier.padding(horizontal = 14.dp, vertical = 8.dp))
             }
         }
     }

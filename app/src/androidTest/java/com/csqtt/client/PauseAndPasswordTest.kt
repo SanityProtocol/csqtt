@@ -287,6 +287,29 @@ class PauseAndPasswordTest {
     }
 
     @Test
+    fun aPickOfAnotherProfileEndsAServersPauseAndTheTunnelComesBackOnIt() = runBlocking {
+        val other = checkNotNull(store.addManualProfile())
+        manual = other
+        TunnelManager.applyRunIdentity(TunnelManager.RunIdentity(profile, null, emptyList()))
+        val work = WorkPause("обновление", "Хельсинки")
+        TunnelManager.workPause.value = work
+        TunnelManager.pausedForWork.value = work
+        TunnelManager.autoPausedForWifi.value = true
+        // the run's own profile picked again: the pause stays
+        pickProfile(context, store, profile)
+        assertEquals(work, TunnelManager.workPause.value)
+        // another profile (the review's F4): the server's pause ends, and the run comes back on the pick
+        pickProfile(context, store, other)
+        assertNull(TunnelManager.workPause.value)
+        assertEquals(other, TunnelManager.runTargetProfile())
+        // a Wi-Fi's pause is not the pick's to end: it resumes on the pick when the phone leaves the network
+        TunnelManager.pausedForWork.value = null
+        pickProfile(context, store, profile)
+        assertTrue(TunnelManager.autoPausedForWifi.value)
+        assertEquals(profile, TunnelManager.runTargetProfile())
+    }
+
+    @Test
     fun aPasswordTheServerRefusedIsReadFromTheServerOrMendedByHand() {
         runBlocking { store.saveHomeLayout(HomeLayout.List) }
         TunnelManager.applyRunIdentity(TunnelManager.RunIdentity(profile, null, emptyList()))

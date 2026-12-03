@@ -323,7 +323,9 @@ internal object RunKeeps {
     fun onFatal(code: String, message: String, hashMode: String?, tokenFromLink: Boolean): CoreFatal {
         val refusal = VkRefusal.ofEvent(code).takeIf { hashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS }
         return when {
-            refusal == null -> CoreFatal.Stop(StopCause.deviceLimit(message) ?: message)
+            // the server's own refusals in the app's words: the event is the run's first cause, before any line of the log
+            // (the review's F1 of p3-b4b2-pause: «Обновить с сервера» keys on PASSWORD_REFUSED)
+            refusal == null -> CoreFatal.Stop(StopCause.deviceLimit(message) ?: StopCause.passwordRefused(message) ?: message)
             tokenFromLink -> CoreFatal.Stop(StopCause.vkCallsNotCreated(refusal, tokenFromLink = true), said = message)
             else -> CoreFatal.Hold(refusal)
         }

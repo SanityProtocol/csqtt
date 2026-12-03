@@ -93,6 +93,31 @@ class TunnelPauseTest {
     }
 
     @Test
+    fun `the core's own refusal of the password is the run's cause in the app's words - the event comes first`() {
+        // the core says it by its fatal event before any line of its log (rust-client session.rs: handshake_rejected), and
+        // the run keeps its first cause: the review's F1 of p3-b4b2-pause
+        for (mode in listOf(null, CsqttConstants.VkAutoHash.MODE_AUTO_JS, CsqttConstants.VkAutoHash.MODE_MANUAL)) {
+            assertEquals(
+                "$mode", CoreFatal.Stop(StopCause.PASSWORD_REFUSED),
+                RunKeeps.onFatal("handshake_rejected", "FATAL_AUTH: неверный пароль подключения", mode, tokenFromLink = false),
+            )
+        }
+        assertEquals(CoreFatal.Stop(StopCause.DEVICE_LIMIT), RunKeeps.onFatal("handshake_rejected", "FATAL_AUTH: достигнут лимит устройств для этого пароля", null, false))
+        assertEquals(CoreFatal.Stop("FATAL_AUTH: срок действия пароля истёк"), RunKeeps.onFatal("handshake_rejected", "FATAL_AUTH: срок действия пароля истёк", null, false))
+    }
+
+    @Test
+    fun `«Возобновить» holds on a Wi-Fi until the phone has left it - by the callback and by the default network`() {
+        val marks = setOf("wifi-1")
+        assertEquals(marks, marksKept(marks, reported = setOf("wifi-1"), default = null))
+        // the callback lost it, and Android still gives it as the default: not left yet (the review's F2)
+        assertEquals(marks, marksKept(marks, reported = emptySet(), default = "wifi-1"))
+        assertEquals(emptySet<String>(), marksKept(marks, reported = emptySet(), default = null))
+        // the next visit is another network: it is not marked
+        assertEquals(emptySet<String>(), marksKept(marks, reported = setOf("wifi-2"), default = "wifi-2"))
+    }
+
+    @Test
     fun `«Главная» says what a pause is for`() {
         val work = WorkPause("обновление", "Хельсинки")
         assertEquals(listOf<HomeNotice>(HomeNotice.PausedFor(work)), homeNotices(ConnectionState.PausedForWork, true, null, false, null, null, pausedFor = work))

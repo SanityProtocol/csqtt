@@ -2,6 +2,7 @@ package com.csqtt.client
 
 import android.content.Context
 import android.content.Intent
+import kotlinx.coroutines.flow.getAndUpdate
 
 /**
  * The operator (2026-11-21): a run stays on its profile until the user picks another one. A pick of another profile
@@ -112,6 +113,7 @@ internal suspend fun pickUnlessItEndsTheTunnel(context: Context, store: Settings
  * ([SettingsStore.saveActiveProfile]).
  */
 internal suspend fun pickProfile(context: Context, store: SettingsStore, profile: Int) {
+    val before = TunnelManager.runTargetProfile()
     store.pickConnection(profile)
     val runOn = ProfileSwitch.runIsOn(
         TunnelManager.running.value, TunnelManager.starting.value,
@@ -127,5 +129,10 @@ internal suspend fun pickProfile(context: Context, store: SettingsStore, profile
         // a run paused on Wi-Fi resumes on the pick (its run_profile)
         TunnelManager.sourceProfile = profile
         store.saveRunProfile(profile)
+        // a server's pause held the tunnel off the server under work (P3 B4b-2): a pick of another profile ends it, as
+        // «Возобновить» does, and the tunnel comes back on the pick; a Wi-Fi's pause stays (the review's F4)
+        if (profile != before && TunnelManager.workPause.getAndUpdate { null } != null) {
+            TunnelService.poke(context, TunnelService.ACTION_PAUSE_CHANGED)
+        }
     }
 }

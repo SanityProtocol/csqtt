@@ -35,6 +35,13 @@ internal data class WorkPause(val work: String, val server: String) {
 internal fun pauseAction(wifi: Boolean, work: Boolean, desiredRunning: Boolean, paused: Boolean): WifiAutoPauseAction =
     wifiAutoPauseAction(enabled = true, wifiConnected = wifi || work, desiredRunning = desiredRunning, paused = paused)
 
+/**
+ * «Возобновить»'s marks the phone has not left (P3 B4b-2): the Wi-Fi networks the callback still reports ([reported]), or
+ * the one Android gives as the default ([default]) — which it can do a moment after the callback lost it (the review's
+ * F2). A network gone from both is left, and its next visit pauses again.
+ */
+internal fun <N> marksKept(marks: Set<N>, reported: Set<N>, default: N?): Set<N> = marks.filterTo(LinkedHashSet()) { it in reported || it == default }
+
 /** The profile the tunnel runs on in [state] — on, and neither paused nor stopping — else null. */
 internal fun tunnelRunsOn(state: ConnectionState, profile: Int): Int? = profile.takeIf { state.powerIsOn && !state.paused && it >= 0 }
 
