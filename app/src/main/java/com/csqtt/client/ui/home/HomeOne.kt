@@ -9,6 +9,9 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.FlowRowScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -173,7 +176,7 @@ internal fun HomeOne(view: HomeView) {
                                 is HomeNotice.WifiOffer -> {
                                     Text(WifiCopy.offer(notice.network), style = Type.bodyStrong, color = colors.text, textAlign = TextAlign.Center)
                                     NoteLine(notice.rule.rememberEffect, colors.muted)
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    NoteButtons {
                                         TextBtn(stringResource(R.string.home_wifi_later), { view.actions.wifiLater(notice.network) })
                                         TextBtn(stringResource(R.string.home_wifi_remember), { view.actions.wifiRemember(notice.network, notice.rule) })
                                     }
@@ -185,7 +188,7 @@ internal fun HomeOne(view: HomeView) {
                                         is PasswordFix.FromServer -> TextBtn(stringResource(R.string.home_refresh_server), { view.actions.refreshFromServer(fix) })
                                         PasswordFix.NoSsh -> {
                                             NoteLine(stringResource(R.string.home_no_ssh), colors.muted)
-                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            NoteButtons {
                                                 TextBtn(stringResource(R.string.home_open_tunnel), view.actions.openTunnel)
                                                 TextBtn(stringResource(R.string.server_add_vps), view.actions.addVps)
                                             }
@@ -193,7 +196,7 @@ internal fun HomeOne(view: HomeView) {
                                         null -> Unit
                                     }
                                     if (notice.vkSignIn || notice.vkChoose || notice.appSettings) {
-                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        NoteButtons {
                                             if (notice.vkSignIn) TextBtn(stringResource(R.string.home_stopped_vk), view.actions.vkSignIn)
                                             if (notice.vkChoose) TextBtn(stringResource(R.string.home_stopped_choose), view.actions.vkChoose)
                                             // the cause asks for a setting, so it carries the way there
@@ -206,7 +209,7 @@ internal fun HomeOne(view: HomeView) {
                                 )
                                 HomeNotice.NeedLink -> {
                                     NoteLine(stringResource(R.string.home_need_link_title), colors.warn)
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    NoteButtons {
                                         TextBtn(stringResource(R.string.home_add_link), view.actions.addProfile)
                                         TextBtn(stringResource(R.string.home_open_tunnel), view.actions.openTunnel)
                                     }
@@ -215,14 +218,14 @@ internal fun HomeOne(view: HomeView) {
                                 // F-HomeOneFirst; the operator, 2026-12-03: «Нужна ссылка csqtt:// и вход в VK»)
                                 HomeNotice.NeedAccount -> {
                                     NoteLine(stringResource(R.string.home_need_account_title), colors.warn)
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    NoteButtons {
                                         TextBtn(stringResource(R.string.tunnel_token), view.actions.vkToken)
                                         TextBtn(stringResource(R.string.home_stopped_vk), view.actions.vkSignIn)
                                     }
                                 }
                                 HomeNotice.NeedLinkAndAccount -> {
                                     NoteLine(stringResource(R.string.home_need_both_line), colors.warn)
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    NoteButtons {
                                         TextBtn(stringResource(R.string.home_add_link), view.actions.addProfile)
                                         TextBtn(stringResource(R.string.home_stopped_vk), view.actions.vkSignIn)
                                     }
@@ -451,4 +454,18 @@ private fun Traffic(modifier: Modifier = Modifier) {
     Box(modifier.fillMaxWidth().graphicsLayer(), contentAlignment = Alignment.TopCenter) {
         Text(text, style = Line, color = Csq.colors.muted, textAlign = TextAlign.Center)
     }
+}
+
+/**
+ * A note's buttons, in a row under it (the operator, 2026-12-03: «All notes as drawn»): centred, and onto a second line
+ * where they do not fit beside each other — a narrow phone, a large font — never cut (the verify of e567489, N1).
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun NoteButtons(content: @Composable FlowRowScope.() -> Unit) {
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+        content = content,
+    )
 }

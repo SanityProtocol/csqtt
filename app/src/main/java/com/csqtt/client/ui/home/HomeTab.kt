@@ -304,7 +304,7 @@ internal fun HomeLayoutSwitch(layout: HomeLayout) {
 
 /**
  * What a tap on the C needs, and what Home says of it: whether the profile can start ([blocker] null), and whether what
- * it lacks is its link ([linkMissing]; a start would name the hashes first, which a missing link leaves it without).
+ * it lacks is its link ([linkMissing]; a start names the link first — then the VK account, then the hashes, RunView.startBlocker).
  */
 internal class HomeStart(
     val blocker: ConnectionStartBlocker?,
