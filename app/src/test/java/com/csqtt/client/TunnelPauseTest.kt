@@ -62,16 +62,27 @@ class TunnelPauseTest {
     }
 
     @Test
-    fun `a Wi-Fi the network callback no longer reports is no network whose name is unknown`() {
+    fun `«имя сети неизвестно» is said only once it lasts - never in the moment a Wi-Fi joins or is left`() {
         val rules = WifiRules(enabled = true, rule = WifiRule.ONLY_CHECKED, checked = setOf("Дом"), saved = setOf("Дом"))
-        // the operator's report (2026-12-03, on 2.6.0): the phone left its checked Wi-Fi, Android still gave it as the
-        // default network a moment after the callback lost it, and «имя сети неизвестно» stayed over a tunnel on mobile data
-        assertFalse(wifiStatusOf(rules, WifiDecision.NAME_UNKNOWN, null, null, seen = false).nameUnknown)
-        assertTrue(wifiStatusOf(rules, WifiDecision.NAME_UNKNOWN, null, null, seen = true).nameUnknown)
-        assertFalse(wifiStatusOf(rules, WifiDecision.PAUSE, "Дом", null, seen = true).nameUnknown)
-        assertEquals(WifiRule.ONLY_CHECKED, wifiStatusOf(rules, WifiDecision.NONE, null, null, seen = false).rule)
-        assertEquals(WifiRule.ALL, wifiStatusOf(rules.copy(enabled = false), WifiDecision.NONE, null, null, seen = false).rule)
-        assertEquals("Кафе", wifiStatusOf(rules, WifiDecision.STAY, "Кафе", "Кафе", seen = true).offer)
+        assertFalse(wifiStatusOf(rules, WifiDecision.NAME_UNKNOWN, null, null, lasting = false).nameUnknown)
+        assertTrue(wifiStatusOf(rules, WifiDecision.NAME_UNKNOWN, null, null, lasting = true).nameUnknown)
+        assertFalse(wifiStatusOf(rules, WifiDecision.PAUSE, "Дом", null, lasting = true).nameUnknown)
+        assertEquals(WifiRule.ONLY_CHECKED, wifiStatusOf(rules, WifiDecision.NONE, null, null, lasting = false).rule)
+        assertEquals(WifiRule.ALL, wifiStatusOf(rules.copy(enabled = false), WifiDecision.NONE, null, null, lasting = false).rule)
+        assertEquals("Кафе", wifiStatusOf(rules, WifiDecision.STAY, "Кафе", "Кафе", lasting = false).offer)
+
+        // the operator's reports on 2.6.0 (2026-12-03): a saved Wi-Fi joining is reported before Android gives its name, and
+        // a Wi-Fi left is Android's default a moment after the callback lost it — neither is said
+        val settle = NameUnknownSettle()
+        val wait = NameUnknownSettle.SETTLE_MS
+        assertEquals("the first moment: not said, asked again in a while", false to true, settle.update(unknown = true, nowMs = 1_000))
+        assertEquals(false to false, settle.update(unknown = true, nowMs = 1_000 + wait - 1))
+        assertEquals("the name came: nothing said, the moment forgotten", false to false, settle.update(unknown = false, nowMs = 2_000))
+        assertEquals(false to true, settle.update(unknown = true, nowMs = 10_000))
+        // it lasted: said, and from then on while it lasts
+        assertEquals(true to false, settle.update(unknown = true, nowMs = 10_000 + wait))
+        assertEquals(true to false, settle.update(unknown = true, nowMs = 60_000))
+        assertEquals(false to false, settle.update(unknown = false, nowMs = 61_000))
     }
 
     @Test

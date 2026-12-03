@@ -107,17 +107,46 @@ internal data class WifiStatus(
 }
 
 /**
- * What the service tells of the Wi-Fi (F6). [seen]: a Wi-Fi network is among those the network callback reported — the
- * ones a name is read from. Android can give a Wi-Fi as the default network a moment after the callback reported it lost
- * (the phone leaving it): that is no network whose name is unknown, and is never said as one — said at that moment, the
- * card stayed over a tunnel back on mobile data, as nothing asks the network again (the operator, 2026-12-03, on 2.6.0).
+ * What the service tells of the Wi-Fi (F6). [lasting]: the name has stayed unknown on a Wi-Fi the callback reports for
+ * [NameUnknownSettle.SETTLE_MS] ([NameUnknownSettle]) — «имя сети неизвестно» is said of that alone.
  */
-internal fun wifiStatusOf(rules: WifiRules, decision: WifiDecision, name: String?, offer: String?, seen: Boolean) = WifiStatus(
+internal fun wifiStatusOf(rules: WifiRules, decision: WifiDecision, name: String?, offer: String?, lasting: Boolean) = WifiStatus(
     rule = if (rules.enabled) rules.rule else WifiRule.ALL,
     name = name,
-    nameUnknown = decision == WifiDecision.NAME_UNKNOWN && seen,
+    nameUnknown = decision == WifiDecision.NAME_UNKNOWN && lasting,
     offer = offer,
 )
+
+/**
+ * «Автопауза не действует: имя сети Wi-Fi неизвестно» is a lasting state — no precise location, a start in the background
+ * (M-54) — never a moment (the operator's two reports on 2.6.0, 2026-12-03): a Wi-Fi joining is reported before Android
+ * gives its name, and a Wi-Fi left can still be Android's default a moment after the callback lost it. The rule's decision
+ * is the same at once (an unknown name never pauses); the line is said only once the name has stayed unknown, on a Wi-Fi
+ * the callback reports, for [SETTLE_MS]. Not thread-safe: the service calls it under its pause lock.
+ */
+internal class NameUnknownSettle {
+    private var since = 0L
+
+    /**
+     * The name is [unknown] now, at [nowMs]: first, whether the line is said; then whether the network is to be asked
+     * again in [SETTLE_MS] — the first moment it is unknown, so the line comes even when nothing else changes.
+     */
+    fun update(unknown: Boolean, nowMs: Long): Pair<Boolean, Boolean> {
+        if (!unknown) {
+            since = 0L
+            return false to false
+        }
+        if (since == 0L) {
+            since = nowMs
+            return false to true
+        }
+        return (nowMs - since >= SETTLE_MS) to false
+    }
+
+    companion object {
+        const val SETTLE_MS = 4_000L
+    }
+}
 
 internal object WifiCopy {
     const val NAME_UNKNOWN = "Автопауза не действует: имя сети Wi-Fi неизвестно"

@@ -146,6 +146,8 @@ class TunnelService : Service() {
     // P3 B4b-2: the Wi-Fi networks «Возобновить» was tapped on: no Wi-Fi pause there until the phone leaves them (under
     // wifiNetworkLock); the next visit to the network pauses again
     private val wifiResumedOn = mutableSetOf<Network>()
+    // «имя сети неизвестно» said only once it lasts (under autoPauseMutex, from publishWifiStatus)
+    private val nameUnknown = NameUnknownSettle()
 
     override fun onCreate() {
         super.onCreate()
@@ -1478,12 +1480,24 @@ class TunnelService : Service() {
     /** B5f2 (F6): what the rule decided, for the screens and the notification; the offer's notice follows it. */
     private fun publishWifiStatus(decision: WifiDecision, onWifi: Boolean, name: String?) {
         if (!autoPauseRequested || isStopping) {
+            nameUnknown.update(unknown = false, nowMs = 0L)
             TunnelManager.wifiStatus.value = null
             syncOfferNotice(null)
             return
         }
         val offer = wifiOffer(wifiRules, onWifi, name)
-        TunnelManager.wifiStatus.value = wifiStatusOf(wifiRules, decision, name, offer, seen = hasPhysicalWifiNetwork())
+        // «имя сети неизвестно» only once it lasts, on a Wi-Fi the callback reports (the operator's reports on 2.6.0)
+        val (lasting, askAgain) = nameUnknown.update(
+            unknown = decision == WifiDecision.NAME_UNKNOWN && hasPhysicalWifiNetwork(),
+            nowMs = SystemClock.elapsedRealtime(),
+        )
+        if (askAgain) {
+            serviceScope.launch {
+                delay(NameUnknownSettle.SETTLE_MS)
+                reconcileWifiAutoPause()
+            }
+        }
+        TunnelManager.wifiStatus.value = wifiStatusOf(wifiRules, decision, name, offer, lasting)
         syncOfferNotice(offer)
     }
 
@@ -1563,17 +1577,7 @@ class TunnelService : Service() {
             LogLevel.NET,
         )
         updateNotification("Подключение...")
-        if (!restoreTunnel()) {
-            stopTunnel()
-            return
-        }
-        // the network asked again once it has settled: a decision made in the moment the phone left its Wi-Fi (Android
-        // can give the lost Wi-Fi as the default then) is not left standing over the tunnel back on, which nothing else
-        // asks about while it runs (the operator's report on 2.6.0, 2026-12-03: «имя сети неизвестно» on mobile data)
-        serviceScope.launch {
-            delay(NETWORK_SWAP_SETTLE_MS)
-            reconcileWifiAutoPause()
-        }
+        if (!restoreTunnel()) stopTunnel()
     }
 
     private fun startWifiAutoPauseWatch() {
