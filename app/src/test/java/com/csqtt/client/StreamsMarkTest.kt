@@ -122,7 +122,7 @@ class StreamsMarkTest {
 
     @Test
     fun `«Потоки на хеш» is 1 to 10, orange from 6, and its total counts the six hashes a start uses at most`() {
-        // card p3-vk-account-entry, plan §3.6: green to 5, orange from 6 (the notch between them)
+        // card p3-vk-account-entry, plan §3.6: green to 5, orange from 6 (the colour changes on the 5 stop)
         assertEquals(listOf(false, false, true, true), listOf(1, 5, 6, 10).map(PerHashStreams::orange))
         // the total: the hashes a start uses × the count — a seventh hash carries nothing (the core takes six)
         assertEquals(18, PerHashStreams.total(3, 6))

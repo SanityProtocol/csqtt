@@ -397,7 +397,7 @@ private fun Streams(view: TunnelView) {
 /**
  * «Потоки на хеш» (plan VK-ACCOUNT-ENTRY §3.6; the canvas, vk-account-entry/streams-final): the streams «По хешам» opens
  * on every hash, 1–10 in steps of one. The count's badge and the line take the zone's colour — green to 5, orange from 6,
- * the colour changing at the notch between them — the scale says 1, 5 and 10 under their stops, and under it the total
+ * the colour changing at the notch on 5 (PerHashStreams.edge) — the scale says 1, 5 and 10 under their stops, and under it the total
  * the account opens: the hashes a start uses × the count. Above 5 an orange line says what that costs after a network
  * switch; nothing is asked. Stored when the thumb is let go.
  */

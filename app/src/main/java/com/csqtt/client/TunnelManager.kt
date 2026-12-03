@@ -538,6 +538,22 @@ object TunnelManager {
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private val stopCauseWriter = Dispatchers.IO.limitedParallelism(1)
 
+    /**
+     * The phone has a selected VK account now, and the stop is one that ends with it (StopCause.accountResolves: a start
+     * refused for no account, or none selected): the stop, its stored cause and its notification go, as the next start
+     * would clear them — on «Главная» in both layouts, after a process death too. CsqttApplication calls it while both
+     * hold. Any other stop stays until the next start.
+     */
+    internal fun endStopAnAccountResolves(context: Context) {
+        val cause = failure.value ?: return
+        if (!StopCause.accountResolves(cause) || running.value || starting.value) return
+        runFatal.set(FirstFatal())
+        failure.value = null
+        val appContext = context.applicationContext
+        StopNotice.cancel(appContext)
+        scope.launch(stopCauseWriter) { runCatching { SettingsStore(appContext).clearLastStopCause() } }
+    }
+
     /** B5h1: at the app's start, the cause an earlier process stored, unless a run began meanwhile (StopCause.restored). */
     internal fun restoreStoppedCause(stored: String?) {
         StopCause.restored(stored, running.value, starting.value, failure.value)?.let { failure.value = it }

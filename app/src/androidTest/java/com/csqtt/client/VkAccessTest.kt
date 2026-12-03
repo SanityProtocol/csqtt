@@ -203,12 +203,22 @@ class VkAccessTest {
                 assertFalse("nothing was started", TunnelManager.running.value)
                 assertEquals(StopCause.VK_SIGN_IN, TunnelManager.failure.value)
             }
-            // the sign-in done, the card goes: nothing is left to act on (the operator, 2026-12-03)
+            // the sign-in done, the stop itself ends — its card, and the red status of «Одно подключение» with it: both
+            // layouts are ready to connect (the operator, 2026-12-03; the review of 580bd8f: the card alone had gone)
             runBlocking { own.saveVkAccessToken(token('a'), ID) }
-            ActivityScenario.launch(MainActivity::class.java).use {
-                compose.waitUntil(10_000) { compose.onAllNodes(hasContentDescription("Включить VPN")).fetchSemanticsNodes().isNotEmpty() }
-                assertFalse(shown("VK пускает в звонки только вошедших в аккаунт. Туннель не запущен."))
+            val waited = System.currentTimeMillis()
+            while (TunnelManager.failure.value != null && System.currentTimeMillis() - waited < 5_000) Thread.sleep(50)
+            assertEquals(null, TunnelManager.failure.value)
+            for (layout in listOf(HomeLayout.List, HomeLayout.One)) {
+                runBlocking { store.saveHomeLayout(layout) }
+                ActivityScenario.launch(MainActivity::class.java).use {
+                    // «Список профилей» says a tap connects; «Одно подключение» has no such hint, only the state
+                    compose.waitUntil(10_000) { shown(if (layout == HomeLayout.List) "Нажмите, чтобы подключиться" else "Отключено") }
+                    assertFalse("$layout", shown("VK пускает в звонки только вошедших в аккаунт. Туннель не запущен."))
+                    assertFalse("$layout", shown(StopCause.VK_SIGN_IN))
+                }
             }
+            runBlocking { store.saveHomeLayout(HomeLayout.List) }
             // with accounts on the phone and none selected, the list is the way out
             runBlocking {
                 own.saveVkAccessToken(token('a'), ID)

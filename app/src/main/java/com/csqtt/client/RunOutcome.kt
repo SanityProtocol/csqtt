@@ -126,6 +126,14 @@ internal object StopCause {
      */
     fun accountChoiceHelps(cause: String): Boolean = cause == VK_ACCOUNT_REFUSED || cause == VK_CHOOSE_ACCOUNT
 
+    /**
+     * A stop that a selected VK account ends: the start was refused for no account, or none selected — once the phone has
+     * one selected, nothing is left to act on (TunnelManager.endStopAnAccountResolves; the operator, 2026-12-03: «I
+     * logged in, it said "Аккаунт подключён", but I still see the login to vk message»). A refused account is a stop of
+     * the run, and stays.
+     */
+    fun accountResolves(cause: String): Boolean = cause == VK_SIGN_IN || cause == VK_CHOOSE_ACCOUNT
+
     /** A notification of its own only while the app is not in front; in front, «Подключение» shows the cause. */
     fun announces(appInFront: Boolean): Boolean = !appInFront
 
