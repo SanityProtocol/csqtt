@@ -148,7 +148,11 @@ internal fun HomeOne(view: HomeView) {
         ) {
             Logo(on, state.paused, canTap, description, view.moves, view.actions.tap)
             StatusWord(stateLabel(view), view.visuals.status, view.moves)
-            // every kind is drawn here: the list does the same in its own way, and neither can leave one out
+
+            // a pause says what it is for in the time's place, as the list does (the operator's own picture, 2026-12-03)
+            HomeLine(Unit.takeIf { !state.paused }, moves = view.moves) { Clock(on, view.moves) }
+            // every kind is drawn here, UNDER the time, its buttons in a row (the operator, 2026-12-03: «All notes as drawn»):
+            // the state and the time never move for a note; the list does the same in its own way, and neither can leave one out
             Notes(view.moves) {
                 for (notice in view.notices) {
                     // these two close the card, after the figures: here they take no room
@@ -188,32 +192,42 @@ internal fun HomeOne(view: HomeView) {
                                         }
                                         null -> Unit
                                     }
-                                    if (notice.vkSignIn) TextBtn(stringResource(R.string.home_stopped_vk), view.actions.vkSignIn)
-                                    if (notice.vkChoose) TextBtn(stringResource(R.string.home_stopped_choose), view.actions.vkChoose)
-                                    // the cause asks for a setting, so it carries the way there
-                                    if (notice.appSettings) TextBtn(stringResource(R.string.home_app_settings), view.actions.appSettings)
+                                    if (notice.vkSignIn || notice.vkChoose || notice.appSettings) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            if (notice.vkSignIn) TextBtn(stringResource(R.string.home_stopped_vk), view.actions.vkSignIn)
+                                            if (notice.vkChoose) TextBtn(stringResource(R.string.home_stopped_choose), view.actions.vkChoose)
+                                            // the cause asks for a setting, so it carries the way there
+                                            if (notice.appSettings) TextBtn(stringResource(R.string.home_app_settings), view.actions.appSettings)
+                                        }
+                                    }
                                 }
                                 HomeNotice.Captcha -> Btn(
                                     stringResource(R.string.home_captcha_solve), view.actions.openCaptcha, kind = BtnKind.Primary, small = true,
                                 )
                                 HomeNotice.NeedLink -> {
                                     NoteLine(stringResource(R.string.home_need_link_title), colors.warn)
-                                    TextBtn(stringResource(R.string.home_add_link), view.actions.addProfile)
-                                    TextBtn(stringResource(R.string.home_open_tunnel), view.actions.openTunnel)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        TextBtn(stringResource(R.string.home_add_link), view.actions.addProfile)
+                                        TextBtn(stringResource(R.string.home_open_tunnel), view.actions.openTunnel)
+                                    }
                                 }
                                 // what is missing, a line under the time as for the link (the canvas, F-HomeOneNoAccount,
                                 // F-HomeOneFirst; the operator, 2026-12-03: «Нужна ссылка csqtt:// и вход в VK»)
                                 HomeNotice.NeedAccount -> {
                                     NoteLine(stringResource(R.string.home_need_account_title), colors.warn)
-                                    TextBtn(stringResource(R.string.tunnel_token), view.actions.vkToken)
-                                    TextBtn(stringResource(R.string.home_stopped_vk), view.actions.vkSignIn)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        TextBtn(stringResource(R.string.tunnel_token), view.actions.vkToken)
+                                        TextBtn(stringResource(R.string.home_stopped_vk), view.actions.vkSignIn)
+                                    }
                                 }
                                 HomeNotice.NeedLinkAndAccount -> {
                                     NoteLine(stringResource(R.string.home_need_both_line), colors.warn)
-                                    TextBtn(stringResource(R.string.home_add_link), view.actions.addProfile)
-                                    TextBtn(stringResource(R.string.home_stopped_vk), view.actions.vkSignIn)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        TextBtn(stringResource(R.string.home_add_link), view.actions.addProfile)
+                                        TextBtn(stringResource(R.string.home_stopped_vk), view.actions.vkSignIn)
+                                    }
                                 }
-                                // the layout's every question is said here, between the state and the time: what was
+                                // the layout's every question is said here, under the time: what was
                                 // checked, and the way to the choice (the canvas, F-HomeOneQuestion)
                                 is HomeNotice.ServerQuestion -> {
                                     NoteLine(notice.title, colors.accentText)
@@ -225,9 +239,6 @@ internal fun HomeOne(view: HomeView) {
                     }
                 }
             }
-
-            // a pause says what it is for in the time's place, as the list does (the operator's own picture, 2026-12-03)
-            HomeLine(Unit.takeIf { !state.paused }, moves = view.moves) { Clock(on, view.moves) }
             // a paused tunnel's two actions: the C resumes it, this button under its lines stops it (the operator, 2026-12-03)
             HomeLine(Unit.takeIf { state.paused }, moves = view.moves) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
