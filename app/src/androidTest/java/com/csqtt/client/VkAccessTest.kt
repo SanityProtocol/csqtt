@@ -261,6 +261,17 @@ class VkAccessTest {
                 runBlocking { own.saveVkAccessToken(token('b'), "7700099") }
                 compose.waitUntil(10_000) { !shown(StopCause.VK_CHOOSE_ACCOUNT) && shown("Нажмите, чтобы подключиться") }
             }
+            // a stop that asks to choose an account, and then no account is left: it ends, and «Войдите в VK» says the
+            // rest — never both cards (the review of 4b72f5a, F4)
+            runBlocking { store.vkAccounts.first().forEach { store.removeVkAccount(it.key) } }
+            TunnelManager.recordRunFailure(StopCause.VK_CHOOSE_ACCOUNT, context)
+            val waitedNone = System.currentTimeMillis()
+            while (TunnelManager.failure.value != null && System.currentTimeMillis() - waitedNone < 5_000) Thread.sleep(50)
+            assertEquals(null, TunnelManager.failure.value)
+            ActivityScenario.launch(MainActivity::class.java).use {
+                compose.waitUntil(10_000) { shown(needed) }
+                assertFalse(shown("Выбрать аккаунт"))
+            }
         } finally {
             TunnelManager.beginStartRequest(context)
             TunnelManager.starting.value = false

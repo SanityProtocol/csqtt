@@ -97,8 +97,8 @@ internal fun homeNotices(
     pausedFor: WorkPause? = null,
     /** What can be done about a refused password, for the profile the run was on (SettingsStore.passwordFix). */
     passwordFix: PasswordFix? = null,
-    /** The phone holds no VK account at all, as read (not before the list is known). */
-    noAccount: Boolean = false,
+    /** The phone holds no VK account at all; null while the list is not read yet — nothing is said of what is missing then. */
+    noAccount: Boolean? = false,
 ): List<HomeNotice> = buildList {
     if (!notificationsEnabled) add(HomeNotice.NotificationsOff)
     for (question in questions) {
@@ -128,7 +128,7 @@ internal fun homeNotices(
     }
     // only while nothing runs: a run on another profile is not this profile's missing link, nor its missing account. A
     // start refused for no account (the tile, the widget) says it in its own card, which this one would only repeat
-    if (!state.powerIsOn && state !is ConnectionState.Stopping) {
+    if (noAccount != null && !state.powerIsOn && state !is ConnectionState.Stopping) {
         val accountNeeded = noAccount && !(state is ConnectionState.Failed && StopCause.signInHelps(state.reason))
         when {
             linkMissing && accountNeeded -> add(HomeNotice.NeedLinkAndAccount)

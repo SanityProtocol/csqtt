@@ -1061,7 +1061,11 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                     prefs[getProfileKey(CSQTT_LINK_MODE, profile)] != null
             }
             if (!configured) {
-                prefs[getProfileKey(CSQTT_LINK_MODE, prefs[ACTIVE_PROFILE] ?: 0)] = true
+                val profile = prefs[ACTIVE_PROFILE] ?: 0
+                prefs[getProfileKey(CSQTT_LINK_MODE, profile)] = true
+                // and it is made on «Свой звонок», the default (card p3-vk-account-entry): a profile is made with its way
+                // WRITTEN — read from no keys it would be «По хешам», as a 2.5.3 profile is (the review of 4b72f5a, F1)
+                writeWayKeys(prefs, profile, VkAccess.Around)
             }
         }
 

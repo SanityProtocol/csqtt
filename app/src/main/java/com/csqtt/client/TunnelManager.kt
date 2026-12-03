@@ -539,10 +539,11 @@ object TunnelManager {
     private val stopCauseWriter = Dispatchers.IO.limitedParallelism(1)
 
     /**
-     * The phone has a selected VK account now, and the stop is one that ends with it (StopCause.accountResolves: a start
-     * refused for no account, or none selected): the stop, its stored cause and its notification go, as the next start
-     * would clear them — on «Главная» in both layouts, after a process death too. CsqttApplication calls it while both
-     * hold. Any other stop stays until the next start.
+     * A stop that a VK account ends (StopCause.accountResolves: a start refused for no account, or none selected, or VK
+     * refusing the run's account) is over: the phone has a selected account now, not marked refused — or, for the two that
+     * ask to choose one, it holds none at all any more, and «Главная»'s standing «Войдите в VK» says the rest. The stop,
+     * its stored cause and its notification go, as the next start would clear them — in both layouts of «Главная», after
+     * a process death too. CsqttApplication calls it; the store is read afresh here. Any other stop stays until the next start.
      */
     internal fun endStopAnAccountResolves(context: Context) {
         val cause = failure.value ?: return
@@ -553,9 +554,13 @@ object TunnelManager {
             // store may not have heard of that yet — the account the stop is for never ends it
             val store = SettingsStore(appContext)
             val selected = runCatching { store.vkSelectedAccount.first() }.getOrDefault("")
-            if (selected.isBlank()) return@launch
-            val marked = runCatching { store.vkAccounts.first() }.getOrDefault(emptyList()).any { it.key == selected && it.refusedAt > 0L }
-            if (marked || failure.value != cause || running.value || starting.value) return@launch
+            val accounts = runCatching { store.vkAccounts.first() }.getOrNull() ?: return@launch
+            val ends = if (accounts.isEmpty()) {
+                cause != StopCause.VK_SIGN_IN
+            } else {
+                selected.isNotBlank() && accounts.none { it.key == selected && it.refusedAt > 0L }
+            }
+            if (!ends || failure.value != cause || running.value || starting.value) return@launch
             runFatal.set(FirstFatal())
             failure.value = null
             StopNotice.cancel(appContext)

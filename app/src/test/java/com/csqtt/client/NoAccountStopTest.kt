@@ -50,4 +50,12 @@ class NoAccountStopTest {
         // another stop leaves it said
         assertEquals(listOf(HomeNotice.NeedAccount), notices(ConnectionState.Failed(StopCause.NO_HASHES), linkMissing = false, noAccount = true))
     }
+
+    @Test
+    fun `nothing of what is missing is said before the account list is read`() {
+        // the review of 4b72f5a, F2: a cold first run showed «Нужна ссылка» for a frame, then «Чтобы подключиться»
+        val said = homeNotices(ConnectionState.Idle, true, null, true, null, noAccount = null)
+            .filter { it == HomeNotice.NeedLink || it == HomeNotice.NeedAccount || it == HomeNotice.NeedLinkAndAccount }
+        assertEquals(emptyList<HomeNotice>(), said)
+    }
 }

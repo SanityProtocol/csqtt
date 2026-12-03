@@ -181,9 +181,8 @@ internal fun startBlocker(check: StartCheck): ConnectionStartBlocker? {
     } else {
         SourceCalls.ofOwn(check.ownHashes, results)
     }
-    val hashesReady = calls.ready(check.access, storedToken = true)
     val peer = check.peer.trim()
-    val rest = ConnectionStartPolicy.blocker(
+    fun policy(hashesReady: Boolean) = ConnectionStartPolicy.blocker(
         linkMode = check.linkMode,
         linkValid = link != null,
         peerValid = peer.isNotBlank() && !peer.contains(":") && !peerIsLocal(peer),
@@ -192,12 +191,12 @@ internal fun startBlocker(check: StartCheck): ConnectionStartBlocker? {
         connectionPasswordReadable = check.passwordReadable,
         hashesReady = hashesReady,
     )
-    // VK lets only a signed-in account into its calls: with none on the phone no start is sent (plan VK-ACCOUNT-ENTRY
-    // §3.4) — said after where to connect (the link, the server) and before the hashes: a first run's tap goes to the
-    // link first, and the account's sign-in comes next (the operator, 2026-12-03: one card «Чтобы подключиться»)
-    if (rest == ConnectionStartBlocker.Link || rest == ConnectionStartBlocker.Server || rest == ConnectionStartBlocker.Port) return rest
+    // where to connect comes first — the link, the server, its port — in every way; then the VK account, which VK lets
+    // alone into its calls (plan VK-ACCOUNT-ENTRY §3.4); then the hashes. A first run's tap goes to the link, and the
+    // account's sign-in comes next (the operator, 2026-12-03: one card «Чтобы подключиться»; the review of 4b72f5a, F1)
+    policy(hashesReady = true)?.let { return it }
     if (!check.tokenPresent) return ConnectionStartBlocker.Account
-    return rest
+    return policy(calls.ready(check.access, storedToken = true))
 }
 
 /** [startBlocker] of the store's profile, read now. */

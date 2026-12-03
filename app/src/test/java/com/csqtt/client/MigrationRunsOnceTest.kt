@@ -35,13 +35,15 @@ class MigrationRunsOnceTest {
     }
 
     @Test
-    fun `a fresh install's profile waits for a link, with the version and the role flag only`() {
+    fun `a fresh install's profile waits for a link on «Свой звонок», with the version and the role flag only`() {
         val prefs = mutablePreferencesOf()
         SettingsStore.migrateStore(prefs)
         assertEquals(
-            // no tab switch: «Логи» for everyone, «Сервер» for a user with a server (D28, D29)
+            // no tab switch: «Логи» for everyone, «Сервер» for a user with a server (D28, D29); the profile is made on
+            // «Свой звонок», the default, its way written (card p3-vk-account-entry; the review of 4b72f5a, F1)
             mapOf(
                 "csqtt_link_mode" to true, "default_role_decided" to true,
+                "vk_hash_mode" to CsqttConstants.VkAutoHash.MODE_AUTO_JS, "vk_auth_mode" to CsqttConstants.VkAuth.MODE_AUTO_JS,
                 "store_schema_version" to SettingsStore.STORE_SCHEMA,
             ),
             asMap(prefs),

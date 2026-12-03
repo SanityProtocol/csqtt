@@ -51,15 +51,17 @@ class CsqttApplication : Application() {
         CoroutineScope(SupervisorJob() + Dispatchers.Main).launch {
             TunnelManager.restoreStoppedCause(runCatching { settingsStore.lastStopCause.first() }.getOrNull())
         }
-        // a stop for no VK account, or none selected, ends when one is selected — a sign-in, a paste, a pick in the list,
-        // a settings file — whichever comes first, the stop or the account (TunnelManager.endStopAnAccountResolves)
+        // a stop a VK account ends (no account, none selected, VK refusing the run's) ends when one is selected — a sign-in,
+        // a paste, a pick in the list, a settings file — or, for those that ask to choose, when none is left: whichever
+        // comes first, the stop or the account (TunnelManager.endStopAnAccountResolves reads the store afresh)
         CoroutineScope(SupervisorJob() + Dispatchers.Main).launch {
-            kotlinx.coroutines.flow.combine(TunnelManager.failure, settingsStore.vkSelectedAccount) { stop, account -> stop to account }
-                .collect { (stop, account) ->
-                    if (stop != null && account.isNotBlank() && StopCause.accountResolves(stop)) {
-                        TunnelManager.endStopAnAccountResolves(this@CsqttApplication)
-                    }
+            kotlinx.coroutines.flow.combine(TunnelManager.failure, settingsStore.vkSelectedAccount, settingsStore.vkAccounts) { stop, account, accounts ->
+                Triple(stop, account, accounts.isEmpty())
+            }.collect { (stop, account, none) ->
+                if (stop != null && (account.isNotBlank() || none) && StopCause.accountResolves(stop)) {
+                    TunnelManager.endStopAnAccountResolves(this@CsqttApplication)
                 }
+            }
         }
     }
 }

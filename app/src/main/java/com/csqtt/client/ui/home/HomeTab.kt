@@ -174,7 +174,7 @@ internal fun HomeTab(
         stage = startStage(state, progress, tunconf),
         notices = homeNotices(
             state, notifications, wifi, start.linkMissing, subscription, vkAccounts, start.accountSelected, vkRefused, questions,
-            pausedFor, fix, noAccount = vkAccountsKnown?.isEmpty() == true,
+            pausedFor, fix, noAccount = vkAccountsKnown?.isEmpty(),
         ),
         actions = HomeActions(
             tap = start.tap,

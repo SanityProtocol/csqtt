@@ -115,6 +115,10 @@ class ReconnectTapTest {
         assertEquals(ConnectionStartBlocker.Account, startBlocker(check(token = false, hashes = "")))
         assertEquals(ConnectionStartBlocker.Server, startBlocker(check(token = false, peer = "")))
         assertEquals(ConnectionStartBlocker.Link, startBlocker(check(token = false, linkMode = true, link = "")))
+        // in «По хешам» too, with no hash: the link first (the review of 4b72f5a, F1 — a fresh install's profile)
+        assertEquals(ConnectionStartBlocker.Link, startBlocker(check(token = false, linkMode = true, link = "", hashes = "")))
+        assertEquals(ConnectionStartBlocker.Account, startBlocker(check(token = false, linkMode = true, link = link(), hashes = "")))
+        assertEquals(ConnectionStartBlocker.Hashes, startBlocker(check(linkMode = true, link = link(), hashes = "")))
         val around = CsqttConstants.VkAutoHash.MODE_AUTO_JS
         val aroundCreds = CsqttConstants.VkAuth.MODE_AUTO_JS
         assertEquals(ConnectionStartBlocker.Account, startBlocker(check(hashes = "", hashMode = around, authMode = aroundCreds, token = false)))
