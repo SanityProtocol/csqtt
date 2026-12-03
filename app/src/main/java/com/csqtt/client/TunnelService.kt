@@ -575,7 +575,7 @@ class TunnelService : Service() {
                             if (resolution is AccountResolution.Failed) {
                                 StopCause.vkCallsNotCreated(resolution.refusal)
                             } else {
-                                StopCause.NO_HASHES_OR_TOKEN
+                                StopCause.NO_HASHES
                             },
                             applicationContext,
                         )

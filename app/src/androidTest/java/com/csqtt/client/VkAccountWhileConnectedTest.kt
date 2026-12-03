@@ -111,10 +111,10 @@ class VkAccountWhileConnectedTest {
     private fun accounts(): List<String> = runBlocking { slot.vkAccounts.first() }.map { it.key }.filter { it == FIRST || it == SECOND }.sorted()
 
     /**
-     * An account's row in the list, by its own line — the id alone since card p3-vk-account-entry (a sign-in's token
-     * lives 15 min: «постоянный токен» went): «Сейчас: … id …» names an account too, and is no row.
+     * An account's row in the list, by its own line — the id and how it came (card p3-vk-account-entry: «постоянный
+     * токен» went; the operator, 2026-12-03: «через вход, через токен»): «Сейчас: … id …» names an account too, and is no row.
      */
-    private fun row(id: String) = compose.onNodeWithText("id $id")
+    private fun row(id: String) = compose.onNodeWithText("id $id · через токен")
 
     /** The apply bars on screen: the one over the tabs, and with a sheet open the one on its foot too. */
     private fun bars(): Int = count(ShellTestKit.BAR)
@@ -170,7 +170,7 @@ class VkAccountWhileConnectedTest {
             assertTrue(shown(NOW_SECOND))
             // a token pasted with no address around it names no id: it is an account of the list all the same, the
             // chosen one, and the two signed in to stay beside it
-            compose.waitUntil(5_000) { saidSelected("токен вставлен вручную") }
+            compose.waitUntil(5_000) { saidSelected("через токен") }
             assertFalse(saidSelected("id $FIRST"))
             assertEquals(listOf(FIRST, SECOND), accounts())
 

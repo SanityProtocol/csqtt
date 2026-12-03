@@ -30,7 +30,8 @@ internal object StopCause {
     const val NO_HASHES_LEFT = "Не осталось рабочих VK-хешей"
     const val NO_CONNECTION_SOURCE = "Нет адреса сервера или ссылки: откройте «Туннель»"
     const val PASSWORD_UNREADABLE = "Пароль подключения не читается: введите его заново"
-    const val NO_HASHES_OR_TOKEN = "Нет VK-хешей и VK-токена"
+    /** «По хешам» with no hash a start can use (the operator, 2026-12-03: the text says what to do). */
+    const val NO_HASHES = "Нет VK-хешей: добавьте свои или выберите «Свой звонок»"
     const val FOREGROUND_REFUSED = "Android не дал запустить туннель в фоне"
     const val VPN_REVOKED = "VPN отключён Android или другим приложением: включите снова"
     /** B6: the server refused this phone: the password's other devices fill its limit, none silent long enough to give way. */

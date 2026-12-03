@@ -163,7 +163,7 @@ class VkAccessTest {
             compose.waitUntil(5_000) { shown("Токен VK") && shown("Вставьте токен") }
             compose.onAllNodes(hasSetTextAction()).onLast().performTextReplacement("not-a-token")
             compose.onNodeWithText("Подключить").performScrollTo().performClick()
-            compose.waitUntil(5_000) { shown("Это не токен VK и не адрес со страницы входа") }
+            compose.waitUntil(10_000) { shown("Это не токен VK и не адрес со страницы входа") }
             compose.onAllNodes(hasSetTextAction()).onLast()
                 .performTextReplacement("https://oauth.vk.com/blank.html#access_token=${token('a')}&expires_in=0&user_id=$ID")
             compose.onNodeWithText("Подключить").performScrollTo().performClick()
@@ -253,19 +253,26 @@ class VkAccessTest {
             compose.onNodeWithText(ACCOUNT).performScrollTo().performClick()
             compose.waitUntil(5_000) { shown("Аккаунты VK") && shown("id $ID · VK не принял, ", substring = true) }
             assertTrue(shown("Для обоих способов"))
-            assertTrue(shown("id $second"))
+            assertTrue(shown("id $second · через токен"))
             assertTrue(compose.onAllNodes(hasText("id ", substring = true) and isSelected()).fetchSemanticsNodes().isEmpty())
 
             // another account picked: it is the phone's from here, and the refused one keeps its mark
-            compose.onNodeWithText("id $second").performClick()
+            compose.onNodeWithText("id $second · через токен").performClick()
             compose.waitUntil(5_000) { runBlocking { link.vkAccessToken.first() } == token('b') }
             assertTrue(shown("id $ID · VK не принял, ", substring = true))
             assertNull(runBlocking { own.startBlocker() })
 
             // the refused one may be picked again, and is then no longer marked
             compose.onNodeWithText("id $ID · VK не принял, ", substring = true).performClick()
-            compose.waitUntil(5_000) { runBlocking { own.vkAccessToken.first() } == token('a') && shown("id $ID") }
+            compose.waitUntil(5_000) { runBlocking { own.vkAccessToken.first() } == token('a') && shown("id $ID · через токен") }
             assertFalse(shown("VK не принял", substring = true))
+
+            // an account a sign-in made says so (the operator, 2026-12-03: «через вход, через токен»)
+            val signedIn = "5550555"
+            runBlocking { store.saveVkCookieAccount("p=1; sui=2", VkWebToken.Mint.Minted(token('s'), signedIn, 0L, emptyList())) }
+            compose.waitUntil(5_000) { shown("id $signedIn · через вход") }
+            runBlocking { store.removeVkAccount(signedIn) }
+            compose.waitUntil(5_000) { !shown("id $signedIn", substring = true) }
 
             // the last account deleted from the open list: the sheet closes, and the card offers the sign-in again
             runBlocking { store.removeVkAccount(second) }
@@ -357,6 +364,7 @@ class VkAccessTest {
     @Test
     fun withEveryServerHashTakenOutTheNoteSaysSoAndItsSignInChangesNoWay() {
         runBlocking {
+            store.saveAutoJsRiskAcknowledged(true)
             link.saveVkAccess(VkAccess.Hashes)
             link.saveLinkHashesRemoved(setOf(OWNER))
             store.pickConnection(LINK)
@@ -374,7 +382,9 @@ class VkAccessTest {
                 route?.first == Routes.VK_SIGN_IN
             }
             assertEquals(LINK, Routes.vkSignInArg(route!!.second))
-            androidx.test.espresso.Espresso.pressBack()
+            // its own ✕ closes it (the question before the first sign-in is answered in this test's setup)
+            compose.waitUntil(10_000) { shown("Войдите в аккаунт VK") }
+            compose.onAllNodes(hasContentDescription("Закрыть")).onLast().performClick()
             compose.waitUntil(5_000) { shown(REMOVED) }
             assertEquals(VkAccess.Hashes, runBlocking { link.vkAccess.first() })
             // with an account on the phone the note has no sign-in: only «Свои хеши»

@@ -62,8 +62,12 @@ internal object VkTokenParse {
  * as it is. Never in a backup.
  */
 internal object VkAccounts {
-    /** An account of the list: its [key], and when VK refused it ([refusedAt], ms; 0 when it did not, or not since it was last chosen). */
-    data class Entry(val key: String, val refusedAt: Long) {
+    /**
+     * An account of the list: its [key], when VK refused it ([refusedAt], ms; 0 when it did not, or not since it was last
+     * chosen), and whether a sign-in made it ([signedIn]: it holds the sign-in's cookies; a pasted token's holds none —
+     * and so does a sign-in an earlier build made, which runs as a token too).
+     */
+    data class Entry(val key: String, val refusedAt: Long, val signedIn: Boolean = false) {
         /** The account's VK user id; "" for a token that names none. */
         val userId: String get() = userId(key)
     }
@@ -118,7 +122,10 @@ internal object VkAccounts {
 
     fun entries(json: String): List<Entry> {
         val root = parse(json)
-        return root.keys().asSequence().toList().sorted().map { Entry(it, root.optJSONObject(it)?.optLong("r") ?: 0L) }
+        return root.keys().asSequence().toList().sorted().map {
+            val entry = root.optJSONObject(it)
+            Entry(it, entry?.optLong("r") ?: 0L, signedIn = entry?.optString("c").orEmpty().isNotEmpty())
+        }
     }
 
     /** The token of the account [key], as [decrypt] reads it; "" when the account is not there or its token cannot be read. */

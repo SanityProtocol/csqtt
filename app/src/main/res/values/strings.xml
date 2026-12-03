@@ -432,8 +432,9 @@
     <string name="vk_accounts_title">Аккаунты VK</string>
     <string name="vk_accounts_sub">Для обоих способов</string>
     <string name="vk_account_n">Аккаунт %1$d</string>
-    <string name="vk_account_id">id %1$s</string>
-    <string name="vk_account_pasted">токен вставлен вручную</string>
+    <string name="vk_account_signed_in">id %1$s · через вход</string>
+    <string name="vk_account_token">id %1$s · через токен</string>
+    <string name="vk_account_pasted">через токен</string>
     <string name="vk_account_refused_id">id %1$s · VK не принял, %2$s</string>
     <string name="vk_account_refused">VK не принял, %1$s</string>
     <string name="vk_account_delete">Удалить: %1$s</string>

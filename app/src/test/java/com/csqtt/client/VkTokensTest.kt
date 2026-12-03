@@ -142,6 +142,13 @@ class PhoneAccountTest {
         assertEquals(before, prefs.asMap())
     }
 
+    @Test fun anAccountSaysWhetherASignInMadeIt() {
+        // a sign-in's account holds its cookies; a pasted token's none (the row says «через вход» / «через токен»)
+        var json = VkAccounts.put("", "12345", "enc-a", 0L, encryptedCookies = "enc-cookies")
+        json = VkAccounts.put(json, "777", "enc-b", 0L)
+        assertEquals(listOf(true, false), VkAccounts.entries(json).map { it.signedIn })
+    }
+
     @Test fun aTokenPastedWithNoIdIsAnAccountOfTheListToo() {
         val prefs = phone()
         SettingsStore.saveVkAccountKeys(prefs, TOKEN, "", 0L, ::enc, ::dec)

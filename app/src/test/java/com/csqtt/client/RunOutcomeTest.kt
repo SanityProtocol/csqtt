@@ -26,7 +26,7 @@ class RunOutcomeTest {
         val causes = listOf(
             StopCause.VK_CALLS_NOT_CREATED, StopCause.VK_SIGN_IN, StopCause.VK_ACCOUNT_REFUSED, StopCause.VK_CHOOSE_ACCOUNT,
             StopCause.ALL_HASHES_DEAD, StopCause.NO_HASHES_LEFT, StopCause.NO_CONNECTION_SOURCE,
-            StopCause.PASSWORD_UNREADABLE, StopCause.NO_HASHES_OR_TOKEN, StopCause.FOREGROUND_REFUSED,
+            StopCause.PASSWORD_UNREADABLE, StopCause.NO_HASHES, StopCause.FOREGROUND_REFUSED,
             StopCause.VPN_REVOKED, StopCause.VK_CONFIRM_ACCOUNT,
         )
         assertEquals(causes.size, causes.toSet().size)

@@ -284,14 +284,16 @@ internal fun VkAccountsSheet(profileArg: String, close: () -> Unit) {
                     val selected = account.key == selectedKey
                     Cell(
                         title = name,
-                        // an account VK refused says so in place of its token's kind, with when (the row turns red);
-                        // a token pasted with no address around it names no id
+                        // how the account came, after its id (the operator, 2026-12-03: «через вход, через токен, с
+                        // сервера»); one VK refused says so in its place, with when (the row turns red); a token pasted
+                        // with no address around it names no id
                         sub = when {
                             account.refusedAt > 0L && account.userId.isEmpty() ->
                                 stringResource(R.string.vk_account_refused, noticeTime(account.refusedAt))
                             account.refusedAt > 0L -> stringResource(R.string.vk_account_refused_id, account.userId, noticeTime(account.refusedAt))
                             account.userId.isEmpty() -> stringResource(R.string.vk_account_pasted)
-                            else -> stringResource(R.string.vk_account_id, account.userId)
+                            account.signedIn -> stringResource(R.string.vk_account_signed_in, account.userId)
+                            else -> stringResource(R.string.vk_account_token, account.userId)
                         },
                         subColor = colors.danger.takeIf { account.refusedAt > 0L },
                         selected = selected, divided = index > 0,
