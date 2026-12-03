@@ -130,6 +130,7 @@ class DeployOwnerRunTest {
         /** Every sign-in, by key or by password, and what it was refused with (null: let in). */
         val signIns = java.util.concurrent.CopyOnWriteArrayList<String>()
         var refuse: (VpsAccess) -> SshError? = { null }
+        var installFails: SshError? = null
         val keyLines = java.util.concurrent.CopyOnWriteArrayList<String>()
 
         override fun open(access: VpsAccess, pins: HostKeyPins, stage: (CheckStage, RootWay?) -> Unit): Box {
@@ -141,8 +142,10 @@ class DeployOwnerRunTest {
             return object : Box {
                 override fun names(names: List<String>) = this@Server.names(names)
                 override val root: Boolean get() = this@Server.root
-                override fun installKey(key: com.csqtt.deploy.ssh.LoginKey) = com.csqtt.deploy.ssh.LoginKeyState.ADDED.also {
+                override fun installKey(key: com.csqtt.deploy.ssh.LoginKey): com.csqtt.deploy.ssh.LoginKeyState {
+                    installFails?.let { throw it }
                     keyLines += "add ${key.publicBlob}"; writes.order?.add("install")
+                    return com.csqtt.deploy.ssh.LoginKeyState.ADDED
                 }
                 override fun removeKey(publicBlob: String) = com.csqtt.deploy.ssh.LoginKeyState.REMOVED.also { keyLines += "remove $publicBlob" }
                 override fun inspect(reach: List<String>): String {
@@ -937,8 +940,62 @@ class DeployOwnerRunTest {
         assertEquals(listOf("remove AAAAC3NzaAPPKEY"), server.keyLines)
         assertEquals(listOf("drop 3 root-pass"), writes.keys)
         assertEquals("password root-pass", server.signIns.last())
-        // a check waits while it goes on; nothing starts beside it
         assertNull(owner.keyWork.value!!.failure)
+    }
+
+    @Test
+    fun `no check or run starts on a VPS while its key's sign-in goes on - the deletion's too`() {
+        val gate = CountDownLatch(1)
+        val opened = CountDownLatch(1)
+        server.open = { opened.countDown(); gate.await(10, TimeUnit.SECONDS) }
+        val owner = owner(CoroutineScope(Dispatchers.IO))
+        assertTrue(owner.keyOn(3))
+        assertTrue(opened.await(10, TimeUnit.SECONDS))
+        assertFalse("a run waits", owner.run(3, RunRequest(Work.Restart, ours)))
+        owner.check(3)
+        assertFalse("a check waits", owner.states.value[3] is VpsState.Checking)
+        assertFalse("a second key's work waits", owner.keyOff(3, "pw"))
+        gate.countDown()
+        await("the key's work ends") { owner.keyWork.value?.busy == false }
+
+        // «Удалить из приложения»'s sign-in is one too (the review's F7)
+        access = access.copy(byKey = true, privateKey = "app-key", password = "", appKeyPub = "AAAAC3NzaAPPKEY")
+        val held = CountDownLatch(1)
+        val inside = CountDownLatch(1)
+        server.open = { inside.countDown(); held.await(10, TimeUnit.SECONDS) }
+        val removal = Thread { kotlinx.coroutines.runBlocking { owner.removeAppKey(3) } }.also { it.start() }
+        assertTrue(inside.await(10, TimeUnit.SECONDS))
+        assertFalse("a run waits for the deletion's sign-in", owner.run(3, RunRequest(Work.Restart, ours)))
+        held.countDown()
+        removal.join(10_000)
+        assertNull("nothing is left marked as going on", owner.keyWork.value)
+    }
+
+    @Test
+    fun `a key's failure is said in the box's own words, and a record with no password is told what is missing`() {
+        server.installFails = SshError(SshFailure.OTHER, "authorized_keys: error cannot write /root/.ssh/authorized_keys")
+        val owner = owner()
+        assertTrue(owner.keyOn(3))
+        assertEquals("на сервере не записать ключ (error cannot write /root/.ssh/authorized_keys)", owner.keyWork.value!!.failure)
+        server.installFails = null
+        owner.keyWork.value = null
+        writes.keys.clear()
+        access = access.copy(password = "")
+        assertTrue(owner.keyOn(3))
+        assertEquals("нужен пароль: впишите его в «Доступ по SSH» и проверьте сервер", owner.keyWork.value!!.failure)
+        assertTrue("nothing was saved or signed in to", writes.keys.isEmpty())
+    }
+
+    @Test
+    fun `a typed name the box could not be asked about is said on the result`() {
+        val owner = checked()
+        val draft = (owner.states.value[3] as VpsState.Checked).box.draft!!
+        server.reports = ArrayDeque(listOf(Reports.report(), Reports.report(more = Reports.ours(draft.id, 2))))
+        server.names = { com.csqtt.deploy.run.NameFacts(checked = false, own = emptySet(), names = emptyMap()) }
+        assertTrue(owner.run(3, RunRequest(Work.Create, create = CreateSpec.of(draft).copy(panel = "vpn.example.net"))))
+        val end = ended(owner).end
+        assertTrue(end.ok)
+        assertTrue(end.notes.toString(), end.notes.contains("Домен vpn.example.net не проверен: на сервере нет getent"))
     }
 
     @Test

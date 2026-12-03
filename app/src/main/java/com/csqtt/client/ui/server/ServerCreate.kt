@@ -224,7 +224,8 @@ internal fun CreateForm(arg: String, close: () -> Unit) {
     fun typed(text: String) = text.trim().takeIf { it.isNotEmpty() && it != own }
     val spec = CreateSpec(
         udp.toIntOrNull() ?: 0, web.toIntOrNull() ?: 0, iface.trim(), subnet.trim(),
-        connect = typed(connect), panel = typed(panel), docker = docker && dockerRefusal == null, localPanel = local, le = le,
+        // a panel only the user's own proxy reaches has no address of its own: one typed before the switch is not sent
+        connect = typed(connect), panel = if (local) null else typed(panel), docker = docker && dockerRefusal == null, localPanel = local, le = le,
     )
     // what the phone can hold the form to: the addresses' shape, and the engine's own rules against the list it has
     val local0 = buildMap {
@@ -413,36 +414,48 @@ internal fun CreateSecretsSheet(arg: String, close: () -> Unit) {
         LaunchedEffect(Unit) { close() }
         return
     }
-    var main by rememberSaveable(vps) { mutableStateOf(SecretDrafts[CreateDrafts.key(vps, CreateDrafts.MAIN)]) }
-    var user by rememberSaveable(vps) { mutableStateOf(SecretDrafts[CreateDrafts.key(vps, CreateDrafts.USER)]) }
-    var pass by rememberSaveable(vps) { mutableStateOf(SecretDrafts[CreateDrafts.key(vps, CreateDrafts.PASS)]) }
+    // what is typed here is in memory alone (SecretDrafts, never the saved state: M-174), apart from the form's own until
+    // «Сохранить» (the review's F6)
+    fun sheet(field: String) = CreateDrafts.key(vps, "sheet-$field")
+    remember(vps) {
+        for (field in listOf(CreateDrafts.MAIN, CreateDrafts.USER, CreateDrafts.PASS)) {
+            if (SecretDrafts.typed(sheet(field)) == null) SecretDrafts.type(sheet(field), SecretDrafts[CreateDrafts.key(vps, field)])
+        }
+    }
+    val main = SecretDrafts[sheet(CreateDrafts.MAIN)]
+    val user = SecretDrafts[sheet(CreateDrafts.USER)]
+    val pass = SecretDrafts[sheet(CreateDrafts.PASS)]
+    val leave = {
+        SecretDrafts.clear(CreateDrafts.key(vps, "sheet-"))
+        close()
+    }
     var shown by rememberSaveable { mutableStateOf(true) }
     var asked by rememberSaveable { mutableStateOf(false) }
     val hidden: VisualTransformation = if (shown) VisualTransformation.None else PasswordVisualTransformation()
     fun err(value: String) = CreateDrafts.problem(value)?.takeIf { asked }
     fun accept(value: String) = value.filterNot(Char::isWhitespace).take(CreateDrafts.MAX)
-    Sheet(onDismiss = close, title = stringResource(R.string.server_create_secrets), subtitle = stringResource(R.string.server_create_secrets_title_sub)) {
+    Sheet(onDismiss = leave, title = stringResource(R.string.server_create_secrets), subtitle = stringResource(R.string.server_create_secrets_title_sub)) {
         Field(
-            stringResource(R.string.server_create_main), main, { main = accept(it) }, mono = true, visual = hidden, error = err(main),
+            stringResource(R.string.server_create_main), main, { SecretDrafts.type(sheet(CreateDrafts.MAIN), accept(it)) }, mono = true, visual = hidden, error = err(main),
             hint = stringResource(R.string.server_create_main_hint),
             keyboard = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
-            trailing = { IconBtn(Icons.refresh, stringResource(R.string.server_create_draw), { main = Credentials.generate().mainPassword }, small = true) },
+            trailing = { IconBtn(Icons.refresh, stringResource(R.string.server_create_draw), { SecretDrafts.type(sheet(CreateDrafts.MAIN), Credentials.generate().mainPassword) }, small = true) },
         )
         // one per row: the panel's password is twenty characters, whole on the narrowest screen
         Field(
-            stringResource(R.string.server_create_user), user, { user = accept(it) }, error = err(user),
+            stringResource(R.string.server_create_user), user, { SecretDrafts.type(sheet(CreateDrafts.USER), accept(it)) }, error = err(user),
             keyboard = KeyboardOptions(keyboardType = KeyboardType.Ascii, autoCorrectEnabled = false),
         )
         Field(
-            stringResource(R.string.server_create_pass), pass, { pass = accept(it) }, mono = true, visual = hidden, error = err(pass),
+            stringResource(R.string.server_create_pass), pass, { SecretDrafts.type(sheet(CreateDrafts.PASS), accept(it)) }, mono = true, visual = hidden, error = err(pass),
             keyboard = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
-            trailing = { IconBtn(Icons.refresh, stringResource(R.string.server_create_draw_panel), { pass = Credentials.generate().webPass }, small = true) },
+            trailing = { IconBtn(Icons.refresh, stringResource(R.string.server_create_draw_panel), { SecretDrafts.type(sheet(CreateDrafts.PASS), Credentials.generate().webPass) }, small = true) },
         )
         Text(stringResource(R.string.server_create_secrets_rule), style = Type.sub, color = Csq.colors.muted)
         SwitchRow(stringResource(R.string.server_create_show), shown, { shown = it })
         Text(stringResource(R.string.server_create_secrets_note), style = Type.sub, color = Csq.colors.muted)
         EndRow {
-            TextBtn(stringResource(R.string.action_cancel), close)
+            TextBtn(stringResource(R.string.action_cancel), leave)
             Btn(
                 stringResource(R.string.action_save),
                 {
@@ -452,7 +465,7 @@ internal fun CreateSecretsSheet(arg: String, close: () -> Unit) {
                         SecretDrafts.type(CreateDrafts.key(vps, CreateDrafts.USER), user)
                         SecretDrafts.type(CreateDrafts.key(vps, CreateDrafts.PASS), pass)
                         SecretDrafts.type(CreateDrafts.key(vps, CreateDrafts.EDITED), "1")
-                        close()
+                        leave()
                     }
                 },
                 kind = BtnKind.Primary, modifier = Modifier.widthIn(min = 140.dp),

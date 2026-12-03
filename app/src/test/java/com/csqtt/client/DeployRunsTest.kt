@@ -127,6 +127,11 @@ class DeployRunsTest {
         refusedFields(RunRequest(Work.Create, create = CreateSpec.of(far.draft!!).copy(docker = true)), far).getValue("docker").let {
             assertTrue(it, it.startsWith("образ сервера собрать не из чего") && it.contains("github.com"))
         }
+        // a box with no getent says nothing of a name: nothing is refused, and the result says it was not checked (F4)
+        val blind = DeployPlans.of(RunRequest(Work.Create, create = CreateSpec.of(draft).copy(panel = "vpn.example.net")), box, host, cores, null, credentials,
+            names = { com.csqtt.deploy.run.NameFacts(checked = false, own = emptySet(), names = emptyMap()) })
+        assertEquals("vpn.example.net", blind.plan!!.values["panel_host"])
+        assertEquals(listOf("Домен vpn.example.net не проверен: на сервере нет getent"), blind.notes)
         // the run's own line, where no form waits: each field named
         val line = FieldsRefused(mapOf("panel" to "Домен не найден", "udpPort" to "занят")).reason
         assertEquals("Адрес панели: Домен не найден; Порт (UDP): занят", line)
@@ -218,6 +223,10 @@ class DeployRunsTest {
         assertEquals(listOf("1", "20261202190000-0a0a", "abc123"), listOf(resumed.values["resume"], resumed.values["resume_of"], resumed.values["id"]))
         // what the user had typed for the two addresses is the cut run's own, never the server's again
         assertEquals("vpn.example.net" to "panel.example.net", resumed.values["public_ip"] to resumed.values["panel_host"])
+        assertTrue(plan(RunRequest(Work.Resume, resumeOf = "20261202190000-0a0a"), box, cut).certificate)
+        // a create whose form switched the certificate off continues without one (the review's F8)
+        val noLe = RunRequest(Work.Resume, resumeOf = "20261202190000-0a0a", create = CreateSpec.of(box.draft!!).copy(le = false))
+        assertFalse(plan(noLe, box, cut).certificate)
         // a run that ended, or is live, is not continued
         val ended = CutRun(RunInfo("20261202190000-0a0a", active = false, result = "ok", action = "create"), kept)
         assertTrue(refused(RunRequest(Work.Resume, resumeOf = "20261202190000-0a0a"), box, ended).contains("прерванной установки на нём больше нет"))

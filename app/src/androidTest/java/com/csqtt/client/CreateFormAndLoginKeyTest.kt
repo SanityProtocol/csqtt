@@ -170,13 +170,14 @@ class CreateFormAndLoginKeyTest {
             assertNull("nothing was started on the server", server.created)
             assertNull(deploy.active.value)
 
-            // the name made to lead here: the same form installs, and closes on the way
-            server.leadsTo = listOf(HOST)
+            // the panel made one only the user's own proxy reaches: the name typed before is not sent, nor asked about (the
+            // review's F2) — the form does not wait, installs, and closes on the way
+            server.leadsTo = emptyList()
+            compose.onNodeWithText("Панель только для своего прокси").performScrollTo().performClick()
             compose.onNodeWithText("Установить").performScrollTo().performClick()
             compose.waitUntil(15_000) { shown("Установлено: CSQTT 2.6.0") }
             assertFalse("the form is gone", shown("Установить"))
-            assertEquals(PANEL_NAME, server.created?.values?.get("panel_host"))
-            assertEquals(HOST, server.created?.values?.get("public_ip"))
+            assertEquals(listOf(HOST, HOST, "127.0.0.1"), listOf("panel_host", "public_ip", "web_bind").map { server.created?.values?.get(it) })
         }
     }
 
@@ -186,6 +187,14 @@ class CreateFormAndLoginKeyTest {
             compose.waitUntil(15_000) { shown("Сервер") }
             compose.onNodeWithText("Сервер").performClick()
             compose.waitUntil(10_000) { compose.onAllNodes(hasContentDescription("Действия с VPS")).fetchSemanticsNodes().isNotEmpty() }
+            // while «Доступ по SSH» is the VPS's body, no key row: the form would write its sign-in back (the review's F1)
+            compose.onNode(hasContentDescription("Действия с VPS")).performClick()
+            compose.waitUntil(5_000) { shown("Проверить заново") }
+            assertFalse(shown("Вход без пароля"))
+            androidx.test.espresso.Espresso.pressBack()
+            compose.waitUntil(5_000) { !shown("Проверить заново") }
+            compose.onNodeWithText("Проверить сервер").performScrollTo().performClick()
+            compose.waitUntil(10_000) { shown("Создать новый") }
 
             // on: a root login's password goes, once the key signed in by itself
             menu("Вход без пароля")
@@ -196,7 +205,7 @@ class CreateFormAndLoginKeyTest {
             assertTrue(on.byKey)
             assertEquals("", on.password)
             assertEquals(listOf("add ${on.appKeyPub}"), server.lines)
-            assertEquals(listOf("password root-pw", "key"), server.signIns)
+            assertEquals("the key's work: by the password, then by the key alone", listOf("password root-pw", "key"), server.signIns.takeLast(2))
             assertTrue(runBlocking { store.vpsEntries.first() }.single { it.index == vps }.appKey)
             // the access form saved as it stands keeps the key the app's; another key makes it the user's own
             runBlocking { store.saveVpsAccess(vps, on) }

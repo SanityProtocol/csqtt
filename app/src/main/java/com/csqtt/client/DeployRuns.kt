@@ -150,6 +150,8 @@ internal class Planned(
     val name: String,
     /** The server build the run installs, where it installs one. */
     val version: String = "",
+    /** What the result says beside the run's own words: a typed name the box could not be asked about (card 4a). */
+    val notes: List<String> = emptyList(),
 )
 
 /** A run the box lists as cut off, with the plan it kept: what «Продолжить» runs again. */
@@ -215,8 +217,11 @@ internal object DeployPlans {
                 spec?.connect?.let { a -> Addresses.problem(a)?.let { fields.putIfAbsent("connect", it) } }
                 spec?.panel?.let { a -> Addresses.problem(a)?.let { fields.putIfAbsent("panel", it) } }
                 val asked = spec?.typed.orEmpty().filter { Addresses.problem(it) == null && Addresses.isName(it) }
+                val notes = ArrayList<String>()
                 if (asked.isNotEmpty()) {
                     val facts = names(asked)
+                    // a box with no getent says nothing of a name: nothing is refused, and that it was not checked is said
+                    if (!facts.checked) notes += "${CreateTexts.unchecked(asked)}: на сервере нет getent"
                     spec?.connect?.let { a -> Addresses.connectionProblem(a, facts)?.let { fields.putIfAbsent("connect", it) } }
                     spec?.panel?.let { a -> Addresses.panelProblem(a, facts, Addresses.leadsHere(own, sshHost, reachedAt))?.let { fields.putIfAbsent("panel", it) } }
                 }
@@ -233,7 +238,7 @@ internal object DeployPlans {
                 if (fields.isNotEmpty()) throw FieldsRefused(fields)
                 val connect = spec?.connect ?: own
                 val plan = CreateRun.plan(proposal, connect, using, credentials(), rootfs = rootfs, panelHost = spec?.panel ?: own)
-                return Planned(plan, proposal.id, certificate = spec?.certificate ?: true, fresh = true, name = proposal.instance, version = using.version)
+                return Planned(plan, proposal.id, certificate = spec?.certificate ?: true, fresh = true, name = proposal.instance, version = using.version, notes = notes)
             }
             Work.FixBox -> {
                 val problem = box.classification.problems.firstOrNull { it.code == request.target } ?: refuse("$CHANGED: этой проблемы на нём больше нет")
@@ -256,7 +261,8 @@ internal object DeployPlans {
                     CreateRun.plan(proposal, connect.ifEmpty { CreateRun.publicAddress(box.preflight, sshHost) }, using, credentials(), info.id, choice,
                         panelHost = panel.ifEmpty { CreateRun.publicAddress(box.preflight, sshHost) })
                 }
-                return Planned(plan, proposal.id, certificate = true, fresh = true, name = proposal.instance, version = using.version)
+                // (the form's «Сертификат Let's Encrypt» rides with the request: a create it switched off continues without one)
+                return Planned(plan, proposal.id, certificate = request.create?.certificate ?: true, fresh = true, name = proposal.instance, version = using.version)
             }
             else -> {}
         }
@@ -512,6 +518,10 @@ internal object CreateTexts {
         value.length > PASSWORD_MAX || value.any { it !in SAFE } -> "только латиница, цифры и - _ ."
         else -> null
     }
+
+    /** «Домен vpn.example.net не проверен», for each name the box could not be asked about. */
+    fun unchecked(names: List<String>): String =
+        if (names.size == 1) "Домен ${names[0]} не проверен" else "Домены ${names.joinToString(", ")} не проверены"
 
     /** «4 пункта». */
     fun points(n: Int): String = "$n ${ServerTexts.plural(n, "пункт", "пункта", "пунктов")}"

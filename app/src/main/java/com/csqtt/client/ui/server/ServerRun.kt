@@ -228,7 +228,7 @@ internal fun ResultCard(entry: VpsEntry, state: VpsState.Ended) {
                 end.kind == RunEnd.LOST -> Btn(stringResource(R.string.server_result_again), { deploy.followAgain(entry.index) }, kind = BtnKind.Primary, small = true)
                 end.resumable -> Btn(
                     stringResource(R.string.server_result_resume),
-                    { startRun(context, owners, entry.index, RunRequest(Work.Resume, profile = end.request.profile, resumeOf = end.runId)) },
+                    { startRun(context, owners, entry.index, RunRequest(Work.Resume, profile = end.request.profile, resumeOf = end.runId, create = end.request.create)) },
                     kind = BtnKind.Primary, small = true,
                 )
             }

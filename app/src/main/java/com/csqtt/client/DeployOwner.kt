@@ -859,6 +859,7 @@ internal class DeployOwner(
             }
             formGoes(index)
             update(run) { it.copy(name = planned.name) }
+            synchronized(lock) { run.notes += planned.notes }
             val record = RunRecord(
                 request, planned.name, run.view.startedAtMs, readBack = planned.readBack.orEmpty(), certificate = planned.certificate,
                 fresh = planned.fresh, version = planned.version, action = planned.plan?.action.orEmpty(),
@@ -1362,9 +1363,14 @@ internal class DeployOwner(
     /** «Вход без пароля» or its undoing goes on for VPS [index]: no check or run starts beside it. */
     private fun keyBusy(index: Int): Boolean = keyWork.value.let { it != null && it.busy && it.vps == index }
 
-    /** One sign-in at a time on a VPS: not beside its check, its run, or another key's work. */
-    private fun keyFree(index: Int): Boolean = synchronized(lock) {
-        index !in runs && live?.index != index && keyWork.value?.busy != true
+    /**
+     * One sign-in at a time on a VPS: not beside its check, its run, or another key's work. When free, [work] is marked
+     * as going on, under the same lock, so no check or run starts in between.
+     */
+    private fun keyStarts(work: KeyWork): Boolean = synchronized(lock) {
+        val free = work.vps !in runs && live?.index != work.vps && keyWork.value?.busy != true
+        if (free) keyWork.value = work
+        free
     }
 
     private fun keyEnds(work: KeyWork) {
@@ -1380,15 +1386,15 @@ internal class DeployOwner(
      * record stays as it was. False when another sign-in to this VPS goes on.
      */
     fun keyOn(index: Int): Boolean {
-        if (!keyFree(index)) return false
         val work = KeyWork(index, on = true)
-        keyWork.value = work
+        if (!keyStarts(work)) return false
         scope.launch {
             var access: VpsAccess? = null
             val end = try {
                 val now = access(index) ?: error("доступ к этому VPS не найден")
                 access = now
-                if (now.byKey || now.password.isEmpty()) error("вход без пароля включается у входа по паролю")
+                if (now.byKey) error("вход без пароля включается у входа по паролю")
+                if (now.password.isEmpty()) error("нужен пароль: впишите его в «Доступ по SSH» и проверьте сервер")
                 val key = now.pendingKey.takeIf { it.isNotBlank() && now.pendingPub.isNotBlank() }?.let { LoginKey(it, now.pendingPub) }
                     ?: LoginKey.generate().also { made -> if (!writes.pendingKey(index, made)) error("ключ не сохранился на телефоне") }
                 var root = false
@@ -1399,8 +1405,9 @@ internal class DeployOwner(
                     try {
                         opener.open(now.copy(byKey = true, privateKey = key.privateKey, keyPassphrase = "", certificate = ""), pins) { _, _ -> }.close()
                     } catch (refused: Exception) {
-                        runCatching { box.removeKey(key.publicBlob) }
-                        throw KeyRefused("вход по ключу не удался: ${words(refused, now)}. Ключ убран, вход по паролю остался")
+                        val off = runCatching { box.removeKey(key.publicBlob) }.isSuccess
+                        throw KeyRefused("вход по ключу не удался: ${words(refused, now)}. " +
+                            (if (off) "Ключ убран, вход по паролю остался" else "Вход по паролю остался; строку ключа убрать не удалось"))
                     }
                 }
                 writes.useKey(index, key, dropPassword = root)
@@ -1409,12 +1416,17 @@ internal class DeployOwner(
             } catch (refused: KeyRefused) {
                 work.copy(failure = refused.message)
             } catch (error: Exception) {
-                work.copy(failure = words(error, access))
+                work.copy(failure = keyWords(error, access))
             }
             keyEnds(end)
         }
         return true
     }
+
+    /** A key's failure in words: the box's own reason where authorized_keys could not be written, else the sign-in's. */
+    private fun keyWords(error: Exception, access: VpsAccess?): String =
+        if (error is SshError && error.detail.startsWith("authorized_keys:")) "на сервере не записать ключ (${error.detail.removePrefix("authorized_keys:").trim()})"
+        else words(error, access)
 
     /**
      * «Отключить вход без пароля» (the operator, 2026-12-03: a root login's password asked and checked first): a sign-in
@@ -1422,9 +1434,8 @@ internal class DeployOwner(
      * the server, and the record signs in by that password from here. A password the server refuses changes nothing.
      */
     fun keyOff(index: Int, password: String?): Boolean {
-        if (!keyFree(index)) return false
         val work = KeyWork(index, on = false)
-        keyWork.value = work
+        if (!keyStarts(work)) return false
         scope.launch {
             var access: VpsAccess? = null
             val end = try {
@@ -1441,7 +1452,7 @@ internal class DeployOwner(
                 writes.dropKey(index, password)
                 work.copy(done = "Вход без пароля отключён: ключ приложения убран с сервера, вход по паролю")
             } catch (error: Exception) {
-                work.copy(failure = words(error, access) + ". Ключ приложения остался, вход без пароля работает")
+                work.copy(failure = keyWords(error, access) + ". Ключ приложения остался, вход без пароля работает")
             }
             keyEnds(end)
         }
@@ -1456,7 +1467,8 @@ internal class DeployOwner(
      */
     suspend fun removeAppKey(index: Int): Boolean {
         val access = runCatching { access(index) }.getOrNull() ?: return false
-        if (access.appKeyPub.isEmpty() || !keyFree(index)) return false
+        // a key's work like the others: no check or run starts on the VPS while its line is being taken off (the review's F7)
+        if (access.appKeyPub.isEmpty() || !keyStarts(KeyWork(index, on = false))) return false
         return try {
             kotlinx.coroutines.withContext(Dispatchers.IO) {
                 opener.open(access, pins) { _, _ -> }.use { box ->
@@ -1468,8 +1480,10 @@ internal class DeployOwner(
             log.ok("Ключ приложения убран с сервера ${access.host.trim()}")
             true
         } catch (error: Exception) {
-            log.error("Ключ приложения не убран с сервера ${access.host.trim()}: ${words(error, access)}")
+            log.error("Ключ приложения не убран с сервера ${access.host.trim()}: ${keyWords(error, access)}")
             false
+        } finally {
+            keyWork.value = null
         }
     }
 

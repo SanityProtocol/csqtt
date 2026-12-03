@@ -216,6 +216,7 @@ private fun VpsHead(entry: VpsEntry, state: VpsState) {
     val nav = LocalNav.current
     val deploy = LocalOwners.current.deploy
     var menu by rememberSaveable { mutableStateOf(false) }
+    val form by deploy.form.collectAsStateWithLifecycle()
     val line = vpsLine(entry, state, ::clockText)
     val description = stringResource(R.string.server_vps_description, entry.title)
     Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -248,8 +249,13 @@ private fun VpsHead(entry: VpsEntry, state: VpsState) {
                     deploy.showForm(null)
                     deploy.check(entry.index)
                 }
-                // «Вход без пароля» (P3 B4b-2): offered to a password login; once on, «Отключить» in its place
-                if (!entry.byKey) {
+                // «Вход без пароля» (P3 B4b-2): offered to a password login; once on, «Отключить» in its place. Not while
+                // «Доступ по SSH» is the VPS's body: that form holds the sign-in it read, and saved it would write it back
+                // over the key (the review's F1) — a VPS is checked, signed in to, first
+                val accessShown = state is VpsState.Unchecked || form == entry.index.toString()
+                if (accessShown) {
+                    // (nothing: the access form is on the screen)
+                } else if (!entry.byKey) {
                     MenuRow(Icons.key, stringResource(R.string.server_menu_key_on), stringResource(R.string.server_menu_key_on_sub), enabled = !checking) {
                         menu = false
                         nav.open(Routes.loginKey(entry.index, on = true))
