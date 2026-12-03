@@ -118,6 +118,12 @@ pub struct RuntimeParams {
     pub device_id: Option<Arc<str>>,
     pub workers: Arc<AtomicUsize>,
     pub configured_workers: usize,
+    /// The streams of one group (one credential set): 10, or under account entry («По хешам») the slider's N, 1–10
+    pub group_size: usize,
+    /// «По хешам» (`account`): a hash's set is the account's join into that call. Another join of the same account
+    /// into the same call gets nothing (plan VK-ACCOUNT-ENTRY M3, M13), so the core never takes a new set for a hash
+    /// on its own — not after 10 attempts, a 486 or a mismatch; only when VK refuses the set itself (401 / 438 / 441).
+    pub account_entry: bool,
 }
 
 pub struct GroupContext {
@@ -451,7 +457,7 @@ pub async fn run_groups(context: Arc<GroupContext>) {
                 credential_id: next_credential_id,
                 hash: context.params.hashes[hash_index].clone(),
                 context: context.clone(),
-                state: tokio::sync::Mutex::new(CredentialCache::default()),
+                state: tokio::sync::Mutex::new(CredentialCache::new(context.params.account_entry)),
                 fetch_gate: tokio::sync::Mutex::new(()),
                 failures: AtomicUsize::new(0),
                 availability: availability[hash_index].clone(),
@@ -470,7 +476,7 @@ pub async fn run_groups(context: Arc<GroupContext>) {
          tasks: &mut tokio::task::JoinSet<()>,
          spawned: &mut usize,
          get_creds: &mut dyn FnMut(usize) -> Arc<GroupCredentials>| {
-            let needed_groups = target_total.div_ceil(WORKERS_PER_GROUP);
+            let needed_groups = target_total.div_ceil(context.params.group_size.max(1));
             while *spawned < needed_groups {
                 let group_index = *spawned;
                 let group_id = group_index + 1;
@@ -527,7 +533,7 @@ async fn run_group(
     let spawn_workers = |workers: &mut tokio::task::JoinSet<usize>,
                          spawned: &mut std::collections::HashSet<usize>| {
         let total_workers = context.params.workers.load(Ordering::Acquire);
-        for id in group_worker_ids(group_id, total_workers) {
+        for id in group_worker_ids(group_id, total_workers, context.params.group_size) {
             if spawned.insert(id) {
                 let worker_context = context.clone();
                 let worker_creds = group_creds.clone();
@@ -642,10 +648,15 @@ struct CredentialCache {
     quota_blocked: Option<TurnCredentials>,
     next_generation: u64,
     quota_retries: usize,
+    /// account entry: the set is kept (`RuntimeParams::account_entry`)
+    held: bool,
 }
 
 enum QuotaRotation {
     Rotated(Duration),
+    /// account entry: the account's 10 on that call are in use (M13: dropped allocations hold them up to 600 s);
+    /// the stream waits and tries again on the same set
+    Held(Duration),
     Replaced,
 }
 
@@ -656,11 +667,19 @@ enum AllocationMismatch {
 }
 
 impl CredentialCache {
+    fn new(held: bool) -> Self {
+        Self {
+            held,
+            ..Self::default()
+        }
+    }
+
     fn reserve(&mut self) -> Option<CredentialLease> {
-        if self
-            .current
-            .as_ref()
-            .is_some_and(|cached| cached.allocation_attempts >= WORKERS_PER_CREDENTIAL)
+        if !self.held
+            && self
+                .current
+                .as_ref()
+                .is_some_and(|cached| cached.allocation_attempts >= WORKERS_PER_CREDENTIAL)
         {
             self.current = None;
         }
@@ -731,6 +750,11 @@ impl CredentialCache {
         {
             return QuotaRotation::Replaced;
         }
+        if self.held {
+            let delay = credential_failure_delay(self.quota_retries);
+            self.quota_retries = self.quota_retries.saturating_add(1);
+            return QuotaRotation::Held(delay);
+        }
         let rejected = cached.value.clone();
         self.current = None;
         self.quota_blocked = Some(rejected);
@@ -754,7 +778,7 @@ impl CredentialCache {
         {
             return AllocationMismatch::Replaced;
         }
-        if cached.allocation_mismatches == 0 {
+        if cached.allocation_mismatches == 0 || self.held {
             cached.allocation_mismatches = 1;
             return AllocationMismatch::RetryCurrent;
         }
@@ -1217,6 +1241,16 @@ async fn worker_loop(
                             delay
                         );
                     }
+                    QuotaRotation::Held(quota_delay) => {
+                        context.demand.quota_refused();
+                        attempt = 0;
+                        delay = quota_delay;
+                        crate::log_error!(
+                            "[TURN][RETRY] Квота Allocate у звонка креда #{} занята (аккаунт); повтор через {:?}",
+                            group_creds.credential_id,
+                            delay
+                        );
+                    }
                     QuotaRotation::Replaced => {
                         attempt = 0;
                         delay = Duration::from_millis(50 + rand::random::<u64>() % 151);
@@ -1514,12 +1548,13 @@ fn normalize_hash(input: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
-fn group_worker_ids(group_id: usize, total_workers: usize) -> Range<usize> {
-    let first = (group_id - 1) * WORKERS_PER_GROUP + 1;
+fn group_worker_ids(group_id: usize, total_workers: usize, group_size: usize) -> Range<usize> {
+    let group_size = group_size.max(1);
+    let first = (group_id - 1) * group_size + 1;
     if first > total_workers {
         return first..first;
     }
-    let last = (first + WORKERS_PER_GROUP).min(total_workers + 1);
+    let last = (first + group_size).min(total_workers + 1);
     first..last
 }
 
@@ -1615,12 +1650,15 @@ mod tests {
                 device_id: None,
                 workers: Arc::new(AtomicUsize::new(1)),
                 configured_workers: 1,
+                group_size: WORKERS_PER_GROUP,
+                account_entry: false,
             }),
             auth: Arc::new(VkAuth::new(
                 "vkcalls",
                 crate::profiles::random_profile("firefox"),
                 &[],
                 crate::captcha::CaptchaSolver::new("auto", cancel.clone()),
+                None,
                 None,
                 events.clone(),
             )),
@@ -1788,7 +1826,7 @@ mod tests {
     #[test]
     fn every_credential_cohort_is_dedicated_to_one_complete_group() {
         for group_id in 1..=18 {
-            let workers: Vec<_> = group_worker_ids(group_id, 18 * WORKERS_PER_GROUP).collect();
+            let workers: Vec<_> = group_worker_ids(group_id, 18 * WORKERS_PER_GROUP, WORKERS_PER_GROUP).collect();
             assert_eq!(workers.len(), WORKERS_PER_GROUP);
         }
         for groups_per_hash in 1usize..=18 {
@@ -1809,14 +1847,77 @@ mod tests {
 
     #[test]
     fn group_worker_ids_supports_custom_totals() {
-        let workers_4: Vec<_> = group_worker_ids(1, 4).collect();
+        let workers_4: Vec<_> = group_worker_ids(1, 4, WORKERS_PER_GROUP).collect();
         assert_eq!(workers_4, vec![1, 2, 3, 4]);
-        let workers_5: Vec<_> = group_worker_ids(1, 5).collect();
+        let workers_5: Vec<_> = group_worker_ids(1, 5, WORKERS_PER_GROUP).collect();
         assert_eq!(workers_5, vec![1, 2, 3, 4, 5]);
-        let workers_4_grp2: Vec<_> = group_worker_ids(2, 4).collect();
+        let workers_4_grp2: Vec<_> = group_worker_ids(2, 4, WORKERS_PER_GROUP).collect();
         assert!(workers_4_grp2.is_empty());
-        let workers_30: Vec<_> = group_worker_ids(3, 30).collect();
+        let workers_30: Vec<_> = group_worker_ids(3, 30, WORKERS_PER_GROUP).collect();
         assert_eq!(workers_30, (21..=30).collect::<Vec<_>>());
+    }
+
+    /// «По хешам» by account: N streams per hash, one group (one set) per hash, ids 1..=N × hashes with no gap —
+    /// the server refuses a worker id above the agreed count (rust-server protocol.rs, `worker_id > desired_count`).
+    #[test]
+    fn account_entry_runs_n_streams_on_each_hash_in_one_group() {
+        for hashes in 1..=6usize {
+            for streams in 1..=10usize {
+                let total = streams * hashes;
+                let groups = total.div_ceil(streams);
+                assert_eq!(groups, hashes);
+                let mut ids = Vec::new();
+                let mut by_hash = vec![0usize; hashes];
+                for group_index in 0..groups {
+                    let group: Vec<_> = group_worker_ids(group_index + 1, total, streams).collect();
+                    assert_eq!(group.len(), streams);
+                    by_hash[group_hash_index(group_index, hashes)] += group.len();
+                    // one set per hash: each hash's only group is its first cohort
+                    assert_eq!(credential_cohort_index(group_index / hashes), 0);
+                    ids.extend(group);
+                }
+                assert_eq!(ids, (1..=total).collect::<Vec<_>>());
+                assert_eq!(by_hash, vec![streams; hashes]);
+            }
+        }
+        // one hash × one stream is a valid run
+        assert_eq!(group_worker_ids(1, 1, 1).collect::<Vec<_>>(), vec![1]);
+    }
+
+    #[test]
+    fn under_account_entry_a_set_is_never_replaced_by_the_core_itself() {
+        let credentials = TurnCredentials {
+            username: Arc::from("joined"),
+            password: Arc::from("secret"),
+            server_addresses: Arc::from([Arc::from("turn.example:3478")]),
+        };
+        let mut cache = CredentialCache::new(true);
+        cache.store(credentials.clone());
+        // more than ten attempts: still the same set
+        for _ in 0..3 * WORKERS_PER_CREDENTIAL {
+            let lease = cache.reserve().expect("the joined set stays");
+            assert!(same_turn_credentials(&lease.value, &credentials));
+        }
+        // a 486: the stream waits on the same set, longer each time, back to the start after an allocation
+        let lease = cache.reserve().unwrap();
+        let delays: Vec<_> = (0..8)
+            .map(|_| match cache.rotate_after_quota(&lease) {
+                QuotaRotation::Held(delay) => delay,
+                _ => panic!("a held set is not rotated"),
+            })
+            .collect();
+        assert_eq!(delays, (0..8).map(credential_failure_delay).collect::<Vec<_>>());
+        assert!(cache.current.is_some());
+        cache.record_allocation(&lease);
+        assert!(matches!(cache.rotate_after_quota(&lease), QuotaRotation::Held(delay) if delay == credential_failure_delay(0)));
+        // a mismatch: retried on the same set, never rotated
+        for _ in 0..3 {
+            assert!(matches!(cache.retry_after_mismatch(&lease), AllocationMismatch::RetryCurrent));
+        }
+        assert!(cache.current.is_some());
+        // VK refusing the set itself (401 / 438): the one way to a new join
+        assert!(cache.invalidate(&lease));
+        assert!(cache.reserve().is_none());
     }
 
     #[test]

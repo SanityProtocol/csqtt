@@ -37,6 +37,7 @@ mod turn_core;
 mod turn_endpoint;
 mod turn_ip_pool;
 mod turn_stream;
+mod vk_account;
 mod vk_js_calls;
 #[path = "../shared/wire_protocol.rs"]
 mod wire_protocol;
@@ -155,7 +156,13 @@ struct Arguments {
     direct_ips: String,
     #[arg(long = "exact-workers", default_value_t = false)]
     exact_workers: bool,
+    /// «По хешам» (`-vk-auth-mode account`): the streams on each hash, 1–10; the core makes the total itself
+    #[arg(long = "streams-per-hash", default_value_t = DEFAULT_STREAMS_PER_HASH)]
+    streams_per_hash: usize,
 }
+
+const DEFAULT_STREAMS_PER_HASH: usize = 3;
+const MAX_STREAMS_PER_HASH: usize = 10;
 
 fn main() {
     std::panic::set_hook(Box::new(|info| {
@@ -242,9 +249,10 @@ async fn run(arguments: Arguments) -> Result<i32> {
     }
     let js_hash_mode = arguments.vk_hash_mode == "auto_js";
     let mut vk_auth_mode = arguments.vk_auth_mode.clone();
+    let account_entry = !js_hash_mode && vk_auth_mode.eq_ignore_ascii_case("account");
     let js_auth_mode = if vk_auth_mode == "auto_js" && !js_hash_mode {
         crate::log_error!(
-            "[КЛИЕНТ] Предупреждение: режим Auto JS неприменим без хешей Auto JS, переключаем на vkcalls"
+            "[КЛИЕНТ] Предупреждение: режим «Свой звонок» неприменим без своего звонка, переключаем на vkcalls"
         );
         vk_auth_mode = "vkcalls".to_owned();
         false
@@ -268,6 +276,31 @@ async fn run(arguments: Arguments) -> Result<i32> {
         );
     }
     let mut stdin = spawn_stdin_reader();
+    let cancel = CancellationToken::new();
+    let captcha = CaptchaSolver::new(&arguments.captcha_mode, cancel.clone());
+    let session_profile = profiles::random_profile(&arguments.fingerprint);
+    let events = Events::from_env();
+    // both ways run on the phone's VK account (plan VK-ACCOUNT-ENTRY §2): its token and the install's device id come
+    // first on stdin, and the app's fresh tokens later (`VK_TOKEN:`, taken off the control lines)
+    let account = if js_hash_mode || account_entry {
+        let bootstrap = read_vk_js_bootstrap(&mut stdin).await?;
+        let account = vk_account::Account::connect(
+            bootstrap,
+            &session_profile,
+            Some(vk_account::CaptchaHook {
+                solver: captcha.clone(),
+                client: auth::captcha_client_for_profile(
+                    Arc::new(primp::cookie::Jar::default()),
+                    &session_profile,
+                )?,
+                profile: session_profile.clone(),
+            }),
+        )?;
+        stdin = route_token_answers(stdin, account.clone());
+        Some(account)
+    } else {
+        None
+    };
     let peer = resolve_peer(&arguments.peer).await?;
     let mode = ObfsMode::parse(&arguments.obfs)?;
     let turn_transport = TurnTransportMode::parse(&arguments.turn_transport)?;
@@ -278,18 +311,15 @@ async fn run(arguments: Arguments) -> Result<i32> {
     let srtp_mode = SrtpMode::parse(&arguments.srtp_mode)?;
     let wrap_key = derive_wrap_key(&password)?;
     let client_wrap_key = wrap_key;
-    let session_profile = profiles::random_profile(&arguments.fingerprint);
-    let events = Events::from_env();
     let mut js_calls = None;
     let mut js_credential_broker = None;
-    let hash_source = if js_hash_mode {
-        let bootstrap = read_vk_js_bootstrap(&mut stdin).await?;
-        let started = match vk_js_calls::start(bootstrap, js_auth_mode, &session_profile).await {
+    let hash_source = if let (true, Some(account)) = (js_hash_mode, account.as_ref()) {
+        let started = match vk_js_calls::start(account.clone(), js_auth_mode).await {
             Ok(started) => started,
             Err(error) => {
                 // The hashes come from this account: without it there is no tunnel. A fatal event
                 // makes the app stop instead of restarting forever (M-47, amurcanov #48).
-                if let Some(unusable) = error.downcast_ref::<vk_js_calls::VkAccountUnusable>() {
+                if let Some(unusable) = vk_account::unusable_of(&error) {
                     events.error(&unusable.event_code(), &unusable.user_message(), true);
                 }
                 return Err(error);
@@ -309,14 +339,14 @@ async fn run(arguments: Arguments) -> Result<i32> {
     if hashes.is_empty() {
         bail!("[КЛИЕНТ] Нет хешей VK");
     }
-    let workers = if arguments.exact_workers {
-        arguments.workers.clamp(3, MAX_WORKERS)
-    } else {
-        normalize_worker_count(arguments.workers)
-    };
-    let groups = workers.div_ceil(WORKERS_PER_GROUP);
-    let cancel = CancellationToken::new();
-    let captcha = CaptchaSolver::new(&arguments.captcha_mode, cancel.clone());
+    let (workers, group_size) = run_streams(
+        account_entry,
+        arguments.streams_per_hash,
+        hashes.len(),
+        arguments.exact_workers,
+        arguments.workers,
+    );
+    let groups = workers.div_ceil(group_size);
     let client_ids: Vec<_> = arguments
         .client_ids
         .split(',')
@@ -330,6 +360,7 @@ async fn run(arguments: Arguments) -> Result<i32> {
         &client_ids,
         captcha.clone(),
         js_credential_broker,
+        account.clone().filter(|_| account_entry),
         events.clone(),
     ));
     let stats = Arc::new(Stats {
@@ -433,12 +464,15 @@ async fn run(arguments: Arguments) -> Result<i32> {
         device_id: device_id.map(Arc::from),
         workers: params_workers,
         configured_workers: workers,
+        group_size,
+        account_entry,
     });
     print_configuration(
         &arguments,
         auth.client_ids(),
         workers,
         groups,
+        group_size,
         &params,
         &local_port,
     );
@@ -601,6 +635,27 @@ fn required_js_ready_bots(groups: usize) -> usize {
     groups.div_ceil(GROUPS_PER_CREDENTIAL).clamp(1, 2)
 }
 
+/// The run's stream total and the streams of one group. «По хешам» by account: N on every hash, N × hashes, one
+/// group per hash — neither `-exact-workers`' floor of 3 nor the tens apply (1 hash × 1 stream is a valid run).
+fn run_streams(
+    account_entry: bool,
+    streams_per_hash: usize,
+    hashes: usize,
+    exact: bool,
+    requested: usize,
+) -> (usize, usize) {
+    if account_entry {
+        let per_hash = streams_per_hash.clamp(1, MAX_STREAMS_PER_HASH);
+        return ((per_hash * hashes.max(1)).min(MAX_WORKERS), per_hash);
+    }
+    let workers = if exact {
+        requested.clamp(3, MAX_WORKERS)
+    } else {
+        normalize_worker_count(requested)
+    };
+    (workers, WORKERS_PER_GROUP)
+}
+
 fn normalize_worker_count(requested: usize) -> usize {
     if requested <= 5 {
         return 5;
@@ -671,6 +726,7 @@ fn normalize_cli_argument(argument: String) -> String {
         "runtime-threads",
         "workers",
         "exact-workers",
+        "streams-per-hash",
     ];
     let Some(rest) = argument.strip_prefix('-') else {
         return argument;
@@ -745,27 +801,54 @@ fn spawn_stdin_reader() -> tokio::sync::mpsc::Receiver<StdinLine> {
 
 async fn read_vk_js_bootstrap(
     stdin: &mut tokio::sync::mpsc::Receiver<StdinLine>,
-) -> Result<vk_js_calls::Bootstrap> {
+) -> Result<vk_account::Bootstrap> {
     let line = tokio::time::timeout(Duration::from_secs(15), stdin.recv())
         .await
-        .context("тайм-аут передачи данных Auto JS")?
-        .context("канал stdin закрыт до передачи данных Auto JS")?
-        .context("чтение данных Auto JS")?;
+        .context("тайм-аут передачи данных аккаунта VK")?
+        .context("канал stdin закрыт до передачи данных аккаунта VK")?
+        .context("чтение данных аккаунта VK")?;
     let encoded = line
         .trim()
         .strip_prefix("VK_JS_BOOTSTRAP:")
-        .context("неверный формат данных Auto JS")?;
+        .context("неверный формат данных аккаунта VK")?;
     if encoded.len() > 32 * 1024 {
-        bail!("слишком большие данные Auto JS");
+        bail!("слишком большие данные аккаунта VK");
     }
     let decoded = STANDARD
         .decode(encoded)
-        .context("повреждены данные Auto JS")?;
-    let bootstrap: vk_js_calls::Bootstrap =
-        serde_json::from_slice(&decoded).context("некорректные данные Auto JS")?;
+        .context("повреждены данные аккаунта VK")?;
+    let bootstrap: vk_account::Bootstrap =
+        serde_json::from_slice(&decoded).context("некорректные данные аккаунта VK")?;
     Ok(bootstrap)
 }
 
+/// The app's answers to `VK_TOKEN_NEEDED` go to the account; every other line, an error and the end of stdin go on, in
+/// order, to whoever reads the control lines.
+fn route_token_answers(
+    mut stdin: tokio::sync::mpsc::Receiver<StdinLine>,
+    account: Arc<vk_account::Account>,
+) -> tokio::sync::mpsc::Receiver<StdinLine> {
+    let (sender, receiver) = tokio::sync::mpsc::channel(STDIN_QUEUE_CAPACITY);
+    tokio::spawn(async move {
+        while let Some(line) = stdin.recv().await {
+            if let Ok(text) = &line
+                && let Some(answer) = text.trim().strip_prefix(vk_account::TOKEN_ANSWER_PREFIX)
+            {
+                if !account.submit_answer(answer) {
+                    crate::log_error!("[VK] Ответ с токеном не принят");
+                }
+                continue;
+            }
+            if sender.send(line).await.is_err() {
+                return;
+            }
+        }
+    });
+    receiver
+}
+
+/// The «Хеши» sheet's «Проверить» (§3.8): each hash's call asked with the account's token (`getCallPreview`, which
+/// joins nothing); the token comes on stdin as at a start.
 async fn run_vk_hash_validation(arguments: &Arguments) -> Result<()> {
     let hashes: Vec<_> = parse_hashes(&arguments.vk)
         .into_iter()
@@ -774,16 +857,15 @@ async fn run_vk_hash_validation(arguments: &Arguments) -> Result<()> {
     if hashes.is_empty() {
         bail!("[КЛИЕНТ] Нет хешей VK для проверки");
     }
-    let client_ids: Vec<_> = arguments
-        .client_ids
-        .split(',')
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-        .collect();
-    for (hash, result) in auth::check_vk_hashes(&arguments.fingerprint, &client_ids, &hashes).await
-    {
-        let payload = match result {
+    let mut stdin = spawn_stdin_reader();
+    let bootstrap = read_vk_js_bootstrap(&mut stdin).await?;
+    let profile = profiles::random_profile(&arguments.fingerprint);
+    let account = vk_account::Account::connect(bootstrap, &profile, None)?;
+    for (index, hash) in hashes.iter().enumerate() {
+        if index > 0 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let payload = match account.preview(hash).await {
             VkHashCheck::Valid => serde_json::json!({
                 "hash": hash,
                 "status": "valid"
@@ -896,6 +978,8 @@ fn loggable_stdin_line(line: &str) -> &str {
         "CAPTCHA_RESULT|<скрыто>"
     } else if line.starts_with("VK_JS_BOOTSTRAP:") {
         "VK_JS_BOOTSTRAP:<скрыто>"
+    } else if line.starts_with(vk_account::TOKEN_ANSWER_PREFIX) {
+        "VK_TOKEN:<скрыто>"
     } else {
         line
     }
@@ -927,6 +1011,7 @@ fn print_configuration(
     client_ids: String,
     workers: usize,
     groups: usize,
+    group_size: usize,
     params: &RuntimeParams,
     local_port: &str,
 ) {
@@ -942,7 +1027,7 @@ fn print_configuration(
     crate::log_error!("[КЛИЕНТ] VK Creds: Client IDs: {client_ids}");
     crate::log_error!("[КЛИЕНТ] VK Auth: {}", arguments.vk_auth_mode);
     crate::log_error!("[КЛИЕНТ] TLS: {} fingerprint", arguments.fingerprint);
-    crate::log_error!("[КЛИЕНТ] Воркеров: {workers} (групп: {groups}, по {WORKERS_PER_GROUP})");
+    crate::log_error!("[КЛИЕНТ] Воркеров: {workers} (групп: {groups}, по {group_size})");
     crate::log_error!("[КЛИЕНТ] Хешей: {hashes}");
     crate::log_error!(
         "[КЛИЕНТ] Слушаю: {} (порт {local_port}) | Пир: {}",
@@ -1148,10 +1233,54 @@ mod worker_count_tests {
         assert!(!wait_for_js_credential_readiness(receiver, 1, cancel).await);
     }
 
+    #[test]
+    fn account_entry_makes_n_streams_on_each_hash() {
+        // the core makes the total: N × hashes, one group per hash, neither the floor of 3 nor the tens
+        assert_eq!(run_streams(true, 1, 1, false, 18), (1, 1));
+        assert_eq!(run_streams(true, 3, 2, true, 40), (6, 3));
+        assert_eq!(run_streams(true, 10, 6, false, 0), (60, 10));
+        assert_eq!(run_streams(true, 0, 2, false, 0), (2, 1));
+        assert_eq!(run_streams(true, 99, 2, false, 0), (20, 10));
+        // the other ways as before
+        assert_eq!(run_streams(false, 3, 2, false, 48), (40, 10));
+        assert_eq!(run_streams(false, 3, 2, true, 1), (3, 10));
+    }
+
+    #[test]
+    fn the_streams_per_hash_flag_parses_with_one_dash() {
+        let arguments = Arguments::parse_from(
+            ["client", "-vk-auth-mode", "account", "-streams-per-hash", "7"]
+                .into_iter()
+                .map(|argument| normalize_cli_argument(argument.to_owned())),
+        );
+        assert_eq!(arguments.streams_per_hash, 7);
+        assert_eq!(arguments.vk_auth_mode, "account");
+        let default = Arguments::parse_from(["client"]);
+        assert_eq!(default.streams_per_hash, DEFAULT_STREAMS_PER_HASH);
+    }
+
+    #[tokio::test]
+    async fn token_answers_go_to_the_account_and_every_other_line_goes_on() {
+        let script = Arc::new(vk_account::tests::Script::default());
+        let (account, _) = vk_account::tests::account_with(&script, "d", None);
+        let (sender, receiver) = tokio::sync::mpsc::channel(8);
+        let mut routed = route_token_answers(receiver, account);
+        let answer = STANDARD.encode(r#"{"token":"fresh"}"#);
+        sender.send(Ok("PAUSE".to_owned())).await.unwrap();
+        sender.send(Ok(format!("VK_TOKEN:{answer}"))).await.unwrap();
+        sender.send(Ok("RESUME".to_owned())).await.unwrap();
+        drop(sender);
+        let mut passed = Vec::new();
+        while let Some(line) = routed.recv().await {
+            passed.push(line.unwrap());
+        }
+        assert_eq!(passed, ["PAUSE", "RESUME"]);
+    }
+
     #[tokio::test]
     async fn bootstrap_keeps_control_lines_that_follow_it() {
         let (sender, mut receiver) = tokio::sync::mpsc::channel(4);
-        let encoded = STANDARD.encode(r#"{"token":"t"}"#);
+        let encoded = STANDARD.encode(r#"{"token":"t","device_id":"install"}"#);
         sender
             .send(Ok(format!("VK_JS_BOOTSTRAP:{encoded}")))
             .await
@@ -1159,6 +1288,7 @@ mod worker_count_tests {
         sender.send(Ok("PAUSE".to_owned())).await.unwrap();
         let bootstrap = read_vk_js_bootstrap(&mut receiver).await.unwrap();
         assert_eq!(bootstrap.token, "t");
+        assert_eq!(bootstrap.device_id, "install");
         assert_eq!(receiver.recv().await.unwrap().unwrap(), "PAUSE");
     }
 
@@ -1207,6 +1337,7 @@ mod worker_count_tests {
             loggable_stdin_line("VK_JS_BOOTSTRAP:abc"),
             "VK_JS_BOOTSTRAP:<скрыто>"
         );
+        assert_eq!(loggable_stdin_line("VK_TOKEN:abc"), "VK_TOKEN:<скрыто>");
         assert_eq!(loggable_stdin_line("PAUSE"), "PAUSE");
     }
 

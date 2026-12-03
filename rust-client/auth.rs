@@ -3,8 +3,9 @@ use crate::{
     dns,
     events::Events,
     namegen::generate_name,
-    profiles::{Profile, load_saved_profile, random_profile},
-    vk_js_calls::{CredentialBroker, MAX_ACCOUNT_CREDENTIALS, VkAccountUnusable},
+    profiles::{Profile, load_saved_profile},
+    vk_account::{Account, VkCaptchaRefused, captcha_refused_of, unusable_of},
+    vk_js_calls::CredentialBroker,
 };
 use anyhow::{Context, Result, bail};
 use primp::{Client, Impersonate, ImpersonateOS, PseudoId, PseudoOrder, cookie::Jar, header};
@@ -68,6 +69,28 @@ impl std::fmt::Display for CallUnavailable {
 
 impl std::error::Error for CallUnavailable {}
 
+/// VK lets no guest into a call (960 on the VK Calls path, 9005 on the legacy one, «Call requires auth: anonymous
+/// calls are disabled»; closed 2026-12-02, plan VK-ACCOUNT-ENTRY M1). Never a dead call: the call is alive, the guest
+/// is refused. Nothing in the app's two ways enters as a guest any more; if anything does, the stream fails with this
+/// and nothing makes a call or drops a hash.
+#[derive(Debug)]
+pub struct GuestEntryClosed {
+    pub code: i64,
+    pub message: String,
+}
+
+impl std::fmt::Display for GuestEntryClosed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "VK пускает в звонки только вошедших в аккаунт: {} (error_code={})",
+            self.message, self.code
+        )
+    }
+}
+
+impl std::error::Error for GuestEntryClosed {}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VkRateLimitType {
     FloodControl,
@@ -88,7 +111,7 @@ impl std::fmt::Display for VkRateLimitError {
         match self.limit_type {
             VkRateLimitType::FloodControl => write!(
                 formatter,
-                "Ваш IP-адрес получил ограничение Flood от VK (error_code={}): способы «По хешам» и «Через API» временно заблокированы. Пауза {} с до следующей попытки. Пока можно выбрать «В обход API». ({})",
+                "Ваш IP-адрес получил ограничение Flood от VK (error_code={}): гостевой вход временно заблокирован. Пауза {} с до следующей попытки. ({})",
                 self.code,
                 self.cooldown.as_secs(),
                 self.message
@@ -115,14 +138,18 @@ impl std::error::Error for VkRateLimitError {}
 pub struct VkAuth {
     mode: Arc<str>,
     auto_js: Option<Arc<CredentialBroker>>,
+    /// «По хешам» (`account`): the account that joins the server's calls
+    account: Option<Arc<Account>>,
     profile: Profile,
     credentials: Arc<[VkCredentials]>,
     captcha: Arc<CaptchaSolver>,
     captcha_lockout_until: AtomicI64,
     rate_limit_lockout_until: AtomicI64,
-    /// Set once Auto JS's account came back unusable (VkAccountUnusable): later streams go straight
-    /// to the anonymous fallback, and the ERROR event is sent only the first time.
-    auto_js_account_dead: AtomicBool,
+    /// The account's refusal (VkAccountUnusable) is said to the app once; the account itself remembers it, so later
+    /// streams fail at once without asking VK.
+    account_refusal_said: AtomicBool,
+    /// A captcha the solver could not take (VkCaptchaRefused) is said once.
+    captcha_refusal_said: AtomicBool,
     events: Events,
 }
 
@@ -140,10 +167,13 @@ impl VkAuth {
         client_ids: &[String],
         captcha: Arc<CaptchaSolver>,
         auto_js: Option<Arc<CredentialBroker>>,
+        account: Option<Arc<Account>>,
         events: Events,
     ) -> Self {
         let mode = if mode.eq_ignore_ascii_case("auto_js") {
             "auto_js"
+        } else if mode.eq_ignore_ascii_case("account") {
+            "account"
         } else if mode.eq_ignore_ascii_case("legacy") {
             "legacy"
         } else {
@@ -152,12 +182,14 @@ impl VkAuth {
         Self {
             mode: Arc::from(mode),
             auto_js,
+            account,
             profile,
             credentials: load_credentials(client_ids).into(),
             captcha,
             captcha_lockout_until: AtomicI64::new(0),
             rate_limit_lockout_until: AtomicI64::new(0),
-            auto_js_account_dead: AtomicBool::new(false),
+            account_refusal_said: AtomicBool::new(false),
+            captcha_refusal_said: AtomicBool::new(false),
             events,
         }
     }
@@ -170,37 +202,49 @@ impl VkAuth {
             .join(", ")
     }
 
-    /// An unusable account is remembered, so later streams skip it, and reported once. Not fatal:
-    /// the anonymous fallback keeps the tunnel up without the account.
-    fn note_auto_js_failure(&self, error: &anyhow::Error) {
-        if let Some(unusable) = error.downcast_ref::<VkAccountUnusable>()
-            && !self.auto_js_account_dead.swap(true, Ordering::AcqRel)
+    /// What a stream's account failure says to the app, once per kind. A refused account is FATAL now in both ways:
+    /// with guest entry closed no stream can come back without it, so the app goes on with another account or stops
+    /// with the cause (RunKeeps.atExit). A captcha the solver could not take stops that stream, said in «Логи».
+    fn note_account_failure(&self, error: &anyhow::Error) {
+        if let Some(unusable) = unusable_of(error) {
+            if !self.account_refusal_said.swap(true, Ordering::AcqRel) {
+                self.events
+                    .error(&unusable.event_code(), &unusable.user_message(), true);
+            }
+        } else if let Some(captcha) = captcha_refused_of(error)
+            && !self.captcha_refusal_said.swap(true, Ordering::AcqRel)
         {
             self.events
-                .error(&unusable.event_code(), &unusable.user_message(), false);
+                .error(VkCaptchaRefused::EVENT_CODE, &captcha.user_message(), false);
         }
     }
 
     pub async fn get_credentials(&self, link: &str, stream_id: usize) -> Result<TurnCredentials> {
-        if self.mode.as_ref() == "auto_js" {
-            let credential_id = stream_id / 100;
-            let account = async {
-                let result = match self.auto_js.as_ref() {
-                    _ if self.auto_js_account_dead.load(Ordering::Acquire) => {
-                        Err(anyhow::anyhow!("аккаунт VK недоступен"))
-                    }
-                    Some(broker) => broker.get_credentials(credential_id).await,
-                    None => Err(anyhow::anyhow!("Auto JS credential broker отсутствует")),
+        match self.mode.as_ref() {
+            // «По хешам»: the account joins the server's call; no guest entry after it (§2.8)
+            "account" => {
+                let result = match self.account.as_ref() {
+                    Some(account) => account.join(link, stream_id).await,
+                    None => Err(anyhow::anyhow!("аккаунт VK не передан")),
                 };
                 if let Err(error) = &result {
-                    self.note_auto_js_failure(error);
+                    self.note_account_failure(error);
                 }
-                result
-            };
-            let guest = self.vk_calls_with_retries(link, stream_id);
-            if let Some(credentials) = account_then_guest(credential_id, account, guest).await? {
-                return Ok(credentials);
+                return result;
             }
+            // «Свой звонок»: a fresh session of the account in its own call; no guest entry after it
+            "auto_js" => {
+                let credential_id = stream_id / 100;
+                let result = match self.auto_js.as_ref() {
+                    Some(broker) => broker.get_credentials(credential_id).await,
+                    None => Err(anyhow::anyhow!("свой звонок не создан")),
+                };
+                if let Err(error) = &result {
+                    self.note_account_failure(error);
+                }
+                return result;
+            }
+            _ => {}
         }
         let now = unix_seconds();
         let rate_lockout = self.rate_limit_lockout_until.load(Ordering::Acquire);
@@ -279,7 +323,10 @@ impl VkAuth {
                     );
                     return Ok(value);
                 }
-                Err(error) if error.downcast_ref::<CallUnavailable>().is_some() => {
+                Err(error)
+                    if error.downcast_ref::<CallUnavailable>().is_some()
+                        || error.downcast_ref::<GuestEntryClosed>().is_some() =>
+                {
                     return Err(error);
                 }
                 Err(error) => {
@@ -329,7 +376,10 @@ impl VkAuth {
                     );
                     return Ok(credentials);
                 }
-                Err(error) if error.downcast_ref::<CallUnavailable>().is_some() => {
+                Err(error)
+                    if error.downcast_ref::<CallUnavailable>().is_some()
+                        || error.downcast_ref::<GuestEntryClosed>().is_some() =>
+                {
                     return Err(error);
                 }
                 Err(error) if error.downcast_ref::<VkRateLimitError>().is_some() => {
@@ -554,102 +604,12 @@ impl VkAuth {
     }
 }
 
-pub async fn check_vk_hashes(
-    fingerprint: &str,
-    _client_ids: &[String],
-    hashes: &[String],
-) -> Vec<(String, VkHashCheck)> {
-    let profile = random_profile(fingerprint);
-    let mut results = Vec::with_capacity(hashes.len());
-    for (index, hash) in hashes.iter().enumerate() {
-        let result = check_vk_hash(&profile, hash).await;
-        results.push((hash.clone(), result));
-        if index + 1 < hashes.len() {
-            random_delay(180, 260).await;
-        }
-    }
-    results
-}
-
-async fn check_vk_hash(profile: &Profile, hash: &str) -> VkHashCheck {
-    let mut last_error = None;
-    for _ in 0..2 {
-        match check_vk_hash_attempt(profile, hash).await {
-            Ok(result) => return result,
-            Err(error) => last_error = Some(format!("{error:#}")),
-        }
-        random_delay(180, 260).await;
-    }
-    VkHashCheck::Unavailable {
-        message: last_error.unwrap_or_else(|| "VK client credentials are unavailable".to_owned()),
-    }
-}
-
-async fn check_vk_hash_attempt(profile: &Profile, hash: &str) -> Result<VkHashCheck> {
-    let client = browser_client_for_profile(Arc::new(Jar::default()), profile)?;
-    let device_id = Uuid::new_v4().to_string();
-    let name = generate_name();
-    let link_url = query_escape(&format!("https://vk.ru/call/join/{hash}"));
-    let name_encoded = query_escape(&name);
-    let token_url = format!(
-        "https://{VK_CALLS_API_HOST}/method/auth.getAnonymToken?v={VK_CALLS_API_VERSION}&client_id={VK_CONNECT_CLIENT_ID}&link={link_url}&device_id={device_id}&anonymName={name_encoded}&lang=en"
-    );
-    let token_response = post_empty(&client, &token_url, profile).await?;
-    if let Some(result) = classify_vk_hash_error(&token_response)? {
-        return Ok(result);
-    }
-    let anonymous_token = query_escape(json_string(&token_response, &["response", "token"])?);
-    let preview_url = format!(
-        "https://{VK_CALLS_API_HOST}/method/messages.getCallPreview?v={VK_CALLS_API_VERSION}&anonymous_token={anonymous_token}&device_id={device_id}&extended=1&fields=first_name,last_name,photo_200&lang=en&link={link_url}"
-    );
-    let preview_response = post_empty(&client, &preview_url, profile).await?;
-    if let Some(result) = classify_vk_hash_error(&preview_response)? {
-        return Ok(result);
-    }
-    json_number(&preview_response, &["response", "user_id"])?;
-    json_string(&preview_response, &["response", "secret"])?;
-    Ok(VkHashCheck::Valid)
-}
-
-fn classify_vk_hash_error(response: &Value) -> Result<Option<VkHashCheck>> {
-    let Some(error) = response.get("error") else {
-        return Ok(None);
-    };
-    let code = error_code(error.get("error_code"));
-    let message = vk_error_message(error).to_owned();
-    if is_fatal_call_error(code, &message) {
-        return Ok(Some(VkHashCheck::Invalid { code, message }));
-    }
-    if code == 14 {
-        return Ok(Some(VkHashCheck::Valid));
-    }
-    if is_vk_flood_control(code, &message) {
-        return Err(VkRateLimitError {
-            limit_type: VkRateLimitType::FloodControl,
-            code,
-            message,
-            cooldown: Duration::from_secs(60),
-        }
-        .into());
-    }
-    if is_vk_rate_limit(code, &message) {
-        return Err(VkRateLimitError {
-            limit_type: VkRateLimitType::RateLimit,
-            code,
-            message,
-            cooldown: Duration::from_secs(60),
-        }
-        .into());
-    }
-    bail!("VK API error: error_code={code} {message}")
-}
-
 fn browser_client_for_profile(cookie_jar: Arc<Jar>, profile: &Profile) -> Result<Client> {
     let (browser, os) = browser_identity(profile);
     build_browser_client(cookie_jar, browser, os, false)
 }
 
-fn captcha_client_for_profile(cookie_jar: Arc<Jar>, profile: &Profile) -> Result<Client> {
+pub(crate) fn captcha_client_for_profile(cookie_jar: Arc<Jar>, profile: &Profile) -> Result<Client> {
     let (browser, os) = browser_identity(profile);
     let custom_order = matches!(
         browser,
@@ -833,47 +793,13 @@ fn is_vk_rate_limit(code: i64, message: &str) -> bool {
         || message.to_ascii_lowercase().contains("rate limit")
 }
 
-/// «В обход API»: the account's own sessions, then VK's guest entry. `Some` — the credentials of
-/// whichever gave them; `None` — both failed, and the stream goes on to the old entry, where VK's
-/// captcha is solved, as the other two ways do (`captcha_entry_follows`); an error — the stream's
-/// failure, the guest entry's dead call, rate limit or network failure.
-async fn account_then_guest<T>(
-    credential_id: usize,
-    account: impl Future<Output = Result<T>>,
-    guest: impl Future<Output = Result<T>>,
-) -> Result<Option<T>> {
-    let account_error = match account.await {
-        Ok(credentials) => return Ok(Some(credentials)),
-        Err(error) => error,
-    };
-    crate::log_error!(
-        "[VK JS] Креды аккаунта {credential_id}/{MAX_ACCOUNT_CREDENTIALS} недоступны: {account_error:#} · переход на гостевой вход"
-    );
-    let guest_error = match guest.await {
-        Ok(credentials) => {
-            crate::log_error!("[VK JS] Переход на гостевой вход #{credential_id} выполнен");
-            return Ok(Some(credentials));
-        }
-        Err(error) => error,
-    };
-    crate::log_error!(
-        "[VK JS] Переход на гостевой вход #{credential_id} не выполнен: {guest_error:#}"
-    );
-    if !captcha_entry_follows(&guest_error) {
-        return Err(anyhow::anyhow!(
-            "Auto JS: {account_error:#}; fallback гостевой вход: {guest_error:#}"
-        ));
-    }
-    crate::log_error!("[VK JS] Переход на вход с капчей #{credential_id}");
-    Ok(None)
-}
-
 /// Whether a stream whose guest entry (the VK Calls path) failed with `error` goes on to the old
-/// entry, where VK's captcha is solved. Not after a dead call, a rate limit or a network failure:
-/// the old entry would meet the same. The one rule of every way that tries the guest entry —
-/// «По хешам», «Через API», and «В обход API» once its account's own sessions have failed.
+/// entry, where VK's captcha is solved. Not after a dead call, a closed guest entry, a rate limit or a
+/// network failure: the old entry would meet the same. Only the guest modes (`vkcalls`, `legacy`) reach it;
+/// neither of the app's ways enters as a guest since VK closed it (2026-12-02).
 fn captcha_entry_follows(error: &anyhow::Error) -> bool {
     error.downcast_ref::<CallUnavailable>().is_none()
+        && error.downcast_ref::<GuestEntryClosed>().is_none()
         && error.downcast_ref::<VkRateLimitError>().is_none()
         && !is_network_or_dns_error(error)
 }
@@ -934,6 +860,13 @@ fn check_fatal_call(response: &Value) -> Result<()> {
     };
     let code = error_code(error.get("error_code"));
     let message = vk_error_message(error);
+    if is_guest_entry_closed(code, message) {
+        return Err(GuestEntryClosed {
+            code,
+            message: message.to_owned(),
+        }
+        .into());
+    }
     if is_fatal_call_error(code, message) {
         return Err(CallUnavailable {
             code,
@@ -944,11 +877,22 @@ fn check_fatal_call(response: &Value) -> Result<()> {
     Ok(())
 }
 
+/// The call itself is gone: 951, 954, 9000–9999 but 9005 (VK's «anonymous calls are disabled», the guest refused,
+/// not the call ended — [`is_guest_entry_closed`]).
 fn is_fatal_call_code(code: i64) -> bool {
-    code == 951 || code == 954 || (9000..=9999).contains(&code)
+    code == 951 || code == 954 || ((9000..=9999).contains(&code) && code != 9005)
 }
 
-fn is_fatal_call_error(code: i64, message: &str) -> bool {
+/// VK closed guest entry: 960, 9005 or its text (plan VK-ACCOUNT-ENTRY M1).
+pub(crate) fn is_guest_entry_closed(code: i64, message: &str) -> bool {
+    code == 960
+        || code == 9005
+        || message
+            .to_ascii_lowercase()
+            .contains("anonymous calls are disabled")
+}
+
+pub(crate) fn is_fatal_call_error(code: i64, message: &str) -> bool {
     let normalized = message.trim().to_ascii_lowercase();
     is_fatal_call_code(code)
         || normalized.contains("call not found")
@@ -967,6 +911,9 @@ fn check_ok_error(response: &Value) -> Result<()> {
     let code = error_code(response.get("error_code"));
     if code != 0 {
         let message = vk_error_message(response).to_owned();
+        if is_guest_entry_closed(code, &message) {
+            return Err(GuestEntryClosed { code, message }.into());
+        }
         if is_fatal_call_error(code, &message) {
             return Err(CallUnavailable { code, message }.into());
         }
@@ -1179,82 +1126,110 @@ fn load_credentials(client_ids: &[String]) -> Vec<VkCredentials> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profiles::random_profile;
 
-    #[test]
-    fn vk_api_18_is_fatal_account() {
-        let events = Events::new(true);
-        let auth = VkAuth::new(
-            "auto_js",
+    fn auth_of(mode: &str, events: &Events) -> VkAuth {
+        VkAuth::new(
+            mode,
             random_profile("chrome"),
             &[],
             CaptchaSolver::new("auto", tokio_util::sync::CancellationToken::new()),
             None,
+            None,
             events.clone(),
-        );
-        // an ordinary error does not mark the account
-        auth.note_auto_js_failure(&anyhow::anyhow!("API 6: Too many requests per second"));
-        assert!(!auth.auto_js_account_dead.load(Ordering::Acquire));
-        // a dead account, seen by two streams (with the broker's context around it): one event
+        )
+    }
+
+    #[test]
+    fn the_account_mode_is_learned_never_read_as_a_guest_mode() {
+        let events = Events::new(false);
+        for (given, held) in [
+            ("account", "account"),
+            ("ACCOUNT", "account"),
+            ("auto_js", "auto_js"),
+            ("legacy", "legacy"),
+            ("vkcalls", "vkcalls"),
+            ("something", "vkcalls"),
+        ] {
+            assert_eq!(auth_of(given, &events).mode.as_ref(), held, "{given}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_account_modes_never_fall_back_to_a_guest() {
+        // no account, no broker: the stream fails, and no guest request is made (it would need the network)
+        let events = Events::new(true);
+        for mode in ["account", "auto_js"] {
+            let error = crate::vk_account::tests::failed(auth_of(mode, &events).get_credentials("hash", 100).await);
+            assert!(!format!("{error:#}").contains("VK Calls"), "{mode}: {error:#}");
+        }
+    }
+
+    #[test]
+    fn a_refused_account_is_said_once_and_fatal() {
+        let events = Events::new(true);
+        let auth = auth_of("account", &events);
+        // an ordinary error says nothing
+        auth.note_account_failure(&anyhow::anyhow!("API 6: Too many requests per second"));
+        // a dead account, seen by two streams (with context around it): one event, fatal
         for stream in 1..=2 {
-            let error = anyhow::Error::from(VkAccountUnusable {
+            let error = anyhow::Error::from(crate::vk_account::VkAccountUnusable {
                 code: 18,
                 message: "User was deleted or banned".to_owned(),
             })
-            .context(format!("Auto JS session #{stream}"));
-            auth.note_auto_js_failure(&error);
+            .context(format!("сессия своего звонка #{stream}"));
+            auth.note_account_failure(&error);
         }
-        assert!(auth.auto_js_account_dead.load(Ordering::Acquire));
-        let errors: Vec<_> = events
+        // a captcha the solver could not take: said once, not fatal
+        for _ in 0..2 {
+            auth.note_account_failure(
+                &VkCaptchaRefused {
+                    detail: "капча неизвестного вида".to_owned(),
+                }
+                .into(),
+            );
+        }
+        let errors: Vec<Value> = events
             .captured()
             .into_iter()
             .filter(|(kind, _)| kind == "ERROR")
+            .map(|(_, payload)| serde_json::from_str(&payload).unwrap())
             .collect();
-        assert_eq!(errors.len(), 1);
-        let payload: Value = serde_json::from_str(&errors[0].1).unwrap();
-        assert_eq!(payload["code"], "VK_ACCOUNT_18");
-        assert_eq!(payload["fatal"], false);
-        assert!(payload["message"].as_str().unwrap().contains("API 18"));
+        assert_eq!(errors.len(), 2);
+        assert_eq!(errors[0]["code"], "VK_ACCOUNT_18");
+        assert_eq!(errors[0]["fatal"], true);
+        assert!(errors[0]["message"].as_str().unwrap().contains("API 18"));
+        assert_eq!(errors[1]["code"], "VK_CAPTCHA");
+        assert_eq!(errors[1]["fatal"], false);
+        assert!(errors[1]["message"].as_str().unwrap().starts_with("VK просит капчу"));
     }
 
-    /// «В обход API» with both of its entries refusing (card p3-captcha-more): the stream goes on
-    /// to the entry with the captcha — but not after a dead call, a rate limit or a network failure.
-    #[tokio::test]
-    async fn around_api_falls_through_to_the_captcha_entry() {
-        fn refused<T>(error: anyhow::Error) -> impl Future<Output = Result<T>> {
-            async move { Err(error) }
+    #[test]
+    fn a_closed_guest_entry_is_never_a_dead_call() {
+        for (code, message) in [
+            (960, "Call requires auth: anonymous calls are disabled"),
+            (9005, "Call requires auth: anonymous calls are disabled"),
+            (100, "anonymous calls are disabled"),
+        ] {
+            let vk = serde_json::json!({"error": {"error_code": code, "error_msg": message}});
+            let error = check_vk_error(&vk).unwrap_err();
+            assert!(error.downcast_ref::<GuestEntryClosed>().is_some(), "{code}");
+            assert!(error.downcast_ref::<CallUnavailable>().is_none(), "{code}");
+            let ok = serde_json::json!({"error_code": code, "error_msg": message});
+            assert!(check_ok_error(&ok).unwrap_err().downcast_ref::<GuestEntryClosed>().is_some());
+            assert!(!captcha_entry_follows(&check_vk_error(&vk).unwrap_err()));
         }
-        let account = || refused::<u8>(anyhow::anyhow!("API 14: Captcha needed"));
-        // both refuse, the guest entry with an answer of VK's that may pass: the captcha entry follows
-        let both = account_then_guest(1, account(), refused(anyhow::anyhow!("VK error 14: Captcha needed")));
-        assert!(matches!(both.await, Ok(None)));
-        // the guest entry's dead call, rate limit and network failure are the stream's failure
-        let dead = CallUnavailable { code: 9000, message: "Call not found".to_owned() };
-        let limit = VkRateLimitError {
-            limit_type: VkRateLimitType::FloodControl,
-            code: 9,
-            message: "Flood control".to_owned(),
-            cooldown: Duration::from_secs(60),
-        };
-        for error in [anyhow::Error::from(dead), limit.into(), anyhow::anyhow!("dns error: no route")] {
-            let failed = account_then_guest(1, account(), refused(error)).await;
-            let text = format!("{:#}", failed.err().expect("the stream fails"));
-            assert!(text.starts_with("Auto JS: API 14: Captcha needed; fallback гостевой вход: "), "{text}");
+        assert!(!is_fatal_call_code(9005));
+        for code in [951, 954, 9000, 9004, 9006, 9999] {
+            assert!(is_fatal_call_code(code), "{code}");
         }
-        // either entry's credentials are the stream's; the guest entry is not asked when the account gave them
-        let asked = AtomicBool::new(false);
-        let guest = async {
-            asked.store(true, Ordering::Release);
-            Ok(2u8)
-        };
-        assert!(matches!(account_then_guest(1, async { Ok(1u8) }, guest).await, Ok(Some(1))));
-        assert!(!asked.load(Ordering::Acquire));
-        assert!(matches!(account_then_guest(1, account(), async { Ok(2u8) }).await, Ok(Some(2))));
     }
 
     #[test]
     fn captcha_entry_follows_only_a_failure_that_may_pass() {
         assert!(captcha_entry_follows(&anyhow::anyhow!("VK error 14: Captcha needed")));
         assert!(!captcha_entry_follows(&CallUnavailable { code: 9000, message: String::new() }.into()));
+        assert!(!captcha_entry_follows(&GuestEntryClosed { code: 960, message: String::new() }.into()));
         assert!(!captcha_entry_follows(&anyhow::anyhow!("connection reset by peer")));
     }
 
@@ -1279,82 +1254,6 @@ mod tests {
         assert_eq!(error_code(Some(&serde_json::json!(951))), 951);
         assert_eq!(error_code(Some(&serde_json::json!("954"))), 954);
         assert_eq!(error_code(Some(&serde_json::json!(14.0))), 14);
-    }
-
-    #[test]
-    fn hash_check_accepts_captcha_without_solving_it() {
-        let response = serde_json::json!({
-            "error": {
-                "error_code": 14,
-                "error_msg": "Captcha needed"
-            }
-        });
-        assert_eq!(
-            classify_vk_hash_error(&response).unwrap(),
-            Some(VkHashCheck::Valid)
-        );
-    }
-
-    #[test]
-    fn hash_check_rejects_dead_call_link() {
-        let response = serde_json::json!({
-            "error": {
-                "error_code": 9008,
-                "error_msg": "invalid call join link"
-            }
-        });
-        assert_eq!(
-            classify_vk_hash_error(&response).unwrap(),
-            Some(VkHashCheck::Invalid {
-                code: 9008,
-                message: "invalid call join link".to_owned()
-            })
-        );
-    }
-
-    #[test]
-    fn hash_check_rejects_call_not_found_951() {
-        let response = serde_json::json!({
-            "error": {
-                "error_code": 951,
-                "error_msg": "Call not found"
-            }
-        });
-        assert_eq!(
-            classify_vk_hash_error(&response).unwrap(),
-            Some(VkHashCheck::Invalid {
-                code: 951,
-                message: "Call not found".to_owned()
-            })
-        );
-    }
-
-    #[test]
-    fn hash_check_rejects_call_not_found_text_with_unknown_code() {
-        let response = serde_json::json!({
-            "error": {
-                "error_code": 1,
-                "error_msg": "Requested call not found for this link"
-            }
-        });
-        assert_eq!(
-            classify_vk_hash_error(&response).unwrap(),
-            Some(VkHashCheck::Invalid {
-                code: 1,
-                message: "Requested call not found for this link".to_owned()
-            })
-        );
-    }
-
-    #[test]
-    fn hash_check_keeps_transient_vk_errors_unclassified() {
-        let response = serde_json::json!({
-            "error": {
-                "error_code": 6,
-                "error_msg": "Too many requests"
-            }
-        });
-        assert!(classify_vk_hash_error(&response).is_err());
     }
 
     #[test]
