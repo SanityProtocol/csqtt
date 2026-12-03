@@ -547,11 +547,20 @@ object TunnelManager {
     internal fun endStopAnAccountResolves(context: Context) {
         val cause = failure.value ?: return
         if (!StopCause.accountResolves(cause) || running.value || starting.value) return
-        runFatal.set(FirstFatal())
-        failure.value = null
         val appContext = context.applicationContext
-        StopNotice.cancel(appContext)
-        scope.launch(stopCauseWriter) { runCatching { SettingsStore(appContext).clearLastStopCause() } }
+        scope.launch {
+            // read afresh: a refusal unselects its account in the store BEFORE it records its stop, and a collector of the
+            // store may not have heard of that yet — the account the stop is for never ends it
+            val store = SettingsStore(appContext)
+            val selected = runCatching { store.vkSelectedAccount.first() }.getOrDefault("")
+            if (selected.isBlank()) return@launch
+            val marked = runCatching { store.vkAccounts.first() }.getOrDefault(emptyList()).any { it.key == selected && it.refusedAt > 0L }
+            if (marked || failure.value != cause || running.value || starting.value) return@launch
+            runFatal.set(FirstFatal())
+            failure.value = null
+            StopNotice.cancel(appContext)
+            launch(stopCauseWriter) { runCatching { store.clearLastStopCause() } }
+        }
     }
 
     /** B5h1: at the app's start, the cause an earlier process stored, unless a run began meanwhile (StopCause.restored). */

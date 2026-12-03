@@ -13,14 +13,16 @@ import org.junit.Test
  */
 class NoAccountStopTest {
     @Test
-    fun `a stop for no account, or none selected, is one a selected account ends`() {
+    fun `a stop for no account, none selected, or a refused account is one a selected account ends`() {
         assertTrue(StopCause.accountResolves(StopCause.VK_SIGN_IN))
         assertTrue(StopCause.accountResolves(StopCause.VK_CHOOSE_ACCOUNT))
+        // the operator, 2026-12-03, of the refused account's card: «End the stop»
+        assertTrue(StopCause.accountResolves(StopCause.VK_ACCOUNT_REFUSED))
     }
 
     @Test
     fun `every other stop stays until the next start`() {
-        for (reason in listOf(StopCause.ALL_HASHES_DEAD, StopCause.NO_HASHES, StopCause.VK_ACCOUNT_REFUSED, StopCause.PASSWORD_REFUSED, StopCause.VK_CONFIRM_ACCOUNT)) {
+        for (reason in listOf(StopCause.ALL_HASHES_DEAD, StopCause.NO_HASHES, StopCause.PASSWORD_REFUSED, StopCause.VK_CONFIRM_ACCOUNT)) {
             assertFalse(reason, StopCause.accountResolves(reason))
         }
     }
@@ -32,5 +34,20 @@ class NoAccountStopTest {
                 .filterIsInstance<HomeNotice.Stopped>().size
         assertEquals(1, cards(selected = false))
         assertEquals(1, cards(selected = true))
+    }
+
+    @Test
+    fun `with no account on the phone Home says so before a tap - with the link on the first run - and not over its own stop`() {
+        fun notices(state: ConnectionState, linkMissing: Boolean, noAccount: Boolean) =
+            homeNotices(state, true, null, linkMissing, null, noAccount = noAccount)
+                .filter { it == HomeNotice.NeedLink || it == HomeNotice.NeedAccount || it == HomeNotice.NeedLinkAndAccount }
+        assertEquals(listOf(HomeNotice.NeedLinkAndAccount), notices(ConnectionState.Idle, linkMissing = true, noAccount = true))
+        assertEquals(listOf(HomeNotice.NeedLink), notices(ConnectionState.Idle, linkMissing = true, noAccount = false))
+        assertEquals(listOf(HomeNotice.NeedAccount), notices(ConnectionState.Idle, linkMissing = false, noAccount = true))
+        assertEquals(emptyList<HomeNotice>(), notices(ConnectionState.Idle, linkMissing = false, noAccount = false))
+        // a start refused for no account (the tile, the widget) says it in its own card: the standing one would repeat it
+        assertEquals(emptyList<HomeNotice>(), notices(ConnectionState.Failed(StopCause.VK_SIGN_IN), linkMissing = false, noAccount = true))
+        // another stop leaves it said
+        assertEquals(listOf(HomeNotice.NeedAccount), notices(ConnectionState.Failed(StopCause.NO_HASHES), linkMissing = false, noAccount = true))
     }
 }

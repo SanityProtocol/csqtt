@@ -109,8 +109,12 @@ class ReconnectTapTest {
         assertEquals(ConnectionStartBlocker.Hashes, startBlocker(check(hashes = "")))
         assertEquals("a short hash is none", ConnectionStartBlocker.Hashes, startBlocker(check(hashes = "short")))
         assertEquals(ConnectionStartBlocker.Port, startBlocker(check().copy(manualPorts = true, peerPort = 0)))
-        // no VK account on the phone: no way starts, whatever else the profile holds (plan VK-ACCOUNT-ENTRY §3.4)
+        // no VK account on the phone: no way starts (plan VK-ACCOUNT-ENTRY §3.4) — said after where to connect and before
+        // the hashes: a first run's tap goes to the link first (the operator, 2026-12-03: one card «Чтобы подключиться»)
         assertEquals(ConnectionStartBlocker.Account, startBlocker(check(token = false)))
+        assertEquals(ConnectionStartBlocker.Account, startBlocker(check(token = false, hashes = "")))
+        assertEquals(ConnectionStartBlocker.Server, startBlocker(check(token = false, peer = "")))
+        assertEquals(ConnectionStartBlocker.Link, startBlocker(check(token = false, linkMode = true, link = "")))
         val around = CsqttConstants.VkAutoHash.MODE_AUTO_JS
         val aroundCreds = CsqttConstants.VkAuth.MODE_AUTO_JS
         assertEquals(ConnectionStartBlocker.Account, startBlocker(check(hashes = "", hashMode = around, authMode = aroundCreds, token = false)))

@@ -34,6 +34,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import com.csqtt.client.ConnectionStartBlocker
 import com.csqtt.client.ConnectionStartCache
+import com.csqtt.client.VkAccounts
+import com.csqtt.client.VkRefusal
 import com.csqtt.client.ConnectionState
 import com.csqtt.client.ConnectionVisuals
 import com.csqtt.client.CsqttConstants
@@ -71,6 +73,7 @@ import com.csqtt.client.ui.shell.LocalStore
 import com.csqtt.client.ui.shell.Routes
 import com.csqtt.client.ui.shell.Tab
 import com.csqtt.client.ui.tunnel.openVkSignIn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -103,6 +106,8 @@ internal class HomeActions(
     val addProfile: () -> Unit,
     val reviewCertificate: (String) -> Unit,
     val vkSignIn: () -> Unit,
+    /** «Токен»: the token's sheet, a token pasted in place of a sign-in. */
+    val vkToken: () -> Unit,
     val vkChoose: () -> Unit,
     val appSettings: () -> Unit,
     val notificationSettings: () -> Unit,
@@ -143,7 +148,10 @@ internal fun HomeTab(
     val start = rememberHomeStart(auth, onInvalidConfiguration)
     // from what this process last read of them (rememberHomeStart follows the cache): «Главная» is made again at every
     // return to its tab, and a stop's card names its account in its first frame (the review's F6)
-    val vkAccounts by connection.vkAccounts.collectAsStateWithLifecycle(initialValue = ConnectionStartCache.accounts.orEmpty())
+    // null until the list is read: «Войдите в VK» before a tap is said only of a list known to be empty
+    val accountsRead = remember(connection) { connection.vkAccounts.map<List<VkAccounts.Entry>, List<VkAccounts.Entry>?> { it } }
+    val vkAccountsKnown by accountsRead.collectAsStateWithLifecycle(initialValue = ConnectionStartCache.accounts)
+    val vkAccounts = vkAccountsKnown.orEmpty()
     val vkRefused by connection.vkAccountRefused.collectAsStateWithLifecycle(initialValue = ConnectionStartCache.refused.orEmpty())
     val notifications = rememberNotificationsEnabled()
     val owners = LocalOwners.current
@@ -166,7 +174,7 @@ internal fun HomeTab(
         stage = startStage(state, progress, tunconf),
         notices = homeNotices(
             state, notifications, wifi, start.linkMissing, subscription, vkAccounts, start.accountSelected, vkRefused, questions,
-            pausedFor, fix,
+            pausedFor, fix, noAccount = vkAccountsKnown?.isEmpty() == true,
         ),
         actions = HomeActions(
             tap = start.tap,
@@ -184,6 +192,7 @@ internal fun HomeTab(
             addProfile = { nav.open(Routes.addProfile()) },
             reviewCertificate = { url -> nav.open(Routes.subCert(url)) },
             vkSignIn = { openVkSignIn(nav, auth.profile) },
+            vkToken = { nav.open(Routes.vkToken(auth.profile)) },
             vkChoose = { nav.open(Routes.vkAccounts(auth.profile)) },
             appSettings = {
                 runCatching {
@@ -320,6 +329,7 @@ private fun rememberHomeStart(auth: TunnelAuthSnapshot, onInvalidConfiguration: 
     val store = remember(context) { connectionStore(context) }
     val messages = LocalOwners.current.messages
     val scope = rememberCoroutineScope()
+    val nav = LocalNav.current
     val invalid by rememberUpdatedState(onInvalidConfiguration)
 
     // null until the store has emitted: a tap before that starts nothing (§4.2 rule 3)
@@ -423,10 +433,15 @@ private fun rememberHomeStart(auth: TunnelAuthSnapshot, onInvalidConfiguration: 
                 if (blocker != null) {
                     TunnelStart.logBlocked(blocker)
                     if (blocker == ConnectionStartBlocker.Account) {
-                        // VK lets only a signed-in account into its calls: the start is not sent, and the cause card
-                        // says so with «Войти в VK» — or «Выбрать аккаунт» when the phone holds accounts and none is
-                        // selected (plan VK-ACCOUNT-ENTRY §3.4)
-                        scope.launch { TunnelManager.recordRunFailure(store.noAccountRefusal().cause, context) }
+                        // VK lets only a signed-in account into its calls: the start is not sent. With no account on the
+                        // phone the tap opens the sign-in — «Главная» already says why (the operator, 2026-12-03: «Open the
+                        // sign-in»); with accounts and none selected the cause card says to choose one (plan §3.4)
+                        scope.launch {
+                            when (val refusal = store.noAccountRefusal()) {
+                                VkRefusal.NoAccount -> openVkSignIn(nav, auth.profile)
+                                else -> TunnelManager.recordRunFailure(refusal.cause, context)
+                            }
+                        }
                     } else if (blocker == ConnectionStartBlocker.StoredSecret) {
                         scope.launch {
                             if (store.resetUnreadableConnectionPassword()) messages.show(passwordReset)

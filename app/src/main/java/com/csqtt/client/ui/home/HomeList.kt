@@ -569,6 +569,22 @@ private fun ListNotice(notice: HomeNotice, view: HomeView) {
             Btn(stringResource(R.string.home_add_link), actions.addProfile, small = true)
             Btn(stringResource(R.string.home_open_tunnel), actions.openTunnel, kind = BtnKind.Primary, small = true)
         }
+        // no VK account on the phone, said before a tap (the canvas, F-HomeNoAccount; the operator, 2026-12-03)
+        HomeNotice.NeedAccount -> NoticeCard(
+            Icons.info, colors.warn, stringResource(R.string.home_need_account_title), stringResource(R.string.home_need_account_text),
+            ground = colors.warnSoft,
+        ) {
+            Btn(stringResource(R.string.tunnel_token), actions.vkToken, small = true, icon = Icons.clipboard)
+            Btn(stringResource(R.string.home_stopped_vk), actions.vkSignIn, kind = BtnKind.Primary, small = true, icon = Icons.user)
+        }
+        // the first run: the link and the account, one card (the canvas, F-HomeFirst; the operator: «Б - one card»)
+        HomeNotice.NeedLinkAndAccount -> NoticeCard(
+            Icons.info, colors.warn, stringResource(R.string.home_need_both_title), stringResource(R.string.home_need_both_text),
+            ground = colors.warnSoft,
+        ) {
+            Btn(stringResource(R.string.home_add_link), actions.addProfile, small = true)
+            Btn(stringResource(R.string.home_stopped_vk), actions.vkSignIn, kind = BtnKind.Primary, small = true, icon = Icons.user)
+        }
         is HomeNotice.Outcome -> {
             val tone = when {
                 notice.bad -> colors.danger

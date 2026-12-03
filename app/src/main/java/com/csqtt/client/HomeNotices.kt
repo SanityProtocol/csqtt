@@ -46,6 +46,16 @@ internal sealed interface HomeNotice {
     data object NeedLink : HomeNotice
 
     /**
+     * The phone holds no VK account: no way of «Звонки VK» enters VK's calls without one — said before a tap, as a missing
+     * link is (card p3-vk-account-entry; the operator, 2026-12-03: «Why don't we also show that it needs a vk login»;
+     * «Войдите в VK»). A tap on the C opens the sign-in.
+     */
+    data object NeedAccount : HomeNotice
+
+    /** Both at once — the first run: one card, two steps (the operator, 2026-12-03: «Б - one card»). */
+    data object NeedLinkAndAccount : HomeNotice
+
+    /**
      * The last outcome of a background operation the user relies on (B5h2): [bad] failed, [warn] skipped something.
      * [certOf]: the subscription (its URL) whose refresh was turned away because its server's certificate changed —
      * the notice is then the way to the question about it (P3 B2).
@@ -87,6 +97,8 @@ internal fun homeNotices(
     pausedFor: WorkPause? = null,
     /** What can be done about a refused password, for the profile the run was on (SettingsStore.passwordFix). */
     passwordFix: PasswordFix? = null,
+    /** The phone holds no VK account at all, as read (not before the list is known). */
+    noAccount: Boolean = false,
 ): List<HomeNotice> = buildList {
     if (!notificationsEnabled) add(HomeNotice.NotificationsOff)
     for (question in questions) {
@@ -114,8 +126,16 @@ internal fun homeNotices(
         if (wifi.nameUnknown && state.powerIsOn) add(HomeNotice.WifiNameUnknown)
         wifi.offer?.let { add(HomeNotice.WifiOffer(it, wifi.rule)) }
     }
-    // only while nothing runs: a run on another profile is not this profile's missing link
-    if (linkMissing && !state.powerIsOn && state !is ConnectionState.Stopping) add(HomeNotice.NeedLink)
+    // only while nothing runs: a run on another profile is not this profile's missing link, nor its missing account. A
+    // start refused for no account (the tile, the widget) says it in its own card, which this one would only repeat
+    if (!state.powerIsOn && state !is ConnectionState.Stopping) {
+        val accountNeeded = noAccount && !(state is ConnectionState.Failed && StopCause.signInHelps(state.reason))
+        when {
+            linkMissing && accountNeeded -> add(HomeNotice.NeedLinkAndAccount)
+            linkMissing -> add(HomeNotice.NeedLink)
+            accountNeeded -> add(HomeNotice.NeedAccount)
+        }
+    }
     subscription?.let { meta ->
         subscriptionNoticeLine(meta)?.let {
             add(HomeNotice.Outcome(it, bad = meta.lastError.isNotEmpty(), warn = meta.lastError.isEmpty(), certOf = meta.url.takeIf { meta.refused != null }))

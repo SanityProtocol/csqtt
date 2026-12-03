@@ -75,6 +75,11 @@
     <string name="home_wifi_later">Не сейчас</string>
     <string name="home_wifi_remember">Запомнить</string>
     <string name="home_need_link_title">Нужна ссылка csqtt://</string>
+    <string name="home_need_account_title">Войдите в VK</string>
+    <string name="home_need_account_text">VK пускает в звонки только вошедших в аккаунт. Войдите в VK или вставьте токен.</string>
+    <string name="home_need_both_title">Чтобы подключиться</string>
+    <string name="home_need_both_text">1. Ссылка csqtt:// — её даёт владелец сервера.\n2. Вход в VK — VK пускает в звонки только вошедших в аккаунт.</string>
+    <string name="home_need_both_line">Нужна ссылка csqtt:// и вход в VK</string>
     <string name="home_need_link_text">Её даёт владелец сервера. Вставьте ссылку на вкладке «Туннель», отсканируйте QR-код или откройте ссылку в браузере.</string>
     <string name="home_open_tunnel">Открыть «Туннель»</string>
     <string name="home_fill_settings">Заполните настройки подключения</string>

@@ -184,27 +184,54 @@ class VkAccessTest {
     }
 
     @Test
-    fun withNoAccountTheStartIsRefusedAndHomeSaysWhyWithTheSignIn() {
-        // plan VK-ACCOUNT-ENTRY §3.4 (the operator's Q4, A; the canvas, noaccount): the check sends no run VK would refuse
+    fun withNoAccountHomeSaysSoBeforeATapAndTheTapOpensTheSignIn() {
+        // the operator, 2026-12-03, on the built app: «Why don't we also show that it needs a vk login»; «Войдите в VK»;
+        // a tap on the C «Open the sign-in»; a stop a selected account ends goes when one is (plan VK-ACCOUNT-ENTRY §3.4)
+        val needed = "VK пускает в звонки только вошедших в аккаунт. Войдите в VK или вставьте токен."
+        val refused = "VK пускает в звонки только вошедших в аккаунт. Туннель не запущен."
         val layoutBefore = runBlocking { store.homeLayout.first() }
         runBlocking {
             store.saveHomeLayout(HomeLayout.List)
+            store.saveAutoJsRiskAcknowledged(true)
             own.saveVkAccess(VkAccess.Around)
         }
+        TunnelManager.beginStartRequest(context)
+        TunnelManager.starting.value = false
         try {
-            TunnelManager.beginStartRequest(context)
-            TunnelManager.starting.value = false
-            ActivityScenario.launch(MainActivity::class.java).use {
-                compose.waitUntil(10_000) { compose.onAllNodes(hasContentDescription("Включить VPN")).fetchSemanticsNodes().isNotEmpty() }
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                // said before any tap, with «Токен» and «Войти в VK»; no hint that a tap connects
+                compose.waitUntil(10_000) { shown("Войдите в VK") && shown(needed) }
+                assertTrue(shown("Токен"))
+                assertFalse(shown("Нажмите, чтобы подключиться"))
+                // the tap opens the sign-in: nothing starts, no stop is recorded
                 compose.onNode(hasContentDescription("Включить VPN")).performClick()
-                compose.waitUntil(10_000) { shown("Войдите в VK") && shown("VK пускает в звонки только вошедших в аккаунт. Туннель не запущен.") }
-                assertTrue(shown(SIGN_IN))
-                assertFalse("nothing was started, so nothing is in the logs of it", shown("Подробно в «Логах»"))
-                assertFalse("nothing was started", TunnelManager.running.value)
-                assertEquals(StopCause.VK_SIGN_IN, TunnelManager.failure.value)
+                var route: String? = null
+                compose.waitUntil(10_000) {
+                    scenario.onActivity { activity -> route = activity.nav.stack.lastOrNull()?.route }
+                    route == Routes.VK_SIGN_IN
+                }
+                assertFalse(TunnelManager.running.value)
+                assertEquals(null, TunnelManager.failure.value)
+                compose.waitUntil(10_000) { shown("Войдите в аккаунт VK") }
+                compose.onAllNodes(hasContentDescription("Закрыть")).onLast().performClick()
+                compose.waitUntil(5_000) { shown(needed) }
             }
-            // the sign-in done, the stop itself ends — its card, and the red status of «Одно подключение» with it: both
-            // layouts are ready to connect (the operator, 2026-12-03; the review of 580bd8f: the card alone had gone)
+            // «Одно подключение»: a line under the time, and its two buttons
+            runBlocking { store.saveHomeLayout(HomeLayout.One) }
+            ActivityScenario.launch(MainActivity::class.java).use {
+                compose.waitUntil(10_000) { shown("Войдите в VK") && shown("Токен") && shown(SIGN_IN) }
+                assertFalse(shown(needed))
+            }
+            runBlocking { store.saveHomeLayout(HomeLayout.List) }
+
+            // a start from the tile refused for no account: its own card, which the standing one does not repeat; once an
+            // account is selected the stop itself ends, and «Главная» is ready to connect in both layouts
+            TunnelManager.recordRunFailure(StopCause.VK_SIGN_IN, context)
+            ActivityScenario.launch(MainActivity::class.java).use {
+                compose.waitUntil(10_000) { shown(refused) }
+                assertFalse(shown(needed))
+                assertEquals(1, compose.onAllNodes(hasText("Войдите в VK")).fetchSemanticsNodes().size)
+            }
             runBlocking { own.saveVkAccessToken(token('a'), ID) }
             val waited = System.currentTimeMillis()
             while (TunnelManager.failure.value != null && System.currentTimeMillis() - waited < 5_000) Thread.sleep(50)
@@ -214,28 +241,63 @@ class VkAccessTest {
                 ActivityScenario.launch(MainActivity::class.java).use {
                     // «Список профилей» says a tap connects; «Одно подключение» has no such hint, only the state
                     compose.waitUntil(10_000) { shown(if (layout == HomeLayout.List) "Нажмите, чтобы подключиться" else "Отключено") }
-                    assertFalse("$layout", shown("VK пускает в звонки только вошедших в аккаунт. Туннель не запущен."))
-                    assertFalse("$layout", shown(StopCause.VK_SIGN_IN))
+                    assertFalse("$layout", shown(refused) || shown(needed))
+                    assertFalse("$layout", shown("Войдите в VK"))
                 }
             }
             runBlocking { store.saveHomeLayout(HomeLayout.List) }
-            // with accounts on the phone and none selected, the list is the way out
-            runBlocking {
-                own.saveVkAccessToken(token('a'), ID)
-                own.refuseVkAccount(ID)
-            }
+
+            // with accounts on the phone and none selected, the tap says to choose one, and the list is the way out —
+            // and that stop too ends once one is chosen
+            runBlocking { own.refuseVkAccount(ID) }
             TunnelManager.beginStartRequest(context)
             TunnelManager.starting.value = false
             ActivityScenario.launch(MainActivity::class.java).use {
                 compose.waitUntil(10_000) { compose.onAllNodes(hasContentDescription("Включить VPN")).fetchSemanticsNodes().isNotEmpty() }
+                assertFalse("the phone holds an account: nothing says to sign in", shown(needed))
                 compose.onNode(hasContentDescription("Включить VPN")).performClick()
                 compose.waitUntil(10_000) { shown("Выбрать аккаунт") && shown(StopCause.VK_CHOOSE_ACCOUNT) }
                 assertFalse(shown(SIGN_IN))
+                runBlocking { own.saveVkAccessToken(token('b'), "7700099") }
+                compose.waitUntil(10_000) { !shown(StopCause.VK_CHOOSE_ACCOUNT) && shown("Нажмите, чтобы подключиться") }
             }
         } finally {
             TunnelManager.beginStartRequest(context)
             TunnelManager.starting.value = false
             runBlocking { store.saveHomeLayout(layoutBefore) }
+        }
+    }
+
+    /** The first run, with neither a link nor an account: one card in «Список профилей», one line in «Одно подключение». */
+    @Test
+    fun aFirstRunSaysTheLinkAndTheSignInInOne() {
+        val layoutBefore = runBlocking { store.homeLayout.first() }
+        val empty = runBlocking {
+            val added = store.addManualProfile()!!
+            store.pickConnection(added)
+            store.saveCsqttLinkMode(true)
+            added
+        }
+        try {
+            runBlocking { store.saveHomeLayout(HomeLayout.List) }
+            ActivityScenario.launch(MainActivity::class.java).use {
+                compose.waitUntil(10_000) { shown("Чтобы подключиться") }
+                assertTrue(shown("1. Ссылка csqtt:// — её даёт владелец сервера.", substring = true))
+                assertTrue(shown("QR-код или буфер") && shown(SIGN_IN))
+                assertFalse("one card for both", shown("Нужна ссылка csqtt://"))
+                assertFalse(shown("Войдите в VK"))
+            }
+            runBlocking { store.saveHomeLayout(HomeLayout.One) }
+            ActivityScenario.launch(MainActivity::class.java).use {
+                compose.waitUntil(10_000) { shown("Нужна ссылка csqtt:// и вход в VK") }
+                assertTrue(shown("QR-код или буфер") && shown(SIGN_IN))
+            }
+        } finally {
+            runBlocking {
+                store.saveHomeLayout(layoutBefore)
+                store.pickConnection(OWN)
+                store.deleteProfile(empty)
+            }
         }
     }
 

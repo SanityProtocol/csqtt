@@ -182,7 +182,7 @@ class QuestionsInBothLayoutsTest {
 
     @Test
     fun eachLayoutDrawsEveryKindByAnExhaustiveWhen() {
-        val kinds = listOf("NotificationsOff", "Stopped", "Captcha", "PausedOn", "PausedFor", "WifiNameUnknown", "WifiOffer", "NeedLink", "Outcome", "ServerQuestion")
+        val kinds = listOf("NotificationsOff", "Stopped", "Captcha", "PausedOn", "PausedFor", "WifiNameUnknown", "WifiOffer", "NeedLink", "NeedAccount", "NeedLinkAndAccount", "Outcome", "ServerQuestion")
         // the kinds this test knows are the kinds there are
         val declared = Regex("""(?:data object|data class) (\w+)""").findAll(
             source("HomeNotices.kt", ui = false).substringAfter("sealed interface HomeNotice").substringBefore("\ninternal fun homeNotices"),

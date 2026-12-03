@@ -201,6 +201,18 @@ internal fun HomeOne(view: HomeView) {
                                     TextBtn(stringResource(R.string.home_add_link), view.actions.addProfile)
                                     TextBtn(stringResource(R.string.home_open_tunnel), view.actions.openTunnel)
                                 }
+                                // what is missing, a line under the time as for the link (the canvas, F-HomeOneNoAccount,
+                                // F-HomeOneFirst; the operator, 2026-12-03: «Нужна ссылка csqtt:// и вход в VK»)
+                                HomeNotice.NeedAccount -> {
+                                    NoteLine(stringResource(R.string.home_need_account_title), colors.warn)
+                                    TextBtn(stringResource(R.string.tunnel_token), view.actions.vkToken)
+                                    TextBtn(stringResource(R.string.home_stopped_vk), view.actions.vkSignIn)
+                                }
+                                HomeNotice.NeedLinkAndAccount -> {
+                                    NoteLine(stringResource(R.string.home_need_both_line), colors.warn)
+                                    TextBtn(stringResource(R.string.home_add_link), view.actions.addProfile)
+                                    TextBtn(stringResource(R.string.home_stopped_vk), view.actions.vkSignIn)
+                                }
                                 // the layout's every question is said here, between the state and the time: what was
                                 // checked, and the way to the choice (the canvas, F-HomeOneQuestion)
                                 is HomeNotice.ServerQuestion -> {
@@ -265,7 +277,8 @@ internal fun HomeOne(view: HomeView) {
                             }
                         }
                         is HomeNotice.PausedOn, is HomeNotice.PausedFor, HomeNotice.WifiNameUnknown, is HomeNotice.WifiOffer,
-                        is HomeNotice.Stopped, HomeNotice.Captcha, HomeNotice.NeedLink, is HomeNotice.ServerQuestion -> Unit
+                        is HomeNotice.Stopped, HomeNotice.Captcha, HomeNotice.NeedLink, HomeNotice.NeedAccount, HomeNotice.NeedLinkAndAccount,
+                        is HomeNotice.ServerQuestion -> Unit
                     }
                 }
             }
