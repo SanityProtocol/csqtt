@@ -248,7 +248,19 @@ private fun VpsHead(entry: VpsEntry, state: VpsState) {
                     deploy.showForm(null)
                     deploy.check(entry.index)
                 }
-                MenuRow(Icons.key, stringResource(R.string.server_menu_access), stringResource(R.string.server_menu_access_sub), enabled = !checking) {
+                // «Вход без пароля» (P3 B4b-2): offered to a password login; once on, «Отключить» in its place
+                if (!entry.byKey) {
+                    MenuRow(Icons.key, stringResource(R.string.server_menu_key_on), stringResource(R.string.server_menu_key_on_sub), enabled = !checking) {
+                        menu = false
+                        nav.open(Routes.loginKey(entry.index, on = true))
+                    }
+                } else if (entry.appKey) {
+                    MenuRow(Icons.key, stringResource(R.string.server_menu_key_off), stringResource(R.string.server_menu_key_off_sub), enabled = !checking) {
+                        menu = false
+                        nav.open(Routes.loginKey(entry.index, on = false))
+                    }
+                }
+                MenuRow(Icons.pencil, stringResource(R.string.server_menu_access), stringResource(R.string.server_menu_access_sub), enabled = !checking) {
                     menu = false
                     deploy.showForm(entry.index.toString())
                 }
@@ -376,21 +388,28 @@ private fun AccessForm(entry: VpsEntry?, canLeave: Boolean) {
                 stringResource(R.string.server_field_login), access.login, { login = it.trim() }, Modifier.weight(1f), error = loginError,
                 keyboard = KeyboardOptions(keyboardType = KeyboardType.Ascii, autoCorrectEnabled = false),
             )
+            // a root login with the app's key keeps no password («Вход без пароля»): said as that, not as sudo's
+            val rootByAppKey = byKey && record.appKeyPub.isNotEmpty() && access.privateKey == record.privateKey && access.login == "root"
             SecretField(
-                stringResource(if (byKey) R.string.server_field_sudo else R.string.server_field_password),
+                stringResource(if (byKey && !rootByAppKey) R.string.server_field_sudo else R.string.server_field_password),
                 AccessDraft.key(target, AccessDraft.PASSWORD), Modifier.weight(1f),
-                error = passwordError, hint = stringResource(R.string.server_field_sudo_hint).takeIf { byKey }, stored = record.password,
+                placeholder = if (rootByAppKey) stringResource(R.string.server_key_no_password) else "",
+                error = passwordError, hint = stringResource(R.string.server_field_sudo_hint).takeIf { byKey && !rootByAppKey }, stored = record.password,
             )
         }
         Row(Modifier.fillMaxWidth().defaultMinSize(minHeight = 44.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(stringResource(R.string.server_key_row), style = Type.body, color = Csq.colors.text)
+                // the app's own key («Вход без пароля»): said as that; it is turned off in the VPS's menu, not changed here
+                val appKey = byKey && record.appKeyPub.isNotEmpty() && access.privateKey == record.privateKey
                 Text(
-                    keyError ?: stringResource(if (byKey) R.string.server_key_set else R.string.server_key_none),
+                    keyError ?: stringResource(if (appKey) R.string.server_key_app else if (byKey) R.string.server_key_set else R.string.server_key_none),
                     style = Type.sub, color = if (keyError != null) Csq.colors.danger else Csq.colors.muted,
                 )
             }
-            Btn(stringResource(if (byKey) R.string.server_key_change else R.string.action_add), { nav.open(Routes.sshKeys(target)) }, small = true)
+            if (!(byKey && record.appKeyPub.isNotEmpty() && access.privateKey == record.privateKey)) {
+                Btn(stringResource(if (byKey) R.string.server_key_change else R.string.action_add), { nav.open(Routes.sshKeys(target)) }, small = true)
+            }
         }
     }
     Btn(

@@ -38,7 +38,7 @@ class DeployOwnerRunTest {
     private val dir = kotlin.io.path.createTempDirectory("csqtt-runs").toFile()
     private val questions = Questions()
     private val record = VpsEntry(3, "Хельсинки", "203.0.113.5", 22, "root", byKey = false, profiles = emptyList())
-    private val access = VpsAccess(name = "Хельсинки", host = "203.0.113.5", sshPort = "22", login = "root", password = "ssh-secret-word")
+    private var access = VpsAccess(name = "Хельсинки", host = "203.0.113.5", sshPort = "22", login = "root", password = "ssh-secret-word")
     private val core = Core(ByteArray(8), "2.6.0")
     private val ours = "sanity-csqtt-0a1b2c.service"
 
@@ -84,6 +84,23 @@ class DeployOwnerRunTest {
         override fun installed(profile: Int) {
             installed += profile
         }
+
+        /** «Вход без пароля»'s writes, in the order made (with the box's own steps in [order]). */
+        val keys = java.util.concurrent.CopyOnWriteArrayList<String>()
+        var order: MutableList<String>? = null
+
+        override suspend fun pendingKey(vps: Int, key: com.csqtt.deploy.ssh.LoginKey): Boolean {
+            keys += "pending $vps"; order?.add("pending")
+            return true
+        }
+
+        override suspend fun useKey(vps: Int, key: com.csqtt.deploy.ssh.LoginKey, dropPassword: Boolean) {
+            keys += "use $vps drop=$dropPassword"; order?.add("use")
+        }
+
+        override suspend fun dropKey(vps: Int, password: String?) {
+            keys += "drop $vps ${password ?: "kept"}"; order?.add("drop")
+        }
     }
 
     private val writes = Writes()
@@ -108,12 +125,26 @@ class DeployOwnerRunTest {
             Connection("203.0.113.5", 41111, 41222, null, "MainPass16chars00", "admin", "WebPass20characters0", "abcdef123456", "ab".repeat(32), panelHost = "203.0.113.5")
         }
         var journal: List<String> = listOf("line one", "line two")
+        var names: (List<String>) -> com.csqtt.deploy.run.NameFacts = { error("no name is asked: $it") }
+        var root = true
+        /** Every sign-in, by key or by password, and what it was refused with (null: let in). */
+        val signIns = java.util.concurrent.CopyOnWriteArrayList<String>()
+        var refuse: (VpsAccess) -> SshError? = { null }
+        val keyLines = java.util.concurrent.CopyOnWriteArrayList<String>()
 
         override fun open(access: VpsAccess, pins: HostKeyPins, stage: (CheckStage, RootWay?) -> Unit): Box {
             // a bound for every test: a rule that signs in for ever fails the test instead of hanging the JVM
             check(opens.incrementAndGet() <= 40) { "signed in more than 40 times" }
             open()
+            signIns += if (access.byKey) "key ${access.privateKey.length}" else "password ${access.password}"
+            refuse(access)?.let { throw it }
             return object : Box {
+                override fun names(names: List<String>) = this@Server.names(names)
+                override val root: Boolean get() = this@Server.root
+                override fun installKey(key: com.csqtt.deploy.ssh.LoginKey) = com.csqtt.deploy.ssh.LoginKeyState.ADDED.also {
+                    keyLines += "add ${key.publicBlob}"; writes.order?.add("install")
+                }
+                override fun removeKey(publicBlob: String) = com.csqtt.deploy.ssh.LoginKeyState.REMOVED.also { keyLines += "remove $publicBlob" }
                 override fun inspect(reach: List<String>): String {
                     this@Server.inspect()
                     return if (reports.size > 1) reports.removeFirst() else reports.first()
@@ -797,5 +828,129 @@ class DeployOwnerRunTest {
         assertEquals(RunEnd.INTERRUPTED to true, ended(owner).end.let { it.kind to it.resumable })
         questions.settle("deploy:3")
         assertEquals(RunEnd.INTERRUPTED to true, ended(owner()).end.let { it.kind to it.resumable })
+    }
+
+    // ── «Создать новый»'s form and «Вход без пароля» (P3 B4b-2) ──────────────────────────────────────────────────
+
+    private val formPasswords = com.csqtt.deploy.run.Credentials("FormMain16chars00", "boss", "FormWebPass20chars00", "abcdef123456")
+
+    private fun nameFacts(vararg names: Pair<String, List<String>>) =
+        com.csqtt.deploy.run.NameFacts(checked = true, own = setOf("10.0.2.15"), names = names.toMap())
+
+    @Test
+    fun `a form that waits is told what the server refused, under each field, and the list stays as it was opened`() {
+        val owner = checked()
+        val draft = (owner.states.value[3] as VpsState.Checked).box.draft!!
+        server.names = { nameFacts("vpn.example.net" to listOf("198.51.100.9")) }
+        val spec = CreateSpec.of(draft).copy(panel = "vpn.example.net")
+        // a form that waits but is not on the screen (gone with no «Отмена»): the refusal is the run's own
+        assertTrue(owner.run(3, RunRequest(Work.Create, create = spec), formPasswords, waits = true))
+        assertEquals(RunEnd.NOT_STARTED, ended(owner).end.kind)
+        owner.closeResult(3)
+        owner.formShown(3, true)
+        assertTrue(owner.run(3, RunRequest(Work.Create, create = spec), formPasswords, waits = true))
+        assertEquals(CreateWait.Refused(3, mapOf("panel" to "Домен ведёт на другой адрес (198.51.100.9)")), owner.createWait.value)
+        val state = owner.states.value[3] as VpsState.Checked
+        assertEquals("the form's proposal is the one it shows", draft, state.box.draft)
+        assertTrue("nothing was started on the server", server.started.isEmpty())
+        assertNull(owner.active.value)
+        assertFalse("no result: the form says it", owner.states.value[3] is VpsState.Ended)
+
+        // no form waits (it was closed): the refusal is the run's «Не начато», each field named
+        owner.createWait.value = null
+        assertTrue(owner.run(3, RunRequest(Work.Create, create = spec), formPasswords))
+        val end = ended(owner).end
+        assertEquals(RunEnd.NOT_STARTED, end.kind)
+        assertEquals("Адрес панели: Домен ведёт на другой адрес (198.51.100.9)", end.cause)
+        assertNull(owner.createWait.value)
+    }
+
+    @Test
+    fun `a form's run on its way closes the form - with the form's passwords and its certificate switch`() {
+        val owner = checked()
+        val draft = (owner.states.value[3] as VpsState.Checked).box.draft!!
+        server.reports = ArrayDeque(listOf(Reports.report(), Reports.report(more = Reports.ours(draft.id, 2))))
+        assertTrue(owner.run(3, RunRequest(Work.Create, create = CreateSpec.of(draft).copy(le = false, connect = "198.51.100.7")), formPasswords, waits = true))
+        assertEquals(CreateWait.Started(3), owner.createWait.value)
+        assertEquals("no certificate's run: the form said none", listOf("create"), server.started.map { it.second.action })
+        val plan = server.started.single().second
+        assertEquals(listOf("FormMain16chars00", "FormWebPass20chars00"), listOf(plan.secrets["main_password"], plan.secrets["web_pass"]))
+        assertEquals(listOf("boss", "198.51.100.7"), listOf(plan.values["web_user"], plan.values["public_ip"]))
+        assertTrue(ended(owner).end.ok)
+        // nothing of the form's passwords is kept with the run
+        for (secret in listOf("FormMain16chars00", "FormWebPass20chars00")) assertFalse(secret, runFile.readText().contains(secret))
+        assertTrue(runFile.readText().contains("198.51.100.7"))
+    }
+
+    @Test
+    fun `«Вход без пароля» saves the key first, signs in by it before the password goes, and a root login drops it`() {
+        writes.order = java.util.concurrent.CopyOnWriteArrayList()
+        val owner = owner()
+        assertTrue(owner.keyOn(3))
+        val work = owner.keyWork.value!!
+        assertEquals(listOf<Any?>(false, null), listOf(work.busy, work.failure))
+        assertEquals("Вход без пароля включён: пароль root на телефоне больше не хранится", work.done)
+        assertEquals(listOf("pending", "install", "use"), writes.order)
+        assertEquals(listOf("pending 3", "use 3 drop=true"), writes.keys)
+        assertEquals("by the password, then by the key alone", listOf("password ssh-secret-word"), server.signIns.take(1))
+        assertTrue(server.signIns[1], server.signIns[1].startsWith("key "))
+        assertEquals(1, server.keyLines.size)
+
+        // a sudo login keeps its password: sudo asks for it
+        writes.keys.clear()
+        server.root = false
+        owner.keyWork.value = null
+        assertTrue(owner.keyOn(3))
+        assertEquals(listOf("pending 3", "use 3 drop=false"), writes.keys)
+    }
+
+    @Test
+    fun `a key that does not sign in is taken off again and the password stays`() {
+        server.refuse = { if (it.byKey) SshError(SshFailure.AUTH, "publickey refused") else null }
+        val owner = owner()
+        assertTrue(owner.keyOn(3))
+        val work = owner.keyWork.value!!
+        assertTrue(work.failure!!, work.failure!!.startsWith("вход по ключу не удался") && work.failure!!.endsWith("Ключ убран, вход по паролю остался"))
+        assertEquals(listOf("pending 3"), writes.keys)
+        assertEquals(2, server.keyLines.size)
+        assertTrue(server.keyLines[1].startsWith("remove "))
+        // a pending key kept from that try is the one the next try takes: no second line
+        access = access.copy(pendingKey = "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n", pendingPub = "AAAAC3NzaPENDING")
+        server.refuse = { null }
+        writes.keys.clear()
+        owner.keyWork.value = null
+        assertTrue(owner.keyOn(3))
+        assertEquals("add AAAAC3NzaPENDING", server.keyLines[2])
+        assertEquals(listOf("use 3 drop=true"), writes.keys)
+    }
+
+    @Test
+    fun `«Отключить вход без пароля» signs in with the password first, and only then takes the key off`() {
+        access = access.copy(byKey = true, privateKey = "app-key", password = "", appKeyPub = "AAAAC3NzaAPPKEY")
+        server.refuse = { if (!it.byKey && it.password != "root-pass") SshError(SshFailure.AUTH, "password refused") else null }
+        val owner = owner()
+        assertTrue(owner.keyOff(3, "wrong"))
+        assertTrue(owner.keyWork.value!!.failure!!.endsWith("Ключ приложения остался, вход без пароля работает"))
+        assertTrue("nothing was taken off", server.keyLines.isEmpty() && writes.keys.isEmpty())
+        owner.keyWork.value = null
+        assertTrue(owner.keyOff(3, "root-pass"))
+        assertEquals(listOf("remove AAAAC3NzaAPPKEY"), server.keyLines)
+        assertEquals(listOf("drop 3 root-pass"), writes.keys)
+        assertEquals("password root-pass", server.signIns.last())
+        // a check waits while it goes on; nothing starts beside it
+        assertNull(owner.keyWork.value!!.failure)
+    }
+
+    @Test
+    fun `the VPS deleted from the app takes the app's key off the server first, and says when it could not`() {
+        access = access.copy(byKey = true, privateKey = "app-key", password = "", appKeyPub = "AAAAC3NzaAPPKEY")
+        val owner = owner()
+        assertTrue(kotlinx.coroutines.runBlocking { owner.removeAppKey(3) })
+        assertEquals(listOf("remove AAAAC3NzaAPPKEY"), server.keyLines)
+        assertEquals("the record forgets the key: «Вернуть» brings back one that asks for the password", listOf("drop 3 kept"), writes.keys)
+        server.refuse = { SshError(SshFailure.TIMEOUT, "no answer") }
+        writes.keys.clear()
+        assertFalse(kotlinx.coroutines.runBlocking { owner.removeAppKey(3) })
+        assertTrue(writes.keys.isEmpty())
     }
 }

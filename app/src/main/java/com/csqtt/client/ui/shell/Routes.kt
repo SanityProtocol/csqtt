@@ -16,9 +16,11 @@ import com.csqtt.client.ui.profiles.SubCertChangedDialog
 import com.csqtt.client.ui.profiles.SubDeleteDialog
 import com.csqtt.client.ui.profiles.SubEditSheet
 import com.csqtt.client.ui.profiles.SubImportSheet
+import com.csqtt.client.ui.server.CreateSecretsSheet
 import com.csqtt.client.ui.server.HostKeyDialog
 import com.csqtt.client.ui.server.InstanceDetailsSheet
 import com.csqtt.client.ui.server.JournalSheet
+import com.csqtt.client.ui.server.LoginKeyDialog
 import com.csqtt.client.ui.server.RunConfirm
 import com.csqtt.client.ui.server.RunLogSheet
 import com.csqtt.client.ui.server.SshKeysSheet
@@ -73,6 +75,8 @@ internal object Routes {
     const val HOST_KEY = "host-key"
     const val INSTANCE_DETAILS = "instance-details"
     const val RUN_CONFIRM = "run-confirm"
+    const val CREATE_SECRETS = "create-secrets"
+    const val LOGIN_KEY = "login-key"
     const val RUN_LOG = "run-log"
     const val JOURNAL = "journal"
 
@@ -149,6 +153,12 @@ internal object Routes {
     fun runConfirm(vps: Int, kind: String, target: String = "", seed: Long = 0) =
         Dest(RUN_CONFIRM, if (kind.startsWith("REMOVE")) Layer.Dialog else Layer.Sheet, "$vps|$kind|$target|$seed")
 
+    /** «Вход без пароля» ([on]) or «Отключить вход без пароля» of VPS [vps] (P3 B4b-2). */
+    fun loginKey(vps: Int, on: Boolean) = Dest(LOGIN_KEY, Layer.Dialog, "$vps|${if (on) "on" else "off"}")
+
+    /** «Пароли сервера» of «Создать новый» on VPS [vps] (F-DeploySecrets): over the form, in memory alone. */
+    fun createSecrets(vps: Int) = Dest(CREATE_SECRETS, Layer.Sheet, vps.toString())
+
     /** «Журнал» of the run that ended on VPS [vps]: the lines its card kept. */
     fun runLog(vps: Int) = Dest(RUN_LOG, Layer.Sheet, vps.toString())
 
@@ -184,6 +194,8 @@ internal object Routes {
         HOST_KEY to { dest, close -> HostKeyDialog(dest.arg, close) },
         INSTANCE_DETAILS to { dest, close -> InstanceDetailsSheet(dest.arg, close) },
         RUN_CONFIRM to { dest, close -> RunConfirm(dest.arg, close) },
+        CREATE_SECRETS to { dest, close -> CreateSecretsSheet(dest.arg, close) },
+        LOGIN_KEY to { dest, close -> LoginKeyDialog(dest.arg, close) },
         RUN_LOG to { dest, close -> RunLogSheet(dest.arg, close) },
         JOURNAL to { _, close -> JournalSheet(close) },
     )

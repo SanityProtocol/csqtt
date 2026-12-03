@@ -1,0 +1,233 @@
+package com.csqtt.client
+
+import android.content.Context
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
+import androidx.compose.ui.test.onLast
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextClearance
+import androidx.compose.ui.test.performTextInput
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import com.csqtt.deploy.plan.Version
+import com.csqtt.deploy.run.Attached
+import com.csqtt.deploy.run.CancelOutcome
+import com.csqtt.deploy.run.Connection
+import com.csqtt.deploy.run.Core
+import com.csqtt.deploy.run.NameFacts
+import com.csqtt.deploy.run.OutsideCheck
+import com.csqtt.deploy.run.PanelAnswer
+import com.csqtt.deploy.run.RunEvent
+import com.csqtt.deploy.run.RunInfo
+import com.csqtt.deploy.run.RunPlan
+import com.csqtt.deploy.run.RunResult
+import com.csqtt.deploy.run.StartOutcome
+import com.csqtt.deploy.ssh.HostKeyPins
+import com.csqtt.deploy.ssh.LoginKey
+import com.csqtt.deploy.ssh.LoginKeyState
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.BeforeClass
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
+
+/**
+ * P3 B4b-2 on the device (card p3-b4b2-create; the operator, 2026-12-03): «Создать новый»'s form waits for the server
+ * when a domain is typed, and says the server's answer under that field with the form left open; «Вход без пароля» saves
+ * the app's key, signs in by it and drops a root login's password; «Отключить» signs in with the password asked and only
+ * then takes the key off; and the key leaves the server with the VPS deleted from the app.
+ */
+@RunWith(AndroidJUnit4::class)
+class CreateFormAndLoginKeyTest {
+    companion object {
+        @JvmStatic
+        @BeforeClass
+        fun noSystemPromptsOverTheApp() = ShellTestKit.noSystemPromptsOverTheApp()
+
+        private const val HOST = "203.0.113.63"
+        private const val PANEL_NAME = "vpn.example.net"
+    }
+
+    /** The box: a clean VPS, whose resolver puts [PANEL_NAME] elsewhere; what was done on it is kept. */
+    private class Server : Opener {
+        @Volatile var created: RunPlan? = null
+        val lines = CopyOnWriteArrayList<String>()
+        val signIns = CopyOnWriteArrayList<String>()
+        @Volatile var leadsTo = listOf("198.51.100.9")
+
+        override fun open(access: VpsAccess, pins: HostKeyPins, stage: (CheckStage, RootWay?) -> Unit): Box {
+            signIns += if (access.byKey) "key" else "password ${access.password}"
+            return object : Box {
+                override fun inspect(reach: List<String>): String = DeployChoiceSurvivesTest.report("noble")
+                override fun start(runId: String, plan: RunPlan): StartOutcome = StartOutcome.Started(runId).also { if (plan.action == "create") created = plan }
+                override fun attach(runId: String, onEvent: (RunEvent) -> Unit): Attached {
+                    val result = RunResult("ok", "done", "", "")
+                    onEvent(RunEvent.Result(result))
+                    return Attached.Done(result)
+                }
+
+                override fun cancel(runId: String): CancelOutcome = CancelOutcome.Requested
+                override fun runs(): List<RunInfo> = emptyList()
+                override fun keptPlan(runId: String): String? = null
+                override fun readBack(id: String, fallbackHost: String): Connection =
+                    Connection(HOST, 41111, 41222, null, "MainPass16chars00", "admin", "WebPass20characters0", "abcdef123456", null, panelHost = HOST)
+
+                override fun journal(id: String): List<String> = emptyList()
+                override fun names(names: List<String>): NameFacts = NameFacts(true, emptySet(), mapOf(PANEL_NAME to leadsTo))
+                override val root: Boolean get() = access.login == "root"
+                override fun installKey(key: LoginKey): LoginKeyState = LoginKeyState.ADDED.also { lines += "add ${key.publicBlob}" }
+                override fun removeKey(publicBlob: String): LoginKeyState = LoginKeyState.REMOVED.also { lines += "remove $publicBlob" }
+                override fun close() {}
+            }
+        }
+    }
+
+    @get:Rule
+    val compose = createEmptyComposeRule()
+
+    private val context: Context get() = InstrumentationRegistry.getInstrumentation().targetContext
+    private val store by lazy { SettingsStore(context) }
+    private val deploy get() = (context.applicationContext as CsqttApplication).owners.deploy
+    private lateinit var carriedBefore: () -> Version
+    private lateinit var coreBefore: (String) -> Core?
+    private val server = Server()
+    private var vps = -1
+
+    @Before
+    fun aVpsSignedInToByPassword() = runBlocking {
+        vps = checkNotNull(store.saveVpsAccess(null, VpsAccess(name = "Хельсинки", host = HOST, sshPort = "22", login = "root", password = "root-pw")))
+        carriedBefore = deploy.carried
+        coreBefore = deploy.core
+        deploy.carried = { Version(2, 6, 0) }
+        deploy.core = { Core(ByteArray(8), "2.6.0") }
+        deploy.outside = { OutsideCheck(udp = true, panel = PanelAnswer.Status(200)) }
+        deploy.opener = server
+        deploy.checker = Checker { access, pins, stage, _ -> server.open(access, pins, stage).inspect(emptyList()) }
+        deploy.form.value = null
+        deploy.picked.value = vps
+    }
+
+    @After
+    fun restore() = runBlocking {
+        deploy.checker = EngineChecker
+        deploy.opener = EngineOpener
+        deploy.outside = { com.csqtt.deploy.run.Outside.check(it) }
+        deploy.carried = carriedBefore
+        deploy.core = coreBefore
+        deploy.cancel(vps)
+        val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
+        while ((deploy.active.value != null || deploy.keyWork.value?.busy == true) && System.nanoTime() < until) Thread.sleep(20)
+        deploy.closeResult(vps)
+        deploy.keyWork.value = null
+        deploy.createWait.value = null
+        deploy.picked.value = null
+        store.deleteVps(vps, withProfiles = true)
+        Unit
+    }
+
+    private fun shown(text: String, substring: Boolean = false): Boolean =
+        compose.onAllNodes(hasText(text, substring = substring)).fetchSemanticsNodes().isNotEmpty()
+
+    private fun menu(row: String) {
+        compose.onNode(hasContentDescription("Действия с VPS")).performClick()
+        compose.waitUntil(5_000) { shown(row) }
+        compose.onNodeWithText(row).performClick()
+    }
+
+    @Test
+    fun aDomainTheServerRefusesIsSaidUnderItsFieldAndTheFormStaysOpen() {
+        ActivityScenario.launch(MainActivity::class.java).use {
+            compose.waitUntil(15_000) { shown("Сервер") }
+            compose.onNodeWithText("Сервер").performClick()
+            compose.waitUntil(10_000) { shown("Проверить сервер") }
+            compose.onNodeWithText("Проверить сервер").performScrollTo().performClick()
+            compose.waitUntil(10_000) { shown("Создать новый") }
+            compose.onNodeWithText("Создать новый").performScrollTo().performClick()
+            compose.waitUntil(10_000) { shown("Установить") }
+
+            // the panel's address typed as a name: only the server can say where it leads, so the form waits on it
+            val panel = compose.onAllNodes(hasSetTextAction())[4]
+            panel.performScrollTo()
+            panel.performTextClearance()
+            panel.performTextInput(PANEL_NAME)
+            compose.onNodeWithText("Установить").performScrollTo().performClick()
+            compose.waitUntil(15_000) { shown("Домен ведёт на другой адрес (198.51.100.9)") }
+            assertTrue("the form stays open", shown("Установить"))
+            assertNull("nothing was started on the server", server.created)
+            assertNull(deploy.active.value)
+
+            // the name made to lead here: the same form installs, and closes on the way
+            server.leadsTo = listOf(HOST)
+            compose.onNodeWithText("Установить").performScrollTo().performClick()
+            compose.waitUntil(15_000) { shown("Установлено: CSQTT 2.6.0") }
+            assertFalse("the form is gone", shown("Установить"))
+            assertEquals(PANEL_NAME, server.created?.values?.get("panel_host"))
+            assertEquals(HOST, server.created?.values?.get("public_ip"))
+        }
+    }
+
+    @Test
+    fun passwordlessLoginGoesOnAndOffAndLeavesTheServerWithTheVps() {
+        ActivityScenario.launch(MainActivity::class.java).use {
+            compose.waitUntil(15_000) { shown("Сервер") }
+            compose.onNodeWithText("Сервер").performClick()
+            compose.waitUntil(10_000) { compose.onAllNodes(hasContentDescription("Действия с VPS")).fetchSemanticsNodes().isNotEmpty() }
+
+            // on: a root login's password goes, once the key signed in by itself
+            menu("Вход без пароля")
+            compose.waitUntil(5_000) { shown("Пароль root на телефоне: больше не нужен") }
+            compose.onNodeWithText("Включить").performClick()
+            compose.waitUntil(15_000) { runBlocking { store.vpsAccess(vps) }!!.appKeyPub.isNotEmpty() }
+            val on = runBlocking { store.vpsAccess(vps) }!!
+            assertTrue(on.byKey)
+            assertEquals("", on.password)
+            assertEquals(listOf("add ${on.appKeyPub}"), server.lines)
+            assertEquals(listOf("password root-pw", "key"), server.signIns)
+            assertTrue(runBlocking { store.vpsEntries.first() }.single { it.index == vps }.appKey)
+            // the access form saved as it stands keeps the key the app's; another key makes it the user's own
+            runBlocking { store.saveVpsAccess(vps, on) }
+            assertTrue(runBlocking { store.vpsAccess(vps) }!!.appKeyPub.isNotEmpty())
+
+            // off: the root password asked, signed in with, and only then the key's line taken off
+            compose.waitUntil(10_000) { !shown("Пароль root на телефоне: больше не нужен") }
+            menu("Отключить вход без пароля")
+            compose.waitUntil(5_000) { shown("Пароль root") }
+            compose.onAllNodes(hasSetTextAction()).onLast().performTextInput("new-root-pw")
+            compose.onNodeWithText("Отключить").performClick()
+            compose.waitUntil(15_000) { runBlocking { store.vpsAccess(vps) }!!.appKeyPub.isEmpty() }
+            val off = runBlocking { store.vpsAccess(vps) }!!
+            assertFalse(off.byKey)
+            assertEquals("new-root-pw", off.password)
+            assertEquals("remove ${on.appKeyPub}", server.lines.last())
+            assertEquals("password new-root-pw", server.signIns.last())
+
+            // on again, then the VPS deleted from the app: the key's line goes first, and the record with it
+            compose.waitUntil(10_000) { !shown("Пароль root") }
+            menu("Вход без пароля")
+            compose.waitUntil(5_000) { shown("Включить") }
+            compose.onNodeWithText("Включить").performClick()
+            compose.waitUntil(15_000) { runBlocking { store.vpsAccess(vps) }!!.appKeyPub.isNotEmpty() }
+            val again = runBlocking { store.vpsAccess(vps) }!!.appKeyPub
+            compose.waitUntil(10_000) { !shown("Включить") }
+            menu("Удалить из приложения")
+            compose.waitUntil(5_000) { shown("На сервере уберётся только ключ приложения", substring = true) }
+            compose.onAllNodes(hasText("Удалить")).onLast().performClick()
+            compose.waitUntil(15_000) { runBlocking { store.vpsAccess(vps) } == null }
+            assertEquals("remove $again", server.lines.last())
+        }
+    }
+}

@@ -127,6 +127,8 @@ internal fun Field(
     now: String? = null,
     /** More than one: a text of several lines (a pasted key), the field that many lines high and growing to twice that. */
     lines: Int = 1,
+    /** The lines the label takes at least: two fields side by side keep their boxes level when one label wraps. */
+    labelLines: Int = 1,
 ) {
     val colors = Csq.colors
     Column(modifier.alpha(if (enabled) 1f else 0.5f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -149,7 +151,7 @@ internal fun Field(
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     // what stands at the label's end says something of the field's value (a hash's status)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(label, style = Type.label, color = colors.muted, modifier = Modifier.padding(start = 2.dp).weight(1f))
+                        Text(label, style = Type.label, color = colors.muted, minLines = labelLines, modifier = Modifier.padding(start = 2.dp).weight(1f))
                         labelEnd?.invoke()
                     }
                     Row(

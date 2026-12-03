@@ -6,12 +6,15 @@ import com.csqtt.deploy.plan.Version
 import com.csqtt.deploy.run.Attached
 import com.csqtt.deploy.run.CancelOutcome
 import com.csqtt.deploy.run.Connection
+import com.csqtt.deploy.run.Addresses
 import com.csqtt.deploy.run.Coordinator
 import com.csqtt.deploy.run.Core
+import com.csqtt.deploy.run.Credentials
 import com.csqtt.deploy.run.DeployState
 import com.csqtt.deploy.run.FileStateStore
 import com.csqtt.deploy.run.LeRun
 import com.csqtt.deploy.run.Maintenance
+import com.csqtt.deploy.run.NameFacts
 import com.csqtt.deploy.run.Outside
 import com.csqtt.deploy.run.OutsideCheck
 import com.csqtt.deploy.run.ReadBack
@@ -24,6 +27,9 @@ import com.csqtt.deploy.run.Runner
 import com.csqtt.deploy.run.StartOutcome
 import com.csqtt.deploy.ssh.HostKeyChanged
 import com.csqtt.deploy.ssh.HostKeyPins
+import com.csqtt.deploy.ssh.LoginKey
+import com.csqtt.deploy.ssh.LoginKeyState
+import com.csqtt.deploy.ssh.LoginKeys
 import com.csqtt.deploy.ssh.Privilege
 import com.csqtt.deploy.ssh.PrivilegeError
 import com.csqtt.deploy.ssh.RootRunner
@@ -125,6 +131,21 @@ internal interface Box : Closeable {
     fun readBack(id: String, fallbackHost: String): Connection
 
     fun journal(id: String): List<String>
+
+    /** What the box says of [names] (Addresses.lookup, as the login user; nothing changes there): «Создать новый»'s typed names. */
+    fun names(names: List<String>): NameFacts = NameFacts(false, emptySet(), emptyMap())
+
+    /** The address the session reached (card 4a's `here`: a box behind NAT is signed in to by it). */
+    val reachedAt: String? get() = null
+
+    /** The login is root itself (not through sudo): «Вход без пароля» then drops the stored password. */
+    val root: Boolean get() = false
+
+    /** «Вход без пароля»: [key]'s line in the login user's authorized_keys (LoginKeys, as that user; nothing as root). */
+    fun installKey(key: LoginKey): LoginKeyState = throw UnsupportedOperationException("no login key here")
+
+    /** Exactly the lines that carry the key [publicBlob]. */
+    fun removeKey(publicBlob: String): LoginKeyState = throw UnsupportedOperationException("no login key here")
 }
 
 /** Opens a [Box]: signs in and becomes root. Throws HostKeyChanged, SshError, PrivilegeError. */
@@ -167,6 +188,11 @@ internal object EngineOpener : Opener {
             override fun keptPlan(runId: String): String? = runner.keptPlan(runId)
             override fun readBack(id: String, fallbackHost: String): Connection = ReadBack.read(root, id, fallbackHost)
             override fun journal(id: String): List<String> = Maintenance.journal(root, id)
+            override fun names(names: List<String>): NameFacts = Addresses.lookup(remote, names)
+            override val reachedAt: String? get() = session.reachedAt
+            override val root: Boolean get() = privilege is Privilege.Root
+            override fun installKey(key: LoginKey): LoginKeyState = LoginKeys.install(remote, key)
+            override fun removeKey(publicBlob: String): LoginKeyState = LoginKeys.remove(remote, publicBlob)
             override fun close() = session.close()
         }
     }
@@ -185,6 +211,15 @@ internal interface RunWrites {
     /** The server of [profile] was installed again: its pool is made and sent, where the profile's run uses one. */
     fun installed(profile: Int)
 
+    /** «Вход без пароля» (P3 B4b-2): the key made for VPS [vps], kept BEFORE it is installed (P2 B2). False: not kept. */
+    suspend fun pendingKey(vps: Int, key: LoginKey): Boolean = true
+
+    /** The key is on the server and signs in: the record signs in with it; [dropPassword] for a root login. */
+    suspend fun useKey(vps: Int, key: LoginKey, dropPassword: Boolean) {}
+
+    /** The key is off the server: the record signs in with [password] (null: the one it holds). */
+    suspend fun dropKey(vps: Int, password: String?) {}
+
     object None : RunWrites {
         override suspend fun record(vps: Int, into: Int?, record: ServerRecord, fresh: Boolean): RecordWritten? = null
         override suspend fun dropProfiles(profiles: List<Int>): List<String> = emptyList()
@@ -194,6 +229,26 @@ internal interface RunWrites {
 
 /** «Журнал» of an installation, as its sheet draws it: [lines] null while it is read; [failure] why it could not be. */
 internal data class JournalView(val vps: Int, val name: String, val lines: List<String>? = null, val failure: String? = null)
+
+/**
+ * «Вход без пароля» or «Отключить вход без пароля» on VPS [vps] (P3 B4b-2), while it goes on ([busy]) and once it ended:
+ * [done] the line to say, or [failure] why nothing changed. Its dialog stays until it ends.
+ */
+internal data class KeyWork(val vps: Int, val on: Boolean, val busy: Boolean = true, val done: String? = null, val failure: String? = null)
+
+/**
+ * «Создать новый»'s form while it waits for the server (the operator, 2026-12-03: a domain's answer is said in the form):
+ * the run's own first steps — the sign-in, the inspection, the names asked — go on while it waits; [Refused] is what the
+ * server refused, field by field, said under each and the form left open; [Started] closes it (the run is on its way, or
+ * ended otherwise, which the tab says).
+ */
+internal sealed interface CreateWait {
+    val vps: Int
+
+    data class Waiting(override val vps: Int) : CreateWait
+    data class Refused(override val vps: Int, val fields: Map<String, String>) : CreateWait
+    data class Started(override val vps: Int) : CreateWait
+}
 
 /** What «Сервер» draws for one VPS. Only [KeyChanged] and [Checked] outlive the process: the questions (rule 9). */
 internal sealed interface VpsState {
@@ -328,8 +383,14 @@ internal class DeployOwner(
     /** «Журнал», while its sheet is open. */
     val journal: StateFlow<JournalView?> = read.asStateFlow()
 
+    /** «Создать новый»'s form, while it waits on its run; null when no form waits. The form clears what it has read. */
+    val createWait = MutableStateFlow<CreateWait?>(null)
+
+    /** «Вход без пароля» and its undoing: the one under way, or the last one's end until its dialog reads it. */
+    val keyWork = MutableStateFlow<KeyWork?>(null)
+
     /** A run that goes on: its card ([view]), its session, and what «Отменить» needs to know of it. */
-    private class Live(val index: Int, @Volatile var view: RunProgress, val before: VpsState?) {
+    private class Live(val index: Int, @Volatile var view: RunProgress, val before: VpsState?, val credentials: Credentials? = null) {
         @Volatile var box: Box? = null
 
         /** The run on the box, from the moment its id is kept. */
@@ -520,7 +581,7 @@ internal class DeployOwner(
     fun check(index: Int) {
         val run = Any()
         synchronized(lock) {
-            if (index in runs || live?.index == index) return
+            if (index in runs || live?.index == index || keyBusy(index)) return
             runs[index] = run
             working.value = true
             // whatever was kept is replaced by this check, also when it fails: a question about an older inspection
@@ -685,8 +746,8 @@ internal class DeployOwner(
         else -> null
     }
 
-    private fun begin(index: Int, view: RunProgress, before: VpsState?): Live {
-        val run = Live(index, view, before)
+    private fun begin(index: Int, view: RunProgress, before: VpsState?, credentials: Credentials? = null): Live {
+        val run = Live(index, view, before, credentials)
         live = run
         running.value = index
         working.value = true
@@ -708,23 +769,45 @@ internal class DeployOwner(
         running.value = null
         working.value = runs.isNotEmpty()
         set(run.index, state)
+        formGoes(run.index)
         true
+    }
+
+    /** A form that waits on VPS [index]'s run closes: the run is on its way, or ended in what the tab now says. */
+    private fun formGoes(index: Int) {
+        createWait.update { if (it is CreateWait.Waiting && it.vps == index) CreateWait.Started(index) else it }
+    }
+
+    /** The form is gone (closed by the user): a refusal that comes now is the run's «Не начато», as without a form. */
+    fun formLeft(index: Int) {
+        createWait.update { if (it?.vps == index) null else it }
+    }
+
+    /** How many forms of each VPS are on the screen: one made again (the phone turned) comes before the old one goes. */
+    private val formsShown = ConcurrentHashMap<Int, Int>()
+
+    /** The form of VPS [index] came on the screen ([shown]) or left it: a refusal is said in a form only while one is there. */
+    fun formShown(index: Int, shown: Boolean) {
+        formsShown.merge(index, if (shown) 1 else -1) { a, b -> (a + b).takeIf { it > 0 } }
     }
 
     /**
      * Starts [request] on VPS [index]. False, and nothing is started, while a run goes on in the app ([active] says
-     * where: one at a time, D32) or a check of this VPS does.
+     * where: one at a time, D32) or a check of this VPS does. [credentials]: «Создать новый»'s passwords as the form
+     * holds them, kept in memory for the run's start alone (null: the engine draws them). [waits]: the form waits on the
+     * run's first steps ([createWait]).
      */
-    fun run(index: Int, request: RunRequest): Boolean {
+    fun run(index: Int, request: RunRequest, credentials: Credentials? = null, waits: Boolean = false): Boolean {
         val run = synchronized(lock) {
-            if (live != null || index in runs || index !in records) return false
+            if (live != null || index in runs || index !in records || keyBusy(index)) return false
             val before = shown.value[index]
             val name = when (request.work) {
                 Work.Create -> boxOf(before)?.draft?.instance.orEmpty()
                 Work.FixBox, Work.Resume -> ""
                 else -> request.target
             }
-            begin(index, RunProgress(request, name, now()).step(RunTexts.SIGN_IN), before)
+            createWait.value = if (waits) CreateWait.Waiting(index) else createWait.value?.takeIf { it.vps != index }
+            begin(index, RunProgress(request, name, now()).step(RunTexts.SIGN_IN), before, credentials)
         }
         keepAlive()
         scope.launch { drive(run) }
@@ -746,7 +829,7 @@ internal class DeployOwner(
             val box = open(run, access) ?: return
             update(run) { it.step(RunTexts.INSPECT) }
             // the box as it is now, never as the list showed it: the plan is made from this, and the run re-checks it
-            val report = box.inspect(DeployPlans.reach(request.work))
+            val report = box.inspect(DeployPlans.reach(request))
             val at = now() / 1000
             val fresh = ServerBox.from(report, carried(), at, boxOf(run.before)?.draft?.takeIf { request.work == Work.Create })
             if (fresh == null) {
@@ -755,18 +838,26 @@ internal class DeployOwner(
             }
             val cut = if (request.work != Work.Resume) null else CutRun(box.runs().firstOrNull { it.id == request.resumeOf }, box.keptPlan(request.resumeOf))
             val planned = try {
-                DeployPlans.of(request, fresh, host, core, cut)
+                DeployPlans.of(
+                    request, fresh, host, core, cut, credentials = { run.credentials ?: Credentials.generate() },
+                    names = box::names, reachedAt = box.reachedAt,
+                )
             } catch (refused: PlanRefused) {
+                // a form that waits keeps the proposal it shows: the list under it is the one the user opened it from
+                val draft = boxOf(run.before)?.draft?.takeIf { request.work == Work.Create }
                 // under the refusal, the list as the box is now, with a proposal of its own — and that list is what is
                 // kept, so the next process does not ask about the one the user saw before (the review's F7)
-                val now = ServerBox.checked(report, carried(), at)?.takeIf { it.opensList }
+                val now = (if (draft != null) ServerBox.from(report, carried(), at, draft) else ServerBox.checked(report, carried(), at))?.takeIf { it.opensList }
                 // (not over a run that was cut off: its «Продолжить» stays, refused for now or not — the verify's N3)
                 if (now != null && request.work != Work.Resume) {
                     synchronized(lock) { if (live === run) coordinator(index).move(DeployState.Choosing(report, now.draft, at)) }
                 }
+                // what the form holds was refused, and the form still waits: said there, under each field; nothing ran
+                if (refused is FieldsRefused && now != null && formRefuses(run, refused, now, at)) return
                 notStarted(run, refused.reason, now, at)
                 return
             }
+            formGoes(index)
             update(run) { it.copy(name = planned.name) }
             val record = RunRecord(
                 request, planned.name, run.view.startedAtMs, readBack = planned.readBack.orEmpty(), certificate = planned.certificate,
@@ -816,6 +907,18 @@ internal class DeployOwner(
             return null
         }
         return box
+    }
+
+    /**
+     * The form that waits on [run] is told what the server refused ([CreateWait.Refused]); the VPS shows the list again, as
+     * it stood when the form was opened over it. False when no form waits: the refusal is the run's «Не начато».
+     */
+    private fun formRefuses(run: Live, refused: FieldsRefused, box: ServerBox, at: Long): Boolean = synchronized(lock) {
+        val waiting = createWait.value.let { it is CreateWait.Waiting && it.vps == run.index } && (formsShown[run.index] ?: 0) > 0
+        if (!waiting || live !== run) return@synchronized false
+        createWait.value = CreateWait.Refused(run.index, refused.fields)
+        log.info("Создать новый: сервер не принял ${refused.reason}")
+        leave(run, VpsState.Checked(box, at, asked = (run.before as? VpsState.Checked)?.asked ?: false))
     }
 
     /** Nothing was started (or nothing of it is on the server): said as that, over [box] — the list as it stands. */
@@ -1254,6 +1357,124 @@ internal class DeployOwner(
         }
     }
 
+    // ── «Вход без пароля» (P3 B4b-2; APP-PLAN §6.3, P2 B2; the operator, 2026-12-03) ─────────────────────────────────
+
+    /** «Вход без пароля» or its undoing goes on for VPS [index]: no check or run starts beside it. */
+    private fun keyBusy(index: Int): Boolean = keyWork.value.let { it != null && it.busy && it.vps == index }
+
+    /** One sign-in at a time on a VPS: not beside its check, its run, or another key's work. */
+    private fun keyFree(index: Int): Boolean = synchronized(lock) {
+        index !in runs && live?.index != index && keyWork.value?.busy != true
+    }
+
+    private fun keyEnds(work: KeyWork) {
+        keyWork.value = work.copy(busy = false)
+        if (work.failure != null) log.error("${if (work.on) "Вход без пароля" else "Отключить вход без пароля"}: ${work.failure}") else work.done?.let(log::ok)
+    }
+
+    /**
+     * «Вход без пароля» of a record that signs in with a password: the app's own ed25519 key, SAVED first (a pending
+     * key from a try that was cut off is taken again), its line added for the login user, then a sign-in by the key
+     * alone — only after that one is through does the record sign in by it, and a root login's password is dropped (a
+     * sudo login keeps its own: sudo asks for it). A key that does not sign in has its line taken away again, and the
+     * record stays as it was. False when another sign-in to this VPS goes on.
+     */
+    fun keyOn(index: Int): Boolean {
+        if (!keyFree(index)) return false
+        val work = KeyWork(index, on = true)
+        keyWork.value = work
+        scope.launch {
+            var access: VpsAccess? = null
+            val end = try {
+                val now = access(index) ?: error("доступ к этому VPS не найден")
+                access = now
+                if (now.byKey || now.password.isEmpty()) error("вход без пароля включается у входа по паролю")
+                val key = now.pendingKey.takeIf { it.isNotBlank() && now.pendingPub.isNotBlank() }?.let { LoginKey(it, now.pendingPub) }
+                    ?: LoginKey.generate().also { made -> if (!writes.pendingKey(index, made)) error("ключ не сохранился на телефоне") }
+                var root = false
+                opener.open(now, pins) { _, _ -> }.use { box ->
+                    root = box.root
+                    box.installKey(key)
+                    // the key signs in by itself, and becomes root as before, before anything of the password goes
+                    try {
+                        opener.open(now.copy(byKey = true, privateKey = key.privateKey, keyPassphrase = "", certificate = ""), pins) { _, _ -> }.close()
+                    } catch (refused: Exception) {
+                        runCatching { box.removeKey(key.publicBlob) }
+                        throw KeyRefused("вход по ключу не удался: ${words(refused, now)}. Ключ убран, вход по паролю остался")
+                    }
+                }
+                writes.useKey(index, key, dropPassword = root)
+                work.copy(done = if (root) "Вход без пароля включён: пароль root на телефоне больше не хранится"
+                else "Вход без пароля включён: пароль ${now.login.trim()} остался на телефоне для sudo")
+            } catch (refused: KeyRefused) {
+                work.copy(failure = refused.message)
+            } catch (error: Exception) {
+                work.copy(failure = words(error, access))
+            }
+            keyEnds(end)
+        }
+        return true
+    }
+
+    /**
+     * «Отключить вход без пароля» (the operator, 2026-12-03: a root login's password asked and checked first): a sign-in
+     * with [password] (null: the record's own, a sudo login's) — only when it is through is the app's key line taken off
+     * the server, and the record signs in by that password from here. A password the server refuses changes nothing.
+     */
+    fun keyOff(index: Int, password: String?): Boolean {
+        if (!keyFree(index)) return false
+        val work = KeyWork(index, on = false)
+        keyWork.value = work
+        scope.launch {
+            var access: VpsAccess? = null
+            val end = try {
+                val now = access(index) ?: error("доступ к этому VPS не найден")
+                access = now
+                if (now.appKeyPub.isEmpty()) error("вход без пароля здесь не включён")
+                val pass = password ?: now.password
+                if (pass.isEmpty()) error("нужен пароль")
+                val byPassword = now.copy(byKey = false, password = pass, privateKey = "", keyPassphrase = "", certificate = "")
+                opener.open(byPassword, pins) { _, _ -> }.use { box ->
+                    box.removeKey(now.appKeyPub)
+                    if (now.pendingPub.isNotBlank()) runCatching { box.removeKey(now.pendingPub) }
+                }
+                writes.dropKey(index, password)
+                work.copy(done = "Вход без пароля отключён: ключ приложения убран с сервера, вход по паролю")
+            } catch (error: Exception) {
+                work.copy(failure = words(error, access) + ". Ключ приложения остался, вход без пароля работает")
+            }
+            keyEnds(end)
+        }
+        return true
+    }
+
+    /**
+     * «Удалить из приложения» of a VPS the app signs in to by its own key (the operator, 2026-12-03: the key leaves with the
+     * VPS): its line taken off the server first, over the key's own sign-in; then the record forgets the key, so that
+     * «Вернуть» brings back a record that asks for the password, not a key the server no longer takes. False: the server
+     * did not answer, or refused — the line stays, which the deletion's message says.
+     */
+    suspend fun removeAppKey(index: Int): Boolean {
+        val access = runCatching { access(index) }.getOrNull() ?: return false
+        if (access.appKeyPub.isEmpty() || !keyFree(index)) return false
+        return try {
+            kotlinx.coroutines.withContext(Dispatchers.IO) {
+                opener.open(access, pins) { _, _ -> }.use { box ->
+                    box.removeKey(access.appKeyPub)
+                    if (access.pendingPub.isNotBlank()) runCatching { box.removeKey(access.pendingPub) }
+                }
+            }
+            writes.dropKey(index, null)
+            log.ok("Ключ приложения убран с сервера ${access.host.trim()}")
+            true
+        } catch (error: Exception) {
+            log.error("Ключ приложения не убран с сервера ${access.host.trim()}: ${words(error, access)}")
+            false
+        }
+    }
+
+    private class KeyRefused(message: String) : Exception(message)
+
     /** «Журнал» of instance [id] on VPS [index]: its unit's last lines, read as root; nothing changes on the server. */
     fun readJournal(index: Int, name: String, id: String) {
         val asked = JournalView(index, name)
@@ -1295,6 +1516,10 @@ internal class DeployOwner(
                 // a profile under a running tunnel is never deleted from under its run
                 override suspend fun dropProfiles(profiles: List<Int>): List<String> =
                     store.deleteProfilesOfServer(profiles, TunnelManager.runTargetProfile().takeIf { TunnelManager.connectionState.value.powerIsOn })
+
+                override suspend fun pendingKey(vps: Int, key: LoginKey): Boolean = store.saveLoginKeyPending(vps, key.privateKey, key.publicBlob)
+                override suspend fun useKey(vps: Int, key: LoginKey, dropPassword: Boolean) = store.useLoginKey(vps, key.privateKey, key.publicBlob, dropPassword)
+                override suspend fun dropKey(vps: Int, password: String?) = store.dropLoginKey(vps, password)
 
                 // VK's calls and the panel's first answer take their time: after the result, not before it
                 override fun installed(profile: Int) {

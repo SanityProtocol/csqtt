@@ -55,6 +55,92 @@ class DeployRunsTest {
         assertEquals(listOf<Any?>(draft.id, true, true, draft.instance, "2.6.0"), listOf(planned.readBack, planned.certificate, planned.fresh, planned.name, planned.version))
     }
 
+    private fun refusedFields(request: RunRequest, box: ServerBox, names: (List<String>) -> com.csqtt.deploy.run.NameFacts = { error("no name is asked: $it") },
+        reachedAt: String? = null): Map<String, String> = try {
+        DeployPlans.of(request, box, host, cores, null, credentials, names, reachedAt)
+        throw AssertionError("a plan was made")
+    } catch (refusal: FieldsRefused) {
+        refusal.fields
+    }
+
+    private fun facts(vararg names: Pair<String, List<String>>, own: Set<String> = setOf("10.0.2.15")) =
+        com.csqtt.deploy.run.NameFacts(checked = true, own = own, names = names.toMap())
+
+    /** The noble box with Docker running, and — [reach] — github.com reached from it. */
+    private fun dockerBox(reach: Boolean) = Reports.box(
+        Reports.report(more = if (reach) listOf("CSQTT_PRE|reach|host=github.com|dns=1|https=ok") else emptyList()) { line ->
+            if (line.startsWith("CSQTT_PRE|docker|")) "CSQTT_PRE|docker|bin=/usr/bin/docker|version=27.3.1|flavour=docker-ce|enabled=enabled|active=active|rootless=0" else line
+        },
+    )
+
+    @Test
+    fun `a create runs the form as sent - its ports, interface, subnet, two typed addresses, Docker, the panel for a proxy, no certificate`() {
+        val box = Reports.box(Reports.report())
+        val draft = box.draft!!
+        val spec = CreateSpec(42001, 42002, "sqc7", "10.77.9.0/24", connect = "198.51.100.7", panel = "vpn.example.net")
+        val asked = ArrayList<List<String>>()
+        val planned = DeployPlans.of(RunRequest(Work.Create, create = spec), box, host, cores, null, credentials,
+            names = { asked += it; facts("vpn.example.net" to listOf("203.0.113.5")) })
+        val run = planned.plan!!.values
+        assertEquals(listOf("42001", "42002", "sqc7", "10.77.9.0/24", "198.51.100.7", "vpn.example.net", draft.id, ""),
+            listOf(run["udp"], run["web"], run["iface"], run["subnet"], run["public_ip"], run["panel_host"], run["id"], run["web_bind"]))
+        assertEquals("a name alone is asked on the box, once; a typed address is not", listOf(listOf("vpn.example.net")), asked)
+        assertTrue(planned.certificate)
+        // the form's passwords are the run's secrets
+        assertEquals("MainPass16chars00", planned.plan!!.secrets["main_password"])
+
+        val local = DeployPlans.of(RunRequest(Work.Create, create = CreateSpec.of(draft).copy(localPanel = true)), box, host, cores, null, credentials)
+        assertEquals("127.0.0.1", local.plan!!.values["web_bind"])
+        assertFalse("a panel only a proxy reaches gets no certificate", local.certificate)
+        assertFalse(DeployPlans.of(RunRequest(Work.Create, create = CreateSpec.of(draft).copy(le = false)), box, host, cores, null, credentials).certificate)
+
+        // Docker: the box has Docker and reaches the release: the image is fetched there
+        val docker = dockerBox(reach = true)
+        val inDocker = DeployPlans.of(RunRequest(Work.Create, create = CreateSpec.of(docker.draft!!).copy(docker = true)), docker, host, cores, null, credentials)
+        assertEquals("docker", inDocker.plan!!.values["mode"])
+        assertTrue(inDocker.plan!!.values["rootfs_url"]!!.startsWith("https://github.com/"))
+        assertEquals(listOf("github.com"), DeployPlans.reach(RunRequest(Work.Create, create = CreateSpec.of(draft).copy(docker = true))))
+        assertTrue(DeployPlans.reach(RunRequest(Work.Create, create = CreateSpec.of(draft))).isEmpty())
+    }
+
+    @Test
+    fun `what the form holds is refused field by field, in the engine's words - nothing is run`() {
+        val box = Reports.box(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        val draft = box.draft!!
+        // a port a server of ours holds, an interface name the family's helpers own, a subnet that is no network's
+        val held = refusedFields(RunRequest(Work.Create, create = CreateSpec.of(draft).copy(udpPort = 41111, iface = "csqtt5", subnet = "10.77.9.1/24")), box)
+        assertEquals(mapOf("udpPort" to "занят", "iface" to "имя занято программами csqtt и MRTT", "subnet" to "адрес сети: 10.77.9.0/24"), held)
+        // an address of the wrong shape: refused on the phone's rule, asked about nowhere
+        assertEquals(mapOf("connect" to "адрес IPv4 или домен, например vpn.example.net"),
+            refusedFields(RunRequest(Work.Create, create = CreateSpec.of(draft).copy(connect = "vpn example")), box))
+        // the box's answer of a typed name (card 4a's rules): the connection's must resolve, the panel's lead here
+        assertEquals(mapOf("connect" to "Домен не найден", "panel" to "Домен ведёт на другой адрес (198.51.100.9)"),
+            refusedFields(RunRequest(Work.Create, create = CreateSpec.of(draft).copy(connect = "gone.example.net", panel = "vpn.example.net")), box,
+                names = { facts("gone.example.net" to emptyList(), "vpn.example.net" to listOf("198.51.100.9")) }))
+        // the address the session reached is here: behind NAT the box holds no public address of its own
+        val nat = DeployPlans.of(RunRequest(Work.Create, create = CreateSpec.of(draft).copy(panel = "vpn.example.net")), box, host, cores, null, credentials,
+            names = { facts("vpn.example.net" to listOf("198.51.100.9")) }, reachedAt = "198.51.100.9")
+        assertEquals("vpn.example.net", nat.plan!!.values["panel_host"])
+        // Docker: absent on the box, or the release not reached from it — said at the switch
+        assertEquals(mapOf("docker" to "Docker не установлен"), refusedFields(RunRequest(Work.Create, create = CreateSpec.of(draft).copy(docker = true)), box))
+        val far = dockerBox(reach = false)
+        refusedFields(RunRequest(Work.Create, create = CreateSpec.of(far.draft!!).copy(docker = true)), far).getValue("docker").let {
+            assertTrue(it, it.startsWith("образ сервера собрать не из чего") && it.contains("github.com"))
+        }
+        // the run's own line, where no form waits: each field named
+        val line = FieldsRefused(mapOf("panel" to "Домен не найден", "udpPort" to "занят")).reason
+        assertEquals("Адрес панели: Домен не найден; Порт (UDP): занят", line)
+    }
+
+    @Test
+    fun `a create's form is kept with the run, and nothing secret is in it`() {
+        val spec = CreateSpec(42001, 42002, "sqc7", "10.77.9.0/24", connect = null, panel = "vpn.example.net", docker = true, localPanel = false, le = false)
+        val record = RunRecord(RunRequest(Work.Create, create = spec), "sqc-abc123", 5, runId = "r1")
+        assertEquals(record, RunRecord.decode(record.encode()))
+        assertEquals(spec, RunRecord.decode(record.encode())!!.request.create)
+        assertNull("a run of anything else keeps no form", RunRecord.decode(RunRecord(RunRequest(Work.Update, "x"), "x", 5).encode())!!.request.create)
+    }
+
     @Test
     fun `a create is refused before anything is sent - a stop, a port taken since the check, no core for the box`() {
         assertTrue(refused(RunRequest(Work.Create), Reports.box(Reports.debian10())).contains("не поддерживается"))
@@ -223,12 +309,23 @@ class DeployRunsTest {
 
     @Test
     fun `the question before a run says what will change in the engine's words, a removal what goes and what stays`() {
+        // «Создать новый» is a form (B4b-2): its «Будет» from the proposal as the form holds it, in the engine's words
         val clean = Reports.box(Reports.report())
-        val create = Confirmations.create(clean, host)!!
-        assertTrue(create.will.first(), create.will.first().startsWith(clean.draft!!.let { "Новый сервер ${it.instance}: UDP ${it.udpPort}" }))
-        assertTrue(create.will.any { it.startsWith("Адрес для клиентов и для панели:") })
-        assertEquals(listOf("Других серверов CSQTT на этом VPS нет."), create.unchanged)
-        assertNull("no new server is asked about where none can be put", Confirmations.create(Reports.box(Reports.debian10(Reports.ours("0a1b2c", 1))), host))
+        val draft = clean.draft!!
+        val spec = CreateSpec.of(draft)
+        assertEquals(
+            "Новый сервер sqc-${draft.id}: подключение $host, UDP ${draft.udpPort}; панель https://$host:${draft.webPort}. Профиль «Хельсинки» создастся после установки.",
+            CreateSummary.will(spec, draft.id, host, host, "Хельсинки"),
+        )
+        assertTrue(CreateSummary.will(spec.copy(localPanel = true), draft.id, host, host, "").endsWith("панель слушает 127.0.0.1:${draft.webPort} — откройте её через свой прокси."))
+        assertEquals(listOf("Других серверов CSQTT на этом VPS нет."), CreateSummary.unchanged(clean))
+        assertEquals(listOf("$ours — без изменений"), CreateSummary.unchanged(oursNow))
+        val changes = CreateSummary.changes(clean, spec, host)
+        assertEquals(CreateRun.hostChanges(clean.preflight, draft) + com.csqtt.deploy.run.LeRun.will(clean.preflight, host), changes)
+        // a panel only the user's own proxy reaches: no certificate's lines, no panel port in the firewall
+        val local = CreateSummary.changes(clean, spec.copy(localPanel = true), host)
+        assertFalse(local.any { "Let's Encrypt" in it || "TCP ${draft.webPort}" in it })
+        assertFalse(CreateSummary.changes(clean, spec.copy(le = false), host).any { "Let's Encrypt" in it })
 
         val profile = ServerProfile(6, "Хельсинки", host, 41111, 3)
         val view = InstanceViews.of(oursNow, 3, host, listOf(profile)).single()
@@ -257,7 +354,7 @@ class DeployRunsTest {
         val full = Reports.box(Reports.report(more = (2..7).flatMap { Reports.ours("0a1b2${it}", it) }))
         assertFalse(full.canCreate)
         full.noDraft!!.let { assertTrue(it, it.contains("наших экземпляров")) }
-        assertNull(Confirmations.create(full, host))
+        assertNull("no form where no new server can be put", full.draft)
         assertTrue(refused(RunRequest(Work.Create), full).contains("наших экземпляров"))
         assertNull("a box that takes one names no reason", Reports.box(Reports.report()).noDraft)
     }

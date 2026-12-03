@@ -71,7 +71,7 @@ import kotlinx.coroutines.withContext
 
 /** The VPS record a dialog is about, once the store has answered; one that is gone closes the dialog. */
 @Composable
-private fun rememberVps(arg: String, close: () -> Unit): VpsEntry? {
+internal fun rememberVps(arg: String, close: () -> Unit): VpsEntry? {
     val entries by LocalStore.current.vpsEntries.collectAsStateWithLifecycle(initialValue = null)
     val loaded = entries ?: return null
     val entry = loaded.firstOrNull { it.index == arg.toIntOrNull() }
@@ -197,10 +197,11 @@ internal fun VpsDeleteDialog(arg: String, close: () -> Unit) {
             Btn(stringResource(R.string.action_delete), { deleteVps(context, owners, store, entry, preview, withProfiles); close() }, kind = BtnKind.Destroy)
         },
     ) {
-        Text(stringResource(R.string.server_delete_text), style = Type.body, color = Csq.colors.text)
+        // the app's own key leaves with the VPS (the operator, 2026-12-03): its line is taken off the server first
+        Text(stringResource(if (entry.appKey) R.string.server_delete_text_key else R.string.server_delete_text), style = Type.body, color = Csq.colors.text)
         Facts(
             listOf(
-                FactKind.Gone to stringResource(R.string.server_delete_gone_ssh),
+                FactKind.Gone to stringResource(if (entry.appKey) R.string.server_delete_gone_key else R.string.server_delete_gone_ssh),
                 FactKind.Kept to stringResource(R.string.server_delete_kept_server),
             ) + (preview.keep + preview.shadows).map { profile ->
                 when {
@@ -211,6 +212,7 @@ internal fun VpsDeleteDialog(arg: String, close: () -> Unit) {
                 }
             },
         )
+        if (entry.appKey) Text(stringResource(R.string.server_delete_key_note), style = Type.sub, color = Csq.colors.muted)
         if (preview.keep.isNotEmpty() || preview.shadows.isNotEmpty()) {
             ValueBox {
                 CheckRow(
@@ -247,8 +249,12 @@ private fun deleteVps(
         // a check of it still under way ends here: there is no record left for its result; nor a form for its access
         owners.deploy.cancel(entry.index)
         owners.deploy.showForm(null)
+        // the app's own key leaves the server with the VPS: taken off first, over its own sign-in (the operator, 2026-12-03)
+        if (entry.appKey) messages.show(context.getString(R.string.server_delete_key_working))
+        val keyStays = entry.appKey && !owners.deploy.removeAppKey(entry.index)
         val removed = store.deleteVps(entry.index, withProfiles)
-        val text = context.getString(if (entry.name.isBlank()) R.string.server_deleted_address else R.string.server_deleted, entry.title)
+        val text = context.getString(if (entry.name.isBlank()) R.string.server_deleted_address else R.string.server_deleted, entry.title) +
+            if (keyStays) context.getString(R.string.server_deleted_key_stays) else ""
         // what went is kept while the message stands: «Вернуть» writes the record back whole, and the profiles with it
         messages.show(text, context.getString(R.string.action_restore)) { restoreRemoved(context, store, messages, removed) }
     }

@@ -193,13 +193,14 @@ class DeployResultSurvivesTest {
             compose.onNodeWithText("Проверить сервер").performScrollTo().performClick()
             compose.waitUntil(10_000) { shown("Создать новый") }
 
-            // the question before the run: what it will change, in the engine's own words; nothing is sent before the answer
+            // the form (B4b-2): what it will change, in the engine's own words; nothing is sent before «Установить»
             compose.onNodeWithText("Создать новый").performScrollTo().performClick()
-            compose.waitUntil(10_000) { shown("Создать новый сервер") }
+            compose.waitUntil(10_000) { shown("Установить") }
             assertTrue(shown("Будет") && shown("Не изменится"))
             assertTrue(shown("Новый сервер sqc-", substring = true))
+            assertTrue("the new profile is named in it", shown("Профиль «Хельсинки» создастся после установки", substring = true))
             assertEquals(null, server.created)
-            compose.onNodeWithText("Создать").performScrollTo().performClick()
+            compose.onNodeWithText("Установить").performScrollTo().performClick()
 
             // the result, with the profile the read-back wrote, and under it the list as the box is now
             compose.waitUntil(15_000) { shown(DONE) }
@@ -280,8 +281,8 @@ class DeployResultSurvivesTest {
             compose.waitUntil(10_000) { shown("Создать новый") }
             assertFalse(DeployService.alive)
             compose.onNodeWithText("Создать новый").performScrollTo().performClick()
-            compose.waitUntil(10_000) { shown("Создать") }
-            compose.onNodeWithText("Создать").performScrollTo().performClick()
+            compose.waitUntil(10_000) { shown("Установить") }
+            compose.onNodeWithText("Установить").performScrollTo().performClick()
 
             // the run's card in place, the service in the foreground with the run's line
             assertTrue(server.following.await(15, TimeUnit.SECONDS))

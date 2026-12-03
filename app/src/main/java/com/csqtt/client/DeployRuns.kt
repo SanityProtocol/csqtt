@@ -12,8 +12,10 @@ import com.csqtt.deploy.run.CreateRun
 import com.csqtt.deploy.run.Credentials
 import com.csqtt.deploy.run.DockerMode
 import com.csqtt.deploy.run.ForeignRemoval
+import com.csqtt.deploy.run.Addresses
 import com.csqtt.deploy.run.LeRun
 import com.csqtt.deploy.run.Maintenance
+import com.csqtt.deploy.run.NameFacts
 import com.csqtt.deploy.run.MoveRun
 import com.csqtt.deploy.run.Rootfs
 import com.csqtt.deploy.run.RootfsChoice
@@ -70,7 +72,8 @@ internal enum class Work(val action: Action?) {
  * One thing asked of a VPS, as the confirmation showed it. [target] names the installation in the list (for
  * [Work.FixBox] the problem's code); [seed] is the draw of the instance a move
  * becomes, so the run makes the one the confirmation named; [profile] is the profile the read-back is written into
- * (null: a new one); [dropProfiles] are the profiles «Удалить и профили» takes when the removal ends well. No secret.
+ * (null: a new one); [dropProfiles] are the profiles «Удалить и профили» takes when the removal ends well; [create] is
+ * «Создать новый»'s form as it was sent (P3 B4b-2). No secret: the form's passwords go to the run in memory alone.
  */
 internal data class RunRequest(
     val work: Work,
@@ -79,10 +82,58 @@ internal data class RunRequest(
     val profile: Int? = null,
     val dropProfiles: List<Int> = emptyList(),
     val resumeOf: String = "",
+    val create: CreateSpec? = null,
 )
 
+/**
+ * «Создать новый»'s form (F-CreateNewP3; P3 B4b-2): the ports, the interface and the subnet as the form holds them (the
+ * check's proposal, as the user left it); [connect] and [panel] the two addresses where one was typed — null is the
+ * server's own address, which the run finds on the box as it is then (card 4a: only a TYPED address is held to the
+ * form's rules and asked on the box); [docker] the server in our Docker mode; [localPanel] the panel on 127.0.0.1 alone
+ * («Панель только для своего прокси»: no certificate, no panel port in the firewall); [le] the certificate's run after
+ * the install.
+ */
+internal data class CreateSpec(
+    val udpPort: Int,
+    val webPort: Int,
+    val iface: String,
+    val subnet: String,
+    val connect: String? = null,
+    val panel: String? = null,
+    val docker: Boolean = false,
+    val localPanel: Boolean = false,
+    val le: Boolean = true,
+) {
+    /** The engine's proposal with the form's changes: the id and the slot stay the engine's. */
+    fun applied(to: Proposal): Proposal = to.copy(
+        udpPort = udpPort, webPort = webPort, iface = iface.trim(), subnet = subnet.trim(),
+        webBind = if (localPanel) LOCAL_PANEL else null, docker = docker,
+    )
+
+    /** The certificate is asked for a panel the world reaches, and only when the form says so. */
+    val certificate: Boolean get() = le && !localPanel
+
+    /** The addresses the user typed: the ones the form's rules hold and the box is asked about. */
+    val typed: List<String> get() = listOfNotNull(connect, panel)
+
+    companion object {
+        const val LOCAL_PANEL = "127.0.0.1"
+
+        /** The form opened on a proposal: everything as the engine drew it. */
+        fun of(p: Proposal) = CreateSpec(p.udpPort, p.webPort, p.iface, p.subnet, docker = p.docker, localPanel = p.webBind == LOCAL_PANEL)
+    }
+}
+
 /** Why nothing was started: said on the result as it is, with «На сервере ничего не изменено». */
-internal class PlanRefused(val reason: String) : Exception(reason)
+internal open class PlanRefused(val reason: String) : Exception(reason)
+
+/**
+ * The server refused what the form holds, field by field (P3 B4b-2): [fields] maps a field of the form — «connect»,
+ * «panel», «udpPort», «webPort», «iface», «subnet», «docker» — to why, in the engine's words. The form that waits says
+ * each under its field (the operator, 2026-12-03); a form that is gone has the run's «Не начато» say them in a line.
+ */
+internal class FieldsRefused(val fields: Map<String, String>) :
+    PlanRefused(fields.entries.joinToString("; ") { (field, why) -> "${CreateTexts.field(field)}: $why" })
 
 /**
  * A request turned into what runs. [plan] null: nothing runs, the connection of [readBack] is read alone. [readBack]:
@@ -116,6 +167,10 @@ internal object DeployPlans {
     fun reach(work: Work): List<String> =
         if (work in setOf(Work.Update, Work.UpdateFrom21, Work.Repair, Work.Restore, Work.Resume)) listOf(Rootfs.HOST) else emptyList()
 
+    /** [reach] of a request: a create in Docker mode too, whose image the box fetches (P3 B4b-2). */
+    fun reach(request: RunRequest): List<String> =
+        if (request.work == Work.Create && request.create?.docker == true) listOf(Rootfs.HOST) else reach(request.work)
+
     fun of(
         request: RunRequest,
         box: ServerBox,
@@ -123,6 +178,10 @@ internal object DeployPlans {
         core: (arch: String) -> Core?,
         cut: CutRun? = null,
         credentials: () -> Credentials = { Credentials.generate() },
+        /** What the box says of the typed names (Addresses.lookup over the run's session): one call, asked only when one is typed. */
+        names: (List<String>) -> NameFacts = { NameFacts(false, emptySet(), emptyMap()) },
+        /** The address the run's SSH session reached (card 4a: a box behind NAT leads here by it). */
+        reachedAt: String? = null,
     ): Planned {
         fun refuse(reason: String): Nothing = throw PlanRefused(reason)
         fun theCore(): Core {
@@ -141,12 +200,40 @@ internal object DeployPlans {
         when (request.work) {
             Work.Create -> {
                 box.stops.firstOrNull()?.let { refuse(ServerTexts.stop(it).fact) }
-                val proposal = box.draft ?: refuse(box.noDraft ?: "$CHANGED: новый сервер на него не поставить")
-                Proposer.problems(proposal, box.classification, box.inventory).firstOrNull()
-                    ?.let { refuse("$CHANGED: ${fieldName(it.field)} — ${it.reason}. Проверьте сервер снова") }
+                val draft = box.draft ?: refuse(box.noDraft ?: "$CHANGED: новый сервер на него не поставить")
+                val spec = request.create
+                val proposal = spec?.applied(draft) ?: draft
+                // what the form holds, against the box as it is now: field by field, so the form can say each where it stands
+                val held = Proposer.problems(proposal, box.classification, box.inventory)
+                if (spec == null) held.firstOrNull()?.let { refuse("$CHANGED: ${fieldName(it.field)} — ${it.reason}. Проверьте сервер снова") }
+                val fields = LinkedHashMap<String, String>()
+                for (problem in held) if (problem.field in CreateTexts.FIELDS) fields.putIfAbsent(problem.field, problem.reason)
+                held.firstOrNull { it.field !in CreateTexts.FIELDS }?.let { refuse("$CHANGED: ${fieldName(it.field)} — ${it.reason}. Проверьте сервер снова") }
+                // the two addresses (card 4a): the server's own unless typed; a typed one held to the form's rule, a typed name
+                // asked on the box (one call), the panel's leading here
                 val own = CreateRun.publicAddress(box.preflight, sshHost)
+                spec?.connect?.let { a -> Addresses.problem(a)?.let { fields.putIfAbsent("connect", it) } }
+                spec?.panel?.let { a -> Addresses.problem(a)?.let { fields.putIfAbsent("panel", it) } }
+                val asked = spec?.typed.orEmpty().filter { Addresses.problem(it) == null && Addresses.isName(it) }
+                if (asked.isNotEmpty()) {
+                    val facts = names(asked)
+                    spec?.connect?.let { a -> Addresses.connectionProblem(a, facts)?.let { fields.putIfAbsent("connect", it) } }
+                    spec?.panel?.let { a -> Addresses.panelProblem(a, facts, Addresses.leadsHere(own, sshHost, reachedAt))?.let { fields.putIfAbsent("panel", it) } }
+                }
                 val using = theCore()
-                return Planned(CreateRun.plan(proposal, own, using, credentials()), proposal.id, certificate = true, fresh = true, name = proposal.instance, version = using.version)
+                // Docker mode: where the box allows it, with its image fetched by the box or already there (the phone carries none)
+                val dockerRefusal = if (proposal.docker) DockerMode.refusal(box.preflight) else null
+                if (dockerRefusal != null) fields.putIfAbsent("docker", dockerRefusal)
+                val rootfs = if (!proposal.docker || dockerRefusal != null) null else try {
+                    rootfs(using)
+                } catch (refused: PlanRefused) {
+                    fields.putIfAbsent("docker", refused.reason.removePrefix("Docker: "))
+                    null
+                }
+                if (fields.isNotEmpty()) throw FieldsRefused(fields)
+                val connect = spec?.connect ?: own
+                val plan = CreateRun.plan(proposal, connect, using, credentials(), rootfs = rootfs, panelHost = spec?.panel ?: own)
+                return Planned(plan, proposal.id, certificate = spec?.certificate ?: true, fresh = true, name = proposal.instance, version = using.version)
             }
             Work.FixBox -> {
                 val problem = box.classification.problems.firstOrNull { it.code == request.target } ?: refuse("$CHANGED: этой проблемы на нём больше нет")
@@ -356,10 +443,21 @@ internal data class RunRecord(
 
         private fun RunRequest.json() = JSONObject().put("work", work.name).put("target", target).put("seed", seed)
             .put("profile", profile ?: -1).put("drop", JSONArray(dropProfiles)).put("resume_of", resumeOf)
+            .apply { create?.let { put("create", it.json()) } }
 
         private fun request(o: JSONObject) = RunRequest(
             Work.valueOf(o.getString("work")), o.optString("target"), o.optLong("seed"), o.optInt("profile", -1).takeIf { it >= 0 },
-            o.optJSONArray("drop").ints(), o.optString("resume_of"),
+            o.optJSONArray("drop").ints(), o.optString("resume_of"), o.optJSONObject("create")?.let(::spec),
+        )
+
+        private fun CreateSpec.json() = JSONObject().put("udp", udpPort).put("web", webPort).put("iface", iface).put("subnet", subnet)
+            .put("connect", connect ?: JSONObject.NULL).put("panel", panel ?: JSONObject.NULL)
+            .put("docker", docker).put("local_panel", localPanel).put("le", le)
+
+        private fun spec(o: JSONObject) = CreateSpec(
+            o.getInt("udp"), o.getInt("web"), o.getString("iface"), o.getString("subnet"),
+            if (o.isNull("connect")) null else o.optString("connect"), if (o.isNull("panel")) null else o.optString("panel"),
+            o.optBoolean("docker"), o.optBoolean("local_panel"), o.optBoolean("le", true),
         )
 
         private fun JSONArray?.ints(): List<Int> = if (this == null) emptyList() else (0 until length()).map { getInt(it) }
@@ -384,6 +482,67 @@ internal data class RunRecord(
             o.optJSONArray("log").strings(), o.optBoolean("resumable"),
         )
     }
+}
+
+/** The words of «Создать новый»'s form (F-CreateNewP3; P3 B4b-2). */
+internal object CreateTexts {
+    /** The form's fields a refusal can name: the engine's ProposalProblem fields and the form's own. */
+    val FIELDS = setOf("connect", "panel", "udpPort", "webPort", "iface", "subnet", "docker")
+
+    fun field(field: String): String = when (field) {
+        "connect" -> "Адрес подключения"
+        "panel" -> "Адрес панели"
+        "udpPort" -> "Порт (UDP)"
+        "webPort" -> "Порт панели"
+        "iface" -> "Имя интерфейса"
+        "subnet" -> "Подсеть клиентов"
+        "docker" -> "Docker"
+        else -> field
+    }
+
+    const val PASSWORD_MAX = 64
+    private val SAFE = (('a'..'z') + ('A'..'Z') + ('0'..'9') + listOf('-', '_', '.')).toSet()
+
+    /**
+     * What «Пароли сервера» holds a password to: the engine's characters (Credentials refuses others) and a length a
+     * profile carries (≤ 128 bytes: TUNNEL_PASSWORD_MAX_BYTES); null when it stands.
+     */
+    fun passwordProblem(value: String): String? = when {
+        value.isEmpty() -> "не может быть пустым"
+        value.length > PASSWORD_MAX || value.any { it !in SAFE } -> "только латиница, цифры и - _ ."
+        else -> null
+    }
+
+    /** «4 пункта». */
+    fun points(n: Int): String = "$n ${ServerTexts.plural(n, "пункт", "пункта", "пунктов")}"
+}
+
+/** The words of the form's «Будет», from the proposal as the form holds it. */
+internal object CreateSummary {
+    fun will(spec: CreateSpec, id: String, connect: String, panel: String, profile: String): String {
+        val panelLine = if (spec.localPanel) "панель слушает ${CreateSpec.LOCAL_PANEL}:${spec.webPort} — откройте её через свой прокси"
+        else "панель https://$panel:${spec.webPort}"
+        val made = if (profile.isEmpty()) "" else " Профиль «$profile» создастся после установки."
+        return "Новый сервер sqc-$id: подключение $connect, UDP ${spec.udpPort}; $panelLine.$made"
+    }
+
+    /** What the run changes on the host, in the engine's words: what «Что изменится на сервере» unfolds. */
+    fun changes(box: ServerBox, spec: CreateSpec, panel: String): List<String> {
+        val draft = box.draft ?: return emptyList()
+        val p = spec.applied(draft)
+        val docker = if (!spec.docker || DockerMode.refusal(box.preflight) != null) emptyList() else {
+            val pin = Rootfs.archOf(box.preflight.facts("arch")["machine"])?.let { Rootfs.pin(it) }
+            val source = pin?.let {
+                if (box.inventory.images.any { image -> image.ref == it.tag }) DockerMode.Source.Present
+                else DockerMode.Source.Fetch(Rootfs.url(box.carried.toString(), it))
+            }
+            DockerMode.hostChanges(box.preflight) + listOfNotNull(if (pin != null && source != null) DockerMode.sourceWill(RootfsChoice(pin, source)) else null)
+        }
+        return docker + CreateRun.hostChanges(box.preflight, p) + if (spec.certificate) LeRun.will(box.preflight, panel) else emptyList()
+    }
+
+    fun unchanged(box: ServerBox): List<String> =
+        box.draft?.let { Proposer.createPlan(it, box.classification).unchanged }.orEmpty().ifEmpty { listOf("Других серверов CSQTT на этом VPS нет.") }
 }
 
 /** The words of a run's card and of its result. */
@@ -571,18 +730,6 @@ internal class Confirmation(
 )
 
 internal object Confirmations {
-    /** «Создать новый» as the engine would make it now: its instance, its ports, what the host is changed for it. */
-    fun create(box: ServerBox, sshHost: String): Confirmation? {
-        val proposal = box.draft?.takeIf { box.canCreate } ?: return null
-        val plan = Proposer.createPlan(proposal, box.classification)
-        val own = CreateRun.publicAddress(box.preflight, sshHost)
-        return Confirmation(
-            RunRequest(Work.Create), "Создать новый сервер", proposal.instance,
-            plan.will + CreateRun.hostChanges(box.preflight, proposal) + "Адрес для клиентов и для панели: $own" + LeRun.will(box.preflight, own),
-            unchanged(plan.unchanged), null, null, emptyList(), null, emptyList(), false, "Создать", danger = false,
-        )
-    }
-
     /** «Исправить» a problem of the box, with what the repair does. Null where the engine has no repair for it. */
     fun fix(box: ServerBox, code: String): Confirmation? {
         val problem = box.classification.problems.firstOrNull { it.code == code } ?: return null

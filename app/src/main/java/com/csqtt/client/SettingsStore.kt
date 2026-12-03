@@ -84,6 +84,8 @@ internal data class VpsEntry(
     val byKey: Boolean,
     /** The profiles that link it. */
     val profiles: List<Int>,
+    /** «Вход без пароля» is on: the record signs in with the app's own key (P3 B4b-2). */
+    val appKey: Boolean = false,
 ) {
     val title: String get() = name.ifBlank { host }
 }
@@ -102,8 +104,13 @@ internal data class VpsAccess(
     val privateKey: String = "",
     val keyPassphrase: String = "",
     val certificate: String = "",
+    /** «Вход без пароля» (P3 B4b-2): the public half of the app's own key when [privateKey] is that key; "" when it is not. */
+    val appKeyPub: String = "",
+    /** A key made for «Вход без пароля» and saved before it was installed (P2 B2), not used yet: what a second try takes. */
+    val pendingKey: String = "",
+    val pendingPub: String = "",
 ) {
-    override fun toString(): String = "VpsAccess(host=$host, sshPort=$sshPort, login=$login, byKey=$byKey)"
+    override fun toString(): String = "VpsAccess(host=$host, sshPort=$sshPort, login=$login, byKey=$byKey, appKey=${appKeyPub.isNotEmpty()})"
 }
 
 /**
@@ -464,6 +471,12 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         private val SSH_KEY_PASSPHRASE_ENCRYPTED = profileString("ssh_key_passphrase_encrypted", VPS)
         private val SSH_CERTIFICATE = profileString("ssh_certificate", VPS)
         private val SSH_CERTIFICATE_ENCRYPTED = profileString("ssh_certificate_encrypted", VPS)
+        // «Вход без пароля» (P3 B4b-2): the public half of the app's own key, while the record's SSH key is that one; and
+        // a key made and SAVED before it is installed (P2 B2: a crash between the two leaves no line nobody can remove)
+        private val SSH_APP_KEY_PUB = profileString("ssh_app_key_pub", VPS)
+        private val SSH_APP_KEY_PENDING = profileString("ssh_app_key_pending", VPS)
+        private val SSH_APP_KEY_PENDING_ENCRYPTED = profileString("ssh_app_key_pending_encrypted", VPS)
+        private val SSH_APP_KEY_PENDING_PUB = profileString("ssh_app_key_pending_pub", VPS)
         private val EXCLUDED_APPS = profileString("excluded_apps")
         private val WHITELIST_APPS = profileString("whitelist_apps")
 
@@ -1341,6 +1354,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 login = prefs[getProfileKey(DEPLOY_LOGIN, index)]?.trim().orEmpty(),
                 byKey = prefs[getProfileKey(SSH_KEYS_MODE, index)] == true,
                 profiles = profileIndices.filter { linkedVps(prefs, it) == index },
+                appKey = prefs[getProfileKey(SSH_KEYS_MODE, index)] == true && !prefs[getProfileKey(SSH_APP_KEY_PUB, index)].isNullOrBlank(),
             )
         }
 
@@ -2835,6 +2849,9 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             privateKey = readSecret(prefs, SSH_PRIVATE_KEY_ENCRYPTED, SSH_PRIVATE_KEY, index),
             keyPassphrase = readSecret(prefs, SSH_KEY_PASSPHRASE_ENCRYPTED, SSH_KEY_PASSPHRASE, index),
             certificate = readSecret(prefs, SSH_CERTIFICATE_ENCRYPTED, SSH_CERTIFICATE, index),
+            appKeyPub = prefs[getProfileKey(SSH_APP_KEY_PUB, index)]?.trim().orEmpty().takeIf { entry.byKey }.orEmpty(),
+            pendingKey = readSecret(prefs, SSH_APP_KEY_PENDING_ENCRYPTED, SSH_APP_KEY_PENDING, index),
+            pendingPub = prefs[getProfileKey(SSH_APP_KEY_PENDING_PUB, index)]?.trim().orEmpty(),
         )
     }
 
@@ -2846,6 +2863,10 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         var saved: Int? = null
         dataStore.edit { prefs ->
             val vps = index ?: (freeVpsIndex(prefs) ?: return@edit).also { clearProfileKeys(prefs, it, VPS) }
+            // the app's own key stays the app's while the form keeps it as the key it signs in with; another key, or a
+            // password, and it is the user's sign-in from here (the line the app put on the server stays there)
+            val kept = readSecret(prefs, SSH_PRIVATE_KEY_ENCRYPTED, SSH_PRIVATE_KEY, vps)
+            if (!access.byKey || access.privateKey != kept) prefs.remove(getProfileKey(SSH_APP_KEY_PUB, vps))
             prefs[getProfileKey(DEPLOY_SERVER_NAME, vps)] = access.name.trim()
             prefs[getProfileKey(DEPLOY_IP, vps)] = access.host.trim()
             prefs[getProfileKey(DEPLOY_SSH_PORT, vps)] = access.sshPort.trim()
@@ -2858,6 +2879,56 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             saved = vps
         }
         return saved
+    }
+
+    /**
+     * «Вход без пароля», before anything goes to the server (P2 B2): the key made for VPS [vps] is kept first, so that a
+     * process killed after the install leaves a line the app can still find and remove. False: there is no such record.
+     */
+    internal suspend fun saveLoginKeyPending(vps: Int, privateKey: String, publicBlob: String): Boolean {
+        var saved = false
+        dataStore.edit { prefs ->
+            if (!vpsRecordExists(prefs, vps)) return@edit
+            prefs.putSecret(SSH_APP_KEY_PENDING_ENCRYPTED, SSH_APP_KEY_PENDING, privateKey, vps)
+            prefs[getProfileKey(SSH_APP_KEY_PENDING_PUB, vps)] = publicBlob
+            saved = true
+        }
+        return saved
+    }
+
+    /**
+     * The app's key is on the server and signs in (P3 B4b-2): VPS [vps] signs in with it from here. [dropPassword]: the
+     * login is root, whose password the phone no longer keeps; a login that becomes root through sudo keeps its password,
+     * which sudo asks for.
+     */
+    internal suspend fun useLoginKey(vps: Int, privateKey: String, publicBlob: String, dropPassword: Boolean) {
+        dataStore.edit { prefs ->
+            if (!vpsRecordExists(prefs, vps)) return@edit
+            prefs[getProfileKey(SSH_KEYS_MODE, vps)] = true
+            prefs.putSecret(SSH_PRIVATE_KEY_ENCRYPTED, SSH_PRIVATE_KEY, privateKey, vps)
+            prefs.putSecret(SSH_KEY_PASSPHRASE_ENCRYPTED, SSH_KEY_PASSPHRASE, "", vps)
+            prefs.putSecret(SSH_CERTIFICATE_ENCRYPTED, SSH_CERTIFICATE, "", vps)
+            prefs[getProfileKey(SSH_APP_KEY_PUB, vps)] = publicBlob
+            prefs.putSecret(SSH_APP_KEY_PENDING_ENCRYPTED, SSH_APP_KEY_PENDING, "", vps)
+            prefs.remove(getProfileKey(SSH_APP_KEY_PENDING_PUB, vps))
+            if (dropPassword) prefs.putSecret(DEPLOY_PASSWORD_ENCRYPTED, DEPLOY_PASSWORD, "", vps)
+        }
+    }
+
+    /**
+     * The app's key is off the server, or no longer the record's (P3 B4b-2): VPS [vps] signs in with [password] again, and
+     * the app's key and a pending one are forgotten. [password] null: the record keeps whatever password it holds.
+     */
+    internal suspend fun dropLoginKey(vps: Int, password: String?) {
+        dataStore.edit { prefs ->
+            if (!vpsRecordExists(prefs, vps)) return@edit
+            prefs[getProfileKey(SSH_KEYS_MODE, vps)] = false
+            prefs.putSecret(SSH_PRIVATE_KEY_ENCRYPTED, SSH_PRIVATE_KEY, "", vps)
+            prefs.remove(getProfileKey(SSH_APP_KEY_PUB, vps))
+            prefs.putSecret(SSH_APP_KEY_PENDING_ENCRYPTED, SSH_APP_KEY_PENDING, "", vps)
+            prefs.remove(getProfileKey(SSH_APP_KEY_PENDING_PUB, vps))
+            if (password != null) prefs.putSecret(DEPLOY_PASSWORD_ENCRYPTED, DEPLOY_PASSWORD, password, vps)
+        }
     }
 
     /** «Переименовать VPS»: its own label; blank, it is called by its address again. */
@@ -2890,6 +2961,16 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         val panel = poolPanelOf(prefs, profile) { holder -> readSecret(prefs, SERVER_WEB_PASSWORD_ENCRYPTED, SERVER_WEB_PASSWORD, holder) }
             ?: return@withContext null
         PanelAccess(PanelApi.panelUrl(panel), prefs[getProfileKey(SERVER_WEB_LOGIN, profile)].orEmpty(), panel.webPassword)
+    }
+
+    /**
+     * The name a new profile for a server of VPS [vps] is given ([recordFromReadBack]: the VPS's own name, else its address,
+     * made free among the profiles — «Хельсинки», «Хельсинки 2»): what «Создать новый»'s «Будет» names.
+     */
+    internal suspend fun newServerProfileName(vps: Int): String = withContext(Dispatchers.IO) {
+        val prefs = dataStore.data.first()
+        val vpsName = prefs[getProfileKey(DEPLOY_SERVER_NAME, vps)]?.trim().orEmpty().ifEmpty { prefs[getProfileKey(DEPLOY_IP, vps)].orEmpty().trim() }
+        if (vpsName.isEmpty()) "" else freeProfileName(prefs, vpsName, -1)
     }
 
     /** A server's connection read back from VPS [vps] into a profile ([recordFromReadBack]). */

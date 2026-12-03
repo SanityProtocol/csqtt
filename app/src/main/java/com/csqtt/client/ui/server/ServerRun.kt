@@ -361,7 +361,6 @@ private fun rememberConfirmation(arg: String, close: () -> Unit): Triple<VpsEntr
     val seed = parts.getOrNull(3)?.toLongOrNull() ?: 0L
     val confirmation = if (entry == null || box == null) null else remember(box, entry, phone, arg) {
         when (kind) {
-            Routes.CONFIRM_CREATE -> Confirmations.create(box, entry.host)
             Routes.CONFIRM_FIX -> Confirmations.fix(box, target)
             else -> Action.entries.firstOrNull { it.name == kind }?.let { action ->
                 InstanceViews.of(box, entry.index, entry.host, phone).firstOrNull { it.key == target }
@@ -385,6 +384,11 @@ private fun rememberConfirmation(arg: String, close: () -> Unit): Triple<VpsEntr
  */
 @Composable
 internal fun RunConfirm(arg: String, close: () -> Unit) {
+    // «Создать новый» is a form of its own, with «Будет» in it (P3 B4b-2): no question after it
+    if (arg.split('|').getOrNull(1) == Routes.CONFIRM_CREATE) {
+        CreateForm(arg, close)
+        return
+    }
     val owners = LocalOwners.current
     val context = LocalContext.current.applicationContext
     val (entry, _, confirmation) = rememberConfirmation(arg, close) ?: return
