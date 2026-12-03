@@ -1870,8 +1870,7 @@ mod tests {
         assert_eq!(workers_30, (21..=30).collect::<Vec<_>>());
     }
 
-    /// «По хешам» by account: N streams per hash, one group (one set) per hash, ids 1..=N × hashes with no gap —
-    /// the server refuses a worker id above the agreed count (rust-server protocol.rs, `worker_id > desired_count`).
+    /// The server floors a request below three streams to three: under account entry that adds no group (the review's F2).
     #[test]
     fn under_account_entry_the_servers_floor_of_three_adds_no_group() {
         // one hash × one stream: the server agrees 3, and the run stays one group, one set, one join
@@ -1886,6 +1885,8 @@ mod tests {
         assert_eq!(groups_for(30, 10, 1, false), 3);
     }
 
+    /// «По хешам» by account: N streams per hash, one group (one set) per hash, ids 1..=N × hashes with no gap —
+    /// the server refuses a worker id above the agreed count (rust-server protocol.rs, `worker_id > desired_count`).
     #[test]
     fn account_entry_runs_n_streams_on_each_hash_in_one_group() {
         for hashes in 1..=6usize {

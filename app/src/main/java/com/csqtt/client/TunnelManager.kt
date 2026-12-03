@@ -268,8 +268,8 @@ object TunnelManager {
     private const val STARTUP_DIAGNOSTIC_MS = 30_000L
     private const val CRASH_RESTART_STABLE_MS = 30_000L
     private const val CRASH_RESTART_MAX_DELAY_MS = 60_000L
-    // the core ends itself at once after it says its VK account is refused: still alive this long after, it is stopped
-    // with that word
+    // a core that says its VK account is refused and is still alive this long after — a refusal mid-run — is ended with
+    // STOP, and its exit decides (holdAccountRefusal)
     private const val ACCOUNT_REFUSAL_EXIT_MS = 3_000L
     // the core's line asking for a fresh VK token (rust-client vk_account.rs TOKEN_NEEDED_LINE)
     private const val VK_TOKEN_NEEDED = "VK_TOKEN_NEEDED"

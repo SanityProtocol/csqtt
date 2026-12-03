@@ -1210,6 +1210,9 @@ mod tests {
             (960, "Call requires auth: anonymous calls are disabled"),
             (9005, "Call requires auth: anonymous calls are disabled"),
             (100, "anonymous calls are disabled"),
+            // the codes alone, whatever the words: each is read by its number too
+            (960, "Call requires auth"),
+            (9005, "Access denied"),
         ] {
             let vk = serde_json::json!({"error": {"error_code": code, "error_msg": message}});
             let error = check_vk_error(&vk).unwrap_err();

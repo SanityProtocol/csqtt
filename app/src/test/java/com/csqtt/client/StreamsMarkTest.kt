@@ -119,4 +119,20 @@ class StreamsMarkTest {
             }
         }
     }
+
+    @Test
+    fun `«Потоки на хеш» is 1 to 10, orange from 6, and its total counts the six hashes a start uses at most`() {
+        // card p3-vk-account-entry, plan §3.6: green to 5, orange from 6 (the notch between them)
+        assertEquals(listOf(false, false, true, true), listOf(1, 5, 6, 10).map(PerHashStreams::orange))
+        // the total: the hashes a start uses × the count — a seventh hash carries nothing (the core takes six)
+        assertEquals(18, PerHashStreams.total(3, 6))
+        assertEquals(6, PerHashStreams.hashes(7))
+        assertEquals(6, PerHashStreams.total(1, 9))
+        assertEquals(0, PerHashStreams.total(3, 0))
+        assertEquals("a count is 1–10 whatever is stored", 10, PerHashStreams.total(12, 1))
+        // the track: 1 at its start, 10 at its end, a stop for every count between
+        assertEquals(0f, PerHashStreams.fraction(1), 0f)
+        assertEquals(1f, PerHashStreams.fraction(10), 0f)
+        assertEquals((1..10).toList(), (1..10).map { PerHashStreams.valueAt(PerHashStreams.fraction(it)) })
+    }
 }

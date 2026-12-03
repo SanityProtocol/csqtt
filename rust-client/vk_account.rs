@@ -94,8 +94,9 @@ impl std::fmt::Display for VkAccountUnusable {
 
 impl std::error::Error for VkAccountUnusable {}
 
-/// VK asked for a captcha the solver could not take: a shape it does not know, or none solved in time. The stream
-/// fails and says so, in «Логи» and on «Главная» (the ERROR event `VK_CAPTCHA`); it is never a silent failure.
+/// VK asked for a captcha the solver could not take: a shape it does not know, or none solved in time (a manual one
+/// left unsolved too). The stream fails and says so once, in «Логи» (the ERROR event `VK_CAPTCHA`, non-fatal); it is
+/// never a silent failure. «Главная» does not say it: a stream's failure is no stop of the run.
 #[derive(Debug)]
 pub struct VkCaptchaRefused {
     pub detail: String,
@@ -1124,7 +1125,7 @@ pub(crate) mod tests {
         gate.pass().await;
         gate.pass().await;
         gate.pass().await;
-        assert_eq!(started.elapsed(), FETCH_SPACING * 2);
+        assert_eq!(started.elapsed(), Duration::from_millis(800));
     }
 
     #[tokio::test(start_paused = true)]
