@@ -4283,6 +4283,8 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             // the VK access token is a VK account credential: it stays on this device (an export goes to the clipboard
             // and Downloads). Exports before 2.5.2 carried it blank in practice; the import below leaves a stored one alone.
             deploy.put("workers_per_hash", prefs[getProfileKey(WORKERS_PER_HASH, p)] ?: CsqttConstants.Tunnel.DEFAULT_WORKERS)
+            // «Потоки на хеш» of «По хешам» (card p3-vk-account-entry; the review's F5)
+            deploy.put("streams_per_hash", prefs[getProfileKey(STREAMS_PER_HASH, p)] ?: CsqttConstants.Tunnel.STREAMS_PER_HASH_DEFAULT)
             deploy.put("csqtt_link", prefs[getProfileKey(CSQTT_LINK, p)] ?: "")
             deploy.put("csqtt_link_mode", prefs[getProfileKey(CSQTT_LINK_MODE, p)] ?: false)
             deploy.put("secret_path_enabled", prefs[getProfileKey(SERVER_SECRET_PATH_ENABLED, p)] ?: false)
@@ -4418,6 +4420,9 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                         // a file written before «Экстра потоки» went names the switch: its count is what it ran as
                         mutable[getProfileKey(WORKERS_PER_HASH, p)] =
                             if (deploy.has("extra_workers")) countAsItRan(count, deploy.optBoolean("extra_workers")) else WorkerCountPolicy.normalize(count)
+                    }
+                    if (deploy.has("streams_per_hash")) {
+                        mutable[getProfileKey(STREAMS_PER_HASH, p)] = deploy.getInt("streams_per_hash").coerceIn(1, CsqttConstants.Tunnel.STREAMS_PER_HASH_MAX)
                     }
                     if (deploy.has("csqtt_link")) writeLinkKeys(mutable, p, deploy.getString("csqtt_link"))
                     if (deploy.has("csqtt_link_mode")) mutable[getProfileKey(CSQTT_LINK_MODE, p)] = deploy.getBoolean("csqtt_link_mode")

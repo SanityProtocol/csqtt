@@ -172,6 +172,7 @@ class TunnelFormTest {
             compose.onNode(hasContentDescription("Подробнее: Потоки")).performScrollTo().performClick()
             compose.waitUntil(5_000) { shown("Один поток даёт около 2 Мбит/с", substring = true) }
             assertFalse(shown(perHash, substring = true))
+            assertFalse("the own call has no hashes to speak of", shown("Потоки идут на хеши", substring = true))
         }
     }
 

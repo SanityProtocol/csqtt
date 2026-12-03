@@ -23,6 +23,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicBoolean
@@ -2343,19 +2344,20 @@ object TunnelManager {
     }
 
     /**
-     * Card p3-vk-run-account, both ways since p3-vk-account-entry: the core could not go on with the run's own VK account. It ends itself
-     * right after saying so, and its exit decides (RunKeeps.atExit): with another account stored by now the run goes on
-     * with that one, with none it stops with what VK said of the account ([refusal]). A core that says the word and
-     * does not end is stopped with the same; one that has ended is its exit's to decide, also while that exit waits
-     * for its turn. [message]: the core's own sentence, for the log.
+     * Card p3-vk-run-account, both ways since p3-vk-account-entry: the core could not go on with the run's own VK account
+     * ([refusal]), and its exit decides (RunKeeps.atExit): the account VK called dead is marked and unselected, and with
+     * another account stored by now the run goes on with that one, with none it stops with what VK said. A core that
+     * ends itself (the own call's start) is its exit's at once; one that says the word and goes on — every refusal of
+     * «По хешам», which come at its joins, and a later set's of «Свой звонок» — is ended here, with STOP so that it
+     * releases its relays, and its exit decides the same. (Stopping it as a fatal cause skipped atExit: no mark, no
+     * other account — the review's F1.) [message]: the core's own sentence, for the log.
      */
     private fun holdAccountRefusal(refusal: VkRefusal, message: String, identity: ProcessIdentity) {
         identity.accountRefused = AccountRefused(refusal, message)
         activeScope.launch {
             delay(ACCOUNT_REFUSAL_EXIT_MS)
             if (isCurrent(identity) && identity.process.isAlive) {
-                updateProcessLog(identity, "vk_account_refused", message, 99, true)
-                handleCriticalError(StopCause.vkCallsNotCreated(refusal), identity)
+                withContext(Dispatchers.IO) { terminateExactProcess(identity.process, identity.shutdownGraceMs) }
             }
         }
     }

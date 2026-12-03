@@ -465,11 +465,15 @@ class VkAccessTest {
     fun aSettingsFileBringsItsWayBackAndATokenIsCheckedAsAPaste() = runBlocking {
         store.pickConnection(LINK)
         link.saveVkAccess(VkAccess.Around)
+        link.saveStreamsPerHash(8)
         suspend fun import(json: String) = assertTrue(store.importConfigJson(json, false, true, false, false))
         val file = store.exportConfigJson(false, true, false, false)
         link.saveVkAccess(VkAccess.Hashes)
+        link.saveStreamsPerHash(2)
         import(file)
         assertEquals("the file names a way, and the way comes back", VkAccess.Around, link.vkAccess.first())
+        // «Потоки на хеш» too (the review's F5)
+        assertEquals(8, link.streamsPerHash.first())
         // a file that names a token: its account is the phone's, for every connection
         assertEquals("", own.vkAccessToken.first())
         import(JSONObject(file).apply { getJSONObject("deploy").put("vk_access_token", token('f')) }.toString())

@@ -116,7 +116,8 @@ internal fun InfoDialog(topic: String, close: () -> Unit) {
     val (title, paragraphs) = when (topic) {
         InfoTopic.ACCESS -> R.string.tunnel_access to AccessInfo
         InfoTopic.TRANSPORT -> R.string.info_transport_title to listOf(R.string.info_transport_udp, R.string.info_transport_tcp, R.string.info_transport_when)
-        InfoTopic.STREAMS -> R.string.info_streams_title to listOf(R.string.info_streams, R.string.info_streams_hashes, R.string.info_streams_server)
+        // «Потоки» is the own call's alone (card p3-vk-account-entry): nothing of hashes under its «?» (the review's F3)
+        InfoTopic.STREAMS -> R.string.info_streams_title to listOf(R.string.info_streams, R.string.info_streams_server)
         InfoTopic.STREAMS_PER_HASH -> R.string.tunnel_streams_per_hash_label to listOf(R.string.info_streams_per_hash)
         InfoTopic.SRTP -> R.string.info_srtp_title to SrtpChoices.map { it.info }
         InfoTopic.CAPTCHA -> R.string.tunnel_captcha to CaptchaInfo
@@ -131,13 +132,7 @@ internal fun InfoDialog(topic: String, close: () -> Unit) {
         actions = { Btn(stringResource(R.string.action_understood), close, kind = BtnKind.Primary, modifier = Modifier.widthIn(min = 140.dp)) },
     ) {
         for (paragraph in paragraphs) {
-            // the one paragraph with numbers in it: where the zones end on a hash
-            val text = if (paragraph == R.string.info_streams_hashes) {
-                stringResource(paragraph, StreamsPlan.GREEN_PER_HASH, StreamsPlan.RECOMMENDED_PER_HASH, StreamsPlan.ORANGE_PER_HASH)
-            } else {
-                stringResource(paragraph)
-            }
-            Text(text, style = Type.fact, color = Csq.colors.text)
+            Text(stringResource(paragraph), style = Type.fact, color = Csq.colors.text)
         }
     }
 }

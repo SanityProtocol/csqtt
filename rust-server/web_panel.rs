@@ -2563,6 +2563,10 @@ struct ServerExportData {
     auto_restart_interval_hours: Option<u8>,
     vk_access_token: String,
     vk_hashes: String,
+    /// «Звонки VK» (card p3-vk-account-entry): `own` or `hashes`; none in a file written before it, which keeps the
+    /// server's own (the review's F6)
+    #[serde(default)]
+    vk_calls: String,
     groups: std::collections::BTreeMap<String, ClientGroup>,
     routing_rules: std::collections::BTreeMap<String, RoutingRule>,
     clients: Vec<ExportClientEntry>,
@@ -2638,11 +2642,22 @@ async fn api_export_get(State(state): State<WebState>) -> impl IntoResponse {
         auto_restart_interval_hours: db.auto_restart_interval_hours,
         vk_access_token: String::new(), // never exported: the server holds no VK token (M-169)
         vk_hashes: db.vk_hashes.clone(),
+        vk_calls: db.vk_calls().to_owned(),
         groups: db.groups.clone(),
         routing_rules: db.routing_rules.clone(),
         clients,
     };
     Json(export)
+}
+
+/// «Звонки VK» of an imported file as the store keeps it («Свой звонок» is the empty default); none for a file that
+/// names no such setting, or one this server does not know.
+fn imported_vk_calls(value: &str) -> Option<String> {
+    match value {
+        model::VK_CALLS_OWN => Some(String::new()),
+        model::VK_CALLS_HASHES => Some(model::VK_CALLS_HASHES.to_owned()),
+        _ => None,
+    }
 }
 
 #[derive(Deserialize)]
@@ -2746,6 +2761,9 @@ async fn api_import_post(
             }
             if !export.vk_hashes.is_empty() {
                 db.vk_hashes = export.vk_hashes;
+            }
+            if let Some(stored) = imported_vk_calls(&export.vk_calls) {
+                db.vk_calls = stored;
             }
         }
         state.app.db_persistence.submit(db.clone())
@@ -10452,6 +10470,7 @@ const PANEL_HTML: &str = concat!(
                 filtered.auto_restart_interval_hours = data.auto_restart_interval_hours;
                 filtered.vk_access_token = data.vk_access_token;
                 filtered.vk_hashes = data.vk_hashes;
+                filtered.vk_calls = data.vk_calls;
             }
             return filtered;
         }
@@ -12127,6 +12146,19 @@ mod tests {
 
     fn set(names: &[&str]) -> BTreeSet<String> {
         names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn an_export_carries_the_servers_vk_calls_and_an_older_file_keeps_it() {
+        assert_eq!(super::imported_vk_calls("hashes").as_deref(), Some("hashes"));
+        assert_eq!(super::imported_vk_calls("own").as_deref(), Some(""));
+        assert_eq!(super::imported_vk_calls(""), None);
+        assert_eq!(super::imported_vk_calls("guest"), None);
+        let older = r#"{"version":1,"exported_at":0,"main_password":"p","dns":"","dns_provider":"","auto_restart_interval_hours":null,
+            "vk_access_token":"","vk_hashes":"","groups":{},"routing_rules":{},"clients":[]}"#;
+        let parsed: super::ServerExportData = serde_json::from_str(older).unwrap();
+        assert_eq!(parsed.vk_calls, "");
+        assert!(PANEL_HTML.contains("filtered.vk_calls = data.vk_calls;"), "the download keeps it with the settings");
     }
 
     #[test]

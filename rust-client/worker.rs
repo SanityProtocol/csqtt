@@ -476,7 +476,12 @@ pub async fn run_groups(context: Arc<GroupContext>) {
          tasks: &mut tokio::task::JoinSet<()>,
          spawned: &mut usize,
          get_creds: &mut dyn FnMut(usize) -> Arc<GroupCredentials>| {
-            let needed_groups = target_total.div_ceil(context.params.group_size.max(1));
+            let needed_groups = groups_for(
+                target_total,
+                context.params.group_size,
+                hash_count,
+                context.params.account_entry,
+            );
             while *spawned < needed_groups {
                 let group_index = *spawned;
                 let group_id = group_index + 1;
@@ -1548,6 +1553,14 @@ fn normalize_hash(input: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
+/// The groups a target of [target_total] streams needs, [group_size] streams a group. Under account entry («По хешам»)
+/// never more than one a hash: the server floors a request below 3 streams to 3, and a second group for a hash would take
+/// a set of its own — another join of the same account into the same call (the review's F2 of p3-vk-account-entry).
+fn groups_for(target_total: usize, group_size: usize, hash_count: usize, account_entry: bool) -> usize {
+    let needed = target_total.div_ceil(group_size.max(1));
+    if account_entry { needed.min(hash_count) } else { needed }
+}
+
 fn group_worker_ids(group_id: usize, total_workers: usize, group_size: usize) -> Range<usize> {
     let group_size = group_size.max(1);
     let first = (group_id - 1) * group_size + 1;
@@ -1859,6 +1872,20 @@ mod tests {
 
     /// «По хешам» by account: N streams per hash, one group (one set) per hash, ids 1..=N × hashes with no gap —
     /// the server refuses a worker id above the agreed count (rust-server protocol.rs, `worker_id > desired_count`).
+    #[test]
+    fn under_account_entry_the_servers_floor_of_three_adds_no_group() {
+        // one hash × one stream: the server agrees 3, and the run stays one group, one set, one join
+        assert_eq!(groups_for(3, 1, 1, true), 1);
+        // one stream on each of two hashes, two on one hash: one group a hash
+        assert_eq!(groups_for(3, 1, 2, true), 2);
+        assert_eq!(groups_for(3, 2, 1, true), 1);
+        // N × hashes as asked is one group a hash
+        assert_eq!(groups_for(30, 10, 3, true), 3);
+        // the guest ways still grow with the agreed count
+        assert_eq!(groups_for(3, 1, 1, false), 3);
+        assert_eq!(groups_for(30, 10, 1, false), 3);
+    }
+
     #[test]
     fn account_entry_runs_n_streams_on_each_hash_in_one_group() {
         for hashes in 1..=6usize {
