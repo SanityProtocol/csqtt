@@ -74,6 +74,9 @@ internal enum class Work(val action: Action?) {
  * becomes, so the run makes the one the confirmation named; [profile] is the profile the read-back is written into
  * (null: a new one); [dropProfiles] are the profiles «Удалить и профили» takes when the removal ends well; [create] is
  * «Создать новый»'s form as it was sent (P3 B4b-2). No secret: the form's passwords go to the run in memory alone.
+ * [tunnelProfiles] are the profiles on the installation the run works on (InstanceView.profiles): «Приостановить
+ * туннель» is offered while the tunnel runs on one of them, and [pauseTunnel] is the confirmation's choice (P3 B4b-2).
+ * A [Work.Connect] with no [target] is «Обновить с сервера» from «Главная»: the server [profile] is on, as the run finds it.
  */
 internal data class RunRequest(
     val work: Work,
@@ -83,6 +86,8 @@ internal data class RunRequest(
     val dropProfiles: List<Int> = emptyList(),
     val resumeOf: String = "",
     val create: CreateSpec? = null,
+    val tunnelProfiles: List<Int> = emptyList(),
+    val pauseTunnel: Boolean = false,
 )
 
 /**
@@ -450,11 +455,13 @@ internal data class RunRecord(
 
         private fun RunRequest.json() = JSONObject().put("work", work.name).put("target", target).put("seed", seed)
             .put("profile", profile ?: -1).put("drop", JSONArray(dropProfiles)).put("resume_of", resumeOf)
+            .put("tunnel", JSONArray(tunnelProfiles)).put("pause", pauseTunnel)
             .apply { create?.let { put("create", it.json()) } }
 
         private fun request(o: JSONObject) = RunRequest(
             Work.valueOf(o.getString("work")), o.optString("target"), o.optLong("seed"), o.optInt("profile", -1).takeIf { it >= 0 },
             o.optJSONArray("drop").ints(), o.optString("resume_of"), o.optJSONObject("create")?.let(::spec),
+            o.optJSONArray("tunnel").ints(), o.optBoolean("pause"),
         )
 
         private fun CreateSpec.json() = JSONObject().put("udp", udpPort).put("web", webPort).put("iface", iface).put("subnet", subnet)
@@ -722,7 +729,8 @@ internal val RunEnd.cancelled: Boolean get() = kind == "failed-cleaned" && cause
  * lost; [lead] a removal's first sentence — what happens to those connected; [facts] its list of what goes (false)
  * and what stays (true); [phrase] what is typed to confirm a loss of data;
  * [profiles] the profiles on that server — «Удалить и профили» is offered over them, ticked from the start where the
- * base goes too ([dropByDefault]).
+ * base goes too ([dropByDefault]). [onServer]: the profiles on the installation, whatever the work — «Приостановить
+ * туннель» is offered while the tunnel runs on one of them (P3 B4b-2).
  */
 internal class Confirmation(
     val request: RunRequest,
@@ -738,6 +746,7 @@ internal class Confirmation(
     val dropByDefault: Boolean,
     val button: String,
     val danger: Boolean,
+    val onServer: List<ServerProfile> = emptyList(),
 )
 
 internal object Confirmations {
@@ -769,13 +778,14 @@ internal object Confirmations {
         val move = plan.proposal != null
         val installed = install.build?.version?.takeIf { it.isNotBlank() }
         val shown = InstanceViews.shownAction(offer, box.carried, ours, com.csqtt.deploy.plan.Manager.hasDatabase(install))
-        val request = RunRequest(work, install.name, seed, profile = view.recordProfile?.index)
+        val request = RunRequest(work, install.name, seed, profile = view.recordProfile?.index, tunnelProfiles = view.profiles.map { it.index })
         val docker = dockerLines(box, work, install)
         val host = (if (move) plan.proposal?.let { CreateRun.hostChanges(box.preflight, it.copy(docker = docker.isNotEmpty())) }.orEmpty() else emptyList()) + docker
         if (!work.removes) {
             return Confirmation(
                 request, "${shown.text} ${install.name}", if (move || work == Work.Update) installed?.let { "$it → ${box.carried}" } else null,
                 plan.will + host, unchanged(plan.unchanged), offer.warning, null, emptyList(), null, emptyList(), false, shown.text, danger = false,
+                onServer = view.profiles,
             )
         }
         // a removal says what goes and what stays as a list; the engine's own listing for someone else's install
@@ -796,6 +806,7 @@ internal object Confirmations {
         return Confirmation(
             request, "Удалить ${install.name}" + (if (work == Work.RemoveWithStore) " вместе с базой" else "") + "?", null, emptyList(), emptyList(),
             offer.warning, lead, facts, plan.confirm, view.profiles, dropByDefault = work != Work.Remove, button = "Удалить", danger = true,
+            onServer = view.profiles,
         )
     }
 

@@ -13,7 +13,7 @@ class TileFollowsStateTest {
         assertEquals(Tile.STATE_UNAVAILABLE, tileStateFor(ConnectionState.Stopping))
         for (on in listOf(
             ConnectionState.Preparing, ConnectionState.Connecting, ConnectionState.Connected(10),
-            ConnectionState.Reconnecting, ConnectionState.WaitingForNetwork, ConnectionState.PausedOnWifi,
+            ConnectionState.Reconnecting, ConnectionState.WaitingForNetwork, ConnectionState.PausedOnWifi, ConnectionState.PausedForWork,
             ConnectionState.CaptchaNeeded, ConnectionState.ServerNotResponding,
         )) {
             assertEquals("$on", Tile.STATE_ACTIVE, tileStateFor(on))

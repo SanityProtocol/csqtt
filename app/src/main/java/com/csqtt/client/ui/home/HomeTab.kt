@@ -17,6 +17,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -36,6 +37,13 @@ import com.csqtt.client.ConnectionStartCache
 import com.csqtt.client.ConnectionState
 import com.csqtt.client.ConnectionVisuals
 import com.csqtt.client.CsqttConstants
+import com.csqtt.client.DeployOwner
+import com.csqtt.client.PasswordFix
+import com.csqtt.client.RunRequest
+import com.csqtt.client.StopCause
+import com.csqtt.client.Work
+import com.csqtt.client.ui.server.showForm
+import com.csqtt.client.ui.server.startRun
 import com.csqtt.client.HomeLayout
 import com.csqtt.client.HomeNotice
 import com.csqtt.client.ManlCaptchaWebViewManager
@@ -102,6 +110,12 @@ internal class HomeActions(
     val wifiRemember: (String, WifiRule) -> Unit,
     /** «Сервер», on the VPS a question is about. */
     val openServer: (Int?) -> Unit,
+    /** «Отключить VPN» of a paused tunnel (P3 B4b-2): the C itself resumes it. */
+    val stop: () -> Unit = {},
+    /** «Обновить с сервера» after the server refused the password: the profile's connection read back (P3 B4b-2). */
+    val refreshFromServer: (PasswordFix.FromServer) -> Unit = {},
+    /** «Добавить VPS», for an own server the app has no SSH access to. */
+    val addVps: () -> Unit = {},
 )
 
 /**
@@ -135,6 +149,12 @@ internal fun HomeTab(
     val notifications = rememberNotificationsEnabled()
     val owners = LocalOwners.current
     val questions by owners.questions.pending.collectAsStateWithLifecycle()
+    val pausedFor by TunnelManager.pausedForWork.collectAsStateWithLifecycle()
+    // the server refused the password: what can be done about it, for the profile the run was on (P3 B4b-2)
+    val refused = (state as? ConnectionState.Failed)?.reason == StopCause.PASSWORD_REFUSED
+    val fix by produceState<PasswordFix?>(null, refused, state) {
+        value = if (refused) runCatching { connection.passwordFix(TunnelManager.runTargetProfile().takeIf { it >= 0 }) }.getOrNull() else null
+    }
     SideEffect { homeLayoutProbe?.invoke(layout) }
     // true from the frame after the one that was drawn from the stored values
     var settled by remember { mutableStateOf(false) }
@@ -145,7 +165,10 @@ internal fun HomeTab(
         state = state,
         visuals = connectionVisuals(state, cooldown, configurationValid = start.blocker == null),
         stage = startStage(state, progress, tunconf),
-        notices = homeNotices(state, notifications, wifi, start.linkMissing, subscription, handOver, vkAccounts, start.accountSelected, vkRefused, questions),
+        notices = homeNotices(
+            state, notifications, wifi, start.linkMissing, subscription, handOver, vkAccounts, start.accountSelected, vkRefused, questions,
+            pausedFor, fix,
+        ),
         actions = HomeActions(
             tap = start.tap,
             openServer = { vps -> openServerQuestion(owners.deploy, nav, vps) },
@@ -182,6 +205,16 @@ internal fun HomeTab(
             // on the app's scope: the answer is stored even if the screen goes meanwhile (§4.2 rule 8)
             wifiLater = { name -> TunnelManager.scope.launch { store.dismissWifiNetwork(name) } },
             wifiRemember = { name, rule -> TunnelManager.scope.launch { store.rememberWifiNetwork(name, rule) } },
+            stop = { TunnelStart.stop(context) },
+            // the run's card on «Сервер», on that VPS: the result says what was read (the canvas, F-ServerConnected)
+            refreshFromServer = { fix ->
+                startRun(context, owners, fix.vps, RunRequest(Work.Connect, profile = fix.profile))
+                openServerQuestion(owners.deploy, nav, fix.vps)
+            },
+            addVps = {
+                owners.deploy.showForm(DeployOwner.NEW_VPS)
+                nav.select(Tab.Server)
+            },
         ),
         moves = settled && motion,
     )
@@ -216,7 +249,7 @@ private fun rememberWaitAfterStop(state: ConnectionState): Boolean {
     val was = before.value
     before.value = state
     val idle = state is ConnectionState.Idle
-    if (idle && was != null && (was.powerIsOn || was is ConnectionState.Stopping) && was !is ConnectionState.PausedOnWifi) bridge[0] = true
+    if (idle && was != null && (was.powerIsOn || was is ConnectionState.Stopping) && !was.paused) bridge[0] = true
     if (waiting || !idle) bridge[0] = false
     val bridging = bridge[0]
     LaunchedEffect(bridging) {
@@ -384,6 +417,7 @@ private fun rememberHomeStart(auth: TunnelAuthSnapshot, onInvalidConfiguration: 
         when (connectionVisuals(state, TunnelManager.cooldownActive.value, configurationValid = blocker == null).tap) {
             Tap.Nothing -> Unit
             Tap.Captcha -> openCaptcha(context)
+            Tap.Resume -> TunnelStart.resume(context)
             Tap.Stop -> {
                 startAfterVpnConsent = false
                 TunnelStart.stop(context)

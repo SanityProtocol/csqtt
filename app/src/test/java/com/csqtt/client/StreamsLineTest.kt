@@ -48,7 +48,7 @@ class StreamsLineTest {
         // a tunnel at rest lost its streams to the phone's sleep: no news (§1.9)
         assertFalse(StreamsLine.shown(ConnectionState.Connected(0), dormant = true, active = 0, running = 10, fullSince = null, nowMs = 0))
         for (state in listOf(
-            ConnectionState.Idle, ConnectionState.Failed("x"), ConnectionState.Stopping, ConnectionState.PausedOnWifi,
+            ConnectionState.Idle, ConnectionState.Failed("x"), ConnectionState.Stopping, ConnectionState.PausedOnWifi, ConnectionState.PausedForWork,
             // no stream can come before the captcha is solved, and the state says so
             ConnectionState.WaitingForNetwork, ConnectionState.CaptchaNeeded,
         )) {

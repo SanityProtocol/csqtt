@@ -42,7 +42,7 @@
 
     <!-- «Главная» (B1) -->
     <string name="home_hint_start">Нажмите, чтобы подключиться</string>
-    <string name="home_hint_paused">нажмите, чтобы отключить VPN</string>
+    <string name="home_hint_resume">нажмите, чтобы возобновить</string>
     <string name="home_hint_captcha">VK просит проверку. Без неё подключение не продолжится.</string>
     <string name="home_stage_vk">Получение доступа VK…</string>
     <string name="home_stage_server">Соединение с сервером…</string>
@@ -50,6 +50,10 @@
     <string name="home_vpn_on">Включить VPN</string>
     <string name="home_vpn_off">Отключить VPN</string>
     <string name="home_vpn_stopping">Ожидание отключения VPN</string>
+    <string name="home_vpn_resume">Возобновить VPN</string>
+    <!-- P3 B4b-2: «Главная» after the server refused the connection password (the canvas, F-HomeOneRefused, F-HomeOneRefusedNoSsh) -->
+    <string name="home_refresh_server">Обновить с сервера</string>
+    <string name="home_no_ssh">Доступа по SSH к нему у приложения нет</string>
     <string name="home_captcha_solve">Решить капчу</string>
     <string name="home_streams">Потоки: %1$d / %2$d</string>
     <string name="home_streams_label">Потоки:</string>
@@ -556,6 +560,11 @@
     <string name="server_empty_title">Серверов пока нет</string>
     <string name="server_empty_text">1. Добавьте VPS: адрес и доступ по SSH.\n2. Приложение проверит, что на нём есть, и предложит действия.\n3. Установите сервер или подключитесь к найденному — профиль появится сам.</string>
     <string name="server_add_vps">Добавить VPS</string>
+    <!-- P3 B4b-2: «Приостановить туннель» (the canvas, F-Deploying and the confirmations; the operator, 2026-12-02) -->
+    <string name="server_pause">Приостановить туннель</string>
+    <string name="server_pause_now">на время работы · сейчас «%1$s»</string>
+    <string name="server_pause_on">туннель на паузе · вернётся сам в конце работы</string>
+    <string name="info_pause">Туннель подключён к этому серверу и прервётся, пока сервер перезапускается. Приложение ходит на сервер мимо туннеля, так что работа идёт и с ним. Если что-то пойдёт не так — приостановите туннель: работа продолжится, а туннель вернётся сам, когда она закончится.</string>
     <string name="server_vps_description">VPS «%1$s»: выбрать другой</string>
     <string name="server_vps_actions">Действия с VPS</string>
     <string name="server_menu_recheck">Проверить заново</string>

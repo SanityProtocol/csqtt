@@ -10,7 +10,7 @@ class QuickActionCaptchaTest {
         assertEquals(QuickTap.OPEN_CAPTCHA, quickTapFor(ConnectionState.CaptchaNeeded, stopping = false))
         for (on in listOf(
             ConnectionState.Preparing, ConnectionState.Connecting, ConnectionState.Connected(3),
-            ConnectionState.Reconnecting, ConnectionState.WaitingForNetwork, ConnectionState.PausedOnWifi,
+            ConnectionState.Reconnecting, ConnectionState.WaitingForNetwork, ConnectionState.PausedOnWifi, ConnectionState.PausedForWork,
             ConnectionState.ServerNotResponding,
         )) {
             assertEquals("$on", QuickTap.STOP, quickTapFor(on, stopping = false))

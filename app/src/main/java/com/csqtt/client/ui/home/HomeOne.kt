@@ -26,9 +26,16 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.material3.Icon
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.graphicsLayer
@@ -49,6 +56,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.csqtt.client.ConnectionState
 import com.csqtt.client.HomeNotice
 import com.csqtt.client.HomePick
+import com.csqtt.client.PasswordFix
 import com.csqtt.client.R
 import com.csqtt.client.StartStage
 import com.csqtt.client.StatusTone
@@ -138,7 +146,7 @@ internal fun HomeOne(view: HomeView) {
                 .fillMaxWidth(),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Logo(on, canTap, description, view.moves, view.actions.tap)
+            Logo(on, state.paused, canTap, description, view.moves, view.actions.tap)
             StatusWord(stateLabel(view), view.visuals.status, view.moves)
             // every kind is drawn here: the list does the same in its own way, and neither can leave one out
             Notes(view.moves) {
@@ -151,6 +159,7 @@ internal fun HomeOne(view: HomeView) {
                         ) {
                             when (notice) {
                                 is HomeNotice.PausedOn -> NoteLine(stringResource(R.string.home_wifi_network, notice.network), colors.muted)
+                                is HomeNotice.PausedFor -> NoteLine(notice.work.home, colors.muted)
                                 HomeNotice.WifiNameUnknown -> {
                                     NoteLine(WifiCopy.NAME_UNKNOWN, colors.warn)
                                     // a run started in the background needs nothing from the user: the app's return re-reads the name
@@ -167,6 +176,18 @@ internal fun HomeOne(view: HomeView) {
                                 }
                                 is HomeNotice.Stopped -> {
                                     NoteLine(notice.cause, colors.danger)
+                                    // the server refused the password (P3 B4b-2; the canvas, F-HomeOneRefused, F-HomeOneRefusedNoSsh)
+                                    when (val fix = notice.fix) {
+                                        is PasswordFix.FromServer -> TextBtn(stringResource(R.string.home_refresh_server), { view.actions.refreshFromServer(fix) })
+                                        PasswordFix.NoSsh -> {
+                                            NoteLine(stringResource(R.string.home_no_ssh), colors.muted)
+                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                TextBtn(stringResource(R.string.home_open_tunnel), view.actions.openTunnel)
+                                                TextBtn(stringResource(R.string.server_add_vps), view.actions.addVps)
+                                            }
+                                        }
+                                        null -> Unit
+                                    }
                                     if (notice.vkSignIn) TextBtn(stringResource(R.string.home_stopped_vk), view.actions.vkSignIn)
                                     if (notice.vkChoose) TextBtn(stringResource(R.string.home_stopped_choose), view.actions.vkChoose)
                                     // the cause asks for a setting, so it carries the way there
@@ -193,7 +214,15 @@ internal fun HomeOne(view: HomeView) {
                 }
             }
 
-            Clock(on, view.moves)
+            // a pause says what it is for in the time's place, as the list does (the operator's own picture, 2026-12-03)
+            HomeLine(Unit.takeIf { !state.paused }, moves = view.moves) { Clock(on, view.moves) }
+            // a paused tunnel's two actions: the C resumes it, this button under its lines stops it (the operator, 2026-12-03)
+            HomeLine(Unit.takeIf { state.paused }, moves = view.moves) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    view.visuals.hint?.let { NoteLine(stringResource(it), colors.muted, Modifier.padding(top = LineGap)) }
+                    Btn(stringResource(R.string.home_vpn_off), view.actions.stop, icon = Icons.power, small = true, modifier = Modifier.padding(top = 14.dp))
+                }
+            }
             // Under the time, one place for what a start is doing and for the speeds that follow it, then the streams
             // while their count is news: the state and the time above them never move.
             val traffic = rememberShowsTraffic(state)
@@ -235,8 +264,8 @@ internal fun HomeOne(view: HomeView) {
                                 TextBtn(stringResource(R.string.sub_cert_review), { view.actions.reviewCertificate(url) }, Modifier.padding(top = LineGap))
                             }
                         }
-                        is HomeNotice.PausedOn, HomeNotice.WifiNameUnknown, is HomeNotice.WifiOffer, is HomeNotice.Stopped,
-                        HomeNotice.Captcha, HomeNotice.NeedLink, is HomeNotice.ServerQuestion -> Unit
+                        is HomeNotice.PausedOn, is HomeNotice.PausedFor, HomeNotice.WifiNameUnknown, is HomeNotice.WifiOffer,
+                        is HomeNotice.Stopped, HomeNotice.Captcha, HomeNotice.NeedLink, is HomeNotice.ServerQuestion -> Unit
                     }
                 }
             }
@@ -250,10 +279,11 @@ internal fun HomeOne(view: HomeView) {
 /**
  * The logo button. Its colour, its size and its strength turn with the state here, in a piece of their own: a frame of
  * that composes this picture again and nothing of the card around it (the operator, 2026-11-27: smooth and fast on the
- * worst phones). The size and the strength are read where they are drawn.
+ * worst phones). The size and the strength are read where they are drawn. [paused]: the C in the pause's colour, which
+ * the blue one turns into (P3 B4b-2).
  */
 @Composable
-private fun Logo(on: Boolean, canTap: Boolean, description: String, moves: Boolean, onClick: () -> Unit) {
+private fun Logo(on: Boolean, paused: Boolean, canTap: Boolean, description: String, moves: Boolean, onClick: () -> Unit) {
     val lit = turningFloat(if (on) 1f else 0f, moves, "logo-lit")
     val strength = turningFloat(
         when {
@@ -263,11 +293,10 @@ private fun Logo(on: Boolean, canTap: Boolean, description: String, moves: Boole
         },
         moves, "logo-alpha",
     )
+    val pause = turningFloat(if (paused) 1f else 0f, moves, "logo-pause")
     val colour = lit.value
-    Image(
-        painter = painterResource(R.drawable.ic_c_logo),
-        contentDescription = null,
-        modifier = Modifier
+    Box(
+        Modifier
             .size(172.dp)
             .clip(CircleShape)
             .clickable(enabled = canTap, role = Role.Button, onClick = onClick)
@@ -278,8 +307,55 @@ private fun Logo(on: Boolean, canTap: Boolean, description: String, moves: Boole
                 scaleY = size
                 alpha = strength.value
             },
-        colorFilter = if (colour == 1f) null else ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(colour) }),
-    )
+    ) {
+        Image(
+            painter = painterResource(R.drawable.ic_c_logo),
+            contentDescription = null,
+            modifier = Modifier.fillMaxSize().graphicsLayer { alpha = 1f - pause.value },
+            colorFilter = if (colour == 1f) null else ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(colour) }),
+        )
+        // only while paused, or fading in or out: no offscreen layer of it under a C that is not paused
+        if (paused || pause.value > 0f) PausedC(Modifier.fillMaxSize().graphicsLayer { alpha = pause.value })
+    }
+}
+
+/**
+ * A paused tunnel's C (the operator's own picture, 2026-12-03): no ring, the C itself in a gradient that ends in the
+ * pause's colour, as the blue C's ends in the accent, with the same soft glow under it — ic_c_logo's geometry on its 108
+ * grid, drawn at the logo's size.
+ */
+@Composable
+private fun PausedC(modifier: Modifier) {
+    val colors = Csq.colors
+    val end = colors.warn
+    val start = if (colors.isDark) Color(0xFFFFD4A8) else Color(0xFFE8913F)
+    Box(
+        modifier.drawBehind {
+            val radius = size.minDimension * 40f / 108f
+            drawCircle(
+                Brush.radialGradient(
+                    0f to end.copy(alpha = 0.145f), 0.6f to end.copy(alpha = 0.04f), 1f to end.copy(alpha = 0f),
+                    center = center, radius = radius,
+                ),
+                radius = radius,
+            )
+        },
+    ) {
+        Icon(
+            Icons.c, contentDescription = null, tint = Color.White,
+            modifier = Modifier.fillMaxSize().graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen).drawWithCache {
+                val brush = Brush.linearGradient(
+                    listOf(start, end),
+                    start = Offset(size.width * 28f / 108f, size.height * 36f / 108f),
+                    end = Offset(size.width * 78f / 108f, size.height * 72f / 108f),
+                )
+                onDrawWithContent {
+                    drawContent()
+                    drawRect(brush, blendMode = BlendMode.SrcIn)
+                }
+            },
+        )
+    }
 }
 
 /** The status in its state's colour, which turns into the next one's in this piece alone. */

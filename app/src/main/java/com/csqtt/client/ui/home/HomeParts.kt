@@ -181,6 +181,7 @@ internal fun tapDescription(view: HomeView): String = when (view.visuals.tap) {
     Tap.Start -> stringResource(R.string.home_vpn_on)
     Tap.Stop -> stringResource(R.string.home_vpn_off)
     Tap.Captcha -> stringResource(R.string.home_captcha_solve)
+    Tap.Resume -> stringResource(R.string.home_vpn_resume)
     Tap.Nothing -> if (view.state is ConnectionState.Stopping) stringResource(R.string.home_vpn_stopping) else stateLabel(view)
 }
 

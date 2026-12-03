@@ -359,6 +359,13 @@ class DeployRunsTest {
         assertNull(Confirmations.of(oursNow, view, Action.UPDATE, 0, host))
         val restart = Confirmations.of(oursNow, view, Action.RESTART, 0, host)!!
         assertEquals("Перезапустить $ours" to false, restart.title to restart.danger)
+        // P3 B4b-2: every question names the profiles on that installation, so «Приостановить туннель» is offered over
+        // them, and off until the user turns it on; «Исправить» names none
+        for (asked in listOf(remove, purge, restart)) {
+            assertEquals(listOf(profile), asked.onServer)
+            assertEquals(listOf(6) to false, asked.request.tunnelProfiles to asked.request.pauseTunnel)
+        }
+        assertEquals(emptyList<Int>(), RunRequest(Work.Create).tunnelProfiles)
     }
 
     @Test

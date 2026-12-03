@@ -140,8 +140,12 @@ class TunnelService : Service() {
     private var autoPauseOnWifiEnabled = false
     @Volatile
     private var autoPauseRequested = false
+    /** The run is paused — for the Wi-Fi, or for a server's work (P3 B4b-2): the service's one paused flag. */
     @Volatile
     private var autoPausedForWifi = false
+    // P3 B4b-2: the Wi-Fi networks «Возобновить» was tapped on: no Wi-Fi pause there until the phone leaves them (under
+    // wifiNetworkLock); the next visit to the network pauses again
+    private val wifiResumedOn = mutableSetOf<Network>()
 
     override fun onCreate() {
         super.onCreate()
@@ -159,6 +163,8 @@ class TunnelService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent == null) {
+            // the system's restart is a new run: a server's work it was paused for is not its own (P3 B4b-2)
+            TunnelManager.workPause.value = null
             return if (restoreTunnel()) START_STICKY else START_NOT_STICKY
         }
 
@@ -170,6 +176,8 @@ class TunnelService : Service() {
                 startJob?.cancel()
                 val requestGeneration = ++startGeneration
                 autoPauseRequested = true
+                // a start never begins paused for a server's work: only a run's switch over a tunnel that runs asks that
+                TunnelManager.workPause.value = null
                 TunnelManager.beginStartRequest(applicationContext)
                 val notification = createNotification("Запуск...")
                 if (!tryStartPersistentForeground(notification, "запуск VPN")) {
@@ -342,8 +350,48 @@ class TunnelService : Service() {
                 }
                 refreshWifiInFront()
             }
+            // P3 B4b-2: what a run of «Сервер» asks (TunnelManager.workPause) changed — the pause follows it
+            ACTION_PAUSE_CHANGED, ACTION_RESUME -> {
+                if (!foregroundStarted || isStopping) {
+                    if (!foregroundStarted) stopSelf(startId)
+                    return START_NOT_STICKY
+                }
+                if (intent.action == ACTION_RESUME) resumeHere()
+                requestWifiAutoPauseReconciliation()
+            }
         }
         return START_STICKY
+    }
+
+    /**
+     * «Возобновить» (the C of «Главная», the notification; the operator, 2026-12-03): a server's work no longer holds the
+     * tunnel (its run's switch goes off), and a Wi-Fi pause lets the tunnel run on this network until the phone leaves it.
+     */
+    private fun resumeHere() {
+        TunnelManager.workPause.value = null
+        // only where the Wi-Fi holds the pause: a network the rule does not pause on is not marked for later
+        if (!autoPausedForWifi || !shouldPauseOnWifi()) return
+        val active = activeWifiNetwork()
+        synchronized(wifiNetworkLock) {
+            wifiResumedOn += physicalWifiNetworks
+            active?.let { wifiResumedOn += it }
+        }
+        TunnelManager.updateLog("pause_resumed", "[NET] Пауза снята: «Возобновить»", 2, false, LogLevel.NET)
+    }
+
+    /** The default network, when it is a Wi-Fi of the phone's own (not the VPN): the one a pause is on. */
+    private fun activeWifiNetwork(): Network? {
+        val active = runCatching { connectivityManager.activeNetwork }.getOrNull() ?: return null
+        val capabilities = runCatching { connectivityManager.getNetworkCapabilities(active) }.getOrNull() ?: return null
+        return active.takeIf { hasPhysicalWifiCapability(capabilities) }
+    }
+
+    /** «Возобновить» was tapped on the Wi-Fi the phone is on, and the phone has not left it since. */
+    private fun resumedHere(): Boolean {
+        val active = activeWifiNetwork()
+        return synchronized(wifiNetworkLock) {
+            wifiResumedOn.isNotEmpty() && (physicalWifiNetworks.any { it in wifiResumedOn } || (active != null && active in wifiResumedOn))
+        }
     }
 
     /**
@@ -857,7 +905,7 @@ class TunnelService : Service() {
     private fun startTunnel(params: TunnelParams, switchTo: TunnelManager.RunIdentity? = null, read: RunRead? = null) {
         if (isStopping || !serviceJob.isActive) return
         autoPauseRequested = true
-        if (autoPauseOnWifiEnabled && shouldPauseOnWifi()) {
+        if (pauseWanted()) {
             serviceScope.launch { reconcileWifiAutoPause() }
             return
         }
@@ -1264,6 +1312,9 @@ class TunnelService : Service() {
             autoPauseMutex.withLock {
                 autoPausedForWifi = false
                 TunnelManager.leaveWifiAutoPause()
+                // P3 B4b-2: a stop ends a server's pause too (its run's switch goes off), and every «Возобновить»
+                TunnelManager.workPause.value = null
+                synchronized(wifiNetworkLock) { wifiResumedOn.clear() }
                 // B5f2: no run, nothing decided about the Wi-Fi, nothing offered
                 TunnelManager.wifiStatus.value = null
                 syncOfferNotice(null)
@@ -1355,7 +1406,7 @@ class TunnelService : Service() {
         if (Build.VERSION.SDK_INT < 29 || !foregroundStarted || isStopping || !autoPauseRequested) return
         // decided here, on Main with every foreground start: a start meanwhile may have done it already
         if (locationTypeActive == wantLocationType()) return
-        val notification = if (autoPausedForWifi) createNotification(WIFI_PAUSE_NOTICE) else statusNotification()
+        val notification = if (autoPausedForWifi) pausedNotification() else statusNotification()
         runCatching { startPersistentForeground(notification) }
             .onFailure { Log.w("TunnelService", "Unable to change the foreground types", it) }
     }
@@ -1402,12 +1453,16 @@ class TunnelService : Service() {
             val name = if (onWifi && wifiRules.needsNames) currentWifiName() else null
             val decision = wifiDecision(wifiRules, onWifi, name)
             // B5f2: the rule's decision — any Wi-Fi in «В любой»; a list rule by the network's check, and never on a
-            // network whose name Android does not give (M-54)
-            when (wifiPauseAction(wifiRules, onWifi, name, desiredRunning = autoPauseRequested, paused = autoPausedForWifi)) {
+            // network whose name Android does not give (M-54) — unless «Возобновить» was tapped on this network (B4b-2).
+            // P3 B4b-2: a server's work holds the pause too, so neither cause's end resumes what the other still holds
+            val wifi = wifiPauseAction(wifiRules, onWifi, name, desiredRunning = true, paused = false) == WifiAutoPauseAction.PAUSE && !resumedHere()
+            val work = TunnelManager.workPause.value
+            when (pauseAction(wifi, work != null, desiredRunning = autoPauseRequested, paused = autoPausedForWifi)) {
                 WifiAutoPauseAction.PAUSE -> enterWifiAutoPause()
                 // on Main, beside a stop: the restore it starts must not undo a stop made meanwhile (B5f1's backlog B2)
                 WifiAutoPauseAction.RESUME -> withContext(Dispatchers.Main) { resumeFromWifiAutoPause() }
-                WifiAutoPauseAction.NONE -> Unit
+                // paused, and paused still: for what may have changed (the work ended, the Wi-Fi holds; or the other way)
+                WifiAutoPauseAction.NONE -> if (autoPausedForWifi) showPauseCause(work)
             }
             publishWifiStatus(decision, onWifi, name)
             autoPausedForWifi
@@ -1422,12 +1477,7 @@ class TunnelService : Service() {
             return
         }
         val offer = wifiOffer(wifiRules, onWifi, name)
-        TunnelManager.wifiStatus.value = WifiStatus(
-            rule = if (wifiRules.enabled) wifiRules.rule else WifiRule.ALL,
-            name = name,
-            nameUnknown = decision == WifiDecision.NAME_UNKNOWN,
-            offer = offer,
-        )
+        TunnelManager.wifiStatus.value = wifiStatusOf(wifiRules, decision, name, offer, seen = hasPhysicalWifiNetwork())
         syncOfferNotice(offer)
     }
 
@@ -1445,17 +1495,29 @@ class TunnelService : Service() {
         if (WifiOfferNotice.post(applicationContext, offer, wifiRules.rule)) postedOffer = offer
     }
 
-    /** B5f2: the rule says pause here (startTunnel's and enterWifiAutoPause's guard). */
+    /** B5f2: the rule says pause here, and «Возобновить» was not tapped on this network (P3 B4b-2). */
     private fun shouldPauseOnWifi(): Boolean {
         val onWifi = wifiConnectedForAutoPause()
         val name = if (onWifi && wifiRules.needsNames) currentWifiName() else null
-        return wifiPauseAction(wifiRules, onWifi, name, desiredRunning = true, paused = false) == WifiAutoPauseAction.PAUSE
+        return wifiPauseAction(wifiRules, onWifi, name, desiredRunning = true, paused = false) == WifiAutoPauseAction.PAUSE && !resumedHere()
+    }
+
+    /** A pause is wanted now: the Wi-Fi's ([shouldPauseOnWifi]), or a server's work (P3 B4b-2) — startTunnel's and enterWifiAutoPause's guard. */
+    private fun pauseWanted(): Boolean = TunnelManager.workPause.value != null || shouldPauseOnWifi()
+
+    /** The pause stays, and says what it is for now: a server's [work], or with null the Wi-Fi. Under autoPauseMutex. */
+    private fun showPauseCause(work: WorkPause?) {
+        if (TunnelManager.pausedForWork.value == work) return
+        TunnelManager.pausedForWork.value = work
+        updateNotification(pausedNotification())
     }
 
     private fun currentWifiName(): String? = synchronized(wifiNetworkLock) { wifiNames.current(physicalWifiNetworks) }
 
     private suspend fun enterWifiAutoPause() {
-        if (!autoPauseRequested || !autoPauseOnWifiEnabled || !shouldPauseOnWifi()) return
+        if (!autoPauseRequested || !pauseWanted()) return
+        // what the pause is for: a server's work where one asks, else the Wi-Fi
+        val work = TunnelManager.workPause.value
         autoPausedForWifi = true
         updateJob?.cancel()
         updateJob = null
@@ -1474,11 +1536,11 @@ class TunnelService : Service() {
         val completed = completeWifiAutoPause(
             isRequested = { autoPauseRequested && !isStopping },
             saveRunningIntent = { SettingsStore(applicationContext).saveTunnelWasRunning(true) },
-            pauseDataPlane = { TunnelManager.pauseForWifi() },
+            pauseDataPlane = { TunnelManager.pauseTunnel(work) },
         )
         if (!completed) return
         reconcileLocks()
-        updateNotification(WIFI_PAUSE_NOTICE)
+        updateNotification(pausedNotification())
         startWifiAutoPauseWatch()
     }
 
@@ -1489,7 +1551,7 @@ class TunnelService : Service() {
         TunnelManager.leaveWifiAutoPause()
         TunnelManager.updateLog(
             "wifi_auto_resume",
-            "[NET] Автопауза Wi-Fi завершена · восстановление подключения",
+            "[NET] Пауза завершена · восстановление подключения",
             2,
             false,
             LogLevel.NET,
@@ -1532,6 +1594,7 @@ class TunnelService : Service() {
             } else {
                 physicalWifiNetworks.remove(network)
                 wifiNames.lost(network)
+                wifiResumedOn.remove(network)
             }
         }
     }
@@ -1550,6 +1613,8 @@ class TunnelService : Service() {
         synchronized(wifiNetworkLock) {
             physicalWifiNetworks.remove(network)
             wifiNames.lost(network)
+            // the phone left the network «Возобновить» was tapped on: the next visit pauses again (P3 B4b-2)
+            wifiResumedOn.remove(network)
         }
     }
 
@@ -1701,6 +1766,11 @@ class TunnelService : Service() {
     private fun postTunnelStatus() {
         // with the screen off nothing is built at all (review F5)
         if (!foregroundStarted || isStopping || !screenInteractive()) return
+        // a pause has its own notice, with «Возобновить» (a restore of the notification while paused comes here)
+        if (autoPausedForWifi) {
+            updateNotification(pausedNotification())
+            return
+        }
         val state = TunnelManager.connectionState.value
         val title = tunnelNotificationTitle(state)
         val text = statusText(state)
@@ -1754,12 +1824,24 @@ class TunnelService : Service() {
         getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
     }
 
+    /**
+     * A pause's notice (P3 B4b-2): a server's work says which and where («Пауза · работа на сервере»); the Wi-Fi's never
+     * names the network (the lock screen shows it: B5f2, F6). Both have «Возобновить» beside «Отключить».
+     */
+    private fun pausedNotification(): Notification {
+        val work = TunnelManager.pausedForWork.value
+        return if (work == null) createNotification(WIFI_PAUSE_NOTICE, paused = true)
+        else createNotification(work.notice, title = WorkPause.NOTICE_TITLE, paused = true)
+    }
+
+    /** [paused]: «Возобновить» comes before «Отключить» (the operator, 2026-12-03). */
     private fun createNotification(
         text: String,
         actionName: String = "STOP",
         actionTitle: String = "Отключить",
         title: String = "CSQTT",
         captcha: Boolean = false,
+        paused: Boolean = false,
     ): Notification {
         val openIntent = PendingIntent.getActivity(
             this, 0,
@@ -1794,6 +1876,13 @@ class TunnelService : Service() {
                         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
                     )
                     addAction(0, "Решить капчу", solve)
+                }
+                if (paused) {
+                    val resume = PendingIntent.getService(
+                        this@TunnelService, 6, Intent(this@TunnelService, TunnelService::class.java).setAction(ACTION_RESUME),
+                        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                    )
+                    addAction(0, "Возобновить", resume)
                 }
             }
             .addAction(R.drawable.ic_stop, actionTitle, stopIntent)
@@ -1836,9 +1925,10 @@ class TunnelService : Service() {
     }
 
     /** A one-off notice at a transition (start, pause, deploy); the status posts that follow are not held back by it. */
-    private fun updateNotification(text: String) {
+    private fun updateNotification(text: String) = updateNotification(createNotification(text))
+
+    private fun updateNotification(notification: Notification) {
         notificationThrottle.invalidate()
-        val notification = createNotification(text)
         if (foregroundStarted) {
             getSystemService(NotificationManager::class.java).notify(TUNNEL_NOTIFICATION_ID, notification)
         } else {
@@ -1871,6 +1961,8 @@ class TunnelService : Service() {
         screenReceiver?.let { receiver -> runCatching { unregisterReceiver(receiver) } }
         screenReceiver = null
         stopWifiAutoPauseWatch()
+        // P3 B4b-2: what a run asked of this run ends with it (a kill reaches only here)
+        TunnelManager.workPause.value = null
         updateJob?.cancel()
         networkSwapJob?.cancel()
         networkSwapJob = null
@@ -1908,6 +2000,7 @@ class TunnelService : Service() {
         synchronized(wifiNetworkLock) {
             physicalWifiNetworks.clear()
             wifiNames.clear()
+            wifiResumedOn.clear()
         }
         TunnelManager.activeScope = TunnelManager.scope
         super.onDestroy()
@@ -1917,6 +2010,18 @@ class TunnelService : Service() {
 
     companion object {
         private const val ACTION_WIFI_IN_FRONT = "com.csqtt.client.WIFI_IN_FRONT"
+
+        /** P3 B4b-2: what a run of «Сервер» asks of the pause (TunnelManager.workPause) changed. */
+        internal const val ACTION_PAUSE_CHANGED = "com.csqtt.client.PAUSE_CHANGED"
+
+        /** «Возобновить» of a pause: the C of «Главная», the notification's button. */
+        internal const val ACTION_RESUME = "com.csqtt.client.RESUME"
+
+        /** Tells the running service to look at its pause again; with no service nothing is sent — none is started for it. */
+        internal fun poke(context: Context, action: String) {
+            if (instance == null) return
+            runCatching { context.startService(Intent(context, TunnelService::class.java).setAction(action)) }
+        }
 
         @Volatile
         private var instance: TunnelService? = null

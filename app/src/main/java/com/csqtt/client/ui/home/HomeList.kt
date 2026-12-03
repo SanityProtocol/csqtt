@@ -74,6 +74,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.csqtt.client.ConnectionState
 import com.csqtt.client.Disc
 import com.csqtt.client.HomeNotice
+import com.csqtt.client.PasswordFix
 import com.csqtt.client.ui.server.ServerQuestionCard
 import com.csqtt.client.HomeRooms
 import com.csqtt.client.ProfileEntry
@@ -182,8 +183,10 @@ internal fun HomeList(view: HomeView) {
             Box(Modifier.layoutId(Part.Always)) { Notices(first, view, above = true) }
             Box(Modifier.layoutId(Part.Always)) { StateTop(view, aboveDisc) }
             Box(Modifier.layoutId(Part.Comes)) { StateLines(view) }
-            // the captcha's button and the paused Wi-Fi are drawn in the state's own block
-            Box(Modifier.layoutId(Part.Comes)) { Notices(rest.filterNot { it is HomeNotice.Captcha || it is HomeNotice.PausedOn }, view) }
+            // the captcha's button and what a pause is for are drawn in the state's own block
+            Box(Modifier.layoutId(Part.Comes)) {
+                Notices(rest.filterNot { it is HomeNotice.Captcha || it is HomeNotice.PausedOn || it is HomeNotice.PausedFor }, view)
+            }
             Box(
                 Modifier
                     .layoutId(Part.Profiles)
@@ -309,21 +312,25 @@ private fun StateLines(view: HomeView) {
     val colors = Csq.colors
     val state = view.state
     val streams = rememberStreams(state)
-    val pausedOn = view.notices.firstNotNullOfOrNull { it as? HomeNotice.PausedOn }
+    // what a pause is for: the Wi-Fi it is on, or the server's work (P3 B4b-2)
+    val pausedFor = view.notices.firstOrNull { it is HomeNotice.PausedOn || it is HomeNotice.PausedFor }
     val captcha = state is ConnectionState.CaptchaNeeded
     val line = with(LocalDensity.current) { HomeText.Line.lineHeight.toDp() }
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-        // The time, right under the state wherever there is one, so it never changes rows; the Wi-Fi a pause is on takes
-        // its place, and a captcha's question has neither.
-        HomeLine(if (captcha) null else pausedOn ?: Unit, kind = { it::class }, moves = view.moves) { now ->
-            if (now is HomeNotice.PausedOn) {
+        // The time, right under the state wherever there is one, so it never changes rows; what a pause is for (the Wi-Fi
+        // it is on, a server's work) takes its place, and a captcha's question has neither.
+        HomeLine(if (captcha) null else pausedFor ?: Unit, kind = { it::class }, moves = view.moves) { now ->
+            when (now) {
                 // a line of Home, the size it is in «Одно подключение»
-                Text(
+                is HomeNotice.PausedOn -> Text(
                     stringResource(R.string.home_wifi_network, now.network), style = HomeText.Line, color = colors.muted,
                     modifier = Modifier.padding(top = LineGap),
                 )
-            } else {
-                Uptime(HomeText.Timer, colors.muted, Modifier.padding(top = LineGap))
+                is HomeNotice.PausedFor -> Text(
+                    now.work.home, style = HomeText.Line, color = colors.muted, textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(top = LineGap),
+                )
+                else -> Uptime(HomeText.Timer, colors.muted, Modifier.padding(top = LineGap))
             }
         }
         // The line of the moment, one place for the three: the speeds while connected, else what a start is doing, else
@@ -362,6 +369,10 @@ private fun StateLines(view: HomeView) {
                 stringResource(R.string.home_captcha_solve), view.actions.openCaptcha, kind = BtnKind.Primary, icon = Icons.shield,
                 modifier = Modifier.padding(top = 16.dp).widthIn(min = 190.dp),
             )
+        }
+        // a paused tunnel's second action, under its lines (the operator, 2026-12-03): the C resumes it, this stops it
+        HomeLine(Unit.takeIf { state.paused }, moves = view.moves) {
+            Btn(stringResource(R.string.home_vpn_off), view.actions.stop, icon = Icons.power, small = true, modifier = Modifier.padding(top = 14.dp))
         }
     }
 }
@@ -428,7 +439,7 @@ private fun CDisc(disc: Disc, description: String, enabled: Boolean, moves: Bool
         when (disc) {
             Disc.On -> colors.accent
             Disc.Busy -> colors.accentSoft
-            Disc.Warn -> colors.warnSoft
+            Disc.Warn, Disc.Paused -> colors.warnSoft
             Disc.Off, Disc.Dim -> colors.raised
         },
         moves, "disc-ground",
@@ -437,7 +448,7 @@ private fun CDisc(disc: Disc, description: String, enabled: Boolean, moves: Bool
     val ring = turningColor(
         when (disc) {
             Disc.On, Disc.Busy -> colors.accent
-            Disc.Warn -> colors.warn
+            Disc.Warn, Disc.Paused -> colors.warn
             Disc.Off, Disc.Dim -> colors.line
         },
         moves, "disc-ring",
@@ -466,7 +477,8 @@ private fun CDisc(disc: Disc, description: String, enabled: Boolean, moves: Bool
     ) {
         val letter = when (disc) {
             Disc.On -> Letter.White
-            Disc.Dim -> Letter.Faint
+            // a paused tunnel's C is grey in its orange disc (the operator's own picture, 2026-12-03)
+            Disc.Dim, Disc.Paused -> Letter.Faint
             Disc.Off, Disc.Busy, Disc.Warn -> Letter.Logo
         }
         // where Home does not move the letter is the state's own in the frame it comes in, as the ground and the ring are
@@ -518,10 +530,20 @@ private fun ListNotice(notice: HomeNotice, view: HomeView) {
                 val at = noticeTime(refused.refusedAt)
                 if (refused.userId.isEmpty()) stringResource(R.string.home_stopped_refused, at)
                 else stringResource(R.string.home_stopped_refused_id, refused.userId, at)
-            } ?: stringResource(R.string.home_stopped_itself),
+            } ?: (stringResource(R.string.home_stopped_itself) + if (notice.fix == PasswordFix.NoSsh) " ${stringResource(R.string.home_no_ssh)}." else ""),
             edge = colors.danger,
         ) {
             Btn(stringResource(R.string.home_stopped_logs), actions.openLogs, small = true)
+            // the server refused the password (P3 B4b-2): read it from the server, or mend the profile by hand
+            when (val fix = notice.fix) {
+                is PasswordFix.FromServer ->
+                    Btn(stringResource(R.string.home_refresh_server), { actions.refreshFromServer(fix) }, kind = BtnKind.Primary, small = true)
+                PasswordFix.NoSsh -> {
+                    Btn(stringResource(R.string.home_open_tunnel), actions.openTunnel, small = true)
+                    Btn(stringResource(R.string.server_add_vps), actions.addVps, kind = BtnKind.Primary, small = true)
+                }
+                null -> Unit
+            }
             if (notice.vkSignIn) Btn(stringResource(R.string.home_stopped_vk), actions.vkSignIn, kind = BtnKind.Primary, small = true)
             if (notice.vkChoose) Btn(stringResource(R.string.home_stopped_choose), actions.vkChoose, kind = BtnKind.Primary, small = true)
             if (notice.appSettings) Btn(stringResource(R.string.home_app_settings), actions.appSettings, kind = BtnKind.Primary, small = true)
@@ -565,8 +587,8 @@ private fun ListNotice(notice: HomeNotice, view: HomeView) {
             }
         }
         is HomeNotice.ServerQuestion -> ServerQuestionCard(notice.title, notice.text, notice.action, { actions.openServer(notice.vps) })
-        // drawn in the state's own block: the button under the status, the network in the timer's place
-        HomeNotice.Captcha, is HomeNotice.PausedOn -> Unit
+        // drawn in the state's own block: the button under the status, the network or the work in the timer's place
+        HomeNotice.Captcha, is HomeNotice.PausedOn, is HomeNotice.PausedFor -> Unit
     }
 }
 

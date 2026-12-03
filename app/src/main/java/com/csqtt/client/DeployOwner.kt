@@ -47,6 +47,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.bouncycastle.jce.provider.BouncyCastleProvider
@@ -319,6 +320,10 @@ internal class DeployOwner(
     core: (arch: String) -> Core? = { null },
     /** A run began: the app keeps itself alive for it (DeployService). */
     private val keepAlive: () -> Unit = {},
+    /** The tunnel, as «Приостановить туннель» holds it (P3 B4b-2): the app's is TunnelHold.App. */
+    private val tunnel: TunnelHold = TunnelHold.None,
+    /** The phone's own servers' profiles (SettingsStore.serverProfiles): which server «Обновить с сервера» of «Главная» reads. */
+    private val profiles: suspend () -> List<ServerProfile> = { emptyList() },
 ) {
     /** What runs a check. A device test puts its own here: there is no VPS to sign in to. */
     @Volatile
@@ -762,7 +767,10 @@ internal class DeployOwner(
         set(run.index, VpsState.Running(run.view))
     }
 
-    /** The app has done with the run: its VPS shows [state] from here. False when the run was left already. */
+    /**
+     * The app has done with the run: its VPS shows [state] from here, and a tunnel it paused comes back, whatever the run
+     * ended in (the operator, 2026-12-02). False when the run was left already.
+     */
     private fun leave(run: Live, state: VpsState): Boolean = synchronized(lock) {
         if (live !== run) return@synchronized false
         live = null
@@ -770,7 +778,26 @@ internal class DeployOwner(
         working.value = runs.isNotEmpty()
         set(run.index, state)
         formGoes(run.index)
+        // one run in the app at a time: a work's pause is this run's
+        if (tunnel.asked.value != null) tunnel.release()
         true
+    }
+
+    /**
+     * «Приостановить туннель» of the run on VPS [index] (P3 B4b-2; the operator, 2026-12-02: the user's switch, on the
+     * run's card and in its confirmation): [on] pauses the tunnel for the run's work, where it runs on a profile on the
+     * installation the run works on; off ends that pause (a pause the Wi-Fi wants stays). Nothing for a VPS no run goes on.
+     */
+    fun pauseTunnel(index: Int, on: Boolean) {
+        val (request, title) = synchronized(lock) {
+            val run = live?.takeIf { it.index == index } ?: return
+            run.view.request to records[index]?.title.orEmpty()
+        }
+        if (!on) {
+            tunnel.release()
+            return
+        }
+        if (tunnel.runsOn()?.let { it in request.tunnelProfiles } == true) tunnel.pause(WorkPause.of(request.work, title))
     }
 
     /** A form that waits on VPS [index]'s run closes: the run is on its way, or ended in what the tab now says. */
@@ -810,6 +837,8 @@ internal class DeployOwner(
             begin(index, RunProgress(request, name, now()).step(RunTexts.SIGN_IN), before, credentials)
         }
         keepAlive()
+        // the confirmation's «Приостановить туннель» (variant C): the run's card shows the same switch from here
+        if (request.pauseTunnel) pauseTunnel(index, true)
         scope.launch { drive(run) }
         return true
     }
@@ -817,7 +846,7 @@ internal class DeployOwner(
     /** deploy-cli's drive path, from the sign-in to the run's start; [chain] takes it from there. */
     private suspend fun drive(run: Live) {
         val index = run.index
-        val request = run.view.request
+        var request = run.view.request
         val access = runCatching { access(index) }.getOrNull()
         if (access == null || (if (access.byKey) access.privateKey.isBlank() else access.password.isEmpty())) {
             notStarted(run, "Доступ к этому VPS по SSH не заполнен")
@@ -835,6 +864,16 @@ internal class DeployOwner(
             if (fresh == null) {
                 notStarted(run, "Сервер ответил на проверку не полностью")
                 return
+            }
+            // «Обновить с сервера» of «Главная» names a profile, not a server: the one it is on, on the box as it is now
+            if (request.work == Work.Connect && request.target.isEmpty()) {
+                val target = serverOf(fresh, index, host, request.profile)
+                if (target == null) {
+                    notStarted(run, CONNECT_NO_SERVER, ServerBox.checked(report, carried(), at)?.takeIf { it.opensList }, at)
+                    return
+                }
+                request = request.copy(target = target)
+                update(run) { it.copy(request = request, name = target) }
             }
             val cut = if (request.work != Work.Resume) null else CutRun(box.runs().firstOrNull { it.id == request.resumeOf }, box.keptPlan(request.resumeOf))
             val planned = try {
@@ -886,6 +925,20 @@ internal class DeployOwner(
         } finally {
             run.box?.let { runCatching { it.close() } }
         }
+    }
+
+    /**
+     * The installation of [box] profile [profile] is on (InstanceViews: one it dials or was proved out of date against,
+     * else the one whose panel it holds);
+     * null when there is none, or more than one to choose from — the read-back would write another server into it.
+     */
+    private suspend fun serverOf(box: ServerBox, vps: Int, host: String, profile: Int?): String? {
+        if (profile == null) return null
+        val views = InstanceViews.of(box, vps, host, runCatching { profiles() }.getOrDefault(emptyList()))
+        // one it dials, or the one a check proved it out of date against (the drift's own proof); else whose panel it holds
+        val on = views.filter { view -> view.stale?.index == profile || view.profiles.any { it.index == profile } }
+            .ifEmpty { views.filter { it.panelHolder?.index == profile } }
+        return on.singleOrNull()?.entry?.installation?.name
     }
 
     private fun words(error: Throwable, access: VpsAccess?): String {
@@ -1516,6 +1569,9 @@ internal class DeployOwner(
         /** [form] for a VPS that has no record yet. */
         const val NEW_VPS = "new"
 
+        /** «Обновить с сервера» of «Главная» where the box has no server the profile connects to (or two). */
+        const val CONNECT_NO_SERVER = "На этом VPS не нашлось сервера, к которому подключается профиль. Проверьте сервер: список покажет, что на нём есть"
+
         fun questionId(index: Int) = "deploy:$index"
 
         /** The VPS record a server question is about; null for another owner's question. */
@@ -1548,6 +1604,7 @@ internal class DeployOwner(
             return DeployOwner(
                 questions, File(app.filesDir, "deploy"), SshHostKeyStore(app), store::vpsAccess, { carried }, writes = writes,
                 core = { arch -> carriedCore(app, arch) }, keepAlive = { DeployService.start(app) },
+                tunnel = TunnelHold.App(app), profiles = { store.serverProfiles.first() },
             ).also { it.follow(store.vpsEntries) }
         }
 

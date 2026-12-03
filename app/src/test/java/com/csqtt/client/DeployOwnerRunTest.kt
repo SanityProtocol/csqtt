@@ -185,9 +185,34 @@ class DeployOwnerRunTest {
     private val server = Server()
     private var reachable: String? = null
 
+    /** The tunnel as a run sees it (P3 B4b-2): the profile it runs on, set by the test, and what it was asked, in order. */
+    private class Hold : TunnelHold {
+        var on: Int? = null
+        val said = java.util.concurrent.CopyOnWriteArrayList<String>()
+        private val wanted = kotlinx.coroutines.flow.MutableStateFlow<WorkPause?>(null)
+        override fun runsOn(): Int? = on
+        override val asked: kotlinx.coroutines.flow.StateFlow<WorkPause?> = wanted
+        override fun pause(pause: WorkPause) {
+            wanted.value = pause
+            said += "pause ${pause.work} ${pause.server}"
+        }
+        override fun release() {
+            wanted.value = null
+            said += "release"
+        }
+    }
+
+    private val hold = Hold()
+
+    /** The phone's own servers' profiles, as the store gives them. */
+    private var phone = emptyList<ServerProfile>()
+
     /** What a process of the app holds, from [dir]: with [Dispatchers.Unconfined] a run goes to its end inside `run`. */
     private fun owner(scope: CoroutineScope = CoroutineScope(Dispatchers.Unconfined), entries: List<VpsEntry> = listOf(record)): DeployOwner =
-        DeployOwner(questions, dir, NoPins, { access }, { Reports.CARRIED }, log, scope, now = { Reports.NOW * 1000 }, writes = writes, core = { core })
+        DeployOwner(
+            questions, dir, NoPins, { access }, { Reports.CARRIED }, log, scope, now = { Reports.NOW * 1000 }, writes = writes, core = { core },
+            tunnel = hold, profiles = { phone },
+        )
             .also { owner ->
                 owner.opener = server
                 owner.retryPausesMs = listOf(0, 0)
@@ -379,6 +404,94 @@ class DeployOwnerRunTest {
         questions.settle("deploy:3")
         assertFalse(owner().states.value[3] is VpsState.Ended)
         assertNull(question())
+    }
+
+    @Test
+    fun `«Приостановить туннель» of the confirmation pauses the tunnel for the run, and the run's end brings it back whatever it ended in`() {
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        hold.on = 6
+        var atStart: WorkPause? = null
+        server.start = { id, _ -> StartOutcome.Started(id).also { atStart = hold.asked.value } }
+        assertTrue(owner.run(3, RunRequest(Work.Restart, ours, profile = 6, tunnelProfiles = listOf(6, 8), pauseTunnel = true)))
+        // paused before anything was sent to the server, with the words the notification and «Главная» say
+        assertEquals(WorkPause("перезапуск", "Хельсинки"), atStart)
+        assertEquals("VPN вернётся, когда перезапуск на «Хельсинки» закончится", atStart!!.notice)
+        assertTrue(ended(owner).end.ok)
+        assertEquals(listOf("pause перезапуск Хельсинки", "release"), hold.said)
+        // what the switch was over is kept with the run: a card followed again after a death shows it
+        assertEquals(listOf(6, 8) to true, (owner().states.value[3] as VpsState.Ended).end.request.let { it.tunnelProfiles to it.pauseTunnel })
+
+        // a run that fails, and one that never starts, bring it back all the same
+        hold.said.clear()
+        server.result = { RunResult("failed-rolled-back", "verify", "the panel answered 502", "") }
+        assertTrue(owner.run(3, RunRequest(Work.Restart, ours, tunnelProfiles = listOf(6), pauseTunnel = true)))
+        assertFalse(ended(owner).end.ok)
+        assertEquals(listOf("pause перезапуск Хельсинки", "release"), hold.said)
+        hold.said.clear()
+        server.start = { _, _ -> StartOutcome.Busy("20261202190000-ffff") }
+        assertTrue(owner.run(3, RunRequest(Work.Restart, ours, tunnelProfiles = listOf(6), pauseTunnel = true)))
+        assertEquals(RunEnd.NOT_STARTED, ended(owner).end.kind)
+        assertEquals(listOf("pause перезапуск Хельсинки", "release"), hold.said)
+
+        // the tunnel on another server's profile, or off, or paused: nothing is paused, and nothing is released
+        hold.said.clear()
+        server.start = { id, _ -> StartOutcome.Started(id) }
+        server.result = { RunResult("ok", "done", "", "") }
+        hold.on = 9
+        assertTrue(owner.run(3, RunRequest(Work.Restart, ours, tunnelProfiles = listOf(6), pauseTunnel = true)))
+        hold.on = null
+        assertTrue(owner.run(3, RunRequest(Work.Restart, ours, tunnelProfiles = listOf(6), pauseTunnel = true)))
+        assertEquals(emptyList<String>(), hold.said.toList())
+    }
+
+    @Test
+    fun `the run card's switch pauses and brings back the tunnel while the run goes on - and only then`() {
+        lateinit var owner: DeployOwner
+        server.start = { id, _ ->
+            // the user, on the run's card: on, off, on again
+            owner.pauseTunnel(3, true)
+            owner.pauseTunnel(3, false)
+            owner.pauseTunnel(3, true)
+            StartOutcome.Started(id)
+        }
+        owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        hold.on = 6
+        assertTrue(owner.run(3, RunRequest(Work.Restart, ours, tunnelProfiles = listOf(6))))
+        assertTrue(ended(owner).end.ok)
+        assertEquals(listOf("pause перезапуск Хельсинки", "release", "pause перезапуск Хельсинки", "release"), hold.said)
+        // no run on the VPS: the switch is not there, and asks nothing
+        owner.pauseTunnel(3, true)
+        assertEquals(4, hold.said.size)
+    }
+
+    @Test
+    fun `«Обновить с сервера» of «Главная» reads the server the profile is on - none, and nothing is read`() {
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1) + Reports.ours("3d4e5f", 2)))
+        phone = listOf(ServerProfile(6, "Мой сервер", "203.0.113.5", 42111, 3), ServerProfile(8, "Другой", "198.51.100.9", 41111, null))
+        writes.written = RecordWritten(6, "Мой сервер", made = false)
+        assertTrue(owner.run(3, RunRequest(Work.Connect, profile = 6)))
+        assertTrue(server.started.isEmpty())
+        assertEquals(listOf("3d4e5f"), server.readBacks.toList())
+        assertEquals(listOf(Triple(3, 6 as Int?, false)), writes.records)
+        val end = ended(owner).end
+        assertEquals("Профиль «Мой сервер» обновлён", RunTexts.title(end))
+        assertEquals("the run is kept as the server it found: «Повторить» reads it again", "sanity-csqtt-3d4e5f.service", end.request.target)
+
+        // the profile's port changed on the server: the one server with no profile on it is the profile's (the drift's proof)
+        server.readBacks.clear()
+        server.reports = ArrayDeque(listOf(Reports.report(more = Reports.ours("0a1b2c", 1))))
+        phone = listOf(ServerProfile(6, "Мой сервер", "203.0.113.5", 45555, 3))
+        assertTrue(owner.run(3, RunRequest(Work.Connect, profile = 6)))
+        assertEquals(listOf("0a1b2c"), server.readBacks.toList())
+
+        // a profile on no server here: nothing read, nothing written, and it says what to do
+        server.readBacks.clear()
+        server.reports = ArrayDeque(listOf(Reports.report(more = Reports.ours("0a1b2c", 1) + Reports.ours("3d4e5f", 2))))
+        phone = listOf(ServerProfile(6, "Мой сервер", "198.51.100.9", 45555, null))
+        assertTrue(owner.run(3, RunRequest(Work.Connect, profile = 6)))
+        assertEquals(RunEnd.NOT_STARTED to DeployOwner.CONNECT_NO_SERVER, ended(owner).end.let { it.kind to it.cause })
+        assertTrue(server.readBacks.isEmpty())
+        assertEquals(2, ended(owner).box!!.entries.size)
     }
 
     @Test

@@ -43,6 +43,15 @@ internal object StopCause {
      */
     fun deviceLimit(coreLine: String): String? = DEVICE_LIMIT.takeIf { coreLine.contains("лимит устройств") }
 
+    /**
+     * P3 B4b-2: the server answered and refused the connection password (the core's «FATAL_AUTH: неверный пароль
+     * подключения», or a worker's AUTH_RETRY copy of it) — the one refusal «Обновить с сервера» answers on «Главная» (the
+     * canvas, F-HomeOneRefused). An expired or deactivated password, or the device limit, is another's to change.
+     */
+    const val PASSWORD_REFUSED = "Сервер отклонил пароль подключения"
+
+    fun passwordRefused(coreLine: String): String? = PASSWORD_REFUSED.takeIf { coreLine.contains("неверный пароль") }
+
     fun startError(message: String?): String = "Ошибка запуска: ${message?.trim()?.takeIf { it.isNotEmpty() } ?: "неизвестная"}"
 
     /**

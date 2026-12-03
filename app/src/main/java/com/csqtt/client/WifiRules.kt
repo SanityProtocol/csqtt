@@ -106,6 +106,19 @@ internal data class WifiStatus(
     val listRule: Boolean get() = rule.usesNames
 }
 
+/**
+ * What the service tells of the Wi-Fi (F6). [seen]: a Wi-Fi network is among those the network callback reported — the
+ * ones a name is read from. Android can give a Wi-Fi as the default network a moment after the callback reported it lost
+ * (the phone leaving it): that is no network whose name is unknown, and is never said as one — said at that moment, the
+ * card stayed over a tunnel back on mobile data, as nothing asks the network again (the operator, 2026-12-03, on 2.6.0).
+ */
+internal fun wifiStatusOf(rules: WifiRules, decision: WifiDecision, name: String?, offer: String?, seen: Boolean) = WifiStatus(
+    rule = if (rules.enabled) rules.rule else WifiRule.ALL,
+    name = name,
+    nameUnknown = decision == WifiDecision.NAME_UNKNOWN && seen,
+    offer = offer,
+)
+
 internal object WifiCopy {
     const val NAME_UNKNOWN = "Автопауза не действует: имя сети Wi-Fi неизвестно"
     fun offer(name: String) = "Запомнить «$name»?"

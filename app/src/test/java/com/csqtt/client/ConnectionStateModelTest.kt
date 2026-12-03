@@ -20,6 +20,12 @@ class ConnectionStateModelTest {
         assertEquals(ConnectionState.WaitingForNetwork, state(live.copy(waitingForNetwork = true)))
         assertEquals(ConnectionState.WaitingForNetwork, state(ConnectionInputs(starting = true, waitingForNetwork = true)))
         assertEquals(ConnectionState.PausedOnWifi, state(ConnectionInputs(pausedOnWifi = true)))
+        // P3 B4b-2: the one paused flag, and what the pause is for; the cause alone pauses nothing
+        assertEquals(ConnectionState.PausedForWork, state(ConnectionInputs(pausedOnWifi = true, pausedForWork = true, running = true)))
+        assertEquals(ConnectionState.Idle, state(ConnectionInputs(pausedForWork = true)))
+        assertEquals(ConnectionState.Stopping, state(ConnectionInputs(stopping = true, pausedOnWifi = true, pausedForWork = true)))
+        assertTrue(ConnectionState.PausedForWork.powerIsOn)
+        assertFalse(ConnectionState.PausedForWork.isWork)
         assertEquals(ConnectionState.Stopping, state(live.copy(stopping = true)))
         assertEquals(ConnectionState.CaptchaNeeded, state(ConnectionInputs(running = true, captchaNeeded = true)))
         assertEquals(ConnectionState.ServerNotResponding, state(ConnectionInputs(running = true, serverSilent = true)))
@@ -56,7 +62,7 @@ class ConnectionStateModelTest {
         assertFalse(ConnectionState.Stopping.powerIsOn)
         for (on in listOf(
             ConnectionState.Preparing, ConnectionState.Connecting, ConnectionState.Connected(1),
-            ConnectionState.Reconnecting, ConnectionState.WaitingForNetwork, ConnectionState.PausedOnWifi,
+            ConnectionState.Reconnecting, ConnectionState.WaitingForNetwork, ConnectionState.PausedOnWifi, ConnectionState.PausedForWork,
             ConnectionState.CaptchaNeeded, ConnectionState.ServerNotResponding,
         )) {
             assertTrue("$on", on.powerIsOn)

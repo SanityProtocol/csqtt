@@ -53,7 +53,10 @@ import com.csqtt.client.RunStep
 import com.csqtt.client.RunTexts
 import com.csqtt.client.RunProgress
 import com.csqtt.client.ServerBox
+import com.csqtt.client.ServerProfile
 import com.csqtt.client.TunnelManager
+import com.csqtt.client.pauseRowShown
+import com.csqtt.client.tunnelRunsOn
 import com.csqtt.client.VpsEntry
 import com.csqtt.client.VpsState
 import com.csqtt.client.Work
@@ -71,6 +74,7 @@ import com.csqtt.client.ui.components.Sheet
 import com.csqtt.client.ui.components.Step
 import com.csqtt.client.ui.components.StepState
 import com.csqtt.client.ui.components.Steps
+import com.csqtt.client.ui.components.SwitchRow
 import com.csqtt.client.ui.components.Term
 import com.csqtt.client.ui.components.TermLine
 import com.csqtt.client.ui.components.TextBtn
@@ -86,6 +90,7 @@ import com.csqtt.client.ui.shell.Routes
 import com.csqtt.client.ui.shell.Tab
 import com.csqtt.client.ui.shell.pickOrSay
 import com.csqtt.client.ui.tunnel.Hairline
+import com.csqtt.client.ui.tunnel.InfoTopic
 import com.csqtt.deploy.plan.Action
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -166,6 +171,7 @@ internal fun RunCard(index: Int, run: RunProgress) {
             style = Type.sub, color = colors.muted,
         )
         if (run.lost) Text(stringResource(R.string.server_run_lost), style = Type.sub, color = colors.warn)
+        RunPauseRow(index, run)
         if (run.log.isNotEmpty()) {
             Row(
                 Modifier.fillMaxWidth().defaultMinSize(minHeight = 44.dp).clickable(role = Role.Button) { log = !log },
@@ -193,6 +199,41 @@ internal fun RunCard(index: Int, run: RunProgress) {
 }
 
 private const val RUN_LOG_SHOWN = 12
+
+/**
+ * «Приостановить туннель» on the run's card (variant B; the operator, 2026-12-02): while the tunnel runs on a profile on
+ * the installation the run works on, or is paused for it. On: «туннель на паузе · вернётся сам в конце работы».
+ */
+@Composable
+private fun RunPauseRow(index: Int, run: RunProgress) {
+    val deploy = LocalOwners.current.deploy
+    val state by TunnelManager.connectionState.collectAsStateWithLifecycle()
+    val asked by TunnelManager.workPause.collectAsStateWithLifecycle()
+    val runsOn = tunnelRunsOn(state, TunnelManager.runTargetProfile())
+    if (!pauseRowShown(run.request.tunnelProfiles, runsOn, asked != null)) return
+    val profiles by LocalStore.current.serverProfiles.collectAsStateWithLifecycle(initialValue = null)
+    val name = profiles?.firstOrNull { it.index == runsOn }?.name
+    Hairline()
+    PauseSwitch(
+        asked != null, { deploy.pauseTunnel(index, it) },
+        if (asked != null) stringResource(R.string.server_pause_on) else name?.let { stringResource(R.string.server_pause_now, it) },
+    )
+}
+
+/** The profile on the installation ([onServer]) the tunnel runs on now: the confirmation offers the pause for it. */
+@Composable
+private fun rememberTunnelOn(onServer: List<ServerProfile>): ServerProfile? {
+    val state by TunnelManager.connectionState.collectAsStateWithLifecycle()
+    val runsOn = tunnelRunsOn(state, TunnelManager.runTargetProfile())
+    return onServer.firstOrNull { it.index == runsOn }
+}
+
+/** The switch of «Приостановить туннель», with its «?». */
+@Composable
+private fun PauseSwitch(on: Boolean, change: (Boolean) -> Unit, sub: String?, modifier: Modifier = Modifier) {
+    val nav = LocalNav.current
+    SwitchRow(stringResource(R.string.server_pause), on, change, modifier, sub = sub, onInfo = { nav.open(Routes.info(InfoTopic.PAUSE)) })
+}
 
 private fun Context.copyPlain(label: String, text: String): Boolean {
     val clipboard = getSystemService(ClipboardManager::class.java) ?: return false
@@ -228,7 +269,12 @@ internal fun ResultCard(entry: VpsEntry, state: VpsState.Ended) {
                 end.kind == RunEnd.LOST -> Btn(stringResource(R.string.server_result_again), { deploy.followAgain(entry.index) }, kind = BtnKind.Primary, small = true)
                 end.resumable -> Btn(
                     stringResource(R.string.server_result_resume),
-                    { startRun(context, owners, entry.index, RunRequest(Work.Resume, profile = end.request.profile, resumeOf = end.runId, create = end.request.create)) },
+                    {
+                        startRun(
+                            context, owners, entry.index,
+                            RunRequest(Work.Resume, profile = end.request.profile, resumeOf = end.runId, create = end.request.create, tunnelProfiles = end.request.tunnelProfiles),
+                        )
+                    },
                     kind = BtnKind.Primary, small = true,
                 )
             }
@@ -392,14 +438,25 @@ internal fun RunConfirm(arg: String, close: () -> Unit) {
     val owners = LocalOwners.current
     val context = LocalContext.current.applicationContext
     val (entry, _, confirmation) = rememberConfirmation(arg, close) ?: return
+    // «Приостановить туннель» (variant C): off by default, offered while the tunnel runs on a profile on this server
+    var pause by rememberSaveable { mutableStateOf(false) }
+    val tunnelOn = rememberTunnelOn(confirmation.onServer)
     val start = { request: RunRequest ->
-        startRun(context, owners, entry.index, request)
+        startRun(context, owners, entry.index, request.copy(pauseTunnel = pause && tunnelOn != null))
         close()
+    }
+    val pauseRow = @Composable {
+        tunnelOn?.let { profile ->
+            ValueBox {
+                PauseSwitch(pause, { pause = it }, stringResource(R.string.server_pause_now, profile.name), Modifier.padding(horizontal = 14.dp))
+            }
+        }
     }
     if (!confirmation.danger) {
         Sheet(onDismiss = close, title = confirmation.title, subtitle = confirmation.subtitle) {
             WillBox(confirmation)
             confirmation.warning?.let { NoteCard(Icons.warning, Csq.colors.warn, it, "") }
+            pauseRow()
             EndRow {
                 TextBtn(stringResource(R.string.action_cancel), close)
                 Btn(confirmation.button, { start(confirmation.request) }, kind = BtnKind.Primary, modifier = Modifier.widthIn(min = 140.dp))
@@ -445,6 +502,7 @@ internal fun RunConfirm(arg: String, close: () -> Unit) {
                 )
             }
         }
+        pauseRow()
         if (phrase != null) {
             Text(stringResource(R.string.server_confirm_type), style = Type.sub, color = Csq.colors.muted)
             // whole, to be typed as it stands

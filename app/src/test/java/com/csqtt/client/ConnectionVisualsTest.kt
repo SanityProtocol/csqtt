@@ -8,7 +8,7 @@ import org.junit.Test
 class ConnectionVisualsTest {
     private val states = listOf(
         ConnectionState.Idle, ConnectionState.Preparing, ConnectionState.Connecting, ConnectionState.Connected(10),
-        ConnectionState.Reconnecting, ConnectionState.WaitingForNetwork, ConnectionState.PausedOnWifi,
+        ConnectionState.Reconnecting, ConnectionState.WaitingForNetwork, ConnectionState.PausedOnWifi, ConnectionState.PausedForWork,
         ConnectionState.Stopping, ConnectionState.CaptchaNeeded, ConnectionState.ServerNotResponding,
         ConnectionState.Failed("VK не принял токен"),
     )
@@ -20,6 +20,8 @@ class ConnectionVisualsTest {
         // the boards' words
         assertEquals("Ожидание сети", ConnectionState.WaitingForNetwork.label)
         assertEquals("Пауза Wi-Fi", ConnectionState.PausedOnWifi.label)
+        // P3 B4b-2: a server's work says «Пауза», and the line under it says which work and where
+        assertEquals("Пауза", ConnectionState.PausedForWork.label)
         // a failed run is off; its cause is on a card, not in the state's place
         assertEquals("Отключено", ConnectionState.Failed("x").label)
         assertEquals("Отключено", ConnectionState.Idle.label)
@@ -32,8 +34,8 @@ class ConnectionVisualsTest {
             mapOf(
                 "Idle" to Disc.Off, "Failed" to Disc.Off, "Preparing" to Disc.Busy, "Connecting" to Disc.Busy,
                 "Reconnecting" to Disc.Busy, "ServerNotResponding" to Disc.Busy, "Connected" to Disc.On,
-                "WaitingForNetwork" to Disc.Dim, "Stopping" to Disc.Dim, "PausedOnWifi" to Disc.Warn,
-                "CaptchaNeeded" to Disc.Warn,
+                "WaitingForNetwork" to Disc.Dim, "Stopping" to Disc.Dim, "PausedOnWifi" to Disc.Paused,
+                "PausedForWork" to Disc.Paused, "CaptchaNeeded" to Disc.Warn,
             ),
             disc,
         )
@@ -47,7 +49,8 @@ class ConnectionVisualsTest {
                 "Idle" to StatusTone.Muted, "Preparing" to StatusTone.Accent, "Connecting" to StatusTone.Accent,
                 "Connected" to StatusTone.Accent, "Failed" to StatusTone.Danger, "ServerNotResponding" to StatusTone.Danger,
                 "CaptchaNeeded" to StatusTone.Danger, "Reconnecting" to StatusTone.Warn,
-                "WaitingForNetwork" to StatusTone.Warn, "PausedOnWifi" to StatusTone.Warn, "Stopping" to StatusTone.Warn,
+                "WaitingForNetwork" to StatusTone.Warn, "PausedOnWifi" to StatusTone.Warn, "PausedForWork" to StatusTone.Warn,
+                "Stopping" to StatusTone.Warn,
             ),
             tone,
         )
@@ -60,11 +63,17 @@ class ConnectionVisualsTest {
         // the captcha is opened, the run that waits for it is never stopped by the C
         assertEquals(Tap.Captcha, connectionVisuals(ConnectionState.CaptchaNeeded).tap)
         assertEquals(Tap.Nothing, connectionVisuals(ConnectionState.Stopping).tap)
-        for (state in states.filter { it.powerIsOn && it != ConnectionState.CaptchaNeeded }) {
+        for (state in states.filter { it.powerIsOn && it != ConnectionState.CaptchaNeeded && !it.paused }) {
             assertEquals("$state", Tap.Stop, connectionVisuals(state).tap)
             // the wait after a stop refuses a start, never a stop
             assertEquals("$state", Tap.Stop, connectionVisuals(state, cooldown = true).tap)
         }
+        // P3 B4b-2 (the operator, 2026-12-03): a tap resumes every pause; «Отключить VPN» is a button under it
+        for (state in listOf(ConnectionState.PausedOnWifi, ConnectionState.PausedForWork)) {
+            assertEquals("$state", Tap.Resume, connectionVisuals(state).tap)
+            assertEquals("$state", Tap.Resume, connectionVisuals(state, cooldown = true).tap)
+        }
+        assertEquals(listOf(ConnectionState.PausedOnWifi, ConnectionState.PausedForWork), states.filter { it.paused })
     }
 
     @Test
@@ -91,7 +100,8 @@ class ConnectionVisualsTest {
         assertNull(connectionVisuals(ConnectionState.Idle, configurationValid = false).hint)
         assertNull(connectionVisuals(ConnectionState.Idle, cooldown = true).hint)
         assertNull(connectionVisuals(ConnectionState.Failed("x")).hint)
-        assertEquals(R.string.home_hint_paused, connectionVisuals(ConnectionState.PausedOnWifi).hint)
+        assertEquals(R.string.home_hint_resume, connectionVisuals(ConnectionState.PausedOnWifi).hint)
+        assertEquals(R.string.home_hint_resume, connectionVisuals(ConnectionState.PausedForWork).hint)
         assertEquals(R.string.home_hint_captcha, connectionVisuals(ConnectionState.CaptchaNeeded).hint)
         for (state in listOf(ConnectionState.Connecting, ConnectionState.Connected(3), ConnectionState.Reconnecting, ConnectionState.Stopping)) {
             assertNull("$state", connectionVisuals(state).hint)

@@ -365,7 +365,20 @@ object TunnelManager {
     val stopping = MutableStateFlow(false)
     val config = MutableStateFlow<String?>(null)
     val activeWorkers = MutableStateFlow(0)
+    /**
+     * The run is on and paused: the one paused flag every reader keeps to (picks, imports, refreshes, the run's record),
+     * whatever the pause is for — the Wi-Fi, or a server's work ([pausedForWork], P3 B4b-2).
+     */
     val autoPausedForWifi = MutableStateFlow(false)
+
+    /**
+     * P3 B4b-2: the server work a run of «Сервер» asks the tunnel to pause for («Приостановить туннель», TunnelHold.App);
+     * null while none asks. The service pauses on it, and clears it at a stop, at «Возобновить» and at a new start.
+     */
+    internal val workPause = MutableStateFlow<WorkPause?>(null)
+
+    /** The work the tunnel IS paused for, published with the pause; null for a pause of the Wi-Fi's, or none. */
+    internal val pausedForWork = MutableStateFlow<WorkPause?>(null)
     /** B5f2: what the service decided about the Wi-Fi the phone is on (F6); null while no run is on. */
     internal val wifiStatus = MutableStateFlow<WifiStatus?>(null)
     val vpnReady = MutableStateFlow(false)
@@ -415,7 +428,7 @@ object TunnelManager {
         listOf<kotlinx.coroutines.flow.Flow<Any?>>(
             running, starting, stopping, autoPausedForWifi, networkPaused, awaitingNetwork,
             ManlCaptchaWebViewManager.needed, tunconfThisProcess, vpnReady, activeWorkers, everConnected, serverSilent,
-            failure, dormant,
+            failure, dormant, pausedForWork,
         ),
     ) { values: Array<Any?> ->
         deriveConnectionState(
@@ -433,6 +446,7 @@ object TunnelManager {
                 serverSilent = values[11] as Boolean,
                 failure = values[12] as String?,
                 dormant = values[13] as Boolean,
+                pausedForWork = values[14] != null,
             ),
         )
     }.stateIn(scope, SharingStarted.Eagerly, ConnectionState.Idle)
@@ -466,6 +480,7 @@ object TunnelManager {
             starting = starting.value,
             stopping = stopping.value,
             pausedOnWifi = autoPausedForWifi.value,
+            pausedForWork = pausedForWork.value != null,
             waitingForNetwork = networkPaused.value || awaitingNetwork.value,
             captchaNeeded = ManlCaptchaWebViewManager.needed.value,
             tunconf = tunconfThisProcess.value,
@@ -1479,7 +1494,7 @@ object TunnelManager {
     /** [read]: what this start read of its profile, for a new run; a restart of the same run ([isSwitching]) keeps its own. */
     internal fun start(context: Context, params: TunnelParams, isSwitching: Boolean = false, read: RunRead? = null) {
         val command = lifecycleCommand.incrementAndGet()
-        autoPausedForWifi.value = false
+        leaveWifiAutoPause()
         stopping.value = false
         
         if (!isSwitching) {
@@ -1539,7 +1554,7 @@ object TunnelManager {
      */
     internal fun switchProfile(context: Context, params: TunnelParams, identity: RunIdentity, read: RunRead? = null) {
         val command = lifecycleCommand.incrementAndGet()
-        autoPausedForWifi.value = false
+        leaveWifiAutoPause()
         stopping.value = false
         activeScope.launch {
             startStopMutex.withLock {
@@ -1896,13 +1911,16 @@ object TunnelManager {
                     }
 
                     if (lineTrim.contains("FATAL_AUTH") || lineTrim.contains("AUTH_RETRY")) {
+                        // (a refused password is StopCause.PASSWORD_REFUSED, the device limit DEVICE_LIMIT)
                         val reason = when {
-                            lineTrim.contains("неверный пароль") -> "Неверный пароль подключения"
                             lineTrim.contains("истёк") -> "Срок действия пароля истёк"
                             lineTrim.contains("деактивирован") -> "Аккаунт деактивирован"
                             else -> "Ошибка авторизации"
                         }
-                        handleCriticalError(StopCause.deviceLimit(lineTrim) ?: "\uD83D\uDD12 $reason. Воркеры остановлены.", identity)
+                        handleCriticalError(
+                            StopCause.deviceLimit(lineTrim) ?: StopCause.passwordRefused(lineTrim) ?: "\uD83D\uDD12 $reason. Воркеры остановлены.",
+                            identity,
+                        )
                         return@forEachLine
                     }
 
@@ -2430,9 +2448,12 @@ object TunnelManager {
         }
     }
 
-    suspend fun pauseForWifi() {
+    /** The run pauses: for [work] (P3 B4b-2), or with null for the Wi-Fi. The data plane goes down, the service stays. */
+    internal suspend fun pauseTunnel(work: WorkPause?) {
         lifecycleCommand.incrementAndGet()
         startStopMutex.withLock {
+            // the cause first: the state reads the pause as the work's from its first frame, never as the Wi-Fi's
+            pausedForWork.value = work
             autoPausedForWifi.value = true
             // a pause that cancels a pending switch keeps the pick for the resume (verify N1)
             switchTarget?.let { target ->
@@ -2444,18 +2465,18 @@ object TunnelManager {
             stopLocked(processIdentity, finishVkCalls = true, preserveWifiAutoPause = true)
             VkAutoCallsManager.finishActiveCalls()
             starting.value = false
-            updateLog(
-                "wifi_auto_pause",
-                "Ожидание. Автопауза при Wi-Fi",
-                2,
-                false,
-                LogLevel.NET,
-            )
+            if (work == null) {
+                updateLog("wifi_auto_pause", "Ожидание. Автопауза при Wi-Fi", 2, false, LogLevel.NET)
+            } else {
+                updateLog("work_pause", "[NET] Пауза: ${work.home.replaceFirstChar { it.lowercase() }} · туннель вернётся в конце работы", 2, false, LogLevel.NET)
+            }
         }
     }
 
+    /** The pause is over (a resume, a start, a stop): the flag first, then its cause, so no frame reads a Wi-Fi pause. */
     fun leaveWifiAutoPause() {
         autoPausedForWifi.value = false
+        pausedForWork.value = null
     }
 
     private fun stopLocked(
@@ -2467,7 +2488,7 @@ object TunnelManager {
         stopping.value = true
         switchTarget = null
         lifecycleState.requestStop()
-        if (!preserveWifiAutoPause) autoPausedForWifi.value = false
+        if (!preserveWifiAutoPause) leaveWifiAutoPause()
         pausedForNoNetwork.reset()
         syncNetworkPaused()
         vpnReady.value = false

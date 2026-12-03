@@ -13,6 +13,9 @@ sealed class ConnectionState {
     data object Reconnecting : ConnectionState()
     data object WaitingForNetwork : ConnectionState()
     data object PausedOnWifi : ConnectionState()
+
+    /** P3 B4b-2: «Приостановить туннель» of a run of «Сервер» holds the tunnel paused while it works on its server. */
+    data object PausedForWork : ConnectionState()
     data object Stopping : ConnectionState()
     data object CaptchaNeeded : ConnectionState()
     data object ServerNotResponding : ConnectionState()
@@ -21,6 +24,10 @@ sealed class ConnectionState {
     /** The power button, the tile and the widget are «on»: a tap stops. */
     val powerIsOn: Boolean
         get() = this !is Idle && this !is Failed && this !is Stopping
+
+    /** A run that is on and paused, whatever for (P3 B4b-2): a tap on the C resumes it, «Отключить VPN» stops it. */
+    val paused: Boolean
+        get() = this is PausedOnWifi || this is PausedForWork
 
     /**
      * P3 §1.9: the app is at work for the tunnel, a start or a repair, which the phone's sleep must not cut short
@@ -42,6 +49,7 @@ sealed class ConnectionState {
             Reconnecting -> "Переподключение…"
             WaitingForNetwork -> "Ожидание сети"
             PausedOnWifi -> "Пауза Wi-Fi"
+            PausedForWork -> "Пауза"
             Stopping -> "Остановка…"
             CaptchaNeeded -> "Нужна капча"
             ServerNotResponding -> "Сервер не отвечает"
@@ -56,7 +64,10 @@ internal data class ConnectionInputs(
     /** The service prepares a start (hashes, network) before the process exists. */
     val starting: Boolean = false,
     val stopping: Boolean = false,
+    /** The run is paused (TunnelManager.autoPausedForWifi: the one paused flag, for Wi-Fi or for a server's work). */
     val pausedOnWifi: Boolean = false,
+    /** ...and the pause is for a server's work (TunnelManager.pausedForWork), not for the Wi-Fi. */
+    val pausedForWork: Boolean = false,
     val waitingForNetwork: Boolean = false,
     /**
      * A captcha episode is open (B5h2): from the core's ask until it is solved, the run connects or gets credentials, or
@@ -84,7 +95,7 @@ internal data class ConnectionInputs(
 internal fun deriveConnectionState(input: ConnectionInputs): ConnectionState = with(input) {
     when {
         stopping -> ConnectionState.Stopping
-        pausedOnWifi -> ConnectionState.PausedOnWifi
+        pausedOnWifi -> if (pausedForWork) ConnectionState.PausedForWork else ConnectionState.PausedOnWifi
         !running && !starting -> failure?.let { ConnectionState.Failed(it) } ?: ConnectionState.Idle
         waitingForNetwork -> ConnectionState.WaitingForNetwork
         running && tunconf && vpnReady && activeWorkers > 0 -> ConnectionState.Connected(activeWorkers)

@@ -23,6 +23,8 @@ internal sealed interface HomeNotice {
         val appSettings: Boolean,
         val vkChoose: Boolean = false,
         val refused: VkAccounts.Entry? = null,
+        /** The server refused the connection password: what the app can do about it (P3 B4b-2), null for nothing. */
+        val fix: PasswordFix? = null,
     ) : HomeNotice
 
     /** VK asks for a check before the run can go on. */
@@ -30,6 +32,9 @@ internal sealed interface HomeNotice {
 
     /** The Wi-Fi the run is paused on, by its name. */
     data class PausedOn(val network: String) : HomeNotice
+
+    /** P3 B4b-2: the server's work the run is paused for («Работа на сервере «Хельсинки»»). */
+    data class PausedFor(val work: WorkPause) : HomeNotice
 
     /** A list rule on a Wi-Fi whose name Android does not give: the pause cannot act. */
     data object WifiNameUnknown : HomeNotice
@@ -79,6 +84,10 @@ internal fun homeNotices(
     refusedKey: String = "",
     /** The questions that wait for an answer (Questions.pending): those of «Сервер» are told here. */
     questions: List<Question> = emptyList(),
+    /** The server work the run is paused for (TunnelManager.pausedForWork). */
+    pausedFor: WorkPause? = null,
+    /** What can be done about a refused password, for the profile the run was on (SettingsStore.passwordFix). */
+    passwordFix: PasswordFix? = null,
 ): List<HomeNotice> = buildList {
     if (!notificationsEnabled) add(HomeNotice.NotificationsOff)
     for (question in questions) {
@@ -95,9 +104,11 @@ internal fun homeNotices(
                 vkChoose = StopCause.accountChoiceHelps(state.reason),
                 refused = accounts.firstOrNull { it.key == refusedKey && it.refusedAt > 0L }
                     .takeIf { state.reason == StopCause.VK_ACCOUNT_REFUSED && !accountSelected },
+                fix = passwordFix.takeIf { state.reason == StopCause.PASSWORD_REFUSED },
             ),
         )
     }
+    if (state is ConnectionState.PausedForWork && pausedFor != null) add(HomeNotice.PausedFor(pausedFor))
     if (state is ConnectionState.CaptchaNeeded) add(HomeNotice.Captcha)
     if (wifi != null) {
         if (state is ConnectionState.PausedOnWifi) wifi.name?.let { add(HomeNotice.PausedOn(it)) }
@@ -114,9 +125,30 @@ internal fun homeNotices(
     handOver?.let { add(HomeNotice.Outcome(handOverNoticeLine(it), bad = !it.ok, warn = false)) }
 }
 
+/**
+ * What «Главная» offers when the server refused the connection password (P3 B4b-2; the canvas, F-HomeOneRefused,
+ * F-HomeOneRefusedNoSsh): an own server's profile that links a VPS record reads its connection back from there
+ * ([FromServer]: «Обновить с сервера»); one the app has no SSH access to is mended by hand or by adding its VPS
+ * ([NoSsh]). A link's or a subscription's server is its owner's: nothing is offered (SettingsStore.passwordFix).
+ */
+internal sealed interface PasswordFix {
+    data class FromServer(val vps: Int, val profile: Int) : PasswordFix
+    data object NoSsh : PasswordFix
+}
+
 /** How a start reaches the service; an instrumented test puts a recorder here (there is no tunnel to start). */
 @Volatile
 internal var startSend: (Context, Intent) -> Unit = { context, intent -> context.startForegroundService(intent) }
+
+/**
+ * How Home's stop and «Возобновить» reach the service ([action]: STOP, or TunnelService.ACTION_RESUME, sent only to a
+ * service that runs); an instrumented test puts a recorder here.
+ */
+@Volatile
+internal var commandSend: (Context, String) -> Unit = { context, action ->
+    if (action == TunnelService.ACTION_RESUME) TunnelService.poke(context, action)
+    else context.startService(Intent(context, TunnelService::class.java).apply { this.action = action })
+}
 
 /** A tap's start and stop of the tunnel service (Home's C); what refused a start goes to the log. */
 internal object TunnelStart {
@@ -140,7 +172,12 @@ internal object TunnelStart {
     }
 
     fun stop(context: Context) {
-        context.startService(Intent(context, TunnelService::class.java).apply { action = "STOP" })
+        commandSend(context, "STOP")
+    }
+
+    /** «Возобновить» of a pause (P3 B4b-2): the running service ends it, whatever it was for. */
+    fun resume(context: Context) {
+        commandSend(context, TunnelService.ACTION_RESUME)
     }
 
     fun logBlocked(blocker: ConnectionStartBlocker) {

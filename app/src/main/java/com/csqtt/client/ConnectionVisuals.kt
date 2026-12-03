@@ -2,14 +2,17 @@ package com.csqtt.client
 
 import androidx.annotation.StringRes
 
-/** How the C of Home's list is drawn (the boards' F-HomeStates): off, at work, on, waiting with nothing to do, asking. */
-internal enum class Disc { Off, Busy, On, Dim, Warn }
+/**
+ * How the C of Home's list is drawn (the boards' F-HomeStates): off, at work, on, waiting with nothing to do, asking, and
+ * paused (P3 B4b-2: the asking disc's ground and ring, the C grey — the operator's own picture, 2026-12-03).
+ */
+internal enum class Disc { Off, Busy, On, Dim, Warn, Paused }
 
 /** The colour of the status in «Одно подключение», the classic panel's own (P3-PLAN §1.3a). */
 internal enum class StatusTone { Accent, Warn, Danger, Muted }
 
-/** What a tap on the C does. */
-internal enum class Tap { Start, Stop, Captcha, Nothing }
+/** What a tap on the C does. [Resume]: a pause ends (P3 B4b-2: for every pause; «Отключить VPN» is a button under it). */
+internal enum class Tap { Start, Stop, Captcha, Resume, Nothing }
 
 /**
  * How Home says and shows a connection state (APP-PLAN §4.3, P3-PLAN §1.3): the word, the C of both layouts, the hint
@@ -52,8 +55,9 @@ internal fun connectionVisuals(
         ConnectionState.Reconnecting -> ConnectionVisuals(state.label, Disc.Busy, StatusTone.Warn, null, Tap.Stop)
         ConnectionState.ServerNotResponding -> ConnectionVisuals(state.label, Disc.Busy, StatusTone.Danger, null, Tap.Stop)
         ConnectionState.WaitingForNetwork -> ConnectionVisuals(state.label, Disc.Dim, StatusTone.Warn, null, Tap.Stop)
-        ConnectionState.PausedOnWifi ->
-            ConnectionVisuals(state.label, Disc.Warn, StatusTone.Warn, R.string.home_hint_paused, Tap.Stop)
+        // a tap resumes whatever paused the run (the operator, 2026-12-03); the C stays where it is
+        ConnectionState.PausedOnWifi, ConnectionState.PausedForWork ->
+            ConnectionVisuals(state.label, Disc.Paused, StatusTone.Warn, R.string.home_hint_resume, Tap.Resume)
         ConnectionState.Stopping -> ConnectionVisuals(state.label, Disc.Dim, StatusTone.Warn, null, Tap.Nothing)
         // the C opens the captcha, it never stops the run that waits for it: «Отключить» is in the notification
         ConnectionState.CaptchaNeeded ->

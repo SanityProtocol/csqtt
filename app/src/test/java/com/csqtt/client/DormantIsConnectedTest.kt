@@ -68,7 +68,7 @@ class DormantIsConnectedTest {
             assertTrue("$state", state.isWork)
         }
         for (state in listOf(ConnectionState.Idle, ConnectionState.Connected(10), ConnectionState.Connected(0),
-            ConnectionState.WaitingForNetwork, ConnectionState.PausedOnWifi, ConnectionState.CaptchaNeeded,
+            ConnectionState.WaitingForNetwork, ConnectionState.PausedOnWifi, ConnectionState.PausedForWork, ConnectionState.CaptchaNeeded,
             ConnectionState.Failed("x"))) {
             assertFalse("$state", state.isWork)
         }

@@ -37,7 +37,7 @@ class StartStagesTest {
     fun onlyAStartHasAStage() {
         for (state in listOf(
             ConnectionState.Idle, ConnectionState.Connected(10), ConnectionState.Reconnecting,
-            ConnectionState.WaitingForNetwork, ConnectionState.PausedOnWifi, ConnectionState.Stopping,
+            ConnectionState.WaitingForNetwork, ConnectionState.PausedOnWifi, ConnectionState.PausedForWork, ConnectionState.Stopping,
             ConnectionState.CaptchaNeeded, ConnectionState.ServerNotResponding, ConnectionState.Failed("x"),
         )) {
             assertNull("$state", startStage(state, TunnelStartupStage.READY, tunconf = true))

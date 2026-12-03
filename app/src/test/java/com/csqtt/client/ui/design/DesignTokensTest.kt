@@ -29,6 +29,8 @@ class DesignTokensTest {
             assertTrue("$name on warn: ${contrast(palette.onWarn, palette.warn)}", contrast(palette.onWarn, palette.warn) >= 4.5f)
             assertTrue("$name on danger: ${contrast(palette.onDanger, palette.danger)}", contrast(palette.onDanger, palette.danger) >= 4.5f)
             assertTrue("$name on ok: ${contrast(palette.onOk, palette.ok)}", contrast(palette.onOk, palette.ok) >= 4.5f)
+            // a paused tunnel's grey C on its orange disc (P3 B4b-2): a glyph, 3:1
+            assertTrue("$name paused C: ${contrast(palette.faint, palette.warnSoft)}", contrast(palette.faint, palette.warnSoft) >= 3f)
             // the grey roundel's C is a glyph, not text: 3:1
             assertTrue("$name C on off: ${contrast(Color.White, palette.track)}", contrast(Color.White, palette.track) >= 3f)
             assertTrue("$name accent text on its tint", contrast(palette.accentText, palette.accentSoft) >= 4.5f)
@@ -40,7 +42,7 @@ class DesignTokensTest {
     @Test
     fun `every icon builds`() {
         // each is built on first use: a mistyped path would throw when its screen opens
-        assertEquals(43, Icons.all.size)
+        assertEquals(44, Icons.all.size)
         for (icon in Icons.all) assertTrue(icon.root.size > 0)
     }
 

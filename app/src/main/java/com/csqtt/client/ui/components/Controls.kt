@@ -87,6 +87,8 @@ internal fun SwitchRow(
     modifier: Modifier = Modifier,
     sub: String? = null,
     enabled: Boolean = true,
+    /** A «?» beside the title, that explains the switch (SettingRow's). */
+    onInfo: (() -> Unit)? = null,
 ) {
     Row(
         modifier = modifier
@@ -97,7 +99,14 @@ internal fun SwitchRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
-            Text(title, style = Type.body, color = Csq.colors.text)
+            if (onInfo == null) {
+                Text(title, style = Type.body, color = Csq.colors.text)
+            } else {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(title, style = Type.body, color = Csq.colors.text, modifier = Modifier.weight(1f, fill = false))
+                    IconBtn(Icons.help, stringResource(R.string.setting_about, title), onInfo, small = true, tint = Csq.colors.faint)
+                }
+            }
             if (sub != null) Text(sub, style = Type.sub, color = Csq.colors.muted)
         }
         Toggle(checked, enabled)

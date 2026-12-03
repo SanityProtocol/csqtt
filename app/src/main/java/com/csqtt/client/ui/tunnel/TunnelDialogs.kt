@@ -40,6 +40,9 @@ internal object InfoTopic {
     const val STREAMS_API = "streams-api"
     const val SRTP = "srtp"
     const val CAPTCHA = "captcha"
+
+    /** «Приостановить туннель» of a run of «Сервер» (P3 B4b-2; its «?», the plan's «⛔ SESSION 39»). */
+    const val PAUSE = "pause"
 }
 
 /**
@@ -139,6 +142,7 @@ internal fun InfoDialog(topic: String, close: () -> Unit) {
         InfoTopic.STREAMS_API -> R.string.info_streams_title to listOf(R.string.info_streams, R.string.info_streams_api, R.string.info_streams_server)
         InfoTopic.SRTP -> R.string.info_srtp_title to SrtpChoices.map { it.info }
         InfoTopic.CAPTCHA -> R.string.tunnel_captcha to CaptchaInfo
+        InfoTopic.PAUSE -> R.string.server_pause to listOf(R.string.info_pause)
         else -> {
             LaunchedEffect(Unit) { close() }
             return

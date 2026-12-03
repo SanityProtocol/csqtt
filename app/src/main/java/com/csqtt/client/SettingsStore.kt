@@ -2835,6 +2835,21 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             }
     }.distinctUntilChanged()
 
+    /**
+     * P3 B4b-2: what «Главная» offers when the server refused profile [profile]'s connection password (null: the
+     * connection's — a cause restored after the process died names no run): «Обновить с сервера» from the VPS record it
+     * links; for an own server's profile that links none, the way to its form and to «Добавить VPS»; nothing for a link's
+     * profile or a subscription's node, whose password is their owner's.
+     */
+    internal suspend fun passwordFix(profile: Int?): PasswordFix? = withContext(Dispatchers.IO) {
+        val prefs = dataStore.data.first()
+        val index = profile ?: connectionOf(prefs)
+        val entry = profileEntries(prefs).firstOrNull { it.index == index } ?: return@withContext null
+        if (entry.kind != ProfileKind.OwnServer) return@withContext null
+        val vps = linkedVps(prefs, index)?.takeIf { vps -> vpsEntries(prefs).any { it.index == vps } }
+        if (vps != null) PasswordFix.FromServer(vps, index) else PasswordFix.NoSsh
+    }
+
     /** VPS record [index]'s sign-in with its secrets; null when there is no such record. */
     internal suspend fun vpsAccess(index: Int): VpsAccess? = withContext(Dispatchers.IO) {
         val prefs = dataStore.data.first()
