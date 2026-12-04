@@ -456,7 +456,9 @@ async fn run(arguments: Arguments) -> Result<i32> {
         stats.clone(),
         cancel.clone(),
         domain_routing,
-        workers,
+        // the run's whole count, not the groups it starts with: a «С сервера» run that starts on a direct answer grows
+        // to it when the push lands, and its inbound queue is sized once (the verify 2's R1; the same count elsewhere)
+        configured_workers,
     )
     .await;
     let (dispatcher, local_port) = match dispatcher_result {
