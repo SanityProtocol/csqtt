@@ -207,7 +207,12 @@ private fun accessLogName(access: VkAccess): String = when (access) {
  */
 internal fun ownerHashesLine(count: Int, run: TunnelParams?): String {
     val access = run?.let { VkAccess.of(it.vkHashMode, coreAuthMode(it)) }
-    val what = if (access == VkAccess.Around) "свой звонок их не использует" else "применятся при следующем подключении"
+    val what = when (access) {
+        VkAccess.Around -> "свой звонок их не использует"
+        // card p3-vk-server-calls: the server's logins, no hashes
+        VkAccess.Server -> "«С сервера» их не использует"
+        else -> "применятся при следующем подключении"
+    }
     return "[СЕРВЕР] Новые хеши звонков с сервера: $count — $what"
 }
 

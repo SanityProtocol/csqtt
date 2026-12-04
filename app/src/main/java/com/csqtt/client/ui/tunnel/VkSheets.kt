@@ -468,6 +468,8 @@ private fun VkSignInPage(store: SettingsStore, profile: Int, forServer: Boolean,
             lifecycleOwner.lifecycle.removeObserver(observer)
             session.stop()
             VkAuthWebViewManager.release(webView)
+            // a sign-in FOR the server leaves no VK session on the phone, ended or left half-way (D2; the review's F19)
+            if (forServer) VkAuthWebViewManager.clearVkSessionCookies()
         }
     }
     val pageAlpha by animateFloatAsState(if (ready && error == null) 1f else 0f, label = "vk-page")

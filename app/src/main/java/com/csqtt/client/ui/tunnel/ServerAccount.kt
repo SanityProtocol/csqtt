@@ -135,13 +135,18 @@ internal object ServerAccounts {
         val (cookies, token) = store.phoneAccountForMove(key) ?: return false
         if (!give(store, profile, cookies, if (cookies.isBlank()) token else "", key, VIA_MOVE, context)) return false
         store.removeVkAccount(key)
+        // the sign-in page may still hold the moved account's session: it is the server's now (D2; the review's F19)
+        com.csqtt.client.VkAuthWebViewManager.clearVkSessionCookies()
         return true
     }
 
     suspend fun remove(store: SettingsStore, profile: Int, context: Context): Boolean {
         val (panel, cert) = store.serverPanelWithCert(profile) ?: return false
         val result = withContext(Dispatchers.IO) { ServerVkAccount.remove(panel, cert) }
-        return take(store, profile, result, context) != null
+        val status = take(store, profile, result, context) ?: return false
+        // the server's way went back to «Свой звонок» with its account (D8): so it is read here too (the review's F17)
+        states[profile] = ServerAccountUi(status.copy(vkCalls = ""))
+        return true
     }
 
     const val VIA_SIGN_IN = "sign-in"
@@ -236,7 +241,8 @@ internal fun ServerVkPasteSheet(profileArg: String, close: () -> Unit) {
     val store = rememberProfileStore(profile)
     val context = LocalContext.current.applicationContext
     val messages = LocalOwners.current.messages
-    var typed by rememberSaveable { mutableStateOf("") }
+    // never in saved state: a pasted cookie is a whole VK session (M-174; the review's F9)
+    var typed by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     fun send(text: String) {
@@ -245,10 +251,23 @@ internal fun ServerVkPasteSheet(profileArg: String, close: () -> Unit) {
         busy = true
         TunnelManager.scope.launch(Dispatchers.Main) {
             val parsed = com.csqtt.client.VkTokenParse.parse(value)
+            if (parsed != null && parsed.expiresIn > 0L) {
+                // D30, as the phone's own field: a token that ends within a day would stop the server's calls (F18)
+                busy = false
+                error = context.getString(R.string.server_paste_expiring)
+                return@launch
+            }
             val ok = if (parsed != null) {
                 ServerAccounts.give(store, profile, "", parsed.token, parsed.userId, ServerAccounts.VIA_PASTE, context)
             } else {
-                ServerAccounts.give(store, profile, value.removePrefix("Cookie:").trim(), "", "", ServerAccounts.VIA_PASTE, context)
+                // cookies are minted here first: their account is known before anything is sent (the review's F26)
+                val cookies = value.removePrefix("Cookie:").trim()
+                val mint = com.csqtt.client.VkWebToken.mint(cookies)
+                val minted = mint as? com.csqtt.client.VkWebToken.Mint.Minted
+                ServerAccounts.give(
+                    store, profile, minted?.let { com.csqtt.client.VkWebToken.merge(cookies, it.setCookies) } ?: cookies, "",
+                    minted?.userId.orEmpty(), ServerAccounts.VIA_PASTE, context,
+                )
             }
             busy = false
             if (ok) {

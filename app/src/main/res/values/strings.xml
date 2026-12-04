@@ -324,6 +324,9 @@
     <string name="tunnel_server_calls_line">Звонки VK раздаёт сервер — вход в VK не нужен.</string>
     <string name="home_server_unreachable_title">Сервер недоступен</string>
     <string name="tunnel_server_fallback">Сейчас: свой звонок — сервер недоступен из этой сети</string>
+    <string name="tunnel_server_fallback_refused">Сейчас: свой звонок — сервер не дал звонки VK</string>
+    <string name="home_server_unreachable_text">Из этой сети не получить звонки VK с сервера. Подключитесь к другой сети или войдите в VK.</string>
+    <string name="server_paste_expiring">Это временный токен: через сутки сервер перестал бы раздавать звонки. Нужен постоянный или cookie</string>
     <string name="server_account_title">Аккаунт VK сервера</string>
     <string name="server_account_none">Отсутствует — «С сервера» недоступен</string>
     <string name="server_account_broken">Не работает: войдите заново</string>

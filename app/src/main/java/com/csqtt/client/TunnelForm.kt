@@ -302,8 +302,9 @@ internal enum class LinkNote { NeedsHashes, AllRemoved, Outdated }
 /**
  * The note for a link that parses. [ownerHashes] is the owner's set the profile connects with (what the server last
  * sent, else the link's own), [removed] the ones the participant took out, [results] the last check's. [access]: the
- * profile's way to VK — «Свой звонок» uses no hashes, so nothing is said of them (a missing account is said at the
- * field, with its «Войти в VK»). [ownHashes]: the participant has hashes of their own.
+ * profile's way to VK — only «По хешам» uses hashes: «Свой звонок» and «С сервера» (card p3-vk-server-calls) use none, so
+ * nothing is said of them (a missing account is said at the field, with its «Войти в VK»). [ownHashes]: the participant
+ * has hashes of their own.
  */
 internal fun linkNote(
     ownerHashes: List<String>,
@@ -314,7 +315,7 @@ internal fun linkNote(
 ): LinkNote? {
     val inUse = ownerHashes.filterNot { it in removed }
     return when {
-        access == VkAccess.Around || ownHashes -> null
+        access != VkAccess.Hashes || ownHashes -> null
         ownerHashes.isEmpty() -> LinkNote.NeedsHashes
         // the owner gave hashes and the participant took every one out: they come back where they went
         inUse.isEmpty() -> LinkNote.AllRemoved

@@ -31,6 +31,15 @@ pub const LOGINS_PER_GROUP: usize = 2;
 const MAX_GROUPS: u32 = 10;
 /// A login is handed out until VK's own end less this.
 const END_MARGIN_SECS: u64 = 30 * 60;
+/// A relay host stays held this long past VK's end of its login: a client's live allocations go on to VK's end, and the
+/// ones a network switch dropped hold the host for their lifetime after (M13, M18: ~600 s)
+const HOST_HOLD_AFTER_END_SECS: u64 = 600;
+/// The most streams one direct request is answered with now (two groups, ~4 logins: a few seconds of VK); the rest of a
+/// run's groups come through the tunnel at its first connect (the review's F3)
+pub const DIRECT_MAX_STREAMS: u32 = 2 * STREAMS_PER_GROUP;
+/// The longest the server keeps a direct request waiting before it answers «busy» — well inside the client's 20 s; the
+/// logins being made are kept for its next ask (the review's F3)
+pub const DIRECT_ANSWER_WITHIN: Duration = Duration::from_secs(12);
 /// A group with less than this left is made again (at a reconnect, or by the sweep while the client runs).
 const REFRESH_BELOW_SECS: u64 = 60 * 60;
 pub const SWEEP_EVERY: Duration = Duration::from_secs(5 * 60);
@@ -46,6 +55,8 @@ const DIRECT_PER_SOURCE_PER_MIN: u32 = 60;
 const ANSWERED_KEEP_SECS: u64 = 120;
 const KEY_FILE: &str = "vk-account.key";
 const SEALED_FILE: &str = "vk-account.sealed";
+/// The issued logins, sealed with the account's key: a restart keeps rule (a) and «the same ones to a reconnect» (F5)
+const LOGINS_FILE: &str = "vk-logins.sealed";
 
 pub fn now_secs() -> u64 {
     std::time::SystemTime::now()
@@ -134,6 +145,29 @@ impl Store {
         write_private(&self.dir.join(SEALED_FILE), sealed.as_bytes())
     }
 
+    /// The issued logins as last kept; none when there are none, or they do not open (a new key: they go).
+    fn load_table(&self) -> Table {
+        let Ok(sealed) = std::fs::read_to_string(self.dir.join(LOGINS_FILE)) else {
+            return Table::default();
+        };
+        let Ok(Some(key)) = self.key(false) else {
+            return Table::default();
+        };
+        open(&key, sealed.trim())
+            .ok()
+            .and_then(|plain| serde_json::from_slice::<KeptTable>(&plain).ok())
+            .map(Table::from)
+            .unwrap_or_default()
+    }
+
+    fn save_table(&self, table: &Table) -> Result<()> {
+        let Some(key) = self.key(false)? else {
+            return Ok(());
+        };
+        let sealed = seal(&key, &serde_json::to_vec(&KeptTable::from(table))?)?;
+        write_private(&self.dir.join(LOGINS_FILE), sealed.as_bytes())
+    }
+
     pub fn remove(&self) -> Result<()> {
         match std::fs::remove_file(self.dir.join(SEALED_FILE)) {
             Ok(()) => Ok(()),
@@ -146,7 +180,10 @@ impl Store {
 fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let temporary = path.with_extension("tmp");
+    // a temporary name of each file's own: the key and the sealed files never write through one name
+    let mut name = path.file_name().map(|name| name.to_os_string()).unwrap_or_default();
+    name.push(".tmp");
+    let temporary = path.with_file_name(name);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -243,8 +280,48 @@ struct Client {
 #[derive(Default)]
 struct Table {
     clients: HashMap<(String, DeviceKey), Client>,
-    /// Every relay host an unexpired login holds, with the end of the last one there (rule (a)).
+    /// Every relay host an unexpired login names, held to VK's end of the last one there and the drop hold after it
+    /// (rule (a))
     hosts: HashMap<String, u64>,
+}
+
+/// [Table] as it is kept on disk (sealed).
+#[derive(Serialize, Deserialize)]
+struct KeptTable {
+    clients: Vec<(String, Option<u128>, Vec<Vec<Login>>)>,
+    hosts: Vec<(String, u64)>,
+}
+
+impl From<&Table> for KeptTable {
+    fn from(table: &Table) -> Self {
+        Self {
+            clients: table
+                .clients
+                .iter()
+                .map(|((password, device), client)| {
+                    let id = match device {
+                        DeviceKey::Id(id) => Some(*id),
+                        DeviceKey::Legacy => None,
+                    };
+                    (password.clone(), id, client.groups.clone())
+                })
+                .collect(),
+            hosts: table.hosts.iter().map(|(host, until)| (host.clone(), *until)).collect(),
+        }
+    }
+}
+
+impl From<KeptTable> for Table {
+    fn from(kept: KeptTable) -> Self {
+        let mut table = Table::default();
+        for (password, id, groups) in kept.clients {
+            let device = id.map_or(DeviceKey::Legacy, DeviceKey::Id);
+            table.clients.insert((password, device), Client { groups });
+        }
+        table.hosts = kept.hosts.into_iter().collect();
+        table.prune(now_secs());
+        table
+    }
 }
 
 impl Table {
@@ -274,6 +351,8 @@ struct Session {
 pub enum Refused {
     /// No account, or VK refused it.
     NoAccount,
+    /// The password's devices already hold logins: no more of them (B6's limit, the review's F2).
+    Devices,
     /// VK limited the account, asked for a captcha, or could not be reached: later.
     Busy(String),
 }
@@ -282,6 +361,7 @@ impl Refused {
     pub fn code(&self) -> &'static str {
         match self {
             Self::NoAccount => refusal::NO_ACCOUNT,
+            Self::Devices => refusal::DEVICES,
             Self::Busy(_) => refusal::BUSY,
         }
     }
@@ -309,8 +389,9 @@ struct Direct {
     ids: ([u8; 32], HashMap<[u8; 32], String>),
     by_key: HashMap<[u8; 32], u64>,
     by_source: HashMap<std::net::IpAddr, (u64, u32)>,
-    /// Answers already sealed, by request nonce: a resend of the request gets them again.
-    answered: HashMap<[u8; 12], (u64, Vec<Vec<u8>>)>,
+    /// Answers already sealed, by request nonce: a resend of the request from the same address gets them again — to
+    /// that address only (an answer is never reflected to another: the review's F20).
+    answered: HashMap<[u8; 12], (u64, std::net::IpAddr, Vec<Vec<u8>>)>,
     in_flight: HashSet<[u8; 12]>,
 }
 
@@ -335,6 +416,7 @@ impl VkServer {
                 None
             }
         };
+        let table = store.load_table();
         Self {
             store,
             http,
@@ -342,7 +424,7 @@ impl VkServer {
             token: tokio::sync::Mutex::new(None),
             call: tokio::sync::Mutex::new(None),
             gate: Gate::default(),
-            table: StdMutex::new(Table::default()),
+            table: StdMutex::new(table),
             issuing: tokio::sync::Mutex::new(()),
             direct: StdMutex::new(Direct::default()),
             pushes: StdMutex::new(HashMap::new()),
@@ -406,8 +488,12 @@ impl VkServer {
         } else {
             bail!("Нужен cookie входа в VK или токен vk1.a.…");
         };
-        self.store.save(&account)?;
-        *crate::lock_unpoison(&self.account) = Some(account);
+        {
+            // saved and taken under the one lock a rotation saves under: a mint's save never writes the old one back
+            let mut held = crate::lock_unpoison(&self.account);
+            self.store.save(&account)?;
+            *held = Some(account);
+        }
         *self.token.lock().await = fresh_token;
         *self.call.lock().await = None;
         eprintln!("[VK SERVER] Аккаунт VK сервера задан");
@@ -442,6 +528,15 @@ impl VkServer {
         let mut last = None;
         for attempt in 0..3u64 {
             match self.http.post(url, vk_calls::form(fields), cookie).await {
+                // VK asked to wait: said as its rate limit, so the gate holds every fetch (as the core reads a 429)
+                Ok(reply) if reply.status == 429 => {
+                    return Ok(Reply {
+                        status: 429,
+                        set_cookies: Vec::new(),
+                        body: serde_json::json!({"error": {"error_code": 429, "error_msg": "HTTP 429: too many requests"}}),
+                    });
+                }
+                Ok(reply) if reply.status >= 500 => last = Some(anyhow!("VK ответил HTTP {}", reply.status)),
                 Ok(reply) => return Ok(reply),
                 Err(error) => last = Some(error),
             }
@@ -460,7 +555,16 @@ impl VkServer {
             )
             .await?;
         let Some((token, until, user_id)) = vk_calls::web_token_of(&reply.body) else {
-            bail!("VK не принял cookie: вход в VK закончился");
+            // only VK's «unauthorized» ends the session (the app's VkWebToken reads it so); any other answer may pass
+            let info = ["error_info", "error", "type"]
+                .iter()
+                .find_map(|key| reply.body.get(*key).filter(|value| !value.is_null()))
+                .map(Value::to_string)
+                .unwrap_or_default();
+            if info.to_ascii_lowercase().contains("unauthorized") {
+                bail!("VK не принял cookie: вход в VK закончился");
+            }
+            bail!("VK не выдал токен: {}", info.chars().take(80).collect::<String>());
         };
         Ok((token, until, user_id, merge_cookies(cookies, &reply.set_cookies)))
     }
@@ -543,7 +647,11 @@ impl VkServer {
                 let pause = self.gate.hold();
                 Refused::Busy(format!("лимит запросов VK, пауза {} с", pause.as_secs()))
             }
-            Answer::Captcha => Refused::Busy("VK просит капчу".to_owned()),
+            Answer::Captcha => {
+                // the server has no one to solve it: it waits as for a rate limit, never asks again at once
+                let pause = self.gate.hold();
+                Refused::Busy(format!("VK просит капчу, пауза {} с", pause.as_secs()))
+            }
             other => Refused::Busy(format!("{other:?}")),
         }
     }
@@ -632,8 +740,10 @@ impl VkServer {
                 let Some(login) = login_of(&params) else {
                     return Err(Refused::Busy("в ответе VK нет логина TURN".to_owned()));
                 };
-                let host = login.urls.iter().find_map(|url| vk_calls::turn_url_host(url)).unwrap_or_default().to_owned();
-                if !host.is_empty() && !taken.contains(&host) {
+                // a login names more than one relay host (seen live: two URLs on two hosts), and a client may use any of
+                // them: no host of it may be one an unexpired login already names (rule (a))
+                let hosts = hosts_of(&login);
+                if !hosts.is_empty() && hosts.iter().all(|host| !taken.contains(host)) {
                     return Ok(login);
                 }
             }
@@ -641,68 +751,72 @@ impl VkServer {
         Err(Refused::Busy("нет свободного узла TURN".to_owned()))
     }
 
-    /// The logins of (password, device) for `streams` streams (D4): the groups it holds that have an hour left, and
-    /// new ones for the rest. A reconnect gets the same ones. Groups beyond `streams` are kept but not handed out.
-    pub async fn issue(&self, password: &str, device: DeviceKey, streams: u32) -> Result<Logins, Refused> {
+    /// The logins of (password, device) for `streams` streams (D4): the groups it holds that have an hour left, kept in
+    /// their places, and new ones in the places of the rest — so a client's credential group N is the same group across a
+    /// refresh (the review's F13). A reconnect gets the same ones. A group beyond `streams` is no longer the client's;
+    /// its hosts stay held to VK's end. `max_devices`: how many of the password's devices may hold logins (B6's limit, a
+    /// direct request's guard against invented devices — the review's F2); None: no limit (the owner's password).
+    pub async fn issue(&self, password: &str, device: DeviceKey, streams: u32, max_devices: Option<usize>) -> Result<Logins, Refused> {
         let account = self.account().filter(|account| account.refused.is_empty()).ok_or(Refused::NoAccount)?;
         let wanted = streams.div_ceil(STREAMS_PER_GROUP).clamp(1, MAX_GROUPS) as usize;
         let _one = self.issuing.lock().await;
         let key = (password.to_owned(), device);
-        let (mut groups, mut taken) = {
+        let (mut slots, beyond, mut taken) = {
             let mut table = crate::lock_unpoison(&self.table);
             let now = now_secs();
             table.prune(now);
-            let groups: Vec<Vec<Login>> = table
-                .clients
-                .get(&key)
-                .map(|client| {
-                    client
-                        .groups
-                        .iter()
-                        .filter(|group| group.len() == LOGINS_PER_GROUP && earliest(group) >= now + REFRESH_BELOW_SECS)
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default();
-            (groups, table.hosts.keys().cloned().collect::<HashSet<String>>())
+            if let Some(limit) = max_devices
+                && !table.clients.contains_key(&key)
+                && table.clients.keys().filter(|(holder, _)| holder == password).count() >= limit
+            {
+                return Err(Refused::Devices);
+            }
+            let held = table.clients.get(&key).map(|client| client.groups.clone()).unwrap_or_default();
+            let fresh = |group: &&Vec<Login>| group.len() == LOGINS_PER_GROUP && earliest(group) >= now + REFRESH_BELOW_SECS;
+            let slots: Vec<Option<Vec<Login>>> = (0..wanted).map(|index| held.get(index).filter(fresh).cloned()).collect();
+            // groups past this ask (a direct one asks for the first two) stay the client's for its next full ask while
+            // they have an hour left; never handed out now, never made again
+            let beyond: Vec<Vec<Login>> = held.iter().skip(wanted).take_while(fresh).cloned().collect();
+            (slots, beyond, table.hosts.keys().cloned().collect::<HashSet<String>>())
         };
         let mut failure = None;
-        while groups.len() < wanted {
+        'groups: for slot in slots.iter_mut().filter(|slot| slot.is_none()) {
             let mut group = Vec::with_capacity(LOGINS_PER_GROUP);
             while group.len() < LOGINS_PER_GROUP {
                 match self.make_login(&account.device_id, &taken).await {
                     Ok(login) => {
-                        if let Some(host) = login.urls.iter().find_map(|url| vk_calls::turn_url_host(url)) {
-                            taken.insert(host.to_owned());
-                            crate::lock_unpoison(&self.table).hosts.insert(host.to_owned(), login.until);
+                        let mut table = crate::lock_unpoison(&self.table);
+                        let held_to = login.until + END_MARGIN_SECS + HOST_HOLD_AFTER_END_SECS;
+                        for host in hosts_of(&login) {
+                            taken.insert(host.clone());
+                            let until = table.hosts.entry(host).or_insert(0);
+                            *until = (*until).max(held_to);
                         }
+                        drop(table);
                         group.push(login);
                     }
                     Err(refused) => {
                         failure = Some(refused);
-                        break;
+                        if !group.is_empty() {
+                            *slot = Some(group);
+                        }
+                        break 'groups;
                     }
                 }
             }
-            if group.is_empty() {
-                break;
-            }
-            groups.push(group);
-            if failure.is_some() {
-                break;
-            }
+            *slot = Some(group);
         }
+        // the places filled in order; a place VK gave nothing for ends the list (later groups keep theirs next time)
+        let groups: Vec<Vec<Login>> = slots.into_iter().map_while(|slot| slot).collect();
         {
             let mut table = crate::lock_unpoison(&self.table);
-            let client = table.clients.entry(key).or_default();
-            // what the client held beyond these stays until its end: it may still use it, and its host stays held
-            let mut kept: Vec<Vec<Login>> = groups.clone();
-            for old in client.groups.drain(..) {
-                if !kept.contains(&old) {
-                    kept.push(old);
-                }
+            if !groups.is_empty() {
+                let kept = if groups.len() == wanted { [groups.clone(), beyond].concat() } else { groups.clone() };
+                table.clients.insert(key, Client { groups: kept });
             }
-            client.groups = kept;
+            if let Err(error) = self.store.save_table(&table) {
+                eprintln!("[VK SERVER] Выданные логины не записаны: {error:#}");
+            }
         }
         if groups.is_empty() {
             return Err(failure.unwrap_or(Refused::Busy("VK не дал логинов".to_owned())));
@@ -716,6 +830,12 @@ impl VkServer {
             groups,
             refused: String::new(),
         })
+    }
+
+    /// A device of `password` that gave way to another (B6): it holds the password's logins no more. The hosts its logins
+    /// name stay held to VK's end.
+    pub fn forget(&self, password: &str, device: DeviceKey) {
+        crate::lock_unpoison(&self.table).clients.remove(&(password.to_owned(), device));
     }
 
     /// Whether a client's groups need making again soon (the sweep): one ends within the hour.
@@ -740,13 +860,13 @@ impl VkServer {
 
     /// The first look at an admitted direct request (no VK yet): its password (by its id among the ones the server knows),
     /// its MAC and window, a resend of one already answered. Silent for anything a password holder did not send.
-    pub fn take_direct(&self, packet: &[u8], passwords: &[String], now: u64) -> DirectStep {
+    pub fn take_direct(&self, packet: &[u8], source: std::net::IpAddr, passwords: &[String], now: u64) -> DirectStep {
         use sha2::Digest;
         let Some(id) = turn_logins::request_id(packet) else {
             return DirectStep::Ignore;
         };
         let mut direct = crate::lock_unpoison(&self.direct);
-        direct.answered.retain(|_, (at, _)| *at + ANSWERED_KEEP_SECS > now);
+        direct.answered.retain(|_, (at, _, _)| *at + ANSWERED_KEEP_SECS > now);
         let mut list = sha2::Sha256::new();
         for password in passwords {
             list.update(password.as_bytes());
@@ -763,8 +883,8 @@ impl VkServer {
         let Some(request) = turn_logins::open_request(packet, &keys, now) else {
             return DirectStep::Ignore;
         };
-        if let Some((_, parts)) = direct.answered.get(&request.nonce) {
-            return DirectStep::Again(parts.clone());
+        if let Some((_, from, parts)) = direct.answered.get(&request.nonce) {
+            return if *from == source { DirectStep::Again(parts.clone()) } else { DirectStep::Ignore };
         }
         if direct.in_flight.contains(&request.nonce) {
             return DirectStep::Ignore;
@@ -778,13 +898,13 @@ impl VkServer {
     }
 
     /// The sealed answer to a fresh direct request, kept for its resends.
-    pub fn seal_direct(&self, password: &str, request: &turn_logins::Request, logins: &Logins) -> Vec<Vec<u8>> {
+    pub fn seal_direct(&self, password: &str, request: &turn_logins::Request, source: std::net::IpAddr, logins: &Logins) -> Vec<Vec<u8>> {
         let mut answer_nonce = [0u8; 12];
         rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut answer_nonce);
         let parts = turn_logins::seal_answer(&turn_logins::Keys::of(password), request.nonce, answer_nonce, logins);
         let mut direct = crate::lock_unpoison(&self.direct);
         direct.in_flight.remove(&request.nonce);
-        direct.answered.insert(request.nonce, (now_secs(), parts.clone()));
+        direct.answered.insert(request.nonce, (now_secs(), source, parts.clone()));
         parts
     }
 
@@ -808,13 +928,21 @@ impl VkServer {
     }
 }
 
+/// Every relay host a login names.
+fn hosts_of(login: &Login) -> Vec<String> {
+    let mut hosts: Vec<String> = login.urls.iter().filter_map(|url| vk_calls::turn_url_host(url)).map(str::to_owned).collect();
+    hosts.sort();
+    hosts.dedup();
+    hosts
+}
+
 fn earliest(group: &[Login]) -> u64 {
     group.iter().map(|login| login.until).min().unwrap_or(0)
 }
 
 /// The login a params answer carries, handed out until VK's end less 30 min.
 pub fn login_of(params: &Value) -> Option<Login> {
-    let (username, credential, urls) = vk_calls::turn_server_of(params).ok()?;
+    let (username, credential, urls) = vk_calls::turn_server_of(params, |url| url.starts_with("turn:") || url.starts_with("turns:")).ok()?;
     let urls: Vec<String> = urls
         .into_iter()
         .filter(|url| url.starts_with("turn:") || url.starts_with("turns:"))
@@ -864,6 +992,11 @@ pub(crate) mod tests {
             self.answers.lock().unwrap().push_back((method.to_owned(), value, cookies.iter().map(|c| c.to_string()).collect()));
         }
 
+        /// An HTTP status with no JSON body (a 429, a 5xx).
+        fn answer_status(&self, method: &str, status: u16) {
+            self.answers.lock().unwrap().push_back((method.to_owned(), serde_json::json!({"__status": status}), Vec::new()));
+        }
+
         pub(crate) fn methods(&self) -> Vec<String> {
             self.sent.lock().unwrap().iter().map(|(method, _, _)| method.clone()).collect()
         }
@@ -889,6 +1022,9 @@ pub(crate) mod tests {
                 let mut answers = self.0.answers.lock().unwrap();
                 let at = answers.iter().position(|(name, _, _)| *name == method).with_context(|| format!("no answer for {method}"))?;
                 let (_, body, set_cookies) = answers.remove(at).unwrap();
+                if let Some(status) = body.get("__status").and_then(Value::as_u64) {
+                    return Ok(Reply { status: status as u16, set_cookies, body: Value::Null });
+                }
                 Ok(Reply { status: 200, set_cookies, body })
             })
         }
@@ -917,6 +1053,13 @@ pub(crate) mod tests {
     fn params(host: &str) -> Value {
         let end = now_secs() + 8 * 3600;
         serde_json::json!({"turn_server": {"username": format!("{end}:u-{host}"), "credential": "c", "urls": [format!("turn:{host}:3478?transport=udp")]}})
+    }
+
+    /// VK's own shape, seen live: two URLs on two relay hosts in one login.
+    fn params2(first: &str, second: &str) -> Value {
+        let end = now_secs() + 8 * 3600;
+        serde_json::json!({"turn_server": {"username": format!("{end}:u-{first}"), "credential": "c",
+            "urls": [format!("turn:{first}:19302"), format!("turn:{second}:19302")]}})
     }
 
     fn given_cookies(script: &Script) -> Given {
@@ -976,7 +1119,7 @@ pub(crate) mod tests {
         script.answer("vchat.getConversationParams", params("10.0.0.3"));
         session_answers(&script);
         script.answer("vchat.getConversationParams", params("10.0.0.4"));
-        let logins = vk.issue("pw", DeviceKey::Id(1), 20).await.unwrap();
+        let logins = vk.issue("pw", DeviceKey::Id(1), 20, None).await.unwrap();
         assert_eq!(logins.groups.len(), 2);
         assert_eq!(logins.streams, 20);
         let hosts: Vec<&str> = logins.groups.iter().flatten().map(|login| vk_calls::turn_url_host(&login.urls[0]).unwrap()).collect();
@@ -984,7 +1127,7 @@ pub(crate) mod tests {
         assert!(logins.groups.iter().flatten().all(|login| login.until + END_MARGIN_SECS > now_secs() + 7 * 3600));
         assert_eq!(vk.status().issued, 4);
         let sent = script.methods().len();
-        let again = vk.issue("pw", DeviceKey::Id(1), 20).await.unwrap();
+        let again = vk.issue("pw", DeviceKey::Id(1), 20, None).await.unwrap();
         assert_eq!(again, logins, "a reconnect gets the same ones");
         assert_eq!(script.methods().len(), sent, "no VK request for them");
         // another device of the password is another client: hosts of the first stay held
@@ -993,11 +1136,30 @@ pub(crate) mod tests {
         script.answer("vchat.getConversationParams", params("10.0.0.5"));
         session_answers(&script);
         script.answer("vchat.getConversationParams", params("10.0.0.6"));
-        let other = vk.issue("pw", DeviceKey::Id(2), 5).await.unwrap();
+        let other = vk.issue("pw", DeviceKey::Id(2), 5, None).await.unwrap();
         assert_eq!(other.groups.len(), 1);
         assert_eq!(other.streams, 5, "no more than asked");
         let hosts: Vec<&str> = other.groups[0].iter().map(|login| vk_calls::turn_url_host(&login.urls[0]).unwrap()).collect();
         assert_eq!(hosts, vec!["10.0.0.5", "10.0.0.6"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_host_any_login_names_is_named_by_another_unexpired_login() {
+        let dir = dir("hosts2");
+        let script = Arc::new(Script::default());
+        let vk = server(&dir, &script);
+        vk.give(given_cookies(&script)).await.unwrap();
+        session_answers(&script);
+        script.answer("vchat.startConversation", serde_json::json!({}));
+        script.answer("vchat.getConversationParams", params2("10.0.0.1", "10.0.0.2"));
+        // the second login's FIRST host is free, its second is the first login's: asked again
+        session_answers(&script);
+        script.answer("vchat.getConversationParams", params2("10.0.0.3", "10.0.0.1"));
+        script.answer("vchat.getConversationParams", params2("10.0.0.4", "10.0.0.5"));
+        let logins = vk.issue("pw", DeviceKey::Id(1), 10, None).await.unwrap();
+        let named: Vec<String> = logins.groups[0].iter().flat_map(hosts_of).collect();
+        assert_eq!(named, vec!["10.0.0.1", "10.0.0.2", "10.0.0.4", "10.0.0.5"]);
+        assert_eq!(script.methods().iter().filter(|m| *m == "vchat.getConversationParams").count(), 3);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1013,17 +1175,17 @@ pub(crate) mod tests {
         script.answer("vchat.getConversationParams", params("10.0.0.1"));
         session_answers(&script);
         script.answer("vchat.getConversationParams", params("10.0.0.2"));
-        let logins = vk.issue("pw", DeviceKey::Legacy, 10).await.unwrap();
+        let logins = vk.issue("pw", DeviceKey::Legacy, 10, None).await.unwrap();
         assert_eq!(logins.groups[0].len(), 2);
         assert_eq!(script.methods().iter().filter(|m| *m == "vchat.startConversation").count(), 2);
         // VK refuses the account: nothing is issued, the status says so, and it stays so after a restart
         script.answer("messages.getCallToken", serde_json::json!({"error": {"error_code": 18, "error_msg": "User was deleted or banned"}}));
-        let refused = vk.issue("pw", DeviceKey::Id(9), 10).await.unwrap_err();
+        let refused = vk.issue("pw", DeviceKey::Id(9), 10, None).await.unwrap_err();
         assert_eq!(refused, Refused::NoAccount);
         assert_eq!(vk.status().state, "broken");
         assert!(!vk.works());
         assert_eq!(server(&dir, &script).status().state, "broken");
-        assert_eq!(vk.issue("pw", DeviceKey::Id(9), 10).await.unwrap_err(), Refused::NoAccount);
+        assert_eq!(vk.issue("pw", DeviceKey::Id(9), 10, None).await.unwrap_err(), Refused::NoAccount);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1035,7 +1197,7 @@ pub(crate) mod tests {
         script.answer("messages.getCallToken", serde_json::json!({"error": {"error_code": 5, "error_msg": "User authorization failed"}}));
         script.answer("web_token", minted(777));
         script.answer("messages.getCallToken", serde_json::json!({"error": {"error_code": 5, "error_msg": "User authorization failed"}}));
-        assert_eq!(vk.issue("pw", DeviceKey::Legacy, 10).await.unwrap_err(), Refused::NoAccount);
+        assert_eq!(vk.issue("pw", DeviceKey::Legacy, 10, None).await.unwrap_err(), Refused::NoAccount);
         assert_eq!(script.methods().iter().filter(|m| *m == "web_token").count(), 2, "one mint past the stale token");
         assert_eq!(vk.status().state, "broken");
     }
@@ -1048,22 +1210,25 @@ pub(crate) mod tests {
         let now = 1_000_000;
         let packet = turn_logins::request(&keys, [5; 12], now, 20, Some(7));
         let passwords = vec!["other".to_owned(), "pw".to_owned()];
-        assert_eq!(vk.take_direct(&packet, &["nope".to_owned()], now), DirectStep::Ignore, "an unknown key: silent");
-        let DirectStep::Fresh { password, request } = vk.take_direct(&packet, &passwords, now) else { panic!() };
+        let source: std::net::IpAddr = "198.51.100.7".parse().unwrap();
+        assert_eq!(vk.take_direct(&packet, source, &["nope".to_owned()], now), DirectStep::Ignore, "an unknown key: silent");
+        let DirectStep::Fresh { password, request } = vk.take_direct(&packet, source, &passwords, now) else { panic!() };
         assert_eq!((password.as_str(), request.streams, request.device), ("pw", 20, Some(7)));
-        assert_eq!(vk.take_direct(&packet, &passwords, now), DirectStep::Ignore, "a resend while it is made");
+        assert_eq!(vk.take_direct(&packet, source, &passwords, now), DirectStep::Ignore, "a resend while it is made");
         let logins = Logins { version: turn_logins::VERSION, refused: refusal::BUSY.into(), ..Default::default() };
-        let parts = vk.seal_direct(&password, &request, &logins);
-        assert_eq!(vk.take_direct(&packet, &passwords, now), DirectStep::Again(parts.clone()), "a resend after");
+        let parts = vk.seal_direct(&password, &request, source, &logins);
+        assert_eq!(vk.take_direct(&packet, source, &passwords, now), DirectStep::Again(parts.clone()), "a resend after");
+        let other: std::net::IpAddr = "203.0.113.99".parse().unwrap();
+        assert_eq!(vk.take_direct(&packet, other, &passwords, now), DirectStep::Ignore, "never reflected to another address");
         let next = turn_logins::request(&keys, [6; 12], now + 1, 20, Some(7));
-        assert_eq!(vk.take_direct(&next, &passwords, now + 1), DirectStep::Ignore, "one a key per 5 s");
-        assert!(matches!(vk.take_direct(&next, &passwords, now + 6), DirectStep::Fresh { .. }));
+        assert_eq!(vk.take_direct(&next, source, &passwords, now + 1), DirectStep::Ignore, "one a key per 5 s");
+        assert!(matches!(vk.take_direct(&next, source, &passwords, now + 6), DirectStep::Fresh { .. }));
         let mut forged = turn_logins::request(&keys, [8; 12], now + 7, 20, Some(7));
         forged[60] ^= 1;
-        assert_eq!(vk.take_direct(&forged, &passwords, now + 20), DirectStep::Ignore, "a forged one");
+        assert_eq!(vk.take_direct(&forged, source, &passwords, now + 20), DirectStep::Ignore, "a forged one");
         // a password added since: the ids are made again for the new list
         let added = turn_logins::request(&turn_logins::Keys::of("new"), [9; 12], now + 30, 10, None);
-        assert!(matches!(vk.take_direct(&added, &[passwords.clone(), vec!["new".to_owned()]].concat(), now + 30), DirectStep::Fresh { .. }));
+        assert!(matches!(vk.take_direct(&added, source, &[passwords.clone(), vec!["new".to_owned()]].concat(), now + 30), DirectStep::Fresh { .. }));
         // a source past its share a minute is dropped before anything is looked at; another source is not
         let flood: std::net::IpAddr = "198.51.100.8".parse().unwrap();
         for _ in 0..DIRECT_PER_SOURCE_PER_MIN {
@@ -1091,6 +1256,109 @@ pub(crate) mod tests {
         let due = vk.due(|session| session != 13);
         assert_eq!(due, vec![("a".to_owned(), DeviceKey::Id(1), 11)], "b has hours left, c's session is gone");
         assert!(vk.due(|_| true).iter().all(|(password, _, _)| password != "c"), "a gone session is forgotten");
+    }
+
+
+    #[tokio::test(start_paused = true)]
+    async fn the_table_outlives_a_restart_a_group_keeps_its_place_and_a_host_is_held_past_vks_end() {
+        let dir = dir("keep");
+        let script = Arc::new(Script::default());
+        let vk = server(&dir, &script);
+        vk.give(given_cookies(&script)).await.unwrap();
+        session_answers(&script);
+        script.answer("vchat.startConversation", serde_json::json!({}));
+        for host in ["10.0.0.1", "10.0.0.2"] {
+            script.answer("vchat.getConversationParams", params(host));
+            session_answers(&script);
+        }
+        script.answer("vchat.getConversationParams", params("10.0.0.3"));
+        session_answers(&script);
+        script.answer("vchat.getConversationParams", params("10.0.0.4"));
+        let first = vk.issue("pw", DeviceKey::Id(1), 20, None).await.unwrap();
+        // the server restarts: the same logins to the reconnect, no VK request, and the hosts still held
+        let again = server(&dir, &script);
+        let sent = script.methods().len();
+        assert_eq!(again.issue("pw", DeviceKey::Id(1), 20, None).await.unwrap(), first);
+        assert_eq!(script.methods().len(), sent, "kept across the restart");
+        let held = again.table.lock().unwrap().hosts.get("10.0.0.1").copied().unwrap();
+        assert!(held >= first.groups[0][0].until + END_MARGIN_SECS + HOST_HOLD_AFTER_END_SECS, "held past VK's end");
+        // group 1 nears its end: made again IN ITS PLACE, group 2 untouched (a credential group stays one group)
+        {
+            let mut table = again.table.lock().unwrap();
+            let client = table.clients.get_mut(&("pw".to_owned(), DeviceKey::Id(1))).unwrap();
+            for login in &mut client.groups[0] {
+                login.until = now_secs() + 60;
+            }
+        }
+        // the restarted server mints anew and makes its call again
+        script.answer("web_token", minted(777));
+        session_answers(&script);
+        script.answer("vchat.startConversation", serde_json::json!({}));
+        script.answer("vchat.getConversationParams", params("10.0.0.5"));
+        session_answers(&script);
+        script.answer("vchat.getConversationParams", params("10.0.0.6"));
+        let refreshed = again.issue("pw", DeviceKey::Id(1), 20, None).await.unwrap();
+        assert_eq!(refreshed.groups[1], first.groups[1]);
+        let hosts: Vec<String> = refreshed.groups[0].iter().flat_map(hosts_of).collect();
+        assert_eq!(hosts, vec!["10.0.0.5", "10.0.0.6"]);
+        // a smaller ask (a direct one) hands out the first groups only; the rest stay the client's for its full ask
+        let sent = script.methods().len();
+        let fewer = again.issue("pw", DeviceKey::Id(1), 10, None).await.unwrap();
+        assert_eq!(fewer.groups, refreshed.groups[..1]);
+        assert_eq!(again.issue("pw", DeviceKey::Id(1), 20, None).await.unwrap().groups, refreshed.groups);
+        assert_eq!(script.methods().len(), sent, "nothing made again");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_password_past_its_devices_gets_no_more_logins() {
+        let dir = dir("devices");
+        let script = Arc::new(Script::default());
+        let vk = server(&dir, &script);
+        vk.give(given_cookies(&script)).await.unwrap();
+        session_answers(&script);
+        script.answer("vchat.startConversation", serde_json::json!({}));
+        for (index, host) in ["10.0.1.1", "10.0.1.2", "10.0.1.3", "10.0.1.4"].iter().enumerate() {
+            script.answer("vchat.getConversationParams", params(host));
+            if index < 3 {
+                session_answers(&script);
+            }
+        }
+        vk.issue("pw", DeviceKey::Id(1), 10, Some(2)).await.unwrap();
+        vk.issue("pw", DeviceKey::Id(2), 10, Some(2)).await.unwrap();
+        assert_eq!(vk.issue("pw", DeviceKey::Id(3), 10, Some(2)).await.unwrap_err(), Refused::Devices);
+        assert_eq!(Refused::Devices.code(), refusal::DEVICES);
+        // a device B6 made give way holds none: a new one takes its place
+        vk.forget("pw", DeviceKey::Id(2));
+        for host in ["10.0.1.5", "10.0.1.6"] {
+            session_answers(&script);
+            script.answer("vchat.getConversationParams", params(host));
+        }
+        assert!(vk.issue("pw", DeviceKey::Id(3), 10, Some(2)).await.is_ok());
+        // a device that holds logins is never refused for it, nor another password
+        assert!(vk.issue("pw", DeviceKey::Id(1), 10, Some(2)).await.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_unauthorized_ends_the_session_and_a_429_holds_the_gate() {
+        let dir = dir("transient");
+        let script = Arc::new(Script::default());
+        let vk = server(&dir, &script);
+        vk.give(given_cookies(&script)).await.unwrap();
+        // the 12-min re-mint gets a passing error: busy, the account still works
+        *vk.token.lock().await = None;
+        script.answer("web_token", serde_json::json!({"type": "error", "error_info": "flood control"}));
+        assert!(matches!(vk.issue("pw", DeviceKey::Legacy, 10, None).await.unwrap_err(), Refused::Busy(_)));
+        assert!(vk.works(), "a passing error is no dead session");
+        // HTTP 429 is VK's rate limit: the gate pauses, nothing asked again at once
+        script.answer("web_token", minted(777));
+        script.answer_status("messages.getCallToken", 429);
+        assert!(matches!(vk.issue("pw", DeviceKey::Legacy, 10, None).await.unwrap_err(), Refused::Busy(_)));
+        assert_eq!(script.methods().iter().filter(|m| *m == "messages.getCallToken").count(), 1, "no retry of a 429");
+        // unauthorized: the session ended
+        *vk.token.lock().await = None;
+        script.answer("web_token", serde_json::json!({"type": "error", "error_info": "unauthorized"}));
+        assert_eq!(vk.issue("pw", DeviceKey::Legacy, 10, None).await.unwrap_err(), Refused::NoAccount);
+        assert!(!vk.works());
     }
 
     #[test]

@@ -178,7 +178,13 @@ internal fun HomeTab(
         stage = startStage(state, progress, tunconf),
         notices = homeNotices(
             state, notifications, wifi, start.linkMissing, subscription, vkAccounts, start.accountSelected, vkRefused, questions,
-            pausedFor, fix, noAccount = if (connectionAccess == VkAccess.Server) false else vkAccountsKnown?.isEmpty(),
+            pausedFor, fix,
+            // nothing is said before the way is read (the review's F28), nor of an account «С сервера» does not need
+            noAccount = when (connectionAccess) {
+                null -> null
+                VkAccess.Server -> false
+                else -> vkAccountsKnown?.isEmpty()
+            },
         ),
         actions = HomeActions(
             tap = start.tap,

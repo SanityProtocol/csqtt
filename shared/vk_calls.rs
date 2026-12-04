@@ -353,7 +353,7 @@ pub fn web_token_of(value: &Value) -> Option<(String, u64, String)> {
 // ---------------------------------------------------------------- the TURN login an answer carries
 
 /// The TURN server of a params or join answer: its login, its credential and every URL it names (unfiltered).
-pub fn turn_server_of(response: &Value) -> Result<(&str, &str, Vec<&str>)> {
+pub fn turn_server_of(response: &Value, supported: impl Fn(&str) -> bool) -> Result<(&str, &str, Vec<&str>)> {
     let turn = response
         .get("turn_server")
         .or_else(|| response.get("turn_servers").and_then(Value::as_array).and_then(|servers| servers.first()))
@@ -365,14 +365,12 @@ pub fn turn_server_of(response: &Value) -> Result<(&str, &str, Vec<&str>)> {
         .or_else(|| turn.get("password"))
         .and_then(Value::as_str)
         .context("missing credential in turn_server")?;
+    // the URLs the caller can use: a list's, else a single `urls`, else `url` (one `urls` it cannot use falls to `url`)
+    let one = |key: &str| turn.get(key).and_then(Value::as_str).map(str::trim).filter(|url| supported(url));
     let urls: Vec<&str> = if let Some(list) = turn.get("urls").and_then(Value::as_array) {
-        list.iter().filter_map(Value::as_str).map(str::trim).collect()
-    } else if let Some(one) = turn.get("urls").and_then(Value::as_str) {
-        vec![one.trim()]
-    } else if let Some(one) = turn.get("url").and_then(Value::as_str) {
-        vec![one.trim()]
+        list.iter().filter_map(Value::as_str).map(str::trim).filter(|url| supported(url)).collect()
     } else {
-        Vec::new()
+        one("urls").or_else(|| one("url")).into_iter().collect()
     };
     Ok((username, password, urls))
 }
@@ -452,9 +450,12 @@ mod tests {
     #[test]
     fn the_turn_server_of_an_answer_is_read_from_each_shape() {
         let one = serde_json::json!({"turn_server": {"username": "u", "credential": "p", "urls": ["turn:1.2.3.4:3478?transport=udp"]}});
-        assert_eq!(turn_server_of(&one).unwrap(), ("u", "p", vec!["turn:1.2.3.4:3478?transport=udp"]));
+        assert_eq!(turn_server_of(&one, |_| true).unwrap(), ("u", "p", vec!["turn:1.2.3.4:3478?transport=udp"]));
         let list = serde_json::json!({"turn_servers": [{"username": "u", "password": "p", "url": "turn:h:1"}]});
-        assert_eq!(turn_server_of(&list).unwrap(), ("u", "p", vec!["turn:h:1"]));
-        assert!(turn_server_of(&serde_json::json!({})).is_err());
+        assert_eq!(turn_server_of(&list, |_| true).unwrap(), ("u", "p", vec!["turn:h:1"]));
+        assert!(turn_server_of(&serde_json::json!({}), |_| true).is_err());
+        // a single `urls` the caller cannot use falls to `url`, as the core's parse always did
+        let both = serde_json::json!({"turn_server": {"username": "u", "credential": "p", "urls": "stun:x:1", "url": "turn:y:2"}});
+        assert_eq!(turn_server_of(&both, |url| url.starts_with("turn")).unwrap().2, vec!["turn:y:2"]);
     }
 }

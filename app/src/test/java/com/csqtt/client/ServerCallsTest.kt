@@ -70,6 +70,12 @@ class ServerCallsTest {
         assertTrue(StopCause.signInHelps(StopCause.SERVER_UNREACHABLE))
         assertTrue(StopCause.signInHelps(stop.cause))
         assertFalse(StopCause.signInHelps(StopCause.PASSWORD_REFUSED))
+        // the line says why: out of reach, or the server's own no (the review's F16)
+        assertEquals(RunKeeps.SERVER_FALLBACK_LOG, (own as ServerCallsExit.OwnCall).said)
+        val refused = RunKeeps.serverCallsExit(noAccount, "12345") as ServerCallsExit.OwnCall
+        assertEquals(RunKeeps.SERVER_REFUSED_FALLBACK_LOG, refused.said)
+        // the password's device limit: no way to the server works, never «Свой звонок»
+        assertFalse(ServerCallsWord.fallsBack(ServerCallsWord.DEVICES))
     }
 
     @Test
@@ -92,6 +98,24 @@ class ServerCallsTest {
         assertFalse("never in a log's words", event.toString().contains("u5"))
         val empty = CsqttConstants.General.CSQTT_EVENT_PREFIX + "TURN_LOGINS|" + JSONObject().put("logins", "{\"v\":1,\"groups\":[]}")
         assertNull(TunnelEventParser.parse(empty))
+        // the core packs them (gzip + base64): seven groups run past a log line's 4096 bytes (the review's F15)
+        val packed = java.io.ByteArrayOutputStream().also { out ->
+            java.util.zip.GZIPOutputStream(out).use { it.write(json.toByteArray()) }
+        }.toByteArray()
+        val gz = CsqttConstants.General.CSQTT_EVENT_PREFIX + "TURN_LOGINS|" +
+            JSONObject().put("logins_gz", java.util.Base64.getEncoder().encodeToString(packed))
+        assertEquals(json, (TunnelEventParser.parse(gz) as TunnelEventParser.Event.ServerLogins).json)
+    }
+
+    @Test
+    fun `a deleted profile takes the server account id its panel said along`() {
+        val ids = androidx.datastore.preferences.core.stringPreferencesKey("server_vk_ids_v1")
+        val prefs = androidx.datastore.preferences.core.mutablePreferencesOf()
+        prefs[ids] = JSONObject().put("2", "111").put("4", "222").toString()
+        SettingsStore.deleteProfileKeys(prefs, 2)
+        val left = JSONObject(prefs[ids]!!)
+        assertFalse(left.has("2"))
+        assertEquals("222", left.optString("4"))
     }
 
     @Test

@@ -1309,6 +1309,14 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             val heir = if (wasConnection) connectionAfter(prefs, gone + profile) else null
             val record = linkedVps(prefs, profile)
             clearProfileKeys(prefs, profile, CONNECTION)
+            // the server account id this profile's panel last said (one account one place) goes with it (the review's F8)
+            prefs[SERVER_VK_IDS]?.let { raw ->
+                val root = runCatching { JSONObject(raw) }.getOrElse { JSONObject() }
+                if (root.has(profile.toString())) {
+                    root.remove(profile.toString())
+                    prefs[SERVER_VK_IDS] = root.toString()
+                }
+            }
             // a record with no address is in no list of «Сервер» (an older build's half-filled form), so nothing could
             // ever delete the SSH password or key it holds: it goes with the last profile that linked it (B4a's F18)
             if (record != null && prefs[getProfileKey(DEPLOY_IP, record)].isNullOrBlank() && profileIndices.none { linkedVps(prefs, it) == record }) {

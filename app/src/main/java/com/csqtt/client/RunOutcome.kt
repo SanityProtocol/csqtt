@@ -257,8 +257,9 @@ internal object RunKeeps {
     fun deletionWaits(running: Boolean, starting: Boolean, paused: Boolean, stopping: Boolean): Boolean =
         paused || ((running || starting) && !stopping)
 
-    /** «Логи» when a run of «С сервера» goes on as «Свой звонок» (D6). */
+    /** «Логи» when a run of «С сервера» goes on as «Свой звонок» (D6): the server out of reach, or its own refusal. */
     const val SERVER_FALLBACK_LOG = "[VK] Звонки с сервера не получить из этой сети · этот запуск идёт «Свой звонок» на аккаунте телефона"
+    const val SERVER_REFUSED_FALLBACK_LOG = "[VK] Сервер не дал звонки VK · этот запуск идёт «Свой звонок» на аккаунте телефона"
 
     /**
      * The exit of a core that got no logins from the server (D6): with an account selected on the phone ([selected]),
@@ -266,7 +267,9 @@ internal object RunKeeps {
      * saying what to do: another network, or a sign-in to VK. The server answering with its own reason says that reason.
      */
     fun serverCallsExit(word: CoreFatal.ServerCalls, selected: String): ServerCallsExit = when {
-        selected.isNotBlank() -> ServerCallsExit.OwnCall(selected, SERVER_FALLBACK_LOG)
+        selected.isNotBlank() -> ServerCallsExit.OwnCall(
+            selected, if (word.code == ServerCallsWord.UNREACHABLE) SERVER_FALLBACK_LOG else SERVER_REFUSED_FALLBACK_LOG,
+        )
         word.code == ServerCallsWord.UNREACHABLE -> ServerCallsExit.Stop(StopCause.SERVER_UNREACHABLE)
         else -> ServerCallsExit.Stop(StopCause.serverRefused(word.message))
     }

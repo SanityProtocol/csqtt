@@ -887,7 +887,9 @@ fn check_fatal_call(response: &Value) -> Result<()> {
 }
 
 // The call's end and VK's closed guest entry are read as the server reads them («С сервера»): one copy
-pub(crate) use crate::vk_calls::{is_fatal_call_code, is_fatal_call_error, is_guest_entry_closed};
+pub(crate) use crate::vk_calls::{is_fatal_call_error, is_guest_entry_closed};
+#[cfg(test)]
+use crate::vk_calls::is_fatal_call_code;
 
 fn vk_error_message(error: &Value) -> &str {
     error
@@ -943,7 +945,7 @@ fn error_code(value: Option<&Value>) -> i64 {
 }
 
 pub(crate) fn parse_turn_credentials(response: &Value) -> Result<TurnCredentials> {
-    let (username, password, urls) = crate::vk_calls::turn_server_of(response)?;
+    let (username, password, urls) = crate::vk_calls::turn_server_of(response, crate::turn_endpoint::is_supported_turn_uri)?;
     let addresses: Vec<Arc<str>> =
         urls.into_iter().filter(|url| crate::turn_endpoint::is_supported_turn_uri(url)).map(Arc::from).collect();
     if addresses.is_empty() {

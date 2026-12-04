@@ -361,6 +361,7 @@ object TunnelManager {
         currentParams = params
         reconnecting.value = false
         serverFallbackOn.value = params?.serverFallback == true
+        if (params?.serverFallback != true) serverFallbackCode.value = ""
     }
 
     /**
@@ -390,6 +391,9 @@ object TunnelManager {
      * «Звонки VK» («Сейчас: свой звонок — сервер недоступен из этой сети») while it lasts.
      */
     val serverFallbackOn = MutableStateFlow(false)
+
+    /** Why the run went «Свой звонок» (the core's word: ServerCallsWord), so its line says the reason (the review's F16). */
+    val serverFallbackCode = MutableStateFlow("")
     val stopping = MutableStateFlow(false)
     val config = MutableStateFlow<String?>(null)
     val activeWorkers = MutableStateFlow(0)
@@ -1005,6 +1009,9 @@ object TunnelManager {
                 // «С сервера» (D5b): kept for the next start of this server and password; never in «Логи»
                 val params = currentParams
                 if (params != null && params.vkHashMode == CsqttConstants.VkAutoHash.MODE_SERVER) {
+                    // the run's own restarts (a network swap, a crash restart) start from these, not from the ones the
+                    // run started with (the review's F1): a swap onto a whitelist network then needs nothing but VK's relays
+                    currentParams = params.copy(serverLogins = event.json)
                     activeContext()?.let { ctx ->
                         activeScope.launch {
                             runCatching { SettingsStore(ctx).saveServerLogins(params.peer, params.connectionPassword, event.json) }
@@ -2267,6 +2274,7 @@ object TunnelManager {
                                         serverFallback = true,
                                     )
                                     serverFallbackOn.value = true
+                                    serverFallbackCode.value = serverCalls.code
                                 }
                                 is ServerCallsExit.Stop -> if (identity.fatal.record(exit.cause)) {
                                     recordRunFailure(exit.cause)
@@ -2633,6 +2641,7 @@ object TunnelManager {
     ) {
         stopping.value = true
         serverFallbackOn.value = false
+        serverFallbackCode.value = ""
         switchTarget = null
         lifecycleState.requestStop()
         if (!preserveWifiAutoPause) leaveWifiAutoPause()

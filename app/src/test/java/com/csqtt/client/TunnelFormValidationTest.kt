@@ -116,9 +116,9 @@ class TunnelFormValidationTest {
         // without hashes» — they come back where they went
         assertEquals("every one of the owner's was taken out", LinkNote.AllRemoved, note(listOf(a), removed = setOf(a)))
         assertNull("the participant's own carry it", note(listOf(a), removed = setOf(a), own = true))
-        // the own call uses no hashes: nothing is said of them, with an account or without one (a missing account is
-        // said at the field)
-        for (way in listOf(VkAccess.Around)) {
+        // the own call and «С сервера» use no hashes: nothing is said of them, with an account or without one (a missing
+        // account is said at the field; card p3-vk-server-calls: the device test showed «нужны хеши» on a connected run)
+        for (way in listOf(VkAccess.Around, VkAccess.Server)) {
             assertNull("$way", note(emptyList(), access = way))
             assertNull("$way", note(listOf(a), removed = setOf(a), access = way))
             assertNull("$way", note(listOf(a, b), results = dead, access = way))

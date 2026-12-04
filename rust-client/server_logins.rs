@@ -70,6 +70,7 @@ pub fn refusal_message(refused: &str) -> String {
         turn_logins::refusal::OFF => "Сервер больше не раздаёт звонки VK",
         turn_logins::refusal::NO_ACCOUNT => "Аккаунт VK сервера не работает",
         turn_logins::refusal::DENIED => "Пароль подключения отключён или истёк",
+        turn_logins::refusal::DEVICES => "Достигнут лимит устройств для этого пароля",
         _ => "Сервер не смог получить звонки VK, попробует позже",
     }
     .to_owned()
@@ -117,8 +118,9 @@ impl ServerLogins {
         held.groups = groups;
     }
 
-    pub fn groups(&self) -> usize {
-        self.held.lock().unwrap_or_else(|error| error.into_inner()).groups.len()
+    fn any_usable(&self) -> bool {
+        let now = now_secs();
+        self.held.lock().unwrap_or_else(|error| error.into_inner()).groups.iter().flatten().any(|login| login.until > now)
     }
 
     fn take(&self, group: usize) -> Option<Login> {
@@ -135,11 +137,15 @@ impl ServerLogins {
     }
 
     /// The credentials of group `credential_id` (1-based, as the worker numbers its credential sets): its next login.
-    /// A group with none left that is still usable asks the server straight away, once.
+    /// A group with none while others have logins waits for the server's through the tunnel (they come at the run's first
+    /// connect: a direct answer carries the first groups only); with none usable at all the server is asked straight.
     pub async fn get(&self, credential_id: usize) -> Result<TurnCredentials> {
         let group = credential_id.saturating_sub(1);
         if let Some(login) = self.take(group) {
             return credentials_of(&login);
+        }
+        if self.any_usable() {
+            bail!("логины группы {} придут с сервера через туннель", group + 1);
         }
         {
             let _one = self.fetching.lock().await;
@@ -243,7 +249,9 @@ pub async fn for_start(
     timeout: Duration,
 ) -> std::result::Result<(Logins, bool), (String, String)> {
     let now = now_secs();
-    let wanted = streams.div_ceil(10).max(1) as usize;
+    // what the server allows the run (its password's limit, said with the logins) caps what must be covered (F11)
+    let allowed = cached.as_ref().map_or(streams, |logins| if logins.streams > 0 { streams.min(logins.streams) } else { streams });
+    let wanted = allowed.div_ceil(10).max(1) as usize;
     let usable = cached.as_ref().map(|logins| turn_logins::usable(logins, now)).unwrap_or_default();
     if usable.len() >= wanted {
         crate::log_error!("[С СЕРВЕРА] Логины из памяти приложения: групп {}", usable.len());
@@ -251,6 +259,17 @@ pub async fn for_start(
     }
     match request(peer, password, device, streams, timeout).await {
         Ok(logins) if logins.refused.is_empty() && !logins.groups.is_empty() => Ok((logins, true)),
+        // the server said no for now, but kept logins still run: they do (D6 is for none usable; the review's F12) —
+        // not for a refused password or the device limit, where no way to the server works
+        Ok(logins)
+            if !logins.refused.is_empty()
+                && !usable.is_empty()
+                && logins.refused != turn_logins::refusal::DENIED
+                && logins.refused != turn_logins::refusal::DEVICES =>
+        {
+            crate::log_error!("[С СЕРВЕРА] Сервер не дал логинов ({}): запуск на сохранённых, групп {}", logins.refused, usable.len());
+            Ok((cached.expect("usable came from it"), false))
+        }
         Ok(logins) if !logins.refused.is_empty() => {
             Err((refusal_code(&logins.refused), refusal_message(&logins.refused)))
         }
@@ -300,9 +319,15 @@ mod tests {
         let held = held(vec![vec![login("old", now - 1), login("new", now + 3600)]]);
         assert_eq!(&*held.get(1).await.unwrap().username, "new");
         assert_eq!(&*held.get(1).await.unwrap().username, "new");
-        // group 2 has none: the direct request goes to 127.0.0.1:9 (nothing answers) — an error, not a panic
-        let Err(error) = tokio::time::timeout(Duration::from_secs(30), held.get(2)).await.unwrap() else {
-            panic!("a group with no login and no server got credentials");
+        // group 2 has none while group 1 has: it waits for the server's through the tunnel, no direct request
+        let Err(error) = tokio::time::timeout(Duration::from_secs(1), held.get(2)).await.unwrap() else {
+            panic!("a group with no login got credentials");
+        };
+        assert!(format!("{error:#}").contains("через туннель"), "{error:#}");
+        // none usable at all: the server is asked (127.0.0.1:9, nothing answers) — an error, not a panic
+        let gone = self::held(vec![vec![login("old", now - 1)]]);
+        let Err(error) = tokio::time::timeout(Duration::from_secs(30), gone.get(1)).await.unwrap() else {
+            panic!("a run with no login and no server got credentials");
         };
         assert!(format!("{error:#}").contains("логины с сервера"), "{error:#}");
     }
@@ -343,6 +368,25 @@ mod tests {
         });
         let got = request(peer, "pw", Some(5), 30, Duration::from_secs(5)).await.unwrap();
         assert_eq!(got, answer);
+        // a refusal for now (busy) with kept logins still usable: the run goes on them (the review's F12); a refused
+        // password is never run on them
+        for (why, runs) in [(turn_logins::refusal::BUSY, true), (turn_logins::refusal::DENIED, false)] {
+            let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let peer = server.local_addr().unwrap();
+            tokio::spawn(async move {
+                let mut buffer = vec![0u8; 2048];
+                let (read, from) = server.recv_from(&mut buffer).await.unwrap();
+                let keys = Keys::of("pw");
+                let request = turn_logins::open_request(&buffer[..read], &keys, now_secs()).unwrap();
+                let no = Logins { version: turn_logins::VERSION, refused: why.into(), ..Default::default() };
+                for part in turn_logins::seal_answer(&keys, request.nonce, [2; 12], &no) {
+                    server.send_to(&part, from).await.unwrap();
+                }
+            });
+            let one = logins(vec![vec![login("a", far)]]);
+            let started = for_start(Some(Logins { streams: 20, ..one.clone() }), peer, "pw", None, 20, Duration::from_secs(5)).await;
+            assert_eq!(started.is_ok(), runs, "{why}");
+        }
         let (code, message) = (refusal_code("no_account"), refusal_message("no_account"));
         assert_eq!(code, "TURN_LOGINS_NO_ACCOUNT");
         assert!(message.contains("Аккаунт VK сервера"));

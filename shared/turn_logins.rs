@@ -33,7 +33,8 @@ pub struct Login {
 
 /// What the server hands a client: one group of logins per 10 streams, each group two logins on two relay hosts (the
 /// second is the one a reconnect takes when the first's host still holds the client's dropped relays, M18), and the
-/// streams the server allows its password. A refusal instead says why no logins come (`refused`, see [`Refusal`]).
+/// streams the server allows this run (its password's limit; a direct answer may carry fewer groups — the rest come
+/// through the tunnel). A refusal instead says why no logins come (`refused`, see [`refusal`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Logins {
     #[serde(rename = "v")]
@@ -56,6 +57,8 @@ pub mod refusal {
     pub const BUSY: &str = "busy";
     /// The password is switched off or has run out.
     pub const DENIED: &str = "denied";
+    /// The password's devices already hold logins: B6's device limit.
+    pub const DEVICES: &str = "devices";
 }
 
 pub const VERSION: u32 = 1;

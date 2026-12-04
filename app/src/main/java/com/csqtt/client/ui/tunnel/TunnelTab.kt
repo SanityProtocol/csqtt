@@ -76,6 +76,7 @@ import com.csqtt.client.VkAccounts
 import com.csqtt.client.TunnelAuthSnapshot
 import com.csqtt.client.TunnelIssues
 import com.csqtt.client.TunnelManager
+import com.csqtt.client.ServerCallsWord
 import com.csqtt.client.VkHashValidationCodec
 import com.csqtt.client.VkHashValidationStatus
 import com.csqtt.client.draftLeft
@@ -834,8 +835,12 @@ private fun AccessControls(view: TunnelView) {
         // no account row: the server's account makes the calls (D7); D6's run on the phone's own account says so
         Text(stringResource(R.string.tunnel_server_calls_line), style = Type.sub, color = Csq.colors.muted)
         val fallback by TunnelManager.serverFallbackOn.collectAsStateWithLifecycle()
+        val why by TunnelManager.serverFallbackCode.collectAsStateWithLifecycle()
         if (fallback && view.runsHere) {
-            Text(stringResource(R.string.tunnel_server_fallback), style = Type.sub, color = Csq.colors.warn)
+            Text(
+                stringResource(if (why.isEmpty() || why == ServerCallsWord.UNREACHABLE) R.string.tunnel_server_fallback else R.string.tunnel_server_fallback_refused),
+                style = Type.sub, color = Csq.colors.warn,
+            )
         }
     } else {
         AccountControls(view)

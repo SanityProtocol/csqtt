@@ -533,7 +533,7 @@ private fun ListNotice(notice: HomeNotice, view: HomeView) {
                 else -> notice.cause
             },
             // no VK account on the phone (the canvas's no-account card): why, and that nothing was started
-            if (notice.cause == StopCause.SERVER_UNREACHABLE) notice.cause
+            if (notice.cause == StopCause.SERVER_UNREACHABLE) stringResource(R.string.home_server_unreachable_text)
             else if (notice.cause == StopCause.VK_SIGN_IN) stringResource(R.string.home_stopped_no_account) else notice.refused?.let { refused ->
                 val at = noticeTime(refused.refusedAt)
                 if (refused.userId.isEmpty()) stringResource(R.string.home_stopped_refused, at)

@@ -68,7 +68,8 @@ const MEMORY_COMPACT_INTERVAL_MS: u64 = 5_000;
 const SESSION_MAINTENANCE_INTERVAL_MS: u64 = 1_000;
 const SETUP_BUDGET_PER_TICK: usize = 1024;
 /// «С сервера»: the first-logins requests a tick hands to the control loop at most — a flood of request-shaped datagrams
-/// never fills the channel the sessions' own events go through (the analysis round of card p3-vk-server-calls)
+/// never fills the channel the sessions' own events go through (the analysis round of card p3-vk-server-calls) — and one
+/// address at most one of them a tick, so one flooding address never takes the others' share (the review's F21)
 const TURN_REQUESTS_PER_TICK: usize = 8;
 const DTLS_TABLE_LIMIT: usize = 1024;
 const UNAUTHENTICATED_SETUP_LOG_INTERVAL_MS: u64 = 10_000;
@@ -1846,6 +1847,7 @@ struct ProtocolEngine {
     io_metrics_enabled: bool,
     setup_budget: usize,
     turn_budget: usize,
+    turn_sources: Vec<IpAddr>,
     unauthenticated_setup_logged: bool,
     last_unauthenticated_setup_log_ms: u64,
     uplink_source_drops: u64,
@@ -1924,6 +1926,7 @@ impl ProtocolEngine {
             io_metrics_enabled: false,
             setup_budget: SETUP_BUDGET_PER_TICK * 2,
             turn_budget: TURN_REQUESTS_PER_TICK,
+            turn_sources: Vec::with_capacity(TURN_REQUESTS_PER_TICK),
             unauthenticated_setup_logged: false,
             last_unauthenticated_setup_log_ms: 0,
             uplink_source_drops: 0,
@@ -3309,8 +3312,9 @@ impl DataplaneLogic for ProtocolEngine {
         if crate::turn_logins::is_request(packet) {
             // «С сервера»: a first-logins request (an exact size and prefix); answered, or not, off the dataplane, and
             // no more of them a tick than TURN_REQUESTS_PER_TICK
-            if self.turn_budget > 0 {
+            if self.turn_budget > 0 && !self.turn_sources.contains(&peer.ip()) {
                 self.turn_budget -= 1;
+                self.turn_sources.push(peer.ip());
                 let _ = self.control_tx.try_send(ControlEvent::TurnRequest {
                     peer,
                     local_ip,
@@ -3572,6 +3576,7 @@ impl DataplaneLogic for ProtocolEngine {
         }
         self.setup_budget = SETUP_BUDGET_PER_TICK;
         self.turn_budget = TURN_REQUESTS_PER_TICK;
+        self.turn_sources.clear();
         if self
             .monotonic_ms
             .saturating_sub(self.last_session_maintenance_ms)
@@ -4295,7 +4300,7 @@ async fn answer_turn_request(app: Arc<App>, peer: SocketAddr, local_ip: Option<I
             .chain(db.passwords.keys().cloned())
             .collect()
     };
-    let parts = match app.vk.take_direct(&packet, &passwords, crate::vk_server::now_secs()) {
+    let parts = match app.vk.take_direct(&packet, peer.ip(), &passwords, crate::vk_server::now_secs()) {
         crate::vk_server::DirectStep::Ignore => return,
         crate::vk_server::DirectStep::Again(parts) => parts,
         crate::vk_server::DirectStep::Fresh { password, request } => {
@@ -4303,7 +4308,21 @@ async fn answer_turn_request(app: Arc<App>, peer: SocketAddr, local_ip: Option<I
                 Some(id) if devices_enabled() => DeviceKey::Id(id),
                 _ => DeviceKey::Legacy,
             };
-            let logins = turn_logins_for(&app, &password, device, u32::from(request.streams)).await;
+            // the first groups now, the rest through the tunnel at the run's first connect; an answer within the
+            // client's wait whatever VK does — «busy» then, and the logins being made kept for its next ask (F3)
+            let streams = u32::from(request.streams);
+            let made = {
+                let (app, password) = (app.clone(), password.clone());
+                tokio::spawn(async move { turn_logins_for(&app, &password, device, streams, true).await })
+            };
+            let logins = match tokio::time::timeout(crate::vk_server::DIRECT_ANSWER_WITHIN, made).await {
+                Ok(Ok(logins)) => logins,
+                _ => crate::turn_logins::Logins {
+                    version: crate::turn_logins::VERSION,
+                    refused: crate::turn_logins::refusal::BUSY.to_owned(),
+                    ..Default::default()
+                },
+            };
             log_event(
                 &app,
                 "INFO",
@@ -4316,7 +4335,7 @@ async fn answer_turn_request(app: Arc<App>, peer: SocketAddr, local_ip: Option<I
                     if logins.refused.is_empty() { String::new() } else { format!(", отказ {}", logins.refused) }
                 ),
             );
-            app.vk.seal_direct(&password, &request, &logins)
+            app.vk.seal_direct(&password, &request, peer.ip(), &logins)
         }
     };
     for payload in parts {
@@ -4326,10 +4345,16 @@ async fn answer_turn_request(app: Arc<App>, peer: SocketAddr, local_ip: Option<I
 
 /// What a client of `password`'s `device` gets for `streams` streams: its logins, at most its password's stream
 /// limit (D4), or why none — the password off, the server not on «С сервера», no working account, VK busy.
-async fn turn_logins_for(app: &Arc<App>, password: &str, device: DeviceKey, streams: u32) -> crate::turn_logins::Logins {
+async fn turn_logins_for(
+    app: &Arc<App>,
+    password: &str,
+    device: DeviceKey,
+    streams: u32,
+    direct: bool,
+) -> crate::turn_logins::Logins {
     use crate::turn_logins::{Logins, VERSION, refusal};
     let refused = |why: &str| Logins { version: VERSION, refused: why.to_owned(), ..Default::default() };
-    let allowed = {
+    let (allowed, max_devices) = {
         let db = app.db.read().await;
         let Ok(access) = getconf_credential_access(&db, password) else {
             return refused(refusal::DENIED);
@@ -4337,10 +4362,27 @@ async fn turn_logins_for(app: &Arc<App>, password: &str, device: DeviceKey, stre
         if db.vk_calls() != crate::model::VK_CALLS_SERVER {
             return refused(refusal::OFF);
         }
-        resolve_worker_limit_access(&db, &access).unwrap_or(u32::from(MAX_STREAM_WORKERS_U16))
+        // a direct request names its device itself: no more of a password's devices hold logins than B6 admits, and
+        // one more for the one an admission would evict (the review's F2); a connected session was admitted already
+        let max_devices = match (&access, direct) {
+            (CredentialAccess::Slot(key), true) => Some(
+                db.passwords.get(key).map_or(crate::model::DEFAULT_DEVICE_LIMIT, crate::model::PasswordEntry::device_limit)
+                    as usize
+                    + 1,
+            ),
+            _ => None,
+        };
+        (resolve_worker_limit_access(&db, &access).unwrap_or(u32::from(MAX_STREAM_WORKERS_U16)), max_devices)
     };
-    match app.vk.issue(password, device, streams.clamp(1, allowed.max(1))).await {
-        Ok(logins) => logins,
+    let allowed = streams.clamp(1, allowed.max(1));
+    // a direct answer carries the first groups now, the rest come through the tunnel (F3); `streams` says what the
+    // password may run, so the client counts what it holds against that, not its own ask (the review's F11)
+    let now = if direct { allowed.min(crate::vk_server::DIRECT_MAX_STREAMS) } else { allowed };
+    match app.vk.issue(password, device, now, max_devices).await {
+        Ok(mut logins) => {
+            logins.streams = allowed;
+            logins
+        }
         Err(why) => {
             if let crate::vk_server::Refused::Busy(detail) = &why {
                 log_event(app, "WARN", "VK", &format!("Логины TURN не выданы: {detail}"));
@@ -4352,7 +4394,7 @@ async fn turn_logins_for(app: &Arc<App>, password: &str, device: DeviceKey, stre
 
 /// «С сервера» (D5a): the logins of a client that reads `TURNLOGINS`, sent on its worker-1 session, chunked as HASHES.
 async fn push_turn_logins(app: &Arc<App>, password: &str, device: DeviceKey, session_id: u64, streams: u32) {
-    let logins = turn_logins_for(app, password, device, streams).await;
+    let logins = turn_logins_for(app, password, device, streams, false).await;
     let Ok(json) = serde_json::to_string(&logins) else {
         return;
     };
@@ -5559,6 +5601,9 @@ async fn handle_getconf(
             for gone in silent {
                 evict_device(app, password, *gone, "the password's device limit");
                 epoch.forget(*gone);
+                // its «С сервера» logins are no longer a device of the password's (their hosts stay held to VK's end):
+                // the devices a direct request counts follow B6's own decision (the review's F2)
+                app.vk.forget(password, *gone);
             }
         }
         let mut tunnel_ip = None;

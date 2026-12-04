@@ -53,12 +53,14 @@ internal object ServerCallsWord {
     const val UNREACHABLE = "TURN_LOGINS_UNREACHABLE"
     private const val PREFIX = "TURN_LOGINS_"
     const val DENIED = "TURN_LOGINS_DENIED"
+    const val DEVICES = "TURN_LOGINS_DEVICES"
 
     fun isServerCalls(code: String): Boolean = code.startsWith(PREFIX)
 
     /**
      * Whether «Свой звонок» on the phone's account is the way on (D6): the server could not be reached, or it answered
-     * without logins for its own reason. Not for a refused password — no way to the server works then.
+     * without logins for its own reason. Not for a refused password nor the password's device limit — the server refuses
+     * the run on any way then.
      */
-    fun fallsBack(code: String): Boolean = isServerCalls(code) && code != DENIED
+    fun fallsBack(code: String): Boolean = isServerCalls(code) && code != DENIED && code != DEVICES
 }

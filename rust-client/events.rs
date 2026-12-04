@@ -93,7 +93,15 @@ impl Events {
     /// «С сервера»: the TURN logins the run took (the server's direct answer, or a push through the tunnel), JSON as the
     /// server wrote it; the app keeps them for its next start (D5b). Never written to «Логи».
     pub fn turn_logins(&self, logins_json: &str) {
-        self.emit("TURN_LOGINS", || serde_json::json!({"logins": logins_json}));
+        // gzip + base64: seven groups of VK's logins run past one log line's 4096 bytes (the review's F15)
+        use std::io::Write;
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let packed = gz.write_all(logins_json.as_bytes()).ok().and_then(|()| gz.finish().ok());
+        let Some(packed) = packed else {
+            return;
+        };
+        let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, packed);
+        self.emit("TURN_LOGINS", || serde_json::json!({"logins_gz": encoded}));
     }
 
     pub fn workers(&self, workers: u32) {

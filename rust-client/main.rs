@@ -386,12 +386,13 @@ async fn run(arguments: Arguments) -> Result<i32> {
             workers as u32,
             events.clone(),
         );
-        let covered = held.groups() * WORKERS_PER_GROUP;
         server_logins::install(held);
-        if covered < workers {
-            crate::log_error!("[С СЕРВЕРА] Логинов на {covered} потоков из {workers}: запуск на {covered}");
+        // the streams the server allows the run (its password's limit); the groups not held yet come through the tunnel
+        let allowed = if logins.streams > 0 { workers.min(logins.streams as usize) } else { workers };
+        if allowed < workers {
+            crate::log_error!("[С СЕРВЕРА] Сервер разрешает {allowed} потоков из {workers}");
         }
-        workers.min(covered).max(1)
+        allowed.max(1)
     } else {
         workers
     };

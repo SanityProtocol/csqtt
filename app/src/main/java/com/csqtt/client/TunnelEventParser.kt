@@ -101,7 +101,7 @@ object TunnelEventParser {
             "CONFIG" -> Event.Config(payload.optString("config", ""))
             "ROUTING" -> Event.Routing(payload.optString("routing", ""))
             "HASHES" -> ReceivedHashes.parse(payload.optString("hashes", ""))?.let { Event.Hashes(it) }
-            "TURN_LOGINS" -> payload.optString("logins", "").takeIf { it.isNotBlank() }?.let { json ->
+            "TURN_LOGINS" -> serverLoginsOf(payload)?.let { json ->
                 val groups = runCatching { JSONObject(json).optJSONArray("groups")?.length() ?: 0 }.getOrDefault(-1)
                 if (groups <= 0) null else Event.ServerLogins(json, groups)
             }
@@ -142,6 +142,16 @@ object TunnelEventParser {
             }
             else -> null
         }
+    }
+
+    /** The server's logins of a TURN_LOGINS event: gzip + base64 (`logins_gz`, the core since the review's F15), or plain. */
+    private fun serverLoginsOf(payload: JSONObject): String? {
+        payload.optString("logins").takeIf { it.isNotBlank() }?.let { return it }
+        val packed = payload.optString("logins_gz").takeIf { it.isNotBlank() } ?: return null
+        return runCatching {
+            val bytes = java.util.Base64.getDecoder().decode(packed)
+            java.util.zip.GZIPInputStream(bytes.inputStream()).use { it.readBytes().toString(Charsets.UTF_8) }
+        }.getOrNull()
     }
 
     private fun JSONObject.strictString(key: String): String? {

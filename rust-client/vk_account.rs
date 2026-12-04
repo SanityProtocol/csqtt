@@ -27,14 +27,16 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{Mutex, mpsc};
-use tokio::time::Instant;
 use uuid::Uuid;
 
 // VK's request shapes and the answer table are the server's too («С сервера», plan VK-ACCOUNT-ENTRY §4c.1): one copy
 pub use crate::vk_calls::{
-    Answer, Gate, PREVIEW_API_VERSION, Site, UNUSABLE_CODES, VK_APP_ID, form, owned,
-    required_string, validated_api_url,
+    Answer, Gate, PREVIEW_API_VERSION, Site, VK_APP_ID, form, owned, required_string,
 };
+#[cfg(test)]
+use crate::vk_calls::{UNUSABLE_CODES, validated_api_url};
+#[cfg(test)]
+use tokio::time::Instant;
 #[cfg(test)]
 use crate::vk_calls::FETCH_SPACING;
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;

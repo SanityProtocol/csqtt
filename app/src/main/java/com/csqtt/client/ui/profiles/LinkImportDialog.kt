@@ -38,6 +38,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.csqtt.client.LinkImport
 import com.csqtt.client.LinkImportState
 import com.csqtt.client.R
+import com.csqtt.client.VkAccess
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.ui.components.Btn
 import com.csqtt.client.ui.components.BtnKind
@@ -150,13 +151,18 @@ internal fun LinkImportDialog(id: String, close: () -> Unit) {
         ValueBox {
             ValueRow(stringResource(R.string.link_server), "${link.host}:${link.port}", mono = true, divided = false)
             link.power?.let { ValueRow(stringResource(R.string.link_streams), it.toString()) }
-            ValueRow(
-                stringResource(R.string.link_hashes),
-                when {
-                    link.hashes.isNotEmpty() -> stringResource(R.string.link_hashes_owner, link.hashes.size)
-                    else -> stringResource(R.string.link_hashes_none)
-                },
-            )
+            if (link.calls == VkAccess.CALLS_SERVER) {
+                // «С сервера» (card p3-vk-server-calls): the server's logins, no hashes — the link's way is what to say
+                ValueRow(stringResource(R.string.tunnel_access), stringResource(R.string.access_server))
+            } else {
+                ValueRow(
+                    stringResource(R.string.link_hashes),
+                    when {
+                        link.hashes.isNotEmpty() -> stringResource(R.string.link_hashes_owner, link.hashes.size)
+                        else -> stringResource(R.string.link_hashes_none)
+                    },
+                )
+            }
         }
         if (plan == null) return@DialogFrame
         if (plan.same != null) {
