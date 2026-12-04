@@ -357,7 +357,7 @@ async fn run(arguments: Arguments) -> Result<i32> {
         arguments.exact_workers,
         arguments.workers,
     );
-    let workers = if server_mode {
+    let (workers, configured_workers) = if server_mode {
         let device = device_id.as_deref().and_then(|hex| u128::from_str_radix(hex, 16).ok());
         let (logins, from_server) = match server_logins::for_start(
             cached_logins,
@@ -386,15 +386,16 @@ async fn run(arguments: Arguments) -> Result<i32> {
             workers as u32,
             events.clone(),
         );
-        server_logins::install(held);
-        // the streams the server allows the run (its password's limit); the groups not held yet come through the tunnel
-        let allowed = if logins.streams > 0 { workers.min(logins.streams as usize) } else { workers };
+        server_logins::install(held.clone());
+        // the streams the server allows the run (its password's limit): announced to the server; the run starts the
+        // groups it holds logins for, the rest when the tunnel's push brings theirs (server_logins::cap_agreed)
+        let allowed = if logins.streams > 0 { workers.min(logins.streams as usize) } else { workers }.max(1);
         if allowed < workers {
             crate::log_error!("[С СЕРВЕРА] Сервер разрешает {allowed} потоков из {workers}");
         }
-        allowed.max(1)
+        (held.cap(allowed), allowed)
     } else {
-        workers
+        (workers, workers)
     };
     let groups = workers.div_ceil(group_size);
     let client_ids: Vec<_> = arguments
@@ -495,6 +496,9 @@ async fn run(arguments: Arguments) -> Result<i32> {
     let initial_workers = workers;
     let scale_notify = Arc::new(tokio::sync::Notify::new());
     let params_workers = Arc::new(AtomicUsize::new(initial_workers));
+    if let Some(held) = server_logins::ACTIVE_LOGINS.get() {
+        held.scale_with(params_workers.clone(), scale_notify.clone());
+    }
     let params = Arc::new(RuntimeParams {
         peer,
         turn_host: (!arguments.turn.is_empty()).then(|| Arc::from(arguments.turn.as_str())),
@@ -513,7 +517,7 @@ async fn run(arguments: Arguments) -> Result<i32> {
         password: Arc::from(password.as_str()),
         device_id: device_id.map(Arc::from),
         workers: params_workers,
-        configured_workers: workers,
+        configured_workers,
         group_size,
         account_entry,
     });

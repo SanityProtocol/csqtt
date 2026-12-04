@@ -133,7 +133,7 @@ fn apply_workers_limit(
     target_workers: Option<&Arc<AtomicUsize>>,
     scale_notify: Option<&Arc<tokio::sync::Notify>>,
 ) {
-    let effective = agreed.max(1);
+    let effective = crate::server_logins::cap_agreed(agreed).max(1);
     if let Some(target) = target_workers {
         let prev = target.swap(effective, Ordering::AcqRel);
         if prev != effective

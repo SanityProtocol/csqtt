@@ -275,6 +275,19 @@ pub struct Given {
 #[derive(Default)]
 struct Client {
     groups: Vec<Vec<Login>>,
+    /// The device has connected with its logins at least once (a GETCONF asked for them): from then on its place is B6's
+    /// to count, never a direct request's (the operator, 2026-12-04, on the verify's N2: «только ждущие»).
+    connected: bool,
+}
+
+/// Who asks for a client's logins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asker {
+    /// A connected session: B6 admitted its device.
+    Connected,
+    /// A direct request before any tunnel: `waiting` is how many of the password's devices may hold logins without having
+    /// connected yet (its B6 device limit; None: no limit — the owner's password).
+    Direct { waiting: Option<usize> },
 }
 
 #[derive(Default)]
@@ -288,8 +301,16 @@ struct Table {
 /// [Table] as it is kept on disk (sealed).
 #[derive(Serialize, Deserialize)]
 struct KeptTable {
-    clients: Vec<(String, Option<u128>, Vec<Vec<Login>>)>,
+    clients: Vec<KeptClient>,
     hosts: Vec<(String, u64)>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct KeptClient {
+    password: String,
+    device: Option<u128>,
+    groups: Vec<Vec<Login>>,
+    connected: bool,
 }
 
 impl From<&Table> for KeptTable {
@@ -303,7 +324,7 @@ impl From<&Table> for KeptTable {
                         DeviceKey::Id(id) => Some(*id),
                         DeviceKey::Legacy => None,
                     };
-                    (password.clone(), id, client.groups.clone())
+                    KeptClient { password: password.clone(), device: id, groups: client.groups.clone(), connected: client.connected }
                 })
                 .collect(),
             hosts: table.hosts.iter().map(|(host, until)| (host.clone(), *until)).collect(),
@@ -314,9 +335,9 @@ impl From<&Table> for KeptTable {
 impl From<KeptTable> for Table {
     fn from(kept: KeptTable) -> Self {
         let mut table = Table::default();
-        for (password, id, groups) in kept.clients {
-            let device = id.map_or(DeviceKey::Legacy, DeviceKey::Id);
-            table.clients.insert((password, device), Client { groups });
+        for client in kept.clients {
+            let device = client.device.map_or(DeviceKey::Legacy, DeviceKey::Id);
+            table.clients.insert((client.password, device), Client { groups: client.groups, connected: client.connected });
         }
         table.hosts = kept.hosts.into_iter().collect();
         table.prune(now_secs());
@@ -554,6 +575,11 @@ impl VkServer {
                 Some(cookies),
             )
             .await?;
+        if reply.status == 429 {
+            // VK asked to wait: the next mint waits out the gate's pause, never asks again at once (the verify of F10)
+            let pause = self.gate.hold();
+            bail!("VK просит подождать, пауза {} с", pause.as_secs());
+        }
         let Some((token, until, user_id)) = vk_calls::web_token_of(&reply.body) else {
             // only VK's «unauthorized» ends the session (the app's VkWebToken reads it so); any other answer may pass
             let info = ["error_info", "error", "type"]
@@ -754,30 +780,31 @@ impl VkServer {
     /// The logins of (password, device) for `streams` streams (D4): the groups it holds that have an hour left, kept in
     /// their places, and new ones in the places of the rest — so a client's credential group N is the same group across a
     /// refresh (the review's F13). A reconnect gets the same ones. A group beyond `streams` is no longer the client's;
-    /// its hosts stay held to VK's end. `max_devices`: how many of the password's devices may hold logins (B6's limit, a
-    /// direct request's guard against invented devices — the review's F2); None: no limit (the owner's password).
-    pub async fn issue(&self, password: &str, device: DeviceKey, streams: u32, max_devices: Option<usize>) -> Result<Logins, Refused> {
+    /// its hosts stay held to VK's end. A direct request from a device the table does not hold is refused while as many
+    /// of the password's devices as it may have wait — got logins, never connected (the review's F2, the verify's N2).
+    pub async fn issue(&self, password: &str, device: DeviceKey, streams: u32, asker: Asker) -> Result<Logins, Refused> {
         let account = self.account().filter(|account| account.refused.is_empty()).ok_or(Refused::NoAccount)?;
         let wanted = streams.div_ceil(STREAMS_PER_GROUP).clamp(1, MAX_GROUPS) as usize;
         let _one = self.issuing.lock().await;
         let key = (password.to_owned(), device);
-        let (mut slots, beyond, mut taken) = {
+        let (mut slots, beyond, mut taken, connected) = {
             let mut table = crate::lock_unpoison(&self.table);
             let now = now_secs();
             table.prune(now);
-            if let Some(limit) = max_devices
+            if let Asker::Direct { waiting: Some(limit) } = asker
                 && !table.clients.contains_key(&key)
-                && table.clients.keys().filter(|(holder, _)| holder == password).count() >= limit
+                && table.clients.iter().filter(|((holder, _), client)| holder == password && !client.connected).count() >= limit
             {
                 return Err(Refused::Devices);
             }
             let held = table.clients.get(&key).map(|client| client.groups.clone()).unwrap_or_default();
+            let connected = asker == Asker::Connected || table.clients.get(&key).is_some_and(|client| client.connected);
             let fresh = |group: &&Vec<Login>| group.len() == LOGINS_PER_GROUP && earliest(group) >= now + REFRESH_BELOW_SECS;
             let slots: Vec<Option<Vec<Login>>> = (0..wanted).map(|index| held.get(index).filter(fresh).cloned()).collect();
             // groups past this ask (a direct one asks for the first two) stay the client's for its next full ask while
             // they have an hour left; never handed out now, never made again
             let beyond: Vec<Vec<Login>> = held.iter().skip(wanted).take_while(fresh).cloned().collect();
-            (slots, beyond, table.hosts.keys().cloned().collect::<HashSet<String>>())
+            (slots, beyond, table.hosts.keys().cloned().collect::<HashSet<String>>(), connected)
         };
         let mut failure = None;
         'groups: for slot in slots.iter_mut().filter(|slot| slot.is_none()) {
@@ -812,7 +839,7 @@ impl VkServer {
             let mut table = crate::lock_unpoison(&self.table);
             if !groups.is_empty() {
                 let kept = if groups.len() == wanted { [groups.clone(), beyond].concat() } else { groups.clone() };
-                table.clients.insert(key, Client { groups: kept });
+                table.clients.insert(key, Client { groups: kept, connected });
             }
             if let Err(error) = self.store.save_table(&table) {
                 eprintln!("[VK SERVER] Выданные логины не записаны: {error:#}");
@@ -830,12 +857,6 @@ impl VkServer {
             groups,
             refused: String::new(),
         })
-    }
-
-    /// A device of `password` that gave way to another (B6): it holds the password's logins no more. The hosts its logins
-    /// name stay held to VK's end.
-    pub fn forget(&self, password: &str, device: DeviceKey) {
-        crate::lock_unpoison(&self.table).clients.remove(&(password.to_owned(), device));
     }
 
     /// Whether a client's groups need making again soon (the sweep): one ends within the hour.
@@ -1119,7 +1140,7 @@ pub(crate) mod tests {
         script.answer("vchat.getConversationParams", params("10.0.0.3"));
         session_answers(&script);
         script.answer("vchat.getConversationParams", params("10.0.0.4"));
-        let logins = vk.issue("pw", DeviceKey::Id(1), 20, None).await.unwrap();
+        let logins = vk.issue("pw", DeviceKey::Id(1), 20, Asker::Connected).await.unwrap();
         assert_eq!(logins.groups.len(), 2);
         assert_eq!(logins.streams, 20);
         let hosts: Vec<&str> = logins.groups.iter().flatten().map(|login| vk_calls::turn_url_host(&login.urls[0]).unwrap()).collect();
@@ -1127,7 +1148,7 @@ pub(crate) mod tests {
         assert!(logins.groups.iter().flatten().all(|login| login.until + END_MARGIN_SECS > now_secs() + 7 * 3600));
         assert_eq!(vk.status().issued, 4);
         let sent = script.methods().len();
-        let again = vk.issue("pw", DeviceKey::Id(1), 20, None).await.unwrap();
+        let again = vk.issue("pw", DeviceKey::Id(1), 20, Asker::Connected).await.unwrap();
         assert_eq!(again, logins, "a reconnect gets the same ones");
         assert_eq!(script.methods().len(), sent, "no VK request for them");
         // another device of the password is another client: hosts of the first stay held
@@ -1136,7 +1157,7 @@ pub(crate) mod tests {
         script.answer("vchat.getConversationParams", params("10.0.0.5"));
         session_answers(&script);
         script.answer("vchat.getConversationParams", params("10.0.0.6"));
-        let other = vk.issue("pw", DeviceKey::Id(2), 5, None).await.unwrap();
+        let other = vk.issue("pw", DeviceKey::Id(2), 5, Asker::Connected).await.unwrap();
         assert_eq!(other.groups.len(), 1);
         assert_eq!(other.streams, 5, "no more than asked");
         let hosts: Vec<&str> = other.groups[0].iter().map(|login| vk_calls::turn_url_host(&login.urls[0]).unwrap()).collect();
@@ -1156,7 +1177,7 @@ pub(crate) mod tests {
         session_answers(&script);
         script.answer("vchat.getConversationParams", params2("10.0.0.3", "10.0.0.1"));
         script.answer("vchat.getConversationParams", params2("10.0.0.4", "10.0.0.5"));
-        let logins = vk.issue("pw", DeviceKey::Id(1), 10, None).await.unwrap();
+        let logins = vk.issue("pw", DeviceKey::Id(1), 10, Asker::Connected).await.unwrap();
         let named: Vec<String> = logins.groups[0].iter().flat_map(hosts_of).collect();
         assert_eq!(named, vec!["10.0.0.1", "10.0.0.2", "10.0.0.4", "10.0.0.5"]);
         assert_eq!(script.methods().iter().filter(|m| *m == "vchat.getConversationParams").count(), 3);
@@ -1175,17 +1196,17 @@ pub(crate) mod tests {
         script.answer("vchat.getConversationParams", params("10.0.0.1"));
         session_answers(&script);
         script.answer("vchat.getConversationParams", params("10.0.0.2"));
-        let logins = vk.issue("pw", DeviceKey::Legacy, 10, None).await.unwrap();
+        let logins = vk.issue("pw", DeviceKey::Legacy, 10, Asker::Connected).await.unwrap();
         assert_eq!(logins.groups[0].len(), 2);
         assert_eq!(script.methods().iter().filter(|m| *m == "vchat.startConversation").count(), 2);
         // VK refuses the account: nothing is issued, the status says so, and it stays so after a restart
         script.answer("messages.getCallToken", serde_json::json!({"error": {"error_code": 18, "error_msg": "User was deleted or banned"}}));
-        let refused = vk.issue("pw", DeviceKey::Id(9), 10, None).await.unwrap_err();
+        let refused = vk.issue("pw", DeviceKey::Id(9), 10, Asker::Connected).await.unwrap_err();
         assert_eq!(refused, Refused::NoAccount);
         assert_eq!(vk.status().state, "broken");
         assert!(!vk.works());
         assert_eq!(server(&dir, &script).status().state, "broken");
-        assert_eq!(vk.issue("pw", DeviceKey::Id(9), 10, None).await.unwrap_err(), Refused::NoAccount);
+        assert_eq!(vk.issue("pw", DeviceKey::Id(9), 10, Asker::Connected).await.unwrap_err(), Refused::NoAccount);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1197,7 +1218,7 @@ pub(crate) mod tests {
         script.answer("messages.getCallToken", serde_json::json!({"error": {"error_code": 5, "error_msg": "User authorization failed"}}));
         script.answer("web_token", minted(777));
         script.answer("messages.getCallToken", serde_json::json!({"error": {"error_code": 5, "error_msg": "User authorization failed"}}));
-        assert_eq!(vk.issue("pw", DeviceKey::Legacy, 10, None).await.unwrap_err(), Refused::NoAccount);
+        assert_eq!(vk.issue("pw", DeviceKey::Legacy, 10, Asker::Connected).await.unwrap_err(), Refused::NoAccount);
         assert_eq!(script.methods().iter().filter(|m| *m == "web_token").count(), 2, "one mint past the stale token");
         assert_eq!(vk.status().state, "broken");
     }
@@ -1247,8 +1268,8 @@ pub(crate) mod tests {
         let login = |until: u64, host: &str| Login { username: "u".into(), credential: "c".into(), urls: vec![format!("turn:{host}:1")], until };
         {
             let mut table = vk.table.lock().unwrap();
-            table.clients.insert(("a".into(), DeviceKey::Id(1)), Client { groups: vec![vec![login(now + 600, "h1"), login(now + 9000, "h2")]] });
-            table.clients.insert(("b".into(), DeviceKey::Id(1)), Client { groups: vec![vec![login(now + 9000, "h3"), login(now + 9000, "h4")]] });
+            table.clients.insert(("a".into(), DeviceKey::Id(1)), Client { groups: vec![vec![login(now + 600, "h1"), login(now + 9000, "h2")]], connected: true });
+            table.clients.insert(("b".into(), DeviceKey::Id(1)), Client { groups: vec![vec![login(now + 9000, "h3"), login(now + 9000, "h4")]], connected: true });
         }
         vk.watch("a", DeviceKey::Id(1), 11);
         vk.watch("b", DeviceKey::Id(1), 12);
@@ -1274,11 +1295,11 @@ pub(crate) mod tests {
         script.answer("vchat.getConversationParams", params("10.0.0.3"));
         session_answers(&script);
         script.answer("vchat.getConversationParams", params("10.0.0.4"));
-        let first = vk.issue("pw", DeviceKey::Id(1), 20, None).await.unwrap();
+        let first = vk.issue("pw", DeviceKey::Id(1), 20, Asker::Connected).await.unwrap();
         // the server restarts: the same logins to the reconnect, no VK request, and the hosts still held
         let again = server(&dir, &script);
         let sent = script.methods().len();
-        assert_eq!(again.issue("pw", DeviceKey::Id(1), 20, None).await.unwrap(), first);
+        assert_eq!(again.issue("pw", DeviceKey::Id(1), 20, Asker::Connected).await.unwrap(), first);
         assert_eq!(script.methods().len(), sent, "kept across the restart");
         let held = again.table.lock().unwrap().hosts.get("10.0.0.1").copied().unwrap();
         assert!(held >= first.groups[0][0].until + END_MARGIN_SECS + HOST_HOLD_AFTER_END_SECS, "held past VK's end");
@@ -1297,45 +1318,49 @@ pub(crate) mod tests {
         script.answer("vchat.getConversationParams", params("10.0.0.5"));
         session_answers(&script);
         script.answer("vchat.getConversationParams", params("10.0.0.6"));
-        let refreshed = again.issue("pw", DeviceKey::Id(1), 20, None).await.unwrap();
+        let refreshed = again.issue("pw", DeviceKey::Id(1), 20, Asker::Connected).await.unwrap();
         assert_eq!(refreshed.groups[1], first.groups[1]);
         let hosts: Vec<String> = refreshed.groups[0].iter().flat_map(hosts_of).collect();
         assert_eq!(hosts, vec!["10.0.0.5", "10.0.0.6"]);
         // a smaller ask (a direct one) hands out the first groups only; the rest stay the client's for its full ask
         let sent = script.methods().len();
-        let fewer = again.issue("pw", DeviceKey::Id(1), 10, None).await.unwrap();
+        let fewer = again.issue("pw", DeviceKey::Id(1), 10, Asker::Connected).await.unwrap();
         assert_eq!(fewer.groups, refreshed.groups[..1]);
-        assert_eq!(again.issue("pw", DeviceKey::Id(1), 20, None).await.unwrap().groups, refreshed.groups);
+        assert_eq!(again.issue("pw", DeviceKey::Id(1), 20, Asker::Connected).await.unwrap().groups, refreshed.groups);
         assert_eq!(script.methods().len(), sent, "nothing made again");
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_password_past_its_devices_gets_no_more_logins() {
+    async fn a_password_past_its_waiting_devices_gets_no_more_logins_and_a_connected_one_waits_no_more() {
         let dir = dir("devices");
         let script = Arc::new(Script::default());
         let vk = server(&dir, &script);
         vk.give(given_cookies(&script)).await.unwrap();
         session_answers(&script);
         script.answer("vchat.startConversation", serde_json::json!({}));
-        for (index, host) in ["10.0.1.1", "10.0.1.2", "10.0.1.3", "10.0.1.4"].iter().enumerate() {
+        for (index, host) in ["10.0.1.1", "10.0.1.2", "10.0.1.3", "10.0.1.4", "10.0.1.5", "10.0.1.6"].iter().enumerate() {
             script.answer("vchat.getConversationParams", params(host));
-            if index < 3 {
+            if index < 5 {
                 session_answers(&script);
             }
         }
-        vk.issue("pw", DeviceKey::Id(1), 10, Some(2)).await.unwrap();
-        vk.issue("pw", DeviceKey::Id(2), 10, Some(2)).await.unwrap();
-        assert_eq!(vk.issue("pw", DeviceKey::Id(3), 10, Some(2)).await.unwrap_err(), Refused::Devices);
+        let direct = Asker::Direct { waiting: Some(2) };
+        vk.issue("pw", DeviceKey::Id(1), 10, direct).await.unwrap();
+        vk.issue("pw", DeviceKey::Id(2), 10, direct).await.unwrap();
+        // two wait (got logins, never connected): a third invented device gets none
+        assert_eq!(vk.issue("pw", DeviceKey::Id(3), 10, direct).await.unwrap_err(), Refused::Devices);
         assert_eq!(Refused::Devices.code(), refusal::DEVICES);
-        // a device B6 made give way holds none: a new one takes its place
-        vk.forget("pw", DeviceKey::Id(2));
-        for host in ["10.0.1.5", "10.0.1.6"] {
-            session_answers(&script);
-            script.answer("vchat.getConversationParams", params(host));
-        }
-        assert!(vk.issue("pw", DeviceKey::Id(3), 10, Some(2)).await.is_ok());
-        // a device that holds logins is never refused for it, nor another password
-        assert!(vk.issue("pw", DeviceKey::Id(1), 10, Some(2)).await.is_ok());
+        // a waiting device asking again is no new one; the owner's password has no bound
+        assert!(vk.issue("pw", DeviceKey::Id(1), 10, direct).await.is_ok());
+        // device 2 connects (its GETCONF push): it waits no more, so a new device takes a place — devices used one after
+        // another never fill the count (the verify's N2)
+        assert!(vk.issue("pw", DeviceKey::Id(2), 10, Asker::Connected).await.is_ok());
+        assert!(vk.issue("pw", DeviceKey::Id(3), 10, direct).await.is_ok());
+        assert_eq!(vk.issue("pw", DeviceKey::Id(4), 10, direct).await.unwrap_err(), Refused::Devices);
+        // kept across a restart: the connected mark too
+        let again = server(&dir, &script);
+        assert_eq!(again.issue("pw", DeviceKey::Id(4), 10, direct).await.unwrap_err(), Refused::Devices);
+        assert!(again.table.lock().unwrap().clients.get(&("pw".to_owned(), DeviceKey::Id(2))).unwrap().connected);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1347,26 +1372,33 @@ pub(crate) mod tests {
         // the 12-min re-mint gets a passing error: busy, the account still works
         *vk.token.lock().await = None;
         script.answer("web_token", serde_json::json!({"type": "error", "error_info": "flood control"}));
-        assert!(matches!(vk.issue("pw", DeviceKey::Legacy, 10, None).await.unwrap_err(), Refused::Busy(_)));
+        assert!(matches!(vk.issue("pw", DeviceKey::Legacy, 10, Asker::Connected).await.unwrap_err(), Refused::Busy(_)));
         assert!(vk.works(), "a passing error is no dead session");
         // HTTP 429 is VK's rate limit: the gate pauses, nothing asked again at once
         script.answer("web_token", minted(777));
         script.answer_status("messages.getCallToken", 429);
-        assert!(matches!(vk.issue("pw", DeviceKey::Legacy, 10, None).await.unwrap_err(), Refused::Busy(_)));
+        assert!(matches!(vk.issue("pw", DeviceKey::Legacy, 10, Asker::Connected).await.unwrap_err(), Refused::Busy(_)));
         assert_eq!(script.methods().iter().filter(|m| *m == "messages.getCallToken").count(), 1, "no retry of a 429");
         let waited = tokio::time::Instant::now();
         vk.gate.pass().await;
         assert!(waited.elapsed() >= Duration::from_secs(30), "the gate holds after a 429: {:?}", waited.elapsed());
         // a captcha: no one on the server solves it, so it holds the same pause
         script.answer("messages.getCallToken", serde_json::json!({"error": {"error_code": 14, "error_msg": "Captcha needed"}}));
-        assert!(matches!(vk.issue("pw", DeviceKey::Legacy, 10, None).await.unwrap_err(), Refused::Busy(_)));
+        assert!(matches!(vk.issue("pw", DeviceKey::Legacy, 10, Asker::Connected).await.unwrap_err(), Refused::Busy(_)));
         let waited = tokio::time::Instant::now();
         vk.gate.pass().await;
         assert!(waited.elapsed() >= Duration::from_secs(30), "the gate holds after a captcha: {:?}", waited.elapsed());
+        // HTTP 429 on the mint itself: the gate pauses too (the verify of F10)
+        *vk.token.lock().await = None;
+        script.answer_status("web_token", 429);
+        assert!(matches!(vk.issue("pw", DeviceKey::Legacy, 10, Asker::Connected).await.unwrap_err(), Refused::Busy(_)));
+        let waited = tokio::time::Instant::now();
+        vk.gate.pass().await;
+        assert!(waited.elapsed() >= Duration::from_secs(30), "the gate holds after a mint's 429: {:?}", waited.elapsed());
         // unauthorized: the session ended
         *vk.token.lock().await = None;
         script.answer("web_token", serde_json::json!({"type": "error", "error_info": "unauthorized"}));
-        assert_eq!(vk.issue("pw", DeviceKey::Legacy, 10, None).await.unwrap_err(), Refused::NoAccount);
+        assert_eq!(vk.issue("pw", DeviceKey::Legacy, 10, Asker::Connected).await.unwrap_err(), Refused::NoAccount);
         assert!(!vk.works());
     }
 

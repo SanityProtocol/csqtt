@@ -4345,6 +4345,16 @@ async fn answer_turn_request(app: Arc<App>, peer: SocketAddr, local_ip: Option<I
 
 /// What a client of `password`'s `device` gets for `streams` streams: its logins, at most its password's stream
 /// limit (D4), or why none — the password off, the server not on «С сервера», no working account, VK busy.
+/// «С сервера»: the streams a request is issued logins for now, and the streams its answer says. A direct answer carries the
+/// first groups, the rest come through the tunnel (F3). The answer says the password's own limit — never this ask — so the
+/// client counts what it holds against its own setting capped by it (the review's F11, the verify's N1: a raised
+/// «Потоки» is then not covered, and is asked for).
+fn turn_logins_streams(asked: u32, limit: u32, direct: bool) -> (u32, u32) {
+    let limit = limit.max(1);
+    let asked = asked.clamp(1, limit);
+    (if direct { asked.min(crate::vk_server::DIRECT_MAX_STREAMS) } else { asked }, limit)
+}
+
 async fn turn_logins_for(
     app: &Arc<App>,
     password: &str,
@@ -4354,7 +4364,7 @@ async fn turn_logins_for(
 ) -> crate::turn_logins::Logins {
     use crate::turn_logins::{Logins, VERSION, refusal};
     let refused = |why: &str| Logins { version: VERSION, refused: why.to_owned(), ..Default::default() };
-    let (allowed, max_devices) = {
+    let (limit, asker) = {
         let db = app.db.read().await;
         let Ok(access) = getconf_credential_access(&db, password) else {
             return refused(refusal::DENIED);
@@ -4362,25 +4372,25 @@ async fn turn_logins_for(
         if db.vk_calls() != crate::model::VK_CALLS_SERVER {
             return refused(refusal::OFF);
         }
-        // a direct request names its device itself: no more of a password's devices hold logins than B6 admits, and
-        // one more for the one an admission would evict (the review's F2); a connected session was admitted already
-        let max_devices = match (&access, direct) {
-            (CredentialAccess::Slot(key), true) => Some(
-                db.passwords.get(key).map_or(crate::model::DEFAULT_DEVICE_LIMIT, crate::model::PasswordEntry::device_limit)
-                    as usize
-                    + 1,
-            ),
-            _ => None,
+        // a direct request names its device itself: no more of a password's devices wait — got logins, never connected
+        // — than its B6 limit (the review's F2; the operator on the verify's N2, 2026-12-04: «только ждущие»); a connected
+        // session's device is B6's to count
+        let asker = match (&access, direct) {
+            (_, false) => crate::vk_server::Asker::Connected,
+            (CredentialAccess::Slot(key), true) => crate::vk_server::Asker::Direct {
+                waiting: Some(
+                    db.passwords.get(key).map_or(crate::model::DEFAULT_DEVICE_LIMIT, crate::model::PasswordEntry::device_limit)
+                        as usize,
+                ),
+            },
+            (CredentialAccess::Main, true) => crate::vk_server::Asker::Direct { waiting: None },
         };
-        (resolve_worker_limit_access(&db, &access).unwrap_or(u32::from(MAX_STREAM_WORKERS_U16)), max_devices)
+        (resolve_worker_limit_access(&db, &access).unwrap_or(u32::from(MAX_STREAM_WORKERS_U16)), asker)
     };
-    let allowed = streams.clamp(1, allowed.max(1));
-    // a direct answer carries the first groups now, the rest come through the tunnel (F3); `streams` says what the
-    // password may run, so the client counts what it holds against that, not its own ask (the review's F11)
-    let now = if direct { allowed.min(crate::vk_server::DIRECT_MAX_STREAMS) } else { allowed };
-    match app.vk.issue(password, device, now, max_devices).await {
+    let (now, limit) = turn_logins_streams(streams, limit, direct);
+    match app.vk.issue(password, device, now, asker).await {
         Ok(mut logins) => {
-            logins.streams = allowed;
+            logins.streams = limit;
             logins
         }
         Err(why) => {
@@ -5601,9 +5611,6 @@ async fn handle_getconf(
             for gone in silent {
                 evict_device(app, password, *gone, "the password's device limit");
                 epoch.forget(*gone);
-                // its «С сервера» logins are no longer a device of the password's (their hosts stay held to VK's end):
-                // the devices a direct request counts follow B6's own decision (the review's F2)
-                app.vk.forget(password, *gone);
             }
         }
         let mut tunnel_ip = None;
@@ -6181,6 +6188,17 @@ mod tests {
 
     /// B6: the one device every client was before it, and every client of an old app still is
     const L: DeviceKey = DeviceKey::Legacy;
+
+    #[test]
+    fn turn_logins_say_the_passwords_own_limit_never_the_ask() {
+        // no limit (70): a run of 20 gets 20 and hears 70, so a raise to 40 is not covered by its kept 2 groups
+        assert_eq!(turn_logins_streams(20, 70, false), (20, 70));
+        // a direct request gets the first two groups now
+        assert_eq!(turn_logins_streams(40, 70, true), (20, 70));
+        // the owner's limit of 10 caps the ask and is what is said
+        assert_eq!(turn_logins_streams(20, 10, false), (10, 10));
+        assert_eq!(turn_logins_streams(0, 0, true), (1, 1));
+    }
 
     #[test]
     fn caps_field_parsed() {

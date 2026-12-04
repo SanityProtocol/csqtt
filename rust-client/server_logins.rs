@@ -13,6 +13,7 @@ use crate::events::Events;
 use crate::turn_logins::{self, AnswerParts, Keys, Login, Logins};
 use anyhow::{Context, Result, bail};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -43,6 +44,12 @@ pub fn install(logins: Arc<ServerLogins>) {
     let _ = ACTIVE_LOGINS.set(logins);
 }
 
+/// The workers a run agreed with the server (TUNCONF's `workers=`), capped on «С сервера» by the groups it holds logins
+/// for: a group's workers start when its logins have come, never before to back off on none (the verify's N3).
+pub fn cap_agreed(agreed: usize) -> usize {
+    ACTIVE_LOGINS.get().map_or(agreed, |held| held.cap(agreed))
+}
+
 /// A `TURNLOGINS` message of the server, reassembled: its logins replace the held ones, and the app keeps them.
 pub fn pushed(json: &str, events: &Events) {
     let Ok(logins) = serde_json::from_str::<Logins>(json) else {
@@ -56,6 +63,7 @@ pub fn pushed(json: &str, events: &Events) {
     }
     if let Some(held) = ACTIVE_LOGINS.get() {
         held.replace(&logins);
+        held.rescale();
     }
     crate::log_error!("[С СЕРВЕРА] Свежие логины через туннель: групп {}", logins.groups.len());
     events.turn_logins(json);
@@ -93,6 +101,10 @@ pub struct ServerLogins {
     fetching: tokio::sync::Mutex<()>,
     events: Events,
     direct_timeout: Duration,
+    /// The workers the run wants (its setting, then the server's agreed count); the run's target is this capped by the
+    /// groups held, raised when a push brings more.
+    agreed: AtomicUsize,
+    scale: OnceLock<(Arc<AtomicUsize>, Arc<tokio::sync::Notify>)>,
 }
 
 impl ServerLogins {
@@ -106,6 +118,8 @@ impl ServerLogins {
             fetching: tokio::sync::Mutex::new(()),
             events,
             direct_timeout: DIRECT_TIMEOUT,
+            agreed: AtomicUsize::new(streams as usize),
+            scale: OnceLock::new(),
         };
         held.replace(logins);
         Arc::new(held)
@@ -116,6 +130,28 @@ impl ServerLogins {
         let mut held = self.held.lock().unwrap_or_else(|error| error.into_inner());
         held.taken = vec![0; groups.len()];
         held.groups = groups;
+    }
+
+    /// The run's target workers and its scale signal: a push that brings more groups raises the target to them.
+    pub fn scale_with(&self, target: Arc<AtomicUsize>, notify: Arc<tokio::sync::Notify>) {
+        let _ = self.scale.set((target, notify));
+    }
+
+    /// `agreed` workers capped by the groups held (at least one).
+    pub fn cap(&self, agreed: usize) -> usize {
+        self.agreed.store(agreed, Ordering::Release);
+        let now = now_secs();
+        let usable = self.held.lock().unwrap_or_else(|error| error.into_inner()).groups.iter().filter(|group| group.iter().any(|login| login.until > now)).count();
+        agreed.min(usable * crate::worker::WORKERS_PER_GROUP).max(1)
+    }
+
+    fn rescale(&self) {
+        if let Some((target, notify)) = self.scale.get() {
+            let workers = self.cap(self.agreed.load(Ordering::Acquire));
+            if target.swap(workers, Ordering::AcqRel) != workers {
+                notify.notify_waiters();
+            }
+        }
     }
 
     fn any_usable(&self) -> bool {
@@ -353,6 +389,29 @@ mod tests {
         let (code, _) = for_start(Some(gone), peer, "pw", None, 20, Duration::from_millis(300)).await.unwrap_err();
         assert_eq!(code, ERROR_UNREACHABLE);
         assert_eq!(for_start(None, peer, "pw", None, 20, Duration::from_millis(300)).await.unwrap_err().0, ERROR_UNREACHABLE);
+    }
+
+    #[tokio::test]
+    async fn a_run_starts_the_groups_it_holds_and_grows_when_a_push_brings_more() {
+        let far = now_secs() + 3600;
+        let held = held(vec![vec![login("a", far)]]);
+        let target = Arc::new(AtomicUsize::new(0));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        held.scale_with(target.clone(), notify.clone());
+        // 30 agreed, one group held: its 10 workers only — none for groups whose logins have not come (the verify's N3)
+        assert_eq!(held.cap(30), 10);
+        target.store(10, Ordering::Release);
+        let woken = notify.notified();
+        tokio::pin!(woken);
+        woken.as_mut().enable();
+        held.replace(&logins(vec![vec![login("a", far)], vec![login("b", far)], vec![login("c", far)]]));
+        held.rescale();
+        assert_eq!(target.load(Ordering::Acquire), 30, "the push's groups start");
+        tokio::time::timeout(Duration::from_secs(1), woken).await.expect("the run told to grow");
+        // never past what was agreed
+        held.replace(&logins(vec![vec![login("a", far)]; 5]));
+        held.rescale();
+        assert_eq!(target.load(Ordering::Acquire), 30);
     }
 
     #[tokio::test]

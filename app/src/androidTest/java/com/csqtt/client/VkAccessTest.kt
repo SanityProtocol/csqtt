@@ -58,6 +58,10 @@ class VkAccessTest {
         private const val REMOVED = "Все хеши сервера убраны"
         private const val ID = "7700077"
         private val WAYS = listOf("Свой звонок", "По хешам")
+
+        // «?» says all three, «С сервера» third (card p3-vk-server-calls); in these profiles' lists it is shown off with its
+        // reason, a choice no one picks, so [WAYS] is what the lists offer
+        private val INFO_WAYS = WAYS + "С сервера"
         private val OWNER = "o".repeat(20)
     }
 
@@ -413,9 +417,9 @@ class VkAccessTest {
             openTunnel()
             compose.onNode(hasContentDescription("Подробнее: $FIELD")).performScrollTo().performClick()
             compose.waitUntil(5_000) { shown("Понятно") }
-            val intro = top("VK пускает в звонки только вошедших в аккаунт, поэтому оба способа требуют входа в VK.")
-            val starts = WAYS.map { way -> top(compose.onAllNodes(hasText("$way. ", substring = true)).fetchSemanticsNodes().single().config[SemanticsProperties.Text].first().text) }
-            val risk = top(compose.onAllNodes(hasText("Оба способа неофициальные", substring = true)).fetchSemanticsNodes().single().config[SemanticsProperties.Text].first().text)
+            val intro = top("Свой звонок и По хешам требуют входа в VK: VK пускает в звонки только вошедших в аккаунт.")
+            val starts = INFO_WAYS.map { way -> top(compose.onAllNodes(hasText("$way. ", substring = true)).fetchSemanticsNodes().single().config[SemanticsProperties.Text].first().text) }
+            val risk = top(compose.onAllNodes(hasText("Свой звонок и По хешам неофициальные", substring = true)).fetchSemanticsNodes().single().config[SemanticsProperties.Text].first().text)
             assertEquals("one order in the list and under «?»", starts.sorted(), starts)
             assertTrue(intro < starts.first() && starts.last() < risk)
             assertTrue(shown("Подходит большинству", substring = true))
