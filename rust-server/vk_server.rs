@@ -1354,6 +1354,15 @@ pub(crate) mod tests {
         script.answer_status("messages.getCallToken", 429);
         assert!(matches!(vk.issue("pw", DeviceKey::Legacy, 10, None).await.unwrap_err(), Refused::Busy(_)));
         assert_eq!(script.methods().iter().filter(|m| *m == "messages.getCallToken").count(), 1, "no retry of a 429");
+        let waited = tokio::time::Instant::now();
+        vk.gate.pass().await;
+        assert!(waited.elapsed() >= Duration::from_secs(30), "the gate holds after a 429: {:?}", waited.elapsed());
+        // a captcha: no one on the server solves it, so it holds the same pause
+        script.answer("messages.getCallToken", serde_json::json!({"error": {"error_code": 14, "error_msg": "Captcha needed"}}));
+        assert!(matches!(vk.issue("pw", DeviceKey::Legacy, 10, None).await.unwrap_err(), Refused::Busy(_)));
+        let waited = tokio::time::Instant::now();
+        vk.gate.pass().await;
+        assert!(waited.elapsed() >= Duration::from_secs(30), "the gate holds after a captcha: {:?}", waited.elapsed());
         // unauthorized: the session ended
         *vk.token.lock().await = None;
         script.answer("web_token", serde_json::json!({"type": "error", "error_info": "unauthorized"}));

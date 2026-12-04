@@ -339,9 +339,15 @@ mod tests {
         let two = logins(vec![vec![login("a", far)], vec![login("b", far)]]);
         let started = for_start(Some(two.clone()), peer, "pw", None, 20, Duration::from_millis(300)).await.unwrap();
         assert_eq!(started, (two, false), "the app's own, no request");
-        // fewer than the streams need, the server unreachable: the app's own still run
+        // the server allows 10 streams (it said so with them): one group covers a run that asks 20 — no request, no
+        // wait (the review's F11)
         let one = logins(vec![vec![login("a", far)]]);
-        assert_eq!(for_start(Some(one.clone()), peer, "pw", None, 20, Duration::from_millis(300)).await.unwrap(), (one, false));
+        let asked = std::time::Instant::now();
+        assert_eq!(for_start(Some(one.clone()), peer, "pw", None, 20, Duration::from_secs(3)).await.unwrap(), (one.clone(), false));
+        assert!(asked.elapsed() < Duration::from_secs(2), "covered by the server's count: {:?}", asked.elapsed());
+        // fewer than the streams the server allows, the server unreachable: the app's own still run
+        let short = Logins { streams: 20, ..one };
+        assert_eq!(for_start(Some(short.clone()), peer, "pw", None, 20, Duration::from_millis(300)).await.unwrap(), (short, false));
         // none usable, the server unreachable: D6's event
         let gone = logins(vec![vec![login("a", now_secs() - 1)]]);
         let (code, _) = for_start(Some(gone), peer, "pw", None, 20, Duration::from_millis(300)).await.unwrap_err();
