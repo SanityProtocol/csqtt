@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import java.io.File
 
@@ -52,14 +53,28 @@ class VkWebViewSchemeTest {
         ).forEach { assertNull(it, VkLoginNavigation.fallbackFor(it)) }
     }
 
+    /** The page loads an app link's https page and nothing else (the review of d1966a8, F5: the load itself held). */
+    @Test
+    fun anAppLinkGivesThePageItsHttpsPageAndNeverLoadsItself() {
+        val page = "https://id.vk.ru/auth?x=1"
+        val loaded = mutableListOf<String>()
+        listOf(
+            "intent://auth#Intent;scheme=vkontakte;package=com.vkontakte.android;S.browser_fallback_url=" +
+                java.net.URLEncoder.encode(page, "UTF-8") + ";end",
+            "intent://auth#Intent;scheme=vkontakte;package=com.vkontakte.android;end",
+            "vkontakte://auth?x=1",
+            "market://details?id=com.vkontakte.android",
+        ).forEach { assertTrue(it, VkLoginNavigation.followAppLink(it) { url -> loaded += url }) }
+        assertEquals(listOf(page), loaded)
+    }
+
     /** The sign-in finishes in the page or not at all: the login WebView never opens another app (VK's included). */
     @Test
     fun theLoginWebViewNeverOpensAnotherApp() {
-        val source = listOf(File("src/main"), File("app/src/main")).first { it.isDirectory }
+        val code = listOf(File("src/main"), File("app/src/main")).first { it.isDirectory }
             .resolve("java/com/csqtt/client/VkAuthWebViewManager.kt").readText()
-        listOf("startActivity", "Intent.parseUri", "Intent(").forEach {
-            assertFalse(it, source.contains(it))
-        }
+            .replace(Regex("/\\*[\\s\\S]*?\\*/"), "").replace(Regex("(?m)(^|\\s)//.*$"), "")
+        Regex("startActivit|getLaunchIntentForPackage|Intent\\.parseUri|\\bIntent\\(").find(code)?.let { fail(it.value) }
     }
 
     @Test

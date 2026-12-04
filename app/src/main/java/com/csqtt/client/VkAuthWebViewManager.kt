@@ -34,13 +34,23 @@ internal enum class VkAuthPhase { LOGIN, TOKEN }
  * page», FreeTurn's rule): the sign-in finishes in this page or not at all — the account is the cookies this page holds,
  * and a session made inside VK's own app stays in that app. VK's app is never opened from here: a link asking Android for
  * an app loads, in this page, the https page an `intent://` names for a browser without the app
- * ([fallbackFor], `S.browser_fallback_url`); any other is dropped, as every non-web link was. VK goes on with the
+ * ([followAppLink], [fallbackFor], `S.browser_fallback_url`); any other is dropped, as every non-web link was. VK goes on with the
  * sign-in in this page, as it chooses, and the session lands here.
  */
 internal object VkLoginNavigation {
-    /** Only web pages load in the login WebView; `vk://`, `intent://` and the like are dropped, not failed on. */
+    /** Only web pages load in the login WebView as they are; `vk://`, `intent://` and the like go to [followAppLink]. */
     fun isWebScheme(scheme: String?): Boolean =
         scheme.equals("https", ignoreCase = true) || scheme.equals("http", ignoreCase = true)
+
+    /**
+     * A link asking Android for an app ([isWebScheme] false): its https page for a browser without the app ([fallbackFor])
+     * is given to [load], this page's loader; nothing else is done with it — no app is opened. True: the WebView never
+     * loads the link itself (shouldOverrideUrlLoading's answer).
+     */
+    fun followAppLink(url: String, load: (String) -> Unit): Boolean {
+        fallbackFor(url)?.let(load)
+        return true
+    }
 
     /** The https page an `intent://` [url] names for a browser without the app, or null (another link, or none named). */
     fun fallbackFor(url: String): String? {
@@ -169,8 +179,7 @@ internal class VkAuthSession(
             override fun shouldOverrideUrlLoading(v: WebView, request: WebResourceRequest): Boolean {
                 if (!VkLoginNavigation.isWebScheme(request.url.scheme)) {
                     // never VK's app: an intent://'s page for a browser without the app loads here, any other is dropped
-                    VkLoginNavigation.fallbackFor(request.url.toString())?.let { v.loadUrl(it) }
-                    return true
+                    return VkLoginNavigation.followAppLink(request.url.toString()) { v.loadUrl(it) }
                 }
                 val path = request.url.path ?: ""
                 if (phase == VkAuthPhase.LOGIN && (path.startsWith("/feed") || isVkLoggedIn())) {
