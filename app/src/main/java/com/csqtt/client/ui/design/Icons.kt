@@ -114,6 +114,8 @@ internal object Icons {
     val help by stroke(circle(12f, 12f, 10f), "M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3", "M12 17h.01")
     val search by stroke(circle(11f, 11f, 8f), "m21 21-4.3-4.3")
     val phone by stroke(rect(5f, 2f, 14f, 20f, 2f), "M12 18h.01")
+    // «Перенести аккаунт с телефона» (card p3-vk-server-calls; the operator, 2026-12-04: icon A): a phone and an arrow out
+    val phoneMove by stroke(rect(2f, 3.5f, 10f, 17f, 2f), "M7 17h.01", "M15 12h7", "m19 9 3 3-3 3")
     val user by stroke("M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2", circle(12f, 7f, 4f))
     val activity by stroke("M22 12h-4l-3 9L9 3l-3 9H2")
     // «Отключить VPN» of a paused tunnel (P3 B4b-2)

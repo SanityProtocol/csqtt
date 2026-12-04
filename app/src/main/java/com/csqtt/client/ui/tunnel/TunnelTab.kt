@@ -194,6 +194,8 @@ internal class TunnelView(
      */
     val run: RunView?,
     val issues: TunnelIssues,
+    /** The `calls` of the link a link's profile holds (§4a; card p3-vk-server-calls): what its server offers. */
+    val linkCalls: String? = null,
 ) {
     val ownerInUse: Int get() = ownerHashes.count { it !in removedOwner }
 
@@ -324,6 +326,7 @@ internal fun TunnelTab(
         startHashes = hashesAStartUses(ownerHashes.filterNot { it in removedOwner } + own, results).size, results = results,
         running = running, run = run,
         issues = issues,
+        linkCalls = storedLink?.calls,
     )
 
     // the password is typed inside the kit's field: the value it was typed over is noted once it has a draft
@@ -808,18 +811,48 @@ private data class Quad(val title: Int, val chip: Int, val kind: ChipKind, val t
 private fun AccessControls(view: TunnelView) {
     val nav = LocalNav.current
     val name = stringResource(R.string.tunnel_access)
+    // «С сервера» is offered where the server hands its logins out (D8): a link that says so, an own server whose panel
+    // says so; elsewhere it is shown off, with why (the operator, 2026-12-04: as drawn, out/participant.png)
+    val offered = serverCallsOffered(view)
+    val offReason = when {
+        offered -> null
+        view.linkMode -> stringResource(R.string.access_server_off_link)
+        else -> stringResource(R.string.access_server_off_own)
+    }
     SettingRow(name, onInfo = { nav.open(Routes.info(InfoTopic.ACCESS)) }) {
         Select(
             selected = view.access,
             options = VkAccess.entries.map { it to accessName(it) },
             onSelect = { requestAccess(view, it) },
             description = name,
+            off = offReason?.let { mapOf(VkAccess.Server to it) }.orEmpty(),
         )
     }
     // the way the run is on, where the profile's is another by now
     view.now(RunKey.ACCESS) { it.access }?.takeIf { it != view.access }?.let { NowLine(accessName(it), end = true) }
-    AccountControls(view)
+    if (view.access == VkAccess.Server) {
+        // no account row: the server's account makes the calls (D7); D6's run on the phone's own account says so
+        Text(stringResource(R.string.tunnel_server_calls_line), style = Type.sub, color = Csq.colors.muted)
+        val fallback by TunnelManager.serverFallbackOn.collectAsStateWithLifecycle()
+        if (fallback && view.runsHere) {
+            Text(stringResource(R.string.tunnel_server_fallback), style = Type.sub, color = Csq.colors.warn)
+        }
+    } else {
+        AccountControls(view)
+    }
     if (view.access == VkAccess.Hashes) HashesControls(view)
+    if (!view.linkMode) ServerAccountControls(view)
+}
+
+/**
+ * Whether «С сервера» can be chosen for [view]'s profile (D8): a link that says `calls=server`; an own server whose panel
+ * last said its «Звонки VK» is «С сервера»; and a profile on it already, so it can be left and taken back.
+ */
+@Composable
+private fun serverCallsOffered(view: TunnelView): Boolean {
+    if (view.access == VkAccess.Server) return true
+    if (view.linkMode) return view.linkCalls == VkAccess.CALLS_SERVER
+    return ServerAccounts.states[view.profile]?.status?.offersServerCalls == true
 }
 
 /** The hashes a way by hashes connects through: a link's owner's set with the participant's own, or the profile's own alone. */
@@ -883,9 +916,11 @@ private fun AccountControls(view: TunnelView) {
                 modifier = Modifier.semantics { contentDescription = paste }, icon = Icons.clipboard, kind = BtnKind.Tonal,
             )
         }
+        // a sign-in refused because a server of this phone holds the account (Q26) says so here, in its place
+        val refused = PhoneAccountRefusal.line
         Text(
-            stringResource(R.string.tunnel_account_needed), style = Type.sub,
-            color = if (view.issues.hashes) colors.danger else colors.muted,
+            refused ?: stringResource(R.string.tunnel_account_needed), style = Type.sub,
+            color = if (view.issues.hashes || refused != null) colors.danger else colors.muted,
         )
     } else {
         NavRow(
@@ -949,6 +984,7 @@ internal fun accessName(access: VkAccess): String = stringResource(
     when (access) {
         VkAccess.Around -> R.string.access_around
         VkAccess.Hashes -> R.string.access_hashes
+        VkAccess.Server -> R.string.access_server
     },
 )
 

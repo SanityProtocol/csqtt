@@ -122,7 +122,9 @@ class VkRefusalTest {
     @Test
     fun `the core holds the same six codes`() {
         val core = listOf(File("rust-client/vk_account.rs"), File("../rust-client/vk_account.rs")).first(File::isFile).readText()
-        val listed = Regex("""UNUSABLE_CODES: \[i64; 6\] = \[([0-9 ,]+)\]""").findAll(core).map { it.groupValues[1] }.toList()
+        // the list itself is shared by the core and the server since card p3-vk-server-calls (shared/vk_calls.rs)
+        val shared = listOf(File("shared/vk_calls.rs"), File("../shared/vk_calls.rs")).first(File::isFile).readText()
+        val listed = Regex("""UNUSABLE_CODES: \[i64; 6\] = \[([0-9 ,]+)\]""").findAll(shared).map { it.groupValues[1] }.toList()
         assertEquals("one list of account codes in the core", 1, listed.size)
         assertEquals(table.keys.sorted(), listed.single().split(",").map { it.trim().toInt() }.sorted())
         // and it names them in its ERROR event as the app reads them

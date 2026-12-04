@@ -34,6 +34,9 @@ import com.csqtt.client.ui.tunnel.TurnSubnetsSheet
 import com.csqtt.client.ui.tunnel.VkAccountsSheet
 import com.csqtt.client.ui.tunnel.VkTokenSheet
 import com.csqtt.client.ui.tunnel.VkSignInDialog
+import com.csqtt.client.ui.tunnel.ServerVkMoveSheet
+import com.csqtt.client.ui.tunnel.ServerVkPasteSheet
+import com.csqtt.client.ui.tunnel.ServerVkRemoveDialog
 import java.util.UUID
 
 /** What the screens are given at the root, composed once: where the user is, the store, and what outlives the screens. */
@@ -60,6 +63,10 @@ internal object Routes {
     const val VK_ACCOUNTS = "vk-accounts"
     const val VK_TOKEN = "vk-token"
     const val VK_SIGN_IN = "vk-sign-in"
+    // «Аккаунт VK сервера» (card p3-vk-server-calls): paste, «Перенести», «Убрать»
+    const val SERVER_VK_PASTE = "server-vk-paste"
+    const val SERVER_VK_MOVE = "server-vk-move"
+    const val SERVER_VK_REMOVE = "server-vk-remove"
 
     const val TURN_SUBNETS = "turn-subnets"
     const val RISK = "risk"
@@ -118,6 +125,16 @@ internal object Routes {
 
     /** A sign-in's argument: the profile it is for (null for one that names none). */
     fun vkSignInArg(arg: String): Int? = arg.substringBefore('|').toIntOrNull()
+
+    /** «Войти в VK» for [profile]'s server (card p3-vk-server-calls, D2): its session goes to the server only. */
+    fun vkSignInForServer(profile: Int) = Dest(VK_SIGN_IN, Layer.Dialog, "$profile|server")
+
+    /** Whether a sign-in's argument is one FOR the server. */
+    fun vkSignInIsForServer(arg: String): Boolean = arg.substringAfter('|', "") == "server"
+
+    fun serverVkPaste(profile: Int) = Dest(SERVER_VK_PASTE, Layer.Sheet, profile.toString())
+    fun serverVkMove(profile: Int) = Dest(SERVER_VK_MOVE, Layer.Sheet, profile.toString())
+    fun serverVkRemove(profile: Int) = Dest(SERVER_VK_REMOVE, Layer.Dialog, profile.toString())
     fun turnSubnets(profile: Int) = Dest(TURN_SUBNETS, Layer.Sheet, profile.toString())
 
     /** The warning before a mode or a transport is taken: [kind] of RiskKind, and the [value] asked for (U4). */
@@ -178,6 +195,9 @@ internal object Routes {
         VK_ACCOUNTS to { dest, close -> VkAccountsSheet(dest.arg, close) },
         VK_TOKEN to { dest, close -> VkTokenSheet(dest.arg, close) },
         VK_SIGN_IN to { dest, close -> VkSignInDialog(dest.arg, close) },
+        SERVER_VK_PASTE to { dest, close -> ServerVkPasteSheet(dest.arg, close) },
+        SERVER_VK_MOVE to { dest, close -> ServerVkMoveSheet(dest.arg, close) },
+        SERVER_VK_REMOVE to { dest, close -> ServerVkRemoveDialog(dest.arg, close) },
         TURN_SUBNETS to { dest, close -> TurnSubnetsSheet(dest.arg, close) },
         RISK to { dest, close -> RiskDialog(dest.arg, close) },
         INFO to { dest, close -> InfoDialog(dest.arg, close) },

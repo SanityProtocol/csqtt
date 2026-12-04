@@ -38,9 +38,11 @@ class SourceCallsTest {
     }
 
     @Test
-    fun `no way runs without the phone's account, whatever the hashes`() {
+    fun `no way on the phone's account runs without it, whatever the hashes, and «С сервера» needs neither`() {
         for (calls in listOf(link(hashes = listOf(owner)), link(own = own), SourceCalls.ofOwn(own, none), link(), SourceCalls.ofOwn("", none))) {
-            for (way in VkAccess.entries) assertFalse("$way", calls.ready(way, storedToken = false))
+            for (way in VkAccess.entries.filter { it.needsAccount }) assertFalse("$way", calls.ready(way, storedToken = false))
+            // card p3-vk-server-calls: the server's logins — no account, no hash
+            assertTrue(calls.ready(VkAccess.Server, storedToken = false))
         }
     }
 

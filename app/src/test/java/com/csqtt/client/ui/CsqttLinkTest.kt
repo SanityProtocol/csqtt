@@ -55,9 +55,11 @@ class CsqttLinkTest {
         requireNotNull(link)
         assertEquals(emptyList<String>(), link.hashes)
         assertNull(link.calls)
-        // «Звонки VK» of the server: «По хешам» is said, «Свой звонок» is not; anything else this app does not know reads as none
+        // «Звонки VK» of the server: «По хешам» and «С сервера» (card p3-vk-server-calls) are said, «Свой звонок» is not;
+        // anything else this app does not know reads as none
         assertEquals("hashes", parseCsqttLink(enc("connect?v=2&host=vps.example&peer=46000&calls=hashes"))!!.calls)
-        assertNull(parseCsqttLink(enc("connect?v=2&host=vps.example&peer=46000&calls=server"))!!.calls)
+        assertEquals("server", parseCsqttLink(enc("connect?v=2&host=vps.example&peer=46000&calls=server"))!!.calls)
+        assertNull(parseCsqttLink(enc("connect?v=2&host=vps.example&peer=46000&calls=guest"))!!.calls)
         assertEquals("hashes", parseCsqttLink(formatCsqttLink("vps.example", 46000, "secret", calls = "hashes"))!!.calls)
     }
 

@@ -117,8 +117,20 @@ internal object StopCause {
      */
     fun vkCallsNotCreated(refusal: VkRefusal?): String = refusal?.cause ?: VK_CALLS_NOT_CREATED
 
+    /**
+     * «С сервера» (D6): no logins kept, the server unreachable from this network, no VK account on the phone to go on
+     * with «Свой звонок».
+     */
+    const val SERVER_UNREACHABLE =
+        "Сервер недоступен из этой сети: звонки VK не получить. Подключитесь к другой сети или войдите в VK."
+
+    /** «С сервера»: the server answered without logins, for its own reason ([said], the core's words), and what helps. */
+    fun serverRefused(said: String): String =
+        "${said.trim().trimEnd('.').ifEmpty { "Сервер не дал звонки VK" }}. Войдите в VK или попросите владельца сервера."
+
     /** Home's «Войти в VK» under a stop: for the cause a sign-in is the way out of — the phone holds no VK account. */
-    fun signInHelps(cause: String): Boolean = cause == VK_SIGN_IN
+    fun signInHelps(cause: String): Boolean =
+        cause == VK_SIGN_IN || cause == SERVER_UNREACHABLE || cause.endsWith("Войдите в VK или попросите владельца сервера.")
 
     /**
      * Home's «Выбрать аккаунт» under a stop: VK refused the selected account, or none is selected, and «Аккаунты VK»
@@ -150,6 +162,12 @@ internal object StopCause {
 internal sealed class CoreFatal {
     /** VK refused the run's own account: held until the core has exited, where [RunKeeps.atExit] decides. */
     data class Hold(val refusal: VkRefusal) : CoreFatal()
+
+    /**
+     * «С сервера» got no logins ([code]: ServerCallsWord; [message]: the core's words): held until the core has exited,
+     * where [RunKeeps.serverCallsExit] decides (D6).
+     */
+    data class ServerCalls(val code: String, val message: String) : CoreFatal()
 
     /** The run ends with [cause]. [said]: the core's own word, for the log, when the cause is another sentence. */
     data class Stop(val cause: String, val said: String? = null) : CoreFatal()
@@ -205,6 +223,7 @@ internal object RunKeeps {
     fun onFatal(code: String, message: String): CoreFatal {
         val refusal = VkRefusal.ofEvent(code)
         return when {
+            ServerCallsWord.fallsBack(code) -> CoreFatal.ServerCalls(code, message)
             // the server's own refusals in the app's words: the event is the run's first cause, before any line of the log
             // (the review's F1 of p3-b4b2-pause: «Обновить с сервера» keys on PASSWORD_REFUSED)
             refusal == null -> CoreFatal.Stop(StopCause.deviceLimit(message) ?: StopCause.passwordRefused(message) ?: message)
@@ -237,6 +256,26 @@ internal object RunKeeps {
      */
     fun deletionWaits(running: Boolean, starting: Boolean, paused: Boolean, stopping: Boolean): Boolean =
         paused || ((running || starting) && !stopping)
+
+    /** «Логи» when a run of «С сервера» goes on as «Свой звонок» (D6). */
+    const val SERVER_FALLBACK_LOG = "[VK] Звонки с сервера не получить из этой сети · этот запуск идёт «Свой звонок» на аккаунте телефона"
+
+    /**
+     * The exit of a core that got no logins from the server (D6): with an account selected on the phone ([selected]),
+     * this run goes on as «Свой звонок» on it — the user accepted that account's risk at its sign-in; with none it stops,
+     * saying what to do: another network, or a sign-in to VK. The server answering with its own reason says that reason.
+     */
+    fun serverCallsExit(word: CoreFatal.ServerCalls, selected: String): ServerCallsExit = when {
+        selected.isNotBlank() -> ServerCallsExit.OwnCall(selected, SERVER_FALLBACK_LOG)
+        word.code == ServerCallsWord.UNREACHABLE -> ServerCallsExit.Stop(StopCause.SERVER_UNREACHABLE)
+        else -> ServerCallsExit.Stop(StopCause.serverRefused(word.message))
+    }
+}
+
+/** What the exit of a core «С сервера» gave no logins comes to ([RunKeeps.serverCallsExit]). */
+internal sealed class ServerCallsExit {
+    data class OwnCall(val account: String, val said: String) : ServerCallsExit()
+    data class Stop(val cause: String) : ServerCallsExit()
 }
 
 /** B5e4: this many exits in a row before the process was up end the run instead of restarting forever (~4 min). */

@@ -98,9 +98,13 @@ internal fun RiskDialog(arg: String, close: () -> Unit) {
 internal fun accessInfo(access: VkAccess): Int = when (access) {
     VkAccess.Around -> R.string.info_access_around
     VkAccess.Hashes -> R.string.info_access_hashes
+    VkAccess.Server -> R.string.info_access_server
 }
 
-/** «?» of «Звонки VK»: why both ways need an account, the two ways in the list's order, and the risk they share. */
+/**
+ * «?» of «Звонки VK» (the canvas, out/server.png S3): which ways need an account and why, the three in the list's order,
+ * and the risk the two on the phone's account share.
+ */
 internal val AccessInfo: List<Int>
     get() = listOf(R.string.info_access) + VkAccess.entries.map(::accessInfo) + R.string.info_access_risk
 

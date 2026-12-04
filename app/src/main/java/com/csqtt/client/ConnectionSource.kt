@@ -52,7 +52,7 @@ internal class SourceCalls(
      * with the participant's own, as the list stands, or an own server's. «Свой звонок» needs no hash (§4a.4).
      */
     fun ready(stored: VkAccess, storedToken: Boolean): Boolean =
-        storedToken && (stored == VkAccess.Around || hashes.isNotEmpty())
+        stored == VkAccess.Server || (storedToken && (stored == VkAccess.Around || hashes.isNotEmpty()))
 
     companion object {
         /** A link's profile: the link's hashes, what the server sent, what was taken out, the profile's own. */

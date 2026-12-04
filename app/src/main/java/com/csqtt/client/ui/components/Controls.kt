@@ -301,6 +301,8 @@ internal fun <T> Select(
     description: String,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    /** Choices shown but not offered, each with its reason under it (a reason per control). */
+    off: Map<T, String> = emptyMap(),
 ) {
     val colors = Csq.colors
     var open by rememberSaveable { mutableStateOf(false) }
@@ -324,10 +326,21 @@ internal fun <T> Select(
         }
         Menu(open, { open = false }) {
             for ((value, label) in options) {
+                val reason = off[value]
                 DropdownMenuItem(
                     // TalkBack says which one is the chosen one: the check mark alone is a picture
                     modifier = Modifier.semantics { this.selected = value == selected },
-                    text = { Text(label, style = Type.body) },
+                    enabled = reason == null || value == selected,
+                    text = {
+                        if (reason == null) {
+                            Text(label, style = Type.body)
+                        } else {
+                            Column {
+                                Text(label, style = Type.body, color = colors.faint)
+                                Text(reason, style = Type.sub, color = colors.faint)
+                            }
+                        }
+                    },
                     // at the row's end; the rows not chosen keep its room, so the menu's width does not move with the choice
                     trailingIcon = {
                         if (value == selected) Icon(Icons.check, contentDescription = null, modifier = Modifier.size(18.dp).testTag(MENU_CHECK_TAG), tint = colors.muted)

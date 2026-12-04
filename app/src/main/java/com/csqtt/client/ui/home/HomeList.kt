@@ -525,9 +525,16 @@ private fun ListNotice(notice: HomeNotice, view: HomeView) {
         is HomeNotice.Stopped -> NoticeCard(
             Icons.alert, colors.danger,
             // VK refused the selected account (the canvas, F-HomeStoppedChoose): what to do, then which account and when
-            if (notice.cause == StopCause.VK_ACCOUNT_REFUSED) stringResource(R.string.home_stopped_choose_title) else notice.cause,
+            when (notice.cause) {
+                StopCause.VK_ACCOUNT_REFUSED -> stringResource(R.string.home_stopped_choose_title)
+                // «С сервера» with no logins, the server unreachable, no account (card p3-vk-server-calls, D6; the canvas,
+                // F-HomeServerUnreachable): what happened, then the sentence of what to do
+                StopCause.SERVER_UNREACHABLE -> stringResource(R.string.home_server_unreachable_title)
+                else -> notice.cause
+            },
             // no VK account on the phone (the canvas's no-account card): why, and that nothing was started
-            if (notice.cause == StopCause.VK_SIGN_IN) stringResource(R.string.home_stopped_no_account) else notice.refused?.let { refused ->
+            if (notice.cause == StopCause.SERVER_UNREACHABLE) notice.cause
+            else if (notice.cause == StopCause.VK_SIGN_IN) stringResource(R.string.home_stopped_no_account) else notice.refused?.let { refused ->
                 val at = noticeTime(refused.refusedAt)
                 if (refused.userId.isEmpty()) stringResource(R.string.home_stopped_refused, at)
                 else stringResource(R.string.home_stopped_refused_id, refused.userId, at)
@@ -536,7 +543,9 @@ private fun ListNotice(notice: HomeNotice, view: HomeView) {
         ) {
             // a start refused for no account started nothing, so the logs have nothing of it (the canvas's no-account card:
             // «Войти в VK» alone)
-            if (notice.cause != StopCause.VK_SIGN_IN) Btn(stringResource(R.string.home_stopped_logs), actions.openLogs, small = true)
+            if (notice.cause != StopCause.VK_SIGN_IN && notice.cause != StopCause.SERVER_UNREACHABLE) {
+                Btn(stringResource(R.string.home_stopped_logs), actions.openLogs, small = true)
+            }
             // the server refused the password (P3 B4b-2): read it from the server, or mend the profile by hand
             when (val fix = notice.fix) {
                 is PasswordFix.FromServer ->

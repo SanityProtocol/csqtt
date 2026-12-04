@@ -34,6 +34,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import com.csqtt.client.ConnectionStartBlocker
 import com.csqtt.client.ConnectionStartCache
+import com.csqtt.client.VkAccess
 import com.csqtt.client.VkAccounts
 import com.csqtt.client.VkRefusal
 import com.csqtt.client.ConnectionState
@@ -152,6 +153,9 @@ internal fun HomeTab(
     val accountsRead = remember(connection) { connection.vkAccounts.map<List<VkAccounts.Entry>, List<VkAccounts.Entry>?> { it } }
     val vkAccountsKnown by accountsRead.collectAsStateWithLifecycle(initialValue = ConnectionStartCache.accounts)
     val vkAccounts = vkAccountsKnown.orEmpty()
+    // «С сервера» needs no account on the phone (the operator, 2026-12-03: «If it's in "from server" mode - we don't
+    // need it»): nothing is said of a missing one for the connection on that way
+    val connectionAccess by connection.vkAccess.collectAsStateWithLifecycle(initialValue = null)
     val vkRefused by connection.vkAccountRefused.collectAsStateWithLifecycle(initialValue = ConnectionStartCache.refused.orEmpty())
     val notifications = rememberNotificationsEnabled()
     val owners = LocalOwners.current
@@ -174,7 +178,7 @@ internal fun HomeTab(
         stage = startStage(state, progress, tunconf),
         notices = homeNotices(
             state, notifications, wifi, start.linkMissing, subscription, vkAccounts, start.accountSelected, vkRefused, questions,
-            pausedFor, fix, noAccount = vkAccountsKnown?.isEmpty(),
+            pausedFor, fix, noAccount = if (connectionAccess == VkAccess.Server) false else vkAccountsKnown?.isEmpty(),
         ),
         actions = HomeActions(
             tap = start.tap,

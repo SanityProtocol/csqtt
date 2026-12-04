@@ -198,6 +198,7 @@ internal fun runStartLine(params: TunnelParams, streams: Int): String {
 private fun accessLogName(access: VkAccess): String = when (access) {
     VkAccess.Around -> "свой звонок"
     VkAccess.Hashes -> "по хешам"
+    VkAccess.Server -> "с сервера"
 }
 
 /**

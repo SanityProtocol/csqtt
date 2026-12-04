@@ -185,7 +185,7 @@ private fun parseCsqttV2(uri: java.net.URI): CsqttLink? {
             ?.let(::decodeQueryComponent)
             ?.toIntOrNull(),
     )
-    val calls = parameters["calls"]?.let(::decodeQueryComponent)?.takeIf { it == "hashes" }
+    val calls = parameters["calls"]?.let(::decodeQueryComponent)?.takeIf { it == "hashes" || it == "server" }
     return CsqttLink(host, port, password, hashes, power, calls)
 }
 
@@ -307,7 +307,7 @@ fun formatCsqttLink(
     hashes: List<String> = emptyList(),
     token: String = "",
     power: Int? = null,
-    /** «Звонки VK» of the server: `hashes`, or null for «Свой звонок», which a link says by saying nothing. */
+    /** «Звонки VK» of the server: `hashes`, `server`, or null for «Свой звонок», which a link says by saying nothing. */
     calls: String? = null,
 ): String {
     val queryParts = mutableListOf(

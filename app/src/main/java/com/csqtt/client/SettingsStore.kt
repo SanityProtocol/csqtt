@@ -457,6 +457,13 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         private val VK_ACCOUNTS = stringPreferencesKey("vk_accounts_v1")
         private val VK_ACCOUNT_SELECTED = stringPreferencesKey("vk_account_selected")
         private val VK_ACCOUNT_REFUSED = stringPreferencesKey("vk_account_refused")
+        // «С сервера» (card p3-vk-server-calls, D5b): the TURN logins a server last gave this phone, each set encrypted, by
+        // the server and its password (ServerLoginsCache) — never a profile's index, which a deleted profile leaves to the
+        // next; temporary relay credentials of the server's own account, never in a backup
+        private val SERVER_LOGINS = stringPreferencesKey("server_logins_v1")
+        // «Аккаунт VK сервера» (card p3-vk-server-calls, Q26): the VK user id each own server's panel last said its account
+        // is, by profile — what the phone's sign-in and paste are checked against (OneAccountOnePlace); this phone's reading
+        private val SERVER_VK_IDS = stringPreferencesKey("server_vk_ids_v1")
         // the install's id every VK calls session is opened on (plan VK-ACCOUNT-ENTRY §3.3): one random UUID, made once,
         // never ANDROID_ID; M8 showed two phones on one id do not disturb each other, so it goes wherever the store goes
         private val VK_DEVICE_ID = stringPreferencesKey("vk_device_id")
@@ -1146,7 +1153,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 UPDATE_DIALOG_LAST_ACTION_VERSION, UPDATE_DIALOG_LAST_ACTION, UPDATE_DIALOG_LAST_ACTION_AT,
                 CLIENT_ID_CHECK_RESULTS, CONNECTION_GENERATION, TUNNEL_LAST_DIAGNOSTIC, TUNNEL_LAST_DIAGNOSTIC_AT,
                 TUNNEL_WAS_RUNNING, TUNNEL_WAS_RUNNING_BOOT, TUNNEL_WAS_RUNNING_UPDATE, PROFILE_EPOCH, VK_ACCOUNTS,
-                VK_ACCOUNT_SELECTED, VK_ACCOUNT_REFUSED,
+                VK_ACCOUNT_SELECTED, VK_ACCOUNT_REFUSED, SERVER_LOGINS, SERVER_VK_IDS,
                 UI_OWNER_MODE, LAST_STOP_CAUSE, RUN_PROFILE, DEVICE_KEY,
                 // B5f2 (F7): the Wi-Fi rule and the networks' names stay on this phone; a choice to carry them is P3's
                 WIFI_RULE, WIFI_CHECKED, WIFI_SAVED, WIFI_DISMISSED,
@@ -1743,6 +1750,12 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             val port = prefs[getProfileKey(SERVER_WEB_PORT, profile)] ?: CsqttConstants.Network.DEFAULT_SERVER_WEB_PORT
             return ServerPanel(profile, host, port, path, password)
         }
+
+        internal fun decodeServerVkIds(raw: String?): Map<Int, String> = runCatching {
+            val root = JSONObject(raw ?: return emptyMap())
+            root.keys().asSequence().mapNotNull { name -> name.toIntOrNull()?.let { it to root.optString(name) } }
+                .filter { it.second.isNotBlank() }.toMap()
+        }.getOrDefault(emptyMap())
 
         internal fun encodePanelCert(cert: SubscriptionCertRecord): String = JSONObject()
             .put("sha256", cert.sha256).put("notAfter", cert.notAfterMs).put("kind", cert.kind.stored)
@@ -3869,6 +3882,57 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 FreshToken.Refused(VkRefusal.TokenDead)
             }
             is VkWebToken.Mint.Failed -> FreshToken.Unavailable(mint.reason)
+        }
+    }
+
+    /** «Аккаунт VK сервера»: [profile]'s panel and the certificate it is trusted with; null for a profile that holds none. */
+    internal suspend fun serverPanelWithCert(profile: Int): Pair<ServerPanel, SubscriptionCertRecord?>? = withContext(Dispatchers.IO) {
+        val prefs = dataStore.data.first()
+        val panel = serverPanelOf(prefs, profile) { holder -> readSecret(prefs, SERVER_WEB_PASSWORD_ENCRYPTED, SERVER_WEB_PASSWORD, holder) }
+            ?: return@withContext null
+        panel to decodePanelCert(prefs[getProfileKey(SERVER_PANEL_CERT, profile)])
+    }
+
+    /** A leaf the panel of [profile] was first trusted with on use (B5c1): kept, unless one is recorded already. */
+    internal suspend fun recordServerPanelCert(profile: Int, observed: SubscriptionCertRecord?) {
+        if (observed == null) return
+        dataStore.edit { prefs ->
+            val leaf = getProfileKey(SERVER_PANEL_CERT, profile)
+            if (decodePanelCert(prefs[leaf]) == null) prefs[leaf] = encodePanelCert(observed)
+        }
+    }
+
+    /** The VK user id each own server's account last read as, by profile (OneAccountOnePlace). */
+    internal suspend fun serverVkIds(): Map<Int, String> = decodeServerVkIds(dataStore.data.first()[SERVER_VK_IDS])
+
+    /** [profile]'s server holds the account [userId] now ("": none). */
+    internal suspend fun saveServerVkId(profile: Int, userId: String) {
+        dataStore.edit { prefs ->
+            val root = runCatching { JSONObject(prefs[SERVER_VK_IDS] ?: "{}") }.getOrElse { JSONObject() }
+            if (userId.isBlank()) root.remove(profile.toString()) else root.put(profile.toString(), userId)
+            prefs[SERVER_VK_IDS] = root.toString()
+        }
+    }
+
+    /** What «Перенести» sends of the phone's account [key]: its cookies (a sign-in's), else its token; nulls when gone. */
+    internal suspend fun phoneAccountForMove(key: String): Pair<String, String>? = withContext(Dispatchers.IO) {
+        val list = dataStore.data.first()[VK_ACCOUNTS].orEmpty()
+        val cookies = VkAccounts.cookies(list, key, secureStore::decrypt)
+        val token = VkAccounts.token(list, key, secureStore::decrypt)
+        if (cookies.isBlank() && token.isBlank()) null else cookies to token
+    }
+
+    /** «С сервера»: the logins [peer]'s server last gave a run of [password] (the server's JSON), "" for none kept. */
+    internal suspend fun serverLogins(peer: String, password: String): String = withContext(Dispatchers.IO) {
+        ServerLoginsCache.read(dataStore.data.first()[SERVER_LOGINS], peer, password, secureStore::decrypt)
+    }
+
+    /** «С сервера»: [json], logins the server gave a run of [password] on [peer], kept for the next start (D5b). */
+    internal suspend fun saveServerLogins(peer: String, password: String, json: String) {
+        dataStore.edit { prefs ->
+            prefs[SERVER_LOGINS] = ServerLoginsCache.write(
+                prefs[SERVER_LOGINS], peer, password, json, secureStore::encrypt, System.currentTimeMillis() / 1000,
+            )
         }
     }
 

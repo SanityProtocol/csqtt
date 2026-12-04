@@ -241,14 +241,19 @@ class TunnelService : Service() {
                         // way's pair; nothing is corrected in the store
                         val access = VkAccess.of(read.hashMode, requestedVkAuthMode)
                         val workersPerHash = WorkerCountPolicy.normalize(
-                            requestedWorkers, maximum = WorkerCountPolicy.maximum(access == VkAccess.Around),
+                            requestedWorkers, maximum = WorkerCountPolicy.maximum(access != VkAccess.Hashes),
                         )
                         awaitVkNetwork()
                         if (!isCurrentStart(requestGeneration)) return@launch
                         // both ways enter as the phone's VK account (VK closed guest entry on 2026-12-02): a fresh token
                         // of it now, and by hashes the list — a link's owner's set with the participant's own, or an own
                         // server's — as it is
-                        val resolution = resolveAccount(store, access, intentHashes)
+                        // «С сервера» needs no account (§4c.3): the server's logins, the ones kept first
+                        val resolution = if (access.needsAccount) {
+                            resolveAccount(store, access, intentHashes)
+                        } else {
+                            AccountResolution.Ok("", "", "")
+                        }
                         if (resolution is AccountResolution.Failed) {
                             TunnelManager.starting.value = false
                             TunnelManager.updateLog(
@@ -293,11 +298,18 @@ class TunnelService : Service() {
                             customTurnIps = intent.getStringExtra("custom_turn_ips") ?: "",
                             generationId = genId,
                             sessionSalt = salt,
-                            allowHashRedistribution = access == VkAccess.Around,
+                            allowHashRedistribution = access != VkAccess.Hashes,
                             vkHashMode = access.hashMode,
                             vkAccessToken = account.token,
                             vkAccount = account.key,
                             streamsPerHash = read.settings.streamsPerHash,
+                            serverLogins = if (access == VkAccess.Server) {
+                                store.serverLogins(
+                                    intent.getStringExtra("peer") ?: "", intent.getStringExtra("connection_password") ?: "",
+                                )
+                            } else {
+                                ""
+                            },
                             domainRoutingEnabled = routing.hasDomainRules,
                             domainIsWhitelist = routing.domainIsWhitelist,
                             excludeRuZones = routing.useRuZones,
@@ -509,11 +521,16 @@ class TunnelService : Service() {
                 val access = VkAccess.of(read.hashMode, sanitizeVkAuthMode(settings.vkAuthMode))
                 val workersPerHash = WorkerCountPolicy.normalize(
                     settings.workersPerHash,
-                    maximum = WorkerCountPolicy.maximum(access == VkAccess.Around),
+                    maximum = WorkerCountPolicy.maximum(access != VkAccess.Hashes),
                 )
                 awaitVkNetwork()
                 if (!isCurrentStart(requestGeneration)) return@launch
-                val resolution = resolveAccount(store, access, source.hashes)
+                // «С сервера» needs no account (§4c.3): the server's logins, the ones kept first
+                val resolution = if (access.needsAccount) {
+                    resolveAccount(store, access, source.hashes)
+                } else {
+                    AccountResolution.Ok("", "", "")
+                }
                 val restored = resolution as? AccountResolution.Ok
                 val routing = store.routingSnapshot.first()   // M-57: one read, the same rule as every push
 
@@ -537,11 +554,12 @@ class TunnelService : Service() {
                     clientIds = settings.clientIds,
                     generationId = genId,
                     sessionSalt = salt,
-                    allowHashRedistribution = access == VkAccess.Around,
+                    allowHashRedistribution = access != VkAccess.Hashes,
                     vkHashMode = access.hashMode,
                     vkAccessToken = restored?.token.orEmpty(),
                     vkAccount = restored?.key.orEmpty(),
                     streamsPerHash = settings.streamsPerHash,
+                    serverLogins = if (access == VkAccess.Server) store.serverLogins(source.peer, source.password) else "",
                     domainRoutingEnabled = routing.hasDomainRules,
                     domainIsWhitelist = routing.domainIsWhitelist,
                     excludeRuZones = routing.useRuZones,
@@ -555,7 +573,8 @@ class TunnelService : Service() {
                     params.peer.isNotEmpty() && restored != null &&
                     (
                         params.vkHashes.isNotEmpty() ||
-                            params.vkHashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS
+                            params.vkHashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS ||
+                            params.vkHashMode == CsqttConstants.VkAutoHash.MODE_SERVER
                     )
                 ) {
                     launch(Dispatchers.Main) {
@@ -1444,6 +1463,7 @@ class TunnelService : Service() {
     private fun sanitizeVkAuthMode(mode: String?): String {
         return when (mode?.lowercase()) {
             CsqttConstants.VkAuth.MODE_AUTO_JS -> CsqttConstants.VkAuth.MODE_AUTO_JS
+            CsqttConstants.VkAuth.MODE_SERVER -> CsqttConstants.VkAuth.MODE_SERVER
             else -> CsqttConstants.VkAuth.MODE_ACCOUNT
         }
     }

@@ -127,13 +127,18 @@ private fun TokenField(profile: Int, store: SettingsStore, label: String, taken:
             parsed == null -> tokenError = badToken
             // D30: an expiring token would stop working within a day, mid-use
             parsed.expiresIn > 0L -> tokenError = expiringToken
-            else -> {
-                tokenError = null
-                SecretDrafts.clear(key)
-                TunnelManager.scope.launch(Dispatchers.Main) {
-                    store.saveVkAccessToken(parsed.token, parsed.userId, 0L)
-                    messages.show(context.getString(R.string.vk_token_saved))
+            else -> TunnelManager.scope.launch(Dispatchers.Main) {
+                // one account, one place (Q26): a token that names an account a server of this phone holds is refused
+                val refusal = phoneAccountRefusal(store, parsed.userId, context)
+                if (refusal != null) {
+                    tokenError = refusal
+                    return@launch
                 }
+                tokenError = null
+                PhoneAccountRefusal.line = null
+                SecretDrafts.clear(key)
+                store.saveVkAccessToken(parsed.token, parsed.userId, 0L)
+                messages.show(context.getString(R.string.vk_token_saved))
                 taken()
             }
         }
@@ -382,6 +387,29 @@ internal suspend fun storeSignIn(store: SettingsStore, signedIn: VkSignedIn) {
 }
 
 /**
+ * A sign-in's end (card p3-vk-server-calls, Q26): FOR the server ([forServer]), its cookies — with what the mint rotated —
+ * go to [profile]'s server, and the page's VK cookies are cleared after (D2); for the phone, the account is stored unless a
+ * server of this phone holds it. The message to show, or null.
+ */
+internal suspend fun finishSignIn(store: SettingsStore, profile: Int, forServer: Boolean, signedIn: VkSignedIn, context: android.content.Context): String? {
+    if (forServer) {
+        val cookies = com.csqtt.client.VkWebToken.merge(signedIn.cookies, signedIn.minted.setCookies)
+        val given = ServerAccounts.give(store, profile, cookies, "", signedIn.minted.userId, ServerAccounts.VIA_SIGN_IN, context)
+        com.csqtt.client.VkAuthWebViewManager.clearVkSessionCookies()
+        return if (given) context.getString(R.string.server_account_given) else ServerAccounts.states[profile]?.line
+    }
+    // said where the sign-in was asked for, and as a message: with accounts on the phone the line has no place on the form
+    phoneAccountRefusal(store, signedIn.minted.userId, context)?.let {
+        PhoneAccountRefusal.line = it
+        com.csqtt.client.VkAuthWebViewManager.clearVkSessionCookies()
+        return it
+    }
+    PhoneAccountRefusal.line = null
+    storeSignIn(store, signedIn)
+    return context.getString(R.string.vk_token_saved)
+}
+
+/**
  * The sign-in to VK (the canvas, F-VkSignIn), in a window of its own: VK's page needs the height and the keyboard. It
  * is a route of the shell, so it is still there after the screen was made again (U4); the page then starts over, with
  * VK's own session kept in its cookies. What it ends on — the account's cookies and the web token minted with them — is
@@ -395,11 +423,12 @@ internal fun VkSignInDialog(profileArg: String, close: () -> Unit) {
         return
     }
     val store = rememberProfileStore(profile)
-    AfterRiskQuestion(store, close) { VkSignInPage(store, close) }
+    val forServer = Routes.vkSignInIsForServer(profileArg)
+    AfterRiskQuestion(store, close) { VkSignInPage(store, profile, forServer, close) }
 }
 
 @Composable
-private fun VkSignInPage(store: SettingsStore, close: () -> Unit) {
+private fun VkSignInPage(store: SettingsStore, profile: Int, forServer: Boolean, close: () -> Unit) {
     val colors = Csq.colors
     val context = LocalContext.current
     val app = context.applicationContext
@@ -418,8 +447,7 @@ private fun VkSignInPage(store: SettingsStore, close: () -> Unit) {
                 // on the app's scope: the account is stored whatever becomes of the window. Under a running tunnel it is
                 // for the next connection: the run keeps the account it started with, and the bar says what waits
                 TunnelManager.scope.launch(Dispatchers.Main) {
-                    storeSignIn(store, signedIn)
-                    messages.show(app.getString(R.string.vk_token_saved))
+                    finishSignIn(store, profile, forServer, signedIn, app)?.let { messages.show(it) }
                 }
             },
             onError = { error = it },

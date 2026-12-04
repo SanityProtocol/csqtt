@@ -192,7 +192,8 @@ internal fun coreStreams(params: TunnelParams, hashes: List<String> = coreHashes
         WorkerCountPolicy.normalizeForHashValues(
             params.workersPerHash,
             hashes,
-            params.allowHashRedistribution || params.vkHashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS,
+            params.allowHashRedistribution || params.vkHashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS ||
+                params.vkHashMode == CsqttConstants.VkAutoHash.MODE_SERVER,
         )
     }
 
@@ -307,6 +308,9 @@ object TunnelManager {
         // account stored by now (RunKeeps.onFatal, RunKeeps.atExit)
         @Volatile
         var accountRefused: AccountRefused? = null
+        // «С сервера» got no logins (D6): held until the core has exited, where RunKeeps.serverCallsExit decides
+        @Volatile
+        var serverCalls: CoreFatal.ServerCalls? = null
         @Volatile
         var silenceArmed = false
     }
@@ -356,6 +360,7 @@ object TunnelManager {
         currentRead = read
         currentParams = params
         reconnecting.value = false
+        serverFallbackOn.value = params?.serverFallback == true
     }
 
     /**
@@ -379,6 +384,12 @@ object TunnelManager {
 
     val running = MutableStateFlow(false)
     val starting = MutableStateFlow(false)
+
+    /**
+     * D6 (card p3-vk-server-calls): the run is «Свой звонок» because «С сервера» got no logins — «Туннель» says so under
+     * «Звонки VK» («Сейчас: свой звонок — сервер недоступен из этой сети») while it lasts.
+     */
+    val serverFallbackOn = MutableStateFlow(false)
     val stopping = MutableStateFlow(false)
     val config = MutableStateFlow<String?>(null)
     val activeWorkers = MutableStateFlow(0)
@@ -990,6 +1001,18 @@ object TunnelManager {
                     }
                 }
             }
+            is TunnelEventParser.Event.ServerLogins -> {
+                // «С сервера» (D5b): kept for the next start of this server and password; never in «Логи»
+                val params = currentParams
+                if (params != null && params.vkHashMode == CsqttConstants.VkAutoHash.MODE_SERVER) {
+                    activeContext()?.let { ctx ->
+                        activeScope.launch {
+                            runCatching { SettingsStore(ctx).saveServerLogins(params.peer, params.connectionPassword, event.json) }
+                        }
+                    }
+                    updateProcessLog(identity, "server_logins", "[OK] Логины с сервера получены · групп ${event.groups}", 40, false, LogLevel.OK)
+                }
+            }
             is TunnelEventParser.Event.Hashes -> {
                 // an owner's run gets its own hashes back (the main password's set): neither masked nor stored (review F3)
                 val link = sourceLink
@@ -1047,6 +1070,7 @@ object TunnelManager {
                 }
                 when (fatal) {
                     is CoreFatal.Hold -> holdAccountRefusal(fatal.refusal, event.message, identity)
+                    is CoreFatal.ServerCalls -> holdServerCalls(fatal, identity)
                     is CoreFatal.Stop -> {
                         fatal.said?.let { updateProcessLog(identity, "event_error_${event.code}", it, 99, true) }
                         handleCriticalError(fatal.cause, identity)
@@ -1703,13 +1727,15 @@ object TunnelManager {
         val hashList = coreHashes(params)
 
         val jsHashMode = params.vkHashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS
+        // «С сервера»: no hashes and no account — the server's logins, kept or asked for by the core
+        val serverRun = params.vkHashMode == CsqttConstants.VkAutoHash.MODE_SERVER
         val effectiveAuthMode = coreAuthMode(params)
-        if (hashList.isEmpty() && !jsHashMode) {
+        if (hashList.isEmpty() && !jsHashMode && !serverRun) {
             failStartLocked("hash_error", "Ошибка: Хеш не указан")
             return
         }
         // both ways enter as the phone's VK account (card p3-vk-account-entry): its token goes to the core in the bootstrap
-        val accountRun = jsHashMode || effectiveAuthMode == CsqttConstants.VkAuth.MODE_ACCOUNT
+        val accountRun = !serverRun && (jsHashMode || effectiveAuthMode == CsqttConstants.VkAuth.MODE_ACCOUNT)
         if (accountRun && params.vkAccessToken.isBlank()) {
             failStartLocked("vk_token_error", "Ошибка: нет аккаунта VK")
             return
@@ -1811,6 +1837,21 @@ object TunnelManager {
                     "vk_js_bootstrap_error",
                     "Ошибка передачи данных аккаунта VK: ${e.readableMessage()}",
                 )
+                return
+            }
+        }
+        if (serverRun) {
+            // the logins the phone kept (none: an empty line), the core's first stdin line as the account's bootstrap is
+            val kept = params.serverLogins.takeIf { it.isNotBlank() }
+                ?.let { Base64.encodeToString(it.toByteArray(Charsets.UTF_8), Base64.NO_WRAP) }
+                .orEmpty()
+            try {
+                startedProcess.outputStream.write("TURN_LOGINS_BOOTSTRAP:$kept\n".toByteArray(Charsets.UTF_8))
+                startedProcess.outputStream.flush()
+            } catch (e: Exception) {
+                startedProcess.destroy()
+                lifecycleState.releaseReservation(ticket)
+                failStartLocked("server_logins_bootstrap_error", "Ошибка передачи логинов с сервера: ${e.readableMessage()}")
                 return
             }
         }
@@ -2209,6 +2250,30 @@ object TunnelManager {
                         // account (RunKeeps.atExit). The store is asked before the cause is read, so that
                         // the one reading below holds for every branch; a cause recorded meanwhile is the one that counts
                         val runParams = currentParams
+                        // «С сервера» (D6): the core got no logins; with an account selected on the phone this run goes on
+                        // as «Свой звонок», with none it stops and says what to do
+                        val serverCalls = identity.serverCalls
+                        if (serverCalls != null && runParams != null && lifecycleWantsRestart && identity.fatal.cause == null) {
+                            val selected = storedRunAccount(restartContext)
+                            when (val exit = RunKeeps.serverCallsExit(serverCalls, selected)) {
+                                is ServerCallsExit.OwnCall -> {
+                                    updateLog("server_fallback", exit.said, 99, true)
+                                    currentParams = runParams.copy(
+                                        vkHashMode = CsqttConstants.VkAutoHash.MODE_AUTO_JS,
+                                        vkAuthMode = CsqttConstants.VkAuth.MODE_AUTO_JS,
+                                        vkHashes = "",
+                                        vkAccount = exit.account,
+                                        vkAccessToken = storedAccountToken(restartContext, exit.account),
+                                        serverFallback = true,
+                                    )
+                                    serverFallbackOn.value = true
+                                }
+                                is ServerCallsExit.Stop -> if (identity.fatal.record(exit.cause)) {
+                                    recordRunFailure(exit.cause)
+                                    updateLog("circuit_breaker", "[СТОП] ${exit.cause}", -1, true)
+                                }
+                            }
+                        }
                         val held = identity.accountRefused
                         val storedAccount = if (held != null && runParams != null && lifecycleWantsRestart && identity.fatal.cause == null) {
                             storedRunAccount(restartContext)
@@ -2237,7 +2302,8 @@ object TunnelManager {
                             ?: Long.MAX_VALUE
                         // the account the run goes on with is the run's from here: every restart below starts from it
                         val nextAccount = (accountExit as? AccountExit.GoOn)?.account?.takeIf { fatalCause == null }
-                        val goesOn = nextAccount != null && runParams != null
+                        val goesOn = (nextAccount != null && runParams != null) ||
+                            (serverCalls != null && fatalCause == null && currentParams?.serverFallback == true)
                         // the next account's last token: a stale one the core renews through VK_TOKEN_NEEDED
                         if (nextAccount != null && runParams != null) {
                             currentParams = runParams.copy(vkAccount = nextAccount, vkAccessToken = storedAccountToken(restartContext, nextAccount))
@@ -2382,6 +2448,21 @@ object TunnelManager {
      * releases its relays, and its exit decides the same. (Stopping it as a fatal cause skipped atExit: no mark, no
      * other account — the review's F1.) [message]: the core's own sentence, for the log.
      */
+    /**
+     * «С сервера» got no logins (D6): the server could not be reached from this network, or it answered without them. The
+     * word is held, the core ends, and its exit decides (RunKeeps.serverCallsExit): «Свой звонок» on the phone's selected
+     * account for this run, the stored way untouched, or the stop that says what to do.
+     */
+    private fun holdServerCalls(fatal: CoreFatal.ServerCalls, identity: ProcessIdentity) {
+        identity.serverCalls = fatal
+        activeScope.launch {
+            delay(ACCOUNT_REFUSAL_EXIT_MS)
+            if (isCurrent(identity) && identity.process.isAlive) {
+                withContext(Dispatchers.IO) { terminateExactProcess(identity.process, identity.shutdownGraceMs) }
+            }
+        }
+    }
+
     private fun holdAccountRefusal(refusal: VkRefusal, message: String, identity: ProcessIdentity) {
         identity.accountRefused = AccountRefused(refusal, message)
         activeScope.launch {
@@ -2551,6 +2632,7 @@ object TunnelManager {
         notifyController: Boolean = true,
     ) {
         stopping.value = true
+        serverFallbackOn.value = false
         switchTarget = null
         lifecycleState.requestStop()
         if (!preserveWifiAutoPause) leaveWifiAutoPause()
@@ -3012,4 +3094,10 @@ data class TunnelParams(
     val ipRoutingEnabled: Boolean = false,
     val ipIsWhitelist: Boolean = false,
     val directIps: String = "",
+    // «С сервера» (card p3-vk-server-calls): the TURN logins the phone kept of this server (its JSON; "" for none), the
+    // core's bootstrap; it asks the server's tunnel port itself when they do not cover the run
+    val serverLogins: String = "",
+    // D6: this run is «Свой звонок» on the phone's account because «С сервера» got no logins (the server unreachable from
+    // this network, or it answered without them); the stored way stays «С сервера»
+    val serverFallback: Boolean = false,
 )

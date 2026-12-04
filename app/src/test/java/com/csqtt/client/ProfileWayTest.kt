@@ -83,8 +83,9 @@ class ProfileWayTest {
     }
 
     @Test
-    fun `a link's calls reads only the hashes way, anything else is the own call`() {
+    fun `a link's calls reads the hashes way and the server's, anything else is the own call`() {
         assertEquals(VkAccess.Hashes, VkAccess.ofCalls("hashes"))
-        for (calls in listOf(null, "", "own", "server", "HASHES")) assertEquals("$calls", VkAccess.Around, VkAccess.ofCalls(calls))
+        assertEquals(VkAccess.Server, VkAccess.ofCalls("server"))
+        for (calls in listOf(null, "", "own", "SERVER", "HASHES")) assertEquals("$calls", VkAccess.Around, VkAccess.ofCalls(calls))
     }
 }

@@ -71,6 +71,8 @@ object CsqttConstants {
         const val MODE_AUTO_JS = "auto_js"
         /** «По хешам» since VK closed guest entry (card p3-vk-account-entry): the phone's account joins the server's calls. */
         const val MODE_ACCOUNT = "account"
+        /** «С сервера» (card p3-vk-server-calls): the server's TURN logins, no VK account on the phone. */
+        const val MODE_SERVER = "server"
     }
 
     object SrtpMode {
@@ -160,6 +162,8 @@ object CsqttConstants {
         /** The hash mode of «Через API», gone with card p3-vk-account-entry: a value the store's old steps still spell. */
         const val MODE_AUTO_API = "auto_api"
         const val MODE_AUTO_JS = "auto_js"
+        /** «С сервера» (card p3-vk-server-calls): no calls of the phone's own; the server hands out TURN logins. */
+        const val MODE_SERVER = "server"
         const val MAX_OAUTH_HOPS = 15
 
         const val VK_APP_ID = 7793118

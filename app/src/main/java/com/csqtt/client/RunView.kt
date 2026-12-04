@@ -195,6 +195,8 @@ internal fun startBlocker(check: StartCheck): ConnectionStartBlocker? {
     // alone into its calls (plan VK-ACCOUNT-ENTRY §3.4); then the hashes. A first run's tap goes to the link, and the
     // account's sign-in comes next (the operator, 2026-12-03: one card «Чтобы подключиться»; the review of 4b72f5a, F1)
     policy(hashesReady = true)?.let { return it }
+    // «С сервера» (card p3-vk-server-calls): the server's logins — no VK account on the phone and no hashes
+    if (check.access == VkAccess.Server) return null
     if (!check.tokenPresent) return ConnectionStartBlocker.Account
     return policy(calls.ready(check.access, storedToken = true))
 }

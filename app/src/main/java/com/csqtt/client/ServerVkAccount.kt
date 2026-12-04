@@ -1,0 +1,135 @@
+package com.csqtt.client
+
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+
+/**
+ * «Аккаунт VK сервера» (card p3-vk-server-calls; plan VK-ACCOUNT-ENTRY §4c D2): the owner's app gives its server the VK
+ * account the server hands out TURN logins under, over the server panel's API — the path the pool's hand-over had
+ * (`x-api-key` = the web password; TLS by B5c1's rule: a CA certificate always, a self-signed one on first use, then only
+ * it). `GET api/settings` (the way and the account's state), `POST api/vk-account` (cookies or a token), `DELETE
+ * api/vk-account`. The panel answers with the account's state, never its cookies.
+ */
+internal object ServerVkAccount {
+    private const val TIMEOUT_MS = 15_000
+
+    /** The server's account as its panel says it; [vkCalls] is the server's «Звонки VK». */
+    data class Status(
+        val state: String,
+        val userId: String,
+        val via: String,
+        val issued: Int,
+        val refused: String,
+        val vkCalls: String,
+    ) {
+        val works: Boolean get() = state == STATE_OK
+        val held: Boolean get() = state != STATE_NONE
+
+        /** The server hands out «С сервера»'s logins. */
+        val offersServerCalls: Boolean get() = vkCalls == VkAccess.CALLS_SERVER
+    }
+
+    sealed class Outcome {
+        data class Ok(val status: Status) : Outcome()
+        data class Refused(val code: Int, val message: String) : Outcome()
+        data object CertificateChanged : Outcome()
+        /** The panel's API key header carries visible ASCII only; another password is never sent. */
+        data object PasswordNotAscii : Outcome()
+        data class Failed(val reason: String) : Outcome()
+    }
+
+    /** [observed]: the leaf trusted by a successful call, to be recorded. */
+    data class Result(val outcome: Outcome, val observed: SubscriptionCertRecord?)
+
+    const val STATE_NONE = "none"
+    const val STATE_OK = "ok"
+    const val STATE_BROKEN = "broken"
+
+    fun status(panel: ServerPanel, cert: SubscriptionCertRecord?): Result =
+        call(panel, cert, "GET", "api/settings", null) { body -> statusOf(body.optJSONObject("vk_account"), body.optString("vk_calls")) }
+
+    /** Gives the server an account: a sign-in's or a pasted [cookies], or a permanent [token]. [via]: sign-in, move, paste. */
+    fun give(panel: ServerPanel, cert: SubscriptionCertRecord?, cookies: String, token: String, via: String): Result {
+        val body = JSONObject().put("via", via)
+        if (cookies.isNotBlank()) body.put("cookies", cookies) else body.put("token", token)
+        return call(panel, cert, "POST", "api/vk-account", body.toString()) { statusOf(it, "") }
+    }
+
+    fun remove(panel: ServerPanel, cert: SubscriptionCertRecord?): Result =
+        call(panel, cert, "DELETE", "api/vk-account", null) { statusOf(it, "") }
+
+    internal fun statusOf(account: JSONObject?, vkCalls: String): Status = Status(
+        state = account?.optString("state").orEmpty().ifEmpty { STATE_NONE },
+        userId = account?.optString("user_id").orEmpty(),
+        via = account?.optString("via").orEmpty(),
+        issued = account?.optInt("issued", 0) ?: 0,
+        refused = account?.optString("refused").orEmpty(),
+        vkCalls = vkCalls,
+    )
+
+    private fun call(
+        panel: ServerPanel,
+        cert: SubscriptionCertRecord?,
+        method: String,
+        path: String,
+        body: String?,
+        read: (JSONObject) -> Status,
+    ): Result {
+        if (panel.webPassword.any { it !in ' '..'~' }) return Result(Outcome.PasswordNotAscii, null)
+        val url = runCatching { URL(panel.url + path) }.getOrElse { return Result(Outcome.Failed("неверный адрес"), null) }
+        val pin = SubscriptionCertPin(url.host.trim('[', ']'), panel.webPort, cert, System.currentTimeMillis())
+        var connection: HttpURLConnection? = null
+        return try {
+            connection = (url.openConnection() as javax.net.ssl.HttpsURLConnection).apply {
+                sslSocketFactory = pin.socketFactory
+                hostnameVerifier = pin.hostnameVerifier
+                connectTimeout = TIMEOUT_MS
+                readTimeout = TIMEOUT_MS
+                instanceFollowRedirects = false
+                useCaches = false
+                requestMethod = method
+                setRequestProperty("x-api-key", panel.webPassword)
+                setRequestProperty("User-Agent", "csqtt-client")
+                if (body != null) {
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json")
+                }
+            }
+            if (body != null) connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            val code = connection.responseCode
+            if (code == 200) {
+                val text = connection.inputStream.bufferedReader().use { it.readText() }
+                Result(Outcome.Ok(read(JSONObject(text))), pin.observed)
+            } else {
+                val text = runCatching { connection.errorStream?.bufferedReader()?.use { it.readText() } }.getOrNull().orEmpty()
+                Result(Outcome.Refused(code, text.trim().take(200)), null)
+            }
+        } catch (e: Exception) {
+            Result(if (pin.refusedByPin) Outcome.CertificateChanged else Outcome.Failed(e.message ?: e.javaClass.simpleName), null)
+        } finally {
+            runCatching { connection?.disconnect() }
+        }
+    }
+}
+
+/**
+ * One account, one place (card p3-vk-server-calls; the operator, 2026-12-03, Q26): an account a server of this phone holds
+ * is never on the phone, and the reverse; «Перенести» is the one way between. Checked by VK user id against the servers
+ * whose panel this phone holds — the ids last read from them (SettingsStore.serverVkIds). Trade-off, said: a server this
+ * phone does not manage, or one changed elsewhere since, is not known here.
+ */
+internal object OneAccountOnePlace {
+    /** The name of a server of this phone that holds [userId], for the phone's refusal; null when none does. */
+    fun serverHolding(userId: String, serverIds: Map<Int, String>, names: Map<Int, String>): String? {
+        val id = VkAccounts.userId(userId).ifEmpty { return null }
+        val profile = serverIds.entries.firstOrNull { it.value == id }?.key ?: return null
+        return names[profile].orEmpty()
+    }
+
+    /** Whether the phone holds [userId]: a sign-in or a paste FOR a server with it is refused, «Перенести» is the way. */
+    fun phoneHolds(userId: String, phoneKeys: List<String>): Boolean {
+        val id = VkAccounts.userId(userId).ifEmpty { return false }
+        return phoneKeys.any { it == id }
+    }
+}

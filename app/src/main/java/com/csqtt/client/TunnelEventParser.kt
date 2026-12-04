@@ -47,6 +47,10 @@ object TunnelEventParser {
         data class Routing(val routing: String) : Event()
         /** S8: the owner's hashes the server sent, already checked (ReceivedHashes). */
         data class Hashes(val hashes: List<String>) : Event()
+        /** «С сервера»: TURN logins the server gave the run ([json], the server's own), [groups] of them; for the cache. */
+        data class ServerLogins(val json: String, val groups: Int) : Event() {
+            override fun toString(): String = "ServerLogins(groups=$groups)"
+        }
         data class Workers(val workers: Int) : Event()
         data object TunLost : Event()
         /** M-86: the answer to a PROBE command; [ms] only for `synack` and `rst`. */
@@ -97,6 +101,10 @@ object TunnelEventParser {
             "CONFIG" -> Event.Config(payload.optString("config", ""))
             "ROUTING" -> Event.Routing(payload.optString("routing", ""))
             "HASHES" -> ReceivedHashes.parse(payload.optString("hashes", ""))?.let { Event.Hashes(it) }
+            "TURN_LOGINS" -> payload.optString("logins", "").takeIf { it.isNotBlank() }?.let { json ->
+                val groups = runCatching { JSONObject(json).optJSONArray("groups")?.length() ?: 0 }.getOrDefault(-1)
+                if (groups <= 0) null else Event.ServerLogins(json, groups)
+            }
             "TUN_LOST" -> Event.TunLost
             "PROBE" -> Event.Probe(
                 target = payload.optString("target", ""),

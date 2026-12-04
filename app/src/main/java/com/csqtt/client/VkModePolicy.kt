@@ -12,7 +12,16 @@ internal enum class VkAccess(val hashMode: String, val authMode: String) {
     Around(CsqttConstants.VkAutoHash.MODE_AUTO_JS, CsqttConstants.VkAuth.MODE_AUTO_JS),
 
     /** «По хешам»: the account joins the server's calls — every hash a start uses, «Потоки на хеш» streams on each. */
-    Hashes(CsqttConstants.VkAutoHash.MODE_MANUAL, CsqttConstants.VkAuth.MODE_ACCOUNT);
+    Hashes(CsqttConstants.VkAutoHash.MODE_MANUAL, CsqttConstants.VkAuth.MODE_ACCOUNT),
+
+    /**
+     * «С сервера» (card p3-vk-server-calls; plan VK-ACCOUNT-ENTRY §4c): the server hands out TURN logins made under its
+     * own VK account — no account on the phone, no risk question, no hashes.
+     */
+    Server(CsqttConstants.VkAutoHash.MODE_SERVER, CsqttConstants.VkAuth.MODE_SERVER);
+
+    /** Whether a run of this way enters VK's calls as the phone's own account: «Свой звонок» and «По хешам». */
+    val needsAccount: Boolean get() = this != Server
 
     companion object {
         /**
@@ -21,18 +30,28 @@ internal enum class VkAccess(val hashMode: String, val authMode: String) {
          * operator, 2026-12-03: no migration of any kind), and a start reads its profile through this, so what a screen
          * shows of any pair is what runs. A profile is made with its way WRITTEN ([ofCalls]), never read from its absence.
          */
-        fun of(hashMode: String?, authMode: String?): VkAccess =
-            if (authMode == CsqttConstants.VkAuth.MODE_AUTO_JS) Around else Hashes
+        fun of(hashMode: String?, authMode: String?): VkAccess = when {
+            authMode == CsqttConstants.VkAuth.MODE_AUTO_JS -> Around
+            authMode == CsqttConstants.VkAuth.MODE_SERVER || hashMode == CsqttConstants.VkAutoHash.MODE_SERVER -> Server
+            else -> Hashes
+        }
 
         /**
          * The way a profile MADE from a link — a paste, a scan, an opened link, a subscription's node — or from a server's
          * read-back takes: the link's `calls` (plan VK-ACCOUNT-ENTRY §4a.4), `hashes` for «По хешам»; none, or one this app
          * does not know, for «Свой звонок», the default. A later link on that profile, and every refresh, keep the stored way.
          */
-        fun ofCalls(calls: String?): VkAccess = if (calls == CALLS_HASHES) Hashes else Around
+        fun ofCalls(calls: String?): VkAccess = when (calls) {
+            CALLS_HASHES -> Hashes
+            CALLS_SERVER -> Server
+            else -> Around
+        }
 
         /** A link's or a server's `calls` for «По хешам»; «Свой звонок» writes none. */
         const val CALLS_HASHES = "hashes"
+
+        /** A link's or a server's `calls` for «С сервера». */
+        const val CALLS_SERVER = "server"
     }
 }
 
