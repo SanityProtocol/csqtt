@@ -320,6 +320,8 @@ pub enum ControlMessage {
     Routing(String),
     /// S8: the hashes the participant's link carries, sent only to a client that announced `caps=h1`
     Hashes(String),
+    /// «С сервера»: fresh TURN logins, sent only to a client that announced `t1`
+    TurnLogins(String),
 }
 
 /// The chunked control families a session reads: ROUTING, and HASHES (S8).
@@ -327,6 +329,7 @@ pub enum ControlMessage {
 pub struct ControlReassembler {
     routing: RoutingReassembler,
     hashes: Option<RoutingReassembler>,
+    turn_logins: Option<RoutingReassembler>,
 }
 
 impl ControlReassembler {
@@ -341,6 +344,7 @@ impl ControlReassembler {
         match payload.first() {
             Some(b'R') => payload.starts_with(b"ROUTING:"),
             Some(b'H') => payload.starts_with(b"HASHES:"),
+            Some(b'T') => payload.starts_with(b"TURNLOGINS:"),
             _ => false,
         }
     }
@@ -351,6 +355,10 @@ impl ControlReassembler {
             let hashes = self.hashes.get_or_insert_with(|| RoutingReassembler::with_prefix("HASHES:"));
             return hashes.feed(payload).map(ControlMessage::Hashes);
         }
+        if payload.starts_with(b"TURNLOGINS:") {
+            let logins = self.turn_logins.get_or_insert_with(|| RoutingReassembler::with_prefix("TURNLOGINS:"));
+            return logins.feed(payload).map(ControlMessage::TurnLogins);
+        }
         self.routing.feed(payload).map(ControlMessage::Routing)
     }
 }
@@ -360,6 +368,7 @@ impl Events {
         match message {
             ControlMessage::Routing(json) => self.routing(&json),
             ControlMessage::Hashes(json) => self.hashes(&json),
+            ControlMessage::TurnLogins(json) => crate::server_logins::pushed(&json, self),
         }
     }
 }
@@ -2564,6 +2573,16 @@ mod tests {
         let mut quiet = ControlReassembler::new();
         assert_eq!(quiet.feed(b"ROUTING:START:1"), None);
         assert!(quiet.hashes.is_none());
+        // «С сервера»: TURNLOGINS is control and chunked as HASHES; TUNCONF / TUNWORKERS, which start with T too, are not
+        let logins = r#"{"v":1,"groups":[[{"u":"u","p":"c","a":["turn:1.2.3.4:3478"],"e":9}]],"streams":10}"#;
+        let t = gz_b64(logins);
+        assert!(ControlReassembler::is_chunked(b"TURNLOGINS:START:1"));
+        assert!(!ControlReassembler::is_chunked(b"TUNCONF:10.8.0.2"));
+        assert!(crate::protocol::is_control_response(b"TURNLOGINS:START:1"));
+        assert_eq!(control.feed(b"TURNLOGINS:START:1"), None);
+        assert_eq!(control.feed(format!("TURNLOGINS:1:1:{t}").as_bytes()), None);
+        assert_eq!(control.feed(b"TURNLOGINS:FINISH:1"), Some(ControlMessage::TurnLogins(logins.to_owned())));
+        assert!(quiet.turn_logins.is_none());
         assert!(crate::protocol::is_control_response(b"HASHES:START:1"));
     }
 

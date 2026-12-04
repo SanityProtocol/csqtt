@@ -176,6 +176,8 @@ impl VkAuth {
             "account"
         } else if mode.eq_ignore_ascii_case("legacy") {
             "legacy"
+        } else if mode.eq_ignore_ascii_case("server") {
+            "server"
         } else {
             "vkcalls"
         };
@@ -243,6 +245,13 @@ impl VkAuth {
                     self.note_account_failure(error);
                 }
                 return result;
+            }
+            // «С сервера»: the logins the server made under its own account; no VK request of the core's own
+            "server" => {
+                return match crate::server_logins::ACTIVE_LOGINS.get() {
+                    Some(logins) => logins.get(stream_id / 100).await,
+                    None => Err(anyhow::anyhow!("логинов с сервера нет")),
+                };
             }
             _ => {}
         }

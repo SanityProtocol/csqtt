@@ -36,6 +36,9 @@ mod turn;
 mod turn_core;
 mod turn_endpoint;
 mod turn_ip_pool;
+#[path = "../shared/turn_logins.rs"]
+mod turn_logins;
+mod server_logins;
 mod turn_stream;
 mod vk_account;
 #[path = "../shared/vk_calls.rs"]
@@ -250,8 +253,10 @@ async fn run(arguments: Arguments) -> Result<i32> {
         return Ok(EXIT_NORMAL);
     }
     let js_hash_mode = arguments.vk_hash_mode == "auto_js";
-    let mut vk_auth_mode = arguments.vk_auth_mode.clone();
-    let account_entry = !js_hash_mode && vk_auth_mode.eq_ignore_ascii_case("account");
+    // «С сервера» (card p3-vk-server-calls): the server's logins, no VK account and no VK request of the core's own
+    let server_mode = arguments.vk_hash_mode == "server";
+    let mut vk_auth_mode = if server_mode { "server".to_owned() } else { arguments.vk_auth_mode.clone() };
+    let account_entry = !js_hash_mode && !server_mode && vk_auth_mode.eq_ignore_ascii_case("account");
     let js_auth_mode = if vk_auth_mode == "auto_js" && !js_hash_mode {
         crate::log_error!(
             "[КЛИЕНТ] Предупреждение: режим «Свой звонок» неприменим без своего звонка, переключаем на vkcalls"
@@ -261,7 +266,7 @@ async fn run(arguments: Arguments) -> Result<i32> {
     } else {
         vk_auth_mode == "auto_js"
     };
-    if arguments.peer.is_empty() || (!js_hash_mode && arguments.vk.is_empty()) {
+    if arguments.peer.is_empty() || (!js_hash_mode && !server_mode && arguments.vk.is_empty()) {
         bail!("[КЛИЕНТ] Нужны -peer и хеши VK");
     }
     let password = std::env::var("CSQTT_PASSWORD").unwrap_or_default();
@@ -303,6 +308,7 @@ async fn run(arguments: Arguments) -> Result<i32> {
     } else {
         None
     };
+    let cached_logins = if server_mode { read_turn_logins_bootstrap(&mut stdin).await? } else { None };
     let peer = resolve_peer(&arguments.peer).await?;
     let mode = ObfsMode::parse(&arguments.obfs)?;
     let turn_transport = TurnTransportMode::parse(&arguments.turn_transport)?;
@@ -331,6 +337,9 @@ async fn run(arguments: Arguments) -> Result<i32> {
         js_calls = Some(started.active);
         js_credential_broker = Some(started.credential_broker);
         hashes
+    } else if server_mode {
+        // one stand-in hash: every group is the server's, its credentials the group's logins (server_logins::get)
+        "server".to_owned()
     } else {
         arguments.vk.clone()
     };
@@ -348,6 +357,44 @@ async fn run(arguments: Arguments) -> Result<i32> {
         arguments.exact_workers,
         arguments.workers,
     );
+    let workers = if server_mode {
+        let device = device_id.as_deref().and_then(|hex| u128::from_str_radix(hex, 16).ok());
+        let (logins, from_server) = match server_logins::for_start(
+            cached_logins,
+            peer,
+            &password,
+            device,
+            workers as u32,
+            server_logins::DIRECT_TIMEOUT,
+        )
+        .await
+        {
+            Ok(started) => started,
+            Err((code, message)) => {
+                events.error(&code, &message, true);
+                bail!("[С СЕРВЕРА] {message}");
+            }
+        };
+        if from_server && let Ok(json) = serde_json::to_string(&logins) {
+            events.turn_logins(&json);
+        }
+        let held = server_logins::ServerLogins::new(
+            &logins,
+            peer,
+            Arc::from(password.as_str()),
+            device,
+            workers as u32,
+            events.clone(),
+        );
+        let covered = held.groups() * WORKERS_PER_GROUP;
+        server_logins::install(held);
+        if covered < workers {
+            crate::log_error!("[С СЕРВЕРА] Логинов на {covered} потоков из {workers}: запуск на {covered}");
+        }
+        workers.min(covered).max(1)
+    } else {
+        workers
+    };
     let groups = workers.div_ceil(group_size);
     let client_ids: Vec<_> = arguments
         .client_ids
@@ -799,6 +846,30 @@ fn spawn_stdin_reader() -> tokio::sync::mpsc::Receiver<StdinLine> {
         }
     });
     receiver
+}
+
+/// «С сервера»: the logins the app kept (`TURN_LOGINS_BOOTSTRAP:` + base64 of the server's JSON; empty: none kept).
+async fn read_turn_logins_bootstrap(
+    stdin: &mut tokio::sync::mpsc::Receiver<StdinLine>,
+) -> Result<Option<turn_logins::Logins>> {
+    let line = tokio::time::timeout(Duration::from_secs(15), stdin.recv())
+        .await
+        .context("тайм-аут передачи логинов с сервера")?
+        .context("канал stdin закрыт до передачи логинов с сервера")?
+        .context("чтение логинов с сервера")?;
+    let encoded = line
+        .trim()
+        .strip_prefix(server_logins::BOOTSTRAP_PREFIX)
+        .context("неверный формат логинов с сервера")?;
+    if encoded.is_empty() {
+        return Ok(None);
+    }
+    if encoded.len() > 64 * 1024 {
+        bail!("слишком большие логины с сервера");
+    }
+    let decoded = STANDARD.decode(encoded).context("повреждены логины с сервера")?;
+    // logins the app kept from an older format are none: the server gives new ones
+    Ok(serde_json::from_slice(&decoded).ok())
 }
 
 async fn read_vk_js_bootstrap(

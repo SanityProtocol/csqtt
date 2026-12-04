@@ -90,6 +90,12 @@ impl Events {
         self.emit("HASHES", || serde_json::json!({"hashes": hashes_json}));
     }
 
+    /// «С сервера»: the TURN logins the run took (the server's direct answer, or a push through the tunnel), JSON as the
+    /// server wrote it; the app keeps them for its next start (D5b). Never written to «Логи».
+    pub fn turn_logins(&self, logins_json: &str) {
+        self.emit("TURN_LOGINS", || serde_json::json!({"logins": logins_json}));
+    }
+
     pub fn workers(&self, workers: u32) {
         self.emit("WORKERS", || serde_json::json!({"workers": workers}));
     }

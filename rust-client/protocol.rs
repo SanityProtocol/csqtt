@@ -20,8 +20,14 @@ pub struct StreamRepairCommand {
     pub worker_ids: Vec<u16>,
 }
 
-/// What this client announces in GETCONF (the server's ClientCaps): `h1` = it reads `HASHES:`.
+/// What this client announces in GETCONF (the server's ClientCaps): `h1` = it reads `HASHES:`; a run on «С сервера»
+/// also `t1` = it reads `TURNLOGINS:` (card p3-vk-server-calls).
 pub const CLIENT_CAPS: &str = "h1";
+pub const CLIENT_CAPS_SERVER_LOGINS: &str = "h1,t1";
+
+fn client_caps() -> &'static str {
+    if crate::server_logins::active() { CLIENT_CAPS_SERVER_LOGINS } else { CLIENT_CAPS }
+}
 
 /// B6 (D21): the app's install key, 16 bytes as 32 hex digits, in the environment only (an argument would show in
 /// /proc/<pid>/cmdline).
@@ -54,7 +60,8 @@ pub fn config_request(
     // `caps=h1`: this client reads HASHES: (S8); `dev=`: its device id (B6). A stock 2.5 server reads fields 0-5 only,
     // so it never sees either.
     format!(
-        "GETCONF:{local_port}|{password}|{generation_id}|{salt}|{worker_id}|{desired_count}|caps={CLIENT_CAPS}{device}"
+        "GETCONF:{local_port}|{password}|{generation_id}|{salt}|{worker_id}|{desired_count}|caps={}{device}",
+        client_caps()
     )
 }
 
@@ -105,6 +112,7 @@ pub fn is_control_response(response: &[u8]) -> bool {
         b"OK:disconnected".as_slice(),
         b"ROUTING:".as_slice(),
         b"HASHES:".as_slice(),
+        b"TURNLOGINS:".as_slice(),
         b"TUNWORKERS:".as_slice(),
         b"WORKERS:".as_slice(),
         STREAM_REPAIR_PREFIX,

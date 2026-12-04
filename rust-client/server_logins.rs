@@ -1,0 +1,350 @@
+//! «С сервера» in the core (plan VK-ACCOUNT-ENTRY §4c D4, D5; card p3-vk-server-calls): the TURN logins the server
+//! made under its own VK account. The core makes no VK request of its own in this way. Its logins come from the app at
+//! a start (the ones it kept, `TURN_LOGINS_BOOTSTRAP:` on stdin), from the server straight to its tunnel port when
+//! those are not enough (`turn_logins`, Q30), and through the tunnel while it runs (`TURNLOGINS`). Every set the core
+//! takes is said to the app (`TURN_LOGINS` event), which keeps it for the next start.
+//!
+//! A group of 10 streams holds two logins on two relay hosts; each fetch of the group's credentials takes the other one
+//! (`get`). So the worker's rule for a new set — after a 486, or after 10 allocations on one — moves the group to its
+//! other host, where the client's dropped relays (a network switch) do not hold the account's 10 (M18).
+
+use crate::auth::TurnCredentials;
+use crate::events::Events;
+use crate::turn_logins::{self, AnswerParts, Keys, Login, Logins};
+use anyhow::{Context, Result, bail};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+/// The direct request: resent this often while no answer comes, for at most [`DIRECT_TIMEOUT`].
+const DIRECT_RESEND: Duration = Duration::from_millis(1500);
+pub const DIRECT_TIMEOUT: Duration = Duration::from_secs(20);
+pub const BOOTSTRAP_PREFIX: &str = "TURN_LOGINS_BOOTSTRAP:";
+
+/// Why the server gave no logins (`ERROR` codes the app reads).
+pub const ERROR_UNREACHABLE: &str = "TURN_LOGINS_UNREACHABLE";
+pub const ERROR_REFUSED_PREFIX: &str = "TURN_LOGINS_";
+
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+pub static ACTIVE_LOGINS: OnceLock<Arc<ServerLogins>> = OnceLock::new();
+
+/// Whether this run is on «С сервера»: GETCONF then announces `t1`, and `TURNLOGINS` is read.
+pub fn active() -> bool {
+    ACTIVE_LOGINS.get().is_some()
+}
+
+pub fn install(logins: Arc<ServerLogins>) {
+    let _ = ACTIVE_LOGINS.set(logins);
+}
+
+/// A `TURNLOGINS` message of the server, reassembled: its logins replace the held ones, and the app keeps them.
+pub fn pushed(json: &str, events: &Events) {
+    let Ok(logins) = serde_json::from_str::<Logins>(json) else {
+        crate::log_error!("[С СЕРВЕРА] Логины от сервера не разобраны");
+        return;
+    };
+    if !logins.refused.is_empty() {
+        crate::log_error!("[С СЕРВЕРА] Сервер не дал логинов: {}", logins.refused);
+        events.error(&refusal_code(&logins.refused), &refusal_message(&logins.refused), false);
+        return;
+    }
+    if let Some(held) = ACTIVE_LOGINS.get() {
+        held.replace(&logins);
+    }
+    crate::log_error!("[С СЕРВЕРА] Свежие логины через туннель: групп {}", logins.groups.len());
+    events.turn_logins(json);
+}
+
+pub fn refusal_code(refused: &str) -> String {
+    format!("{ERROR_REFUSED_PREFIX}{}", refused.to_ascii_uppercase())
+}
+
+pub fn refusal_message(refused: &str) -> String {
+    match refused {
+        turn_logins::refusal::OFF => "Сервер больше не раздаёт звонки VK",
+        turn_logins::refusal::NO_ACCOUNT => "Аккаунт VK сервера не работает",
+        turn_logins::refusal::DENIED => "Пароль подключения отключён или истёк",
+        _ => "Сервер не смог получить звонки VK, попробует позже",
+    }
+    .to_owned()
+}
+
+#[derive(Default)]
+struct Held {
+    groups: Vec<Vec<Login>>,
+    /// per group, how many fetches it has had: the next takes login `taken % len`
+    taken: Vec<usize>,
+}
+
+/// The logins this run holds, and how to ask the server for more.
+pub struct ServerLogins {
+    held: Mutex<Held>,
+    peer: SocketAddr,
+    password: Arc<str>,
+    device: Option<u128>,
+    streams: u32,
+    fetching: tokio::sync::Mutex<()>,
+    events: Events,
+    direct_timeout: Duration,
+}
+
+impl ServerLogins {
+    pub fn new(logins: &Logins, peer: SocketAddr, password: Arc<str>, device: Option<u128>, streams: u32, events: Events) -> Arc<Self> {
+        let held = Self {
+            held: Mutex::new(Held::default()),
+            peer,
+            password,
+            device,
+            streams,
+            fetching: tokio::sync::Mutex::new(()),
+            events,
+            direct_timeout: DIRECT_TIMEOUT,
+        };
+        held.replace(logins);
+        Arc::new(held)
+    }
+
+    pub fn replace(&self, logins: &Logins) {
+        let groups = turn_logins::usable(logins, now_secs());
+        let mut held = self.held.lock().unwrap_or_else(|error| error.into_inner());
+        held.taken = vec![0; groups.len()];
+        held.groups = groups;
+    }
+
+    pub fn groups(&self) -> usize {
+        self.held.lock().unwrap_or_else(|error| error.into_inner()).groups.len()
+    }
+
+    fn take(&self, group: usize) -> Option<Login> {
+        let now = now_secs();
+        let mut held = self.held.lock().unwrap_or_else(|error| error.into_inner());
+        let Held { groups, taken } = &mut *held;
+        let logins: Vec<&Login> = groups.get(group)?.iter().filter(|login| login.until > now).collect();
+        if logins.is_empty() {
+            return None;
+        }
+        let login = logins[taken[group] % logins.len()].clone();
+        taken[group] = taken[group].wrapping_add(1);
+        Some(login)
+    }
+
+    /// The credentials of group `credential_id` (1-based, as the worker numbers its credential sets): its next login.
+    /// A group with none left that is still usable asks the server straight away, once.
+    pub async fn get(&self, credential_id: usize) -> Result<TurnCredentials> {
+        let group = credential_id.saturating_sub(1);
+        if let Some(login) = self.take(group) {
+            return credentials_of(&login);
+        }
+        {
+            let _one = self.fetching.lock().await;
+            if self.take_peek(group) {
+                // another group's fetch brought them meanwhile
+            } else {
+                let logins = request(self.peer, &self.password, self.device, self.streams, self.direct_timeout)
+                    .await
+                    .context("логины с сервера")?;
+                if !logins.refused.is_empty() {
+                    bail!("{}", refusal_message(&logins.refused));
+                }
+                self.replace(&logins);
+                if let Ok(json) = serde_json::to_string(&logins) {
+                    self.events.turn_logins(&json);
+                }
+            }
+        }
+        let login = self.take(group).with_context(|| format!("сервер не дал логина для группы {}", group + 1))?;
+        credentials_of(&login)
+    }
+
+    fn take_peek(&self, group: usize) -> bool {
+        let now = now_secs();
+        let held = self.held.lock().unwrap_or_else(|error| error.into_inner());
+        held.groups.get(group).is_some_and(|logins| logins.iter().any(|login| login.until > now))
+    }
+}
+
+fn credentials_of(login: &Login) -> Result<TurnCredentials> {
+    let addresses: Vec<Arc<str>> = login
+        .urls
+        .iter()
+        .map(|url| url.trim())
+        .filter(|url| crate::turn_endpoint::is_supported_turn_uri(url))
+        .map(Arc::from)
+        .collect();
+    if addresses.is_empty() {
+        bail!("в логине сервера нет адреса TURN");
+    }
+    Ok(TurnCredentials {
+        username: Arc::from(login.username.as_str()),
+        password: Arc::from(login.credential.as_str()),
+        server_addresses: addresses.into(),
+    })
+}
+
+/// The direct request (Q30): one padded datagram to the server's tunnel port, resent every 1.5 s, the sealed answer's
+/// parts collected, for at most `timeout`. A timeout is the server being unreachable from this network.
+pub async fn request(peer: SocketAddr, password: &str, device: Option<u128>, streams: u32, timeout: Duration) -> Result<Logins> {
+    let bind: SocketAddr = if peer.is_ipv4() { "0.0.0.0:0".parse()? } else { "[::]:0".parse()? };
+    let socket = tokio::net::UdpSocket::bind(bind).await.context("UDP-сокет запроса логинов")?;
+    socket.connect(peer).await.context("адрес сервера")?;
+    let keys = Keys::of(password);
+    let nonce: [u8; 12] = rand::random();
+    let packet = turn_logins::request(&keys, nonce, now_secs(), streams.min(u32::from(u16::MAX)) as u16, device);
+    let mut answer = AnswerParts::to(nonce);
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut buffer = vec![0u8; 2048];
+    crate::log_error!("[С СЕРВЕРА] Запрос логинов напрямую к серверу");
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            bail!("сервер не ответил на запрос логинов за {} с", timeout.as_secs());
+        }
+        // a send that fails (no route yet) is tried again at the next resend
+        let _ = socket.send(&packet).await;
+        let until = (now + DIRECT_RESEND).min(deadline);
+        loop {
+            match tokio::time::timeout_at(until, socket.recv(&mut buffer)).await {
+                Ok(Ok(read)) => {
+                    if let Some(logins) = answer.take(&buffer[..read], &keys) {
+                        crate::log_error!(
+                            "[С СЕРВЕРА] Ответ сервера: групп {}{}",
+                            logins.groups.len(),
+                            if logins.refused.is_empty() { String::new() } else { format!(", отказ {}", logins.refused) }
+                        );
+                        return Ok(logins);
+                    }
+                }
+                // an ICMP error on a connected socket (nothing listens there): try again at the next resend
+                Ok(Err(_)) => tokio::time::sleep_until(until).await,
+                Err(_) => break,
+            }
+            if tokio::time::Instant::now() >= until {
+                break;
+            }
+        }
+    }
+}
+
+/// The logins a start runs on (D5), and whether they are the server's (new to the app): the app's own while they cover
+/// the streams, else the server's answer to a direct request; the app's alone, if the server cannot be reached and some
+/// of them are still usable. `Err` carries the event the app acts on: unreachable with none (D6), or the refusal.
+pub async fn for_start(
+    cached: Option<Logins>,
+    peer: SocketAddr,
+    password: &str,
+    device: Option<u128>,
+    streams: u32,
+    timeout: Duration,
+) -> std::result::Result<(Logins, bool), (String, String)> {
+    let now = now_secs();
+    let wanted = streams.div_ceil(10).max(1) as usize;
+    let usable = cached.as_ref().map(|logins| turn_logins::usable(logins, now)).unwrap_or_default();
+    if usable.len() >= wanted {
+        crate::log_error!("[С СЕРВЕРА] Логины из памяти приложения: групп {}", usable.len());
+        return Ok((cached.expect("usable came from it"), false));
+    }
+    match request(peer, password, device, streams, timeout).await {
+        Ok(logins) if logins.refused.is_empty() && !logins.groups.is_empty() => Ok((logins, true)),
+        Ok(logins) if !logins.refused.is_empty() => {
+            Err((refusal_code(&logins.refused), refusal_message(&logins.refused)))
+        }
+        Ok(_) | Err(_) if !usable.is_empty() => {
+            crate::log_error!("[С СЕРВЕРА] Сервер недоступен: запуск на сохранённых логинах, групп {}", usable.len());
+            Ok((cached.expect("usable came from it"), false))
+        }
+        _ => Err((
+            ERROR_UNREACHABLE.to_owned(),
+            "Сервер недоступен из этой сети: звонки VK не получить".to_owned(),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn login(name: &str, until: u64) -> Login {
+        Login { username: name.into(), credential: "c".into(), urls: vec!["turn:10.0.0.1:3478?transport=udp".into()], until }
+    }
+
+    fn logins(groups: Vec<Vec<Login>>) -> Logins {
+        Logins { version: turn_logins::VERSION, streams: (groups.len() * 10) as u32, groups, refused: String::new() }
+    }
+
+    fn held(groups: Vec<Vec<Login>>) -> Arc<ServerLogins> {
+        let mut held = ServerLogins::new(&logins(groups), "127.0.0.1:9".parse().unwrap(), Arc::from("pw"), None, 20, Events::new(false));
+        Arc::get_mut(&mut held).unwrap().direct_timeout = Duration::from_millis(400);
+        held
+    }
+
+    #[tokio::test]
+    async fn each_fetch_of_a_group_takes_its_other_login_so_a_486_moves_it_to_the_other_host() {
+        let far = now_secs() + 3600;
+        let held = held(vec![vec![login("a1", far), login("a2", far)], vec![login("b1", far), login("b2", far)]]);
+        let first = held.get(1).await.unwrap();
+        let second = held.get(1).await.unwrap();
+        let third = held.get(1).await.unwrap();
+        assert_eq!((&*first.username, &*second.username, &*third.username), ("a1", "a2", "a1"));
+        assert_eq!(&*held.get(2).await.unwrap().username, "b1", "groups are apart");
+    }
+
+    #[tokio::test]
+    async fn an_ended_login_is_skipped_and_a_group_with_none_asks_the_server() {
+        let now = now_secs();
+        let held = held(vec![vec![login("old", now - 1), login("new", now + 3600)]]);
+        assert_eq!(&*held.get(1).await.unwrap().username, "new");
+        assert_eq!(&*held.get(1).await.unwrap().username, "new");
+        // group 2 has none: the direct request goes to 127.0.0.1:9 (nothing answers) — an error, not a panic
+        let Err(error) = tokio::time::timeout(Duration::from_secs(30), held.get(2)).await.unwrap() else {
+            panic!("a group with no login and no server got credentials");
+        };
+        assert!(format!("{error:#}").contains("логины с сервера"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn a_start_takes_the_apps_logins_when_they_cover_the_streams_and_says_why_when_nothing_works() {
+        let far = now_secs() + 3600;
+        let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let two = logins(vec![vec![login("a", far)], vec![login("b", far)]]);
+        let started = for_start(Some(two.clone()), peer, "pw", None, 20, Duration::from_millis(300)).await.unwrap();
+        assert_eq!(started, (two, false), "the app's own, no request");
+        // fewer than the streams need, the server unreachable: the app's own still run
+        let one = logins(vec![vec![login("a", far)]]);
+        assert_eq!(for_start(Some(one.clone()), peer, "pw", None, 20, Duration::from_millis(300)).await.unwrap(), (one, false));
+        // none usable, the server unreachable: D6's event
+        let gone = logins(vec![vec![login("a", now_secs() - 1)]]);
+        let (code, _) = for_start(Some(gone), peer, "pw", None, 20, Duration::from_millis(300)).await.unwrap_err();
+        assert_eq!(code, ERROR_UNREACHABLE);
+        assert_eq!(for_start(None, peer, "pw", None, 20, Duration::from_millis(300)).await.unwrap_err().0, ERROR_UNREACHABLE);
+    }
+
+    #[tokio::test]
+    async fn the_direct_request_reaches_a_server_and_reads_its_answer_or_refusal() {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = server.local_addr().unwrap();
+        let far = now_secs() + 3600;
+        let answer = logins(vec![vec![login("a", far), login("b", far)]]);
+        let sent = answer.clone();
+        tokio::spawn(async move {
+            let mut buffer = vec![0u8; 2048];
+            let (read, from) = server.recv_from(&mut buffer).await.unwrap();
+            let keys = Keys::of("pw");
+            let request = turn_logins::open_request(&buffer[..read], &keys, now_secs()).expect("our request opens");
+            assert_eq!((request.streams, request.device), (30, Some(5)));
+            for part in turn_logins::seal_answer(&keys, request.nonce, [1; 12], &sent) {
+                server.send_to(&part, from).await.unwrap();
+            }
+        });
+        let got = request(peer, "pw", Some(5), 30, Duration::from_secs(5)).await.unwrap();
+        assert_eq!(got, answer);
+        let (code, message) = (refusal_code("no_account"), refusal_message("no_account"));
+        assert_eq!(code, "TURN_LOGINS_NO_ACCOUNT");
+        assert!(message.contains("Аккаунт VK сервера"));
+    }
+}
