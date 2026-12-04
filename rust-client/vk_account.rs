@@ -10,7 +10,7 @@
 
 use crate::auth::{
     CallUnavailable, GuestEntryClosed, TurnCredentials, VkHashCheck, VkRateLimitError, VkRateLimitType,
-    is_fatal_call_error, is_guest_entry_closed, parse_turn_credentials,
+    parse_turn_credentials,
 };
 use crate::captcha::{CaptchaSolver, VkCaptchaError};
 use crate::profiles::Profile;
@@ -28,23 +28,21 @@ use std::{
 };
 use tokio::sync::{Mutex, mpsc};
 use tokio::time::Instant;
-use url::{Url, form_urlencoded};
 use uuid::Uuid;
 
-pub const VK_API_VERSION: &str = "5.285";
-pub const VK_APP_ID: u64 = 6287487;
-pub const OK_APPLICATION_KEY: &str = "CGMMEJLGDIHBABABA";
-const DEFAULT_OK_API: &str = "https://calls.okcdn.ru/fb.do";
-const PREVIEW_API_VERSION: &str = "5.199";
+// VK's request shapes and the answer table are the server's too («С сервера», plan VK-ACCOUNT-ENTRY §4c.1): one copy
+pub use crate::vk_calls::{
+    Answer, Gate, PREVIEW_API_VERSION, Site, UNUSABLE_CODES, VK_APP_ID, form, owned,
+    required_string, validated_api_url,
+};
+#[cfg(test)]
+use crate::vk_calls::FETCH_SPACING;
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
+
 /// The line the core asks the app for a fresh token with (stdout), and the prefix of the answer (stdin).
 pub const TOKEN_NEEDED_LINE: &str = "VK_TOKEN_NEEDED";
 pub const TOKEN_ANSWER_PREFIX: &str = "VK_TOKEN:";
 const TOKEN_ANSWER_TIMEOUT: Duration = Duration::from_secs(20);
-/// free-turn's rule, read in its `throttle`: between two credential fetches of the run, not between every request.
-const FETCH_SPACING: Duration = Duration::from_millis(400);
-const LIMIT_PAUSE_FIRST: Duration = Duration::from_secs(30);
-const LIMIT_PAUSE_CAP: Duration = Duration::from_secs(300);
 const CAPTCHA_ATTEMPTS: usize = 3;
 
 /// What the app hands the core on stdin at a start (`VK_JS_BOOTSTRAP:` + base64 of this JSON) and in a `VK_TOKEN:`
@@ -67,7 +65,6 @@ pub struct VkAccountUnusable {
     pub message: String,
 }
 
-pub const UNUSABLE_CODES: [i64; 6] = [4, 5, 17, 18, 27, 28];
 
 impl VkAccountUnusable {
     /// The ERROR event's code, e.g. `VK_ACCOUNT_18`.
@@ -143,14 +140,6 @@ impl std::fmt::Display for HttpStatus {
 
 impl std::error::Error for HttpStatus {}
 
-/// Which API answered: VK's (`api.vk.ru`, its `error` object and its codes) or OK's calls backend (`calls.okcdn.ru`,
-/// a top-level `error_code`, codes of its own — OK's 4 is not VK's 4).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Site {
-    Vk,
-    Ok,
-}
-
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// One HTTP POST of a form; the engine's only way out, so a test can stand in for VK.
@@ -206,52 +195,14 @@ impl Transport for HttpTransport {
     }
 }
 
-/// The account's pace (§2.3): ≥ 400 ms between two credential fetches of the run, and VK's rate limit holds every
-/// fetch — 30 s, doubling to 5 min while it repeats, back to 30 s after a success. No stream goes around it.
-pub struct Gate {
-    turn: Mutex<()>,
-    state: StdMutex<GateState>,
+/// VK limited the account (§2.3): the shared gate holds every fetch through the pause, and the run says so.
+pub trait GateLimit {
+    fn limited(&self, code: i64, message: String) -> anyhow::Error;
 }
 
-struct GateState {
-    next_at: Option<Instant>,
-    pause: Duration,
-}
-
-impl Default for Gate {
-    fn default() -> Self {
-        Self {
-            turn: Mutex::new(()),
-            state: StdMutex::new(GateState {
-                next_at: None,
-                pause: LIMIT_PAUSE_FIRST,
-            }),
-        }
-    }
-}
-
-impl Gate {
-    /// Waits for the account's turn, then holds the next fetch at least 400 ms off.
-    pub async fn pass(&self) {
-        let _turn = self.turn.lock().await;
-        loop {
-            let wait = self.lock().next_at.map(|at| at.saturating_duration_since(Instant::now()));
-            match wait {
-                Some(wait) if !wait.is_zero() => tokio::time::sleep(wait).await,
-                _ => break,
-            }
-        }
-        self.lock().next_at = Some(Instant::now() + FETCH_SPACING);
-    }
-
-    /// VK limited the account: every fetch waits out the pause, and the next limit doubles it.
-    pub fn limited(&self, code: i64, message: String) -> anyhow::Error {
-        let mut state = self.lock();
-        let pause = state.pause;
-        let until = Instant::now() + pause;
-        state.next_at = Some(state.next_at.map_or(until, |at| at.max(until)));
-        state.pause = (pause * 2).min(LIMIT_PAUSE_CAP);
-        drop(state);
+impl GateLimit for Gate {
+    fn limited(&self, code: i64, message: String) -> anyhow::Error {
+        let pause = self.hold();
         crate::log_error!("[VK] Лимит запросов VK: пауза {} с", pause.as_secs());
         VkRateLimitError {
             limit_type: VkRateLimitType::RateLimit,
@@ -260,14 +211,6 @@ impl Gate {
             cooldown: pause,
         }
         .into()
-    }
-
-    pub fn succeeded(&self) {
-        self.lock().pause = LIMIT_PAUSE_FIRST;
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, GateState> {
-        self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
 }
 
@@ -282,60 +225,6 @@ pub struct CaptchaHook {
 pub struct ApiSession {
     pub api_url: String,
     pub session_key: String,
-}
-
-/// What one VK or OK answer means (§2.4, one table for both ways).
-#[derive(Debug, PartialEq, Eq)]
-pub enum Answer {
-    Ok,
-    /// 960, 9005, «anonymous calls are disabled»: VK lets no guest in. Never a dead call.
-    GuestClosed(i64, String),
-    /// 5, 1116 (VK): the token is stale; ask the app for a fresh one.
-    StaleToken(i64, String),
-    /// 4, 17, 18, 27, 28 (VK): the account itself is refused.
-    Unusable(i64, String),
-    /// 951, 954, 9000–9004, 9006–9999, «call not found», «invalid call join link», `join_link.decode_error`.
-    DeadCall(i64, String),
-    /// HTTP 429, VK 6 / 9 / 29, «rate limit», «flood», «too many».
-    RateLimited(i64, String),
-    /// 102, 103 or «session» (OK): the account's calls session has ended; log in again.
-    StaleSession(i64, String),
-    /// 14 (VK shape): a captcha.
-    Captcha,
-    Other(i64, String),
-}
-
-impl Answer {
-    pub fn of(value: &Value, site: Site) -> Self {
-        let Some((code, message, vk_shaped)) = api_error(value) else {
-            return Self::Ok;
-        };
-        let lower = message.to_ascii_lowercase();
-        if is_guest_entry_closed(code, &message) {
-            return Self::GuestClosed(code, message);
-        }
-        if vk_shaped && code == 14 {
-            return Self::Captcha;
-        }
-        if is_fatal_call_error(code, &message) || lower.contains("join_link.decode_error") {
-            return Self::DeadCall(code, message);
-        }
-        if lower.contains("rate limit") || lower.contains("flood") || lower.contains("too many") {
-            return Self::RateLimited(code, message);
-        }
-        match site {
-            Site::Vk => match code {
-                5 | 1116 => Self::StaleToken(code, message),
-                code if UNUSABLE_CODES.contains(&code) => Self::Unusable(code, message),
-                6 | 9 | 29 => Self::RateLimited(code, message),
-                _ => Self::Other(code, message),
-            },
-            Site::Ok if matches!(code, 102 | 103) || lower.contains("session") => {
-                Self::StaleSession(code, message)
-            }
-            Site::Ok => Self::Other(code, message),
-        }
-    }
 }
 
 /// The account's token and the requests both ways make with it.
@@ -525,14 +414,7 @@ impl Account {
         let mut renewed = false;
         loop {
             let value = self
-                .request(
-                    &format!(
-                        "https://api.vk.ru/method/messages.getCallToken?v={VK_API_VERSION}&client_id={VK_APP_ID}"
-                    ),
-                    owned(&[("env", "production"), ("access_token", &*token)]),
-                    Site::Vk,
-                    stream_id,
-                )
+                .request(&crate::vk_calls::call_token_endpoint(), crate::vk_calls::call_token_fields(&token), Site::Vk, stream_id)
                 .await
                 .context("messages.getCallToken")?;
             match Answer::of(&value, Site::Vk) {
@@ -545,17 +427,7 @@ impl Account {
                 }
                 answer => return Err(self.fail(answer)).context("messages.getCallToken"),
             }
-            let response = value
-                .get("response")
-                .context("messages.getCallToken: нет response")?;
-            let call_token = required_string(response, "token")?.to_owned();
-            let api_url = validated_api_url(
-                response
-                    .get("api_base_url")
-                    .and_then(Value::as_str)
-                    .unwrap_or(DEFAULT_OK_API),
-            )?;
-            return Ok((call_token, api_url));
+            return crate::vk_calls::call_token_of(&value);
         }
     }
 
@@ -563,30 +435,8 @@ impl Account {
     /// not end each other).
     pub async fn open_session(&self, stream_id: usize) -> Result<ApiSession> {
         let (call_token, api_url) = self.call_token(stream_id).await?;
-        let session_data = serde_json::json!({
-            "auth_token": call_token,
-            "version": 3,
-            "device_id": self.device_id,
-            "client_version": "1.0.1"
-        })
-        .to_string();
         let login = self
-            .request(
-                &api_url,
-                owned(&[
-                    ("session_data", session_data.as_str()),
-                    ("device_id", self.device_id.as_str()),
-                    ("verification_supported", "true"),
-                    ("verification_supported_v", "1"),
-                    ("client", "test"),
-                    ("gen_token", "true"),
-                    ("method", "auth.anonymLogin"),
-                    ("format", "JSON"),
-                    ("application_key", OK_APPLICATION_KEY),
-                ]),
-                Site::Ok,
-                stream_id,
-            )
+            .request(&api_url, crate::vk_calls::anonym_login_fields(&call_token, &self.device_id), Site::Ok, stream_id)
             .await
             .context("auth.anonymLogin")?;
         match Answer::of(&login, Site::Ok) {
@@ -607,13 +457,7 @@ impl Account {
         fields: &[(&str, &str)],
         stream_id: usize,
     ) -> Result<Value> {
-        let mut all = owned(fields);
-        all.extend(owned(&[
-            ("method", method),
-            ("format", "JSON"),
-            ("application_key", OK_APPLICATION_KEY),
-            ("session_key", session.session_key.as_str()),
-        ]));
+        let all = crate::vk_calls::ok_method_fields(fields, method, &session.session_key);
         let value = self
             .request(&session.api_url, all, Site::Ok, stream_id)
             .await
@@ -745,43 +589,6 @@ pub fn captcha_refused_of(error: &anyhow::Error) -> Option<&VkCaptchaRefused> {
     error.chain().find_map(|cause| cause.downcast_ref::<VkCaptchaRefused>())
 }
 
-/// The code, message and whether it is VK's shape (an `error` object), of an API error in `value`; None: no error.
-fn api_error(value: &Value) -> Option<(i64, String, bool)> {
-    if let Some(error) = value.get("error")
-        && error.is_object()
-    {
-        let code = error
-            .get("error_code")
-            .or_else(|| error.get("code"))
-            .and_then(json_scalar_string)
-            .and_then(|code| code.parse::<i64>().ok())
-            .unwrap_or(-1);
-        let message = error
-            .get("error_msg")
-            .or_else(|| error.get("message"))
-            .and_then(Value::as_str)
-            .unwrap_or("API error")
-            .to_owned();
-        return Some((code, message, true));
-    }
-    if let Some(error) = value.get("error")
-        && !error.is_null()
-        && error != false
-    {
-        return Some((-1, error.to_string(), false));
-    }
-    let code = value.get("error_code").and_then(json_scalar_string)?;
-    if code == "0" {
-        return None;
-    }
-    let message = value
-        .get("error_msg")
-        .and_then(Value::as_str)
-        .unwrap_or("API error")
-        .to_owned();
-    Some((code.parse::<i64>().unwrap_or(-1), message, false))
-}
-
 fn with_captcha_answer(
     fields: &[(String, String)],
     captcha: &VkCaptchaError,
@@ -802,13 +609,6 @@ fn with_captcha_answer(
         ("captcha_attempt", attempt),
     ]));
     sent
-}
-
-pub fn owned(fields: &[(&str, &str)]) -> Vec<(String, String)> {
-    fields
-        .iter()
-        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
-        .collect()
 }
 
 /// Transport failures are tried again (not a 429: VK asked to wait, and the gate waits).
@@ -860,52 +660,6 @@ fn headers(site: Site) -> Result<HeaderMap> {
         }),
     );
     Ok(headers)
-}
-
-pub fn form(fields: &[(String, String)]) -> String {
-    let mut serializer = form_urlencoded::Serializer::new(String::new());
-    serializer.extend_pairs(fields.iter().map(|(key, value)| (key.as_str(), value.as_str())));
-    serializer.finish()
-}
-
-pub fn required_string<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .with_context(|| format!("нет поля {key}"))
-}
-
-fn json_scalar_string(value: &Value) -> Option<String> {
-    value
-        .as_str()
-        .map(str::to_owned)
-        .or_else(|| value.as_i64().map(|value| value.to_string()))
-        .or_else(|| value.as_u64().map(|value| value.to_string()))
-}
-
-pub fn validated_api_url(value: &str) -> Result<String> {
-    let mut parsed = Url::parse(value).context("некорректный api_base_url")?;
-    let host = parsed.host_str().unwrap_or_default();
-    let allowed_host = host == "api.ok.ru" || host == "okcdn.ru" || host.ends_with(".okcdn.ru");
-    let allowed_path = matches!(parsed.path(), "" | "/" | "/fb.do");
-    if parsed.scheme() != "https"
-        || !allowed_host
-        || !allowed_path
-        || parsed.username() != ""
-        || parsed.password().is_some()
-        || parsed.port_or_known_default() != Some(443)
-        || parsed.fragment().is_some()
-        || parsed.query().is_some()
-    {
-        bail!(
-            "небезопасный api_base_url: host={}, path={}",
-            host,
-            parsed.path()
-        );
-    }
-    parsed.set_path("/fb.do");
-    Ok(parsed.to_string())
 }
 
 #[cfg(test)]
@@ -1425,7 +1179,7 @@ pub(crate) mod tests {
                 validated_api_url(value).unwrap(),
                 format!(
                     "https://{}/fb.do",
-                    Url::parse(value).unwrap().host_str().unwrap()
+                    url::Url::parse(value).unwrap().host_str().unwrap()
                 )
             );
         }

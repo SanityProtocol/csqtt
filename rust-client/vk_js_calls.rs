@@ -3,7 +3,8 @@
 //! `vk_account.rs` (its token, the install's device id, its gate).
 
 use crate::auth::{TurnCredentials, parse_turn_credentials};
-use crate::vk_account::{Account, Site, VK_API_VERSION, VK_APP_ID, owned};
+use crate::vk_account::{Account, Site, owned};
+use crate::vk_calls::join_hash;
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -46,31 +47,9 @@ pub async fn start(account: Arc<Account>, multiple_devices: bool) -> Result<Star
     crate::log_error!("[VK JS] Сессия Calls подтверждена");
 
     let conversation_id = Uuid::new_v4().to_string();
-    let payload = serde_json::json!({
-        "is_video": true,
-        "with_join_link": true,
-        "join_by_link": true,
-        "community_user_id": 0,
-        "caller_app_id": VK_APP_ID
-    })
-    .to_string();
-    let protocol_version = if multiple_devices { "6" } else { "5" };
-    let call = account
-        .ok_call(
-            &session,
-            "vchat.startConversation",
-            &[
-                ("conversationId", conversation_id.as_str()),
-                ("isVideo", "true"),
-                ("protocolVersion", protocol_version),
-                ("createJoinLink", "true"),
-                ("payload", payload.as_str()),
-                ("onlyAdminCanShareMovie", "false"),
-                ("externalIds", ""),
-            ],
-            CREATOR_STREAM,
-        )
-        .await;
+    let fields = crate::vk_calls::start_conversation_fields(&conversation_id, multiple_devices);
+    let fields: Vec<(&str, &str)> = fields.iter().map(|(key, value)| (*key, value.as_str())).collect();
+    let call = account.ok_call(&session, "vchat.startConversation", &fields, CREATOR_STREAM).await;
     let hash = call.and_then(|call| {
         call.get("join_link")
             .and_then(Value::as_str)
@@ -189,9 +168,7 @@ impl ActiveCalls {
                 let token = account.current_token();
                 let value = account
                     .request(
-                        &format!(
-                            "https://api.vk.ru/method/calls.forceFinish?v={VK_API_VERSION}&client_id={VK_APP_ID}"
-                        ),
+                        &crate::vk_calls::force_finish_endpoint(),
                         owned(&[("call_id", conversation_id.as_str()), ("access_token", &*token)]),
                         Site::Vk,
                         CREATOR_STREAM,
@@ -207,14 +184,6 @@ impl ActiveCalls {
         .unwrap_or(0);
         crate::log_error!("[VK JS] Звонки завершены {finished}/{total}");
     }
-}
-
-fn join_hash(value: &str) -> Option<&str> {
-    let trimmed = value.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
-        return None;
-    }
-    Some(trimmed.rsplit('/').next().unwrap_or(trimmed))
 }
 
 #[cfg(test)]

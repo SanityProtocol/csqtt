@@ -877,27 +877,8 @@ fn check_fatal_call(response: &Value) -> Result<()> {
     Ok(())
 }
 
-/// The call itself is gone: 951, 954, 9000–9999 but 9005 (VK's «anonymous calls are disabled», the guest refused,
-/// not the call ended — [`is_guest_entry_closed`]).
-fn is_fatal_call_code(code: i64) -> bool {
-    code == 951 || code == 954 || ((9000..=9999).contains(&code) && code != 9005)
-}
-
-/// VK closed guest entry: 960, 9005 or its text (plan VK-ACCOUNT-ENTRY M1).
-pub(crate) fn is_guest_entry_closed(code: i64, message: &str) -> bool {
-    code == 960
-        || code == 9005
-        || message
-            .to_ascii_lowercase()
-            .contains("anonymous calls are disabled")
-}
-
-pub(crate) fn is_fatal_call_error(code: i64, message: &str) -> bool {
-    let normalized = message.trim().to_ascii_lowercase();
-    is_fatal_call_code(code)
-        || normalized.contains("call not found")
-        || normalized.contains("invalid call join link")
-}
+// The call's end and VK's closed guest entry are read as the server reads them («С сервера»): one copy
+pub(crate) use crate::vk_calls::{is_fatal_call_code, is_fatal_call_error, is_guest_entry_closed};
 
 fn vk_error_message(error: &Value) -> &str {
     error
@@ -953,60 +934,15 @@ fn error_code(value: Option<&Value>) -> i64 {
 }
 
 pub(crate) fn parse_turn_credentials(response: &Value) -> Result<TurnCredentials> {
-    let turn = response
-        .get("turn_server")
-        .or_else(|| {
-            response
-                .get("turn_servers")
-                .and_then(Value::as_array)
-                .and_then(|servers| servers.first())
-        })
-        .or_else(|| {
-            response
-                .get("iceServers")
-                .and_then(Value::as_array)
-                .and_then(|servers| servers.first())
-        })
-        .context("missing turn_server in response")?;
-    let username: Arc<str> = Arc::from(
-        turn.get("username")
-            .and_then(Value::as_str)
-            .context("missing username in turn_server")?,
-    );
-    let password: Arc<str> = Arc::from(
-        turn.get("credential")
-            .or_else(|| turn.get("password"))
-            .and_then(Value::as_str)
-            .context("missing credential in turn_server")?,
-    );
-    let mut addresses: Vec<Arc<str>> = Vec::new();
-    if let Some(urls_arr) = turn.get("urls").and_then(Value::as_array) {
-        for u in urls_arr.iter().filter_map(Value::as_str).map(str::trim) {
-            if crate::turn_endpoint::is_supported_turn_uri(u) {
-                addresses.push(Arc::from(u));
-            }
-        }
-    } else if let Some(u) = turn
-        .get("urls")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|&u| crate::turn_endpoint::is_supported_turn_uri(u))
-    {
-        addresses.push(Arc::from(u));
-    } else if let Some(u) = turn
-        .get("url")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|&u| crate::turn_endpoint::is_supported_turn_uri(u))
-    {
-        addresses.push(Arc::from(u));
-    }
+    let (username, password, urls) = crate::vk_calls::turn_server_of(response)?;
+    let addresses: Vec<Arc<str>> =
+        urls.into_iter().filter(|url| crate::turn_endpoint::is_supported_turn_uri(url)).map(Arc::from).collect();
     if addresses.is_empty() {
         bail!("no valid TURN addresses found");
     }
     Ok(TurnCredentials {
-        username,
-        password,
+        username: Arc::from(username),
+        password: Arc::from(password),
         server_addresses: addresses.into(),
     })
 }

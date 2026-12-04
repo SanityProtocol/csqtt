@@ -353,6 +353,8 @@ impl<'de> serde::Deserialize<'de> for LocalProxyState {
 
 pub const VK_CALLS_OWN: &str = "own";
 pub const VK_CALLS_HASHES: &str = "hashes";
+/// «С сервера» (card p3-vk-server-calls): the server hands out TURN logins under its own VK account
+pub const VK_CALLS_SERVER: &str = "server";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -381,8 +383,8 @@ pub struct Database {
     pub main_routing_rule_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main_workers: Option<u32>,
-    /// «Звонки VK» of the server (plan VK-ACCOUNT-ENTRY §4a): "hashes" = «По хешам», anything else (empty) = «Свой
-    /// звонок», the default; written into its links only when it is «По хешам» (`calls=hashes`)
+    /// «Звонки VK» of the server (plan VK-ACCOUNT-ENTRY §4a, §4c): "hashes" = «По хешам», "server" = «С сервера», anything
+    /// else (empty) = «Свой звонок», the default; written into its links only when it is not the default (`calls=…`)
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub vk_calls: String,
     #[serde(default, alias = "slots")]
@@ -442,9 +444,13 @@ impl Database {
             .unwrap_or(&self.vk_hashes)
     }
 
-    /// «Звонки VK» as the links and the read-back say it: `hashes` or `own`.
+    /// «Звонки VK» as the links and the read-back say it: `hashes`, `server` or `own`.
     pub fn vk_calls(&self) -> &'static str {
-        if self.vk_calls == VK_CALLS_HASHES { VK_CALLS_HASHES } else { VK_CALLS_OWN }
+        match self.vk_calls.as_str() {
+            VK_CALLS_HASHES => VK_CALLS_HASHES,
+            VK_CALLS_SERVER => VK_CALLS_SERVER,
+            _ => VK_CALLS_OWN,
+        }
     }
 
     /// `link_hashes`'s inputs for the main password: its own hashes, else the server's default.

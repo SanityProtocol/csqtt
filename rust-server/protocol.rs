@@ -67,6 +67,9 @@ const HOT_TABLE_RESERVE: usize = 128;
 const MEMORY_COMPACT_INTERVAL_MS: u64 = 5_000;
 const SESSION_MAINTENANCE_INTERVAL_MS: u64 = 1_000;
 const SETUP_BUDGET_PER_TICK: usize = 1024;
+/// «С сервера»: the first-logins requests a tick hands to the control loop at most — a flood of request-shaped datagrams
+/// never fills the channel the sessions' own events go through (the analysis round of card p3-vk-server-calls)
+const TURN_REQUESTS_PER_TICK: usize = 8;
 const DTLS_TABLE_LIMIT: usize = 1024;
 const UNAUTHENTICATED_SETUP_LOG_INTERVAL_MS: u64 = 10_000;
 pub(crate) static SESSION_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -1492,6 +1495,12 @@ pub(crate) enum ProtocolCommand {
     CompactMemory {
         completed: oneshot::Sender<bool>,
     },
+    /// «С сервера»: one datagram straight to `peer` (a direct request's answer, vk_server.rs), not to a session.
+    SendRaw {
+        peer: SocketAddr,
+        local_ip: Option<IpAddr>,
+        payload: Vec<u8>,
+    },
 }
 
 enum ControlEvent {
@@ -1521,6 +1530,12 @@ enum ControlEvent {
         sent_carriers: usize,
     },
     IoCounters(IoCounters),
+    /// «С сервера»: a client with no tunnel yet asks the tunnel port for its first TURN logins (Q30).
+    TurnRequest {
+        peer: SocketAddr,
+        local_ip: Option<IpAddr>,
+        packet: Vec<u8>,
+    },
 }
 
 pub struct ProtocolRuntime {
@@ -1830,6 +1845,7 @@ struct ProtocolEngine {
     syscalls_enabled: bool,
     io_metrics_enabled: bool,
     setup_budget: usize,
+    turn_budget: usize,
     unauthenticated_setup_logged: bool,
     last_unauthenticated_setup_log_ms: u64,
     uplink_source_drops: u64,
@@ -1907,6 +1923,7 @@ impl ProtocolEngine {
             syscalls_enabled: false,
             io_metrics_enabled: false,
             setup_budget: SETUP_BUDGET_PER_TICK * 2,
+            turn_budget: TURN_REQUESTS_PER_TICK,
             unauthenticated_setup_logged: false,
             last_unauthenticated_setup_log_ms: 0,
             uplink_source_drops: 0,
@@ -3289,6 +3306,19 @@ impl DataplaneLogic for ProtocolEngine {
         {
             return;
         }
+        if crate::turn_logins::is_request(packet) {
+            // «С сервера»: a first-logins request (an exact size and prefix); answered, or not, off the dataplane, and
+            // no more of them a tick than TURN_REQUESTS_PER_TICK
+            if self.turn_budget > 0 {
+                self.turn_budget -= 1;
+                let _ = self.control_tx.try_send(ControlEvent::TurnRequest {
+                    peer,
+                    local_ip,
+                    packet: packet.to_vec(),
+                });
+            }
+            return;
+        }
         self.handle_unknown_legacy(peer, local_ip, packet);
     }
 
@@ -3481,6 +3511,10 @@ impl DataplaneLogic for ProtocolEngine {
                     self.remove_slot_with_reason(slot, "requested-session-drop");
                 }
             }
+            ProtocolCommand::SendRaw { peer, local_ip, payload } => {
+                sink.send_udp_prioritized(peer, local_ip, false, true, |output| output.copy_from(&payload));
+                sink.request_udp_flush();
+            }
             ProtocolCommand::DropPassword { password } => {
                 self.stale_slots.clear();
                 for (slot, session) in self.sessions.iter() {
@@ -3537,6 +3571,7 @@ impl DataplaneLogic for ProtocolEngine {
             self.io_metrics_enabled = false;
         }
         self.setup_budget = SETUP_BUDGET_PER_TICK;
+        self.turn_budget = TURN_REQUESTS_PER_TICK;
         if self
             .monotonic_ms
             .saturating_sub(self.last_session_maintenance_ms)
@@ -4236,6 +4271,108 @@ async fn control_loop(app: Arc<App>, mut receiver: mpsc::Receiver<ControlEvent>)
                 }
                 last_io = counters;
             }
+            ControlEvent::TurnRequest { peer, local_ip, packet } => {
+                // not under the job permits: an answer may wait on VK for seconds, and vk_server's limits (a source,
+                // a password, one in flight a request) bound what a flood costs before any lookup
+                let app = app.clone();
+                tokio::spawn(async move { answer_turn_request(app, peer, local_ip, packet).await });
+            }
+        }
+    }
+}
+
+/// «С сервера» (Q30): a direct request's answer — the logins of its password and device, or why none, sealed under
+/// the password; nothing at all to a request no password made (vk_server::VkServer::take_direct).
+async fn answer_turn_request(app: Arc<App>, peer: SocketAddr, local_ip: Option<IpAddr>, packet: Vec<u8>) {
+    // a source past its share is dropped before the store is read or any key derived
+    if !app.vk.admit(peer.ip(), crate::vk_server::now_secs()) {
+        return;
+    }
+    let passwords: Vec<String> = {
+        let db = app.db.read().await;
+        std::iter::once(db.main_password.clone())
+            .filter(|password| !password.is_empty())
+            .chain(db.passwords.keys().cloned())
+            .collect()
+    };
+    let parts = match app.vk.take_direct(&packet, &passwords, crate::vk_server::now_secs()) {
+        crate::vk_server::DirectStep::Ignore => return,
+        crate::vk_server::DirectStep::Again(parts) => parts,
+        crate::vk_server::DirectStep::Fresh { password, request } => {
+            let device = match request.device {
+                Some(id) if devices_enabled() => DeviceKey::Id(id),
+                _ => DeviceKey::Legacy,
+            };
+            let logins = turn_logins_for(&app, &password, device, u32::from(request.streams)).await;
+            log_event(
+                &app,
+                "INFO",
+                "VK",
+                &format!(
+                    "Логины TURN напрямую: pass={}{} групп {}{}",
+                    secret_tag(&password),
+                    device.log_tag(),
+                    logins.groups.len(),
+                    if logins.refused.is_empty() { String::new() } else { format!(", отказ {}", logins.refused) }
+                ),
+            );
+            app.vk.seal_direct(&password, &request, &logins)
+        }
+    };
+    for payload in parts {
+        let _ = command(&app, ProtocolCommand::SendRaw { peer, local_ip, payload });
+    }
+}
+
+/// What a client of `password`'s `device` gets for `streams` streams: its logins, at most its password's stream
+/// limit (D4), or why none — the password off, the server not on «С сервера», no working account, VK busy.
+async fn turn_logins_for(app: &Arc<App>, password: &str, device: DeviceKey, streams: u32) -> crate::turn_logins::Logins {
+    use crate::turn_logins::{Logins, VERSION, refusal};
+    let refused = |why: &str| Logins { version: VERSION, refused: why.to_owned(), ..Default::default() };
+    let allowed = {
+        let db = app.db.read().await;
+        let Ok(access) = getconf_credential_access(&db, password) else {
+            return refused(refusal::DENIED);
+        };
+        if db.vk_calls() != crate::model::VK_CALLS_SERVER {
+            return refused(refusal::OFF);
+        }
+        resolve_worker_limit_access(&db, &access).unwrap_or(u32::from(MAX_STREAM_WORKERS_U16))
+    };
+    match app.vk.issue(password, device, streams.clamp(1, allowed.max(1))).await {
+        Ok(logins) => logins,
+        Err(why) => {
+            if let crate::vk_server::Refused::Busy(detail) = &why {
+                log_event(app, "WARN", "VK", &format!("Логины TURN не выданы: {detail}"));
+            }
+            refused(why.code())
+        }
+    }
+}
+
+/// «С сервера» (D5a): the logins of a client that reads `TURNLOGINS`, sent on its worker-1 session, chunked as HASHES.
+async fn push_turn_logins(app: &Arc<App>, password: &str, device: DeviceKey, session_id: u64, streams: u32) {
+    let logins = turn_logins_for(app, password, device, streams).await;
+    let Ok(json) = serde_json::to_string(&logins) else {
+        return;
+    };
+    send_chunked(&ControlWriter { app, session_id }, "TURNLOGINS", &json).await;
+}
+
+/// «С сервера» (D5a): every few minutes, fresh logins to each connected client whose group ends within the hour — one
+/// sweep over the issued logins, no timer a client (review 2, Round 9).
+pub async fn turn_logins_sweep(app: Arc<App>) {
+    let mut ticker = tokio::time::interval(crate::vk_server::SWEEP_EVERY);
+    ticker.tick().await;
+    loop {
+        ticker.tick().await;
+        for (password, device, session_id) in app.vk.due(|session_id| app.sessions.contains_key(&session_id)) {
+            let streams = app
+                .sessions
+                .get(&session_id)
+                .map(|session| session.desired_stream_count.load(Ordering::Acquire) as u32)
+                .unwrap_or(0);
+            push_turn_logins(&app, &password, device, session_id, streams).await;
         }
     }
 }
@@ -4791,6 +4928,8 @@ fn devices_enabled() -> bool {
 struct ClientCaps {
     /// `h1`: reads `HASHES:` (S8)
     hashes: bool,
+    /// `t1`: runs «С сервера» and reads `TURNLOGINS:` (card p3-vk-server-calls)
+    turn_logins: bool,
 }
 
 impl ClientCaps {
@@ -4802,8 +4941,10 @@ impl ClientCaps {
             .filter_map(|field| field.trim().strip_prefix("caps="))
             .flat_map(|list| list.split(','))
         {
-            if name.trim() == "h1" {
-                caps.hashes = true;
+            match name.trim() {
+                "h1" => caps.hashes = true,
+                "t1" => caps.turn_logins = true,
+                _ => {}
             }
         }
         caps
@@ -5642,6 +5783,14 @@ async fn handle_getconf(
     if let Some(json) = hashes_message(&caps, worker_id, reject_session, &link_hashes) {
         send_chunked(writer, "HASHES", &json).await;
     }
+    // «С сервера» (D5a): a client on it gets its logins at every connect (the same ones while they have an hour), and
+    // the sweep sends it fresh ones while it stays; off the GETCONF answer's path, which never waits on VK
+    if caps.turn_logins && !reject_session && worker_id <= 1 {
+        app.vk.watch(password, device, session.id);
+        let (app, password, session_id) = (app.clone(), password.to_owned(), session.id);
+        let streams = u32::from(desired_count);
+        tokio::spawn(async move { push_turn_logins(&app, &password, device, session_id, streams).await });
+    }
     drop(epoch);
     if reject_session {
         drop_exact_session(app, session);
@@ -6000,12 +6149,17 @@ mod tests {
         assert!(!ClientCaps::from_getconf(&parts("9000|caps=h1|7|caps=h1|1|caps=h1")).hashes);
         // an unknown capability alone
         assert!(!ClientCaps::from_getconf(&parts("9000|pw|7|salt|1||caps=n1")).hashes);
+        // «С сервера»: `t1` reads TURNLOGINS, on its own and beside h1
+        let both = ClientCaps::from_getconf(&parts("9000|pw|7|salt|1|20|caps=h1,t1|dev=00000000000000000000000000000001"));
+        assert!(both.hashes && both.turn_logins);
+        assert!(!ClientCaps::from_getconf(&parts("9000|pw|7|salt|1||caps=h1")).turn_logins);
+        assert!(!ClientCaps::from_getconf(&parts("9000|caps=t1|7|salt|1|")).turn_logins, "field 1 is the password");
     }
 
     #[test]
     fn hashes_sent_only_with_capability() {
         let set = vec!["hash-a".to_owned(), "hash-b".to_owned()];
-        let h1 = ClientCaps { hashes: true };
+        let h1 = ClientCaps { hashes: true, ..Default::default() };
         let json = hashes_message(&h1, 1, false, &set).expect("a client with h1, worker 1, accepted");
         assert_eq!(json, r#"{"hashes":["hash-a","hash-b"],"version":1}"#);
         assert!(hashes_message(&ClientCaps::default(), 1, false, &set).is_none(), "an old client takes it for tunnel data");
@@ -6052,7 +6206,7 @@ mod tests {
     #[test]
     fn hashes_never_carry_token() {
         // the message holds the hash list and its version, nothing else: no field can carry a VK token (M-169)
-        let h1 = ClientCaps { hashes: true };
+        let h1 = ClientCaps { hashes: true, ..Default::default() };
         let json = hashes_message(&h1, 0, false, &["x".to_owned()]).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         let mut keys: Vec<&str> = value.as_object().unwrap().keys().map(String::as_str).collect();

@@ -38,6 +38,8 @@ mod turn_endpoint;
 mod turn_ip_pool;
 mod turn_stream;
 mod vk_account;
+#[path = "../shared/vk_calls.rs"]
+mod vk_calls;
 mod vk_js_calls;
 #[path = "../shared/wire_protocol.rs"]
 mod wire_protocol;

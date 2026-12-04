@@ -483,10 +483,12 @@ fn make_client_link(
                 .join("+"),
         );
     }
-    // «Звонки VK» (plan VK-ACCOUNT-ENTRY §4a.1): «Свой звонок» writes nothing — no parameter means it, the app's own default
-    // and what an older server's link means; «По хешам» is said
-    if vk_calls == model::VK_CALLS_HASHES {
-        payload.push_str("&calls=hashes");
+    // «Звонки VK» (plan VK-ACCOUNT-ENTRY §4a.1, §4c D7): «Свой звонок» writes nothing — no parameter means it, the app's
+    // own default and what an older server's link means; «По хешам» and «С сервера» are said
+    match vk_calls {
+        model::VK_CALLS_HASHES => payload.push_str("&calls=hashes"),
+        model::VK_CALLS_SERVER => payload.push_str("&calls=server"),
+        _ => {}
     }
     encrypt_csqtt_link(&payload)
 }
@@ -1326,9 +1328,52 @@ async fn settings_get(State(state): State<WebState>) -> impl IntoResponse {
         "auto_restart_interval_hours": db.auto_restart_interval_hours(),
         "vk_hashes": vk_hashes,
         "vk_calls": db.vk_calls(),
+        "vk_account": state.app.vk.status(),
         "peer_port": state.app.listen.port(),
         "restart_required": db.main_password != state.app.startup_main_password
     }))
+}
+
+/// «Аккаунт VK сервера» (D2): its state — never its cookies or token.
+async fn vk_account_get(State(state): State<WebState>) -> Response {
+    Json(state.app.vk.status()).into_response()
+}
+
+/// The owner gives the server its VK account: from the app (its «Войти в VK», paste, «Перенести») or the panel's paste.
+/// Checked with VK before it is kept; a refusal says why (422).
+async fn vk_account_post(State(state): State<WebState>, Json(given): Json<crate::vk_server::Given>) -> Response {
+    match state.app.vk.give(given).await {
+        Ok(status) => {
+            log_event(&state.app, "INFO", "VK", &format!("Аккаунт VK сервера задан: id {}", status.user_id));
+            Json(status).into_response()
+        }
+        Err(error) => (StatusCode::UNPROCESSABLE_ENTITY, format!("{error:#}")).into_response(),
+    }
+}
+
+/// «Убрать»: the account leaves the server, and «С сервера» with it (D8): the server's way goes back to «Свой звонок»,
+/// so its links stop sending clients to logins it can no longer make.
+async fn vk_account_delete(State(state): State<WebState>) -> Response {
+    let status = match state.app.vk.remove().await {
+        Ok(status) => status,
+        Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")).into_response(),
+    };
+    let revision = {
+        let mut db = state.app.db.write().await;
+        if db.vk_calls() != model::VK_CALLS_SERVER {
+            None
+        } else {
+            db.vk_calls = String::new();
+            Some(state.app.db_persistence.submit(db.clone()))
+        }
+    };
+    if let Some(revision) = revision
+        && let Err(error) = state.app.db_persistence.wait(revision).await
+    {
+        eprintln!("[SETTINGS] Failed to persist settings: {error}");
+    }
+    log_event(&state.app, "INFO", "VK", "Аккаунт VK сервера убран");
+    Json(status).into_response()
 }
 
 async fn settings_post(
@@ -1391,7 +1436,12 @@ async fn settings_post(
         None => None,
         Some(model::VK_CALLS_OWN) => Some(String::new()),
         Some(model::VK_CALLS_HASHES) => Some(model::VK_CALLS_HASHES.to_owned()),
-        Some(_) => return (StatusCode::BAD_REQUEST, "vk_calls must be own or hashes").into_response(),
+        // D8: «С сервера» only while the server holds a working VK account
+        Some(model::VK_CALLS_SERVER) if state.app.vk.works() => Some(model::VK_CALLS_SERVER.to_owned()),
+        Some(model::VK_CALLS_SERVER) => {
+            return (StatusCode::CONFLICT, "«С сервера» недоступен: нет аккаунта VK сервера").into_response();
+        }
+        Some(_) => return (StatusCode::BAD_REQUEST, "vk_calls must be own, hashes or server").into_response(),
     };
     let requested_auto_restart_interval = request.auto_restart_interval_hours;
     let (revision, retired_main_password, applied_dns) = {
@@ -2563,8 +2613,9 @@ struct ServerExportData {
     auto_restart_interval_hours: Option<u8>,
     vk_access_token: String,
     vk_hashes: String,
-    /// «Звонки VK» (card p3-vk-account-entry): `own` or `hashes`; none in a file written before it, which keeps the
-    /// server's own (the review's F6)
+    /// «Звонки VK» (card p3-vk-account-entry): `own`, `hashes` or `server`; none in a file written before it, which keeps
+    /// the server's own (the review's F6). The server's VK account is never in the file (D2: the export carries no
+    /// account), so `server` is taken only by a server that holds a working one
     #[serde(default)]
     vk_calls: String,
     groups: std::collections::BTreeMap<String, ClientGroup>,
@@ -2651,11 +2702,12 @@ async fn api_export_get(State(state): State<WebState>) -> impl IntoResponse {
 }
 
 /// «Звонки VK» of an imported file as the store keeps it («Свой звонок» is the empty default); none for a file that
-/// names no such setting, or one this server does not know.
-fn imported_vk_calls(value: &str) -> Option<String> {
+/// names no such setting, one this server does not know, or «С сервера» on a server without a working VK account (D8).
+fn imported_vk_calls(value: &str, account_works: bool) -> Option<String> {
     match value {
         model::VK_CALLS_OWN => Some(String::new()),
         model::VK_CALLS_HASHES => Some(model::VK_CALLS_HASHES.to_owned()),
+        model::VK_CALLS_SERVER if account_works => Some(model::VK_CALLS_SERVER.to_owned()),
         _ => None,
     }
 }
@@ -2762,7 +2814,7 @@ async fn api_import_post(
             if !export.vk_hashes.is_empty() {
                 db.vk_hashes = export.vk_hashes;
             }
-            if let Some(stored) = imported_vk_calls(&export.vk_calls) {
+            if let Some(stored) = imported_vk_calls(&export.vk_calls, state.app.vk.works()) {
                 db.vk_calls = stored;
             }
         }
@@ -5483,6 +5535,7 @@ pub async fn run(
         .route("/api/stats", get(stats))
         .route("/api/memory/trim", post(memory_trim))
         .route("/api/settings", get(settings_get).post(settings_post))
+        .route("/api/vk-account", get(vk_account_get).post(vk_account_post).delete(vk_account_delete))
         .route("/api/clients", get(clients_get).post(clients_create))
         .route(
             "/api/clients/{password}",
@@ -8079,18 +8132,33 @@ const PANEL_HTML: &str = concat!(
         <div class="settings-grid">
             <div class="card">
                 <h3>Звонки VK</h3>
-                <span class="s">Как приложение по ссылкам этого сервера входит в звонки VK. «Свой звонок»: каждый создаёт свой звонок под своим аккаунтом VK, хеши не нужны. «По хешам»: входит в хеши сервера.</span>
+                <span class="s">Как приложение по ссылкам этого сервера входит в звонки VK. «Свой звонок»: каждый создаёт свой звонок под своим аккаунтом VK, хеши не нужны. «По хешам»: входит в хеши сервера. «С сервера»: звонки раздаёт сервер под своим аккаунтом VK — клиентам входить в VK не нужно.</span>
                 <div class="input-group">
                     <label for="vkCallsSelect">Звонки VK</label>
                     <select id="vkCallsSelect" onchange="saveVkCalls()">
                         <option value="own">Свой звонок</option>
                         <option value="hashes">По хешам</option>
+                        <option value="server" id="vkCallsServerOption">С сервера</option>
                     </select>
+                    <span class="hint" id="vkCallsServerNote" style="display: none; color: var(--warn);">«С сервера» недоступен: нет аккаунта VK сервера.</span>
                 </div>
             </div>
             <div class="card">
+                <h3>Аккаунт VK сервера</h3>
+                <span class="s" id="vkAccountState" style="color: var(--warn);">Отсутствует — «С сервера» недоступен</span>
+                <div class="input-group" id="vkAccountGive">
+                    <label for="vkAccountInput">Токен или cookie аккаунта</label>
+                    <input id="vkAccountInput" placeholder="vk1.a.… или remixsid=…; p=…" autocomplete="off" spellcheck="false">
+                </div>
+                <div class="btns">
+                    <button class="btn btn-tonal btn-sm" id="vkAccountSaveBtn" onclick="saveVkAccount()">Сохранить</button>
+                    <button class="btn btn-sm" id="vkAccountRemoveBtn" style="display: none;" onclick="removeVkAccount()">Убрать</button>
+                </div>
+                <span class="s" id="vkAccountNote">Под этим аккаунтом сервер будет раздавать звонки VK всем, кому вы дали ссылку. Хранится на сервере зашифрованным, в экспорт не попадает.</span>
+            </div>
+            <div class="card">
                 <h3>Хеши VK</h3>
-                <span class="s">Токен VK на сервере не хранится: клиенты в режиме «токен» получают хеши сервера.</span>
+                <span class="s">Хеши сервера получают клиенты «По хешам».</span>
                 <div class="btns">
                     <button class="btn btn-sm" onclick="applyHubVkTokenDirect()">Хеши сервера</button>
                     <button class="btn btn-sm" onclick="promptBatchAction('clear-token')">Выключить «токен»</button>
@@ -9261,7 +9329,8 @@ const PANEL_HTML: &str = concat!(
                 ? Number(x.auto_restart_interval_hours)
                 : 0;
             sharedVkHashes = x.vk_hashes || '';
-            savedVkCalls = x.vk_calls === 'hashes' ? 'hashes' : 'own';
+            savedVkCalls = ['hashes', 'server'].includes(x.vk_calls) ? x.vk_calls : 'own';
+            renderVkAccount(x.vk_account);
             const vkCallsSelect = document.getElementById('vkCallsSelect');
             if (vkCallsSelect) vkCallsSelect.value = savedVkCalls;
             document.getElementById('mainpass').value = savedMainPassword;
@@ -10875,7 +10944,7 @@ const PANEL_HTML: &str = concat!(
         // «Звонки VK» of the server: written into every link it makes from now on
         async function saveVkCalls() {
             const select = document.getElementById('vkCallsSelect');
-            const value = select && select.value === 'hashes' ? 'hashes' : 'own';
+            const value = select && ['hashes', 'server'].includes(select.value) ? select.value : 'own';
             if (value === savedVkCalls) return;
             const r = await api('/api/settings', {
                 method: 'POST',
@@ -10883,11 +10952,82 @@ const PANEL_HTML: &str = concat!(
             });
             if (r.ok) {
                 savedVkCalls = value;
-                showToast(value === 'hashes' ? 'Звонки VK: по хешам' : 'Звонки VK: свой звонок');
+                showToast({ hashes: 'Звонки VK: по хешам', server: 'Звонки VK: с сервера' }[value] || 'Звонки VK: свой звонок');
                 await loadClients();
             } else {
                 if (select) select.value = savedVkCalls;
-                showToast('Не удалось сохранить «Звонки VK»', 'error');
+                const why = r.status === 409 ? await r.text() : '';
+                showToast(why || 'Не удалось сохранить «Звонки VK»', 'error');
+            }
+        }
+
+        // «Аккаунт VK сервера» (card p3-vk-server-calls, D2, D8): its state, the paste of a token or cookie, «Убрать»;
+        // «С сервера» is offered only while the account works
+        function renderVkAccount(st) {
+            const state = (st && st.state) || 'none';
+            const line = document.getElementById('vkAccountState');
+            if (line) {
+                if (state === 'ok') {
+                    line.textContent = 'id ' + (st.user_id || '—') + ' · работает · выдано ' + (st.issued || 0) + ' ' + loginsWord(st.issued || 0);
+                    line.style.color = '';
+                } else if (state === 'broken') {
+                    line.textContent = 'Не работает: войдите заново';
+                    line.style.color = 'var(--danger)';
+                } else {
+                    line.textContent = 'Отсутствует — «С сервера» недоступен';
+                    line.style.color = 'var(--warn)';
+                }
+            }
+            const give = document.getElementById('vkAccountGive');
+            if (give) give.style.display = state === 'ok' ? 'none' : '';
+            const save = document.getElementById('vkAccountSaveBtn');
+            if (save) save.style.display = state === 'ok' ? 'none' : '';
+            const remove = document.getElementById('vkAccountRemoveBtn');
+            if (remove) remove.style.display = state === 'none' ? 'none' : '';
+            const note = document.getElementById('vkAccountNote');
+            if (note) note.textContent = state === 'ok'
+                ? 'Под этим аккаунтом сервер раздаёт звонки VK всем, кому вы дали ссылку.'
+                : 'Под этим аккаунтом сервер будет раздавать звонки VK всем, кому вы дали ссылку. Хранится на сервере зашифрованным, в экспорт не попадает.';
+            const option = document.getElementById('vkCallsServerOption');
+            if (option) option.disabled = state !== 'ok';
+            const off = document.getElementById('vkCallsServerNote');
+            if (off) off.style.display = state === 'ok' ? 'none' : '';
+        }
+
+        function loginsWord(n) {
+            const d10 = n % 10, d100 = n % 100;
+            if (d10 === 1 && d100 !== 11) return 'логин';
+            if (d10 >= 2 && d10 <= 4 && (d100 < 12 || d100 > 14)) return 'логина';
+            return 'логинов';
+        }
+
+        async function saveVkAccount() {
+            const input = document.getElementById('vkAccountInput');
+            const raw = input ? input.value.trim() : '';
+            if (!raw) return;
+            const body = /^vk1\.a\./.test(raw) ? { token: raw, via: 'paste' } : { cookies: raw, via: 'paste' };
+            const button = document.getElementById('vkAccountSaveBtn');
+            if (button) button.disabled = true;
+            const r = await api('/api/vk-account', { method: 'POST', body: JSON.stringify(body) });
+            if (button) button.disabled = false;
+            if (r.ok) {
+                if (input) input.value = '';
+                renderVkAccount(await r.json());
+                showToast('Аккаунт VK сервера задан');
+            } else {
+                showToast((await r.text()) || 'VK не принял аккаунт', 'error');
+            }
+        }
+
+        async function removeVkAccount() {
+            if (!confirm('Убрать аккаунт VK с сервера? Сервер перестанет раздавать звонки VK; выданные логины работают до своего срока.')) return;
+            const r = await api('/api/vk-account', { method: 'DELETE' });
+            if (r.ok) {
+                renderVkAccount(await r.json());
+                await loadSettings();
+                showToast('Аккаунт VK сервера убран');
+            } else {
+                showToast('Не удалось убрать аккаунт VK сервера', 'error');
             }
         }
 
@@ -11881,17 +12021,24 @@ mod tests {
     }
 
     #[test]
-    fn a_link_says_calls_only_for_the_hashes_way() {
+    fn a_link_says_calls_only_for_a_way_that_is_not_the_default() {
         let own = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", false, "h1", "own")).unwrap();
         assert!(!own.contains("calls="), "{own}");
         let hashes =
             decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", false, "h1", "hashes")).unwrap();
         assert!(hashes.ends_with("&calls=hashes"), "{hashes}");
+        // «С сервера» (D7): `calls=server`, and no port of the panel — a first login comes from the tunnel's port (Q30)
+        let server =
+            decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", false, "", "server")).unwrap();
+        assert!(server.ends_with("&calls=server") && !server.contains("api="), "{server}");
         let mut db = crate::model::Database::default();
         assert_eq!(db.vk_calls(), "own");
         db.vk_calls = "hashes".to_owned();
         assert_eq!(db.vk_calls(), "hashes");
         assert!(decrypt_csqtt_link(&super::make_main_link("1.2.3.4", 46000, &db)).unwrap().contains("&calls=hashes"));
+        db.vk_calls = "server".to_owned();
+        assert_eq!(db.vk_calls(), "server");
+        assert!(decrypt_csqtt_link(&super::make_main_link("1.2.3.4", 46000, &db)).unwrap().contains("&calls=server"));
         db.vk_calls = "anything".to_owned();
         assert_eq!(db.vk_calls(), "own");
     }
@@ -12150,10 +12297,12 @@ mod tests {
 
     #[test]
     fn an_export_carries_the_servers_vk_calls_and_an_older_file_keeps_it() {
-        assert_eq!(super::imported_vk_calls("hashes").as_deref(), Some("hashes"));
-        assert_eq!(super::imported_vk_calls("own").as_deref(), Some(""));
-        assert_eq!(super::imported_vk_calls(""), None);
-        assert_eq!(super::imported_vk_calls("guest"), None);
+        assert_eq!(super::imported_vk_calls("hashes", false).as_deref(), Some("hashes"));
+        assert_eq!(super::imported_vk_calls("own", false).as_deref(), Some(""));
+        assert_eq!(super::imported_vk_calls("", true), None);
+        assert_eq!(super::imported_vk_calls("guest", true), None);
+        assert_eq!(super::imported_vk_calls("server", true).as_deref(), Some("server"));
+        assert_eq!(super::imported_vk_calls("server", false), None, "no account here: the server keeps its own way");
         let older = r#"{"version":1,"exported_at":0,"main_password":"p","dns":"","dns_provider":"","auto_restart_interval_hours":null,
             "vk_access_token":"","vk_hashes":"","groups":{},"routing_rules":{},"clients":[]}"#;
         let parsed: super::ServerExportData = serde_json::from_str(older).unwrap();
@@ -12195,6 +12344,7 @@ mod tests {
                 "/api/settings",
                 "/api/stats",
                 "/api/template-domains",
+                "/api/vk-account",
             ])
         );
         assert!(called_paths(PANEL_HTML, "fetch(").is_empty(), "the panel asks through api() alone");
@@ -12392,6 +12542,7 @@ mod tests {
                 "openRoutingRulesDlg",
                 "openTemplateDomainsDlg",
                 "promptBatchAction",
+                "removeVkAccount",
                 "saveAutoRestartInterval",
                 "saveClientChanges",
                 "saveDnsSettings",
@@ -12399,6 +12550,7 @@ mod tests {
                 "saveMainPassword",
                 "saveProfileDlg",
                 "saveRoutingRule",
+                "saveVkAccount",
                 "saveVkCalls",
                 "selectAllRuleTargets",
                 "switchApiDocsTab",

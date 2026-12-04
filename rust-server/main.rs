@@ -35,6 +35,12 @@ mod swgpanel;
 mod tokio_io;
 mod tproxy;
 mod tun_device;
+#[path = "../shared/turn_logins.rs"]
+mod turn_logins;
+#[path = "../shared/vk_calls.rs"]
+mod vk_calls;
+mod vk_http;
+mod vk_server;
 mod watchdog;
 mod web_panel;
 #[path = "../shared/wire_protocol.rs"]
@@ -397,6 +403,8 @@ pub struct App {
     pub restart_pending: AtomicBool,
     pub(crate) dataplane:
         std::sync::OnceLock<dataplane::DataplaneHandle<protocol::ProtocolCommand>>,
+    /// «С сервера»: the server's VK account and the TURN logins it hands out (vk_server.rs)
+    pub vk: vk_server::VkServer,
 }
 
 #[inline]
@@ -1294,6 +1302,7 @@ async fn async_main() -> Result<()> {
         auto_restart_interval_tx,
         restart_pending: AtomicBool::new(false),
         dataplane: std::sync::OnceLock::new(),
+        vk: vk_server::VkServer::new(args.config_dir.clone(), Box::new(vk_http::Https)),
     });
 
     {
@@ -1432,6 +1441,7 @@ async fn async_main() -> Result<()> {
         Some(tls_config) => tokio::spawn(async move { web_panel::run(web_app, tls_config).await }),
     };
     tokio::spawn(protocol::session_janitor(app.clone()));
+    tokio::spawn(protocol::turn_logins_sweep(app.clone()));
     // swg-panel: under --desired the panel owns expiry (it rewrites desired.json), so csqtt's own expiry
     // janitor is disabled to avoid two writers pruning the same set. Without --desired it runs as stock.
     if let Some(desired) = swgpanel::desired_path().cloned() {
@@ -2369,6 +2379,10 @@ mod version_tests {
             read_store_report(&directory).unwrap(),
             "CSQTT_RB|main_password|main-pass-0001\nCSQTT_RB|vk_calls|hashes\nCSQTT_END|1\n"
         );
+        // «С сервера»: the deploy's own profile is made on it too (its account stays on the box, never in the store)
+        let db = model::Database { main_password: "main-pass-0001".into(), vk_calls: "server".into(), ..Default::default() };
+        save_database(&directory, &db).unwrap();
+        assert!(read_store_report(&directory).unwrap().contains("CSQTT_RB|vk_calls|server\n"));
         let _ = std::fs::remove_dir_all(directory);
     }
 
