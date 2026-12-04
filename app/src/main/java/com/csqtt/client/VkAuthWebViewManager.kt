@@ -2,8 +2,6 @@ package com.csqtt.client
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.content.Intent
-import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.view.ViewGroup
@@ -14,6 +12,8 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.core.net.toUri
 import kotlinx.coroutines.launch
+import java.net.URI
+import java.net.URLDecoder
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -28,49 +28,29 @@ internal class VkSignedIn(val cookies: String, val minted: VkWebToken.Mint.Minte
 internal enum class VkAuthPhase { LOGIN, TOKEN }
 
 /**
- * «Войти через приложение VK» on VK's login page (plan VK-ACCOUNT-ENTRY §3.2; the operator's Q17: «Try it, else a
- * note»): the page asks Android for VK's own app by an `intent://` or a `vk://` link. Only VK's app is let through —
- * an `intent://` from a web page can name any exported component and carry extras (Android's intent-redirection class,
- * review 2's Round 6): its package must be VK's, it is made browsable, and its component and selector are cleared; a
- * `vk://` / `vkontakte://` link goes to VK's app alone. Any other link is dropped, as every non-web link was (M-80).
+ * The VK login WebView's navigation rules (M-80), pure so they are tested without a WebView.
+ *
+ * «Войти через приложение VK» on VK's login page (plan VK-ACCOUNT-ENTRY §3.2; the operator, 2026-12-04: «Stay in the
+ * page», FreeTurn's rule): the sign-in finishes in this page or not at all — the account is the cookies this page holds,
+ * and a session made inside VK's own app stays in that app. VK's app is never opened from here: a link asking Android for
+ * an app loads, in this page, the https page an `intent://` names for a browser without the app
+ * ([fallbackFor], `S.browser_fallback_url`); any other is dropped, as every non-web link was. VK goes on with the
+ * sign-in in this page, as it chooses, and the session lands here.
  */
-internal object VkAppLink {
-    const val PACKAGE = "com.vkontakte.android"
-
-    /** Whether a link of [scheme] naming [packageName] (an `intent://`'s package; null for the others) may be passed on. */
-    fun allowed(scheme: String?, packageName: String?): Boolean = when (scheme?.lowercase()) {
-        "intent" -> packageName == PACKAGE
-        "vk", "vkontakte" -> true
-        else -> false
-    }
-
-    /** The intent [url] becomes, or null when it is not VK's app's. */
-    fun intentFor(url: String): Intent? {
-        val scheme = url.substringBefore(':', "").lowercase()
-        return when (scheme) {
-            "intent" -> runCatching { Intent.parseUri(url, Intent.URI_INTENT_SCHEME) }.getOrNull()
-                ?.takeIf { allowed(scheme, it.`package`) }
-                ?.apply {
-                    addCategory(Intent.CATEGORY_BROWSABLE)
-                    component = null
-                    selector = null
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-            "vk", "vkontakte" -> Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
-                addCategory(Intent.CATEGORY_BROWSABLE)
-                setPackage(PACKAGE)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            else -> null
-        }
-    }
-}
-
-/** The VK login WebView's navigation rules (M-80), pure so they are tested without a WebView. */
 internal object VkLoginNavigation {
     /** Only web pages load in the login WebView; `vk://`, `intent://` and the like are dropped, not failed on. */
     fun isWebScheme(scheme: String?): Boolean =
         scheme.equals("https", ignoreCase = true) || scheme.equals("http", ignoreCase = true)
+
+    /** The https page an `intent://` [url] names for a browser without the app, or null (another link, or none named). */
+    fun fallbackFor(url: String): String? {
+        if (!url.startsWith("intent:", ignoreCase = true)) return null
+        val encoded = url.substringAfter("#Intent;", "").split(';')
+            .firstOrNull { it.startsWith("S.browser_fallback_url=") }?.substringAfter('=') ?: return null
+        val page = runCatching { URLDecoder.decode(encoded, "UTF-8") }.getOrNull() ?: return null
+        val uri = runCatching { URI(page) }.getOrNull() ?: return null
+        return page.takeIf { uri.scheme.equals("https", ignoreCase = true) && !uri.host.isNullOrBlank() }
+    }
 
     /**
      * After a main-frame error and its grace period, the login fails only if the view still shows the failed page. A
@@ -188,10 +168,8 @@ internal class VkAuthSession(
 
             override fun shouldOverrideUrlLoading(v: WebView, request: WebResourceRequest): Boolean {
                 if (!VkLoginNavigation.isWebScheme(request.url.scheme)) {
-                    // VK's own app only, sanitized (VkAppLink); every other non-web link is dropped
-                    VkAppLink.intentFor(request.url.toString())?.let { intent ->
-                        runCatching { v.context.startActivity(intent) }
-                    }
+                    // never VK's app: an intent://'s page for a browser without the app loads here, any other is dropped
+                    VkLoginNavigation.fallbackFor(request.url.toString())?.let { v.loadUrl(it) }
                     return true
                 }
                 val path = request.url.path ?: ""
