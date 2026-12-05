@@ -459,6 +459,57 @@ pub fn derive_dtls_srtp_deterministic(wrap_key: &[u8; 32]) -> DtlsSrtpKeys {
     derive_dtls_srtp_keys(&master_secret, &client_random, &server_random)
 }
 
+const PASSWORD_BINDING_LABEL: &[u8] = b"csqtt-bind-v1";
+
+/// D2 (card p3-dtls-password-binding): a session's SRTP keys bound to the connection password. Neither end checks the
+/// other's DTLS certificate, so a man-in-the-middle on the relay path can run one handshake with the client and another
+/// with the server and hold both sides' handshake keys; the keys made here need the password's wrap key as well, so such
+/// a relay reads nothing (GETCONF carries the password) and the session fails instead. A bound answer is also the
+/// server's proof that it knows the password. The key is an HMAC keyed by the wrap key over both of the handshake's
+/// cipher keys: a server keeps one of these a password and clones it for each try of a session's first packet.
+#[derive(Clone)]
+pub struct PasswordBinding(HmacSha256);
+
+impl PasswordBinding {
+    pub fn new(wrap_key: &[u8; 32]) -> Self {
+        Self(hmac_sha256(wrap_key))
+    }
+
+    /// The key the client sends with and the server receives with: all a server needs to try a first packet.
+    pub fn client_key(&self, handshake: &DtlsSrtpKeys) -> [u8; 32] {
+        self.derive(b'c', handshake)
+    }
+
+    /// The key the server sends with and the client receives with.
+    pub fn server_key(&self, handshake: &DtlsSrtpKeys) -> [u8; 32] {
+        self.derive(b's', handshake)
+    }
+
+    /// The bound pair, in the place of the handshake's (the SRTP write keys and salts are left zero: only the cipher
+    /// keys are used outside the handshake).
+    pub fn bind(&self, handshake: &DtlsSrtpKeys) -> DtlsSrtpKeys {
+        DtlsSrtpKeys {
+            client_write_key: [0; 16],
+            server_write_key: [0; 16],
+            client_write_salt: [0; 14],
+            server_write_salt: [0; 14],
+            client_cipher_key: self.client_key(handshake),
+            server_cipher_key: self.server_key(handshake),
+        }
+    }
+
+    fn derive(&self, direction: u8, handshake: &DtlsSrtpKeys) -> [u8; 32] {
+        let mut mac = self.0.clone();
+        mac.update(PASSWORD_BINDING_LABEL);
+        mac.update(&[direction]);
+        mac.update(&handshake.client_cipher_key);
+        mac.update(&handshake.server_cipher_key);
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&mac.finalize().into_bytes());
+        key
+    }
+}
+
 pub fn compute_verify_data(
     master_secret: &[u8; 48],
     label: &[u8],
@@ -2514,6 +2565,45 @@ fn merge_flight(flight: &mut Option<Vec<u8>>, next: Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bound_key_needs_the_password_and_this_handshake() {
+        let handshake = derive_dtls_srtp_deterministic(&[7; 32]);
+        let relays_other_leg = derive_dtls_srtp_deterministic(&[8; 32]);
+        let binding = PasswordBinding::new(&[1; 32]);
+        let bound = binding.bind(&handshake);
+        assert_eq!(bound, PasswordBinding::new(&[1; 32]).bind(&handshake));
+        assert_ne!(bound.client_cipher_key, handshake.client_cipher_key);
+        assert_ne!(bound.server_cipher_key, handshake.server_cipher_key);
+        assert_ne!(bound.client_cipher_key, bound.server_cipher_key);
+        assert_ne!(bound, PasswordBinding::new(&[2; 32]).bind(&handshake));
+        assert_ne!(bound, binding.bind(&relays_other_leg));
+        assert_eq!(binding.client_key(&handshake), bound.client_cipher_key);
+        assert_eq!(binding.server_key(&handshake), bound.server_cipher_key);
+    }
+
+    #[test]
+    fn the_bound_keys_wire_vector() {
+        // HMAC-SHA256(wrap key, "csqtt-bind-v1" | 'c' or 's' | client cipher key | server cipher key): what every client
+        // and server must make alike
+        let handshake = DtlsSrtpKeys {
+            client_write_key: [0; 16],
+            server_write_key: [0; 16],
+            client_write_salt: [0; 14],
+            server_write_salt: [0; 14],
+            client_cipher_key: [0x11; 32],
+            server_cipher_key: [0x22; 32],
+        };
+        let binding = PasswordBinding::new(&[0x5a; 32]);
+        assert_eq!(
+            hex::encode(binding.client_key(&handshake)),
+            "8a994fdced7cfc345aaa004dbf2c81788ce9c914c0f5780f614c82f1ae096dd0"
+        );
+        assert_eq!(
+            hex::encode(binding.server_key(&handshake)),
+            "1c85054dff5235053ff93faaa0a581e2972af7edca0eb717cdb40dd66cbdae79"
+        );
+    }
 
     fn handshake_type_of(wire: &[u8]) -> u8 {
         wire[DTLS_RECORD_HEADER_LEN]

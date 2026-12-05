@@ -852,6 +852,8 @@ struct Credential {
     dtls_client_aes: aes::Aes128,
     dtls_client_hmac: Hmac<Sha1>,
     dtls_server_cipher_key: [u8; 32],
+    /// D2: this password's keyed HMAC, to bind a handshake's keys to it (`dtls::PasswordBinding`)
+    binding: crate::dtls::PasswordBinding,
 }
 
 #[derive(Default)]
@@ -882,6 +884,19 @@ impl EndpointKey {
     #[inline(always)]
     fn new(peer: SocketAddr, local_ip: Option<IpAddr>) -> Self {
         Self { peer, local_ip }
+    }
+}
+
+/// D2: which keys a session after a DTLS handshake runs on, in the server's log (the operator, 2026-12-05: both are
+/// accepted and the log says which). An old client's are the handshake's own: a man-in-the-middle on the relay path could
+/// have read its GETCONF, the password with it.
+fn log_session_keys(peer: SocketAddr, bound: bool) {
+    if bound {
+        eprintln!("[CSQTT] DTLS: сессия {peer} — ключи привязаны к паролю");
+    } else {
+        eprintln!(
+            "[CSQTT] DTLS: сессия {peer} — ключи без привязки к паролю (старый клиент: перехват на пути открыл бы пароль)"
+        );
     }
 }
 
@@ -1817,6 +1832,7 @@ async fn build_credentials(app: &Arc<App>) -> Result<Arc<CredentialSet>> {
             dtls_client_aes: make_aes_key(&dtls_keys.client_cipher_key),
             dtls_client_hmac: make_hmac_key(&dtls_keys.client_cipher_key),
             dtls_server_cipher_key: dtls_keys.server_cipher_key,
+            binding: crate::dtls::PasswordBinding::new(&key),
         });
     }
     Ok(Arc::new(CredentialSet { entries }))
@@ -2214,6 +2230,10 @@ impl ProtocolEngine {
                 }
             })
             .map(|(keys, _, ms)| (*keys, *ms));
+        // D2: how the session's keys came — Some(true) bound to its password, Some(false) the handshake's own (an old
+        // client), None with no handshake (WRAP)
+        let mut bound = None;
+        // an old client (2.5.x, csq-socks's 2.5.3 core) sends under the handshake's own keys: one try, first
         if let Some((dtls_keys, _)) = dtls_entry
             && self.setup_scratch.copy_from(wire)
         {
@@ -2243,8 +2263,54 @@ impl ProtocolEngine {
                             plain.to_vec(),
                             Some(dtls_keys.server_cipher_key),
                         ));
+                        bound = Some(false);
                     }
                 }
+            }
+        }
+        // a new client sends under its password's keys bound to this handshake (dtls::PasswordBinding): the server does
+        // not know the password before GETCONF, so each password's are tried, as the WRAP keys below are
+        if found.is_none()
+            && let Some((dtls_keys, _)) = dtls_entry
+        {
+            for credential in &self.credentials.entries {
+                if !self.setup_scratch.copy_from(wire) {
+                    return;
+                }
+                let client_key = credential.binding.client_key(&dtls_keys);
+                let decoded = {
+                    let packet = self.setup_scratch.as_mut_slice();
+                    unwrap_legacy_in_place(
+                        &make_aes_key(&client_key),
+                        &make_hmac_key(&client_key),
+                        packet,
+                        None,
+                        self.syscalls_enabled,
+                    )
+                };
+                let Ok(decoded) = decoded else {
+                    continue;
+                };
+                let plain = decoded.range.get(self.setup_scratch.as_slice());
+                let Some((password, generation_id, session_salt, device)) = parse_getconf_identity(plain)
+                else {
+                    continue;
+                };
+                if credential.password.as_ref() != password {
+                    continue;
+                }
+                found = Some((
+                    credential.password.clone(),
+                    client_key,
+                    decoded,
+                    generation_id,
+                    session_salt.to_owned(),
+                    device,
+                    plain.to_vec(),
+                    Some(credential.binding.server_key(&dtls_keys)),
+                ));
+                bound = Some(true);
+                break;
             }
         }
         if found.is_none() {
@@ -2343,6 +2409,9 @@ impl ProtocolEngine {
             Some(decoded.seq),
             out_key,
         );
+        if let Some(bound) = bound {
+            log_session_keys(peer, bound);
+        }
         let record_dpi = should_record_dpi(
             self.dpi_enabled,
             self.monotonic_ms,
@@ -2523,6 +2592,7 @@ impl ProtocolEngine {
                             None,
                             Some(dtls_keys.server_cipher_key),
                         );
+                        log_session_keys(peer, false);
                         if let Some(session) = self.sessions.get(slot) {
                             self.publish_created_session(session, app_data);
                         }
@@ -6334,20 +6404,29 @@ mod tests {
         );
     }
 
-    fn fixture_engine(password: &str) -> (ProtocolEngine, mpsc::Receiver<ControlEvent>) {
+    fn fixture_credential(password: &str) -> Credential {
         let key = derive_wrap_key(password).unwrap();
         let dtls_keys = crate::dtls::derive_dtls_srtp_deterministic(&key);
+        Credential {
+            password: Arc::<str>::from(password),
+            key,
+            aes: make_aes_key(&key),
+            hmac: make_hmac_key(&key),
+            dtls_client_cipher_key: dtls_keys.client_cipher_key,
+            dtls_client_aes: make_aes_key(&dtls_keys.client_cipher_key),
+            dtls_client_hmac: make_hmac_key(&dtls_keys.client_cipher_key),
+            dtls_server_cipher_key: dtls_keys.server_cipher_key,
+            binding: crate::dtls::PasswordBinding::new(&key),
+        }
+    }
+
+    fn fixture_engine(password: &str) -> (ProtocolEngine, mpsc::Receiver<ControlEvent>) {
+        fixture_engine_of(&[password])
+    }
+
+    fn fixture_engine_of(passwords: &[&str]) -> (ProtocolEngine, mpsc::Receiver<ControlEvent>) {
         let credentials = Arc::new(CredentialSet {
-            entries: vec![Credential {
-                password: Arc::<str>::from(password),
-                key,
-                aes: make_aes_key(&key),
-                hmac: make_hmac_key(&key),
-                dtls_client_cipher_key: dtls_keys.client_cipher_key,
-                dtls_client_aes: make_aes_key(&dtls_keys.client_cipher_key),
-                dtls_client_hmac: make_hmac_key(&dtls_keys.client_cipher_key),
-                dtls_server_cipher_key: dtls_keys.server_cipher_key,
-            }],
+            entries: passwords.iter().map(|password| fixture_credential(password)).collect(),
         });
         let (control_tx, control_rx) = mpsc::channel(64);
         let engine = ProtocolEngine::new(
@@ -6598,6 +6677,150 @@ mod tests {
         );
         assert!(engine.sessions.is_empty());
         assert!(events.try_recv().is_err());
+    }
+
+    /// A client's SRTP packet under [key], as the core sends one (no padding, audio PT, no extension).
+    fn client_srtp(key: &[u8; 32], plain: &[u8]) -> Vec<u8> {
+        let (ssrc, seq, timestamp) = (0x1234_5678u32, 7u16, 960u32);
+        let mut wire = vec![0x80, 111];
+        wire.extend_from_slice(&seq.to_be_bytes());
+        wire.extend_from_slice(&timestamp.to_be_bytes());
+        wire.extend_from_slice(&ssrc.to_be_bytes());
+        let start = wire.len();
+        wire.extend_from_slice(plain);
+        aes_ctr(&make_aes_key(key), &build_srtp_iv(ssrc, seq, timestamp)).apply_keystream(&mut wire[start..]);
+        let mut mac = make_hmac_key(key);
+        mac.update(&wire);
+        let tag = mac.finalize().into_bytes();
+        wire.extend_from_slice(&tag[..10]);
+        wire
+    }
+
+    fn getconf_of(password: &str) -> Vec<u8> {
+        format!("GETCONF:46000|wire-device|{password}|7|wire-salt|1|27|CSQTT-WIRE-2").into_bytes()
+    }
+
+    /// A finished handshake with [peer], as handle_dtls leaves it: its keys kept for the first packet.
+    fn negotiated(engine: &mut ProtocolEngine, peer: SocketAddr, seed: u8) -> crate::dtls::DtlsSrtpKeys {
+        let keys = crate::dtls::derive_dtls_srtp_deterministic(&[seed; 32]);
+        engine.dtls_negotiated.insert(EndpointKey::new(peer, None), (keys, Vec::new(), 0));
+        keys
+    }
+
+    fn bound_key(password: &str, handshake: &crate::dtls::DtlsSrtpKeys) -> crate::dtls::DtlsSrtpKeys {
+        crate::dtls::PasswordBinding::new(&derive_wrap_key(password).unwrap()).bind(handshake)
+    }
+
+    #[test]
+    fn a_new_clients_bound_getconf_makes_a_session_on_its_bound_keys() {
+        let (mut engine, mut events) = fixture_engine("bind-password");
+        let peer = SocketAddr::from(([198, 51, 100, 40], 46000));
+        let handshake = negotiated(&mut engine, peer, 1);
+        let bound = bound_key("bind-password", &handshake);
+        engine.handle_unknown_legacy(peer, None, &client_srtp(&bound.client_cipher_key, &getconf_of("bind-password")));
+
+        assert_eq!(engine.sessions.len(), 1);
+        let (_, session) = engine.sessions.iter().next().unwrap();
+        assert_eq!(&*session.cold.password, "bind-password");
+        assert_eq!(session.cold.key, bound.client_cipher_key);
+        // the answer goes under the bound server key: what proves to the client that the server knows the password
+        assert_eq!(session.cold.out_key, Some(bound.server_cipher_key));
+        assert!(matches!(events.try_recv().unwrap(), ControlEvent::SessionCreated(_)));
+    }
+
+    #[test]
+    fn an_old_clients_getconf_under_the_handshakes_own_keys_is_still_taken() {
+        // the operator, 2026-12-05: a 2.6 server accepts both; an old client (2.5.x, csq-socks's 2.5.3) is unbound
+        let (mut engine, _events) = fixture_engine("bind-password");
+        let peer = SocketAddr::from(([198, 51, 100, 41], 46000));
+        let handshake = negotiated(&mut engine, peer, 2);
+        engine.handle_unknown_legacy(peer, None, &client_srtp(&handshake.client_cipher_key, &getconf_of("bind-password")));
+
+        assert_eq!(engine.sessions.len(), 1);
+        let (_, session) = engine.sessions.iter().next().unwrap();
+        assert_eq!(session.cold.key, handshake.client_cipher_key);
+        assert_eq!(session.cold.out_key, Some(handshake.server_cipher_key));
+    }
+
+    #[test]
+    fn a_relay_running_its_own_handshake_to_each_side_gets_no_session() {
+        // the man-in-the-middle of D2: handshake A with the client, handshake B with the server. The client's bound
+        // GETCONF is made with A's keys; passed on to the server, it meets B's
+        let (mut engine, mut events) = fixture_engine("bind-password");
+        let peer = SocketAddr::from(([198, 51, 100, 42], 46000));
+        let client_leg = crate::dtls::derive_dtls_srtp_deterministic(&[3; 32]);
+        let _server_leg = negotiated(&mut engine, peer, 4);
+        let wire = client_srtp(&bound_key("bind-password", &client_leg).client_cipher_key, &getconf_of("bind-password"));
+        engine.handle_unknown_legacy(peer, None, &wire);
+
+        assert!(engine.sessions.is_empty());
+        assert!(events.try_recv().is_err());
+        // and what the relay could read with the keys it holds is nothing: A's own keys do not open the packet
+        let mut copy = wire;
+        assert!(
+            unwrap_legacy_in_place(
+                &make_aes_key(&client_leg.client_cipher_key),
+                &make_hmac_key(&client_leg.client_cipher_key),
+                &mut copy,
+                None,
+                false
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn the_right_password_is_found_among_many() {
+        let passwords: Vec<String> = (0..40).map(|i| format!("many-password-{i:02}")).collect();
+        let refs: Vec<&str> = passwords.iter().map(String::as_str).collect();
+        let (mut engine, _events) = fixture_engine_of(&refs);
+        for (round, target) in [0usize, 17, 39].into_iter().enumerate() {
+            let peer = SocketAddr::from(([198, 51, 100, 43], 46000 + round as u16));
+            let handshake = negotiated(&mut engine, peer, 10 + round as u8);
+            let password = &passwords[target];
+            let bound = bound_key(password, &handshake);
+            engine.setup_budget = 1;
+            engine.handle_unknown_legacy(peer, None, &client_srtp(&bound.client_cipher_key, &getconf_of(password)));
+            let slot = engine.by_peer[&EndpointKey::new(peer, None)];
+            assert_eq!(&*engine.sessions[slot].cold.password, password.as_str());
+            assert_eq!(engine.sessions[slot].cold.key, bound.client_cipher_key);
+        }
+    }
+
+    /// D2's cost (the session prompt §2.2): a bound first packet tries each password; the worst case is the last one.
+    /// `cargo test --release -- --ignored --nocapture bound_first_packet_cost`
+    #[test]
+    #[ignore]
+    fn bound_first_packet_cost() {
+        for count in [1usize, 100, 1000] {
+            let passwords: Vec<String> = (0..count).map(|i| format!("bench-password-{i:04}")).collect();
+            let refs: Vec<&str> = passwords.iter().map(String::as_str).collect();
+            let (mut engine, _events) = fixture_engine_of(&refs);
+            let rounds = 200u16;
+            let mut runs = Vec::new();
+            for (label, target) in [("first", 0usize), ("last", count - 1)] {
+                let password = &passwords[target];
+                let wires: Vec<(SocketAddr, Vec<u8>)> = (0..rounds)
+                    .map(|round| {
+                        let peer = SocketAddr::from(([198, 51, 100, 44], 1000 + round));
+                        let handshake = negotiated(&mut engine, peer, 20);
+                        (peer, client_srtp(&bound_key(password, &handshake).client_cipher_key, &getconf_of(password)))
+                    })
+                    .collect();
+                let started = Instant::now();
+                for (peer, wire) in &wires {
+                    engine.setup_budget = 1;
+                    engine.handle_unknown_legacy(*peer, None, wire);
+                }
+                runs.push(format!("{label} {:.1} µs", started.elapsed().as_secs_f64() * 1e6 / f64::from(rounds)));
+                assert_eq!(engine.sessions.len(), usize::from(rounds));
+                let slots: Vec<usize> = engine.sessions.iter().map(|(slot, _)| slot).collect();
+                for slot in slots {
+                    engine.remove_slot_with_reason(slot, "bench");
+                }
+            }
+            eprintln!("bound first packet, {count} passwords: {}", runs.join(", "));
+        }
     }
 
     #[test]
