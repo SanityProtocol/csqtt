@@ -131,8 +131,12 @@ struct Arguments {
     /// Never send the TTL-1 first piece of the DPI split's ClientHello.
     #[arg(long, default_value_t = false)]
     dpi_no_low_ttl: bool,
-    #[arg(long, default_value = "auto")]
+    #[arg(long, default_value = "dtls")]
     srtp_mode: String,
+    /// D2: this server and password answered with keys bound to the password before (the app's memory): no session of
+    /// the run sends its GETCONF under a handshake's own keys
+    #[arg(long, default_value_t = false)]
+    require_bind: bool,
     #[arg(long = "gen", default_value_t = 0)]
     generation: u64,
     #[arg(long, default_value = "")]
@@ -512,6 +516,7 @@ async fn run(arguments: Arguments) -> Result<i32> {
         hashes: hashes.into(),
         wrap_key,
         client_wrap_key,
+        bind: Arc::new(session::ServerBinding::new(arguments.require_bind)),
         mode,
         generation: arguments.generation,
         salt: Arc::from(arguments.salt.as_str()),
@@ -766,6 +771,7 @@ fn normalize_cli_argument(argument: String) -> String {
         "dpi-split",
         "dpi-no-low-ttl",
         "srtp-mode",
+        "require-bind",
         "gen",
         "salt",
         "tun-uds",
@@ -1337,6 +1343,21 @@ mod worker_count_tests {
         assert_eq!(arguments.vk_auth_mode, "account");
         let default = Arguments::parse_from(["client"]);
         assert_eq!(default.streams_per_hash, DEFAULT_STREAMS_PER_HASH);
+    }
+
+    #[test]
+    fn the_require_bind_flag_parses_with_one_dash_as_the_app_sends_it() {
+        // card p3-dtls-password-binding: its live check found the core refusing «-require-bind» and exiting at once
+        let arguments = Arguments::parse_from(
+            ["client", "-require-bind", "-srtp-mode", "auto"]
+                .into_iter()
+                .map(|argument| normalize_cli_argument(argument.to_owned())),
+        );
+        assert!(arguments.require_bind);
+        assert_eq!(SrtpMode::parse(&arguments.srtp_mode).unwrap(), SrtpMode::Dtls);
+        let default = Arguments::parse_from(["client"]);
+        assert!(!default.require_bind);
+        assert_eq!(SrtpMode::parse(&default.srtp_mode).unwrap(), SrtpMode::Dtls);
     }
 
     #[tokio::test]

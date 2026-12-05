@@ -1,18 +1,19 @@
 use anyhow::{Result, bail};
 
+/// How a session gets its SRTP keys. «Авто» is gone (D10, card p3-dtls-password-binding; the operator, 2026-12-05):
+/// its fallback to WRAP when a handshake failed is a flow no WebRTC client makes, and let a box that drops handshakes
+/// test for csqtt. `auto` and an empty value still parse, as DTLS, for older apps and command lines.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SrtpMode {
     Wrap,
     Dtls,
-    Auto,
 }
 
 impl SrtpMode {
     pub fn parse(value: &str) -> Result<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "wrap" | "wrap-srtp" | "wrap_srtp" | "legacy" => Ok(Self::Wrap),
-            "dtls" | "dtls-srtp" | "dtls_srtp" => Ok(Self::Dtls),
-            "auto" | "" => Ok(Self::Auto),
+            "dtls" | "dtls-srtp" | "dtls_srtp" | "auto" | "" => Ok(Self::Dtls),
             value => bail!("unsupported SRTP mode {value:?}"),
         }
     }
@@ -21,16 +22,11 @@ impl SrtpMode {
         match self {
             Self::Wrap => "WRAP-SRTP",
             Self::Dtls => "DTLS-SRTP",
-            Self::Auto => "AUTO",
         }
     }
 
     pub fn uses_dtls(self) -> bool {
         !matches!(self, Self::Wrap)
-    }
-
-    pub fn falls_back_to_wrap(self) -> bool {
-        matches!(self, Self::Auto)
     }
 }
 
@@ -43,18 +39,18 @@ mod tests {
         assert_eq!(SrtpMode::parse("wrap-srtp").unwrap(), SrtpMode::Wrap);
         assert_eq!(SrtpMode::parse("WRAP_SRTP").unwrap(), SrtpMode::Wrap);
         assert_eq!(SrtpMode::parse("dtls-srtp").unwrap(), SrtpMode::Dtls);
-        assert_eq!(SrtpMode::parse("auto").unwrap(), SrtpMode::Auto);
-        assert_eq!(SrtpMode::parse("").unwrap(), SrtpMode::Auto);
         assert!(SrtpMode::parse("nonsense").is_err());
+    }
+
+    #[test]
+    fn auto_is_dtls_now() {
+        assert_eq!(SrtpMode::parse("auto").unwrap(), SrtpMode::Dtls);
+        assert_eq!(SrtpMode::parse("").unwrap(), SrtpMode::Dtls);
     }
 
     #[test]
     fn only_wrap_mode_skips_dtls() {
         assert!(!SrtpMode::Wrap.uses_dtls());
         assert!(SrtpMode::Dtls.uses_dtls());
-        assert!(SrtpMode::Auto.uses_dtls());
-        assert!(SrtpMode::Auto.falls_back_to_wrap());
-        assert!(!SrtpMode::Dtls.falls_back_to_wrap());
-        assert!(!SrtpMode::Wrap.falls_back_to_wrap());
     }
 }

@@ -38,11 +38,71 @@ const CONNECT_CANCEL_GRACE: Duration = Duration::from_secs(1);
 const SESSION_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const DISCONNECT_SEND_TIMEOUT: Duration = Duration::from_millis(300);
 
-fn configuration_timeout_message() -> String {
-    format!(
-        "GETCONF чтение ответа конфига: timeout после {} попыток",
-        CONFIG_RESPONSE_TIMEOUT_MS.len()
-    )
+/// D2: the GETCONF tries under keys bound to the password a server never seen to bind gets (0.4 + 0.8 s) before it is
+/// taken for an old one (the operator, 2026-12-05).
+const BOUND_TRIES: usize = 2;
+
+fn configuration_timeout_message(attempts: usize) -> String {
+    format!("GETCONF чтение ответа конфига: timeout после {attempts} попыток")
+}
+
+/// D2 (card p3-dtls-password-binding; the operator, 2026-12-05: «remember per profile»): whether this run's server binds
+/// a session's keys to the connection password. `required` starts as the app's memory (`-require-bind`: this server
+/// and password answered bound before) and turns on at the run's first bound answer; from then on no stream of the run
+/// sends its GETCONF (the password) under the handshake's own keys, which a man-in-the-middle could hold. Each of the
+/// three outcomes is said once a run: in the log and to the app (`BIND`), which keeps the memory.
+#[derive(Default)]
+pub struct ServerBinding {
+    required: AtomicBool,
+    bound_said: AtomicBool,
+    unbound_said: AtomicBool,
+    refused_said: AtomicBool,
+}
+
+impl ServerBinding {
+    pub fn new(required: bool) -> Self {
+        Self {
+            required: AtomicBool::new(required),
+            ..Self::default()
+        }
+    }
+
+    fn required(&self) -> bool {
+        self.required.load(Ordering::Acquire)
+    }
+
+    /// A packet opened under the bound keys: only a server that knows the password can have made it.
+    fn confirmed(&self, events: &Events, id: usize) {
+        self.required.store(true, Ordering::Release);
+        if !self.bound_said.swap(true, Ordering::AcqRel) {
+            crate::log_error!("[СЕССИЯ #{id}] SRTP: ключи привязаны к паролю ✓ (сервер подтвердил пароль)");
+            events.bind("bound");
+        }
+    }
+
+    /// BOUND_TRIES went unanswered by a server never seen to bind: an old one (2.5), the GETCONF goes unbound.
+    fn went_unbound(&self, events: &Events, id: usize) {
+        if !self.unbound_said.swap(true, Ordering::AcqRel) {
+            crate::log_error!(
+                "[СЕССИЯ #{id}] SRTP: сервер не ответил на ключи, привязанные к паролю, — старый сервер; сессии без привязки"
+            );
+            events.bind("unbound");
+        }
+    }
+
+    /// Every bound try went unanswered by a server that answered bound before, and none of this run's streams has had
+    /// a bound answer: the session fails, the password is not sent unbound.
+    fn refused(&self, events: &Events, id: usize) {
+        if self.bound_said.load(Ordering::Acquire) {
+            return;
+        }
+        if !self.refused_said.swap(true, Ordering::AcqRel) {
+            crate::log_error!(
+                "[СЕССИЯ #{id}] SRTP: сервер не ответил на ключи, привязанные к паролю, хотя раньше отвечал — возможен перехват на пути; без привязки пароль не отправлен"
+            );
+            events.bind("refused");
+        }
+    }
 }
 const DISCONNECT_ACK_TIMEOUT: Duration = Duration::from_millis(600);
 const DISCONNECT_CONTROL_ATTEMPTS: usize = 3;
@@ -93,6 +153,8 @@ pub struct SessionConfig {
     #[allow(dead_code)]
     pub wrap_key: [u8; 32],
     pub client_wrap_key: [u8; 32],
+    /// D2: the run's one record of whether its server binds keys to the password
+    pub bind: Arc<ServerBinding>,
     pub get_config: bool,
     pub server_stream_repair: Arc<AtomicBool>,
     pub repair: Arc<RepairState>,
@@ -665,13 +727,17 @@ impl ReplayWindow {
 const DTLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(8000);
 const DTLS_RETRANSMIT_TIMEOUT: Duration = Duration::from_millis(500);
 
-fn wrap_key_material(config: &SessionConfig) -> crate::dtls::DtlsSrtpKeys {
-    let key_to_use = if config.client_wrap_key != [0; 32] {
+/// The password's wrap key this session's keys come from: WRAP's, and the one a handshake's keys are bound with (D2).
+fn session_wrap_key(config: &SessionConfig) -> &[u8; 32] {
+    if config.client_wrap_key != [0; 32] {
         &config.client_wrap_key
     } else {
         &config.wrap_key
-    };
-    crate::dtls::derive_dtls_srtp_deterministic(key_to_use)
+    }
+}
+
+fn wrap_key_material(config: &SessionConfig) -> crate::dtls::DtlsSrtpKeys {
+    crate::dtls::derive_dtls_srtp_deterministic(session_wrap_key(config))
 }
 
 fn cipher_pair(
@@ -692,13 +758,17 @@ fn install_cipher_pair(shared: &TransportShared, pair: (Arc<SessionCipher>, Arc<
     shared.recv_cipher.store(pair.1);
 }
 
+/// The session's keys before its GETCONF. WRAP: the password's own, and None. DTLS: the handshake's keys bound to the
+/// password are installed (D2), and the handshake's own are returned for an old server (`request_configuration`). A
+/// handshake that fails fails the session, which the worker makes again (D10, the operator, 2026-12-05: «Авто» became
+/// DTLS-SRTP — no session goes on with no handshake behind it).
 async fn install_session_ciphers(
     shared: &Arc<TransportShared>,
     writer: &mut TransportWriter,
     reader: &mut TransportReader,
     config: &SessionConfig,
     events: &crate::events::Events,
-) -> Result<()> {
+) -> Result<Option<crate::dtls::DtlsSrtpKeys>> {
     if !config.srtp_mode.uses_dtls() {
         install_cipher_pair(shared, cipher_pair(wrap_key_material(config))?);
         crate::log_error!(
@@ -706,31 +776,22 @@ async fn install_session_ciphers(
             config.id,
             config.srtp_mode.as_str()
         );
-        return Ok(());
+        return Ok(None);
     }
     match run_dtls_handshake(writer, reader, config).await {
         Ok(keys) => {
-            install_cipher_pair(shared, cipher_pair(keys)?);
+            let bound = crate::dtls::PasswordBinding::new(session_wrap_key(config)).bind(&keys);
+            install_cipher_pair(shared, cipher_pair(bound)?);
             if config.id == 1 {
                 crate::log_error!("[СЕССИЯ #{}] SRTP: DTLS-SRTP ✓", config.id);
             }
             events.dtls(config.id, "DTLS-хендшейк успешен (ECDSA P-256)");
-            Ok(())
+            Ok(Some(keys))
         }
         Err(error) => {
             events.dtls(config.id, &format!("рукопожатие не состоялось ({error:#})"));
             crate::log_error!("[СЕССИЯ #{}] DTLS-SRTP не состоялся ({error:#})", config.id);
-            if config.srtp_mode.falls_back_to_wrap() {
-                crate::log_error!(
-                    "[СЕССИЯ #{}] SRTP: AUTO fallback -> WRAP-SRTP (legacy ключи)",
-                    config.id
-                );
-                events.dtls(config.id, "AUTO fallback -> WRAP-SRTP");
-                install_cipher_pair(shared, cipher_pair(wrap_key_material(config))?);
-                Ok(())
-            } else {
-                Err(error)
-            }
+            Err(error)
         }
     }
 }
@@ -1215,7 +1276,7 @@ async fn run_allocated_session(
         .as_ref()
         .map(|diag| diag.register(allocation.drops()));
     reader_transport.counters = counters.clone();
-    install_session_ciphers(
+    let handshake = install_session_ciphers(
         &shared,
         &mut writer_transport,
         &mut reader_transport,
@@ -1234,6 +1295,7 @@ async fn run_allocated_session(
         &mut writer_transport,
         &mut reader_transport,
         &config,
+        handshake,
         &runtime.events,
         config_tx.clone(),
         &mut routing_reassembler,
@@ -1395,13 +1457,38 @@ async fn request_configuration(
     writer: &mut TransportWriter,
     reader: &mut TransportReader,
     config: &SessionConfig,
+    handshake: Option<crate::dtls::DtlsSrtpKeys>,
     events: &Events,
     config_tx: Option<mpsc::Sender<String>>,
     routing_reassembler: &mut ControlReassembler,
     scale: WorkerScale<'_>,
 ) -> Result<bool> {
     let request = build_registration_payload(config);
-    'attempts: for (attempt, timeout_ms) in CONFIG_RESPONSE_TIMEOUT_MS.into_iter().enumerate() {
+    // D2: after a handshake the GETCONF goes under the keys bound to the password (install_session_ciphers). A server
+    // never seen to bind gets BOUND_TRIES of them; unanswered, it is taken for an old one (2.5) and the same GETCONF goes
+    // under the handshake's own keys, the wait starting over. Once this server and password answered bound (the app's
+    // memory, or any stream of this run), nothing goes unbound: a failure stays a failure.
+    let mut bound = handshake.is_some();
+    let schedule: Vec<u64> = if bound && !config.bind.required() {
+        CONFIG_RESPONSE_TIMEOUT_MS[..BOUND_TRIES]
+            .iter()
+            .chain(CONFIG_RESPONSE_TIMEOUT_MS.iter())
+            .copied()
+            .collect()
+    } else {
+        CONFIG_RESPONSE_TIMEOUT_MS.to_vec()
+    };
+    let unbound_at = (schedule.len() > CONFIG_RESPONSE_TIMEOUT_MS.len()).then_some(BOUND_TRIES);
+    'attempts: for (attempt, timeout_ms) in schedule.iter().copied().enumerate() {
+        if bound
+            && unbound_at == Some(attempt)
+            && !config.bind.required()
+            && let Some(keys) = handshake
+        {
+            install_cipher_pair(&writer.shared, cipher_pair(keys)?);
+            bound = false;
+            config.bind.went_unbound(events, config.id);
+        }
         if !config.srtp_mode.uses_dtls()
             && config.client_wrap_key != [0; 32]
             && config.client_wrap_key != config.wrap_key
@@ -1429,6 +1516,10 @@ async fn request_configuration(
                             return Err(e.context("ошибка чтения ответа GETCONF"));
                         }
                     };
+                    if bound {
+                        // it opened under the bound key: made by a server that knows the password, for this handshake
+                        config.bind.confirmed(events, config.id);
+                    }
                     if is_panel_restart_notice(packet.as_slice()) {
                         events.panel_restart();
                         continue;
@@ -1506,9 +1597,12 @@ async fn request_configuration(
                         }
                     }
                 }
-                Err(_) if attempt + 1 < CONFIG_RESPONSE_TIMEOUT_MS.len() => continue 'attempts,
+                Err(_) if attempt + 1 < schedule.len() => continue 'attempts,
                 Err(_) => {
-                    bail!(configuration_timeout_message())
+                    if bound {
+                        config.bind.refused(events, config.id);
+                    }
+                    bail!(configuration_timeout_message(schedule.len()))
                 }
             }
         }
@@ -1774,7 +1868,7 @@ mod tests {
             turn_port: None,
             turn_transport: TurnTransportMode::TcpTls,
             dpi_split: crate::dpi_split::DpiSplit::OFF,
-            srtp_mode: SrtpMode::Auto,
+            srtp_mode: SrtpMode::Dtls,
             local_port: Arc::from("9000"),
             password: Arc::from("pass1234"),
             device_id: None,
@@ -1784,6 +1878,7 @@ mod tests {
             mode: ObfsMode::Audio,
             wrap_key: [0; 32],
             client_wrap_key: [0; 32],
+            bind: Default::default(),
             get_config: false,
             server_stream_repair: Arc::new(AtomicBool::new(false)),
             repair: RepairState::new(18),
@@ -1804,7 +1899,7 @@ mod tests {
             turn_port: None,
             turn_transport: TurnTransportMode::Udp,
             dpi_split: crate::dpi_split::DpiSplit::OFF,
-            srtp_mode: SrtpMode::Auto,
+            srtp_mode: SrtpMode::Dtls,
             local_port: Arc::from("9000"),
             password: Arc::from("pass1234"),
             device_id: None,
@@ -1814,6 +1909,7 @@ mod tests {
             mode: ObfsMode::Audio,
             wrap_key: [0; 32],
             client_wrap_key: [0; 32],
+            bind: Default::default(),
             get_config: true,
             server_stream_repair: Arc::new(AtomicBool::new(false)),
             repair: RepairState::new(9),
@@ -2429,7 +2525,7 @@ mod tests {
 
     #[test]
     fn configuration_timeout_is_recoverable() {
-        let message = configuration_timeout_message();
+        let message = configuration_timeout_message(CONFIG_RESPONSE_TIMEOUT_MS.len());
         assert!(message.contains("GETCONF"));
         assert!(message.contains("timeout"));
         assert!(!message.contains("FATAL_"));

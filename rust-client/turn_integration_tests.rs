@@ -1274,6 +1274,71 @@ async fn relay_bound_turn_channel_to_peer_with_fault(
     }
 }
 
+/// D2 (card p3-dtls-password-binding): a man-in-the-middle on the TURN path. It runs its own DTLS handshake with the
+/// client (as a server) and another with the server (as a client) — what VK, or a box rewriting ChannelData, could do,
+/// as neither end checks the other's certificate — and tries to open every SRTP packet of the client with the keys of
+/// its handshake with the client. What it opens goes into [read]; the packets go on to the server as they are.
+async fn relay_turn_channel_through_a_dtls_man_in_the_middle(
+    relay: Arc<UdpSocket>,
+    peer: SocketAddr,
+    stop: CancellationToken,
+    read: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+) {
+    let relay_address = SocketAddr::from(([127, 0, 0, 1], relay.local_addr().unwrap().port()));
+    let client = receive_challenged_allocate(&relay, relay_address).await;
+    receive_create_permission(&relay, client, peer).await;
+    let (channel_wire, channel_client) = recv_datagram(&relay).await;
+    assert_eq!(channel_client, client);
+    let channel_request = assert_authenticated_request(&channel_wire, CHANNEL_BIND_REQUEST);
+    let channel = channel_number(&channel_request);
+    relay
+        .send_to(
+            &empty_authenticated_success(CHANNEL_BIND_SUCCESS, channel_request.transaction()),
+            client,
+        )
+        .await
+        .unwrap();
+
+    let mut with_client = crate::dtls::DtlsServerHandshake::new().unwrap();
+    let mut with_server = crate::dtls::DtlsClientHandshake::new().unwrap();
+    relay.send_to(&with_server.start().unwrap(), peer).await.unwrap();
+    let pool = PacketPool::new(16);
+    let mut buffer = [0u8; 65_535];
+    loop {
+        tokio::select! {
+            _ = stop.cancelled() => return,
+            received = relay.recv_from(&mut buffer) => {
+                let (length, source) = received.unwrap();
+                let wire = &buffer[..length];
+                if source == client {
+                    let Some(payload) = parse_channel_payload(wire, channel) else {
+                        continue; // the client's own TURN upkeep: nothing this case reaches in its seconds
+                    };
+                    if crate::dtls::is_dtls_packet(payload) {
+                        if let Ok(Some(reply)) = with_client.handle_datagram(payload) {
+                            relay.send_to(&channel_data(channel, &reply), client).await.unwrap();
+                        }
+                        continue;
+                    }
+                    if let Some(keys) = with_client.srtp_keys().copied() {
+                        let mut packet = pool.acquire();
+                        packet.read_area()[..payload.len()].copy_from_slice(payload);
+                        packet.set_read_len(payload.len()).unwrap();
+                        if crate::obfs::ObfsCipher::new(keys.client_cipher_key).unwrap().unwrap(&mut packet, ObfsMode::Audio).is_ok() {
+                            read.lock().unwrap().push(packet.as_slice().to_vec());
+                        }
+                    }
+                    relay.send_to(payload, peer).await.unwrap();
+                } else if source == peer && crate::dtls::is_dtls_packet(wire) {
+                    if let Ok(Some(reply)) = with_server.handle_datagram(wire) {
+                        relay.send_to(&reply, peer).await.unwrap();
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 struct LimitedRelayMeter {
     upstream_bytes: AtomicU64,
@@ -1777,7 +1842,7 @@ async fn windows_client_reaches_wsl_server_through_a_real_turn_channel_and_dispa
             turn_port: None,
             turn_transport: TurnTransportMode::Udp,
             dpi_split: crate::dpi_split::DpiSplit::OFF,
-            srtp_mode: SrtpMode::Auto,
+            srtp_mode: SrtpMode::Dtls,
             local_port: Arc::from(local_port),
             password: password.clone(),
             device_id: None,
@@ -1787,6 +1852,7 @@ async fn windows_client_reaches_wsl_server_through_a_real_turn_channel_and_dispa
             mode: ObfsMode::Audio,
             wrap_key: derive_wrap_key(&password).unwrap(),
             client_wrap_key: derive_wrap_key(&password).unwrap(),
+            bind: Default::default(),
             get_config: true,
             server_stream_repair: Arc::new(AtomicBool::new(false)),
             repair: RepairState::new(9),
@@ -1964,6 +2030,7 @@ async fn windows_client_reaches_wsl_server_over_dtls_srtp() {
             mode: ObfsMode::Audio,
             wrap_key: derive_wrap_key(&password).unwrap(),
             client_wrap_key: derive_wrap_key(&password).unwrap(),
+            bind: Default::default(),
             get_config: true,
             server_stream_repair: Arc::new(AtomicBool::new(false)),
             repair: RepairState::new(9),
@@ -2087,6 +2154,189 @@ async fn windows_client_reaches_wsl_server_over_dtls_srtp() {
         .expect("the local TURN relay panicked");
 }
 
+/// D2: one DTLS session of this client to the server at [peer] through a TURN relay on [relay] (served by the caller's
+/// task), with the run's binding record [bind]. Its result, the events the app would get, and the configuration if one
+/// came within [wait].
+async fn bind_e2e_session(
+    peer: SocketAddr,
+    relay: &UdpSocket,
+    bind: Arc<crate::session::ServerBinding>,
+    generation: u64,
+    wait: Duration,
+) -> (Result<bool>, Vec<(String, String)>, Option<String>) {
+    let endpoint = format!("turn:127.0.0.1:{}?transport=udp", relay.local_addr().unwrap().port());
+    let cancel = CancellationToken::new();
+    let pool = PacketPool::new(96);
+    let stats = Arc::new(Stats::default());
+    let password: Arc<str> = Arc::from("e2e-local-password-20260830");
+    let wrap_key = derive_wrap_key(&password).unwrap();
+    let (dispatcher, local_port) =
+        Dispatcher::start("127.0.0.1:0", None, pool.clone(), stats.clone(), wrap_key, ObfsMode::Audio, cancel.clone())
+            .await
+            .unwrap();
+    let (config_tx, mut config_rx) = tokio::sync::mpsc::channel(1);
+    let events = Events::new(true);
+    let session = tokio::spawn(run_session(
+        SessionConfig {
+            id: 1,
+            peer,
+            turn_host: None,
+            turn_port: None,
+            turn_transport: TurnTransportMode::Udp,
+            dpi_split: crate::dpi_split::DpiSplit::OFF,
+            srtp_mode: SrtpMode::Dtls,
+            local_port: Arc::from(local_port),
+            password: password.clone(),
+            device_id: None,
+            generation,
+            turn_endpoint_cursor: 0,
+            salt: Arc::from(format!("e2e-bind-{generation}").as_str()),
+            mode: ObfsMode::Audio,
+            wrap_key,
+            client_wrap_key: wrap_key,
+            bind,
+            get_config: true,
+            server_stream_repair: Arc::new(AtomicBool::new(false)),
+            repair: RepairState::new(9),
+            configured_workers: 1,
+        },
+        TurnCredentials {
+            username: Arc::from(USERNAME),
+            password: Arc::from(PASSWORD),
+            server_addresses: vec![Arc::from(endpoint.as_str())].into(),
+        },
+        SessionRuntime {
+            dispatcher: dispatcher.clone(),
+            pool,
+            stats,
+            events: events.clone(),
+            config_tx,
+            config_delivery: None,
+            cancel: cancel.clone(),
+            shutdown: Arc::new(ShutdownCoordinator::new()),
+            ready_tx: None,
+            allocation_started: None,
+            allocation_ready: None,
+            scale_notify: None,
+            target_workers: None,
+            configured_workers: 0,
+        },
+    ));
+    let configuration = tokio::time::timeout(wait, config_rx.recv()).await.ok().flatten();
+    if configuration.is_some() {
+        cancel.cancel();
+    }
+    let result = tokio::time::timeout(Duration::from_secs(20), session)
+        .await
+        .expect("the client session did not end")
+        .expect("the client session panicked");
+    cancel.cancel();
+    dispatcher.shutdown().await;
+    (result, events.captured(), configuration)
+}
+
+fn bind_states(events: &[(String, String)]) -> Vec<String> {
+    events
+        .iter()
+        .filter(|(kind, _)| kind == "BIND")
+        .map(|(_, json)| serde_json::from_str::<serde_json::Value>(json).unwrap()["state"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn e2e_peer(variable: &str) -> Option<SocketAddr> {
+    std::env::var(variable).ok().map(|value| value.parse().expect("an IP:port socket address"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a separately started CSQTT WSL server and CSQTT_E2E_PEER"]
+async fn a_dtls_session_binds_its_keys_to_the_password() {
+    let peer = e2e_peer("CSQTT_E2E_PEER").expect("CSQTT_E2E_PEER is required");
+    let relay = Arc::new(UdpSocket::bind("0.0.0.0:0").await.unwrap());
+    let stop = CancellationToken::new();
+    let relay_task = tokio::spawn(relay_bound_turn_channel_to_peer(relay.clone(), peer, stop.clone()));
+    let bind = Arc::new(crate::session::ServerBinding::default());
+    let (result, events, configuration) = bind_e2e_session(peer, &relay, bind, 20_261_205, Duration::from_secs(15)).await;
+    stop.cancel();
+    let _ = relay_task.await;
+    assert!(configuration.as_deref().is_some_and(|c| c.starts_with("TUNCONF:")), "no TUNCONF: {result:?}");
+    // a new server answers the bound GETCONF at once: the run is told, the app keeps it for this server and password
+    assert_eq!(bind_states(&events), ["bound"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a separately started CSQTT WSL server and CSQTT_E2E_PEER"]
+async fn a_dtls_man_in_the_middle_reads_nothing_from_a_client_that_knows_its_server_binds() {
+    let peer = e2e_peer("CSQTT_E2E_PEER").expect("CSQTT_E2E_PEER is required");
+    let relay = Arc::new(UdpSocket::bind("0.0.0.0:0").await.unwrap());
+    let stop = CancellationToken::new();
+    let read = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let relay_task = tokio::spawn(relay_turn_channel_through_a_dtls_man_in_the_middle(
+        relay.clone(),
+        peer,
+        stop.clone(),
+        read.clone(),
+    ));
+    // the app's memory: this server and password answered bound before (-require-bind)
+    let bind = Arc::new(crate::session::ServerBinding::new(true));
+    let (result, events, configuration) = bind_e2e_session(peer, &relay, bind, 20_261_206, Duration::from_secs(12)).await;
+    stop.cancel();
+    let _ = relay_task.await;
+    assert!(configuration.is_none(), "a session through the relay: {configuration:?}");
+    assert!(result.is_err(), "the session must fail: {result:?}");
+    assert!(read.lock().unwrap().is_empty(), "the relay opened a packet: {:?}", read.lock().unwrap());
+    assert_eq!(bind_states(&events), ["refused"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a separately started CSQTT WSL server and CSQTT_E2E_PEER"]
+async fn a_dtls_man_in_the_middle_reads_a_client_that_never_saw_its_server_bind() {
+    // the trade-off the operator took on 2026-12-05 («remember per profile»): a client that never had a bound answer
+    // from this server cannot tell an old server from this relay, and after its two bound tries sends unbound
+    let peer = e2e_peer("CSQTT_E2E_PEER").expect("CSQTT_E2E_PEER is required");
+    let relay = Arc::new(UdpSocket::bind("0.0.0.0:0").await.unwrap());
+    let stop = CancellationToken::new();
+    let read = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let relay_task = tokio::spawn(relay_turn_channel_through_a_dtls_man_in_the_middle(
+        relay.clone(),
+        peer,
+        stop.clone(),
+        read.clone(),
+    ));
+    let bind = Arc::new(crate::session::ServerBinding::default());
+    let started = std::time::Instant::now();
+    let (result, events, configuration) = bind_e2e_session(peer, &relay, bind, 20_261_207, Duration::from_secs(12)).await;
+    stop.cancel();
+    let _ = relay_task.await;
+    assert!(configuration.is_none() && result.is_err(), "{configuration:?} {result:?}");
+    let read = read.lock().unwrap();
+    assert!(
+        read.iter().any(|plain| plain.windows(27).any(|w| w == b"e2e-local-password-20260830")),
+        "the relay read no GETCONF: {read:?}"
+    );
+    assert_eq!(bind_states(&events), ["unbound"]);
+    assert!(started.elapsed() >= Duration::from_millis(1200), "the unbound GETCONF went before the two bound tries");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires ci/e2e-server.sh started with the shipped 2.5.3 server and CSQTT_E2E_OLD_PEER"]
+async fn a_new_client_takes_a_server_that_does_not_bind_for_an_old_one() {
+    let Some(peer) = e2e_peer("CSQTT_E2E_OLD_PEER") else {
+        eprintln!("skipped: CSQTT_E2E_OLD_PEER (a 2.5.3 server) is not set");
+        return;
+    };
+    let relay = Arc::new(UdpSocket::bind("0.0.0.0:0").await.unwrap());
+    let stop = CancellationToken::new();
+    let relay_task = tokio::spawn(relay_bound_turn_channel_to_peer(relay.clone(), peer, stop.clone()));
+    let bind = Arc::new(crate::session::ServerBinding::default());
+    let started = std::time::Instant::now();
+    let (result, events, configuration) = bind_e2e_session(peer, &relay, bind, 20_261_208, Duration::from_secs(15)).await;
+    stop.cancel();
+    let _ = relay_task.await;
+    assert!(configuration.as_deref().is_some_and(|c| c.starts_with("TUNCONF:")), "no TUNCONF: {result:?}");
+    assert!(started.elapsed() >= Duration::from_millis(1200));
+    assert_eq!(bind_states(&events), ["unbound"]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a separately started CSQTT WSL server and CSQTT_E2E_PEER"]
 async fn getconf_timeout_recovers_without_terminating_the_tunnel() {
@@ -2145,6 +2395,7 @@ async fn getconf_timeout_recovers_without_terminating_the_tunnel() {
             mode: ObfsMode::Audio,
             wrap_key,
             client_wrap_key: wrap_key,
+            bind: Default::default(),
             get_config: true,
             server_stream_repair: Arc::new(AtomicBool::new(false)),
             repair: RepairState::new(1),
@@ -2211,7 +2462,7 @@ async fn getconf_timeout_recovers_without_terminating_the_tunnel() {
             turn_port: None,
             turn_transport: TurnTransportMode::Udp,
             dpi_split: crate::dpi_split::DpiSplit::OFF,
-            srtp_mode: SrtpMode::Auto,
+            srtp_mode: SrtpMode::Dtls,
             local_port: Arc::from(local_port),
             password: password.clone(),
             device_id: None,
@@ -2221,6 +2472,7 @@ async fn getconf_timeout_recovers_without_terminating_the_tunnel() {
             mode: ObfsMode::Audio,
             wrap_key,
             client_wrap_key: wrap_key,
+            bind: Default::default(),
             get_config: true,
             server_stream_repair: Arc::new(AtomicBool::new(false)),
             repair: RepairState::new(1),
@@ -2327,7 +2579,7 @@ async fn running_client_receives_hot_dns_configuration_without_reconnect() {
             turn_port: None,
             turn_transport: TurnTransportMode::Udp,
             dpi_split: crate::dpi_split::DpiSplit::OFF,
-            srtp_mode: SrtpMode::Auto,
+            srtp_mode: SrtpMode::Dtls,
             local_port: Arc::from(local_port),
             password: password.clone(),
             device_id: None,
@@ -2337,6 +2589,7 @@ async fn running_client_receives_hot_dns_configuration_without_reconnect() {
             mode: ObfsMode::Audio,
             wrap_key: derive_wrap_key(&password).unwrap(),
             client_wrap_key: derive_wrap_key(&password).unwrap(),
+            bind: Default::default(),
             get_config: true,
             server_stream_repair: Arc::new(AtomicBool::new(false)),
             repair: RepairState::new(1),
@@ -2519,7 +2772,7 @@ async fn owner_hashes_arrive_after_tunconf() {
             turn_port: None,
             turn_transport: TurnTransportMode::Udp,
             dpi_split: crate::dpi_split::DpiSplit::OFF,
-            srtp_mode: SrtpMode::Auto,
+            srtp_mode: SrtpMode::Dtls,
             local_port: Arc::from(local_port),
             password: password.clone(),
             device_id: None,
@@ -2529,6 +2782,7 @@ async fn owner_hashes_arrive_after_tunconf() {
             mode: ObfsMode::Audio,
             wrap_key: derive_wrap_key(&password).unwrap(),
             client_wrap_key: derive_wrap_key(&password).unwrap(),
+            bind: Default::default(),
             get_config: true,
             server_stream_repair: Arc::new(AtomicBool::new(false)),
             repair: RepairState::new(1),
@@ -2672,7 +2926,7 @@ async fn nine_windows_workers_register_with_a_wsl_server_without_missing_or_dupl
                 turn_port: None,
                 turn_transport: TurnTransportMode::Udp,
                 dpi_split: crate::dpi_split::DpiSplit::OFF,
-                srtp_mode: SrtpMode::Auto,
+                srtp_mode: SrtpMode::Dtls,
                 local_port: Arc::from(local_port.clone()),
                 password: password.clone(),
                 device_id: None,
@@ -2682,6 +2936,7 @@ async fn nine_windows_workers_register_with_a_wsl_server_without_missing_or_dupl
                 mode: ObfsMode::Audio,
                 wrap_key,
                 client_wrap_key: wrap_key,
+                bind: Default::default(),
                 get_config,
                 server_stream_repair: server_stream_repair.clone(),
                 repair: repair.clone(),
@@ -3131,7 +3386,7 @@ async fn linux_workers_hold_per_stream_rate_through_server_dataplane() {
                 turn_port: None,
                 turn_transport: TurnTransportMode::Udp,
                 dpi_split: crate::dpi_split::DpiSplit::OFF,
-                srtp_mode: SrtpMode::Auto,
+                srtp_mode: SrtpMode::Dtls,
                 local_port: Arc::from("0"),
                 password: password.clone(),
                 device_id: None,
@@ -3141,6 +3396,7 @@ async fn linux_workers_hold_per_stream_rate_through_server_dataplane() {
                 mode: obfs_mode,
                 wrap_key,
                 client_wrap_key: wrap_key,
+                bind: Default::default(),
                 get_config,
                 server_stream_repair: server_stream_repair.clone(),
                 repair: repair.clone(),
@@ -3387,7 +3643,7 @@ async fn assert_fatal_auth_case(wrap_pwd: &str, session_pwd: &str, expected_need
             turn_port: None,
             turn_transport: TurnTransportMode::Udp,
             dpi_split: crate::dpi_split::DpiSplit::OFF,
-            srtp_mode: SrtpMode::Auto,
+            srtp_mode: SrtpMode::Dtls,
             local_port: Arc::from(local_port),
             password: Arc::from(session_pwd),
             device_id: None,
@@ -3397,6 +3653,7 @@ async fn assert_fatal_auth_case(wrap_pwd: &str, session_pwd: &str, expected_need
             mode: ObfsMode::Audio,
             wrap_key,
             client_wrap_key: wrap_key,
+            bind: Default::default(),
             get_config: true,
             server_stream_repair: Arc::new(AtomicBool::new(false)),
             repair: RepairState::new(1),
@@ -3544,7 +3801,7 @@ async fn streams_partial_death_keeps_tunnel_and_dataplane_alive() {
                 turn_port: None,
                 turn_transport: TurnTransportMode::Udp,
                 dpi_split: crate::dpi_split::DpiSplit::OFF,
-                srtp_mode: SrtpMode::Auto,
+                srtp_mode: SrtpMode::Dtls,
                 local_port: Arc::from(local_port.clone()),
                 password: password.clone(),
                 device_id: None,
@@ -3554,6 +3811,7 @@ async fn streams_partial_death_keeps_tunnel_and_dataplane_alive() {
                 mode: ObfsMode::Audio,
                 wrap_key,
                 client_wrap_key: wrap_key,
+                bind: Default::default(),
                 get_config,
                 server_stream_repair: server_stream_repair.clone(),
                 repair: repair.clone(),
@@ -4522,7 +4780,7 @@ async fn repair_round_under_load_restores_missing_workers() {
                 turn_port: None,
                 turn_transport: TurnTransportMode::Udp,
                 dpi_split: crate::dpi_split::DpiSplit::OFF,
-                srtp_mode: SrtpMode::Auto,
+                srtp_mode: SrtpMode::Dtls,
                 local_port: Arc::from("0"),
                 password: password.clone(),
                 device_id: None,
@@ -4532,6 +4790,7 @@ async fn repair_round_under_load_restores_missing_workers() {
                 mode: ObfsMode::Unified,
                 wrap_key,
                 client_wrap_key: wrap_key,
+                bind: Default::default(),
                 get_config,
                 server_stream_repair: server_stream_repair.clone(),
                 repair: repair.clone(),
@@ -4790,7 +5049,7 @@ impl E2eDevice {
                 turn_port: None,
                 turn_transport: TurnTransportMode::Udp,
                 dpi_split: crate::dpi_split::DpiSplit::OFF,
-                srtp_mode: SrtpMode::Auto,
+                srtp_mode: SrtpMode::Dtls,
                 local_port: Arc::from(local_port),
                 password: Arc::from(password),
                 device_id: device_id.map(Arc::from),
@@ -4800,6 +5059,7 @@ impl E2eDevice {
                 mode: ObfsMode::Audio,
                 wrap_key,
                 client_wrap_key: wrap_key,
+                bind: Default::default(),
                 get_config: true,
                 server_stream_repair: Arc::new(AtomicBool::new(false)),
                 repair: RepairState::new(1),

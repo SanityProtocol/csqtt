@@ -158,6 +158,12 @@ impl Events {
         );
     }
 
+    /// D2: what the run found of its server's binding, once each (`session::ServerBinding`): `bound` (the app keeps it
+    /// for this server and password), `unbound` (an old server), `refused` (a server that bound before did not answer).
+    pub fn bind(&self, state: &str) {
+        self.emit("BIND", || serde_json::json!({"state": state}));
+    }
+
     pub fn panel_restart(&self) {
         if !self.panel_restart_emitted.swap(true, Ordering::AcqRel) {
             self.emit("SERVER_RESTART", || serde_json::json!({"source": "panel"}));
