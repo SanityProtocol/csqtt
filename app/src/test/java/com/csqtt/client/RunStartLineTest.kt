@@ -43,13 +43,13 @@ class RunStartLineTest {
 
     @Test
     fun `a UDP connection says its transport, streams, SRTP and way to VK`() {
-        assertEquals("[ЗАПУСК] UDP · потоки: 20 · SRTP: авто · звонки VK: по хешам", runStartLine(params(), 20))
+        assertEquals("[ЗАПУСК] UDP · потоки: 20 · SRTP: DTLS-SRTP · звонки VK: по хешам", runStartLine(params(), 20))
     }
 
     @Test
     fun `a TCP connection says its DPI level too, whichever it is`() {
         assertEquals(
-            "[ЗАПУСК] TCP · обход DPI: средняя · потоки: 40 · SRTP: авто · звонки VK: по хешам",
+            "[ЗАПУСК] TCP · обход DPI: средняя · потоки: 40 · SRTP: DTLS-SRTP · звонки VK: по хешам",
             runStartLine(params(transport = tcp, dpi = DpiSplitMode.MEDIUM), 40),
         )
         assertTrue(runStartLine(params(transport = tcp), 20).contains("обход DPI: выкл"))

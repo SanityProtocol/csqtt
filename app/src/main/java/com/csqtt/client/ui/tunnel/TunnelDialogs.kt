@@ -7,6 +7,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import com.csqtt.client.CsqttConstants
 import com.csqtt.client.R
 import com.csqtt.client.StreamZone
 import com.csqtt.client.StreamsPlan
@@ -27,6 +28,12 @@ import kotlinx.coroutines.launch
  */
 internal object RiskKind {
     const val STREAMS = "streams"
+
+    /**
+     * «Режим SRTP» set to WRAP-SRTP (card p3-dtls-password-binding; the operator, 2026-12-05, on variants/dtls-binding/
+     * out/warn.png: «3. Both» — this question, and the orange line under the row while it is chosen).
+     */
+    const val SRTP_WRAP = "srtp-wrap"
 }
 
 /** The explainers the «?» of a setting opens. */
@@ -46,7 +53,7 @@ internal object InfoTopic {
 
 /**
  * The question before a count of streams of «Свой звонок» above the recommended one is taken (the canvas,
- * F-RiskStreams): what is risked, a real «Отмена», and no timer. It is a route of the shell, with the count it was
+ * F-RiskStreams), and before WRAP-SRTP is (RiskKind.SRTP_WRAP): what is risked, a real «Отмена», and no timer. It is a route of the shell, with the count it was
  * asked for in its argument, so the question and the count are still there after the screen was made again (U4). The
  * count is stored only on «Понятно», and asked about every time it goes up into a zone. (The question before the
  * first VK sign-in is the sign-in's own, VkSheets' AfterRiskQuestion, card p3-vk-account-entry.)
@@ -60,7 +67,8 @@ internal fun RiskDialog(arg: String, close: () -> Unit) {
     // the count of streams on the account's one call, which says the zone it is in
     val streams = value.toIntOrNull()?.takeIf { kind == RiskKind.STREAMS }
     val streamsZone = streams?.let { StreamsPlan.zone(it) }
-    val known = streamsZone == StreamZone.Orange || streamsZone == StreamZone.Red
+    val wrap = kind == RiskKind.SRTP_WRAP && value == CsqttConstants.SrtpMode.WRAP
+    val known = streamsZone == StreamZone.Orange || streamsZone == StreamZone.Red || wrap
     if (profile == null || !known || value.isEmpty()) {
         LaunchedEffect(Unit) { close() }
         return
@@ -76,7 +84,9 @@ internal fun RiskDialog(arg: String, close: () -> Unit) {
                 stringResource(R.string.action_understood),
                 {
                     // on the app's scope: the choice is stored even as the dialog goes
-                    TunnelManager.scope.launch { store.saveWorkersPerHash(streams) }
+                    TunnelManager.scope.launch {
+                        if (wrap) store.saveSrtpMode(CsqttConstants.SrtpMode.WRAP) else store.saveWorkersPerHash(streams ?: return@launch)
+                    }
                     close()
                 },
                 // the danger zone's «Понятно» is drawn as what it is
@@ -86,8 +96,9 @@ internal fun RiskDialog(arg: String, close: () -> Unit) {
     ) {
         Text(
             when {
-                danger -> stringResource(R.string.risk_streams_danger_plain, streams, StreamsPlan.ORANGE_PER_HASH)
-                else -> stringResource(R.string.risk_streams_over_plain, streams, StreamsPlan.RECOMMENDED_PER_HASH)
+                wrap -> stringResource(R.string.risk_srtp_wrap)
+                danger -> stringResource(R.string.risk_streams_danger_plain, streams ?: 0, StreamsPlan.ORANGE_PER_HASH)
+                else -> stringResource(R.string.risk_streams_over_plain, streams ?: 0, StreamsPlan.RECOMMENDED_PER_HASH)
             },
             style = Type.fact, color = Csq.colors.text,
         )

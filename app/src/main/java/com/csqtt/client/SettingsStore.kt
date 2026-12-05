@@ -28,6 +28,7 @@ import com.csqtt.client.ProfileKeyGroup.CONNECTION
 import com.csqtt.client.ProfileKeyGroup.VPS
 import com.csqtt.client.ui.legacy.utils.isValidTunnelPassword
 import com.csqtt.client.ui.legacy.utils.parseCsqttLink
+import com.csqtt.client.ui.legacy.utils.peerAddress
 
 private fun <T> Flow<T>.onIo(): Flow<T> = flowOn(Dispatchers.IO)
 
@@ -461,6 +462,9 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         // the server and its password (ServerLoginsCache) — never a profile's index, which a deleted profile leaves to the
         // next; temporary relay credentials of the server's own account, never in a backup
         private val SERVER_LOGINS = stringPreferencesKey("server_logins_v1")
+        // D2 (card p3-dtls-password-binding): the servers and passwords a session had keys bound to the password from
+        // (BoundServers) — this phone's own reading of its servers, never in a backup
+        private val BOUND_SERVERS = stringPreferencesKey("bound_servers_v1")
         // «Аккаунт VK сервера» (card p3-vk-server-calls, Q26): the VK user id each own server's panel last said its account
         // is, by profile — what the phone's sign-in and paste are checked against (OneAccountOnePlace); this phone's reading
         private val SERVER_VK_IDS = stringPreferencesKey("server_vk_ids_v1")
@@ -1153,7 +1157,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 UPDATE_DIALOG_LAST_ACTION_VERSION, UPDATE_DIALOG_LAST_ACTION, UPDATE_DIALOG_LAST_ACTION_AT,
                 CLIENT_ID_CHECK_RESULTS, CONNECTION_GENERATION, TUNNEL_LAST_DIAGNOSTIC, TUNNEL_LAST_DIAGNOSTIC_AT,
                 TUNNEL_WAS_RUNNING, TUNNEL_WAS_RUNNING_BOOT, TUNNEL_WAS_RUNNING_UPDATE, PROFILE_EPOCH, VK_ACCOUNTS,
-                VK_ACCOUNT_SELECTED, VK_ACCOUNT_REFUSED, SERVER_LOGINS, SERVER_VK_IDS,
+                VK_ACCOUNT_SELECTED, VK_ACCOUNT_REFUSED, SERVER_LOGINS, SERVER_VK_IDS, BOUND_SERVERS,
                 UI_OWNER_MODE, LAST_STOP_CAUSE, RUN_PROFILE, DEVICE_KEY,
                 // B5f2 (F7): the Wi-Fi rule and the networks' names stay on this phone; a choice to carry them is P3's
                 WIFI_RULE, WIFI_CHECKED, WIFI_SAVED, WIFI_DISMISSED,
@@ -1907,6 +1911,11 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             if (made) writeWayKeys(prefs, profile, VkAccess.ofCalls(parseCsqttLink(link)?.calls))
             prefs.remove(getProfileKey(LINK_HASHES_REMOVED, profile))
             dropReceivedHashes(prefs, profile)   // a new link brings its own set
+            // D2: a link imported by hand asks its server for bound keys afresh — the way back after the server was
+            // taken back to 2.5 (the operator, 2026-12-05)
+            parseCsqttLink(link)?.let { parsed ->
+                prefs[BOUND_SERVERS]?.let { prefs[BOUND_SERVERS] = BoundServers.without(it, parsed.peerAddress(), parsed.password) }
+            }
             listOf(SUBSCRIPTION_URL, SUBSCRIPTION_TITLE, SUBSCRIPTION_UUID, SUBSCRIPTION_NODE).forEach {
                 prefs.remove(getProfileKey(it, profile))
             }
@@ -3942,6 +3951,16 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 prefs[SERVER_LOGINS], peer, password, json, secureStore::encrypt, System.currentTimeMillis() / 1000,
             )
         }
+    }
+
+    /** D2: whether a session with [peer]'s server on [password] had keys bound to the password (BoundServers). */
+    internal suspend fun serverBinds(peer: String, password: String): Boolean = withContext(Dispatchers.IO) {
+        BoundServers.has(dataStore.data.first()[BOUND_SERVERS], peer, password)
+    }
+
+    /** D2: [peer]'s server answered [password]'s session with keys bound to it: no run sends that password unbound again. */
+    internal suspend fun saveServerBinds(peer: String, password: String) {
+        dataStore.edit { prefs -> prefs[BOUND_SERVERS] = BoundServers.with(prefs[BOUND_SERVERS], peer, password) }
     }
 
     /** The last token the phone holds of the account [key]: minted or pasted; "" when it is not there or cannot be read. */

@@ -151,6 +151,7 @@ internal fun coreBaseCommand(
     addAll(params.dpiSplit.arguments(params.turnTransport))
     add("-srtp-mode")
     add(params.srtpMode)
+    if (params.serverBinds) add("-require-bind")
     if (params.customTurnIps.isNotBlank()) {
         add("-custom-turn-ips")
         add(params.customTurnIps)
@@ -1003,6 +1004,32 @@ object TunnelManager {
                             updateProcessLog(identity, "vpn_config_err", "Получен неизвестный формат конфига", 99, true)
                         }
                     }
+                }
+            }
+            is TunnelEventParser.Event.Bind -> {
+                val params = currentParams
+                when (event.state) {
+                    BindState.BOUND -> {
+                        // kept for this server and password, and for the run's own restarts (a network swap, a crash)
+                        if (params != null && !params.serverBinds) {
+                            currentParams = params.copy(serverBinds = true)
+                            activeContext()?.let { ctx ->
+                                activeScope.launch {
+                                    runCatching { SettingsStore(ctx).saveServerBinds(params.peer, params.connectionPassword) }
+                                }
+                            }
+                        }
+                        updateProcessLog(identity, "bind", "[DTLS] Ключи привязаны к паролю подключения ✓", 30, false, LogLevel.OK)
+                    }
+                    BindState.UNBOUND -> updateProcessLog(
+                        identity, "bind", "[DTLS] Старый сервер: ключи не привязаны к паролю подключения", 30, false, LogLevel.NET,
+                    )
+                    else -> updateProcessLog(
+                        identity, "bind",
+                        "[DTLS] Сервер не подтвердил пароль подключения, хотя раньше подтверждал: возможен перехват. " +
+                            "Если сервер вернули на старую версию — импортируйте ссылку заново.",
+                        30, true, LogLevel.ERR,
+                    )
                 }
             }
             is TunnelEventParser.Event.ServerLogins -> {
@@ -3109,4 +3136,7 @@ data class TunnelParams(
     // D6: this run is «Свой звонок» on the phone's account because «С сервера» got no logins (the server unreachable from
     // this network, or it answered without them); the stored way stays «С сервера»
     val serverFallback: Boolean = false,
+    // D2 (card p3-dtls-password-binding): this server and password had a session with keys bound to the password before
+    // (BoundServers): the core never sends the password under a handshake's own keys (`-require-bind`)
+    val serverBinds: Boolean = false,
 )

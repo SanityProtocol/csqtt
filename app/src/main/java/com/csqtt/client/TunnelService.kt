@@ -310,6 +310,9 @@ class TunnelService : Service() {
                             } else {
                                 ""
                             },
+                            serverBinds = store.serverBinds(
+                                intent.getStringExtra("peer") ?: "", intent.getStringExtra("connection_password") ?: "",
+                            ),
                             domainRoutingEnabled = routing.hasDomainRules,
                             domainIsWhitelist = routing.domainIsWhitelist,
                             excludeRuZones = routing.useRuZones,
@@ -560,6 +563,7 @@ class TunnelService : Service() {
                     vkAccount = restored?.key.orEmpty(),
                     streamsPerHash = settings.streamsPerHash,
                     serverLogins = if (access == VkAccess.Server) store.serverLogins(source.peer, source.password) else "",
+                    serverBinds = store.serverBinds(source.peer, source.password),
                     domainRoutingEnabled = routing.hasDomainRules,
                     domainIsWhitelist = routing.domainIsWhitelist,
                     excludeRuZones = routing.useRuZones,
@@ -1471,8 +1475,7 @@ class TunnelService : Service() {
     private fun sanitizeSrtpMode(mode: String?): String {
         return when (mode?.lowercase()) {
             CsqttConstants.SrtpMode.WRAP -> CsqttConstants.SrtpMode.WRAP
-            CsqttConstants.SrtpMode.DTLS -> CsqttConstants.SrtpMode.DTLS
-            else -> CsqttConstants.SrtpMode.AUTO
+            else -> CsqttConstants.SrtpMode.DTLS
         }
     }
 

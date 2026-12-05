@@ -44,6 +44,8 @@ object TunnelEventParser {
 
         data class Progress(val kind: String) : Event()
         data class Dtls(val worker: Int, val message: String = "") : Event()
+        /** D2: what the run found of its server's binding (core `ServerBinding`): [BindState]. */
+        data class Bind(val state: String) : Event()
         data class Routing(val routing: String) : Event()
         /** S8: the owner's hashes the server sent, already checked (ReceivedHashes). */
         data class Hashes(val hashes: List<String>) : Event()
@@ -84,6 +86,7 @@ object TunnelEventParser {
                 worker = payload.optInt("worker", 0).coerceIn(0, CsqttConstants.Tunnel.MAX_WORKERS),
                 message = payload.optString("message", ""),
             )
+            "BIND" -> payload.optString("state", "").takeIf { it in BindState.ALL }?.let { Event.Bind(it) }
             "ACTIVE_ZERO" -> Event.ActiveZero(payload.optString("message", ""))
             "CALL_UNAVAILABLE" -> {
                 val hash = payload.optString("hash", "").trim()
@@ -159,4 +162,16 @@ object TunnelEventParser {
         return get(key) as? String
     }
 
+}
+
+/**
+ * D2 (card p3-dtls-password-binding): the core's three words of `BIND`. [BOUND]: the server answered with keys bound to the
+ * password (kept: BoundServers); [UNBOUND]: an old server, the run's sessions go unbound; [REFUSED]: a server that bound
+ * before did not answer bound — the session fails, the password is not sent unbound.
+ */
+internal object BindState {
+    const val BOUND = "bound"
+    const val UNBOUND = "unbound"
+    const val REFUSED = "refused"
+    val ALL = setOf(BOUND, UNBOUND, REFUSED)
 }

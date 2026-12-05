@@ -149,11 +149,20 @@ private fun More(view: TunnelView) {
         Select(
             selected = srtp,
             options = SrtpChoices.map { it.mode to srtpName(it.mode) },
-            onSelect = { scope.launch { store.saveSrtpMode(it) } },
+            onSelect = { picked ->
+                // WRAP-SRTP is asked about first and stored only on «Понятно» (RiskKind.SRTP_WRAP)
+                if (picked == CsqttConstants.SrtpMode.WRAP && srtp != picked) {
+                    nav.open(Routes.risk(view.profile, RiskKind.SRTP_WRAP, picked))
+                } else {
+                    scope.launch { store.saveSrtpMode(picked) }
+                }
+            },
             description = stringResource(R.string.tunnel_srtp),
         )
     }
     view.now(RunKey.SRTP) { it.srtp }?.let { NowLine(srtpName(it), end = true) }
+    // and said for as long as it is chosen (the operator, 2026-12-05: «3. Both»)
+    if (srtp == CsqttConstants.SrtpMode.WRAP) Text(stringResource(R.string.tunnel_srtp_wrap_says), style = Type.sub, color = colors.warn)
 
     SettingRow(stringResource(R.string.tunnel_transport), onInfo = { nav.open(Routes.info(InfoTopic.TRANSPORT)) }) {
         Select(
@@ -211,22 +220,21 @@ private fun turnName(subnet: String, ipLimit: String): String {
 }
 
 /**
- * «Режим SRTP»'s choices in ONE order — the one «Авто» tries them in: DTLS first, then WRAP (the core,
- * `rust-client/session.rs`) — for the row's list and for what «?» says alike (the operator, 2026-11-29: «the items in
- * the dropdown and in the information popup … in the order they will be attempted in auto»). [name]: what the mode is
- * called in every language; null for «Авто». [info]: its paragraph under «?».
+ * «Режим SRTP»'s choices in ONE order, for the row's list and for what «?» says alike (the operator, 2026-11-29): DTLS
+ * first, the default, then WRAP. «Авто» is gone (D10, card p3-dtls-password-binding; the operator, 2026-12-05: «rename
+ * auto to dtls»): DTLS no longer falls back to WRAP, and a profile that stored «Авто» reads DTLS. [name]: what the mode
+ * is called in every language. [info]: its paragraph under «?».
  */
-internal class SrtpChoice(val mode: String, val name: String?, val info: Int)
+internal class SrtpChoice(val mode: String, val name: String, val info: Int)
 
 internal val SrtpChoices = listOf(
-    SrtpChoice(CsqttConstants.SrtpMode.AUTO, null, R.string.info_srtp_auto),
     SrtpChoice(CsqttConstants.SrtpMode.DTLS, "DTLS-SRTP", R.string.info_srtp_dtls),
     SrtpChoice(CsqttConstants.SrtpMode.WRAP, "WRAP-SRTP", R.string.info_srtp_wrap),
 )
 
-@Composable
+/** A mode as the list names it; anything but WRAP (an older run's «auto» included) is DTLS. */
 private fun srtpName(mode: String): String =
-    SrtpChoices.firstOrNull { it.mode == mode }?.name ?: stringResource(R.string.tunnel_work_auto)
+    (SrtpChoices.firstOrNull { it.mode == mode } ?: SrtpChoices.first()).name
 
 private fun DpiSplitMode.says(): Int = when (this) {
     DpiSplitMode.OFF -> R.string.tunnel_dpi_off_says

@@ -266,7 +266,7 @@ class ApplyBarTest {
                 slot.saveFormPassword("pw-other", epoch)
                 slot.saveVkHashesOnly("H".repeat(20) + "," + "N".repeat(20))
                 slot.saveCaptchaChoice(CaptchaChoice.Rjs)
-                slot.saveSrtpMode(CsqttConstants.SrtpMode.DTLS)
+                slot.saveSrtpMode(CsqttConstants.SrtpMode.WRAP)
                 slot.saveFingerprint("chrome")
                 slot.saveSelectedTurnSubnet(TurnSubnetRegistry.subnets.first().id, ipLimit = "3")
             }
@@ -275,8 +275,8 @@ class ApplyBarTest {
                 "Сейчас: Все подсети · все IP",
             )
             for (line in lines) compose.waitUntil(5_000) { shown(line) }
-            // SRTP was «Авто», and «Капча» was: a line each, under its own row
-            compose.waitUntil(5_000) { count("Сейчас: Авто") == 2 }
+            // SRTP was DTLS-SRTP, and «Капча» «Авто»: a line each, under its own row
+            compose.waitUntil(5_000) { shown("Сейчас: DTLS-SRTP") && count("Сейчас: Авто") == 1 }
             assertEquals(1, bars())
             // nothing is said of the way to VK, which was not changed; changed, it says the run's (the hashes'
             // row gives place to the account's then, so it is taken back before the rest)
@@ -295,7 +295,7 @@ class ApplyBarTest {
                 slot.saveFormPassword("pw-run", epoch)
                 slot.saveVkHashesOnly("H".repeat(20))
                 slot.saveCaptchaChoice(CaptchaChoice.Auto)
-                slot.saveSrtpMode(CsqttConstants.SrtpMode.AUTO)
+                slot.saveSrtpMode(CsqttConstants.SrtpMode.DTLS)
                 slot.saveFingerprint("firefox")
                 slot.saveSelectedTurnSubnet("", ipLimit = "")
             }

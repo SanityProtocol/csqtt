@@ -389,18 +389,18 @@ class ListNotesTest {
         assertEquals(2_000L, FreshRows.MARK_MS)
     }
 
-    @Test fun `the SRTP modes stand in the order auto tries them, in the list and under the question mark`() {
-        // the operator, 2026-11-29: «the items in the dropdown and in the information popup … in the order they will be
-        // attempted in auto». Both are drawn from this one list; the core's auto tries DTLS, then goes on with WRAP
+    @Test fun `the SRTP modes stand in one order, in the list and under the question mark`() {
+        // the operator, 2026-11-29: one order for the dropdown and the information popup, both drawn from this one list;
+        // 2026-12-05 (card p3-dtls-password-binding): «Авто» became DTLS-SRTP, first, and WRAP-SRTP after it
         assertEquals(
-            listOf(CsqttConstants.SrtpMode.AUTO, CsqttConstants.SrtpMode.DTLS, CsqttConstants.SrtpMode.WRAP),
+            listOf(CsqttConstants.SrtpMode.DTLS, CsqttConstants.SrtpMode.WRAP),
             com.csqtt.client.ui.tunnel.SrtpChoices.map { it.mode },
         )
         assertEquals(
-            listOf(R.string.info_srtp_auto, R.string.info_srtp_dtls, R.string.info_srtp_wrap),
+            listOf(R.string.info_srtp_dtls, R.string.info_srtp_wrap),
             com.csqtt.client.ui.tunnel.SrtpChoices.map { it.info },
         )
-        assertEquals(listOf(null, "DTLS-SRTP", "WRAP-SRTP"), com.csqtt.client.ui.tunnel.SrtpChoices.map { it.name })
+        assertEquals(listOf("DTLS-SRTP", "WRAP-SRTP"), com.csqtt.client.ui.tunnel.SrtpChoices.map { it.name })
     }
 
     @Test fun `the line under a participant's hashes says when the server sent them`() {

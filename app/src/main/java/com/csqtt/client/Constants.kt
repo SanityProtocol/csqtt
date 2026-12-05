@@ -78,8 +78,9 @@ object CsqttConstants {
     object SrtpMode {
         const val WRAP = "wrap-srtp"
         const val DTLS = "dtls-srtp"
+        /** «Авто», gone (D10, card p3-dtls-password-binding; the operator, 2026-12-05): a profile that stored it reads DTLS. */
         const val AUTO = "auto"
-        const val DEFAULT = AUTO
+        const val DEFAULT = DTLS
     }
 
     object Timeouts {

@@ -186,11 +186,7 @@ internal fun runStartLine(params: TunnelParams, streams: Int): String {
         }
     }
     parts += "потоки: $streams"
-    parts += "SRTP: " + when (params.srtpMode) {
-        CsqttConstants.SrtpMode.WRAP -> "WRAP-SRTP"
-        CsqttConstants.SrtpMode.DTLS -> "DTLS-SRTP"
-        else -> "авто"
-    }
+    parts += "SRTP: " + if (params.srtpMode == CsqttConstants.SrtpMode.WRAP) "WRAP-SRTP" else "DTLS-SRTP"
     parts += "звонки VK: " + accessLogName(VkAccess.of(params.vkHashMode, coreAuthMode(params)))
     return "[ЗАПУСК] " + parts.joinToString(" · ")
 }
