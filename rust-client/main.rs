@@ -320,7 +320,10 @@ async fn run(arguments: Arguments) -> Result<i32> {
                 )?,
                 profile: session_profile.clone(),
             };
-            let account = if own_identity == vk_guest::Identity::Auto {
+            // the app and the core say «first token» of the same thing: a token in the bootstrap is the account's, also
+            // under «Авто» (a restart of a run whose first token was given; the guest is still tried first), and none is
+            // asked at the switch (the review's F4)
+            let account = if deferred_first_token(own_identity, &bootstrap.token) {
                 vk_account::Account::connect_later(&bootstrap.device_id, &session_profile, Some(hook))?
             } else {
                 vk_account::Account::connect(bootstrap, &session_profile, Some(hook))?
@@ -615,9 +618,10 @@ async fn run(arguments: Arguments) -> Result<i32> {
             required_ready_bots,
             cancel.clone(),
         ))),
-        // a guest start: the account's call, if «Авто» moves to it later, leaves its creator by the same rule
+        // a guest start of «Авто»: the account's call, if the run moves to it later, leaves its creator by the same rule;
+        // «Без входа» never makes one, and nothing reads its readies (the review's N9)
         (None, Some(receiver)) => {
-            if let Some(own_call) = own_call.as_ref() {
+            if let Some(own_call) = own_call.as_ref().filter(|_| own_identity == vk_guest::Identity::Auto) {
                 own_call.arm_creator_leave(receiver, required_ready_bots, cancel.clone());
             }
             None
@@ -762,6 +766,12 @@ fn effective_dpi_split(transport: TurnTransportMode, split: DpiSplit) -> DpiSpli
     } else {
         DpiSplit::OFF
     }
+}
+
+/// «Авто»'s account takes its first token at the switch (`VK_TOKEN_NEEDED`) only when the app gave none: the app's own
+/// rule of a first answer is the same — a run whose parameters hold no token (TunnelManager.answerTokenNeeded).
+fn deferred_first_token(identity: vk_guest::Identity, token: &str) -> bool {
+    identity == vk_guest::Identity::Auto && token.trim().is_empty()
 }
 
 fn should_leave_js_creator(js_hash_mode: bool, js_auth_mode: bool) -> bool {
@@ -1391,6 +1401,16 @@ mod worker_count_tests {
         let default = Arguments::parse_from(["client"]);
         assert!(!default.require_bind);
         assert_eq!(SrtpMode::parse(&default.srtp_mode).unwrap(), SrtpMode::Dtls);
+    }
+
+    #[test]
+    fn auto_asks_its_first_token_only_when_the_app_gave_none() {
+        // the review's F4: a restart of an «Авто» run that holds a token goes on with it, as the app's answers expect
+        assert!(deferred_first_token(vk_guest::Identity::Auto, ""));
+        assert!(deferred_first_token(vk_guest::Identity::Auto, "  "));
+        assert!(!deferred_first_token(vk_guest::Identity::Auto, "vk1.a.token"));
+        assert!(!deferred_first_token(vk_guest::Identity::Account, ""));
+        assert!(!deferred_first_token(vk_guest::Identity::Guest, ""));
     }
 
     #[test]

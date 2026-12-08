@@ -43,9 +43,11 @@ const END_MARGIN_SECS: u64 = 30 * 60;
 /// A relay host stays held this long past VK's end of its login: a client's live allocations go on to VK's end, and the
 /// ones a network switch dropped hold the host for their lifetime after (M13, M18: ~600 s)
 const HOST_HOLD_AFTER_END_SECS: u64 = 600;
-/// The most streams one direct request is answered with now (two groups, ~4 logins: a few seconds of VK); the rest of a
-/// run's groups come through the tunnel at its first connect (the review's F3)
-pub const DIRECT_MAX_STREAMS: u32 = 2 * STREAMS_PER_GROUP;
+/// The most streams one direct request is answered with now: ONE group (two logins); the rest of a run's groups come through
+/// the tunnel at its first connect (the review's F3). Card p3-teams-guests: a VK Teams guest's login took ~2.5 s on
+/// alb-onyx (six requests, each its own TLS connection), so two groups — four guests — overran DIRECT_ANSWER_WITHIN on a
+/// fresh device's first ask (M-T11 (b): «busy» at 12 s); one group's two answer within it, by guests or by the account.
+pub const DIRECT_MAX_STREAMS: u32 = STREAMS_PER_GROUP;
 /// The longest the server keeps a direct request waiting before it answers «busy» — well inside the client's 20 s; the
 /// logins being made are kept for its next ask (the review's F3)
 pub const DIRECT_ANSWER_WITHIN: Duration = Duration::from_secs(12);
@@ -68,6 +70,10 @@ const SEALED_FILE: &str = "vk-account.sealed";
 const LOGINS_FILE: &str = "vk-logins.sealed";
 /// The live test's switch (card p3-teams-guests, M-T11 (c)): `off` — the server tries no guest, as if VK had closed them.
 pub const GUESTS_ENV: &str = "CSQTT_VK_GUESTS";
+/// A guest that got no answer (20 s at most, three tries a request) is not asked again for this long while the server
+/// holds an account to make its logins: every login of an issue, a direct request's among them, would otherwise wait it
+/// out (the review's F5). A refusal costs one fast request, and keeps its rule of a guest every login.
+const GUEST_RETRY_AFTER_NO_ANSWER_SECS: u64 = 5 * 60;
 
 pub fn now_secs() -> u64 {
     std::time::SystemTime::now()
@@ -174,10 +180,10 @@ impl Store {
             .unwrap_or_default()
     }
 
+    /// Sealed with the account's key, made when there is none yet: a server whose guests make every login keeps its table
+    /// across a restart too (card p3-teams-guests, the review's N6); «Убрать» takes the account, never the key.
     fn save_table(&self, table: &Table) -> Result<()> {
-        let Some(key) = self.key(false)? else {
-            return Ok(());
-        };
+        let key = self.key(true)?.expect("created");
         let sealed = seal(&key, &serde_json::to_vec(&KeptTable::from(table))?)?;
         write_private(&self.dir.join(LOGINS_FILE), sealed.as_bytes())
     }
@@ -424,6 +430,8 @@ pub struct VkServer {
     guests_closed: StdMutex<Option<u64>>,
     /// [GUESTS_ENV] `off`: no guest is tried (the live test's «guests closed»)
     guests_off: bool,
+    /// Until when a guest with no answer is not asked again while the account can make the login ([GUEST_RETRY_AFTER_NO_ANSWER_SECS])
+    guests_unanswered_until: StdMutex<u64>,
     account: StdMutex<Option<Account>>,
     /// The last web token minted from the cookies, and when it was minted.
     token: tokio::sync::Mutex<Option<(String, u64)>>,
@@ -485,6 +493,7 @@ impl VkServer {
             guest_gate: Gate::default(),
             guests_closed: StdMutex::new(guests_off.then(now_secs)),
             guests_off,
+            guests_unanswered_until: StdMutex::new(0),
             account: StdMutex::new(account),
             token: tokio::sync::Mutex::new(None),
             call: tokio::sync::Mutex::new(None),
@@ -804,8 +813,12 @@ impl VkServer {
     /// answer, the account's — if the server holds one VK has not refused. `true`: the account made it. A limit or a
     /// captcha of the guest path holds its gate and is «busy», never the account's turn.
     async fn mint(&self, taken: &HashSet<String>) -> Result<(Login, bool), Refused> {
+        let account_works = self.account_works();
+        let resting = account_works && now_secs() < *crate::lock_unpoison(&self.guests_unanswered_until);
         let guest_failed = if self.guests_off {
             "гости выключены (тест)".to_owned()
+        } else if resting {
+            "гости VK Teams не отвечали, пауза".to_owned()
         } else {
             match self.guest_login().await {
                 Ok(login) => {
@@ -819,6 +832,9 @@ impl VkServer {
                 }
                 Err(GuestFail::Refused(Refusal::Captcha)) => return Err(Refused::Busy("VK просит капчу у гостя".to_owned())),
                 Err(fail) => {
+                    if matches!(fail, GuestFail::NoAnswer(_)) {
+                        *crate::lock_unpoison(&self.guests_unanswered_until) = now_secs() + GUEST_RETRY_AFTER_NO_ANSWER_SECS;
+                    }
                     let mut closed = crate::lock_unpoison(&self.guests_closed);
                     if closed.is_none() {
                         eprintln!("[VK SERVER] Гостей VK Teams не пустили: {fail}");
@@ -959,6 +975,16 @@ impl VkServer {
             let mut group = Vec::with_capacity(LOGINS_PER_GROUP);
             while group.len() < LOGINS_PER_GROUP {
                 match self.mint(&taken).await {
+                    // a guest's login names two relay hosts with ten allocations on each, its own (M-T1): it fills the
+                    // group's two places itself, one host each — the decided shape (plan CALL-PROVIDERS §3.5, the review's
+                    // F6). A login on one host takes one place, and the next guest the other.
+                    Ok((login, false)) => {
+                        for place in split_by_host(&login) {
+                            if group.len() < LOGINS_PER_GROUP {
+                                group.push(place);
+                            }
+                        }
+                    }
                     Ok((login, by_account)) => {
                         if by_account {
                             // rule (a) and the drop hold are the account's: its relays a host are its own ten
@@ -1098,6 +1124,22 @@ impl VkServer {
             .map(|((password, device), session)| (password.clone(), *device, *session))
             .collect()
     }
+}
+
+/// A login as one place a relay host, each keeping the login's URLs of its host: a client's group then puts its ten on one
+/// host of a guest, and moves to the other on a 486 (`server_logins::take` alternates the places).
+fn split_by_host(login: &Login) -> Vec<Login> {
+    let hosts = vk_teams::hosts_in_order(login.urls.iter().map(String::as_str));
+    if hosts.len() < 2 {
+        return vec![login.clone()];
+    }
+    hosts
+        .iter()
+        .map(|host| Login {
+            urls: login.urls.iter().filter(|url| vk_calls::turn_url_host(url) == Some(*host)).cloned().collect(),
+            ..login.clone()
+        })
+        .collect()
 }
 
 /// Why a guest of the server gave no login.
@@ -1646,7 +1688,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn with_no_account_guests_make_every_login_two_a_group_and_rule_a_is_not_theirs() {
+    async fn with_no_account_one_guest_fills_a_group_one_host_a_place_and_rule_a_is_not_theirs() {
         let dir = dir("guests");
         let script = Arc::new(Script::default());
         let vk = guest_server(&dir, &script);
@@ -1654,27 +1696,35 @@ pub(crate) mod tests {
         let logins = vk.issue("pw", DeviceKey::Id(1), 20, Asker::Connected).await.unwrap();
         assert_eq!(logins.groups.len(), 2);
         assert!(logins.groups.iter().all(|group| group.len() == LOGINS_PER_GROUP));
-        assert_eq!(script.guest_steps("rapi/auth/guest"), 4, "a guest a login");
-        assert_eq!(script.guest_steps("vchat.hangupConversation"), 4, "every creator hangs up");
+        // the decided shape (the review's F6): a guest a group, its two hosts the group's two places
+        assert_eq!(script.guest_steps("rapi/auth/guest"), 2, "a guest a group");
+        assert_eq!(script.guest_steps("vchat.hangupConversation"), 2, "every creator hangs up");
+        for group in &logins.groups {
+            assert_eq!(group[0].username, group[1].username, "one guest's login");
+            assert!(group.iter().all(|place| place.urls.len() == 1));
+            assert_ne!(vk_calls::turn_url_host(&group[0].urls[0]), vk_calls::turn_url_host(&group[1].urls[0]));
+        }
         assert!(script.methods().is_empty(), "no VK account request");
         let status = vk.status();
         assert_eq!((status.state, status.guests, status.issued), ("none", "ok", 0), "guests' logins are not the account's");
         assert!(logins.groups.iter().flatten().all(|login| login.until + END_MARGIN_SECS > now_secs() + 7 * 3600));
         // a reconnect gets the same ones, no guest made
         assert_eq!(vk.issue("pw", DeviceKey::Id(1), 20, Asker::Connected).await.unwrap(), logins);
-        assert_eq!(script.guest_steps("rapi/auth/guest"), 4);
-        // rule (a) is the account's: another client's guest logins on the hosts the first holds are handed out
+        assert_eq!(script.guest_steps("rapi/auth/guest"), 2);
+        // rule (a) is the account's: another client's guest login on the hosts the first holds is handed out
         let first = hosts_named(&logins);
-        for pair in first.chunks(2).take(2) {
-            let end = now_secs() + 8 * 3600;
-            script.guest_answer(
-                "vchat.startConversation",
-                Some((200, serde_json::json!({"id": "c", "turn_server": {"username": format!("{end}:again"), "credential": "c",
-                    "urls": [format!("turn:{}:19302", pair[0]), format!("turn:{}:19302", pair[1])]}}))),
-            );
-        }
+        let end = now_secs() + 8 * 3600;
+        script.guest_answer(
+            "vchat.startConversation",
+            Some((200, serde_json::json!({"id": "c", "turn_server": {"username": format!("{end}:again"), "credential": "c",
+                "urls": [format!("turn:{}:19302", first[0]), format!("turn:{}:19302", first[1])]}}))),
+        );
         let other = vk.issue("pw", DeviceKey::Id(2), 10, Asker::Connected).await.unwrap();
-        assert_eq!(hosts_named(&other), first[..4].to_vec());
+        assert_eq!(hosts_named(&other), first[..2].to_vec());
+        // a guest-only server keeps its table across a restart (the review's N6): a reconnect gets the same ones
+        let restarted = guest_server(&dir, &script);
+        assert_eq!(restarted.issue("pw", DeviceKey::Id(1), 20, Asker::Connected).await.unwrap(), logins);
+        assert_eq!(script.guest_steps("rapi/auth/guest"), 3, "no guest made for them");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1719,9 +1769,9 @@ pub(crate) mod tests {
         assert_eq!(vk.status().guests, "closed");
         assert!(!vk.works(), "no guests and no account: «С сервера» is not offered");
         vk.give(given_cookies(&script)).await.unwrap();
-        for _ in 0..2 * vk_teams::TRANSPORT_TRIES {
-            script.guest_answer("rapi/auth/guest", None);
-        }
+        // with an account to make them, a guest that got no answer is not asked again for a while (the review's F5): the
+        // logins come from the account at once
+        let asked = script.guest_steps("rapi/auth/guest");
         session_answers(&script);
         script.answer("vchat.startConversation", serde_json::json!({}));
         script.answer("vchat.getConversationParams", params("10.0.0.1"));
@@ -1729,6 +1779,7 @@ pub(crate) mod tests {
         script.answer("vchat.getConversationParams", params("10.0.0.2"));
         let logins = vk.issue("pw", DeviceKey::Id(1), 10, Asker::Connected).await.unwrap();
         assert_eq!(hosts_named(&logins), vec!["10.0.0.1", "10.0.0.2"]);
+        assert_eq!(script.guest_steps("rapi/auth/guest"), asked, "no guest tried while they rest");
     }
 
     #[tokio::test(start_paused = true)]

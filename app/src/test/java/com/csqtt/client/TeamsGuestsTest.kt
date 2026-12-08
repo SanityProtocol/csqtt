@@ -123,7 +123,22 @@ class TeamsGuestsTest {
         assertEquals(VkIdentity.Auto, RunUses.of(RunTaken.of(read(VkIdentity.Auto), params(VkIdentity.Auto)), "").identity)
         val taken = RunTaken.of(read(VkIdentity.Auto), params(VkIdentity.Auto))
         assertTrue(RunKey.IDENTITY in RunPending.of(taken, read(VkIdentity.Guest), ""))
+        // «По ссылкам» enters as the account under «Авто» and «Аккаунт VK» alike: that change waits for nothing (N7)
+        val links = read(VkIdentity.Auto).let { it.copy(settings = it.settings.copy(vkAuthMode = CsqttConstants.VkAuth.MODE_ACCOUNT), hashMode = CsqttConstants.VkAutoHash.MODE_MANUAL) }
+        val linksTaken = RunTaken(links, access = VkAccess.Hashes, account = "1234567")
+        val linksAccount = links.copy(settings = links.settings.copy(vkIdentity = VkIdentity.Account.stored))
+        assertFalse(RunKey.IDENTITY in RunPending.of(linksTaken, linksAccount, "1234567"))
         assertFalse(RunKey.IDENTITY in RunPending.of(taken, read(VkIdentity.Auto), ""))
+        // the phone's selected account is no change for a run that does not enter as it: a guest «Авто» run, a «С сервера»
+        // run — the bar never stood there for ever (the operator's report, 2026-12-08)
+        assertTrue(RunPending.of(taken, read(VkIdentity.Auto), "1234567").isEmpty())
+        assertTrue(RunPending.of(taken, read(VkIdentity.Auto), "7654321").isEmpty())
+        val server = RunTaken(read(VkIdentity.Auto), access = VkAccess.Server, account = "")
+        assertTrue(RunPending.of(server, read(VkIdentity.Auto), "1234567").isEmpty())
+        // a run on the account still waits for another one selected
+        val onAccount = RunTaken.of(read(VkIdentity.Account), params(VkIdentity.Account))
+        assertEquals(setOf(RunKey.ACCOUNT), RunPending.of(onAccount, read(VkIdentity.Account), "7654321"))
+        assertTrue(RunPending.of(onAccount, read(VkIdentity.Account), "1234567").isEmpty())
     }
 
     @Test

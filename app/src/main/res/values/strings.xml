@@ -369,7 +369,7 @@
     <string name="server_move_action">Перенести</string>
     <string name="server_move_running">Чтобы перенести аккаунт, остановите туннель</string>
     <string name="server_remove_title">Убрать аккаунт VK с сервера?</string>
-    <string name="server_remove_gone">Сервер перестанет раздавать звонки VK: «С сервера» у клиентов не запустится</string>
+    <string name="server_remove_gone">Запасного пути не будет: если VK закроет вход гостям, сервер перестанет раздавать звонки</string>
     <string name="server_remove_kept">Выданные логины работают до своего срока — до 7,5 ч</string>
     <string name="server_remove_info">Вход в аккаунт удаляется с сервера; на телефон он не возвращается</string>
     <string name="server_remove_action">Убрать</string>
@@ -482,10 +482,10 @@
     <string name="hashes_field">Ссылка %1$d</string>
     <string name="hashes_field_main">Ссылка %1$d (основная) *</string>
     <string name="hashes_placeholder">Ссылка на звонок VK</string>
-    <string name="hashes_ok">Активен</string>
-    <string name="hashes_bad">Недействителен</string>
+    <string name="hashes_ok">Активна</string>
+    <string name="hashes_bad">Недействительна</string>
     <string name="hashes_checking">Проверяем…</string>
-    <string name="hashes_new">Не проверен</string>
+    <string name="hashes_new">Не проверена</string>
     <string name="hashes_short">Короткая: в коде звонка не меньше 16 знаков</string>
     <string name="hashes_duplicate">Такая ссылка уже есть выше</string>
     <string name="hashes_clear">Очистить ссылку %1$d</string>
@@ -499,10 +499,10 @@
     <string name="hashes_from_owner">С сервера</string>
     <string name="hashes_owner_n">С сервера %1$d</string>
     <string name="hashes_owner_ok">работает</string>
-    <string name="hashes_owner_off">убран</string>
+    <string name="hashes_owner_off">убрана</string>
     <string name="hashes_owner_new">не проверен</string>
     <string name="hashes_owner_bad">не работает</string>
-    <string name="hashes_owner_hidden">скрыт, не используется</string>
+    <string name="hashes_owner_hidden">скрыта, не используется</string>
     <string name="hashes_owner_masked">••••••••••••</string>
     <string name="hashes_remove">Убрать</string>
     <string name="hashes_return">Вернуть</string>

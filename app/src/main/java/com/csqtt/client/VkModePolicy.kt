@@ -76,9 +76,10 @@ internal enum class VkAccess(val hashMode: String, val authMode: String) {
         }
 
         /**
-         * The way a profile MADE from a link — a paste, a scan, an opened link, a subscription's node — or from a server's
-         * read-back takes: the link's `calls` (plan VK-ACCOUNT-ENTRY §4a.4), `hashes` for «По хешам»; none, or one this app
-         * does not know, for «Свой звонок», the default. A later link on that profile, and every refresh, keep the stored way.
+         * The way a link's, a subscription node's or a server read-back's `calls` names (plan VK-ACCOUNT-ENTRY §4a.4):
+         * `hashes` for «По ссылкам», `server` for «С сервера»; none, or one this app does not know, for «Свой звонок», the
+         * default. Every later link and refresh rewrites the server's way, which a profile follows until the user picks
+         * one (D10, SettingsStore.writeServerWay).
          */
         fun ofCalls(calls: String?): VkAccess = when (calls) {
             CALLS_HASHES -> Hashes

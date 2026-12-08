@@ -3772,10 +3772,6 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         dataStore.edit { prefs -> prefs[getProfileKey(VK_IDENTITY, selectedProfile(prefs))] = identity.stored }
     }
 
-    /** «Включить «Авто»» of «Главная»'s «Без входа» stop (D15): the run's [profile]'s «Авторизация» becomes «Авто». */
-    internal suspend fun saveVkIdentityOf(profile: Int, identity: VkIdentity) {
-        dataStore.edit { prefs -> prefs[getProfileKey(VK_IDENTITY, profile)] = identity.stored }
-    }
 
     suspend fun saveObfsMode(mode: String) {
         dataStore.edit { prefs ->

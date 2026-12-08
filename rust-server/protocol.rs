@@ -6263,8 +6263,8 @@ mod tests {
     fn turn_logins_say_the_passwords_own_limit_never_the_ask() {
         // no limit (70): a run of 20 gets 20 and hears 70, so a raise to 40 is not covered by its kept 2 groups
         assert_eq!(turn_logins_streams(20, 70, false), (20, 70));
-        // a direct request gets the first two groups now
-        assert_eq!(turn_logins_streams(40, 70, true), (20, 70));
+        // a direct request gets the first group now (card p3-teams-guests: four guests overran the answer's 12 s)
+        assert_eq!(turn_logins_streams(40, 70, true), (10, 70));
         // the owner's limit of 10 caps the ask and is what is said
         assert_eq!(turn_logins_streams(20, 10, false), (10, 10));
         assert_eq!(turn_logins_streams(0, 0, true), (1, 1));

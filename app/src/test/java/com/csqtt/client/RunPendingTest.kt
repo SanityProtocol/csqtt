@@ -163,8 +163,9 @@ class RunPendingTest {
         val ownCall = taken(read(settings = settings(authMode = autoJs), hashMode = js))
         assertEquals(setOf(RunKey.ACCOUNT), pending(ownCall, read(settings = settings(authMode = autoJs), hashMode = js), nowAccount = accountB))
         assertEquals(setOf(RunKey.ACCOUNT), pending(taken(read(link)), read(link), nowAccount = accountB))
-        // a run that started with none (none was ever the case of a run: the check refuses it) waits for one signed in to
-        assertEquals(setOf(RunKey.ACCOUNT), pending(taken(account = ""), read(), nowAccount = accountA))
+        // a run that entered as no account — a guest's, «С сервера»'s (card p3-teams-guests) — waits for none signed in:
+        // the selected account is not what it runs on
+        assertEquals(emptySet<RunKey>(), pending(taken(account = ""), read(), nowAccount = accountA))
     }
 
     // ---- what the app writes itself
@@ -182,6 +183,19 @@ class RunPendingTest {
         assertEquals(40, followed.settings.workersPerHash)
         // the transport is the user's: a change of it made meanwhile still waits
         assertEquals(setOf(RunKey.TRANSPORT), pending(taken(followed), refreshed))
+    }
+
+    @Test
+    fun `a refresh's new way of the server moves the record, the user's own change of it still waits`() {
+        // D10 (card p3-teams-guests; the review's N3): a profile the user did not pick a way for follows its server's
+        val node = read(link, settings(dpi = DpiSplitMode.OFF))
+        val refreshed = ownCall(link, settings(dpi = DpiSplitMode.OFF))
+        val followed = node.following(node, refreshed)
+        assertEquals(refreshed.access, followed.access)
+        assertEquals(emptySet<RunKey>(), pending(taken(followed), refreshed))
+        // the user had picked another way before the refresh: that is theirs and waits
+        val picked = ownCall(link, settings(dpi = DpiSplitMode.OFF))
+        assertEquals(setOf(RunKey.ACCESS), pending(taken(node.following(picked, picked)), picked))
     }
 
     @Test

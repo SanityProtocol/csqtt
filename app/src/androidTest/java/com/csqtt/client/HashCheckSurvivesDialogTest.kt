@@ -148,23 +148,23 @@ class HashCheckSurvivesDialogTest {
             compose.onNodeWithText("Туннель").performClick()
             compose.waitUntil(10_000) { shown("Ссылки на звонки · добавить") }
             compose.onNodeWithText("Ссылки на звонки · добавить").performClick()
-            compose.waitUntil(5_000) { shown("Недействителен") }
+            compose.waitUntil(5_000) { shown("Недействительна") }
 
             // entered again: the field emptied and the same hash typed into it
             compose.onNode(first).performTextReplacement("")
             compose.onNode(first).performTextReplacement(HASH)
-            compose.waitUntil(5_000) { shown("Не проверен") && !shown("Недействителен") }
+            compose.waitUntil(5_000) { shown("Не проверена") && !shown("Недействительна") }
 
             // a check that reaches nothing: the hash is unchecked still, and the old verdict went with the asking
             compose.onNodeWithText("Проверить актив").performScrollTo().performClick()
             compose.waitUntil(10_000) { VkHashCheck.state.value == VkHashCheck.State.Done(SLOT, listOf(HASH), 1) }
             compose.waitUntil(5_000) { storedResults(SLOT)[HASH] == null }
-            compose.waitUntil(5_000) { shown("Не проверен") && !shown("Недействителен") }
+            compose.waitUntil(5_000) { shown("Не проверена") && !shown("Недействительна") }
 
             // the check that reaches it: what it found is shown, and «Сохранить» keeps it
             reached.set(true)
             compose.onNodeWithText("Проверить актив").performScrollTo().performClick()
-            compose.waitUntil(10_000) { shown("Недействителен") }
+            compose.waitUntil(10_000) { shown("Недействительна") }
             compose.onNodeWithText("Сохранить").performScrollTo().performClick()
             compose.waitUntil(5_000) { !shown("Проверить актив") }
             // whatever the sheet's save forgets has landed by now

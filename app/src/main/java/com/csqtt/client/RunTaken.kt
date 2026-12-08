@@ -55,8 +55,9 @@ internal data class RunRead(
      * The record after a subscription's refresh rewrote the node the tunnel is on ([before], [now]: the profile as the
      * store held it before the refresh and holds it after). What the refresh wrote is the subscription's doing, not a
      * change the user made, so the record takes it: the connection — the link as served, and for a slot of an older
-     * build made a link's, all of it — and the streams the node's power allows; a refresh writes nothing else a run
-     * keeps (SettingsStore.writeSubscriptionNode). Value by value, and only where nothing of the user's waited: one
+     * build made a link's, all of it — the streams the node's power allows, and the way to VK its server names, which a
+     * profile the user did not pick one for follows (D10, card p3-teams-guests; the review's N3); a refresh writes
+     * nothing else a run keeps (SettingsStore.writeSubscriptionNode). Value by value, and only where nothing of the user's waited: one
      * the user had changed (stored before the refresh, and not what the run took) still waits after it, whatever the
      * refresh made of it.
      */
@@ -77,7 +78,9 @@ internal data class RunRead(
             ),
             settings = settings.copy(
                 workersPerHash = moved(settings.workersPerHash, before.settings.workersPerHash, now.settings.workersPerHash),
+                vkAuthMode = moved(settings.vkAuthMode, before.settings.vkAuthMode, now.settings.vkAuthMode),
             ),
+            hashMode = moved(hashMode, before.hashMode, now.hashMode),
         )
     }
 }
@@ -142,8 +145,9 @@ internal object RunPending {
         differs(RunKey.OWN_HASHES, a.ownHashes != b.ownHashes)
         // «Звонки VK»: one field, so one thing that waits — the way, whichever of its two keys moved
         differs(RunKey.ACCESS, was.access != now.access)
-        // «Авторизация» (card p3-teams-guests): the core is started with it
-        differs(RunKey.IDENTITY, was.identity != now.identity)
+        // «Авторизация» (card p3-teams-guests): what the core is started with of it — «По ссылкам» enters as the account
+        // under «Авто» and «Аккаунт VK» alike, so that change waits for nothing (the review's N7)
+        differs(RunKey.IDENTITY, was.identity != now.identity && was.access.coreIdentity(was.identity) != now.access.coreIdentity(now.identity))
 
         val s = was.settings
         val t = now.settings
@@ -161,7 +165,10 @@ internal object RunPending {
         differs(RunKey.TURN, s.customTurnIps != t.customTurnIps)
         differs(RunKey.OTHER, s.obfsMode != t.obfsMode || s.clientIds != t.clientIds)
 
-        differs(RunKey.ACCOUNT, nowAccount.isNotBlank() && nowAccount != taken.account)
+        // the phone's account waits only when the run entered as it (its record names it — RunTaken.of, VK_IDENTITY): a
+        // run of «С сервера», a guest's and «Авто»'s before it moved never take the selected account, so no selection is a
+        // change for them (the operator's report, 2026-12-08: a «С сервера» run's bar that never went)
+        differs(RunKey.ACCOUNT, taken.account.isNotBlank() && nowAccount.isNotBlank() && nowAccount != taken.account)
         return keys
     }
 

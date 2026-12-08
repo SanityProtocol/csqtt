@@ -11,6 +11,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const MAX_RESPONSE: usize = 512 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+/// A VK Teams guest's requests (card p3-teams-guests) open a connection each, six a guest: on alb-onyx one of them waited
+/// out the whole 8 s for a connect its retry made in 0.4 s (M-T11 (b)'s timing build). A short wait, then the retry.
+const GUEST_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// One answer: its HTTP status, its `Set-Cookie` lines and its body as JSON.
@@ -59,7 +62,7 @@ impl Http for Https {
                 }
                 headers.push_str(&format!("Cookie: {cookie}\r\n"));
             }
-            tokio::time::timeout(TOTAL_TIMEOUT, exchange(url, body, headers))
+            tokio::time::timeout(TOTAL_TIMEOUT, exchange(url, body, headers, CONNECT_TIMEOUT))
                 .await
                 .context("VK не ответил за 15 с")?
         })
@@ -74,7 +77,7 @@ impl Http for Https {
                 }
                 headers.push_str(&format!("{name}: {value}\r\n"));
             }
-            tokio::time::timeout(TOTAL_TIMEOUT, exchange(&post.url, post.body.clone(), headers))
+            tokio::time::timeout(TOTAL_TIMEOUT, exchange(&post.url, post.body.clone(), headers, GUEST_CONNECT_TIMEOUT))
                 .await
                 .context("VK Teams не ответил за 15 с")?
         })
@@ -82,7 +85,7 @@ impl Http for Https {
 }
 
 /// One POST: `headers` are the request's own lines (each ending in CRLF) beside the host, agent, accept and length.
-async fn exchange(url: &str, body: String, headers: String) -> Result<Reply> {
+async fn exchange(url: &str, body: String, headers: String, connect_timeout: Duration) -> Result<Reply> {
     let rest = url.strip_prefix("https://").context("не https-адрес")?;
     let (host, path) = match rest.find('/') {
         Some(at) => (&rest[..at], &rest[at..]),
@@ -91,7 +94,7 @@ async fn exchange(url: &str, body: String, headers: String) -> Result<Reply> {
     if host.is_empty() || host.contains(['@', ':']) {
         bail!("неверный адрес VK");
     }
-    let tcp = tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect((host, 443)))
+    let tcp = tokio::time::timeout(connect_timeout, tokio::net::TcpStream::connect((host, 443)))
         .await
         .context("соединение с VK: таймаут")?
         .context("соединение с VK")?;
@@ -164,7 +167,12 @@ pub fn parse_response(raw: &[u8]) -> Result<Reply> {
     let body = if body.iter().all(u8::is_ascii_whitespace) {
         Value::Null
     } else {
-        serde_json::from_slice(&body).context("ответ VK не JSON")?
+        match serde_json::from_slice(&body) {
+            Ok(value) => value,
+            // a limit page that is no JSON is still the limit (card p3-teams-guests, the review's N1)
+            Err(_) if status == 429 => Value::Null,
+            Err(error) => return Err(error).context("ответ VK не JSON"),
+        }
     };
     Ok(Reply { status, set_cookies, body })
 }
@@ -206,5 +214,9 @@ mod tests {
         let reply = parse_response(&raw).unwrap();
         assert_eq!((reply.status, reply.body), (429, serde_json::json!({"z": 3})));
         assert!(parse_response(b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n{}").is_err(), "cut short");
+        // a limit page that is no JSON is still the limit (card p3-teams-guests, the review's N1); another such answer is not
+        let limit = parse_response(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 14\r\n\r\n<html>x</html>").unwrap();
+        assert_eq!((limit.status, limit.body), (429, Value::Null));
+        assert!(parse_response(b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\n\r\n<html>x</html>").is_err());
     }
 }
