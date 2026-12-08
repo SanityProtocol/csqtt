@@ -6736,7 +6736,7 @@ const GROUP_ADMIN_HTML: &str = concat!(
             localStorage.setItem('panel-theme', isDark ? 'light' : 'dark');
         }
         // the theme under its own name, which the login page reads alone: once copied from «csqtt-theme», the name an
-        // older build kept it under (card p3-panel-no-fingerprint)
+        // older build kept it under
         if (localStorage.getItem('panel-theme') === null && localStorage.getItem('csqtt-theme') !== null) {
             localStorage.setItem('panel-theme', localStorage.getItem('csqtt-theme'));
         }
@@ -9022,7 +9022,7 @@ const PANEL_HTML: &str = concat!(
                 : '<circle cx="12" cy="12" r="5"></circle><line x1="12" y1="1" x2="12" y2="3"></line><line x1="12" y1="21" x2="12" y2="23"></line><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line><line x1="1" y1="12" x2="3" y2="12"></line><line x1="21" y1="12" x2="23" y2="12"></line><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line>';
         }
         // the theme under its own name, which the login page reads alone: once copied from «csqtt-theme», the name an
-        // older build kept it under (card p3-panel-no-fingerprint)
+        // older build kept it under
         if (localStorage.getItem('panel-theme') === null && localStorage.getItem('csqtt-theme') !== null) {
             localStorage.setItem('panel-theme', localStorage.getItem('csqtt-theme'));
         }
@@ -12905,7 +12905,7 @@ mod tests {
             }
             // nor in its source (the review's F3; the operator, 2026-12-08: «Clean it too»): the sheet's comments, the
             // theme's key
-            for named in ["csqtt", "sanityprotocol", "amurcanov", "2.6.0"] {
+            for named in ["csqtt", "sanityprotocol", "amurcanov", "p3-", env!("CARGO_PKG_VERSION")] {
                 assert!(!login.to_lowercase().contains(named), "the login page's source says {named}");
             }
             for file in PANEL_FILES {

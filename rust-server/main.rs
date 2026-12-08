@@ -703,18 +703,30 @@ fn panel_cert_address(panel_host: Option<String>, routed: impl FnOnce() -> Optio
     }
 }
 
-/// The web panel's self-signed certificate when it has none (card p3-panel-no-fingerprint, O2 of the DPI audit): its
-/// subject and issuer `CN=<address>`, the address its only name, ECDSA P-256, valid from now for [`PANEL_CERT_DAYS`],
-/// a random serial and the extensions `openssl req -x509` writes (a key identifier by SHA-1 of the key, the same as the
-/// authority's, and a critical CA:TRUE) — what run.sh's le_keep makes with openssl; rcgen writes them in another order.
-/// Never rcgen's default (`CN=rcgen self signed cert`, 1975 to 4096, a serial derived from the key), which named the
-/// library on every handshake, nor the box's hostname. No address known: `CN=localhost`, no name.
+/// One DER element: `tag`, the length in its short or long form, `content`.
+fn der(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    match content.len() {
+        len @ 0..=0x7f => out.push(len as u8),
+        len @ 0x80..=0xff => out.extend([0x81, len as u8]),
+        len => out.extend([0x82, (len >> 8) as u8, len as u8]),
+    }
+    out.extend(content);
+    out
+}
+
+/// The web panel's self-signed certificate when it has none (card p3-panel-no-fingerprint, O2 of the DPI audit): what
+/// `openssl req -x509 -days 3650 -subj /CN=<address> -addext subjectAltName=<address>` makes, as run.sh's le_keep does —
+/// subject and issuer `CN=<address>`, ECDSA P-256, valid from now for [`PANEL_CERT_DAYS`], 20 random bytes of serial,
+/// and openssl's extensions in openssl's order: the key identifier (SHA-1 of the key), the authority's (the same), a
+/// critical CA:TRUE, then the address as the only name. rcgen writes none of its own: its order, and its serial (a hash of
+/// the key, which anyone recomputes), would say which tool made the certificate (the reviews' F2 and V1). Never rcgen's
+/// default (`CN=rcgen self signed cert`, 1975 to 4096) nor the box's hostname. No address known: `CN=localhost`, no name;
+/// an address that is no IP: a DNS name when it is printable ASCII of at most 253 bytes (as rcgen took one before), else
+/// the CN alone.
 fn panel_self_signed(address: &str) -> anyhow::Result<rcgen::CertifiedKey> {
     let address = address.trim();
-    let names = if address.is_empty() { Vec::new() } else { vec![address.to_string()] };
-    // (an address that is no IP and no valid DNS name stays the CN alone)
-    let mut params = rcgen::CertificateParams::new(names)
-        .or_else(|_| rcgen::CertificateParams::new(Vec::<String>::new()))?;
+    let mut params = rcgen::CertificateParams::new(Vec::<String>::new())?;
     params.distinguished_name = rcgen::DistinguishedName::new();
     params.distinguished_name.push(
         rcgen::DnType::CommonName,
@@ -725,19 +737,31 @@ fn panel_self_signed(address: &str) -> anyhow::Result<rcgen::CertifiedKey> {
         .unwrap_or_default();
     params.not_before = rcgen::date_time_ymd(1970, 1, 1) + Duration::from_secs(since_epoch.as_secs());
     params.not_after = params.not_before + Duration::from_secs(PANEL_CERT_DAYS * 86_400);
-    // 20 random bytes, positive, as openssl's: rcgen's own serial is a hash of the key, which anyone can recompute
     let mut serial = [0u8; 20];
     aws_lc_rs::rand::fill(&mut serial).map_err(|_| anyhow::anyhow!("no randomness for a certificate serial"))?;
     serial[0] &= 0x7f;
     params.serial_number = Some(rcgen::SerialNumber::from_slice(&serial));
     let key_pair = rcgen::KeyPair::generate()?;
-    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    params.use_authority_key_identifier_extension = true;
-    params.key_identifier_method = rcgen::KeyIdMethod::PreSpecified(
-        aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY, key_pair.public_key_raw())
-            .as_ref()
-            .to_vec(),
-    );
+    let key_id = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY, key_pair.public_key_raw());
+    let mut basic_constraints =
+        rcgen::CustomExtension::from_oid_content(&[2, 5, 29, 19], der(0x30, &der(0x01, &[0xff])));
+    basic_constraints.set_criticality(true);
+    params.custom_extensions = vec![
+        rcgen::CustomExtension::from_oid_content(&[2, 5, 29, 14], der(0x04, key_id.as_ref())),
+        rcgen::CustomExtension::from_oid_content(&[2, 5, 29, 35], der(0x30, &der(0x80, key_id.as_ref()))),
+        basic_constraints,
+    ];
+    let name = match address.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => Some(der(0x87, &ip.octets())),
+        Ok(std::net::IpAddr::V6(ip)) => Some(der(0x87, &ip.octets())),
+        Err(_) if !address.is_empty() && address.len() <= 253 && address.bytes().all(|b| b.is_ascii_graphic()) => {
+            Some(der(0x82, address.as_bytes()))
+        }
+        Err(_) => None,
+    };
+    if let Some(name) = name {
+        params.custom_extensions.push(rcgen::CustomExtension::from_oid_content(&[2, 5, 29, 17], der(0x30, &name)));
+    }
     let cert = params.self_signed(&key_pair)?;
     Ok(rcgen::CertifiedKey { cert, key_pair })
 }
@@ -2503,6 +2527,11 @@ mod panel_cert_tests {
         der.windows(needle.len()).any(|window| window == needle)
     }
 
+    /// The certificate extensions' OIDs (2.5.29.x: the last number) in the order the DER writes them.
+    fn extension_order(der: &[u8]) -> Vec<u8> {
+        der.windows(5).filter(|w| w[..4] == [0x06, 3, 0x55, 0x1d]).map(|w| w[4]).collect()
+    }
+
     #[test]
     fn the_panels_own_certificate_names_its_address_alone_for_ten_years() {
         // Card p3-panel-no-fingerprint, O2 of the DPI audit: rcgen's default named the library (subject and issuer
@@ -2512,7 +2541,6 @@ mod panel_cert_tests {
         let mut subject = rcgen::DistinguishedName::new();
         subject.push(rcgen::DnType::CommonName, "203.0.113.7");
         assert_eq!(params.distinguished_name, subject);
-        assert_eq!(params.subject_alt_names, vec![rcgen::SanType::IpAddress("203.0.113.7".parse().unwrap())]);
         assert_eq!((params.not_after - params.not_before).whole_days(), 3650);
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
         let from = (params.not_before - rcgen::date_time_ymd(1970, 1, 1)).whole_seconds();
@@ -2535,19 +2563,28 @@ mod panel_cert_tests {
         let other = super::panel_self_signed("203.0.113.7").unwrap();
         assert_ne!(other.cert.params().serial_number, params.serial_number);
         let sha1 = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY, key).as_ref().to_vec();
-        assert_eq!(params.key_identifier_method, rcgen::KeyIdMethod::PreSpecified(sha1.clone()));
-        assert_eq!(params.is_ca, rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained));
-        assert!(params.use_authority_key_identifier_extension);
-        // in the DER: the subject key identifier, the authority's keyid (the same 20 bytes) and a critical CA:TRUE
-        assert_eq!(der.windows(sha1.len()).filter(|window| *window == sha1.as_slice()).count(), 2);
-        assert!(holds(der, &[0x06, 3, 0x55, 0x1d, 0x0e]) && holds(der, &[0x06, 3, 0x55, 0x1d, 0x23]));
+        // the subject key identifier, the authority's keyid (the same 20 bytes), a critical CA:TRUE, the address: in
+        // openssl's order, which a fingerprint of the certificate (JA4X) hashes (the verify's V1); nothing of rcgen's own
+        assert_eq!(extension_order(der), [0x0e, 0x23, 0x13, 0x11]);
+        assert!(holds(der, &[[0x04, 22, 0x04, 20].as_slice(), &sha1].concat()));
+        assert!(holds(der, &[[0x04, 24, 0x30, 22, 0x80, 20].as_slice(), &sha1].concat()));
         assert!(holds(der, &[0x06, 3, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff, 0x04, 0x05, 0x30, 0x03, 0x01, 0x01, 0xff]));
-        // a domain is a DNS name; no address at all, `CN=localhost` and no name
+        assert!(holds(der, &[0x06, 3, 0x55, 0x1d, 0x11, 0x04, 8, 0x30, 6, 0x87, 4, 203, 0, 113, 7]));
+        // a domain is a DNS name, IPv6 an IP; no address at all, `CN=localhost` and no name; a name of more than 127
+        // bytes takes DER's long form
         let domain = super::panel_self_signed("panel.example.net").unwrap();
-        assert_eq!(domain.cert.params().subject_alt_names.len(), 1);
-        assert!(holds(domain.cert.der(), b"panel.example.net"));
+        assert!(holds(domain.cert.der(), &[[0x30, 19, 0x82, 17].as_slice(), b"panel.example.net"].concat()));
+        let six = super::panel_self_signed("2001:db8::7").unwrap();
+        assert!(holds(six.cert.der(), &[0x30, 18, 0x87, 16, 0x20, 0x01, 0x0d, 0xb8]));
         let bare = super::panel_self_signed("").unwrap();
-        assert!(bare.cert.params().subject_alt_names.is_empty() && holds(bare.cert.der(), b"localhost"));
+        assert_eq!(extension_order(bare.cert.der()), [0x0e, 0x23, 0x13]);
+        assert!(holds(bare.cert.der(), b"localhost"));
+        let odd = super::panel_self_signed("bad name").unwrap();
+        assert_eq!(extension_order(odd.cert.der()), [0x0e, 0x23, 0x13]);
+        let long = format!("{}.example.net", ["a".repeat(60), "b".repeat(60), "c".repeat(60)].join("."));
+        let long_made = super::panel_self_signed(&long).unwrap();
+        assert!(holds(long_made.cert.der(), &[[0x30, 0x81, 197, 0x82, 0x81, 194].as_slice(), long.as_bytes()].concat()));
+        assert_eq!(super::der(0x04, &[0; 300])[..4], [0x04, 0x82, 1, 44]);
         // and what the server writes loads as a TLS pair
         assert!(made.cert.pem().starts_with("-----BEGIN CERTIFICATE-----"));
         assert!(made.key_pair.serialize_pem().contains("PRIVATE KEY"));
