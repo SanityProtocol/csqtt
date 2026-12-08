@@ -212,10 +212,34 @@ fn refresh_zero_success(transaction: [u8; 12]) -> Vec<u8> {
     response.finish_authenticated(&long_term_key())
 }
 
-fn assert_fingerprint(message: &StunMessage<'_>) {
-    assert_eq!(message.fingerprint_valid(), Some(true));
-    let fingerprint = message.attribute(ATTR_FINGERPRINT).unwrap();
-    assert_eq!(fingerprint.value.len(), 4);
+/// Card p3-turn-like-vk: the core's requests are libwebrtc's — no FINGERPRINT, no 0x8021, a transaction id of the
+/// base64 alphabet.
+fn assert_libwebrtc_request(message: &StunMessage<'_>) {
+    assert_eq!(message.fingerprint_valid(), None, "a request carries a FINGERPRINT");
+    assert!(message.attribute(ATTR_FINGERPRINT).is_none());
+    assert!(message.attribute(crate::turn_core::ATTR_VK_STUN_CUSTOM).is_none(), "a TURN request carries 0x8021");
+    assert!(
+        message.transaction().iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'+' || *byte == b'/'),
+        "transaction id {:02x?} is not base64 characters",
+        message.transaction()
+    );
+}
+
+/// The keepalive Binding (and the stream's first datagram): 28 bytes, 0x8021 alone.
+fn is_keepalive_binding(wire: &[u8]) -> bool {
+    let Ok(message) = StunMessage::decode(wire) else {
+        return false;
+    };
+    if message.class() != StunClass::Request || message.method() != 1 {
+        return false;
+    }
+    assert_keepalive_form(wire);
+    true
+}
+
+fn assert_keepalive_form(wire: &[u8]) {
+    assert_eq!(wire.len(), 28, "the keepalive Binding is not 28 bytes");
+    assert_eq!(&wire[20..], [0x80, 0x21, 0x00, 0x04, 0xfc, 0x09, 0xb4, 0x6f]);
 }
 
 fn assert_message_integrity(wire: &[u8], key: &[u8; 16]) {
@@ -234,7 +258,7 @@ fn assert_authenticated_request(wire: &[u8], method: u16) -> StunMessage<'_> {
     let message = StunMessage::decode(wire).unwrap();
     assert_eq!(message.class(), StunClass::Request);
     assert_eq!(message.method(), method);
-    assert_fingerprint(&message);
+    assert_libwebrtc_request(&message);
     assert_eq!(
         message.attribute(ATTR_USERNAME).unwrap().value,
         USERNAME.as_bytes()
@@ -247,14 +271,9 @@ fn assert_authenticated_request(wire: &[u8], method: u16) -> StunMessage<'_> {
         message.attribute(ATTR_NONCE).unwrap().value,
         NONCE.as_bytes()
     );
-    assert_eq!(
-        message
-            .attribute(crate::turn_core::ATTR_VK_STUN_CUSTOM)
-            .unwrap()
-            .value,
-        crate::turn_core::VK_STUN_CUSTOM_VALUE
-    );
     assert_message_integrity(wire, &long_term_key());
+    let integrity = message.attribute(ATTR_MESSAGE_INTEGRITY).unwrap();
+    assert_eq!(integrity.header_start + 24, wire.len(), "MESSAGE-INTEGRITY is not the request's last attribute");
     message
 }
 
@@ -272,6 +291,15 @@ fn channel_number(message: &StunMessage<'_>) -> u16 {
     channel
 }
 
+/// A ChannelData as the client sends it over UDP: no padding (card p3-turn-like-vk).
+fn udp_channel_data(channel: u16, payload: &[u8]) -> Vec<u8> {
+    let mut wire = Vec::with_capacity(4 + payload.len());
+    wire.extend_from_slice(&channel.to_be_bytes());
+    wire.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    wire.extend_from_slice(payload);
+    wire
+}
+
 fn channel_data(channel: u16, payload: &[u8]) -> Vec<u8> {
     let mut wire = Vec::with_capacity(4 + payload.len() + 3);
     wire.extend_from_slice(&channel.to_be_bytes());
@@ -283,13 +311,31 @@ fn channel_data(channel: u16, payload: &[u8]) -> Vec<u8> {
     wire
 }
 
+/// The client's next datagram but its keepalive Bindings (left unanswered: a relay that does not answer one costs the
+/// stream nothing).
 async fn recv_datagram(socket: &UdpSocket) -> (Vec<u8>, SocketAddr) {
+    recv_datagram_within(socket, Duration::from_secs(3)).await
+}
+
+async fn recv_datagram_within(socket: &UdpSocket, wait: Duration) -> (Vec<u8>, SocketAddr) {
+    loop {
+        let (wire, source) = recv_any_datagram_within(socket, wait).await;
+        if !is_keepalive_binding(&wire) {
+            return (wire, source);
+        }
+    }
+}
+
+async fn recv_any_datagram(socket: &UdpSocket) -> (Vec<u8>, SocketAddr) {
+    recv_any_datagram_within(socket, Duration::from_secs(3)).await
+}
+
+async fn recv_any_datagram_within(socket: &UdpSocket, wait: Duration) -> (Vec<u8>, SocketAddr) {
     let mut buffer = [0u8; 4096];
-    let (length, source) =
-        tokio::time::timeout(Duration::from_secs(3), socket.recv_from(&mut buffer))
-            .await
-            .unwrap()
-            .unwrap();
+    let (length, source) = tokio::time::timeout(wait, socket.recv_from(&mut buffer))
+        .await
+        .unwrap()
+        .unwrap();
     (buffer[..length].to_vec(), source)
 }
 
@@ -326,12 +372,14 @@ async fn recv_stream_channel_data(stream: &mut TcpStream) -> Vec<u8> {
 }
 
 async fn receive_challenged_allocate(server: &UdpSocket, relay: SocketAddr) -> SocketAddr {
-    let (first_wire, client) = recv_datagram(server).await;
+    // a relay opened ahead of its client waits for its turn: the cases with tens of streams connect them one after
+    // another, each 40–90 ms longer since its Binding goes first (card p3-turn-like-vk)
+    let (first_wire, client) = recv_datagram_within(server, Duration::from_secs(30)).await;
     let first = StunMessage::decode(&first_wire).unwrap();
     assert_eq!(first.class(), StunClass::Request);
     assert_eq!(first.kind(), ALLOCATE_REQUEST);
     assert_eq!(first.method(), 3);
-    assert_fingerprint(&first);
+    assert_libwebrtc_request(&first);
     assert!(first.attribute(ATTR_MESSAGE_INTEGRITY).is_none());
     server
         .send_to(&challenge_response(first.transaction()), client)
@@ -494,7 +542,7 @@ async fn tcp_turn_flow(dpi_split: crate::dpi_split::DpiSplit) {
         .unwrap();
 }
 
-/// P3 §1.9: the phone slept three minutes, and tokio's timer of the driver stood still for them. The moment the watcher
+/// P3 §1.9: the phone slept four minutes and more, and tokio's timer of the driver stood still for them. The moment the watcher
 /// says the sleep ended, the driver looks at its deadlines on the boot clock and sends what fell due: the question whether
 /// the allocation is still there (a Refresh), the permission and the channel. Without the watcher's word it would first
 /// count the rest of its own wait, 10 s of awake time, which a short wake of a phone does not have.
@@ -526,7 +574,7 @@ async fn a_sleeps_end_sends_what_fell_due_at_once() {
             while asked.len() < 3 {
                 let (wire, _) = recv_datagram(&server).await;
                 if wire[0] & 0xc0 == 0x40 {
-                    continue; // a keepalive: channel data
+                    continue; // channel data: no request
                 }
                 let request = StunMessage::decode(&wire).unwrap();
                 assert_eq!(request.class(), StunClass::Request);
@@ -566,7 +614,8 @@ async fn a_sleeps_end_sends_what_fell_due_at_once() {
         .unwrap()
         .unwrap();
 
-    crate::clock::tests::sleep(Duration::from_secs(180));
+    // past the permission's and the channel's 240 s (card p3-turn-like-vk)
+    crate::clock::tests::sleep(Duration::from_secs(250));
     let woke = std::time::Instant::now();
     crate::clock::tests::announce_sleep();
     let mut asked = tokio::time::timeout(Duration::from_secs(4), asked_rx)
@@ -589,6 +638,99 @@ async fn a_sleeps_end_sends_what_fell_due_at_once() {
         .await
         .unwrap()
         .unwrap();
+}
+
+/// Card p3-turn-like-vk: a UDP stream opens as libwebrtc's on a shared socket — a Binding to the TURN server (28 bytes,
+/// 0x8021 alone), the Allocate 40–90 ms later from the same socket — its ChannelBind waits for the relay's answer to the
+/// CreatePermission, its ChannelData carries no padding, and its end releases the allocation (Refresh, LIFETIME 0).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_udp_stream_opens_and_ends_like_libwebrtc() {
+    let server = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let server_address = server.local_addr().unwrap();
+    let peer: SocketAddr = "127.0.0.1:39013".parse().unwrap();
+    let relay: SocketAddr = "127.0.0.1:49013".parse().unwrap();
+    let (data_tx, data_rx) = oneshot::channel();
+    let server_task = tokio::spawn({
+        let server = server.clone();
+        async move {
+            let (binding, client) = recv_any_datagram(&server).await;
+            let bound_at = std::time::Instant::now();
+            assert!(is_keepalive_binding(&binding), "the stream's first datagram is not the Binding");
+            let (first_wire, allocate_client) = recv_any_datagram(&server).await;
+            let gap = bound_at.elapsed();
+            assert_eq!(allocate_client, client, "the Binding and the Allocate came from two sockets");
+            let first = StunMessage::decode(&first_wire).unwrap();
+            assert_eq!(first.kind(), ALLOCATE_REQUEST);
+            assert_libwebrtc_request(&first);
+            // 40–90 ms on the stream's own timer; a loaded test machine may only add to it
+            assert!(gap >= Duration::from_millis(35), "the Allocate came {gap:?} after the Binding");
+            server.send_to(&challenge_response(first.transaction()), client).await.unwrap();
+            let (authenticated_wire, _) = recv_datagram(&server).await;
+            let authenticated = assert_authenticated_request(&authenticated_wire, ALLOCATE_REQUEST);
+            server.send_to(&allocate_success(authenticated.transaction(), relay), client).await.unwrap();
+
+            let (permission_wire, _) = recv_datagram(&server).await;
+            let permission = assert_authenticated_request(&permission_wire, CREATE_PERMISSION_REQUEST);
+            // unanswered for 300 ms: the CreatePermission may come again, the ChannelBind must not come
+            let quiet_until = tokio::time::Instant::now() + Duration::from_millis(300);
+            let mut buffer = [0u8; 2048];
+            while let Ok(received) = tokio::time::timeout_at(quiet_until, server.recv_from(&mut buffer)).await {
+                let (length, _) = received.unwrap();
+                let wire = &buffer[..length];
+                if !is_keepalive_binding(wire) {
+                    assert_ne!(
+                        StunMessage::decode(wire).unwrap().method(),
+                        CHANNEL_BIND_REQUEST,
+                        "the ChannelBind went before the relay answered the CreatePermission"
+                    );
+                }
+            }
+            server
+                .send_to(&empty_authenticated_success(CREATE_PERMISSION_SUCCESS, permission.transaction()), client)
+                .await
+                .unwrap();
+            let channel_request = loop {
+                let (wire, _) = recv_datagram(&server).await;
+                let message = StunMessage::decode(&wire).unwrap();
+                if message.method() == CHANNEL_BIND_REQUEST {
+                    break wire;
+                }
+                // a CreatePermission's last retransmission, crossing the answer
+                assert_eq!(message.method(), CREATE_PERMISSION_REQUEST);
+            };
+            let channel_request = assert_authenticated_request(&channel_request, CHANNEL_BIND_REQUEST);
+            let channel = channel_number(&channel_request);
+            server
+                .send_to(&empty_authenticated_success(CHANNEL_BIND_SUCCESS, channel_request.transaction()), client)
+                .await
+                .unwrap();
+            let (data, _) = recv_datagram(&server).await;
+            assert_eq!(data, udp_channel_data(channel, b"odd"), "the ChannelData is padded");
+            data_tx.send(()).unwrap();
+            let release = loop {
+                let (wire, _) = recv_datagram(&server).await;
+                if wire[0] & 0xc0 != 0x40 {
+                    break wire;
+                }
+            };
+            let release = assert_authenticated_request(&release, REFRESH_REQUEST);
+            assert_eq!(attribute_u32(&release, ATTR_LIFETIME), 0);
+            server.send_to(&refresh_zero_success(release.transaction()), client).await.unwrap();
+        }
+    });
+    let pool = PacketPool::new(4);
+    let allocation = connect(server_address, peer, pool.clone()).await;
+    tokio::time::timeout(Duration::from_secs(5), allocation.prepare_channel())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut packet = pool.acquire();
+    packet.read_area()[..3].copy_from_slice(b"odd");
+    packet.set_read_len(3).unwrap();
+    allocation.send(packet).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), data_rx).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(3), allocation.deallocate()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), server_task).await.unwrap().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -628,7 +770,7 @@ async fn authenticated_flow_survives_pool_deficit_and_keeps_channel_data_zero_co
 
             let (outbound, outbound_client) = recv_datagram(&server).await;
             assert_eq!(outbound_client, client);
-            assert_eq!(outbound, channel_data(channel, b"outbound"));
+            assert_eq!(outbound, udp_channel_data(channel, b"outbound"));
             wait_buffer_released.await.unwrap();
 
             let wrong_channel = if channel == 0x7fff {
@@ -763,7 +905,7 @@ async fn data_packets_preserve_channel_order_and_release_idle_pool_leases() {
             for payload in OUTBOUND {
                 let (wire, outbound_client) = recv_datagram(&server).await;
                 assert_eq!(outbound_client, client);
-                assert_eq!(wire, channel_data(channel, payload));
+                assert_eq!(wire, udp_channel_data(channel, payload));
             }
 
             let (refresh_wire, refresh_client) = recv_datagram(&server).await;
@@ -851,7 +993,7 @@ async fn deallocate_flushes_a_packet_the_writer_already_popped() {
 
             // The data the writer had popped must reach the server before the Refresh(0).
             let (data, _) = recv_datagram(&server).await;
-            assert_eq!(data, channel_data(channel, b"last-packet"));
+            assert_eq!(data, udp_channel_data(channel, b"last-packet"));
             let (refresh_wire, _) = recv_datagram(&server).await;
             let refresh = assert_authenticated_request(&refresh_wire, REFRESH_REQUEST);
             assert_eq!(attribute_u32(&refresh, ATTR_LIFETIME), 0);
@@ -896,7 +1038,7 @@ async fn final_allocate_errors_preserve_stun_codes() {
                 let (first_wire, client) = recv_datagram(&server).await;
                 let first = StunMessage::decode(&first_wire).unwrap();
                 assert_eq!(first.kind(), ALLOCATE_REQUEST);
-                assert_fingerprint(&first);
+                assert_libwebrtc_request(&first);
                 server
                     .send_to(&challenge_response(first.transaction()), client)
                     .await
@@ -1243,6 +1385,9 @@ async fn relay_bound_turn_channel_to_peer_with_fault(
                 if source == client {
                     if let Some(payload) = parse_channel_payload(wire, channel) {
                         relay.send_to(payload, peer).await.unwrap();
+                        continue;
+                    }
+                    if is_keepalive_binding(wire) {
                         continue;
                     }
                     // B6b: a run that outlives an allocation's first minutes refreshes its permission, channel and
@@ -1688,6 +1833,9 @@ async fn relay_limited_turn_channel_to_peer(
                     &meter.upstream_packets,
                     &meter.upstream_dropped_packets,
                 );
+                continue;
+            }
+            if is_keepalive_binding(wire) {
                 continue;
             }
             let control = assert_authenticated_request(wire, REFRESH_REQUEST);

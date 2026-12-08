@@ -33,7 +33,14 @@ const _: () = assert!(WORKERS_PER_GROUP == 10);
 pub const GROUPS_PER_CREDENTIAL: usize = 1;
 pub const WORKERS_PER_CREDENTIAL: usize = WORKERS_PER_GROUP * GROUPS_PER_CREDENTIAL;
 const _: () = assert!(WORKERS_PER_CREDENTIAL == 10);
+/// The mean gap between two streams' starts; each gap is drawn from half of it to one and a half, so the streams do not
+/// open on a 100.0-ms beat no client has, and the relays see the same rate on the whole.
 pub const WORKER_START_INTERVAL: Duration = Duration::from_millis(100);
+/// How long a STOP (or a group's end) waits for its streams to end by themselves: each session's cancel path releases
+/// its allocation (`Refresh LIFETIME=0`, as a call that hangs up), which takes a round trip. Dropping the task sets at
+/// once only detached the workers, and the runtime's end then cut their releases off. A worker not done by then is
+/// left as before.
+const STOP_DRAIN: Duration = Duration::from_millis(1_500);
 const CREDENTIAL_POST_DELAY: Duration = Duration::from_millis(100);
 const CREDENTIAL_FETCH_TIMEOUT: Duration = Duration::from_secs(240);
 const FATAL_RETRY_BASE: Duration = Duration::from_secs(5);
@@ -405,11 +412,25 @@ impl WorkerStartPacer {
             biased;
             _ = cancel.cancelled() => false,
             _ = tokio::time::sleep_until(scheduled) => {
-                *next = scheduled + self.interval;
+                *next = scheduled + jittered(self.interval);
                 true
             },
         }
     }
+}
+
+fn jittered(interval: Duration) -> Duration {
+    use rand::RngExt;
+    let micros = u64::try_from(interval.as_micros()).unwrap_or(u64::MAX);
+    Duration::from_micros(rand::rng().random_range(micros / 2..=micros.saturating_add(micros / 2)))
+}
+
+/// Waits up to STOP_DRAIN for `tasks` to end by themselves, before they are dropped.
+async fn drain_on_stop<T: 'static>(tasks: &mut tokio::task::JoinSet<T>) {
+    let _ = tokio::time::timeout(STOP_DRAIN, async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await;
 }
 
 struct ConfigFlightGuard {
@@ -523,6 +544,7 @@ pub async fn run_groups(context: Arc<GroupContext>) {
             }
         }
     }
+    drain_on_stop(&mut tasks).await;
 }
 
 async fn run_group(
@@ -604,6 +626,7 @@ async fn run_group(
             }
         }
     }
+    drain_on_stop(&mut workers).await;
 }
 
 struct HashAvailability {
@@ -2047,15 +2070,40 @@ mod tests {
         starts.sort_unstable();
         assert_eq!(starts.len(), 100);
         assert_eq!(starts[0], started);
-        assert_eq!(
-            starts[99].duration_since(started),
-            WORKER_START_INTERVAL * 99
-        );
+        // each gap drawn from 50 to 150 ms: no 100.0-ms beat, the same rate on the whole (the 99 gaps' total is held
+        // within a fifth of 9.9 s; it spreads by about 0.3 s)
+        let gaps: Vec<Duration> = starts.windows(2).map(|pair| pair[1].duration_since(pair[0])).collect();
         assert!(
-            starts
-                .windows(2)
-                .all(|pair| pair[1].duration_since(pair[0]) == WORKER_START_INTERVAL)
+            gaps.iter().all(|gap| *gap >= WORKER_START_INTERVAL / 2 && *gap <= WORKER_START_INTERVAL * 3 / 2),
+            "{gaps:?}"
         );
+        assert!(gaps.iter().any(|gap| *gap != gaps[0]), "every gap is the same");
+        let total = starts[99].duration_since(started);
+        assert!(
+            total >= WORKER_START_INTERVAL * 99 * 4 / 5 && total <= WORKER_START_INTERVAL * 99 * 6 / 5,
+            "{total:?}"
+        );
+    }
+
+    /// A STOP waits for its tasks to end by themselves (a stream's release takes a round trip), and no longer than
+    /// STOP_DRAIN for one that does not.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_waits_for_its_tasks_up_to_its_bound() {
+        let released = Arc::new(AtomicUsize::new(0));
+        let mut tasks = tokio::task::JoinSet::new();
+        let after_a_round_trip = released.clone();
+        tasks.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            after_a_round_trip.fetch_add(1, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        drain_on_stop(&mut tasks).await;
+        assert_eq!(released.load(Ordering::SeqCst), 1, "the stop did not wait for the release");
+        assert_eq!(Instant::now() - started, Duration::from_millis(80));
+        tasks.spawn(std::future::pending::<()>());
+        let started = Instant::now();
+        drain_on_stop(&mut tasks).await;
+        assert_eq!(Instant::now() - started, STOP_DRAIN);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2082,7 +2130,8 @@ mod tests {
         assert!(!queued.await.unwrap());
         let before = Instant::now();
         assert!(pacer.wait(&live).await);
-        assert_eq!(Instant::now() - before, WORKER_START_INTERVAL);
+        let waited = Instant::now() - before;
+        assert!(waited >= WORKER_START_INTERVAL / 2 && waited <= WORKER_START_INTERVAL * 3 / 2, "{waited:?}");
     }
 
     #[tokio::test(start_paused = true)]

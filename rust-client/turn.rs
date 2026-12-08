@@ -52,6 +52,9 @@ const UDP_TRANSIENT_ERROR_WINDOW: Duration = Duration::from_secs(5);
 const OUTBOUND_QUEUE_CAPACITY: usize = 8;
 const OUTBOUND_IDLE_POLL: Duration = Duration::from_millis(20);
 const OUTBOUND_FLUSH_WAIT: Duration = Duration::from_millis(250);
+/// A UDP stream opens as libwebrtc's on a shared socket: a Binding to the TURN server, the Allocate this many
+/// milliseconds later (Chrome 155 ~45 ms, VK's Android app ~80 ms).
+const ALLOCATE_AFTER_BINDING_MS: std::ops::RangeInclusive<u64> = 40..=90;
 
 #[inline]
 fn is_retryable_maintenance(method: u32) -> bool {
@@ -273,7 +276,7 @@ async fn outbound_writer_loop(queue: Arc<OutboundQueue>) {
                 continue;
             }
             let channel = queue.shared.channel.load(Ordering::Acquire);
-            if channel == 0 || encode_channel_data(&mut packet, channel).is_err() {
+            if channel == 0 || encode_channel_data(&mut packet, channel, false).is_err() {
                 queue
                     .shared
                     .drops.outbound
@@ -456,6 +459,18 @@ impl TurnAllocation {
             outbound_writer: Mutex::new(outbound_writer),
             deallocated: AtomicBool::new(false),
         });
+        if control_transport == TurnControlTransport::Datagram {
+            if let Err(error) = allocation.core.start_keepalive() {
+                allocation.shared.fail(Arc::from(format!("{error:#}")));
+                return Err(error);
+            }
+            allocation.shared.wake.notify_one();
+            let after = {
+                use rand::RngExt;
+                rand::rng().random_range(ALLOCATE_AFTER_BINDING_MS)
+            };
+            tokio::time::sleep(Duration::from_millis(after)).await;
+        }
         let baseline = allocation.completion_sequence(METHOD_ALLOCATE);
         if let Err(error) = allocation.core.start_allocation() {
             allocation.shared.fail(Arc::from(format!("{error:#}")));
@@ -515,11 +530,23 @@ impl TurnAllocation {
     }
 
     async fn bind_channel(&self, log_ready: bool) -> Result<()> {
-        let channel_baseline = self.completion_sequence(METHOD_CHANNEL_BIND);
+        let permission_baseline = self.completion_sequence(METHOD_CREATE_PERMISSION);
         if let Err(error) = self.core.start_permission() {
             self.shared.fail(Arc::from(format!("{error:#}")));
             return Err(error);
         }
+        self.shared.wake.notify_one();
+        // the ChannelBind goes after the relay's answer to the CreatePermission: libwebrtc never sends the two in one
+        // millisecond. A refused or lost permission still gets its ChannelBind (which installs the permission too), as
+        // before, and is asked again on its own timer
+        if let Err(error) = self
+            .wait_for_completion(METHOD_CREATE_PERMISSION, permission_baseline, CONTROL_TIMEOUT)
+            .await
+            && self.shared.terminal().is_some()
+        {
+            return Err(error);
+        }
+        let channel_baseline = self.completion_sequence(METHOD_CHANNEL_BIND);
         if let Err(error) = self.core.start_channel() {
             self.shared.fail(Arc::from(format!("{error:#}")));
             return Err(error);
@@ -640,7 +667,8 @@ impl TurnAllocation {
                 }
             }
             TurnOutbound::Stream(writer) => {
-                encode_channel_data(&mut packet, channel)?;
+                // over TCP and TLS a ChannelData is padded to four bytes (RFC 8656 §12.5), as libwebrtc's
+                encode_channel_data(&mut packet, channel, true)?;
                 writer.write_data(packet)?;
                 Ok(())
             }
@@ -1348,7 +1376,10 @@ async fn pump_native(
             }
             TurnOutbound::Stream(writer) => writer.write_control(&control[..length]).await?,
         }
-        shared.control_sent.store(true, Ordering::Release);
+        // a Binding makes nothing on the relay: a stream dropped before its Allocate went out has nothing to release
+        if !is_binding_request(&control[..length]) {
+            shared.control_sent.store(true, Ordering::Release);
+        }
     }
     let mut unexpected_destroy = false;
     let mut channel_rebind_exhausted = false;
@@ -1586,8 +1617,14 @@ fn is_stun(wire: &[u8]) -> bool {
     wire.len() >= 20 && wire[0] & 0xc0 == 0 && wire[4..8] == MAGIC_COOKIE
 }
 
-fn encode_channel_data(packet: &mut PacketBuf, channel: u16) -> Result<()> {
-    let padding = channel_data_padding(packet, channel)?;
+fn is_binding_request(wire: &[u8]) -> bool {
+    is_stun(wire) && wire[..2] == [0x00, 0x01]
+}
+
+/// `pad`: to four bytes, which TCP and TLS need (RFC 8656 §12.5). Over UDP libwebrtc pads nothing (none in a relayed
+/// Chrome call, either way), so a UDP datagram is the 4-byte header and the payload.
+fn encode_channel_data(packet: &mut PacketBuf, channel: u16, pad: bool) -> Result<()> {
+    let padding = channel_data_padding(packet, channel, pad)?;
     let payload_length = packet.len();
     packet.extend_tail(padding)?.fill(0);
     let header = packet.prepend(4)?;
@@ -1596,7 +1633,7 @@ fn encode_channel_data(packet: &mut PacketBuf, channel: u16) -> Result<()> {
     Ok(())
 }
 
-fn channel_data_padding(packet: &PacketBuf, channel: u16) -> Result<usize> {
+fn channel_data_padding(packet: &PacketBuf, channel: u16, pad: bool) -> Result<usize> {
     if !(0x4000..=0x7fff).contains(&channel) {
         bail!("TURN channel is invalid");
     }
@@ -1604,7 +1641,7 @@ fn channel_data_padding(packet: &PacketBuf, channel: u16) -> Result<usize> {
     if payload_length > u16::MAX as usize {
         bail!("TURN payload too large");
     }
-    let padding = (4 - payload_length % 4) % 4;
+    let padding = if pad { (4 - payload_length % 4) % 4 } else { 0 };
     let range = packet.range();
     if range.start < 4
         || range
@@ -1697,9 +1734,24 @@ mod tests {
         let storage = packet.storage_mut().as_ptr();
         packet.read_area()[..3].copy_from_slice(&[1, 2, 3]);
         packet.set_read_len(3).unwrap();
-        encode_channel_data(&mut packet, 0x4567).unwrap();
+        encode_channel_data(&mut packet, 0x4567, true).unwrap();
         assert_eq!(packet.storage_mut().as_ptr(), storage);
         assert_eq!(packet.as_slice(), &[0x45, 0x67, 0, 3, 1, 2, 3, 0]);
+    }
+
+    /// Over UDP a ChannelData is its header and its payload, no padding, as libwebrtc's (none in a relayed Chrome call).
+    #[test]
+    fn udp_channel_data_is_not_padded() {
+        let pool = PacketPool::new(1);
+        for length in 1..=8usize {
+            let mut packet = pool.acquire();
+            packet.read_area()[..length].fill(7);
+            packet.set_read_len(length).unwrap();
+            encode_channel_data(&mut packet, 0x4000, false).unwrap();
+            assert_eq!(packet.len(), 4 + length, "payload of {length}");
+            assert_eq!(&packet.as_slice()[..4], &[0x40, 0, 0, length as u8]);
+            assert_eq!(&packet.as_slice()[4..], vec![7; length].as_slice());
+        }
     }
 
     #[test]
@@ -1737,7 +1789,8 @@ mod tests {
         packet.read_area()[0] = 7;
         packet.set_read_len(1).unwrap();
         let before = packet.range();
-        assert!(encode_channel_data(&mut packet, 0x3fff).is_err());
+        assert!(encode_channel_data(&mut packet, 0x3fff, true).is_err());
+        assert!(encode_channel_data(&mut packet, 0x3fff, false).is_err());
         assert_eq!(packet.range(), before);
         assert_eq!(packet.as_slice(), &[7]);
     }
