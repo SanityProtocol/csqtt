@@ -45,12 +45,6 @@ use crate::verify::ServerCertVerifier;
 use crate::NamedGroup;
 use crate::SupportedCipherSuite;
 
-/// Generate 4 distinct GREASE values (0x?A?A) from TLS client_random bytes.
-/// Real Chrome uses distinct values per position (RFC 8701).
-///
-/// There are 15 possible GREASE values (high nibble 1–15, avoids 0x0A0A).
-/// A bitmask tracks used values; each pick is O(1) amortized.
-///
 /// Placeholder for the first/trailing GREASE extension type.
 /// Must match the value used in contiguous_extensions and unknown_extensions.
 #[cfg(feature = "impersonate")]
@@ -434,8 +428,11 @@ fn emit_client_hello_for_retry(
                 exts.renegotiation_info = Some(PayloadU8::empty());
                 // ALPS extension (0x44cd) for "h2", byte for byte as Chrome sends it. csqtt: primp sent
                 // "ɻ2" (C9 BB 32) so that no server would negotiate ALPS, which rustls cannot answer (it
-                // sends no client EncryptedExtensions); none of the VK hosts the core talks to negotiates
-                // it with "h2" offered (measured, card p3-https-alps-grease-like-chrome)
+                // sends no client EncryptedExtensions, so a server that negotiated it would end the
+                // handshake). Measured with "h2" offered (card p3-https-alps-grease-like-chrome): the core's
+                // u.myteam.vmailru.net, calls.okcdn.ru, login.vk.ru and api.vk.ru (id.vk.ru is on
+                // login.vk.ru's addresses) and real Chrome's 28 VK, Mail.ru and OK hosts negotiate none;
+                // api.ok.ru, api.okcdn.ru and api.vk.me were not reached
                 let v = vec![0, 3, 2, b'h', b'2']; // u16 list length 3, u8 name length 2, "h2"
                 exts.unknown_extensions
                     .push((ExtensionType::Unknown(0x44cd), Payload::new(v)));
@@ -833,6 +830,8 @@ fn emit_client_hello_for_retry(
         }
 
         // Update unknown_extensions GREASE entries to match
+        // csqtt: a drawn value may equal a placeholder (0x0a0a, 0x6a6a); this one pass visits each entry once, which is
+        // what keeps the two entries apart — a second pass would give both the same type
         for (ext_type, _) in exts.unknown_extensions.iter_mut() {
             if *ext_type == ExtensionType::Unknown(GREASE_EXT_FIRST_PLACEHOLDER) {
                 *ext_type = ExtensionType::Unknown(grease_ext_first);

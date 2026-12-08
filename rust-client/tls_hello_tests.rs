@@ -386,17 +386,20 @@ async fn chromium_hellos_carry_chromes_bytes_and_grease() {
             by_random += usize::from(grease[0] == u16::from_be_bytes([nibble << 4 | 0x0a; 2]));
             cipher_is_group += usize::from(grease[0] == grease[1]);
             versions.insert(grease[4]);
-            values.extend(grease);
+            // the cipher suite's and the group's, each drawn straight from its seed byte (the last extension's can
+            // become 0x0a0a by its `^ 0x1010`, the version's was 0x0a0a in every hello before)
+            values.extend([grease[0], grease[1]]);
             hellos += 1;
         }
     }
     assert_eq!(payloads.len(), 4, "ECH GREASE payloads {payloads:?}: not every size of Chrome's");
     // BoringSSL draws each GREASE value from its own byte of a secret seed: one in 16 of the cipher suite's matches the
     // random's rule (~11 of 180), the cipher suite's and the group's meet one time in 16, and 0x0a0a is one of the 16
+    // (missed in 360 draws with (15/16)^360 ≈ 1e-10)
     assert!(by_random < hellos / 4, "{by_random} of {hellos} cipher suite GREASE values follow the hello's random");
     assert!(cipher_is_group > 0, "the cipher suite's and the group's GREASE never met in {hellos} hellos");
     assert!(versions.len() >= 8, "the version GREASE took only {versions:04x?}");
-    assert!(values.contains(&0x0a0a), "0x0a0a never drawn in {hellos} hellos");
+    assert!(values.contains(&0x0a0a), "0x0a0a never drawn for a cipher suite or a group in {hellos} hellos");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
