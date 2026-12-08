@@ -68,4 +68,6 @@ overflow-checks = false
 [patch.crates-io]
 primp = { path = "vendor/primp" }
 primp-rustls = { path = "vendor/primp-rustls" }
+primp-h2 = { path = "vendor/primp-h2" }
+primp-hyper = { path = "vendor/primp-hyper" }
 netstack-smoltcp = { path = "vendor/netstack-smoltcp" }
