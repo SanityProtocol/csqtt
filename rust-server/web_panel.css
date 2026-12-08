@@ -289,10 +289,7 @@ dialog p { font-size: 14px; line-height: 20px; color: var(--muted); }
 /* the login page */
 .login { flex: 1; display: flex; align-items: center; justify-content: center; padding: 24px 16px; }
 .login .card { width: min(340px, 100%); gap: 14px; padding: 24px 22px 20px; }
-.login .brand { justify-content: center; align-self: center; }
-.login .brand-logo { width: 128px; }
-.login .brand-version { width: 67px; margin-bottom: 2.5px; }
-.login .s { text-align: center; margin-top: -8px; }
+.login h1 { margin: 0; text-align: center; font-size: 22px; line-height: 28px; font-weight: 600; }
 #e { min-height: 17px; color: var(--danger); font-size: 12.5px; line-height: 17px; }
 
 @media (max-width: 768px) {

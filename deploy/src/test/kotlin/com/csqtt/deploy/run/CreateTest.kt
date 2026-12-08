@@ -115,6 +115,39 @@ class CreateTest {
     }
 
     @Test
+    fun aMoveOfAStockInstallWithNoSecretPathGetsThePlansOwn() {
+        // Card p3-panel-no-fingerprint, O10 of the DPI audit: a move kept a stock install's empty secret path, so the panel
+        // stayed at the root, where a prober reads it. The env lines a move writes, run as the box runs them.
+        val script = com.csqtt.deploy.bundle.Bundle.bytes("run.sh").toString(Charsets.UTF_8)
+        val open = "\t\t{\n\t\t\tmv_line CSQTT_WEB_USER"
+        val lines = open + script.substringAfter("action_create() {").substringAfter(open).substringBefore("\n\t\t}") + "\n\t\t}\n"
+        val mvLine = "mv_line() {" + script.substringAfter("\nmv_line() {").substringBefore("\n}\n") + "\n}\n"
+        val dir = kotlin.io.path.createTempDirectory("mv-env").toFile()
+        try {
+            java.io.File(dir, "secrets").writeText("main_password=m\nweb_pass=plan-pass\nsecret_path=plansecret\n")
+            fun env(stock: String): List<String> {
+                java.io.File(dir, "csqtt.env").writeText(stock)
+                val sh = java.io.File(dir, "env.sh")
+                sh.writeText("RUN_DIR=${dir.path} cr_mv_store=${dir.path}\n" +
+                    "plan() { case \$1 in web_user) echo admin ;; public_ip | panel_host) echo 203.0.113.7 ;; esac; }\n" +
+                    mvLine + lines)
+                val proc = ProcessBuilder("sh", sh.path).redirectErrorStream(true).start()
+                assertTrue(proc.waitFor(30, java.util.concurrent.TimeUnit.SECONDS))
+                return proc.inputStream.bufferedReader().readText().lines().filter { it.isNotEmpty() }
+            }
+            // no line, or an empty one: the plan's new path, as for a missing login or password
+            for (stock in listOf("CSQTT_WEB_USER=stock\nCSQTT_WEB_PASS=stock-pass\n", "CSQTT_WEB_USER=stock\nCSQTT_WEB_SECRET_PATH=\n")) {
+                val written = env(stock)
+                assertTrue(written.toString(), "CSQTT_WEB_SECRET_PATH=plansecret" in written && "CSQTT_WEB_USER=stock" in written)
+            }
+            // the stock install's own path stays: its owner opens the panel there
+            assertTrue("CSQTT_WEB_SECRET_PATH=\"stock path\"" in env("CSQTT_WEB_SECRET_PATH=\"stock path\"\n"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun aMovePlanCarriesWhatItsRunReadsAndLeavesWhatOursTakesOver() {
         fun fixture(name: String) = checkNotNull(com.csqtt.deploy.inspect.Classifier::class.java.getResource("fixtures/$name.report"))
             .readText().let { com.csqtt.deploy.inspect.Inventory.from((com.csqtt.deploy.wire.LineCodec.parse(it) as com.csqtt.deploy.wire.Report.Complete).lines) }

@@ -180,7 +180,7 @@ class LeTest {
         assertFalse(runSh.contains("\$(le_venv)"))
         // review F4: where none is got, a short-lived certificate nothing here renews gives way to a self-signed one
         val keep = body("le_keep")
-        assertTrue(keep, "[ \"\$lk_days\" -lt 10 ]" in keep && "CN=rcgen self signed cert" in keep && "le_signal" in keep)
+        assertTrue(keep, "[ \"\$lk_days\" -lt 10 ]" in keep && "-days 3650 -subj \"/CN=\$lk_cn\"" in keep && "le_signal" in keep)
         // B14 verify: the run's own signal never starts a stopped Docker either
         assertTrue(body("le_signal").contains("systemctl is-active --quiet docker.service || return 0"))
         assertEquals(1, Regex("certonly").findAll(le).count())
@@ -248,6 +248,44 @@ class LeTest {
             // one there and a namespace: certbot inside it, the file hidden by a bind of /dev/null
             assertTrue(run("[ \"$*\" = '-m true' ] && exit 0; echo unshare \"$1\" \"$2\" \"$3\" \"$5\"").startsWith(
                 "unshare -m sh -c ${ini.path}"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun theSelfSignedCertificateARunMakesNamesThePanelsAddressAloneForTenYears() {
+        // Card p3-panel-no-fingerprint, O2 of the DPI audit: le_keep made it as rcgen's default looks (`CN=rcgen self signed
+        // cert`, localhost and 127.0.0.1 among its names), the server's own the same; both now name the panel's address alone.
+        // Run with the shell and openssl the box has: a moved store's Let's Encrypt certificate of 5 days gives way.
+        val dir = kotlin.io.path.createTempDirectory("le-keep").toFile()
+        try {
+            fun keep(panel: String): String {
+                val sh = File(dir, "keep.sh")
+                sh.writeText("in_state=${dir.path} le_panel=$panel\nrun_result() { :; }\nle_signal() { :; }\n" +
+                    "le_kind() {${body("le_kind")}\n}\nle_keep() {${body("le_keep")}\n}\n" +
+                    "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 5 -subj /CN=short " +
+                    "-keyout ${dir.path}/web_key.pem -out ${dir.path}/web_cert.pem >/dev/null 2>&1\n" +
+                    "le_keep moved done\n" +
+                    "openssl x509 -noout -subject -issuer -ext subjectAltName -in ${dir.path}/web_cert.pem 2>&1\n" +
+                    "openssl x509 -noout -checkend ${3649L * 86_400} -in ${dir.path}/web_cert.pem >/dev/null && echo lasts-3649\n" +
+                    "openssl x509 -noout -checkend ${3651L * 86_400} -in ${dir.path}/web_cert.pem >/dev/null || echo ends-by-3651\n")
+                val proc = ProcessBuilder("sh", sh.path).redirectErrorStream(true).start()
+                assertTrue(proc.waitFor(60, TimeUnit.SECONDS))
+                return proc.inputStream.bufferedReader().readText()
+            }
+            val ip = keep("203.0.113.7")
+            assertTrue(ip, "subject=CN = 203.0.113.7" in ip && "issuer=CN = 203.0.113.7" in ip && "IP Address:203.0.113.7" in ip)
+            assertTrue(ip, "lasts-3649" in ip && "ends-by-3651" in ip)
+            val domain = keep("panel.example.net")
+            assertTrue(domain, "subject=CN = panel.example.net" in domain && "DNS:panel.example.net" in domain)
+            // an address le_kind refuses: no name at all, never the address in the subject's syntax
+            val odd = keep("bad/name")
+            assertTrue(odd, "subject=CN = localhost" in odd && "IP Address" !in odd && "DNS:" !in odd)
+            for (shown in listOf(ip, domain, odd)) {
+                assertFalse(shown, "rcgen" in shown || "127.0.0.1" in shown || "short" in shown)
+            }
+            assertFalse(ip, "localhost" in ip)
         } finally {
             dir.deleteRecursively()
         }

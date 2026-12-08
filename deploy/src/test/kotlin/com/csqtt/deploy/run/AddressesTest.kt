@@ -509,7 +509,9 @@ class AddressesTest {
         assertTrue(le, "\tdns/*) ;;\n\tip/10.* | ip/127.*" in le)
         // where none is got, the server's own fallback certificate names a domain as a DNS name, an address as an IP
         val keep = body("le_keep")
-        assertTrue(keep, "dns) lk_san=\"\$lk_san,DNS:\$le_panel\" ;;" in keep && "ip) lk_san=\"\$lk_san,IP:\$le_panel\" ;;" in keep)
+        // (its only name, and its subject: card p3-panel-no-fingerprint; LeTest runs it)
+        assertTrue(keep, "dns) lk_cn=\$le_panel lk_san=\"subjectAltName=DNS:\$le_panel\" ;;" in keep &&
+            "ip) lk_cn=\$le_panel lk_san=\"subjectAltName=IP:\$le_panel\" ;;" in keep)
     }
 
     @Test

@@ -687,6 +687,36 @@ async fn shutdown_signal() {
     }
 }
 
+/// Days the panel's own certificate is valid for: ten years, as `openssl req -x509 -days 3650` (and run.sh's fallback)
+/// makes one. Not one year: once the leaf a phone pinned has expired, the app takes any new self-signed one, and nothing
+/// renews this one, so a short one would open every pinned phone's subscription refresh to an interceptor.
+const PANEL_CERT_DAYS: u64 = 3650;
+
+/// The web panel's self-signed certificate when it has none (card p3-panel-no-fingerprint, O2 of the DPI audit): its
+/// subject and issuer `CN=<address>`, the address its only name, ECDSA P-256, valid from now for [`PANEL_CERT_DAYS`] —
+/// what `openssl req -x509` makes by hand. Never rcgen's default (`CN=rcgen self signed cert`, 1975 to 4096), which named
+/// the library on every handshake, nor the box's hostname. No address known: `CN=localhost`, no name.
+fn panel_self_signed(address: &str) -> anyhow::Result<rcgen::CertifiedKey> {
+    let address = address.trim();
+    let names = if address.is_empty() { Vec::new() } else { vec![address.to_string()] };
+    // (an address that is no IP and no valid DNS name stays the CN alone)
+    let mut params = rcgen::CertificateParams::new(names)
+        .or_else(|_| rcgen::CertificateParams::new(Vec::<String>::new()))?;
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    params.distinguished_name.push(
+        rcgen::DnType::CommonName,
+        if address.is_empty() { "localhost" } else { address },
+    );
+    let since_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    params.not_before = rcgen::date_time_ymd(1970, 1, 1) + Duration::from_secs(since_epoch.as_secs());
+    params.not_after = params.not_before + Duration::from_secs(PANEL_CERT_DAYS * 86_400);
+    let key_pair = rcgen::KeyPair::generate()?;
+    let cert = params.self_signed(&key_pair)?;
+    Ok(rcgen::CertifiedKey { cert, key_pair })
+}
+
 #[cfg(unix)]
 async fn web_tls_reload_loop(
     tls_config: axum_server::tls_rustls::RustlsConfig,
@@ -1380,23 +1410,20 @@ async fn async_main() -> Result<()> {
         let cert_path = app.config_dir.join("web_cert.pem");
         let key_path = app.config_dir.join("web_key.pem");
         if !cert_path.exists() && !key_path.exists() {
-            let mut subject_alt_names = vec!["localhost".to_string(), "127.0.0.1".to_string()];
-            if let Ok(hostname) = std::fs::read_to_string("/etc/hostname") {
-                let hostname = hostname.trim().to_string();
-                if !hostname.is_empty() {
-                    subject_alt_names.push(hostname);
-                }
-            }
-            if let Ok(probe) = std::net::UdpSocket::bind("0.0.0.0:0") {
+            // the address the server was started with, else the one it routes out from
+            let mut address = app.configured_public_ip.clone();
+            if address.is_empty()
+                && let Ok(probe) = std::net::UdpSocket::bind("0.0.0.0:0")
+            {
                 let _ = probe.set_nonblocking(true);
                 if probe.connect("8.8.8.8:53").is_ok()
                     && let Ok(addr) = probe.local_addr()
                     && !addr.ip().is_loopback()
                 {
-                    subject_alt_names.push(addr.ip().to_string());
+                    address = addr.ip().to_string();
                 }
             }
-            if let Ok(cert) = rcgen::generate_simple_self_signed(subject_alt_names) {
+            if let Ok(cert) = panel_self_signed(&address) {
                 let cert_pem = cert.cert.pem();
                 let key_pem = cert.key_pair.serialize_pem();
                 let _ = tokio::fs::write(&cert_path, cert_pem).await;
@@ -2447,5 +2474,48 @@ mod version_tests {
         let args = Args::try_parse_from(["csqtt", "--read-store", "/var/lib/sanityprotocol/csqtt-deploy/r1/store"]).unwrap();
         assert_eq!(args.read_store.as_deref(), Some(std::path::Path::new("/var/lib/sanityprotocol/csqtt-deploy/r1/store")));
         assert!(!Args::command().render_help().to_string().contains("read-store"));
+    }
+}
+
+#[cfg(test)]
+mod panel_cert_tests {
+    /// The certificate's DER holds `needle` somewhere.
+    fn holds(der: &[u8], needle: &[u8]) -> bool {
+        der.windows(needle.len()).any(|window| window == needle)
+    }
+
+    #[test]
+    fn the_panels_own_certificate_names_its_address_alone_for_ten_years() {
+        // Card p3-panel-no-fingerprint, O2 of the DPI audit: rcgen's default named the library (subject and issuer
+        // `CN=rcgen self signed cert`), ran from 1975 to 4096 and listed localhost, 127.0.0.1 and the box's hostname.
+        let made = super::panel_self_signed("203.0.113.7").unwrap();
+        let params = made.cert.params();
+        let mut subject = rcgen::DistinguishedName::new();
+        subject.push(rcgen::DnType::CommonName, "203.0.113.7");
+        assert_eq!(params.distinguished_name, subject);
+        assert_eq!(params.subject_alt_names, vec![rcgen::SanType::IpAddress("203.0.113.7".parse().unwrap())]);
+        assert_eq!((params.not_after - params.not_before).whole_days(), 3650);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let from = (params.not_before - rcgen::date_time_ymd(1970, 1, 1)).whole_seconds();
+        assert!((now - 60..=now).contains(&from), "valid from now: {from} against {now}");
+        let der = made.cert.der();
+        assert!(!holds(der, b"rcgen") && !holds(der, b"localhost"));
+        // self-signed: the issuer is the subject, so the address is written twice (and the SAN holds its four bytes)
+        assert_eq!(der.windows(11).filter(|window| *window == b"203.0.113.7").count(), 2);
+        assert!(holds(der, &[0x87, 4, 203, 0, 113, 7]));
+        if let Ok(hostname) = std::fs::read_to_string("/etc/hostname")
+            && !hostname.trim().is_empty()
+        {
+            assert!(!holds(der, hostname.trim().as_bytes()), "the box's hostname is in it");
+        }
+        // a domain is a DNS name; no address at all, `CN=localhost` and no name
+        let domain = super::panel_self_signed("panel.example.net").unwrap();
+        assert_eq!(domain.cert.params().subject_alt_names.len(), 1);
+        assert!(holds(domain.cert.der(), b"panel.example.net"));
+        let bare = super::panel_self_signed("").unwrap();
+        assert!(bare.cert.params().subject_alt_names.is_empty() && holds(bare.cert.der(), b"localhost"));
+        // and what the server writes loads as a TLS pair
+        assert!(made.cert.pem().starts_with("-----BEGIN CERTIFICATE-----"));
+        assert!(made.key_pair.serialize_pem().contains("PRIVATE KEY"));
     }
 }

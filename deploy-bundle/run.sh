@@ -1205,11 +1205,12 @@ action_create() {
 	# returns and «Сертификат» certifies; it travels with the env through an update, a removal that keeps the store, a restore
 	if [ $cr_move = 1 ]; then
 		# a move: the stock install's own login, password, secret path and address, each value as its line had it (systemd reads
-		# both files alike); one missing (B5) is this plan's new one, which the app shows. Its main password is in its store
+		# both files alike); one missing (B5) is this plan's new one, which the app shows. Its main password is in its store. A
+		# secret path too: none left the panel at the root, where a prober reads it (card p3-panel-no-fingerprint, O10)
 		{
 			mv_line CSQTT_WEB_USER "$(plan web_user)"
 			mv_line CSQTT_WEB_PASS "$(sed -n 's/^web_pass=//p' "$RUN_DIR/secrets")"
-			mv_line CSQTT_WEB_SECRET_PATH ""
+			mv_line CSQTT_WEB_SECRET_PATH "$(sed -n 's/^secret_path=//p' "$RUN_DIR/secrets")"
 			mv_line CSQTT_PUBLIC_IP "$(plan public_ip)"
 			printf 'CSQTT_PANEL_HOST=%s\n' "$(plan panel_host)"
 		} >"$cr_state/env" && chmod 600 "$cr_state/env" || cr_fail "cannot write $cr_state/env"
@@ -2336,14 +2337,15 @@ le_keep() {
 		lk_to=$(openssl x509 -noout -enddate -in "$in_state/web_cert.pem" 2>/dev/null | sed 's/^notAfter=//')
 		lk_days=$(( ($(date -d "$lk_to" +%s 2>/dev/null || echo 0) - $(date -d "$lk_from" +%s 2>/dev/null || echo 0)) / 86400 ))
 		if [ -n "$lk_from" ] && [ "$lk_days" -lt 10 ]; then
-			# (the panel's address as what it is: a domain a DNS name, an IPv4 address an IP)
-			lk_san="subjectAltName=DNS:localhost,IP:127.0.0.1"
+			# (the panel's address as what it is: a domain a DNS name, an IPv4 address an IP) its subject and its only name, as
+			# the server's own has it: no localhost, nothing that names a library (card p3-panel-no-fingerprint)
+			lk_cn=localhost lk_san=
 			case $(le_kind "$le_panel") in
-			dns) lk_san="$lk_san,DNS:$le_panel" ;;
-			ip) lk_san="$lk_san,IP:$le_panel" ;;
+			dns) lk_cn=$le_panel lk_san="subjectAltName=DNS:$le_panel" ;;
+			ip) lk_cn=$le_panel lk_san="subjectAltName=IP:$le_panel" ;;
 			esac
-			(umask 077 && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 -subj "/CN=rcgen self signed cert" \
-				-addext "$lk_san" -keyout "$in_state/web_key.pem.new" -out "$in_state/web_cert.pem.new" >/dev/null 2>&1) &&
+			(umask 077 && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 -subj "/CN=$lk_cn" \
+				${lk_san:+-addext "$lk_san"} -keyout "$in_state/web_key.pem.new" -out "$in_state/web_cert.pem.new" >/dev/null 2>&1) &&
 				chmod 644 "$in_state/web_cert.pem.new" && mv -f "$in_state/web_key.pem.new" "$in_state/web_key.pem" &&
 				mv -f "$in_state/web_cert.pem.new" "$in_state/web_cert.pem" && le_signal
 		fi

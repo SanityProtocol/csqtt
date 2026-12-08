@@ -761,39 +761,22 @@ async fn root_with_secret(
     fallback_reject(token).await
 }
 
-async fn pwa_manifest(State(state): State<WebState>) -> Response {
+/// `/<secret>` without its slash: the panel's pages link their files relative to themselves, so they are served at
+/// `/<secret>/` alone (card p3-panel-no-fingerprint).
+async fn secret_without_slash(State(state): State<WebState>) -> Response {
     let secret = state.app.web_secret_path.trim().trim_matches('/');
-    if secret.is_empty() {
-        pwa_response(
-            PWA_MANIFEST,
-            "application/manifest+json; charset=utf-8",
-            "no-cache",
-        )
-    } else {
-        let prefix = format!("/{}", secret);
-        let base = format!("{}/", prefix);
-        let manifest = PWA_MANIFEST
-            .replace("\"id\": \"/\"", &format!("\"id\": \"{}\"", base))
-            .replace(
-                "\"start_url\": \"/\"",
-                &format!("\"start_url\": \"{}\"", base),
-            )
-            .replace("\"scope\": \"/\"", &format!("\"scope\": \"{}\"", base))
-            .replace(
-                "\"/pwa-icon-192.png\"",
-                &format!("\"{}/pwa-icon-192.png\"", prefix),
-            )
-            .replace(
-                "\"/pwa-icon-512.png\"",
-                &format!("\"{}/pwa-icon-512.png\"", prefix),
-            )
-            .replace("\"/pwa-icon.svg\"", &format!("\"{}/pwa-icon.svg\"", prefix));
-        pwa_response(
-            manifest,
-            "application/manifest+json; charset=utf-8",
-            "no-cache",
-        )
-    }
+    Redirect::temporary(&format!("/{}/", secret)).into_response()
+}
+
+/// The manifest names no product and carries no path: its addresses are relative to where it is served, so the one
+/// text fits a panel at the root and one under its secret path (card p3-panel-no-fingerprint). With no `id` the
+/// installed app's identity is its `start_url`, the panel's own address, as it was.
+async fn pwa_manifest() -> Response {
+    pwa_response(
+        PWA_MANIFEST,
+        "application/manifest+json; charset=utf-8",
+        "no-cache",
+    )
 }
 
 async fn pwa_service_worker() -> Response {
@@ -3102,7 +3085,19 @@ async fn group_admin_page(
         }
         return stealth_abort_response();
     }
-    Html(GROUP_ADMIN_HTML).into_response()
+    Html(public_page(GROUP_ADMIN_HTML)).into_response()
+}
+
+/// A page at a link's own address (`/<uuid>/…`): with a secret path nothing else answers outside it, so the page
+/// carries its QR script and its icon itself (card p3-panel-no-fingerprint).
+fn public_page(template: &str) -> String {
+    let icon = format!(
+        "data:image/svg+xml;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(PWA_ICON_SVG)
+    );
+    template
+        .replace("__PWA_ICON__", &icon)
+        .replace("__QRCODE_JS__", QRCODE_JS)
 }
 
 fn html_escape(input: &str) -> String {
@@ -3117,7 +3112,7 @@ fn html_escape(input: &str) -> String {
 fn render_client_sub_html(client_name: &str, csqtt_link: &str) -> String {
     let name_esc = html_escape(client_name);
     let link_esc = html_escape(csqtt_link);
-    CLIENT_SUB_HTML
+    public_page(CLIENT_SUB_HTML)
         .replace("__CLIENT_NAME__", &name_esc)
         .replace("__CSQTT_LINK__", &link_esc)
 }
@@ -3125,7 +3120,7 @@ fn render_client_sub_html(client_name: &str, csqtt_link: &str) -> String {
 fn render_group_sub_html(group_name: &str, clients_json: &str, count: usize) -> String {
     let name_esc = html_escape(group_name);
     let json_esc = js_json_embed(clients_json);
-    GROUP_SUB_HTML
+    public_page(GROUP_SUB_HTML)
         .replace("__GROUP_NAME__", &name_esc)
         .replace("__CLIENTS_COUNT__", &count.to_string())
         .replace("__CLIENTS_JSON__", &json_esc)
@@ -5530,6 +5525,23 @@ pub async fn run(
     app: Arc<App>,
     tls_config: axum_server::tls_rustls::RustlsConfig,
 ) -> anyhow::Result<()> {
+    let router = web_router(&app);
+    tokio::spawn(web_session_janitor(app.clone()));
+    tokio::spawn(web_slowloris_watchdog());
+    let bind = SocketAddr::new(app.web_bind, app.web_port);
+    println!("[WEB] HTTP/HTTPS listening on {bind}");
+    let acceptor = DualAcceptor::new(tls_config, app.clone());
+    axum_server::Server::bind(bind)
+        .acceptor(acceptor)
+        .serve(router.into_make_service_with_connect_info::<SocketAddr>())
+        .await?;
+    Ok(())
+}
+
+/// What the web port answers. With a secret path, nothing but the pages under it and the links' own addresses
+/// (`/<uuid>/…`); anything else, the root's `/favicon.ico` and `/manifest.webmanifest` included, is an RST (card
+/// p3-panel-no-fingerprint, O1 of the DPI audit: they named the product and the manifest gave the path away).
+fn web_router(app: &Arc<App>) -> Router {
     let state = WebState { app: app.clone() };
     let protected = Router::new()
         .route("/api/stats", get(stats))
@@ -5621,8 +5633,8 @@ pub async fn run(
             auth_middleware,
         ));
 
+    // the panel's page is at `/` or at `/<secret>/`, never `/<secret>` (its files are linked relative to it)
     let panel_routes = Router::new()
-        .route("/", get(panel_root))
         .route("/manifest.webmanifest", get(pwa_manifest))
         .route("/sw.js", get(pwa_service_worker))
         .route("/pwa-icon.svg", get(pwa_icon))
@@ -5636,25 +5648,18 @@ pub async fn run(
     let mut router = Router::new();
     let secret = app.web_secret_path.trim().trim_matches('/');
     if secret.is_empty() {
-        router = router.merge(panel_routes);
+        router = router.route("/", get(panel_root)).merge(panel_routes);
     } else {
         let prefix = format!("/{}", secret);
         let trailing_prefix = format!("{}/", prefix);
         router = router
             .route("/", get(root_with_secret))
+            .route(&prefix, get(secret_without_slash))
             .route(&trailing_prefix, get(panel_root))
             .nest(&prefix, panel_routes);
-        router = router
-            .route("/manifest.webmanifest", get(pwa_manifest))
-            .route("/sw.js", get(pwa_service_worker))
-            .route("/pwa-icon.svg", get(pwa_icon))
-            .route("/pwa-icon-192.png", get(pwa_icon_192))
-            .route("/pwa-icon-512.png", get(pwa_icon_512))
-            .route("/qrcode.min.js", get(qrcode_js))
-            .route("/favicon.ico", get(favicon));
     }
 
-    let router = router
+    router
         .route("/{uuid}/admin", get(group_admin_page))
         .route("/{uuid}/admin/", get(group_admin_page))
         .route("/{uuid}/api/data", get(group_admin_data_get))
@@ -5722,30 +5727,20 @@ pub async fn run(
         .route("/api/sub-group/{uuid}", get(group_sub_json))
         .route("/api/sub-group/{uuid}/", get(group_sub_json))
         .fallback(fallback_reject)
+        // a known path asked with another method: the RST too, never axum's own 405 (a `POST /` answered with one)
+        .method_not_allowed_fallback(fallback_reject)
         .layer(DefaultBodyLimit::max(WEB_BODY_LIMIT_BYTES))
         .layer(middleware::from_fn(security_headers))
-        .with_state(state);
-
-    tokio::spawn(web_session_janitor(app.clone()));
-    tokio::spawn(web_slowloris_watchdog());
-    let bind = SocketAddr::new(app.web_bind, app.web_port);
-    println!("[WEB] HTTP/HTTPS listening on {bind}");
-    let acceptor = DualAcceptor::new(tls_config, app.clone());
-    axum_server::Server::bind(bind)
-        .acceptor(acceptor)
-        .serve(router.into_make_service_with_connect_info::<SocketAddr>())
-        .await?;
-    Ok(())
+        .with_state(state)
 }
 
 const PWA_MANIFEST: &str = r##"{
-  "id": "/",
-  "name": "CSQTT",
-  "short_name": "CSQTT",
-  "description": "Панель управления сервером CSQTT",
+  "name": "Панель управления",
+  "short_name": "Панель",
+  "description": "Панель управления сервером",
   "lang": "ru",
-  "start_url": "/",
-  "scope": "/",
+  "start_url": "./",
+  "scope": "./",
   "display": "standalone",
   "display_override": ["window-controls-overlay", "standalone"],
   "prefer_related_applications": false,
@@ -5753,19 +5748,19 @@ const PWA_MANIFEST: &str = r##"{
   "theme_color": "#0a0a0c",
   "icons": [
     {
-      "src": "/pwa-icon-192.png",
+      "src": "pwa-icon-192.png",
       "sizes": "192x192",
       "type": "image/png",
       "purpose": "any maskable"
     },
     {
-      "src": "/pwa-icon-512.png",
+      "src": "pwa-icon-512.png",
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "any maskable"
     },
     {
-      "src": "/pwa-icon.svg",
+      "src": "pwa-icon.svg",
       "sizes": "any",
       "type": "image/svg+xml",
       "purpose": "any maskable"
@@ -5787,7 +5782,7 @@ static PWA_ICON_512_PNG: LazyLock<Vec<u8>> = LazyLock::new(|| {
         .unwrap_or_default()
 });
 
-const PWA_SERVICE_WORKER: &str = r##"const CACHE_NAME = 'csqtt-panel-shell-2.5.0-pwa4';
+const PWA_SERVICE_WORKER: &str = r##"const CACHE_NAME = 'panel-shell-pwa5';
 const base = self.location.pathname.replace(/\/sw\.js$/, '');
 const SHELL_ASSETS = ['/manifest.webmanifest', '/pwa-icon.svg', '/pwa-icon-192.png', '/pwa-icon-512.png', '/qrcode.min.js'].map(p => (base ? base : '') + p);
 
@@ -5874,14 +5869,13 @@ const LOGIN_HTML: &str = concat!(
     <meta name="mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-    <link rel="manifest" href="/manifest.webmanifest">
-    <link rel="icon" type="image/svg+xml" href="/pwa-icon.svg">
-    <link rel="apple-touch-icon" href="/pwa-icon.svg">
-    <link rel="icon" type="image/png" sizes="192x192" href="/pwa-icon-192.png">
-    <meta property="og:title" content="CSQTT">
+    <link rel="manifest" href="manifest.webmanifest">
+    <link rel="icon" type="image/svg+xml" href="pwa-icon.svg">
+    <link rel="apple-touch-icon" href="pwa-icon.svg">
+    <link rel="icon" type="image/png" sizes="192x192" href="pwa-icon-192.png">
     <meta property="og:type" content="website">
-    <meta property="og:image" content="/pwa-icon.svg">
-    <title>CSQTT — Вход</title>
+    <meta property="og:image" content="pwa-icon.svg">
+    <title>Вход</title>
     <style>
 "##,
     include_str!("web_panel.css"),
@@ -5890,15 +5884,7 @@ const LOGIN_HTML: &str = concat!(
 <body>
     <main class="login">
         <form id="f" class="card">
-            <div class="brand" aria-label="CSQTT">
-                "##,
-    brand_logo!(),
-    r##"
-                "##,
-    brand_version!(),
-    r##"
-            </div>
-            <span class="s">сборка SanityProtocol</span>
+            <h1>Вход</h1>
             <div class="input-group">
                 <label for="u">Пользователь</label>
                 <input id="u" required autocomplete="username" autocapitalize="none" spellcheck="false">
@@ -5914,14 +5900,6 @@ const LOGIN_HTML: &str = concat!(
     <script>
         if (localStorage.getItem('csqtt-theme') === 'dark') { document.documentElement.setAttribute('data-theme', 'dark'); }
         const basePath = window.location.pathname.replace(/\/$/, '');
-        if (basePath) {
-            document.querySelectorAll('link[rel="manifest"], link[rel="icon"], link[rel="apple-touch-icon"]').forEach(el => {
-                const href = el.getAttribute('href');
-                if (href && href.startsWith('/')) {
-                    el.setAttribute('href', basePath + href);
-                }
-            });
-        }
         function caesarEncode(s) {
             const bytes = new TextEncoder().encode(s);
             let bin = '';
@@ -5963,13 +5941,12 @@ const CLIENT_SUB_HTML: &str = r##"<!DOCTYPE html>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="theme-color" content="#0a0a0c">
-    <link rel="icon" type="image/svg+xml" href="/pwa-icon.svg">
-    <link rel="apple-touch-icon" href="/pwa-icon.svg">
+    <link rel="icon" type="image/svg+xml" href="__PWA_ICON__">
+    <link rel="apple-touch-icon" href="__PWA_ICON__">
     <meta property="og:title" content="CSQTT">
     <meta property="og:type" content="website">
-    <meta property="og:image" content="/pwa-icon.svg">
     <title>Подписка: __CLIENT_NAME__</title>
-    <script src="/qrcode.min.js"></script>
+    <script>__QRCODE_JS__</script>
     <style>
         :root {
             --bg: #0a0a0c;
@@ -6196,12 +6173,12 @@ const GROUP_SUB_HTML: &str = r##"<!DOCTYPE html>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="theme-color" content="#0a0a0c">
-    <link rel="icon" type="image/svg+xml" href="/pwa-icon.svg">
-    <link rel="apple-touch-icon" href="/pwa-icon.svg">
+    <link rel="icon" type="image/svg+xml" href="__PWA_ICON__">
+    <link rel="apple-touch-icon" href="__PWA_ICON__">
     <meta property="og:title" content="CSQTT">
     <meta property="og:type" content="website">
     <title>Подписка группы: __GROUP_NAME__</title>
-    <script src="/qrcode.min.js"></script>
+    <script>__QRCODE_JS__</script>
     <style>
         :root {
             --bg: #0a0a0c;
@@ -6553,13 +6530,12 @@ const GROUP_ADMIN_HTML: &str = concat!(
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="theme-color" content="#0a0a0c">
-    <link rel="icon" type="image/svg+xml" href="/pwa-icon.svg">
-    <link rel="apple-touch-icon" href="/pwa-icon.svg">
+    <link rel="icon" type="image/svg+xml" href="__PWA_ICON__">
+    <link rel="apple-touch-icon" href="__PWA_ICON__">
     <meta property="og:title" content="CSQTT">
     <meta property="og:type" content="website">
-    <meta property="og:image" content="/pwa-icon.svg">
     <title>CSQTT — Панель группы</title>
-    <script src="/qrcode.min.js"></script>
+    <script>__QRCODE_JS__</script>
     <style>
 "##,
     include_str!("web_panel.css"),
@@ -7563,15 +7539,15 @@ const PANEL_HTML: &str = concat!(
     <meta name="mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-    <link rel="manifest" href="/manifest.webmanifest">
-    <link rel="icon" type="image/svg+xml" href="/pwa-icon.svg">
-    <link rel="apple-touch-icon" href="/pwa-icon.svg">
-    <link rel="icon" type="image/png" sizes="192x192" href="/pwa-icon-192.png">
+    <link rel="manifest" href="manifest.webmanifest">
+    <link rel="icon" type="image/svg+xml" href="pwa-icon.svg">
+    <link rel="apple-touch-icon" href="pwa-icon.svg">
+    <link rel="icon" type="image/png" sizes="192x192" href="pwa-icon-192.png">
     <meta property="og:title" content="CSQTT">
     <meta property="og:type" content="website">
-    <meta property="og:image" content="/pwa-icon.svg">
+    <meta property="og:image" content="pwa-icon.svg">
     <title>CSQTT</title>
-    <script src="/qrcode.min.js"></script>
+    <script src="qrcode.min.js"></script>
     <style>
 "##,
     include_str!("web_panel.css"),
@@ -9015,14 +8991,6 @@ const PANEL_HTML: &str = concat!(
 
     <script>
         const basePath = window.location.pathname.replace(/\/$/, '');
-        if (basePath) {
-            document.querySelectorAll('link[rel="manifest"], link[rel="icon"], link[rel="apple-touch-icon"]').forEach(el => {
-                const href = el.getAttribute('href');
-                if (href && href.startsWith('/')) {
-                    el.setAttribute('href', basePath + href);
-                }
-            });
-        }
         if ('serviceWorker' in navigator && window.isSecureContext) {
             window.addEventListener('load', () => {
                 navigator.serviceWorker.register((basePath || '') + '/sw.js', { scope: (basePath || '') + '/' }).catch(() => {});
@@ -11932,7 +11900,11 @@ mod tests {
     #[test]
     fn pwa_uses_standalone_shell_without_caching_authenticated_panel_data() {
         assert!(PWA_MANIFEST.contains("\"display\": \"standalone\""));
-        assert!(PWA_MANIFEST.contains("\"start_url\": \"/\""));
+        // relative to the manifest's own address: the panel's page, at the root or under its secret path; no `id`, so the
+        // installed app's identity stays that address (card p3-panel-no-fingerprint)
+        assert!(PWA_MANIFEST.contains("\"start_url\": \"./\"") && PWA_MANIFEST.contains("\"scope\": \"./\""));
+        assert!(!PWA_MANIFEST.contains("\"id\"") && !PWA_MANIFEST.contains("\"/"));
+        assert!(!PWA_MANIFEST.to_lowercase().contains("csqtt"), "the manifest names no product");
         assert!(PWA_MANIFEST.contains("\"sizes\": \"192x192\""));
         assert!(PWA_MANIFEST.contains("pwa-icon-192.png"));
         assert!(PWA_MANIFEST.contains("pwa-icon-512.png"));
@@ -12378,6 +12350,19 @@ mod tests {
                 assert!(served.contains(local), "the router does not serve {local}");
             }
         }
+        // the panel's own files, linked relative to its page (at `/` or `/<secret>/`): the panel's routes beside it
+        // (card p3-panel-no-fingerprint)
+        for page in [PANEL_HTML, LOGIN_HTML] {
+            let relative: Vec<&str> = attribute_values(page, "href")
+                .into_iter()
+                .chain(attribute_values(page, "src"))
+                .filter(|value| !value.is_empty() && !value.starts_with(['/', '#', '$', '_']) && !value.contains(':'))
+                .collect();
+            assert!(relative.contains(&"manifest.webmanifest") && relative.contains(&"pwa-icon.svg"), "{relative:?}");
+            for file in relative {
+                assert!(served.contains(&format!("/{file}")), "the router does not serve {file} beside the page");
+            }
+        }
         assert!(attribute_values(PANEL_HTML, "href").contains(&"/api/logs/download"));
         for (page, tail) in [
             (PANEL_HTML, "/sub"),
@@ -12751,9 +12736,189 @@ mod tests {
         // the icons' licence goes wherever the icons go, and so into the binary
         let licence = include_str!("../app/src/main/assets/licenses/Lucide-LICENSE.txt");
         for page in [PANEL_HTML, GROUP_ADMIN_HTML, LOGIN_HTML] {
-            assert!(page.contains("сборка SanityProtocol"));
+            // the login page says no name (card p3-panel-no-fingerprint; the operator, 2026-12-08: «Neutral words»)
+            assert_eq!(page.contains("сборка SanityProtocol"), page != LOGIN_HTML);
             assert_eq!(page.contains("<symbol id=\"i-"), page.contains(licence));
         }
         assert!(PANEL_HTML.contains(licence) && GROUP_ADMIN_HTML.contains(licence));
+    }
+
+    /// An App as `main` makes one, its store in a fresh directory: the panel's path `secret`, the owner's link page at
+    /// `/owner-sub/sub`, a group's at `/group-sub/sub-group` and its admin page at `/group-admin/admin`.
+    fn router_app(secret: &str) -> std::sync::Arc<crate::App> {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "csqtt-web-router-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut db = crate::model::Database {
+            main_password: "owner-main-password".into(),
+            main_sub_uuid: "owner-sub".into(),
+            ..Default::default()
+        };
+        db.groups.insert(
+            "g1".into(),
+            crate::model::ClientGroup {
+                id: "g1".into(),
+                name: "Группа".into(),
+                admin_uuid: "group-admin".into(),
+                sub_uuid: "group-sub".into(),
+                ..Default::default()
+            },
+        );
+        let (auto_restart_interval_tx, _) = tokio::sync::watch::channel(0u8);
+        std::sync::Arc::new(crate::App {
+            db_persistence: crate::model::DatabasePersistence::new(dir.clone()).unwrap(),
+            db: tokio::sync::RwLock::new(db),
+            dns: tokio::sync::RwLock::new(String::new()),
+            startup_main_password: "owner-main-password".into(),
+            config_dir: dir.clone(),
+            listen: "127.0.0.1:46000".parse().unwrap(),
+            web_port: 46002,
+            web_bind: "127.0.0.1".parse().unwrap(),
+            web_user: "admin".into(),
+            web_pass: "web-password".into(),
+            web_secret_path: secret.into(),
+            public_ip: std::sync::Arc::new(tokio::sync::RwLock::new("203.0.113.7".into())),
+            configured_public_ip: "203.0.113.7".into(),
+            secure_cookie: true,
+            sessions: dashmap::DashMap::new(),
+            password_epochs: dashmap::DashMap::new(),
+            web_sessions: dashmap::DashMap::new(),
+            login_limits: dashmap::DashMap::new(),
+            web_auth_admission: std::sync::Mutex::new(()),
+            bytes_from_client: std::sync::Arc::new(AtomicU64::new(0)),
+            bytes_to_client: std::sync::Arc::new(AtomicU64::new(0)),
+            total_connections: AtomicU64::new(0),
+            cpu_percent: AtomicU64::new(0),
+            cpu_cores: AtomicU64::new(1),
+            started: 0,
+            derived_keys: dashmap::DashMap::new(),
+            logs: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            logging_active: AtomicBool::new(false),
+            stream_debug_active: std::sync::Arc::new(AtomicBool::new(false)),
+            log_file_path: dir.join("csqtt.log"),
+            proxy_route: tokio::sync::RwLock::new(None),
+            proxy_operation: tokio::sync::Mutex::new(()),
+            proxy_trigger: tokio::sync::Notify::new(),
+            proxy_port_listening: AtomicBool::new(true),
+            proxy_health_error: std::sync::RwLock::new(None),
+            memory_trim_gate: tokio::sync::Mutex::new(()),
+            memory_trim_count: AtomicU64::new(0),
+            memory_trim_last_unix: AtomicU64::new(0),
+            auto_restart_interval_tx,
+            restart_pending: AtomicBool::new(false),
+            dataplane: std::sync::OnceLock::new(),
+            vk: crate::vk_server::VkServer::new(dir, Box::new(crate::vk_http::Https)),
+        })
+    }
+
+    /// One unauthenticated GET through the panel's router: its status, headers and body.
+    async fn probe(router: &axum::Router, path: &str) -> (axum::http::StatusCode, axum::http::HeaderMap, Vec<u8>) {
+        use tower_service::Service;
+        let request = axum::http::Request::builder()
+            .uri(path)
+            .header(axum::http::header::HOST, "203.0.113.7:46002")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = router.clone().call(request).await.unwrap();
+        let (status, headers) = (response.status(), response.headers().clone());
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, headers, body.to_vec())
+    }
+
+    /// The files the panel's page links beside itself.
+    const PANEL_FILES: [&str; 7] = [
+        "manifest.webmanifest",
+        "sw.js",
+        "pwa-icon.svg",
+        "pwa-icon-192.png",
+        "pwa-icon-512.png",
+        "qrcode.min.js",
+        "favicon.ico",
+    ];
+
+    #[tokio::test]
+    async fn a_prober_without_the_secret_path_gets_nothing_but_the_rst() {
+        // Card p3-panel-no-fingerprint, O1 of the DPI audit: with a secret path set the root still answered
+        // /manifest.webmanifest with the product's name and the path itself, and /favicon.ico with one icon for every
+        // panel. Each of these is now the stealth answer (the acceptor turns it into an RST, no HTTP byte sent).
+        let router = super::web_router(&router_app("s3cretpath"));
+        let mut paths: Vec<String> = PANEL_FILES.iter().map(|file| format!("/{file}")).collect();
+        paths.extend(
+            ["/", "/api/login", "/apple-touch-icon.png", "/robots.txt", "/s3cret", "/s3cretpath2/", "/nobody/sub", "/nobody/admin"]
+                .map(String::from),
+        );
+        for path in paths {
+            let (_, headers, body) = probe(&router, &path).await;
+            assert!(headers.contains_key(super::STEALTH_ABORT_HEADER), "{path} answered a prober");
+            assert!(body.is_empty(), "{path} sent a body");
+        }
+        // a path the router knows, asked with another method, was axum's 405 (`POST /` with the path set): the RST too
+        for (method, path) in [("POST", "/"), ("PUT", "/"), ("OPTIONS", "/"), ("POST", "/nobody/sub"), ("DELETE", "/api/sub/nobody")] {
+            use tower_service::Service;
+            let request = axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = router.clone().call(request).await.unwrap();
+            assert!(response.headers().contains_key(super::STEALTH_ABORT_HEADER), "{method} {path}: {}", response.status());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_panel_and_its_files_answer_beside_its_page_and_name_no_product() {
+        for secret in ["s3cretpath", ""] {
+            let router = super::web_router(&router_app(secret));
+            let page = if secret.is_empty() { "/".to_string() } else { format!("/{secret}/") };
+            if !secret.is_empty() {
+                // without its slash, the page is sent to its own address, where its relative links resolve
+                let (status, headers, _) = probe(&router, &format!("/{secret}")).await;
+                assert_eq!(status, axum::http::StatusCode::TEMPORARY_REDIRECT);
+                assert_eq!(headers[axum::http::header::LOCATION], page.as_str());
+            }
+            let (status, headers, body) = probe(&router, &page).await;
+            let login = String::from_utf8(body).unwrap();
+            assert_eq!(status, axum::http::StatusCode::OK, "{page}");
+            assert!(!headers.contains_key(super::STEALTH_ABORT_HEADER));
+            // the operator, 2026-12-08: «Neutral words»
+            assert!(login.contains("<title>Вход</title>") && login.contains("<h1>Вход</h1>"), "{page}");
+            for named in ["aria-label=\"CSQTT\"", "class=\"brand-logo\"", "class=\"brand-version\"", "сборка SanityProtocol", "og:title"] {
+                assert!(!login.contains(named), "the login page says {named}");
+            }
+            for file in PANEL_FILES {
+                let (status, headers, body) = probe(&router, &format!("{page}{file}")).await;
+                assert_eq!(status, axum::http::StatusCode::OK, "{page}{file}");
+                assert!(!headers.contains_key(super::STEALTH_ABORT_HEADER) && !body.is_empty(), "{page}{file}");
+                let text = String::from_utf8_lossy(&body).to_lowercase();
+                assert!(!text.contains("csqtt"), "{file} names the product");
+                assert!(secret.is_empty() || !text.contains(secret), "{file} gives the path away");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_link_page_carries_its_qr_script_and_icon() {
+        // A page at a link's own address is outside the secret path, where nothing else answers now: it loads nothing
+        // from the root (card p3-panel-no-fingerprint).
+        let router = super::web_router(&router_app("s3cretpath"));
+        for path in ["/owner-sub/sub", "/group-sub/sub-group", "/group-admin/admin"] {
+            let (status, _, body) = probe(&router, path).await;
+            let page = String::from_utf8(body).unwrap();
+            assert_eq!(status, axum::http::StatusCode::OK, "{path}");
+            assert!(page.contains(&format!("<script>{}</script>", super::QRCODE_JS)), "{path}");
+            assert_eq!(attribute_values(&page, "href").iter().filter(|v| v.starts_with("data:image/svg+xml;base64,")).count(), 2);
+            for value in attribute_values(&page, "href").into_iter().chain(attribute_values(&page, "src")) {
+                assert!(!value.starts_with('/'), "{path} loads {value} from the root");
+            }
+            assert!(!page.contains("__PWA_ICON__") && !page.contains("__QRCODE_JS__") && !page.contains("og:image"));
+        }
+        // the templates' own names go in after the page's parts: a name that reads like a part stays a name
+        let page = super::render_client_sub_html("__QRCODE_JS__", "csqtt://x");
+        assert!(page.contains("<title>Подписка: __QRCODE_JS__</title>"));
     }
 }
