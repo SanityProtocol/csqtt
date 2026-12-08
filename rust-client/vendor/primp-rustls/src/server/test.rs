@@ -349,7 +349,7 @@ fn minimal_client_hello() -> ClientHelloPayload {
                 tls12: true,
                 tls13: true,
                 #[cfg(feature = "impersonate")]
-                grease: false,
+                grease: None,
             }),
             key_shares: Some(vec![KeyShareEntry {
                 group: NamedGroup::X25519,

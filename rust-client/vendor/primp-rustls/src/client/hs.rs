@@ -15,7 +15,7 @@ use crate::check::inappropriate_handshake_message;
 use crate::client::client_conn::ClientConnectionData;
 #[cfg(feature = "impersonate")]
 use crate::client::client_emulator::BrowserType;
-use crate::client::common::ClientHelloDetails;
+use crate::client::common::{ClientHelloDetails, GREASE_SEED_LEN};
 use crate::client::ech::EchState;
 use crate::client::{tls13, ClientConfig, EchMode, EchStatus};
 use crate::common_state::{CommonState, HandshakeKind, KxState, State};
@@ -118,29 +118,22 @@ fn chromium_contiguous_extensions(order: &[u8]) -> Vec<ExtensionType> {
     exts
 }
 
+/// csqtt: a hello's GREASE values (cipher suite, group, first extension, last extension, version) as BoringSSL draws
+/// Chrome's (`ssl_get_grease_value`): each is one of the 16 values 0x0a0a..0xfafa from its own byte of a secret
+/// per-connection seed, the two extensions made to differ by `^ 0x1010`. primp took them from the hello's own random
+/// (bytes 0, 18, 2, 3), which travels in the clear, kept the four apart and never drew 0x0a0a.
 #[cfg(feature = "impersonate")]
-fn generate_distinct_grease(random: &[u8; 32]) -> (u16, u16, u16, u16) {
-    let mut used: u16 = 0; // bit N set means high-nibble N is taken
-
-    let mut pick = |b: u8| -> u16 {
-        let mut idx = (b >> 4) as u16;
-        if idx == 0 {
-            idx = 1;
-        }
-        while (used >> idx) & 1 != 0 {
-            idx = idx % 15 + 1; // wrap 15 → 1
-        }
-        used |= 1 << idx;
-        let v = ((idx as u8) << 4) | 0x0a;
-        u16::from_ne_bytes([v, v])
+fn grease_values(seed: &[u8; GREASE_SEED_LEN]) -> (u16, u16, u16, u16, u16) {
+    let value = |b: u8| -> u16 {
+        let v = (b & 0xf0) | 0x0a;
+        u16::from_be_bytes([v, v])
     };
-
-    (
-        pick(random[0]),
-        pick(random[18]),
-        pick(random[2]),
-        pick(random[3]),
-    )
+    let ext_first = value(seed[2]);
+    let mut ext_last = value(seed[3]);
+    if ext_last == ext_first {
+        ext_last ^= 0x1010;
+    }
+    (value(seed[0]), value(seed[1]), ext_first, ext_last, value(seed[4]))
 }
 
 pub(super) type NextState<'a> = Box<dyn State<ClientConnectionData> + 'a>;
@@ -250,10 +243,15 @@ impl ClientHelloInput {
         #[cfg(not(feature = "impersonate"))]
         let chromium_extension_order = Vec::new();
 
+        // csqtt: the seed of this connection's GREASE values, secret like BoringSSL's (not the hello's random)
+        let mut grease_seed = [0u8; GREASE_SEED_LEN];
+        config.provider.secure_random.fill(&mut grease_seed)?;
+
         let hello = ClientHelloDetails::new(
             extra_exts.protocols.clone().unwrap_or_default(),
             extension_order_seed,
             chromium_extension_order,
+            grease_seed,
         );
 
         Ok(Self {
@@ -335,22 +333,31 @@ fn emit_client_hello_for_retry(
         tls13: config.supports_version(ProtocolVersion::TLSv1_3),
     };
 
+    // This connection's GREASE values, from its secret seed (as BoringSSL draws Chrome's)
+    #[cfg(feature = "impersonate")]
+    let grease_vals: Option<(u16, u16, u16, u16, u16)> = if config.browser_emulation.is_some() {
+        Some(grease_values(&input.hello.grease_seed))
+    } else {
+        None
+    };
+
     #[cfg(feature = "impersonate")]
     let mut supported_versions = SupportedProtocolVersions {
         tls12: config.supports_version(ProtocolVersion::TLSv1_2) && !forbids_tls12,
         tls13: config.supports_version(ProtocolVersion::TLSv1_3),
-        grease: false,
+        grease: None,
     };
 
     // Add GREASE to supported_versions only for Chrome-based browsers
     // Firefox doesn't send GREASE in supported_versions
+    // csqtt: the connection's own GREASE version, where primp sent 0x0a0a in every hello
     #[cfg(feature = "impersonate")]
     if let Some(be) = config.browser_emulation.as_ref() {
         if matches!(
             be.browser_type,
             BrowserType::Chrome | BrowserType::Edge | BrowserType::Opera
         ) {
-            supported_versions.grease = true;
+            supported_versions.grease = grease_vals.map(|(_, _, _, _, version)| version);
         }
     }
 
@@ -383,17 +390,9 @@ fn emit_client_hello_for_retry(
         .map(|skxg| skxg.name())
         .collect();
 
-    // Generate all 4 distinct GREASE values (matching real Chrome behavior)
+    // Replace hardcoded GREASE named group (0x0a0a) with the connection's value
     #[cfg(feature = "impersonate")]
-    let grease_vals: Option<(u16, u16, u16, u16)> = if config.browser_emulation.is_some() {
-        Some(generate_distinct_grease(&input.random.0))
-    } else {
-        None
-    };
-
-    // Replace hardcoded GREASE named group (0x0a0a) with dynamic value from random
-    #[cfg(feature = "impersonate")]
-    if let Some((_, grease_ng, _, _)) = grease_vals {
+    if let Some((_, grease_ng, _, _, _)) = grease_vals {
         for ng in named_groups_vec.iter_mut() {
             if *ng == NamedGroup::GREASE {
                 *ng = NamedGroup::Unknown(grease_ng);
@@ -433,21 +432,24 @@ fn emit_client_hello_for_retry(
                 exts.session_ticket = Some(ClientSessionTicket::Request);
                 // Renegotiation info extension for Chrome fingerprinting
                 exts.renegotiation_info = Some(PayloadU8::empty());
-                // ALPS extension (0x44cd) — "һ2" (Cyrillic he + 2) looks like "h2" but bytes differ
-                // so servers never negotiate ALPS (rustls can't handle the response)
-                let mut v = vec![0, 4, 3]; // u16 total_len=4, u8 proto_len=3
-                v.extend_from_slice(b"\xC9\xBB\x32"); // һ2
+                // ALPS extension (0x44cd) for "h2", byte for byte as Chrome sends it. csqtt: primp sent
+                // "ɻ2" (C9 BB 32) so that no server would negotiate ALPS, which rustls cannot answer (it
+                // sends no client EncryptedExtensions); none of the VK hosts the core talks to negotiates
+                // it with "h2" offered (measured, card p3-https-alps-grease-like-chrome)
+                let v = vec![0, 3, 2, b'h', b'2']; // u16 list length 3, u8 name length 2, "h2"
                 exts.unknown_extensions
                     .push((ExtensionType::Unknown(0x44cd), Payload::new(v)));
                 // GREASE extensions for Chrome fingerprinting (RFC 8701)
-                // Chrome places GREASE at first and last positions in the extension list
+                // Chrome places GREASE at first and last positions in the extension list: the first
+                // one empty, the last one a single zero byte, BoringSSL's "fake non-empty extension"
+                // (csqtt: primp sent the last one empty too)
                 exts.unknown_extensions.push((
                     ExtensionType::Unknown(GREASE_EXT_FIRST_PLACEHOLDER),
                     Payload::empty(),
                 ));
                 exts.unknown_extensions.push((
                     ExtensionType::Unknown(GREASE_EXT_LAST_PLACEHOLDER),
-                    Payload::empty(),
+                    Payload::new(vec![0]),
                 ));
 
                 // Note: contiguous_extensions is set after all extensions are added (see below)
@@ -753,9 +755,9 @@ fn emit_client_hello_for_retry(
         })
         .collect();
 
-    // Replace hardcoded GREASE cipher suite (0x0a0a) with dynamic value from random
+    // Replace hardcoded GREASE cipher suite (0x0a0a) with the connection's value
     #[cfg(feature = "impersonate")]
-    if let Some((grease_cs, _, _, _)) = grease_vals {
+    if let Some((grease_cs, _, _, _, _)) = grease_vals {
         for cs in cipher_suites.iter_mut() {
             if *cs == CipherSuite::TLS_RESERVED_GREASE {
                 *cs = CipherSuite::Unknown(grease_cs);
@@ -810,10 +812,10 @@ fn emit_client_hello_for_retry(
         }
     }
 
-    // Replace GREASE extension types with dynamic values from random
+    // Replace GREASE extension types with this connection's values
     // This must happen AFTER contiguous_extensions is set for Chrome-based browsers
     #[cfg(feature = "impersonate")]
-    if let Some((_, _, grease_ext_first, grease_ext_last)) = grease_vals {
+    if let Some((_, _, grease_ext_first, grease_ext_last, _)) = grease_vals {
         // Update contiguous_extensions GREASE entries (first and last positions)
         let contig_len = exts.contiguous_extensions.len();
         if contig_len >= 2 {
@@ -849,11 +851,18 @@ fn emit_client_hello_for_retry(
         extensions: exts,
     };
 
+    // csqtt: a Chromium hello's ECH GREASE is sized as Chrome's (see `EchGreaseConfig::grease_ext`)
+    #[cfg(feature = "impersonate")]
+    let chromium_hello = config.browser_emulation.as_ref().is_some_and(|be| be.is_chrome_based());
+    #[cfg(not(feature = "impersonate"))]
+    let chromium_hello = false;
+
     let ech_grease_ext = config.ech_mode.as_ref().and_then(|mode| match mode {
         EchMode::Grease(cfg) => Some(cfg.grease_ext(
             config.provider.secure_random,
             input.server_name.clone(),
             &chp_payload,
+            chromium_hello,
         )),
         _ => None,
     });

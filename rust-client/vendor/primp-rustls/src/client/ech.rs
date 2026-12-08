@@ -213,6 +213,7 @@ impl EchGreaseConfig {
         secure_random: &'static dyn SecureRandom,
         inner_name: ServerName<'static>,
         _outer_hello: &ClientHelloPayload,
+        chromium: bool,
     ) -> Result<EncryptedClientHello, Error> {
         trace!("Preparing GREASE ECH extension");
 
@@ -256,7 +257,13 @@ impl EchGreaseConfig {
             .unwrap();
         let mut random_len = [0u8; 2];
         secure_random.fill(&mut random_len)?;
-        let payload_len = 128 + (u16::from_be_bytes(random_len) % 97) as usize + tag_len;
+        let payload_len = if chromium {
+            // csqtt: Chrome's own rule (BoringSSL setup_ech_grease): 32 × (4..=7) + tag, a size rounded up to a
+            // multiple of 32 as RFC 9849 §6.1.3 says, so 144, 176, 208 or 240 bytes, never a length in between
+            32 * (4 + usize::from(random_len[0] % 4)) + tag_len
+        } else {
+            128 + (u16::from_be_bytes(random_len) % 97) as usize + tag_len
+        };
         let mut payload = vec![0; payload_len];
         secure_random.fill(&mut payload)?;
 

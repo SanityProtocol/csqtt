@@ -41,20 +41,28 @@ pub(super) struct ClientHelloDetails {
     /// csqtt: this connection's order of a Chromium hello's middle extensions (empty for other hellos), drawn once so a
     /// second hello after a HelloRetryRequest keeps the first one's order, as Chrome does.
     pub(super) chromium_extension_order: Vec<u8>,
+    /// csqtt: the secret random bytes this connection's GREASE values come from (BoringSSL's `grease_seed`), drawn once
+    /// so a second hello after a HelloRetryRequest keeps the first one's values, as Chrome does.
+    pub(super) grease_seed: [u8; GREASE_SEED_LEN],
     pub(super) offered_cert_compression: bool,
 }
+
+/// csqtt: one seed byte for each GREASE value of a hello: cipher suite, group, first and last extension, version.
+pub(super) const GREASE_SEED_LEN: usize = 5;
 
 impl ClientHelloDetails {
     pub(super) fn new(
         alpn_protocols: Vec<ProtocolName>,
         extension_order_seed: u16,
         chromium_extension_order: Vec<u8>,
+        grease_seed: [u8; GREASE_SEED_LEN],
     ) -> Self {
         Self {
             alpn_protocols,
             sent_extensions: Vec::new(),
             extension_order_seed,
             chromium_extension_order,
+            grease_seed,
             offered_cert_compression: false,
         }
     }

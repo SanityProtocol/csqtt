@@ -696,9 +696,10 @@ impl TlsListElement for KeyShareEntry {
 pub(crate) struct SupportedProtocolVersions {
     pub(crate) tls13: bool,
     pub(crate) tls12: bool,
-    /// Include a GREASE version entry (0x0a0a) for browser fingerprinting
+    /// Include this GREASE version entry first, for browser fingerprinting (csqtt: the connection's own value; primp
+    /// sent 0x0a0a in every hello)
     #[cfg(feature = "impersonate")]
-    pub(crate) grease: bool,
+    pub(crate) grease: Option<u16>,
 }
 
 impl SupportedProtocolVersions {
@@ -722,8 +723,8 @@ impl Codec<'_> for SupportedProtocolVersions {
     fn encode(&self, bytes: &mut Vec<u8>) {
         let inner = LengthPrefixedBuffer::new(Self::LIST_LENGTH, bytes);
         #[cfg(feature = "impersonate")]
-        if self.grease {
-            ProtocolVersion::Unknown(0x0a0a).encode(inner.buf);
+        if let Some(grease) = self.grease {
+            ProtocolVersion::Unknown(grease).encode(inner.buf);
         }
         if self.tls13 {
             ProtocolVersion::TLSv1_3.encode(inner.buf);
@@ -749,7 +750,7 @@ impl Codec<'_> for SupportedProtocolVersions {
             tls13,
             tls12,
             #[cfg(feature = "impersonate")]
-            grease: false,
+            grease: None,
         })
     }
 }
