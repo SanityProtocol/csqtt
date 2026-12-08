@@ -52,8 +52,9 @@ const UDP_TRANSIENT_ERROR_WINDOW: Duration = Duration::from_secs(5);
 const OUTBOUND_QUEUE_CAPACITY: usize = 8;
 const OUTBOUND_IDLE_POLL: Duration = Duration::from_millis(20);
 const OUTBOUND_FLUSH_WAIT: Duration = Duration::from_millis(250);
-/// A UDP stream opens as libwebrtc's on a shared socket: a Binding to the TURN server, the Allocate this many
-/// milliseconds later (Chrome 155 ~45 ms, VK's Android app ~80 ms).
+/// A UDP stream opens with a Binding to the TURN server and its Allocate this many milliseconds later: Chrome 155 sends
+/// both from one shared socket ~45 ms apart; VK's Android app its Allocate ~80 ms after its Binding, from another socket
+/// (its Binding goes from the socket that carries its media, and a stream's media socket here is its allocation's).
 const ALLOCATE_AFTER_BINDING_MS: std::ops::RangeInclusive<u64> = 40..=90;
 
 #[inline]
@@ -474,7 +475,9 @@ impl TurnAllocation {
         let baseline = allocation.completion_sequence(METHOD_ALLOCATE);
         if let Err(error) = allocation.core.start_allocation() {
             allocation.shared.fail(Arc::from(format!("{error:#}")));
-            return Err(error);
+            // a driver that ended in the Binding's milliseconds (an ICMP error to it: no route, the network gone) said
+            // why first; that reason, not «closed», is what the worker reads to tell a network that is down
+            return Err(allocation.shared.terminal().map_or(error, |reason| anyhow!("{reason}")));
         }
         allocation.shared.wake.notify_one();
         let relay_address = match tokio::time::timeout(
@@ -539,15 +542,17 @@ impl TurnAllocation {
         // the ChannelBind goes after the relay's answer to the CreatePermission: libwebrtc never sends the two in one
         // millisecond. A refused or lost permission still gets its ChannelBind (which installs the permission too), as
         // before, and is asked again on its own timer
-        if let Err(error) = self
+        let permission = self
             .wait_for_completion(METHOD_CREATE_PERMISSION, permission_baseline, CONTROL_TIMEOUT)
-            .await
-            && self.shared.terminal().is_some()
-        {
-            return Err(error);
+            .await;
+        if permission.is_err() && self.shared.terminal().is_some() {
+            return permission;
         }
         let channel_baseline = self.completion_sequence(METHOD_CHANNEL_BIND);
         if let Err(error) = self.core.start_channel() {
+            // an allocation the CreatePermission's answer ended (its 437), seen before the driver said so: that answer
+            // is the error, as when the driver is first
+            let error = permission.err().unwrap_or(error);
             self.shared.fail(Arc::from(format!("{error:#}")));
             return Err(error);
         }

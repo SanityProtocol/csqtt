@@ -840,7 +840,8 @@ impl Inner {
         self.queue_packet(packet);
     }
 
-    /// VK's Android app's keepalive: a 28-byte Binding to the TURN server carrying 0x8021 alone, no FINGERPRINT. Over TCP
+    /// VK's Android app's keepalive: a 28-byte Binding to the TURN server carrying 0x8021 alone, no FINGERPRINT, from the
+    /// socket that carries the media (the app's media socket; here the allocation's, which carries the stream). Over TCP
     /// and TLS nothing goes (the 10-s tick stays: it is the core's look at its deadlines, see UNVERIFIED_AFTER).
     fn queue_keepalive(&mut self) {
         if self.transport != TurnControlTransport::Datagram {
@@ -1897,6 +1898,28 @@ mod tests {
         complete_empty_success(&core, METHOD_CHANNEL_BIND as u16, &key);
         assert_eq!(core.lock().permission_refresh, Some(permission_due));
         assert_ne!(core.lock().channel_refresh, channel_before);
+    }
+
+    /// A refresh that falls due while a request of its kind is still out is taken off its timer (the request's answer
+    /// arms the next one): a deadline left in the past would bring the driver back every millisecond.
+    #[test]
+    fn a_due_refresh_with_its_request_out_does_not_spin() {
+        let (core, key) = ready_core();
+        bind_ready_channel(&core, &key);
+        core.start_permission().unwrap();
+        core.start_channel().unwrap();
+        pull_requests(&core);
+        {
+            let now = Instant::now();
+            let mut inner = core.lock();
+            inner.permission_refresh = Some(now);
+            inner.channel_refresh = Some(now);
+        }
+        let wait = core.poll().unwrap().unwrap();
+        assert!(turn_requests(&core).is_empty(), "a second request of a kind went while one was out");
+        assert!(wait >= Duration::from_millis(100), "the next look is in {wait:?}: a past deadline was left behind");
+        let inner = core.lock();
+        assert!(inner.permission_refresh.is_none() && inner.channel_refresh.is_none());
     }
 
     #[test]

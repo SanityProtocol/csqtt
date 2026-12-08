@@ -1266,6 +1266,57 @@ async fn cancelled_connect_deallocates_server_allocation_after_late_success() {
         .unwrap();
 }
 
+/// Card p3-turn-like-vk: a stream dropped after its Binding and before its Allocate made nothing on the relay. Its
+/// driver ends at once, as one dropped before any word: no release to wait for, no cleanup slot held for 35 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_dropped_after_its_binding_ends_at_once() {
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server_address = server.local_addr().unwrap();
+    let peer: SocketAddr = "127.0.0.1:39014".parse().unwrap();
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    socket.connect(server_address).await.unwrap();
+    let core = NativeCore::create(server_address, USERNAME, PASSWORD, peer).unwrap();
+    let (snapshot, _) = watch::channel(CoreSnapshot::default());
+    let shared = Arc::new(DriverShared {
+        snapshot,
+        wake: Notify::new(),
+        closing: AtomicBool::new(false),
+        terminal_present: AtomicBool::new(false),
+        control_sent: AtomicBool::new(false),
+        channel: AtomicU16::new(0),
+        drops: Arc::default(),
+        native_pumps: AtomicU64::new(0),
+    });
+    let (incoming, _receiver) = crate::spsc_ring::channel(1);
+    core.start_keepalive().unwrap();
+    let driver = tokio::spawn(driver_loop(DriverRuntime {
+        outbound: TurnOutbound::Udp(socket.clone()),
+        inbound: TurnInbound::Udp(socket),
+        core: core.clone(),
+        pool: PacketPool::new(1),
+        incoming,
+        shared: shared.clone(),
+        server: server_address,
+        peer,
+    }));
+    let (binding, _) = recv_any_datagram(&server).await;
+    assert!(is_keepalive_binding(&binding));
+    assert!(!shared.control_sent.load(Ordering::Acquire), "a Binding counted as a word that made an allocation");
+    shared.request_cleanup();
+    let _ = core.graceful_shutdown();
+    tokio::time::timeout(Duration::from_secs(1), driver)
+        .await
+        .expect("the driver of a stream dropped after its Binding lingered")
+        .unwrap();
+    let mut wire = [0u8; 2048];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), server.recv_from(&mut wire))
+            .await
+            .is_err(),
+        "something went after the Binding"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_before_first_control_send_never_creates_allocation() {
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
