@@ -1201,8 +1201,9 @@ action_create() {
 	run_phase "state and unit" 30
 	# env (0600): the panel login, its secret path, the public address; never the main password, which env would apply over
 	# the store at every start (undoing a change made in the panel): it goes in the one-shot overrides the server consumes.
-	# CSQTT_PANEL_HOST is ours alone (the server reads no such key): the address the panel is opened at, which the read-back
-	# returns and «Сертификат» certifies; it travels with the env through an update, a removal that keeps the store, a restore
+	# CSQTT_PANEL_HOST is ours (a stock server reads no such key): the address the panel is opened at, which the read-back
+	# returns, «Сертификат» certifies and our server names in the certificate it makes when it has none (le_keep's too); it
+	# travels with the env through an update, a removal that keeps the store, a restore
 	if [ $cr_move = 1 ]; then
 		# a move: the stock install's own login, password, secret path and address, each value as its line had it (systemd reads
 		# both files alike); one missing (B5) is this plan's new one, which the app shows. Its main password is in its store. A

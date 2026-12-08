@@ -692,10 +692,23 @@ async fn shutdown_signal() {
 /// renews this one, so a short one would open every pinned phone's subscription refresh to an interceptor.
 const PANEL_CERT_DAYS: u64 = 3650;
 
+/// The address the panel's own certificate names: the panel's address as our runs write it («Адрес панели»,
+/// CSQTT_PANEL_HOST in the instance's env, the one run.sh's le_keep names too), else the one the box routes out from. Never
+/// `--public-ip` («Адрес подключения»): clients dial it, and it may be a forwarder in front of this box, whose address a
+/// certificate of this box must not carry (card p3-panel-no-fingerprint, the review's F1).
+fn panel_cert_address(panel_host: Option<String>, routed: impl FnOnce() -> Option<std::net::IpAddr>) -> String {
+    match panel_host.map(|host| host.trim().to_string()) {
+        Some(host) if !host.is_empty() => host,
+        _ => routed().map(|ip| ip.to_string()).unwrap_or_default(),
+    }
+}
+
 /// The web panel's self-signed certificate when it has none (card p3-panel-no-fingerprint, O2 of the DPI audit): its
-/// subject and issuer `CN=<address>`, the address its only name, ECDSA P-256, valid from now for [`PANEL_CERT_DAYS`] —
-/// what `openssl req -x509` makes by hand. Never rcgen's default (`CN=rcgen self signed cert`, 1975 to 4096), which named
-/// the library on every handshake, nor the box's hostname. No address known: `CN=localhost`, no name.
+/// subject and issuer `CN=<address>`, the address its only name, ECDSA P-256, valid from now for [`PANEL_CERT_DAYS`],
+/// a random serial and the extensions `openssl req -x509` writes (a key identifier by SHA-1 of the key, the same as the
+/// authority's, and a critical CA:TRUE) — what run.sh's le_keep makes with openssl; rcgen writes them in another order.
+/// Never rcgen's default (`CN=rcgen self signed cert`, 1975 to 4096, a serial derived from the key), which named the
+/// library on every handshake, nor the box's hostname. No address known: `CN=localhost`, no name.
 fn panel_self_signed(address: &str) -> anyhow::Result<rcgen::CertifiedKey> {
     let address = address.trim();
     let names = if address.is_empty() { Vec::new() } else { vec![address.to_string()] };
@@ -712,7 +725,19 @@ fn panel_self_signed(address: &str) -> anyhow::Result<rcgen::CertifiedKey> {
         .unwrap_or_default();
     params.not_before = rcgen::date_time_ymd(1970, 1, 1) + Duration::from_secs(since_epoch.as_secs());
     params.not_after = params.not_before + Duration::from_secs(PANEL_CERT_DAYS * 86_400);
+    // 20 random bytes, positive, as openssl's: rcgen's own serial is a hash of the key, which anyone can recompute
+    let mut serial = [0u8; 20];
+    aws_lc_rs::rand::fill(&mut serial).map_err(|_| anyhow::anyhow!("no randomness for a certificate serial"))?;
+    serial[0] &= 0x7f;
+    params.serial_number = Some(rcgen::SerialNumber::from_slice(&serial));
     let key_pair = rcgen::KeyPair::generate()?;
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    params.use_authority_key_identifier_extension = true;
+    params.key_identifier_method = rcgen::KeyIdMethod::PreSpecified(
+        aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY, key_pair.public_key_raw())
+            .as_ref()
+            .to_vec(),
+    );
     let cert = params.self_signed(&key_pair)?;
     Ok(rcgen::CertifiedKey { cert, key_pair })
 }
@@ -1410,19 +1435,13 @@ async fn async_main() -> Result<()> {
         let cert_path = app.config_dir.join("web_cert.pem");
         let key_path = app.config_dir.join("web_key.pem");
         if !cert_path.exists() && !key_path.exists() {
-            // the address the server was started with, else the one it routes out from
-            let mut address = app.configured_public_ip.clone();
-            if address.is_empty()
-                && let Ok(probe) = std::net::UdpSocket::bind("0.0.0.0:0")
-            {
+            let address = panel_cert_address(std::env::var("CSQTT_PANEL_HOST").ok(), || {
+                let probe = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
                 let _ = probe.set_nonblocking(true);
-                if probe.connect("8.8.8.8:53").is_ok()
-                    && let Ok(addr) = probe.local_addr()
-                    && !addr.ip().is_loopback()
-                {
-                    address = addr.ip().to_string();
-                }
-            }
+                probe.connect("8.8.8.8:53").ok()?;
+                let ip = probe.local_addr().ok()?.ip();
+                (!ip.is_loopback()).then_some(ip)
+            });
             if let Ok(cert) = panel_self_signed(&address) {
                 let cert_pem = cert.cert.pem();
                 let key_pem = cert.key_pair.serialize_pem();
@@ -2503,11 +2522,26 @@ mod panel_cert_tests {
         // self-signed: the issuer is the subject, so the address is written twice (and the SAN holds its four bytes)
         assert_eq!(der.windows(11).filter(|window| *window == b"203.0.113.7").count(), 2);
         assert!(holds(der, &[0x87, 4, 203, 0, 113, 7]));
-        if let Ok(hostname) = std::fs::read_to_string("/etc/hostname")
-            && !hostname.trim().is_empty()
-        {
-            assert!(!holds(der, hostname.trim().as_bytes()), "the box's hostname is in it");
-        }
+        // its names are the address alone (the box's hostname is never read, nor localhost written)
+        assert_eq!(params.distinguished_name.iter().count(), 1);
+        // the review's F2: a random 20-byte serial, never rcgen's own (SHA-256 of the key, which anyone recomputes), and
+        // the extensions openssl req -x509 writes: a key identifier by SHA-1 of the key, the authority's the same, CA:TRUE
+        let serial = params.serial_number.as_ref().unwrap().to_bytes();
+        assert_eq!(serial.len(), 20);
+        assert!(serial[0] < 0x80);
+        let key = made.key_pair.public_key_raw();
+        assert_ne!(&serial[1..], &aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, key).as_ref()[1..20]);
+        assert!(holds(der, &serial[2..]), "the serial is the one written (its leading zeros may be dropped)");
+        let other = super::panel_self_signed("203.0.113.7").unwrap();
+        assert_ne!(other.cert.params().serial_number, params.serial_number);
+        let sha1 = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY, key).as_ref().to_vec();
+        assert_eq!(params.key_identifier_method, rcgen::KeyIdMethod::PreSpecified(sha1.clone()));
+        assert_eq!(params.is_ca, rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained));
+        assert!(params.use_authority_key_identifier_extension);
+        // in the DER: the subject key identifier, the authority's keyid (the same 20 bytes) and a critical CA:TRUE
+        assert_eq!(der.windows(sha1.len()).filter(|window| *window == sha1.as_slice()).count(), 2);
+        assert!(holds(der, &[0x06, 3, 0x55, 0x1d, 0x0e]) && holds(der, &[0x06, 3, 0x55, 0x1d, 0x23]));
+        assert!(holds(der, &[0x06, 3, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff, 0x04, 0x05, 0x30, 0x03, 0x01, 0x01, 0xff]));
         // a domain is a DNS name; no address at all, `CN=localhost` and no name
         let domain = super::panel_self_signed("panel.example.net").unwrap();
         assert_eq!(domain.cert.params().subject_alt_names.len(), 1);
@@ -2517,5 +2551,19 @@ mod panel_cert_tests {
         // and what the server writes loads as a TLS pair
         assert!(made.cert.pem().starts_with("-----BEGIN CERTIFICATE-----"));
         assert!(made.key_pair.serialize_pem().contains("PRIVATE KEY"));
+    }
+
+    #[test]
+    fn the_certificate_names_the_panels_address_never_the_connections() {
+        // the review's F1: «Адрес подключения» (--public-ip) may be a forwarder in front of the box; the panel's address is
+        // CSQTT_PANEL_HOST, which our runs write and le_keep names; without it, the address the box routes out from
+        let routed = || Some("10.0.0.5".parse().unwrap());
+        assert_eq!(super::panel_cert_address(Some("panel.example.net".into()), routed), "panel.example.net");
+        assert_eq!(super::panel_cert_address(Some(" 203.0.113.7\n".into()), routed), "203.0.113.7");
+        assert_eq!(super::panel_cert_address(Some("  ".into()), routed), "10.0.0.5");
+        assert_eq!(super::panel_cert_address(None, routed), "10.0.0.5");
+        assert_eq!(super::panel_cert_address(None, || None), "");
+        // a panel host given, the routed address is never asked
+        assert_eq!(super::panel_cert_address(Some("203.0.113.7".into()), || -> Option<std::net::IpAddr> { panic!("asked") }), "203.0.113.7");
     }
 }

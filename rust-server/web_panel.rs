@@ -5898,7 +5898,7 @@ const LOGIN_HTML: &str = concat!(
         </form>
     </main>
     <script>
-        if (localStorage.getItem('csqtt-theme') === 'dark') { document.documentElement.setAttribute('data-theme', 'dark'); }
+        if (localStorage.getItem('panel-theme') === 'dark') { document.documentElement.setAttribute('data-theme', 'dark'); }
         const basePath = window.location.pathname.replace(/\/$/, '');
         function caesarEncode(s) {
             const bytes = new TextEncoder().encode(s);
@@ -6733,9 +6733,14 @@ const GROUP_ADMIN_HTML: &str = concat!(
         function toggleTheme() {
             const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
             document.documentElement.setAttribute('data-theme', isDark ? 'light' : 'dark');
-            localStorage.setItem('csqtt-theme', isDark ? 'light' : 'dark');
+            localStorage.setItem('panel-theme', isDark ? 'light' : 'dark');
         }
-        if (localStorage.getItem('csqtt-theme') === 'dark') {
+        // the theme under its own name, which the login page reads alone: once copied from «csqtt-theme», the name an
+        // older build kept it under (card p3-panel-no-fingerprint)
+        if (localStorage.getItem('panel-theme') === null && localStorage.getItem('csqtt-theme') !== null) {
+            localStorage.setItem('panel-theme', localStorage.getItem('csqtt-theme'));
+        }
+        if (localStorage.getItem('panel-theme') === 'dark') {
             document.documentElement.setAttribute('data-theme', 'dark');
         }
 
@@ -9011,12 +9016,17 @@ const PANEL_HTML: &str = concat!(
         function toggleTheme() {
             const isDark = document.body.parentElement.getAttribute('data-theme') === 'dark';
             document.body.parentElement.setAttribute('data-theme', isDark ? 'light' : 'dark');
-            localStorage.setItem('csqtt-theme', isDark ? 'light' : 'dark');
+            localStorage.setItem('panel-theme', isDark ? 'light' : 'dark');
             document.getElementById('themeIcon').innerHTML = isDark
                 ? '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>'
                 : '<circle cx="12" cy="12" r="5"></circle><line x1="12" y1="1" x2="12" y2="3"></line><line x1="12" y1="21" x2="12" y2="23"></line><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line><line x1="1" y1="12" x2="3" y2="12"></line><line x1="21" y1="12" x2="23" y2="12"></line><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line>';
         }
-        if (localStorage.getItem('csqtt-theme') === 'dark') { toggleTheme(); }
+        // the theme under its own name, which the login page reads alone: once copied from «csqtt-theme», the name an
+        // older build kept it under (card p3-panel-no-fingerprint)
+        if (localStorage.getItem('panel-theme') === null && localStorage.getItem('csqtt-theme') !== null) {
+            localStorage.setItem('panel-theme', localStorage.getItem('csqtt-theme'));
+        }
+        if (localStorage.getItem('panel-theme') === 'dark') { toggleTheme(); }
 
         const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 
@@ -12846,7 +12856,8 @@ mod tests {
         // Card p3-panel-no-fingerprint, O1 of the DPI audit: with a secret path set the root still answered
         // /manifest.webmanifest with the product's name and the path itself, and /favicon.ico with one icon for every
         // panel. Each of these is now the stealth answer (the acceptor turns it into an RST, no HTTP byte sent).
-        let router = super::web_router(&router_app("s3cretpath"));
+        let app = router_app("s3cretpath");
+        let router = super::web_router(&app);
         let mut paths: Vec<String> = PANEL_FILES.iter().map(|file| format!("/{file}")).collect();
         paths.extend(
             ["/", "/api/login", "/apple-touch-icon.png", "/robots.txt", "/s3cret", "/s3cretpath2/", "/nobody/sub", "/nobody/admin"]
@@ -12868,12 +12879,14 @@ mod tests {
             let response = router.clone().call(request).await.unwrap();
             assert!(response.headers().contains_key(super::STEALTH_ABORT_HEADER), "{method} {path}: {}", response.status());
         }
+        let _ = std::fs::remove_dir_all(&app.config_dir);
     }
 
     #[tokio::test]
     async fn the_panel_and_its_files_answer_beside_its_page_and_name_no_product() {
         for secret in ["s3cretpath", ""] {
-            let router = super::web_router(&router_app(secret));
+            let app = router_app(secret);
+            let router = super::web_router(&app);
             let page = if secret.is_empty() { "/".to_string() } else { format!("/{secret}/") };
             if !secret.is_empty() {
                 // without its slash, the page is sent to its own address, where its relative links resolve
@@ -12890,6 +12903,11 @@ mod tests {
             for named in ["aria-label=\"CSQTT\"", "class=\"brand-logo\"", "class=\"brand-version\"", "сборка SanityProtocol", "og:title"] {
                 assert!(!login.contains(named), "the login page says {named}");
             }
+            // nor in its source (the review's F3; the operator, 2026-12-08: «Clean it too»): the sheet's comments, the
+            // theme's key
+            for named in ["csqtt", "sanityprotocol", "amurcanov", "2.6.0"] {
+                assert!(!login.to_lowercase().contains(named), "the login page's source says {named}");
+            }
             for file in PANEL_FILES {
                 let (status, headers, body) = probe(&router, &format!("{page}{file}")).await;
                 assert_eq!(status, axum::http::StatusCode::OK, "{page}{file}");
@@ -12898,6 +12916,7 @@ mod tests {
                 assert!(!text.contains("csqtt"), "{file} names the product");
                 assert!(secret.is_empty() || !text.contains(secret), "{file} gives the path away");
             }
+            let _ = std::fs::remove_dir_all(&app.config_dir);
         }
     }
 
@@ -12905,7 +12924,8 @@ mod tests {
     async fn a_link_page_carries_its_qr_script_and_icon() {
         // A page at a link's own address is outside the secret path, where nothing else answers now: it loads nothing
         // from the root (card p3-panel-no-fingerprint).
-        let router = super::web_router(&router_app("s3cretpath"));
+        let app = router_app("s3cretpath");
+        let router = super::web_router(&app);
         for path in ["/owner-sub/sub", "/group-sub/sub-group", "/group-admin/admin"] {
             let (status, _, body) = probe(&router, path).await;
             let page = String::from_utf8(body).unwrap();
@@ -12920,5 +12940,6 @@ mod tests {
         // the templates' own names go in after the page's parts: a name that reads like a part stays a name
         let page = super::render_client_sub_html("__QRCODE_JS__", "csqtt://x");
         assert!(page.contains("<title>Подписка: __QRCODE_JS__</title>"));
+        let _ = std::fs::remove_dir_all(&app.config_dir);
     }
 }

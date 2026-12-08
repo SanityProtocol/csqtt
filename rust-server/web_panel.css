@@ -1,5 +1,6 @@
-/* csqttPanel: the server's web panel in the app's design (2.6.0). One sheet for the panel, the group admin page and the
-   login page, put into each by concat! in web_panel.rs. The colours are the app's, both themes; 1 px = 1 dp. */
+/* The server's web panel in the app's design. One sheet for the panel, the group admin page and the login page, put
+   into each by concat! in web_panel.rs. The colours are the app's, both themes; 1 px = 1 dp. It is served in each page:
+   no product name or version in it, the login page's included (card p3-panel-no-fingerprint). */
 :root {
     --bg: #F5F6F8; --surface: #FFFFFF; --raised: #EEF1F5; --line: #DCE0E7; --line-soft: #E8EBF0;
     --text: #1C2230; --muted: #5E6878; --faint: #626C7C; --track: #7A8494;
@@ -333,7 +334,7 @@ dialog p { font-size: 14px; line-height: 20px; color: var(--muted); }
     .grid2 > .input-group > label { align-self: auto; }
 }
 @media (max-width: 420px) {
-    /* the version beside CSQTT needs the room: the API button keeps its word, without the icon */
+    /* the version beside the name needs the room: the API button keeps its word, without the icon */
     .btn-api svg { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
