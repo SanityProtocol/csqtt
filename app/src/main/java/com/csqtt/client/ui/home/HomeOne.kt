@@ -56,6 +56,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.lerp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.csqtt.client.StopCause
 import com.csqtt.client.ConnectionState
 import com.csqtt.client.HomeNotice
 import com.csqtt.client.HomePick
@@ -183,6 +184,16 @@ internal fun HomeOne(view: HomeView) {
                                 }
                                 is HomeNotice.Stopped -> {
                                     NoteLine(notice.cause, colors.danger)
+                                    // «Без входа» the guest path could not carry (card p3-teams-guests, D15, D16)
+                                    if (notice.toAuto) {
+                                        NoteLine(
+                                            stringResource(
+                                                if (notice.cause == StopCause.GUEST_CLOSED) R.string.home_guest_closed_text else R.string.home_guest_unreachable_text,
+                                            ),
+                                            colors.muted,
+                                        )
+                                        NoteButtons { TextBtn(stringResource(R.string.home_to_auto), view.actions.toAuto) }
+                                    }
                                     // the server refused the password (P3 B4b-2; the canvas, F-HomeOneRefused, F-HomeOneRefusedNoSsh)
                                     when (val fix = notice.fix) {
                                         is PasswordFix.FromServer -> TextBtn(stringResource(R.string.home_refresh_server), { view.actions.refreshFromServer(fix) })

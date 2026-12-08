@@ -98,8 +98,8 @@ class HashCheckSurvivesDialogTest {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             compose.waitUntil(10_000) { shown("Туннель") }
             compose.onNodeWithText("Туннель").performClick()
-            compose.waitUntil(10_000) { shown("Хеши звонков VK · 1 из 6") }
-            compose.onNodeWithText("Хеши звонков VK · 1 из 6").performClick()
+            compose.waitUntil(10_000) { shown("Ссылки на звонки · 1 из 6") }
+            compose.onNodeWithText("Ссылки на звонки · 1 из 6").performClick()
             compose.waitUntil(5_000) { shown("Проверить актив") }
             compose.onNodeWithText("Проверить актив").performScrollTo().performClick()
             compose.waitUntil(5_000) { VkHashCheck.state.value == VkHashCheck.State.Running(SLOT) }
@@ -141,13 +141,13 @@ class HashCheckSurvivesDialogTest {
             store.saveVkHashesOnly(HASH)
             SettingsStore(context, ProfileScope.Fixed(SLOT)).mergeVkHashCheckResults(mapOf(HASH to VkHashValidationStatus.Invalid))
         }
-        val first = hasSetTextAction() and hasText("Хеш 1 (основной) *")
+        val first = hasSetTextAction() and hasText("Ссылка 1 (основная) *")
 
         ActivityScenario.launch(MainActivity::class.java).use {
             compose.waitUntil(10_000) { shown("Туннель") }
             compose.onNodeWithText("Туннель").performClick()
-            compose.waitUntil(10_000) { shown("Хеши звонков VK · добавить") }
-            compose.onNodeWithText("Хеши звонков VK · добавить").performClick()
+            compose.waitUntil(10_000) { shown("Ссылки на звонки · добавить") }
+            compose.onNodeWithText("Ссылки на звонки · добавить").performClick()
             compose.waitUntil(5_000) { shown("Недействителен") }
 
             // entered again: the field emptied and the same hash typed into it

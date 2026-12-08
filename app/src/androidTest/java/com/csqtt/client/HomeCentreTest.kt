@@ -53,7 +53,7 @@ class HomeCentreTest {
 
         private const val SLOT = 9
         private const val ALL = "Все профили и подписки"
-        private const val CAUSE = "Все VK-хеши недействительны: добавьте новые"
+        private const val CAUSE = "Все ссылки VK недействительны: добавьте новые"
     }
 
     @get:Rule

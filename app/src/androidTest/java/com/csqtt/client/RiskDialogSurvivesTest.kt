@@ -39,7 +39,7 @@ class RiskDialogSurvivesTest {
 
         private const val SLOT = 18
         private const val QUESTION = "входит в звонки от имени вашего аккаунта"
-        private const val HASHES = "По хешам"
+        private const val HASHES = "По ссылкам"
         private const val AROUND = "Свой звонок"
     }
 
@@ -91,7 +91,7 @@ class RiskDialogSurvivesTest {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             compose.waitUntil(10_000) { shown("Туннель") }
             compose.onNodeWithText("Туннель").performClick()
-            compose.waitUntil(10_000) { shown("Звонки VK") }
+            compose.waitUntil(10_000) { shown("Звонки") }
 
             // a way is switched with nothing asked
             pick(HASHES, AROUND)

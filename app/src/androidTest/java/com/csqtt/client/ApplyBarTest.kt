@@ -226,14 +226,14 @@ class ApplyBarTest {
         ActivityScenario.launch(MainActivity::class.java).use {
             compose.waitUntil(10_000) { shown("Туннель") }
             compose.onNodeWithText("Туннель").performClick()
-            compose.waitUntil(10_000) { shown("Хеши звонков VK", substring = true) }
+            compose.waitUntil(10_000) { shown("Ссылки на звонки", substring = true) }
             ShellTestKit.tunnelOn(SLOT)
             runBlocking { slot.saveTurnTransport(CsqttConstants.Tunnel.TURN_TRANSPORT_TCP_TLS) }
             compose.waitUntil(5_000) { bars() == 1 }
 
-            compose.onNodeWithText("Хеши звонков VK", substring = true).performScrollTo().performClick()
-            compose.waitUntil(5_000) { shown("Хеш 2") }
-            compose.onNode(hasSetTextAction() and hasText("Хеш 2")).performScrollTo().performTextReplacement(second)
+            compose.onNodeWithText("Ссылки на звонки", substring = true).performScrollTo().performClick()
+            compose.waitUntil(5_000) { shown("Ссылка 2") }
+            compose.onNode(hasSetTextAction() and hasText("Ссылка 2")).performScrollTo().performTextReplacement(second)
             compose.waitForIdle()
             assertFalse("the sheet stores on «Сохранить», not while it is typed", second in runBlocking { slot.vkHashes.first() })
 
@@ -271,7 +271,7 @@ class ApplyBarTest {
                 slot.saveSelectedTurnSubnet(TurnSubnetRegistry.subnets.first().id, ipLimit = "3")
             }
             val lines = listOf(
-                "Сейчас: 203.0.113.1", "Сейчас: $port", "Сейчас: прежний пароль", "Сейчас: прежние хеши", "Сейчас: Firefox",
+                "Сейчас: 203.0.113.1", "Сейчас: $port", "Сейчас: прежний пароль", "Сейчас: прежние ссылки", "Сейчас: Firefox",
                 "Сейчас: Все подсети · все IP",
             )
             for (line in lines) compose.waitUntil(5_000) { shown(line) }
@@ -280,11 +280,11 @@ class ApplyBarTest {
             assertEquals(1, bars())
             // nothing is said of the way to VK, which was not changed; changed, it says the run's (the hashes'
             // row gives place to the account's then, so it is taken back before the rest)
-            assertFalse(shown("Сейчас: По хешам"))
+            assertFalse(shown("Сейчас: По ссылкам"))
             runBlocking { slot.saveVkAccess(VkAccess.Around) }
-            compose.waitUntil(5_000) { shown("Сейчас: По хешам") }
+            compose.waitUntil(5_000) { shown("Сейчас: По ссылкам") }
             runBlocking { slot.saveVkAccess(VkAccess.Hashes) }
-            compose.waitUntil(5_000) { !shown("Сейчас: По хешам") && shown("Сейчас: прежние хеши") }
+            compose.waitUntil(5_000) { !shown("Сейчас: По ссылкам") && shown("Сейчас: прежние ссылки") }
             // the transport and the streams were not touched: nothing is said of them
             assertFalse(shown("Сейчас: UDP"))
             assertFalse(shown("Сейчас: 20"))
@@ -397,18 +397,18 @@ class ApplyBarTest {
         ActivityScenario.launch(MainActivity::class.java).use {
             compose.waitUntil(10_000) { shown("Туннель") }
             compose.onNodeWithText("Туннель").performClick()
-            compose.waitUntil(10_000) { shown("Хеши звонков VK", substring = true) }
+            compose.waitUntil(10_000) { shown("Ссылки на звонки", substring = true) }
             ShellTestKit.tunnelOn(SLOT)
-            compose.onNodeWithText("Хеши звонков VK", substring = true).performScrollTo().performClick()
-            compose.waitUntil(5_000) { shown("Хеш 2") }
-            compose.onNode(hasSetTextAction() and hasText("Хеш 2")).performScrollTo().performTextReplacement(second)
+            compose.onNodeWithText("Ссылки на звонки", substring = true).performScrollTo().performClick()
+            compose.waitUntil(5_000) { shown("Ссылка 2") }
+            compose.onNode(hasSetTextAction() and hasText("Ссылка 2")).performScrollTo().performTextReplacement(second)
             // the address emptied under the sheet: a change that waits, and one no start would take
             runBlocking { slot.saveFormAddress("", null, store.profileEpoch.first()) }
             compose.waitUntil(5_000) { bars() == 2 }
 
             compose.onAllNodes(hasText(ShellTestKit.RECONNECT)).onLast().performClick()
             compose.waitUntil(5_000) { shown(REFUSED) }
-            compose.waitUntil(5_000) { !shown("Хеш 2") }
+            compose.waitUntil(5_000) { !shown("Ссылка 2") }
             assertTrue("the sheet's hash went with the sheet", second in runBlocking { slot.vkHashes.first() })
             assertTrue("the running tunnel is not touched", sent.isEmpty())
         }

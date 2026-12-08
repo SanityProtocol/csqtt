@@ -534,6 +534,9 @@ private fun ListNotice(notice: HomeNotice, view: HomeView) {
             },
             // no VK account on the phone (the canvas's no-account card): why, and that nothing was started
             if (notice.cause == StopCause.SERVER_UNREACHABLE) stringResource(R.string.home_server_unreachable_text)
+            // «Без входа» the guest path could not carry (card p3-teams-guests, D15, D16): what helps, under the cause
+            else if (notice.cause == StopCause.GUEST_CLOSED) stringResource(R.string.home_guest_closed_text)
+            else if (notice.cause == StopCause.GUEST_UNREACHABLE) stringResource(R.string.home_guest_unreachable_text)
             else if (notice.cause == StopCause.VK_SIGN_IN) stringResource(R.string.home_stopped_no_account) else notice.refused?.let { refused ->
                 val at = noticeTime(refused.refusedAt)
                 if (refused.userId.isEmpty()) stringResource(R.string.home_stopped_refused, at)
@@ -556,6 +559,7 @@ private fun ListNotice(notice: HomeNotice, view: HomeView) {
                 }
                 null -> Unit
             }
+            if (notice.toAuto) Btn(stringResource(R.string.home_to_auto), actions.toAuto, kind = BtnKind.Primary, small = true)
             if (notice.vkSignIn) Btn(stringResource(R.string.home_stopped_vk), actions.vkSignIn, kind = BtnKind.Primary, small = true)
             if (notice.vkChoose) Btn(stringResource(R.string.home_stopped_choose), actions.vkChoose, kind = BtnKind.Primary, small = true)
             if (notice.appSettings) Btn(stringResource(R.string.home_app_settings), actions.appSettings, kind = BtnKind.Primary, small = true)

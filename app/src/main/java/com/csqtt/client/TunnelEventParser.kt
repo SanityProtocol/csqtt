@@ -54,6 +54,11 @@ object TunnelEventParser {
             override fun toString(): String = "ServerLogins(groups=$groups)"
         }
         data class Workers(val workers: Int) : Event()
+        /**
+         * `VK_IDENTITY` (card p3-teams-guests): the identity the run is on — `guest` or `account`; [reason]: why an «Авто»
+         * run moved to the account (`closed`, `no_answer`), "" otherwise.
+         */
+        data class Identity(val identity: String, val reason: String) : Event()
         data object TunLost : Event()
         /** M-86: the answer to a PROBE command; [ms] only for `synack` and `rst`. */
         data class Probe(val target: String, val port: Int, val ms: Long?, val result: String) : Event()
@@ -109,6 +114,9 @@ object TunnelEventParser {
                 if (groups <= 0) null else Event.ServerLogins(json, groups)
             }
             "TUN_LOST" -> Event.TunLost
+            "VK_IDENTITY" -> payload.optString("identity", "")
+                .takeIf { it == "guest" || it == "account" }
+                ?.let { Event.Identity(it, payload.optString("reason", "")) }
             "PROBE" -> Event.Probe(
                 target = payload.optString("target", ""),
                 port = payload.optInt("port", 0),

@@ -245,21 +245,25 @@ class TunnelService : Service() {
                         )
                         awaitVkNetwork()
                         if (!isCurrentStart(requestGeneration)) return@launch
-                        // both ways enter as the phone's VK account (VK closed guest entry on 2026-12-02): a fresh token
-                        // of it now, and by hashes the list — a link's owner's set with the participant's own, or an own
-                        // server's — as it is
-                        // «С сервера» needs no account (§4c.3): the server's logins, the ones kept first
-                        val resolution = if (access.needsAccount) {
-                            resolveAccount(store, access, intentHashes)
-                        } else {
-                            AccountResolution.Ok("", "", "")
+                        // who enters is the connection's «Авторизация» (card p3-teams-guests): the account's fresh token
+                        // now where the way needs it, the selected account's key alone for «Авто»'s reserve, nothing for a
+                        // guest or «С сервера»; and by links the list — a link's owner's set with the participant's own,
+                        // or an own server's — as it is
+                        val identity = read.identity
+                        if (access.guestCannotJoin(identity)) {
+                            TunnelManager.starting.value = false
+                            TunnelManager.updateLog("vk_guest_links", "[СТОП] ${StopCause.GUEST_NO_LINKS}", 99, true)
+                            if (isCurrentStart(requestGeneration)) TunnelManager.recordRunFailure(StopCause.GUEST_NO_LINKS, applicationContext)
+                            launch(Dispatchers.Main) { if (isCurrentStart(requestGeneration)) stopTunnel(finishVkCalls = true) }
+                            return@launch
                         }
+                        val resolution = resolveFor(store, access, identity, intentHashes)
                         if (resolution is AccountResolution.Failed) {
                             TunnelManager.starting.value = false
                             TunnelManager.updateLog(
                                 "vk_auto_calls_error",
                                 resolution.refusal?.logLine
-                                    ?: "[ERR] Звонки VK: аккаунт VK не ответил${resolution.reason?.let { " · $it" }.orEmpty()}",
+                                    ?: "[ERR] Звонки: аккаунт VK не ответил${resolution.reason?.let { " · $it" }.orEmpty()}",
                                 99,
                                 true,
                             )
@@ -302,6 +306,7 @@ class TunnelService : Service() {
                             vkHashMode = access.hashMode,
                             vkAccessToken = account.token,
                             vkAccount = account.key,
+                            vkIdentity = access.coreIdentity(identity),
                             streamsPerHash = read.settings.streamsPerHash,
                             serverLogins = if (access == VkAccess.Server) {
                                 store.serverLogins(
@@ -528,11 +533,12 @@ class TunnelService : Service() {
                 )
                 awaitVkNetwork()
                 if (!isCurrentStart(requestGeneration)) return@launch
-                // «С сервера» needs no account (§4c.3): the server's logins, the ones kept first
-                val resolution = if (access.needsAccount) {
-                    resolveAccount(store, access, source.hashes)
+                // who enters is the connection's «Авторизация» (card p3-teams-guests), as a START reads it
+                val identity = read.identity
+                val resolution = if (access.guestCannotJoin(identity)) {
+                    AccountResolution.Failed(null, StopCause.GUEST_NO_LINKS)
                 } else {
-                    AccountResolution.Ok("", "", "")
+                    resolveFor(store, access, identity, source.hashes)
                 }
                 val restored = resolution as? AccountResolution.Ok
                 val routing = store.routingSnapshot.first()   // M-57: one read, the same rule as every push
@@ -561,6 +567,7 @@ class TunnelService : Service() {
                     vkHashMode = access.hashMode,
                     vkAccessToken = restored?.token.orEmpty(),
                     vkAccount = restored?.key.orEmpty(),
+                    vkIdentity = access.coreIdentity(identity),
                     streamsPerHash = settings.streamsPerHash,
                     serverLogins = if (access == VkAccess.Server) store.serverLogins(source.peer, source.password) else "",
                     serverBinds = store.serverBinds(source.peer, source.password),
@@ -587,18 +594,23 @@ class TunnelService : Service() {
                 } else {
                     TunnelManager.updateLog(
                         "connection_credentials_error",
-                        (resolution as? AccountResolution.Failed)?.let { failed ->
-                            failed.refusal?.logLine ?: "[ERR] Звонки VK: аккаунт VK не ответил${failed.reason?.let { " · $it" }.orEmpty()}"
-                        } ?: "[ПОДКЛЮЧЕНИЕ] В ссылке и настройках нет действующих VK-хешей.",
+                        if (access.guestCannotJoin(identity)) {
+                            "[СТОП] ${StopCause.GUEST_NO_LINKS}"
+                        } else {
+                            (resolution as? AccountResolution.Failed)?.let { failed ->
+                                failed.refusal?.logLine ?: "[ERR] Звонки: аккаунт VK не ответил${failed.reason?.let { " · $it" }.orEmpty()}"
+                            } ?: "[ПОДКЛЮЧЕНИЕ] В ссылке и настройках нет действующих ссылок VK."
+                        },
                         99,
                         true,
                     )
                     if (isCurrentStart(requestGeneration)) {
                         TunnelManager.recordRunFailure(
-                            if (resolution is AccountResolution.Failed) {
-                                StopCause.vkCallsNotCreated(resolution.refusal)
-                            } else {
-                                StopCause.NO_HASHES
+                            when {
+                                // «По ссылкам» + «Без входа» (T6): a guest cannot join a VK call
+                                access.guestCannotJoin(identity) -> StopCause.GUEST_NO_LINKS
+                                resolution is AccountResolution.Failed -> StopCause.vkCallsNotCreated(resolution.refusal)
+                                else -> StopCause.NO_HASHES
                             },
                             applicationContext,
                         )
@@ -627,6 +639,18 @@ class TunnelService : Service() {
         }
         return true
     }
+
+    /**
+     * What a run of [access] under [identity] takes of the phone's VK account ([VkAccess.accountNeed], the one rule): a
+     * fresh token where it is required; for «Авто»'s reserve the selected account's key alone — its first token is asked
+     * when the run moves to it (`VK_TOKEN_NEEDED`), none is sent at the start; nothing for a guest or «С сервера».
+     */
+    private suspend fun resolveFor(store: SettingsStore, access: VkAccess, identity: VkIdentity, hashes: String): AccountResolution =
+        when (access.accountNeed(identity)) {
+            AccountNeed.Required -> resolveAccount(store, access, hashes)
+            AccountNeed.Reserve -> AccountResolution.Ok("", store.vkSelectedAccount.first(), "")
+            AccountNeed.None -> AccountResolution.Ok("", "", "")
+        }
 
     /**
      * The account a run of [access] enters its calls with: the phone's selected one — a fresh web token minted from its

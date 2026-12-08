@@ -19,8 +19,10 @@ internal data class RunUses(
     val linkMode: Boolean,
     val address: String,
     val port: Int,
-    /** The way to VK the run is on («Звонки VK»). */
+    /** The way to VK the run is on («Звонки»). */
     val access: VkAccess,
+    /** «Авторизация» the run started with (card p3-teams-guests). */
+    val identity: VkIdentity = VkIdentity.Auto,
     val captchaMode: String,
     val captchaSolve: String,
     val srtp: String,
@@ -47,6 +49,7 @@ internal data class RunUses(
                 address = read.source.address,
                 port = read.source.port,
                 access = taken.access,
+                identity = read.identity,
                 captchaMode = settings.captchaMode,
                 captchaSolve = settings.captchaSolveMethod,
                 srtp = settings.srtpMode,
@@ -164,11 +167,13 @@ internal data class StartCheck(
     val hashChecks: String,
     /** «Звонки VK» as stored. */
     val access: VkAccess,
-    /** The phone has a selected VK account: both ways need it (card p3-vk-account-entry). */
+    /** The phone has a selected VK account (card p3-vk-account-entry). */
     val tokenPresent: Boolean,
     val removedOwner: Set<String>,
     /** The owner's hashes the server sent for a link's profile (S8): once there, they are the set a run counts. */
     val received: List<String>,
+    /** «Авторизация» as stored (card p3-teams-guests): whether the way needs the account at all. */
+    val identity: VkIdentity = VkIdentity.Account,
 )
 
 /** Why a start of a profile that holds [check] would be refused; null when it would not. */
@@ -197,8 +202,11 @@ internal fun startBlocker(check: StartCheck): ConnectionStartBlocker? {
     policy(hashesReady = true)?.let { return it }
     // «С сервера» (card p3-vk-server-calls): the server's logins — no VK account on the phone and no hashes
     if (check.access == VkAccess.Server) return null
-    if (!check.tokenPresent) return ConnectionStartBlocker.Account
-    return policy(calls.ready(check.access, storedToken = true))
+    // card p3-teams-guests: «По ссылкам» as a guest never starts (T6); the account only where the way and its
+    // «Авторизация» need it (VkAccess.needsAccount) — a guest, and «Авто»'s reserve, start with none
+    if (check.access.guestCannotJoin(check.identity)) return ConnectionStartBlocker.GuestLinks
+    if (check.access.needsAccount(check.identity) && !check.tokenPresent) return ConnectionStartBlocker.Account
+    return policy(calls.ready(check.access, storedToken = true, identity = check.identity))
 }
 
 /** [startBlocker] of the store's profile, read now. */
@@ -219,6 +227,7 @@ internal suspend fun SettingsStore.startBlocker(): ConnectionStartBlocker? {
             tokenPresent = vkAccessToken.first().isNotBlank(),
             removedOwner = linkHashesRemoved.first(),
             received = receivedHashes.first(),
+            identity = vkIdentity.first(),
         ),
     )
 }

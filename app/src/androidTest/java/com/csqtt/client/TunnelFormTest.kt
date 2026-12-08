@@ -157,8 +157,8 @@ class TunnelFormTest {
             slot.saveVkHashesOnly("H".repeat(20))
             slot.saveVkAccess(VkAccess.Hashes)
         }
-        val perHashHelp = hasContentDescription("Подробнее: Потоки на хеш")
-        val perHash = "Сколько потоков ваш аккаунт VK открывает на каждом хеше"
+        val perHashHelp = hasContentDescription("Подробнее: Потоки на ссылку")
+        val perHash = "Сколько потоков ваш аккаунт VK открывает на каждой ссылке"
         ActivityScenario.launch(MainActivity::class.java).use {
             openTunnel()
             compose.onNodeWithText("Дополнительно").performScrollTo().performClick()
@@ -168,11 +168,11 @@ class TunnelFormTest {
             compose.waitUntil(5_000) { !shown("Понятно") }
 
             runBlocking { slot.saveVkAccess(VkAccess.Around) }
-            compose.waitUntil(5_000) { !shown("Потоки на хеш") }
+            compose.waitUntil(5_000) { !shown("Потоки на ссылку") }
             compose.onNode(hasContentDescription("Подробнее: Потоки")).performScrollTo().performClick()
             compose.waitUntil(5_000) { shown("Один поток даёт около 2 Мбит/с", substring = true) }
             assertFalse(shown(perHash, substring = true))
-            assertFalse("the own call has no hashes to speak of", shown("Потоки идут на хеши", substring = true))
+            assertFalse("the own call has no hashes to speak of", shown("Потоки идут на ссылки", substring = true))
         }
     }
 
@@ -200,7 +200,7 @@ class TunnelFormTest {
             compose.onNodeWithText("Дополнительно").performScrollTo().performClick()
             compose.waitUntil(5_000) { at(20) }
             assertTrue(shown("Рекомендуем не больше 50"))
-            assertFalse("no hashes in this way: nothing is said of them", shown("на хеш", substring = true))
+            assertFalse("no hashes in this way: nothing is said of them", shown("на ссылк", substring = true))
             tap(40)
             compose.waitUntil(5_000) { streams() == 40 }
             assertFalse(shown("Внимание!"))
@@ -235,7 +235,7 @@ class TunnelFormTest {
             slot.saveVkAccess(VkAccess.Hashes)
         }
         fun perHash() = runBlocking { slot.streamsPerHash.first() }
-        val track = hasContentDescription("Потоки на хеш")
+        val track = hasContentDescription("Потоки на ссылку")
         fun tap(stop: Int) = compose.onNode(track).performScrollTo().performTouchInput {
             val inset = 10.dp.toPx()
             click(Offset(inset + (width - 2 * inset) * (stop - 1) / 9f, centerY))
@@ -245,22 +245,22 @@ class TunnelFormTest {
             openTunnel()
             compose.onNodeWithText("Дополнительно").performScrollTo().performClick()
             // a new profile's 3, the green zone, and the total: five hashes × 3
-            compose.waitUntil(5_000) { shown("5 хешей × 3 = 15 потоков") }
+            compose.waitUntil(5_000) { shown("5 ссылок × 3 = 15 потоков") }
             assertFalse(shown(over))
             tap(5)
-            compose.waitUntil(5_000) { perHash() == 5 && shown("5 хешей × 5 = 25 потоков") }
+            compose.waitUntil(5_000) { perHash() == 5 && shown("5 ссылок × 5 = 25 потоков") }
             assertFalse("5 is still green", shown(over))
             // from 6 the line is orange and says why; nothing is asked
             tap(8)
-            compose.waitUntil(5_000) { perHash() == 8 && shown("5 хешей × 8 = 40 потоков") && shown(over) }
+            compose.waitUntil(5_000) { perHash() == 8 && shown("5 ссылок × 8 = 40 потоков") && shown(over) }
             assertFalse(shown("Внимание!"))
             tap(10)
-            compose.waitUntil(5_000) { perHash() == 10 && shown("5 хешей × 10 = 50 потоков") }
+            compose.waitUntil(5_000) { perHash() == 10 && shown("5 ссылок × 10 = 50 потоков") }
             tap(1)
-            compose.waitUntil(5_000) { perHash() == 1 && shown("5 хешей × 1 = 5 потоков") && !shown(over) }
+            compose.waitUntil(5_000) { perHash() == 1 && shown("5 ссылок × 1 = 5 потоков") && !shown(over) }
             // the hashes a start uses: six at most, the server's and the own (CORE_VK_HASHES)
             runBlocking { slot.saveVkHashesOnly(('A'..'G').joinToString(",") { it.toString().repeat(20) }) }
-            compose.waitUntil(5_000) { shown("6 хешей × 1 = 6 потоков") }
+            compose.waitUntil(5_000) { shown("6 ссылок × 1 = 6 потоков") }
         }
     }
 
@@ -633,7 +633,7 @@ class TunnelFormTest {
             compose.waitUntil(10_000) { shown("Запуск не начат: исправьте поля ниже") }
             assertTrue(shown("Укажите адрес сервера"))
             assertTrue(shown("Укажите пароль подключения"))
-            assertTrue(shown("Добавьте хотя бы один хеш звонка"))
+            assertTrue(shown("Добавьте хотя бы одну ссылку на звонок"))
 
             // what was lacking is filled in: its error goes with it
             field(ADDRESS).performTextReplacement("203.0.113.9")

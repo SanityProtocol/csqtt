@@ -552,6 +552,13 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         private val CAPTCHA_WBV_SOLVE_METHOD = profileString("captcha_wbv_solve_method")
 
         private val VK_HASH_MODE = profileString("vk_hash_mode")
+        // card p3-teams-guests: «Авторизация» of the connection (VkIdentity; absent = «Авто»), the user's alone (D9)
+        private val VK_IDENTITY = profileString("vk_identity")
+        // D10: the way the SERVER names (`calls`: "" «Свой звонок», hashes, server) — rewritten by every link,
+        // subscription refresh and read-back — and whether the user picked one; the two mode keys hold the way that
+        // runs: the user's pick, else the server's (writeServerWay, saveVkAccess, followServerWay)
+        private val VK_CALLS_SERVER = profileString("vk_calls_server")
+        private val VK_CALLS_PICKED = profileBoolean("vk_calls_picked")
 
         private val IS_WHITELIST = profileBoolean("is_whitelist")
         private val SPLIT_TUNNEL_WHITELIST_MIGRATED = booleanPreferencesKey("split_tunnel_whitelist_migrated")
@@ -1445,8 +1452,9 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             startCleanIfFree(prefs, profile)
             if (taken) stampAdded(prefs, profile, now)
             useParticipantLink(prefs, profile, write.link.trim())
-            // a node that takes a slot is a profile MADE from its link: the way its `calls` names; a refresh keeps the stored one
-            if (made) writeWayKeys(prefs, profile, VkAccess.ofCalls(parseCsqttLink(write.link.trim())?.calls))
+            // the node's `calls` is the server's way: a profile made from it takes it, a refreshed one follows it unless the
+            // user picked (D10)
+            writeServerWay(prefs, profile, parseCsqttLink(write.link.trim())?.calls, made)
 
             val power = write.power?.coerceIn(1, CsqttConstants.Tunnel.MAX_WORKERS)
             val storedWorkers = prefs[getProfileKey(WORKERS_PER_HASH, profile)]
@@ -1675,6 +1683,50 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             prefs[getProfileKey(VK_AUTH_MODE, profile)] = access.authMode
         }
 
+        /**
+         * D10 (card p3-teams-guests; the operator, 2026-12-08: «the profile follows the server unless the user picked»):
+         * the server's way [calls] for [profile], from a link, a subscription's node or a server's read-back — every one,
+         * not only the first. The way that runs follows it while the user has not picked; a pick holds until «Как на
+         * сервере» ([followServerWay]). A profile [made] from it now starts following. One made before this card and
+         * never written by a server since holds what it stored as the user's when that is not the server's way: the
+         * first server value cannot tell a pick from a link's start, and no store step rewrites a stored pair (the
+         * operator, 2026-12-03).
+         */
+        internal fun writeServerWay(prefs: MutablePreferences, profile: Int, calls: String?, made: Boolean) {
+            val server = VkAccess.ofCalls(calls)
+            val serverKey = getProfileKey(VK_CALLS_SERVER, profile)
+            val pickedKey = getProfileKey(VK_CALLS_PICKED, profile)
+            val first = prefs[serverKey] == null
+            prefs[serverKey] = server.calls
+            if (made) {
+                prefs.remove(pickedKey)
+            } else if (prefs[pickedKey] == true) {
+                return
+            } else if (first && prefs[getProfileKey(VK_AUTH_MODE, profile)] != null &&
+                VkAccess.of(prefs[getProfileKey(VK_HASH_MODE, profile)], prefs[getProfileKey(VK_AUTH_MODE, profile)]) != server
+            ) {
+                prefs[pickedKey] = true
+                return
+            }
+            writeWayKeys(prefs, profile, server)
+        }
+
+        /** D10: the user picked [access] for [profile] — it holds through every refresh until «Как на сервере». */
+        internal fun pickWayKeys(prefs: MutablePreferences, profile: Int, access: VkAccess) {
+            writeWayKeys(prefs, profile, access)
+            prefs[getProfileKey(VK_CALLS_PICKED, profile)] = true
+        }
+
+        /** D10, D18: «Как на сервере» — the pick goes, the profile runs the server's way («Свой звонок» if it named none). */
+        internal fun followServerWayKeys(prefs: MutablePreferences, profile: Int) {
+            prefs.remove(getProfileKey(VK_CALLS_PICKED, profile))
+            writeWayKeys(prefs, profile, VkAccess.ofCalls(prefs[getProfileKey(VK_CALLS_SERVER, profile)]))
+        }
+
+        /** D10: the server's way of [profile] and whether the user picked another. */
+        internal fun serverWayOf(prefs: Preferences, profile: Int): ServerWay =
+            ServerWay(VkAccess.ofCalls(prefs[getProfileKey(VK_CALLS_SERVER, profile)]), prefs[getProfileKey(VK_CALLS_PICKED, profile)] == true)
+
         /** A profile that holds no connection yet: a link or a node written into it now makes it (its way from the link's `calls`). */
         internal fun holdsNoConnection(prefs: Preferences, profile: Int): Boolean =
             listOf(PEER, CSQTT_LINK, SUBSCRIPTION_URL).all { prefs[getProfileKey(it, profile)].isNullOrBlank() }
@@ -1902,13 +1954,13 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         ): Int? {
             val open = prefs[ACTIVE_PROFILE] ?: CsqttConstants.Profiles.MIN_INDEX
             val profile = target ?: (addProfileKeys(prefs, linkMode = true, now) ?: return null).also { prefs[ACTIVE_PROFILE] = open }
-            // a profile that held no connection is MADE from this link: it takes the way the link's `calls` names (plan
-            // VK-ACCOUNT-ENTRY §4a.4); a link written over another keeps the stored way
+            // the link's `calls` is the server's way: a profile MADE from it takes it, one it is written over follows it
+            // unless the user picked (D10; was «keeps the stored way», plan VK-ACCOUNT-ENTRY §4a.4)
             val made = holdsNoConnection(prefs, profile)
             // a profile that held nothing until now is added now
             if (!profileInUse(prefs, profile)) stampAdded(prefs, profile, now)
             useParticipantLink(prefs, profile, link)
-            if (made) writeWayKeys(prefs, profile, VkAccess.ofCalls(parseCsqttLink(link)?.calls))
+            writeServerWay(prefs, profile, parseCsqttLink(link)?.calls, made)
             prefs.remove(getProfileKey(LINK_HASHES_REMOVED, profile))
             dropReceivedHashes(prefs, profile)   // a new link brings its own set
             // D2: a link imported by hand asks its server for bound keys afresh — the way back after the server was
@@ -2004,9 +2056,9 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 }
             }
             prefs[getProfileKey(VPS_REF, profile)] = vps
-            // «Звонки VK» of the server (plan VK-ACCOUNT-ENTRY §4a.5): a profile made for it, and one «Создать новый» or
-            // «Восстановить» writes, take the server's way; one older than the setting says none, «Свой звонок»
-            if (kept == null || record.takesWay) writeWayKeys(prefs, profile, VkAccess.ofCalls(record.vkCalls))
+            // «Звонки» of the server (plan VK-ACCOUNT-ENTRY §4a.5, D10): a profile made for it takes the server's way, and a
+            // read-back that says it is followed unless the user picked; one older than the setting says none, «Свой звонок»
+            if (kept == null || record.takesWay) writeServerWay(prefs, profile, record.vkCalls, made = kept == null)
             // the address a profile dials is the user's once it has one (their own domain for the box, say): the server's
             // is taken by a profile that has none. Ports, passwords and the panel are the server's, always
             if (prefs[getProfileKey(PEER, profile)].isNullOrBlank()) prefs[getProfileKey(PEER, profile)] = record.host
@@ -2473,11 +2525,19 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         }
     }
 
-    /** «Звонки VK»: the way the selected profile's two keys are ([VkAccess.of]). */
+    /** «Звонки»: the way the selected profile's two keys are ([VkAccess.of]). */
     internal val vkAccess: Flow<VkAccess> = dataStore.data.map { prefs ->
         val profile = selectedProfile(prefs)
         VkAccess.of(prefs[getProfileKey(VK_HASH_MODE, profile)], prefs[getProfileKey(VK_AUTH_MODE, profile)])
     }.distinctUntilChanged()
+
+    /** «Авторизация» of the selected profile; «Авто» when none is stored. */
+    internal val vkIdentity: Flow<VkIdentity> = dataStore.data.map { prefs ->
+        VkIdentity.of(prefs[getProfileKey(VK_IDENTITY, selectedProfile(prefs))])
+    }.distinctUntilChanged()
+
+    /** D10: the way the selected profile's server names and whether the user picked another (the «Звонки» list's first item). */
+    internal val serverWay: Flow<ServerWay> = dataStore.data.map { prefs -> serverWayOf(prefs, selectedProfile(prefs)) }.distinctUntilChanged()
 
     /**
      * The token of the phone's selected VK account, "" when none is selected: the one account every connection makes
@@ -3696,9 +3756,25 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
     internal suspend fun saveVkAccess(access: VkAccess) {
         dataStore.edit { prefs ->
             val profile = selectedProfile(prefs)
-            prefs[getProfileKey(VK_HASH_MODE, profile)] = access.hashMode
-            prefs[getProfileKey(VK_AUTH_MODE, profile)] = access.authMode
+            pickWayKeys(prefs, profile, access)
         }
+    }
+
+    /** «Как на сервере» (D10, D18): the user's pick goes, and the profile runs the server's way and follows it again. */
+    internal suspend fun followServerWay() {
+        dataStore.edit { prefs ->
+            followServerWayKeys(prefs, selectedProfile(prefs))
+        }
+    }
+
+    /** «Авторизация» of the selected profile (card p3-teams-guests). */
+    internal suspend fun saveVkIdentity(identity: VkIdentity) {
+        dataStore.edit { prefs -> prefs[getProfileKey(VK_IDENTITY, selectedProfile(prefs))] = identity.stored }
+    }
+
+    /** «Включить «Авто»» of «Главная»'s «Без входа» stop (D15): the run's [profile]'s «Авторизация» becomes «Авто». */
+    internal suspend fun saveVkIdentityOf(profile: Int, identity: VkIdentity) {
+        dataStore.edit { prefs -> prefs[getProfileKey(VK_IDENTITY, profile)] = identity.stored }
     }
 
     suspend fun saveObfsMode(mode: String) {
@@ -4375,6 +4451,10 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             deploy.put("secondary_vk_hash", prefs[getProfileKey(SECONDARY_VK_HASH, p)] ?: "")
             deploy.put("vk_auth_mode", prefs[getProfileKey(VK_AUTH_MODE, p)] ?: CsqttConstants.VkAuth.MODE_CALLS)
             deploy.put("vk_hash_mode", prefs[getProfileKey(VK_HASH_MODE, p)] ?: CsqttConstants.VkAutoHash.MODE_MANUAL)
+            // card p3-teams-guests: «Авторизация» and D10's pair of «Звонки» (the server's way, the user's pick)
+            deploy.put("vk_identity", VkIdentity.of(prefs[getProfileKey(VK_IDENTITY, p)]).stored)
+            prefs[getProfileKey(VK_CALLS_SERVER, p)]?.let { deploy.put("vk_calls_server", it) }
+            deploy.put("vk_calls_picked", prefs[getProfileKey(VK_CALLS_PICKED, p)] == true)
             // the VK access token is a VK account credential: it stays on this device (an export goes to the clipboard
             // and Downloads). Exports before 2.5.2 carried it blank in practice; the import below leaves a stored one alone.
             deploy.put("workers_per_hash", prefs[getProfileKey(WORKERS_PER_HASH, p)] ?: CsqttConstants.Tunnel.DEFAULT_WORKERS)
@@ -4503,6 +4583,19 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                     if (deploy.has("secondary_vk_hash")) mutable[getProfileKey(SECONDARY_VK_HASH, p)] = deploy.getString("secondary_vk_hash")
                     if (deploy.has("vk_auth_mode")) mutable[getProfileKey(VK_AUTH_MODE, p)] = deploy.getString("vk_auth_mode")
                     if (deploy.has("vk_hash_mode")) mutable[getProfileKey(VK_HASH_MODE, p)] = deploy.getString("vk_hash_mode")
+                    if (deploy.has("vk_identity")) mutable[getProfileKey(VK_IDENTITY, p)] = VkIdentity.of(deploy.getString("vk_identity")).stored
+                    // a file from before the pair names no server's way: the profile is then as one from before this card
+                    // (writeServerWay's first server value decides whether its way is the user's)
+                    if (deploy.has("vk_calls_server")) {
+                        mutable[getProfileKey(VK_CALLS_SERVER, p)] = VkAccess.ofCalls(deploy.getString("vk_calls_server")).calls
+                    } else {
+                        mutable.remove(getProfileKey(VK_CALLS_SERVER, p))
+                    }
+                    if (deploy.optBoolean("vk_calls_picked", false)) {
+                        mutable[getProfileKey(VK_CALLS_PICKED, p)] = true
+                    } else {
+                        mutable.remove(getProfileKey(VK_CALLS_PICKED, p))
+                    }
                     // blank (every export before 2.5.2) leaves the phone's account alone; exports no longer carry it.
                     // A file that names a token gives it as a paste does, checked as a paste is (the operator,
                     // 2026-12-01: «Проверять, как вставку»): its account is the phone's from here. A text that is no

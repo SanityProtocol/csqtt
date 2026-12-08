@@ -26,12 +26,27 @@ internal object StopCause {
     const val VK_CHOOSE_ACCOUNT = "Выберите аккаунт VK"
     /** VK's answer 17 of the account a call was asked with (VkRefusal.ConfirmNeeded): the account stays selected, its owner acts. */
     const val VK_CONFIRM_ACCOUNT = "VK требует подтвердить аккаунт: откройте VK и подтвердите вход"
-    const val ALL_HASHES_DEAD = "Все VK-хеши недействительны: добавьте новые"
-    const val NO_HASHES_LEFT = "Не осталось рабочих VK-хешей"
+    const val ALL_HASHES_DEAD = "Все ссылки VK недействительны: добавьте новые"
+    const val NO_HASHES_LEFT = "Не осталось рабочих ссылок VK"
     const val NO_CONNECTION_SOURCE = "Нет адреса сервера или ссылки: откройте «Туннель»"
     const val PASSWORD_UNREADABLE = "Пароль подключения не читается: введите его заново"
-    /** «По хешам» with no hash a start can use (the operator, 2026-12-03: the text says what to do). */
-    const val NO_HASHES = "Нет VK-хешей: добавьте свои или выберите «Свой звонок»"
+    /** «По ссылкам» with no link a start can use (the operator, 2026-12-03: the text says what to do; D8: «ссылки»). */
+    const val NO_HASHES = "Нет ссылок VK: добавьте свои или выберите «Свой звонок»"
+
+    /**
+     * «По ссылкам» + «Без входа» (card p3-teams-guests, D14 — T6): a VK Teams guest cannot join a VK call (M-T4) and the
+     * links are VK's: stopped before the start, with what to do.
+     */
+    const val GUEST_NO_LINKS = "В ссылки VK гостем не войти — выберите «Авто» или «Свой звонок»."
+
+    /** «Без входа» (D15): VK refused the guest — VK Teams lets no guest in. «Главная» offers «Включить «Авто»». */
+    const val GUEST_CLOSED = "VK закрыл вход гостям"
+
+    /** «Без входа» (D16): the Teams API did not answer from this network. «Главная» offers «Включить «Авто»». */
+    const val GUEST_UNREACHABLE = "Из этой сети нет входа гостем"
+
+    /** The causes «Главная» answers with «Включить «Авто»» (D15, D16). */
+    fun toAutoHelps(cause: String): Boolean = cause == GUEST_CLOSED || cause == GUEST_UNREACHABLE
     const val FOREGROUND_REFUSED = "Android не дал запустить туннель в фоне"
     const val VPN_REVOKED = "VPN отключён Android или другим приложением: включите снова"
     /** B6: the server refused this phone: the password's other devices fill its limit, none silent long enough to give way. */
@@ -220,9 +235,18 @@ internal object RunKeeps {
      * the core has exited, where [atExit] decides between another account and the stop. Any other fatal word ends the
      * run with what the core said.
      */
-    fun onFatal(code: String, message: String): CoreFatal {
+    fun onFatal(code: String, message: String, identity: VkIdentity = VkIdentity.Account): CoreFatal {
         val refusal = VkRefusal.ofEvent(code)
+        val guest = when (code) {
+            GUEST_CLOSED_EVENT -> StopCause.GUEST_CLOSED
+            GUEST_UNREACHABLE_EVENT -> StopCause.GUEST_UNREACHABLE
+            else -> null
+        }
         return when {
+            // the guest path could not go on (card p3-teams-guests): «Без входа» stops with it (D15, D16); «Авто» says it
+            // only when the phone gave no account to go on with — what helps then is a sign-in (the core's words in «Логи»)
+            guest != null && identity == VkIdentity.Auto -> CoreFatal.Stop(StopCause.VK_SIGN_IN, said = "[VK] $guest · аккаунта VK на телефоне нет")
+            guest != null -> CoreFatal.Stop(guest)
             ServerCallsWord.fallsBack(code) -> CoreFatal.ServerCalls(code, message)
             // the server's own refusals in the app's words: the event is the run's first cause, before any line of the log
             // (the review's F1 of p3-b4b2-pause: «Обновить с сервера» keys on PASSWORD_REFUSED)
@@ -257,21 +281,33 @@ internal object RunKeeps {
     fun deletionWaits(running: Boolean, starting: Boolean, paused: Boolean, stopping: Boolean): Boolean =
         paused || ((running || starting) && !stopping)
 
-    /** «Логи» when a run of «С сервера» goes on as «Свой звонок» (D6): the server out of reach, or its own refusal. */
-    const val SERVER_FALLBACK_LOG = "[VK] Звонки с сервера не получить из этой сети · этот запуск идёт «Свой звонок» на аккаунте телефона"
-    const val SERVER_REFUSED_FALLBACK_LOG = "[VK] Сервер не дал звонки VK · этот запуск идёт «Свой звонок» на аккаунте телефона"
+    /** The core's fatal events of the guest path (`vk_guest.rs`). */
+    const val GUEST_CLOSED_EVENT = "VK_GUEST_CLOSED"
+    const val GUEST_UNREACHABLE_EVENT = "VK_GUEST_UNREACHABLE"
+
+    /**
+     * «Логи» when a run of «С сервера» goes on as «Свой звонок» (D6; card p3-teams-guests, plan CALL-PROVIDERS §2.2.3:
+     * under the connection's «Авторизация»): the server out of reach, or its own refusal.
+     */
+    const val SERVER_FALLBACK_LOG = "[VK] Звонки с сервера не получить из этой сети · этот запуск идёт «Свой звонок»"
+    const val SERVER_REFUSED_FALLBACK_LOG = "[VK] Сервер не дал звонки VK · этот запуск идёт «Свой звонок»"
 
     /**
      * The exit of a core that got no logins from the server (D6): with an account selected on the phone ([selected]),
      * this run goes on as «Свой звонок» on it — the user accepted that account's risk at its sign-in; with none it stops,
      * saying what to do: another network, or a sign-in to VK. The server answering with its own reason says that reason.
      */
-    fun serverCallsExit(word: CoreFatal.ServerCalls, selected: String): ServerCallsExit = when {
-        selected.isNotBlank() -> ServerCallsExit.OwnCall(
-            selected, if (word.code == ServerCallsWord.UNREACHABLE) SERVER_FALLBACK_LOG else SERVER_REFUSED_FALLBACK_LOG,
-        )
-        word.code == ServerCallsWord.UNREACHABLE -> ServerCallsExit.Stop(StopCause.SERVER_UNREACHABLE)
-        else -> ServerCallsExit.Stop(StopCause.serverRefused(word.message))
+    fun serverCallsExit(word: CoreFatal.ServerCalls, selected: String, identity: VkIdentity = VkIdentity.Account): ServerCallsExit {
+        val said = if (word.code == ServerCallsWord.UNREACHABLE) SERVER_FALLBACK_LOG else SERVER_REFUSED_FALLBACK_LOG
+        return when {
+            // the plan's §2.2.3 (card p3-teams-guests): «Свой звонок» under the connection's «Авторизация» — a guest
+            // needs no account, «Авто» takes the selected one as its reserve (none: the guest alone)
+            identity == VkIdentity.Guest -> ServerCallsExit.OwnCall("", said)
+            identity == VkIdentity.Auto -> ServerCallsExit.OwnCall(selected, said)
+            selected.isNotBlank() -> ServerCallsExit.OwnCall(selected, said)
+            word.code == ServerCallsWord.UNREACHABLE -> ServerCallsExit.Stop(StopCause.SERVER_UNREACHABLE)
+            else -> ServerCallsExit.Stop(StopCause.serverRefused(word.message))
+        }
     }
 }
 

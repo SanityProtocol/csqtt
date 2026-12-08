@@ -35,6 +35,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.csqtt.client.ConnectionStartBlocker
 import com.csqtt.client.ConnectionStartCache
 import com.csqtt.client.VkAccess
+import com.csqtt.client.VkIdentity
 import com.csqtt.client.VkAccounts
 import com.csqtt.client.VkRefusal
 import com.csqtt.client.ConnectionState
@@ -122,6 +123,8 @@ internal class HomeActions(
     val refreshFromServer: (PasswordFix.FromServer) -> Unit = {},
     /** «Добавить VPS», for an own server the app has no SSH access to. */
     val addVps: () -> Unit = {},
+    /** «Включить «Авто»» of a «Без входа» stop (D15, D16): the connection's «Авторизация» becomes «Авто». */
+    val toAuto: () -> Unit = {},
 )
 
 /**
@@ -156,6 +159,8 @@ internal fun HomeTab(
     // «С сервера» needs no account on the phone (the operator, 2026-12-03: «If it's in "from server" mode - we don't
     // need it»): nothing is said of a missing one for the connection on that way
     val connectionAccess by connection.vkAccess.collectAsStateWithLifecycle(initialValue = null)
+    // card p3-teams-guests: whether the connection needs the account is its way AND its «Авторизация» (accountNeed)
+    val connectionIdentity by connection.vkIdentity.collectAsStateWithLifecycle(initialValue = null)
     val vkRefused by connection.vkAccountRefused.collectAsStateWithLifecycle(initialValue = ConnectionStartCache.refused.orEmpty())
     val notifications = rememberNotificationsEnabled()
     val owners = LocalOwners.current
@@ -179,11 +184,16 @@ internal fun HomeTab(
         notices = homeNotices(
             state, notifications, wifi, start.linkMissing, subscription, vkAccounts, start.accountSelected, vkRefused, questions,
             pausedFor, fix,
-            // nothing is said before the way is read (the review's F28), nor of an account «С сервера» does not need
-            noAccount = when (connectionAccess) {
-                null -> null
-                VkAccess.Server -> false
-                else -> vkAccountsKnown?.isEmpty()
+            // nothing is said before the way is read (the review's F28), nor of an account the way and its «Авторизация»
+            // do not need (a guest, «Авто»'s reserve, «С сервера»: VkAccess.accountNeed)
+            noAccount = run {
+                val access = connectionAccess
+                val identity = connectionIdentity
+                when {
+                    access == null || identity == null -> null
+                    !access.needsAccount(identity) -> false
+                    else -> vkAccountsKnown?.isEmpty()
+                }
             },
         ),
         actions = HomeActions(
@@ -202,6 +212,14 @@ internal fun HomeTab(
             addProfile = { nav.open(Routes.addProfile()) },
             reviewCertificate = { url -> nav.open(Routes.subCert(url)) },
             vkSignIn = { openVkSignIn(nav, auth.profile) },
+            toAuto = {
+                TunnelManager.scope.launch(Dispatchers.Main) {
+                    connection.saveVkIdentity(VkIdentity.Auto)
+                    TunnelManager.endGuestStop(context)
+                    // «Авто» goes on with the account when VK refuses the guest: with none on the phone, the sign-in
+                    if (vkAccounts.isEmpty()) openVkSignIn(nav, auth.profile)
+                }
+            },
             vkToken = { nav.open(Routes.vkToken(auth.profile)) },
             vkChoose = { nav.open(Routes.vkAccounts(auth.profile)) },
             appSettings = {
@@ -352,6 +370,8 @@ private fun rememberHomeStart(auth: TunnelAuthSnapshot, onInvalidConfiguration: 
     // connection. Null until this process has read them once
     remember(context) { ConnectionStartCache.follow(context) }
     val access by store.vkAccess.collectAsStateWithLifecycle(initialValue = ConnectionStartCache.access)
+    // card p3-teams-guests: whether the start needs the account is the way AND its «Авторизация»
+    val identity by store.vkIdentity.collectAsStateWithLifecycle(initialValue = VkIdentity.Auto)
     val vkToken by store.vkAccessToken.collectAsStateWithLifecycle(initialValue = ConnectionStartCache.token)
     val linkHashesRemoved by store.linkHashesRemoved.collectAsStateWithLifecycle(initialValue = emptySet())
     // the set the server sent is the one a link's run counts (SourceCalls): read with the two above
@@ -363,7 +383,7 @@ private fun rememberHomeStart(auth: TunnelAuthSnapshot, onInvalidConfiguration: 
     // the hash settings are read the hashes are not ready
     val blocker = remember(
         auth.csqttLinkMode, auth.csqttLink, auth.connectionPassword, auth.connectionPasswordState, storedPeer, manualPorts,
-        peerPort, vkHashes, checkResults, access, vkToken, linkHashesRemoved, received,
+        peerPort, vkHashes, checkResults, access, vkToken, linkHashesRemoved, received, identity,
     ) {
         val way = access
         if (!hashSettingsLoaded || way == null) {
@@ -384,6 +404,7 @@ private fun rememberHomeStart(auth: TunnelAuthSnapshot, onInvalidConfiguration: 
                     tokenPresent = vkToken?.isNotBlank() == true,
                     removedOwner = linkHashesRemoved,
                     received = received.orEmpty(),
+                    identity = identity,
                 ),
             )
         }

@@ -9,9 +9,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Card p3-vk-account-entry (plan VK-ACCOUNT-ENTRY §3.1, §4a.4, §4a.5): the way of «Звонки VK» is WRITTEN when a profile
+ * Card p3-vk-account-entry (plan VK-ACCOUNT-ENTRY §3.1, §4a.4, §4a.5): the way of «Звонки» is WRITTEN when a profile
  * is made — «Свой звонок» by default; from a link, a subscription's node or a server's read-back, the way its `calls`
- * names — and a later link or refresh keeps the stored way.
+ * names. Card p3-teams-guests (D10): a later link or refresh FOLLOWS the server's way, unless the user picked one.
  */
 class ProfileWayTest {
     private val hash = "o".repeat(20)
@@ -58,28 +58,57 @@ class ProfileWayTest {
     }
 
     @Test
-    fun `a later link on a profile keeps the way it holds`() {
+    fun `a later link on a profile follows the server's way, and the user's pick holds`() {
         val prefs = empty()
         val made = SettingsStore.importLinkKeys(prefs, byHashes, target = null)!!
-        SettingsStore.writeWayKeys(prefs, made, VkAccess.Around)
-        // the user's pick stands when the server's link is pasted over it, «По хешам» or not
-        assertEquals(made, SettingsStore.importLinkKeys(prefs, byHashes, target = made))
+        // the server's later link names another way: the profile follows it (D10)
+        assertEquals(made, SettingsStore.importLinkKeys(prefs, other, target = made))
         assertEquals(around, way(prefs, made))
-        SettingsStore.writeWayKeys(prefs, made, VkAccess.Hashes)
+        // the user's pick stands when the server's link is pasted over it, whatever way it names
+        SettingsStore.pickWayKeys(prefs, made, VkAccess.Hashes)
         assertEquals(made, SettingsStore.importLinkKeys(prefs, other, target = made))
         assertEquals(hashes, way(prefs, made))
+        assertEquals(ServerWay(VkAccess.Around, picked = true), SettingsStore.serverWayOf(prefs, made))
+        // «Как на сервере»: the server's way again, and following it
+        SettingsStore.followServerWayKeys(prefs, made)
+        assertEquals(around, way(prefs, made))
+        assertEquals(made, SettingsStore.importLinkKeys(prefs, byHashes, target = made))
+        assertEquals(hashes, way(prefs, made))
+        assertEquals(ServerWay(VkAccess.Hashes, picked = false), SettingsStore.serverWayOf(prefs, made))
     }
 
     @Test
-    fun `a subscription's new node takes its link's calls, and a refresh keeps the stored way`() {
+    fun `a subscription's new node takes its link's calls, a refresh follows the server, a pick holds`() {
         val prefs = empty()
         SettingsStore.writeSubscriptionNode(prefs, SubscriptionProfileWrite(5, byHashes, null, "Node", "Sub", "https://sub.example/x", null))
         assertEquals(hashes, way(prefs, 5))
-        SettingsStore.writeWayKeys(prefs, 5, VkAccess.Around)
-        SettingsStore.writeSubscriptionNode(prefs, SubscriptionProfileWrite(5, byHashes, null, "Node", "Sub", "https://sub.example/x", null))
-        assertEquals(around, way(prefs, 5))
+        SettingsStore.writeSubscriptionNode(prefs, SubscriptionProfileWrite(5, own, null, "Node", "Sub", "https://sub.example/x", null))
+        assertEquals("the refresh's server says «Свой звонок»", around, way(prefs, 5))
+        SettingsStore.pickWayKeys(prefs, 5, VkAccess.Hashes)
+        SettingsStore.writeSubscriptionNode(prefs, SubscriptionProfileWrite(5, own, null, "Node", "Sub", "https://sub.example/x", null))
+        assertEquals("the user's pick holds", hashes, way(prefs, 5))
         SettingsStore.writeSubscriptionNode(prefs, SubscriptionProfileWrite(6, own, null, "Node 2", "Sub", "https://sub.example/x", null))
         assertEquals(around, way(prefs, 6))
+    }
+
+    @Test
+    fun `a profile from before the pair holds its way as the user's only where it is not the server's`() {
+        // made before card p3-teams-guests: way keys, no server's way stored
+        val prefs = empty()
+        val made = SettingsStore.importLinkKeys(prefs, own, target = null)!!
+        prefs.remove(stringPreferencesKey(SettingsStore.slotKeyName("vk_calls_server", made)))
+        SettingsStore.writeWayKeys(prefs, made, VkAccess.Hashes)
+        // its first server value names another way: what it stored holds, as the user's
+        SettingsStore.importLinkKeys(prefs, own, target = made)
+        assertEquals(hashes, way(prefs, made))
+        assertTrue(SettingsStore.serverWayOf(prefs, made).picked)
+        // one whose stored way IS the server's follows from now on
+        val same = empty()
+        val second = SettingsStore.importLinkKeys(same, byHashes, target = null)!!
+        same.remove(stringPreferencesKey(SettingsStore.slotKeyName("vk_calls_server", second)))
+        SettingsStore.importLinkKeys(same, byHashes, target = second)
+        SettingsStore.importLinkKeys(same, own, target = second)
+        assertEquals(around, way(same, second))
     }
 
     @Test

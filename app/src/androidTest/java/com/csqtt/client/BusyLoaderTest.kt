@@ -140,8 +140,8 @@ class BusyLoaderTest {
             store.saveVkHashesOnly(HASH)
         }
         ActivityScenario.launch(MainActivity::class.java).use {
-            openTunnel("Хеши звонков VK · 1 из 6")
-            compose.onNodeWithText("Хеши звонков VK · 1 из 6").performClick()
+            openTunnel("Ссылки на звонки · 1 из 6")
+            compose.onNodeWithText("Ссылки на звонки · 1 из 6").performClick()
             compose.waitUntil(5_000) { shown("Проверить актив") }
             assertTrue("nothing is busy yet", loaders().fetchSemanticsNodes().isEmpty())
             compose.onNodeWithText("Проверить актив").performScrollTo()

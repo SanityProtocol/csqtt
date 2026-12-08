@@ -48,16 +48,16 @@ class VkAccessTest {
 
         private const val OWN = 25
         private const val LINK = 26
-        private const val FIELD = "Звонки VK"
+        private const val FIELD = "Звонки"
         private const val SIGN_IN = "Войти в VK"
         private const val TOKEN = "Токен"
         private const val PASTE = "Вставить токен"
         private const val ACCOUNT = "Аккаунт VK"
-        private const val UNUSED = "Хеши сервера не используются."
-        private const val NEEDED = "VK пускает в звонки только вошедших в аккаунт."
-        private const val REMOVED = "Все хеши сервера убраны"
+        private const val UNUSED = "Ссылки сервера не используются."
+        private const val NEEDED = "Нужен вход в VK."
+        private const val REMOVED = "Все ссылки сервера убраны"
         private const val ID = "7700077"
-        private val WAYS = listOf("Свой звонок", "По хешам")
+        private val WAYS = listOf("Свой звонок", "По ссылкам")
 
         // «?» says all three, «С сервера» third (card p3-vk-server-calls); in these profiles' lists it is shown off with its
         // reason, a choice no one picks, so [WAYS] is what the lists offer
@@ -89,6 +89,10 @@ class VkAccessTest {
         store.saveProfileConnectionSettings(OWN, peer = "203.0.113.25", serverPeerPort = 46000, connectionPassword = "pw-twenty-five", workersPerHash = 20)
         own.saveVkHashesOnly("H".repeat(20))
         link.saveCsqttParticipantLink(linkOf())
+        // card p3-teams-guests: these tests are of the ways on the phone's account — «Аккаунт VK»; «Авто» and «Без входа»,
+        // which start without one, are [autoAndNoEntryNeedNoAccount]'s
+        own.saveVkIdentity(VkIdentity.Account)
+        link.saveVkIdentity(VkIdentity.Account)
         store.pickConnection(OWN)
     }
 
@@ -143,9 +147,9 @@ class VkAccessTest {
             openTunnel()
             // «По хешам» (the profile holds no way keys, which read so): the account's place, then the hashes' button
             compose.waitUntil(5_000) { shown(SIGN_IN) && shown(NEEDED) }
-            assertTrue(shown("Хеши звонков VK · 1 из 6"))
+            assertTrue(shown("Ссылки на звонки · 1 из 6"))
             assertTrue(top(FIELD) < top(SIGN_IN))
-            assertTrue(top(SIGN_IN) < top("Хеши звонков VK · 1 из 6"))
+            assertTrue(top(SIGN_IN) < top("Ссылки на звонки · 1 из 6"))
             for (old in listOf("Доступ к VK", "Через API", "В обход API", "Пул звонков")) assertFalse(old, shown(old, substring = true))
             // no account: no way starts (plan VK-ACCOUNT-ENTRY §3.4)
             assertEquals(ConnectionStartBlocker.Account, runBlocking { own.startBlocker() })
@@ -157,8 +161,8 @@ class VkAccessTest {
             compose.onNode(hasContentDescription(PASTE) and hasText(TOKEN)).assertExists()
 
             // «Свой звонок»: the account alone — no hashes are needed
-            pick("По хешам", "Свой звонок")
-            compose.waitUntil(5_000) { runBlocking { own.vkAccess.first() } == VkAccess.Around && !shown("Хеши звонков VK", substring = true) }
+            pick("По ссылкам", "Свой звонок")
+            compose.waitUntil(5_000) { runBlocking { own.vkAccess.first() } == VkAccess.Around && !shown("Ссылки на звонки", substring = true) }
             assertTrue(shown(SIGN_IN))
             assertEquals(ConnectionStartBlocker.Account, runBlocking { own.startBlocker() })
 
@@ -175,8 +179,8 @@ class VkAccessTest {
             assertFalse(shown(SIGN_IN))
             assertFalse(shown(NEEDED))
             assertNull("the own call needs no hash", runBlocking { own.startBlocker() })
-            pick("Свой звонок", "По хешам")
-            compose.waitUntil(5_000) { runBlocking { own.vkAccess.first() } == VkAccess.Hashes && shown("Хеши звонков VK · 1 из 6") }
+            pick("Свой звонок", "По ссылкам")
+            compose.waitUntil(5_000) { runBlocking { own.vkAccess.first() } == VkAccess.Hashes && shown("Ссылки на звонки · 1 из 6") }
             assertTrue(shown(ACCOUNT))
             assertNull(runBlocking { own.startBlocker() })
             // with no hash «По хешам» cannot start; the own call can
@@ -191,8 +195,8 @@ class VkAccessTest {
     fun withNoAccountHomeSaysSoBeforeATapAndTheTapOpensTheSignIn() {
         // the operator, 2026-12-03, on the built app: «Why don't we also show that it needs a vk login»; «Войдите в VK»;
         // a tap on the C «Open the sign-in»; a stop a selected account ends goes when one is (plan VK-ACCOUNT-ENTRY §3.4)
-        val needed = "VK пускает в звонки только вошедших в аккаунт. Войдите в VK или вставьте токен."
-        val refused = "VK пускает в звонки только вошедших в аккаунт. Туннель не запущен."
+        val needed = "Этому подключению нужен вход в VK. Войдите в VK или вставьте токен."
+        val refused = "Этому подключению нужен вход в VK. Туннель не запущен."
         val layoutBefore = runBlocking { store.homeLayout.first() }
         runBlocking {
             store.saveHomeLayout(HomeLayout.List)
@@ -345,7 +349,7 @@ class VkAccessTest {
             // the list: the refused account is there, its line says so with the time, and no row is the chosen one
             compose.onNodeWithText(ACCOUNT).performScrollTo().performClick()
             compose.waitUntil(5_000) { shown("Аккаунты VK") && shown("id $ID · VK не принял, ", substring = true) }
-            assertTrue(shown("Для обоих способов"))
+            assertTrue(shown("Для всех подключений"))
             assertTrue(shown("id $second · через токен"))
             assertTrue(compose.onAllNodes(hasText("id ", substring = true) and isSelected()).fetchSemanticsNodes().isEmpty())
 
@@ -412,18 +416,54 @@ class VkAccessTest {
     }
 
     @Test
-    fun theQuestionMarkSaysWhyAnAccountTheTwoWaysInTheListsOrderAndTheRisk() {
+    fun theQuestionMarkSaysWhatTheFieldIsAndTheThreeWaysInTheListsOrder() {
+        // card p3-teams-guests (M4, approved with the boards): who enters is «Авторизация»'s, and so is the account's risk
         ActivityScenario.launch(MainActivity::class.java).use {
             openTunnel()
             compose.onNode(hasContentDescription("Подробнее: $FIELD")).performScrollTo().performClick()
             compose.waitUntil(5_000) { shown("Понятно") }
-            val intro = top("Свой звонок и По хешам требуют входа в VK: VK пускает в звонки только вошедших в аккаунт.")
+            val intro = top("Как телефон входит в звонки VK. Гостем или через аккаунт — решает «Авторизация».")
             val starts = INFO_WAYS.map { way -> top(compose.onAllNodes(hasText("$way. ", substring = true)).fetchSemanticsNodes().single().config[SemanticsProperties.Text].first().text) }
-            val risk = top(compose.onAllNodes(hasText("Свой звонок и По хешам неофициальные", substring = true)).fetchSemanticsNodes().single().config[SemanticsProperties.Text].first().text)
             assertEquals("one order in the list and under «?»", starts.sorted(), starts)
-            assertTrue(intro < starts.first() && starts.last() < risk)
+            assertTrue(intro < starts.first())
             assertTrue(shown("Подходит большинству", substring = true))
-            for (gone in listOf("Через API", "В обход API", "гостем", "Авто ВК")) assertFalse(gone, shown(gone, substring = true))
+            for (gone in listOf("Через API", "В обход API", "Авто ВК", "неофициальные", "хеш")) assertFalse(gone, shown(gone, substring = true))
+        }
+    }
+
+    @Test
+    fun autoAndNoEntryNeedNoAccount() {
+        // card p3-teams-guests (T1, T4, T6; D12): «Авто» with no account — the sign-in secondary, its line, a start
+        // not refused; «Без входа» — no account row at all; «По ссылкам» + «Без входа» — the red line and a refused start
+        runBlocking {
+            store.saveAutoJsRiskAcknowledged(true)
+            own.saveVkAccess(VkAccess.Around)
+            own.saveVkIdentity(VkIdentity.Auto)
+        }
+        ActivityScenario.launch(MainActivity::class.java).use {
+            openTunnel("Авторизация")
+            compose.waitUntil(5_000) { shown(SIGN_IN) && shown("Вход в VK — запасной путь: если VK не пустит гостя.") }
+            assertFalse(shown(NEEDED))
+            assertNull("a guest's own call starts with no account", runBlocking { own.startBlocker() })
+            runBlocking { own.saveVkIdentity(VkIdentity.Guest) }
+            compose.waitUntil(5_000) { !shown(SIGN_IN) && !shown("Вход в VK — запасной путь", substring = true) }
+            assertFalse(shown(ACCOUNT))
+            assertNull(runBlocking { own.startBlocker() })
+            runBlocking { own.saveVkAccess(VkAccess.Hashes) }
+            compose.waitUntil(5_000) { shown("В ссылки VK гостем не войти — выберите «Авто» или «Свой звонок».") }
+            assertEquals(ConnectionStartBlocker.GuestLinks, runBlocking { own.startBlocker() })
+        }
+    }
+
+    @Test
+    fun theAuthorisationQuestionMarkSaysTheOperatorsText() {
+        ActivityScenario.launch(MainActivity::class.java).use {
+            openTunnel()
+            compose.onNode(hasContentDescription("Подробнее: Авторизация")).performScrollTo().performClick()
+            compose.waitUntil(5_000) { shown("Понятно") }
+            val tops = listOf("Как телефон входит в звонки:", "Авто. ", "Без входа. ", "Аккаунт VK. ", "Вход через аккаунт неофициальный")
+                .map { top(compose.onAllNodes(hasText(it, substring = true)).fetchSemanticsNodes().single().config[SemanticsProperties.Text].first().text) }
+            assertEquals("the list's order, the risk last", tops.sorted(), tops)
         }
     }
 
@@ -438,17 +478,17 @@ class VkAccessTest {
             openTunnel()
             // «По хешам»: the account, then the server's hashes with the participant's own
             compose.waitUntil(5_000) { shown("с сервера — 1 (скрыты), свои — 0") && shown(ACCOUNT) }
-            assertTrue(top(ACCOUNT) < top("Хеши звонков VK"))
+            assertTrue(top(ACCOUNT) < top("Ссылки на звонки"))
             assertFalse(shown(UNUSED))
             assertNull(runBlocking { link.startBlocker() })
             // «Свой звонок»: the server's hashes are not used, and a start is sent out as the own call
-            pick("По хешам", "Свой звонок")
+            pick("По ссылкам", "Свой звонок")
             compose.waitUntil(5_000) { runBlocking { link.vkAccess.first() } == VkAccess.Around && shown(UNUSED) }
             assertFalse(shown("с сервера —", substring = true))
             val start = runBlocking { buildTunnelStartIntent(context, link) }!!
             assertEquals(VkAccess.Around, start.runRead()!!.access)
             ShellTestKit.tunnelOff()
-            pick("Свой звонок", "По хешам")
+            pick("Свой звонок", "По ссылкам")
             compose.waitUntil(5_000) { runBlocking { link.vkAccess.first() } == VkAccess.Hashes && shown("с сервера — 1 (скрыты), свои — 0") }
             assertFalse(shown(UNUSED))
         }
@@ -466,7 +506,7 @@ class VkAccessTest {
             openTunnel()
             compose.waitUntil(5_000) { shown(REMOVED) }
             assertTrue(shown("Верните их, добавьте свои или выберите «Свой звонок» — иначе подключение не начнётся."))
-            assertTrue(shown("Свои хеши"))
+            assertTrue(shown("Свои ссылки"))
             // the note's «Войти в VK» opens the sign-in for this profile, and the way stays (plan §3.1)
             compose.onAllNodes(hasText(SIGN_IN)).onLast().performScrollTo().performClick()
             var route: Pair<String, String>? = null
@@ -497,9 +537,9 @@ class VkAccessTest {
         }
         ActivityScenario.launch(MainActivity::class.java).use {
             openTunnel()
-            compose.waitUntil(5_000) { shown("Ссылка без хешей") }
+            compose.waitUntil(5_000) { shown("Нет ссылок на звонки") }
             runBlocking { link.saveVkAccess(VkAccess.Around) }
-            compose.waitUntil(5_000) { !shown("Ссылка без хешей") }
+            compose.waitUntil(5_000) { !shown("Нет ссылок на звонки") }
             assertTrue(shown(SIGN_IN))
             assertFalse("no server's set: nothing of the server's to say", shown(UNUSED))
             // an old link with its owner's token: the token is ignored, and the field stands as on any link
@@ -517,7 +557,7 @@ class VkAccessTest {
     @Test
     fun theHashesSheetSaysWhereToGetAHashUnderTheOwnHashesOnBothSheets() {
         runBlocking { own.saveVkAccess(VkAccess.Hashes) }
-        val hint = "Нет хешей? В VK: Звонки → Создать звонок → Скопировать ссылку и вставьте её сюда."
+        val hint = "Нет ссылок? В VK: Звонки → Создать звонок → Скопировать ссылку и вставьте её сюда."
         ActivityScenario.launch(MainActivity::class.java).use {
             for (profile in listOf(OWN, LINK)) {
                 runBlocking {
@@ -525,12 +565,12 @@ class VkAccessTest {
                     if (profile == LINK) link.saveVkAccess(VkAccess.Hashes)
                 }
                 openTunnel()
-                compose.onAllNodes(hasText("Хеши звонков VK", substring = true)).onFirst().performScrollTo().performClick()
+                compose.onAllNodes(hasText("Ссылки на звонки", substring = true)).onFirst().performScrollTo().performClick()
                 compose.waitUntil(5_000) { shown(hint, substring = true) }
                 // the check asks VK as the account: with none on the phone its button is the sign-in (plan §3.1.8)
                 assertTrue("$profile", shown("Войдите в VK, чтобы проверить", substring = true))
-                assertTrue("$profile", top("Свои хеши") < top(compose.onAllNodes(hasText(hint, substring = true)).fetchSemanticsNodes().single().config[SemanticsProperties.Text].first().text))
-                assertTrue("$profile: above the first field", bounds("Свои хеши").bottom <= compose.onAllNodes(hasText("Хеш 1", substring = true)).fetchSemanticsNodes().first().boundsInRoot.top)
+                assertTrue("$profile", top("Свои ссылки") < top(compose.onAllNodes(hasText(hint, substring = true)).fetchSemanticsNodes().single().config[SemanticsProperties.Text].first().text))
+                assertTrue("$profile: above the first field", bounds("Свои ссылки").bottom <= compose.onAllNodes(hasText("Ссылка 1", substring = true)).fetchSemanticsNodes().first().boundsInRoot.top)
                 androidx.test.espresso.Espresso.pressBack()
                 compose.waitUntil(5_000) { !shown(hint, substring = true) }
                 compose.onNodeWithText("Главная").performClick()

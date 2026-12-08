@@ -222,7 +222,7 @@ fun ImportExportDialog(
                             onCheckedChange = { includeServerSecrets = it }
                         )
                         Text(
-                            text = "Файл подключает к вашим серверам: в нём пароли туннеля и хеши" +
+                            text = "Файл подключает к вашим серверам: в нём пароли туннеля и ссылки на звонки" +
                                 if (includeServerSecrets) ", а также пароли и ключи SSH и пароли панели." else
                                     ". Пароли SSH и панели в него не попадут.",
                             style = MaterialTheme.typography.bodySmall,

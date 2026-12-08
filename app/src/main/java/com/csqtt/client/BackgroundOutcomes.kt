@@ -74,7 +74,7 @@ internal object BackgroundNotice {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
         manager.createNotificationChannel(
             NotificationChannel(CHANNEL_ID, "CSQTT: фоновые операции", NotificationManager.IMPORTANCE_LOW).apply {
-                description = "Подписка не обновилась, хеши звонков не переданы серверу"
+                description = "Подписка не обновилась, ссылки на звонки не переданы серверу"
             },
         )
         val open = PendingIntent.getActivity(

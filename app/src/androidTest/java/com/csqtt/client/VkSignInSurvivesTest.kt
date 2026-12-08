@@ -72,7 +72,7 @@ class VkSignInSurvivesTest {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             compose.waitUntil(10_000) { shown("Туннель") }
             compose.onNodeWithText("Туннель").performClick()
-            compose.waitUntil(10_000) { shown("Звонки VK") }
+            compose.waitUntil(10_000) { shown("Звонки") }
             // both ways stand on the account: where this phone holds an account, the row that leads to the accounts; where it holds
             // none, the sign-in itself, right under the field (VkAccessTest holds both)
             val listed = runBlocking { store.vkAccounts.first() }.isNotEmpty()

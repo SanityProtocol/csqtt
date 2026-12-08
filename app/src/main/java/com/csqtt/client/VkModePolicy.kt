@@ -1,17 +1,21 @@
 package com.csqtt.client
 
 /**
- * «Звонки VK» (card p3-vk-account-entry; the operator, 2026-12-03): the two ways a profile enters VK's calls, in the one
- * order its list and its «?» name them — «Свой звонок» first, the default. VK closed guest entry on 2026-12-02, so both
- * need the phone's VK account; «Через API» is gone. The store and the core hold two keys — where the calls come from
- * ([hashMode]) and how a stream enters one ([authMode]) — and a way is a pair of them. «Капча» is no way: how a captcha
- * is solved is a setting of «Дополнительно», for both.
+ * «Звонки» (card p3-vk-account-entry; the operator, 2026-12-03; renamed from «Звонки VK» by card p3-teams-guests, D8): the
+ * ways a profile enters VK's calls, in the one order its list and its «?» name them — «Свой звонок» first, the default.
+ * Who enters is the connection's «Авторизация» ([VkIdentity]): a VK Teams guest, the phone's VK account, or the guest first
+ * ([accountNeed]). The store and the core hold two keys — where the calls come from ([hashMode]) and how a stream enters
+ * one ([authMode]) — and a way is a pair of them. «Капча» is no way: how a captcha is solved is a setting of
+ * «Дополнительно», for both.
  */
 internal enum class VkAccess(val hashMode: String, val authMode: String) {
     /** «Свой звонок»: the account makes one call as VK's site does and enters it itself. */
     Around(CsqttConstants.VkAutoHash.MODE_AUTO_JS, CsqttConstants.VkAuth.MODE_AUTO_JS),
 
-    /** «По хешам»: the account joins the server's calls — every hash a start uses, «Потоки на хеш» streams on each. */
+    /**
+     * «По ссылкам» (was «По хешам», D8): the account joins the server's calls — every link a start uses, «Потоки на
+     * ссылку» streams on each. A VK Teams guest cannot join a VK call (M-T4), so these links are the account's.
+     */
     Hashes(CsqttConstants.VkAutoHash.MODE_MANUAL, CsqttConstants.VkAuth.MODE_ACCOUNT),
 
     /**
@@ -20,8 +24,43 @@ internal enum class VkAccess(val hashMode: String, val authMode: String) {
      */
     Server(CsqttConstants.VkAutoHash.MODE_SERVER, CsqttConstants.VkAuth.MODE_SERVER);
 
-    /** Whether a run of this way enters VK's calls as the phone's own account: «Свой звонок» and «По хешам». */
-    val needsAccount: Boolean get() = this != Server
+    /**
+     * The one rule of whether a run of this way under [identity] needs the phone's VK account (plan CALL-PROVIDERS §4.4,
+     * Round 9): every screen and the start read it here, none derives it again.
+     * - «Свой звонок»: «Аккаунт VK» needs it; «Авто» keeps it as the reserve, used only when VK does not let the guest
+     *   in; «Без входа» never uses it.
+     * - «По ссылкам»: the links are VK's, which only an account joins — «Авто» goes straight to it (Round 8); «Без
+     *   входа» cannot run at all ([guestCannotJoin]).
+     * - «С сервера»: the server enters; «Авторизация» rules only the run's fallback when the server gives nothing.
+     */
+    fun accountNeed(identity: VkIdentity): AccountNeed = when (this) {
+        Around -> when (identity) {
+            VkIdentity.Account -> AccountNeed.Required
+            VkIdentity.Auto -> AccountNeed.Reserve
+            VkIdentity.Guest -> AccountNeed.None
+        }
+        Hashes -> if (identity == VkIdentity.Guest) AccountNeed.None else AccountNeed.Required
+        Server -> AccountNeed.None
+    }
+
+    /** Whether a run needs the account before it starts: a token minted at the start, «Войдите в VK» where there is none. */
+    fun needsAccount(identity: VkIdentity): Boolean = accountNeed(identity) == AccountNeed.Required
+
+    /**
+     * «По ссылкам» + «Без входа»: a guest cannot join a VK call (M-T4, `1114`) and the links sheet holds VK links only
+     * (until card B's VK Teams links), so the start stops before it begins with the T6 note (D14).
+     */
+    fun guestCannotJoin(identity: VkIdentity): Boolean = this == Hashes && identity == VkIdentity.Guest
+
+    /** The core's `-vk-identity` for a run of this way: «По ссылкам» joins as the account whatever «Авто» says (Round 8). */
+    fun coreIdentity(identity: VkIdentity): String = if (this == Hashes) VkIdentity.Account.stored else identity.stored
+
+    /** A link's or a server's `calls` that names this way: none for «Свой звонок». */
+    val calls: String get() = when (this) {
+        Around -> ""
+        Hashes -> CALLS_HASHES
+        Server -> CALLS_SERVER
+    }
 
     companion object {
         /**
@@ -55,7 +94,46 @@ internal enum class VkAccess(val hashMode: String, val authMode: String) {
     }
 }
 
-/** A dead call is made again only in «Свой звонок»: its own call. In «По хешам» the dead hash is the server's, taken out. */
+/**
+ * D10: the way a profile's server names ([way]; «Свой звонок» for one that named none) and whether the user [picked]
+ * another — the «Звонки» list's «Как на сервере» (D18).
+ */
+internal data class ServerWay(val way: VkAccess, val picked: Boolean)
+
+/** What a way under an «Авторизация» does with the phone's VK account ([VkAccess.accountNeed]). */
+internal enum class AccountNeed {
+    /** It never uses one. */
+    None,
+
+    /** «Авто» of «Свой звонок»: a guest first; the account only when VK does not let the guest in — asked then. */
+    Reserve,
+
+    /** It enters as the account: a start without one stops with «Войдите в VK». */
+    Required,
+}
+
+/**
+ * «Авторизация» of a connection (card p3-teams-guests; the operator, 2026-12-08, D4–D6, D9): who enters VK's calls —
+ * the user's alone, never in a link, «Авто» by default. In the one order its list and its «?» name them, the order «Авто»
+ * tries them. [stored] is what the store holds and the core is started with (`-vk-identity`).
+ */
+internal enum class VkIdentity(val stored: String) {
+    /** The guest first; the selected VK account when VK does not let the guest in or does not answer. */
+    Auto("auto"),
+
+    /** «Без входа»: a VK Teams guest only, never an account. */
+    Guest("guest"),
+
+    /** «Аккаунт VK»: the selected account at once, never a guest. */
+    Account("account");
+
+    companion object {
+        /** The identity a stored value is; none, or one this app does not know, is «Авто», the default. */
+        fun of(stored: String?): VkIdentity = entries.firstOrNull { it.stored == stored } ?: Auto
+    }
+}
+
+/** A dead call is made again only in «Свой звонок»: its own call. In «По ссылкам» the dead link is the server's, taken out. */
 internal fun shouldReplaceUnavailableVkHash(hashMode: String): Boolean =
     hashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS
 

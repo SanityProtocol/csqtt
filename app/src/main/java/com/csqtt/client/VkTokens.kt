@@ -18,7 +18,7 @@ internal object VkTokenPolicy {
     }
 
     const val EXPIRING_REFUSED =
-        "VK выдал временный токен — он перестал бы работать через сутки. Войдите ещё раз позже или используйте свои хеши звонков"
+        "VK выдал временный токен — он перестал бы работать через сутки. Войдите ещё раз позже или используйте свои ссылки на звонки"
 }
 
 /** A token pasted by hand: a `vk1.a.…` token, or the whole `…blank.html#access_token=…` address the sign-in ends on. */

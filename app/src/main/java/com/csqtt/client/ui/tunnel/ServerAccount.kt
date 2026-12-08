@@ -193,12 +193,18 @@ internal fun ServerAccountControls(view: TunnelView) {
             when {
                 status == null && ui.unreachable -> Text(stringResource(R.string.server_account_unreachable), style = Type.sub, color = colors.muted)
                 status == null -> Unit
+                // card p3-teams-guests (as the server's panel says it, call-providers/out/panel.png): the account is the
+                // reserve of the server's VK Teams guests — unused while VK lets them in, in use when it does not
+                status.inUse -> Text(
+                    pluralStringResource(R.plurals.server_account_used, status.issued, status.userId, status.issued),
+                    style = Type.sub, color = colors.warn,
+                )
                 status.works -> Text(
-                    pluralStringResource(R.plurals.server_account_ok, status.issued, status.userId, status.issued),
+                    pluralStringResource(R.plurals.server_account_spare, status.issued, status.userId, status.issued),
                     style = Type.sub, color = colors.muted,
                 )
                 status.held -> Text(stringResource(R.string.server_account_broken), style = Type.sub, color = colors.danger)
-                else -> Text(stringResource(R.string.server_account_none), style = Type.sub, color = colors.warn)
+                else -> Text(stringResource(R.string.server_account_none), style = Type.sub, color = colors.muted)
             }
         }
         if (status?.held == true) {

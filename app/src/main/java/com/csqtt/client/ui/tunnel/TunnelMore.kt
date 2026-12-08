@@ -338,8 +338,11 @@ private fun Streams(view: TunnelView) {
     val value = dragged ?: saved
     // «Свой звонок» has one call, of the account's own making (this slider is shown for it alone)
     val calls = 1
-    val zone = StreamsPlan.zone(value, calls)
-    val (zoneColor, zoneGround) = zone.colors()
+    // D13 (card p3-teams-guests): «Без входа» has no warning zones — no account to protect, and no measured limit to warn
+    // before (150 guests in 5 min met none, M-T7): the line is plain up to its 70, nothing is asked, nothing is said
+    val plain = StreamsPlan.plain(view.access, view.identity)
+    val zone = if (plain) StreamZone.Green else StreamsPlan.zone(value, calls)
+    val (zoneColor, zoneGround) = if (plain) Csq.colors.accentText to Csq.colors.accentSoft else zone.colors()
 
     // where the count does not fit beside the label — a narrow screen, a large font — it goes under the label, whole,
     // and the label is never broken inside its word
@@ -364,7 +367,7 @@ private fun Streams(view: TunnelView) {
         )
     }
     StreamsTrack(
-        value = value, maximum = maximum, calls = calls, mark = StreamsSlider.mark(limit, maximum),
+        value = value, maximum = maximum, calls = calls, mark = StreamsSlider.mark(limit, maximum), plain = plain,
         onChange = { dragged = it },
         onDone = {
             val picked = dragged
@@ -373,7 +376,7 @@ private fun Streams(view: TunnelView) {
                 picked == null || into == null || picked == saved -> dragged = null
                 // into the orange or the red zone from a zone below it: asked about first, and stored only on the
                 // answer (the thumb goes back meanwhile)
-                into >= StreamZone.Orange && into > StreamsPlan.zone(saved, calls) -> {
+                !plain && into >= StreamZone.Orange && into > StreamsPlan.zone(saved, calls) -> {
                     dragged = null
                     nav.open(Routes.risk(view.profile, RiskKind.STREAMS, picked.toString()))
                 }
@@ -386,6 +389,7 @@ private fun Streams(view: TunnelView) {
     // what is recommended, said while the line has a part above it; in that part, and above it, what the count is
     val recommended = StreamsPlan.totalWithin(StreamsPlan.RECOMMENDED_PER_HASH, calls, maximum)
     when {
+        plain -> Unit
         zone == StreamZone.Red -> Text(
             stringResource(R.string.tunnel_streams_danger_plain, StreamsPlan.ORANGE_PER_HASH),
             style = Type.sub, color = colors.danger,
@@ -530,13 +534,15 @@ private fun StreamsTrack(
     mark: Float?,
     onChange: (Int) -> Unit,
     onDone: () -> Unit,
+    /** D13: one colour, no zones (a «Без входа» run). */
+    plain: Boolean = false,
 ) {
     val colors = Csq.colors
     val top by rememberUpdatedState(maximum)
     val change by rememberUpdatedState(onChange)
     val done by rememberUpdatedState(onDone)
     val stops = StreamsSlider.stops(maximum)
-    val zone = StreamsPlan.zone(value, calls)
+    val zone = if (plain) StreamZone.Green else StreamsPlan.zone(value, calls)
     val count = pluralText(R.plurals.profile_streams, value)
     // the zone is said, not only coloured
     val spoken = when (zone) {
@@ -546,9 +552,13 @@ private fun StreamsTrack(
     }
     val name = stringResource(R.string.tunnel_streams)
     // where each zone ends on the line: the largest total that keeps every hash within the zone's count
-    val ends = listOf(StreamsPlan.GREEN_PER_HASH, StreamsPlan.RECOMMENDED_PER_HASH, StreamsPlan.ORANGE_PER_HASH)
-        .map { StreamsSlider.fraction(StreamsPlan.totalWithin(it, calls, stops.last()), maximum) } + 1f
-    val zoneColors = listOf(colors.ok, colors.accent, colors.warn, colors.danger)
+    val ends = if (plain) {
+        listOf(1f)
+    } else {
+        listOf(StreamsPlan.GREEN_PER_HASH, StreamsPlan.RECOMMENDED_PER_HASH, StreamsPlan.ORANGE_PER_HASH)
+            .map { StreamsSlider.fraction(StreamsPlan.totalWithin(it, calls, stops.last()), maximum) } + 1f
+    }
+    val zoneColors = if (plain) listOf(colors.accent) else listOf(colors.ok, colors.accent, colors.warn, colors.danger)
     Canvas(
         Modifier.fillMaxWidth().height(44.dp)
             .semantics {

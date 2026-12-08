@@ -25,6 +25,8 @@ internal sealed interface HomeNotice {
         val refused: VkAccounts.Entry? = null,
         /** The server refused the connection password: what the app can do about it (P3 B4b-2), null for nothing. */
         val fix: PasswordFix? = null,
+        /** A «Без входа» run the guest path could not carry (D15, D16): «Включить «Авто»». */
+        val toAuto: Boolean = false,
     ) : HomeNotice
 
     /** VK asks for a check before the run can go on. */
@@ -116,6 +118,7 @@ internal fun homeNotices(
                 refused = accounts.firstOrNull { it.key == refusedKey && it.refusedAt > 0L }
                     .takeIf { state.reason == StopCause.VK_ACCOUNT_REFUSED && !accountSelected },
                 fix = passwordFix.takeIf { state.reason == StopCause.PASSWORD_REFUSED },
+                toAuto = StopCause.toAutoHelps(state.reason),
             ),
         )
     }

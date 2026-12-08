@@ -51,8 +51,14 @@ internal class SourceCalls(
      * ([storedToken]) — VK lets no guest in since 2026-12-02 — and «По хешам» a hash a start uses: a link's owner's set
      * with the participant's own, as the list stands, or an own server's. «Свой звонок» needs no hash (§4a.4).
      */
-    fun ready(stored: VkAccess, storedToken: Boolean): Boolean =
-        stored == VkAccess.Server || (storedToken && (stored == VkAccess.Around || hashes.isNotEmpty()))
+    fun ready(stored: VkAccess, storedToken: Boolean, identity: VkIdentity = VkIdentity.Account): Boolean = when {
+        // card p3-teams-guests: a way the «Авторизация» lets run without the account needs none; «По ссылкам» as a guest
+        // cannot run at all (its own note says so)
+        stored.guestCannotJoin(identity) -> false
+        stored == VkAccess.Server -> true
+        stored.needsAccount(identity) && !storedToken -> false
+        else -> stored != VkAccess.Hashes || hashes.isNotEmpty()
+    }
 
     companion object {
         /** A link's profile: the link's hashes, what the server sent, what was taken out, the profile's own. */

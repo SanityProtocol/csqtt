@@ -39,6 +39,9 @@ internal object RiskKind {
 /** The explainers the «?» of a setting opens. */
 internal object InfoTopic {
     const val ACCESS = "access"
+
+    /** «Авторизация» (card p3-teams-guests; its «?» is the operator's text, D6). */
+    const val IDENTITY = "identity"
     const val TRANSPORT = "transport"
     const val STREAMS = "streams"
 
@@ -105,7 +108,7 @@ internal fun RiskDialog(arg: String, close: () -> Unit) {
     }
 }
 
-/** A way's paragraph under the «?» of «Звонки VK» (the canvas, vk-account-entry/final), in the order its list has them. */
+/** A way's paragraph under the «?» of «Звонки» (the canvas, vk-account-entry/final), in the order its list has them. */
 internal fun accessInfo(access: VkAccess): Int = when (access) {
     VkAccess.Around -> R.string.info_access_around
     VkAccess.Hashes -> R.string.info_access_hashes
@@ -113,11 +116,20 @@ internal fun accessInfo(access: VkAccess): Int = when (access) {
 }
 
 /**
- * «?» of «Звонки VK» (the canvas, out/server.png S3): which ways need an account and why, the three in the list's order,
- * and the risk the two on the phone's account share.
+ * «?» of «Звонки» (card p3-teams-guests, M4 of call-providers/out/menus.png, approved with the boards): what the field is,
+ * then the three ways in the list's order. Who enters, and the account's risk, are «Авторизация»'s ([IdentityInfo]).
  */
 internal val AccessInfo: List<Int>
-    get() = listOf(R.string.info_access) + VkAccess.entries.map(::accessInfo) + R.string.info_access_risk
+    get() = listOf(R.string.info_access) + VkAccess.entries.map(::accessInfo)
+
+/**
+ * «?» of «Авторизация» (card p3-teams-guests; the operator's text, D6, without its first word in the dialog — it is the
+ * title): what it is, its three choices in the order its list has them, the account's risk.
+ */
+internal val IdentityInfo = listOf(
+    R.string.info_identity, R.string.info_identity_auto, R.string.info_identity_guest, R.string.info_identity_account,
+    R.string.info_identity_risk,
+)
 
 /**
  * «?» of «Капча» (the canvas, F-TunnelCaptchaInfo; the operator, 2026-12-01: «explaining what each option does
@@ -130,6 +142,7 @@ internal val CaptchaInfo = listOf(R.string.info_captcha, R.string.info_captcha_a
 internal fun InfoDialog(topic: String, close: () -> Unit) {
     val (title, paragraphs) = when (topic) {
         InfoTopic.ACCESS -> R.string.tunnel_access to AccessInfo
+        InfoTopic.IDENTITY -> R.string.tunnel_identity to IdentityInfo
         InfoTopic.TRANSPORT -> R.string.info_transport_title to listOf(R.string.info_transport_udp, R.string.info_transport_tcp, R.string.info_transport_when)
         // «Потоки» is the own call's alone (card p3-vk-account-entry): nothing of hashes under its «?» (the review's F3)
         InfoTopic.STREAMS -> R.string.info_streams_title to listOf(R.string.info_streams, R.string.info_streams_server)

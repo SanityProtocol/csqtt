@@ -158,6 +158,9 @@ internal fun coreBaseCommand(
     }
     add("-vk-auth-mode")
     add(effectiveAuthMode)
+    // card p3-teams-guests: who enters, the guest or the account (the core refuses a value it does not know)
+    add("-vk-identity")
+    add(VkIdentity.of(params.vkIdentity).stored)
     if (effectiveAuthMode == CsqttConstants.VkAuth.MODE_ACCOUNT) {
         add("-streams-per-hash")
         add(params.streamsPerHash.coerceIn(1, CsqttConstants.Tunnel.STREAMS_PER_HASH_MAX).toString())
@@ -582,6 +585,20 @@ object TunnelManager {
             StopNotice.cancel(appContext)
             launch(stopCauseWriter) { runCatching { store.clearLastStopCause() } }
         }
+    }
+
+    /**
+     * «Включить «Авто»» of a «Без входа» stop (card p3-teams-guests, D15, D16): the stop is answered — its cause, stored
+     * cause and notification go, as after a sign-in that resolves «Войдите в VK». Only that stop, and only while nothing runs.
+     */
+    internal fun endGuestStop(context: Context) {
+        val cause = failure.value ?: return
+        if (!StopCause.toAutoHelps(cause) || running.value || starting.value) return
+        val appContext = context.applicationContext
+        runFatal.set(FirstFatal())
+        failure.value = null
+        StopNotice.cancel(appContext)
+        scope.launch(stopCauseWriter) { runCatching { SettingsStore(appContext).clearLastStopCause() } }
     }
 
     /** B5h1: at the app's start, the cause an earlier process stored, unless a run began meanwhile (StopCause.restored). */
@@ -1097,10 +1114,11 @@ object TunnelManager {
             is TunnelEventParser.Event.Workers -> {
                 handleServerAssignedWorkers(event.workers, identity)
             }
+            is TunnelEventParser.Event.Identity -> noteVkIdentity(event, identity)
             is TunnelEventParser.Event.Error -> {
                 val params = currentParams
                 val fatal = if (event.fatal) {
-                    RunKeeps.onFatal(event.code, event.message)
+                    RunKeeps.onFatal(event.code, event.message, VkIdentity.of(params?.vkIdentity))
                 } else {
                     null
                 }
@@ -1208,7 +1226,7 @@ object TunnelManager {
             synchronized(identity.unavailableHashes) { identity.unavailableHashes.add(event.hash) }
             updateLog(
                 key = "vk_hash_auto_replace_$displayHash",
-                message = "[VK] Хеш \"$displayHash\" устарел · ошибка ${event.code} — $reason · создаём новый ✓",
+                message = "[VK] Ссылка \"$displayHash\" устарела · ошибка ${event.code} — $reason · создаём новую ✓",
                 priority = 36,
                 level = LogLevel.OK,
             )
@@ -1223,7 +1241,7 @@ object TunnelManager {
         updateProcessLog(
             identity = identity,
             key = "vk_hash_manual_invalid_$displayHash",
-            message = "[VK] Хеш \"$displayHash\" устарел · ошибка ${event.code} — $reason · инвалидируем и используем активные хеши ✓",
+            message = "[VK] Ссылка \"$displayHash\" устарела · ошибка ${event.code} — $reason · инвалидируем и используем рабочие ссылки ✓",
             priority = 36,
             level = LogLevel.OK,
         )
@@ -1767,12 +1785,13 @@ object TunnelManager {
         val serverRun = params.vkHashMode == CsqttConstants.VkAutoHash.MODE_SERVER
         val effectiveAuthMode = coreAuthMode(params)
         if (hashList.isEmpty() && !jsHashMode && !serverRun) {
-            failStartLocked("hash_error", "Ошибка: Хеш не указан")
+            failStartLocked("hash_error", "Ошибка: ссылка на звонок не указана")
             return
         }
-        // both ways enter as the phone's VK account (card p3-vk-account-entry): its token goes to the core in the bootstrap
+        // the account's token, and the install's device id, go to the core in the bootstrap (card p3-vk-account-entry);
+        // a guest run's has no token, and «Авто»'s none yet: its first is asked when the run moves to the account
         val accountRun = !serverRun && (jsHashMode || effectiveAuthMode == CsqttConstants.VkAuth.MODE_ACCOUNT)
-        if (accountRun && params.vkAccessToken.isBlank()) {
+        if (accountRun && params.vkAccessToken.isBlank() && VkIdentity.of(params.vkIdentity) == VkIdentity.Account) {
             failStartLocked("vk_token_error", "Ошибка: нет аккаунта VK")
             return
         }
@@ -2291,7 +2310,8 @@ object TunnelManager {
                         val serverCalls = identity.serverCalls
                         if (serverCalls != null && runParams != null && lifecycleWantsRestart && identity.fatal.cause == null) {
                             val selected = storedRunAccount(restartContext)
-                            when (val exit = RunKeeps.serverCallsExit(serverCalls, selected)) {
+                            val runIdentity = VkIdentity.of(runParams.vkIdentity)
+                            when (val exit = RunKeeps.serverCallsExit(serverCalls, selected, runIdentity)) {
                                 is ServerCallsExit.OwnCall -> {
                                     updateLog("server_fallback", exit.said, 99, true)
                                     currentParams = runParams.copy(
@@ -2299,7 +2319,13 @@ object TunnelManager {
                                         vkAuthMode = CsqttConstants.VkAuth.MODE_AUTO_JS,
                                         vkHashes = "",
                                         vkAccount = exit.account,
-                                        vkAccessToken = storedAccountToken(restartContext, exit.account),
+                                        // «Свой звонок» under the connection's «Авторизация» (plan CALL-PROVIDERS §2.2.3):
+                                        // the account's token only where it enters at once
+                                        vkAccessToken = if (runIdentity == VkIdentity.Account) {
+                                            storedAccountToken(restartContext, exit.account)
+                                        } else {
+                                            ""
+                                        },
                                         serverFallback = true,
                                     )
                                     serverFallbackOn.value = true
@@ -2497,6 +2523,27 @@ object TunnelManager {
             if (isCurrent(identity) && identity.process.isAlive) {
                 withContext(Dispatchers.IO) { terminateExactProcess(identity.process, identity.shutdownGraceMs) }
             }
+        }
+    }
+
+    /**
+     * The core's `VK_IDENTITY` (card p3-teams-guests, D17): «Логи» says the identity the run is on — «Вход: гость», or
+     * «Вход: аккаунт id N» and, when an «Авто» run moved to it, why — and the run's record names the account only from
+     * then (the run view reads it, never guesses it). A run that moved stays on the account to its end: its own
+     * restarts start as the account.
+     */
+    private fun noteVkIdentity(event: TunnelEventParser.Event.Identity, identity: ProcessIdentity) {
+        val params = currentParams ?: return
+        if (event.identity != "account") {
+            updateProcessLog(identity, "vk_identity", vkIdentityLine(event, ""), 30, false, LogLevel.LOG)
+            return
+        }
+        if (VkIdentity.of(params.vkIdentity) != VkIdentity.Account) currentParams = params.copy(vkIdentity = VkIdentity.Account.stored)
+        val context = activeContext()
+        activeScope.launch {
+            val key = context?.let { ctx -> runCatching { SettingsStore(ctx).vkAccountIdOf(currentParams?.vkAccount.orEmpty()) }.getOrDefault("") }.orEmpty()
+            val id = VkAccounts.userId(key)
+            updateProcessLog(identity, "vk_identity", vkIdentityLine(event, id), 30, false, LogLevel.LOG)
         }
     }
 
@@ -3035,15 +3082,26 @@ object TunnelManager {
         val params = currentParams ?: return
         val context = activeContext() ?: return
         val store = activeSettingsStore ?: SettingsStore(context, ProfileScope.Run)
-        val token = when (val fresh = runCatching { store.freshVkToken(params.vkAccount) }.getOrNull()) {
+        // «Авто» (card p3-teams-guests): a run that started with no token asks for its FIRST one when it moves to the
+        // account — the account the phone has selected now; none answers "" and the run ends with the guest path's reason
+        val first = params.vkAccessToken.isBlank()
+        val key = if (first) runCatching { store.vkSelectedAccount.first() }.getOrDefault(params.vkAccount) else params.vkAccount
+        val token = when (val fresh = runCatching { store.freshVkToken(key) }.getOrNull()) {
             is SettingsStore.FreshToken.Minted -> fresh.token
-            is SettingsStore.FreshToken.Held, is SettingsStore.FreshToken.Refused -> ""
+            // a pasted token has nothing fresher, but as a first token it is the account's own
+            is SettingsStore.FreshToken.Held -> if (first) fresh.token else ""
+            is SettingsStore.FreshToken.Refused -> ""
             is SettingsStore.FreshToken.Unavailable -> {
                 updateProcessLog(identity, "vk_token_refresh", "[VK] Свежий токен не получен: ${fresh.reason}", 60, true)
-                return
+                // a first token the mint could not get: the last the phone holds, else nothing — the core asks again
+                val held = if (first && key.isNotBlank()) runCatching { store.vkAccountToken(key) }.getOrDefault("") else ""
+                if (held.isBlank()) return
+                held
             }
             null -> return
         }
+        // the run's own from here: its restarts start on the account with it (a stale one is renewed as always)
+        if (first && token.isNotBlank()) currentParams = currentParams?.copy(vkAccessToken = token, vkAccount = key)
         val answer = Base64.encodeToString(JSONObject().put("token", token).toString().toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
         writeProcessCommand(identity, "VK_TOKEN:$answer", "vk_token_write_err")
     }
@@ -3119,8 +3177,12 @@ data class TunnelParams(
     // token minted at the start, or a pasted one. The core asks for a fresher one when VK calls it stale (VK_TOKEN_NEEDED)
     val vkAccessToken: String = "",
     // The run's VK account: its key in the phone's list, what a fresh token is minted for and what RunKeeps names (a web
-    // token lives 15 minutes and names no account for long)
+    // token lives 15 minutes and names no account for long). Under «Авто» the selected one's key, its token asked only
+    // when the run moves to it (card p3-teams-guests)
     val vkAccount: String = "",
+    // «Авторизация» the core is started with (`-vk-identity`, card p3-teams-guests): VkIdentity's stored value; a run
+    // that moved from the guest to the account goes on as `account` (its restarts too: the switch is the run's)
+    val vkIdentity: String = VkIdentity.Account.stored,
     // «Потоки на хеш» of «По хешам»: the core opens this many streams on every hash it is given
     val streamsPerHash: Int = CsqttConstants.Tunnel.STREAMS_PER_HASH_DEFAULT,
     val customTurnIps: String = "",

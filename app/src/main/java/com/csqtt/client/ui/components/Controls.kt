@@ -303,10 +303,16 @@ internal fun <T> Select(
     enabled: Boolean = true,
     /** Choices shown but not offered, each with its reason under it (a reason per control). */
     off: Map<T, String> = emptyMap(),
+    /**
+     * A grey line under a choice, in the list and in the field while it is the chosen one (card p3-teams-guests, D18:
+     * «Как на сервере» with the server's way under it).
+     */
+    subs: Map<T, String> = emptyMap(),
 ) {
     val colors = Csq.colors
     var open by rememberSaveable { mutableStateOf(false) }
     val shown = options.firstOrNull { it.first == selected }?.second.orEmpty()
+    val shownSub = subs[selected]
     Box(modifier) {
         Row(
             Modifier
@@ -321,7 +327,14 @@ internal fun <T> Select(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(shown, style = Type.fact, color = colors.text, maxLines = 1, modifier = Modifier.weight(1f, fill = false))
+            if (shownSub == null) {
+                Text(shown, style = Type.fact, color = colors.text, maxLines = 1, modifier = Modifier.weight(1f, fill = false))
+            } else {
+                Column(Modifier.weight(1f, fill = false).padding(vertical = 4.dp)) {
+                    Text(shown, style = Type.fact, color = colors.text, maxLines = 1)
+                    Text(shownSub, style = Type.sub, color = colors.muted, maxLines = 1)
+                }
+            }
             Icon(Icons.chevronDown, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.muted)
         }
         Menu(open, { open = false }) {
@@ -332,7 +345,13 @@ internal fun <T> Select(
                     modifier = Modifier.semantics { this.selected = value == selected },
                     enabled = reason == null || value == selected,
                     text = {
-                        if (reason == null) {
+                        val sub = subs[value]
+                        if (reason == null && sub != null) {
+                            Column {
+                                Text(label, style = Type.body)
+                                Text(sub, style = Type.sub, color = colors.muted)
+                            }
+                        } else if (reason == null) {
                             Text(label, style = Type.body)
                         } else {
                             Column {

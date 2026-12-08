@@ -71,7 +71,10 @@ import com.csqtt.client.RunUses
 import com.csqtt.client.RunView
 import com.csqtt.client.SettingsStore
 import com.csqtt.client.SourceCalls
+import com.csqtt.client.AccountNeed
+import com.csqtt.client.ServerWay
 import com.csqtt.client.VkAccess
+import com.csqtt.client.VkIdentity
 import com.csqtt.client.VkAccounts
 import com.csqtt.client.TunnelAuthSnapshot
 import com.csqtt.client.TunnelIssues
@@ -197,6 +200,10 @@ internal class TunnelView(
     val issues: TunnelIssues,
     /** The `calls` of the link a link's profile holds (§4a; card p3-vk-server-calls): what its server offers. */
     val linkCalls: String? = null,
+    /** «Авторизация» of the profile (card p3-teams-guests). */
+    val identity: VkIdentity = VkIdentity.Auto,
+    /** D10: the way the profile's server names, and whether the user picked another. */
+    val serverWay: ServerWay = ServerWay(VkAccess.Around, picked = false),
 ) {
     val ownerInUse: Int get() = ownerHashes.count { it !in removedOwner }
 
@@ -243,6 +250,9 @@ internal fun TunnelTab(
     val storedPeer by store.peer.collectAsStateWithLifecycle(initialValue = null)
     val storedPort by store.serverPeerPort.collectAsStateWithLifecycle(initialValue = null)
     val storedAccess by store.vkAccess.collectAsStateWithLifecycle(initialValue = null)
+    // card p3-teams-guests: «Авторизация», and D10's server way with whether the user picked another
+    val identity by store.vkIdentity.collectAsStateWithLifecycle(initialValue = VkIdentity.Auto)
+    val serverWay by store.serverWay.collectAsStateWithLifecycle(initialValue = ServerWay(VkAccess.Around, picked = false))
     val storedToken by store.vkAccessToken.collectAsStateWithLifecycle(initialValue = null)
     val hashesRaw by store.vkHashes.collectAsStateWithLifecycle(initialValue = "")
     val resultsJson by store.vkHashCheckResults.collectAsStateWithLifecycle(initialValue = "{}")
@@ -315,7 +325,7 @@ internal fun TunnelTab(
             SourceCalls.ofOwn(hashesRaw, results)
         }
     }
-    val hashesReady = calls.ready(savedAccess, storedToken = vkTokenActive)
+    val hashesReady = calls.ready(savedAccess, storedToken = vkTokenActive, identity = identity)
     val issues = tunnelIssues(
         linkMode = linkMode, address = address, port = portText, password = password, link = linkText,
         linkValid = shownLink != null, hashesReady = hashesReady, required = required || pickHeld,
@@ -328,6 +338,8 @@ internal fun TunnelTab(
         running = running, run = run,
         issues = issues,
         linkCalls = storedLink?.calls,
+        identity = identity,
+        serverWay = serverWay,
     )
 
     // the password is typed inside the kit's field: the value it was typed over is noted once it has a draft
@@ -774,7 +786,7 @@ internal fun receivedLine(at: String): Int = if (' ' in at) R.string.tunnel_hash
 private fun LinkNoteCard(view: TunnelView) {
     val colors = Csq.colors
     val nav = LocalNav.current
-    val note = linkNote(view.ownerHashes, view.removedOwner, view.results, view.access, ownHashes = view.ownCount > 0) ?: return
+    val note = linkNote(view.ownerHashes, view.removedOwner, view.results, view.access, ownHashes = view.ownCount > 0, identity = view.identity) ?: return
     val (title, chip, kind, text) = when (note) {
         LinkNote.NeedsHashes -> Quad(R.string.tunnel_note_need_title, R.string.tunnel_note_need_chip, ChipKind.Warn, R.string.tunnel_note_need)
         LinkNote.AllRemoved -> Quad(R.string.tunnel_note_removed_title, R.string.tunnel_note_need_chip, ChipKind.Warn, R.string.tunnel_note_removed)
@@ -803,15 +815,17 @@ private fun LinkNoteCard(view: TunnelView) {
 private data class Quad(val title: Int, val chip: Int, val kind: ChipKind, val text: Int)
 
 /**
- * «Звонки VK» (card p3-vk-account-entry; the canvas, vk-account-entry/final): the profile's way into VK's calls, one of
- * two on every profile — «Свой звонок» first, the default — and under it what that way works from: the phone's VK
- * account, which both need since VK closed guest entry, and for «По хешам» the hashes. How a captcha is solved is a row
- * of «Дополнительно», for both (card p3-captcha-more).
+ * «Звонки» (card p3-vk-account-entry; renamed by card p3-teams-guests, D8): the profile's way into VK's calls —
+ * «Свой звонок» first, the default — with «Как на сервере» first in its list (D10, D18: the way the server names, which
+ * the profile follows until the user picks another); and «Авторизация» (D4–D6): who enters, a VK Teams guest or the
+ * phone's account. Under them what the pair works from ([AccountControls], [HashesControls]). How a captcha is solved
+ * is a row of «Дополнительно» (card p3-captcha-more).
  */
 @Composable
 private fun AccessControls(view: TunnelView) {
     val nav = LocalNav.current
     val name = stringResource(R.string.tunnel_access)
+    val identityName = stringResource(R.string.tunnel_identity)
     // «С сервера» is offered where the server hands its logins out (D8): a link that says so, an own server whose panel
     // says so; elsewhere it is shown off, with why (the operator, 2026-12-04: as drawn, out/participant.png)
     val offered = serverCallsOffered(view)
@@ -820,17 +834,33 @@ private fun AccessControls(view: TunnelView) {
         view.linkMode -> stringResource(R.string.access_server_off_link)
         else -> stringResource(R.string.access_server_off_own)
     }
+    // D18: «Как на сервере» (null here) first; while the user has not picked, the field reads it with the server's way
+    // under it in grey
+    val serverName = accessName(view.serverWay.way)
     SettingRow(name, onInfo = { nav.open(Routes.info(InfoTopic.ACCESS)) }) {
-        Select(
-            selected = view.access,
-            options = VkAccess.entries.map { it to accessName(it) },
+        Select<VkAccess?>(
+            // the field says what runs: «Как на сервере» only while the way IS the server's and the user has not picked
+            // (a profile from before the pair can hold another way, not yet marked as the user's)
+            selected = if (view.serverWay.picked || view.access != view.serverWay.way) view.access else null,
+            options = listOf<Pair<VkAccess?, String>>(null to stringResource(R.string.access_as_server)) +
+                VkAccess.entries.map { it to accessName(it) },
             onSelect = { requestAccess(view, it) },
             description = name,
-            off = offReason?.let { mapOf(VkAccess.Server to it) }.orEmpty(),
+            off = offReason?.let { mapOf<VkAccess?, String>(VkAccess.Server to it) }.orEmpty(),
+            subs = mapOf<VkAccess?, String>(null to serverName),
         )
     }
     // the way the run is on, where the profile's is another by now
     view.now(RunKey.ACCESS) { it.access }?.takeIf { it != view.access }?.let { NowLine(accessName(it), end = true) }
+    SettingRow(identityName, onInfo = { nav.open(Routes.info(InfoTopic.IDENTITY)) }) {
+        Select(
+            selected = view.identity,
+            options = VkIdentity.entries.map { it to identityName(it) },
+            onSelect = { identity -> TunnelManager.scope.launch { view.store.saveVkIdentity(identity) } },
+            description = identityName,
+        )
+    }
+    view.now(RunKey.IDENTITY) { it.identity }?.takeIf { it != view.identity }?.let { NowLine(identityName(it), end = true) }
     if (view.access == VkAccess.Server) {
         // no account row: the server's account makes the calls (D7); D6's run on the phone's own account says so
         Text(stringResource(R.string.tunnel_server_calls_line), style = Type.sub, color = Csq.colors.muted)
@@ -846,6 +876,10 @@ private fun AccessControls(view: TunnelView) {
         AccountControls(view)
     }
     if (view.access == VkAccess.Hashes) HashesControls(view)
+    // T6 (D14): «По ссылкам» as a guest — the links are VK's, which no guest joins; said before any start
+    if (view.access.guestCannotJoin(view.identity)) {
+        Text(stringResource(R.string.tunnel_guest_no_links), style = Type.sub, color = Csq.colors.danger)
+    }
     if (!view.linkMode) ServerAccountControls(view)
 }
 
@@ -906,6 +940,12 @@ private fun HashesControls(view: TunnelView) {
 private fun AccountControls(view: TunnelView) {
     val colors = Csq.colors
     val nav = LocalNav.current
+    // card p3-teams-guests: what the pair does with the account (VkAccess.accountNeed) — nothing for a guest (T4, T6);
+    // «Авто»'s reserve with the sign-in secondary and its line (T1, D12) or the account named as the reserve (T3); the
+    // account itself as before (T5)
+    val need = view.access.accountNeed(view.identity)
+    if (need == AccountNeed.None) return
+    val reserve = need == AccountNeed.Reserve
     if (!view.accountsListed) {
         // the other way to an account, a token of one: «Токен» beside the sign-in, on the same line (the operator,
         // 2026-12-01, after the rendered variants: «Paste icon + Токен»), opens its field alone (the operator, the
@@ -914,7 +954,7 @@ private fun AccountControls(view: TunnelView) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             Btn(
                 stringResource(R.string.tunnel_note_sign_in), { openVkSignIn(nav, view.profile) },
-                modifier = Modifier.weight(1f), icon = Icons.user, kind = BtnKind.Primary,
+                modifier = Modifier.weight(1f), icon = Icons.user, kind = if (reserve) BtnKind.Tonal else BtnKind.Primary,
             )
             Btn(
                 stringResource(R.string.tunnel_token), { nav.open(Routes.vkToken(view.profile)) },
@@ -924,18 +964,20 @@ private fun AccountControls(view: TunnelView) {
         // a sign-in refused because a server of this phone holds the account (Q26) says so here, in its place
         val refused = PhoneAccountRefusal.line
         Text(
-            refused ?: stringResource(R.string.tunnel_account_needed), style = Type.sub,
-            color = if (view.issues.hashes || refused != null) colors.danger else colors.muted,
+            refused ?: stringResource(if (reserve) R.string.tunnel_account_reserve else R.string.tunnel_account_needed), style = Type.sub,
+            color = if ((view.issues.hashes && !reserve) || refused != null) colors.danger else colors.muted,
         )
     } else {
         NavRow(
             stringResource(R.string.tunnel_account),
             when {
                 !view.vkTokenActive -> stringResource(R.string.tunnel_account_choose)
+                reserve && view.vkUserId.isNotEmpty() -> stringResource(R.string.tunnel_account_reserve_on, view.vkUserId)
+                reserve -> stringResource(R.string.tunnel_account_reserve_on_plain)
                 view.vkUserId.isNotEmpty() -> stringResource(R.string.tunnel_account_on, view.vkUserId)
                 else -> stringResource(R.string.tunnel_account_on_plain)
             },
-            danger = !view.vkTokenActive,
+            danger = !view.vkTokenActive && !reserve,
             // the account is the phone's: a tunnel on any profile is the one another account waits for
             now = LocalRun.current?.takeIf { RunKey.ACCOUNT in it.keys }?.let { runAccountName(it.uses) },
         ) { nav.open(Routes.vkAccounts(view.profile)) }
@@ -945,9 +987,12 @@ private fun AccountControls(view: TunnelView) {
     }
 }
 
-/** A way is stored at once: the risk is asked about at the first VK sign-in, not at a switch (the operator, 2026-12-03). */
-private fun requestAccess(view: TunnelView, access: VkAccess) {
-    TunnelManager.scope.launch { view.store.saveVkAccess(access) }
+/**
+ * A way is stored at once: the risk is asked about at the first VK sign-in, not at a switch (the operator, 2026-12-03).
+ * A way picked holds as the user's (D10); «Как на сервере» ([access] null) follows the server's again.
+ */
+private fun requestAccess(view: TunnelView, access: VkAccess?) {
+    TunnelManager.scope.launch { if (access == null) view.store.followServerWay() else view.store.saveVkAccess(access) }
 }
 
 /** The empty profile's one way to the other kind: a text action under the field it is the alternative to. */
@@ -983,7 +1028,17 @@ internal fun NavRow(title: String, sub: String?, danger: Boolean = false, now: S
     }
 }
 
-/** A way's name, as «Звонки VK» lists it and its «?» begins its paragraph. */
+/** «Авторизация»'s choice, as its list and its «?» name it (card p3-teams-guests). */
+@Composable
+internal fun identityName(identity: VkIdentity): String = stringResource(
+    when (identity) {
+        VkIdentity.Auto -> R.string.identity_auto
+        VkIdentity.Guest -> R.string.identity_guest
+        VkIdentity.Account -> R.string.identity_account
+    },
+)
+
+/** A way's name, as «Звонки» lists it and its «?» begins its paragraph. */
 @Composable
 internal fun accessName(access: VkAccess): String = stringResource(
     when (access) {

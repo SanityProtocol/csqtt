@@ -22,7 +22,15 @@ internal object ServerVkAccount {
         val issued: Int,
         val refused: String,
         val vkCalls: String,
+        /**
+         * Card p3-teams-guests: whether VK lets the server's VK Teams guests in (`ok`, or none tried yet) or not
+         * (`closed`: the account, when it holds one, makes the logins); a panel older than the card says nothing — `ok`.
+         */
+        val guests: String = GUESTS_OK,
     ) {
+        /** The account is making the server's logins: VK lets no guest in. */
+        val inUse: Boolean get() = works && guests == GUESTS_CLOSED
+
         val works: Boolean get() = state == STATE_OK
         val held: Boolean get() = state != STATE_NONE
 
@@ -45,6 +53,8 @@ internal object ServerVkAccount {
     const val STATE_NONE = "none"
     const val STATE_OK = "ok"
     const val STATE_BROKEN = "broken"
+    const val GUESTS_OK = "ok"
+    const val GUESTS_CLOSED = "closed"
 
     fun status(panel: ServerPanel, cert: SubscriptionCertRecord?): Result =
         call(panel, cert, "GET", "api/settings", null) { body -> statusOf(body.optJSONObject("vk_account"), body.optString("vk_calls")) }
@@ -66,6 +76,7 @@ internal object ServerVkAccount {
         issued = account?.optInt("issued", 0) ?: 0,
         refused = account?.optString("refused").orEmpty(),
         vkCalls = vkCalls,
+        guests = account?.optString("guests").orEmpty().ifEmpty { GUESTS_OK },
     )
 
     private fun call(

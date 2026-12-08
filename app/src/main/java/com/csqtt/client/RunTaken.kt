@@ -45,8 +45,11 @@ internal data class RunRead(
     val turnSubnet: String = "",
     val turnLimit: String = "",
 ) {
-    /** «Звонки VK» as stored: the way the two mode keys are. */
+    /** «Звонки» as stored: the way the two mode keys are. */
     val access: VkAccess get() = VkAccess.of(hashMode, settings.vkAuthMode)
+
+    /** «Авторизация» as stored (card p3-teams-guests). */
+    val identity: VkIdentity get() = VkIdentity.of(settings.vkIdentity)
 
     /**
      * The record after a subscription's refresh rewrote the node the tunnel is on ([before], [now]: the profile as the
@@ -91,14 +94,16 @@ internal data class RunTaken(
         fun of(read: RunRead, params: TunnelParams): RunTaken = RunTaken(
             read = read,
             access = VkAccess.of(params.vkHashMode, coreAuthMode(params)),
-            account = params.vkAccount,
+            // the account only while the run enters as it: a guest run of «Авто» holds the selected key for its reserve,
+            // and names it once the core says it moved (VK_IDENTITY, card p3-teams-guests)
+            account = params.vkAccount.takeIf { VkIdentity.of(params.vkIdentity) == VkIdentity.Account }.orEmpty(),
         )
     }
 }
 
 /** What of a run's settings can wait for a reconnect: one for each control that says «Сейчас: …», and the rest. */
 internal enum class RunKey {
-    ADDRESS, PORT, PASSWORD, LINK, OWN_HASHES, OWNER_HASHES, ACCESS, ACCOUNT,
+    ADDRESS, PORT, PASSWORD, LINK, OWN_HASHES, OWNER_HASHES, ACCESS, IDENTITY, ACCOUNT,
     CAPTCHA_MODE, CAPTCHA_SOLVE, SRTP, TRANSPORT, DPI, STREAMS, FINGERPRINT, TURN,
     /** A value the core takes that no control sets (a config import can): the bar alone. */
     OTHER,
@@ -137,6 +142,8 @@ internal object RunPending {
         differs(RunKey.OWN_HASHES, a.ownHashes != b.ownHashes)
         // «Звонки VK»: one field, so one thing that waits — the way, whichever of its two keys moved
         differs(RunKey.ACCESS, was.access != now.access)
+        // «Авторизация» (card p3-teams-guests): the core is started with it
+        differs(RunKey.IDENTITY, was.identity != now.identity)
 
         val s = was.settings
         val t = now.settings
@@ -187,14 +194,38 @@ internal fun runStartLine(params: TunnelParams, streams: Int): String {
     }
     parts += "потоки: $streams"
     parts += "SRTP: " + if (params.srtpMode == CsqttConstants.SrtpMode.WRAP) "WRAP-SRTP" else "DTLS-SRTP"
-    parts += "звонки VK: " + accessLogName(VkAccess.of(params.vkHashMode, coreAuthMode(params)))
+    val access = VkAccess.of(params.vkHashMode, coreAuthMode(params))
+    parts += "звонки: " + accessLogName(access)
+    // card p3-teams-guests (D17): the «Авторизация» the run starts with; which identity it is on, the core says
+    if (access != VkAccess.Server) parts += "авторизация: " + identityLogName(VkIdentity.of(params.vkIdentity))
     return "[ЗАПУСК] " + parts.joinToString(" · ")
 }
 
 private fun accessLogName(access: VkAccess): String = when (access) {
     VkAccess.Around -> "свой звонок"
-    VkAccess.Hashes -> "по хешам"
+    VkAccess.Hashes -> "по ссылкам"
     VkAccess.Server -> "с сервера"
+}
+
+private fun identityLogName(identity: VkIdentity): String = when (identity) {
+    VkIdentity.Auto -> "авто"
+    VkIdentity.Guest -> "без входа"
+    VkIdentity.Account -> "аккаунт VK"
+}
+
+/**
+ * «Логи» from the core's `VK_IDENTITY` (card p3-teams-guests; the operator, 2026-12-08, D17): «Вход: гость», or
+ * «Вход: аккаунт id N» ([accountId]: the run's account's VK id, "" when the list does not say it), with why an «Авто» run
+ * moved — never a token.
+ */
+internal fun vkIdentityLine(event: TunnelEventParser.Event.Identity, accountId: String): String {
+    if (event.identity != "account") return "[VK] Вход: гость"
+    val why = when (event.reason) {
+        "closed" -> " — VK не пустил гостя"
+        "no_answer" -> " — из этой сети нет входа гостем"
+        else -> ""
+    }
+    return "[VK] Вход: аккаунт" + accountId.takeIf { it.isNotBlank() }?.let { " id $it" }.orEmpty() + why
 }
 
 /**
@@ -209,7 +240,7 @@ internal fun ownerHashesLine(count: Int, run: TunnelParams?): String {
         VkAccess.Server -> "«С сервера» их не использует"
         else -> "применятся при следующем подключении"
     }
-    return "[СЕРВЕР] Новые хеши звонков с сервера: $count — $what"
+    return "[СЕРВЕР] Новые ссылки на звонки с сервера: $count — $what"
 }
 
 /** The part of a start's record its intent carries beside the settings ([putTunnelSettings]) and the run's profile. */

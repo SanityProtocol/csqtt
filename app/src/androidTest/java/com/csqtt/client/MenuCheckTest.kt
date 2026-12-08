@@ -86,16 +86,16 @@ class MenuCheckTest {
         ActivityScenario.launch(MainActivity::class.java).use {
             compose.waitUntil(10_000) { shown("Туннель") }
             compose.onNodeWithText("Туннель").performClick()
-            compose.waitUntil(10_000) { shown("Звонки VK") }
-            compose.onNode(hasContentDescription("Звонки VK")).performScrollTo().performClick()
+            compose.waitUntil(10_000) { shown("Звонки") }
+            compose.onNode(hasContentDescription("Звонки")).performScrollTo().performClick()
             compose.waitUntil(5_000) { shown("Свой звонок") }
-            assertTheCheckStandsRightOf("По хешам", "«Звонки VK»")
+            assertTheCheckStandsRightOf("По ссылкам", "«Звонки»")
             // another row chosen: the mark goes with the choice, to the same side
             compose.onAllNodes(hasText("Свой звонок")).onLast().performClick()
             compose.waitUntil(5_000) { runBlocking { SettingsStore(context, ProfileScope.Fixed(SLOT)).vkAccess.first() } == VkAccess.Around }
-            compose.onNode(hasContentDescription("Звонки VK")).performScrollTo().performClick()
-            compose.waitUntil(5_000) { shown("По хешам") }
-            assertTheCheckStandsRightOf("Свой звонок", "«Звонки VK», another choice")
+            compose.onNode(hasContentDescription("Звонки")).performScrollTo().performClick()
+            compose.waitUntil(5_000) { shown("По ссылкам") }
+            assertTheCheckStandsRightOf("Свой звонок", "«Звонки», another choice")
         }
     }
 
