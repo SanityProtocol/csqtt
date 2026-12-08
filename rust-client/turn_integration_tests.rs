@@ -596,7 +596,10 @@ async fn a_sleeps_end_sends_what_fell_due_at_once() {
                     continue;
                 }
                 let request = StunMessage::decode(&wire).unwrap();
-                if request.method() == 4 && attribute_u32(&request, ATTR_LIFETIME) == 0 {
+                if request.method() == 4
+                    && request.attribute(ATTR_LIFETIME).is_some()
+                    && attribute_u32(&request, ATTR_LIFETIME) == 0
+                {
                     server
                         .send_to(&refresh_zero_success(request.transaction()), client)
                         .await
@@ -1447,7 +1450,10 @@ async fn relay_bound_turn_channel_to_peer_with_fault(
                     let control = assert_authenticated_request(wire, method);
                     let reply = match method {
                         REFRESH_REQUEST => {
-                            let lifetime = attribute_u32(&control, ATTR_LIFETIME);
+                            // a Refresh asks for no lifetime since card p3-turn-like-vk: the relay's default, as VK's
+                            let lifetime = control
+                                .attribute(ATTR_LIFETIME)
+                                .map_or(600, |_| attribute_u32(&control, ATTR_LIFETIME));
                             let mut response = MessageBuilder::new(REFRESH_SUCCESS, control.transaction());
                             response.attribute(ATTR_LIFETIME, &lifetime.to_be_bytes());
                             response.finish_authenticated(&long_term_key())
