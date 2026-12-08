@@ -128,6 +128,9 @@ class TeamsGuestsTest {
         val linksTaken = RunTaken(links, access = VkAccess.Hashes, account = "1234567")
         val linksAccount = links.copy(settings = links.settings.copy(vkIdentity = VkIdentity.Account.stored))
         assertFalse(RunKey.IDENTITY in RunPending.of(linksTaken, linksAccount, "1234567"))
+        // …but «Без входа» there cannot start (T6): that change waits for the reconnect that will refuse it (V1)
+        val linksGuest = links.copy(settings = links.settings.copy(vkIdentity = VkIdentity.Guest.stored))
+        assertTrue(RunKey.IDENTITY in RunPending.of(linksTaken, linksGuest, "1234567"))
         assertFalse(RunKey.IDENTITY in RunPending.of(taken, read(VkIdentity.Auto), ""))
         // the phone's selected account is no change for a run that does not enter as it: a guest «Авто» run, a «С сервера»
         // run — the bar never stood there for ever (the operator's report, 2026-12-08)

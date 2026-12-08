@@ -146,8 +146,15 @@ internal object RunPending {
         // «Звонки VK»: one field, so one thing that waits — the way, whichever of its two keys moved
         differs(RunKey.ACCESS, was.access != now.access)
         // «Авторизация» (card p3-teams-guests): what the core is started with of it — «По ссылкам» enters as the account
-        // under «Авто» and «Аккаунт VK» alike, so that change waits for nothing (the review's N7)
-        differs(RunKey.IDENTITY, was.identity != now.identity && was.access.coreIdentity(was.identity) != now.access.coreIdentity(now.identity))
+        // under «Авто» and «Аккаунт VK» alike, so that change waits for nothing (the review's N7); a change to a pair that
+        // cannot start («По ссылкам» + «Без входа», T6) waits, the next start being refused (the verify's V1)
+        differs(
+            RunKey.IDENTITY,
+            was.identity != now.identity && (
+                now.access.guestCannotJoin(now.identity) ||
+                    was.access.coreIdentity(was.identity) != now.access.coreIdentity(now.identity)
+                ),
+        )
 
         val s = was.settings
         val t = now.settings

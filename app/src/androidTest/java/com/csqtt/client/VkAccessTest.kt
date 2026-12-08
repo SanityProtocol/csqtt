@@ -112,6 +112,12 @@ class VkAccessTest {
     private fun shown(text: String, substring: Boolean = false): Boolean =
         compose.onAllNodes(hasText(text, substring = substring)).fetchSemanticsNodes().isNotEmpty()
 
+    /**
+     * The account's row: «Аккаунт VK» is also a choice of «Авторизация», which these tests keep, so the row is the
+     * one below that field (card p3-teams-guests).
+     */
+    private fun accountRow() = compose.onAllNodes(hasText(ACCOUNT)).fetchSemanticsNodes().maxBy { it.boundsInRoot.top }
+
     /** Where the one node that says [text] stands, from the top of the screen. */
     private fun top(text: String): Float = compose.onNodeWithText(text).fetchSemanticsNode().boundsInRoot.top
     private fun bounds(text: String) = compose.onNodeWithText(text).fetchSemanticsNode().boundsInRoot
@@ -298,7 +304,15 @@ class VkAccessTest {
             added
         }
         try {
+            // card p3-teams-guests: under the default «Авто» a first run needs the link alone (plan §4.4)
             runBlocking { store.saveHomeLayout(HomeLayout.List) }
+            ActivityScenario.launch(MainActivity::class.java).use {
+                compose.waitUntil(10_000) { shown("Нужна ссылка csqtt://", substring = true) }
+                assertFalse(shown("Чтобы подключиться"))
+                assertFalse(shown(SIGN_IN))
+            }
+            // a connection that enters as the account says both in one card, as before
+            runBlocking { SettingsStore(context, ProfileScope.Fixed(empty)).saveVkIdentity(VkIdentity.Account) }
             ActivityScenario.launch(MainActivity::class.java).use {
                 compose.waitUntil(10_000) { shown("Чтобы подключиться") }
                 assertTrue(shown("1. Ссылка csqtt:// — её даёт владелец сервера.", substring = true))
@@ -347,7 +361,10 @@ class VkAccessTest {
             assertEquals("for every connection", "", runBlocking { link.vkAccessToken.first() })
 
             // the list: the refused account is there, its line says so with the time, and no row is the chosen one
-            compose.onNodeWithText(ACCOUNT).performScrollTo().performClick()
+            compose.onAllNodes(hasText(ACCOUNT)).let { rows ->
+                val nodes = rows.fetchSemanticsNodes()
+                rows[nodes.indices.maxBy { nodes[it].boundsInRoot.top }]
+            }.performScrollTo().performClick()
             compose.waitUntil(5_000) { shown("Аккаунты VK") && shown("id $ID · VK не принял, ", substring = true) }
             assertTrue(shown("Для всех подключений"))
             assertTrue(shown("id $second · через токен"))
@@ -478,7 +495,7 @@ class VkAccessTest {
             openTunnel()
             // «По хешам»: the account, then the server's hashes with the participant's own
             compose.waitUntil(5_000) { shown("с сервера — 1 (скрыты), свои — 0") && shown(ACCOUNT) }
-            assertTrue(top(ACCOUNT) < top("Ссылки на звонки"))
+            assertTrue(accountRow().boundsInRoot.top < top("Ссылки на звонки"))
             assertFalse(shown(UNUSED))
             assertNull(runBlocking { link.startBlocker() })
             // «Свой звонок»: the server's hashes are not used, and a start is sent out as the own call

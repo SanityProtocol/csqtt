@@ -408,6 +408,10 @@ impl OwnCall {
         if let Some(call) = held.as_ref() {
             return Ok((String::new(), call.active.clone()));
         }
+        // the phone said it holds no account: sets that met the guest's trouble together ask the app once (the verify's V2)
+        if self.no_account.load(Ordering::Acquire) {
+            return Err(crate::vk_account::NoAccountGiven.into());
+        }
         match crate::vk_js_calls::start(account, self.multiple_devices).await {
             Ok(started) => {
                 self.switched.store(true, Ordering::Release);
@@ -940,6 +944,30 @@ pub(crate) mod tests {
         let said = errors(&events);
         assert_eq!(said.len(), 1);
         assert!(said[0].contains(EVENT_GUEST_CLOSED));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sets_that_meet_no_answer_together_ask_the_app_once() {
+        // the verify's V2: two sets of a handover, the Teams API silent, the phone with no account
+        let teams = Teams::healthy();
+        let script = Arc::new(Script::default());
+        let (account, asked) = crate::vk_account::tests::deferred_account_with(&script);
+        let events = Events::new(true);
+        let call = Arc::new(own_call(Identity::Auto, &teams, Some(account.clone()), &events));
+        call.start().await.unwrap();
+        for _ in 0..6 {
+            teams.fail("rapi/auth/guest");
+        }
+        let answer = answer_when_asked(&account, &asked, "");
+        let (first, second) = (call.clone(), call.clone());
+        let (a, b) = tokio::join!(
+            tokio::spawn(async move { first.credentials(3).await.is_err() }),
+            tokio::spawn(async move { second.credentials(5).await.is_err() }),
+        );
+        answer.await.unwrap();
+        assert!(a.unwrap() && b.unwrap());
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "one ask for both");
+        assert!(errors(&events).is_empty());
     }
 
     #[tokio::test]

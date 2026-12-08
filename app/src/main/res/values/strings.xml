@@ -500,7 +500,7 @@
     <string name="hashes_owner_n">С сервера %1$d</string>
     <string name="hashes_owner_ok">работает</string>
     <string name="hashes_owner_off">убрана</string>
-    <string name="hashes_owner_new">не проверен</string>
+    <string name="hashes_owner_new">не проверена</string>
     <string name="hashes_owner_bad">не работает</string>
     <string name="hashes_owner_hidden">скрыта, не используется</string>
     <string name="hashes_owner_masked">••••••••••••</string>
