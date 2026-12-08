@@ -479,11 +479,16 @@ async fn a_retried_chrome_hello_keeps_the_first_ones_order() {
 /// negotiated in its answer). Ignored: no Rust TLS server negotiates ALPS; run it against one that does and answers so
 /// (card p3-https-alps-grease-like-chrome ran BoringSSL's own Go TLS test peer) with
 /// `CSQTT_ALPS_PEER=127.0.0.1:<port> CSQTT_ALPS_PEER_CERT=<its certificate, PEM> cargo test -- --ignored alps_server`.
+/// Without them it is skipped: `ci/test.sh e2e` runs every ignored test.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore]
+#[ignore = "requires a server that negotiates ALPS, CSQTT_ALPS_PEER and CSQTT_ALPS_PEER_CERT"]
 async fn an_alps_server_gets_chromes_answer() {
-    let address: SocketAddr = std::env::var("CSQTT_ALPS_PEER").expect("CSQTT_ALPS_PEER").parse().unwrap();
-    let pem = std::fs::read(std::env::var("CSQTT_ALPS_PEER_CERT").expect("CSQTT_ALPS_PEER_CERT")).unwrap();
+    let (Ok(peer), Ok(cert)) = (std::env::var("CSQTT_ALPS_PEER"), std::env::var("CSQTT_ALPS_PEER_CERT")) else {
+        eprintln!("skipped: CSQTT_ALPS_PEER and CSQTT_ALPS_PEER_CERT (a server that negotiates ALPS) are not set");
+        return;
+    };
+    let address: SocketAddr = peer.parse().unwrap();
+    let pem = std::fs::read(cert).unwrap();
     for impersonate in [Impersonate::ChromeV146, Impersonate::EdgeV146, Impersonate::OperaV130] {
         let client = primp::Client::builder()
             .impersonate(impersonate)
