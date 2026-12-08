@@ -3339,7 +3339,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
 
     val selectedFingerprint: Flow<String> = dataStore.data.map { prefs ->
         val profile = selectedProfile(prefs)
-        prefs[getProfileKey(SELECTED_FINGERPRINT, profile)] ?: "firefox"
+        CsqttConstants.Tunnel.fingerprintOf(prefs[getProfileKey(SELECTED_FINGERPRINT, profile)])
     }
     val activeClientIds: Flow<String> = dataStore.data.map { prefs ->
         val profile = selectedProfile(prefs)
@@ -4491,7 +4491,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             settings.put("theme_palette", prefs[THEME_PALETTE] ?: "pure_black")
             settings.put("auto_pause_on_wifi", prefs[AUTO_PAUSE_ON_WIFI] ?: false)
             exportHomeLayout(settings, prefs)
-            settings.put("selected_fingerprint", prefs[getProfileKey(SELECTED_FINGERPRINT, p)] ?: "chrome")
+            settings.put("selected_fingerprint", prefs[getProfileKey(SELECTED_FINGERPRINT, p)] ?: CsqttConstants.Tunnel.DEFAULT_FINGERPRINT)
             settings.put("selected_turn_subnet", prefs[getProfileKey(SELECTED_TURN_SUBNET, p)] ?: "")
             settings.put("turn_subnet_ip_limit", prefs[getProfileKey(TURN_SUBNET_IP_LIMIT, p)] ?: "ALL")
             root.put("settings", settings)

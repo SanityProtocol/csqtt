@@ -1157,7 +1157,7 @@ pub(crate) mod tests {
         script.answer("auth.anonymLogin", login_ok("s"));
         let cancel = tokio_util::sync::CancellationToken::new();
         let solver = CaptchaSolver::new("wv", cancel);
-        let profile = crate::profiles::random_profile("chrome");
+        let profile = crate::profiles::profile("chrome", "");
         let hook = CaptchaHook {
             solver: solver.clone(),
             client: Client::builder().build().unwrap(),

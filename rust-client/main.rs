@@ -49,6 +49,8 @@ mod vk_js_calls;
 mod vk_teams;
 #[path = "../shared/wire_protocol.rs"]
 mod wire_protocol;
+#[cfg(test)]
+mod tls_hello_tests;
 mod worker;
 mod wrap;
 
@@ -303,7 +305,7 @@ async fn run(arguments: Arguments) -> Result<i32> {
     let mut stdin = spawn_stdin_reader();
     let cancel = CancellationToken::new();
     let captcha = CaptchaSolver::new(&arguments.captcha_mode, cancel.clone());
-    let session_profile = profiles::random_profile(&arguments.fingerprint);
+    let session_profile = profiles::profile(&arguments.fingerprint, &device_key);
     let events = Events::from_env();
     // both ways run on the phone's VK account (plan VK-ACCOUNT-ENTRY §2): its token and the install's device id come
     // first on stdin, and the app's fresh tokens later (`VK_TOKEN:`, taken off the control lines). «Свой звонок» under
@@ -987,7 +989,9 @@ async fn run_vk_hash_validation(arguments: &Arguments) -> Result<()> {
     }
     let mut stdin = spawn_stdin_reader();
     let bootstrap = read_vk_js_bootstrap(&mut stdin).await?;
-    let profile = profiles::random_profile(&arguments.fingerprint);
+    // the install's browser version, as on its runs (the app hands the check its install key too)
+    let device_key = std::env::var(crate::protocol::DEVICE_KEY_ENV).unwrap_or_default();
+    let profile = profiles::profile(&arguments.fingerprint, &device_key);
     let account = vk_account::Account::connect(bootstrap, &profile, None)?;
     for (index, hash) in hashes.iter().enumerate() {
         if index > 0 {

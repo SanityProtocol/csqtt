@@ -267,11 +267,11 @@ class ApplyBarTest {
                 slot.saveVkHashesOnly("H".repeat(20) + "," + "N".repeat(20))
                 slot.saveCaptchaChoice(CaptchaChoice.Rjs)
                 slot.saveSrtpMode(CsqttConstants.SrtpMode.WRAP)
-                slot.saveFingerprint("chrome")
+                slot.saveFingerprint("firefox")
                 slot.saveSelectedTurnSubnet(TurnSubnetRegistry.subnets.first().id, ipLimit = "3")
             }
             val lines = listOf(
-                "Сейчас: 203.0.113.1", "Сейчас: $port", "Сейчас: прежний пароль", "Сейчас: прежние ссылки", "Сейчас: Firefox",
+                "Сейчас: 203.0.113.1", "Сейчас: $port", "Сейчас: прежний пароль", "Сейчас: прежние ссылки", "Сейчас: Chrome",
                 "Сейчас: Все подсети · все IP",
             )
             for (line in lines) compose.waitUntil(5_000) { shown(line) }
@@ -296,7 +296,7 @@ class ApplyBarTest {
                 slot.saveVkHashesOnly("H".repeat(20))
                 slot.saveCaptchaChoice(CaptchaChoice.Auto)
                 slot.saveSrtpMode(CsqttConstants.SrtpMode.DTLS)
-                slot.saveFingerprint("firefox")
+                slot.saveFingerprint("chrome")
                 slot.saveSelectedTurnSubnet("", ipLimit = "")
             }
             compose.waitUntil(5_000) { bars() == 0 && !shown("Сейчас", substring = true) }

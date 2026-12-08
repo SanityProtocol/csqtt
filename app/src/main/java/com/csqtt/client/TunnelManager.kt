@@ -3163,7 +3163,7 @@ data class TunnelParams(
     val vkAuthMode: String = "vkcalls",
     val captchaMode: String = "auto",
     val captchaSolveMethod: String = "auto",
-    val fingerprint: String = "firefox",
+    val fingerprint: String = CsqttConstants.Tunnel.DEFAULT_FINGERPRINT,
     val clientIds: String = CsqttConstants.Tunnel.DEFAULT_CLIENT_IDS,
     val obfsMode: String = CsqttConstants.Tunnel.DEFAULT_OBFS_MODE,
     val turnTransport: String = CsqttConstants.Tunnel.DEFAULT_TURN_TRANSPORT,

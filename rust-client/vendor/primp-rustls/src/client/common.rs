@@ -38,15 +38,23 @@ pub(super) struct ClientHelloDetails {
     pub(super) alpn_protocols: Vec<ProtocolName>,
     pub(super) sent_extensions: Vec<ExtensionType>,
     pub(super) extension_order_seed: u16,
+    /// csqtt: this connection's order of a Chromium hello's middle extensions (empty for other hellos), drawn once so a
+    /// second hello after a HelloRetryRequest keeps the first one's order, as Chrome does.
+    pub(super) chromium_extension_order: Vec<u8>,
     pub(super) offered_cert_compression: bool,
 }
 
 impl ClientHelloDetails {
-    pub(super) fn new(alpn_protocols: Vec<ProtocolName>, extension_order_seed: u16) -> Self {
+    pub(super) fn new(
+        alpn_protocols: Vec<ProtocolName>,
+        extension_order_seed: u16,
+        chromium_extension_order: Vec<u8>,
+    ) -> Self {
         Self {
             alpn_protocols,
             sent_extensions: Vec::new(),
             extension_order_seed,
+            chromium_extension_order,
             offered_cert_compression: false,
         }
     }

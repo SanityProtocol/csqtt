@@ -1075,12 +1075,12 @@ fn load_credentials(client_ids: &[String]) -> Vec<VkCredentials> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::profiles::random_profile;
+    use crate::profiles::profile;
 
     fn auth_of(mode: &str, events: &Events) -> VkAuth {
         VkAuth::new(
             mode,
-            random_profile("chrome"),
+            profile("chrome", ""),
             &[],
             CaptchaSolver::new("auto", tokio_util::sync::CancellationToken::new()),
             None,
@@ -1254,7 +1254,7 @@ mod tests {
 
     #[test]
     fn browser_headers_omit_user_agent_when_profile_has_no_override() {
-        let profile = random_profile("chrome");
+        let profile = profile("chrome", "");
         let headers = browser_headers(&profile).unwrap();
         assert!(
             headers.get(header::USER_AGENT).is_none(),
@@ -1266,11 +1266,11 @@ mod tests {
 
     #[test]
     fn selected_profiles_keep_tls_and_http_identity_aligned() {
-        let firefox = random_profile("firefox");
-        let safari = random_profile("safari");
-        let chrome = random_profile("chrome");
-        let edge = random_profile("edge");
-        let opera = random_profile("opera");
+        let firefox = profile("firefox", "");
+        let safari = profile("safari", "");
+        let chrome = profile("chrome", "");
+        let edge = profile("edge", "");
+        let opera = profile("opera", "");
         let (fb, _fo) = browser_identity(&firefox);
         let (sb, _so) = browser_identity(&safari);
         let (cb, _co) = browser_identity(&chrome);

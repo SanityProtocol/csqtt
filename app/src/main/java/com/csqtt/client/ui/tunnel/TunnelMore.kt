@@ -81,7 +81,7 @@ import com.csqtt.client.ui.shell.Routes
 import kotlinx.coroutines.launch
 
 private const val MTU_CUSTOM = "custom"
-private val Fingerprints = listOf("chrome" to "Chrome", "safari" to "Safari", "firefox" to "Firefox", "edge" to "Edge", "opera" to "Opera")
+private val Fingerprints = CsqttConstants.Tunnel.FINGERPRINTS.map { it to it.replaceFirstChar(Char::uppercaseChar) }
 private val Inset = RoundedCornerShape(14.dp)
 
 /**

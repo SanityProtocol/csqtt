@@ -289,7 +289,7 @@ class TunnelService : Service() {
                             vkAuthMode = access.authMode,
                             captchaMode = sanitizeCaptchaMode(intent.getStringExtra("captcha_mode")),
                             captchaSolveMethod = intent.getStringExtra("captcha_solve_method") ?: "auto",
-                            fingerprint = intent.getStringExtra("fingerprint") ?: "firefox",
+                            fingerprint = intent.getStringExtra("fingerprint") ?: CsqttConstants.Tunnel.DEFAULT_FINGERPRINT,
                             clientIds = intent.getStringExtra("client_ids") ?: CsqttConstants.Tunnel.DEFAULT_CLIENT_IDS,
                             obfsMode = intent.getStringExtra("obfs_mode")
                                 ?.takeIf { it == "unified" }

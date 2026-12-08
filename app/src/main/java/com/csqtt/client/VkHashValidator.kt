@@ -97,6 +97,7 @@ object VkHashValidator {
             is SettingsStore.FreshToken.Unavailable -> store.vkAccountToken(key).ifBlank { return@withContext emptyMap() }
             else -> return@withContext emptyMap()
         }
+        val deviceKey = runCatching { store.deviceKey() }.getOrDefault("")
         val bootstrap = JSONObject().put("token", token).put("device_id", runCatching { store.vkDeviceId() }.getOrDefault("")).toString()
         val command = buildCommand(binary.absolutePath, fingerprint, clientIds)
         val process = runCatching {
@@ -105,7 +106,8 @@ object VkHashValidator {
                 .redirectErrorStream(true)
                 .apply {
                     environment()["LD_LIBRARY_PATH"] = context.applicationInfo.nativeLibraryDir
-                    environment().putAll(coreSecretEnv("", hashes))
+                    // the install key too, so the check names the install's browser version, as its runs do
+                    environment().putAll(coreSecretEnv("", hashes, deviceKey))
                 }
                 .start()
         }.getOrNull() ?: return@withContext emptyMap()

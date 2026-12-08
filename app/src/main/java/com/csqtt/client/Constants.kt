@@ -37,7 +37,12 @@ object CsqttConstants {
         // B6: this install's device key, the same way (the core sends an id derived from it, never the key)
         const val DEVICE_KEY_ENV = "CSQTT_DEVICE_KEY"
 
-        const val DEFAULT_FINGERPRINT = "firefox"
+        // «Отпечаток»: the browser the core's HTTPS to VK looks like. Chrome by default, the phone's most common browser
+        // (card p3-https-hello-like-chrome, with the core's Chrome-like hello); Safari is not offered, a phone with it
+        // would claim to be an iPhone. A stored value not in the list reads as the default.
+        const val DEFAULT_FINGERPRINT = "chrome"
+        val FINGERPRINTS = listOf("chrome", "firefox", "edge", "opera")
+        fun fingerprintOf(stored: String?): String = stored?.takeIf { it in FINGERPRINTS } ?: DEFAULT_FINGERPRINT
         const val DEFAULT_CLIENT_IDS = "8202606,6287487"
         const val DEFAULT_OBFS_MODE = "unified"
         const val DEFAULT_TURN_TRANSPORT = "udp"

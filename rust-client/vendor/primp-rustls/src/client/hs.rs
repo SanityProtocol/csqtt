@@ -61,6 +61,63 @@ const GREASE_EXT_FIRST_PLACEHOLDER: u16 = 0x6a6a;
 #[cfg(feature = "impersonate")]
 const GREASE_EXT_LAST_PLACEHOLDER: u16 = 0x0a0a;
 
+/// csqtt: the extensions a Chromium hello carries between its two GREASE extensions (the set real Chrome 134 sent; JA4
+/// `t13d1516h2_8daaf6152771_d8a2da3f94cd`). An entry the hello does not carry is skipped when it is encoded.
+#[cfg(feature = "impersonate")]
+const CHROMIUM_SHUFFLED_EXTENSIONS: [ExtensionType; 16] = [
+    ExtensionType::EncryptedClientHello,  // 65037 (ECH GREASE)
+    ExtensionType::SupportedVersions,     // 43
+    ExtensionType::SCT,                   // 18
+    ExtensionType::Unknown(0x44cd),       // ALPS
+    ExtensionType::EllipticCurves,        // 10 supported_groups
+    ExtensionType::RenegotiationInfo,     // 65281
+    ExtensionType::KeyShare,              // 51
+    ExtensionType::StatusRequest,         // 5
+    ExtensionType::SessionTicket,         // 35
+    ExtensionType::ServerName,            // 0
+    ExtensionType::SignatureAlgorithms,   // 13
+    ExtensionType::ALProtocolNegotiation, // 16
+    ExtensionType::ECPointFormats,        // 11
+    ExtensionType::CompressCertificate,   // 27
+    ExtensionType::ExtendedMasterSecret,  // 23
+    ExtensionType::PSKKeyExchangeModes,   // 45
+];
+
+/// csqtt: a uniformly random order of `0..n`, Fisher–Yates over fresh 32-bit draws, as BoringSSL's
+/// `ssl_setup_extension_permutation` draws Chrome's (every order reachable, not one of a 16-bit seed's 65 536).
+#[cfg(feature = "impersonate")]
+fn random_permutation(
+    secure_random: &dyn crate::crypto::SecureRandom,
+    n: usize,
+) -> Result<Vec<u8>, crate::rand::GetRandomFailed> {
+    let mut order: Vec<u8> = (0..n).map(|i| i as u8).collect();
+    if n < 2 {
+        return Ok(order);
+    }
+    let draws = crate::rand::random_vec(secure_random, 4 * (n - 1))?;
+    for i in (1..n).rev() {
+        let at = 4 * (i - 1);
+        let draw = u32::from_be_bytes([draws[at], draws[at + 1], draws[at + 2], draws[at + 3]]);
+        order.swap(i, (draw % (i as u32 + 1)) as usize);
+    }
+    Ok(order)
+}
+
+/// csqtt: a Chromium hello's whole extension order: GREASE first, the shuffled middle in this connection's order, GREASE
+/// last (the PSK, when offered, is added after it by `used_extensions_in_encoding_order`).
+#[cfg(feature = "impersonate")]
+fn chromium_contiguous_extensions(order: &[u8]) -> Vec<ExtensionType> {
+    let mut exts = Vec::with_capacity(CHROMIUM_SHUFFLED_EXTENSIONS.len() + 2);
+    exts.push(ExtensionType::Unknown(GREASE_EXT_FIRST_PLACEHOLDER));
+    if order.len() == CHROMIUM_SHUFFLED_EXTENSIONS.len() {
+        exts.extend(order.iter().map(|&i| CHROMIUM_SHUFFLED_EXTENSIONS[usize::from(i)]));
+    } else {
+        exts.extend_from_slice(&CHROMIUM_SHUFFLED_EXTENSIONS);
+    }
+    exts.push(ExtensionType::Unknown(GREASE_EXT_LAST_PLACEHOLDER));
+    exts
+}
+
 #[cfg(feature = "impersonate")]
 fn generate_distinct_grease(random: &[u8; 32]) -> (u16, u16, u16, u16) {
     let mut used: u16 = 0; // bit N set means high-nibble N is taken
@@ -182,9 +239,21 @@ impl ClientHelloInput {
             debug!("Using extension_order_seed: {}", extension_order_seed);
         }
 
+        // csqtt: a Chromium hello's extension order, drawn afresh for every connection as Chrome draws it.
+        #[cfg(feature = "impersonate")]
+        let chromium_extension_order = match config.browser_emulation.as_ref() {
+            Some(be) if be.is_chrome_based() => {
+                random_permutation(config.provider.secure_random, CHROMIUM_SHUFFLED_EXTENSIONS.len())?
+            }
+            _ => Vec::new(),
+        };
+        #[cfg(not(feature = "impersonate"))]
+        let chromium_extension_order = Vec::new();
+
         let hello = ClientHelloDetails::new(
             extra_exts.protocols.clone().unwrap_or_default(),
             extension_order_seed,
+            chromium_extension_order,
         );
 
         Ok(Self {
@@ -729,88 +798,14 @@ fn emit_client_hello_for_retry(
 
     // Set the final extension order for Chrome-based browsers
     // This must be done AFTER all extensions are added
+    //
+    // csqtt: Chrome, Edge and Opera (BoringSSL, extension permutation on by default since Chrome 110) send their
+    // extensions in a fresh order on every connection: GREASE first, the rest shuffled (ECH among them), GREASE last,
+    // and a PSK after it. The three fixed orders that stood here gave every hello of a family one raw JA3.
     #[cfg(feature = "impersonate")]
     if let Some(be) = config.browser_emulation.as_ref() {
-        if matches!(be.browser_type, BrowserType::Chrome | BrowserType::Edge) {
-            // GREASE, ECH, supported_versions, SCT, ALPS(0x44cd), supported_groups,
-            // renegotiation_info, key_share, status_request, session_ticket, server_name,
-            // signature_algorithms, ALPN, ec_point_formats, compress_certificate,
-            // extended_main_secret, psk_key_exchange_modes, GREASE
-            exts.contiguous_extensions = vec![
-                ExtensionType::Unknown(GREASE_EXT_FIRST_PLACEHOLDER), // GREASE (first)
-                ExtensionType::EncryptedClientHello,                  // ECH GREASE (position 1)
-                ExtensionType::SupportedVersions,                     // 43 (0x002b)
-                ExtensionType::SCT,                                   // 18 (0x0012)
-                ExtensionType::Unknown(0x44cd),                       // ALPS (17613, new codepoint)
-                ExtensionType::EllipticCurves, // 10 (0x000a) supported_groups
-                ExtensionType::RenegotiationInfo, // 65281 (0xff01)
-                ExtensionType::KeyShare,       // 51 (0x0033)
-                ExtensionType::StatusRequest,  // 5 (0x0005)
-                ExtensionType::SessionTicket,  // 35 (0x0023)
-                ExtensionType::ServerName,     // 0 (0x0000)
-                ExtensionType::SignatureAlgorithms, // 13 (0x000d)
-                ExtensionType::ALProtocolNegotiation, // 16 (0x0010)
-                ExtensionType::ECPointFormats, // 11 (0x000b)
-                ExtensionType::CompressCertificate, // 27 (0x001b)
-                ExtensionType::ExtendedMasterSecret, // 23 (0x0017)
-                ExtensionType::PSKKeyExchangeModes, // 45 (0x002d)
-                ExtensionType::Unknown(GREASE_EXT_LAST_PLACEHOLDER), // GREASE (last, placeholder)
-            ];
-            // ECH is at position 1 in contiguous_extensions, no need for ech_before_trailing_grease
-            exts.ech_before_trailing_grease = false;
-        }
-        // GREASE, renegotiation_info, extended_main_secret, session_ticket, SCT, status_request,
-        // signature_algorithms, compress_certificate, server_name, key_share, ec_point_formats,
-        // supported_groups, ECH, ALPN, ALPS(0x44cd), psk_key_exchange_modes, supported_versions, GREASE
-        if be.browser_type == BrowserType::Edge {
-            exts.contiguous_extensions = vec![
-                ExtensionType::Unknown(GREASE_EXT_FIRST_PLACEHOLDER), // GREASE (first)
-                ExtensionType::RenegotiationInfo,                     // 65281
-                ExtensionType::ExtendedMasterSecret,                  // 23
-                ExtensionType::SessionTicket,                         // 35
-                ExtensionType::SCT,                                   // 18
-                ExtensionType::StatusRequest,                         // 5
-                ExtensionType::SignatureAlgorithms,                   // 13
-                ExtensionType::CompressCertificate,                   // 27
-                ExtensionType::ServerName,                            // 0
-                ExtensionType::KeyShare,                              // 51
-                ExtensionType::ECPointFormats,                        // 11
-                ExtensionType::EllipticCurves,                        // 10
-                ExtensionType::EncryptedClientHello,                  // 65037 (ECH GREASE)
-                ExtensionType::ALProtocolNegotiation,                 // 16
-                ExtensionType::Unknown(0x44cd),                       // ALPS
-                ExtensionType::PSKKeyExchangeModes,                   // 45
-                ExtensionType::SupportedVersions,                     // 43
-                ExtensionType::Unknown(GREASE_EXT_LAST_PLACEHOLDER),  // GREASE (last, placeholder)
-            ];
-            exts.ech_before_trailing_grease = false;
-        }
-        // Opera uses hardcoded order matching real Opera 129 from tls.browserleaks.com
-        if be.browser_type == BrowserType::Opera {
-            // GREASE, ECH, key_share, renegotiation_info, extended_main_secret,
-            // compress_certificate, supported_groups, server_name, ALPN, status_request,
-            // supported_versions, psk_key_exchange_modes, SCT, ec_point_formats,
-            // ALPS(0x44cd), signature_algorithms, session_ticket, GREASE
-            exts.contiguous_extensions = vec![
-                ExtensionType::Unknown(GREASE_EXT_FIRST_PLACEHOLDER), // GREASE (first)
-                ExtensionType::EncryptedClientHello,                  // ECH
-                ExtensionType::KeyShare,                              // 51
-                ExtensionType::RenegotiationInfo,                     // 65281
-                ExtensionType::ExtendedMasterSecret,                  // 23
-                ExtensionType::CompressCertificate,                   // 27
-                ExtensionType::EllipticCurves,                        // 10
-                ExtensionType::ServerName,                            // 0
-                ExtensionType::ALProtocolNegotiation,                 // 16
-                ExtensionType::StatusRequest,                         // 5
-                ExtensionType::SupportedVersions,                     // 43
-                ExtensionType::PSKKeyExchangeModes,                   // 45
-                ExtensionType::SCT,                                   // 18
-                ExtensionType::ECPointFormats,                        // 11
-                ExtensionType::Unknown(0x44cd),                       // ALPS
-                ExtensionType::SignatureAlgorithms,                   // 13
-                ExtensionType::SessionTicket,                         // 35
-                ExtensionType::Unknown(GREASE_EXT_LAST_PLACEHOLDER),  // GREASE (last)
-            ];
+        if be.is_chrome_based() {
+            exts.contiguous_extensions = chromium_contiguous_extensions(&input.hello.chromium_extension_order);
             exts.ech_before_trailing_grease = false;
         }
     }

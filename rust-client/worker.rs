@@ -1695,7 +1695,7 @@ mod tests {
             }),
             auth: Arc::new(VkAuth::new(
                 "vkcalls",
-                crate::profiles::random_profile("firefox"),
+                crate::profiles::profile("firefox", ""),
                 &[],
                 crate::captcha::CaptchaSolver::new("auto", cancel.clone()),
                 None,
