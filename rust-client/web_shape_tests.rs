@@ -581,18 +581,23 @@ async fn chrome_pings_with_the_first_request_after_ten_quiet_seconds() {
     chrome.send(&form(&server)).await.unwrap();
     chrome.send(&form(&server)).await.unwrap();
     firefox.send(&form(&firefox_server)).await.unwrap();
+    // once the first is answered, the next quiet spell gets the next one
+    tokio::time::sleep(Duration::from_millis(10_500)).await;
+    chrome.send(&form(&server)).await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     let connections = server.connections.lock().unwrap().clone();
     assert_eq!(connections.len(), 1);
     let frames = frames(&connections[0].lock().unwrap());
     let pings: Vec<usize> = (0..frames.len()).filter(|&at| frames[at].0 == PING && frames[at].1 & 0x1 == 0).collect();
-    assert_eq!(pings.len(), 1, "one PING: none after 3 s, one after 10.5 s, none right after it");
-    let at = pings[0];
-    assert_eq!(frames[at].3, 1u64.to_be_bytes(), "Chrome's first PING of a connection carries 1");
-    let (before, after) = (&frames[at - 1], &frames[at + 1]);
-    assert_eq!((before.0, before.2), (HEADERS, 5), "right after the third request's HEADERS");
-    assert_eq!((after.0, after.2), (DATA, 5), "before its DATA");
+    assert_eq!(pings.len(), 2, "none after 3 s, one after each 10.5 s, none right after one");
+    for (number, stream) in [(1u64, 5u32), (2, 9)] {
+        let at = pings[usize::try_from(number).unwrap() - 1];
+        assert_eq!(frames[at].3, number.to_be_bytes(), "Chrome numbers a connection's PINGs from 1");
+        let (before, after) = (&frames[at - 1], &frames[at + 1]);
+        assert_eq!((before.0, before.2), (HEADERS, stream), "right after the request's HEADERS");
+        assert_eq!((after.0, after.2), (DATA, stream), "before its DATA");
+    }
 
     let firefox_frames = self::frames(&firefox_server.connections.lock().unwrap()[0].lock().unwrap());
     assert!(firefox_frames.iter().all(|frame| frame.0 != PING), "a Firefox connection sends no such PING");
