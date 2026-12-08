@@ -61,11 +61,14 @@ impl Body {
     }
 }
 
-/// What the page asks for: a script's `fetch()`, or the page itself (a navigation, the captcha's page).
+/// What the page asks for: a script's `fetch()`, the page itself (a navigation, the captcha's page), or the request a
+/// page sends as it leaves — a no-cors POST with the browser's cookies, which never has a preflight (real Chrome A134's
+/// VK Teams hang-up to calls.okcdn.ru: `Sec-Fetch-Mode: no-cors`, `Sec-Fetch-Storage-Access: active`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Fetch,
     Document,
+    Leave,
 }
 
 /// One request of a page.
@@ -350,6 +353,7 @@ impl Web {
                 self.push_priority(&mut list, "u=0, i");
             }
             Shape::Chromium | Shape::Safari => {
+                let leaving = request.kind == Kind::Leave;
                 list.push("connection", HeaderValue::from_static("keep-alive"));
                 list.push_some("content-length", length);
                 list.push_some("sec-ch-ua-platform", identity.sec_ch_ua_platform.clone());
@@ -363,8 +367,11 @@ impl Web {
                 list.push("accept", HeaderValue::from_static("*/*"));
                 list.push_some("origin", origin);
                 list.push("sec-fetch-site", HeaderValue::from_static(site));
-                list.push("sec-fetch-mode", HeaderValue::from_static("cors"));
+                list.push("sec-fetch-mode", HeaderValue::from_static(if leaving { "no-cors" } else { "cors" }));
                 list.push("sec-fetch-dest", HeaderValue::from_static("empty"));
+                if leaving && site == "cross-site" && self.shape == Shape::Chromium {
+                    list.push("sec-fetch-storage-access", HeaderValue::from_static("active"));
+                }
                 list.push("referer", referer);
                 list.push("accept-encoding", self.accept_encoding());
                 list.push("accept-language", self.accept_language.clone());
@@ -387,6 +394,7 @@ impl Web {
                 list.push("te", HeaderValue::from_static("trailers"));
             }
             Shape::Firefox => {
+                let leaving = request.kind == Kind::Leave;
                 list.push("user-agent", identity.user_agent.clone());
                 list.push("accept", HeaderValue::from_static("*/*"));
                 list.push("accept-language", self.accept_language.clone());
@@ -397,12 +405,16 @@ impl Web {
                     list.0.append(name, value);
                 }
                 list.push_some("content-length", length);
+                // Firefox 158's no-cors POSTs to another site (id.vk.com): `sec-fetch-storage-access: none` before origin
+                if leaving && site == "cross-site" {
+                    list.push("sec-fetch-storage-access", HeaderValue::from_static("none"));
+                }
                 list.push_some("origin", origin);
                 // HTTP/1.1 only, not measured for a POST (Firefox 158's HEAD put it after referer, before sec-fetch-*)
                 list.push("connection", HeaderValue::from_static("keep-alive"));
                 list.push_some("cookie", cookie);
                 list.push("sec-fetch-dest", HeaderValue::from_static("empty"));
-                list.push("sec-fetch-mode", HeaderValue::from_static("cors"));
+                list.push("sec-fetch-mode", HeaderValue::from_static(if leaving { "no-cors" } else { "cors" }));
                 list.push("sec-fetch-site", HeaderValue::from_static(site));
                 list.push("priority", HeaderValue::from_static("u=4"));
                 list.push("te", HeaderValue::from_static("trailers"));
@@ -741,6 +753,20 @@ mod tests {
         answer.insert("access-control-allow-methods", HeaderValue::from_static("put, DELETE"));
         let any = allowed_by(&answer, TEAMS.origin, 200).unwrap();
         assert!(covers(&any, &Method::PUT, &["x-anything".to_owned()]));
+    }
+
+    #[test]
+    fn origin_goes_where_chrome_sends_it() {
+        let web = Web::new(primp::Client::builder().impersonate(Impersonate::ChromeV148), "en-US").unwrap();
+        let origin = |method: Method, kind: Kind, site: &'static str| {
+            let mut request = Request::post("https://vk.ru/x", VK, Body::None);
+            (request.method, request.kind) = (method, kind);
+            web.headers(&request, site, None).unwrap().get("origin").map(|v| v.to_str().unwrap().to_owned())
+        };
+        assert_eq!(origin(Method::POST, Kind::Fetch, "same-origin").as_deref(), Some("https://vk.ru"), "a POST always");
+        assert_eq!(origin(Method::GET, Kind::Fetch, "same-site").as_deref(), Some("https://vk.ru"), "a CORS GET to another origin");
+        assert_eq!(origin(Method::GET, Kind::Fetch, "same-origin"), None, "a GET to its own origin");
+        assert_eq!(origin(Method::GET, Kind::Document, "same-site"), None, "a navigation");
     }
 
     #[test]

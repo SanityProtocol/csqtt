@@ -45,15 +45,17 @@ pub struct Post {
     pub body: String,
     pub json: bool,
     pub aimsid: Option<String>,
+    /// The page's leaving request (the hang-up): a no-cors POST, as VK Teams' web page sends it (`vk_web::Kind::Leave`).
+    pub leaving: bool,
 }
 
 impl Post {
     fn json(url: String, value: &Value, aimsid: Option<&str>) -> Self {
-        Self { url, body: value.to_string(), json: true, aimsid: aimsid.map(str::to_owned) }
+        Self { url, body: value.to_string(), json: true, aimsid: aimsid.map(str::to_owned), leaving: false }
     }
 
     fn form(url: String, fields: &[(&str, &str)]) -> Self {
-        Self { url, body: vk_calls::form(&vk_calls::owned(fields)), json: false, aimsid: None }
+        Self { url, body: vk_calls::form(&vk_calls::owned(fields)), json: false, aimsid: None, leaving: false }
     }
 
     /// The request as VK Teams' web page sends it: a script's POST from `vk_web::TEAMS`, JSON or a form, and on
@@ -67,6 +69,9 @@ impl Post {
         let mut request = crate::vk_web::Request::post(self.url.clone(), crate::vk_web::TEAMS, body);
         if let Some(aimsid) = &self.aimsid {
             request.headers.push(("x-teams-aimsid", aimsid.clone()));
+        }
+        if self.leaving {
+            request.kind = crate::vk_web::Kind::Leave;
         }
         request
     }
@@ -277,7 +282,7 @@ pub fn conversation_of<'a>(value: &'a Value, sent: &'a str) -> &'a str {
 
 /// `vchat.hangupConversation`: a creator leaves its call at once (the login lives on, M-T2, M-T3).
 pub fn hangup_post(session_key: &str, conversation_id: &str) -> Post {
-    Post::form(
+    let mut post = Post::form(
         CALLS_API.to_owned(),
         &[
             ("method", "vchat.hangupConversation"),
@@ -287,7 +292,10 @@ pub fn hangup_post(session_key: &str, conversation_id: &str) -> Post {
             ("session_key", session_key),
             ("reason", "HUNGUP"),
         ],
-    )
+    );
+    // the web page leaves its call with a no-cors POST (real Chrome A134's hang-up)
+    post.leaving = true;
+    post
 }
 
 /// `vchat.joinConversationByLink` of a Teams link's code (anton48's capabilities 253F): card B's, kept here so the
@@ -383,6 +391,8 @@ pub(crate) mod tests {
             ("vchat.startConversation", "6", "true", "ct")
         );
         assert_eq!(start["conversationId"], "c-1");
+        assert_eq!(hangup_post("sk", "c-1").request().kind, crate::vk_web::Kind::Leave);
+        assert_eq!(start_post("sk", "ct", "c-1").request().kind, crate::vk_web::Kind::Fetch);
         let hangup = decoded(&hangup_post("sk", "c-1"));
         assert_eq!((hangup["method"].as_str(), hangup["conversationId"].as_str(), hangup["reason"].as_str()), ("vchat.hangupConversation", "c-1", "HUNGUP"));
         let join = decoded(&join_post("sk", "ct", "code56"));

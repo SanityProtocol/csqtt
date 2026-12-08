@@ -217,7 +217,8 @@ async fn start_server(http2: bool, preflights: Preflights) -> Server {
 
 fn preflight_answer(preflights: Preflights, origin: &str) -> (u16, Vec<(&'static str, String)>) {
     match preflights {
-        Preflights::Refuse => (403, Vec::new()),
+        // everything allowed but the status: only the status refuses
+        Preflights::Refuse => (403, preflight_answer(Preflights::Allow { max_age: Some(600) }, origin).1),
         Preflights::Allow { max_age } => {
             let mut headers = vec![
                 ("access-control-allow-origin", origin.to_owned()),
@@ -551,6 +552,17 @@ async fn http1_is_written_as_chrome_writes_it() {
         assert_eq!(request.header("Cookie"), Some("u=1; v=2"), "one Cookie line over HTTP/1.1");
     }
     assert_eq!(server.connections.lock().unwrap().len(), 1, "kept alive");
+
+    // the guest's hang-up, as the page leaves (real Chrome A134's last fb.do): no-cors, with storage access, no preflight
+    let mut leave = Request::post(url(&server, OK_API, "/fb.do"), TEAMS, Body::Form("method=vchat.hangupConversation".into()));
+    leave.kind = Kind::Leave;
+    browser.send(&leave).await.unwrap();
+    let left = self::seen(&server).pop().unwrap();
+    let mut leaving: Vec<&str> = CHROME_HTTP1.to_vec();
+    leaving.insert(13, "Sec-Fetch-Storage-Access");
+    let written: Vec<&str> = left.headers.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!((left.method.as_str(), written), ("POST", leaving));
+    assert_eq!((left.header("Sec-Fetch-Mode"), left.header("Sec-Fetch-Storage-Access")), (Some("no-cors"), Some("active")));
 
     let firefox_server = start_server(false, Preflights::Allow { max_age: None }).await;
     let firefox = web(Impersonate::FirefoxV148, &firefox_server, None);
