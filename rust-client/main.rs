@@ -43,7 +43,10 @@ mod turn_stream;
 mod vk_account;
 #[path = "../shared/vk_calls.rs"]
 mod vk_calls;
+mod vk_guest;
 mod vk_js_calls;
+#[path = "../shared/vk_teams.rs"]
+mod vk_teams;
 #[path = "../shared/wire_protocol.rs"]
 mod wire_protocol;
 mod worker;
@@ -115,6 +118,11 @@ struct Arguments {
     runtime_threads: usize,
     #[arg(long, default_value = "vkcalls")]
     vk_auth_mode: String,
+    /// «Свой звонок»'s «Авторизация» (card p3-teams-guests): `guest` — a VK Teams guest, never the account; `auto` — the
+    /// guest first, the account when VK refuses the guest or does not answer; `account` — the account only (what a
+    /// caller that does not say gets: the way before this card). Any other value refuses to start.
+    #[arg(long = "vk-identity", default_value = "account")]
+    vk_identity: String,
     #[arg(long, default_value = "auto")]
     captcha_mode: String,
     #[arg(long, default_value = "chrome")]
@@ -271,8 +279,14 @@ async fn run(arguments: Arguments) -> Result<i32> {
         vk_auth_mode == "auto_js"
     };
     if arguments.peer.is_empty() || (!js_hash_mode && !server_mode && arguments.vk.is_empty()) {
-        bail!("[КЛИЕНТ] Нужны -peer и хеши VK");
+        bail!("[КЛИЕНТ] Нужны -peer и ссылки VK");
     }
+    let identity = vk_guest::Identity::parse(&arguments.vk_identity)?;
+    // a VK Teams guest cannot join a VK call (M-T4, 1114): «По ссылкам» into VK links is the account's
+    if account_entry && identity == vk_guest::Identity::Guest {
+        bail!("[КЛИЕНТ] В ссылки VK гостем не войти: «По ссылкам» с -vk-identity guest");
+    }
+    let own_identity = if js_hash_mode { identity } else { vk_guest::Identity::Account };
     let password = std::env::var("CSQTT_PASSWORD").unwrap_or_default();
     if password.is_empty() {
         bail!("[КЛИЕНТ] Нужен пароль в переменной CSQTT_PASSWORD");
@@ -292,25 +306,29 @@ async fn run(arguments: Arguments) -> Result<i32> {
     let session_profile = profiles::random_profile(&arguments.fingerprint);
     let events = Events::from_env();
     // both ways run on the phone's VK account (plan VK-ACCOUNT-ENTRY §2): its token and the install's device id come
-    // first on stdin, and the app's fresh tokens later (`VK_TOKEN:`, taken off the control lines)
-    let account = if js_hash_mode || account_entry {
-        let bootstrap = read_vk_js_bootstrap(&mut stdin).await?;
-        let account = vk_account::Account::connect(
-            bootstrap,
-            &session_profile,
-            Some(vk_account::CaptchaHook {
+    // first on stdin, and the app's fresh tokens later (`VK_TOKEN:`, taken off the control lines). «Свой звонок» under
+    // «Авто» starts with no token — its first is asked when the run moves to the account — and «Без входа» uses none
+    // (card p3-teams-guests).
+    let bootstrap = if js_hash_mode || account_entry { Some(read_vk_js_bootstrap(&mut stdin).await?) } else { None };
+    let account = match bootstrap {
+        Some(bootstrap) if own_identity != vk_guest::Identity::Guest => {
+            let hook = vk_account::CaptchaHook {
                 solver: captcha.clone(),
                 client: auth::captcha_client_for_profile(
                     Arc::new(primp::cookie::Jar::default()),
                     &session_profile,
                 )?,
                 profile: session_profile.clone(),
-            }),
-        )?;
-        stdin = route_token_answers(stdin, account.clone());
-        Some(account)
-    } else {
-        None
+            };
+            let account = if own_identity == vk_guest::Identity::Auto {
+                vk_account::Account::connect_later(&bootstrap.device_id, &session_profile, Some(hook))?
+            } else {
+                vk_account::Account::connect(bootstrap, &session_profile, Some(hook))?
+            };
+            stdin = route_token_answers(stdin, account.clone());
+            Some(account)
+        }
+        _ => None,
     };
     let cached_logins = if server_mode { read_turn_logins_bootstrap(&mut stdin).await? } else { None };
     let peer = resolve_peer(&arguments.peer).await?;
@@ -324,23 +342,23 @@ async fn run(arguments: Arguments) -> Result<i32> {
     let wrap_key = derive_wrap_key(&password)?;
     let client_wrap_key = wrap_key;
     let mut js_calls = None;
-    let mut js_credential_broker = None;
-    let hash_source = if let (true, Some(account)) = (js_hash_mode, account.as_ref()) {
-        let started = match vk_js_calls::start(account.clone(), js_auth_mode).await {
-            Ok(started) => started,
-            Err(error) => {
-                // The hashes come from this account: without it there is no tunnel. A fatal event
-                // makes the app stop instead of restarting forever (M-47, amurcanov #48).
-                if let Some(unusable) = vk_account::unusable_of(&error) {
-                    events.error(&unusable.event_code(), &unusable.user_message(), true);
-                }
-                return Err(error);
-            }
+    // «Свой звонок» under its «Авторизация» (card p3-teams-guests): the first guest, or the account's call, before the
+    // tunnel starts. A start that cannot go on says why in a fatal event (inside), so the app stops instead of
+    // restarting forever (M-47, amurcanov #48).
+    let own_call = if js_hash_mode {
+        let guests = if own_identity == vk_guest::Identity::Account {
+            None
+        } else {
+            Some(vk_guest::Guests::new(Box::new(vk_account::HttpTransport::new(&session_profile)?)))
         };
-        let hashes = started.hashes.join(",");
-        js_calls = Some(started.active);
-        js_credential_broker = Some(started.credential_broker);
-        hashes
+        Some(Arc::new(vk_guest::OwnCall::new(own_identity, guests, account.clone(), js_auth_mode, events.clone())))
+    } else {
+        None
+    };
+    let hash_source = if let Some(own_call) = own_call.as_ref() {
+        let (hash, active) = own_call.start().await?;
+        js_calls = active;
+        hash
     } else if server_mode {
         // one stand-in hash: every group is the server's, its credentials the group's logins (server_logins::get)
         "server".to_owned()
@@ -352,7 +370,7 @@ async fn run(arguments: Arguments) -> Result<i32> {
         .take(MAX_VK_HASHES)
         .collect();
     if hashes.is_empty() {
-        bail!("[КЛИЕНТ] Нет хешей VK");
+        bail!("[КЛИЕНТ] Нет ссылок VK");
     }
     let (workers, group_size) = run_streams(
         account_entry,
@@ -414,7 +432,7 @@ async fn run(arguments: Arguments) -> Result<i32> {
         session_profile,
         &client_ids,
         captcha.clone(),
-        js_credential_broker,
+        own_call.clone(),
         account.clone().filter(|_| account_entry),
         events.clone(),
     ));
@@ -587,7 +605,7 @@ async fn run(arguments: Arguments) -> Result<i32> {
         scale_notify,
     });
     let required_ready_bots = required_js_ready_bots(groups);
-    if js_auth_mode {
+    if js_auth_mode && js_calls.is_some() {
         crate::log_error!("[VK JS] Создатель удерживает звонок");
     }
     let creator_leave_task = match (js_calls.as_ref(), ready_credential_rx) {
@@ -597,6 +615,13 @@ async fn run(arguments: Arguments) -> Result<i32> {
             required_ready_bots,
             cancel.clone(),
         ))),
+        // a guest start: the account's call, if «Авто» moves to it later, leaves its creator by the same rule
+        (None, Some(receiver)) => {
+            if let Some(own_call) = own_call.as_ref() {
+                own_call.arm_creator_leave(receiver, required_ready_bots, cancel.clone());
+            }
+            None
+        }
         _ => None,
     };
     let shutdown_events = events.clone();
@@ -633,6 +658,12 @@ async fn run(arguments: Arguments) -> Result<i32> {
     let _ = config_task.await;
     let _ = control_task.await;
     let _ = parent_task.await;
+    // the account's call an «Авто» switch made in the middle of the run ends as one made at its start
+    let (switched_call, switched_leave) = own_call.as_ref().map_or((None, None), |own_call| own_call.take_switched());
+    let creator_leave_task = creator_leave_task.or(switched_leave);
+    if js_calls.is_none() {
+        js_calls = switched_call;
+    }
     if let Some(mut task) = creator_leave_task
         && tokio::time::timeout(Duration::from_secs(9), &mut task)
             .await
@@ -764,6 +795,7 @@ fn normalize_cli_argument(argument: String) -> String {
         "peer",
         "client-ids",
         "vk-auth-mode",
+        "vk-identity",
         "captcha-mode",
         "fingerprint",
         "obfs",
@@ -941,7 +973,7 @@ async fn run_vk_hash_validation(arguments: &Arguments) -> Result<()> {
         .take(MAX_VK_HASHES)
         .collect();
     if hashes.is_empty() {
-        bail!("[КЛИЕНТ] Нет хешей VK для проверки");
+        bail!("[КЛИЕНТ] Нет ссылок VK для проверки");
     }
     let mut stdin = spawn_stdin_reader();
     let bootstrap = read_vk_js_bootstrap(&mut stdin).await?;
@@ -1112,9 +1144,10 @@ fn print_configuration(
     crate::log_error!("[КЛИЕНТ] ═══════════════════════════════════════");
     crate::log_error!("[КЛИЕНТ] VK Creds: Client IDs: {client_ids}");
     crate::log_error!("[КЛИЕНТ] VK Auth: {}", arguments.vk_auth_mode);
+    crate::log_error!("[КЛИЕНТ] Авторизация VK: {}", arguments.vk_identity);
     crate::log_error!("[КЛИЕНТ] TLS: {} fingerprint", arguments.fingerprint);
     crate::log_error!("[КЛИЕНТ] Воркеров: {workers} (групп: {groups}, по {group_size})");
-    crate::log_error!("[КЛИЕНТ] Хешей: {hashes}");
+    crate::log_error!("[КЛИЕНТ] Ссылок VK: {hashes}");
     crate::log_error!(
         "[КЛИЕНТ] Слушаю: {} (порт {local_port}) | Пир: {}",
         arguments.listen,
@@ -1358,6 +1391,23 @@ mod worker_count_tests {
         let default = Arguments::parse_from(["client"]);
         assert!(!default.require_bind);
         assert_eq!(SrtpMode::parse(&default.srtp_mode).unwrap(), SrtpMode::Dtls);
+    }
+
+    #[test]
+    fn the_identity_flag_parses_with_one_dash_and_says_the_account_when_absent() {
+        // card p3-teams-guests: a flag missing from LONG_FLAGS makes the core exit with code 2 (the dtls card's live run)
+        for value in ["auto", "guest", "account"] {
+            let arguments = Arguments::parse_from(
+                ["client", "-vk-identity", value, "-vk-hash-mode", "auto_js"]
+                    .into_iter()
+                    .map(|argument| normalize_cli_argument(argument.to_owned())),
+            );
+            assert_eq!(vk_guest::Identity::parse(&arguments.vk_identity).unwrap(), vk_guest::Identity::parse(value).unwrap());
+        }
+        let default = Arguments::parse_from(["client"]);
+        assert_eq!(vk_guest::Identity::parse(&default.vk_identity).unwrap(), vk_guest::Identity::Account);
+        let unknown = Arguments::parse_from(["client", "--vk-identity", "anon"]);
+        assert!(vk_guest::Identity::parse(&unknown.vk_identity).is_err());
     }
 
     #[tokio::test]

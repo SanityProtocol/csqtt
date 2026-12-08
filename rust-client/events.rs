@@ -104,6 +104,13 @@ impl Events {
         self.emit("TURN_LOGINS", || serde_json::json!({"logins_gz": encoded}));
     }
 
+    /// «Свой звонок» (card p3-teams-guests): which identity the run is on — `guest` (a VK Teams guest) or `account` (the
+    /// phone's VK account); `reason`: why an «Авто» run moved to the account (`closed`, `no_answer`), "" otherwise. The
+    /// app's run view and «Логи» read it, never guess it (plan CALL-PROVIDERS §2.2.1).
+    pub fn identity(&self, identity: &str, reason: &str) {
+        self.emit("VK_IDENTITY", || serde_json::json!({"identity": identity, "reason": reason}));
+    }
+
     pub fn workers(&self, workers: u32) {
         self.emit("WORKERS", || serde_json::json!({"workers": workers}));
     }

@@ -25,6 +25,10 @@ pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a
 /// The server's VK requests go through this, so that a test can stand in for VK.
 pub trait Http: Send + Sync {
     fn post<'a>(&'a self, url: &'a str, body: String, cookie: Option<&'a str>) -> BoxFuture<'a, Result<Reply>>;
+
+    /// One request of a VK Teams guest (card p3-teams-guests): its body as it is written and the headers it names
+    /// (`vk_teams::Post::headers`), never a cookie.
+    fn send<'a>(&'a self, post: &'a crate::vk_teams::Post) -> BoxFuture<'a, Result<Reply>>;
 }
 
 pub struct Https;
@@ -46,14 +50,39 @@ fn connector() -> &'static tokio_rustls::TlsConnector {
 impl Http for Https {
     fn post<'a>(&'a self, url: &'a str, body: String, cookie: Option<&'a str>) -> BoxFuture<'a, Result<Reply>> {
         Box::pin(async move {
-            tokio::time::timeout(TOTAL_TIMEOUT, exchange(url, body, cookie))
+            let mut headers = String::from(
+                "Origin: https://vk.ru\r\nReferer: https://vk.ru/\r\nContent-Type: application/x-www-form-urlencoded\r\n",
+            );
+            if let Some(cookie) = cookie.filter(|cookie| !cookie.is_empty()) {
+                if cookie.contains(['\r', '\n']) {
+                    bail!("cookie с переводом строки");
+                }
+                headers.push_str(&format!("Cookie: {cookie}\r\n"));
+            }
+            tokio::time::timeout(TOTAL_TIMEOUT, exchange(url, body, headers))
                 .await
                 .context("VK не ответил за 15 с")?
         })
     }
+
+    fn send<'a>(&'a self, post: &'a crate::vk_teams::Post) -> BoxFuture<'a, Result<Reply>> {
+        Box::pin(async move {
+            let mut headers = String::new();
+            for (name, value) in post.headers() {
+                if value.contains(['\r', '\n']) {
+                    bail!("заголовок {name} с переводом строки");
+                }
+                headers.push_str(&format!("{name}: {value}\r\n"));
+            }
+            tokio::time::timeout(TOTAL_TIMEOUT, exchange(&post.url, post.body.clone(), headers))
+                .await
+                .context("VK Teams не ответил за 15 с")?
+        })
+    }
 }
 
-async fn exchange(url: &str, body: String, cookie: Option<&str>) -> Result<Reply> {
+/// One POST: `headers` are the request's own lines (each ending in CRLF) beside the host, agent, accept and length.
+async fn exchange(url: &str, body: String, headers: String) -> Result<Reply> {
     let rest = url.strip_prefix("https://").context("не https-адрес")?;
     let (host, path) = match rest.find('/') {
         Some(at) => (&rest[..at], &rest[at..]),
@@ -70,16 +99,9 @@ async fn exchange(url: &str, body: String, cookie: Option<&str>) -> Result<Reply
     let mut tls = connector().connect(name, tcp).await.context("TLS с VK")?;
     let mut request = format!(
         "POST {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {UA}\r\nAccept: */*\r\nAccept-Language: ru,en;q=0.9\r\n\
-         Origin: https://vk.ru\r\nReferer: https://vk.ru/\r\nContent-Type: application/x-www-form-urlencoded\r\n\
-         Content-Length: {}\r\nConnection: close\r\n",
+         {headers}Content-Length: {}\r\nConnection: close\r\n",
         body.len()
     );
-    if let Some(cookie) = cookie.filter(|cookie| !cookie.is_empty()) {
-        if cookie.contains(['\r', '\n']) {
-            bail!("cookie с переводом строки");
-        }
-        request.push_str(&format!("Cookie: {cookie}\r\n"));
-    }
     request.push_str("\r\n");
     request.push_str(&body);
     tls.write_all(request.as_bytes()).await.context("запрос к VK")?;

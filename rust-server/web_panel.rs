@@ -1334,8 +1334,9 @@ async fn vk_account_post(State(state): State<WebState>, Json(given): Json<crate:
     }
 }
 
-/// «Убрать»: the account leaves the server, and «С сервера» with it (D8): the server's way goes back to «Свой звонок»,
-/// so its links stop sending clients to logins it can no longer make.
+/// «Убрать»: the account leaves the server. «С сервера» stays while VK Teams guests give logins (card p3-teams-guests);
+/// with guests closed it leaves with the account (D8): the server's way goes back to «Свой звонок», so its links stop
+/// sending clients to logins it can no longer make.
 async fn vk_account_delete(State(state): State<WebState>) -> Response {
     let status = match state.app.vk.remove().await {
         Ok(status) => status,
@@ -1343,7 +1344,7 @@ async fn vk_account_delete(State(state): State<WebState>) -> Response {
     };
     let revision = {
         let mut db = state.app.db.write().await;
-        if db.vk_calls() != model::VK_CALLS_SERVER {
+        if db.vk_calls() != model::VK_CALLS_SERVER || state.app.vk.works() {
             None
         } else {
             db.vk_calls = String::new();
@@ -1419,10 +1420,10 @@ async fn settings_post(
         None => None,
         Some(model::VK_CALLS_OWN) => Some(String::new()),
         Some(model::VK_CALLS_HASHES) => Some(model::VK_CALLS_HASHES.to_owned()),
-        // D8: «С сервера» only while the server holds a working VK account
+        // D8 (card p3-teams-guests): «С сервера» while VK Teams guests or a working VK account give logins
         Some(model::VK_CALLS_SERVER) if state.app.vk.works() => Some(model::VK_CALLS_SERVER.to_owned()),
         Some(model::VK_CALLS_SERVER) => {
-            return (StatusCode::CONFLICT, "«С сервера» недоступен: нет аккаунта VK сервера").into_response();
+            return (StatusCode::CONFLICT, "«С сервера» недоступен: VK не пускает гостей, а аккаунта VK сервера нет").into_response();
         }
         Some(_) => return (StatusCode::BAD_REQUEST, "vk_calls must be own, hashes or server").into_response(),
     };
@@ -6675,14 +6676,14 @@ const GROUP_ADMIN_HTML: &str = concat!(
         </div>
         <div class="settings-grid">
             <div class="card">
-                <h3>Хеши VK группы</h3>
-                <span class="s">Токен VK на сервере не хранится: клиенты в режиме «токен» получают хеши сервера.</span>
+                <h3>Ссылки VK группы</h3>
+                <span class="s">Токен VK на сервере не хранится: клиенты в режиме «токен» получают ссылки сервера.</span>
                 <div class="btns">
-                    <button class="btn btn-sm" onclick="applyHubVkTokenDirect()">Хеши сервера</button>
+                    <button class="btn btn-sm" onclick="applyHubVkTokenDirect()">Ссылки сервера</button>
                     <button class="btn btn-sm" onclick="promptBatchAction('clear-token')">Выключить «токен»</button>
                 </div>
                 <div class="input-group">
-                    <label for="hubVkHashesInput">Хеши VK группы (через запятую)</label>
+                    <label for="hubVkHashesInput">Ссылки VK группы (через запятую)</label>
                     <input id="hubVkHashesInput" placeholder="hash1,hash2,...,hash6" onchange="autoSaveHubVkHashes()" onblur="autoSaveHubVkHashes()">
                 </div>
                 <div class="btns">
@@ -7141,7 +7142,7 @@ const GROUP_ADMIN_HTML: &str = concat!(
             const raw = input ? input.value.trim() : '';
             const hashes = raw.split(',').map(s => s.trim()).filter(Boolean);
             if (!hashes.length || hashes.length > 6 || hashes.some(h => h.length < 16 || /\s/.test(h))) {
-                showToast("Укажите от 1 до 6 корректных VK-хешей через запятую (каждый от 16 символов без пробелов)", true);
+                showToast("Укажите от 1 до 6 корректных ссылок VK через запятую (каждая от 16 символов без пробелов)", true);
                 return;
             }
             await autoSaveHubVkHashes();
@@ -7280,7 +7281,7 @@ const GROUP_ADMIN_HTML: &str = concat!(
                 const c = item.client;
                 const link = c.link || '';
                 const hashes = String(c.vk_hashes || '').trim();
-                let chips = `<span class="chip sm">${c.vk_token ? 'хеши сервера' : hashes ? 'свои хеши' : 'без хешей'}</span>`;
+                let chips = `<span class="chip sm">${c.vk_token ? 'ссылки сервера' : hashes ? 'свои ссылки' : 'без ссылок'}</span>`;
                 if (c.workers && c.workers >= 3) {
                     chips += `<span class="chip sm">потоки ${c.workers}</span>`;
                 }
@@ -7384,11 +7385,11 @@ const GROUP_ADMIN_HTML: &str = concat!(
             if (action === 'token') {
                 const ownerHashes = (document.getElementById('hubVkHashesInput')?.value || groupVkHashes || '').trim();
                 if (!ownerHashes) {
-                    showToast("Сначала укажите VK хеши сервера", true);
+                    showToast("Сначала укажите ссылки VK сервера", true);
                     return;
                 }
-                titleEl.textContent = "Выдать хеши сервера";
-                msgEl.textContent = `Выбранные клиенты (${count} шт.) получат VK хеши сервера? Их индивидуальные VK хеши будут очищены.`;
+                titleEl.textContent = "Выдать ссылки сервера";
+                msgEl.textContent = `Выбранные клиенты (${count} шт.) получат ссылки VK сервера? Их собственные ссылки VK будут очищены.`;
                 submitBtn.textContent = "Выдать";
                 submitBtn.className = "btn btn-primary";
             } else if (action === 'clear-token') {
@@ -7400,17 +7401,17 @@ const GROUP_ADMIN_HTML: &str = concat!(
                 const raw = (document.getElementById('hubVkHashesInput')?.value || groupVkHashes || '').trim();
                 const hashes = raw.split(',').map(s => s.trim()).filter(Boolean);
                 if (!hashes.length || hashes.length > 6 || hashes.some(h => h.length < 16 || /\s/.test(h))) {
-                    showToast("Укажите от 1 до 6 корректных VK-хешей через запятую (каждый от 16 символов без пробелов)", true);
+                    showToast("Укажите от 1 до 6 корректных ссылок VK через запятую (каждая от 16 символов без пробелов)", true);
                     return;
                 }
-                titleEl.textContent = "Применить VK хеши";
-                msgEl.textContent = `Установить указанные VK хеши для выбранных клиентов (${count} шт.)? Режим «токен» будет выключен.`;
-                submitBtn.textContent = "Применить хеши";
+                titleEl.textContent = "Применить ссылки VK";
+                msgEl.textContent = `Установить указанные ссылки VK для выбранных клиентов (${count} шт.)? Режим «токен» будет выключен.`;
+                submitBtn.textContent = "Применить ссылки";
                 submitBtn.className = "btn btn-primary";
             } else if (action === 'clear-hashes') {
-                titleEl.textContent = "Очистить VK хеши";
-                msgEl.textContent = `Очистить VK хеши для выбранных клиентов (${count} шт.)?`;
-                submitBtn.textContent = "Очистить хеши";
+                titleEl.textContent = "Очистить ссылки VK";
+                msgEl.textContent = `Очистить ссылки VK для выбранных клиентов (${count} шт.)?`;
+                submitBtn.textContent = "Очистить ссылки";
                 submitBtn.className = "btn btn-danger";
             } else if (action === 'workers') {
                 const w = parseInt(document.getElementById('hubWorkersInput')?.value || '0', 10);
@@ -7431,7 +7432,7 @@ const GROUP_ADMIN_HTML: &str = concat!(
                 submitBtn.className = "btn btn-danger";
             } else if (action === 'clear') {
                 titleEl.textContent = "Очистить параметры VK";
-                msgEl.textContent = `Очистить VK токен и VK хеши у выбранных клиентов (${count} шт.)? Они перейдут в обычный режим прямого подключения.`;
+                msgEl.textContent = `Очистить VK токен и ссылки VK у выбранных клиентов (${count} шт.)? Они перейдут в обычный режим прямого подключения.`;
                 submitBtn.textContent = "Очистить";
                 submitBtn.className = "btn btn-danger";
             }
@@ -7818,8 +7819,8 @@ const PANEL_HTML: &str = concat!(
     </dialog>
 
     <dialog id="vkHashesInfoDlg">
-        <h2>VK хеши в ссылке</h2>
-        <p>Укажите от 1 до 6 VK-хешей через запятую без пробелов. Вставляйте только сами значения хешей. Они будут добавлены в ссылку CSQTT v2, и пользователю не придётся вводить их вручную.</p>
+        <h2>Ссылки VK в ссылке подключения</h2>
+        <p>Укажите от 1 до 6 ссылок VK через запятую без пробелов. Вставляйте только код звонка — то, что в ссылке VK после /call/join/. Они будут добавлены в ссылку CSQTT v2, и пользователю не придётся вводить их вручную.</p>
         <div class="dlg-actions">
             <button class="btn btn-wide" onclick="document.getElementById('vkHashesInfoDlg').close()">Понятно</button>
         </div>
@@ -7827,7 +7828,7 @@ const PANEL_HTML: &str = concat!(
 
     <dialog id="vkTokenSettingsDlg">
         <h2>VK токен</h2>
-        <p>Сервер больше не хранит VK токен: ссылка расшифровывается любым участником, и токен владельца в ней был бы виден. Клиенты в режиме «токен» получают VK хеши сервера — хеши группы, иначе хеши сервера по умолчанию.</p>
+        <p>Сервер больше не хранит VK токен: ссылка расшифровывается любым участником, и токен владельца в ней был бы виден. Клиенты в режиме «токен» получают ссылки VK сервера — ссылки группы, иначе ссылки сервера по умолчанию.</p>
         <div class="dlg-actions">
             <button class="btn btn-wide" onclick="document.getElementById('vkTokenSettingsDlg').close()">Понятно</button>
         </div>
@@ -8112,21 +8113,21 @@ const PANEL_HTML: &str = concat!(
         </div>
         <div class="settings-grid">
             <div class="card">
-                <h3>Звонки VK</h3>
-                <span class="s">Как приложение по ссылкам этого сервера входит в звонки VK. «Свой звонок»: каждый создаёт свой звонок под своим аккаунтом VK, хеши не нужны. «По хешам»: входит в хеши сервера. «С сервера»: звонки раздаёт сервер под своим аккаунтом VK — клиентам входить в VK не нужно.</span>
+                <h3>Звонки</h3>
+                <span class="s">Как приложение по ссылкам этого сервера входит в звонки. «Свой звонок»: каждый телефон создаёт свой звонок, ссылки не нужны. «По ссылкам»: входит в ссылки сервера. «С сервера»: звонки раздаёт сервер — клиентам входить в VK не нужно.</span>
                 <div class="input-group">
-                    <label for="vkCallsSelect">Звонки VK</label>
+                    <label for="vkCallsSelect">Звонки</label>
                     <select id="vkCallsSelect" onchange="saveVkCalls()">
                         <option value="own">Свой звонок</option>
-                        <option value="hashes">По хешам</option>
+                        <option value="hashes">По ссылкам</option>
                         <option value="server" id="vkCallsServerOption">С сервера</option>
                     </select>
-                    <span class="hint" id="vkCallsServerNote" style="display: none; color: var(--warn);">«С сервера» недоступен: нет аккаунта VK сервера.</span>
+                    <span class="hint" id="vkCallsServerNote" style="display: none; color: var(--warn);">«С сервера» недоступен: VK не пускает гостей, а аккаунта VK сервера нет.</span>
                 </div>
             </div>
             <div class="card">
                 <h3>Аккаунт VK сервера</h3>
-                <span class="s" id="vkAccountState" style="color: var(--warn);">Отсутствует — «С сервера» недоступен</span>
+                <span class="s" id="vkAccountState">Нет. Сервер входит в звонки гостем — аккаунт не нужен.</span>
                 <div class="input-group" id="vkAccountGive">
                     <label for="vkAccountInput">Токен или cookie аккаунта</label>
                     <input id="vkAccountInput" placeholder="vk1.a.… или remixsid=…; p=…" autocomplete="off" spellcheck="false">
@@ -8135,17 +8136,17 @@ const PANEL_HTML: &str = concat!(
                     <button class="btn btn-tonal btn-sm" id="vkAccountSaveBtn" onclick="saveVkAccount()">Сохранить</button>
                     <button class="btn btn-sm" id="vkAccountRemoveBtn" style="display: none;" onclick="removeVkAccount()">Убрать</button>
                 </div>
-                <span class="s" id="vkAccountNote">Под этим аккаунтом сервер будет раздавать звонки VK всем, кому вы дали ссылку. Хранится на сервере зашифрованным, в экспорт не попадает.</span>
+                <span class="s" id="vkAccountNote">Запасной путь: сервер войдёт через этот аккаунт, если VK закроет вход гостям. Хранится на сервере зашифрованным, в экспорт не попадает.</span>
             </div>
             <div class="card">
-                <h3>Хеши VK</h3>
-                <span class="s">Хеши сервера получают клиенты «По хешам».</span>
+                <h3>Ссылки VK</h3>
+                <span class="s">Ссылки на звонки VK для «По ссылкам». В звонки VK входят только через аккаунт VK.</span>
                 <div class="btns">
-                    <button class="btn btn-sm" onclick="applyHubVkTokenDirect()">Хеши сервера</button>
+                    <button class="btn btn-sm" onclick="applyHubVkTokenDirect()">Ссылки сервера</button>
                     <button class="btn btn-sm" onclick="promptBatchAction('clear-token')">Выключить «токен»</button>
                 </div>
                 <div class="input-group">
-                    <label for="hubVkHashesInput">Хеши VK сервера (через запятую)</label>
+                    <label for="hubVkHashesInput">Ссылки VK сервера (через запятую)</label>
                     <input id="hubVkHashesInput" placeholder="hash1,hash2,...,hash6" onchange="autoSaveHubVkHashes()" onblur="autoSaveHubVkHashes()">
                 </div>
                 <div class="btns">
@@ -8331,7 +8332,7 @@ const PANEL_HTML: &str = concat!(
   "peer_port": 46000,             // опционально (UDP порт)
   "group_id": "group_id_here",     // опционально (привязка к группе)
   "vk_token": false,               // опционально (общий VK токен)
-  "hash": "hash1,hash2"            // опционально (VK хеши)
+  "hash": "hash1,hash2"            // опционально (ссылки VK)
 }</code></pre>
                     <div class="api-code-label" style="margin-top: 8px;">Пример curl:</div>
                     <pre class="api-code-block"><code>curl -X POST https://example.com/api/clients \
@@ -8456,7 +8457,7 @@ const PANEL_HTML: &str = concat!(
                 <div class="api-card-header">
                     <span class="api-method put">PUT</span>
                     <span class="api-path">/api/clients/{password}/vk</span>
-                    <span class="api-desc">Персональная настройка VK токена и хешей</span>
+                    <span class="api-desc">Персональная настройка VK токена и ссылок VK</span>
                 </div>
                 <div class="api-card-body">
                     <pre class="api-code-block"><code>{ "vk_token": true, "vk_hashes": "hash1,hash2" }</code></pre>
@@ -8493,7 +8494,7 @@ const PANEL_HTML: &str = concat!(
                 <div class="api-card-header">
                     <span class="api-method post">POST</span>
                     <span class="api-path">/api/links/batch-vk</span>
-                    <span class="api-desc">Пакетная настройка VK токенов и хешей</span>
+                    <span class="api-desc">Пакетная настройка VK токенов и ссылок VK</span>
                 </div>
                 <div class="api-card-body">
                     <pre class="api-code-block"><code>{ "vk_token": "vk1.a...", "vk_hashes": "hash1,hash2", "apply_to_all_clients": true }</code></pre>
@@ -10930,30 +10931,36 @@ const PANEL_HTML: &str = concat!(
             });
             if (r.ok) {
                 savedVkCalls = value;
-                showToast({ hashes: 'Звонки VK: по хешам', server: 'Звонки VK: с сервера' }[value] || 'Звонки VK: свой звонок');
+                showToast({ hashes: 'Звонки: по ссылкам', server: 'Звонки: с сервера' }[value] || 'Звонки: свой звонок');
                 await loadClients();
             } else {
                 if (select) select.value = savedVkCalls;
                 const why = r.status === 409 ? await r.text() : '';
-                showToast(why || 'Не удалось сохранить «Звонки VK»', 'error');
+                showToast(why || 'Не удалось сохранить «Звонки»', 'error');
             }
         }
 
-        // «Аккаунт VK сервера» (card p3-vk-server-calls, D2, D8): its state, the paste of a token or cookie, «Убрать»;
-        // «С сервера» is offered only while the account works
+        // «Аккаунт VK сервера» (card p3-vk-server-calls, D2, D8; card p3-teams-guests: optional — the server enters as VK
+        // Teams guests, the account is the reserve when VK closes guest entry): its state, the paste of a token or cookie,
+        // «Убрать»; «С сервера» is offered while guests or the account give logins
         function renderVkAccount(st) {
             const state = (st && st.state) || 'none';
+            const guests = (st && st.guests) || 'ok';
+            const issued = (st && st.issued) || 0;
             const line = document.getElementById('vkAccountState');
             if (line) {
-                if (state === 'ok') {
-                    line.textContent = 'id ' + (st.user_id || '—') + ' · работает · выдано ' + (st.issued || 0) + ' ' + loginsWord(st.issued || 0);
+                if (state === 'ok' && guests === 'closed') {
+                    line.textContent = 'id ' + (st.user_id || '—') + ' · используется: VK не пускает гостей · выдано ' + issued + ' ' + loginsWord(issued);
+                    line.style.color = 'var(--warn)';
+                } else if (state === 'ok') {
+                    line.textContent = 'id ' + (st.user_id || '—') + ' · запасной, не используется · выдано ' + issued + ' ' + loginsWord(issued);
                     line.style.color = '';
                 } else if (state === 'broken') {
                     line.textContent = 'Не работает: войдите заново';
                     line.style.color = 'var(--danger)';
                 } else {
-                    line.textContent = 'Отсутствует — «С сервера» недоступен';
-                    line.style.color = 'var(--warn)';
+                    line.textContent = 'Нет. Сервер входит в звонки гостем — аккаунт не нужен.';
+                    line.style.color = '';
                 }
             }
             const give = document.getElementById('vkAccountGive');
@@ -10963,13 +10970,16 @@ const PANEL_HTML: &str = concat!(
             const remove = document.getElementById('vkAccountRemoveBtn');
             if (remove) remove.style.display = state === 'none' ? 'none' : '';
             const note = document.getElementById('vkAccountNote');
-            if (note) note.textContent = state === 'ok'
-                ? 'Под этим аккаунтом сервер раздаёт звонки VK всем, кому вы дали ссылку.'
-                : 'Под этим аккаунтом сервер будет раздавать звонки VK всем, кому вы дали ссылку. Хранится на сервере зашифрованным, в экспорт не попадает.';
+            if (note) note.textContent = state !== 'ok'
+                ? 'Запасной путь: сервер войдёт через этот аккаунт, если VK закроет вход гостям. Хранится на сервере зашифрованным, в экспорт не попадает.'
+                : guests === 'closed'
+                    ? 'Сервер вернётся к гостям сам, как только VK снова их пустит.'
+                    : 'Сервер войдёт через этот аккаунт, только если VK закроет вход гостям.';
+            const offered = guests === 'ok' || state === 'ok';
             const option = document.getElementById('vkCallsServerOption');
-            if (option) option.disabled = state !== 'ok';
+            if (option) option.disabled = !offered;
             const off = document.getElementById('vkCallsServerNote');
-            if (off) off.style.display = state === 'ok' ? 'none' : '';
+            if (off) off.style.display = offered ? 'none' : '';
         }
 
         function loginsWord(n) {
@@ -10998,7 +11008,7 @@ const PANEL_HTML: &str = concat!(
         }
 
         async function removeVkAccount() {
-            if (!confirm('Убрать аккаунт VK с сервера? Сервер перестанет раздавать звонки VK; выданные логины работают до своего срока.')) return;
+            if (!confirm('Убрать аккаунт VK с сервера? Запасного пути не будет: если VK закроет вход гостям, сервер перестанет раздавать звонки. Выданные логины работают до своего срока.')) return;
             const r = await api('/api/vk-account', { method: 'DELETE' });
             if (r.ok) {
                 renderVkAccount(await r.json());
@@ -11035,7 +11045,7 @@ const PANEL_HTML: &str = concat!(
             const raw = input ? input.value.trim() : '';
             const hashes = raw.split(',').map(s => s.trim()).filter(Boolean);
             if (!hashes.length || hashes.length > 6 || hashes.some(h => h.length < 16 || /\s/.test(h))) {
-                showToast("Укажите от 1 до 6 корректных VK-хешей через запятую (каждый от 16 символов без пробелов)", "error");
+                showToast("Укажите от 1 до 6 корректных ссылок VK через запятую (каждая от 16 символов без пробелов)", "error");
                 return;
             }
             await autoSaveHubVkHashes();
@@ -11164,7 +11174,7 @@ const PANEL_HTML: &str = concat!(
                 const groupName = item.groupName;
                 const link = c.link || '';
                 const hashes = String(c.vk_hashes || c.vk_hash || '').trim();
-                let chips = `<span class="chip sm">${c.vk_token ? 'хеши сервера' : hashes ? 'свои хеши' : 'без хешей'}</span>`;
+                let chips = `<span class="chip sm">${c.vk_token ? 'ссылки сервера' : hashes ? 'свои ссылки' : 'без ссылок'}</span>`;
                 if (c.workers && c.workers >= 3) {
                     chips += `<span class="chip sm">потоки ${c.workers}</span>`;
                 }
@@ -11256,11 +11266,11 @@ const PANEL_HTML: &str = concat!(
             if (action === 'token') {
                 const ownerHashes = (document.getElementById('hubVkHashesInput')?.value || sharedVkHashes || '').trim();
                 if (!ownerHashes) {
-                    showToast("Сначала укажите VK хеши сервера", "error");
+                    showToast("Сначала укажите ссылки VK сервера", "error");
                     return;
                 }
-                titleEl.textContent = "Выдать хеши сервера";
-                msgEl.textContent = `Выбранные клиенты (${count} шт.) получат VK хеши сервера? Их индивидуальные VK хеши будут очищены.`;
+                titleEl.textContent = "Выдать ссылки сервера";
+                msgEl.textContent = `Выбранные клиенты (${count} шт.) получат ссылки VK сервера? Их собственные ссылки VK будут очищены.`;
                 submitBtn.textContent = "Выдать";
                 submitBtn.className = "btn btn-primary";
             } else if (action === 'clear-token') {
@@ -11272,17 +11282,17 @@ const PANEL_HTML: &str = concat!(
                 const raw = (document.getElementById('hubVkHashesInput')?.value || sharedVkHashes || '').trim();
                 const hashes = raw.split(',').map(s => s.trim()).filter(Boolean);
                 if (!hashes.length || hashes.length > 6 || hashes.some(h => h.length < 16 || /\s/.test(h))) {
-                    showToast("Укажите от 1 до 6 корректных VK-хешей через запятую (каждый от 16 символов без пробелов)", "error");
+                    showToast("Укажите от 1 до 6 корректных ссылок VK через запятую (каждая от 16 символов без пробелов)", "error");
                     return;
                 }
-                titleEl.textContent = "Применить VK хеши";
-                msgEl.textContent = `Установить указанные VK хеши для выбранных клиентов (${count} шт.)? Режим «токен» будет выключен.`;
-                submitBtn.textContent = "Применить хеши";
+                titleEl.textContent = "Применить ссылки VK";
+                msgEl.textContent = `Установить указанные ссылки VK для выбранных клиентов (${count} шт.)? Режим «токен» будет выключен.`;
+                submitBtn.textContent = "Применить ссылки";
                 submitBtn.className = "btn btn-primary";
             } else if (action === 'clear-hashes') {
-                titleEl.textContent = "Очистить VK хеши";
-                msgEl.textContent = `Очистить VK хеши для выбранных клиентов (${count} шт.)?`;
-                submitBtn.textContent = "Очистить хеши";
+                titleEl.textContent = "Очистить ссылки VK";
+                msgEl.textContent = `Очистить ссылки VK для выбранных клиентов (${count} шт.)?`;
+                submitBtn.textContent = "Очистить ссылки";
                 submitBtn.className = "btn btn-danger";
             } else if (action === 'workers') {
                 const w = parseInt(document.getElementById('hubWorkersInput')?.value || '0', 10);
@@ -11303,7 +11313,7 @@ const PANEL_HTML: &str = concat!(
                 submitBtn.className = "btn btn-danger";
             } else if (action === 'clear') {
                 titleEl.textContent = "Очистить параметры VK";
-                msgEl.textContent = `Очистить VK токен и VK хеши у выбранных клиентов (${count} шт.)? Они перейдут в обычный режим прямого подключения.`;
+                msgEl.textContent = `Очистить VK токен и ссылки VK у выбранных клиентов (${count} шт.)? Они перейдут в обычный режим прямого подключения.`;
                 submitBtn.textContent = "Очистить";
                 submitBtn.className = "btn btn-danger";
             }

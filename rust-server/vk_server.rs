@@ -1,5 +1,13 @@
 //! «С сервера» (plan VK-ACCOUNT-ENTRY §4c D1–D9, card p3-vk-server-calls): the server hands its clients TURN logins
-//! made under ONE VK account of its own, so a client needs no VK account at all.
+//! made by VK Teams guests (card p3-teams-guests, plan CALL-PROVIDERS §3.5) — no account at all — or, when VK refuses
+//! its guests or does not answer them, under ONE VK account of its own if the owner gave one. So a client needs no VK
+//! account at all, and since card p3-teams-guests neither does the server.
+//!
+//! - **Guests first, per login** (plan CALL-PROVIDERS §2.2.2): the server has no run and no «Авторизация»; each login it
+//!   makes tries a guest, then the account. A closed path costs one refused request a login, and the server is back on
+//!   guests by itself when VK lets them in again. A limit or a captcha holds the guest gate; it never moves to the
+//!   account. A guest login names two relay hosts with ten allocations each, its own (M-T1): rule (a) below and the
+//!   host hold are the ACCOUNT's, so guest logins take no host and are held by nothing.
 //!
 //! - **The account** (D2): its `login.vk.ru` cookies (or a pasted token), sealed with AES-256-GCM under a key file only
 //!   the server reads (0600), beside the store but never in it — so the panel's export, which writes the store, can
@@ -18,6 +26,7 @@ use crate::protocol::DeviceKey;
 use crate::turn_logins::{self, Login, Logins, refusal};
 use crate::vk_calls::{self, Answer, Gate, Site};
 use crate::vk_http::{Http, Reply};
+use crate::vk_teams::{self, Refusal};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -57,6 +66,8 @@ const KEY_FILE: &str = "vk-account.key";
 const SEALED_FILE: &str = "vk-account.sealed";
 /// The issued logins, sealed with the account's key: a restart keeps rule (a) and «the same ones to a reconnect» (F5)
 const LOGINS_FILE: &str = "vk-logins.sealed";
+/// The live test's switch (card p3-teams-guests, M-T11 (c)): `off` — the server tries no guest, as if VK had closed them.
+pub const GUESTS_ENV: &str = "CSQTT_VK_GUESTS";
 
 pub fn now_secs() -> u64 {
     std::time::SystemTime::now()
@@ -95,8 +106,11 @@ pub struct Status {
     pub user_id: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub via: String,
-    /// Logins handed out and not yet ended.
+    /// Logins made under the account, handed out and not yet ended (guests' logins are not the account's).
     pub issued: usize,
+    /// `ok` while VK lets the server's guests in (or none was tried yet), `closed` since a guest was refused or not
+    /// answered — the account then makes the logins (card p3-teams-guests).
+    pub guests: &'static str,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub refused: String,
 }
@@ -293,9 +307,11 @@ pub enum Asker {
 #[derive(Default)]
 struct Table {
     clients: HashMap<(String, DeviceKey), Client>,
-    /// Every relay host an unexpired login names, held to VK's end of the last one there and the drop hold after it
-    /// (rule (a))
+    /// Every relay host an unexpired login of the ACCOUNT names, held to VK's end of the last one there and the drop
+    /// hold after it (rule (a)); guests' logins take none
     hosts: HashMap<String, u64>,
+    /// The usernames of the logins the account made (the status's count), to VK's end of each
+    account_made: HashMap<String, u64>,
 }
 
 /// [Table] as it is kept on disk (sealed).
@@ -303,6 +319,8 @@ struct Table {
 struct KeptTable {
     clients: Vec<KeptClient>,
     hosts: Vec<(String, u64)>,
+    #[serde(default)]
+    account_made: Vec<(String, u64)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -328,6 +346,7 @@ impl From<&Table> for KeptTable {
                 })
                 .collect(),
             hosts: table.hosts.iter().map(|(host, until)| (host.clone(), *until)).collect(),
+            account_made: table.account_made.iter().map(|(name, until)| (name.clone(), *until)).collect(),
         }
     }
 }
@@ -340,6 +359,7 @@ impl From<KeptTable> for Table {
             table.clients.insert((client.password, device), Client { groups: client.groups, connected: client.connected });
         }
         table.hosts = kept.hosts.into_iter().collect();
+        table.account_made = kept.account_made.into_iter().collect();
         table.prune(now_secs());
         table
     }
@@ -348,6 +368,7 @@ impl From<KeptTable> for Table {
 impl Table {
     fn prune(&mut self, now: u64) {
         self.hosts.retain(|_, until| *until > now);
+        self.account_made.retain(|_, until| *until > now);
         for client in self.clients.values_mut() {
             for group in &mut client.groups {
                 group.retain(|login| login.until > now);
@@ -357,8 +378,14 @@ impl Table {
         self.clients.retain(|_, client| !client.groups.is_empty());
     }
 
+    /// The account's logins handed out and not yet ended.
     fn issued(&self, now: u64) -> usize {
-        self.clients.values().flat_map(|client| &client.groups).flatten().filter(|login| login.until > now).count()
+        self.clients
+            .values()
+            .flat_map(|client| &client.groups)
+            .flatten()
+            .filter(|login| login.until > now && self.account_made.contains_key(&login.username))
+            .count()
     }
 }
 
@@ -391,6 +418,12 @@ impl Refused {
 pub struct VkServer {
     store: Store,
     http: Box<dyn Http>,
+    /// The guest gate (plan CALL-PROVIDERS §3.3): ≥ 400 ms between two guests, a limit's pause; the account has its own
+    guest_gate: Gate,
+    /// When VK last refused or left unanswered a guest of the server (None: guests work, or none was tried)
+    guests_closed: StdMutex<Option<u64>>,
+    /// [GUESTS_ENV] `off`: no guest is tried (the live test's «guests closed»)
+    guests_off: bool,
     account: StdMutex<Option<Account>>,
     /// The last web token minted from the cookies, and when it was minted.
     token: tokio::sync::Mutex<Option<(String, u64)>>,
@@ -429,6 +462,14 @@ pub enum DirectStep {
 
 impl VkServer {
     pub fn new(dir: PathBuf, http: Box<dyn Http>) -> Self {
+        let guests_off = std::env::var(GUESTS_ENV).is_ok_and(|value| value.trim().eq_ignore_ascii_case("off"));
+        if guests_off {
+            eprintln!("[VK SERVER] {GUESTS_ENV}=off: гости VK Teams не используются (тест)");
+        }
+        Self::build(dir, http, guests_off)
+    }
+
+    fn build(dir: PathBuf, http: Box<dyn Http>, guests_off: bool) -> Self {
         let store = Store::new(dir);
         let account = match store.load() {
             Ok(account) => account,
@@ -441,6 +482,9 @@ impl VkServer {
         Self {
             store,
             http,
+            guest_gate: Gate::default(),
+            guests_closed: StdMutex::new(guests_off.then(now_secs)),
+            guests_off,
             account: StdMutex::new(account),
             token: tokio::sync::Mutex::new(None),
             call: tokio::sync::Mutex::new(None),
@@ -456,21 +500,32 @@ impl VkServer {
         crate::lock_unpoison(&self.account).clone()
     }
 
-    /// Whether «С сервера» can be offered (D8): an account VK has not refused.
+    /// Whether «С сервера» can be offered (D8, as card p3-teams-guests reads it: plan CALL-PROVIDERS §3.5): while
+    /// guests give logins (or none was tried yet) or the account VK has not refused does.
     pub fn works(&self) -> bool {
+        self.guests_work() || self.account_works()
+    }
+
+    fn account_works(&self) -> bool {
         self.account().is_some_and(|account| account.refused.is_empty())
+    }
+
+    fn guests_work(&self) -> bool {
+        crate::lock_unpoison(&self.guests_closed).is_none()
     }
 
     pub fn status(&self) -> Status {
         let now = now_secs();
         let issued = crate::lock_unpoison(&self.table).issued(now);
+        let guests = if self.guests_work() { "ok" } else { "closed" };
         match self.account() {
-            None => Status { state: "none", user_id: String::new(), via: String::new(), issued, refused: String::new() },
+            None => Status { state: "none", user_id: String::new(), via: String::new(), issued, guests, refused: String::new() },
             Some(account) => Status {
                 state: if account.refused.is_empty() { "ok" } else { "broken" },
                 user_id: account.user_id,
                 via: account.via,
                 issued,
+                guests,
                 refused: account.refused,
             },
         }
@@ -745,6 +800,100 @@ impl VkServer {
         Ok(id)
     }
 
+    /// One login (plan CALL-PROVIDERS §2.2.2, per mint): a VK Teams guest's; when VK refuses the guest or does not
+    /// answer, the account's — if the server holds one VK has not refused. `true`: the account made it. A limit or a
+    /// captcha of the guest path holds its gate and is «busy», never the account's turn.
+    async fn mint(&self, taken: &HashSet<String>) -> Result<(Login, bool), Refused> {
+        let guest_failed = if self.guests_off {
+            "гости выключены (тест)".to_owned()
+        } else {
+            match self.guest_login().await {
+                Ok(login) => {
+                    if crate::lock_unpoison(&self.guests_closed).take().is_some() {
+                        eprintln!("[VK SERVER] VK снова пускает гостей: логины гостей");
+                    }
+                    return Ok((login, false));
+                }
+                Err(GuestFail::Refused(Refusal::RateLimited(detail))) => {
+                    return Err(Refused::Busy(format!("лимит VK для гостей: {detail}")));
+                }
+                Err(GuestFail::Refused(Refusal::Captcha)) => return Err(Refused::Busy("VK просит капчу у гостя".to_owned())),
+                Err(fail) => {
+                    let mut closed = crate::lock_unpoison(&self.guests_closed);
+                    if closed.is_none() {
+                        eprintln!("[VK SERVER] Гостей VK Teams не пустили: {fail}");
+                    }
+                    *closed = Some(now_secs());
+                    fail.to_string()
+                }
+            }
+        };
+        match self.account() {
+            // no account to go on with: the server tries its guests again at the next login
+            None => Err(Refused::Busy(format!("{guest_failed}; аккаунта VK сервера нет"))),
+            Some(account) if !account.refused.is_empty() => Err(Refused::NoAccount),
+            Some(account) => self.make_login(&account.device_id, taken).await.map(|login| (login, true)),
+        }
+    }
+
+    /// A VK Teams guest's own call (`vk_teams.rs`): its login, the creator hung up at once (a lost answer hangs up the id
+    /// sent). After the guest gate; no answer in 20 s, or three transport failures of one request, is «no answer».
+    async fn guest_login(&self) -> Result<Login, GuestFail> {
+        self.guest_gate.pass().await;
+        let result = match tokio::time::timeout(vk_teams::NO_ANSWER_WITHIN, self.guest_steps()).await {
+            Ok(result) => result,
+            Err(_) => Err(GuestFail::NoAnswer(format!("гость не получен за {} с", vk_teams::NO_ANSWER_WITHIN.as_secs()))),
+        };
+        match &result {
+            Ok(_) => self.guest_gate.succeeded(),
+            Err(GuestFail::Refused(Refusal::RateLimited(_) | Refusal::Captcha)) => {
+                let pause = self.guest_gate.hold();
+                eprintln!("[VK SERVER] Пауза гостей {} с", pause.as_secs());
+            }
+            Err(_) => {}
+        }
+        result
+    }
+
+    async fn guest_steps(&self) -> Result<Login, GuestFail> {
+        let hex = || uuid_v4().replace('-', "");
+        let device_id = hex();
+        let (status, body) = self.guest_send(&vk_teams::guest_post(&uuid_v4(), &vk_teams::guest_name(&hex()[..5]), &vk_teams::own_call_scope(&hex()[..12]))).await?;
+        let guest = vk_teams::guest_of(&body, status, now_secs()).map_err(GuestFail::Refused)?;
+        let (status, body) = self.guest_send(&vk_teams::session_post(&guest, &device_id)).await?;
+        let aimsid = vk_teams::aimsid_of(&body, status).map_err(GuestFail::Refused)?;
+        let (status, body) = self.guest_send(&vk_teams::call_token_post(&uuid_v4(), &aimsid)).await?;
+        let call_token = vk_teams::call_token_of(&body, status).map_err(GuestFail::Refused)?;
+        let (status, body) = self.guest_send(&vk_teams::anonym_login_post(&call_token, &device_id)).await?;
+        let session_key = vk_teams::session_key_of(&body, status).map_err(GuestFail::Refused)?;
+        let conversation_id = uuid_v4();
+        let started = self.guest_send(&vk_teams::start_post(&session_key, &call_token, &conversation_id)).await;
+        let leave = match &started {
+            Ok((_, body)) => vk_teams::conversation_of(body, &conversation_id).to_owned(),
+            Err(_) => conversation_id.clone(),
+        };
+        if self.guest_send(&vk_teams::hangup_post(&session_key, &leave)).await.is_err() {
+            eprintln!("[VK SERVER] Создатель гостевого звонка не вышел: ответа нет");
+        }
+        let (status, body) = started?;
+        vk_teams::started(&body, status).map_err(GuestFail::Refused)?;
+        login_of(&body).ok_or_else(|| GuestFail::Refused(Refusal::Closed("в ответе VK нет логина TURN".to_owned())))
+    }
+
+    /// One guest request, its transport failures (and 5xx) tried three times.
+    async fn guest_send(&self, post: &vk_teams::Post) -> Result<(u16, Value), GuestFail> {
+        let mut last = String::new();
+        for attempt in 0..vk_teams::TRANSPORT_TRIES as u64 {
+            match self.http.send(post).await {
+                Ok(reply) if reply.status >= 500 => last = format!("HTTP {}", reply.status),
+                Ok(reply) => return Ok((reply.status, reply.body)),
+                Err(error) => last = format!("{error:#}"),
+            }
+            tokio::time::sleep(Duration::from_millis(250 * (attempt + 1))).await;
+        }
+        Err(GuestFail::NoAnswer(last))
+    }
+
     /// One login on a host no unexpired login holds (rule (a)): a fresh session, its params, again on a held host.
     async fn make_login(&self, device_id: &str, taken: &HashSet<String>) -> Result<Login, Refused> {
         for _ in 0..SESSIONS_PER_LOGIN {
@@ -783,7 +932,6 @@ impl VkServer {
     /// its hosts stay held to VK's end. A direct request from a device the table does not hold is refused while as many
     /// of the password's devices as it may have wait — got logins, never connected (the review's F2, the verify's N2).
     pub async fn issue(&self, password: &str, device: DeviceKey, streams: u32, asker: Asker) -> Result<Logins, Refused> {
-        let account = self.account().filter(|account| account.refused.is_empty()).ok_or(Refused::NoAccount)?;
         let wanted = streams.div_ceil(STREAMS_PER_GROUP).clamp(1, MAX_GROUPS) as usize;
         let _one = self.issuing.lock().await;
         let key = (password.to_owned(), device);
@@ -810,16 +958,19 @@ impl VkServer {
         'groups: for slot in slots.iter_mut().filter(|slot| slot.is_none()) {
             let mut group = Vec::with_capacity(LOGINS_PER_GROUP);
             while group.len() < LOGINS_PER_GROUP {
-                match self.make_login(&account.device_id, &taken).await {
-                    Ok(login) => {
-                        let mut table = crate::lock_unpoison(&self.table);
-                        let held_to = login.until + END_MARGIN_SECS + HOST_HOLD_AFTER_END_SECS;
-                        for host in hosts_of(&login) {
-                            taken.insert(host.clone());
-                            let until = table.hosts.entry(host).or_insert(0);
-                            *until = (*until).max(held_to);
+                match self.mint(&taken).await {
+                    Ok((login, by_account)) => {
+                        if by_account {
+                            // rule (a) and the drop hold are the account's: its relays a host are its own ten
+                            let mut table = crate::lock_unpoison(&self.table);
+                            let held_to = login.until + END_MARGIN_SECS + HOST_HOLD_AFTER_END_SECS;
+                            for host in hosts_of(&login) {
+                                taken.insert(host.clone());
+                                let until = table.hosts.entry(host).or_insert(0);
+                                *until = (*until).max(held_to);
+                            }
+                            table.account_made.insert(login.username.clone(), login.until + END_MARGIN_SECS);
                         }
-                        drop(table);
                         group.push(login);
                     }
                     Err(refused) => {
@@ -949,6 +1100,24 @@ impl VkServer {
     }
 }
 
+/// Why a guest of the server gave no login.
+#[derive(Debug)]
+enum GuestFail {
+    Refused(Refusal),
+    NoAnswer(String),
+}
+
+impl std::fmt::Display for GuestFail {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(Refusal::Closed(detail)) => write!(formatter, "VK закрыл вход гостям ({detail})"),
+            Self::Refused(Refusal::RateLimited(detail)) => write!(formatter, "лимит VK для гостей ({detail})"),
+            Self::Refused(Refusal::Captcha) => write!(formatter, "VK просит капчу у гостя"),
+            Self::NoAnswer(detail) => write!(formatter, "VK Teams не отвечает ({detail})"),
+        }
+    }
+}
+
 /// Every relay host a login names.
 fn hosts_of(login: &Login) -> Vec<String> {
     let mut hosts: Vec<String> = login.urls.iter().filter_map(|url| vk_calls::turn_url_host(url)).map(str::to_owned).collect();
@@ -1002,6 +1171,29 @@ pub(crate) mod tests {
     pub(crate) struct Script {
         answers: StdMutex<VecDeque<(String, Value, Vec<String>)>>,
         pub(crate) sent: StdMutex<Vec<(String, String, Option<String>)>>,
+        /// VK Teams, as a healthy one answers unless a queued answer (None: a transport failure) says otherwise
+        guest_answers: StdMutex<VecDeque<(String, Option<(u16, Value)>)>>,
+        pub(crate) guest_sent: StdMutex<Vec<(String, String)>>,
+        guest_minted: std::sync::atomic::AtomicUsize,
+    }
+
+    /// A healthy VK Teams' answer to a guest's step; the n-th call's login on two hosts of its own.
+    fn healthy_guest(step: &str, n: usize) -> (u16, Value) {
+        let end = now_secs() + 8 * 3600;
+        match step {
+            "rapi/auth/guest" => (200, serde_json::json!({"status": {"code": 20000}, "results": {"token": "gt", "sn": "g", "ts": 1}})),
+            "wim/aim/startSession" => (200, serde_json::json!({"response": {"statusCode": 200, "data": {"aimsid": "aim"}}})),
+            "rapi/okcalls/getAuthToken" => {
+                (200, serde_json::json!({"status": {"code": 20000}, "results": {"token": "ct", "apiServer": "https://calls.okcdn.ru"}}))
+            }
+            "auth.anonymLogin" => (200, serde_json::json!({"session_key": "gsk"})),
+            "vchat.startConversation" => (
+                200,
+                serde_json::json!({"id": "c", "turn_server": {"username": format!("{end}:guest{n}"), "credential": "c",
+                    "urls": [format!("turn:203.0.113.{}:19302", 2 * n + 1), format!("turn:203.0.113.{}:19302", 2 * n + 2)]}}),
+            ),
+            _ => (200, serde_json::json!({})),
+        }
     }
 
     impl Script {
@@ -1021,6 +1213,22 @@ pub(crate) mod tests {
         pub(crate) fn methods(&self) -> Vec<String> {
             self.sent.lock().unwrap().iter().map(|(method, _, _)| method.clone()).collect()
         }
+
+        /// The next answer of a guest's `step` (None: a transport failure).
+        fn guest_answer(&self, step: &str, answer: Option<(u16, Value)>) {
+            self.guest_answers.lock().unwrap().push_back((step.to_owned(), answer));
+        }
+
+        fn guest_steps(&self, step: &str) -> usize {
+            self.guest_sent.lock().unwrap().iter().filter(|(name, _)| name == step).count()
+        }
+
+        /// A form field of the n-th guest request of `step`.
+        fn guest_field(&self, step: &str, n: usize, key: &str) -> Option<String> {
+            let sent = self.guest_sent.lock().unwrap();
+            let (_, body) = sent.iter().filter(|(name, _)| name == step).nth(n)?;
+            body.split('&').find_map(|pair| pair.strip_prefix(&format!("{key}="))).map(str::to_owned)
+        }
     }
 
     struct Scripted(Arc<Script>);
@@ -1036,6 +1244,26 @@ pub(crate) mod tests {
     }
 
     impl Http for Scripted {
+        fn send<'a>(&'a self, post: &'a crate::vk_teams::Post) -> BoxFuture<'a, Result<Reply>> {
+            Box::pin(async move {
+                let step = match post.url.strip_prefix(crate::vk_teams::API) {
+                    Some(path) => path.to_owned(),
+                    None => method_of(&post.url, &post.body),
+                };
+                self.0.guest_sent.lock().unwrap().push((step.clone(), post.body.clone()));
+                let queued = {
+                    let mut answers = self.0.guest_answers.lock().unwrap();
+                    answers.iter().position(|(name, _)| *name == step).map(|at| answers.remove(at).unwrap().1)
+                };
+                let (status, body) = match queued {
+                    Some(Some(answer)) => answer,
+                    Some(None) => anyhow::bail!("connection refused"),
+                    None => healthy_guest(&step, self.0.guest_minted.fetch_add(usize::from(step == "vchat.startConversation"), std::sync::atomic::Ordering::SeqCst)),
+                };
+                Ok(Reply { status, set_cookies: Vec::new(), body })
+            })
+        }
+
         fn post<'a>(&'a self, url: &'a str, body: String, cookie: Option<&'a str>) -> BoxFuture<'a, Result<Reply>> {
             Box::pin(async move {
                 let method = method_of(url, &body);
@@ -1051,8 +1279,15 @@ pub(crate) mod tests {
         }
     }
 
+    /// A server whose guests VK has closed (`CSQTT_VK_GUESTS=off`): the account makes every login, as before card
+    /// p3-teams-guests.
     pub(crate) fn server(dir: &std::path::Path, script: &Arc<Script>) -> VkServer {
-        VkServer::new(dir.to_path_buf(), Box::new(Scripted(script.clone())))
+        VkServer::build(dir.to_path_buf(), Box::new(Scripted(script.clone())), true)
+    }
+
+    /// A server that tries VK Teams guests first.
+    pub(crate) fn guest_server(dir: &std::path::Path, script: &Arc<Script>) -> VkServer {
+        VkServer::build(dir.to_path_buf(), Box::new(Scripted(script.clone())), false)
     }
 
     fn dir(name: &str) -> PathBuf {
@@ -1400,6 +1635,131 @@ pub(crate) mod tests {
         script.answer("web_token", serde_json::json!({"type": "error", "error_info": "unauthorized"}));
         assert_eq!(vk.issue("pw", DeviceKey::Legacy, 10, Asker::Connected).await.unwrap_err(), Refused::NoAccount);
         assert!(!vk.works());
+    }
+
+    fn guests_closed() -> Option<(u16, Value)> {
+        Some((200, serde_json::json!({"status": {"code": 40300, "reason": "guests are disabled"}})))
+    }
+
+    fn hosts_named(logins: &Logins) -> Vec<String> {
+        logins.groups.iter().flatten().flat_map(|login| login.urls.iter()).filter_map(|url| vk_calls::turn_url_host(url)).map(str::to_owned).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn with_no_account_guests_make_every_login_two_a_group_and_rule_a_is_not_theirs() {
+        let dir = dir("guests");
+        let script = Arc::new(Script::default());
+        let vk = guest_server(&dir, &script);
+        assert!(vk.works(), "«С сервера» is offered with no VK account (plan CALL-PROVIDERS §3.5)");
+        let logins = vk.issue("pw", DeviceKey::Id(1), 20, Asker::Connected).await.unwrap();
+        assert_eq!(logins.groups.len(), 2);
+        assert!(logins.groups.iter().all(|group| group.len() == LOGINS_PER_GROUP));
+        assert_eq!(script.guest_steps("rapi/auth/guest"), 4, "a guest a login");
+        assert_eq!(script.guest_steps("vchat.hangupConversation"), 4, "every creator hangs up");
+        assert!(script.methods().is_empty(), "no VK account request");
+        let status = vk.status();
+        assert_eq!((status.state, status.guests, status.issued), ("none", "ok", 0), "guests' logins are not the account's");
+        assert!(logins.groups.iter().flatten().all(|login| login.until + END_MARGIN_SECS > now_secs() + 7 * 3600));
+        // a reconnect gets the same ones, no guest made
+        assert_eq!(vk.issue("pw", DeviceKey::Id(1), 20, Asker::Connected).await.unwrap(), logins);
+        assert_eq!(script.guest_steps("rapi/auth/guest"), 4);
+        // rule (a) is the account's: another client's guest logins on the hosts the first holds are handed out
+        let first = hosts_named(&logins);
+        for pair in first.chunks(2).take(2) {
+            let end = now_secs() + 8 * 3600;
+            script.guest_answer(
+                "vchat.startConversation",
+                Some((200, serde_json::json!({"id": "c", "turn_server": {"username": format!("{end}:again"), "credential": "c",
+                    "urls": [format!("turn:{}:19302", pair[0]), format!("turn:{}:19302", pair[1])]}}))),
+            );
+        }
+        let other = vk.issue("pw", DeviceKey::Id(2), 10, Asker::Connected).await.unwrap();
+        assert_eq!(hosts_named(&other), first[..4].to_vec());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn guests_closed_the_account_makes_the_login_and_guests_come_back_by_themselves() {
+        let dir = dir("reserve");
+        let script = Arc::new(Script::default());
+        let vk = guest_server(&dir, &script);
+        vk.give(given_cookies(&script)).await.unwrap();
+        // VK refuses each login's guest (one refused request), the account makes both logins of the group
+        script.guest_answer("rapi/auth/guest", guests_closed());
+        script.guest_answer("rapi/auth/guest", guests_closed());
+        session_answers(&script);
+        script.answer("vchat.startConversation", serde_json::json!({}));
+        script.answer("vchat.getConversationParams", params("10.0.0.1"));
+        session_answers(&script);
+        script.answer("vchat.getConversationParams", params("10.0.0.2"));
+        let logins = vk.issue("pw", DeviceKey::Id(1), 10, Asker::Connected).await.unwrap();
+        assert_eq!(hosts_named(&logins), vec!["10.0.0.1", "10.0.0.2"]);
+        assert_eq!(script.guest_steps("rapi/auth/guest"), 2);
+        assert_eq!(script.guest_steps("wim/aim/startSession"), 0, "a refused guest costs one request");
+        let status = vk.status();
+        assert_eq!((status.state, status.guests, status.issued), ("ok", "closed", 2));
+        assert!(vk.works());
+        // VK lets guests in again: the next logins are guests', by themselves; the account's logins stay counted
+        let other = vk.issue("pw", DeviceKey::Id(2), 10, Asker::Connected).await.unwrap();
+        assert_eq!(other.groups[0].len(), 2);
+        assert_eq!(script.methods().iter().filter(|method| *method == "vchat.getConversationParams").count(), 2);
+        let status = vk.status();
+        assert_eq!((status.guests, status.issued), ("ok", 2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_answer_from_vk_teams_goes_to_the_account_and_without_one_is_busy() {
+        let dir = dir("noanswer");
+        let script = Arc::new(Script::default());
+        let vk = guest_server(&dir, &script);
+        for _ in 0..vk_teams::TRANSPORT_TRIES {
+            script.guest_answer("rapi/auth/guest", None);
+        }
+        let refused = vk.issue("pw", DeviceKey::Id(1), 10, Asker::Connected).await.unwrap_err();
+        assert!(matches!(&refused, Refused::Busy(detail) if detail.contains("аккаунта VK сервера нет")), "{refused:?}");
+        assert_eq!(vk.status().guests, "closed");
+        assert!(!vk.works(), "no guests and no account: «С сервера» is not offered");
+        vk.give(given_cookies(&script)).await.unwrap();
+        for _ in 0..2 * vk_teams::TRANSPORT_TRIES {
+            script.guest_answer("rapi/auth/guest", None);
+        }
+        session_answers(&script);
+        script.answer("vchat.startConversation", serde_json::json!({}));
+        script.answer("vchat.getConversationParams", params("10.0.0.1"));
+        session_answers(&script);
+        script.answer("vchat.getConversationParams", params("10.0.0.2"));
+        let logins = vk.issue("pw", DeviceKey::Id(1), 10, Asker::Connected).await.unwrap();
+        assert_eq!(hosts_named(&logins), vec!["10.0.0.1", "10.0.0.2"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_guest_limit_is_busy_and_never_the_accounts_turn() {
+        let dir = dir("guestlimit");
+        let script = Arc::new(Script::default());
+        let vk = guest_server(&dir, &script);
+        vk.give(given_cookies(&script)).await.unwrap();
+        let sent = script.methods().len();
+        script.guest_answer("rapi/auth/guest", Some((429, Value::Null)));
+        let refused = vk.issue("pw", DeviceKey::Id(1), 10, Asker::Connected).await.unwrap_err();
+        assert!(matches!(refused, Refused::Busy(_)), "{refused:?}");
+        assert_eq!(script.methods().len(), sent, "no account request for a limit");
+        assert_eq!(vk.status().guests, "ok");
+        // the gate's pause holds the next guest
+        let before = tokio::time::Instant::now();
+        vk.issue("pw", DeviceKey::Id(1), 10, Asker::Connected).await.unwrap();
+        assert!(before.elapsed() >= vk_calls::LIMIT_PAUSE_FIRST);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_creation_answer_hangs_up_the_conversation_the_server_sent() {
+        let dir = dir("lost");
+        let script = Arc::new(Script::default());
+        let vk = guest_server(&dir, &script);
+        for _ in 0..vk_teams::TRANSPORT_TRIES {
+            script.guest_answer("vchat.startConversation", None);
+        }
+        assert!(vk.issue("pw", DeviceKey::Id(1), 10, Asker::Connected).await.is_err());
+        let sent = script.guest_field("vchat.startConversation", 0, "conversationId").unwrap();
+        assert_eq!(script.guest_field("vchat.hangupConversation", 0, "conversationId").unwrap(), sent);
     }
 
     #[test]

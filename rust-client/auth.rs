@@ -5,7 +5,7 @@ use crate::{
     namegen::generate_name,
     profiles::{Profile, load_saved_profile},
     vk_account::{Account, VkCaptchaRefused, captcha_refused_of, unusable_of},
-    vk_js_calls::CredentialBroker,
+    vk_guest::OwnCall,
 };
 use anyhow::{Context, Result, bail};
 use primp::{Client, Impersonate, ImpersonateOS, PseudoId, PseudoOrder, cookie::Jar, header};
@@ -137,7 +137,8 @@ impl std::error::Error for VkRateLimitError {}
 
 pub struct VkAuth {
     mode: Arc<str>,
-    auto_js: Option<Arc<CredentialBroker>>,
+    /// «Свой звонок» under the connection's «Авторизация»: a guest's, or the account's, own call (`vk_guest.rs`)
+    auto_js: Option<Arc<OwnCall>>,
     /// «По хешам» (`account`): the account that joins the server's calls
     account: Option<Arc<Account>>,
     profile: Profile,
@@ -166,7 +167,7 @@ impl VkAuth {
         profile: Profile,
         client_ids: &[String],
         captcha: Arc<CaptchaSolver>,
-        auto_js: Option<Arc<CredentialBroker>>,
+        auto_js: Option<Arc<OwnCall>>,
         account: Option<Arc<Account>>,
         events: Events,
     ) -> Self {
@@ -234,11 +235,12 @@ impl VkAuth {
                 }
                 return result;
             }
-            // «Свой звонок»: a fresh session of the account in its own call; no guest entry after it
+            // «Свой звонок»: a VK Teams guest's own call, or a fresh session of the account in its own call — as the
+            // connection's «Авторизация» says (card p3-teams-guests); never a VK guest's entry
             "auto_js" => {
                 let credential_id = stream_id / 100;
                 let result = match self.auto_js.as_ref() {
-                    Some(broker) => broker.get_credentials(credential_id).await,
+                    Some(own_call) => own_call.credentials(credential_id).await,
                     None => Err(anyhow::anyhow!("свой звонок не создан")),
                 };
                 if let Err(error) = &result {

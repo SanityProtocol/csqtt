@@ -833,7 +833,7 @@ impl GroupCredentials {
         }
         let short_hash: String = self.hash.chars().take(8).collect();
         crate::log_error!(
-            "[КРЕД #{}] Запрос (хеш: {short_hash}...)",
+            "[КРЕД #{}] Запрос (звонок: {short_hash}...)",
             self.credential_id
         );
         self.context.demand.credential_asked();

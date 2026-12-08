@@ -130,6 +130,19 @@ impl std::fmt::Display for TokenAnswerMissing {
 
 impl std::error::Error for TokenAnswerMissing {}
 
+/// «Авто» (card p3-teams-guests): the run was to go on with the phone's account and the app gave no first token — the
+/// phone holds none. The run ends with the guest path's reason, never as a refused account (no account was asked).
+#[derive(Debug)]
+pub struct NoAccountGiven;
+
+impl std::fmt::Display for NoAccountGiven {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "в приложении нет аккаунта VK")
+    }
+}
+
+impl std::error::Error for NoAccountGiven {}
+
 /// An HTTP status other than 2xx; 429 is VK's rate limit.
 #[derive(Debug)]
 pub struct HttpStatus(pub u16);
@@ -154,6 +167,11 @@ pub struct HttpTransport {
 }
 
 impl HttpTransport {
+    /// The run's browser client, for the guest path's own requests (`vk_guest.rs`).
+    pub(crate) fn client(&self) -> &Client {
+        &self.client
+    }
+
     pub fn new(profile: &Profile) -> Result<Self> {
         let client = Client::builder()
             .impersonate(profile.impersonate)
@@ -252,16 +270,36 @@ impl Account {
         captcha: Option<CaptchaHook>,
         ask: Box<dyn Fn() + Send + Sync>,
     ) -> Result<Arc<Self>> {
-        let token = bootstrap.token.trim();
-        if token.is_empty() {
+        if bootstrap.token.trim().is_empty() {
             bail!("токен аккаунта VK отсутствует");
         }
+        Ok(Self::build(bootstrap, transport, captcha, ask))
+    }
+
+    /// «Авто» (card p3-teams-guests): an account with no token yet — the run starts as a guest, and the first request
+    /// that needs the account asks the app for its first token (`VK_TOKEN_NEEDED`, plan CALL-PROVIDERS §2.2.1).
+    pub fn later(
+        device_id: &str,
+        transport: Box<dyn Transport>,
+        captcha: Option<CaptchaHook>,
+        ask: Box<dyn Fn() + Send + Sync>,
+    ) -> Arc<Self> {
+        Self::build(Bootstrap { token: String::new(), device_id: device_id.to_owned() }, transport, captcha, ask)
+    }
+
+    fn build(
+        bootstrap: Bootstrap,
+        transport: Box<dyn Transport>,
+        captcha: Option<CaptchaHook>,
+        ask: Box<dyn Fn() + Send + Sync>,
+    ) -> Arc<Self> {
+        let token = bootstrap.token.trim();
         let device_id = match bootstrap.device_id.trim() {
             "" => Uuid::new_v4().to_string(),
             id => id.to_owned(),
         };
         let (answers_tx, answers_rx) = mpsc::channel(1);
-        Ok(Arc::new(Self {
+        Arc::new(Self {
             transport,
             device_id,
             token: StdMutex::new(Arc::from(token)),
@@ -273,7 +311,7 @@ impl Account {
             gate: Gate::default(),
             captcha,
             joins: Mutex::new(None),
-        }))
+        })
     }
 
     /// The real account: HTTP through the run's browser profile, `VK_TOKEN_NEEDED` on stdout.
@@ -284,6 +322,16 @@ impl Account {
             captcha,
             Box::new(|| crate::log_output!("{TOKEN_NEEDED_LINE}")),
         )
+    }
+
+    /// The real account of an «Авто» run: its first token asked when the run moves to it ([Self::later]).
+    pub fn connect_later(device_id: &str, profile: &Profile, captcha: Option<CaptchaHook>) -> Result<Arc<Self>> {
+        Ok(Self::later(
+            device_id,
+            Box::new(HttpTransport::new(profile)?),
+            captcha,
+            Box::new(|| crate::log_output!("{TOKEN_NEEDED_LINE}")),
+        ))
     }
 
     pub fn gate(&self) -> &Gate {
@@ -330,8 +378,8 @@ impl Account {
 
     /// A token fresher than `stale`: another stream's if it has asked meanwhile, else the app's answer to ONE
     /// `VK_TOKEN_NEEDED` (streams meeting the same stale token wait for the first one's answer). An empty answer:
-    /// nothing fresher (a pasted token, a session that ended) → the account is unusable, 5. No answer in 20 s →
-    /// transient.
+    /// nothing fresher (a pasted token, a session that ended) → the account is unusable, 5 — or, for the first token
+    /// of an «Авто» run (`stale` empty), no account on the phone ([NoAccountGiven]). No answer in 20 s → transient.
     async fn fresh_token(&self, stale: &str) -> Result<Arc<str>> {
         let _turn = self.refresh_turn.lock().await;
         let current = self.current_token();
@@ -348,6 +396,9 @@ impl Account {
             Ok(None) | Err(_) => return Err(TokenAnswerMissing.into()),
         };
         let answer = answer.trim();
+        if answer.is_empty() && stale.is_empty() {
+            return Err(NoAccountGiven.into());
+        }
         if answer.is_empty() {
             return Err(self.refuse(5, "токен устарел, свежего нет".to_owned()));
         }
@@ -413,6 +464,10 @@ impl Account {
     async fn call_token(&self, stream_id: usize) -> Result<(String, String)> {
         self.check_alive()?;
         let mut token = self.current_token();
+        if token.is_empty() {
+            // «Авто»: the run moves to the account now, and its first token is the app's to give
+            token = self.fresh_token("").await?;
+        }
         let mut renewed = false;
         loop {
             let value = self
@@ -776,7 +831,22 @@ pub(crate) mod tests {
         (account, asked)
     }
 
-    fn answer_line(token: &str) -> String {
+    /// An «Авто» run's account: no token until the first request asks for it.
+    pub(crate) fn deferred_account_with(script: &Arc<Script>) -> (Arc<Account>, Arc<AtomicUsize>) {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counter = asked.clone();
+        let account = Account::later(
+            "install-id",
+            Box::new(Scripted(script.clone())),
+            None,
+            Box::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        (account, asked)
+    }
+
+    pub(crate) fn answer_line(token: &str) -> String {
         base64::Engine::encode(
             &base64::engine::general_purpose::STANDARD,
             serde_json::json!({"token": token}).to_string(),

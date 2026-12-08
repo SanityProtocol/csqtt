@@ -1,0 +1,910 @@
+//! «Свой звонок» under the connection's «Авторизация» (plan CALL-PROVIDERS §2.2.1, §3.2–§3.4; card p3-teams-guests):
+//! a VK Teams guest's own call (`vk_teams.rs`), the phone's VK account's own call (`vk_js_calls.rs`, as built), or the
+//! guest first and the account when VK refuses the guest or does not answer — `-vk-identity auto|guest|account`.
+//!
+//! - **A guest a pair of groups.** A guest's login names two relay hosts with ten allocations on each (M-T1). The run
+//!   deals ten streams a credential set, and a set spreads over every host its login names; so credential sets 2k−1 and
+//!   2k share one guest, each on one of its hosts — twenty streams a guest, ⌈N/20⌉ guests for N streams. Any later fetch
+//!   of a set (a 486 on a reconnect, ten allocations used) takes a NEW guest, its whole login: a guest costs no account.
+//! - **The creator hangs up at once** (the login lives on, M-T2, M-T3); a lost creation answer hangs up the id it sent.
+//! - **One gate a process** for guest registrations: ≥ 400 ms apart, no cap; a limit pauses 30 s doubling to 5 min.
+//! - **«Авто»**: the guest first; the account for the rest of the run when the guest path refuses (guests closed) or
+//!   gets no answer (three transport tries, or 20 s). The account's first token is asked then with `VK_TOKEN_NEEDED`;
+//!   none ends the run with the guest path's reason. A limit or a captcha is the gate's, never a reason to switch.
+//!   «Без входа» never switches; «Аккаунт VK» never tries the guest. `VK_IDENTITY` says which the run is on.
+
+use crate::auth::{TurnCredentials, VkRateLimitError, VkRateLimitType, parse_turn_credentials};
+use crate::events::Events;
+use crate::vk_account::{Account, HttpTransport};
+use crate::vk_calls::Gate;
+use crate::vk_js_calls::{ActiveCalls, CredentialBroker};
+use crate::vk_teams::{self, Post, Refusal};
+use anyhow::{Result, bail};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+/// The fatal events a run that cannot go on as a guest ends with (the app's stop causes, D15 / D16).
+pub const EVENT_GUEST_CLOSED: &str = "VK_GUEST_CLOSED";
+pub const EVENT_GUEST_UNREACHABLE: &str = "VK_GUEST_UNREACHABLE";
+const GUEST_CLOSED_TEXT: &str = "VK закрыл вход гостям";
+const GUEST_UNREACHABLE_TEXT: &str = "Из этой сети нет входа гостем";
+/// The run's stand-in hash for a guest own call: its groups' credentials are the guests' (`OwnCall::credentials`).
+pub const GUEST_HASH: &str = "teams";
+
+/// «Авторизация» of the connection: `-vk-identity`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Identity {
+    Auto,
+    Guest,
+    Account,
+}
+
+impl Identity {
+    /// An unknown value refuses to start: a mode string the core does not know falls to the dead guest path in
+    /// `VkAuth::new` (plan §6.5) — the identity never does.
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "guest" => Ok(Self::Guest),
+            "account" => Ok(Self::Account),
+            other => bail!("неизвестная авторизация VK: «{other}» (auto, guest или account)"),
+        }
+    }
+}
+
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// One POST of the guest path: the answer's HTTP status and its body as JSON. An error is a transport failure — no
+/// connection, a timeout, a body that is not JSON (a block page): «no answer», never a refusal.
+pub trait GuestTransport: Send + Sync {
+    fn send<'a>(&'a self, post: &'a Post) -> BoxFuture<'a, Result<(u16, Value)>>;
+}
+
+impl GuestTransport for HttpTransport {
+    fn send<'a>(&'a self, post: &'a Post) -> BoxFuture<'a, Result<(u16, Value)>> {
+        Box::pin(async move {
+            let mut headers = primp::header::HeaderMap::with_capacity(8);
+            headers.insert(primp::header::ACCEPT, primp::header::HeaderValue::from_static("*/*"));
+            headers.insert(
+                primp::header::ACCEPT_LANGUAGE,
+                primp::header::HeaderValue::from_static("ru,en;q=0.9,en-GB;q=0.8,en-US;q=0.7"),
+            );
+            headers.insert("sec-fetch-mode", primp::header::HeaderValue::from_static("cors"));
+            headers.insert("sec-fetch-dest", primp::header::HeaderValue::from_static("empty"));
+            headers.insert("sec-fetch-site", primp::header::HeaderValue::from_static("cross-site"));
+            for (name, value) in post.headers() {
+                headers.insert(name, primp::header::HeaderValue::from_str(&value)?);
+            }
+            let response = self.client().post(&post.url).headers(headers).body(post.body.clone()).send().await?;
+            let status = response.status().as_u16();
+            let bytes = response.bytes().await?;
+            if bytes.len() > 512 * 1024 {
+                bail!("слишком большой ответ VK Teams");
+            }
+            match serde_json::from_slice(&bytes) {
+                Ok(value) => Ok((status, value)),
+                Err(_) if status == 429 => Ok((status, Value::Null)),
+                Err(_) => bail!("ответ VK Teams не JSON (HTTP {status})"),
+            }
+        })
+    }
+}
+
+/// Why a guest gave no login.
+#[derive(Debug, Clone)]
+pub enum GuestError {
+    Refused(Refusal),
+    /// The guest path did not answer: three transport tries of one request failed, or the whole mint took 20 s.
+    NoAnswer(String),
+}
+
+impl GuestError {
+    /// A reason «Авто» moves to the account for: guests closed, or no answer. A limit and a captcha are the gate's.
+    pub fn switches(&self) -> bool {
+        matches!(self, Self::Refused(Refusal::Closed(_)) | Self::NoAnswer(_))
+    }
+
+    /// The fatal event a run that cannot go on without the guest path ends with, and its words.
+    fn event(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::NoAnswer(_) => (EVENT_GUEST_UNREACHABLE, GUEST_UNREACHABLE_TEXT),
+            _ => (EVENT_GUEST_CLOSED, GUEST_CLOSED_TEXT),
+        }
+    }
+
+    /// `VK_IDENTITY`'s reason for a switch.
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::NoAnswer(_) => "no_answer",
+            _ => "closed",
+        }
+    }
+}
+
+impl std::fmt::Display for GuestError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(Refusal::Closed(detail)) => write!(formatter, "{GUEST_CLOSED_TEXT} ({detail})"),
+            Self::Refused(Refusal::RateLimited(detail)) => write!(formatter, "лимит VK для гостей ({detail})"),
+            Self::Refused(Refusal::Captcha) => write!(formatter, "VK просит капчу у гостя"),
+            Self::NoAnswer(detail) => write!(formatter, "VK Teams не отвечает ({detail})"),
+        }
+    }
+}
+
+impl std::error::Error for GuestError {}
+
+/// The guests of a run: the gate, and each pair of credential sets' guest split by relay host.
+pub struct Guests {
+    transport: Box<dyn GuestTransport>,
+    gate: Gate,
+    pairs: tokio::sync::Mutex<HashMap<usize, Pair>>,
+    timeout: Duration,
+}
+
+#[derive(Default)]
+struct Pair {
+    /// the pair's guest's login, one entry a relay host, in the order the login names them
+    halves: Vec<TurnCredentials>,
+    served: [bool; 2],
+}
+
+impl Guests {
+    pub fn new(transport: Box<dyn GuestTransport>) -> Self {
+        Self::with_timeout(transport, vk_teams::NO_ANSWER_WITHIN)
+    }
+
+    fn with_timeout(transport: Box<dyn GuestTransport>, timeout: Duration) -> Self {
+        Self { transport, gate: Gate::default(), pairs: tokio::sync::Mutex::new(HashMap::new()), timeout }
+    }
+
+    /// The credentials of credential set `id` (1-based, as the worker numbers them): its half of its pair's guest the
+    /// first time, a new guest's whole login every time after.
+    pub async fn credentials(&self, id: usize) -> Result<TurnCredentials, GuestError> {
+        let pair = id.saturating_sub(1) / 2;
+        let half = id.saturating_sub(1) % 2;
+        let mut pairs = self.pairs.lock().await;
+        let entry = pairs.entry(pair).or_default();
+        if !entry.served[half] {
+            if entry.halves.is_empty() {
+                entry.halves = split_by_host(&self.mint().await?);
+            }
+            entry.served[half] = true;
+            if let Some(credentials) = entry.halves.get(half) {
+                crate::log_error!("[VK TEAMS] Набор {id}: гость пары {}, узел {} из {}", pair + 1, half + 1, entry.halves.len());
+                return Ok(credentials.clone());
+            }
+        }
+        drop(pairs);
+        let credentials = self.mint().await?;
+        crate::log_error!("[VK TEAMS] Набор {id}: новый гость");
+        Ok(credentials)
+    }
+
+    /// The first guest of a start, made before any group asks (a refusal is known before the tunnel starts): it is
+    /// the first pair's.
+    pub async fn first(&self) -> Result<(), GuestError> {
+        let mut pairs = self.pairs.lock().await;
+        let entry = pairs.entry(0).or_default();
+        if entry.halves.is_empty() {
+            entry.halves = split_by_host(&self.mint().await?);
+        }
+        Ok(())
+    }
+
+    /// One guest's own call, after the gate: its whole login. No answer within 20 s is «no answer».
+    async fn mint(&self) -> Result<TurnCredentials, GuestError> {
+        self.gate.pass().await;
+        let result = match tokio::time::timeout(self.timeout, self.steps()).await {
+            Ok(result) => result,
+            Err(_) => Err(GuestError::NoAnswer(format!("гость не получен за {} с", self.timeout.as_secs()))),
+        };
+        match &result {
+            Ok(_) => self.gate.succeeded(),
+            Err(GuestError::Refused(Refusal::RateLimited(_) | Refusal::Captcha)) => {
+                let pause = self.gate.hold();
+                crate::log_error!("[VK TEAMS] Пауза гостей {} с", pause.as_secs());
+            }
+            Err(_) => {}
+        }
+        result
+    }
+
+    async fn steps(&self) -> Result<TurnCredentials, GuestError> {
+        let hex = |count: usize| Uuid::new_v4().simple().to_string()[..count].to_owned();
+        let device_id = Uuid::new_v4().simple().to_string();
+        let (http, value) = self.send(&vk_teams::guest_post(&Uuid::new_v4().to_string(), &vk_teams::guest_name(&hex(5)), &vk_teams::own_call_scope(&hex(12)))).await?;
+        let guest = vk_teams::guest_of(&value, http, crate::server_logins::now_secs()).map_err(GuestError::Refused)?;
+        let (http, value) = self.send(&vk_teams::session_post(&guest, &device_id)).await?;
+        let aimsid = vk_teams::aimsid_of(&value, http).map_err(GuestError::Refused)?;
+        let (http, value) = self.send(&vk_teams::call_token_post(&Uuid::new_v4().to_string(), &aimsid)).await?;
+        let call_token = vk_teams::call_token_of(&value, http).map_err(GuestError::Refused)?;
+        let (http, value) = self.send(&vk_teams::anonym_login_post(&call_token, &device_id)).await?;
+        let session_key = vk_teams::session_key_of(&value, http).map_err(GuestError::Refused)?;
+        let conversation_id = Uuid::new_v4().to_string();
+        let started = self.send(&vk_teams::start_post(&session_key, &call_token, &conversation_id)).await;
+        // the creator leaves at once, whatever came back: a lost answer leaves the id it sent (anton48's lesson)
+        let leave = match &started {
+            Ok((_, value)) => vk_teams::conversation_of(value, &conversation_id).to_owned(),
+            Err(_) => conversation_id.clone(),
+        };
+        let hung = self.send(&vk_teams::hangup_post(&session_key, &leave)).await;
+        if hung.is_err() {
+            crate::log_error!("[VK TEAMS] Создатель гостевого звонка не вышел: ответа нет");
+        }
+        let (http, value) = started?;
+        vk_teams::started(&value, http).map_err(GuestError::Refused)?;
+        parse_turn_credentials(&value).map_err(|error| GuestError::Refused(Refusal::Closed(format!("{error:#}"))))
+    }
+
+    /// One request, its transport failures tried three times (250, 500 ms apart).
+    async fn send(&self, post: &Post) -> Result<(u16, Value), GuestError> {
+        let mut last = String::new();
+        for attempt in 0..vk_teams::TRANSPORT_TRIES {
+            match self.transport.send(post).await {
+                Ok(answer) => return Ok(answer),
+                Err(error) => last = format!("{error:#}"),
+            }
+            if attempt + 1 < vk_teams::TRANSPORT_TRIES {
+                tokio::time::sleep(Duration::from_millis(250 * (attempt as u64 + 1))).await;
+            }
+        }
+        Err(GuestError::NoAnswer(last))
+    }
+}
+
+/// A login as one set a relay host: each keeps the login's URLs of its host (every transport of it).
+fn split_by_host(credentials: &TurnCredentials) -> Vec<TurnCredentials> {
+    let urls: Vec<&str> = credentials.server_addresses.iter().map(AsRef::as_ref).collect();
+    let hosts = vk_teams::hosts_in_order(urls.iter().copied());
+    if hosts.len() < 2 {
+        return vec![credentials.clone()];
+    }
+    hosts
+        .iter()
+        .map(|host| TurnCredentials {
+            username: credentials.username.clone(),
+            password: credentials.password.clone(),
+            server_addresses: urls
+                .iter()
+                .filter(|url| crate::vk_calls::turn_url_host(url) == Some(*host))
+                .map(|url| Arc::from(*url))
+                .collect::<Vec<Arc<str>>>()
+                .into(),
+        })
+        .collect()
+}
+
+/// The account's own call of a run (made at its start under «Аккаунт VK», at the switch under «Авто»).
+struct AccountCall {
+    active: ActiveCalls,
+    broker: Arc<CredentialBroker>,
+}
+
+/// «Свой звонок» of a run under its «Авторизация».
+pub struct OwnCall {
+    identity: Identity,
+    guests: Option<Guests>,
+    account: Option<Arc<Account>>,
+    multiple_devices: bool,
+    events: Events,
+    on_account: tokio::sync::Mutex<Option<AccountCall>>,
+    switched: AtomicBool,
+    /// what the creator's leave waits for after a switch in the middle of a run (main's wiring at a start)
+    leave: StdMutex<Option<CreatorLeave>>,
+    leave_task: StdMutex<Option<tokio::task::JoinHandle<()>>>,
+    /// the account's call made by a switch, for the run's end (main finishes or leaves it)
+    switched_active: StdMutex<Option<ActiveCalls>>,
+    /// «Без входа»: the guests-closed refusal is said once
+    closed_said: AtomicBool,
+}
+
+struct CreatorLeave {
+    ready: tokio::sync::mpsc::UnboundedReceiver<usize>,
+    required: AtomicUsize,
+    cancel: CancellationToken,
+}
+
+impl OwnCall {
+    /// `account`: the phone's account — its token under «Аккаунт VK», none yet under «Авто» (asked at the switch); none
+    /// under «Без входа».
+    pub fn new(
+        identity: Identity,
+        guests: Option<Guests>,
+        account: Option<Arc<Account>>,
+        multiple_devices: bool,
+        events: Events,
+    ) -> Self {
+        Self {
+            identity,
+            guests,
+            account,
+            multiple_devices,
+            events,
+            on_account: tokio::sync::Mutex::new(None),
+            switched: AtomicBool::new(false),
+            leave: StdMutex::new(None),
+            leave_task: StdMutex::new(None),
+            switched_active: StdMutex::new(None),
+            closed_said: AtomicBool::new(false),
+        }
+    }
+
+    /// The run's start: under «Аккаунт VK» the account's call; else the first guest — and under «Авто», when the guest
+    /// path refuses or does not answer, the account's call now. Returns the run's hash and the account's call when one
+    /// was made (main leaves its creator as it always did). An error ends the run before the tunnel starts.
+    pub async fn start(&self) -> Result<(String, Option<ActiveCalls>)> {
+        if self.identity == Identity::Account {
+            return self.start_account(None).await.map(|(hash, active)| (hash, Some(active)));
+        }
+        let guests = self.guests.as_ref().expect("a guest identity has guests");
+        match guests.first().await {
+            Ok(()) => {
+                self.events.identity("guest", "");
+                crate::log_error!("[VK TEAMS] Вход: гость");
+                Ok((GUEST_HASH.to_owned(), None))
+            }
+            Err(error) if self.identity == Identity::Auto && error.switches() => {
+                crate::log_error!("[VK TEAMS] Гость не получен: {error}. Переход на аккаунт VK");
+                let (hash, active) = self.start_account(Some(&error)).await?;
+                Ok((hash, Some(active)))
+            }
+            Err(error) if error.switches() => {
+                let (code, text) = error.event();
+                self.events.error(code, text, true);
+                bail!("{error}")
+            }
+            // a limit or a captcha: the gate waits it out, the groups ask again
+            Err(error) => {
+                crate::log_error!("[VK TEAMS] Первый гость: {error}");
+                self.events.identity("guest", "");
+                Ok((GUEST_HASH.to_owned(), None))
+            }
+        }
+    }
+
+    /// The account's own call, made now: under «Авто» its first token asked from the app (`VK_TOKEN_NEEDED`). None
+    /// given ends the run with the guest path's reason; a refused account with the account's.
+    async fn start_account(&self, because: Option<&GuestError>) -> Result<(String, ActiveCalls)> {
+        let Some(account) = self.account.clone() else {
+            bail!("аккаунт VK не передан");
+        };
+        let mut held = self.on_account.lock().await;
+        if let Some(call) = held.as_ref() {
+            return Ok((String::new(), call.active.clone()));
+        }
+        match crate::vk_js_calls::start(account, self.multiple_devices).await {
+            Ok(started) => {
+                self.switched.store(true, Ordering::Release);
+                let reason = because.map_or("", GuestError::reason);
+                self.events.identity("account", reason);
+                crate::log_error!("[VK] Вход: аккаунт VK");
+                let hash = started.hashes.join(",");
+                *held = Some(AccountCall { active: started.active.clone(), broker: started.credential_broker });
+                Ok((hash, started.active))
+            }
+            Err(error) => {
+                if let Some(guest) = because
+                    && error.downcast_ref::<crate::vk_account::NoAccountGiven>().is_some()
+                {
+                    // «Авто» with no account on the phone: the run ends with what the guest path said
+                    let (code, text) = guest.event();
+                    self.events.error(code, text, true);
+                } else if let Some(unusable) = crate::vk_account::unusable_of(&error) {
+                    self.events.error(&unusable.event_code(), &unusable.user_message(), true);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// What the creator of a call a switch makes in the middle of the run waits for before it leaves: the same rule
+    /// main keeps for a call made at the start.
+    pub fn arm_creator_leave(&self, ready: tokio::sync::mpsc::UnboundedReceiver<usize>, required: usize, cancel: CancellationToken) {
+        *self.leave.lock().unwrap_or_else(|error| error.into_inner()) =
+            Some(CreatorLeave { ready, required: AtomicUsize::new(required), cancel });
+    }
+
+    /// The call a switch made, for the run's end (finished or left as main does), and its creator's leave.
+    pub fn take_switched(&self) -> (Option<ActiveCalls>, Option<tokio::task::JoinHandle<()>>) {
+        (
+            self.switched_active.lock().unwrap_or_else(|error| error.into_inner()).take(),
+            self.leave_task.lock().unwrap_or_else(|error| error.into_inner()).take(),
+        )
+    }
+
+    /// The credentials of credential set `credential_id`.
+    pub async fn credentials(&self, credential_id: usize) -> Result<TurnCredentials> {
+        if self.identity == Identity::Account || self.switched.load(Ordering::Acquire) {
+            return self.account_credentials(credential_id).await;
+        }
+        let guests = self.guests.as_ref().expect("a guest identity has guests");
+        match guests.credentials(credential_id).await {
+            Ok(credentials) => Ok(credentials),
+            Err(error) if self.identity == Identity::Auto && error.switches() => {
+                crate::log_error!("[VK TEAMS] Набор {credential_id}: {error}. Переход на аккаунт VK до конца запуска");
+                self.switch(&error).await?;
+                self.account_credentials(credential_id).await
+            }
+            Err(GuestError::Refused(Refusal::Closed(detail))) => {
+                // «Без входа»: nothing new can come in — the run ends, said once
+                if !self.closed_said.swap(true, Ordering::AcqRel) {
+                    self.events.error(EVENT_GUEST_CLOSED, GUEST_CLOSED_TEXT, true);
+                }
+                bail!("{GUEST_CLOSED_TEXT} ({detail})")
+            }
+            Err(GuestError::Refused(refusal @ (Refusal::RateLimited(_) | Refusal::Captcha))) => {
+                let captcha = refusal == Refusal::Captcha;
+                Err(VkRateLimitError {
+                    limit_type: if captcha { VkRateLimitType::CaptchaLimit } else { VkRateLimitType::RateLimit },
+                    code: if captcha { 14 } else { 0 },
+                    message: GuestError::Refused(refusal).to_string(),
+                    cooldown: Duration::from_secs(30),
+                }
+                .into())
+            }
+            // «Без входа» in the middle of a run: the streams up stay up, this set is asked again later
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    async fn switch(&self, because: &GuestError) -> Result<()> {
+        if self.switched.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let (_, active) = self.start_account(Some(because)).await?;
+        *self.switched_active.lock().unwrap_or_else(|error| error.into_inner()) = Some(active.clone());
+        if let Some(mut leave) = self.leave.lock().unwrap_or_else(|error| error.into_inner()).take() {
+            // what the guests readied before the switch is not the account's call
+            while leave.ready.try_recv().is_ok() {}
+            let required = leave.required.load(Ordering::Acquire);
+            let task = tokio::spawn(crate::leave_js_creator_after_ready_workers(active, leave.ready, required, leave.cancel));
+            *self.leave_task.lock().unwrap_or_else(|error| error.into_inner()) = Some(task);
+        }
+        Ok(())
+    }
+
+    async fn account_credentials(&self, credential_id: usize) -> Result<TurnCredentials> {
+        let broker = self.on_account.lock().await.as_ref().map(|call| call.broker.clone());
+        match broker {
+            Some(broker) => broker.get_credentials(credential_id).await,
+            None => bail!("свой звонок аккаунта не создан"),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::vk_account::tests::{Script, call_token_ok, failed, login_ok};
+    use serde_json::json;
+    use std::collections::VecDeque;
+
+    /// The Teams API and OK's calls backend as a local fake: each POST is answered by the step it is (its URL, else its
+    /// `method`), from a queue a test fills; every POST is recorded, its headers with it.
+    #[derive(Default)]
+    pub(crate) struct Teams {
+        answers: StdMutex<VecDeque<(String, Result<(u16, Value), String>)>>,
+        pub(crate) sent: StdMutex<Vec<(String, Post)>>,
+        /// every step answers as a healthy Teams does, unless a queued answer says otherwise
+        pub(crate) healthy: AtomicBool,
+        pub(crate) hosts: StdMutex<Vec<&'static str>>,
+        pub(crate) delay: StdMutex<Option<Duration>>,
+        minted: AtomicUsize,
+    }
+
+    pub(crate) fn step_of(post: &Post) -> String {
+        if let Some(path) = post.url.strip_prefix(vk_teams::API) {
+            return path.to_owned();
+        }
+        post.body
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("method="))
+            .unwrap_or("?")
+            .to_owned()
+    }
+
+    impl Teams {
+        pub(crate) fn healthy() -> Arc<Self> {
+            let teams = Arc::new(Self::default());
+            teams.healthy.store(true, Ordering::SeqCst);
+            *teams.hosts.lock().unwrap() = vec!["198.51.100.1", "198.51.100.2"];
+            teams
+        }
+
+        pub(crate) fn answer(&self, step: &str, http: u16, value: Value) {
+            self.answers.lock().unwrap().push_back((step.to_owned(), Ok((http, value))));
+        }
+
+        pub(crate) fn fail(&self, step: &str) {
+            self.answers.lock().unwrap().push_back((step.to_owned(), Err("connection refused".to_owned())));
+        }
+
+        pub(crate) fn steps(&self) -> Vec<String> {
+            self.sent.lock().unwrap().iter().map(|(step, _)| step.clone()).collect()
+        }
+
+        pub(crate) fn field(&self, index: usize, key: &str) -> Option<String> {
+            let sent = self.sent.lock().unwrap();
+            let body = &sent[index].1.body;
+            body.split('&').find_map(|pair| pair.strip_prefix(&format!("{key}="))).map(str::to_owned)
+        }
+
+        fn healthy_answer(&self, step: &str) -> (u16, Value) {
+            match step {
+                "rapi/auth/guest" => (200, json!({"status": {"code": 20000}, "results": {"token": "gt", "sn": "g1", "ts": 1765000000}})),
+                "wim/aim/startSession" => (200, json!({"response": {"statusCode": 200, "data": {"aimsid": "aim"}}})),
+                "rapi/okcalls/getAuthToken" => (200, json!({"status": {"code": 20000}, "results": {"token": "ct", "apiServer": "https://calls.okcdn.ru"}})),
+                "auth.anonymLogin" => (200, json!({"session_key": "sk"})),
+                "vchat.startConversation" => {
+                    let n = self.minted.fetch_add(1, Ordering::SeqCst);
+                    let urls: Vec<String> = self.hosts.lock().unwrap().iter().map(|host| format!("turn:{host}:19302")).collect();
+                    (200, json!({"id": "answered", "turn_server": {"username": format!("1765028800:guest{n}"), "credential": "c", "urls": urls}}))
+                }
+                _ => (200, json!({})),
+            }
+        }
+    }
+
+    pub(crate) struct Fake(pub(crate) Arc<Teams>);
+
+    impl GuestTransport for Fake {
+        fn send<'a>(&'a self, post: &'a Post) -> BoxFuture<'a, Result<(u16, Value)>> {
+            Box::pin(async move {
+                let step = step_of(post);
+                self.0.sent.lock().unwrap().push((step.clone(), post.clone()));
+                let delay = *self.0.delay.lock().unwrap();
+                if let Some(delay) = delay {
+                    tokio::time::sleep(delay).await;
+                }
+                let queued = {
+                    let mut answers = self.0.answers.lock().unwrap();
+                    answers.iter().position(|(expected, _)| *expected == step).map(|at| answers.remove(at).unwrap().1)
+                };
+                match queued {
+                    Some(Ok(answer)) => Ok(answer),
+                    Some(Err(error)) => Err(anyhow::anyhow!(error)),
+                    None if self.0.healthy.load(Ordering::SeqCst) => Ok(self.0.healthy_answer(&step)),
+                    None => panic!("no answer for {step}"),
+                }
+            })
+        }
+    }
+
+    /// The error of a guest's result (its value carries a login: no Debug).
+    fn refused<T>(result: Result<T, GuestError>) -> GuestError {
+        match result {
+            Ok(_) => panic!("expected a refusal"),
+            Err(error) => error,
+        }
+    }
+
+    fn guests(teams: &Arc<Teams>) -> Guests {
+        Guests::new(Box::new(Fake(teams.clone())))
+    }
+
+    const MINT: [&str; 6] = [
+        "rapi/auth/guest",
+        "wim/aim/startSession",
+        "rapi/okcalls/getAuthToken",
+        "auth.anonymLogin",
+        "vchat.startConversation",
+        "vchat.hangupConversation",
+    ];
+
+    fn hosts_of(credentials: &TurnCredentials) -> Vec<String> {
+        credentials.server_addresses.iter().map(|url| url.to_string()).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_guest_is_minted_in_the_measured_order_and_its_creator_hangs_up_the_answered_call() {
+        let teams = Teams::healthy();
+        let guests = guests(&teams);
+        let credentials = guests.credentials(1).await.unwrap();
+        assert_eq!(teams.steps(), MINT);
+        assert_eq!(hosts_of(&credentials), vec!["turn:198.51.100.1:19302"]);
+        // the hang-up names the call the answer named
+        assert_eq!(teams.field(5, "conversationId").as_deref(), Some("answered"));
+        // the session's device id is the anonymLogin's, and each guest gets its own
+        let device = teams.field(1, "deviceId").unwrap();
+        assert_eq!(device.len(), 32);
+        guests.credentials(3).await.unwrap();
+        assert_ne!(teams.field(7, "deviceId").unwrap(), device);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_sets_share_a_guest_one_host_each_and_a_later_fetch_takes_a_new_guest() {
+        let teams = Teams::healthy();
+        let guests = guests(&teams);
+        let first = guests.credentials(1).await.unwrap();
+        let second = guests.credentials(2).await.unwrap();
+        assert_eq!(teams.steps().len(), MINT.len(), "one guest for sets 1 and 2");
+        assert_eq!(first.username, second.username);
+        assert_eq!((hosts_of(&first), hosts_of(&second)), (vec!["turn:198.51.100.1:19302".to_owned()], vec!["turn:198.51.100.2:19302".to_owned()]));
+        // 70 streams = 7 sets = 4 guests
+        for id in 3..=7 {
+            guests.credentials(id).await.unwrap();
+        }
+        assert_eq!(teams.steps().iter().filter(|step| *step == "rapi/auth/guest").count(), 4);
+        // a reconnect's new fetch of set 1 (its host answered 486): a NEW guest, its whole login
+        let again = guests.credentials(1).await.unwrap();
+        assert_eq!(teams.steps().iter().filter(|step| *step == "rapi/auth/guest").count(), 5);
+        assert_ne!(again.username, first.username);
+        assert_eq!(again.server_addresses.len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_login_on_one_host_serves_its_first_set_and_the_second_takes_its_own_guest() {
+        let teams = Teams::healthy();
+        *teams.hosts.lock().unwrap() = vec!["198.51.100.1"];
+        let guests = guests(&teams);
+        guests.credentials(1).await.unwrap();
+        guests.credentials(2).await.unwrap();
+        assert_eq!(teams.steps().iter().filter(|step| *step == "rapi/auth/guest").count(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_creation_answer_hangs_up_the_sent_id() {
+        let teams = Teams::healthy();
+        for _ in 0..3 {
+            teams.fail("vchat.startConversation");
+        }
+        let guests = guests(&teams);
+        let error = refused(guests.credentials(1).await);
+        assert!(matches!(error, GuestError::NoAnswer(_)));
+        let sent = teams.field(4, "conversationId").unwrap();
+        let hung = teams.steps().iter().position(|step| step == "vchat.hangupConversation").unwrap();
+        assert_eq!(teams.field(hung, "conversationId").unwrap(), sent);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_api_server_that_is_not_oks_is_refused_before_anything_is_sent_to_it() {
+        let teams = Teams::healthy();
+        teams.answer("rapi/okcalls/getAuthToken", 200, json!({"status": {"code": 20000}, "results": {"token": "ct", "apiServer": "https://evil.example"}}));
+        let error = refused(guests(&teams).credentials(1).await);
+        assert!(matches!(error, GuestError::Refused(Refusal::Closed(_))), "{error}");
+        assert_eq!(teams.steps(), MINT[..3]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_gate_spaces_guests_by_400_ms_and_a_limit_pauses_them_doubling() {
+        let teams = Teams::healthy();
+        let guests = guests(&teams);
+        let started = tokio::time::Instant::now();
+        guests.credentials(1).await.unwrap();
+        guests.credentials(3).await.unwrap();
+        assert!(started.elapsed() >= crate::vk_calls::FETCH_SPACING);
+        teams.answer("rapi/auth/guest", 200, json!({"status": {"code": 42900, "reason": "Too many requests"}}));
+        let limited = refused(guests.credentials(5).await);
+        assert!(matches!(limited, GuestError::Refused(Refusal::RateLimited(_))));
+        let before = tokio::time::Instant::now();
+        guests.credentials(5).await.unwrap();
+        assert!(before.elapsed() >= crate::vk_calls::LIMIT_PAUSE_FIRST, "the next guest waits out the pause");
+        // a success brings the pause back to its first 30 s; two limits in a row double it
+        teams.answer("rapi/auth/guest", 429, Value::Null);
+        assert!(guests.credentials(7).await.is_err());
+        teams.answer("rapi/auth/guest", 429, Value::Null);
+        assert!(guests.credentials(7).await.is_err());
+        let before = tokio::time::Instant::now();
+        guests.credentials(7).await.unwrap();
+        assert!(before.elapsed() >= crate::vk_calls::LIMIT_PAUSE_FIRST * 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn three_transport_failures_or_20_s_are_no_answer() {
+        let teams = Teams::healthy();
+        for _ in 0..3 {
+            teams.fail("rapi/auth/guest");
+        }
+        assert!(matches!(guests(&teams).credentials(1).await, Err(GuestError::NoAnswer(_))));
+        let slow = Teams::healthy();
+        *slow.delay.lock().unwrap() = Some(Duration::from_secs(5));
+        assert!(matches!(guests(&slow).credentials(1).await, Err(GuestError::NoAnswer(_))), "six steps of 5 s pass 20 s");
+        // two failures and an answer: the request went through
+        let flaky = Teams::healthy();
+        flaky.fail("rapi/auth/guest");
+        flaky.fail("rapi/auth/guest");
+        assert!(guests(&flaky).credentials(1).await.is_ok());
+    }
+
+    // ------------------------------------------------------------ the identity
+
+    fn account_script() -> Arc<Script> {
+        let script = Arc::new(Script::default());
+        script.answer("messages.getCallToken", call_token_ok());
+        script.answer("auth.anonymLogin", login_ok("creator"));
+        script.answer("system.getInfo", json!({"serverTime": 1}));
+        script.answer("vchat.startConversation", json!({"join_link": "https://vk.com/call/join/ownhash"}));
+        script
+    }
+
+    fn own_call(identity: Identity, teams: &Arc<Teams>, account: Option<Arc<Account>>, events: &Events) -> OwnCall {
+        let guests = (identity != Identity::Account).then(|| guests(teams));
+        OwnCall::new(identity, guests, account, true, events.clone())
+    }
+
+    /// The app's answer to `VK_TOKEN_NEEDED`, given once the core has asked (an earlier one is dropped at the ask).
+    fn answer_when_asked(account: &Arc<Account>, asked: &Arc<AtomicUsize>, token: &'static str) -> tokio::task::JoinHandle<()> {
+        let (account, asked) = (account.clone(), asked.clone());
+        tokio::spawn(async move {
+            while asked.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            account.submit_answer(&crate::vk_account::tests::answer_line(token));
+        })
+    }
+
+    fn identities(events: &Events) -> Vec<String> {
+        events.captured().into_iter().filter(|(kind, _)| kind == "VK_IDENTITY").map(|(_, json)| json).collect()
+    }
+
+    fn errors(events: &Events) -> Vec<String> {
+        events.captured().into_iter().filter(|(kind, _)| kind == "ERROR").map(|(_, json)| json).collect()
+    }
+
+    #[test]
+    fn an_unknown_identity_refuses_to_start() {
+        assert_eq!(Identity::parse("auto").unwrap(), Identity::Auto);
+        assert_eq!(Identity::parse(" Guest ").unwrap(), Identity::Guest);
+        assert_eq!(Identity::parse("account").unwrap(), Identity::Account);
+        for bad in ["", "vkcalls", "anon", "accounts"] {
+            assert!(Identity::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn auto_starts_as_a_guest_and_says_so() {
+        let teams = Teams::healthy();
+        let events = Events::new(true);
+        let call = own_call(Identity::Auto, &teams, None, &events);
+        let (hash, active) = call.start().await.unwrap();
+        assert_eq!(hash, GUEST_HASH);
+        assert!(active.is_none());
+        assert_eq!(identities(&events), vec![r#"{"identity":"guest","reason":""}"#]);
+        // the first set takes the start's guest: no second mint
+        call.credentials(1).await.unwrap();
+        assert_eq!(teams.steps().iter().filter(|step| *step == "rapi/auth/guest").count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn auto_meets_a_refusal_at_the_start_asks_the_first_token_and_runs_on_the_account() {
+        let teams = Teams::healthy();
+        teams.answer("rapi/auth/guest", 200, json!({"status": {"code": 40300, "reason": "guests are disabled"}}));
+        let script = account_script();
+        let (account, asked) = crate::vk_account::tests::deferred_account_with(&script);
+        let events = Events::new(true);
+        let call = own_call(Identity::Auto, &teams, Some(account.clone()), &events);
+        let answer = answer_when_asked(&account, &asked, "fresh");
+        let (hash, active) = call.start().await.unwrap();
+        answer.await.unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "VK_TOKEN_NEEDED once, for the first token");
+        assert_eq!(hash, "ownhash");
+        assert!(active.is_some());
+        assert_eq!(script.field(0, "access_token").as_deref(), Some("fresh"));
+        assert_eq!(identities(&events), vec![r#"{"identity":"account","reason":"closed"}"#]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn auto_with_no_account_given_ends_with_the_guest_paths_reason() {
+        for (no_answer, code) in [(false, EVENT_GUEST_CLOSED), (true, EVENT_GUEST_UNREACHABLE)] {
+            let teams = Teams::healthy();
+            if no_answer {
+                for _ in 0..3 {
+                    teams.fail("rapi/auth/guest");
+                }
+            } else {
+                teams.answer("rapi/auth/guest", 200, json!({"status": {"code": 40300}}));
+            }
+            let script = Arc::new(Script::default());
+            let (account, asked) = crate::vk_account::tests::deferred_account_with(&script);
+            let events = Events::new(true);
+            let call = own_call(Identity::Auto, &teams, Some(account.clone()), &events);
+            let answer = answer_when_asked(&account, &asked, "");
+            assert!(call.start().await.is_err());
+            answer.await.unwrap();
+            let said = errors(&events);
+            assert_eq!(said.len(), 1, "{said:?}");
+            assert!(said[0].contains(code) && said[0].contains(r#""fatal":true"#), "{said:?}");
+            assert!(script.methods().is_empty(), "no VK request without a token");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_entry_a_refusal_stops_and_no_answer_at_the_start_too() {
+        let teams = Teams::healthy();
+        teams.answer("rapi/auth/guest", 200, json!({"status": {"code": 40300}}));
+        let events = Events::new(true);
+        let call = own_call(Identity::Guest, &teams, None, &events);
+        assert!(call.start().await.is_err());
+        assert!(errors(&events)[0].contains(EVENT_GUEST_CLOSED));
+        // in the middle of a run: a refusal ends it (said once), no answer is asked again later
+        let teams = Teams::healthy();
+        let events = Events::new(true);
+        let call = own_call(Identity::Guest, &teams, None, &events);
+        call.start().await.unwrap();
+        call.credentials(1).await.unwrap();
+        for _ in 0..3 {
+            teams.fail("rapi/auth/guest");
+        }
+        assert!(call.credentials(2).await.is_ok(), "set 2 is the first pair's: no mint");
+        assert!(call.credentials(3).await.is_err());
+        assert!(errors(&events).is_empty(), "no answer in the middle of a run is not a stop");
+        teams.answer("rapi/auth/guest", 200, json!({"status": {"code": 40300}}));
+        assert!(call.credentials(3).await.is_err());
+        teams.answer("rapi/auth/guest", 200, json!({"status": {"code": 40300}}));
+        assert!(call.credentials(5).await.is_err());
+        let said = errors(&events);
+        assert_eq!(said.len(), 1);
+        assert!(said[0].contains(EVENT_GUEST_CLOSED));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn auto_switches_in_the_middle_of_a_run_on_no_answer_and_stays_on_the_account() {
+        let teams = Teams::healthy();
+        let script = account_script();
+        script.answer("messages.getCallToken", call_token_ok());
+        script.answer("auth.anonymLogin", login_ok("set3"));
+        script.answer("vchat.getConversationParams", crate::vk_account::tests::turn_ok("acc3"));
+        script.answer("messages.getCallToken", call_token_ok());
+        script.answer("auth.anonymLogin", login_ok("set5"));
+        script.answer("vchat.getConversationParams", crate::vk_account::tests::turn_ok("acc5"));
+        let (account, asked) = crate::vk_account::tests::deferred_account_with(&script);
+        let events = Events::new(true);
+        let call = own_call(Identity::Auto, &teams, Some(account.clone()), &events);
+        call.start().await.unwrap();
+        for _ in 0..3 {
+            teams.fail("rapi/auth/guest");
+        }
+        let answer = answer_when_asked(&account, &asked, "fresh");
+        let switched = call.credentials(3).await.unwrap();
+        answer.await.unwrap();
+        assert_eq!(&*switched.username, "acc3");
+        assert_eq!(identities(&events).last().unwrap(), r#"{"identity":"account","reason":"no_answer"}"#);
+        let guests_before = teams.steps().len();
+        assert_eq!(&*call.credentials(5).await.unwrap().username, "acc5");
+        assert_eq!(teams.steps().len(), guests_before, "no flapping: the guest is not asked again this run");
+        assert!(call.take_switched().0.is_some(), "the run's end finishes the call the switch made");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_limit_or_a_captcha_never_switches() {
+        for captcha in [false, true] {
+            let teams = Teams::healthy();
+            let script = Arc::new(Script::default());
+            let (account, asked) = crate::vk_account::tests::deferred_account_with(&script);
+            let events = Events::new(true);
+            let call = own_call(Identity::Auto, &teams, Some(account), &events);
+            call.start().await.unwrap();
+            if captcha {
+                teams.answer("auth.anonymLogin", 200, json!({"error_code": 14, "error_msg": "captcha needed"}));
+            } else {
+                teams.answer("rapi/auth/guest", 200, json!({"status": {"code": 42900, "reason": "rate limit"}}));
+            }
+            let error = failed(call.credentials(3).await);
+            let limit = error.downcast_ref::<VkRateLimitError>().unwrap_or_else(|| panic!("{error:#}"));
+            assert_eq!(limit.code, if captcha { 14 } else { 0 });
+            assert_eq!(asked.load(Ordering::SeqCst), 0, "no token asked: no switch");
+            assert_eq!(identities(&events).len(), 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_account_identity_never_tries_a_guest() {
+        let teams = Teams::healthy();
+        let script = account_script();
+        let (account, _) = crate::vk_account::tests::account_with(&script, "install-id", None);
+        let events = Events::new(true);
+        let call = own_call(Identity::Account, &teams, Some(account), &events);
+        let (hash, active) = call.start().await.unwrap();
+        assert_eq!(hash, "ownhash");
+        assert!(active.is_some());
+        assert!(teams.steps().is_empty());
+        assert_eq!(identities(&events), vec![r#"{"identity":"account","reason":""}"#]);
+    }
+}

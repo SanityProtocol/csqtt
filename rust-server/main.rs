@@ -41,6 +41,8 @@ mod turn_logins;
 mod vk_calls;
 mod vk_http;
 mod vk_server;
+#[path = "../shared/vk_teams.rs"]
+mod vk_teams;
 mod watchdog;
 mod web_panel;
 #[path = "../shared/wire_protocol.rs"]
