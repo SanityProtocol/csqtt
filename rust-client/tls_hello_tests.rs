@@ -473,3 +473,33 @@ async fn a_retried_chrome_hello_keeps_the_first_ones_order() {
     }
     assert_eq!(orders.len(), 5);
 }
+
+/// A server that negotiates ALPS for h2, as Google's BoringSSL servers do, gets Chrome's answer — a client
+/// EncryptedExtensions with Chrome's empty h2 settings — and the request goes through (the server names what it
+/// negotiated in its answer). Ignored: no Rust TLS server negotiates ALPS; run it against one that does and answers so
+/// (card p3-https-alps-grease-like-chrome ran BoringSSL's own Go TLS test peer) with
+/// `CSQTT_ALPS_PEER=127.0.0.1:<port> CSQTT_ALPS_PEER_CERT=<its certificate, PEM> cargo test -- --ignored alps_server`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn an_alps_server_gets_chromes_answer() {
+    let address: SocketAddr = std::env::var("CSQTT_ALPS_PEER").expect("CSQTT_ALPS_PEER").parse().unwrap();
+    let pem = std::fs::read(std::env::var("CSQTT_ALPS_PEER_CERT").expect("CSQTT_ALPS_PEER_CERT")).unwrap();
+    for impersonate in [Impersonate::ChromeV146, Impersonate::EdgeV146, Impersonate::OperaV130] {
+        let client = primp::Client::builder()
+            .impersonate(impersonate)
+            .impersonate_os(ImpersonateOS::Android)
+            .resolve("alps.test", address)
+            .no_proxy()
+            .add_root_certificate(primp::Certificate::from_pem(&pem).unwrap())
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let response = client
+            .get(format!("https://alps.test:{}/", address.port()))
+            .send()
+            .await
+            .unwrap_or_else(|error| panic!("{impersonate:?}: no answer from the ALPS server: {error:#}"));
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(response.text().await.unwrap(), r#"alps-peer ok: alpn h2, alps true, client settings """#, "{impersonate:?}");
+    }
+}

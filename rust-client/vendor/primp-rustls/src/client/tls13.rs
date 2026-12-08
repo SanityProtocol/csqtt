@@ -540,6 +540,11 @@ impl State<ClientConnectionData> for ExpectEncryptedExtensions {
         self.transcript.add_message(&m);
 
         validate_encrypted_extensions(cx.common, &self.hello, exts)?;
+        // csqtt: a server that negotiates ALPS (0x44cd, offered by the Chromium hello: an echo is not unsolicited) waits
+        // for the client's own EncryptedExtensions, unless it took early data — as BoringSSL's client does it
+        // (do_send_client_encrypted_extensions; card p3-https-alps-grease-like-chrome)
+        cx.data.alps_negotiated =
+            exts.unknown_extensions.contains(&0x44cd) && exts.early_data_ack.is_none();
         hs::process_alpn_protocol(
             cx.common,
             &self.hello.alpn_protocols,
@@ -1370,6 +1375,16 @@ impl State<ClientConnectionData> for ExpectFinished {
         }
 
         let mut flight = HandshakeFlightTls13::new(&mut st.transcript);
+
+        /* csqtt: the client's EncryptedExtensions, first in the flight, when the server negotiated ALPS: one ALPS
+         * extension carrying Chrome's settings for h2, which are empty — 08 00 00 06 00 04 44 cd 00 00, as real
+         * Chrome 155 sent it to a server that negotiates ALPS */
+        if cx.data.alps_negotiated {
+            flight.add(HandshakeMessagePayload(HandshakePayload::Unknown((
+                HandshakeType::EncryptedExtensions,
+                Payload::new(vec![0x00, 0x04, 0x44, 0xcd, 0x00, 0x00]),
+            ))));
+        }
 
         /* Send our authentication/finished messages.  These are still encrypted
          * with our handshake keys. */
