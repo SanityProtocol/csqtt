@@ -1420,8 +1420,6 @@ dependencies = [
 [[package]]
 name = "primp-rustls"
 version = "0.23.40"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "21e2c7ed3bcc5b76775ef13580acf5449a3e4798cd1681d5bf054b8c062afef0"
 dependencies = [
  "aws-lc-rs",
  "brotli",
