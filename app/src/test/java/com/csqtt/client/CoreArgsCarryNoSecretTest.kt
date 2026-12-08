@@ -61,6 +61,13 @@ class CoreArgsCarryNoSecretTest {
     }
 
     @Test
+    fun thePhonesLanguagesTravelInTheEnvironment() {
+        // card p3-request-shape-like-web: the core's Accept-Language to VK is built from them
+        assertEquals(mapOf("CSQTT_LOCALES" to "ru-RU,en-US"), coreLocaleEnv("ru-RU,en-US"))
+        assertEquals(emptyMap<String, String>(), coreLocaleEnv(""))
+    }
+
+    @Test
     fun hashValidatorCommandCarriesNoHash() {
         assertNoSecret(VkHashValidator.buildCommand("/native/libclient.so", "firefox", "8202606,6287487"))
     }

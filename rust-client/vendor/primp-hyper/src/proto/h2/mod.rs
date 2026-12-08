@@ -41,9 +41,11 @@ static CONNECTION_HEADERS: [HeaderName; 4] = [
 ];
 
 fn strip_connection_headers(headers: &mut HeaderMap, is_request: bool) {
+    let mut strip: Vec<HeaderName> = Vec::new();
     for header in &CONNECTION_HEADERS {
-        if headers.remove(header).is_some() {
+        if headers.contains_key(header) {
             warn!("Connection header illegal in HTTP/2: {}", header.as_str());
+            strip.push(header.clone());
         }
     }
 
@@ -53,13 +55,14 @@ fn strip_connection_headers(headers: &mut HeaderMap, is_request: bool) {
             .is_some_and(|te_header| te_header != "trailers")
         {
             warn!("TE headers not set to \"trailers\" are illegal in HTTP/2 requests");
-            headers.remove(TE);
+            strip.push(TE);
         }
-    } else if headers.remove(TE).is_some() {
+    } else if headers.contains_key(TE) {
         warn!("TE headers illegal in HTTP/2 responses");
+        strip.push(TE);
     }
 
-    if let Some(header) = headers.remove(CONNECTION) {
+    if let Some(header) = headers.get(CONNECTION) {
         warn!(
             "Connection header illegal in HTTP/2: {}",
             CONNECTION.as_str()
@@ -72,9 +75,27 @@ fn strip_connection_headers(headers: &mut HeaderMap, is_request: bool) {
         // protocol.
         if let Ok(header_contents) = header.to_str() {
             for name in header_contents.split(',') {
-                let name = name.trim();
-                headers.remove(name);
+                if let Ok(name) = HeaderName::from_bytes(name.trim().as_bytes()) {
+                    strip.push(name);
+                }
             }
+        }
+        strip.push(CONNECTION);
+    }
+
+    // csqtt (card p3-request-shape-like-web): the headers are taken out by rebuilding the map in its own order, where
+    // `HeaderMap::remove` moves the map's last header into the removed one's place, so a request whose `Connection`
+    // is for HTTP/1.1 keeps a browser's order over HTTP/2
+    if strip.is_empty() {
+        return;
+    }
+    let mut name = None;
+    for (next, value) in std::mem::take(headers) {
+        if next.is_some() {
+            name = next;
+        }
+        if let Some(name) = name.as_ref().filter(|name| !strip.contains(name)) {
+            headers.append(name.clone(), value);
         }
     }
 }

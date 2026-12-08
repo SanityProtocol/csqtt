@@ -12832,7 +12832,7 @@ mod tests {
             auto_restart_interval_tx,
             restart_pending: AtomicBool::new(false),
             dataplane: std::sync::OnceLock::new(),
-            vk: crate::vk_server::VkServer::new(dir, Box::new(crate::vk_http::Https)),
+            vk: crate::vk_server::VkServer::new(dir.clone(), Box::new(crate::vk_http::Https::new(&dir))),
         })
     }
 

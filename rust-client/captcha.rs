@@ -1,7 +1,8 @@
-use crate::profiles::{Profile, SavedProfile};
+use crate::profiles::SavedProfile;
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use primp::{Client, Method, header};
+use crate::vk_web::{Body, Kind, Request, VK, VK_ID, Web};
+use primp::Method;
 use rand::RngExt;
 use regex::Regex;
 use serde::Deserialize;
@@ -182,8 +183,7 @@ impl CaptchaSolver {
 
     pub async fn solve(
         &self,
-        client: &Client,
-        profile: &Profile,
+        client: &Web,
         saved_profile: Option<&SavedProfile>,
         stream_id: usize,
         captcha: &VkCaptchaError,
@@ -197,7 +197,7 @@ impl CaptchaSolver {
             "rjs" => {
                 crate::log_info!("[STREAM {stream_id}] [КАПЧА] RJS: Rust v2 выбран в настройках");
                 match self
-                    .solve_attempts(client, profile, saved_profile, captcha, 2)
+                    .solve_attempts(client, saved_profile, captcha, 2)
                     .await
                 {
                     Ok(token) => Ok(token),
@@ -211,7 +211,7 @@ impl CaptchaSolver {
                 }
             }
             _ => {
-                self.solve_auto(client, profile, saved_profile, stream_id, captcha)
+                self.solve_auto(client, saved_profile, stream_id, captcha)
                     .await
             }
         }
@@ -219,15 +219,14 @@ impl CaptchaSolver {
 
     async fn solve_auto(
         &self,
-        client: &Client,
-        profile: &Profile,
+        client: &Web,
         saved_profile: Option<&SavedProfile>,
         stream_id: usize,
         captcha: &VkCaptchaError,
     ) -> Result<String> {
         crate::log_info!("[STREAM {stream_id}] [КАПЧА] AUTO: старт цепочки");
         match self
-            .solve_attempts(client, profile, saved_profile, captcha, 2)
+            .solve_attempts(client, saved_profile, captcha, 2)
             .await
         {
             Ok(token) => {
@@ -267,7 +266,7 @@ impl CaptchaSolver {
         }
         crate::log_info!("[STREAM {stream_id}] [КАПЧА] AUTO: финальная Rust v2 попытка после WBV");
         let last_error = match self
-            .solve_attempts(client, profile, saved_profile, captcha, 1)
+            .solve_attempts(client, saved_profile, captcha, 1)
             .await
         {
             Ok(token) => {
@@ -338,8 +337,7 @@ impl CaptchaSolver {
 
     async fn solve_attempts(
         &self,
-        client: &Client,
-        profile: &Profile,
+        client: &Web,
         saved_profile: Option<&SavedProfile>,
         captcha: &VkCaptchaError,
         attempts: usize,
@@ -352,7 +350,6 @@ impl CaptchaSolver {
         );
         let session = CaptchaSession {
             client,
-            profile,
             saved_profile,
             cancel: self.cancel.clone(),
         };
@@ -383,8 +380,7 @@ impl CaptchaSolver {
 }
 
 pub(crate) struct CaptchaSession<'a> {
-    client: &'a Client,
-    profile: &'a Profile,
+    client: &'a Web,
     saved_profile: Option<&'a SavedProfile>,
     cancel: CancellationToken,
 }
@@ -571,105 +567,27 @@ impl CaptchaSession<'_> {
         }
     }
 
+    /// The captcha's page, as a navigation from VK's site (card p3-request-shape-like-web).
     async fn fetch_html(&self, endpoint: &str) -> Result<String> {
-        let body = self
-            .raw(
-                Method::GET,
-                endpoint,
-                None,
-                &[
-                    (
-                        "accept",
-                        "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                    ),
-                    ("sec-fetch-dest", "document"),
-                    ("sec-fetch-mode", "navigate"),
-                    ("sec-fetch-site", "cross-site"),
-                ],
-            )
-            .await?;
+        let page = Request {
+            method: Method::GET,
+            url: endpoint.to_owned(),
+            page: VK,
+            kind: Kind::Document,
+            body: Body::None,
+            headers: Vec::new(),
+            cookie: None,
+        };
+        let body = self.client.send(&page).await?.body;
         String::from_utf8(body.to_vec()).context("captcha HTML is not UTF-8")
     }
 
+    /// One of the captcha page's API calls, a form POST from VK ID's page (card p3-request-shape-like-web).
     async fn request(&self, method: &str, values: &[(&str, &str)]) -> Result<Value> {
         let endpoint = format!("https://api.vk.ru/method/{method}?v={API_VERSION}");
-        let body = self
-            .raw(
-                Method::POST,
-                &endpoint,
-                Some(values),
-                &[
-                    ("origin", "https://id.vk.ru"),
-                    ("referer", "https://id.vk.ru/"),
-                    ("priority", "u=1, i"),
-                ],
-            )
-            .await?;
+        let request = Request::post(endpoint, VK_ID, Body::Form(encode_form(values)));
+        let body = self.client.send(&request).await?.body;
         serde_json::from_slice(&body).context("captcha api decode")
-    }
-
-    async fn raw(
-        &self,
-        method: Method,
-        endpoint: &str,
-        form: Option<&[(&str, &str)]>,
-        extra: &[(&str, &str)],
-    ) -> Result<bytes::Bytes> {
-        let mut headers = header::HeaderMap::with_capacity(18);
-        if !self.profile.user_agent.is_empty() {
-            headers.insert(
-                header::USER_AGENT,
-                header::HeaderValue::from_str(&self.profile.user_agent)?,
-            );
-        }
-        if !self.profile.sec_ch_ua.is_empty() {
-            insert_header(&mut headers, "sec-ch-ua", &self.profile.sec_ch_ua)?;
-        }
-        if !self.profile.sec_ch_ua_mobile.is_empty() {
-            insert_header(
-                &mut headers,
-                "sec-ch-ua-mobile",
-                &self.profile.sec_ch_ua_mobile,
-            )?;
-        }
-        if !self.profile.sec_ch_ua_platform.is_empty() {
-            insert_header(
-                &mut headers,
-                "sec-ch-ua-platform",
-                &self.profile.sec_ch_ua_platform,
-            )?;
-        }
-        headers.insert(header::ACCEPT, header::HeaderValue::from_static("*/*"));
-        headers.insert(
-            header::ACCEPT_LANGUAGE,
-            header::HeaderValue::from_static("ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7"),
-        );
-        headers.insert("dnt", header::HeaderValue::from_static("1"));
-        headers.insert(
-            "sec-fetch-site",
-            header::HeaderValue::from_static("same-site"),
-        );
-        headers.insert("sec-fetch-mode", header::HeaderValue::from_static("cors"));
-        headers.insert("sec-fetch-dest", header::HeaderValue::from_static("empty"));
-        headers.insert(
-            header::ORIGIN,
-            header::HeaderValue::from_static("https://vk.ru"),
-        );
-        headers.insert(
-            header::REFERER,
-            header::HeaderValue::from_static("https://vk.ru/"),
-        );
-        for (name, value) in extra {
-            insert_header(&mut headers, name, value)?;
-        }
-        let mut request = self.client.request(method, endpoint).headers(headers);
-        if let Some(values) = form {
-            request = request
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(encode_form(values));
-        }
-        let response = request.send().await?;
-        response.bytes().await.map_err(Into::into)
     }
 
     async fn perform_check(
@@ -1005,14 +923,6 @@ fn encode_component(output: &mut String, value: &str) {
             }
         }
     }
-}
-
-fn insert_header(headers: &mut header::HeaderMap, name: &str, value: &str) -> Result<()> {
-    headers.insert(
-        header::HeaderName::from_bytes(name.as_bytes())?,
-        header::HeaderValue::from_str(value)?,
-    );
-    Ok(())
 }
 
 fn string_value(value: Option<&Value>) -> String {

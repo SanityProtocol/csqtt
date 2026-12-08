@@ -208,6 +208,13 @@ internal fun coreSecretEnv(password: String, hashes: List<String>, deviceKey: St
     if (deviceKey.isNotEmpty()) put(CsqttConstants.Tunnel.DEVICE_KEY_ENV, deviceKey)
 }
 
+/**
+ * The phone's languages for the core (CSQTT_LOCALES, card p3-request-shape-like-web): its requests to VK name them in
+ * Accept-Language as the phone's Chrome does. [languageTags] is `LocaleList.getDefault().toLanguageTags()`.
+ */
+internal fun coreLocaleEnv(languageTags: String): Map<String, String> =
+    if (languageTags.isBlank()) emptyMap() else mapOf(CsqttConstants.Tunnel.LOCALES_ENV to languageTags)
+
 object TunnelManager {
     // the server owner's VK hashes of the participant link in use, masked in every log line (resolveConnectionSource)
     @Volatile
@@ -1858,6 +1865,7 @@ object TunnelManager {
         pb.environment()[CsqttConstants.Tunnel.PROCESS_ENV_EVENTS] = "1"
         pb.environment()["RAYON_NUM_THREADS"] = "2"
         pb.environment().putAll(coreSecretEnv(params.connectionPassword, hashList, deviceKey))
+        pb.environment().putAll(coreLocaleEnv(android.os.LocaleList.getDefault().toLanguageTags()))
 
         val ticket = lifecycleState.reserveProcess(epoch, process == null)
         if (ticket == null) {

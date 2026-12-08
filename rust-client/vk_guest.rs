@@ -67,27 +67,12 @@ pub trait GuestTransport: Send + Sync {
 }
 
 impl GuestTransport for HttpTransport {
+    /// As VK Teams' web page sends it (`Post::request`, card p3-request-shape-like-web), the preflight before JSON too.
     fn send<'a>(&'a self, post: &'a Post) -> BoxFuture<'a, Result<(u16, Value)>> {
         Box::pin(async move {
-            let mut headers = primp::header::HeaderMap::with_capacity(8);
-            headers.insert(primp::header::ACCEPT, primp::header::HeaderValue::from_static("*/*"));
-            headers.insert(
-                primp::header::ACCEPT_LANGUAGE,
-                primp::header::HeaderValue::from_static("ru,en;q=0.9,en-GB;q=0.8,en-US;q=0.7"),
-            );
-            headers.insert("sec-fetch-mode", primp::header::HeaderValue::from_static("cors"));
-            headers.insert("sec-fetch-dest", primp::header::HeaderValue::from_static("empty"));
-            headers.insert("sec-fetch-site", primp::header::HeaderValue::from_static("cross-site"));
-            for (name, value) in post.headers() {
-                headers.insert(name, primp::header::HeaderValue::from_str(&value)?);
-            }
-            let response = self.client().post(&post.url).headers(headers).body(post.body.clone()).send().await?;
-            let status = response.status().as_u16();
-            let bytes = response.bytes().await?;
-            if bytes.len() > 512 * 1024 {
-                bail!("слишком большой ответ VK Teams");
-            }
-            match serde_json::from_slice(&bytes) {
+            let answer = self.web().send(&post.request()).await?;
+            let status = answer.status;
+            match serde_json::from_slice(&answer.body) {
                 Ok(value) => Ok((status, value)),
                 Err(_) if status == 429 => Ok((status, Value::Null)),
                 Err(_) => bail!("ответ VK Teams не JSON (HTTP {status})"),

@@ -197,7 +197,7 @@ impl Store {
     }
 }
 
-fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     // a temporary name of each file's own: the key and the sealed files never write through one name

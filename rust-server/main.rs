@@ -43,6 +43,8 @@ mod vk_http;
 mod vk_server;
 #[path = "../shared/vk_teams.rs"]
 mod vk_teams;
+#[path = "../shared/vk_web.rs"]
+mod vk_web;
 mod watchdog;
 mod web_panel;
 #[path = "../shared/wire_protocol.rs"]
@@ -1383,7 +1385,7 @@ async fn async_main() -> Result<()> {
         auto_restart_interval_tx,
         restart_pending: AtomicBool::new(false),
         dataplane: std::sync::OnceLock::new(),
-        vk: vk_server::VkServer::new(args.config_dir.clone(), Box::new(vk_http::Https)),
+        vk: vk_server::VkServer::new(args.config_dir.clone(), Box::new(vk_http::Https::new(&args.config_dir))),
     });
 
     {

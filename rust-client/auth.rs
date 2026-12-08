@@ -8,7 +8,7 @@ use crate::{
     vk_guest::OwnCall,
 };
 use anyhow::{Context, Result, bail};
-use primp::{Client, Impersonate, ImpersonateOS, PseudoId, PseudoOrder, cookie::Jar, header};
+use primp::{Client, Impersonate, ImpersonateOS, cookie::Jar, header};
 use serde_json::Value;
 use std::{
     sync::{
@@ -156,7 +156,7 @@ pub struct VkAuth {
 
 struct LegacyAttempt<'a> {
     client: &'a Client,
-    captcha_client: &'a Client,
+    captcha_client: &'a crate::vk_web::Web,
     profile: Profile,
     saved_profile: Option<&'a crate::profiles::SavedProfile>,
 }
@@ -567,7 +567,7 @@ impl VkAuth {
                 captcha_attempts += 1;
                 let success = self
                     .captcha
-                    .solve(captcha_client, &profile, saved_profile, stream_id, &captcha)
+                    .solve(captcha_client, saved_profile, stream_id, &captcha)
                     .await
                     .map_err(|error| anyhow::anyhow!("CAPTCHA_WAIT_REQUIRED: {error}"))?;
                 let attempt =
@@ -617,72 +617,34 @@ impl VkAuth {
 
 fn browser_client_for_profile(cookie_jar: Arc<Jar>, profile: &Profile) -> Result<Client> {
     let (browser, os) = browser_identity(profile);
-    build_browser_client(cookie_jar, browser, os, false)
+    build_browser_client(cookie_jar, browser, os)
 }
 
-pub(crate) fn captcha_client_for_profile(cookie_jar: Arc<Jar>, profile: &Profile) -> Result<Client> {
+/// The captcha's browser: its page and its API requests as VK ID's page sends them (card p3-request-shape-like-web).
+pub(crate) fn captcha_client_for_profile(cookie_jar: Arc<Jar>, profile: &Profile) -> Result<crate::vk_web::Web> {
     let (browser, os) = browser_identity(profile);
-    let custom_order = matches!(
-        browser,
-        Impersonate::ChromeV144
-            | Impersonate::ChromeV145
-            | Impersonate::ChromeV146
-            | Impersonate::ChromeV147
-            | Impersonate::ChromeV148
-            | Impersonate::Chrome
-    );
-    build_browser_client(cookie_jar, browser, os, custom_order)
-}
-
-fn browser_identity(profile: &Profile) -> (Impersonate, ImpersonateOS) {
-    (profile.impersonate, profile.os)
-}
-
-fn build_browser_client(
-    cookie_jar: Arc<Jar>,
-    browser: Impersonate,
-    os: ImpersonateOS,
-    captcha_order: bool,
-) -> Result<Client> {
-    let mut builder = Client::builder()
+    let builder = Client::builder()
         .impersonate(browser)
         .impersonate_os(os)
         .timeout(Duration::from_secs(20))
         .cookie_provider(cookie_jar)
         .redirect(primp::redirect::Policy::limited(10))
         .dns_resolver(dns::global());
-    if captcha_order {
-        let pseudo = PseudoOrder::builder()
-            .push(PseudoId::Method)
-            .push(PseudoId::Path)
-            .push(PseudoId::Authority)
-            .push(PseudoId::Scheme)
-            .build();
-        let order = [
-            "host",
-            "content-length",
-            "sec-ch-ua-platform",
-            "accept-language",
-            "sec-ch-ua",
-            "content-type",
-            "sec-ch-ua-mobile",
-            "user-agent",
-            "accept",
-            "origin",
-            "sec-fetch-site",
-            "sec-fetch-mode",
-            "sec-fetch-dest",
-            "referer",
-            "accept-encoding",
-            "priority",
-        ]
-        .into_iter()
-        .map(header::HeaderName::from_static)
-        .collect();
-        builder = builder
-            .http2_headers_pseudo_order(pseudo)
-            .http2_headers_order(order);
-    }
+    crate::vk_web::Web::new(builder, &crate::profiles::accept_language())
+}
+
+fn browser_identity(profile: &Profile) -> (Impersonate, ImpersonateOS) {
+    (profile.impersonate, profile.os)
+}
+
+fn build_browser_client(cookie_jar: Arc<Jar>, browser: Impersonate, os: ImpersonateOS) -> Result<Client> {
+    let builder = Client::builder()
+        .impersonate(browser)
+        .impersonate_os(os)
+        .timeout(Duration::from_secs(20))
+        .cookie_provider(cookie_jar)
+        .redirect(primp::redirect::Policy::limited(10))
+        .dns_resolver(dns::global());
     let mut client = builder
         .build()
         .context("failed to initialize HTTP client")?;

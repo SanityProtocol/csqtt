@@ -52,6 +52,9 @@ x25519-dalek = { version = "2.0", features = ["static_secrets"] }
 nix = { version = "0.31.3", features = ["socket", "uio"] }
 
 [dev-dependencies]
+# the vendored h2's own server and the http types, for the request-shape tests' local server (web_shape_tests.rs)
+h2 = { package = "primp-h2", version = "0.4.15" }
+http = "1.5.0"
 proptest = "1.11.0"
 tokio = { version = "1.53.1", features = ["test-util"] }
 

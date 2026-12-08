@@ -1219,7 +1219,8 @@ impl Http1Transaction for Client {
                 msg.title_case_headers,
             );
         } else if msg.title_case_headers {
-            write_headers_title_case(&msg.head.headers, dst);
+            // csqtt: the client's title case writes a browser's request (write_headers_browser)
+            write_headers_browser(&msg.head.headers, dst);
         } else {
             write_headers(&msg.head.headers, dst);
         }
@@ -1579,6 +1580,37 @@ fn title_case(dst: &mut Vec<u8>, name: &[u8]) {
         }
         dst.push(c);
         prev = c;
+    }
+}
+
+/// csqtt (card p3-request-shape-like-web): a browser's HTTP/1.1 request, as the client's `title_case_headers` writes
+/// it. `Host` comes first, as Chrome and Firefox write it, and the rest in the order the request gives them. Every name
+/// is in Title-Case but the client hints (`sec-ch-*`), which Chromium writes in lower case (`sec-ch-ua-platform`,
+/// `User-Agent`, `sec-ch-ua`, …: real Chrome Android 134 to calls.okcdn.ru). Two headers a browser sends only over
+/// HTTP/2 are left out: `te` (Firefox's `te: trailers`) and, on a request with client hints, which only Chromium sends,
+/// `priority` (Chromium adds it in its HTTP/2 and HTTP/3 layers alone; Firefox sends `Priority` over HTTP/1.1 too).
+#[cfg(feature = "client")]
+fn write_headers_browser(headers: &HeaderMap, dst: &mut Vec<u8>) {
+    let chromium = headers.contains_key("sec-ch-ua");
+    let mut write = |name: &HeaderName, value: &HeaderValue| {
+        let name_bytes = name.as_str().as_bytes();
+        if name_bytes.starts_with(b"sec-ch-") {
+            extend(dst, name_bytes);
+        } else {
+            title_case(dst, name_bytes);
+        }
+        extend(dst, b": ");
+        extend(dst, value.as_bytes());
+        extend(dst, b"\r\n");
+    };
+    for value in headers.get_all(header::HOST) {
+        write(&header::HOST, value);
+    }
+    for (name, value) in headers {
+        if name == header::HOST || name == header::TE || (chromium && name.as_str() == "priority") {
+            continue;
+        }
+        write(name, value);
     }
 }
 

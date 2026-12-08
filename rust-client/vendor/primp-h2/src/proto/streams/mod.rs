@@ -85,6 +85,9 @@ pub struct Config {
     /// When set, after creating a new stream, a WINDOW_UPDATE frame will be
     /// buffered to increase the stream's receive window by this amount.
     pub initial_stream_window_increment: Option<WindowSize>,
+
+    /// csqtt: Chrome's preface PING, on a Chrome client connection (proto/preface_ping.rs)
+    pub preface_ping: Option<std::sync::Arc<super::PrefacePing>>,
 }
 
 trait DebugStructExt<'a, 'b> {

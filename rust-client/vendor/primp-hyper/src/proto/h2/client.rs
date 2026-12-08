@@ -748,7 +748,12 @@ where
                     let mut req = ::http::Request::from_parts(head, ());
                     super::strip_connection_headers(req.headers_mut(), true);
                     if let Some(len) = body.size_hint().exact() {
-                        if len != 0 || headers::method_has_defined_payload_semantics(req.method()) {
+                        // csqtt (card p3-request-shape-like-web): a body-less OPTIONS, a CORS preflight, goes without
+                        // content-length, as Chrome sends it
+                        if len != 0
+                            || (headers::method_has_defined_payload_semantics(req.method())
+                                && req.method() != http::Method::OPTIONS)
+                        {
                             headers::set_content_length_if_missing(req.headers_mut(), len);
                         }
                     }

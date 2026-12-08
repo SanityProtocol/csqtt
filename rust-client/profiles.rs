@@ -1,3 +1,4 @@
+use crate::vk_web::{Family, keyed_roll, pick_version};
 use primp::{Impersonate, ImpersonateOS};
 use rand::RngExt;
 use serde::Deserialize;
@@ -40,77 +41,6 @@ pub async fn load_saved_profile() -> Option<SavedProfile> {
     serde_json::from_slice(&data).ok()
 }
 
-/// A «Отпечаток» family; any other value is Chrome, the core's default.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Family {
-    Chrome,
-    Firefox,
-    Safari,
-    Edge,
-    Opera,
-}
-
-impl Family {
-    fn of(fingerprint: &str) -> Self {
-        match fingerprint {
-            "firefox" => Family::Firefox,
-            "safari" => Family::Safari,
-            "edge" => Family::Edge,
-            "opera" => Family::Opera,
-            _ => Family::Chrome,
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Family::Chrome => "chrome",
-            Family::Firefox => "firefox",
-            Family::Safari => "safari",
-            Family::Edge => "edge",
-            Family::Opera => "opera",
-        }
-    }
-
-    /// The family's versions, newest first, with how common each is (each list's weights sum to 100).
-    fn versions(self) -> &'static [(Impersonate, u32)] {
-        match self {
-            Family::Chrome => &[
-                (Impersonate::ChromeV148, 35),
-                (Impersonate::ChromeV147, 25),
-                (Impersonate::ChromeV146, 18),
-                (Impersonate::ChromeV145, 12),
-                (Impersonate::ChromeV144, 10),
-            ],
-            Family::Firefox => &[
-                (Impersonate::FirefoxV148, 40),
-                (Impersonate::FirefoxV147, 28),
-                (Impersonate::FirefoxV146, 20),
-                (Impersonate::FirefoxV140, 12),
-            ],
-            Family::Safari => &[
-                (Impersonate::SafariV26_3, 40),
-                (Impersonate::SafariV26, 35),
-                (Impersonate::SafariV18_5, 25),
-            ],
-            Family::Edge => &[
-                (Impersonate::EdgeV148, 35),
-                (Impersonate::EdgeV147, 25),
-                (Impersonate::EdgeV146, 18),
-                (Impersonate::EdgeV145, 12),
-                (Impersonate::EdgeV144, 10),
-            ],
-            Family::Opera => &[
-                (Impersonate::OperaV131, 30),
-                (Impersonate::OperaV130, 24),
-                (Impersonate::OperaV129, 18),
-                (Impersonate::OperaV128, 13),
-                (Impersonate::OperaV127, 9),
-                (Impersonate::OperaV126, 6),
-            ],
-        }
-    }
-}
-
 /// The OS the core runs on, as a browser there names it: Android on the phone, Linux or Windows under csq-socks. It is
 /// never drawn (card p3-https-hello-like-chrome): a phone's run names no desktop OS, and no Chrome, Firefox, Edge or
 /// Opera names iOS, where those browsers send Safari's hello. The core is built for no Apple system; one reads as macOS.
@@ -133,30 +63,25 @@ fn profile_os(family: Family, device: ImpersonateOS) -> ImpersonateOS {
 }
 
 /// Where this install falls in a family's weighted list, `0 <= roll < total`. With the app's install key
-/// (CSQTT_DEVICE_KEY: 32 hex digits that never leave the phone, so VK cannot compute this) it is a fraction of the list
-/// taken from HMAC-SHA256(key, "csqtt-browser-v1|" + family): the same on every run, so VK sees one browser version per
-/// install, not a new one per run, and an update that moves the list keeps the install at the same fraction of it, so
-/// its browser moves forward with the list. Without a key (a run outside the app) a fresh draw.
+/// (CSQTT_DEVICE_KEY: 32 hex digits that never leave the phone, so VK cannot compute this) it is `vk_web::keyed_roll`'s
+/// fraction of the list: the same on every run, so VK sees one browser version per install, not a new one per run, and
+/// an update that moves the list keeps the install at the same fraction of it, so its browser moves forward with the
+/// list. Without a key (a run outside the app) a fresh draw.
 fn version_roll(install_key: &str, family: Family, total: u32) -> u32 {
-    let Some(key) = hex::decode(install_key.trim()).ok().filter(|key| key.len() == 16) else {
-        return rand::rng().random_range(0..total);
-    };
-    let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, &key);
-    let tag = aws_lc_rs::hmac::sign(&key, format!("csqtt-browser-v1|{}", family.label()).as_bytes());
-    let mut head = [0u8; 8];
-    head.copy_from_slice(&tag.as_ref()[..8]);
-    ((u128::from(u64::from_be_bytes(head)) * u128::from(total)) >> 64) as u32
+    match hex::decode(install_key.trim()).ok().filter(|key| key.len() == 16) {
+        Some(key) => keyed_roll(&key, family, total),
+        None => rand::rng().random_range(0..total),
+    }
 }
 
-fn pick_version(versions: &[(Impersonate, u32)], mut roll: u32) -> Impersonate {
-    for &(version, weight) in versions {
-        if roll < weight {
-            return version;
-        }
-        roll -= weight;
-    }
-    versions.last().map_or(Impersonate::ChromeV148, |&(version, _)| version)
+/// The device's languages for `Accept-Language` (card p3-request-shape-like-web): the app passes the phone's list in
+/// CSQTT_LOCALES (Android's `LocaleList`, most preferred first); a run without it (csq-socks, an old app) sends the
+/// Russian phone's.
+pub fn accept_language() -> String {
+    crate::vk_web::accept_language(&std::env::var(LOCALES_ENV).unwrap_or_default())
 }
+
+pub const LOCALES_ENV: &str = "CSQTT_LOCALES";
 
 fn profile_on(fingerprint: &str, install_key: &str, device: ImpersonateOS) -> Profile {
     let family = Family::of(fingerprint);

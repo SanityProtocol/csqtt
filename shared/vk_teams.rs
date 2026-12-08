@@ -17,8 +17,6 @@ use serde_json::{Value, json};
 
 /// The Teams web client's API (its v150, four assertCaps — the shapes measured on 2026-12-08).
 pub const API: &str = "https://u.myteam.vmailru.net/api/v150/";
-pub const ORIGIN: &str = "https://myteam.mail.ru";
-pub const REFERER: &str = "https://myteam.mail.ru/";
 /// The only calls backend a guest's call token may name (anton48's guard): any other `apiServer` is refused.
 pub const CALLS_SERVER: &str = "https://calls.okcdn.ru";
 pub const CALLS_API: &str = "https://calls.okcdn.ru/fb.do";
@@ -39,8 +37,8 @@ pub const OK_STATUS: i64 = 20000;
 pub const NO_ANSWER_WITHIN: std::time::Duration = std::time::Duration::from_secs(20);
 pub const TRANSPORT_TRIES: usize = 3;
 
-/// One request of the guest path: its URL, its body and how the body is written. Both callers send it the same way —
-/// with [`ORIGIN`], [`REFERER`], the content type of [`Post::json`] and, on `getAuthToken`, `X-Teams-Aimsid`.
+/// One request of the guest path: its URL, its body and how the body is written. Both callers send it the same way, as
+/// VK Teams' web page sends it ([`Post::request`], card p3-request-shape-like-web).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Post {
     pub url: String,
@@ -58,18 +56,19 @@ impl Post {
         Self { url, body: vk_calls::form(&vk_calls::owned(fields)), json: false, aimsid: None }
     }
 
-    pub fn content_type(&self) -> &'static str {
-        if self.json { "application/json" } else { "application/x-www-form-urlencoded" }
-    }
-
-    /// The headers both callers add to a POST of the guest path (beside their user agent and `Accept: */*`).
-    pub fn headers(&self) -> Vec<(&'static str, String)> {
-        let mut headers =
-            vec![("Origin", ORIGIN.to_owned()), ("Referer", REFERER.to_owned()), ("Content-Type", self.content_type().to_owned())];
+    /// The request as VK Teams' web page sends it: a script's POST from `vk_web::TEAMS`, JSON or a form, and on
+    /// `getAuthToken` the page's own `X-Teams-Aimsid` (with JSON, the reason the browser sends a preflight first).
+    pub fn request(&self) -> crate::vk_web::Request {
+        let body = if self.json {
+            crate::vk_web::Body::Json(self.body.clone())
+        } else {
+            crate::vk_web::Body::Form(self.body.clone())
+        };
+        let mut request = crate::vk_web::Request::post(self.url.clone(), crate::vk_web::TEAMS, body);
         if let Some(aimsid) = &self.aimsid {
-            headers.push(("X-Teams-Aimsid", aimsid.clone()));
+            request.headers.push(("x-teams-aimsid", aimsid.clone()));
         }
-        headers
+        request
     }
 }
 
@@ -369,8 +368,9 @@ pub(crate) mod tests {
 
         let token = call_token_post("r2", "aim1");
         assert_eq!(token.url, "https://u.myteam.vmailru.net/api/v150/rapi/okcalls/getAuthToken");
-        assert!(token.headers().contains(&("X-Teams-Aimsid", "aim1".to_owned())));
-        assert!(token.headers().contains(&("Origin", "https://myteam.mail.ru".to_owned())));
+        let request = token.request();
+        assert_eq!(request.headers, vec![("x-teams-aimsid", "aim1".to_owned())]);
+        assert_eq!((request.page, request.body), (crate::vk_web::TEAMS, crate::vk_web::Body::Json(token.body.clone())));
 
         let login = decoded(&anonym_login_post("ct", "dev1"));
         assert_eq!(login["application_key"], "CIAPPDKGDIHBABABA");
@@ -387,7 +387,7 @@ pub(crate) mod tests {
         assert_eq!((hangup["method"].as_str(), hangup["conversationId"].as_str(), hangup["reason"].as_str()), ("vchat.hangupConversation", "c-1", "HUNGUP"));
         let join = decoded(&join_post("sk", "ct", "code56"));
         assert_eq!((join["joinLink"].as_str(), join["capabilities"].as_str()), ("code56", "253F"));
-        assert_eq!(start_post("sk", "ct", "c").content_type(), "application/x-www-form-urlencoded");
+        assert!(matches!(start_post("sk", "ct", "c").request().body, crate::vk_web::Body::Form(_)));
     }
 
     #[test]

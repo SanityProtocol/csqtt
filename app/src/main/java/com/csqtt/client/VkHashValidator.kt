@@ -108,6 +108,7 @@ object VkHashValidator {
                     environment()["LD_LIBRARY_PATH"] = context.applicationInfo.nativeLibraryDir
                     // the install key too, so the check names the install's browser version, as its runs do
                     environment().putAll(coreSecretEnv("", hashes, deviceKey))
+                    environment().putAll(coreLocaleEnv(android.os.LocaleList.getDefault().toLanguageTags()))
                 }
                 .start()
         }.getOrNull() ?: return@withContext emptyMap()

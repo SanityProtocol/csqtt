@@ -36,6 +36,8 @@ object CsqttConstants {
         const val VK_HASHES_ENV = "CSQTT_VK_HASHES"
         // B6: this install's device key, the same way (the core sends an id derived from it, never the key)
         const val DEVICE_KEY_ENV = "CSQTT_DEVICE_KEY"
+        // the phone's languages, most preferred first: the core's Accept-Language to VK (card p3-request-shape-like-web)
+        const val LOCALES_ENV = "CSQTT_LOCALES"
 
         // «Отпечаток»: the browser the core's HTTPS to VK looks like. Chrome by default, the phone's most common browser
         // (card p3-https-hello-like-chrome, with the core's Chrome-like hello); Safari is not offered, a phone with it

@@ -15,10 +15,8 @@ use crate::auth::{
 use crate::captcha::{CaptchaSolver, VkCaptchaError};
 use crate::profiles::Profile;
 use anyhow::{Context, Result, bail};
-use primp::{
-    Client,
-    header::{self, HeaderMap, HeaderValue},
-};
+use crate::vk_web::Web;
+use primp::Client;
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -39,7 +37,6 @@ use crate::vk_calls::{UNUSABLE_CODES, validated_api_url};
 use tokio::time::Instant;
 #[cfg(test)]
 use crate::vk_calls::FETCH_SPACING;
-const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 
 /// The line the core asks the app for a fresh token with (stdout), and the prefix of the answer (stdin).
 pub const TOKEN_NEEDED_LINE: &str = "VK_TOKEN_NEEDED";
@@ -163,54 +160,38 @@ pub trait Transport: Send + Sync {
 }
 
 pub struct HttpTransport {
-    client: Client,
+    web: Web,
 }
 
 impl HttpTransport {
-    /// The run's browser client, for the guest path's own requests (`vk_guest.rs`).
-    pub(crate) fn client(&self) -> &Client {
-        &self.client
+    /// The run's browser, for the guest path's own requests too (`vk_guest.rs`).
+    pub(crate) fn web(&self) -> &Web {
+        &self.web
     }
 
     pub fn new(profile: &Profile) -> Result<Self> {
-        let client = Client::builder()
+        let builder = Client::builder()
             .impersonate(profile.impersonate)
             .impersonate_os(profile.os)
             .timeout(Duration::from_secs(15))
             .connect_timeout(Duration::from_secs(8))
             .redirect(primp::redirect::Policy::limited(5))
-            .dns_resolver(crate::dns::global())
-            .build()
-            .context("инициализация браузерного HTTP-клиента")?;
-        Ok(Self { client })
+            .dns_resolver(crate::dns::global());
+        Ok(Self { web: Web::new(builder, &crate::profiles::accept_language())? })
     }
 }
 
 impl Transport for HttpTransport {
-    fn post<'a>(&'a self, endpoint: &'a str, fields: &'a [(String, String)], site: Site) -> BoxFuture<'a, Result<Value>> {
+    /// A form POST from VK's site, as its page's script sends it (card p3-request-shape-like-web): `Sec-Fetch-Site` is
+    /// read from the address, so `site` names only how the answer reads.
+    fn post<'a>(&'a self, endpoint: &'a str, fields: &'a [(String, String)], _site: Site) -> BoxFuture<'a, Result<Value>> {
         Box::pin(async move {
-            let response = self
-                .client
-                .post(endpoint)
-                .headers(headers(site)?)
-                .body(form(fields))
-                .send()
-                .await
-                .context("HTTP-запрос")?;
-            let status = response.status();
-            if let Some(length) = response.content_length()
-                && length > MAX_RESPONSE_BYTES as u64
-            {
-                bail!("слишком большой HTTP-ответ");
+            let request = crate::vk_web::Request::post(endpoint, crate::vk_web::VK, crate::vk_web::Body::Form(form(fields)));
+            let answer = self.web.send(&request).await?;
+            if !(200..300).contains(&answer.status) {
+                return Err(HttpStatus(answer.status).into());
             }
-            let bytes = response.bytes().await.context("чтение HTTP-ответа")?;
-            if bytes.len() > MAX_RESPONSE_BYTES {
-                bail!("слишком большой HTTP-ответ");
-            }
-            if !status.is_success() {
-                return Err(HttpStatus(status.as_u16()).into());
-            }
-            serde_json::from_slice(&bytes).context("некорректный JSON-ответ")
+            serde_json::from_slice(&answer.body).context("некорректный JSON-ответ")
         })
     }
 }
@@ -237,8 +218,7 @@ impl GateLimit for Gate {
 /// How the run answers VK's captcha (§2.8, the operator's Q5): «Капча» of «Дополнительно» rules it.
 pub struct CaptchaHook {
     pub solver: Arc<CaptchaSolver>,
-    pub client: Client,
-    pub profile: Profile,
+    pub client: Web,
 }
 
 #[derive(Clone)]
@@ -450,7 +430,7 @@ impl Account {
             let saved = crate::profiles::load_saved_profile().await;
             let success = hook
                 .solver
-                .solve(&hook.client, &hook.profile, saved.as_ref(), stream_id, &captcha)
+                .solve(&hook.client, saved.as_ref(), stream_id, &captcha)
                 .await
                 .map_err(|error| VkCaptchaRefused {
                     detail: format!("не решена: {error:#}"),
@@ -687,36 +667,6 @@ where
         }
     }
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("запрос не выполнен")))
-}
-
-fn headers(site: Site) -> Result<HeaderMap> {
-    let mut headers = HeaderMap::with_capacity(10);
-    headers.insert(header::ACCEPT, HeaderValue::from_static("*/*"));
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br, zstd"),
-    );
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("ru,en;q=0.9,en-GB;q=0.8,en-US;q=0.7"),
-    );
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/x-www-form-urlencoded"),
-    );
-    headers.insert(header::ORIGIN, HeaderValue::from_static("https://vk.ru"));
-    headers.insert(header::REFERER, HeaderValue::from_static("https://vk.ru/"));
-    headers.insert("sec-fetch-mode", HeaderValue::from_static("cors"));
-    headers.insert("sec-fetch-dest", HeaderValue::from_static("empty"));
-    headers.insert("priority", HeaderValue::from_static("u=1, i"));
-    headers.insert(
-        "sec-fetch-site",
-        HeaderValue::from_static(match site {
-            Site::Vk => "same-site",
-            Site::Ok => "cross-site",
-        }),
-    );
-    Ok(headers)
 }
 
 #[cfg(test)]
@@ -1160,8 +1110,7 @@ pub(crate) mod tests {
         let profile = crate::profiles::profile("chrome", "");
         let hook = CaptchaHook {
             solver: solver.clone(),
-            client: Client::builder().build().unwrap(),
-            profile,
+            client: crate::auth::captcha_client_for_profile(Arc::new(primp::cookie::Jar::default()), &profile).unwrap(),
         };
         let (account, _) = account_with(&script, "d", Some(hook));
         let answering = solver.clone();

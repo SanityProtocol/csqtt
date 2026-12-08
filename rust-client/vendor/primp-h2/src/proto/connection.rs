@@ -48,6 +48,9 @@ where
     /// Ping/pong handler
     ping_pong: PingPong,
 
+    /// csqtt: Chrome's preface PING, on a Chrome client connection (proto/preface_ping.rs)
+    preface_ping: Option<std::sync::Arc<PrefacePing>>,
+
     /// Connection settings
     settings: Settings,
 
@@ -108,7 +111,15 @@ where
     B: Buf,
 {
     pub fn new(codec: Codec<T, Prioritized<B>>, config: Config) -> Connection<T, P, B> {
-        fn streams_config(config: &Config) -> streams::Config {
+        let preface_ping = PrefacePing::for_connection(
+            !P::r#dyn().is_server(),
+            config.headers_pseudo_order.as_ref(),
+        )
+        .map(std::sync::Arc::new);
+        fn streams_config(
+            config: &Config,
+            preface_ping: Option<std::sync::Arc<PrefacePing>>,
+        ) -> streams::Config {
             streams::Config {
                 initial_max_send_streams: config.initial_max_send_streams,
                 local_max_buffer_size: config.max_send_buffer_size,
@@ -131,9 +142,10 @@ where
                 headers_priority: config.headers_priority,
                 headers_order: config.headers_order.clone(),
                 initial_stream_window_increment: config.initial_stream_window_increment,
+                preface_ping,
             }
         }
-        let streams = Streams::new(streams_config(&config));
+        let streams = Streams::new(streams_config(&config, preface_ping.clone()));
         let span = tracing::debug_span!(parent: None, "Connection", peer = %P::NAME);
         span.follows_from(tracing::Span::current());
         Connection {
@@ -143,6 +155,7 @@ where
                 error: None,
                 go_away: GoAway::new(),
                 ping_pong: PingPong::new(),
+                preface_ping,
                 settings: Settings::new(config.settings),
                 streams,
                 span,
@@ -354,11 +367,19 @@ where
             }
             ready!(self.poll_ready(cx))?;
 
-            match self
-                .inner
-                .as_dyn()
-                .recv_frame(ready!(Pin::new(&mut self.codec).poll_next(cx)?))?
-            {
+            let frame = ready!(Pin::new(&mut self.codec).poll_next(cx)?);
+            // csqtt: the preface PING's clock and its answer (proto/preface_ping.rs)
+            if let (Some(preface), Some(frame)) = (&self.inner.preface_ping, &frame) {
+                preface.read();
+                if let crate::frame::Frame::Ping(ping) = frame {
+                    if ping.is_ack() && preface.acked(ping.payload()) {
+                        tracing::trace!(?ping, "recv preface PING ack");
+                        continue;
+                    }
+                }
+            }
+
+            match self.inner.as_dyn().recv_frame(frame)? {
                 ReceivedFrame::Settings(frame) => {
                     self.inner.settings.recv_settings(
                         frame,

@@ -148,6 +148,48 @@ impl<'a> IntoIterator for &'a PseudoOrder {
     }
 }
 
+/// csqtt (card p3-request-shape-like-web): a `cookie` header goes as one field per cookie, its "crumbs", as Chrome and
+/// Firefox send it over HTTP/2 (RFC 9113 §8.2.3; real Chrome Android 134 and Firefox 158 to vk.ru: one `cookie` field
+/// per cookie, in the header's order, where the header was one line). A field with no name carries the one before it.
+fn cookie_crumbs(
+    fields: Vec<(Option<HeaderName>, HeaderValue)>,
+) -> Vec<(Option<HeaderName>, HeaderValue)> {
+    if !fields
+        .iter()
+        .any(|(name, _)| name.as_ref() == Some(&http::header::COOKIE))
+    {
+        return fields;
+    }
+    let mut out = Vec::with_capacity(fields.len() + 8);
+    let mut in_cookie = false;
+    for (name, value) in fields {
+        if name.is_some() {
+            in_cookie = name.as_ref() == Some(&http::header::COOKIE);
+        }
+        if !in_cookie {
+            out.push((name, value));
+            continue;
+        }
+        let mut name = name;
+        let mut wrote = false;
+        for crumb in value.as_bytes().split(|&byte| byte == b';') {
+            let start = crumb.iter().position(|&byte| byte != b' ').unwrap_or(crumb.len());
+            let crumb = &crumb[start..];
+            if crumb.is_empty() {
+                continue;
+            }
+            if let Ok(crumb) = HeaderValue::from_bytes(crumb) {
+                out.push((name.take(), crumb));
+                wrote = true;
+            }
+        }
+        if !wrote {
+            out.push((name, value));
+        }
+    }
+    out
+}
+
 // ===== impl PseudoOrderBuilder =====
 
 impl PseudoOrderBuilder {
@@ -1117,6 +1159,8 @@ impl HeaderBlock {
                     .unwrap_or(default_pos)
             });
         }
+
+        let fields_vec = cookie_crumbs(fields_vec);
 
         let headers = Iter {
             pseudo: Some(self.pseudo),

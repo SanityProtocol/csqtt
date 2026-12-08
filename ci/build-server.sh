@@ -11,6 +11,7 @@ W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 REG=${CSQTT_CARGO_REGISTRY:-$W/registry}                     # a kept registry cache only saves downloads
 mkdir -p "$W/src" "$REG"
 cp -a "$SRC/rust-server" "$SRC/shared" "$SRC/app" "$W/src/"   # what 2.5.3's build took; the server embeds app/src/main/assets/domains.txt
+mkdir -p "$W/src/rust-client" && cp -a "$SRC/rust-client/vendor" "$W/src/rust-client/"   # the core's vendored primp, the server's too since card p3-request-shape-like-web
 rm -rf "$W/src/rust-server/target"
 docker run --rm -v "$W:/w" -v "$REG:/tmp/ch/registry" -e CARGO_HOME=/tmp/ch -e ARCH="$ARCH" \
   -u "$(id -u):$(id -g)" -e HOME=/tmp "$IMAGE" bash -c '

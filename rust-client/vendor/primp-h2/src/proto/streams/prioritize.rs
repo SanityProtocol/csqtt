@@ -56,6 +56,11 @@ pub(super) struct Prioritize {
 
     /// The maximum amount of bytes a stream should buffer.
     max_buffer_size: usize,
+
+    /// csqtt: Chrome's preface PING (proto/preface_ping.rs), and one decided as a request's HEADERS were written,
+    /// written before any other frame
+    preface_ping: Option<std::sync::Arc<crate::proto::PrefacePing>>,
+    preface_due: Option<frame::Ping>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -101,6 +106,8 @@ impl Prioritize {
             last_opened_id: StreamId::ZERO,
             in_flight_data_frame: InFlightData::Nothing,
             max_buffer_size: config.local_max_buffer_size,
+            preface_ping: config.preface_ping.clone(),
+            preface_due: None,
         }
     }
 
@@ -533,6 +540,13 @@ impl Prioritize {
         tracing::trace!("poll_complete");
 
         loop {
+            // csqtt: a preface PING goes right after the HEADERS it was decided with (proto/preface_ping.rs)
+            if let Some(ping) = self.preface_due.take() {
+                tracing::trace!(?ping, "writing preface PING");
+                dst.buffer(ping.into()).expect("invalid frame");
+                ready!(dst.poll_ready(cx))?;
+            }
+
             if let Some(mut stream) = self.pop_pending_open(store, counts) {
                 self.pending_send.push_front(&mut stream);
                 self.try_assign_capacity(&mut stream);
@@ -546,7 +560,12 @@ impl Prioritize {
                     if let Frame::Data(ref frame) = frame {
                         self.in_flight_data_frame = InFlightData::DataFrame(frame.payload().stream);
                     }
+                    let opens_request =
+                        matches!(&frame, Frame::Headers(headers) if headers.pseudo().method.is_some());
                     dst.buffer(frame).expect("invalid frame");
+                    if opens_request {
+                        self.preface_due = self.preface_ping.as_ref().and_then(|preface| preface.due());
+                    }
 
                     // Ensure the codec is ready to try the loop again.
                     ready!(dst.poll_ready(cx))?;

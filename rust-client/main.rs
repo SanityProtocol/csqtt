@@ -47,10 +47,14 @@ mod vk_guest;
 mod vk_js_calls;
 #[path = "../shared/vk_teams.rs"]
 mod vk_teams;
+#[path = "../shared/vk_web.rs"]
+mod vk_web;
 #[path = "../shared/wire_protocol.rs"]
 mod wire_protocol;
 #[cfg(test)]
 mod tls_hello_tests;
+#[cfg(test)]
+mod web_shape_tests;
 mod worker;
 mod wrap;
 
@@ -320,7 +324,6 @@ async fn run(arguments: Arguments) -> Result<i32> {
                     Arc::new(primp::cookie::Jar::default()),
                     &session_profile,
                 )?,
-                profile: session_profile.clone(),
             };
             // the app and the core say «first token» of the same thing: a token in the bootstrap is the account's, also
             // under «Авто» (a restart of a run whose first token was given; the guest is still tried first), and none is
