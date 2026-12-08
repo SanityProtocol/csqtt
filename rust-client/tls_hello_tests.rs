@@ -224,6 +224,8 @@ fn client(impersonate: Impersonate, address: SocketAddr, cert_der: &[u8]) -> pri
         .impersonate(impersonate)
         .impersonate_os(ImpersonateOS::Android)
         .resolve(HOST, address)
+        // the test talks to its own server only, whatever proxy the environment names
+        .no_proxy()
         .add_root_certificate(primp::Certificate::from_der(cert_der).unwrap())
         .timeout(Duration::from_secs(10))
         .build()

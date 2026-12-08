@@ -225,7 +225,7 @@ class ReconnectTapTest {
             source = SourceRead(linkMode = true, link = "csqtt://x"),
             settings = settings().copy(
                 vkAuthMode = CsqttConstants.VkAuth.MODE_AUTO_JS, captchaMode = "rjs", captchaSolveMethod = "manual",
-                fingerprint = "chrome", srtpMode = CsqttConstants.SrtpMode.DTLS,
+                fingerprint = "opera", srtpMode = CsqttConstants.SrtpMode.DTLS,
             ),
             // another word than the stored creds mode's («auto_js» is both a hash mode and a creds mode)
             hashMode = CsqttConstants.VkAutoHash.MODE_AUTO_API,
@@ -238,7 +238,7 @@ class ReconnectTapTest {
         assertEquals("rjs", uses.captchaMode)
         assertEquals("manual", uses.captchaSolve)
         assertEquals(CsqttConstants.SrtpMode.DTLS, uses.srtp)
-        assertEquals("chrome", uses.fingerprint)
+        assertEquals("opera", uses.fingerprint)
         assertFalse("a run with no account says so", uses.hasAccount)
     }
 

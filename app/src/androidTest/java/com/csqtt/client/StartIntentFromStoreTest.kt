@@ -78,7 +78,7 @@ class StartIntentFromStoreTest {
             store.saveSrtpMode(CsqttConstants.SrtpMode.DTLS)
             store.saveWbvCaptchaSolveMethod("manual")
             store.saveCaptchaChoice(CaptchaChoice.Wbv)
-            store.saveFingerprint("chrome")
+            store.saveFingerprint("edge")
             // (the obfs mode has one value: whatever is stored reads «unified»)
             store.saveActiveClientIds("1111111,2222222")
 
@@ -96,7 +96,7 @@ class StartIntentFromStoreTest {
             assertEquals(CsqttConstants.SrtpMode.DTLS, read.settings.srtpMode)
             assertEquals("wv", read.settings.captchaMode)
             assertEquals("manual", read.settings.captchaSolveMethod)
-            assertEquals("chrome", read.settings.fingerprint)
+            assertEquals("edge", read.settings.fingerprint)
             assertEquals("1111111,2222222", read.settings.clientIds)
             assertEquals(read.settings, intent.tunnelSettings())
             assertEquals(subnet.ips.take(3).joinToString(","), read.settings.customTurnIps)
