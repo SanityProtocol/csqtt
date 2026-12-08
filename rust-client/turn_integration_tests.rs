@@ -1277,12 +1277,13 @@ async fn relay_bound_turn_channel_to_peer_with_fault(
 /// D2 (card p3-dtls-password-binding): a man-in-the-middle on the TURN path. It runs its own DTLS handshake with the
 /// client (as a server) and another with the server (as a client) — what VK, or a box rewriting ChannelData, could do,
 /// as neither end checks the other's certificate — and tries to open every SRTP packet of the client with the keys of
-/// its handshake with the client. What it opens goes into [read]; the packets go on to the server as they are.
+/// its handshake with the client. What it opens goes into [read], with how long after that handshake it came; the
+/// packets go on to the server as they are.
 async fn relay_turn_channel_through_a_dtls_man_in_the_middle(
     relay: Arc<UdpSocket>,
     peer: SocketAddr,
     stop: CancellationToken,
-    read: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    read: Arc<std::sync::Mutex<Vec<(Duration, Vec<u8>)>>>,
 ) {
     let relay_address = SocketAddr::from(([127, 0, 0, 1], relay.local_addr().unwrap().port()));
     let client = receive_challenged_allocate(&relay, relay_address).await;
@@ -1303,6 +1304,7 @@ async fn relay_turn_channel_through_a_dtls_man_in_the_middle(
     let mut with_server = crate::dtls::DtlsClientHandshake::new().unwrap();
     relay.send_to(&with_server.start().unwrap(), peer).await.unwrap();
     let pool = PacketPool::new(16);
+    let mut client_done: Option<std::time::Instant> = None;
     let mut buffer = [0u8; 65_535];
     loop {
         tokio::select! {
@@ -1318,6 +1320,9 @@ async fn relay_turn_channel_through_a_dtls_man_in_the_middle(
                         if let Ok(Some(reply)) = with_client.handle_datagram(payload) {
                             relay.send_to(&channel_data(channel, &reply), client).await.unwrap();
                         }
+                        if client_done.is_none() && with_client.srtp_keys().is_some() {
+                            client_done = Some(std::time::Instant::now());
+                        }
                         continue;
                     }
                     if let Some(keys) = with_client.srtp_keys().copied() {
@@ -1325,7 +1330,8 @@ async fn relay_turn_channel_through_a_dtls_man_in_the_middle(
                         packet.read_area()[..payload.len()].copy_from_slice(payload);
                         packet.set_read_len(payload.len()).unwrap();
                         if crate::obfs::ObfsCipher::new(keys.client_cipher_key).unwrap().unwrap(&mut packet, ObfsMode::Audio).is_ok() {
-                            read.lock().unwrap().push(packet.as_slice().to_vec());
+                            let after = client_done.map(|done| done.elapsed()).unwrap_or_default();
+                            read.lock().unwrap().push((after, packet.as_slice().to_vec()));
                         }
                     }
                     relay.send_to(payload, peer).await.unwrap();
@@ -2303,18 +2309,19 @@ async fn a_dtls_man_in_the_middle_reads_a_client_that_never_saw_its_server_bind(
         read.clone(),
     ));
     let bind = Arc::new(crate::session::ServerBinding::default());
-    let started = std::time::Instant::now();
     let (result, events, configuration) = bind_e2e_session(peer, &relay, bind, 20_261_207, Duration::from_secs(12)).await;
     stop.cancel();
     let _ = relay_task.await;
     assert!(configuration.is_none() && result.is_err(), "{configuration:?} {result:?}");
     let read = read.lock().unwrap();
-    assert!(
-        read.iter().any(|plain| plain.windows(27).any(|w| w == b"e2e-local-password-20260830")),
-        "the relay read no GETCONF: {read:?}"
-    );
-    assert_eq!(bind_states(&events), ["unbound"]);
-    assert!(started.elapsed() >= Duration::from_millis(1200), "the unbound GETCONF went before the two bound tries");
+    let first = read
+        .iter()
+        .find(|(_, plain)| plain.windows(27).any(|w| w == b"e2e-local-password-20260830"))
+        .unwrap_or_else(|| panic!("the relay read no GETCONF: {read:?}"));
+    // only after the two bound tries (0.4 + 0.8 s) from the handshake: nothing earlier opened (the verify's backlog)
+    assert!(first.0 >= Duration::from_millis(1150), "the password went out {:?} after the handshake", first.0);
+    // the server cannot open what the relay passes on: no answer, so nothing claims an old server (the review's F1)
+    assert!(bind_states(&events).is_empty(), "{:?}", bind_states(&events));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

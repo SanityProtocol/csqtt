@@ -80,25 +80,32 @@ impl ServerBinding {
         }
     }
 
-    /// BOUND_TRIES went unanswered by a server never seen to bind: an old one (2.5), the GETCONF goes unbound.
-    fn went_unbound(&self, events: &Events, id: usize) {
+    /// A server never seen to bind left BOUND_TRIES unanswered and then answered the unbound GETCONF: an old one (2.5).
+    /// Said at the answer, never at the switch: a server that answers neither (most often a password it no longer holds)
+    /// is no old server (the review's F1).
+    fn answered_unbound(&self, events: &Events, id: usize) {
+        // a late unbound answer after another stream's bound one says nothing: the server binds (the verify's N1)
+        if self.required() {
+            return;
+        }
         if !self.unbound_said.swap(true, Ordering::AcqRel) {
             crate::log_error!(
-                "[СЕССИЯ #{id}] SRTP: сервер не ответил на ключи, привязанные к паролю, — старый сервер; сессии без привязки"
+                "[СЕССИЯ #{id}] SRTP: сервер ответил без ключей, привязанных к паролю, — старый сервер; сессии без привязки"
             );
             events.bind("unbound");
         }
     }
 
     /// Every bound try went unanswered by a server that answered bound before, and none of this run's streams has had
-    /// a bound answer: the session fails, the password is not sent unbound.
+    /// a bound answer: the session fails, the password is not sent unbound. A server is silent to a password it does not
+    /// hold, so the likeliest cause is said first (the review's F1): the password removed or expired on the server.
     fn refused(&self, events: &Events, id: usize) {
         if self.bound_said.load(Ordering::Acquire) {
             return;
         }
         if !self.refused_said.swap(true, Ordering::AcqRel) {
             crate::log_error!(
-                "[СЕССИЯ #{id}] SRTP: сервер не ответил на ключи, привязанные к паролю, хотя раньше отвечал — возможен перехват на пути; без привязки пароль не отправлен"
+                "[СЕССИЯ #{id}] SRTP: сервер не ответил на ключи, привязанные к паролю, хотя раньше отвечал: пароль удалён или истёк на сервере, сервер вернули на старую версию или подключение перехвачено; без привязки пароль не отправлен"
             );
             events.bind("refused");
         }
@@ -1469,6 +1476,7 @@ async fn request_configuration(
     // under the handshake's own keys, the wait starting over. Once this server and password answered bound (the app's
     // memory, or any stream of this run), nothing goes unbound: a failure stays a failure.
     let mut bound = handshake.is_some();
+    let mut unbound = false;
     let schedule: Vec<u64> = if bound && !config.bind.required() {
         CONFIG_RESPONSE_TIMEOUT_MS[..BOUND_TRIES]
             .iter()
@@ -1487,7 +1495,13 @@ async fn request_configuration(
         {
             install_cipher_pair(&writer.shared, cipher_pair(keys)?);
             bound = false;
-            config.bind.went_unbound(events, config.id);
+            unbound = true;
+            // said whatever comes after: the password goes under the handshake's own keys from here (the verify's N2)
+            crate::log_error!(
+                "[СЕССИЯ #{}] SRTP: нет ответа на ключи, привязанные к паролю, за {} попытки — GETCONF без привязки",
+                config.id,
+                BOUND_TRIES
+            );
         }
         if !config.srtp_mode.uses_dtls()
             && config.client_wrap_key != [0; 32]
@@ -1519,6 +1533,8 @@ async fn request_configuration(
                     if bound {
                         // it opened under the bound key: made by a server that knows the password, for this handshake
                         config.bind.confirmed(events, config.id);
+                    } else if unbound {
+                        config.bind.answered_unbound(events, config.id);
                     }
                     if is_panel_restart_notice(packet.as_slice()) {
                         events.panel_restart();
@@ -2529,6 +2545,45 @@ mod tests {
         assert!(message.contains("GETCONF"));
         assert!(message.contains("timeout"));
         assert!(!message.contains("FATAL_"));
+    }
+
+    fn bind_said(events: &crate::events::Events) -> Vec<String> {
+        events
+            .captured()
+            .into_iter()
+            .filter(|(kind, _)| kind == "BIND")
+            .map(|(_, json)| {
+                serde_json::from_str::<serde_json::Value>(&json).unwrap()["state"].as_str().unwrap().to_owned()
+            })
+            .collect()
+    }
+
+    /// D2: each outcome is said once a run, and nothing against the run's bound answer comes after it: neither a late
+    /// unbound answer of a stream that switched before it (the verify's N1) nor a stream failing after it.
+    #[test]
+    fn a_run_says_each_binding_outcome_once_and_nothing_against_its_bound_answer() {
+        let events = crate::events::Events::new(true);
+        let bind = ServerBinding::new(false);
+        bind.confirmed(&events, 1);
+        bind.answered_unbound(&events, 2);
+        bind.refused(&events, 3);
+        bind.confirmed(&events, 4);
+        assert!(bind.required());
+        assert_eq!(bind_said(&events), ["bound"]);
+
+        let events = crate::events::Events::new(true);
+        let bind = ServerBinding::new(false);
+        bind.answered_unbound(&events, 1);
+        bind.answered_unbound(&events, 2);
+        assert!(!bind.required());
+        assert_eq!(bind_said(&events), ["unbound"]);
+
+        let events = crate::events::Events::new(true);
+        let bind = ServerBinding::new(true);
+        bind.refused(&events, 1);
+        bind.refused(&events, 2);
+        bind.answered_unbound(&events, 3);
+        assert_eq!(bind_said(&events), ["refused"]);
     }
 
     #[test]
