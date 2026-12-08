@@ -165,7 +165,8 @@ impl Seen {
 #[derive(Clone, Copy)]
 enum Preflights {
     Allow { max_age: Option<u32> },
-    Refuse,
+    /// a status other than 2xx, everything else allowed
+    Refuse(u16),
 }
 
 struct Server {
@@ -218,7 +219,7 @@ async fn start_server(http2: bool, preflights: Preflights) -> Server {
 fn preflight_answer(preflights: Preflights, origin: &str) -> (u16, Vec<(&'static str, String)>) {
     match preflights {
         // everything allowed but the status: only the status refuses
-        Preflights::Refuse => (403, preflight_answer(Preflights::Allow { max_age: Some(600) }, origin).1),
+        Preflights::Refuse(status) => (status, preflight_answer(Preflights::Allow { max_age: Some(600) }, origin).1),
         Preflights::Allow { max_age } => {
             let mut headers = vec![
                 ("access-control-allow-origin", origin.to_owned()),
@@ -250,6 +251,7 @@ async fn serve_h2<S: AsyncRead + AsyncWrite + Unpin>(io: S, seen: Arc<Mutex<Vec<
             while let Some(Ok(chunk)) = body.data().await {
                 let _ = body.flow_control().release_capacity(chunk.len());
             }
+            let path_of_big = path == "/big";
             seen.lock().unwrap().push(Seen { method: method.clone(), path, headers });
             let (status, extra) =
                 if method == "OPTIONS" { preflight_answer(preflights, &origin) } else { (200, Vec::new()) };
@@ -258,7 +260,10 @@ async fn serve_h2<S: AsyncRead + AsyncWrite + Unpin>(io: S, seen: Arc<Mutex<Vec<
                 response = response.header(name, value);
             }
             let Ok(mut stream) = respond.send_response(response.body(()).unwrap(), false) else { return };
-            let _ = stream.send_data(bytes::Bytes::from_static(b"{}"), true);
+            // `/big`: an answer past vk_web's cap, with no length named, as a compressed answer reads once opened
+            let body = if path_of_big { bytes::Bytes::from(vec![b' '; crate::vk_web::MAX_ANSWER + 1]) } else { bytes::Bytes::from_static(b"{}") };
+            stream.reserve_capacity(body.len());
+            let _ = stream.send_data(body, true);
         });
     }
 }
@@ -467,13 +472,27 @@ async fn chrome_sends_its_document_request_for_the_captcha_page() {
 }
 
 #[tokio::test]
-async fn a_refused_preflight_stops_the_request() {
-    let server = start_server(true, Preflights::Refuse).await;
+async fn a_refused_preflight_stops_the_request_and_is_its_answer() {
+    // a browser sends no POST after a refused preflight; the caller still reads VK's status — a 429 is the limit, not
+    // «no answer» (the review's F1)
+    for status in [403u16, 429] {
+        let server = start_server(true, Preflights::Refuse(status)).await;
+        let browser = web(Impersonate::ChromeV148, &server, None);
+        let guest = teams_post(&server, "/api/v150/rapi/auth/guest", Body::Json("{}".into()));
+        let answer = browser.send(&guest).await.unwrap();
+        assert_eq!((answer.status, answer.body.len()), (status, 0));
+        let methods: Vec<String> = seen(&server).into_iter().map(|s| s.method).collect();
+        assert_eq!(methods, ["OPTIONS"]);
+    }
+}
+
+#[tokio::test]
+async fn an_answer_longer_than_the_cap_is_refused_as_it_is_read() {
+    let server = start_server(true, Preflights::Allow { max_age: None }).await;
     let browser = web(Impersonate::ChromeV148, &server, None);
-    let guest = teams_post(&server, "/api/v150/rapi/auth/guest", Body::Json("{}".into()));
-    assert!(browser.send(&guest).await.is_err(), "a browser sends no POST after a refused preflight");
-    let methods: Vec<String> = seen(&server).into_iter().map(|s| s.method).collect();
-    assert_eq!(methods, ["OPTIONS"]);
+    let big = teams_post(&server, "/big", Body::Form("a=1".into()));
+    let error = browser.send(&big).await.unwrap_err().to_string();
+    assert!(error.contains("слишком большой"), "{error}");
 }
 
 #[tokio::test]
@@ -564,6 +583,30 @@ async fn http1_is_written_as_chrome_writes_it() {
     assert_eq!((left.method.as_str(), written), ("POST", leaving));
     assert_eq!((left.header("Sec-Fetch-Mode"), left.header("Sec-Fetch-Storage-Access")), (Some("no-cors"), Some("active")));
 
+    // a JSON POST to a host on HTTP/1.1: Chrome's preflight there, as A134's to privacy-cs.mail.ru, has no Priority
+    let json = Request::post(url(&server, OK_API, "/json"), TEAMS, Body::Json("{}".into()));
+    browser.send(&json).await.unwrap();
+    let preflight = self::seen(&server).into_iter().find(|seen| seen.method == "OPTIONS").unwrap();
+    let written: Vec<&str> = preflight.headers.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        written,
+        [
+            "Host",
+            "Connection",
+            "Accept",
+            "Access-Control-Request-Method",
+            "Access-Control-Request-Headers",
+            "Origin",
+            "User-Agent",
+            "Sec-Fetch-Mode",
+            "Sec-Fetch-Site",
+            "Sec-Fetch-Dest",
+            "Referer",
+            "Accept-Encoding",
+            "Accept-Language",
+        ]
+    );
+
     let firefox_server = start_server(false, Preflights::Allow { max_age: None }).await;
     let firefox = web(Impersonate::FirefoxV148, &firefox_server, None);
     firefox
@@ -634,4 +677,12 @@ fn the_shape_follows_the_profile() {
     assert_eq!(shapes["opera"], Shape::Chromium);
     assert_eq!(shapes["firefox"], Shape::Firefox);
     assert_eq!(shapes["safari"], Shape::Safari);
+    // a phone's browser has VK's mobile site open, a desktop's vk.ru (the review's F2)
+    let page = |impersonate, os| {
+        Web::new(primp::Client::builder().impersonate(impersonate).impersonate_os(os), LANGUAGES).unwrap().vk_page()
+    };
+    assert_eq!(page(Impersonate::ChromeV148, ImpersonateOS::Android), crate::vk_web::VK_MOBILE);
+    assert_eq!(page(Impersonate::FirefoxV148, ImpersonateOS::Android), crate::vk_web::VK_MOBILE);
+    assert_eq!(page(Impersonate::ChromeV148, ImpersonateOS::Windows), VK);
+    assert_eq!(page(Impersonate::ChromeV148, ImpersonateOS::Linux), VK);
 }

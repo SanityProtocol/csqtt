@@ -31,8 +31,11 @@ pub struct Page {
 
 /// VK Teams' web client, the VK Teams guest's page.
 pub const TEAMS: Page = Page { origin: "https://myteam.mail.ru", referer: "https://myteam.mail.ru/" };
-/// VK's site, the account's page.
+/// VK's site, the account's page on a desktop browser (`Web::vk_page`).
 pub const VK: Page = Page { origin: "https://vk.ru", referer: "https://vk.ru/" };
+/// VK's site on a phone: VK sends a mobile browser from vk.ru to m.vk.ru, and every VK request of real Chrome Android 134
+/// came from it (24 of 24 in the measurement's capture, none from vk.ru).
+pub const VK_MOBILE: Page = Page { origin: "https://m.vk.ru", referer: "https://m.vk.ru/" };
 /// VK ID, the captcha's page.
 pub const VK_ID: Page = Page { origin: "https://id.vk.ru", referer: "https://id.vk.ru/" };
 
@@ -192,9 +195,18 @@ impl Web {
         self.identity.user_agent.to_str().unwrap_or_default()
     }
 
-    /// Sends `request` as the page would: after its preflight, when CORS asks for one and no kept answer covers it. An
-    /// error is a transport failure — no connection, a timeout, a preflight a browser would stop at, an answer longer
-    /// than `MAX_ANSWER`.
+    /// VK's site as this browser has it open: the mobile site for a phone's browser (client hints `?1`, or a phone's
+    /// User-Agent), vk.ru on a desktop (card p3-request-shape-like-web, the review's F2).
+    pub fn vk_page(&self) -> Page {
+        let mobile = self.identity.sec_ch_ua_mobile.as_ref().is_some_and(|value| value == "?1")
+            || ["Android", "Mobile", "iPhone"].iter().any(|word| self.user_agent().contains(word));
+        if mobile { VK_MOBILE } else { VK }
+    }
+
+    /// Sends `request` as the page would: after its preflight, when CORS asks for one and no kept answer covers it. A
+    /// preflight VK answers with a status other than 2xx stops the request, and that status is the answer, with no body
+    /// (a 429 still reads as VK's limit; the review's F1). An error is a transport failure — no connection, a timeout, a
+    /// preflight answer that does not allow the request, an answer longer than `MAX_ANSWER`.
     pub async fn send(&self, request: &Request) -> Result<Answer> {
         let url = Url::parse(&request.url).context("неверный адрес VK")?;
         let site = site(request.page.origin, &url);
@@ -202,8 +214,10 @@ impl Web {
             && let Some(asked) = cors_asked_headers(request)
         {
             let key = (request.page.origin.to_owned(), url.as_str().to_owned());
-            if !self.preflight_kept(&key, &request.method, &asked) {
-                self.preflight(request, &url, site, &asked, key).await?;
+            if !self.preflight_kept(&key, &request.method, &asked)
+                && let Some(refused) = self.preflight(request, &url, site, &asked, key).await?
+            {
+                return Ok(refused);
             }
         }
         let cookie = match &request.cookie {
@@ -226,10 +240,7 @@ impl Web {
             .iter()
             .filter_map(|value| value.to_str().ok().map(str::to_owned))
             .collect();
-        let body = response.bytes().await.context("ответ VK")?;
-        if body.len() > MAX_ANSWER {
-            bail!("слишком большой ответ VK");
-        }
+        let body = read_capped(response).await?;
         Ok(Answer { status, set_cookies, body })
     }
 
@@ -247,7 +258,7 @@ impl Web {
         site: &'static str,
         asked: &[String],
         key: (String, String),
-    ) -> Result<()> {
+    ) -> Result<Option<Answer>> {
         let headers = self.preflight_headers(request, site, asked)?;
         let response = self
             .client
@@ -256,11 +267,14 @@ impl Web {
             .send()
             .await
             .context("предварительный запрос CORS")?;
-        let status = response.status();
+        let status = response.status().as_u16();
         let answer = response.headers().clone();
         // the body is read so that the connection can carry the request
-        let _ = response.bytes().await;
-        let allowed = allowed_by(&answer, request.page.origin, status.as_u16())
+        let _ = read_capped(response).await;
+        if !(200..300).contains(&status) {
+            return Ok(Some(Answer { status, set_cookies: Vec::new(), body: bytes::Bytes::new() }));
+        }
+        let allowed = allowed_by(&answer, request.page.origin)
             .context("VK не разрешил запрос: предварительный запрос CORS")?;
         if !covers(&allowed, &request.method, asked) {
             bail!("VK не разрешил запрос: предварительный запрос CORS не покрывает его");
@@ -268,7 +282,7 @@ impl Web {
         if allowed.until > Instant::now() {
             self.preflights.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(key, allowed);
         }
-        Ok(())
+        Ok(None)
     }
 
     fn preflight_headers(&self, request: &Request, site: &'static str, asked: &[String]) -> Result<HeaderMap> {
@@ -438,6 +452,18 @@ impl Web {
     }
 }
 
+/// An answer's body, read up to `MAX_ANSWER` (decompressed: a compressed answer names no length to check first).
+async fn read_capped(mut response: primp::Response) -> Result<bytes::Bytes> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.context("ответ VK")? {
+        if body.len() + chunk.len() > MAX_ANSWER {
+            bail!("слишком большой ответ VK");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body.into())
+}
+
 const CHROME_DOCUMENT_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,\
 image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7";
 const FIREFOX_DOCUMENT_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
@@ -501,12 +527,9 @@ fn cors_asked_headers(request: &Request) -> Option<Vec<String>> {
     Some(asked)
 }
 
-/// What a preflight's answer allows, or `None` where a browser stops: a status other than 2xx, or an
-/// `Access-Control-Allow-Origin` that is neither the page's origin nor `*`.
-fn allowed_by(answer: &HeaderMap, origin: &str, status: u16) -> Option<Allowed> {
-    if !(200..300).contains(&status) {
-        return None;
-    }
+/// What a 2xx preflight answer allows, or `None` where a browser stops: an `Access-Control-Allow-Origin` that is
+/// neither the page's origin nor `*`. (A status other than 2xx stops the request too; `Web::preflight` returns it.)
+fn allowed_by(answer: &HeaderMap, origin: &str) -> Option<Allowed> {
     let allow_origin = answer.get("access-control-allow-origin")?.to_str().ok()?.trim();
     if allow_origin != "*" && allow_origin != origin {
         return None;
@@ -543,11 +566,12 @@ fn covers(allowed: &Allowed, method: &Method, asked: &[String]) -> bool {
 }
 
 /// The `Accept-Language` Chrome builds from the device's languages (`tags`: BCP 47, most preferred first, comma
-/// separated, as Android's `LocaleList.toLanguageTags()` gives them). A language with a region is followed by the
-/// language alone unless the list names it; a list with no English ends with `en-US`, `en`, as Chrome's own list for a
-/// non-English phone does; the first has no weight, each next 0.1 less, down to 0.1 (net/http/http_util.cc
-/// `GenerateAcceptLanguageHeader`). An English phone sends `en-US,en;q=0.9`, a Russian one
-/// `ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7`; Firefox 158 builds the same. No languages: the Russian phone's.
+/// separated, as Android's `LocaleList.toLanguageTags()` gives them). A list with no English ends with `en-US`, as
+/// Chrome's own list for a non-English phone does; each language with a region is followed by the language alone after
+/// the run of tags that share it (net/http/http_util.cc `ExpandLanguageList`: `en-US,en-CA` → `en-US,en-CA,en`), a
+/// later copy dropped; the first has no weight, each next 0.1 less, down to 0.1 (`GenerateAcceptLanguageHeader`). An
+/// English phone sends `en-US,en;q=0.9`, a Russian one `ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7`; Firefox 158 builds the
+/// same. No languages: the Russian phone's.
 pub fn accept_language(tags: &str) -> String {
     let mut languages: Vec<String> = Vec::new();
     for tag in tags.split([',', ';']) {
@@ -570,16 +594,17 @@ pub fn accept_language(tags: &str) -> String {
         languages.push("en-US".to_owned());
     }
     let mut expanded: Vec<String> = Vec::new();
-    for tag in &languages {
+    let mut add = |tag: &str| {
         if !expanded.iter().any(|known| known.eq_ignore_ascii_case(tag)) {
-            expanded.push(tag.clone());
+            expanded.push(tag.to_owned());
         }
+    };
+    for (index, tag) in languages.iter().enumerate() {
+        add(tag);
         let language = base(tag);
-        if tag.contains('-')
-            && !languages.iter().any(|known| known.eq_ignore_ascii_case(&language))
-            && !expanded.iter().any(|known| known.eq_ignore_ascii_case(&language))
-        {
-            expanded.push(language);
+        let run_goes_on = languages.get(index + 1).is_some_and(|next| base(next) == language);
+        if !tag.eq_ignore_ascii_case(&language) && !run_goes_on {
+            add(&language);
         }
     }
     let mut header = String::new();
@@ -733,25 +758,24 @@ mod tests {
     #[test]
     fn a_preflight_answer_is_kept_as_chrome_keeps_it() {
         let mut answer = HeaderMap::new();
-        assert!(allowed_by(&answer, TEAMS.origin, 204).is_none(), "no Access-Control-Allow-Origin");
+        assert!(allowed_by(&answer, TEAMS.origin).is_none(), "no Access-Control-Allow-Origin");
         answer.insert("access-control-allow-origin", HeaderValue::from_static("https://other.example"));
-        assert!(allowed_by(&answer, TEAMS.origin, 204).is_none(), "another origin");
+        assert!(allowed_by(&answer, TEAMS.origin).is_none(), "another origin");
         answer.insert("access-control-allow-origin", HeaderValue::from_static("https://myteam.mail.ru"));
-        assert!(allowed_by(&answer, TEAMS.origin, 403).is_none(), "not 2xx");
         answer.insert("access-control-allow-headers", HeaderValue::from_static("Content-Type, X-Teams-Aimsid"));
         let asked = ["content-type".to_owned(), "x-teams-aimsid".to_owned()];
-        let allowed = allowed_by(&answer, TEAMS.origin, 204).unwrap();
+        let allowed = allowed_by(&answer, TEAMS.origin).unwrap();
         assert!(covers(&allowed, &Method::POST, &asked));
         assert!(!covers(&allowed, &Method::PUT, &asked), "PUT is not named");
         assert!(!covers(&allowed, &Method::POST, &["x-other".to_owned()]));
         let default_age = allowed.until.saturating_duration_since(Instant::now());
         assert!(default_age <= PREFLIGHT_DEFAULT_AGE && default_age > Duration::from_secs(4), "5 s when none is named");
         answer.insert("access-control-max-age", HeaderValue::from_static("86400"));
-        let capped = allowed_by(&answer, TEAMS.origin, 200).unwrap().until.saturating_duration_since(Instant::now());
+        let capped = allowed_by(&answer, TEAMS.origin).unwrap().until.saturating_duration_since(Instant::now());
         assert!(capped <= PREFLIGHT_MAX_AGE && capped > PREFLIGHT_MAX_AGE - Duration::from_secs(5), "2 h at most");
         answer.insert("access-control-allow-headers", HeaderValue::from_static("*"));
         answer.insert("access-control-allow-methods", HeaderValue::from_static("put, DELETE"));
-        let any = allowed_by(&answer, TEAMS.origin, 200).unwrap();
+        let any = allowed_by(&answer, TEAMS.origin).unwrap();
         assert!(covers(&any, &Method::PUT, &["x-anything".to_owned()]));
     }
 
@@ -776,7 +800,12 @@ mod tests {
         assert_eq!(accept_language(""), "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7");
         assert_eq!(accept_language("ru-RU,en-US"), "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7");
         assert_eq!(accept_language("ru_RU, uk-UA"), "ru-RU,ru;q=0.9,uk-UA;q=0.8,uk;q=0.7,en-US;q=0.6,en;q=0.5");
-        assert_eq!(accept_language("en-US,en-GB"), "en-US,en;q=0.9,en-GB;q=0.8");
+        // Chromium's own cases of ExpandLanguageList
+        assert_eq!(accept_language("en-US,en-GB"), "en-US,en-GB;q=0.9,en;q=0.8");
+        assert_eq!(
+            accept_language("en-US,fr-CA,it,fr,es-AR,it-IT"),
+            "en-US,en;q=0.9,fr-CA;q=0.8,fr;q=0.7,it;q=0.6,es-AR;q=0.5,es;q=0.4,it-IT;q=0.3"
+        );
         assert_eq!(accept_language("ru,ru-RU"), "ru,ru-RU;q=0.9,en-US;q=0.8,en;q=0.7");
         assert_eq!(accept_language("de-DE-u-fw-mon,bad tag,x"), "de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7");
         let four = accept_language("fr-FR,de-DE,es-ES,it-IT");

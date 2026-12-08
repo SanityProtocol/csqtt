@@ -609,7 +609,6 @@ dependencies = [
  "tokio-util",
  "tower-service",
  "tun",
- "webpki-roots",
  "x25519-dalek",
 ]
 

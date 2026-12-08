@@ -182,11 +182,11 @@ impl HttpTransport {
 }
 
 impl Transport for HttpTransport {
-    /// A form POST from VK's site, as its page's script sends it (card p3-request-shape-like-web): `Sec-Fetch-Site` is
+    /// A form POST from VK's site (m.vk.ru on a phone), as its page's script sends it (card p3-request-shape-like-web): `Sec-Fetch-Site` is
     /// read from the address, so `site` names only how the answer reads.
     fn post<'a>(&'a self, endpoint: &'a str, fields: &'a [(String, String)], _site: Site) -> BoxFuture<'a, Result<Value>> {
         Box::pin(async move {
-            let request = crate::vk_web::Request::post(endpoint, crate::vk_web::VK, crate::vk_web::Body::Form(form(fields)));
+            let request = crate::vk_web::Request::post(endpoint, self.web.vk_page(), crate::vk_web::Body::Form(form(fields)));
             let answer = self.web.send(&request).await?;
             if !(200..300).contains(&answer.status) {
                 return Err(HttpStatus(answer.status).into());

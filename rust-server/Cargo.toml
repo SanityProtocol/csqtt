@@ -50,7 +50,6 @@ tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "net", "s
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tokio-util = { version = "0.7", features = ["io"] }
 tun = "=0.8.14"
-webpki-roots = "=1.0.9"
 x25519-dalek = { version = "2.0", features = ["static_secrets"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

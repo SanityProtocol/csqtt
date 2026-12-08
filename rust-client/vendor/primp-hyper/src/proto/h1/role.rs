@@ -1587,11 +1587,15 @@ fn title_case(dst: &mut Vec<u8>, name: &[u8]) {
 /// it. `Host` comes first, as Chrome and Firefox write it, and the rest in the order the request gives them. Every name
 /// is in Title-Case but the client hints (`sec-ch-*`), which Chromium writes in lower case (`sec-ch-ua-platform`,
 /// `User-Agent`, `sec-ch-ua`, …: real Chrome Android 134 to calls.okcdn.ru). Two headers a browser sends only over
-/// HTTP/2 are left out: `te` (Firefox's `te: trailers`) and, on a request with client hints, which only Chromium sends,
-/// `priority` (Chromium adds it in its HTTP/2 and HTTP/3 layers alone; Firefox sends `Priority` over HTTP/1.1 too).
+/// HTTP/2 are left out: `te` (Firefox's `te: trailers`) and, unless the browser is Firefox (its User-Agent says so),
+/// `priority` (Chromium adds it in its HTTP/2 and HTTP/3 layers alone, preflights included; Firefox sends `Priority`
+/// over HTTP/1.1 too).
 #[cfg(feature = "client")]
 fn write_headers_browser(headers: &HeaderMap, dst: &mut Vec<u8>) {
-    let chromium = headers.contains_key("sec-ch-ua");
+    let firefox = headers
+        .get(header::USER_AGENT)
+        .and_then(|agent| agent.to_str().ok())
+        .is_some_and(|agent| agent.contains("Firefox/"));
     let mut write = |name: &HeaderName, value: &HeaderValue| {
         let name_bytes = name.as_str().as_bytes();
         if name_bytes.starts_with(b"sec-ch-") {
@@ -1607,7 +1611,7 @@ fn write_headers_browser(headers: &HeaderMap, dst: &mut Vec<u8>) {
         write(&header::HOST, value);
     }
     for (name, value) in headers {
-        if name == header::HOST || name == header::TE || (chromium && name.as_str() == "priority") {
+        if name == header::HOST || name == header::TE || (!firefox && name.as_str() == "priority") {
             continue;
         }
         write(name, value);

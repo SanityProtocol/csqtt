@@ -83,12 +83,13 @@ impl Https {
 impl Http for Https {
     fn post<'a>(&'a self, url: &'a str, body: String, cookie: Option<&'a str>) -> BoxFuture<'a, Result<Reply>> {
         Box::pin(async move {
-            let mut request = vk_web::Request::post(url, vk_web::VK, vk_web::Body::Form(body));
+            let web = &self.clients().await?.account;
+            // VK's mobile site: the server's browser is Chrome on Android (the review's F2)
+            let mut request = vk_web::Request::post(url, web.vk_page(), vk_web::Body::Form(body));
             request.cookie = cookie.filter(|cookie| !cookie.is_empty()).map(str::to_owned);
             if request.cookie.as_deref().is_some_and(|cookie| cookie.contains(['\r', '\n'])) {
                 bail!("cookie с переводом строки");
             }
-            let web = &self.clients().await?.account;
             reply_of(web.send(&request).await.context("VK не ответил")?)
         })
     }
@@ -102,17 +103,20 @@ impl Http for Https {
 }
 
 /// This server's browser key, read from its file or made once and kept (0600, beside the account's key). A server that
-/// cannot keep it draws a key for this run and says so.
+/// cannot keep it, or cannot read the one it has (the file stays: the review's F8), draws a key for this run and says so.
 fn browser_key(dir: &Path) -> Vec<u8> {
     let path = dir.join(BROWSER_KEY_FILE);
-    match std::fs::read(&path) {
-        Ok(key) if key.len() == 16 => return key,
-        Ok(_) => eprintln!("[VK SERVER] {} повреждён: ключ браузера сделан заново", path.display()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => eprintln!("[VK SERVER] {} не прочитан ({error}): ключ браузера сделан заново", path.display()),
-    }
     let mut key = [0u8; 16];
     rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut key);
+    match std::fs::read(&path) {
+        Ok(kept) if kept.len() == 16 => return kept,
+        Ok(_) => eprintln!("[VK SERVER] {} повреждён: ключ браузера сделан заново", path.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            eprintln!("[VK SERVER] {} не прочитан ({error}): версия Chrome на этот запуск", path.display());
+            return key.to_vec();
+        }
+    }
     if let Err(error) = crate::vk_server::write_private(&path, &key) {
         eprintln!("[VK SERVER] Ключ браузера не записан ({error:#}): версия Chrome на этот запуск");
     }
@@ -173,6 +177,15 @@ mod tests {
         std::fs::write(dir.join(BROWSER_KEY_FILE), b"short").unwrap();
         let again = browser_key(&dir);
         assert!(again.len() == 16 && again != first, "a damaged key is made again");
+        assert_eq!(std::fs::read(dir.join(BROWSER_KEY_FILE)).unwrap(), again, "and kept");
+        // a key that cannot be read stays as it is: the run gets one of its own (the review's F8)
+        if unsafe { libc::geteuid() } != 0 {
+            std::fs::set_permissions(dir.join(BROWSER_KEY_FILE), std::fs::Permissions::from_mode(0o000)).unwrap();
+            let run = browser_key(&dir);
+            assert!(run.len() == 16 && run != again);
+            std::fs::set_permissions(dir.join(BROWSER_KEY_FILE), std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(std::fs::read(dir.join(BROWSER_KEY_FILE)).unwrap(), again, "not overwritten");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -1,7 +1,7 @@
 use crate::profiles::SavedProfile;
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use crate::vk_web::{Body, Kind, Request, VK, VK_ID, Web};
+use crate::vk_web::{Body, Kind, Request, VK_ID, Web};
 use primp::Method;
 use rand::RngExt;
 use regex::Regex;
@@ -567,12 +567,12 @@ impl CaptchaSession<'_> {
         }
     }
 
-    /// The captcha's page, as a navigation from VK's site (card p3-request-shape-like-web).
+    /// The captcha's page, as a navigation from VK's site (m.vk.ru on a phone; card p3-request-shape-like-web).
     async fn fetch_html(&self, endpoint: &str) -> Result<String> {
         let page = Request {
             method: Method::GET,
             url: endpoint.to_owned(),
-            page: VK,
+            page: self.client.vk_page(),
             kind: Kind::Document,
             body: Body::None,
             headers: Vec::new(),

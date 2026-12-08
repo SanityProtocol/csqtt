@@ -29,6 +29,10 @@ def inputs(src):
             dirs[:] = sorted(x for x in dirs if not (top == "rust-server" and d == os.path.join(src, top)
                                                        and x in ("target", "dist")))
             out += [os.path.join(d, f) for f in files]
+    # the core's vendored crates, the server's too since card p3-request-shape-like-web (rust-server/Cargo.toml [patch])
+    for d, dirs, files in os.walk(os.path.join(src, "rust-client/vendor")):
+        dirs.sort()
+        out += [os.path.join(d, f) for f in files]
     out.append(os.path.join(src, "app/src/main/assets/domains.txt"))   # include_str! in rust-server/web_panel.rs
     rows = sorted((os.path.relpath(p, src).replace(os.sep, "/"), p) for p in out)
     rows += [("ci/" + n, os.path.join(CI, n)) for n in ("Dockerfile.server", "build-server.sh")]
