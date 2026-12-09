@@ -50,51 +50,13 @@ pub struct DtlsCertificate {
 }
 
 const CERTIFICATE_COMMON_NAME: &str = "WebRTC";
-const CERTIFICATE_VALIDITY_DAYS: i64 = 30;
+// the form of the certificates of VK's Android app and SFU (measured 2026-12-08): valid from a day before it was made, to
+// the second, for 31 days
+const CERTIFICATE_BACKDATE_SECS: u64 = 86_400;
+const CERTIFICATE_LIFETIME_SECS: u64 = 30 * 86_400;
 
 fn dtls_rng() -> SystemRandom {
     SystemRandom::new()
-}
-
-fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year } as i64;
-    let era = if year >= 0 { year } else { year - 399 } / 400;
-    let year_of_era = year - era * 400;
-    let month_prime = ((month + 9) % 12) as i64;
-    let day_of_year = (153 * month_prime + 2) / 5 + day as i64 - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146097 + day_of_era - 719468
-}
-
-fn civil_from_days(days: i64) -> (i32, u32, u32) {
-    let shifted = days + 719468;
-    let era = if shifted >= 0 {
-        shifted
-    } else {
-        shifted - 146096
-    } / 146097;
-    let day_of_era = shifted - era * 146097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365;
-    let year = year_of_era + era * 400;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_prime = (5 * day_of_year + 2) / 153;
-    let day = (day_of_year - (153 * month_prime + 2) / 5 + 1) as u32;
-    let month = if month_prime < 10 {
-        month_prime + 3
-    } else {
-        month_prime - 9
-    } as u32;
-    let year = if month <= 2 { year + 1 } else { year };
-    (year as i32, month, day)
-}
-
-fn utc_today() -> (i32, u32, u32) {
-    let seconds = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs() as i64)
-        .unwrap_or_default();
-    civil_from_days(seconds.div_euclid(86_400))
 }
 
 fn random_u64() -> Result<u64> {
@@ -121,11 +83,14 @@ impl DtlsCertificate {
         params.key_usages = Vec::new();
         params.extended_key_usages = Vec::new();
         params.serial_number = Some(rcgen::SerialNumber::from(random_u64()?));
-        let (year, month, day) = utc_today();
-        params.not_before = rcgen::date_time_ymd(year, month as u8, day as u8);
-        let (year, month, day) =
-            civil_from_days(days_from_civil(year, month, day) + CERTIFICATE_VALIDITY_DAYS);
-        params.not_after = rcgen::date_time_ymd(year, month as u8, day as u8);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or_default();
+        let epoch = rcgen::date_time_ymd(1970, 1, 1);
+        params.not_before =
+            epoch + std::time::Duration::from_secs(now.saturating_sub(CERTIFICATE_BACKDATE_SECS));
+        params.not_after = epoch + std::time::Duration::from_secs(now + CERTIFICATE_LIFETIME_SECS);
         let certificate = params
             .self_signed(&key_pair)
             .map_err(|error| anyhow::anyhow!("cannot self-sign the certificate: {error}"))?;
@@ -1583,34 +1548,32 @@ impl DtlsClientHandshake {
             cookie: cookie.to_vec(),
             cipher_suites: CLIENT_HELLO_CIPHER_SUITES.to_vec(),
             compression_methods: vec![0],
+            // VK's Android app's hello (8.186, measured 2026-12-08): these values in this order, and no session_ticket
+            // (the client never resumes a session); every csqtt server since 2.5.0 takes it
             extensions: vec![
-                Extension {
-                    ext_type: EXT_EXTENDED_MASTER_SECRET,
-                    body: Vec::new(),
-                },
                 Extension {
                     ext_type: EXT_RENEGOTIATION_INFO,
                     body: vec![0],
-                },
-                Extension {
-                    ext_type: EXT_SUPPORTED_GROUPS,
-                    body: encode_u16_list(CLIENT_HELLO_SUPPORTED_GROUPS),
                 },
                 Extension {
                     ext_type: EXT_EC_POINT_FORMATS,
                     body: vec![1, 0],
                 },
                 Extension {
-                    ext_type: EXT_SESSION_TICKET,
+                    ext_type: EXT_USE_SRTP,
+                    body: srtp_body_from_profiles(CLIENT_HELLO_SRTP_PROFILES),
+                },
+                Extension {
+                    ext_type: EXT_EXTENDED_MASTER_SECRET,
                     body: Vec::new(),
+                },
+                Extension {
+                    ext_type: EXT_SUPPORTED_GROUPS,
+                    body: encode_u16_list(CLIENT_HELLO_SUPPORTED_GROUPS),
                 },
                 Extension {
                     ext_type: EXT_SIGNATURE_ALGORITHMS,
                     body: encode_u16_list(CLIENT_HELLO_SIGNATURE_ALGORITHMS),
-                },
-                Extension {
-                    ext_type: EXT_USE_SRTP,
-                    body: srtp_body_from_profiles(CLIENT_HELLO_SRTP_PROFILES),
                 },
             ],
         }
@@ -1639,7 +1602,11 @@ impl DtlsClientHandshake {
 
     fn send_client_hello(&mut self, cookie: &[u8]) -> Result<Vec<u8>> {
         let hello = self.create_client_hello(cookie);
-        validate_client_hello(&hello)?;
+        self.send_hello(&hello)
+    }
+
+    fn send_hello(&mut self, hello: &ClientHello) -> Result<Vec<u8>> {
+        validate_client_hello(hello)?;
         let body = hello.marshal()?;
         let mut message = Vec::with_capacity(body.len() + DTLS_HANDSHAKE_HEADER_LEN);
         write_handshake_msg(
@@ -2742,41 +2709,209 @@ mod tests {
     }
 
     #[test]
-    fn dtls12_client_hello_matches_boring_ssl_calls_wire_format() {
+    fn the_client_hello_is_vk_android_apps_byte_for_byte() {
+        // card p3-dtls-hello-like-vk-app: the hello of VK's Android app 8.186 (captured 2026-12-08), its values written
+        // out here from the capture, never read from this file's constants
         let mut client = DtlsClientHandshake::new().expect("client handshake");
-        let initial_wire = client.start().expect("client start produces ClientHello");
-        assert_eq!(
-            initial_wire.len(),
-            157,
-            "ClientHello wire datagram must be exactly 157 bytes matching Chrome/WebRTC BoringSSL"
+        let wire = client.start().expect("client start produces ClientHello");
+        assert_eq!(wire.len(), 153, "one 153-B record, as the app's");
+        let (record, message) = wire.split_at(DTLS_RECORD_HEADER_LEN);
+        let (header, body) = message.split_at(DTLS_HANDSHAKE_HEADER_LEN);
+        // a handshake record of version 0xfeff, epoch 0, sequence 0, 140 B, holding one whole 128-B ClientHello
+        assert_eq!(record, &[22, 0xfe, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 140]);
+        assert_eq!(header, &[1, 0, 0, 128, 0, 0, 0, 0, 0, 0, 0, 128]);
+        let mut expected = vec![0xfe, 0xfd];
+        expected.extend_from_slice(&client.client_random);
+        expected.extend_from_slice(&[0, 0]); // no session id, no cookie
+        expected.extend_from_slice(
+            &hex::decode("0016c02bc02fcca9cca8c009c013c00ac014009c002f0035").unwrap(),
         );
-        assert_eq!(
-            &initial_wire[0..3],
-            &[22, 0xfe, 0xff],
-            "Outer record header must be Handshake with DTLS 1.0 (0xfeff) per RFC 6347 / BoringSSL"
+        expected.extend_from_slice(&[1, 0]); // null compression only
+        expected.extend_from_slice(
+            &hex::decode(concat!(
+                "0040",
+                "ff01000100",                                       // renegotiation_info
+                "000b00020100",               // ec_point_formats: uncompressed
+                "000e0009000600010008000700", // use_srtp 0x0001 0x0008 0x0007, no MKI
+                "00170000",                   // extended_master_secret
+                "000a00080006001d00170018",   // supported_groups x25519 P-256 P-384
+                "000d00140012040308040401050308050501080606010201", // signature_algorithms
+            ))
+            .unwrap(),
         );
+        assert_eq!(hex::encode(body), hex::encode(&expected));
 
-        let hello = client.create_client_hello(&[]);
-        assert_eq!(hello.version, DTLS12_VERSION);
-        assert_eq!(hello.cipher_suites, CLIENT_HELLO_CIPHER_SUITES.to_vec());
-        assert_eq!(hello.compression_methods, vec![0]);
+        let hello = ClientHello::parse(body).expect("parses back");
+        assert_eq!(hello, client.create_client_hello(&[]));
+        let order: Vec<u16> = hello.extensions.iter().map(|e| e.ext_type).collect();
+        assert_eq!(order, vec![0xff01, 0x000b, 0x000e, 0x0017, 0x000a, 0x000d]);
+        assert!(!hello.has_extension(0x0023), "no session_ticket");
         validate_client_hello(&hello).expect("client hello is valid DTLS 1.2 ECDSA P-256");
+    }
 
-        let wire = hello.marshal().expect("marshals");
-        let parsed = ClientHello::parse(&wire).expect("parses back");
-        assert_eq!(hello, parsed);
+    // the ServerHello of a server flight: its session id's length and its extensions' types, in order
+    fn server_hello_shape(flight: &[u8]) -> (usize, Vec<u16>) {
+        let record = record_fragment_range(flight, 0).expect("a ServerHello record");
+        let message = &flight[record];
+        assert_eq!(message[0], HANDSHAKE_TYPE_SERVER_HELLO);
+        let body = &message[DTLS_HANDSHAKE_HEADER_LEN..];
+        let session_id_len = body[34] as usize;
+        let mut offset = 35 + session_id_len + 3;
+        let end = offset + 2 + u16::from_be_bytes([body[offset], body[offset + 1]]) as usize;
+        offset += 2;
+        let mut types = Vec::new();
+        while offset < end {
+            types.push(u16::from_be_bytes([body[offset], body[offset + 1]]));
+            offset += 4 + u16::from_be_bytes([body[offset + 2], body[offset + 3]]) as usize;
+        }
+        assert_eq!((offset, end), (body.len(), body.len()));
+        (session_id_len, types)
+    }
+
+    fn finish_handshake(
+        client: &mut DtlsClientHandshake,
+        server: &mut DtlsServerHandshake,
+        server_flight: &[u8],
+    ) {
+        let client_flight = client.handle_datagram(server_flight).unwrap().unwrap();
+        let server_finished = server.handle_datagram(&client_flight).unwrap().unwrap();
+        client.handle_datagram(&server_finished).unwrap();
+        assert!(client.is_connected() && server.is_connected());
+        assert_eq!(client.srtp_keys(), server.srtp_keys());
+        assert_eq!(client.record_keys(), server.record_keys());
+    }
+
+    #[test]
+    fn the_server_answers_the_apps_hello_as_the_app_does() {
+        // VK's Android app, answering this hello: a 32-B session id, these extensions in this order, no session_ticket
+        let mut client = DtlsClientHandshake::new().unwrap();
+        let mut server = DtlsServerHandshake::new().unwrap();
+        let hello = client.start().unwrap();
+        let flight = server.handle_datagram(&hello).unwrap().unwrap();
         assert_eq!(
-            parsed.srtp_profiles().unwrap(),
-            CLIENT_HELLO_SRTP_PROFILES.to_vec()
+            server_hello_shape(&flight),
+            (32, vec![0x0017, 0xff01, 0x000b, 0x000e])
         );
+        finish_handshake(&mut client, &mut server, &flight);
+    }
+
+    #[test]
+    fn the_server_still_answers_the_hello_of_a_2_5_client() {
+        // every 2.5.x client's hello (and this one's before card p3-dtls-hello-like-vk-app): session_ticket offered, the
+        // old order; answered as before, with an empty session id and the ticket echoed
+        let mut client = DtlsClientHandshake::new().unwrap();
+        let mut server = DtlsServerHandshake::new().unwrap();
+        client.reset();
+        client.state = DtlsHandshakeState::AwaitingServerFlight;
+        let mut old = client.create_client_hello(&[]);
+        old.extensions = vec![
+            Extension {
+                ext_type: EXT_EXTENDED_MASTER_SECRET,
+                body: Vec::new(),
+            },
+            Extension {
+                ext_type: EXT_RENEGOTIATION_INFO,
+                body: vec![0],
+            },
+            Extension {
+                ext_type: EXT_SUPPORTED_GROUPS,
+                body: encode_u16_list(CLIENT_HELLO_SUPPORTED_GROUPS),
+            },
+            Extension {
+                ext_type: EXT_EC_POINT_FORMATS,
+                body: vec![1, 0],
+            },
+            Extension {
+                ext_type: EXT_SESSION_TICKET,
+                body: Vec::new(),
+            },
+            Extension {
+                ext_type: EXT_SIGNATURE_ALGORITHMS,
+                body: encode_u16_list(CLIENT_HELLO_SIGNATURE_ALGORITHMS),
+            },
+            Extension {
+                ext_type: EXT_USE_SRTP,
+                body: srtp_body_from_profiles(CLIENT_HELLO_SRTP_PROFILES),
+            },
+        ];
+        let hello = client.send_hello(&old).unwrap();
+        assert_eq!(hello.len(), 157, "2.5.x's 157-B hello");
+        let flight = server.handle_datagram(&hello).unwrap().unwrap();
         assert_eq!(
-            parsed.supported_groups().unwrap(),
-            CLIENT_HELLO_SUPPORTED_GROUPS.to_vec()
+            server_hello_shape(&flight),
+            (0, vec![0x0017, 0xff01, 0x000b, 0x0023, 0x000e])
         );
-        assert_eq!(
-            parsed.signature_algorithms().unwrap(),
-            CLIENT_HELLO_SIGNATURE_ALGORITHMS.to_vec()
+        finish_handshake(&mut client, &mut server, &flight);
+    }
+
+    // the elements of a certificate's tbsCertificate: (tag, content)
+    fn tbs_fields(der: &[u8]) -> Vec<(u8, Vec<u8>)> {
+        let mut position = 0;
+        let (tag, certificate) = read_der_tlv(der, &mut position).unwrap();
+        assert_eq!((tag, position), (0x30, der.len()));
+        let mut position = 0;
+        let (tag, tbs) = read_der_tlv(certificate, &mut position).unwrap();
+        assert_eq!(tag, 0x30);
+        let mut fields = Vec::new();
+        let mut position = 0;
+        while position < tbs.len() {
+            let (tag, content) = read_der_tlv(tbs, &mut position).unwrap();
+            fields.push((tag, content.to_vec()));
+        }
+        fields
+    }
+
+    #[test]
+    fn the_certificate_is_valid_from_a_day_before_it_was_made_for_31_days() {
+        // the form of the certificates of VK's Android app and SFU (captured 2026-12-08): notBefore = made − 1 day, to
+        // the second; notAfter = notBefore + 31 days; CN=WebRTC
+        let utc_time = |secs: u64| {
+            let at = rcgen::date_time_ymd(1970, 1, 1) + std::time::Duration::from_secs(secs);
+            let mut text = format!(
+                "{:02}{:02}{:02}{:02}{:02}{:02}Z",
+                at.year() % 100,
+                u8::from(at.month()),
+                at.day(),
+                at.hour(),
+                at.minute(),
+                at.second()
+            )
+            .into_bytes();
+            text.splice(0..0, [0x17, 13]);
+            text
+        };
+        let now = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        };
+        let before = now();
+        let certificate = DtlsCertificate::generate().unwrap();
+        let after = now();
+        let fields = tbs_fields(certificate.der());
+
+        // v3, a serial, the signature's algorithm, issuer, validity, subject, the key: no extensions, as rcgen makes it
+        let tags: Vec<u8> = fields.iter().map(|(tag, _)| *tag).collect();
+        assert_eq!(tags, vec![0xa0, 0x02, 0x30, 0x30, 0x30, 0x30, 0x30]);
+        let common_name = [
+            &hex::decode("310f300d06035504030c06").unwrap()[..],
+            b"WebRTC",
+        ]
+        .concat();
+        assert_eq!((&fields[3].1, &fields[5].1), (&common_name, &common_name));
+
+        let validity = &fields[4].1;
+        assert!(
+            (before..=after).any(|made| *validity
+                == [utc_time(made - 86_400), utc_time(made + 30 * 86_400)].concat()),
+            "validity {:?}, made in {before}..={after}",
+            String::from_utf8_lossy(validity)
         );
+
+        // the serial stays random: another certificate, another serial
+        let other = tbs_fields(DtlsCertificate::generate().unwrap().der());
+        assert_ne!(fields[1].1, other[1].1);
     }
 
     #[test]
