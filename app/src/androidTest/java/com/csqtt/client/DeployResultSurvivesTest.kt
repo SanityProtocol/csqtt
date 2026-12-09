@@ -247,7 +247,7 @@ class DeployResultSurvivesTest {
             compose.onAllNodes(hasText("Перезапустить")).onLast().performClick()
             compose.waitUntil(10_000) { shown("Идёт перезапуск") }
             tab("Главная")
-            compose.waitUntil(10_000) { shown("Хельсинки") }
+            compose.waitUntil(10_000) { shown("Хельсинки") && deploy.onScreen.value == null }
             checkNotNull(server.gate).countDown()
             compose.waitUntil(15_000) { shown("Хельсинки: сервер перезапущен") }
             assertTrue(owners.questions.pending.value.none { it.id == DeployOwner.questionId(vps) })
@@ -263,7 +263,7 @@ class DeployResultSurvivesTest {
             compose.onAllNodes(hasText("Перезапустить")).onLast().performClick()
             compose.waitUntil(10_000) { shown("Идёт перезапуск") }
             tab("Главная")
-            compose.waitUntil(10_000) { shown("Хельсинки") }
+            compose.waitUntil(10_000) { shown("Хельсинки") && deploy.onScreen.value == null }
             checkNotNull(server.gate).countDown()
             compose.waitUntil(15_000) { shown(FAILED) }
             assertTrue(shown("Хельсинки · шаг «Проверка службы»"))
@@ -272,7 +272,7 @@ class DeployResultSurvivesTest {
             // its VPS on the screen once: seen — nothing more called for, while «!» stays with the card
             compose.waitUntil(10_000) { shown("Не удалось: шаг «Проверка службы»") }
             compose.waitUntil(10_000) { notices(ServerNotices.ATTENTION_ID) == 0 }
-            assertTrue(compose.onAllNodes(hasContentDescription(WAITING)).fetchSemanticsNodes().isNotEmpty())
+            assertTrue(compose.onAllNodes(hasContentDescription(WAITING, substring = true)).fetchSemanticsNodes().isNotEmpty())
             compose.waitUntil(5_000) { RunRecord.decode(File(context.filesDir, "deploy/$vps.run").readText())!!.seen }
             tab("Главная")
             compose.waitUntil(10_000) { shown("Хельсинки") }
@@ -292,10 +292,10 @@ class DeployResultSurvivesTest {
             // put away: the list stays, and asks nothing; «!» goes with the card
             server.fails = null
             server.gate = null
-            compose.onNodeWithText("Закрыть").performScrollTo().performClick()
+            compose.onNodeWithText("К серверам").performScrollTo().performClick()
             compose.waitUntil(10_000) { !shown("Не удалось: шаг «Проверка службы»") }
             assertTrue(shown("sanity-csqtt-$id.service"))
-            assertTrue(compose.onAllNodes(hasContentDescription(WAITING)).fetchSemanticsNodes().isEmpty())
+            assertTrue(compose.onAllNodes(hasContentDescription(WAITING, substring = true)).fetchSemanticsNodes().isEmpty())
 
             // «Удалить вместе с базой»: what is lost is typed for, and the profile goes with its server unless unticked
             compose.onNodeWithContentDescription("Ещё действия").performScrollTo().performClick()

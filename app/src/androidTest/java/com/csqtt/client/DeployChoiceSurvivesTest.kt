@@ -115,7 +115,7 @@ class DeployChoiceSurvivesTest {
             assertTrue(shown("1 сервер CSQTT · проверено", substring = true))
             assertTrue(shown("Обновить") && !shown("Подключиться"))
             assertTrue(shown("Создать новый"))
-            compose.waitUntil(5_000) { compose.onAllNodes(hasContentDescription(WAITING)).fetchSemanticsNodes().isNotEmpty() }
+            compose.waitUntil(5_000) { compose.onAllNodes(hasContentDescription(WAITING, substring = true)).fetchSemanticsNodes().isNotEmpty() }
             assertTrue(owners.questions.pending.value.none { it.id == DeployOwner.questionId(vps) })
 
             // the screen made again from its saved state alone
@@ -148,6 +148,9 @@ class DeployChoiceSurvivesTest {
             compose.onNodeWithText("Проверить заново").performClick()
             compose.waitUntil(10_000) { deploy.states.value[vps] is VpsState.Checking }
             tab("Главная")
+            // the tab is left once «Сервер» no longer marks its VPS as on the screen: a check that ended before that frame was
+            // seen there
+            compose.waitUntil(5_000) { deploy.onScreen.value == null }
             gate.countDown()
 
             // «Главная», the list: the question as a card, and its button leads to the choice — after «Логи» shows it too

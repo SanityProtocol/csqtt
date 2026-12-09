@@ -16,9 +16,11 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.csqtt.client.ui.shell.vpnConsent
+import com.csqtt.deploy.plan.Version
 import com.csqtt.deploy.run.Attached
 import com.csqtt.deploy.run.CancelOutcome
 import com.csqtt.deploy.run.Connection
+import com.csqtt.deploy.run.Core
 import com.csqtt.deploy.run.OutsideCheck
 import com.csqtt.deploy.run.PanelAnswer
 import com.csqtt.deploy.run.RunEvent
@@ -108,6 +110,8 @@ class ServerPlainTest {
     private val started = CopyOnWriteArrayList<Intent>()
     private lateinit var startBefore: (Context, Intent) -> Unit
     private lateinit var consentBefore: (Context) -> Intent?
+    private lateinit var carriedBefore: () -> Version
+    private lateinit var coreBefore: (String) -> Core?
     private lateinit var before: String
     private var vps = -1
 
@@ -115,6 +119,12 @@ class ServerPlainTest {
     fun aVpsWithAServerOfOurs() = runBlocking {
         before = store.exportBackupJson(serverSecrets = true)
         vps = checkNotNull(store.saveVpsAccess(null, VpsAccess(name = "Хельсинки", host = HOST, sshPort = "22", login = "root", password = "pw")))
+        // the build under test carries 2.6.0 — the server's own version, so «Подключиться» is offered, not «Обновить» —
+        // whatever the worktree's assets hold
+        carriedBefore = deploy.carried
+        coreBefore = deploy.core
+        deploy.carried = { Version(2, 6, 0) }
+        deploy.core = { Core(ByteArray(8), "2.6.0") }
         deploy.opener = server
         deploy.checker = Checker { access, pins, stage, _ -> server.open(access, pins, stage).inspect(emptyList()) }
         deploy.outside = { OutsideCheck(udp = true, panel = PanelAnswer.Status(200)) }
@@ -135,6 +145,8 @@ class ServerPlainTest {
         server.gate?.countDown()
         val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
         while (deploy.active.value != null && System.nanoTime() < until) Thread.sleep(20)
+        deploy.carried = carriedBefore
+        deploy.core = coreBefore
         deploy.checker = EngineChecker
         deploy.opener = EngineOpener
         deploy.outside = { com.csqtt.deploy.run.Outside.check(it) }
