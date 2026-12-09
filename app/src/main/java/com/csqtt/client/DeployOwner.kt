@@ -523,7 +523,10 @@ internal class DeployOwner(
             loaded.value = true
             // a run that was under way when the process died goes on at the server: it is found again by its id. One is
             // followed at a time; another is shown as lost, with «Подключиться снова» (the review's F4)
-            attach.drop(1).forEach { (index, record) -> set(index, VpsState.Ended(lostEnd(record), null, now() / 1000)) }
+            attach.drop(1).forEach { (index, record) ->
+                if (record.seen) seen += index
+                set(index, VpsState.Ended(lostEnd(record), null, now() / 1000))
+            }
             attach.firstOrNull()?.let { (index, record) -> follow(index, record) }
         }
     }
@@ -573,7 +576,7 @@ internal class DeployOwner(
             keep(index, null)
         }
         return when (val state = coordinator(index).state) {
-            is DeployState.HostKeyChanged -> VpsState.KeyChanged(entry.host, entry.sshPort, state.pinned, state.presented)
+            is DeployState.HostKeyChanged -> VpsState.KeyChanged(entry.host, entry.sshPort, state.pinned, state.presented).also { if (state.seen) seen += index }
             is DeployState.Choosing -> ServerBox.from(state.report, carried(), state.checkedAt, state.draft)
                 ?.takeIf { it.opensList }?.let { if (state.seen) seen += index; VpsState.Checked(it, state.checkedAt) } ?: nothing()
             is DeployState.Running -> kept(index)?.takeIf { it.runId == state.runId }?.let { record ->
@@ -633,7 +636,7 @@ internal class DeployOwner(
 
     /**
      * Under the lock: VPS [index] is on the screen, and what waits there is seen — the mark stored with what it marks, a
-     * result's in its record and a check's list in the engine's kept state (Q5); a changed host key's in memory alone.
+     * result's in its record, a check's list and a changed host key in the engine's kept state (Q5).
      * False: nothing waits there, or it was seen already.
      */
     private fun see(index: Int): Boolean {
@@ -644,6 +647,7 @@ internal class DeployOwner(
             is VpsState.Ended -> kept(index)?.takeIf { !it.closed && (it.end == state.end || it.end == null && it.runId == state.end.runId) }
                 ?.let { keep(index, it.copy(seen = true)) }
             is VpsState.Checked -> (coordinator(index).state as? DeployState.Choosing)?.let { coordinator(index).move(it.copy(seen = true)) }
+            is VpsState.KeyChanged -> (coordinator(index).state as? DeployState.HostKeyChanged)?.let { coordinator(index).move(it.copy(seen = true)) }
             else -> {}
         }
         return true
@@ -1080,7 +1084,10 @@ internal class DeployOwner(
     /** Nothing was started (or nothing of it is on the server): said as that, over [box] — the list as it stands. */
     private fun notStarted(run: Live, reason: String, box: ServerBox? = boxOf(run.before), at: Long = now() / 1000) {
         val view = run.view.end(RowState.Failed)
-        val end = RunEnd(run.view.request, view.name, RunEnd.NOT_STARTED, cause = reason, tookMs = now() - view.startedAtMs, steps = view.steps, log = view.log)
+        val end = RunEnd(
+            run.view.request, view.name, RunEnd.NOT_STARTED, cause = reason, tookMs = now() - view.startedAtMs, steps = view.steps, log = view.log,
+            connects = run.connects,
+        )
         if (leave(run, VpsState.Ended(end, box, at))) log.error("${RunTexts.named(end.request.work, end.name)} не начато: $reason")
     }
 
@@ -1337,7 +1344,7 @@ internal class DeployOwner(
             val view = run.view.end(if (report == null) RowState.Failed else RowState.Done)
             end = end.copy(
                 tookMs = now() - view.startedAtMs, notes = run.notes.distinct(), version = record.version, runId = record.runId,
-                steps = view.steps, log = view.log,
+                steps = view.steps, log = view.log, connects = run.connects,
             )
             // a good end is said once and goes (§0 item 26, change 2): its record closed at once, so no process brings it
             // back, and the list under it asks nothing; anything else stands as its card, a question until handled
@@ -1385,6 +1392,11 @@ internal class DeployOwner(
      * followed again by its id — by «Подключиться снова», or when the app starts next.
      */
     private fun lost(run: Live, record: RunRecord, why: String) {
+        // the same run lost again after a process death, its loss seen before it (the record's mark): no news to call for
+        // (§0 item 26, change 3) — a run's real end is still news: finish and interrupted write the mark off
+        synchronized(lock) {
+            if (live === run && kept(run.index)?.takeIf { it.runId == record.runId && it.end == null }?.seen == true) seen += run.index
+        }
         val view = run.view
         val end = RunEnd(record.request, record.name, RunEnd.LOST, step = view.phase, cause = why, tookMs = now() - view.startedAtMs,
             runId = record.runId, version = record.version, steps = view.steps, log = view.log)

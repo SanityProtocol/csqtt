@@ -714,6 +714,9 @@ private fun Instance(
                 when {
                     action.action != Action.CONNECT -> InstanceAction(action.text, action.primary, action.danger) { onAction(action) }
                     reading != null -> InstanceAction(if (reading.connects) connecting else refreshing, primary = true, busy = true) {}
+                    // read back, the VPN being started (Android's questions may be over the card): still the one tap's, busy,
+                    // until the tunnel runs on it or the end is no longer said (the review's F4)
+                    started != null && slot != ConnectSlot.On -> InstanceAction(connecting, primary = true, busy = true) {}
                     slot == ConnectSlot.On -> InstanceAction(look.label, busy = look.busy, status = look.tone.chip()) {}
                     else -> InstanceAction(action.text, action.primary, action.danger) { onAction(action) }
                 }

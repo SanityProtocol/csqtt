@@ -1336,9 +1336,12 @@ class DeployOwnerRunTest {
         assertFalse(stateFile.readText().contains("seen=1"))
     }
 
-    /** Change 3: a changed host key is seen in memory alone, and goes from «Главная» once its VPS is on the screen. */
+    /**
+     * Change 3 and Q5: a changed host key goes from «Главная» once its VPS is on the screen, and stays seen in the next
+     * process (the engine keeps the mark with the question: the review's F2) — its «!» stays until it is answered.
+     */
     @Test
-    fun `a changed host key seen on the screen is no longer called for`() {
+    fun `a changed host key seen on the screen is no longer called for, in the next process either`() {
         val owner = owner()
         owner.checker = Checker { _, _, _, _ -> throw HostKeyChanged("203.0.113.5", 22, "SHA256:old", "SHA256:new") }
         owner.check(3)
@@ -1346,5 +1349,60 @@ class DeployOwnerRunTest {
         owner.onScreen.value = 3
         assertNull(question())
         assertTrue(owner.states.value[3]!!.waits)
+        assertTrue(stateFile.readText().contains("seen=1"))
+        val second = owner()
+        assertNull("seen in the process before", question())
+        assertTrue(second.states.value[3] is VpsState.KeyChanged)
+    }
+
+    /**
+     * Change 3 and Q5: a lost run seen on the screen, followed again by the next process and lost again, is the same loss —
+     * not called for again (the review's F3); a new run's loss still is.
+     */
+    @Test
+    fun `a lost run seen is not called for again when the next process loses it again`() {
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        server.attach = { _, _ -> throw SshError(SshFailure.TIMEOUT, "no answer") }
+        assertTrue(owner.run(3, RunRequest(Work.Restart, ours)))
+        assertEquals("Связь с сервером потеряна", question()?.title)
+        owner.onScreen.value = 3
+        owner.onScreen.value = null
+        assertNull(question())
+        val second = owner()
+        assertEquals("followed again, and lost again", RunEnd.LOST, ended(second).end.kind)
+        assertNull("the same loss, seen in the process before", question())
+        // put away by a new run: its loss is news
+        server.attach = null
+        second.followAgain(3)
+        server.attach = { _, _ -> throw SshError(SshFailure.TIMEOUT, "no answer") }
+        assertTrue(second.run(3, RunRequest(Work.Restart, ours)))
+        assertEquals("Связь с сервером потеряна", question()?.title)
+    }
+
+    /**
+     * Change 1 and Q6: «Повторить» of a «Подключиться» that ended badly is the same tap — it reads the server back and starts
+     * the VPN (the review's F1), in this process and after a death; one of «Обновить с сервера» of a card starts nothing.
+     */
+    @Test
+    fun `«Повторить» of a failed «Подключиться» is the one tap again`() {
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        // refused before anything was read: the tap is kept with that end too
+        server.open = { throw SshError(SshFailure.AUTH, "permission denied") }
+        assertTrue(owner.run(3, RunRequest(Work.Connect, ours), connects = true))
+        assertEquals(RunEnd.NOT_STARTED to true, ended(owner).end.let { it.kind to it.connects })
+        server.open = {}
+        server.connection = { throw ReadBackFailed("the read-back has no udp_port") }
+        assertTrue(owner.run(3, RunRequest(Work.Connect, ours), connects = true))
+        val failed = ended(owner).end
+        assertEquals(RunEnd.NOT_STARTED to true, failed.kind to failed.connects)
+        assertTrue("kept with the result", (owner().states.value[3] as VpsState.Ended).end.connects)
+        server.connection = { Connection("203.0.113.5", 41111, 41222, null, "MainPass16chars00", "admin", "w", "p", null) }
+        assertTrue(owner.run(3, failed.request, connects = failed.connects))
+        assertEquals(3 to 7, owner.connects.value!!.let { it.vps to it.profile })
+        // «Обновить с сервера» of a card, failed: its «Повторить» reads back alone
+        owner.connects.value = null
+        server.connection = { throw ReadBackFailed("the read-back has no udp_port") }
+        assertTrue(owner.run(3, RunRequest(Work.Connect, ours, profile = 6)))
+        assertFalse(ended(owner).end.connects)
     }
 }

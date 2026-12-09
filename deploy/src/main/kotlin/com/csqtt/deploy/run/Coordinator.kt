@@ -18,8 +18,11 @@ sealed interface DeployState {
     data object Connecting : DeployState
     data object Inspecting : DeployState
 
-    /** D1: the question stays until it is answered. */
-    data class HostKeyChanged(val pinned: String, val presented: String) : DeployState
+    /**
+     * D1: the question stays until it is answered. [seen]: the app has shown it to the user, so it calls them to it no more
+     * (the app's P3 plan §0 item 26, Q5), as [Choosing]'s.
+     */
+    data class HostKeyChanged(val pinned: String, val presented: String, val seen: Boolean = false) : DeployState
 
     /**
      * K0: the pending choice; [report] is the inspection's report as received, [draft] the user's edits, [checkedAt] when
@@ -73,7 +76,8 @@ class Coordinator(private val store: StateStore) {
 object StateCodec {
     fun encode(state: DeployState): String {
         val fields: List<Pair<String, String>> = when (state) {
-            is DeployState.HostKeyChanged -> listOf("state" to "host-key-changed", "pinned" to state.pinned, "presented" to state.presented)
+            is DeployState.HostKeyChanged -> listOf("state" to "host-key-changed", "pinned" to state.pinned, "presented" to state.presented) +
+                (if (state.seen) listOf("seen" to "1") else emptyList())
             is DeployState.Choosing -> listOf("state" to "choosing", "report" to state.report, "checked_at" to "${state.checkedAt}") +
                 (if (state.seen) listOf("seen" to "1") else emptyList()) + (state.draft?.let { d ->
                 listOf("draft_id" to d.id, "draft_iface" to d.iface, "draft_subnet" to d.subnet, "draft_udp" to "${d.udpPort}",
@@ -93,7 +97,7 @@ object StateCodec {
         val f = text.lines().filter { '=' in it }.associate { it.substringBefore('=') to LineCodec.unescape(it.substringAfter('=')) }
         fun int(key: String) = f[key]?.toIntOrNull()
         return when (f["state"]) {
-            "host-key-changed" -> DeployState.HostKeyChanged(f["pinned"].orEmpty(), f["presented"].orEmpty())
+            "host-key-changed" -> DeployState.HostKeyChanged(f["pinned"].orEmpty(), f["presented"].orEmpty(), f["seen"] == "1")
             "choosing" -> DeployState.Choosing(f["report"].orEmpty(), f["draft_id"]?.let {
                 Proposal(it, f["draft_iface"].orEmpty(), f["draft_subnet"].orEmpty(), int("draft_udp") ?: 0, int("draft_web") ?: 0,
                     int("draft_slot") ?: 0, f["draft_web_bind"]?.takeIf { b -> b.isNotEmpty() })

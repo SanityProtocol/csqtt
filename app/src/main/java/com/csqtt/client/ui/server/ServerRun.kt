@@ -334,7 +334,8 @@ internal fun ResultCard(entry: VpsEntry, state: VpsState.Ended) {
                         stringResource(R.string.server_retry),
                         {
                             if (createsAgain) nav.open(Routes.runConfirm(entry.index, Routes.CONFIRM_CREATE))
-                            else startRun(context, owners, entry.index, end.request)
+                            // the tap's own end, asked again: a «Подключиться» starts the VPN again (§0 item 26, the review's F1)
+                            else startRun(context, owners, entry.index, end.request, connects = end.connects)
                         },
                         kind = BtnKind.Primary, small = true,
                     )

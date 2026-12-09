@@ -23,6 +23,7 @@ import com.csqtt.deploy.run.Connection
 import com.csqtt.deploy.run.Core
 import com.csqtt.deploy.run.OutsideCheck
 import com.csqtt.deploy.run.PanelAnswer
+import com.csqtt.deploy.run.ReadBackFailed
 import com.csqtt.deploy.run.RunEvent
 import com.csqtt.deploy.run.RunInfo
 import com.csqtt.deploy.run.RunPlan
@@ -79,6 +80,9 @@ class ServerPlainTest {
         val opens = AtomicInteger()
         @Volatile var gate: CountDownLatch? = null
 
+        /** The read-back fails while set: the settings cannot be read. */
+        @Volatile var refuse = false
+
         override fun open(access: VpsAccess, pins: HostKeyPins, stage: (CheckStage, RootWay?) -> Unit): Box {
             opens.incrementAndGet()
             return object : Box {
@@ -90,6 +94,7 @@ class ServerPlainTest {
                 override fun keptPlan(runId: String): String? = null
                 override fun readBack(id: String, fallbackHost: String): Connection {
                     gate?.await(20, TimeUnit.SECONDS)
+                    if (refuse) throw ReadBackFailed("the read-back has no udp_port")
                     return Connection(HOST, 41111, 41222, null, "MainPass16chars00", "admin", "WebPass20characters0", "abcdef123456", null, panelHost = HOST)
                 }
 
@@ -204,6 +209,8 @@ class ServerPlainTest {
 
             // said once, in its line; then the profile picked and the VPN started — the START recorded, for that profile
             compose.waitUntil(15_000) { shown("Профиль «Хельсинки» создан") }
+            // while the VPN is being started the card's button is still the tap's, busy (the review's F4)
+            assertTrue(shown("Подключение…") && !shown("Подключиться"))
             compose.waitUntil(10_000) { started.isNotEmpty() }
             val profile = runBlocking { store.serverProfiles.first() }.single { it.vps == vps }.index
             assertEquals(profile, started.single().getIntExtra(CsqttConstants.General.EXTRA_RUN_PROFILE, -1))
@@ -227,6 +234,25 @@ class ServerPlainTest {
             compose.waitUntil(10_000) { started.isNotEmpty() }
             assertEquals(profile, started.single().getIntExtra(CsqttConstants.General.EXTRA_RUN_PROFILE, -1))
             assertEquals("no SSH: the profile was there", opens, server.opens.get())
+        }
+    }
+
+    /**
+     * The review's F1: «Повторить» of a «Подключиться» whose read-back failed is the same tap — read back, picked, started.
+     */
+    @Test
+    fun theRetryOfAFailedOneTapIsTheOneTapAgain() {
+        server.refuse = true
+        ActivityScenario.launch(MainActivity::class.java).use {
+            checkTheServer()
+            compose.onAllNodes(hasText("Подключиться")).onFirst().performScrollTo().performClick()
+            compose.waitUntil(15_000) { shown("Повторить") }
+            assertTrue("nothing started on a failed read-back", started.isEmpty())
+            server.refuse = false
+            compose.onNodeWithText("Повторить").performScrollTo().performClick()
+            compose.waitUntil(15_000) { started.isNotEmpty() }
+            val profile = runBlocking { store.serverProfiles.first() }.single { it.vps == vps }.index
+            assertEquals(profile, started.single().getIntExtra(CsqttConstants.General.EXTRA_RUN_PROFILE, -1))
         }
     }
 

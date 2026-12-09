@@ -201,4 +201,14 @@ class RunnerTest {
         val older = "state=choosing\nreport=${LineCodec.escape("CSQTT_END|0\n")}\nchecked_at=5\n"
         assertEquals(false, (StateCodec.decode(older) as DeployState.Choosing).seen)
     }
+
+    @Test
+    fun aSeenHostKeyQuestionStaysSeenAndAnOlderOneReadsAsNotSeen() {
+        val seen = DeployState.HostKeyChanged("SHA256:old", "SHA256:new", seen = true)
+        assertEquals(seen, StateCodec.decode(StateCodec.encode(seen)))
+        val unseen = seen.copy(seen = false)
+        assertEquals(unseen, StateCodec.decode(StateCodec.encode(unseen)))
+        assertEquals("nothing is written for a question not seen", false, StateCodec.encode(unseen).contains("seen="))
+        assertEquals(false, (StateCodec.decode("state=host-key-changed\npinned=SHA256:old\npresented=SHA256:new\n") as DeployState.HostKeyChanged).seen)
+    }
 }

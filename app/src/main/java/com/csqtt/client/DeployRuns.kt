@@ -404,6 +404,11 @@ internal data class RunEnd(
     val log: List<String> = emptyList(),
     /** A cut-off run that «Продолжить» can take up: a create or a move (run.sh's `create`), no other. */
     val resumable: Boolean = false,
+    /**
+     * A read-back the user's tap meant to end with the VPN started (§0 item 26, change 1 and Q6): «Повторить» asks the
+     * same. Safe to keep: a start still needs the new tap's own reading of the tunnel.
+     */
+    val connects: Boolean = false,
 ) {
     val ok: Boolean get() = kind.startsWith("ok")
 
@@ -491,7 +496,7 @@ internal data class RunRecord(
         private fun RunEnd.json() = JSONObject()
             .put("kind", kind).put("step", step).put("cause", cause).put("took", tookMs).put("profile", profile ?: -1)
             .put("profile_name", profileName).put("profile_made", profileMade).put("instance", instance).put("version", version).put("run", runId)
-            .put("notes", JSONArray(notes)).put("log", JSONArray(log)).put("resumable", resumable)
+            .put("notes", JSONArray(notes)).put("log", JSONArray(log)).put("resumable", resumable).put("connects", connects)
             .put("steps", JSONArray(steps.map { JSONObject().put("title", it.title).put("state", it.state.name).put("fact", it.fact ?: JSONObject.NULL) }))
             .apply { outside?.let { put("outside", it) } }
 
@@ -504,7 +509,7 @@ internal data class RunRecord(
                     steps.getJSONObject(at).let { RunStep(it.getString("title"), RowState.valueOf(it.getString("state")), if (it.isNull("fact")) null else it.getString("fact")) }
                 }
             },
-            o.optJSONArray("log").strings(), o.optBoolean("resumable"),
+            o.optJSONArray("log").strings(), o.optBoolean("resumable"), o.optBoolean("connects"),
         )
     }
 }
