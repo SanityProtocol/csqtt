@@ -150,6 +150,9 @@ class ServerPlainTest {
         server.gate?.countDown()
         val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
         while (deploy.active.value != null && System.nanoTime() < until) Thread.sleep(20)
+        // a good end is said for 5 s on its VPS's index, and the next test's VPS takes the same free index: nothing said is
+        // left over for it
+        deploy.goodEnd.value?.let { said -> (said.atMs + GoodEnd.SHOWN_MS - System.currentTimeMillis()).takeIf { it > 0 }?.let { Thread.sleep(it + 200) } }
         deploy.carried = carriedBefore
         deploy.core = coreBefore
         deploy.checker = EngineChecker
@@ -182,7 +185,9 @@ class ServerPlainTest {
     private fun shown(text: String, substring: Boolean = false): Boolean =
         compose.onAllNodes(hasText(text, substring = substring)).fetchSemanticsNodes().isNotEmpty()
 
-    private fun notices(id: Int): Int = context.getSystemService(NotificationManager::class.java).activeNotifications.count { it.id == id }
+    /** This VPS's notices of [id] (another test's VPS may still have its own). */
+    private fun notices(id: Int): Int = context.getSystemService(NotificationManager::class.java).activeNotifications
+        .count { it.id == id && it.tag == DeployOwner.questionId(vps) }
 
     private fun checkTheServer() {
         compose.waitUntil(15_000) { shown("Сервер") }
@@ -209,7 +214,10 @@ class ServerPlainTest {
 
             // said once, in its line; then the profile picked and the VPN started — the START recorded, for that profile
             compose.waitUntil(15_000) { shown("Профиль «Хельсинки» создан") }
-            // while the VPN is being started the card's button is still the tap's, busy (the review's F4)
+            // read back (the run over, its end said), the VPN being started: the card's button is still the tap's, busy
+            // (the review's F4) — read after the run's end, inside the end's 5 s
+            compose.waitUntil(15_000) { deploy.goodEnd.value?.connects == true && deploy.active.value == null }
+            compose.waitForIdle()
             assertTrue(shown("Подключение…") && !shown("Подключиться"))
             compose.waitUntil(10_000) { started.isNotEmpty() }
             val profile = runBlocking { store.serverProfiles.first() }.single { it.vps == vps }.index

@@ -571,9 +571,15 @@ internal fun NoteCard(icon: ImageVector, tint: Color, title: String, text: Strin
 private fun rememberSaidOnce(vps: Int): GoodEnd? {
     val said by LocalOwners.current.deploy.goodEnd.collectAsStateWithLifecycle()
     val good = said?.takeIf { it.vps == vps } ?: return null
+    // set from each end it says: the state is the composition's, and one made over an older end (gone by itself) would
+    // otherwise keep the next end hidden
     val shown by produceState(System.currentTimeMillis() < good.atMs + GoodEnd.SHOWN_MS, good) {
-        delay(good.atMs + GoodEnd.SHOWN_MS - System.currentTimeMillis())
-        value = false
+        val left = good.atMs + GoodEnd.SHOWN_MS - System.currentTimeMillis()
+        value = left > 0
+        if (left > 0) {
+            delay(left)
+            value = false
+        }
     }
     return good.takeIf { shown }
 }
