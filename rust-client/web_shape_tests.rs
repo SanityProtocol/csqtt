@@ -260,10 +260,15 @@ async fn serve_h2<S: AsyncRead + AsyncWrite + Unpin>(io: S, seen: Arc<Mutex<Vec<
                 response = response.header(name, value);
             }
             let Ok(mut stream) = respond.send_response(response.body(()).unwrap(), false) else { return };
-            // `/big`: an answer past vk_web's cap, with no length named, as a compressed answer reads once opened
+            // `/big`: an answer past vk_web's cap, with no length named, as a compressed answer reads once opened; it
+            // goes on and does not end, so only a cap applied as the answer is read refuses it (a whole read waits)
             let body = if path_of_big { bytes::Bytes::from(vec![b' '; crate::vk_web::MAX_ANSWER + 1]) } else { bytes::Bytes::from_static(b"{}") };
             stream.reserve_capacity(body.len());
-            let _ = stream.send_data(body, true);
+            let _ = stream.send_data(body, !path_of_big);
+            if path_of_big {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                drop(stream);
+            }
         });
     }
 }
@@ -491,8 +496,11 @@ async fn an_answer_longer_than_the_cap_is_refused_as_it_is_read() {
     let server = start_server(true, Preflights::Allow { max_age: None }).await;
     let browser = web(Impersonate::ChromeV148, &server, None);
     let big = teams_post(&server, "/big", Body::Form("a=1".into()));
+    let started = std::time::Instant::now();
     let error = browser.send(&big).await.unwrap_err().to_string();
     assert!(error.contains("слишком большой"), "{error}");
+    // the answer never ends: a whole read would wait for the client's 10 s timeout (the verify's V2)
+    assert!(started.elapsed() < Duration::from_secs(5), "refused as it is read: {:?}", started.elapsed());
 }
 
 #[tokio::test]
