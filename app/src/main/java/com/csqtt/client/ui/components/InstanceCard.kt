@@ -1,25 +1,42 @@
 package com.csqtt.client.ui.components
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import com.csqtt.client.R
 import com.csqtt.client.ui.design.Csq
 import com.csqtt.client.ui.design.Icons
+import com.csqtt.client.ui.design.Shape
 import com.csqtt.client.ui.design.Type
 
-/** [danger]: it takes something away (a leftover's removal, the one removal a card's own row holds). */
-internal class InstanceAction(val text: String, val primary: Boolean = false, val danger: Boolean = false, val onClick: () -> Unit)
+/**
+ * [danger]: it takes something away (a leftover's removal, the one removal a card's own row holds). [busy]: what it
+ * started goes on (a read-back in its card, §0 item 26). [status]: no action but a state in its place, in that colour —
+ * the VPN on this server (§0 item 26, Q4 A).
+ */
+internal class InstanceAction(
+    val text: String, val primary: Boolean = false, val danger: Boolean = false, val busy: Boolean = false, val status: ChipKind? = null,
+    val onClick: () -> Unit,
+)
 
 /**
  * One installation found on a VPS (§6.13): what it is, how it runs, its state in one chip and at most one [qualifier],
@@ -40,6 +57,8 @@ internal fun InstanceCard(
     actions: List<InstanceAction> = emptyList(),
     onMore: (() -> Unit)? = null,
     onDetails: (() -> Unit)? = null,
+    /** What the card's own work is doing, over its actions: a read-back's rows (§0 item 26, change 1). */
+    progress: (@Composable () -> Unit)? = null,
 ) {
     val colors = Csq.colors
     Card(modifier, gap = 10.dp) {
@@ -53,23 +72,55 @@ internal fun InstanceCard(
             if (qualifier != null) Chip(qualifier.first, kind = qualifier.second)
         }
         if (note != null) Text(note, style = Type.sub, color = colors.text)
+        progress?.invoke()
         if (actions.isNotEmpty() || onMore != null) {
             ActionsRow(hasMore = onMore != null) {
                 for (action in actions) {
-                    Btn(
-                        action.text, action.onClick, Modifier.defaultMinSize(minHeight = 40.dp),
-                        kind = when {
-                            action.primary -> BtnKind.Primary
-                            action.danger -> BtnKind.Danger
-                            else -> BtnKind.Plain
-                        },
-                        small = true,
-                    )
+                    val status = action.status
+                    if (status != null) {
+                        StatusPill(action.text, status, action.busy, Modifier.defaultMinSize(minHeight = 40.dp))
+                    } else {
+                        Btn(
+                            action.text, action.onClick, Modifier.defaultMinSize(minHeight = 40.dp),
+                            kind = when {
+                                action.primary -> BtnKind.Primary
+                                action.danger -> BtnKind.Danger
+                                else -> BtnKind.Plain
+                            },
+                            small = true, busy = action.busy,
+                        )
+                    }
                 }
                 if (onMore != null) IconBtn(Icons.more, stringResource(R.string.instance_more), onMore, outlined = true)
             }
         }
         if (onDetails != null) TextBtn(stringResource(R.string.instance_details), onDetails, Modifier.align(Alignment.End))
+    }
+}
+
+/**
+ * A state in a button's place, the button's shape and size, nothing to tap (§0 item 26, Q4 A): «Подключено» with the
+ * plain check in the success colour; a start at work with the loader; a pause or a wait in its own colour. Said aloud
+ * when it changes.
+ */
+@Composable
+private fun StatusPill(text: String, kind: ChipKind, busy: Boolean, modifier: Modifier = Modifier) {
+    val colors = Csq.colors
+    val (ground, ink) = when (kind) {
+        ChipKind.Ok -> colors.okSoft to colors.ok
+        ChipKind.Warn -> colors.warnSoft to colors.warn
+        ChipKind.Danger -> colors.dangerSoft to colors.danger
+        ChipKind.Accent -> colors.accentSoft to colors.accentText
+        ChipKind.Muted -> colors.raised to colors.muted
+    }
+    Row(
+        modifier.clip(Shape.pill).background(ground).semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite }
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (busy) Loader(18.dp, ink) else if (kind == ChipKind.Ok) Icon(Icons.check, contentDescription = null, modifier = Modifier.size(18.dp), tint = ink)
+        Text(text, style = Type.buttonSmall, color = ink, textAlign = TextAlign.Center, maxLines = 2)
     }
 }
 

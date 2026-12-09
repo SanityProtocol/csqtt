@@ -356,6 +356,13 @@ internal data class RunProgress(
     val lost: Boolean = false,
     /** The server's work is over; the app's own last steps go on. */
     val over: Boolean = false,
+    /**
+     * A read-back that ends with the VPN started (§0 item 26, change 1: «Подключиться» of a server with no profile on the
+     * phone, «Обновить с сервера» of «Главная»). Memory only: a run followed again after the process died never starts it.
+     */
+    val connects: Boolean = false,
+    /** The profile the read-back wrote, once written: its server's card says it. */
+    val written: RecordWritten? = null,
 ) {
     /** The engine cannot stop a run inside its switch (run.sh: «the run finishes or undoes itself»), nor one that ended. */
     val cancellable: Boolean get() = !cancelling && !over && phase != "switch"
@@ -413,7 +420,9 @@ internal data class RunEnd(
  * What the app keeps of a run beside the engine's own state file, in `files/deploy/<vps>.run`: who asked what
  * ([request]), where the chain stands ([runId] of the run on the box now, [stage]), what follows it, and at its end
  * what it ended in with the box as it was inspected right after — so the result, and the list under it, are there
- * again after the process died. [closed]: the result was read and put away; the list stays, and asks nothing.
+ * again after the process died. [closed]: the result was read and put away, or was a good end said once (§0 item 26);
+ * the list stays, and asks nothing. [seen]: the result waits on «Сервер», where the user has seen it — «Главная» and the
+ * notifications call them to it no more, in this process or the next (§0 item 26, Q5).
  * No secret is in it: a connection is read back again whenever it is needed.
  */
 internal data class RunRecord(
@@ -432,11 +441,12 @@ internal data class RunRecord(
     val report: String = "",
     val checkedAt: Long = 0,
     val closed: Boolean = false,
+    val seen: Boolean = false,
 ) {
     fun encode(): String = JSONObject()
         .put("request", request.json()).put("name", name).put("started", startedAtMs).put("run", runId).put("stage", stage)
         .put("read_back", readBack).put("certificate", certificate).put("fresh", fresh).put("version", version).put("action", action)
-        .put("report", report).put("checked_at", checkedAt).put("closed", closed)
+        .put("report", report).put("checked_at", checkedAt).put("closed", closed).put("seen", seen)
         .apply { end?.let { put("end", it.json()) } }.toString()
 
     companion object {
@@ -450,6 +460,7 @@ internal data class RunRecord(
                 request, o.getString("name"), o.getLong("started"), o.optString("run"), o.optString("stage", MAIN), o.optString("read_back"),
                 o.optBoolean("certificate"), o.optBoolean("fresh"), o.optString("version"), o.optString("action"),
                 o.optJSONObject("end")?.let { end(it, request, o.getString("name")) }, o.optString("report"), o.optLong("checked_at"), o.optBoolean("closed"),
+                o.optBoolean("seen"),
             )
         }.getOrNull()
 
@@ -676,6 +687,79 @@ internal object RunTexts {
         }
     }
 
+    /**
+     * A result that waits (§0 item 26, change 3), as «Главная», «Логи» and «Требуется ваше внимание» say it: what went
+     * wrong, and under it the VPS [vps] with the step it stopped at — never the work and its unit («Чтение настроек
+     * sanity-csqtt-….service»), which read as work still going on.
+     */
+    fun question(end: RunEnd, vps: String): Pair<String, String> {
+        val failed = !end.ok && !end.cancelled && end.kind != RunEnd.INTERRUPTED && end.kind != RunEnd.LOST
+        val step = when {
+            failed && end.kind != RunEnd.NOT_STARTED -> phase(end.step.ifEmpty { "start" }) ?: "Завершение"
+            !end.ok && end.step.isNotEmpty() -> phase(end.step) ?: end.step
+            else -> null
+        }
+        val what = if (end.outside != null) "снаружи не отвечает" else step?.let { "шаг «$it»" }
+        return (if (failed) "Не удалось ${verb(end.request.work)}" else title(end)) to listOfNotNull(vps.ifEmpty { null }, what).joinToString(" · ")
+    }
+
+    /** The colour of a result that waits: a failure's, or a warning's (cut off, lost, a good end with something to read). */
+    fun questionTone(end: RunEnd): Tone =
+        if (!end.ok && !end.cancelled && end.kind != RunEnd.INTERRUPTED && end.kind != RunEnd.LOST) Tone.Danger else Tone.Warn
+
+    private fun verb(work: Work): String = when (work) {
+        Work.Create, Work.Resume -> "установить сервер"
+        Work.Connect -> "прочитать настройки сервера"
+        Work.Update, Work.UpdateFrom21 -> "обновить сервер"
+        Work.Repair, Work.RebuildManifest -> "починить сервер"
+        Work.Restart -> "перезапустить сервер"
+        Work.Start -> "запустить сервер"
+        Work.Remove, Work.RemoveWithStore, Work.RemoveLeftovers -> "удалить сервер"
+        Work.Restore -> "восстановить сервер"
+        Work.FixBox -> "исправить сервер"
+    }
+
+    /** A good end in a few words, after its VPS's name (§0 item 26, change 2): «Albania: сервер обновлён». */
+    fun brief(end: RunEnd): String = if (end.cancelled) "отменено, сервер не изменён" else when (end.request.work) {
+        Work.Create, Work.Resume -> "сервер установлен"
+        Work.Connect -> "профиль «${end.profileName}» " + if (end.profileMade) "создан" else "обновлён"
+        Work.Update, Work.UpdateFrom21 -> "сервер обновлён"
+        Work.Repair, Work.RebuildManifest -> "сервер починен"
+        Work.Restart -> "сервер перезапущен"
+        Work.Start -> "сервер запущен"
+        Work.Remove, Work.RemoveWithStore, Work.RemoveLeftovers -> "сервер удалён"
+        Work.Restore -> "сервер восстановлен"
+        Work.FixBox -> "исправлено"
+    }
+
+    /**
+     * The background notice's title (the canvas, F-Notifications): the result itself, on its VPS [vps] — «Сервер на
+     * «Albania» установлен», «Профиль «Albania» создан».
+     */
+    fun newsTitle(end: RunEnd, vps: String): String = when {
+        end.cancelled -> "Отменено на «$vps»: сервер не изменён"
+        end.request.work == Work.Connect -> brief(end).replaceFirstChar { it.uppercase() }
+        end.request.work == Work.FixBox -> "На «$vps» исправлено"
+        else -> "Сервер на «$vps» " + brief(end).removePrefix("сервер ")
+    }
+
+    /** The background notice's line under [done]: a profile the run made, to be connected; else the build and the time. */
+    fun newsLine(end: RunEnd): String =
+        if (end.profileMade && end.profileName.isNotEmpty()) "Профиль «${end.profileName}» готов: откройте, чтобы подключиться"
+        else listOfNotNull(end.version.takeIf { it.isNotEmpty() }?.let { "CSQTT $it" }, took(end.tookMs)).joinToString(" · ")
+
+    /**
+     * A read-back drawn in its server's card (§0 item 26, change 1; the canvas, F-ServerConnecting): the settings read, the
+     * profile [written], and — for a run that [connects] — the VPN, [vpn] as it stands: waiting while the read-back goes on,
+     * at work once the start was asked, done once the tunnel is on.
+     */
+    fun connectRows(written: RecordWritten?, connects: Boolean, vpn: RowState = RowState.Pending): List<RunStep> = listOfNotNull(
+        RunStep(running(Work.Connect), if (written != null) RowState.Done else RowState.Active),
+        if (written == null) RunStep("Профиль на телефоне", RowState.Pending)
+        else RunStep("Профиль «${written.name}» " + if (written.made) "создан" else "обновлён", RowState.Done),
+        RunStep("Включаем VPN", vpn).takeIf { connects },
+    )
+
     /** What the server is left as after a run that did not end well: the engine's kinds, in words. */
     fun left(end: RunEnd): String? = when {
         end.cancelled -> "Сервер остался таким, каким был до начала."
@@ -723,6 +807,13 @@ internal object RunTexts {
 
 /** The user's own «Отменить»: run.sh ends such a run as failed-cleaned with this cause. */
 internal val RunEnd.cancelled: Boolean get() = kind == "failed-cleaned" && cause == "cancelled"
+
+/**
+ * A good end, said once and gone (§0 item 26, change 2; R2): it ended well — or by the user's own «Отменить» — with no
+ * note the user must read ([heed]: «Сертификат Let's Encrypt не запрошен», «профиль не записан»; «Сертификат … получен»
+ * is none), no «Снаружи не отвечает», and the list read again ([listed]). Anything else stands on «Сервер» as its card.
+ */
+internal fun RunEnd.saidOnce(heed: Boolean, listed: Boolean): Boolean = (ok || cancelled) && !heed && outside == null && listed
 
 /**
  * What is asked before a run: [will] and [unchanged] are the engine's «Будет» and «Не изменится»; [warning] what is

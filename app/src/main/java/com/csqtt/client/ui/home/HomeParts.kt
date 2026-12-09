@@ -32,6 +32,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.node.Ref
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.LineHeightStyle
@@ -238,4 +244,39 @@ internal fun rememberStreams(state: ConnectionState): Pair<Int, Int>? {
         }
     }
     return if (left != null) shown to running else null
+}
+
+/**
+ * What a tap on the C does, as «Главная» says it under the state. A paused tunnel's — both pauses, the Wi-Fi's and a
+ * server's work — names the C: «Нажмите С, чтобы возобновить», the «С» bold in the pause's orange in both layouts, as the
+ * paused C itself, the rest as the line's own (§0 item 25; the operator, 2026-12-08: «the "С" must be the colour the
+ * "Пауза Wi-Fi" text»; 2026-12-09: the comma, the Cyrillic «С», «Orange in both»). TalkBack hears it as [hintSpoken] says.
+ */
+@Composable
+internal fun hintText(hint: Int): AnnotatedString {
+    val line = stringResource(hint)
+    if (hint != com.csqtt.client.R.string.home_hint_resume) return AnnotatedString(line)
+    val letter = stringResource(com.csqtt.client.R.string.home_hint_resume_letter)
+    // the letter as a word of its own, never one inside another word
+    val at = Regex("(?<!\\p{L})" + Regex.escape(letter) + "(?!\\p{L})").find(line)?.range?.first ?: return AnnotatedString(line)
+    return buildAnnotatedString {
+        append(line.substring(0, at))
+        withStyle(SpanStyle(color = com.csqtt.client.ui.design.Csq.colors.warn, fontWeight = FontWeight.Bold)) { append(letter) }
+        append(line.substring(at + letter.length))
+    }
+}
+
+/** What TalkBack says for the hint [hint]: the pause's names the logo, which a lone «С» does not (the operator, 2026-12-09). */
+@Composable
+internal fun hintSpoken(hint: Int): Modifier {
+    if (hint != com.csqtt.client.R.string.home_hint_resume) return Modifier
+    val spoken = stringResource(com.csqtt.client.R.string.home_hint_resume_spoken)
+    return Modifier.semantics { contentDescription = spoken }
+}
+
+/** The paused C's gradient, light to the pause's own `warn`: «Одно подключение»'s logo and the list's C alike. */
+@Composable
+internal fun pauseLetterColors(): Pair<Color, Color> {
+    val colors = com.csqtt.client.ui.design.Csq.colors
+    return (if (colors.isDark) Color(0xFFFFD4A8) else Color(0xFFE8913F)) to colors.warn
 }

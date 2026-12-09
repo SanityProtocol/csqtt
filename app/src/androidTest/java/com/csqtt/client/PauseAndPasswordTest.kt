@@ -32,6 +32,10 @@ import com.csqtt.deploy.run.StartOutcome
 import com.csqtt.deploy.ssh.HostKeyPins
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import com.csqtt.client.ui.shell.vpnConsent
+import androidx.compose.ui.graphics.toArgb
+import com.csqtt.client.ui.design.DarkPalette
+import com.csqtt.client.ui.design.LightPalette
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -249,12 +253,23 @@ class PauseAndPasswordTest {
         }
     }
 
+    private val HINT = "Нажмите С, чтобы возобновить"
+
     private fun pausedHome(layout: HomeLayout, cause: String, state: String) {
         runBlocking { store.saveHomeLayout(layout) }
         ActivityScenario.launch(MainActivity::class.java).use {
             compose.waitUntil(15_000) { shown(cause) }
             assertTrue(layout.name, shown(state))
-            assertTrue(layout.name, shown("нажмите, чтобы возобновить"))
+            // the hint names the C, its «С» bold in the pause's orange — both layouts, both pauses (§0 item 25; the operator,
+            // 2026-12-09: «Orange in both»)
+            val hint = compose.onAllNodes(hasText(HINT)).fetchSemanticsNodes().single()
+                .config[androidx.compose.ui.semantics.SemanticsProperties.Text].single { it.text == HINT }
+            val letter = hint.spanStyles.single()
+            assertEquals(layout.name, HINT.indexOf(" С,") + 1 to HINT.indexOf(" С,") + 2, letter.start to letter.end)
+            // TalkBack hears the logo named, not a lone letter (the operator, 2026-12-09)
+            assertTrue(layout.name, compose.onAllNodes(hasContentDescription("Нажмите на логотип, чтобы возобновить")).fetchSemanticsNodes().isNotEmpty())
+            assertTrue("${layout.name}: ${letter.item.color}", letter.item.color in listOf(LightPalette.warn, DarkPalette.warn))
+            assertEquals(layout.name, androidx.compose.ui.text.font.FontWeight.Bold, letter.item.fontWeight)
             // the pause says what it is for in the time's place (the operator's own picture, 2026-12-03)
             assertFalse(layout.name, shown("00:00:00"))
             // the C resumes; «Отключить VPN» under the lines stops
@@ -309,20 +324,48 @@ class PauseAndPasswordTest {
         assertEquals(profile, TunnelManager.runTargetProfile())
     }
 
+    /**
+     * §0 item 25 (the operator, 2026-12-09: «use the "paused" colour for the curtain icon if paused»): the tunnel's notice
+     * while paused — the Wi-Fi's pause and a server's work alike — carries the pause's colour, «Главная»'s own warn of the
+     * shade's light or dark; a notice that is not a pause carries none, as before.
+     */
+    @Test
+    fun thePausedNoticeIsInThePausesColourAndNoOtherIs() {
+        val pause = pauseColor(context)
+        assertTrue(pause in listOf(LightPalette.warn.toArgb(), DarkPalette.warn.toArgb()))
+        assertEquals(pause, tunnelNotification(context, "Ожидание. Автопауза при Wi-Fi", paused = true).color)
+        assertEquals(pause, tunnelNotification(context, WorkPause("обновление", "Хельсинки").notice, title = WorkPause.NOTICE_TITLE, paused = true).color)
+        assertEquals(android.app.Notification.COLOR_DEFAULT, tunnelNotification(context, "Подключено · потоки 3 / 3").color)
+    }
+
     @Test
     fun aPasswordTheServerRefusedIsReadFromTheServerOrMendedByHand() {
         runBlocking { store.saveHomeLayout(HomeLayout.List) }
         TunnelManager.applyRunIdentity(TunnelManager.RunIdentity(profile, null, emptyList()))
         TunnelManager.failure.value = StopCause.PASSWORD_REFUSED
-        ActivityScenario.launch(MainActivity::class.java).use {
-            compose.waitUntil(15_000) { shown("Обновить с сервера") }
-            assertTrue(shown(StopCause.PASSWORD_REFUSED))
-            compose.onNodeWithText("Обновить с сервера").performScrollTo().performClick()
-            // «Сервер», on that VPS: the profile's connection read back from the server it is on, nothing run there
-            compose.waitUntil(15_000) { shown("Профиль «$profileName» обновлён") }
-            assertEquals(listOf(ID), server.readBacks.toList())
-            assertTrue(server.started.isEmpty())
-            assertEquals(vps, deploy.picked.value)
+        // §0 item 26, Q6 («Reconnect too»): read back, the VPN starts again — the START recorded, Android's question answered
+        val started = mutableListOf<android.content.Intent>()
+        val startBefore = startSend
+        val consentBefore = vpnConsent
+        startSend = { _, intent -> started += intent }
+        vpnConsent = { null }
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use {
+                compose.waitUntil(15_000) { shown("Обновить с сервера") }
+                assertTrue(shown(StopCause.PASSWORD_REFUSED))
+                compose.onNodeWithText("Обновить с сервера").performScrollTo().performClick()
+                // «Сервер», on that VPS: the profile's connection read back from the server it is on, nothing run there; the
+                // good end said once, in its line
+                compose.waitUntil(15_000) { shown("Профиль «$profileName» обновлён") }
+                assertEquals(listOf(ID), server.readBacks.toList())
+                assertTrue(server.started.isEmpty())
+                assertEquals(vps, deploy.picked.value)
+                compose.waitUntil(10_000) { started.isNotEmpty() }
+                assertEquals(profile, started.single().getIntExtra(CsqttConstants.General.EXTRA_RUN_PROFILE, -1))
+            }
+        } finally {
+            startSend = startBefore
+            vpnConsent = consentBefore
         }
         // an own server the app has no SSH access to: the profile's form, or its VPS added
         deploy.closeResult(vps)

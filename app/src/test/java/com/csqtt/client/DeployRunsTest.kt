@@ -451,4 +451,107 @@ class DeployRunsTest {
         assertTrue(will.toString(), will.any { it.startsWith("Сервер скачает файловую систему образа") })
         assertTrue(will.toString(), will.none { "Запустит Docker" in it || "Включит запуск Docker" in it || "Закрепит в /etc/sysctl.d" in it })
     }
+
+    // ── §0 item 26: «Сервер» made plain ──────────────────────────────────────────────────────────────────────────
+
+    /**
+     * Change 2 (the operator, 2026-12-09: «display it for 5 seconds or so, and then hide»): what ends well is said once
+     * and goes; what has something to read stands — the note the user must read, a server that does not answer from
+     * outside, a list that could not be read again — and so does every end that did not go well.
+     */
+    @Test
+    fun `a good end is said once, unless it has something to read`() {
+        val ok = RunEnd(RunRequest(Work.Update, ours), ours, "ok")
+        assertTrue(ok.saidOnce(heed = false, listed = true))
+        assertTrue("the user's own «Отменить»", ok.copy(kind = "failed-cleaned", cause = "cancelled").saidOnce(heed = false, listed = true))
+        assertFalse("a note to read («Сертификат … не запрошен»)", ok.saidOnce(heed = true, listed = true))
+        assertFalse("«Снаружи не отвечает»", ok.copy(outside = "UDP 41111 не отвечает снаружи").saidOnce(heed = false, listed = true))
+        assertFalse("no list read again", ok.saidOnce(heed = false, listed = false))
+        for (kind in listOf("failed-rolled-back", "failed-cleaned", "failed-not-rolled-back", RunEnd.NOT_STARTED, RunEnd.INTERRUPTED, RunEnd.LOST)) {
+            assertFalse(kind, ok.copy(kind = kind, cause = "x").saidOnce(heed = false, listed = true))
+        }
+    }
+
+    /**
+     * Change 3: what waits is said where the user is called to it as what went wrong, then the VPS and the step — never
+     * the work and its unit («Чтение настроек sanity-csqtt-….service»), which read as work still going on.
+     */
+    @Test
+    fun `a result that waits names what went wrong, the VPS and the step`() {
+        val update = RunEnd(RunRequest(Work.Update, ours), ours, "failed-rolled-back", step = "packages", cause = "apt: another process holds the dpkg lock")
+        assertEquals("Не удалось обновить сервер" to "Albania · шаг «Установка пакетов»", RunTexts.question(update, "Albania"))
+        assertEquals(Tone.Danger, RunTexts.questionTone(update))
+        assertEquals("a failure before its first phase is at the start", "Albania · шаг «Запуск на сервере»", RunTexts.question(update.copy(step = ""), "Albania").second)
+        val refused = RunEnd(RunRequest(Work.Connect, ours), ours, RunEnd.NOT_STARTED, cause = "SSH: пароль не подошёл")
+        assertEquals("Не удалось прочитать настройки сервера" to "Albania", RunTexts.question(refused, "Albania"))
+        val cut = RunEnd(RunRequest(Work.Create), "sqc-abc123", RunEnd.INTERRUPTED, step = "stage")
+        assertEquals("Установка прервана" to "Albania · шаг «Загрузка сервера на VPS»", RunTexts.question(cut, "Albania"))
+        assertEquals(Tone.Warn, RunTexts.questionTone(cut))
+        assertEquals("Связь с сервером потеряна" to "Albania", RunTexts.question(RunEnd(RunRequest(Work.Restart, ours), ours, RunEnd.LOST), "Albania"))
+        val outside = RunEnd(RunRequest(Work.Restart, ours), ours, "ok", outside = "UDP 41111 не отвечает снаружи")
+        assertEquals("Перезапущен" to "Albania · снаружи не отвечает", RunTexts.question(outside, "Albania"))
+        assertEquals(Tone.Warn, RunTexts.questionTone(outside))
+        for ((title, text) in listOf(update, refused, cut, outside).map { RunTexts.question(it, "Albania") }) {
+            assertFalse(text, "$title $text".contains("Чтение настроек") || "$title $text".contains(".service"))
+        }
+    }
+
+    @Test
+    fun `a good end is said in a few words, the background notice with the profile to connect`() {
+        val made = RunEnd(RunRequest(Work.Create), "sqc-abc123", "ok", tookMs = 72_000, profile = 7, profileName = "Albania 2", profileMade = true, version = "2.6.0")
+        assertEquals("сервер установлен", RunTexts.brief(made))
+        assertEquals("Профиль «Albania 2» готов: откройте, чтобы подключиться", RunTexts.newsLine(made))
+        val update = RunEnd(RunRequest(Work.Update, ours), ours, "ok", tookMs = 72_000, profile = 6, profileName = "Albania", version = "2.6.0")
+        assertEquals("сервер обновлён", RunTexts.brief(update))
+        assertEquals("CSQTT 2.6.0 · 1 мин 12 с", RunTexts.newsLine(update))
+        assertEquals("профиль «Albania» создан", RunTexts.brief(made.copy(request = RunRequest(Work.Connect, ours), profileName = "Albania")))
+        assertEquals("отменено, сервер не изменён", RunTexts.brief(update.copy(kind = "failed-cleaned", cause = "cancelled")))
+        // said where the user is: on the VPS's own list, a line; elsewhere in the app, its message; in the background, a notice
+        assertEquals(ServerNews.Where.Line, ServerNews.where(3, onScreen = 3, inFront = true))
+        assertEquals(ServerNews.Where.Message, ServerNews.where(3, onScreen = 5, inFront = true))
+        assertEquals(ServerNews.Where.Message, ServerNews.where(3, onScreen = null, inFront = true))
+        assertEquals(ServerNews.Where.Notice, ServerNews.where(3, onScreen = null, inFront = false))
+    }
+
+    /**
+     * Change 1 (the canvas, F-ServerConnecting): a read-back drawn in its server's card — the settings, the profile, and for
+     * a run that connects the VPN, waiting while the read-back goes on, at work once asked, done once the tunnel is on.
+     */
+    @Test
+    fun `a read-back in its card says the settings, the profile and the VPN`() {
+        assertEquals(
+            listOf("Читаем настройки с сервера" to RowState.Active, "Профиль на телефоне" to RowState.Pending, "Включаем VPN" to RowState.Pending),
+            RunTexts.connectRows(null, connects = true).map { it.title to it.state },
+        )
+        val made = RecordWritten(7, "Albania", made = true)
+        assertEquals(
+            listOf("Читаем настройки с сервера" to RowState.Done, "Профиль «Albania» создан" to RowState.Done, "Включаем VPN" to RowState.Active),
+            RunTexts.connectRows(made, connects = true, vpn = RowState.Active).map { it.title to it.state },
+        )
+        // «Обновить с сервера» reads and writes, and starts nothing
+        assertEquals(
+            listOf("Читаем настройки с сервера", "Профиль «Albania» обновлён"),
+            RunTexts.connectRows(made.copy(made = false), connects = false).map { it.title },
+        )
+        // the background notice's title is the result itself (the canvas, F-Notifications)
+        val created = RunEnd(RunRequest(Work.Create), "sqc-abc123", "ok", profileName = "Сервер 2", profileMade = true)
+        assertEquals("Сервер на «Сервер 2» установлен", RunTexts.newsTitle(created, "Сервер 2"))
+        assertEquals("Профиль «Albania» создан", RunTexts.newsTitle(created.copy(request = RunRequest(Work.Connect, ours), profileName = "Albania"), "Albania"))
+    }
+
+    /** Change 3 and Q5: what waits on «Сервер», «!» with it; the seen mark is kept with the result. */
+    @Test
+    fun `what waits is a result that did not go well, a changed key and a list no action was chosen from`() {
+        val box = oursNow
+        assertTrue(VpsState.Ended(RunEnd(RunRequest(Work.Update, ours), ours, "failed-cleaned", cause = "x"), box, 5).waits)
+        assertTrue(VpsState.KeyChanged(host, 22, "a", "b").waits)
+        assertTrue(VpsState.Checked(box, 5).waits)
+        assertFalse("a list whose result was put away, or a good end's", VpsState.Checked(box, 5, asked = false).waits)
+        for (state in listOf(VpsState.Unchecked, VpsState.KeyRefused, VpsState.Running(RunProgress(RunRequest(Work.Update, ours), ours, 0)))) {
+            assertFalse(state.toString(), state.waits)
+        }
+        val seen = RunRecord(RunRequest(Work.Update, ours), ours, 5, runId = "r1", seen = true)
+        assertEquals(seen, RunRecord.decode(seen.encode()))
+        assertFalse("a record kept before the mark reads as not seen", RunRecord.decode(org.json.JSONObject(seen.encode()).apply { remove("seen") }.toString())!!.seen)
+    }
 }

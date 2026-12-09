@@ -189,4 +189,16 @@ class RunnerTest {
         val timed = StateCodec.decode(StateCodec.encode(DeployState.Choosing("CSQTT_END|0\n", null, checkedAt = 1_795_501_695)))
         assertEquals(1_795_501_695, (timed as DeployState.Choosing).checkedAt)
     }
+
+    /** The app's P3 plan §0 item 26, Q5: a list the user has seen stays seen in the next process; one kept before that reads as not seen. */
+    @Test
+    fun aSeenChoiceStaysSeenAndAnOlderOneReadsAsNotSeen() {
+        val seen = DeployState.Choosing("CSQTT_END|0\n", null, checkedAt = 1_795_501_695, seen = true)
+        assertEquals(seen, StateCodec.decode(StateCodec.encode(seen)))
+        val unseen = seen.copy(seen = false)
+        assertEquals(unseen, StateCodec.decode(StateCodec.encode(unseen)))
+        assertEquals("nothing is written for a list not seen", false, StateCodec.encode(unseen).contains("seen="))
+        val older = "state=choosing\nreport=${LineCodec.escape("CSQTT_END|0\n")}\nchecked_at=5\n"
+        assertEquals(false, (StateCodec.decode(older) as DeployState.Choosing).seen)
+    }
 }

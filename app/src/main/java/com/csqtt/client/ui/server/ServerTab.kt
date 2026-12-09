@@ -27,6 +27,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -40,8 +41,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
@@ -49,7 +52,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.csqtt.client.CheckProgress
+import com.csqtt.client.ConnectSlot
 import com.csqtt.client.DeployOwner
+import com.csqtt.client.GoodEnd
+import com.csqtt.client.RecordWritten
+import com.csqtt.client.RunProgress
+import com.csqtt.client.RunTexts
+import com.csqtt.client.TunnelLook
+import com.csqtt.client.connectSlot
 import com.csqtt.client.RunRequest
 import com.csqtt.client.Work
 import com.csqtt.deploy.plan.Action
@@ -94,7 +104,9 @@ import com.csqtt.client.ui.design.Type
 import com.csqtt.client.ui.shell.LocalNav
 import com.csqtt.client.ui.shell.LocalOwners
 import com.csqtt.client.ui.shell.LocalStore
+import com.csqtt.client.ui.shell.LocalVpnStart
 import com.csqtt.client.ui.shell.Routes
+import com.csqtt.client.ui.shell.connectTo
 import com.csqtt.client.ui.shell.SecretDrafts
 import com.csqtt.client.vpsLine
 import kotlinx.coroutines.Dispatchers
@@ -180,8 +192,22 @@ private fun VpsBody(entry: VpsEntry, state: VpsState, profiles: List<ServerProfi
             Icons.warning, Csq.colors.warn, stringResource(R.string.server_key_refused_title),
             stringResource(R.string.server_key_refused_text),
         ) { Btn(stringResource(R.string.server_check_again), { deploy.check(entry.index) }, kind = BtnKind.Primary, small = true) }
-        is VpsState.Checked -> Found(entry, state.box, profiles)
-        is VpsState.Running -> RunCard(entry.index, state.run)
+        is VpsState.Checked -> {
+            val said = rememberSaidOnce(entry.index)
+            said?.let { SaidLine(it) }
+            Found(entry, state.box, profiles, said = said)
+        }
+        is VpsState.Running -> {
+            // a read-back is drawn in its server's card, over the list it was started from (§0 item 26, change 1); any
+            // other run, and one followed again after the process died (no list), is the run's card
+            val box = state.box
+            val target = state.run.request.target
+            if (state.run.request.work == Work.Connect && box != null && box.entries.any { it.installation.name == target }) {
+                Found(entry, box, profiles, reading = state.run)
+            } else {
+                RunCard(entry.index, state.run)
+            }
+        }
         // a run's result stays until it is put away, over the list as the server is now
         is VpsState.Ended -> {
             ResultCard(entry, state)
@@ -538,16 +564,58 @@ internal fun NoteCard(icon: ImageVector, tint: Color, title: String, text: Strin
 }
 
 /**
- * What the check found (F-Server, F-ServerSwg, F-ServerFoundOurs, F-ServerFound253, F-ServerBroken, F-ServerDrift): what
- * stops a new server here, if anything does (the operator, 2026-12-02: the list opens all the same); the box's own
- * problems; every installation as a card; and «Создать новый» where one can be made.
+ * The run that ended well on VPS [vps] while it is said: for 5 s from its end, whatever draws it — a return to the tab
+ * later shows nothing (§0 item 26, change 2; the operator, 2026-12-09: «display it for 5 seconds or so, and then hide»).
  */
 @Composable
-private fun Found(entry: VpsEntry, box: ServerBox, profiles: List<ServerProfile>) {
+private fun rememberSaidOnce(vps: Int): GoodEnd? {
+    val said by LocalOwners.current.deploy.goodEnd.collectAsStateWithLifecycle()
+    val good = said?.takeIf { it.vps == vps } ?: return null
+    val shown by produceState(System.currentTimeMillis() < good.atMs + GoodEnd.SHOWN_MS, good) {
+        delay(good.atMs + GoodEnd.SHOWN_MS - System.currentTimeMillis())
+        value = false
+    }
+    return good.takeIf { shown }
+}
+
+/** A good end's line over its list: what was done, on what, how long it took; no buttons — the list is the new state. */
+@Composable
+private fun SaidLine(good: GoodEnd) {
+    val colors = Csq.colors
+    val end = good.end
+    Row(
+        Modifier.fillMaxWidth().clip(Shape.card).background(if (end.ok) colors.okSoft else colors.raised)
+            .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite }.padding(horizontal = 14.dp, vertical = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(Icons.check, contentDescription = null, modifier = Modifier.size(22.dp), tint = if (end.ok) colors.ok else colors.muted)
+        Column(Modifier.weight(1f)) {
+            Text(RunTexts.title(end), style = Type.bodyStrong, color = colors.text)
+            Text(listOf(end.name, RunTexts.took(end.tookMs)).filter { it.isNotEmpty() }.joinToString(" · "), style = Type.sub, color = colors.muted)
+        }
+    }
+}
+
+/**
+ * What the check found (F-Server, F-ServerSwg, F-ServerFoundOurs, F-ServerFound253, F-ServerBroken, F-ServerDrift): what
+ * stops a new server here, if anything does (the operator, 2026-12-02: the list opens all the same); the box's own
+ * problems; every installation as a card; and «Создать новый» where one can be made. Each server's «Подключиться» is
+ * by the phone's state for it (§0 item 26, change 1); [reading]: a read-back under way, drawn in its server's card.
+ */
+@Composable
+private fun Found(entry: VpsEntry, box: ServerBox, profiles: List<ServerProfile>, reading: RunProgress? = null, said: GoodEnd? = null) {
     val nav = LocalNav.current
     val owners = LocalOwners.current
+    val store = LocalStore.current
+    val vpn = LocalVpnStart.current
     val context = LocalContext.current.applicationContext
     val views = remember(box, entry, profiles) { InstanceViews.of(box, entry.index, entry.host, profiles) }
+    // the tunnel as the cards say it: its state's word, and the connection it runs on — never its speeds, and outside the
+    // views above, so a change of the state draws the cards' rows again and nothing else (the plan review's round 5)
+    val tunnel = TunnelManager.connectionState.collectAsStateWithLifecycle()
+    val look by remember { derivedStateOf { TunnelLook.of(tunnel.value) } }
+    val connection by store.connectionProfile.collectAsStateWithLifecycle(initialValue = null)
+    val runsOn = connection?.takeIf { look.on }
     // what also stops an update is the stop to name: the card's second sentence is about it
     (box.coreStops.firstOrNull() ?: box.stops.firstOrNull())?.let { stop ->
         NoteCard(
@@ -564,8 +632,10 @@ private fun Found(entry: VpsEntry, box: ServerBox, profiles: List<ServerProfile>
         )
     }
     for (view in views) {
+        val slot = view.connectSlot(runsOn)
         Instance(
-            view,
+            view, slot, look, reading?.takeIf { it.request.target == view.key },
+            said?.takeIf { it.connects && it.end.request.target == view.key },
             onAction = { shown ->
                 when (shown.action) {
                     // what changes nothing on the server asks nothing first: the journal is read, the connection is read back
@@ -573,7 +643,17 @@ private fun Found(entry: VpsEntry, box: ServerBox, profiles: List<ServerProfile>
                         owners.deploy.readJournal(entry.index, view.name, id)
                         nav.open(Routes.journal())
                     }
-                    Action.CONNECT -> startRun(context, owners, entry.index, RunRequest(Work.Connect, view.key, profile = view.recordProfile?.index))
+                    // one handler, by the phone's state for this server, never by the button's words (§0 item 26)
+                    Action.CONNECT -> when (slot) {
+                        ConnectSlot.Refresh, ConnectSlot.ReadAndConnect -> startRun(
+                            context, owners, entry.index, RunRequest(Work.Connect, view.key, profile = view.recordProfile?.index),
+                            connects = slot == ConnectSlot.ReadAndConnect,
+                        )
+                        ConnectSlot.Connect -> view.recordProfile?.let { profile ->
+                            TunnelManager.scope.launch(Dispatchers.Main) { connectTo(context, nav, owners, store, profile.index, vpn) }
+                        }
+                        ConnectSlot.On, null -> {}
+                    }
                     // the draw of a move's new instance rides in the route: the question names it, and the run makes that one
                     else -> nav.open(Routes.runConfirm(entry.index, shown.action.name, view.key, Random.nextLong()))
                 }
@@ -609,9 +689,18 @@ internal fun Tone.chip(): ChipKind = when (this) {
     Tone.Muted -> ChipKind.Muted
 }
 
+/**
+ * One server's card. Its «Подключиться» is [slot]'s (§0 item 26, change 1): the read-back under way in it ([reading]) —
+ * the button busy and its rows over the actions, which go on with «Включаем VPN» while its end is said ([started]); the
+ * VPN on its profile — Home's word for the tunnel ([look]) in the button's place; else the button.
+ */
 @Composable
-private fun Instance(view: InstanceView, onAction: (ShownAction) -> Unit, onDetails: () -> Unit) {
+private fun Instance(
+    view: InstanceView, slot: ConnectSlot?, look: TunnelLook, reading: RunProgress?, started: GoodEnd?, onAction: (ShownAction) -> Unit, onDetails: () -> Unit,
+) {
     var menu by rememberSaveable(view.key) { mutableStateOf(false) }
+    val connecting = stringResource(R.string.server_card_connecting)
+    val refreshing = stringResource(R.string.server_card_refreshing)
     Box {
         InstanceCard(
             title = view.title,
@@ -621,9 +710,25 @@ private fun Instance(view: InstanceView, onAction: (ShownAction) -> Unit, onDeta
             stateLive = view.live,
             qualifier = view.qualifier?.let { it.first to it.second.chip() },
             note = view.note,
-            actions = view.actions.map { action -> InstanceAction(action.text, action.primary, action.danger) { onAction(action) } },
+            actions = view.actions.map { action ->
+                when {
+                    action.action != Action.CONNECT -> InstanceAction(action.text, action.primary, action.danger) { onAction(action) }
+                    reading != null -> InstanceAction(if (reading.connects) connecting else refreshing, primary = true, busy = true) {}
+                    slot == ConnectSlot.On -> InstanceAction(look.label, busy = look.busy, status = look.tone.chip()) {}
+                    else -> InstanceAction(action.text, action.primary, action.danger) { onAction(action) }
+                }
+            },
             onMore = if (view.more.isEmpty()) null else ({ menu = true }),
             onDetails = onDetails,
+            progress = when {
+                reading != null -> ({ Steps(RunTexts.connectRows(reading.written, reading.connects).map { it.step() }) })
+                started != null -> {
+                    val end = started.end
+                    val vpn = if (slot == ConnectSlot.On && look.tone == Tone.Ok) RowState.Done else RowState.Active
+                    ({ Steps(RunTexts.connectRows(RecordWritten(end.profile ?: -1, end.profileName, end.profileMade), true, vpn).map { it.step() }) })
+                }
+                else -> null
+            },
         )
         // the menu opens at the card's own ⋮, at its right edge
         Box(Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = 56.dp)) {

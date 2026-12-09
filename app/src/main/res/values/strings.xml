@@ -42,7 +42,11 @@
 
     <!-- «Главная» (B1) -->
     <string name="home_hint_start">Нажмите, чтобы подключиться</string>
-    <string name="home_hint_resume">нажмите, чтобы возобновить</string>
+    <string name="home_hint_resume">Нажмите С, чтобы возобновить</string>
+    <!-- the letter of home_hint_resume drawn in the title's colour: the C of the logo the user taps -->
+    <string name="home_hint_resume_letter">С</string>
+    <!-- what TalkBack says for home_hint_resume: a lone letter does not say it is the logo (the operator, 2026-12-09) -->
+    <string name="home_hint_resume_spoken">Нажмите на логотип, чтобы возобновить</string>
     <string name="home_hint_captcha">VK просит проверку. Без неё подключение не продолжится.</string>
     <string name="home_stage_vk">Получение доступа VK…</string>
     <string name="home_stage_server">Соединение с сервером…</string>
@@ -762,6 +766,9 @@
     <string name="server_attention_channel_text">Проверка сервера ждёт выбора, работа на сервере закончилась</string>
     <string name="server_attention_title">Требуется ваше внимание</string>
     <string name="server_badge_running">Идёт работа на сервере</string>
+    <string name="server_badge_waiting">На «Сервере» ждут вашего решения</string>
+    <string name="server_card_connecting">Подключение…</string>
+    <string name="server_card_refreshing">Обновление…</string>
     <string name="server_result_at_step">Шаг «%1$s».</string>
     <string name="server_result_again">Подключиться снова</string>
     <string name="server_result_resume">Продолжить</string>
@@ -771,7 +778,6 @@
     <string name="server_result_copied">Отчёт скопирован</string>
     <string name="server_result_log">Журнал</string>
     <string name="server_result_to_list">К серверам</string>
-    <string name="server_result_connect">Подключиться</string>
     <string name="server_outside_title">Снаружи не отвечает</string>
     <string name="server_outside_text">Сервер работает, но с интернета до него не достучаться</string>
     <string name="server_confirm_will">Будет</string>

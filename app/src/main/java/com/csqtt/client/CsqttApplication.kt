@@ -34,6 +34,8 @@ class CsqttApplication : Application() {
         // made with the process: what the deploy kept for a VPS — a question, a run under way, a result — stands before
         // any screen is drawn; and a question nobody is looking at is in the notifications («Требуется ваше внимание»)
         ServerAttention.watch(this, owners, CoroutineScope(SupervisorJob() + Dispatchers.Main))
+        // a run that ended well is said once, where the user is (§0 item 26)
+        ServerNews.watch(this, owners, CoroutineScope(SupervisorJob() + Dispatchers.Main))
 
         // The QS tile and the widgets follow the tunnel from process start, not from MainActivity:
         // a tile or widget tap starts the process too, and the tile is refreshed only on request.

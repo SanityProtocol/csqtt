@@ -87,14 +87,10 @@ import com.csqtt.client.ui.shell.LocalNav
 import com.csqtt.client.ui.shell.LocalOwners
 import com.csqtt.client.ui.shell.LocalStore
 import com.csqtt.client.ui.shell.Routes
-import com.csqtt.client.ui.shell.Tab
-import com.csqtt.client.ui.shell.pickOrSay
 import com.csqtt.client.ui.tunnel.Hairline
 import com.csqtt.client.ui.tunnel.InfoTopic
 import com.csqtt.deploy.plan.Action
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 /**
  * «Сервер»'s runs as the tab draws them (P3 B4b-1; the canvas, F-Deploying, F-DeployDone, F-DeployFailed,
@@ -104,17 +100,17 @@ import kotlinx.coroutines.launch
 
 /**
  * Asks the owner for [request] on VPS [vps]. One run goes on in the app at a time (D32): a second is not started,
- * and the message says where the first one runs.
+ * and the message says where the first one runs. [connects]: a read-back that ends with the VPN started (§0 item 26).
  */
-internal fun startRun(context: Context, owners: AppOwners, vps: Int, request: RunRequest) {
-    if (owners.deploy.run(vps, request)) return
+internal fun startRun(context: Context, owners: AppOwners, vps: Int, request: RunRequest, connects: Boolean = false) {
+    if (owners.deploy.run(vps, request, connects = connects)) return
     val where = owners.deploy.vpsTitle(owners.deploy.active.value)
     owners.messages.show(
         if (where.isEmpty()) context.getString(R.string.server_run_wait) else context.getString(R.string.server_run_busy, where),
     )
 }
 
-private fun RunStep.step() = Step(
+internal fun RunStep.step() = Step(
     title,
     when (state) {
         RowState.Done -> StepState.Done
@@ -241,8 +237,9 @@ private fun Context.copyPlain(label: String, text: String): Boolean {
 }
 
 /**
- * What a run ended in (F-DeployDone, F-DeployFailed, F-DeployInterrupted): it stays until it is put away, with the
- * list as the server is now under it. A run that ended well says what was written on the phone; one that did not says
+ * What a run ended in (F-DeployDone, F-DeployFailed, F-DeployInterrupted), when it waits for the user (§0 item 26, R3):
+ * it stays until it is put away, with the list as the server is now under it. A run that ended well with something to
+ * read says it (a good end with nothing to read is said once, in a line, and goes: [SaidOnce]); one that did not says
  * where it stopped and what the server is left as; one that was cut off or lost offers the way on.
  */
 @OptIn(ExperimentalLayoutApi::class)
@@ -343,18 +340,7 @@ internal fun ResultCard(entry: VpsEntry, state: VpsState.Ended) {
                     )
                 }
             }
-            // the profile is there to be connected: a pick, as a row of «Главная» makes it — never by itself (I15)
-            end.profile?.takeIf { end.ok }?.let { profile ->
-                Btn(
-                    stringResource(R.string.server_result_connect),
-                    {
-                        TunnelManager.scope.launch(Dispatchers.Main) {
-                            if (pickOrSay(context, nav, owners, store, profile)) nav.select(Tab.Home)
-                        }
-                    },
-                    kind = BtnKind.Primary, small = true,
-                )
-            }
+            // (no «Подключиться» here: the server's own card under the result has it, by the phone's state — §0 item 26, R1)
         }
     }
     end.outside?.takeIf { end.ok }?.let { cause ->

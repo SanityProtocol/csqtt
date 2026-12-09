@@ -29,9 +29,9 @@ import org.junit.runner.RunWith
 import java.io.File
 
 /**
- * «Сервер» (P3 B4a; K0, §4.2 rule 9): «Проверить сервер» on a VPS ends in the list of what was found, and the choice it
- * leaves is a question — on the tab's badge, on «Главная» in both layouts and over «Логи» — that is still there after
- * the screen is made again and in a new process. «Удалить из приложения» forgets the VPS, the question with it, and
+ * «Сервер» (P3 B4a; K0, §4.2 rule 9; §0 item 26): «Проверить сервер» on a VPS ends in the list of what was found, and
+ * the choice it leaves waits — «!» on the tab's badge, after the screen is made again and in a new process; on «Главная»
+ * in both layouts and over «Логи» it is a question only until the VPS was on the screen once. «Удалить из приложения» forgets the VPS, the question with it, and
  * «Вернуть» brings the record back. The check is a report the zoo recorded: there is no VPS to sign in to.
  */
 @RunWith(AndroidJUnit4::class)
@@ -44,6 +44,7 @@ class DeployChoiceSurvivesTest {
         private const val HOST = "203.0.113.61"
         private const val FOUND = "CSQTT 2.5.3 · сборка SanityProtocol"
         private const val ASKED = "Проверка «Хельсинки» готова"
+        private const val WAITING = "На «Сервере» ждут вашего решения"
 
         /** A report of the engine's own test data, from the test APK's assets. */
         internal fun report(name: String): String =
@@ -62,7 +63,8 @@ class DeployChoiceSurvivesTest {
 
     private val context: Context get() = InstrumentationRegistry.getInstrumentation().targetContext
     private val store by lazy { SettingsStore(context) }
-    private val deploy get() = (context.applicationContext as CsqttApplication).owners.deploy
+    private val owners get() = (context.applicationContext as CsqttApplication).owners
+    private val deploy get() = owners.deploy
     private lateinit var layoutBefore: HomeLayout
     private lateinit var carriedBefore: () -> Version
     private var vps = -1
@@ -107,41 +109,66 @@ class DeployChoiceSurvivesTest {
             assertTrue(shown("Проверка ничего не меняет на сервере"))
             compose.onNodeWithText("Проверить сервер").performScrollTo().performClick()
 
-            // the list: what was found, with the actions that fit it
+            // the list: what was found, with the actions that fit it. It ended on the screen: seen at once — «!» says that
+            // something waits there, and nothing is asked anywhere else (§0 item 26, change 3)
             compose.waitUntil(10_000) { shown(FOUND) }
             assertTrue(shown("1 сервер CSQTT · проверено", substring = true))
             assertTrue(shown("Обновить") && !shown("Подключиться"))
             assertTrue(shown("Создать новый"))
-            assertTrue(compose.onAllNodes(hasContentDescription(ASKED, substring = true)).fetchSemanticsNodes().isNotEmpty())
+            compose.waitUntil(5_000) { compose.onAllNodes(hasContentDescription(WAITING)).fetchSemanticsNodes().isNotEmpty() }
+            assertTrue(owners.questions.pending.value.none { it.id == DeployOwner.questionId(vps) })
 
             // the screen made again from its saved state alone
             scenario.recreateFromSavedStateAlone()
             compose.waitUntil(10_000) { shown(FOUND) }
 
-            // a new process has the file alone: an owner made over the app's files holds the same choice
+            // a new process has the file alone: an owner made over the app's files holds the same choice, seen (Q5)
             assertTrue(File(context.filesDir, "deploy/$vps.state").isFile)
-            val later = DeployOwner(Questions(), File(context.filesDir, "deploy"), SshHostKeyStore(context), store::vpsAccess, { Version(2, 6, 0) })
+            val second = Questions()
+            val later = DeployOwner(second, File(context.filesDir, "deploy"), SshHostKeyStore(context), store::vpsAccess, { Version(2, 6, 0) })
             later.records(runBlocking { store.vpsEntries.first() })
             assertEquals(1, (later.states.value[vps] as VpsState.Checked).box.entries.size)
-
-            // «Главная», the list: the question as a card, and its button leads to the choice
+            assertTrue("seen: nothing asked in the next process", second.pending.value.isEmpty())
             tab("Главная")
+            compose.waitUntil(10_000) { shown("Хельсинки") || shown("Главная") }
+            assertFalse(shown(ASKED))
+
+            // a check that ends while its VPS is not on the screen: a question on «Главная» and over «Логи», until the VPS is
+            // on the screen once
+            val gate = java.util.concurrent.CountDownLatch(1)
+            val answer = answering(report("v253main-systemd-noble"))
+            deploy.checker = Checker { access, pins, stage, opened ->
+                gate.await(20, java.util.concurrent.TimeUnit.SECONDS)
+                answer.check(access, pins, stage, opened)
+            }
+            tab("Сервер")
+            compose.waitUntil(10_000) { shown(FOUND) }
+            compose.onNodeWithContentDescription("Действия с VPS").performClick()
+            compose.waitUntil(5_000) { shown("Проверить заново") }
+            compose.onNodeWithText("Проверить заново").performClick()
+            compose.waitUntil(10_000) { deploy.states.value[vps] is VpsState.Checking }
+            tab("Главная")
+            gate.countDown()
+
+            // «Главная», the list: the question as a card, and its button leads to the choice — after «Логи» shows it too
             compose.waitUntil(10_000) { shown(ASKED) }
             assertTrue(shown("Нашёлся 1 сервер CSQTT. Что с ним сделать?"))
-            compose.onNodeWithText("Выбрать").performScrollTo().performClick()
-            compose.waitUntil(10_000) { shown(FOUND) }
-
-            // «Логи»: the same question over the log
             tab("Логи")
             compose.waitUntil(10_000) { shown(ASKED) }
             assertTrue(shown("Выбрать"))
 
-            // «Главная», one connection: a line and «Перейти»
+            // «Главная», one connection: a line and «Перейти», which leads to the choice — and the VPS is seen there
             runBlocking { store.saveHomeLayout(HomeLayout.One) }
             tab("Главная")
             compose.waitUntil(10_000) { shown("Перейти") }
             assertTrue(shown(ASKED))
             compose.onNodeWithText("Перейти").performClick()
+            compose.waitUntil(10_000) { shown(FOUND) }
+            compose.waitUntil(5_000) { owners.questions.pending.value.none { it.id == DeployOwner.questionId(vps) } }
+            tab("Главная")
+            compose.waitUntil(10_000) { !shown("Перейти") }
+            assertFalse(shown(ASKED))
+            tab("Сервер")
             compose.waitUntil(10_000) { shown(FOUND) }
 
             // «Удалить из приложения»: the phone forgets the sign-in, and nothing else

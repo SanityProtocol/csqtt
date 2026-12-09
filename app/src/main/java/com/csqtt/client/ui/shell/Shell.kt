@@ -63,6 +63,7 @@ import com.csqtt.client.reconnectRun
 import com.csqtt.client.reconnectTap
 import com.csqtt.client.runViewFlow
 import com.csqtt.client.startBlocker
+import com.csqtt.client.waits
 import com.csqtt.client.ui.components.BarItem
 import com.csqtt.client.ui.components.BottomBar
 import com.csqtt.client.ui.components.Header
@@ -155,6 +156,16 @@ internal fun Shell(
     // until the store has answered, which is not «no run»
     val seen by remember(context) { runViewFlow(context).map { RunSeen(it) } }.collectAsStateWithLifecycle(initialValue = null)
     val reconnect = remember(context, nav, owners, store) { { applyBarTap(context, nav, owners, store) } }
+    val vpn = rememberVpnStart()
+    // a «Подключиться» whose read-back made the profile ends here, with the app's one start (§0 item 26, change 1); on the
+    // app's scope, so the start is made whatever becomes of the screen meanwhile
+    LaunchedEffect(owners, vpn) {
+        owners.deploy.connects.collect { ask ->
+            if (ask != null && owners.deploy.connects.compareAndSet(ask, null)) {
+                TunnelManager.scope.launch(Dispatchers.Main) { connectTo(context, nav, owners, store, ask.profile, vpn) }
+            }
+        }
+    }
 
     // a screen that was closed starts fresh the next time it is opened
     val drawn = remember { mutableSetOf<String>() }
@@ -173,6 +184,7 @@ internal fun Shell(
         LocalRun provides seen?.run,
         LocalRunKnown provides (seen != null),
         LocalReconnect provides reconnect,
+        LocalVpnStart provides vpn,
         // a sheet covers the tab bar: the apply bar is on its foot there
         LocalSheetFoot provides SheetFoot,
     ) {
@@ -250,11 +262,16 @@ internal suspend fun showRefused(nav: NavModel, owners: AppOwners, store: Settin
  */
 internal suspend fun pickOrSay(context: Context, nav: NavModel, owners: AppOwners, store: SettingsStore, profile: Int): Boolean {
     pickUnlessItEndsTheTunnel(context, store, profile) ?: return true
+    sayPickRefused(context, nav, owners, store, profile)
+    return false
+}
+
+/** «Профиль не выбран: не хватает настроек», with «Открыть»: «Туннель» on [profile], what it lacks marked. */
+internal fun sayPickRefused(context: Context, nav: NavModel, owners: AppOwners, store: SettingsStore, profile: Int) {
     owners.messages.show(context.getString(R.string.pick_refused), context.getString(R.string.action_open)) {
         // on the app's scope: asked for, it is done whatever becomes of the screen the message stood on
         TunnelManager.scope.launch(Dispatchers.Main) { showRefused(nav, owners, store, profile, RefusalKind.Pick) }
     }
-    return false
 }
 
 private const val TABS = "tabs"
@@ -378,11 +395,14 @@ private fun tabBadges(): Map<Tab, TabBadge> {
         badges[Tab.Logs] = TabBadge(if (unread > 99) MANY else unread.toString(), warn = !running, description = spoken)
     }
     // «Сервер» says a check that runs, and one that failed (the canvas, F-ServerChecking, F-ServerCheckError); a
-    // question waiting there comes over both
+    // question waiting there comes over both. What waits there says «!» for as long as it waits, whether seen or not: once
+    // seen it is no question for the other screens any more (§0 item 26, change 3)
     val servers by LocalOwners.current.deploy.states.collectAsStateWithLifecycle()
     when {
         servers.values.any { it is VpsState.Failed } ->
             badges[Tab.Server] = TabBadge(QUESTION_MARK, warn = true, description = stringResource(R.string.server_badge_failed))
+        servers.values.any { it.waits } ->
+            badges[Tab.Server] = TabBadge(QUESTION_MARK, warn = true, description = stringResource(R.string.server_badge_waiting))
         servers.values.any { it is VpsState.Running } ->
             badges[Tab.Server] = TabBadge(RUNNING_MARK, warn = false, description = stringResource(R.string.server_badge_running))
         servers.values.any { it is VpsState.Checking } ->

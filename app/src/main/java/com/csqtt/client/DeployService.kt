@@ -23,6 +23,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
 
 /** What the notifications of «Сервер» share: the way into the app, on the VPS they are about. */
@@ -34,6 +35,9 @@ internal object ServerNotices {
     const val ATTENTION_CHANNEL = "csqtt_server_attention_v1"
     const val RUN_ID = 6
     const val ATTENTION_ID = 7
+
+    /** A run that ended well while the app was in the background (§0 item 26, change 2): one a VPS, by its tag. */
+    const val NEWS_ID = 8
 
     fun open(context: Context, vps: Int): PendingIntent = PendingIntent.getActivity(
         context, 700 + vps,
@@ -147,8 +151,8 @@ class DeployService : Service() {
 
 /**
  * «Требуется ваше внимание» (the operator, 2026-12-02): a question of «Сервер» — a check's list, a changed host key,
- * a run's result — is in the notifications while it stands and its VPS's list is not on the screen ([attentionFor]);
- * it goes when the list is looked at, and when the question is settled. One notification a VPS, its line the
+ * a run's result that did not end well — is in the notifications while it stands and its VPS's list is not on the screen
+ * ([attentionFor]); it goes when the list is looked at, and does not come back once seen there (§0 item 26, change 3). One notification a VPS, its line the
  * question's own title and text; a tap opens «Сервер» on that VPS.
  */
 internal object ServerAttention {
@@ -188,5 +192,59 @@ internal object ServerAttention {
                 .build()
             runCatching { manager.notify(question.id, ServerNotices.ATTENTION_ID, notification) }
         }
+    }
+}
+
+/**
+ * A run that ended well, said once where the user is (§0 item 26, change 2; the operator, 2026-12-09: «If I am on the
+ * screen - I don't need a notification»): «Сервер» on its VPS draws its line itself; another screen of the app gets the
+ * app's short message; an app in the background a notice on the run's own channel, titled with the result — never
+ * «Требуется ваше внимание» — that goes when the app comes to the front ([clear], MainActivity.onStart).
+ */
+internal object ServerNews {
+    enum class Where { Line, Message, Notice }
+
+    /** Where a good end on VPS [vps] is said: [onScreen] the VPS whose list is looked at, [inFront] the app in front. */
+    fun where(vps: Int, onScreen: Int?, inFront: Boolean): Where = when {
+        onScreen == vps -> Where.Line
+        inFront -> Where.Message
+        else -> Where.Notice
+    }
+
+    fun watch(context: Context, owners: AppOwners, scope: CoroutineScope) {
+        val app = context.applicationContext
+        scope.launch {
+            owners.deploy.goodEnd.filterNotNull().collect { said ->
+                when (where(said.vps, owners.deploy.onScreen.value, MainActivity.isForeground)) {
+                    Where.Line -> {}
+                    Where.Message -> owners.messages.show("${said.title}: ${RunTexts.brief(said.end)}")
+                    Where.Notice -> post(app, said.vps, RunTexts.newsTitle(said.end, said.title), RunTexts.newsLine(said.end))
+                }
+            }
+        }
+    }
+
+    private fun post(context: Context, vps: Int, title: String, text: String) {
+        if (!ServerNotices.allowed(context)) return
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        manager.createNotificationChannel(
+            NotificationChannel(ServerNotices.RUN_CHANNEL, context.getString(R.string.server_run_channel), NotificationManager.IMPORTANCE_LOW).apply {
+                description = context.getString(R.string.server_run_channel_text)
+            },
+        )
+        val notification = NotificationCompat.Builder(context, ServerNotices.RUN_CHANNEL)
+            .setSmallIcon(R.drawable.ic_stat_c)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setContentIntent(ServerNotices.open(context, vps))
+            .setAutoCancel(true)
+            .build()
+        runCatching { manager.notify(DeployOwner.questionId(vps), ServerNotices.NEWS_ID, notification) }
+    }
+
+    /** The app is in front: what was said while it was not has been said. */
+    fun clear(context: Context) {
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        runCatching { manager.activeNotifications.filter { it.id == ServerNotices.NEWS_ID }.forEach { manager.cancel(it.tag, ServerNotices.NEWS_ID) } }
     }
 }

@@ -96,9 +96,12 @@ internal enum class QuestionPlace { Home, Tunnel, Server }
 
 /**
  * A question the app cannot go on without (a deploy choice, a changed host key): [id] names it in its owner. [text] is
- * its second line where it is drawn as a card («Главная», «Логи»), [action] the card's button.
+ * its second line where it is drawn as a card («Главная», «Логи»), [action] the card's button. [tone]: something went
+ * wrong — drawn with the alert mark in that colour (§0 item 26, change 3); null: a choice, with its «?».
  */
-internal data class Question(val id: String, val place: QuestionPlace, val title: String, val text: String = "", val action: String = "")
+internal data class Question(
+    val id: String, val place: QuestionPlace, val title: String, val text: String = "", val action: String = "", val tone: Tone? = null,
+)
 
 /**
  * Rule 9: a question lives here from the moment its owner asks until it is answered or no longer stands, whatever screen

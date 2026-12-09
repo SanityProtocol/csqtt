@@ -69,7 +69,7 @@ internal sealed interface HomeNotice {
      * stands here from the check's end until an action is chosen, the VPS is deleted or a new check takes its place
      * (the operator, 2026-12-01). [vps]: the VPS record it is about.
      */
-    data class ServerQuestion(val title: String, val text: String, val action: String, val vps: Int?) : HomeNotice
+    data class ServerQuestion(val title: String, val text: String, val action: String, val vps: Int?, val tone: Tone? = null) : HomeNotice
 }
 
 internal fun homeNotices(
@@ -105,7 +105,7 @@ internal fun homeNotices(
     if (!notificationsEnabled) add(HomeNotice.NotificationsOff)
     for (question in questions) {
         if (question.place == QuestionPlace.Server) {
-            add(HomeNotice.ServerQuestion(question.title, question.text, question.action, DeployOwner.vpsOf(question)))
+            add(HomeNotice.ServerQuestion(question.title, question.text, question.action, DeployOwner.vpsOf(question), question.tone))
         }
     }
     if (state is ConnectionState.Failed) {

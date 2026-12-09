@@ -1,15 +1,9 @@
 package com.csqtt.client.ui.home
 
-import android.Manifest
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
-import android.net.VpnService
-import android.os.Build
 import android.provider.Settings
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.VisibleForTesting
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -21,13 +15,11 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.node.Ref
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.core.app.NotificationManagerCompat
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -72,6 +64,7 @@ import com.csqtt.client.ui.shell.LocalNav
 import com.csqtt.client.ui.server.openServerQuestion
 import com.csqtt.client.ui.shell.LocalOwners
 import com.csqtt.client.ui.shell.LocalStore
+import com.csqtt.client.ui.shell.LocalVpnStart
 import com.csqtt.client.ui.shell.Routes
 import com.csqtt.client.ui.shell.Tab
 import com.csqtt.client.ui.tunnel.openVkSignIn
@@ -242,9 +235,10 @@ internal fun HomeTab(
             wifiLater = { name -> TunnelManager.scope.launch { store.dismissWifiNetwork(name) } },
             wifiRemember = { name, rule -> TunnelManager.scope.launch { store.rememberWifiNetwork(name, rule) } },
             stop = { TunnelStart.stop(context) },
-            // the run's card on «Сервер», on that VPS: the result says what was read (the canvas, F-ServerConnected)
+            // the run on «Сервер», on that VPS; read back, the VPN starts again — the app in front, the tunnel left as it
+            // was meanwhile (§0 item 26, Q6: «Reconnect too»)
             refreshFromServer = { fix ->
-                startRun(context, owners, fix.vps, RunRequest(Work.Connect, profile = fix.profile))
+                startRun(context, owners, fix.vps, RunRequest(Work.Connect, profile = fix.profile), connects = true)
                 openServerQuestion(owners.deploy, nav, fix.vps)
             },
             addVps = {
@@ -345,9 +339,8 @@ internal class HomeStart(
 )
 
 /**
- * The C's tap: stop, the captcha, or a start — the profile's settings checked, Android's notifications and VPN questions
- * asked, then the service started. A start asked for before the VPN question is still wanted when the screen was made
- * again while Android asked (U4): it is saved state, not a field of this composition.
+ * The C's tap: stop, the captcha, or a start — the profile's settings checked, then the app's one start (the shell's,
+ * [LocalVpnStart]: Android's notifications and VPN questions asked, then the service started; §0 item 26).
  */
 @Composable
 private fun rememberHomeStart(auth: TunnelAuthSnapshot, onInvalidConfiguration: () -> Unit): HomeStart {
@@ -411,42 +404,10 @@ private fun rememberHomeStart(auth: TunnelAuthSnapshot, onInvalidConfiguration: 
     }
     val loaded = storedPeer != null && hashSettingsLoaded && auth.isLoaded
 
-    val fillSettings = stringResource(R.string.home_fill_settings)
-    val startRefused = stringResource(R.string.home_start_refused)
-    val vpnDenied = stringResource(R.string.home_vpn_denied)
     val passwordReset = stringResource(R.string.home_password_reset)
-
-    // on the app's scope: a start asked for goes out even if the tab is left the same moment (§4.2 rule 8)
-    val startService = {
-        TunnelManager.scope.launch(Dispatchers.Main) {
-            when (TunnelStart.start(context, store)) {
-                TunnelStart.Result.Started -> Unit
-                TunnelStart.Result.NothingToStart -> messages.show(fillSettings)
-                TunnelStart.Result.Refused -> messages.show(startRefused)
-            }
-        }
-        Unit
-    }
-
-    var startAfterVpnConsent by rememberSaveable { mutableStateOf(false) }
-    val vpnConsent = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-        if (startAfterVpnConsent) {
-            startAfterVpnConsent = false
-            if (VpnService.prepare(context) == null) startService() else messages.show(vpnDenied)
-        }
-    }
-    val askVpnAndStart = {
-        val consent = VpnService.prepare(context)
-        if (consent != null) {
-            startAfterVpnConsent = true
-            vpnConsent.launch(consent)
-        } else {
-            startService()
-        }
-    }
     // P3 §1.9: the one runtime permission is asked by Android itself at a connect, right before the VPN consent, with
-    // no dialog of ours before it. Whatever the answer, the start goes on: refused, the screen says what is lost
-    val notificationsAsk = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { askVpnAndStart() }
+    // no dialog of ours before it — in the shell, the app's one start (§0 item 26: a server card starts there too)
+    val vpn = LocalVpnStart.current
 
     val tap: () -> Unit = tap@{
         val state = TunnelManager.currentConnectionState()
@@ -456,7 +417,7 @@ private fun rememberHomeStart(auth: TunnelAuthSnapshot, onInvalidConfiguration: 
             Tap.Captcha -> openCaptcha(context)
             Tap.Resume -> TunnelStart.resume(context)
             Tap.Stop -> {
-                startAfterVpnConsent = false
+                vpn.forget()
                 TunnelStart.stop(context)
             }
             Tap.Start -> {
@@ -483,9 +444,7 @@ private fun rememberHomeStart(auth: TunnelAuthSnapshot, onInvalidConfiguration: 
                     }
                     return@tap
                 }
-                val notificationsMissing = Build.VERSION.SDK_INT >= 33 &&
-                    ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-                if (notificationsMissing) notificationsAsk.launch(Manifest.permission.POST_NOTIFICATIONS) else askVpnAndStart()
+                vpn.start()
             }
         }
     }

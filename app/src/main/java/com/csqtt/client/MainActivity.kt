@@ -70,6 +70,8 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         activeActivities++
+        // what a run that ended well said while the app was in the background is no news once it is in front (§0 item 26)
+        ServerNews.clear(this)
         ManlCaptchaWebViewManager.checkAndShowPendingCaptcha(this)
         checkSystemStop()
     }

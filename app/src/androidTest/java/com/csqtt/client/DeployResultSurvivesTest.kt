@@ -10,6 +10,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
+import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -47,11 +48,12 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 /**
- * «Сервер»'s runs on the screen (P3 B4b-1; §4.2 rules 8 and 9): «Создать новый» asks first, runs with its card in
- * place and a foreground service beside it, and ends in a result that stays — after the screen is made again and in a
- * new process — until it is put away; a profile named by the VPS is there, written from the read-back; while the
- * result's VPS is not on the screen it is in the notifications as «Требуется ваше внимание». The box is a stand-in
- * that answers as the engine's does: there is no VPS to sign in to.
+ * «Сервер»'s runs on the screen (P3 B4b-1; §4.2 rules 8 and 9; §0 item 26): «Создать новый» asks first, runs with its card
+ * in place and a foreground service beside it, and ends well — said once in a line that goes, a profile named by the VPS
+ * written from the read-back, nothing kept to put away. A run that fails ends in a result that stays — after the screen is
+ * made again and in a new process — until it is put away; while its VPS was not looked at it is in the notifications as
+ * «Требуется ваше внимание» and on «Главная», until the VPS is on the screen once. The box is a stand-in that answers as
+ * the engine's does: there is no VPS to sign in to.
  */
 @RunWith(AndroidJUnit4::class)
 class DeployResultSurvivesTest {
@@ -62,14 +64,16 @@ class DeployResultSurvivesTest {
 
         private const val HOST = "203.0.113.62"
         private const val DONE = "Установлено: CSQTT 2.6.0"
+        private const val FAILED = "Не удалось перезапустить сервер"
+        private const val WAITING = "На «Сервере» ждут вашего решения"
 
         /** A report of the engine's own test data with [more] lines after it: the box with a server of ours on it. */
-        private fun reportWith(more: List<String>): String {
+        internal fun reportWith(more: List<String>): String {
             val lines = DeployChoiceSurvivesTest.report("noble").lines().filter { it.startsWith("CSQTT_") && !it.startsWith("CSQTT_END") } + more
             return lines.joinToString("\n") + "\nCSQTT_END|${lines.size}\n"
         }
 
-        private fun ours(id: String): List<String> = listOf(
+        internal fun ours(id: String): List<String> = listOf(
             "CSQTT_INV|exe|sha=${id}0000000000000000000000000000000000000000000000000000000000|path=/opt/sanityprotocol/csqtt/$id/current/csqtt-server|" +
                 "size=1|label=v2.6.0|caption=1|startup=2.6.0|swg=1|mrtt=0",
             "CSQTT_INV|bin|path=/opt/sanityprotocol/csqtt/$id/current/csqtt-server|sha=${id}0000000000000000000000000000000000000000000000000000000000",
@@ -82,15 +86,22 @@ class DeployResultSurvivesTest {
         )
     }
 
-    /** The box: a clean VPS until a create was started on it, with that server on it from then on. */
+    /**
+     * The box: a clean VPS until a create was started on it, with that server on it from then on. A run of [fails] ends as
+     * failed-rolled-back at «Проверка службы»; [gate], when set, holds a run's end until let go.
+     */
     private class Server(private val hold: CountDownLatch?) : Opener {
         @Volatile var created: String? = null
         @Volatile var removed: RunPlan? = null
+        @Volatile var fails: String? = null
+        @Volatile var gate: CountDownLatch? = null
+        @Volatile var last: RunPlan? = null
         val following = CountDownLatch(1)
 
         override fun open(access: VpsAccess, pins: HostKeyPins, stage: (CheckStage, RootWay?) -> Unit): Box = object : Box {
             override fun inspect(reach: List<String>): String = reportWith(created?.let(::ours).orEmpty())
             override fun start(runId: String, plan: RunPlan): StartOutcome {
+                last = plan
                 if (plan.action == "create") created = plan.values["id"]
                 if (plan.action == "remove") {
                     removed = plan
@@ -105,8 +116,9 @@ class DeployResultSurvivesTest {
                 onEvent(RunEvent.Output("a line of the run"))
                 following.countDown()
                 hold?.await(20, TimeUnit.SECONDS)
+                gate?.await(20, TimeUnit.SECONDS)
                 onEvent(RunEvent.Phase("verify"))
-                val result = RunResult("ok", "done", "", "")
+                val result = if (last?.action == fails) RunResult("failed-rolled-back", "verify", "the unit did not come up", "") else RunResult("ok", "done", "", "")
                 onEvent(RunEvent.Result(result))
                 return Attached.Done(result)
             }
@@ -127,7 +139,8 @@ class DeployResultSurvivesTest {
 
     private val context: Context get() = InstrumentationRegistry.getInstrumentation().targetContext
     private val store by lazy { SettingsStore(context) }
-    private val deploy get() = (context.applicationContext as CsqttApplication).owners.deploy
+    private val owners get() = (context.applicationContext as CsqttApplication).owners
+    private val deploy get() = owners.deploy
     private lateinit var layoutBefore: HomeLayout
     private lateinit var carriedBefore: () -> Version
     private lateinit var coreBefore: (String) -> Core?
@@ -183,7 +196,7 @@ class DeployResultSurvivesTest {
     }
 
     @Test
-    fun aRunsResultStaysUntilItIsPutAwayAndIsThereInANewProcess() {
+    fun aGoodEndIsSaidOnceAndAFailureStaysUntilItIsPutAway() {
         val server = Server(hold = null)
         use(server)
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
@@ -192,6 +205,8 @@ class DeployResultSurvivesTest {
             compose.waitUntil(10_000) { shown("Проверить сервер") }
             compose.onNodeWithText("Проверить сервер").performScrollTo().performClick()
             compose.waitUntil(10_000) { shown("Создать новый") }
+            // the check ended on the screen: nothing called for anywhere else
+            assertEquals(0, notices(ServerNotices.ATTENTION_ID))
 
             // the form (B4b-2): what it will change, in the engine's own words; nothing is sent before «Установить»
             compose.onNodeWithText("Создать новый").performScrollTo().performClick()
@@ -202,54 +217,87 @@ class DeployResultSurvivesTest {
             assertEquals(null, server.created)
             compose.onNodeWithText("Установить").performScrollTo().performClick()
 
-            // the result, with the profile the read-back wrote, and under it the list as the box is now
+            // a good end, said once (§0 item 26, change 2): its line over the list as the box is now, which goes by itself
             compose.waitUntil(15_000) { shown(DONE) }
             val id = checkNotNull(server.created)
-            assertTrue(shown("Профиль «Хельсинки» создан", substring = true))
             compose.waitUntil(10_000) { shown("CSQTT 2.6.0 · сборка SanityProtocol") }
             assertTrue(shown("sanity-csqtt-$id.service"))
             val profile = runBlocking { store.serverProfiles.first() }.single { it.vps == vps }
             assertEquals(listOf<Any>("Хельсинки", HOST, 41111), listOf(profile.name, profile.host, profile.port))
-            // the result is the question now: on the tab's badge
-            assertTrue(compose.onAllNodes(hasContentDescription(DONE, substring = true)).fetchSemanticsNodes().isNotEmpty())
-            // nothing of a password is kept beside the result
+            // the new server's card: what the phone holds for it, and the one «Подключиться»
+            assertTrue(shown("Профиль на телефоне: «Хельсинки»"))
+            assertFalse("no result card to put away", shown("К серверам"))
+            assertTrue("no question: no «!»", compose.onAllNodes(hasContentDescription(DONE, substring = true)).fetchSemanticsNodes().isEmpty())
+            assertTrue(owners.questions.pending.value.none { it.id == DeployOwner.questionId(vps) })
+            compose.waitUntil(8_000) { !shown(DONE) }
+            // nothing of a password is kept beside the result, and nothing is kept to bring it back
             val kept = File(context.filesDir, "deploy/$vps.run").readText()
             assertFalse(kept.contains("MainPass16chars00") || kept.contains("WebPass20characters0") || kept.contains("abcdef123456"))
-            // its VPS is on the screen: no notification for it
+            assertTrue(RunRecord.decode(kept)!!.closed)
             assertEquals(0, notices(ServerNotices.ATTENTION_ID))
-
-            // the screen made again from its saved state alone
-            scenario.recreateFromSavedStateAlone()
-            compose.waitUntil(10_000) { shown(DONE) }
-
-            // a new process has the files alone: an owner made over the app's files holds the same result
+            // a new process has the files alone: the list, asking nothing
             val later = DeployOwner(Questions(), File(context.filesDir, "deploy"), SshHostKeyStore(context), store::vpsAccess, { Version(2, 6, 0) })
             later.records(runBlocking { store.vpsEntries.first() })
-            val restored = later.states.value[vps] as VpsState.Ended
-            assertTrue(restored.end.ok && restored.end.profileName == "Хельсинки")
-            assertEquals(1, restored.box!!.entries.size)
+            assertEquals(false, (later.states.value[vps] as VpsState.Checked).asked)
 
-            // away from its list the result is in the notifications, and on «Главная» as the question's card
-            tab("Главная")
-            compose.waitUntil(10_000) { shown(DONE) }
-            compose.waitUntil(10_000) { notices(ServerNotices.ATTENTION_ID) == 1 }
-            compose.onNodeWithText("Открыть").performScrollTo().performClick()
-            compose.waitUntil(10_000) { shown("К серверам") }
-            compose.waitUntil(10_000) { notices(ServerNotices.ATTENTION_ID) == 0 }
-
-            // put away: the list stays, and asks nothing
-            compose.onNodeWithText("К серверам").performScrollTo().performClick()
-            compose.waitUntil(10_000) { !shown(DONE) }
-            assertTrue(shown("sanity-csqtt-$id.service"))
-            assertTrue(compose.onAllNodes(hasContentDescription(DONE, substring = true)).fetchSemanticsNodes().isEmpty())
+            // a good end while its VPS is not on the screen: the app's short message where the user is, and nothing else
+            server.gate = CountDownLatch(1)
+            compose.onAllNodes(hasText("Перезапустить")).onFirst().performScrollTo().performClick()
+            compose.waitUntil(5_000) { compose.onAllNodes(hasText("Перезапустить")).fetchSemanticsNodes().size == 2 }
+            compose.onAllNodes(hasText("Перезапустить")).onLast().performClick()
+            compose.waitUntil(10_000) { shown("Идёт перезапуск") }
             tab("Главная")
             compose.waitUntil(10_000) { shown("Хельсинки") }
-            assertFalse(shown(DONE))
-            assertEquals(0, notices(ServerNotices.ATTENTION_ID))
-
-            // «Удалить вместе с базой»: what is lost is typed for, and the profile goes with its server unless unticked
+            checkNotNull(server.gate).countDown()
+            compose.waitUntil(15_000) { shown("Хельсинки: сервер перезапущен") }
+            assertTrue(owners.questions.pending.value.none { it.id == DeployOwner.questionId(vps) })
+            assertEquals(0, notices(ServerNotices.ATTENTION_ID) + notices(ServerNotices.NEWS_ID))
             tab("Сервер")
             compose.waitUntil(10_000) { shown("sanity-csqtt-$id.service") }
+
+            // a run that fails while its VPS is not on the screen: called for on «Главная» and in the notifications
+            server.fails = "restart"
+            server.gate = CountDownLatch(1)
+            compose.onAllNodes(hasText("Перезапустить")).onFirst().performScrollTo().performClick()
+            compose.waitUntil(5_000) { compose.onAllNodes(hasText("Перезапустить")).fetchSemanticsNodes().size == 2 }
+            compose.onAllNodes(hasText("Перезапустить")).onLast().performClick()
+            compose.waitUntil(10_000) { shown("Идёт перезапуск") }
+            tab("Главная")
+            compose.waitUntil(10_000) { shown("Хельсинки") }
+            checkNotNull(server.gate).countDown()
+            compose.waitUntil(15_000) { shown(FAILED) }
+            assertTrue(shown("Хельсинки · шаг «Проверка службы»"))
+            compose.waitUntil(10_000) { notices(ServerNotices.ATTENTION_ID) == 1 }
+            compose.onNodeWithText("Открыть").performScrollTo().performClick()
+            // its VPS on the screen once: seen — nothing more called for, while «!» stays with the card
+            compose.waitUntil(10_000) { shown("Не удалось: шаг «Проверка службы»") }
+            compose.waitUntil(10_000) { notices(ServerNotices.ATTENTION_ID) == 0 }
+            assertTrue(compose.onAllNodes(hasContentDescription(WAITING)).fetchSemanticsNodes().isNotEmpty())
+            compose.waitUntil(5_000) { RunRecord.decode(File(context.filesDir, "deploy/$vps.run").readText())!!.seen }
+            tab("Главная")
+            compose.waitUntil(10_000) { shown("Хельсинки") }
+            assertFalse(shown(FAILED))
+            assertEquals(0, notices(ServerNotices.ATTENTION_ID))
+
+            // the screen made again from its saved state alone, and a new process: the failure stands, seen
+            tab("Сервер")
+            scenario.recreateFromSavedStateAlone()
+            compose.waitUntil(10_000) { shown("Не удалось: шаг «Проверка службы»") }
+            val third = Questions()
+            val restored = DeployOwner(third, File(context.filesDir, "deploy"), SshHostKeyStore(context), store::vpsAccess, { Version(2, 6, 0) })
+            restored.records(runBlocking { store.vpsEntries.first() })
+            assertEquals("failed-rolled-back", (restored.states.value[vps] as VpsState.Ended).end.kind)
+            assertTrue("seen in the process before: nothing called for", third.pending.value.isEmpty())
+
+            // put away: the list stays, and asks nothing; «!» goes with the card
+            server.fails = null
+            server.gate = null
+            compose.onNodeWithText("Закрыть").performScrollTo().performClick()
+            compose.waitUntil(10_000) { !shown("Не удалось: шаг «Проверка службы»") }
+            assertTrue(shown("sanity-csqtt-$id.service"))
+            assertTrue(compose.onAllNodes(hasContentDescription(WAITING)).fetchSemanticsNodes().isEmpty())
+
+            // «Удалить вместе с базой»: what is lost is typed for, and the profile goes with its server unless unticked
             compose.onNodeWithContentDescription("Ещё действия").performScrollTo().performClick()
             compose.waitUntil(5_000) { shown("Удалить вместе с базой") }
             compose.onNodeWithText("Удалить вместе с базой").performClick()
@@ -263,7 +311,6 @@ class DeployResultSurvivesTest {
             delete.performClick()
             compose.waitUntil(15_000) { shown("Удалено") }
             assertEquals("purge=1", "1", server.removed?.values?.get("purge"))
-            assertTrue(shown("Профиль «Хельсинки» удалён из приложения"))
             compose.waitUntil(10_000) { runBlocking { store.serverProfiles.first() }.none { it.vps == vps } }
             assertFalse("the box as it is now: the server is gone from the list", shown("sanity-csqtt-$id.service"))
         }

@@ -268,8 +268,12 @@ internal sealed interface VpsState {
      */
     data class Checked(val box: ServerBox, val atSeconds: Long, val asked: Boolean = true) : VpsState
 
-    /** A run on this VPS, as far as it is (P3 B4b-1). One run in the app at a time. */
-    data class Running(val run: RunProgress) : VpsState
+    /**
+     * A run on this VPS, as far as it is (P3 B4b-1). One run in the app at a time. [box]: the list it was started from,
+     * in memory alone — a read-back is drawn in its server's card over it (§0 item 26, change 1); a run followed again
+     * after the process died has none, and is drawn as the run's card.
+     */
+    data class Running(val run: RunProgress, val box: ServerBox? = null) : VpsState
 
     /**
      * What a run ended in: it stays until it is put away, and is a question meanwhile. [box] is the VPS as it was
@@ -278,6 +282,31 @@ internal sealed interface VpsState {
      */
     data class Ended(val end: RunEnd, val box: ServerBox?, val atSeconds: Long, val rechecking: Boolean = false) : VpsState
 }
+
+/**
+ * What waits for the user on «Сервер» (§0 item 26, R3): a result that did not end well (a good end said once is no
+ * longer a result: its list asks nothing), a changed host key, a check's list no action was chosen from. «!» stays on
+ * the tab while it does, seen or not.
+ */
+internal val VpsState.waits: Boolean
+    get() = when (this) {
+        is VpsState.Ended, is VpsState.KeyChanged -> true
+        is VpsState.Checked -> asked
+        else -> false
+    }
+
+/**
+ * A run that ended well, said once (§0 item 26, change 2): «Сервер» draws it [SHOWN_MS] from [atMs]; memory alone.
+ * [connects]: a read-back whose profile the shell was asked to pick and start — its card goes on with «Включаем VPN».
+ */
+internal data class GoodEnd(val vps: Int, val title: String, val end: RunEnd, val atMs: Long, val connects: Boolean = false) {
+    companion object {
+        const val SHOWN_MS = 5_000L
+    }
+}
+
+/** The end of a «Подключиться» whose read-back made [profile] (§0 item 26, change 1): the shell picks it and starts the VPN. */
+internal data class ConnectAsk(val vps: Int, val profile: Int, val id: Long)
 
 /** The check's lines in «Логи». */
 internal interface DeployLog {
@@ -320,6 +349,8 @@ internal class DeployOwner(
     private val tunnel: TunnelHold = TunnelHold.None,
     /** The phone's own servers' profiles (SettingsStore.serverProfiles): which server «Обновить с сервера» of «Главная» reads. */
     private val profiles: suspend () -> List<ServerProfile> = { emptyList() },
+    /** The app is in front of the user (MainActivity.isForeground): a read-back's end starts the VPN only then. */
+    private val foreground: () -> Boolean = { false },
 ) {
     /** What runs a check. A device test puts its own here: there is no VPS to sign in to. */
     @Volatile
@@ -390,9 +421,35 @@ internal class DeployOwner(
     /** «Вход без пароля» and its undoing: the one under way, or the last one's end until its dialog reads it. */
     val keyWork = MutableStateFlow<KeyWork?>(null)
 
-    /** A run that goes on: its card ([view]), its session, and what «Отменить» needs to know of it. */
-    private class Live(val index: Int, @Volatile var view: RunProgress, val before: VpsState?, val credentials: Credentials? = null) {
+    private val said = MutableStateFlow<GoodEnd?>(null)
+
+    /** The last run that ended well, said once (§0 item 26, change 2): its line on «Сервер», the app's message elsewhere. */
+    val goodEnd: StateFlow<GoodEnd?> = said.asStateFlow()
+
+    /** A «Подключиться» whose read-back ended well, the app in front and the tunnel as the user left it: the shell takes it. */
+    val connects = MutableStateFlow<ConnectAsk?>(null)
+
+    /**
+     * A run that goes on: its card ([view]), its session, and what «Отменить» needs to know of it. [list]: the list it was
+     * started from, which a read-back is drawn over. [connects]: a read-back that ends with the VPN started — [at] is the
+     * tunnel as the user left it when they tapped, in memory alone (stored, it would start a VPN after a process death).
+     */
+    private class Live(
+        val index: Int, @Volatile var view: RunProgress, val before: VpsState?, val credentials: Credentials? = null,
+        val list: ServerBox? = null, val connects: Boolean = false,
+    ) {
         @Volatile var box: Box? = null
+        @Volatile var at: TunnelAt? = null
+
+        /** A note was added that the user must read: the end stands as its card (§0 item 26, change 2). */
+        @Volatile var heed = false
+
+        fun note(line: String, heed: Boolean = true) {
+            notes += line
+            if (heed) this.heed = true
+        }
+
+        val state: VpsState.Running get() = VpsState.Running(view, list)
 
         /** The run on the box, from the moment its id is kept. */
         @Volatile var runId: String? = null
@@ -423,6 +480,17 @@ internal class DeployOwner(
     /** The check that may still write VPS n's state: a cancelled one, or one a newer took the place of, writes nothing. */
     private val runs = HashMap<Int, Any>()
     private val sessions = ConcurrentHashMap<Int, Closeable>()
+
+    /**
+     * The VPS whose waiting thing the user has seen on «Сервер» (§0 item 26, change 3): «Главная», «Логи» and the
+     * notifications call them to it no more. Written while [onScreen] names the VPS, stored with what it marks (the
+     * run's record, the check's kept state: Q5) and read back with it; cleared at the VPS's next check or run.
+     */
+    private val seen = HashSet<Int>()
+
+    init {
+        scope.launch { onScreen.collect { vps -> if (vps != null) synchronized(lock) { if (see(vps)) ask() } } }
+    }
 
     /** Follows the store's VPS records: what is kept for a record that is gone goes, and the questions take the names. */
     fun follow(entries: Flow<List<VpsEntry>>) {
@@ -507,30 +575,39 @@ internal class DeployOwner(
         return when (val state = coordinator(index).state) {
             is DeployState.HostKeyChanged -> VpsState.KeyChanged(entry.host, entry.sshPort, state.pinned, state.presented)
             is DeployState.Choosing -> ServerBox.from(state.report, carried(), state.checkedAt, state.draft)
-                ?.takeIf { it.opensList }?.let { VpsState.Checked(it, state.checkedAt) } ?: nothing()
+                ?.takeIf { it.opensList }?.let { if (state.seen) seen += index; VpsState.Checked(it, state.checkedAt) } ?: nothing()
             is DeployState.Running -> kept(index)?.takeIf { it.runId == state.runId }?.let { record ->
                 val end = record.end
                 if (end == null) {
                     attach(record)
                     VpsState.Running(RunProgress(record.request, record.name, record.startedAtMs, lost = true).step(RunTexts.SIGN_IN))
                 } else {
-                    // the process died between the result's two writes: the result is in the record, and is the state now
+                    // the process died between the result's two writes: the result is in the record, and is the state now —
+                    // a good end closed at once (said once) is its list, as a finished one is
                     coordinator(index).move(DeployState.Finished(RunResult(end.kind, end.step, end.cause, "")))
-                    VpsState.Ended(end, ServerBox.checked(record.report, carried(), record.checkedAt)?.takeIf { it.opensList }, record.checkedAt)
+                    shownAfter(index, record, end)
                 }
             } ?: nothing()
-            is DeployState.Interrupted -> kept(index)?.takeIf { it.runId == state.runId }?.let { VpsState.Ended(cutOff(it, ""), null, now() / 1000) } ?: nothing()
-            is DeployState.Finished -> kept(index)?.let { record ->
-                val end = record.end ?: return@let null
-                // the list under a result: the box as it was inspected right after the run, with a proposal made now
-                val box = ServerBox.checked(record.report, carried(), record.checkedAt)?.takeIf { it.opensList }
-                when {
-                    !record.closed -> VpsState.Ended(end, box, record.checkedAt)
-                    box != null -> VpsState.Checked(box, record.checkedAt, asked = false)
-                    else -> null
-                }
+            is DeployState.Interrupted -> kept(index)?.takeIf { it.runId == state.runId }?.let {
+                if (it.seen) seen += index
+                VpsState.Ended(cutOff(it, ""), null, now() / 1000)
             } ?: nothing()
+            is DeployState.Finished -> kept(index)?.let { record -> record.end?.let { shownAfter(index, record, it) } } ?: nothing()
             else -> VpsState.Unchecked
+        }
+    }
+
+    /**
+     * A kept result as the next process shows it: a card that stands until it is put away, or — put away, or a good end
+     * said once (§0 item 26) — the list under it, asking nothing. The list is the box as it was inspected right after the
+     * run, with a proposal made now; null: nothing to show.
+     */
+    private fun shownAfter(index: Int, record: RunRecord, end: RunEnd): VpsState? {
+        val box = ServerBox.checked(record.report, carried(), record.checkedAt)?.takeIf { it.opensList }
+        return when {
+            !record.closed -> VpsState.Ended(end, box, record.checkedAt).also { if (record.seen) seen += index }
+            box != null -> VpsState.Checked(box, record.checkedAt, asked = false)
+            else -> null
         }
     }
 
@@ -541,6 +618,7 @@ internal class DeployOwner(
 
     private fun forget(index: Int) {
         coordinators.remove(index)
+        seen -= index
         for (name in listOf("$index.state", "$index.state.new", "$index.run", "$index.run.new")) File(dir, name).delete()
         questions.settle(questionId(index))
     }
@@ -548,29 +626,52 @@ internal class DeployOwner(
     private fun set(index: Int, state: VpsState) {
         if (index !in records) return
         shown.update { it + (index to state) }
+        // a check or a run that ends while its VPS is on the screen raises nothing anywhere else (§0 item 26, change 3)
+        if (onScreen.value == index) see(index)
         ask()
     }
 
     /**
-     * Rule 9: a checked VPS, a changed host key and a run's result are questions, from here until answered, put away
-     * or replaced.
+     * Under the lock: VPS [index] is on the screen, and what waits there is seen — the mark stored with what it marks, a
+     * result's in its record and a check's list in the engine's kept state (Q5); a changed host key's in memory alone.
+     * False: nothing waits there, or it was seen already.
+     */
+    private fun see(index: Int): Boolean {
+        val state = shown.value[index]
+        if (state?.waits != true || !seen.add(index)) return false
+        when (state) {
+            // the record of this very result: a refusal that kept nothing of its own leaves an older record as it is
+            is VpsState.Ended -> kept(index)?.takeIf { !it.closed && (it.end == state.end || it.end == null && it.runId == state.end.runId) }
+                ?.let { keep(index, it.copy(seen = true)) }
+            is VpsState.Checked -> (coordinator(index).state as? DeployState.Choosing)?.let { coordinator(index).move(it.copy(seen = true)) }
+            else -> {}
+        }
+        return true
+    }
+
+    /**
+     * Rule 9: a checked VPS, a changed host key and a run's result that did not end well are questions, from here until
+     * answered, put away or replaced — and on «Главная», over «Логи» and in the notifications only until seen on «Сервер»
+     * (§0 item 26, change 3).
      */
     private fun ask() {
         for ((index, entry) in records) {
-            when (val state = shown.value[index]) {
+            val state = shown.value[index]
+            if (index in seen && state?.waits == true) {
+                questions.settle(questionId(index))
+                continue
+            }
+            when (state) {
                 is VpsState.Checked -> if (!state.asked) questions.settle(questionId(index)) else questions.ask(
                     Question(questionId(index), QuestionPlace.Server, serverQuestionTitle(entry.name, entry.host), serverQuestionText(state.box), "Выбрать"),
                 )
-                is VpsState.Ended -> questions.ask(
-                    Question(
-                        questionId(index), QuestionPlace.Server, RunTexts.title(state.end),
-                        "${RunTexts.named(state.end.request.work, state.end.name)} · ${entry.title}", "Открыть",
-                    ),
-                )
+                is VpsState.Ended -> RunTexts.question(state.end, entry.title).let { (title, text) ->
+                    questions.ask(Question(questionId(index), QuestionPlace.Server, title, text, "Открыть", RunTexts.questionTone(state.end)))
+                }
                 is VpsState.KeyChanged -> questions.ask(
                     Question(
                         questionId(index), QuestionPlace.Server, "SSH-ключ сервера изменился",
-                        "${state.host}:${state.port} предъявил другой ключ, чем при первом подключении.", "Ответить",
+                        "${state.host}:${state.port} предъявил другой ключ, чем при первом подключении.", "Ответить", Tone.Warn,
                     ),
                 )
                 else -> questions.settle(questionId(index))
@@ -584,6 +685,7 @@ internal class DeployOwner(
         synchronized(lock) {
             if (index in runs || live?.index == index || keyBusy(index)) return
             runs[index] = run
+            seen -= index
             working.value = true
             // whatever was kept is replaced by this check, also when it fails: a question about an older inspection
             // does not stand beside a newer failure
@@ -747,12 +849,13 @@ internal class DeployOwner(
         else -> null
     }
 
-    private fun begin(index: Int, view: RunProgress, before: VpsState?, credentials: Credentials? = null): Live {
-        val run = Live(index, view, before, credentials)
+    private fun begin(index: Int, view: RunProgress, before: VpsState?, credentials: Credentials? = null, connects: Boolean = false): Live {
+        val run = Live(index, view.copy(connects = connects), before, credentials, boxOf(before), connects)
         live = run
         running.value = index
         working.value = true
-        set(index, VpsState.Running(view))
+        seen -= index
+        set(index, run.state)
         return run
     }
 
@@ -760,7 +863,7 @@ internal class DeployOwner(
     private fun update(run: Live, change: (RunProgress) -> RunProgress) = synchronized(lock) {
         if (live !== run) return@synchronized
         run.view = change(run.view)
-        set(run.index, VpsState.Running(run.view))
+        set(run.index, run.state)
     }
 
     /**
@@ -818,9 +921,10 @@ internal class DeployOwner(
      * Starts [request] on VPS [index]. False, and nothing is started, while a run goes on in the app ([active] says
      * where: one at a time, D32) or a check of this VPS does. [credentials]: «Создать новый»'s passwords as the form
      * holds them, kept in memory for the run's start alone (null: the engine draws them). [waits]: the form waits on the
-     * run's first steps ([createWait]).
+     * run's first steps ([createWait]). [connects]: a read-back whose end, with the app in front and the tunnel as the user
+     * left it, picks the profile it wrote and starts the VPN ([connects] the flow; §0 item 26, change 1 and Q6).
      */
-    fun run(index: Int, request: RunRequest, credentials: Credentials? = null, waits: Boolean = false): Boolean {
+    fun run(index: Int, request: RunRequest, credentials: Credentials? = null, waits: Boolean = false, connects: Boolean = false): Boolean {
         val run = synchronized(lock) {
             if (live != null || index in runs || index !in records || keyBusy(index)) return false
             val before = shown.value[index]
@@ -830,7 +934,7 @@ internal class DeployOwner(
                 else -> request.target
             }
             createWait.value = if (waits) CreateWait.Waiting(index) else createWait.value?.takeIf { it.vps != index }
-            begin(index, RunProgress(request, name, now()).step(RunTexts.SIGN_IN), before, credentials)
+            begin(index, RunProgress(request, name, now()).step(RunTexts.SIGN_IN), before, credentials, connects = connects && request.work == Work.Connect)
         }
         keepAlive()
         // the confirmation's «Приостановить туннель» (variant C): the run's card shows the same switch from here
@@ -843,6 +947,8 @@ internal class DeployOwner(
     private suspend fun drive(run: Live) {
         val index = run.index
         var request = run.view.request
+        // the tunnel as the user left it at the tap: the read-back's end starts the VPN only over the same (§0 item 26)
+        if (run.connects) run.at = runCatching { tunnel.at() }.getOrNull()
         val access = runCatching { access(index) }.getOrNull()
         if (access == null || (if (access.byKey) access.privateKey.isBlank() else access.password.isEmpty())) {
             notStarted(run, "Доступ к этому VPS по SSH не заполнен")
@@ -894,7 +1000,7 @@ internal class DeployOwner(
             }
             formGoes(index)
             update(run) { it.copy(name = planned.name) }
-            synchronized(lock) { run.notes += planned.notes }
+            synchronized(lock) { planned.notes.forEach { run.note(it) } }
             val record = RunRecord(
                 request, planned.name, run.view.startedAtMs, readBack = planned.readBack.orEmpty(), certificate = planned.certificate,
                 fresh = planned.fresh, version = planned.version, action = planned.plan?.action.orEmpty(),
@@ -1057,16 +1163,17 @@ internal class DeployOwner(
                 when {
                     attached is Attached.Done && certificate -> {
                         val result = attached.result
-                        run.notes += when {
-                            result.ok && result.cause.isEmpty() -> "Сертификат Let's Encrypt получен"
-                            result.ok -> "Сертификат Let's Encrypt не получен, панель осталась на своём: ${result.cause.removePrefix("the panel keeps its own certificate: ")}"
-                            else -> "Сертификат Let's Encrypt получить не удалось, панель осталась на своём: ${result.cause}"
+                        when {
+                            // the run's good news, said in its card where one stands; nothing to read for a good end said once
+                            result.ok && result.cause.isEmpty() -> run.note("Сертификат Let's Encrypt получен", heed = false)
+                            result.ok -> run.note("Сертификат Let's Encrypt не получен, панель осталась на своём: ${result.cause.removePrefix("the panel keeps its own certificate: ")}")
+                            else -> run.note("Сертификат Let's Encrypt получить не удалось, панель осталась на своём: ${result.cause}")
                         }
                         return finish(run, box, access, record, RunEnd(request, record.name, "ok", tookMs = took))
                     }
                     // the certificate's run is one of its own, after a verified instance: cut off, it undoes nothing
                     certificate -> {
-                        run.notes += "Получение сертификата Let's Encrypt прервалось: панель осталась на своём"
+                        run.note("Получение сертификата Let's Encrypt прервалось: панель осталась на своём")
                         return finish(run, box, access, record, RunEnd(request, record.name, "ok", tookMs = took))
                     }
                     attached is Attached.Done -> {
@@ -1121,7 +1228,7 @@ internal class DeployOwner(
             return next
         }
         if (outcome is StartOutcome.Started) return next
-        run.notes += "Сертификат Let's Encrypt не запрошен: " + ((outcome as? StartOutcome.Refused)?.reason ?: "на сервере идёт другая работа")
+        run.note("Сертификат Let's Encrypt не запрошен: " + ((outcome as? StartOutcome.Refused)?.reason ?: "на сервере идёт другая работа"))
         return null
     }
 
@@ -1139,7 +1246,7 @@ internal class DeployOwner(
             val base = run.base ?: run.view
             if (live === run) {
                 run.view = base.copy(cancelling = run.view.cancelling, name = run.view.name)
-                set(run.index, VpsState.Running(run.view))
+                set(run.index, run.state)
             }
         }
         return box.attach(runId) { event ->
@@ -1155,7 +1262,7 @@ internal class DeployOwner(
                     is RunEvent.Output -> view.line(event.line)
                     is RunEvent.Result -> view
                 }
-                set(run.index, VpsState.Running(run.view))
+                set(run.index, run.state)
                 // (a line that changes nothing of these is no write: the coordinator keeps what it has)
                 coordinator(run.index).move(DeployState.Running(runId, run.view.phase, run.view.percent, run.view.waitingFor))
             }
@@ -1180,7 +1287,7 @@ internal class DeployOwner(
             val connection = try {
                 box.readBack(record.readBack, access.host.trim())
             } catch (failed: ReadBackFailed) {
-                run.notes += "${words(failed, access)}: профиль не записан. «Подключиться» у сервера в списке прочитает их снова"
+                run.note("${words(failed, access)}: профиль не записан. «Подключиться» у сервера в списке прочитает их снова")
                 null
             }
             if (connection != null) {
@@ -1198,7 +1305,7 @@ internal class DeployOwner(
                     ),
                     record.fresh,
                 )
-                if (written == null) run.notes += "Профиль не записан: свободных мест для профилей нет"
+                if (written == null) run.note("Профиль не записан: свободных мест для профилей нет") else update(run) { it.copy(written = written) }
                 end = end.copy(
                     outside = cause, profile = written?.profile, profileName = written?.name.orEmpty(), profileMade = written?.made == true,
                     instance = record.readBack,
@@ -1212,14 +1319,19 @@ internal class DeployOwner(
         }
         if (end.ok && request.dropProfiles.isNotEmpty()) {
             val gone = writes.dropProfiles(request.dropProfiles)
-            gone.forEach { run.notes += "Профиль «$it» удалён из приложения" }
-            if (gone.size < request.dropProfiles.size) run.notes += "Профиль, на котором сейчас работает туннель, оставлен"
+            gone.forEach { run.note("Профиль «$it» удалён из приложения", heed = false) }
+            if (gone.size < request.dropProfiles.size) run.note("Профиль, на котором сейчас работает туннель, оставлен")
         }
         update(run) { it.step(RunTexts.INSPECT_AFTER).copy(phase = "", waitingFor = null) }
         // (a list that could not be read is no reason to hold a result back: the result stands without one)
         val report = runCatching { box.inspect(emptyList()) }.getOrNull()
         val at = now() / 1000
         val after = report?.let { ServerBox.checked(it, carried(), at) }?.takeIf { it.opensList }
+        // the one tap's end (change 1): the profile picked and the VPN started — with the app in front, and over the tunnel
+        // as the user left it at the tap; a run followed again after the process died has no tap to go by
+        val profile = end.profile
+        val connect = run.connects && end.ok && profile != null && run.at != null && foreground() &&
+            runCatching { tunnel.at() }.getOrNull() == run.at
         synchronized(lock) {
             if (live !== run) return
             val view = run.view.end(if (report == null) RowState.Failed else RowState.Done)
@@ -1227,10 +1339,15 @@ internal class DeployOwner(
                 tookMs = now() - view.startedAtMs, notes = run.notes.distinct(), version = record.version, runId = record.runId,
                 steps = view.steps, log = view.log,
             )
-            keep(index, record.copy(end = end, report = report.orEmpty(), checkedAt = at))
+            // a good end is said once and goes (§0 item 26, change 2): its record closed at once, so no process brings it
+            // back, and the list under it asks nothing; anything else stands as its card, a question until handled
+            val list = after.takeIf { end.saidOnce(run.heed, listed = after != null) }
+            keep(index, record.copy(end = end, report = report.orEmpty(), checkedAt = at, closed = list != null, seen = false))
             coordinator(index).move(DeployState.Finished(RunResult(end.kind, end.step, end.cause, "")))
-            leave(run, VpsState.Ended(end, after, at))
+            leave(run, if (list != null) VpsState.Checked(list, at, asked = false) else VpsState.Ended(end, after, at))
+            if (list != null) said.value = GoodEnd(index, records[index]?.title.orEmpty(), end, now(), connects = connect)
         }
+        if (connect && profile != null) connects.value = ConnectAsk(index, profile, now())
         val line = "${RunTexts.named(request.work, end.name)}: ${RunTexts.title(end)}" + (end.cause.takeIf { it.isNotEmpty() && !end.ok }?.let { " — $it" } ?: "")
         if (end.ok) log.ok(line) else log.error(line)
         end.outside?.let { log.error("Снаружи не отвечает: $it") }
@@ -1240,7 +1357,7 @@ internal class DeployOwner(
     private fun interrupted(run: Live, record: RunRecord) = synchronized(lock) {
         if (live !== run) return@synchronized
         val view = run.view.end(RowState.Failed)
-        keep(run.index, record)
+        keep(run.index, record.copy(seen = false))
         coordinator(run.index).move(DeployState.Interrupted(record.runId))
         log.error("${RunTexts.named(record.request.work, record.name)}: работа на сервере прервана")
         leave(run, VpsState.Ended(cutOff(record, view.phase).copy(tookMs = now() - view.startedAtMs, steps = view.steps, log = view.log), null, now() / 1000))
@@ -1323,7 +1440,7 @@ internal class DeployOwner(
             } else {
                 run.cancelAsked = true
                 run.view = run.view.copy(cancelling = true)
-                set(index, VpsState.Running(run.view))
+                set(index, run.state)
                 val box = run.box
                 val id = run.runId
                 if (!run.starting && box != null && id != null) tell = box to id
@@ -1596,7 +1713,7 @@ internal class DeployOwner(
             return DeployOwner(
                 questions, File(app.filesDir, "deploy"), SshHostKeyStore(app), store::vpsAccess, { carried }, writes = writes,
                 core = { arch -> carriedCore(app, arch) }, keepAlive = { DeployService.start(app) },
-                tunnel = TunnelHold.App(app), profiles = { store.serverProfiles.first() },
+                tunnel = TunnelHold.App(app), profiles = { store.serverProfiles.first() }, foreground = { MainActivity.isForeground },
             ).also { it.follow(store.vpsEntries) }
         }
 

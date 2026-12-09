@@ -10,6 +10,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.res.Configuration
 import android.net.wifi.WifiInfo
 import android.os.Build
 import android.os.IBinder
@@ -24,6 +25,9 @@ import android.net.NetworkRequest
 import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.compose.ui.graphics.toArgb
+import com.csqtt.client.ui.design.DarkPalette
+import com.csqtt.client.ui.design.LightPalette
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CancellationException
@@ -1667,7 +1671,7 @@ class TunnelService : Service() {
         else createNotification(work.notice, title = WorkPause.NOTICE_TITLE, paused = true)
     }
 
-    /** [paused]: «Возобновить» comes before «Отключить» (the operator, 2026-12-03). */
+    /** [paused]: «Возобновить» comes before «Отключить» (the operator, 2026-12-03), the icon in the pause's colour. */
     private fun createNotification(
         text: String,
         actionName: String = "STOP",
@@ -1675,67 +1679,7 @@ class TunnelService : Service() {
         title: String = "CSQTT",
         captcha: Boolean = false,
         paused: Boolean = false,
-    ): Notification {
-        val openIntent = PendingIntent.getActivity(
-            this, 0,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-
-        val stopIntent = PendingIntent.getService(
-            this, if (actionName == "STOP") 1 else 2,
-            Intent(this, TunnelService::class.java).apply { action = actionName },
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-
-        val restoreIntent = PendingIntent.getService(
-            this, 3,
-            Intent(this, TunnelService::class.java).apply { action = "RESTORE_NOTIFICATION" },
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-
-        return NotificationCompat.Builder(this, TUNNEL_NOTIFICATION_CHANNEL_ID)
-            .setContentTitle(title)
-            .setContentText(text.ifEmpty { null })
-            .setSmallIcon(R.drawable.ic_stat_c)
-            .setOngoing(true)
-            .setLocalOnly(true)
-            .setContentIntent(openIntent)
-            .apply {
-                // «Нужна капча» (B5h2): the captcha screen, which follows the ask the core is waiting on
-                if (captcha) {
-                    val solve = PendingIntent.getActivity(
-                        this@TunnelService, 5, ManlCaptchaWebViewManager.promptIntent(this@TunnelService),
-                        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-                    )
-                    addAction(0, "Решить капчу", solve)
-                }
-                if (paused) {
-                    val resume = PendingIntent.getService(
-                        this@TunnelService, 6, Intent(this@TunnelService, TunnelService::class.java).setAction(ACTION_RESUME),
-                        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-                    )
-                    addAction(0, "Возобновить", resume)
-                }
-            }
-            .addAction(R.drawable.ic_stop, actionTitle, stopIntent)
-            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
-
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-
-            .setCategory(NotificationCompat.CATEGORY_SERVICE)
-            .setOnlyAlertOnce(true) 
-            .setSilent(true) 
-            .setShowWhen(false)
-            .setUsesChronometer(false)
-            .setWhen(0L)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
-            .setDeleteIntent(restoreIntent)
-            .build()
-            .also {
-                it.flags = it.flags or Notification.FLAG_ONGOING_EVENT or Notification.FLAG_NO_CLEAR or Notification.FLAG_FOREGROUND_SERVICE
-            }
-    }
+    ): Notification = tunnelNotification(this, text, actionName, actionTitle, title, captcha, paused)
 
     /** [forRun]: a deploy's foreground never takes the location type (review F3). */
     private fun startPersistentForeground(notification: Notification, forRun: Boolean = true) {
@@ -1871,3 +1815,87 @@ class TunnelService : Service() {
     }
 }
 
+/**
+ * The tunnel's one notification (TunnelService's), built out of the service so a test reads what it carries. [paused]:
+ * «Возобновить» comes before «Отключить» (the operator, 2026-12-03), and the icon is in the pause's colour — both pauses,
+ * the Wi-Fi's and a server's work (§0 item 25; the operator, 2026-12-09: «use the "paused" colour for the curtain icon»).
+ */
+internal fun tunnelNotification(
+    context: Context,
+    text: String,
+    actionName: String = "STOP",
+    actionTitle: String = "Отключить",
+    title: String = "CSQTT",
+    captcha: Boolean = false,
+    paused: Boolean = false,
+): Notification {
+    val openIntent = PendingIntent.getActivity(
+        context, 0,
+        Intent(context, MainActivity::class.java),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+    )
+
+    val stopIntent = PendingIntent.getService(
+        context, if (actionName == "STOP") 1 else 2,
+        Intent(context, TunnelService::class.java).apply { action = actionName },
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+    )
+
+    val restoreIntent = PendingIntent.getService(
+        context, 3,
+        Intent(context, TunnelService::class.java).apply { action = "RESTORE_NOTIFICATION" },
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+    )
+
+    return NotificationCompat.Builder(context, TUNNEL_NOTIFICATION_CHANNEL_ID)
+        .setContentTitle(title)
+        .setContentText(text.ifEmpty { null })
+        .setSmallIcon(R.drawable.ic_stat_c)
+        .setOngoing(true)
+        .setLocalOnly(true)
+        .setContentIntent(openIntent)
+        .apply {
+            // «Нужна капча» (B5h2): the captcha screen, which follows the ask the core is waiting on
+            if (captcha) {
+                val solve = PendingIntent.getActivity(
+                    context, 5, ManlCaptchaWebViewManager.promptIntent(context),
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                )
+                addAction(0, "Решить капчу", solve)
+            }
+            if (paused) {
+                val resume = PendingIntent.getService(
+                    context, 6, Intent(context, TunnelService::class.java).setAction(TunnelService.ACTION_RESUME),
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                )
+                addAction(0, "Возобновить", resume)
+                setColor(pauseColor(context))
+            }
+        }
+        .addAction(R.drawable.ic_stop, actionTitle, stopIntent)
+        .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+
+        .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+
+        .setCategory(NotificationCompat.CATEGORY_SERVICE)
+        .setOnlyAlertOnce(true) 
+        .setSilent(true) 
+        .setShowWhen(false)
+        .setUsesChronometer(false)
+        .setWhen(0L)
+        .setPriority(NotificationCompat.PRIORITY_LOW)
+        .setDeleteIntent(restoreIntent)
+        .build()
+        .also {
+            it.flags = it.flags or Notification.FLAG_ONGOING_EVENT or Notification.FLAG_NO_CLEAR or Notification.FLAG_FOREGROUND_SERVICE
+        }
+}
+
+/**
+ * The pause's colour (§0 item 25): «Главная»'s own `warn` — the paused C and «Пауза» — of the palette the shade is drawn
+ * in, the system's light or dark (an app set to dark over a light system still has a light shade).
+ */
+internal fun pauseColor(context: Context): Int {
+    val night = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+    return (if (night) DarkPalette else LightPalette).warn.toArgb()
+}

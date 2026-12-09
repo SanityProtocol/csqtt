@@ -353,9 +353,10 @@ private fun StateLines(view: HomeView) {
                     stringResource(now.stage.text), style = HomeText.Line, color = colors.muted, textAlign = TextAlign.Center,
                     modifier = Modifier.padding(top = LineGap),
                 )
+                // a pause's names the C, its «С» in the pause's orange (§0 item 25)
                 is Moment.Hint -> Text(
-                    stringResource(now.text), style = HomeText.Line, color = colors.muted, textAlign = TextAlign.Center,
-                    modifier = Modifier.padding(top = LineGap).widthIn(max = 300.dp),
+                    hintText(now.text), style = HomeText.Line, color = colors.muted, textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(top = LineGap).widthIn(max = 300.dp).then(hintSpoken(now.text)),
                 )
             }
         }
@@ -424,7 +425,7 @@ private fun Figures(modifier: Modifier = Modifier) {
 }
 
 /** The letter of the disc: white on the accent, faint while there is nothing to tap, else in the logo's own gradient. */
-private enum class Letter { White, Faint, Logo }
+private enum class Letter { White, Faint, Logo, Paused }
 
 /**
  * The C of the list, 168 dp: its ground and its ring say the state with its colour, the status under it in a word. The
@@ -478,7 +479,10 @@ private fun CDisc(disc: Disc, description: String, enabled: Boolean, moves: Bool
         val letter = when (disc) {
             Disc.On -> Letter.White
             // a paused tunnel's C is grey in its orange disc (the operator's own picture, 2026-12-03)
-            Disc.Dim, Disc.Paused -> Letter.Faint
+            Disc.Dim -> Letter.Faint
+            // a pause's C in the pause's orange, as «Одно подключение» draws it (the operator, 2026-12-09: «Make the logo also
+            // orange in both»)
+            Disc.Paused -> Letter.Paused
             Disc.Off, Disc.Busy, Disc.Warn -> Letter.Logo
         }
         // where Home does not move the letter is the state's own in the frame it comes in, as the ground and the ring are
@@ -491,20 +495,23 @@ private fun DiscLetter(letter: Letter) {
     when (letter) {
         Letter.White -> Icon(Icons.c, contentDescription = null, modifier = Modifier.size(118.dp), tint = Color.White)
         Letter.Faint -> Icon(Icons.c, contentDescription = null, modifier = Modifier.size(118.dp), tint = Csq.colors.faint)
-        Letter.Logo -> Icon(
-            Icons.c, contentDescription = null, tint = Color.White,
-            modifier = Modifier.size(118.dp).graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen).drawWithCache {
-                val brush = Brush.linearGradient(
-                    listOf(Color(0xFF4FA3FF), Color(0xFF0474FB)),
-                    start = Offset(size.width * 28f / 108f, size.height * 36f / 108f),
-                    end = Offset(size.width * 78f / 108f, size.height * 72f / 108f),
-                )
-                onDrawWithContent {
-                    drawContent()
-                    drawRect(brush, blendMode = BlendMode.SrcIn)
-                }
-            },
-        )
+        Letter.Logo, Letter.Paused -> {
+            val (from, to) = if (letter == Letter.Paused) pauseLetterColors() else Color(0xFF4FA3FF) to Color(0xFF0474FB)
+            Icon(
+                Icons.c, contentDescription = null, tint = Color.White,
+                modifier = Modifier.size(118.dp).graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen).drawWithCache {
+                    val brush = Brush.linearGradient(
+                        listOf(from, to),
+                        start = Offset(size.width * 28f / 108f, size.height * 36f / 108f),
+                        end = Offset(size.width * 78f / 108f, size.height * 72f / 108f),
+                    )
+                    onDrawWithContent {
+                        drawContent()
+                        drawRect(brush, blendMode = BlendMode.SrcIn)
+                    }
+                },
+            )
+        }
     }
 }
 
@@ -618,7 +625,7 @@ private fun ListNotice(notice: HomeNotice, view: HomeView) {
                 if (certOf != null) Icon(Icons.chevronRight, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.faint)
             }
         }
-        is HomeNotice.ServerQuestion -> ServerQuestionCard(notice.title, notice.text, notice.action, { actions.openServer(notice.vps) })
+        is HomeNotice.ServerQuestion -> ServerQuestionCard(notice.title, notice.text, notice.action, { actions.openServer(notice.vps) }, tone = notice.tone)
         // drawn in the state's own block: the button under the status, the network or the work in the timer's place
         HomeNotice.Captcha, is HomeNotice.PausedOn, is HomeNotice.PausedFor -> Unit
     }

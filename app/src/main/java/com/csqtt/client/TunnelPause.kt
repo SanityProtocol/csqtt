@@ -3,6 +3,7 @@ package com.csqtt.client
 import android.content.Context
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.getAndUpdate
 
 /*
@@ -42,6 +43,12 @@ internal fun pauseAction(wifi: Boolean, work: Boolean, desiredRunning: Boolean, 
  */
 internal fun <N> marksKept(marks: Set<N>, reported: Set<N>, default: N?): Set<N> = marks.filterTo(LinkedHashSet()) { it in reported || it == default }
 
+/**
+ * The tunnel as the user left it (§0 item 26): whether it is [on], the profile it runs on or last ran on ([profile]), and
+ * the connection picked ([connection]). A read-back's «Подключиться» starts the VPN at its end only over the same.
+ */
+internal data class TunnelAt(val on: Boolean, val profile: Int, val connection: Int?)
+
 /** The profile the tunnel runs on in [state] — on, and neither paused nor stopping — else null. */
 internal fun tunnelRunsOn(state: ConnectionState, profile: Int): Int? = profile.takeIf { state.powerIsOn && !state.paused && it >= 0 }
 
@@ -67,6 +74,9 @@ internal interface TunnelHold {
     /** The work's pause ends; a pause the Wi-Fi still wants stays. */
     fun release()
 
+    /** The tunnel as the user left it now; null where nothing is known of it. */
+    suspend fun at(): TunnelAt? = null
+
     object None : TunnelHold {
         override fun runsOn(): Int? = null
         override val asked: StateFlow<WorkPause?> = MutableStateFlow(null)
@@ -90,5 +100,9 @@ internal interface TunnelHold {
         override fun release() {
             if (TunnelManager.workPause.getAndUpdate { null } != null) TunnelService.poke(context, TunnelService.ACTION_PAUSE_CHANGED)
         }
+
+        override suspend fun at(): TunnelAt = TunnelAt(
+            TunnelManager.currentConnectionState().powerIsOn, TunnelManager.runTargetProfile(), SettingsStore(context).connectionProfile.first(),
+        )
     }
 }

@@ -38,6 +38,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
@@ -77,6 +78,7 @@ import com.csqtt.client.ui.design.Csq
 import com.csqtt.client.ui.design.Icons
 import com.csqtt.client.ui.design.Type
 import com.csqtt.client.ui.legacy.rememberWifiNameAccess
+import com.csqtt.client.ui.server.ink
 import com.csqtt.client.ui.shell.LocalNav
 import com.csqtt.client.ui.shell.LocalStore
 import com.csqtt.client.ui.shell.Routes
@@ -244,7 +246,9 @@ internal fun HomeOne(view: HomeView) {
                                 // the layout's every question is said here, under the time: what was
                                 // checked, and the way to the choice (the canvas, F-HomeOneQuestion)
                                 is HomeNotice.ServerQuestion -> {
-                                    NoteLine(notice.title, colors.accentText)
+                                    // what went wrong in its colour, the VPS and the step under it (§0 item 26, change 3)
+                                    NoteLine(notice.title, notice.tone?.ink() ?: colors.accentText)
+                                    if (notice.tone != null && notice.text.isNotEmpty()) NoteLine(notice.text, colors.muted)
                                     TextBtn(stringResource(R.string.server_question_go), { view.actions.openServer(notice.vps) })
                                 }
                                 HomeNotice.NotificationsOff, is HomeNotice.Outcome -> Unit
@@ -256,7 +260,7 @@ internal fun HomeOne(view: HomeView) {
             // a paused tunnel's two actions: the C resumes it, this button under its lines stops it (the operator, 2026-12-03)
             HomeLine(Unit.takeIf { state.paused }, moves = view.moves) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    view.visuals.hint?.let { NoteLine(stringResource(it), colors.muted, Modifier.padding(top = LineGap)) }
+                    view.visuals.hint?.let { NoteLine(hintText(it), colors.muted, Modifier.padding(top = LineGap).then(hintSpoken(it))) }
                     Btn(stringResource(R.string.home_vpn_off), view.actions.stop, icon = Icons.power, small = true, modifier = Modifier.padding(top = 14.dp))
                 }
             }
@@ -364,9 +368,7 @@ private fun Logo(on: Boolean, paused: Boolean, canTap: Boolean, description: Str
  */
 @Composable
 private fun PausedC(modifier: Modifier) {
-    val colors = Csq.colors
-    val end = colors.warn
-    val start = if (colors.isDark) Color(0xFFFFD4A8) else Color(0xFFE8913F)
+    val (start, end) = pauseLetterColors()
     Box(
         modifier.drawBehind {
             val radius = size.minDimension * 40f / 108f
@@ -451,6 +453,11 @@ private fun CornerPick(modifier: Modifier) {
 
 @Composable
 private fun NoteLine(text: String, color: Color, modifier: Modifier = Modifier) {
+    Text(text, style = Line, color = color, textAlign = TextAlign.Center, modifier = modifier)
+}
+
+@Composable
+private fun NoteLine(text: AnnotatedString, color: Color, modifier: Modifier = Modifier) {
     Text(text, style = Line, color = color, textAlign = TextAlign.Center, modifier = modifier)
 }
 

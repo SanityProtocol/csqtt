@@ -37,7 +37,7 @@ class InstanceActionsTest {
         assertEquals(listOf("Удалить", "Удалить вместе с базой"), view.menu())
         assertTrue(view.more.all { it.danger && !it.primary })
         assertEquals("набранное подтверждение", view.more[1].sub)
-        assertEquals("Профиля для него на этом телефоне нет: «Подключиться» создаст его", view.note)
+        assertEquals("Профиля на телефоне нет: «Подключиться» создаст его и включит VPN", view.note)
     }
 
     @Test
@@ -97,7 +97,8 @@ class InstanceActionsTest {
         val elsewhere = ServerProfile(2, "Чужой", "198.51.100.9", 41111, null)
         val (first, second) = views(report, listOf(linked, byAddress, elsewhere))
         assertEquals(listOf(linked), first.profiles)
-        assertEquals("Профиль «Хельсинки» подключён к этому серверу", first.note)
+        // what the phone holds for it, never «подключён»: that word is the VPN's alone (§0 item 26, R1)
+        assertEquals("Профиль на телефоне: «Хельсинки»", first.note)
         assertEquals(listOf(byAddress), second.profiles)
         assertNull(first.qualifier)
     }
@@ -134,13 +135,13 @@ class InstanceActionsTest {
         assertNull(views(Reports.fixture("v253main-systemd-noble"), listOf(slot.copy(panelHost = host, webPort = 46102))).single().panelHolder)
         assertNull("a profile of another VPS", views(Reports.fixture("v253main-systemd-noble"), listOf(slot.copy(vps = null, panelHost = "198.51.100.9", webPort = 46002))).single().panelHolder)
         assertNull("nothing holds the panel of leftovers", views(Reports.fixture("v253main-systemd-noble+B13"), listOf(slot.copy(panelHost = host, webPort = 46002))).single().panelHolder)
-        // a server that does not run connects nobody: the profile is set for it
+        // a server that does not run: the same words, what the phone holds for it
         val stopped = views(Reports.report(more = Reports.ours("0a1b2c", 1, state = "inactive")), listOf(ServerProfile(0, "Хельсинки", host, 41111, vps))).single()
         assertEquals("остановлен" to Tone.Muted, stopped.state)
         // its removal is the engine's second offer, and still not a button of the row: behind ⋮, with its question
         assertEquals(listOf("Запустить"), stopped.row())
         assertTrue("Удалить" in stopped.menu())
-        assertEquals("Профиль «Хельсинки» настроен на этот сервер", stopped.note)
+        assertEquals("Профиль на телефоне: «Хельсинки»", stopped.note)
     }
 
     @Test
@@ -149,7 +150,8 @@ class InstanceActionsTest {
         val stale = ServerProfile(0, "Хельсинки", host, 55645, vps)
         val view = views(one, listOf(stale)).single()
         assertEquals("профиль устарел" to Tone.Warn, view.qualifier)
-        assertEquals(listOf("Обновить с сервера", "Подключиться"), view.row())
+        // one main button on a card (§0 item 26): «Обновить с сервера» in the place of «Подключиться», not beside it
+        assertEquals(listOf("Обновить с сервера", "Перезапустить"), view.row())
         assertTrue(view.actions[0].primary)
         assertFalse(view.actions[1].primary)
         assertEquals("На сервере UDP 41111, в профиле «Хельсинки» — 55645. «Обновить с сервера» прочитает данные с сервера", view.note)
@@ -168,6 +170,46 @@ class InstanceActionsTest {
         assertNull(views(one, listOf(stale.copy(vps = null, host = "198.51.100.9"))).single().qualifier)
         // and a profile on the server's own port is in date
         assertNull(views(one, listOf(stale.copy(port = 41111))).single().qualifier)
+    }
+
+    /**
+     * §0 item 26, change 1 (the operator, 2026-12-09: «If I am connected - why do I see "connect" buttons again?»): a
+     * card's «Подключиться» by the phone's state for that server, one at most — none on the phone: the read-back and then
+     * the VPN; its profile there: the pick and the start; the VPN on it: the green state; a profile proved out of date:
+     * «Обновить с сервера», whatever the tunnel does; an update offered: «Обновить» first, then the slot.
+     */
+    @Test
+    fun `a card's «Подключиться» follows the phone's state for its server`() {
+        val one = Reports.report(more = Reports.ours("0a1b2c", 1))
+        val mine = ServerProfile(6, "Хельсинки", host, 41111, vps)
+        val other = ServerProfile(8, "Другой", "198.51.100.9", 41111, null)
+        assertEquals(ConnectSlot.ReadAndConnect, views(one).single().connectSlot(runsOn = null))
+        assertEquals("the tunnel on another server's profile", ConnectSlot.ReadAndConnect, views(one, listOf(other)).single().connectSlot(runsOn = 8))
+        assertEquals(ConnectSlot.Connect, views(one, listOf(mine)).single().connectSlot(runsOn = null))
+        assertEquals("the tunnel on another profile: the tap moves it", ConnectSlot.Connect, views(one, listOf(mine, other)).first().connectSlot(runsOn = 8))
+        assertEquals(ConnectSlot.On, views(one, listOf(mine)).single().connectSlot(runsOn = 6))
+        // two profiles on one server: the VPN on either is on this server
+        assertEquals(ConnectSlot.On, views(one, listOf(mine, mine.copy(index = 9, name = "Второй"))).single().connectSlot(runsOn = 9))
+        // out of date, by proof: «Обновить с сервера» outranks the rest, the tunnel on the stale profile or not
+        val stale = mine.copy(port = 55645)
+        assertEquals(ConnectSlot.Refresh, views(one, listOf(stale)).single().connectSlot(runsOn = 6))
+        // an update offered: «Обновить» first, the slot second — the green state in its place while the VPN is on it
+        val older = views(Reports.report(more = Reports.ours("0a1b2c", 1, version = "2.5.9")), listOf(mine)).single()
+        assertEquals(listOf(Action.UPDATE, Action.CONNECT), older.actions.map { it.action })
+        assertEquals(ConnectSlot.On, older.connectSlot(runsOn = 6))
+        // a server that does not run offers no CONNECT: no slot
+        assertNull(views(Reports.report(more = Reports.ours("0a1b2c", 1, state = "inactive")), listOf(mine)).single().connectSlot(runsOn = null))
+    }
+
+    /** §0 item 26, Q4 A: the green state says what «Главная» says of the tunnel, in a colour like Home's. */
+    @Test
+    fun `the green state is Home's word for the tunnel`() {
+        assertEquals(TunnelLook("Подключено", Tone.Ok, busy = false, on = true), TunnelLook.of(ConnectionState.Connected(3)))
+        assertEquals(TunnelLook("Подключение…", Tone.Accent, busy = true, on = true), TunnelLook.of(ConnectionState.Connecting))
+        assertEquals(TunnelLook("Пауза", Tone.Warn, busy = false, on = true), TunnelLook.of(ConnectionState.PausedForWork))
+        assertEquals("a stop under way is still on the card", true, TunnelLook.of(ConnectionState.Stopping).on)
+        assertFalse(TunnelLook.of(ConnectionState.Idle).on)
+        assertFalse(TunnelLook.of(ConnectionState.Failed("x")).on)
     }
 
     @Test

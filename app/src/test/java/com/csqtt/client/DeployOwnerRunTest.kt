@@ -184,6 +184,10 @@ class DeployOwnerRunTest {
     /** The tunnel as a run sees it (P3 B4b-2): the profile it runs on, set by the test, and what it was asked, in order. */
     private class Hold : TunnelHold {
         var on: Int? = null
+
+        /** The tunnel as the user left it (§0 item 26): what a read-back's end compares with the tap's. */
+        var now: TunnelAt? = TunnelAt(on = false, profile = 6, connection = 6)
+        override suspend fun at(): TunnelAt? = now
         val said = java.util.concurrent.CopyOnWriteArrayList<String>()
         private val wanted = kotlinx.coroutines.flow.MutableStateFlow<WorkPause?>(null)
         override fun runsOn(): Int? = on
@@ -203,11 +207,14 @@ class DeployOwnerRunTest {
     /** The phone's own servers' profiles, as the store gives them. */
     private var phone = emptyList<ServerProfile>()
 
+    /** The app in front of the user (MainActivity.isForeground). */
+    private var front = true
+
     /** What a process of the app holds, from [dir]: with [Dispatchers.Unconfined] a run goes to its end inside `run`. */
     private fun owner(scope: CoroutineScope = CoroutineScope(Dispatchers.Unconfined), entries: List<VpsEntry> = listOf(record)): DeployOwner =
         DeployOwner(
             questions, dir, NoPins, { access }, { Reports.CARRIED }, log, scope, now = { Reports.NOW * 1000 }, writes = writes, core = { core },
-            tunnel = hold, profiles = { phone },
+            tunnel = hold, profiles = { phone }, foreground = { front },
         )
             .also { owner ->
                 owner.opener = server
@@ -227,6 +234,13 @@ class DeployOwnerRunTest {
     private val runFile get() = File(dir, "3.run")
     private fun question() = questions.pending.value.singleOrNull { it.id == "deploy:3" }
     private fun ended(owner: DeployOwner) = owner.states.value[3] as VpsState.Ended
+
+    /** A good end, said once (§0 item 26): the list under it asking nothing, no question, the end with the owner. */
+    private fun said(owner: DeployOwner, vps: Int = 3): RunEnd {
+        assertEquals(false, (owner.states.value[vps] as VpsState.Checked).asked)
+        assertEquals(vps, owner.goodEnd.value!!.vps)
+        return owner.goodEnd.value!!.end
+    }
 
     private fun await(what: String, check: () -> Boolean) {
         val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
@@ -248,12 +262,13 @@ class DeployOwnerRunTest {
         assertEquals(listOf("create", "le"), server.started.map { it.second.action })
         assertEquals(draft.id, server.started[0].second.values["id"])
         assertEquals("203.0.113.5", server.started[1].second.values["panel_host"])
-        val state = ended(owner)
-        val end = state.end
+        // a good end with nothing to read: said once, the list under it (§0 item 26)
+        val state = owner.states.value[3] as VpsState.Checked
+        val end = said(owner)
         assertTrue(end.ok)
         assertEquals("Установлено: CSQTT 2.6.0", RunTexts.title(end))
         assertEquals(listOf<Any?>(7, "Хельсинки", true, null, draft.id), listOf(end.profile, end.profileName, end.profileMade, end.outside, end.instance))
-        assertEquals(listOf("Сертификат Let's Encrypt получен"), end.notes)
+        assertEquals("good news is no reason to stand", listOf("Сертификат Let's Encrypt получен"), end.notes)
         // a profile only from the read-back: into a new one (none was named), the server installed anew
         assertEquals(listOf(Triple(3, null as Int?, true)), writes.records)
         assertEquals(listOf<Any?>("203.0.113.5", 41111, 41222, "MainPass16chars00", "ab".repeat(32)), writes.servers.single().let { listOf(it.host, it.udpPort, it.webPort, it.mainPassword, it.certSha256) })
@@ -263,9 +278,9 @@ class DeployOwnerRunTest {
         assertEquals(listOf("Сертификат: проверка", "Чтение настроек с сервера", "Проверка снаружи", "Список установок"), titles.takeLast(4))
         assertTrue(end.steps.all { it.state == RowState.Done })
         assertEquals("the certificate's own rows, worded as its", listOf("Сертификат: подготовка"), titles.filter { it.startsWith("Сертификат: п") }.take(1))
-        // the list under the result is the box as it is now, and asks nothing: the result is the question
-        assertEquals(1, state.box!!.entries.size)
-        assertEquals(Question("deploy:3", QuestionPlace.Server, "Установлено: CSQTT 2.6.0", "Установка ${draft.instance} · Хельсинки", "Открыть"), question())
+        // the list under the result is the box as it is now, and asks nothing; nor is anything called for
+        assertEquals(1, state.box.entries.size)
+        assertNull(question())
         assertFalse(owner.busy.value)
         assertNull(owner.active.value)
         assertEquals("one session for the whole of it, closed at its end", 1 to 1, server.opens.get() to server.closes.get())
@@ -274,25 +289,15 @@ class DeployOwnerRunTest {
             assertFalse(secret, runFile.readText().contains(secret) || stateFile.readText().contains(secret))
         }
 
-        // another process: the files alone
-        questions.settle("deploy:3")
+        // another process: the files alone — the list, asking nothing, and the end not said again
         val second = owner()
-        val restored = ended(second)
-        assertEquals(end, restored.end)
-        assertEquals(1, restored.box!!.entries.size)
-        assertEquals("Установлено: CSQTT 2.6.0", question()?.title)
+        assertEquals(false to 1, (second.states.value[3] as VpsState.Checked).let { it.asked to it.box.entries.size })
+        assertNull(question())
+        assertNull(second.goodEnd.value)
         assertEquals("nothing is asked of the server for it", 1, server.opens.get())
-
-        // put away: the list stays, and asks nothing — in this process and in the next
-        second.closeResult(3)
-        assertEquals(false, (second.states.value[3] as VpsState.Checked).asked)
-        assertNull(question())
-        val third = owner()
-        assertEquals(false to 1, (third.states.value[3] as VpsState.Checked).let { it.asked to it.box.entries.size })
-        assertNull(question())
         // and a check of it starts it all anew
-        third.check(3)
-        assertTrue((third.states.value[3] as VpsState.Checked).asked)
+        second.check(3)
+        assertTrue((second.states.value[3] as VpsState.Checked).asked)
         assertFalse(runFile.exists())
     }
 
@@ -323,7 +328,7 @@ class DeployOwnerRunTest {
         assertTrue(owner.run(3, RunRequest(Work.Update, ours, profile = 6)))
         val end = ended(owner).end
         assertEquals(listOf("failed-rolled-back", "verify", "the panel answered 502"), listOf(end.kind, end.step, end.cause))
-        assertEquals("Не удалось: шаг «Проверка службы»", question()?.title)
+        assertEquals("Не удалось обновить сервер" to "Хельсинки · шаг «Проверка службы»", question()?.let { it.title to it.text })
         assertEquals(RunStep("Проверка службы", RowState.Failed), end.steps.single { it.state == RowState.Failed })
         assertTrue("nothing is read back from a run that failed", writes.records.isEmpty() && server.readBacks.isEmpty())
         assertTrue(end.log.any { it == "verify: done" })
@@ -331,7 +336,7 @@ class DeployOwnerRunTest {
         // «Повторить» is the same request, from a fresh inspection
         server.result = { RunResult("ok", "done", "", "") }
         assertTrue(owner.run(3, end.request))
-        assertTrue(ended(owner).end.ok)
+        assertTrue(said(owner).ok)
         assertEquals(listOf(Triple(3, 6 as Int?, true)), writes.records)
     }
 
@@ -378,7 +383,8 @@ class DeployOwnerRunTest {
         assertTrue(server.started.isEmpty())
         assertEquals(listOf("0a1b2c"), server.readBacks.toList())
         assertEquals(listOf(Triple(3, 6 as Int?, false)), writes.records)
-        assertEquals("Профиль «Мой сервер» обновлён", question()?.title)
+        assertEquals("Профиль «Мой сервер» обновлён", RunTexts.title(said(owner)))
+        assertNull(question())
         assertTrue(stateFile.readText().contains("state=finished"))
         // a read-back that fails writes none, and is no result: «Не начато», saying why (the review's F5)
         server.connection = { throw ReadBackFailed("the read-back has no udp_port") }
@@ -387,7 +393,7 @@ class DeployOwnerRunTest {
         val failed = ended(owner).end
         assertEquals(RunEnd.NOT_STARTED, failed.kind)
         assertTrue(failed.cause, failed.cause.contains("прочитать не удалось (the read-back has no udp_port)"))
-        assertEquals("Не начато", question()?.title)
+        assertEquals("Не удалось прочитать настройки сервера", question()?.title)
         // nor one with no slot left for the profile
         server.connection = { Connection("203.0.113.5", 41111, 41222, null, "MainPass16chars00", "admin", "w", "p", null) }
         writes.written = null
@@ -410,10 +416,10 @@ class DeployOwnerRunTest {
         // paused before anything was sent to the server, with the words the notification and «Главная» say
         assertEquals(WorkPause("перезапуск", "Хельсинки"), atStart)
         assertEquals("VPN вернётся, когда перезапуск на «Хельсинки» закончится", atStart!!.notice)
-        assertTrue(ended(owner).end.ok)
+        assertTrue(said(owner).ok)
         assertEquals(listOf("pause перезапуск Хельсинки", "release"), hold.said)
         // what the switch was over is kept with the run: a card followed again after a death shows it
-        assertEquals(listOf(6, 8) to true, (owner().states.value[3] as VpsState.Ended).end.request.let { it.tunnelProfiles to it.pauseTunnel })
+        assertEquals(listOf(6, 8) to true, RunRecord.decode(runFile.readText())!!.request.let { it.tunnelProfiles to it.pauseTunnel })
 
         // a run that fails, and one that never starts, bring it back all the same
         hold.said.clear()
@@ -451,7 +457,7 @@ class DeployOwnerRunTest {
         owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
         hold.on = 6
         assertTrue(owner.run(3, RunRequest(Work.Restart, ours, tunnelProfiles = listOf(6))))
-        assertTrue(ended(owner).end.ok)
+        assertTrue(said(owner).ok)
         assertEquals(listOf("pause перезапуск Хельсинки", "release", "pause перезапуск Хельсинки", "release"), hold.said)
         // no run on the VPS: the switch is not there, and asks nothing
         owner.pauseTunnel(3, true)
@@ -467,7 +473,7 @@ class DeployOwnerRunTest {
         assertTrue(server.started.isEmpty())
         assertEquals(listOf("3d4e5f"), server.readBacks.toList())
         assertEquals(listOf(Triple(3, 6 as Int?, false)), writes.records)
-        val end = ended(owner).end
+        val end = said(owner)
         assertEquals("Профиль «Мой сервер» обновлён", RunTexts.title(end))
         assertEquals("the run is kept as the server it found: «Повторить» reads it again", "sanity-csqtt-3d4e5f.service", end.request.target)
 
@@ -548,7 +554,7 @@ class DeployOwnerRunTest {
         owner.records(listOf(other))
         assertTrue(owner.states.value[3] is VpsState.Running)
         release.countDown()
-        await("the run's end") { owner.states.value[3] is VpsState.Ended }
+        await("the run's end") { owner.states.value[3] is VpsState.Checked }
         assertNull(owner.active.value)
         assertTrue(owner.run(4, RunRequest(Work.Restart, ours)))
     }
@@ -598,9 +604,9 @@ class DeployOwnerRunTest {
         assertEquals("the session stays: a run that started over it must be told", 0, server.closes.get())
         assertTrue(server.cancels.isEmpty())
         release.countDown()
-        await("the run's end") { owner.states.value[3] is VpsState.Ended }
+        await("the run's end") { owner.states.value[3] is VpsState.Checked }
         assertEquals("told by its id as soon as it had one", listOf(server.started.single().first), server.cancels.toList())
-        val end = ended(owner).end
+        val end = said(owner)
         assertTrue(end.cancelled)
         assertEquals("Отменено" to "Сервер остался таким, каким был до начала.", RunTexts.title(end) to RunTexts.left(end))
         assertTrue(writes.records.isEmpty())
@@ -630,7 +636,7 @@ class DeployOwnerRunTest {
         assertTrue((owner.states.value[3] as VpsState.Running).run.cancelling)
         assertEquals(0, server.closes.get())
         release.countDown()
-        await("the run's end") { owner.states.value[3] is VpsState.Ended }
+        await("the run's end") { owner.states.value[3] is VpsState.Checked }
     }
 
     @Test
@@ -645,7 +651,7 @@ class DeployOwnerRunTest {
             Attached.Done(RunResult("ok", "done", "", ""))
         }
         assertTrue(owner.run(3, RunRequest(Work.Restart, ours)))
-        val end = ended(owner).end
+        val end = said(owner)
         assertTrue(end.ok)
         assertEquals("a session for each try", 3, server.opens.get())
         assertEquals(1, end.steps.count { it.title == "Переключение" })
@@ -677,7 +683,7 @@ class DeployOwnerRunTest {
         down = false
         questions.settle("deploy:3")
         val second = owner()
-        assertTrue(ended(second).end.ok)
+        assertTrue(said(second).ok)
         assertEquals(listOf(Triple(3, 6 as Int?, false)), writes.records)
         assertEquals("nothing is started twice", 1, server.started.size)
 
@@ -688,7 +694,7 @@ class DeployOwnerRunTest {
         assertEquals(RunEnd.LOST, ended(third).end.kind)
         down = false
         third.followAgain(3)
-        assertTrue(ended(third).end.ok)
+        assertTrue(said(third).ok)
     }
 
     @Test
@@ -743,7 +749,7 @@ class DeployOwnerRunTest {
         assertTrue(second.run(3, RunRequest(Work.Resume, resumeOf = cut.runId)))
         val resumed = server.started.first { it.second.action == "create" && it.second.values["resume"] == "1" }.second
         assertEquals(cut.runId to "abc123", resumed.values["resume_of"] to resumed.values["id"])
-        assertTrue(ended(second).end.ok)
+        assertTrue(said(second).ok)
 
         // a restart cut off is not continued: the server is checked instead
         val third = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
@@ -783,6 +789,7 @@ class DeployOwnerRunTest {
     @Test
     fun `a process that died between a result's two writes shows the result, and follows nothing`() {
         val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        server.result = { RunResult("failed-rolled-back", "verify", "the panel answered 502", "") }
         assertTrue(owner.run(3, RunRequest(Work.Restart, ours)))
         val end = ended(owner).end
         // the record holds the result; the engine's state is made the run's again, as a death in between leaves it
@@ -792,6 +799,18 @@ class DeployOwnerRunTest {
         val later = owner()
         assertEquals(end, ended(later).end)
         assertEquals(opens, server.opens.get())
+        assertTrue(stateFile.readText().contains("state=finished"))
+
+        // a good end, said once, is its list in the next process: never a card that stands (§0 item 26)
+        server.result = { RunResult("ok", "done", "", "") }
+        assertTrue(later.run(3, RunRequest(Work.Restart, ours)))
+        val good = said(later)
+        stateFile.writeText("state=running\nrun_id=${good.runId}\nphase=verify\npercent=80\nwaiting_for=\n")
+        questions.settle("deploy:3")
+        val third = owner()
+        assertEquals(false, (third.states.value[3] as VpsState.Checked).asked)
+        assertNull(question())
+        assertEquals(opens + 1, server.opens.get())
         assertTrue(stateFile.readText().contains("state=finished"))
     }
 
@@ -826,7 +845,7 @@ class DeployOwnerRunTest {
             StartOutcome.Started(id)
         }
         assertTrue(owner.run(3, RunRequest(Work.Create)))
-        assertTrue(ended(owner).end.ok)
+        assertTrue(said(owner).ok)
         assertEquals(1, leStarts)
         assertEquals(1, writes.records.size)
     }
@@ -846,11 +865,11 @@ class DeployOwnerRunTest {
         assertEquals(RunEnd.LOST to RunEnd.LOST, (first.states.value[3] as VpsState.Ended).end.kind to (first.states.value[4] as VpsState.Ended).end.kind)
         down = false
         val later = owner(entries = listOf(record, other))
-        val states = listOf(later.states.value[3], later.states.value[4])
-        assertEquals("one followed to its end", 1, states.count { it is VpsState.Ended && it.end.ok })
-        val waiting = listOf(3, 4).single { (later.states.value[it] as VpsState.Ended).end.kind == RunEnd.LOST }
+        val followed = listOf(3, 4).single { later.states.value[it] is VpsState.Checked }
+        assertTrue("one followed to its end", said(later, followed).ok)
+        val waiting = listOf(3, 4).single { (later.states.value[it] as? VpsState.Ended)?.end?.kind == RunEnd.LOST }
         later.followAgain(waiting)
-        assertTrue((later.states.value[waiting] as VpsState.Ended).end.ok)
+        assertTrue(said(later, waiting).ok)
     }
 
     @Test
@@ -887,7 +906,7 @@ class DeployOwnerRunTest {
         assertTrue(reading.await(10, TimeUnit.SECONDS))
         assertFalse("the server's work is over", (owner.states.value[3] as VpsState.Running).run.cancellable)
         readRelease.countDown()
-        await("the end") { owner.states.value[3] is VpsState.Ended }
+        await("the end") { owner.states.value[3] is VpsState.Checked }
         assertTrue(server.cancels.isEmpty())
     }
 
@@ -986,7 +1005,7 @@ class DeployOwnerRunTest {
         val plan = server.started.single().second
         assertEquals(listOf("FormMain16chars00", "FormWebPass20chars00"), listOf(plan.secrets["main_password"], plan.secrets["web_pass"]))
         assertEquals(listOf("boss", "198.51.100.7"), listOf(plan.values["web_user"], plan.values["public_ip"]))
-        assertTrue(ended(owner).end.ok)
+        assertTrue(said(owner).ok)
         // nothing of the form's passwords is kept with the run
         for (secret in listOf("FormMain16chars00", "FormWebPass20chars00")) assertFalse(secret, runFile.readText().contains(secret))
         assertTrue(runFile.readText().contains("198.51.100.7"))
@@ -1135,5 +1154,197 @@ class DeployOwnerRunTest {
         writes.keys.clear()
         assertEquals(false, kotlinx.coroutines.runBlocking { owner.removeAppKey(3) })
         assertTrue(writes.keys.isEmpty())
+    }
+
+    // ── §0 item 26: «Сервер» made plain ──────────────────────────────────────────────────────────────────────────
+
+    /**
+     * Change 2 (the operator, 2026-12-09: «display it for 5 seconds or so, and then hide»): a run that ended well is said
+     * once — no question, its record closed at once, the list under it asking nothing — and no process brings it back.
+     */
+    @Test
+    fun `a good end is said once - no question, its record closed, nothing after the process died`() {
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        assertTrue(owner.run(3, RunRequest(Work.Restart, ours, profile = 6)))
+        assertEquals(false, (owner.states.value[3] as VpsState.Checked).asked)
+        assertNull(question())
+        assertFalse(owner.states.value[3]!!.waits)
+        assertEquals(listOf<Any?>(3, "Хельсинки", "Перезапущен"), owner.goodEnd.value!!.let { listOf(it.vps, it.title, RunTexts.title(it.end)) })
+        assertTrue(RunRecord.decode(runFile.readText())!!.closed)
+
+        // another process: the list, asking nothing, and nothing said again
+        val second = owner()
+        assertEquals(false, (second.states.value[3] as VpsState.Checked).asked)
+        assertNull(question())
+        assertNull(second.goodEnd.value)
+    }
+
+    /**
+     * Change 1 (Q1: «one tap to a running VPN»): «Подключиться» of a server with no profile on the phone reads the server
+     * back, writes the profile and — the app in front, the tunnel as the user left it — asks the shell to pick it and
+     * start the VPN; it is said once, with no result to put away.
+     */
+    @Test
+    fun `«Подключиться» with no profile on the phone ends with the pick and the start`() {
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        writes.written = RecordWritten(7, "Хельсинки", made = true)
+        assertTrue(owner.run(3, RunRequest(Work.Connect, ours), connects = true))
+        assertTrue(server.started.isEmpty())
+        assertEquals(listOf(Triple(3, null as Int?, false)), writes.records)
+        assertEquals(3 to 7, owner.connects.value!!.let { it.vps to it.profile })
+        assertNull(question())
+        assertEquals("Профиль «Хельсинки» создан", RunTexts.title(owner.goodEnd.value!!.end))
+        // Q6: «Обновить с сервера» of «Главная» (the server refused the password) ends the same way
+        owner.connects.value = null
+        phone = listOf(ServerProfile(6, "Мой сервер", "203.0.113.5", 41111, 3))
+        writes.written = RecordWritten(6, "Мой сервер", made = false)
+        assertTrue(owner.run(3, RunRequest(Work.Connect, profile = 6), connects = true))
+        assertEquals(6, owner.connects.value?.profile)
+    }
+
+    /**
+     * Change 1, the plan review's rounds 2–4: the start is the user's own tap's — never after the tunnel was touched
+     * meanwhile (stopped, started, another profile picked), never with the app in the background, never for «Обновить с
+     * сервера» of a card, nor a read-back that wrote nothing. The profile is written all the same.
+     */
+    @Test
+    fun `no start after the tunnel was touched, in the background, for «Обновить с сервера», or with no profile written`() {
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        // started meanwhile; another profile picked meanwhile, the tunnel off
+        for (meanwhile in listOf(TunnelAt(on = true, profile = 9, connection = 9), TunnelAt(on = false, profile = 6, connection = 9))) {
+            hold.now = TunnelAt(on = false, profile = 6, connection = 6)
+            server.inspect = { hold.now = meanwhile }
+            assertTrue(owner.run(3, RunRequest(Work.Connect, ours), connects = true))
+            assertNull(meanwhile.toString(), owner.connects.value)
+        }
+        // stopped meanwhile
+        hold.now = TunnelAt(on = true, profile = 6, connection = 6)
+        server.inspect = { hold.now = TunnelAt(on = false, profile = 6, connection = 6) }
+        assertTrue(owner.run(3, RunRequest(Work.Connect, ours), connects = true))
+        assertNull(owner.connects.value)
+        assertEquals("the profile is written all the same", 3, writes.records.size)
+        // Q6: «Обновить с сервера» of «Главная», the tunnel started meanwhile: read back, and not started over the user's
+        phone = listOf(ServerProfile(6, "Мой сервер", "203.0.113.5", 41111, 3))
+        hold.now = TunnelAt(on = false, profile = 6, connection = 6)
+        server.inspect = { hold.now = TunnelAt(on = true, profile = 6, connection = 6) }
+        assertTrue(owner.run(3, RunRequest(Work.Connect, profile = 6), connects = true))
+        assertEquals(4, writes.records.size)
+        assertNull(owner.connects.value)
+        phone = emptyList()
+        server.inspect = {}
+        // the app behind another
+        front = false
+        assertTrue(owner.run(3, RunRequest(Work.Connect, ours), connects = true))
+        assertNull(owner.connects.value)
+        front = true
+        // «Обновить с сервера» of a card reads back and starts nothing; nor does any work but a read-back
+        assertTrue(owner.run(3, RunRequest(Work.Connect, ours, profile = 6)))
+        assertNull(owner.connects.value)
+        assertTrue(owner.run(3, RunRequest(Work.Restart, ours, profile = 6), connects = true))
+        assertNull(owner.connects.value)
+        // a read-back that wrote no profile is «Не начато»: nothing to connect
+        writes.written = null
+        assertTrue(owner.run(3, RunRequest(Work.Connect, ours), connects = true))
+        assertEquals(RunEnd.NOT_STARTED, ended(owner).end.kind)
+        assertNull(owner.connects.value)
+    }
+
+    /**
+     * Change 3 and Q5 (the operator, 2026-12-09: «Save it»): what waits is called for on «Главная» and in the notifications
+     * until its VPS is on the screen once; seen, it stays seen in the next process; «!» stays with it. A run that ends
+     * while its VPS is on the screen raises nothing at all; a new run's result is a new thing to see.
+     */
+    @Test
+    fun `what waits is seen once its VPS is on the screen, and stays seen in the next process`() {
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1, version = "2.5.9")))
+        server.result = { RunResult("failed-rolled-back", "packages", "apt: another process holds the dpkg lock", "") }
+        assertTrue(owner.run(3, RunRequest(Work.Update, ours)))
+        assertEquals(
+            Question("deploy:3", QuestionPlace.Server, "Не удалось обновить сервер", "Хельсинки · шаг «Установка пакетов»", "Открыть", Tone.Danger),
+            question(),
+        )
+        owner.onScreen.value = 3
+        assertNull(question())
+        assertTrue(owner.states.value[3]!!.waits)
+        owner.onScreen.value = null
+        assertNull("seen once is seen", question())
+        assertTrue(RunRecord.decode(runFile.readText())!!.seen)
+        val second = owner()
+        assertNull(question())
+        assertTrue("«!» stays while the card does", second.states.value[3]!!.waits)
+
+        // a new run, ended while its VPS is on the screen: nothing called for anywhere else
+        second.onScreen.value = 3
+        assertTrue(second.run(3, RunRequest(Work.Update, ours)))
+        assertNull(question())
+        // and ended with the VPS off the screen: called for, a new thing to see
+        second.onScreen.value = null
+        assertTrue(second.run(3, RunRequest(Work.Update, ours)))
+        assertEquals("Не удалось обновить сервер", question()?.title)
+        assertFalse(RunRecord.decode(runFile.readText())!!.seen)
+    }
+
+    /**
+     * Change 3: a lost run seen on the screen, then followed again to an end with its VPS off the screen, is a new thing
+     * to see — the mark the loss stored in the run's record is not carried to its end, in this process or the next.
+     */
+    @Test
+    fun `a lost run seen, then followed to its end off the screen, is called for again`() {
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        var attached: Attached? = null
+        server.attach = { _, _ -> attached ?: throw SshError(SshFailure.TIMEOUT, "no answer") }
+        assertTrue(owner.run(3, RunRequest(Work.Restart, ours)))
+        assertEquals(RunEnd.LOST, ended(owner).end.kind)
+        owner.onScreen.value = 3
+        owner.onScreen.value = null
+        assertTrue("the loss, seen", RunRecord.decode(runFile.readText())!!.seen && question() == null)
+        attached = Attached.Done(RunResult("failed-rolled-back", "verify", "the panel answered 502", ""))
+        owner.followAgain(3)
+        assertEquals("Не удалось перезапустить сервер", question()?.title)
+        questions.settle("deploy:3")
+        val second = owner()
+        assertEquals("in the next process too", "Не удалось перезапустить сервер", question()?.title)
+
+        // cut off after a loss that was seen: the same
+        second.closeResult(3)
+        attached = null
+        assertTrue(second.run(3, RunRequest(Work.Restart, ours)))
+        assertEquals(RunEnd.LOST, ended(second).end.kind)
+        second.onScreen.value = 3
+        second.onScreen.value = null
+        attached = Attached.Interrupted
+        second.followAgain(3)
+        assertEquals("Работа на сервере прервана", question()?.title)
+        questions.settle("deploy:3")
+        owner()
+        assertEquals("in the next process too", "Работа на сервере прервана", question()?.title)
+    }
+
+    /** Change 3 and Q5: a check's list, seen, asks nothing of «Главная» in the next process; a new check asks again. */
+    @Test
+    fun `a check's list seen stays seen in the next process, and a new check asks again`() {
+        val owner = checked()
+        assertEquals("Проверка «Хельсинки» готова", question()?.title)
+        owner.onScreen.value = 3
+        assertNull(question())
+        assertTrue(stateFile.readText().contains("seen=1"))
+        val second = owner()
+        assertNull(question())
+        assertTrue("its «!» stays: no action was chosen", (second.states.value[3] as VpsState.Checked).asked)
+        second.check(3)
+        assertEquals("Проверка «Хельсинки» готова", question()?.title)
+        assertFalse(stateFile.readText().contains("seen=1"))
+    }
+
+    /** Change 3: a changed host key is seen in memory alone, and goes from «Главная» once its VPS is on the screen. */
+    @Test
+    fun `a changed host key seen on the screen is no longer called for`() {
+        val owner = owner()
+        owner.checker = Checker { _, _, _, _ -> throw HostKeyChanged("203.0.113.5", 22, "SHA256:old", "SHA256:new") }
+        owner.check(3)
+        assertEquals("SSH-ключ сервера изменился" to Tone.Warn, question()?.let { it.title to it.tone })
+        owner.onScreen.value = 3
+        assertNull(question())
+        assertTrue(owner.states.value[3]!!.waits)
     }
 }

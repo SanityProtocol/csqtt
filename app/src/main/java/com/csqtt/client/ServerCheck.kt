@@ -431,6 +431,54 @@ internal class InstanceView(
     val recordProfile: ServerProfile? get() = stale ?: profiles.firstOrNull() ?: panelHolder
 }
 
+/**
+ * What a server card's «Подключиться» stands for, by the phone's state for that server (§0 item 26, change 1): one main
+ * button at most, «Обновить с сервера» › the green state › «Подключиться».
+ */
+internal enum class ConnectSlot {
+    /** «Обновить с сервера»: the profile proved out of date; a read-back, never a pick. */
+    Refresh,
+
+    /** «Подключиться» with no profile on the phone: the read-back, then the pick and the start. */
+    ReadAndConnect,
+
+    /** «Подключиться» with its profile on the phone, the VPN not on it: the pick and the start, no SSH. */
+    Connect,
+
+    /** The VPN runs on its profile: Home's word and colour in the button's place, nothing to tap. */
+    On,
+}
+
+/** [ConnectSlot] of this card; [runsOn]: the profile the tunnel is on, null while it is off. Null: no CONNECT is offered. */
+internal fun InstanceView.connectSlot(runsOn: Int?): ConnectSlot? = when {
+    entry.offers.none { it.action == Action.CONNECT } -> null
+    stale != null -> ConnectSlot.Refresh
+    runsOn != null && profiles.any { it.index == runsOn } -> ConnectSlot.On
+    profiles.isEmpty() -> ConnectSlot.ReadAndConnect
+    else -> ConnectSlot.Connect
+}
+
+/**
+ * The tunnel as a server card says it (§0 item 26, Q4 A): Home's own word for the state and a colour like Home's —
+ * «Подключено» green, a start or a repair at work ([busy]), a pause or a wait in the warning's colour. [on]: the tunnel
+ * runs, is paused or stops — the card of its profile shows this in place of «Подключиться».
+ */
+internal data class TunnelLook(val label: String, val tone: Tone, val busy: Boolean, val on: Boolean) {
+    companion object {
+        fun of(state: ConnectionState): TunnelLook {
+            val visuals = connectionVisuals(state)
+            val tone = when {
+                state is ConnectionState.Connected -> Tone.Ok
+                visuals.status == StatusTone.Danger -> Tone.Danger
+                visuals.status == StatusTone.Warn -> Tone.Warn
+                visuals.status == StatusTone.Accent -> Tone.Accent
+                else -> Tone.Muted
+            }
+            return TunnelLook(visuals.label, tone, visuals.disc == Disc.Busy, state.powerIsOn || state is ConnectionState.Stopping)
+        }
+    }
+}
+
 internal object InstanceViews {
     /** The cards of [box] on VPS [vps] at [vpsHost], with the phone's [profiles] put on the servers they connect to. */
     fun of(box: ServerBox, vps: Int, vpsHost: String, profiles: List<ServerProfile>): List<InstanceView> {
@@ -497,10 +545,11 @@ internal object InstanceViews {
         val ours = install.owner == Owner.OURS
         val base = Manager.hasDatabase(install)
         val actions = row.map { shownAction(it, box.carried, ours, base) }.let { list ->
-            // «Обновить с сервера» reads the connection back, as «Подключиться» does: first, and the row keeps two
+            // «Обновить с сервера» reads the connection back: first, in the place of «Подключиться» (one main button on a
+            // card, §0 item 26), and the row keeps two
             if (stale == null) list
             else (listOf(ShownAction(Action.CONNECT, "Обновить с сервера", null, primary = true, danger = false)) +
-                list.map { ShownAction(it.action, it.text, it.sub, primary = false, danger = it.danger) }).take(2)
+                list.filter { it.action != Action.CONNECT }.map { ShownAction(it.action, it.text, it.sub, primary = false, danger = it.danger) }).take(2)
         }
         return InstanceView(
             key = install.name,
@@ -594,11 +643,10 @@ internal object InstanceViews {
             first == Action.RESTORE -> "«Восстановить» вернёт сервер под тем же именем, с паролями клиентов"
             first == Action.UPDATE && entry.installation.owner != Owner.OURS ->
                 "Переедет на $carried с клиентами и паролями; клиенты 2.5 подключатся как раньше"
-            // a server that does not run connects nobody: the profile is set for it
-            profiles.size == 1 && entry.installation.state != InstallState.RUNNING -> "Профиль «${profiles.single().name}» настроен на этот сервер"
-            profiles.size == 1 -> "Профиль «${profiles.single().name}» подключён к этому серверу"
-            profiles.size > 1 -> "На этот сервер настроены профили: " + profiles.joinToString(", ") { "«${it.name}»" }
-            connectable -> "Профиля для него на этом телефоне нет: «Подключиться» создаст его"
+            // what the phone holds for it, never «подключён»: that word is the VPN's alone (§0 item 26, R1)
+            profiles.size == 1 -> "Профиль на телефоне: «${profiles.single().name}»"
+            profiles.size > 1 -> "Профили на телефоне: " + profiles.joinToString(", ") { "«${it.name}»" }
+            connectable -> "Профиля на телефоне нет: «Подключиться» создаст его и включит VPN"
             else -> null
         }
     }
