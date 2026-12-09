@@ -63,7 +63,11 @@ const TOKEN_REMINT_SECS: u64 = 12 * 60;
 const DIRECT_PER_KEY_SECS: u64 = 5;
 /// A client resends its request every 1.5 s for up to 20 s, and many clients may share one address (a carrier's NAT).
 const DIRECT_PER_SOURCE_PER_MIN: u32 = 60;
-const ANSWERED_KEEP_SECS: u64 = 120;
+/// An answered ask is kept for as long as any of its requests opens (made within ±REQUEST_WINDOW_SECS of the server's
+/// clock): a replay from another address stays silent and one from its own gets the same logins again, never a new ask
+/// to VK (the review's backlog B1: with 120 s, a request replayed 2–10 min after its answer was answered anew, to any
+/// address — the one probe left that named the server; the operator, 2026-12-09: «Fix now»).
+const ANSWERED_KEEP_SECS: u64 = 2 * turn_logins::REQUEST_WINDOW_SECS;
 const KEY_FILE: &str = "vk-account.key";
 const SEALED_FILE: &str = "vk-account.sealed";
 /// The issued logins, sealed with the account's key: a restart keeps rule (a) and «the same ones to a reconnect» (F5)
@@ -449,19 +453,26 @@ struct Direct {
     /// When each password's last fresh request was taken.
     by_password: HashMap<String, u64>,
     by_source: HashMap<std::net::IpAddr, (u64, u32)>,
-    /// Answers already sealed, by request nonce: a resend of the request from the same address gets them again — to
-    /// that address only (an answer is never reflected to another: the review's F20).
-    answered: HashMap<[u8; 12], (u64, std::net::IpAddr, Vec<Vec<u8>>)>,
-    in_flight: HashSet<[u8; 12]>,
+    /// Asks already answered: when, the address, the password and the logins. A resend of the ask from the same address
+    /// gets them again, sealed anew — to that address only (an answer is never reflected to another: the review's F20).
+    answered: HashMap<turn_logins::Ask, Answered>,
+    in_flight: HashSet<turn_logins::Ask>,
 }
 
-/// What `answer_direct` decided for one datagram.
+struct Answered {
+    at: u64,
+    source: std::net::IpAddr,
+    password: String,
+    logins: Logins,
+}
+
+/// What `take_direct` decided for one request.
 #[derive(Debug, PartialEq, Eq)]
 pub enum DirectStep {
-    /// Silent: no password made it, a replay, a flood.
+    /// Silent: a resend while its ask is made, another address's replay, one too soon after its password's last.
     Ignore,
-    /// Answered from what was sealed before (a resend).
-    Again(Vec<Vec<u8>>),
+    /// The logins its ask was answered with (a resend from its address), to seal anew.
+    Again(Logins),
     /// A fresh request of this password.
     Fresh { password: String, request: turn_logins::Request },
 }
@@ -1055,32 +1066,34 @@ impl VkServer {
     }
 
     /// The first look at an admitted direct request (no VK yet), one its password's key opened within its window (the
-    /// dataplane's trial, F22): a resend of one already answered, one still being made, one too soon after its
+    /// dataplane's trial, F22): a resend of an ask already answered, of one still being made, one too soon after its
     /// password's last.
     pub fn take_direct(&self, password: &str, request: &turn_logins::Request, source: std::net::IpAddr, now: u64) -> DirectStep {
         let mut direct = crate::lock_unpoison(&self.direct);
-        direct.answered.retain(|_, (at, _, _)| *at + ANSWERED_KEEP_SECS > now);
-        if let Some((_, from, parts)) = direct.answered.get(&request.nonce) {
-            return if *from == source { DirectStep::Again(parts.clone()) } else { DirectStep::Ignore };
+        direct.answered.retain(|_, answered| answered.at + ANSWERED_KEEP_SECS > now);
+        if let Some(answered) = direct.answered.get(&request.ask) {
+            return if answered.source == source && answered.password == password {
+                DirectStep::Again(answered.logins.clone())
+            } else {
+                DirectStep::Ignore
+            };
         }
-        if direct.in_flight.contains(&request.nonce) {
+        if direct.in_flight.contains(&request.ask) {
             return DirectStep::Ignore;
         }
         if direct.by_password.get(password).is_some_and(|at| *at + DIRECT_PER_KEY_SECS > now) {
             return DirectStep::Ignore;
         }
         direct.by_password.insert(password.to_owned(), now);
-        direct.in_flight.insert(request.nonce);
+        direct.in_flight.insert(request.ask);
         DirectStep::Fresh { password: password.to_owned(), request: request.clone() }
     }
 
-    /// The sealed answer to a fresh direct request, kept for its resends.
-    pub fn seal_direct(&self, password: &str, request: &turn_logins::Request, source: std::net::IpAddr, logins: &Logins) -> Vec<Vec<u8>> {
-        let parts = turn_logins::seal_answer(&turn_logins::Keys::of(password), request.nonce, logins);
+    /// A fresh ask's answer, kept for the ask's resends.
+    pub fn answered(&self, password: &str, request: &turn_logins::Request, source: std::net::IpAddr, logins: &Logins, now: u64) {
         let mut direct = crate::lock_unpoison(&self.direct);
-        direct.in_flight.remove(&request.nonce);
-        direct.answered.insert(request.nonce, (now_secs(), source, parts.clone()));
-        parts
+        direct.in_flight.remove(&request.ask);
+        direct.answered.insert(request.ask, Answered { at: now, source, password: password.to_owned(), logins: logins.clone() });
     }
 
     // ------------------------------------------------------------ the push through the tunnel
@@ -1478,29 +1491,39 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_direct_request_is_answered_only_to_its_address_and_once_a_password_until_it_is_answered() {
+    fn a_direct_ask_is_answered_only_to_its_address_and_once_a_password_until_it_is_answered() {
         let dir = dir("direct");
         let vk = server(&dir, &Arc::new(Script::default()));
         let now = 1_000_000;
-        let opened = |password: &str, at: u64| {
-            let (_, packet) = turn_logins::request(&turn_logins::Keys::of(password), at, 20, Some(7)).unwrap();
+        let opened = |password: &str, ask: turn_logins::Ask, at: u64| {
+            let packet = turn_logins::request(&turn_logins::Keys::of(password), ask, at, 20, Some(7)).unwrap();
             turn_logins::open_request(&packet, &turn_logins::RequestKey::of(password), at).unwrap()
         };
-        let first = opened("pw", now);
+        let first = opened("pw", [1; 8], now);
+        // a resend is a request of its own of the same ask (the review's F2)
+        let resend = opened("pw", [1; 8], now + 2);
         let source: std::net::IpAddr = "198.51.100.7".parse().unwrap();
         let DirectStep::Fresh { password, request } = vk.take_direct("pw", &first, source, now) else { panic!() };
         assert_eq!((password.as_str(), &request), ("pw", &first));
-        assert_eq!(vk.take_direct("pw", &first, source, now), DirectStep::Ignore, "a resend while it is made");
+        assert_eq!(vk.take_direct("pw", &resend, source, now + 2), DirectStep::Ignore, "a resend while it is made");
+        assert_eq!(vk.take_direct("pw", &opened("pw", [2; 8], now + 3), source, now + 3), DirectStep::Ignore, "one a password per 5 s");
+        // VK may take up to DIRECT_ANSWER_WITHIN: a resend past the password's 5 s while it is still made is not a new ask
+        assert_eq!(vk.take_direct("pw", &resend, source, now + 6), DirectStep::Ignore, "a resend while it is made, 6 s on");
         let logins = Logins { version: turn_logins::VERSION, refused: refusal::BUSY.into(), ..Default::default() };
-        let parts = vk.seal_direct(&password, &request, source, &logins);
-        assert_eq!(vk.take_direct("pw", &first, source, now), DirectStep::Again(parts.clone()), "a resend after");
+        vk.answered(&password, &request, source, &logins, now + 7);
+        assert_eq!(vk.take_direct("pw", &resend, source, now + 8), DirectStep::Again(logins.clone()), "a resend after");
         let other: std::net::IpAddr = "203.0.113.99".parse().unwrap();
-        assert_eq!(vk.take_direct("pw", &first, other, now), DirectStep::Ignore, "never reflected to another address");
-        let next = opened("pw", now + 1);
-        assert_eq!(vk.take_direct("pw", &next, source, now + 1), DirectStep::Ignore, "one a password per 5 s");
-        assert!(matches!(vk.take_direct("pw", &next, source, now + 6), DirectStep::Fresh { .. }));
+        assert_eq!(vk.take_direct("pw", &first, other, now + 8), DirectStep::Ignore, "never reflected to another address");
+        assert_eq!(vk.take_direct("new", &opened("new", [1; 8], now + 8), source, now + 8), DirectStep::Ignore, "another password's");
+        assert!(matches!(vk.take_direct("pw", &opened("pw", [2; 8], now + 9), source, now + 9), DirectStep::Fresh { .. }), "a new ask");
         // another password's request is its own
-        assert!(matches!(vk.take_direct("new", &opened("new", now + 6), source, now + 6), DirectStep::Fresh { .. }));
+        assert!(matches!(vk.take_direct("new", &opened("new", [3; 8], now + 9), source, now + 9), DirectStep::Fresh { .. }));
+        // an answered ask stays its own as long as a request of it can open (±REQUEST_WINDOW_SECS): a replay from another
+        // address is silent, from its own the same logins — never a new ask to VK (the review's backlog B1); then forgotten
+        let last = now + 7 + 2 * turn_logins::REQUEST_WINDOW_SECS - 1;
+        assert_eq!(vk.take_direct("pw", &first, other, last), DirectStep::Ignore, "a replay from elsewhere, minutes on");
+        assert_eq!(vk.take_direct("pw", &first, source, last), DirectStep::Again(logins.clone()), "its own, minutes on");
+        assert!(matches!(vk.take_direct("pw", &first, source, last + 2), DirectStep::Fresh { .. }), "forgotten past the window");
         // a source past its share a minute is dropped before anything is looked at; another source is not
         let flood: std::net::IpAddr = "198.51.100.8".parse().unwrap();
         for _ in 0..DIRECT_PER_SOURCE_PER_MIN {

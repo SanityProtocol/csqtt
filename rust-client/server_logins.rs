@@ -229,17 +229,17 @@ fn credentials_of(login: &Login) -> Result<TurnCredentials> {
     })
 }
 
-/// The direct request (Q30): one datagram to the server's tunnel port, sealed and with no mark (F22), resent as it is every
-/// 1.5 s, the sealed answer's parts collected, for at most `timeout`. A timeout is the server being unreachable from this
-/// network.
+/// The direct request (Q30): one datagram to the server's tunnel port, sealed and with no mark (F22), sent again every
+/// 1.5 s as a request of its own of the same ask (no two alike: the review's F2), the sealed answer's parts collected, for
+/// at most `timeout`. A timeout is the server being unreachable from this network.
 pub async fn request(peer: SocketAddr, password: &str, device: Option<u128>, streams: u32, timeout: Duration) -> Result<Logins> {
     let bind: SocketAddr = if peer.is_ipv4() { "0.0.0.0:0".parse()? } else { "[::]:0".parse()? };
     let socket = tokio::net::UdpSocket::bind(bind).await.context("UDP-сокет запроса логинов")?;
     socket.connect(peer).await.context("адрес сервера")?;
     let keys = Keys::of(password);
-    let (nonce, packet) = turn_logins::request(&keys, now_secs(), streams.min(u32::from(u16::MAX)) as u16, device)
-        .context("нет случайных байтов для запроса логинов")?;
-    let mut answer = AnswerParts::to(nonce);
+    let ask = turn_logins::new_ask().context("нет случайных байтов для запроса логинов")?;
+    let streams = streams.min(u32::from(u16::MAX)) as u16;
+    let mut answer = AnswerParts::to(ask);
     let deadline = tokio::time::Instant::now() + timeout;
     let mut buffer = vec![0u8; 2048];
     crate::log_error!("[С СЕРВЕРА] Запрос логинов напрямую к серверу");
@@ -248,6 +248,8 @@ pub async fn request(peer: SocketAddr, password: &str, device: Option<u128>, str
         if now >= deadline {
             bail!("сервер не ответил на запрос логинов за {} с", timeout.as_secs());
         }
+        let packet = turn_logins::request(&keys, ask, now_secs(), streams, device)
+            .context("нет случайных байтов для запроса логинов")?;
         // a send that fails (no route yet) is tried again at the next resend
         let _ = socket.send(&packet).await;
         let until = (now + DIRECT_RESEND).min(deadline);
@@ -422,18 +424,25 @@ mod tests {
         let far = now_secs() + 3600;
         let answer = logins(vec![vec![login("a", far), login("b", far)]]);
         let sent = answer.clone();
-        tokio::spawn(async move {
+        let served = tokio::spawn(async move {
+            // the first datagram unanswered: the core sends its ask again, a request of its own (the review's F2)
             let mut buffer = vec![0u8; 2048];
+            let (read, _) = server.recv_from(&mut buffer).await.unwrap();
+            let first = buffer[..read].to_vec();
             let (read, from) = server.recv_from(&mut buffer).await.unwrap();
+            let again = buffer[..read].to_vec();
             let keys = Keys::of("pw");
-            let request = turn_logins::open_request(&buffer[..read], &keys.request, now_secs()).expect("our request opens");
-            assert_eq!((request.streams, request.device), (30, Some(5)));
-            for part in turn_logins::seal_answer(&keys, request.nonce, &sent) {
+            let one = turn_logins::open_request(&first, &keys.request, now_secs()).expect("our request opens");
+            let request = turn_logins::open_request(&again, &keys.request, now_secs()).expect("our resend opens");
+            assert_eq!((request.ask, request.streams, request.device), (one.ask, 30, Some(5)), "one ask");
+            assert_ne!(first[..12], again[..12], "a resend is not the same datagram");
+            for part in turn_logins::seal_answer(&keys, request.ask, &sent) {
                 server.send_to(&part, from).await.unwrap();
             }
         });
         let got = request(peer, "pw", Some(5), 30, Duration::from_secs(5)).await.unwrap();
         assert_eq!(got, answer);
+        served.await.unwrap();
         // a refusal for now (busy) with kept logins still usable: the run goes on them (the review's F12); a refused
         // password is never run on them
         for (why, runs) in [(turn_logins::refusal::BUSY, true), (turn_logins::refusal::DENIED, false)] {
@@ -445,7 +454,7 @@ mod tests {
                 let keys = Keys::of("pw");
                 let request = turn_logins::open_request(&buffer[..read], &keys.request, now_secs()).unwrap();
                 let no = Logins { version: turn_logins::VERSION, refused: why.into(), ..Default::default() };
-                for part in turn_logins::seal_answer(&keys, request.nonce, &no) {
+                for part in turn_logins::seal_answer(&keys, request.ask, &no) {
                     server.send_to(&part, from).await.unwrap();
                 }
             });

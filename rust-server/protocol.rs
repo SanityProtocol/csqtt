@@ -4389,9 +4389,9 @@ async fn answer_turn_request(
     if !app.vk.admit(peer.ip(), crate::vk_server::now_secs()) {
         return;
     }
-    let parts = match app.vk.take_direct(&password, &request, peer.ip(), crate::vk_server::now_secs()) {
+    let logins = match app.vk.take_direct(&password, &request, peer.ip(), crate::vk_server::now_secs()) {
         crate::vk_server::DirectStep::Ignore => return,
-        crate::vk_server::DirectStep::Again(parts) => parts,
+        crate::vk_server::DirectStep::Again(logins) => logins,
         crate::vk_server::DirectStep::Fresh { password, request } => {
             let device = match request.device {
                 Some(id) if devices_enabled() => DeviceKey::Id(id),
@@ -4424,10 +4424,12 @@ async fn answer_turn_request(
                     if logins.refused.is_empty() { String::new() } else { format!(", отказ {}", logins.refused) }
                 ),
             );
-            app.vk.seal_direct(&password, &request, peer.ip(), &logins)
+            app.vk.answered(&password, &request, peer.ip(), &logins, crate::vk_server::now_secs());
+            logins
         }
     };
-    for payload in parts {
+    // sealed anew for each request answered, a resend's too: no two answers alike (the review's F2)
+    for payload in crate::turn_logins::seal_answer(&crate::turn_logins::Keys::of(&password), request.ask, &logins) {
         let _ = command(&app, ProtocolCommand::SendRaw { peer, local_ip, payload });
     }
 }
@@ -6511,34 +6513,45 @@ mod tests {
         let (mut engine, mut events) = fixture_engine_of(&passwords.iter().map(String::as_str).collect::<Vec<_>>());
         let now = engine.wall_now;
         let source = |n: u8| -> SocketAddr { format!("198.51.100.{n}:40000").parse().unwrap() };
-        let ask = |password: &str, at: u64| crate::turn_logins::request(&Keys::of(password), at, 20, Some(5)).unwrap();
-        let taken = |events: &mut mpsc::Receiver<ControlEvent>| -> Vec<(String, [u8; 12])> {
+        let ask = |password: &str, at: u64| {
+            crate::turn_logins::request(&Keys::of(password), crate::turn_logins::new_ask().unwrap(), at, 20, Some(5)).unwrap()
+        };
+        let taken = |events: &mut mpsc::Receiver<ControlEvent>| -> Vec<(String, crate::turn_logins::Ask)> {
             std::iter::from_fn(|| events.try_recv().ok())
                 .filter_map(|event| match event {
-                    ControlEvent::TurnRequest { password, request, .. } => Some((password.to_string(), request.nonce)),
+                    ControlEvent::TurnRequest { password, request, .. } => Some((password.to_string(), request.ask)),
                     _ => None,
                 })
                 .collect()
         };
-        let (nonce, mut packet) = ask("pass-37", now);
+        let mine = crate::turn_logins::new_ask().unwrap();
+        let mut packet = crate::turn_logins::request(&Keys::of("pass-37"), mine, now, 20, Some(5)).unwrap();
         engine.on_udp(source(1), None, &mut packet, &mut NoSink);
-        assert_eq!(taken(&mut events), vec![("pass-37".to_owned(), nonce)], "its password, by its key");
-        // a datagram of a request's length that no password made, one of another length, one made outside its window
-        let mut stray = vec![0x99; REQUEST_MIN + 50];
+        assert_eq!(taken(&mut events), vec![("pass-37".to_owned(), mine)], "its password, by its key");
+        // a datagram of a request's length that no password made, one of another length, one made outside its window: none
+        // is a request, and each goes on as any unknown datagram — the setup path looks at it (the review's F3)
+        let setups = engine.setup_budget;
+        let mut stray = vec![0x47; REQUEST_MIN + 50];
         engine.on_udp(source(2), None, &mut stray, &mut NoSink);
-        let mut short = ask("pass-1", now).1[..REQUEST_MIN - 1].to_vec();
+        let mut short = ask("pass-1", now)[..REQUEST_MIN - 1].to_vec();
         engine.on_udp(source(3), None, &mut short, &mut NoSink);
-        let mut stale = ask("pass-1", now - crate::turn_logins::REQUEST_WINDOW_SECS - 5).1;
+        let mut stale = ask("pass-1", now - crate::turn_logins::REQUEST_WINDOW_SECS - 5);
         engine.on_udp(source(4), None, &mut stale, &mut NoSink);
         assert_eq!(taken(&mut events), vec![], "none of them is a request");
+        assert_eq!(setups - engine.setup_budget, 3, "each went on to the setup path");
+        // the tunnel's own RTP datagrams that reach no session (a server restarted under running clients) of a request's
+        // length: never tried, so they spend no request's budget or source (the review's F1)
+        for n in 20..40 {
+            engine.on_udp(source(n), None, &mut vec![0x80; REQUEST_MIN + 100], &mut NoSink);
+        }
         // one a source a tick, and TURN_REQUESTS_PER_TICK in all; the next tick takes them again
-        let mut again = ask("pass-2", now).1;
+        let mut again = ask("pass-2", now);
         engine.on_udp(source(1), None, &mut again, &mut NoSink);
         assert_eq!(taken(&mut events), vec![], "its source's one this tick is spent");
         for n in 10..10 + TURN_REQUESTS_PER_TICK as u8 {
-            engine.on_udp(source(n), None, &mut ask("pass-3", now).1, &mut NoSink);
+            engine.on_udp(source(n), None, &mut ask("pass-3", now), &mut NoSink);
         }
-        assert_eq!(taken(&mut events).len(), TURN_REQUESTS_PER_TICK - 3, "the tick's budget: three were spent above (the short one never tried)");
+        assert_eq!(taken(&mut events).len(), TURN_REQUESTS_PER_TICK - 3, "the tick's budget: three were spent above (the short one and the RTP ones never tried)");
         engine.on_tick(&mut NoSink);
         engine.on_udp(source(1), None, &mut again, &mut NoSink);
         assert_eq!(taken(&mut events).len(), 1, "the next tick");
