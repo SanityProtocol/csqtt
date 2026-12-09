@@ -50,8 +50,8 @@ pub struct DtlsCertificate {
 }
 
 const CERTIFICATE_COMMON_NAME: &str = "WebRTC";
-// the form of the certificates of VK's Android app and SFU (measured 2026-12-08): valid from a day before it was made, to
-// the second, for 31 days
+// the form of the certificates of VK's Android app, both ends of a call, and of Chrome's in a call to VK's SFU (measured
+// 2026-12-08): valid from a day before it was made, to the second, for 31 days
 const CERTIFICATE_BACKDATE_SECS: u64 = 86_400;
 const CERTIFICATE_LIFETIME_SECS: u64 = 30 * 86_400;
 
@@ -1479,6 +1479,28 @@ pub struct DtlsClientHandshake {
     peer_certificate: Option<Vec<u8>>,
     srtp_keys: Option<DtlsSrtpKeys>,
     incoming: Vec<Vec<u8>>,
+    extension_order: [usize; CLIENT_HELLO_EXTENSIONS],
+}
+
+// the hello's extensions, as many as VK's Android app sends
+const CLIENT_HELLO_EXTENSIONS: usize = 6;
+
+// a handshake's order of its hello's extensions, drawn as BoringSSL's permute_extensions draws it (a Fisher-Yates shuffle
+// over 32-bit draws, once a handshake, kept for a hello sent again with a cookie): VK's Android app's libwebrtc is built on
+// BoringSSL, whose own order in that library is this hello's old one, and the app's hello came in another
+fn draw_extension_order() -> Result<[usize; CLIENT_HELLO_EXTENSIONS]> {
+    let draws = random_array::<{ 4 * (CLIENT_HELLO_EXTENSIONS - 1) }>()?;
+    let mut order = std::array::from_fn(|index| index);
+    for index in (1..CLIENT_HELLO_EXTENSIONS).rev() {
+        let draw = u32::from_be_bytes([
+            draws[4 * (index - 1)],
+            draws[4 * (index - 1) + 1],
+            draws[4 * (index - 1) + 2],
+            draws[4 * (index - 1) + 3],
+        ]);
+        order.swap(index, draw as usize % (index + 1));
+    }
+    Ok(order)
 }
 
 impl DtlsClientHandshake {
@@ -1505,6 +1527,7 @@ impl DtlsClientHandshake {
             peer_certificate: None,
             srtp_keys: None,
             incoming: Vec::new(),
+            extension_order: draw_extension_order()?,
         })
     }
 
@@ -1541,6 +1564,32 @@ impl DtlsClientHandshake {
     }
 
     pub fn create_client_hello(&self, cookie: &[u8]) -> ClientHello {
+        let extensions: [Extension; CLIENT_HELLO_EXTENSIONS] = [
+            Extension {
+                ext_type: EXT_RENEGOTIATION_INFO,
+                body: vec![0],
+            },
+            Extension {
+                ext_type: EXT_EC_POINT_FORMATS,
+                body: vec![1, 0],
+            },
+            Extension {
+                ext_type: EXT_USE_SRTP,
+                body: srtp_body_from_profiles(CLIENT_HELLO_SRTP_PROFILES),
+            },
+            Extension {
+                ext_type: EXT_EXTENDED_MASTER_SECRET,
+                body: Vec::new(),
+            },
+            Extension {
+                ext_type: EXT_SUPPORTED_GROUPS,
+                body: encode_u16_list(CLIENT_HELLO_SUPPORTED_GROUPS),
+            },
+            Extension {
+                ext_type: EXT_SIGNATURE_ALGORITHMS,
+                body: encode_u16_list(CLIENT_HELLO_SIGNATURE_ALGORITHMS),
+            },
+        ];
         ClientHello {
             version: DTLS12_VERSION,
             random: self.client_random,
@@ -1548,34 +1597,13 @@ impl DtlsClientHandshake {
             cookie: cookie.to_vec(),
             cipher_suites: CLIENT_HELLO_CIPHER_SUITES.to_vec(),
             compression_methods: vec![0],
-            // VK's Android app's hello (8.186, measured 2026-12-08): these values in this order, and no session_ticket
-            // (the client never resumes a session); every csqtt server since 2.5.0 takes it
-            extensions: vec![
-                Extension {
-                    ext_type: EXT_RENEGOTIATION_INFO,
-                    body: vec![0],
-                },
-                Extension {
-                    ext_type: EXT_EC_POINT_FORMATS,
-                    body: vec![1, 0],
-                },
-                Extension {
-                    ext_type: EXT_USE_SRTP,
-                    body: srtp_body_from_profiles(CLIENT_HELLO_SRTP_PROFILES),
-                },
-                Extension {
-                    ext_type: EXT_EXTENDED_MASTER_SECRET,
-                    body: Vec::new(),
-                },
-                Extension {
-                    ext_type: EXT_SUPPORTED_GROUPS,
-                    body: encode_u16_list(CLIENT_HELLO_SUPPORTED_GROUPS),
-                },
-                Extension {
-                    ext_type: EXT_SIGNATURE_ALGORITHMS,
-                    body: encode_u16_list(CLIENT_HELLO_SIGNATURE_ALGORITHMS),
-                },
-            ],
+            // VK's Android app's hello (8.186, measured 2026-12-08): these values, in an order drawn for each handshake,
+            // and no session_ticket (the client never resumes a session); every csqtt server since 2.5.0 takes it
+            extensions: self
+                .extension_order
+                .iter()
+                .map(|&index| extensions[index].clone())
+                .collect(),
         }
     }
 
@@ -2708,10 +2736,25 @@ mod tests {
         assert_eq!(client.srtp_keys(), server.srtp_keys());
     }
 
+    // VK's Android app 8.186's hello (captured 2026-12-08), written out from the capture, never read from this file's
+    // constants: the six extensions (type, length, value) and everything before them
+    const APP_EXTENSIONS: [&str; CLIENT_HELLO_EXTENSIONS] = [
+        "ff01000100",                                       // renegotiation_info
+        "000b00020100",                                     // ec_point_formats: uncompressed
+        "000e0009000600010008000700",                       // use_srtp 0x0001 0x0008 0x0007, no MKI
+        "00170000",                                         // extended_master_secret
+        "000a00080006001d00170018",                         // supported_groups x25519 P-256 P-384
+        "000d00140012040308040401050308050501080606010201", // signature_algorithms
+    ];
+    const APP_CIPHER_SUITES: &str = "0016c02bc02fcca9cca8c009c013c00ac014009c002f0035";
+
+    fn extension_types(hello: &ClientHello) -> Vec<u16> {
+        hello.extensions.iter().map(|e| e.ext_type).collect()
+    }
+
     #[test]
     fn the_client_hello_is_vk_android_apps_byte_for_byte() {
-        // card p3-dtls-hello-like-vk-app: the hello of VK's Android app 8.186 (captured 2026-12-08), its values written
-        // out here from the capture, never read from this file's constants
+        // card p3-dtls-hello-like-vk-app: the app's hello, its six extensions in this handshake's drawn order
         let mut client = DtlsClientHandshake::new().expect("client handshake");
         let wire = client.start().expect("client start produces ClientHello");
         assert_eq!(wire.len(), 153, "one 153-B record, as the app's");
@@ -2720,33 +2763,63 @@ mod tests {
         // a handshake record of version 0xfeff, epoch 0, sequence 0, 140 B, holding one whole 128-B ClientHello
         assert_eq!(record, &[22, 0xfe, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 140]);
         assert_eq!(header, &[1, 0, 0, 128, 0, 0, 0, 0, 0, 0, 0, 128]);
-        let mut expected = vec![0xfe, 0xfd];
-        expected.extend_from_slice(&client.client_random);
-        expected.extend_from_slice(&[0, 0]); // no session id, no cookie
-        expected.extend_from_slice(
-            &hex::decode("0016c02bc02fcca9cca8c009c013c00ac014009c002f0035").unwrap(),
-        );
-        expected.extend_from_slice(&[1, 0]); // null compression only
-        expected.extend_from_slice(
-            &hex::decode(concat!(
-                "0040",
-                "ff01000100",                                       // renegotiation_info
-                "000b00020100",               // ec_point_formats: uncompressed
-                "000e0009000600010008000700", // use_srtp 0x0001 0x0008 0x0007, no MKI
-                "00170000",                   // extended_master_secret
-                "000a00080006001d00170018",   // supported_groups x25519 P-256 P-384
-                "000d00140012040308040401050308050501080606010201", // signature_algorithms
-            ))
-            .unwrap(),
-        );
-        assert_eq!(hex::encode(body), hex::encode(&expected));
 
         let hello = ClientHello::parse(body).expect("parses back");
         assert_eq!(hello, client.create_client_hello(&[]));
-        let order: Vec<u16> = hello.extensions.iter().map(|e| e.ext_type).collect();
-        assert_eq!(order, vec![0xff01, 0x000b, 0x000e, 0x0017, 0x000a, 0x000d]);
-        assert!(!hello.has_extension(0x0023), "no session_ticket");
+        let mut types = extension_types(&hello);
+        let mut expected = vec![0xfe, 0xfd];
+        expected.extend_from_slice(&client.client_random);
+        expected.extend_from_slice(&[0, 0]); // no session id, no cookie
+        expected.extend_from_slice(&hex::decode(APP_CIPHER_SUITES).unwrap());
+        expected.extend_from_slice(&[1, 0]); // null compression only
+        expected.extend_from_slice(&[0, 64]);
+        for ext_type in &types {
+            let bytes = APP_EXTENSIONS
+                .iter()
+                .map(|text| hex::decode(text).unwrap())
+                .find(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]) == *ext_type)
+                .expect("an extension the app sends");
+            expected.extend_from_slice(&bytes);
+        }
+        assert_eq!(hex::encode(body), hex::encode(&expected));
+
+        types.sort_unstable();
+        assert_eq!(
+            types,
+            vec![0x000a, 0x000b, 0x000d, 0x000e, 0x0017, 0xff01],
+            "the six, each once, no session_ticket"
+        );
         validate_client_hello(&hello).expect("client hello is valid DTLS 1.2 ECDSA P-256");
+    }
+
+    #[test]
+    fn the_hellos_extension_order_is_drawn_for_each_handshake() {
+        // BoringSSL's permute_extensions, as the app's library runs it: each of the 720 orders as likely, drawn once a
+        // handshake. Of 14 400 handshakes (20 an order), a uniform draw leaves an order out with a chance of ~1.5e-6 and
+        // passes a chi-square of 1 000 (719 degrees of freedom) with a chance of ~1.6e-11
+        let mut seen = std::collections::HashMap::new();
+        for _ in 0..14_400 {
+            let client = DtlsClientHandshake::new().unwrap();
+            *seen
+                .entry(extension_types(&client.create_client_hello(&[])))
+                .or_insert(0u32) += 1;
+        }
+        assert_eq!(seen.len(), 720, "every order of the six");
+        let chi_square: f64 = seen
+            .values()
+            .map(|&count| (f64::from(count) - 20.0).powi(2) / 20.0)
+            .sum();
+        assert!(
+            chi_square < 1000.0,
+            "the orders as likely: chi-square {chi_square:.0}"
+        );
+        // a hello sent again with the server's cookie keeps its handshake's order, as BoringSSL's does
+        let mut client = DtlsClientHandshake::new().unwrap();
+        let first = ClientHello::parse(&client.start().unwrap()[25..]).unwrap();
+        let again =
+            ClientHello::parse(&client.send_client_hello(b"cookie").unwrap()[25..]).unwrap();
+        assert_eq!(again.cookie, b"cookie".to_vec());
+        assert_eq!(extension_types(&again), extension_types(&first));
     }
 
     // the ServerHello of a server flight: its session id's length and its extensions' types, in order
@@ -2803,37 +2876,28 @@ mod tests {
         let mut server = DtlsServerHandshake::new().unwrap();
         client.reset();
         client.state = DtlsHandshakeState::AwaitingServerFlight;
-        let mut old = client.create_client_hello(&[]);
-        old.extensions = vec![
-            Extension {
-                ext_type: EXT_EXTENDED_MASTER_SECRET,
-                body: Vec::new(),
-            },
-            Extension {
-                ext_type: EXT_RENEGOTIATION_INFO,
-                body: vec![0],
-            },
-            Extension {
-                ext_type: EXT_SUPPORTED_GROUPS,
-                body: encode_u16_list(CLIENT_HELLO_SUPPORTED_GROUPS),
-            },
-            Extension {
-                ext_type: EXT_EC_POINT_FORMATS,
-                body: vec![1, 0],
-            },
-            Extension {
-                ext_type: EXT_SESSION_TICKET,
-                body: Vec::new(),
-            },
-            Extension {
-                ext_type: EXT_SIGNATURE_ALGORITHMS,
-                body: encode_u16_list(CLIENT_HELLO_SIGNATURE_ALGORITHMS),
-            },
-            Extension {
-                ext_type: EXT_USE_SRTP,
-                body: srtp_body_from_profiles(CLIENT_HELLO_SRTP_PROFILES),
-            },
-        ];
+        let mut old = ClientHello::parse(
+            &[
+                &[0xfe, 0xfd][..],
+                &[0; 34],
+                &hex::decode(APP_CIPHER_SUITES).unwrap(),
+                &hex::decode(concat!(
+                    "0100", // null compression only
+                    "0044",
+                    "00170000",                 // extended_master_secret
+                    "ff01000100",               // renegotiation_info
+                    "000a00080006001d00170018", // supported_groups
+                    "000b00020100",             // ec_point_formats
+                    "00230000",                 // session_ticket
+                    "000d00140012040308040401050308050501080606010201", // signature_algorithms
+                    "000e0009000600010008000700", // use_srtp
+                ))
+                .unwrap(),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        old.random = client.client_random;
         let hello = client.send_hello(&old).unwrap();
         assert_eq!(hello.len(), 157, "2.5.x's 157-B hello");
         let flight = server.handle_datagram(&hello).unwrap().unwrap();
@@ -2863,8 +2927,8 @@ mod tests {
 
     #[test]
     fn the_certificate_is_valid_from_a_day_before_it_was_made_for_31_days() {
-        // the form of the certificates of VK's Android app and SFU (captured 2026-12-08): notBefore = made − 1 day, to
-        // the second; notAfter = notBefore + 31 days; CN=WebRTC
+        // the form of the certificates of VK's Android app, both ends of a call, and of Chrome's in a call to VK's SFU
+        // (captured 2026-12-08): notBefore = made − 1 day, to the second; notAfter = notBefore + 31 days; CN=WebRTC
         let utc_time = |secs: u64| {
             let at = rcgen::date_time_ymd(1970, 1, 1) + std::time::Duration::from_secs(secs);
             let mut text = format!(
