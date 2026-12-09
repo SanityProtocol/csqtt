@@ -19,7 +19,7 @@ import com.csqtt.client.ui.profiles.SubImportSheet
 import com.csqtt.client.ui.routes.RoutesAppsSheet
 import com.csqtt.client.ui.routes.RoutesListSheet
 import com.csqtt.client.ui.routes.RuListDialog
-import com.csqtt.client.ui.routes.RulesTransferDialog
+import com.csqtt.client.ui.routes.RulesTransferSheet
 import com.csqtt.client.ui.server.CreateSecretsSheet
 import com.csqtt.client.ui.server.HostKeyDialog
 import com.csqtt.client.ui.server.InstanceDetailsSheet
@@ -188,7 +188,7 @@ internal object Routes {
     // «Маршруты»'s sheets and dialogs (B5a) are a profile's, as «Туннель»'s: each carries the profile it was opened for
     fun routesApps(profile: Int) = Dest(ROUTES_APPS, Layer.Sheet, profile.toString())
     fun routesList(profile: Int, ips: Boolean) = Dest(ROUTES_LIST, Layer.Sheet, "$profile|${if (ips) "ips" else "domains"}")
-    fun rulesTransfer(profile: Int) = Dest(RULES_TRANSFER, Layer.Dialog, profile.toString())
+    fun rulesTransfer(profile: Int) = Dest(RULES_TRANSFER, Layer.Sheet, profile.toString())
 
     /** «Список RU доменов»: what it is, and the whole list on GitHub. */
     fun ruList() = Dest(RU_LIST, Layer.Dialog)
@@ -230,7 +230,7 @@ internal object Routes {
         JOURNAL to { _, close -> JournalSheet(close) },
         ROUTES_APPS to { dest, close -> RoutesAppsSheet(dest.arg, close) },
         ROUTES_LIST to { dest, close -> RoutesListSheet(dest.arg, close) },
-        RULES_TRANSFER to { dest, close -> RulesTransferDialog(dest.arg, close) },
+        RULES_TRANSFER to { dest, close -> RulesTransferSheet(dest.arg, close) },
         RU_LIST to { _, close -> RuListDialog(close) },
     )
 

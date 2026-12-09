@@ -161,12 +161,13 @@ private data class TransferResult(val text: String, val ok: Boolean)
 private const val FILE_LIMIT = (1 shl 20) + 1
 
 /**
- * «Импорт и экспорт правил» (the canvas, F-RulesTransfer; M-63, W20): the profile's own rules — the parts ticked — to a
+ * «Импорт и экспорт правил» (the canvas, F-RulesTransfer; M-63, W20; a sheet like the tab's other parts, the operator,
+ * 2026-12-09: «make the export / import same slider-screens like the rest … instead of a popup»): the profile's own rules — the parts ticked — to a
  * file the user picks or the clipboard, and back from either; an import is checked whole before anything is written, and
  * says what it brought and what it left out.
  */
 @Composable
-internal fun RulesTransferDialog(profileArg: String, close: () -> Unit) {
+internal fun RulesTransferSheet(profileArg: String, close: () -> Unit) {
     val profile = profileArg.toIntOrNull()
     if (profile == null) {
         LaunchedEffect(Unit) { close() }
@@ -245,7 +246,7 @@ internal fun RulesTransferDialog(profileArg: String, close: () -> Unit) {
         }
     }
 
-    DialogFrame(title = stringResource(R.string.routes_transfer), onDismiss = close) {
+    Sheet(onDismiss = close, title = stringResource(R.string.routes_transfer), messages = owners.messages) {
         Seg(
             listOf(stringResource(R.string.routes_export), stringResource(R.string.routes_import)),
             if (importing) 1 else 0, {
