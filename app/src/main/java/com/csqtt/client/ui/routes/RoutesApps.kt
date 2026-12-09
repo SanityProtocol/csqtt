@@ -6,6 +6,7 @@ import android.util.LruCache
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -328,7 +329,7 @@ private fun PresetsRow(white: Boolean, enabled: Boolean, onClick: () -> Unit) {
     val colors = Csq.colors
     Row(
         Modifier.fillMaxWidth().defaultMinSize(minHeight = 56.dp)
-            .then(if (enabled) Modifier.toggleable(value = false, role = Role.Button, onValueChange = { onClick() }) else Modifier.alpha(0.5f))
+            .then(if (enabled) Modifier.clickable(role = Role.Button, onClick = onClick) else Modifier.alpha(0.5f))
             .padding(horizontal = 16.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,

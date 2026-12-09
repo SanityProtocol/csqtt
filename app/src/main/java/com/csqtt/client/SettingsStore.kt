@@ -1246,14 +1246,12 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         }
 
         /**
-         * A settings file's restore line for store step 16: one written before it wrote `false` for a LAN bypass and a
-         * «Список RU доменов» it did not hold, so `false` there is taken as not held — ON, as the update reads them.
+         * Whether a settings file's «Исключения» hold [key] — a «Список RU доменов» or a LAN bypass, both ON when not held
+         * (store step 16): a file written before that step ([older]) wrote `false` for one it did not hold, so its `false`
+         * is not a value; the profile keeps what it has (the review's F3 of card p3-b5a-routes).
          */
-        internal fun routingFromOlderFile(prefs: MutablePreferences, profile: Int, ruList: Set<String>) {
-            if (prefs[getProfileKey(LAN_BYPASS, profile)] == false) prefs.remove(getProfileKey(LAN_BYPASS, profile))
-            if (prefs[getProfileKey(TEMPLATE_DOMAINS_ENABLED, profile)] == false) prefs.remove(getProfileKey(TEMPLATE_DOMAINS_ENABLED, profile))
-            ruListOutOfOwnDomains(prefs, profile, ruList)
-        }
+        internal fun fileHolds(exc: org.json.JSONObject, key: String, older: Boolean): Boolean =
+            exc.has(key) && !(older && exc.optBoolean(key, true) == false)
 
         /** Removes every key of [group] from [profile]'s slot: profile 0's are the base keys. */
         internal fun clearProfileKeys(prefs: MutablePreferences, profile: Int, group: ProfileKeyGroup) {
@@ -4699,7 +4697,12 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                     if (exc.has("is_whitelist")) mutable[getProfileKey(IS_WHITELIST, p)] = exc.getBoolean("is_whitelist")
                     if (exc.has("domain_routing_enabled")) mutable[getProfileKey(DOMAIN_ROUTING_ENABLED, p)] = exc.getBoolean("domain_routing_enabled")
                     if (exc.has("domain_is_whitelist")) mutable[getProfileKey(DOMAIN_IS_WHITELIST, p)] = exc.getBoolean("domain_is_whitelist")
-                    if (exc.has("template_domains_enabled")) mutable[getProfileKey(TEMPLATE_DOMAINS_ENABLED, p)] = exc.getBoolean("template_domains_enabled")
+                    // a file written before the store's step 16 wrote `false` for a «Список RU доменов» and a LAN bypass it
+                    // did not hold: such a `false` is not taken, and the profile keeps what it has — ON where it holds
+                    // nothing, as the update reads it; a value the user set stays (the review's F3)
+                    val older = root.optInt("store_schema", 0) < 16
+                    fun held(key: String) = fileHolds(exc, key, older)
+                    if (held("template_domains_enabled")) mutable[getProfileKey(TEMPLATE_DOMAINS_ENABLED, p)] = exc.getBoolean("template_domains_enabled")
                     if (exc.has("direct_domains_black")) mutable[getProfileKey(DIRECT_DOMAINS_BLACK, p)] = exc.getString("direct_domains_black")
                     if (exc.has("direct_domains_white")) mutable[getProfileKey(DIRECT_DOMAINS_WHITE, p)] = exc.getString("direct_domains_white")
                     if (exc.has("ip_routing_enabled")) mutable[getProfileKey(IP_ROUTING_ENABLED, p)] = exc.getBoolean("ip_routing_enabled")
@@ -4707,11 +4710,10 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                     if (exc.has("direct_ips_black")) mutable[getProfileKey(DIRECT_IPS_BLACK, p)] = exc.getString("direct_ips_black")
                     if (exc.has("direct_ips_white")) mutable[getProfileKey(DIRECT_IPS_WHITE, p)] = exc.getString("direct_ips_white")
                     if (exc.has("app_routing_all")) mutable[getProfileKey(APP_ROUTING_ALL, p)] = exc.getBoolean("app_routing_all")
-                    if (exc.has("lan_bypass")) mutable[getProfileKey(LAN_BYPASS, p)] = exc.getBoolean("lan_bypass")
+                    if (held("lan_bypass")) mutable[getProfileKey(LAN_BYPASS, p)] = exc.getBoolean("lan_bypass")
                     if (exc.has("dns_override")) mutable[getProfileKey(DNS_OVERRIDE, p)] = exc.getString("dns_override")
-                    // a file written before the store's step 16 gets the step's rule: «Список RU доменов» and LAN
-                    // bypass as the update reads them, the list's domains out of the profile's own
-                    if (root.optInt("store_schema", 0) < 16) routingFromOlderFile(mutable, p, RuDomains.of(appContext).toSet())
+                    // and its own black list as classic's switch left it: the list's domains out where the list is on
+                    if (older && exc.has("direct_domains_black")) ruListOutOfOwnDomains(mutable, p, RuDomains.of(appContext).toSet())
                 }
                 if (includeSettings && root.has("settings")) {
                     val s = root.getJSONObject("settings")

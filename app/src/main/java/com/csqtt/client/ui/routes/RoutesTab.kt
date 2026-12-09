@@ -145,7 +145,7 @@ internal fun RoutesTab(auth: TunnelAuthSnapshot, epoch: Int, left: MutableMap<St
                 Text(stringResource(R.string.tab_routes), style = Type.title, color = Csq.colors.text, modifier = Modifier.semantics { heading() })
                 Text(stringResource(R.string.routes_lead), style = Type.sub, color = Csq.colors.muted)
             }
-            if (entry != null) ShownProfile(entry, connection)
+            if (entry != null) ShownProfile(entry, connection, onTunnel = false)
             if (rule != null) {
                 ServerRules(rule, ruCount)
             } else {
@@ -233,11 +233,14 @@ private fun OwnRules(
         view.blackApps.isEmpty() -> stringResource(R.string.routes_all_tunnel)
         else -> stringResource(R.string.routes_except, view.blackApps.size)
     }
-    val domains = remember(routing.activeDomains) { com.csqtt.client.RoutingEntries.parseDomainsFromText(routing.activeDomains).size }
+    val listed = remember(routing.activeDomains) { com.csqtt.client.RoutingEntries.parseDomainsFromText(routing.activeDomains) }
+    // «!домен» goes through the tunnel: in «Всё, кроме выбранных» it is no exception (the review's F10)
+    val direct = listed.count { !it.startsWith("!") }
     val domainsSub = when {
-        domains == 0 -> stringResource(R.string.routes_not_set)
-        routing.domainIsWhitelist -> stringResource(R.string.routes_only, domains)
-        else -> stringResource(R.string.routes_except_own, domains)
+        listed.isEmpty() -> stringResource(R.string.routes_not_set)
+        routing.domainIsWhitelist -> stringResource(R.string.routes_only, listed.size)
+        direct == 0 -> stringResource(R.string.routes_all_tunnel)
+        else -> stringResource(R.string.routes_except_own, direct)
     }
     val ips = remember(routing.activeIps) { com.csqtt.client.RoutingEntries.parseIpsFromText(routing.activeIps).size }
     val ipsSub = when {
@@ -345,6 +348,9 @@ private fun DnsCard(
     // Not kept past the screen: a pick with nothing typed is no choice in force, and the tab shows what is stored when
     // it is back (a draft typed in it keeps the field open, below)
     var manualPicked by remember { mutableStateOf(false) }
+    // once the store holds a value that is no «Ручной DNS» — a pair of the short list typed into the field, or another
+    // screen's write — the select says that one (the review's F6)
+    LaunchedEffect(stored) { if (DnsChoice.of(stored) != DnsChoice.Manual) manualPicked = false }
     var draft by rememberSaveable { mutableStateOf<String?>(null) }
     var base by rememberSaveable { mutableStateOf<String?>(null) }
     var refused by rememberSaveable { mutableStateOf(false) }
@@ -388,7 +394,9 @@ private fun DnsCard(
         val typed = draft
         when {
             typed == null -> Unit
-            typed.isBlank() || draftLeft(typed, left[note]) || !draftStands(typed, base, stored) -> {
+            // a field emptied is refused with the reason like any value it cannot use, never put back unsaid (F6):
+            // «С сервера» is the list's own choice
+            draftLeft(typed, left[note]) || !draftStands(typed, base, stored) -> {
                 if (leaving) left[note] = typed
                 draft = null
                 base = null

@@ -672,6 +672,7 @@
     <string name="routes_ips_hint">Адрес, сеть или диапазон: 1.2.3.4, 10.0.0.0/8, 1.2.3.4-1.2.3.9</string>
     <string name="routes_parsed_direct">Распознано: %1$d · идут напрямую</string>
     <string name="routes_parsed_tunnel">Распознано: %1$d · идут через туннель</string>
+    <string name="routes_parsed_mixed">Распознано: %1$d · напрямую %2$d, через туннель %3$d</string>
     <string name="routes_export">Экспорт</string>
     <string name="routes_import">Импорт</string>
     <string name="routes_to_file">В файл</string>

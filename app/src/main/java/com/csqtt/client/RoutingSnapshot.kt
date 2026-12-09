@@ -72,5 +72,7 @@ internal fun vpnInputsDiffer(built: ServerRoutingRule?, active: ServerRoutingRul
         built.packages.toSet() != active.packages.toSet() ||
         built.packagesListed != active.packagesListed ||
         built.ipIsWhite != active.ipIsWhite ||
-        (!active.ipIsWhite && built.ips.toSet() != active.ips.toSet())
+        (!active.ipIsWhite && built.ips.toSet() != active.ips.toSet()) ||
+        // a white list's private parts are routes into the tunnel while the local networks go direct (B5a; the review's F2)
+        (active.ipIsWhite && VpnPlan.lanParts(built.ips).toSet() != VpnPlan.lanParts(active.ips).toSet())
 }

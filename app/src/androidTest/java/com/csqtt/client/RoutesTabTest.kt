@@ -161,4 +161,23 @@ class RoutesTabTest {
             compose.waitUntil(5_000) { shown("Через туннель — только 1") }
         }
     }
+
+    /** The review's F6: a pair of the short list typed is that choice, and an emptied field is said, not put back. */
+    @Test
+    fun aProvidersPairTypedIsThatChoiceAndAnEmptiedFieldIsRefused() {
+        ActivityScenario.launch(MainActivity::class.java).use {
+            openRoutes()
+            pickManual()
+            field().performTextReplacement("8.8.8.8, 8.8.4.4")
+            field().performImeAction()
+            compose.waitUntil(5_000) { dns() == "8.8.8.8,8.8.4.4" }
+            compose.waitUntil(5_000) { shown("Google DNS") && compose.onAllNodes(hasSetTextAction() and hasText(FIELD)).fetchSemanticsNodes().isEmpty() }
+            runBlocking { slot.saveDnsOverride("9.9.9.9") }
+            compose.waitUntil(5_000) { typed() == "9.9.9.9" }
+            field().performTextReplacement("")
+            field().performImeAction()
+            compose.waitUntil(5_000) { shown(REFUSED) }
+            assertEquals("9.9.9.9", dns())
+        }
+    }
 }

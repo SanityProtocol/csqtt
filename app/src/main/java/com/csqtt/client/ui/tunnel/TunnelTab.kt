@@ -117,6 +117,7 @@ import com.csqtt.client.ui.shell.LocalStore
 import com.csqtt.client.ui.shell.NavModel
 import com.csqtt.client.ui.shell.Routes
 import com.csqtt.client.ui.shell.SecretDrafts
+import com.csqtt.client.ui.shell.showRefused
 import com.csqtt.client.pickUnlessItEndsTheTunnel
 import com.csqtt.client.ui.profiles.profileKindIcon
 import com.csqtt.client.ui.profiles.profileKindName
@@ -386,7 +387,7 @@ internal fun TunnelTab(
                 stringResource(R.string.tab_tunnel), style = Type.title, color = Csq.colors.text,
                 modifier = Modifier.padding(start = 4.dp, top = 2.dp).semantics { heading() },
             )
-            if (entry != null) ShownProfile(entry, connection)
+            if (entry != null) ShownProfile(entry, connection, onTunnel = true)
             // What was refused for what the form holds: a reconnect, under a running tunnel on this profile; a pick —
             // «Сменить», or a tap in a list — while the profile is still not the connection; else a start. One line,
             // over the form (the verify's N4)
@@ -532,10 +533,11 @@ internal fun shownIsNotConnection(shown: Int, connection: Int?): Boolean = conne
  * 21) — with «Сменить» making it the connection.
  */
 @Composable
-internal fun ShownProfile(entry: ProfileEntry, connection: ProfileEntry?) {
+internal fun ShownProfile(entry: ProfileEntry, connection: ProfileEntry?, onTunnel: Boolean) {
     val context = LocalContext.current.applicationContext
     val shell = LocalStore.current
     val owners = LocalOwners.current
+    val nav = LocalNav.current
     val profile = entry.index
     ProfileContext(entry, connection) {
         // on the app's scope: a reconnect asked for by the pick goes out whatever becomes of the screen
@@ -545,8 +547,10 @@ internal fun ShownProfile(entry: ProfileEntry, connection: ProfileEntry?) {
             // was refused until its last field was left)
             owners.drafts.storeAll()
             // a refusal marks what the form lacks, as a list's does: the shell keeps it, and the pick that is made
-            // ends it
-            if (pickUnlessItEndsTheTunnel(context, shell, profile) != null) owners.refusals.refuse(profile, RefusalKind.Pick)
+            // ends it. From another tab it leads to «Туннель», where the form is (the review's F7 of card p3-b5a-routes)
+            if (pickUnlessItEndsTheTunnel(context, shell, profile) != null) {
+                if (onTunnel) owners.refusals.refuse(profile, RefusalKind.Pick) else showRefused(nav, owners, shell, profile, RefusalKind.Pick)
+            }
         }
     }
 }

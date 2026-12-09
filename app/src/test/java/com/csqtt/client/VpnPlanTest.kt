@@ -372,6 +372,24 @@ class ServerNetworksStayInTheTunnelTest {
         assertFalse(Ipv4Prefix("192.168.5.0", 24) in p.routes)
     }
 
+    @Test fun noDestinationIsBothRoutedAndExcluded() {
+        // Android's excludeRoute overrides an addRoute of the same destination: a whole local network a white list
+        // keeps in the tunnel must not stay among the excluded ones (the review's F1)
+        val p = plan(VpnSettings(lanBypass = true, ipsWhitelist = true, ips = "10.0.0.0/8, 192.168.5.0/24"), sdk = 34)
+        assertTrue(Ipv4Prefix("10.0.0.0", 8) in p.routes)
+        assertFalse(Ipv4Prefix("10.0.0.0", 8) in p.excludedRoutes)
+        assertTrue(p.routes.none { it in p.excludedRoutes })
+        // a part of a local network stays more specific than its exclusion, which stays
+        assertTrue(Ipv4Prefix("192.168.0.0", 16) in p.excludedRoutes)
+    }
+
+    @Test fun aServerWhiteListsPrivateChangeMakesTheInterfaceAgain() {
+        // F2: a rule pushed during a run whose white list gains a private network: its route must come with it
+        fun rule(vararg ips: String) = ServerRoutingRule(isWhite = false, packages = emptyList(), domains = emptyList(), templateDomains = false, ipIsWhite = true, ips = ips.toList())
+        assertTrue(vpnInputsDiffer(rule("8.8.8.8"), rule("8.8.8.8", "10.20.0.0/16")))
+        assertFalse(vpnInputsDiffer(rule("8.8.8.8"), rule("8.8.8.8", "1.1.1.1")))
+    }
+
     @Test fun aRangeIsCutIntoThePrefixesThatCoverItExactly() {
         assertEquals(
             listOf(Ipv4Prefix("10.1.1.1", 32), Ipv4Prefix("10.1.1.2", 31), Ipv4Prefix("10.1.1.4", 31), Ipv4Prefix("10.1.1.6", 32)),

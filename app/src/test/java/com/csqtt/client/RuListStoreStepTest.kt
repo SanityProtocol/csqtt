@@ -88,19 +88,16 @@ class RuListStoreStepTest {
     }
 
     @Test
-    fun `a settings file from before the step reads false as not held`() {
-        val prefs = load(
-            """{"strings": {"direct_domains_black": "yandex.ru,mine.example"},
-                "booleans": {"lan_bypass": false, "template_domains_enabled": false, "lan_bypass_2": true, "template_domains_enabled_3": true}}""",
-        )
-        for (profile in listOf(0, 2, 3)) SettingsStore.routingFromOlderFile(prefs, profile, ru)
-        // the old export wrote false for what it did not hold: ON, as the update reads it
-        assertNull(prefs[b("lan_bypass")])
-        assertNull(prefs[b("template_domains_enabled")])
-        // and its own list kept: the list was off in the file, so nothing of it was copied there
-        assertEquals("yandex.ru,mine.example", prefs[s("direct_domains_black")])
-        assertEquals(true, prefs[b("lan_bypass_2")])
-        assertEquals(true, prefs[b("template_domains_enabled_3")])
+    fun `a settings file from before the step holds no false of the two, and a later one does`() {
+        val old = JSONObject("""{"lan_bypass": false, "template_domains_enabled": false, "dns_override": ""}""")
+        // the old export wrote false for what it did not hold: the profile keeps what it has (a user's own «off» too)
+        assertEquals(false, SettingsStore.fileHolds(old, "lan_bypass", older = true))
+        assertEquals(false, SettingsStore.fileHolds(old, "template_domains_enabled", older = true))
+        // a true it held is taken; a file of this step's says what it means
+        assertEquals(true, SettingsStore.fileHolds(JSONObject("""{"lan_bypass": true}"""), "lan_bypass", older = true))
+        assertEquals(true, SettingsStore.fileHolds(old, "lan_bypass", older = false))
+        // a 2.5.3 file without the key holds nothing either way
+        assertEquals(false, SettingsStore.fileHolds(JSONObject("{}"), "lan_bypass", older = true))
     }
 }
 

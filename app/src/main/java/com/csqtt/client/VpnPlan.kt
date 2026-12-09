@@ -270,7 +270,10 @@ internal data class VpnPlan(
             val excludedRoutes: List<Ipv4Prefix>
             if (sdk >= TIRAMISU) {
                 routes = listOf(Ipv4Prefix("0.0.0.0", 0)) + kept
+                // a local network kept in the tunnel whole (a white list's «10.0.0.0/8») is not excluded too: Android's
+                // excludeRoute overrides an addRoute of the same destination (the review's F1)
                 excludedRoutes = (excluded + ipBlacklist).distinct()
+                    .filterNot { cut -> kept.any { it.start <= cut.start && cut.start + cut.size <= it.start + it.size } }
             } else {
                 routes = (if (settings.lanBypass) complement(LAN_PREFIXES) else listOf(Ipv4Prefix("0.0.0.0", 0))) + kept
                 excludedRoutes = emptyList()

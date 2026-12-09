@@ -21,14 +21,19 @@ internal data class RoutingImportPlan(
     val domains: ListsImport? = null,
     val ips: ListsImport? = null,
     val skipped: Int = 0,
+    /** Plain text adds to a list: what it brought there that the list did not hold. Null: a file's whole lists. */
+    val added: Triple<Int, Int, Int>? = null,
 ) {
     val isEmpty: Boolean get() = apps == null && domains == null && ips == null
 
-    /** What the import brings, by kind: the entries of the lists it writes. */
-    val appCount: Int get() = apps?.let { (it.black.orEmpty() + it.white.orEmpty()).distinct().size } ?: 0
-    val domainCount: Int get() = domains?.let { (it.black.orEmpty() + it.white.orEmpty()).distinct().size } ?: 0
-    val ipCount: Int get() = ips?.let { (it.black.orEmpty() + it.white.orEmpty()).distinct().size } ?: 0
+    /** What the import brings, by kind: a file's lists as they replace the stored ones, or what plain text added. */
+    val appCount: Int get() = added?.first ?: apps?.let { (it.black.orEmpty() + it.white.orEmpty()).distinct().size } ?: 0
+    val domainCount: Int get() = added?.second ?: domains?.let { (it.black.orEmpty() + it.white.orEmpty()).distinct().size } ?: 0
+    val ipCount: Int get() = added?.third ?: ips?.let { (it.black.orEmpty() + it.white.orEmpty()).distinct().size } ?: 0
 }
+
+/** Where an import's text came from: what a refusal says of it (the review's F5). */
+internal enum class ImportSource { Clipboard, File }
 
 /** The stored rules an import merges into or falls back on (the active profile). */
 internal data class RoutingImportCurrent(
@@ -58,16 +63,21 @@ internal sealed interface RoutingImportResult {
 internal object RoutingRulesImport {
     private const val MAX_TEXT = 1 shl 20
 
+    /** 3 since B5a: «Список RU доменов» is ON when not held, and a file says only what it holds (F4). */
+    const val FILE_VERSION = 3
+
     fun parse(
         text: String,
         apps: Boolean,
         domains: Boolean,
         ips: Boolean,
         current: RoutingImportCurrent,
+        source: ImportSource = ImportSource.Clipboard,
     ): RoutingImportResult {
         if (!apps && !domains && !ips) return RoutingImportResult.Refused("Выберите хотя бы один пункт")
+        val file = source == ImportSource.File
         val trimmed = text.trim()
-        if (trimmed.isEmpty()) return RoutingImportResult.Refused("Буфер обмена пуст")
+        if (trimmed.isEmpty()) return RoutingImportResult.Refused(if (file) "Файл пуст" else "Буфер обмена пуст")
         if (trimmed.length > MAX_TEXT) return RoutingImportResult.Refused("Слишком большой текст: больше 1 МБ")
         val root = if (trimmed.startsWith("{")) {
             runCatching { JSONObject(trimmed) }.getOrNull()
@@ -80,12 +90,17 @@ internal object RoutingRulesImport {
                 val skipped = intArrayOf(0)
                 fromJson(root, apps, domains, ips, current, skipped).copy(skipped = skipped[0])
             } else {
-                fromText(trimmed, apps, domains, ips, current)
+                val skipped = intArrayOf(0)
+                fromText(trimmed, apps, domains, ips, current, skipped).copy(skipped = skipped[0])
             }
         } catch (e: SectionError) {
             return RoutingImportResult.Refused("Раздел «${e.section}» повреждён: правила не импортированы")
         }
-        return if (plan.isEmpty) RoutingImportResult.Refused("В буфере обмена нет подходящих данных") else RoutingImportResult.Ready(plan)
+        return if (plan.isEmpty) {
+            RoutingImportResult.Refused(if (file) "В файле нет подходящих данных" else "В буфере обмена нет подходящих данных")
+        } else {
+            RoutingImportResult.Ready(plan)
+        }
     }
 
     private class SectionError(val section: String) : Exception(section)
@@ -143,11 +158,13 @@ internal object RoutingRulesImport {
             val white = obj.mode("domains") ?: current.domainsWhitelist
             val template = obj.opt("template_domains")
             if (template != null && template !is Boolean) throw SectionError("domains")
-            // a file without the key leaves «Список RU доменов» as it is: it is ON when not held (store step 16)
+            // a file without the key leaves «Список RU доменов» as it is: it is ON when not held (store step 16); a file of
+            // version 2 or older (classic's export) wrote false for a switch never touched — not held either (F4)
+            val held = (template as? Boolean)?.takeUnless { !it && root.optInt("version", 0) < FILE_VERSION }
             lists(
                 obj, "domains", "direct_domains", white,
                 clean = RoutingEntries::cleanDomainEntry, valid = RoutingEntries::isValidDomainEntry, skipped = skipped,
-            ).copy(isWhitelist = white, templateDomains = template as? Boolean)
+            ).copy(isWhitelist = white, templateDomains = held)
         } else {
             null
         }
@@ -183,8 +200,9 @@ internal object RoutingRulesImport {
         if (black.isEmpty() && whiteList.isEmpty() && flat.isNotEmpty()) {
             if (white) whiteList = flat else black = flat
         }
-        black = black.distinct().take(RoutingEntries.MAX_LOCAL_ENTRIES)
-        whiteList = whiteList.distinct().take(RoutingEntries.MAX_LOCAL_ENTRIES)
+        // what is past a list's cap is left out, and counted with what was left out (F5)
+        black = black.distinct().also { skipped[0] += (it.size - RoutingEntries.MAX_LOCAL_ENTRIES).coerceAtLeast(0) }.take(RoutingEntries.MAX_LOCAL_ENTRIES)
+        whiteList = whiteList.distinct().also { skipped[0] += (it.size - RoutingEntries.MAX_LOCAL_ENTRIES).coerceAtLeast(0) }.take(RoutingEntries.MAX_LOCAL_ENTRIES)
         // as before: a list is written when it has entries or is the section's active one (an empty active list clears it)
         return ListsImport(
             black = black.takeIf { it.isNotEmpty() || !white },
@@ -199,8 +217,13 @@ internal object RoutingRulesImport {
         domains: Boolean,
         ips: Boolean,
         current: RoutingImportCurrent,
+        skipped: IntArray,
     ): RoutingImportPlan {
+        var appsAdded = 0
+        var domainsAdded = 0
+        var ipsAdded = 0
         val appsPart = if (apps) appExport(text)?.let { (black, white) ->
+            appsAdded = (black - current.blackApps).size + (white - current.whiteApps).size
             if (black.isEmpty() && white.isEmpty()) {
                 null
             } else {
@@ -215,29 +238,36 @@ internal object RoutingRulesImport {
         }
         val domainsPart = if (domains) {
             val imported = RoutingEntries.parseDomainsFromText(text)
-            if (imported.isEmpty()) null else merged(current.domainsWhitelist, current.blackDomains, current.whiteDomains, imported, RoutingEntries::parseDomainsFromText)
+            if (imported.isEmpty()) null else merged(current.domainsWhitelist, current.blackDomains, current.whiteDomains, imported, RoutingEntries::parseDomainsFromText, skipped)
+                .also { domainsAdded = it.second }.first
         } else {
             null
         }
         val ipsPart = if (ips) {
             val imported = RoutingEntries.parseIpsFromText(text)
-            if (imported.isEmpty()) null else merged(current.ipsWhitelist, current.blackIps, current.whiteIps, imported, RoutingEntries::parseIpsFromText)
+            if (imported.isEmpty()) null else merged(current.ipsWhitelist, current.blackIps, current.whiteIps, imported, RoutingEntries::parseIpsFromText, skipped)
+                .also { ipsAdded = it.second }.first
         } else {
             null
         }
-        return RoutingImportPlan(appsPart, domainsPart, ipsPart)
+        return RoutingImportPlan(appsPart, domainsPart, ipsPart, added = Triple(appsAdded, domainsAdded, ipsAdded))
     }
 
-    /** Plain text adds to the list of the active mode; the mode itself is kept. */
+    /** Plain text adds to the list of the active mode; the mode itself is kept. With it: how many it added. */
     private fun merged(
         white: Boolean,
         blackStored: String,
         whiteStored: String,
         imported: List<String>,
         parse: (String) -> List<String>,
-    ): ListsImport {
-        val combined = (parse(if (white) whiteStored else blackStored) + imported).distinct().take(RoutingEntries.MAX_LOCAL_ENTRIES)
-        return ListsImport(black = combined.takeUnless { white }, white = combined.takeIf { white }, isWhitelist = null)
+        skipped: IntArray,
+    ): Pair<ListsImport, Int> {
+        val stored = parse(if (white) whiteStored else blackStored)
+        val all = (stored + imported).distinct()
+        skipped[0] += (all.size - RoutingEntries.MAX_LOCAL_ENTRIES).coerceAtLeast(0)
+        val combined = all.take(RoutingEntries.MAX_LOCAL_ENTRIES)
+        return ListsImport(black = combined.takeUnless { white }, white = combined.takeIf { white }, isWhitelist = null) to
+            (combined.size - stored.distinct().size).coerceAtLeast(0)
     }
 
     /** The text app export: «Чёрный список:» / «Белый список:» (or English) headers, packages after them; null without a header. */
@@ -280,7 +310,7 @@ internal object RoutingRulesExport {
     fun json(current: RoutingImportCurrent, apps: Boolean, domains: Boolean, ips: Boolean): String {
         fun mode(white: Boolean) = if (white) "whitelist" else "blacklist"
         fun array(entries: Collection<String>) = JSONArray().apply { entries.forEach(::put) }
-        val root = JSONObject().put("version", 2)
+        val root = JSONObject().put("version", RoutingRulesImport.FILE_VERSION)
         if (apps) {
             root.put(
                 "apps",

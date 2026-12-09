@@ -59,4 +59,26 @@ class RulesFileRoundTripTest {
         val plan = ready("""{"domains": {"active_mode": "blacklist", "blacklist": ["!keep.example", "plain.example"]}}""")
         assertEquals(listOf("!keep.example", "plain.example"), plan.domains?.black)
     }
+
+    @Test fun aClassicFilesFalseForTheRuListIsNotHeldAndAFileOfThisBuildsIs() {
+        // classic's export (version 2) wrote false for a switch never touched: the update reads the list ON (F4)
+        val classic = ready("""{"version": 2, "domains": {"active_mode": "blacklist", "template_domains": false, "blacklist": []}}""")
+        assertNull(classic.domains?.templateDomains)
+        val ours = ready(RoutingRulesExport.json(rules, apps = false, domains = true, ips = false))
+        assertEquals(false, ours.domains?.templateDomains)
+        assertTrue(RoutingRulesExport.json(rules, apps = true, domains = false, ips = false).contains("\"version\": 3"))
+    }
+
+    @Test fun plainTextSaysWhatItAddedAndAFileSaysWhatItIs() {
+        // F5: a domain added to a list of three is one brought, not four; what the cap leaves out is counted
+        val current = RoutingImportCurrent(blackDomains = "a.example,b.example,c.example")
+        val plan = ready("d.example a.example", current)
+        assertEquals(1, plan.domainCount)
+        val many = (1..1030).joinToString(",") { "\"d$it.example\"" }
+        assertEquals(6, ready("""{"domains": {"blacklist": [$many]}}""").skipped)
+        val empty = RoutingRulesImport.parse(" ", true, true, true, RoutingImportCurrent(), ImportSource.File)
+        assertEquals(RoutingImportResult.Refused("Файл пуст"), empty)
+        val none = RoutingRulesImport.parse("nothing here", false, false, true, RoutingImportCurrent(), ImportSource.File)
+        assertEquals(RoutingImportResult.Refused("В файле нет подходящих данных"), none)
+    }
 }

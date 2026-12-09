@@ -28,7 +28,8 @@ class VpnRebuiltOnRuleRaceTest {
         assertFalse(vpnInputsDiffer(base, base.copy()))
         assertFalse(vpnInputsDiffer(base, base.copy(packages = listOf("b.app", "a.app"))))   // order
         assertFalse(vpnInputsDiffer(base, base.copy(domains = listOf("y.ru"), templateDomains = true)))   // the core's part
-        val white = base.copy(ipIsWhite = true)
-        assertFalse(vpnInputsDiffer(white, white.copy(ips = listOf("1.1.1.1"))))   // a whitelist's addresses make no route
+        // a whitelist's public addresses make no route; its private ones do while the local networks go direct (B5a, F2)
+        val white = base.copy(ipIsWhite = true, ips = listOf("8.8.8.8"))
+        assertFalse(vpnInputsDiffer(white, white.copy(ips = listOf("1.1.1.1"))))
     }
 }

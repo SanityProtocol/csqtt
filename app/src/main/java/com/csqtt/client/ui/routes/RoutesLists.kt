@@ -33,6 +33,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.csqtt.client.R
+import com.csqtt.client.ImportSource
 import com.csqtt.client.RoutingEntries
 import com.csqtt.client.RoutingImportResult
 import com.csqtt.client.RoutingRulesExport
@@ -57,6 +58,7 @@ import com.csqtt.client.ui.shell.LocalOwners
 import com.csqtt.client.ui.tunnel.HoldDraft
 import com.csqtt.client.ui.tunnel.rememberProfileStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -92,7 +94,10 @@ internal fun RoutesListSheet(arg: String, close: () -> Unit) {
     val black = blackDraft ?: storedBlack.orEmpty()
     val whiteList = whiteListDraft ?: storedWhiteList.orEmpty()
     val text = if (white) whiteList else black
-    val read = remember(text) { parse(text).size }
+    val parsed = remember(text) { parse(text) }
+    val read = parsed.size
+    // «!домен» goes through the tunnel whatever the mode (the review's F10)
+    val forced = parsed.count { it.startsWith("!") }
 
     val save = {
         if (view != null && (whiteDraft != null || blackDraft != null || whiteListDraft != null)) {
@@ -135,7 +140,11 @@ internal fun RoutesListSheet(arg: String, close: () -> Unit) {
         )
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(
-                stringResource(if (white) R.string.routes_parsed_tunnel else R.string.routes_parsed_direct, read),
+                when {
+                    white -> stringResource(R.string.routes_parsed_tunnel, read)
+                    forced > 0 -> stringResource(R.string.routes_parsed_mixed, read, read - forced, forced)
+                    else -> stringResource(R.string.routes_parsed_direct, read)
+                },
                 style = Type.sub, color = colors.muted, modifier = Modifier.weight(1f).padding(start = 2.dp),
             )
             if (text.isNotBlank()) TextBtn(stringResource(R.string.action_clear), { if (white) whiteListDraft = "" else blackDraft = "" }, danger = true)
@@ -191,10 +200,12 @@ internal fun RulesTransferSheet(profileArg: String, close: () -> Unit) {
     }
     val nothing = !apps && !domains && !ipsOn
 
-    fun exported(): String? = stored?.let { RoutingRulesExport.json(it.asImportCurrent, apps, domains, ipsOn) }
-    fun import(text: String) {
-        val view = stored ?: return
-        when (val parsed = RoutingRulesImport.parse(text, apps, domains, ipsOn, view.asImportCurrent)) {
+    // the rules as the store holds them when asked, not as this screen drew them: a file picked after the app was made
+    // again comes back before its first frame has read the store (the review's F8)
+    suspend fun exported(): String = RoutingRulesExport.json(store.routesView.first().asImportCurrent, apps, domains, ipsOn)
+    suspend fun import(text: String, source: ImportSource) {
+        val view = store.routesView.first()
+        when (val parsed = RoutingRulesImport.parse(text, apps, domains, ipsOn, view.asImportCurrent, source)) {
             is RoutingImportResult.Refused -> say(parsed.reason, ok = false)
             is RoutingImportResult.Ready -> {
                 val plan = parsed.plan
@@ -214,9 +225,9 @@ internal fun RulesTransferSheet(profileArg: String, close: () -> Unit) {
         }
     }
     val saveFile = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri: Uri? ->
-        val text = exported() ?: return@rememberLauncherForActivityResult
         if (uri == null) return@rememberLauncherForActivityResult
         TunnelManager.scope.launch(Dispatchers.Main) {
+            val text = exported()
             val error = withContext(Dispatchers.IO) {
                 runCatching { context.contentResolver.openOutputStream(uri, "wt")!!.use { it.write(text.toByteArray()) } }.exceptionOrNull()
             }
@@ -242,7 +253,7 @@ internal fun RulesTransferSheet(profileArg: String, close: () -> Unit) {
                     }
                 }
             }
-            read.fold(::import) { say(context.getString(R.string.routes_import_failed, it.message ?: it.javaClass.simpleName), ok = false) }
+            read.fold({ import(it, ImportSource.File) }) { say(context.getString(R.string.routes_import_failed, it.message ?: it.javaClass.simpleName), ok = false) }
         }
     }
 
@@ -268,7 +279,8 @@ internal fun RulesTransferSheet(profileArg: String, close: () -> Unit) {
                     kind = BtnKind.Primary, icon = Icons.file, modifier = Modifier.weight(1f), enabled = stored != null,
                 )
                 Btn(
-                    stringResource(R.string.routes_from_clipboard), { import(readClipboard(context)) },
+                    stringResource(R.string.routes_from_clipboard),
+                    { TunnelManager.scope.launch(Dispatchers.Main) { import(readClipboard(context), ImportSource.Clipboard) } },
                     icon = Icons.clipboard, modifier = Modifier.weight(1f), enabled = stored != null,
                 )
             } else {
@@ -280,12 +292,12 @@ internal fun RulesTransferSheet(profileArg: String, close: () -> Unit) {
                 Btn(
                     stringResource(R.string.routes_to_clipboard),
                     {
-                        val text = exported()
-                        when {
-                            nothing -> say(context.getString(R.string.routes_pick_one), false)
-                            text != null -> {
+                        if (nothing) {
+                            say(context.getString(R.string.routes_pick_one), false)
+                        } else {
+                            TunnelManager.scope.launch(Dispatchers.Main) {
                                 (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
-                                    .setPrimaryClip(ClipData.newPlainText(context.getString(R.string.routes_transfer), text))
+                                    .setPrimaryClip(ClipData.newPlainText(context.getString(R.string.routes_transfer), exported()))
                                 say(context.getString(R.string.routes_exported_clipboard), ok = true)
                             }
                         }
