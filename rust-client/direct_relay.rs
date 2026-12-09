@@ -543,7 +543,6 @@ impl DirectRelay {
                     let is_direct = crate::sni::is_direct_domain_mode(
                         &domain,
                         config.is_whitelist,
-                        config.exclude_ru_zones,
                         config.template_domains,
                         &config.direct_domains,
                         &config.forced_domains,
@@ -670,7 +669,6 @@ impl DirectRelay {
             domain.as_deref(),
             config.enabled,
             config.is_whitelist,
-            config.exclude_ru_zones,
             config.template_domains,
             &config.direct_domains,
             &config.forced_domains,
@@ -1322,7 +1320,6 @@ mod tests {
             crate::dispatcher::DomainRoutingConfig {
                 enabled: true,
                 is_whitelist: false,
-                exclude_ru_zones: true,
                 template_domains: false,
                 direct_domains: vec!["example.com".to_string()].into(),
                 forced_domains: vec![].into(),
@@ -1410,7 +1407,6 @@ mod tests {
             crate::dispatcher::DomainRoutingConfig {
                 enabled: true,
                 is_whitelist: false,
-                exclude_ru_zones: true,
                 template_domains: false,
                 direct_domains: vec!["example.com".to_string()].into(),
                 forced_domains: vec![].into(),
@@ -1458,7 +1454,6 @@ mod tests {
             crate::dispatcher::DomainRoutingConfig {
                 enabled: true,
                 is_whitelist: false,
-                exclude_ru_zones: false,
                 template_domains: false,
                 direct_domains: vec![].into(),
                 forced_domains: vec!["panel.example.com".to_string()].into(),
@@ -1507,7 +1502,6 @@ mod tests {
             crate::dispatcher::DomainRoutingConfig {
                 enabled: true,
                 is_whitelist: false,
-                exclude_ru_zones: true,
                 template_domains: false,
                 direct_domains: vec![].into(),
                 forced_domains: vec!["lk.example.ru".to_string()].into(),
@@ -1553,7 +1547,6 @@ mod tests {
             crate::dispatcher::DomainRoutingConfig {
                 enabled: true,
                 is_whitelist: false,
-                exclude_ru_zones: true,
                 template_domains: false,
                 direct_domains: vec!["example.com".to_string()].into(),
                 forced_domains: vec![].into(),
@@ -1602,7 +1595,6 @@ mod tests {
             crate::dispatcher::DomainRoutingConfig {
                 enabled: true,
                 is_whitelist: false,
-                exclude_ru_zones: true,
                 template_domains: false,
                 direct_domains: vec![].into(),
                 forced_domains: vec![].into(),

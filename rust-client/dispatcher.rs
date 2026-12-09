@@ -519,7 +519,6 @@ pub struct WorkerChannels {
 #[derive(Clone, Debug, Default)]
 pub struct DomainRoutingConfig {
     pub enabled: bool,
-    pub exclude_ru_zones: bool,
     pub template_domains: bool,
     pub direct_domains: Arc<Vec<String>>,
     /// `!domain` entries without the `!` (M-31): always the tunnel.
@@ -1322,7 +1321,6 @@ impl Dispatcher {
 
     pub fn update_domain_routing(&self, payload: &str) {
         let mut enabled = false;
-        let mut ru = false;
         let mut template = false;
         let mut is_whitelist = false;
         let mut ip_routing_enabled = false;
@@ -1333,7 +1331,6 @@ impl Dispatcher {
             if let Some((k, v)) = part.split_once('=') {
                 match k.trim() {
                     "enabled" => enabled = v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"),
-                    "ru" => ru = v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"),
                     "template" => {
                         template = v.trim() == "1" || v.trim().eq_ignore_ascii_case("true")
                     }
@@ -1361,7 +1358,6 @@ impl Dispatcher {
         let (domains, forced) = crate::sni::split_forced_domains(domains);
         let new_config = DomainRoutingConfig {
             enabled,
-            exclude_ru_zones: ru,
             template_domains: template,
             direct_domains: Arc::new(domains.clone()),
             forced_domains: Arc::new(forced),
@@ -1375,9 +1371,8 @@ impl Dispatcher {
             self.dns_domain_map.clear_forced();
         }
         crate::log_error!(
-            "[КЛИЕНТ] Горячее обновление доменов: вкл={}, RU={}, шаблоны={}, кастомных={}, ЧС/БС={}, IP вкл={}, IP ЧС/БС={}, IP правил={}",
+            "[КЛИЕНТ] Горячее обновление доменов: вкл={}, список RU={}, кастомных={}, ЧС/БС={}, IP вкл={}, IP ЧС/БС={}, IP правил={}",
             enabled,
-            ru,
             template,
             domains.len(),
             is_whitelist,
@@ -1408,7 +1403,6 @@ impl Dispatcher {
                 && crate::sni::is_direct_domain_mode(
                     &domain,
                     config.is_whitelist,
-                    config.exclude_ru_zones,
                     config.template_domains,
                     &config.direct_domains,
                     &config.forced_domains,
@@ -1436,7 +1430,6 @@ impl Dispatcher {
                 && crate::sni::is_direct_domain_mode(
                     sni,
                     config.is_whitelist,
-                    config.exclude_ru_zones,
                     config.template_domains,
                     &config.direct_domains,
                     &config.forced_domains,
@@ -2556,7 +2549,6 @@ mod tests {
             crate::dispatcher::DomainRoutingConfig {
                 enabled: true,
                 is_whitelist: false,
-                exclude_ru_zones: true,
                 template_domains: false,
                 direct_domains: vec!["example.com".to_string()].into(),
                 forced_domains: vec![].into(),

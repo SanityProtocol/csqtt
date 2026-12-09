@@ -12,9 +12,22 @@ internal data class ListsImport(
     val templateDomains: Boolean? = null,
 )
 
-/** Everything an import writes, validated as a whole before the one write (M-63). */
-internal data class RoutingImportPlan(val apps: AppsImport? = null, val domains: ListsImport? = null, val ips: ListsImport? = null) {
+/**
+ * Everything an import writes, validated as a whole before the one write (M-63). [skipped]: the entries of a file's
+ * lists left out as malformed, for the result's line (W20).
+ */
+internal data class RoutingImportPlan(
+    val apps: AppsImport? = null,
+    val domains: ListsImport? = null,
+    val ips: ListsImport? = null,
+    val skipped: Int = 0,
+) {
     val isEmpty: Boolean get() = apps == null && domains == null && ips == null
+
+    /** What the import brings, by kind: the entries of the lists it writes. */
+    val appCount: Int get() = apps?.let { (it.black.orEmpty() + it.white.orEmpty()).distinct().size } ?: 0
+    val domainCount: Int get() = domains?.let { (it.black.orEmpty() + it.white.orEmpty()).distinct().size } ?: 0
+    val ipCount: Int get() = ips?.let { (it.black.orEmpty() + it.white.orEmpty()).distinct().size } ?: 0
 }
 
 /** The stored rules an import merges into or falls back on (the active profile). */
@@ -28,6 +41,8 @@ internal data class RoutingImportCurrent(
     val ipsWhitelist: Boolean = false,
     val blackIps: String = "",
     val whiteIps: String = "",
+    /** «Список RU доменов» (ON when absent); travels in the domains section. */
+    val templateDomains: Boolean = true,
 )
 
 internal sealed interface RoutingImportResult {
@@ -61,7 +76,12 @@ internal object RoutingRulesImport {
             null
         }
         val plan = try {
-            if (root != null) fromJson(root, apps, domains, ips, current) else fromText(trimmed, apps, domains, ips, current)
+            if (root != null) {
+                val skipped = intArrayOf(0)
+                fromJson(root, apps, domains, ips, current, skipped).copy(skipped = skipped[0])
+            } else {
+                fromText(trimmed, apps, domains, ips, current)
+            }
         } catch (e: SectionError) {
             return RoutingImportResult.Refused("Раздел «${e.section}» повреждён: правила не импортированы")
         }
@@ -103,12 +123,17 @@ internal object RoutingRulesImport {
         domains: Boolean,
         ips: Boolean,
         current: RoutingImportCurrent,
+        skipped: IntArray,
     ): RoutingImportPlan {
+        fun packages(list: List<String>?): List<String> {
+            val entries = list.orEmpty()
+            return entries.filter(RoutingEntries::isValidPackage).distinct().also { skipped[0] += entries.count { !RoutingEntries.isValidPackage(it) } }
+        }
         val appsPart = if (apps) root.section("apps")?.let { obj ->
             AppsImport(
                 // as before: a JSON apps section replaces both lists (a missing list empties it)
-                black = (obj.strings("apps", "blacklist") ?: emptyList()).filter(RoutingEntries::isValidPackage).distinct(),
-                white = (obj.strings("apps", "whitelist") ?: emptyList()).filter(RoutingEntries::isValidPackage).distinct(),
+                black = packages(obj.strings("apps", "blacklist")),
+                white = packages(obj.strings("apps", "whitelist")),
                 isWhitelist = obj.mode("apps"),
             )
         } else {
@@ -118,10 +143,11 @@ internal object RoutingRulesImport {
             val white = obj.mode("domains") ?: current.domainsWhitelist
             val template = obj.opt("template_domains")
             if (template != null && template !is Boolean) throw SectionError("domains")
+            // a file without the key leaves «Список RU доменов» as it is: it is ON when not held (store step 16)
             lists(
                 obj, "domains", "direct_domains", white,
-                clean = RoutingEntries::cleanDomain, valid = RoutingEntries::isValidDomain,
-            ).copy(isWhitelist = white, templateDomains = template as? Boolean ?: false)
+                clean = RoutingEntries::cleanDomainEntry, valid = RoutingEntries::isValidDomainEntry, skipped = skipped,
+            ).copy(isWhitelist = white, templateDomains = template as? Boolean)
         } else {
             null
         }
@@ -129,7 +155,7 @@ internal object RoutingRulesImport {
             val white = obj.mode("ips") ?: current.ipsWhitelist
             lists(
                 obj, "ips", "direct_ips", white,
-                clean = RoutingEntries::cleanIpRule, valid = RoutingEntries::isValidIpRule,
+                clean = RoutingEntries::cleanIpRule, valid = RoutingEntries::isValidIpRule, skipped = skipped,
             ).copy(isWhitelist = white)
         } else {
             null
@@ -145,8 +171,12 @@ internal object RoutingRulesImport {
         white: Boolean,
         clean: (String) -> String,
         valid: (String) -> Boolean,
+        skipped: IntArray,
     ): ListsImport {
-        fun checked(entries: List<String>?) = entries.orEmpty().map(clean).filter(valid)
+        fun checked(entries: List<String>?): List<String> {
+            val cleaned = entries.orEmpty().map(clean)
+            return cleaned.filter(valid).also { skipped[0] += cleaned.size - it.size }
+        }
         var black = checked(obj.strings(section, "blacklist"))
         var whiteList = checked(obj.strings(section, "whitelist"))
         val flat = checked(obj.strings(section, flatKey))
@@ -238,5 +268,52 @@ internal object RoutingRulesImport {
             }
         }
         return if (headerFound) black to white else null
+    }
+}
+
+/**
+ * M-63's file and the clipboard's text: the open profile's own rules, the sections asked for, in the shape [RoutingRulesImport]
+ * reads back whole (a test holds the round trip). The domains' black list is the user's own: «Список RU доменов» travels
+ * as its flag.
+ */
+internal object RoutingRulesExport {
+    fun json(current: RoutingImportCurrent, apps: Boolean, domains: Boolean, ips: Boolean): String {
+        fun mode(white: Boolean) = if (white) "whitelist" else "blacklist"
+        fun array(entries: Collection<String>) = JSONArray().apply { entries.forEach(::put) }
+        val root = JSONObject().put("version", 2)
+        if (apps) {
+            root.put(
+                "apps",
+                JSONObject()
+                    .put("is_whitelist", current.appsWhitelist)
+                    .put("active_mode", mode(current.appsWhitelist))
+                    .put("blacklist", array(current.blackApps.sorted()))
+                    .put("whitelist", array(current.whiteApps.sorted())),
+            )
+        }
+        if (domains) {
+            val black = RoutingEntries.parseDomainsFromText(current.blackDomains)
+            val white = RoutingEntries.parseDomainsFromText(current.whiteDomains)
+            root.put(
+                "domains",
+                JSONObject()
+                    .put("is_whitelist", current.domainsWhitelist)
+                    .put("active_mode", mode(current.domainsWhitelist))
+                    .put("template_domains", current.templateDomains)
+                    .put("blacklist", array(black))
+                    .put("whitelist", array(white)),
+            )
+        }
+        if (ips) {
+            root.put(
+                "ips",
+                JSONObject()
+                    .put("is_whitelist", current.ipsWhitelist)
+                    .put("active_mode", mode(current.ipsWhitelist))
+                    .put("blacklist", array(RoutingEntries.parseIpsFromText(current.blackIps)))
+                    .put("whitelist", array(RoutingEntries.parseIpsFromText(current.whiteIps))),
+            )
+        }
+        return root.toString(2)
     }
 }

@@ -81,12 +81,32 @@ internal object RoutingEntries {
     fun isValidPackage(pkg: String): Boolean =
         pkg.length in 3..255 && pkg.split('.').size >= 2 && pkg.matches(packageName)
 
-    fun parseDomainsFromText(text: String): List<String> = text
-        .split(Regex("[,;\\s\\n\\r]+"))
-        .map(::cleanDomain)
-        .filter(::isValidDomain)
-        .distinct()
-        .take(MAX_LOCAL_ENTRIES)
+    /** One entry of a file's domain list: a host, or «!host» (M-31) with its mark kept. */
+    fun cleanDomainEntry(raw: String): String = raw.trim().let { if (it.startsWith("!")) "!" + cleanDomain(it.drop(1)) else cleanDomain(it) }
+
+    fun isValidDomainEntry(entry: String): Boolean = isValidDomain(entry.removePrefix("!"))
+
+    /**
+     * A profile's own domains as typed or pasted. «!домен» (M-31) — always through the tunnel — keeps its `!`, also
+     * written apart («! домен»), as the core reads it (`parse_direct_domains`); the rest is cleaned to the host.
+     */
+    fun parseDomainsFromText(text: String): List<String> {
+        val out = mutableListOf<String>()
+        var forceNext = false
+        for (token in text.split(Regex("[,;\\s\\n\\r]+"))) {
+            val raw = token.trim()
+            if (raw.isEmpty()) continue
+            if (raw == "!") {
+                forceNext = true
+                continue
+            }
+            val forced = forceNext || raw.startsWith("!")
+            forceNext = false
+            val host = cleanDomain(raw.removePrefix("!"))
+            if (isValidDomain(host)) out += if (forced) "!$host" else host
+        }
+        return out.distinct().take(MAX_LOCAL_ENTRIES)
+    }
 
     fun parseIpsFromText(text: String): List<String> = text
         .split(Regex("[,;\\s\\n\\r]+"))

@@ -113,6 +113,15 @@ internal object Icons {
     val chevrons by stroke("m7 15 5 5 5-5", "m7 9 5-5 5 5")
     val help by stroke(circle(12f, 12f, 10f), "M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3", "M12 17h.01")
     val search by stroke(circle(11f, 11f, 8f), "m21 21-4.3-4.3")
+    // «Маршруты» (B5a): the rules' rows, the RU list, the rules' file
+    val globe by stroke(circle(12f, 12f, 10f), "M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20", "M2 12h20")
+    val layers by stroke(
+        "m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z",
+        "m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65", "m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65",
+    )
+    val upDown by stroke("m21 16-4 4-4-4", "M17 20V4", "m3 8 4-4 4 4", "M7 4v16")
+    val file by stroke("M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z", "M14 2v4a2 2 0 0 0 2 2h4", "M10 9H8", "M16 13H8", "M16 17H8")
+    val external by stroke("M15 3h6v6", "M10 14 21 3", "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6")
     val phone by stroke(rect(5f, 2f, 14f, 20f, 2f), "M12 18h.01")
     // «Перенести аккаунт с телефона» (card p3-vk-server-calls; the operator, 2026-12-04: icon A): a phone and an arrow out
     val phoneMove by stroke(rect(2f, 3.5f, 10f, 17f, 2f), "M7 17h.01", "M15 12h7", "m19 9 3 3-3 3")
@@ -135,7 +144,7 @@ internal object Icons {
             key, cloud, terminal, list, arrowLeft, close, check, loader, warning, info, chevronRight, eye, eyeOff, more,
             viewList, viewOne, sort, pin, bellOff, wifi, alert, shield, c,
             pencil, trash, plus, qr, clipboard, server, image, refresh, copy, chevronUp, chevronDown, lock,
-            switch, link, chevrons, help, phone, user, activity, search, power,
+            switch, link, chevrons, help, phone, user, activity, search, power, globe, layers, upDown, file, external,
         )
 }
 

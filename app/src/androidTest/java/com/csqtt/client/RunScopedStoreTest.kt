@@ -28,26 +28,26 @@ class RunScopedStoreTest {
             screens.clearProfile(runSlot)
             screens.clearProfile(openSlot)
             screens.pickConnection(runSlot)
-            screens.saveExcludeRuZonesEnabled(true)
+            screens.saveTemplateDomainsEnabled(false)
             screens.saveAppRoutingAll(true)
             run.saveRunProfile(runSlot)
 
             // «Добавить профиль» while connected: another profile is open, with settings of its own
             screens.pickConnection(openSlot)
-            screens.saveExcludeRuZonesEnabled(false)
+            screens.saveTemplateDomainsEnabled(true)
             screens.saveAppRoutingAll(false)
 
-            assertTrue("the run keeps its RU-zone rule", run.routingSnapshot.first().excludeRuZonesEnabled)
+            assertFalse("the run keeps its RU list off", run.routingSnapshot.first().templateDomainsEnabled)
             assertTrue("the run keeps its app routing", run.vpnSettings.first().allApps)
             assertEquals(runSlot, run.selectedProfileIndex.first())
-            assertFalse(screens.routingSnapshot.first().excludeRuZonesEnabled)
+            assertTrue(screens.routingSnapshot.first().templateDomainsEnabled)
             assertEquals(openSlot, screens.selectedProfileIndex.first())
 
             // a run-scoped write lands on the run's profile, not the open one
-            run.saveExcludeRuZonesEnabled(false)
-            assertFalse(run.routingSnapshot.first().excludeRuZonesEnabled)
+            run.saveTemplateDomainsEnabled(true)
+            assertTrue(run.routingSnapshot.first().templateDomainsEnabled)
             screens.pickConnection(runSlot)
-            assertFalse(screens.routingSnapshot.first().excludeRuZonesEnabled)
+            assertTrue(screens.routingSnapshot.first().templateDomainsEnabled)
 
             // no run: a run-scoped store follows the active profile
             run.clearRunProfile()

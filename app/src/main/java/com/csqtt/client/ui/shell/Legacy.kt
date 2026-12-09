@@ -40,7 +40,7 @@ import com.csqtt.client.RefusalKind
 import com.csqtt.client.RefusedProfile
 import com.csqtt.client.ui.design.Csq
 import com.csqtt.client.ui.home.HomeTab
-import com.csqtt.client.ui.legacy.ExceptionsTab
+import com.csqtt.client.ui.routes.RoutesTab
 import com.csqtt.client.ui.legacy.FloatingToolbar
 import com.csqtt.client.ui.legacy.LogsTab
 import com.csqtt.client.ui.legacy.design.CsqttDarkExtendedColors
@@ -223,24 +223,13 @@ internal fun LegacyTab(tab: Tab, homeLayout: HomeLayout) {
         }
         return
     }
-    LegacyFrame { forms.SaveableStateProvider("routes") { LegacyRoutes(store) } }
-}
-
-@Composable
-private fun LegacyRoutes(store: SettingsStore) {
-    val excluded by store.excludedApps.collectAsStateWithLifecycle(initialValue = SettingsStore.cachedExcludedApps ?: "")
-    val whitelist by store.whitelistApps.collectAsStateWithLifecycle(initialValue = SettingsStore.cachedWhitelistApps ?: "")
-    val showSystemApps by store.showSystemApps.collectAsStateWithLifecycle(initialValue = false)
-    val isWhitelist by store.isWhitelist.collectAsStateWithLifecycle(initialValue = SettingsStore.cachedIsWhitelist ?: false)
-    val serverRoutingActive by TunnelManager.serverRoutingActive.collectAsStateWithLifecycle()
-    ExceptionsTab(
-        settingsStore = store,
-        savedExcluded = excluded,
-        savedWhitelist = whitelist,
-        showSystemApps = showSystemApps,
-        isWhitelist = isWhitelist,
-        serverRoutingActive = serverRoutingActive,
-    )
+    // «Маршруты» is the new design's too (B5a): the profile «Туннель» shows, outside classic's frame. Its saved state is
+    // that profile's, as «Туннель»'s form's is: one profile's DNS draft never reaches another
+    if (!auth.isLoaded) {
+        Spacer(Modifier.fillMaxSize())
+        return
+    }
+    forms.SaveableStateProvider("routes:${auth.profile}:${auth.epoch}") { RoutesTab(auth, auth.epoch, left = tunnelLeft) }
 }
 
 /**

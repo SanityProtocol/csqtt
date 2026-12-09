@@ -90,17 +90,13 @@ internal fun describeEffectiveRouting(
     apps: Int,
     domainsWhite: Boolean,
     domains: Int,
-    ruZones: Boolean,
     template: Boolean,
     ipsWhite: Boolean,
     ips: Int,
 ): String {
     fun mode(white: Boolean) = if (white) "белый список" else "чёрный список"
     val appsPart = if (apps == 0 && !appsWhite) "все с VPN" else "${mode(appsWhite)}, $apps"
-    val extras = listOfNotNull(
-        "RU-зоны".takeIf { ruZones && !domainsWhite },
-        "шаблон".takeIf { template && !domainsWhite },
-    )
+    val extras = listOfNotNull("список RU".takeIf { template && !domainsWhite })
     val domainsPart = if (domains == 0 && extras.isEmpty()) "нет" else (listOf("${mode(domainsWhite)}, $domains") + extras).joinToString(" + ")
     val ipsPart = if (ips == 0) "нет" else "${mode(ipsWhite)}, $ips"
     return "[СЕТЬ] Маршрутизация ($source): приложения — $appsPart; домены — $domainsPart; IP — $ipsPart"

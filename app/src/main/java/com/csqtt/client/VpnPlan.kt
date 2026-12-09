@@ -110,16 +110,9 @@ internal data class VpnPlan(
          * M-67 / D26: one or two IPv4 resolvers, comma or space separated. A public address goes through the tunnel; a
          * private one only with LAN bypass on (it is then reached directly). Null = no usable override.
          */
-        fun dnsOverride(text: String, lanBypass: Boolean): List<String>? {
-            val entries = text.split(',', ' ', ';', '\n').map(String::trim).filter(String::isNotEmpty).distinct()
-            if (entries.isEmpty() || entries.size > 2) return null
-            if (!entries.all(RoutingEntries::isValidIpv4)) return null
-            val unusable = entries.any { ip ->
-                val first = ip.substringBefore('.').toInt()
-                first == 0 || first == 127 || (isLan(ip) && (first >= 224 || !lanBypass))
-            }
-            return if (unusable) null else entries
-        }
+        fun dnsOverride(text: String, lanBypass: Boolean): List<String>? =
+            if (dnsRefusal(text, lanBypass) != null) null
+            else text.split(',', ' ', ';', '\n').map(String::trim).filter(String::isNotEmpty).distinct()
 
         /** The IPv4 space minus [excluded]: below API 33 the routes themselves leave the excluded ranges out. */
         fun complement(excluded: List<Ipv4Prefix>): List<Ipv4Prefix> {
@@ -149,6 +142,57 @@ internal data class VpnPlan(
             else -> false to settings.excludedApps
         }
 
+        /**
+         * An IP rule's prefixes: an address, an address/prefix, or a range `a-b` cut into the prefixes that cover it
+         * exactly. Nothing for a malformed entry.
+         */
+        fun rulePrefixes(entry: String): List<Ipv4Prefix> {
+            val item = entry.trim()
+            if (!item.contains('-')) return listOfNotNull(Ipv4Prefix.parse(item))
+            val (low, high) = item.split('-', limit = 2).map(String::trim)
+            if (!RoutingEntries.isValidIpv4(low) || !RoutingEntries.isValidIpv4(high)) return emptyList()
+            var start = ipv4ToLong(low)
+            val end = ipv4ToLong(high)
+            val out = mutableListOf<Ipv4Prefix>()
+            while (start <= end) {
+                // the largest block that starts here and ends within the range
+                var length = 32
+                while (length > 0) {
+                    val size = 1L shl (32 - (length - 1))
+                    if (start % size != 0L || start + size - 1 > end) break
+                    length--
+                }
+                out += Ipv4Prefix(longToIpv4(start), length)
+                start += 1L shl (32 - length)
+            }
+            return out
+        }
+
+        /**
+         * What of a list «through the tunnel» lies in the local networks: those parts keep a route into the tunnel while
+         * the local networks go direct («Сети VPN-сервера остаются в туннеле», plan §0 item 21 — a list that says
+         * «through the tunnel» says it of a private address too). Prefixes nest or are apart, so the part is the smaller.
+         */
+        fun lanParts(entries: List<String>): List<Ipv4Prefix> = entries.flatMap(::rulePrefixes).flatMap { entry ->
+            LAN_PREFIXES.mapNotNull { lan ->
+                when {
+                    entry.start >= lan.start && entry.start + entry.size <= lan.start + lan.size -> entry
+                    lan.start >= entry.start && lan.start + lan.size <= entry.start + entry.size -> lan
+                    else -> null
+                }
+            }
+        }.distinct()
+
+        /**
+         * The tunnel's own /24, the client address's: every csqtt server hands its pool out of one /24
+         * (`rust-server/model.rs` `ip_in_pool`), where the server's own address, its DNS and its panel are.
+         */
+        fun tunnelSubnet(clientIp: String): Ipv4Prefix? = Ipv4Prefix.parse("$clientIp/24")
+
+        /** The white IP list of [settings] when it is the one in force; nothing in blacklist mode. */
+        private fun localWhiteIps(settings: VpnSettings): List<String> =
+            if (settings.ipsWhitelist) settings.ips.split(",", " ", "\n", "\t").map(String::trim).filter(String::isNotEmpty) else emptyList()
+
         /** The local IP rules as the interface takes them: the black list's prefixes, and nothing from a white list. */
         private fun localIpExclusions(settings: VpnSettings): List<Ipv4Prefix> =
             if (settings.ipsWhitelist) emptyList()
@@ -177,7 +221,12 @@ internal data class VpnPlan(
          * import, which stored and made nothing again). An edit of what the interface does not take ([asTaken]) builds
          * the same interface and makes nothing again: the core takes its own part by the routing observer's push.
          */
-        fun settingsDiffer(before: VpnSettings, after: VpnSettings, sdk: Int): Boolean = asTaken(before, sdk) != asTaken(after, sdk)
+        fun settingsDiffer(before: VpnSettings, after: VpnSettings, sdk: Int): Boolean =
+            asTaken(before, sdk) != asTaken(after, sdk) || keptWhite(before) != keptWhite(after)
+
+        /** What a white IP list adds to the interface: its private parts' routes, while the local networks go direct. */
+        private fun keptWhite(settings: VpnSettings): List<Ipv4Prefix> =
+            if (settings.lanBypass) lanParts(localWhiteIps(settings)) else emptyList()
 
         fun of(
             sdk: Int,
@@ -207,13 +256,23 @@ internal data class VpnPlan(
                 serverRule != null -> if (!serverRule.ipIsWhite) serverRule.ips.mapNotNull(Ipv4Prefix::parse) else emptyList()
                 else -> localIpExclusions(settings)
             }
+            // with the local networks direct, the server's own network stays in the tunnel: the tunnel's /24 and the
+            // private parts of an IP list in force that says «through the tunnel» — more specific than the local
+            // network they lie in, so they win over it (as the server DNS's /32 does)
+            val kept = if (!settings.lanBypass) emptyList() else {
+                val white = when {
+                    serverRule != null -> if (serverRule.ipIsWhite) serverRule.ips else emptyList()
+                    else -> localWhiteIps(settings)
+                }
+                (listOfNotNull(tunnelSubnet(clientIp)) + lanParts(white)).distinct()
+            }
             val routes: List<Ipv4Prefix>
             val excludedRoutes: List<Ipv4Prefix>
             if (sdk >= TIRAMISU) {
-                routes = listOf(Ipv4Prefix("0.0.0.0", 0))
+                routes = listOf(Ipv4Prefix("0.0.0.0", 0)) + kept
                 excludedRoutes = (excluded + ipBlacklist).distinct()
             } else {
-                routes = if (settings.lanBypass) complement(LAN_PREFIXES) else listOf(Ipv4Prefix("0.0.0.0", 0))
+                routes = (if (settings.lanBypass) complement(LAN_PREFIXES) else listOf(Ipv4Prefix("0.0.0.0", 0))) + kept
                 excludedRoutes = emptyList()
             }
 

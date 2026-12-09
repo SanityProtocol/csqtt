@@ -82,6 +82,8 @@ internal fun Sheet(
     title: String? = null,
     subtitle: String? = null,
     messages: Messages? = null,
+    /** The content holds a lazy list that scrolls by itself, given the room the sheet has left (weight it). */
+    lazy: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val colors = Csq.colors
@@ -101,7 +103,8 @@ internal fun Sheet(
         // the content takes what room it needs, and scrolls in what is left over the foot
         Box(Modifier.weight(1f, fill = false), contentAlignment = Alignment.BottomCenter) {
             Column(
-                Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 24.dp),
+                Modifier.fillMaxWidth().then(if (lazy) Modifier else Modifier.verticalScroll(rememberScrollState()))
+                    .padding(start = 16.dp, end = 16.dp, bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 if (title != null) {

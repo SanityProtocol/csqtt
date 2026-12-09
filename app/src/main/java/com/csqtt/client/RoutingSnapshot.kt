@@ -4,13 +4,13 @@ package com.csqtt.client
  * The local domain and IP rules of one profile, read at once (M-57, Fikisq-slim's `RoutingScreenSnapshot`). The start,
  * the restore, every live push and the return from a server rule all derive what the core gets from this one value.
  * "The list is the switch", for domains as for IPs: the stored `domain_routing_enabled` is no longer read (nothing in the
- * app ever set it, so every push turned domain routing off); RU zones and the template count only in blacklist mode.
+ * app ever set it, so every push turned domain routing off); the template («Список RU доменов») counts only in blacklist
+ * mode. «RU-зоны» are gone (P3 plan §0 item 21): a hidden option no screen wrote.
  */
 internal data class RoutingSnapshot(
     val domainIsWhitelist: Boolean = false,
     val directDomainsBlack: String = "",
     val directDomainsWhite: String = "",
-    val excludeRuZonesEnabled: Boolean = false,
     val templateDomainsEnabled: Boolean = false,
     val ipIsWhitelist: Boolean = false,
     val directIpsBlack: String = "",
@@ -18,14 +18,12 @@ internal data class RoutingSnapshot(
 ) {
     val activeDomains: String get() = if (domainIsWhitelist) directDomainsWhite else directDomainsBlack
     val activeIps: String get() = if (ipIsWhitelist) directIpsWhite else directIpsBlack
-    val useRuZones: Boolean get() = !domainIsWhitelist && excludeRuZonesEnabled
     val useTemplate: Boolean get() = !domainIsWhitelist && templateDomainsEnabled
-    val hasDomainRules: Boolean get() = activeDomains.isNotBlank() || useRuZones || useTemplate
+    val hasDomainRules: Boolean get() = activeDomains.isNotBlank() || useTemplate
     val hasIpRules: Boolean get() = activeIps.isNotBlank()
 
     fun toUpdate(): DomainRoutingUpdate = DomainRoutingUpdate(
         enabled = hasDomainRules,
-        excludeRuZones = useRuZones,
         templateDomains = useTemplate,
         isWhitelist = domainIsWhitelist,
         directDomains = activeDomains,
@@ -38,7 +36,6 @@ internal data class RoutingSnapshot(
 /** Every field of the core's `UPDATE_DOMAINS` line: it replaces the core's whole domain and IP config, so all are sent. */
 internal data class DomainRoutingUpdate(
     val enabled: Boolean,
-    val excludeRuZones: Boolean,
     val templateDomains: Boolean,
     val isWhitelist: Boolean,
     val directDomains: String,
@@ -48,16 +45,15 @@ internal data class DomainRoutingUpdate(
 ) {
     fun toCommand(): String {
         fun flag(value: Boolean) = if (value) 1 else 0
-        return "UPDATE_DOMAINS|enabled=${flag(enabled)};ru=${flag(excludeRuZones)};template=${flag(templateDomains)};" +
+        return "UPDATE_DOMAINS|enabled=${flag(enabled)};template=${flag(templateDomains)};" +
             "whitelist=${flag(isWhitelist)};domains=$directDomains;ip_enabled=${flag(ipRoutingEnabled)};" +
             "ip_whitelist=${flag(ipIsWhitelist)};ips=$directIps"
     }
 }
 
-/** A server rule's domains and IPs, in the same shape (its RU zones are never used; its template is the server's choice). */
+/** A server rule's domains and IPs, in the same shape (its template is the server's choice). */
 internal fun ServerRoutingRule.toUpdate(): DomainRoutingUpdate = DomainRoutingUpdate(
     enabled = templateDomains || domains.isNotEmpty(),
-    excludeRuZones = false,
     templateDomains = templateDomains,
     isWhitelist = domainsIsWhite,
     directDomains = domains.joinToString(","),

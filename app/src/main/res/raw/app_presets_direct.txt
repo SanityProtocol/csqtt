@@ -17,6 +17,7 @@ ru.yandex.disk
 ru.yandex.metro
 com.yandex.iot
 com.idamob.tinkoff.android
+ru.sberbankmobile
 ru.alfabank.mobile.android
 ru.vtb24.mobilebanking.android
 ru.gazprombank.android.mobilebank.home

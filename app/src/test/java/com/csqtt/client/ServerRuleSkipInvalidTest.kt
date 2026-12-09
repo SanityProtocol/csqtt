@@ -36,7 +36,7 @@ class ServerRuleSkipInvalidTest {
         assertEquals(listOf("!forced.example.com"), parsed.rule.domains)
         val command = parsed.rule.toUpdate().toCommand()
         assertEquals(1, command.lines().size)
-        assertEquals(8, command.substringAfter('|').split(';').size)
+        assertEquals(7, command.substringAfter('|').split(';').size)
         // the same for addresses: a break inside an entry is refused, not joined into the line (review F1)
         val ips = listOf("1.2.3.4\n/8", "1.2.3.4\n-1.2.3.9", "1.2.3.4 /8", "10.0.0.0/8")
         val parsedIps = requireNotNull(parseServerRoutingRuleChecked(rule(ips = ips)))
@@ -73,13 +73,13 @@ class ServerRuleSkipInvalidTest {
     @Test fun theEffectiveRuleNamesEachModeOnItsOwn() {
         val line = describeEffectiveRouting(
             source = "сервер", appsWhite = true, apps = 3, domainsWhite = false, domains = 12,
-            ruZones = false, template = true, ipsWhite = false, ips = 0,
+            template = true, ipsWhite = false, ips = 0,
         )
         assertEquals(
-            "[СЕТЬ] Маршрутизация (сервер): приложения — белый список, 3; домены — чёрный список, 12 + шаблон; IP — нет",
+            "[СЕТЬ] Маршрутизация (сервер): приложения — белый список, 3; домены — чёрный список, 12 + список RU; IP — нет",
             line,
         )
-        val all = describeEffectiveRouting("устройство", false, 0, true, 0, true, true, true, 2)
+        val all = describeEffectiveRouting("устройство", false, 0, true, 0, true, true, 2)
         assertEquals("[СЕТЬ] Маршрутизация (устройство): приложения — все с VPN; домены — нет; IP — белый список, 2", all)
     }
 }

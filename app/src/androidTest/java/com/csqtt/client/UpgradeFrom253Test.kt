@@ -68,7 +68,7 @@ class UpgradeFrom253Test {
 
             val newScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
             val upgraded = PreferenceDataStoreFactory.create(
-                migrations = listOf(SettingsStore.storeMigrations),
+                migrations = listOf(SettingsStore.storeMigrations(InstrumentationRegistry.getInstrumentation().targetContext)),
                 scope = newScope,
             ) { file }
             val prefs = upgraded.data.first()

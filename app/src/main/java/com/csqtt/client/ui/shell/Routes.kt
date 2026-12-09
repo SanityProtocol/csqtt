@@ -16,6 +16,10 @@ import com.csqtt.client.ui.profiles.SubCertChangedDialog
 import com.csqtt.client.ui.profiles.SubDeleteDialog
 import com.csqtt.client.ui.profiles.SubEditSheet
 import com.csqtt.client.ui.profiles.SubImportSheet
+import com.csqtt.client.ui.routes.RoutesAppsSheet
+import com.csqtt.client.ui.routes.RoutesListSheet
+import com.csqtt.client.ui.routes.RuListDialog
+import com.csqtt.client.ui.routes.RulesTransferDialog
 import com.csqtt.client.ui.server.CreateSecretsSheet
 import com.csqtt.client.ui.server.HostKeyDialog
 import com.csqtt.client.ui.server.InstanceDetailsSheet
@@ -82,6 +86,10 @@ internal object Routes {
     const val LOGIN_KEY = "login-key"
     const val RUN_LOG = "run-log"
     const val JOURNAL = "journal"
+    const val ROUTES_APPS = "routes-apps"
+    const val ROUTES_LIST = "routes-list"
+    const val RULES_TRANSFER = "rules-transfer"
+    const val RU_LIST = "ru-list"
 
     /** A run's question that is no offer of an installation's: «Создать новый», and «Исправить» a problem of the box. */
     const val CONFIRM_CREATE = "create"
@@ -177,6 +185,14 @@ internal object Routes {
     /** «Журнал» of an installation: what DeployOwner is reading for it. */
     fun journal() = Dest(JOURNAL, Layer.Sheet)
 
+    // «Маршруты»'s sheets and dialogs (B5a) are a profile's, as «Туннель»'s: each carries the profile it was opened for
+    fun routesApps(profile: Int) = Dest(ROUTES_APPS, Layer.Sheet, profile.toString())
+    fun routesList(profile: Int, ips: Boolean) = Dest(ROUTES_LIST, Layer.Sheet, "$profile|${if (ips) "ips" else "domains"}")
+    fun rulesTransfer(profile: Int) = Dest(RULES_TRANSFER, Layer.Dialog, profile.toString())
+
+    /** «Список RU доменов»: what it is, and the whole list on GitHub. */
+    fun ruList() = Dest(RU_LIST, Layer.Dialog)
+
     /** What stands for a subscription's URL where the URL itself must not be written. */
     fun subscriptionKey(url: String): String = url.trim().hashCode().toString()
 
@@ -212,6 +228,10 @@ internal object Routes {
         LOGIN_KEY to { dest, close -> LoginKeyDialog(dest.arg, close) },
         RUN_LOG to { dest, close -> RunLogSheet(dest.arg, close) },
         JOURNAL to { _, close -> JournalSheet(close) },
+        ROUTES_APPS to { dest, close -> RoutesAppsSheet(dest.arg, close) },
+        ROUTES_LIST to { dest, close -> RoutesListSheet(dest.arg, close) },
+        RULES_TRANSFER to { dest, close -> RulesTransferDialog(dest.arg, close) },
+        RU_LIST to { _, close -> RuListDialog(close) },
     )
 
     /** Set by instrumented tests only: routes of their own beside the app's. */

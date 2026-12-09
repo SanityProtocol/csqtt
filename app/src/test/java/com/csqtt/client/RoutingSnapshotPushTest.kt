@@ -2,6 +2,7 @@ package com.csqtt.client
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -23,7 +24,6 @@ class RoutingSnapshotPushTest {
             domainIsWhitelist = true,
             directDomainsBlack = "black.example.com",
             directDomainsWhite = "white.example.com",
-            excludeRuZonesEnabled = true,
             templateDomainsEnabled = true,
             ipIsWhitelist = false,
             directIpsBlack = "10.0.0.0/8",
@@ -32,16 +32,15 @@ class RoutingSnapshotPushTest {
         val f = fields(snapshot.toUpdate().toCommand())
         assertEquals("1", f["whitelist"])
         assertEquals("white.example.com", f["domains"])
-        // RU zones and the template are blacklist-only
-        assertEquals("0", f["ru"])
+        // the RU list is blacklist-only, and «RU-зоны» are no more (plan §0 item 21)
+        assertNull(f["ru"])
         assertEquals("0", f["template"])
         assertEquals("1", f["ip_enabled"])
         assertEquals("0", f["ip_whitelist"])
         assertEquals("10.0.0.0/8", f["ips"])
     }
 
-    @Test fun ruZonesOrTheTemplateAloneSwitchDomainRoutingOnInBlacklistMode() {
-        assertTrue(RoutingSnapshot(excludeRuZonesEnabled = true).hasDomainRules)
+    @Test fun theRuListAloneSwitchesDomainRoutingOnInBlacklistMode() {
         assertTrue(RoutingSnapshot(templateDomainsEnabled = true).hasDomainRules)
         assertFalse(RoutingSnapshot(domainIsWhitelist = true, templateDomainsEnabled = true).hasDomainRules)
         assertFalse(RoutingSnapshot(directDomainsWhite = "a.ru").hasDomainRules)   // the white list is not the active one
@@ -59,7 +58,7 @@ class RoutingSnapshotPushTest {
             ipIsWhite = true, ips = listOf("2.2.2.2"), domainsIsWhite = false,
         )
         val f = fields(rule.toUpdate().toCommand())
-        assertEquals(setOf("enabled", "ru", "template", "whitelist", "domains", "ip_enabled", "ip_whitelist", "ips"), f.keys)
+        assertEquals(setOf("enabled", "template", "whitelist", "domains", "ip_enabled", "ip_whitelist", "ips"), f.keys)
         assertEquals("1", f["enabled"])
         assertEquals("0", f["whitelist"])
         assertEquals("x.ru,y.ru", f["domains"])

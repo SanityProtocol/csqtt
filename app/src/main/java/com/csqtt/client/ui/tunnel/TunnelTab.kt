@@ -386,20 +386,7 @@ internal fun TunnelTab(
                 stringResource(R.string.tab_tunnel), style = Type.title, color = Csq.colors.text,
                 modifier = Modifier.padding(start = 4.dp, top = 2.dp).semantics { heading() },
             )
-            if (entry != null) {
-                ProfileContext(entry, connection) {
-                    // on the app's scope: a reconnect asked for by the pick goes out whatever becomes of the screen
-                    TunnelManager.scope.launch(Dispatchers.Main) {
-                        // What the form holds and has not stored yet — a field still in focus — is part of what is
-                        // asked: it is stored first, so the check reads it, as «Переподключить» does (the verify's
-                        // N2: a form whole on screen was refused until its last field was left)
-                        owners.drafts.storeAll()
-                        // a refusal marks what the form lacks, as a list's does: the shell keeps it, and the pick
-                        // that is made ends it
-                        if (pickUnlessItEndsTheTunnel(context, shell, profile) != null) owners.refusals.refuse(profile, RefusalKind.Pick)
-                    }
-                }
-            }
+            if (entry != null) ShownProfile(entry, connection)
             // What was refused for what the form holds: a reconnect, under a running tunnel on this profile; a pick —
             // «Сменить», or a tap in a list — while the profile is still not the connection; else a start. One line,
             // over the form (the verify's N4)
@@ -539,6 +526,30 @@ internal fun HoldDraft(commit: () -> Unit) {
  * connection is. Not before the store has said who the connection is ([connection] null).
  */
 internal fun shownIsNotConnection(shown: Int, connection: Int?): Boolean = connection != null && connection != shown
+
+/**
+ * [ProfileContext] for the profile [entry] a tab shows — «Туннель», and «Маршруты», which shows the same one (plan §0 item
+ * 21) — with «Сменить» making it the connection.
+ */
+@Composable
+internal fun ShownProfile(entry: ProfileEntry, connection: ProfileEntry?) {
+    val context = LocalContext.current.applicationContext
+    val shell = LocalStore.current
+    val owners = LocalOwners.current
+    val profile = entry.index
+    ProfileContext(entry, connection) {
+        // on the app's scope: a reconnect asked for by the pick goes out whatever becomes of the screen
+        TunnelManager.scope.launch(Dispatchers.Main) {
+            // What a form holds and has not stored yet — a field still in focus — is part of what is asked: it is
+            // stored first, so the check reads it, as «Переподключить» does (the verify's N2: a form whole on screen
+            // was refused until its last field was left)
+            owners.drafts.storeAll()
+            // a refusal marks what the form lacks, as a list's does: the shell keeps it, and the pick that is made
+            // ends it
+            if (pickUnlessItEndsTheTunnel(context, shell, profile) != null) owners.refusals.refuse(profile, RefusalKind.Pick)
+        }
+    }
+}
 
 /**
  * The profile the tab shows, and the way to another (the canvas, F-Tunnel, F-TunnelLook): its type as an icon, its name,

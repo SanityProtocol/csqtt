@@ -105,7 +105,14 @@ internal object StoreBackup {
      * Replaces every profile, VPS record and backed-up setting with the file's. Throws on a file that is not a backup, before
      * anything is changed. Secrets are encrypted again with this phone's key.
      */
-    fun restore(prefs: MutablePreferences, json: String, encrypt: (String) -> String, decrypt: (String?) -> String?) {
+    fun restore(
+        prefs: MutablePreferences,
+        json: String,
+        encrypt: (String) -> String,
+        decrypt: (String?) -> String?,
+        /** «Список RU доменов»'s domains ([RuDomains]): an older file's are taken out of its profiles' own lists. */
+        ruList: Set<String> = emptySet(),
+    ) {
         val root = JSONObject(json)
         require(root.optString("format") == FORMAT) { "not a csqtt backup" }
         require(root.optInt("version", 0) in 1..VERSION) { "backup version ${root.opt("version")}" }
@@ -190,6 +197,10 @@ internal object StoreBackup {
         // VK», the one it ran (settleVkAccess); a later file's are a way already
         val asItRan = root.optInt("store_schema", 0) < 12
         for (index in indices) SettingsStore.settleVkAccess(prefs, index, asItRan)
+        // and before its step 16 «Список RU доменов» as classic's switch left it: its domains copied into the profile's
+        // own list, which the step took back out. The file holds only what was stored, so an absent flag or LAN bypass
+        // stays absent, and reads ON as the update reads it
+        if (root.optInt("store_schema", 0) < 16) for (index in indices) SettingsStore.ruListOutOfOwnDomains(prefs, index, ruList)
         SettingsStore.bumpProfileEpoch(prefs)
         val activeKey = intPreferencesKey("active_profile")
         prefs[activeKey]?.let { if (it !in indices) prefs[activeKey] = CsqttConstants.Profiles.MIN_INDEX }

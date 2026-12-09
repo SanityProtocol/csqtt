@@ -382,7 +382,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
 
         private val Context.dataStore by preferencesDataStore(
             "settings",
-            produceMigrations = { listOf(StoreMigrations) },
+            produceMigrations = { context -> listOf(StoreMigrations(RuDomains.of(context).toSet())) },
         )
         private val ACTIVE_PROFILE = intPreferencesKey("active_profile")
         // The connection (card p3-list-notes): the profile a start connects and «Главная» shows as chosen. Written by a
@@ -571,7 +571,8 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         private val WIFI_DISMISSED = stringPreferencesKey("wifi_dismissed_ssids")
         private val DOMAIN_ROUTING_ENABLED = profileBoolean("domain_routing_enabled")
         private val DOMAIN_IS_WHITELIST = profileBoolean("domain_is_whitelist")
-        private val EXCLUDE_RU_ZONES_ENABLED = profileBoolean("exclude_ru_zones_enabled")
+        // «Список RU доменов» (P3 plan §0 item 21): ON when absent (store step 16); the core reads the file, the flag is all
+        // the profile holds. «RU-зоны» (`exclude_ru_zones_enabled`) is gone, and step 16 took its key out
         private val TEMPLATE_DOMAINS_ENABLED = profileBoolean("template_domains_enabled")
         private val DIRECT_DOMAINS = profileString("direct_domains")
         private val DIRECT_DOMAINS_BLACK = profileString("direct_domains_black")
@@ -581,8 +582,8 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         private val IP_IS_WHITELIST = profileBoolean("ip_is_whitelist")
         private val DIRECT_IPS_BLACK = profileString("direct_ips_black")
         private val DIRECT_IPS_WHITE = profileString("direct_ips_white")
-        // B5d2: «Все с VPN» (M-59), LAN bypass (M-64) and the device's DNS (M-67); their controls beyond the apps
-        // dialog are P3, the backup carries them
+        // B5d2: «Все с VPN» (M-59), LAN bypass (M-64) and the device's DNS (M-67), set on «Маршруты» (B5a). LAN bypass is ON
+        // when absent (the operator, 2026-11-29: «On by default»): a stored value, a backup's too, stays
         private val APP_ROUTING_ALL = profileBoolean("app_routing_all")
         private val LAN_BYPASS = profileBoolean("lan_bypass")
         private val DNS_OVERRIDE = profileString("dns_override")
@@ -716,9 +717,6 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         internal var cachedDomainIsWhitelist: Boolean? = null
 
         @Volatile
-        internal var cachedExcludeRuZonesEnabled: Boolean? = null
-
-        @Volatile
         internal var cachedTemplateDomainsEnabled: Boolean? = null
 
         @Volatile
@@ -745,27 +743,28 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         private val uiCacheStarted = java.util.concurrent.atomic.AtomicBoolean(false)
 
         private val STORE_SCHEMA_VERSION = intPreferencesKey("store_schema_version")
-        internal const val STORE_SCHEMA = 15
+        internal const val STORE_SCHEMA = 16
 
         /** Runs before the process's first read or write of the store, so nothing sees half-migrated data. */
-        private object StoreMigrations : DataMigration<Preferences> {
+        private class StoreMigrations(private val ruList: Set<String>) : DataMigration<Preferences> {
             override suspend fun shouldMigrate(currentData: Preferences): Boolean =
                 (currentData[STORE_SCHEMA_VERSION] ?: 0) < STORE_SCHEMA
 
             override suspend fun migrate(currentData: Preferences): Preferences =
-                currentData.toMutablePreferences().also(::migrateStore).toPreferences()
+                currentData.toMutablePreferences().also { migrateStore(it, ruList) }.toPreferences()
 
             override suspend fun cleanUp() = Unit
         }
 
         /** For the instrumented upgrade test, which opens a DataStore of its own on a 2.5.3 file. */
-        internal val storeMigrations: DataMigration<Preferences> get() = StoreMigrations
+        internal fun storeMigrations(context: Context): DataMigration<Preferences> = StoreMigrations(RuDomains.of(context).toSet())
 
         /**
          * The numbered store steps (M-38's rules): each runs once, while the stored version is below it, and derives from
-         * the data it finds. A fresh install runs every step on an empty store.
+         * the data it finds. A fresh install runs every step on an empty store. [ruList]: the domains of «Список RU
+         * доменов» ([RuDomains]), which step 16 takes back out of the profiles' own lists.
          */
-        internal fun migrateStore(prefs: MutablePreferences) {
+        internal fun migrateStore(prefs: MutablePreferences, ruList: Set<String> = emptySet()) {
             val from = prefs[STORE_SCHEMA_VERSION] ?: 0
             if (from >= STORE_SCHEMA) return
             // a step that throws would fail every read of the store, so a value it cannot handle only skips that step
@@ -895,6 +894,16 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 // operator, 2026-12-01, of «Удалить VPS из приложения»: the phone forgets how to sign in to the box
                 // by SSH, and the profiles and their pool go on working) — [serverDataToProfiles]
                 step { serverDataToProfiles(prefs) }
+            }
+            if (from < 16) {
+                // 2.6.0, P3 B5a: «Маршруты» (plan §0 item 21). «RU-зоны» goes: a hidden option, written by no screen. «Список
+                // RU доменов» is a flag the core acts on, ON when absent, and no longer copies its domains into the
+                // profile's own list as classic's switch did: they are taken back out where it put them
+                // ([ruListOutOfOwnDomains]). LAN bypass reads ON when absent: nothing to write, a stored value stays
+                for (profile in CsqttConstants.Profiles.MIN_INDEX..CsqttConstants.Profiles.MAX_INDEX) {
+                    prefs.remove(booleanPreferencesKey(slotKeyName("exclude_ru_zones_enabled", profile)))
+                    step { ruListOutOfOwnDomains(prefs, profile, ruList) }
+                }
             }
             prefs[STORE_SCHEMA_VERSION] = STORE_SCHEMA
         }
@@ -1219,6 +1228,32 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         }
 
         internal fun slotKeyName(name: String, index: Int): String = if (index == 0) name else "${name}_$index"
+
+        /**
+         * Store step 16's rule for «Список RU доменов», and its restore lines' (an older backup or settings file): on a
+         * profile whose list is ON, classic's switch had copied the list's domains into the profile's own black list —
+         * they come out, so «Свои домены» holds the user's own. A list that held none of them is left byte for byte.
+         */
+        internal fun ruListOutOfOwnDomains(prefs: MutablePreferences, profile: Int, ruList: Set<String>) {
+            if (ruList.isEmpty() || prefs[getProfileKey(TEMPLATE_DOMAINS_ENABLED, profile)] != true) return
+            val black = getProfileKey(DIRECT_DOMAINS_BLACK, profile)
+            val stored = prefs[black] ?: prefs[getProfileKey(DIRECT_DOMAINS, profile)] ?: return
+            val own = RoutingEntries.parseDomainsFromText(stored)
+            val left = own.filterNot(ruList::contains)
+            if (left.size == own.size) return
+            prefs[black] = left.joinToString(",")
+            prefs.remove(getProfileKey(DIRECT_DOMAINS, profile))
+        }
+
+        /**
+         * A settings file's restore line for store step 16: one written before it wrote `false` for a LAN bypass and a
+         * «Список RU доменов» it did not hold, so `false` there is taken as not held — ON, as the update reads them.
+         */
+        internal fun routingFromOlderFile(prefs: MutablePreferences, profile: Int, ruList: Set<String>) {
+            if (prefs[getProfileKey(LAN_BYPASS, profile)] == false) prefs.remove(getProfileKey(LAN_BYPASS, profile))
+            if (prefs[getProfileKey(TEMPLATE_DOMAINS_ENABLED, profile)] == false) prefs.remove(getProfileKey(TEMPLATE_DOMAINS_ENABLED, profile))
+            ruListOutOfOwnDomains(prefs, profile, ruList)
+        }
 
         /** Removes every key of [group] from [profile]'s slot: profile 0's are the base keys. */
         internal fun clearProfileKeys(prefs: MutablePreferences, profile: Int, group: ProfileKeyGroup) {
@@ -2573,14 +2608,10 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         prefs[getProfileKey(DOMAIN_ROUTING_ENABLED, profile)] ?: false
     }
 
-    val excludeRuZonesEnabled: Flow<Boolean> = dataStore.data.map { prefs ->
-        val profile = selectedProfile(prefs)
-        prefs[getProfileKey(EXCLUDE_RU_ZONES_ENABLED, profile)] ?: false
-    }
-
+    /** «Список RU доменов»: ON when absent (step 16). */
     val templateDomainsEnabled: Flow<Boolean> = dataStore.data.map { prefs ->
         val profile = selectedProfile(prefs)
-        prefs[getProfileKey(TEMPLATE_DOMAINS_ENABLED, profile)] ?: false
+        prefs[getProfileKey(TEMPLATE_DOMAINS_ENABLED, profile)] ?: true
     }
 
     val domainIsWhitelist: Flow<Boolean> = dataStore.data.map { prefs ->
@@ -2635,13 +2666,19 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             whitelistApps = apps(WHITELIST_APPS),
             excludedApps = apps(EXCLUDED_APPS),
             allApps = prefs[getProfileKey(APP_ROUTING_ALL, profile)] ?: false,
-            lanBypass = prefs[getProfileKey(LAN_BYPASS, profile)] ?: false,
+            lanBypass = prefs[getProfileKey(LAN_BYPASS, profile)] ?: true,
             dnsOverride = prefs[getProfileKey(DNS_OVERRIDE, profile)].orEmpty(),
             ipsWhitelist = ipsWhite,
             ips = prefs[getProfileKey(if (ipsWhite) DIRECT_IPS_WHITE else DIRECT_IPS_BLACK, profile)].orEmpty(),
             mtu = VpnMtu.effective(prefs[getProfileKey(VPN_MTU, profile)]),
         )
     }.distinctUntilChanged()
+
+    /** «Локальная сеть напрямую» (M-64): ON when absent. */
+    val lanBypass: Flow<Boolean> = dataStore.data.map { prefs -> prefs[getProfileKey(LAN_BYPASS, selectedProfile(prefs))] ?: true }
+
+    /** «DNS» (M-67 / D26): 1–2 IPv4 addresses in place of the server's; empty = «С сервера». */
+    val dnsOverride: Flow<String> = dataStore.data.map { prefs -> prefs[getProfileKey(DNS_OVERRIDE, selectedProfile(prefs))].orEmpty() }
 
     val appRoutingAll: Flow<Boolean> = dataStore.data.map { prefs ->
         prefs[getProfileKey(APP_ROUTING_ALL, selectedProfile(prefs))] ?: false
@@ -2655,6 +2692,34 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         }
     }
 
+    /** «Маршруты»: everything the tab shows of the profile's own rules, in one read (B5a). */
+    internal val routesView: Flow<RoutesView> = dataStore.data.map { prefs ->
+        val profile = selectedProfile(prefs)
+        fun apps(key: Preferences.Key<String>) = prefs[getProfileKey(key, profile)].orEmpty().split(',')
+            .filter { it.isNotBlank() && it !in VpnPlan.VK_PACKAGES }.toSet()
+        RoutesView(
+            appsWhitelist = prefs[getProfileKey(IS_WHITELIST, profile)] ?: false,
+            blackApps = apps(EXCLUDED_APPS),
+            whiteApps = apps(WHITELIST_APPS),
+            allApps = prefs[getProfileKey(APP_ROUTING_ALL, profile)] ?: false,
+            routing = routingSnapshotOf(prefs, profile),
+            lanBypass = prefs[getProfileKey(LAN_BYPASS, profile)] ?: true,
+            dnsOverride = prefs[getProfileKey(DNS_OVERRIDE, profile)].orEmpty(),
+        )
+    }.distinctUntilChanged()
+
+    private fun routingSnapshotOf(prefs: Preferences, profile: Int) = RoutingSnapshot(
+        domainIsWhitelist = prefs[getProfileKey(DOMAIN_IS_WHITELIST, profile)] ?: false,
+        directDomainsBlack = prefs[getProfileKey(DIRECT_DOMAINS_BLACK, profile)]
+            ?: prefs[getProfileKey(DIRECT_DOMAINS, profile)]
+            ?: "",
+        directDomainsWhite = prefs[getProfileKey(DIRECT_DOMAINS_WHITE, profile)] ?: "",
+        templateDomainsEnabled = prefs[getProfileKey(TEMPLATE_DOMAINS_ENABLED, profile)] ?: true,
+        ipIsWhitelist = prefs[getProfileKey(IP_IS_WHITELIST, profile)] ?: false,
+        directIpsBlack = prefs[getProfileKey(DIRECT_IPS_BLACK, profile)] ?: "",
+        directIpsWhite = prefs[getProfileKey(DIRECT_IPS_WHITE, profile)] ?: "",
+    )
+
     /** M-57: the active profile's domain and IP rules in one read (the black domain list falls back to the legacy key). */
     internal val routingSnapshot: Flow<RoutingSnapshot> = dataStore.data.map { prefs ->
         val profile = selectedProfile(prefs)
@@ -2664,8 +2729,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 ?: prefs[getProfileKey(DIRECT_DOMAINS, profile)]
                 ?: "",
             directDomainsWhite = prefs[getProfileKey(DIRECT_DOMAINS_WHITE, profile)] ?: "",
-            excludeRuZonesEnabled = prefs[getProfileKey(EXCLUDE_RU_ZONES_ENABLED, profile)] ?: false,
-            templateDomainsEnabled = prefs[getProfileKey(TEMPLATE_DOMAINS_ENABLED, profile)] ?: false,
+            templateDomainsEnabled = prefs[getProfileKey(TEMPLATE_DOMAINS_ENABLED, profile)] ?: true,
             ipIsWhitelist = prefs[getProfileKey(IP_IS_WHITELIST, profile)] ?: false,
             directIpsBlack = prefs[getProfileKey(DIRECT_IPS_BLACK, profile)] ?: "",
             directIpsWhite = prefs[getProfileKey(DIRECT_IPS_WHITE, profile)] ?: "",
@@ -3396,7 +3460,6 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 launch { isWhitelist.collect { cachedIsWhitelist = it } }
                 launch { domainRoutingEnabled.collect { cachedDomainRoutingEnabled = it } }
                 launch { domainIsWhitelist.collect { cachedDomainIsWhitelist = it } }
-                launch { excludeRuZonesEnabled.collect { cachedExcludeRuZonesEnabled = it } }
                 launch { templateDomainsEnabled.collect { cachedTemplateDomainsEnabled = it } }
                 launch { directDomains.collect { cachedDirectDomains = it } }
                 launch { directDomainsBlack.collect { cachedDirectDomainsBlack = it } }
@@ -3713,6 +3776,18 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             prefs[getProfileKey(EXCLUDED_APPS, profile)] = blacklist
             prefs[getProfileKey(WHITELIST_APPS, profile)] = whitelist
             if (isWhitelist != null) prefs[getProfileKey(IS_WHITELIST, profile)] = isWhitelist
+            prefs[SPLIT_TUNNEL_WHITELIST_MIGRATED] = true
+        }
+    }
+
+    /** «Приложения» of «Маршруты» (B5a): the mode, both lists and «Всё через туннель», in one write. */
+    internal suspend fun saveAppRules(whitelist: Boolean, black: Set<String>, white: Set<String>, allApps: Boolean) {
+        dataStore.edit { prefs ->
+            val profile = selectedProfile(prefs)
+            prefs[getProfileKey(EXCLUDED_APPS, profile)] = black.sorted().joinToString(",")
+            prefs[getProfileKey(WHITELIST_APPS, profile)] = white.sorted().joinToString(",")
+            prefs[getProfileKey(IS_WHITELIST, profile)] = whitelist
+            prefs[getProfileKey(APP_ROUTING_ALL, profile)] = allApps
             prefs[SPLIT_TUNNEL_WHITELIST_MIGRATED] = true
         }
     }
@@ -4130,10 +4205,14 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         }
     }
 
-    suspend fun saveExcludeRuZonesEnabled(enabled: Boolean) {
+    suspend fun saveLanBypass(enabled: Boolean) {
+        dataStore.edit { prefs -> prefs[getProfileKey(LAN_BYPASS, selectedProfile(prefs))] = enabled }
+    }
+
+    suspend fun saveDnsOverride(value: String) {
         dataStore.edit { prefs ->
-            val profile = selectedProfile(prefs)
-            prefs[getProfileKey(EXCLUDE_RU_ZONES_ENABLED, profile)] = enabled
+            val key = getProfileKey(DNS_OVERRIDE, selectedProfile(prefs))
+            if (value.isBlank()) prefs.remove(key) else prefs[key] = value
         }
     }
 
@@ -4470,8 +4549,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             exc.put("is_whitelist", prefs[getProfileKey(IS_WHITELIST, p)] ?: false)
             exc.put("domain_routing_enabled", prefs[getProfileKey(DOMAIN_ROUTING_ENABLED, p)] ?: false)
             exc.put("domain_is_whitelist", prefs[getProfileKey(DOMAIN_IS_WHITELIST, p)] ?: false)
-            exc.put("exclude_ru_zones_enabled", prefs[getProfileKey(EXCLUDE_RU_ZONES_ENABLED, p)] ?: false)
-            exc.put("template_domains_enabled", prefs[getProfileKey(TEMPLATE_DOMAINS_ENABLED, p)] ?: false)
+            exc.put("template_domains_enabled", prefs[getProfileKey(TEMPLATE_DOMAINS_ENABLED, p)] ?: true)
             exc.put("direct_domains_black", prefs[getProfileKey(DIRECT_DOMAINS_BLACK, p)] ?: prefs[getProfileKey(DIRECT_DOMAINS, p)] ?: "")
             exc.put("direct_domains_white", prefs[getProfileKey(DIRECT_DOMAINS_WHITE, p)] ?: "")
             exc.put("ip_routing_enabled", prefs[getProfileKey(IP_ROUTING_ENABLED, p)] ?: false)
@@ -4479,7 +4557,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             exc.put("direct_ips_black", prefs[getProfileKey(DIRECT_IPS_BLACK, p)] ?: "")
             exc.put("direct_ips_white", prefs[getProfileKey(DIRECT_IPS_WHITE, p)] ?: "")
             exc.put("app_routing_all", prefs[getProfileKey(APP_ROUTING_ALL, p)] ?: false)
-            exc.put("lan_bypass", prefs[getProfileKey(LAN_BYPASS, p)] ?: false)
+            exc.put("lan_bypass", prefs[getProfileKey(LAN_BYPASS, p)] ?: true)
             exc.put("dns_override", prefs[getProfileKey(DNS_OVERRIDE, p)] ?: "")
             root.put("exceptions", exc)
         }
@@ -4506,7 +4584,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
 
     /** Replaces every profile, VPS record and backed-up setting with the backup's; false if it is not a valid backup. */
     suspend fun restoreBackupJson(json: String): Boolean = runCatching {
-        dataStore.edit { prefs -> StoreBackup.restore(prefs, json, secureStore::encrypt, secureStore::decrypt) }
+        dataStore.edit { prefs -> StoreBackup.restore(prefs, json, secureStore::encrypt, secureStore::decrypt, RuDomains.of(appContext).toSet()) }
     }.isSuccess
 
     suspend fun importConfigJson(
@@ -4621,7 +4699,6 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                     if (exc.has("is_whitelist")) mutable[getProfileKey(IS_WHITELIST, p)] = exc.getBoolean("is_whitelist")
                     if (exc.has("domain_routing_enabled")) mutable[getProfileKey(DOMAIN_ROUTING_ENABLED, p)] = exc.getBoolean("domain_routing_enabled")
                     if (exc.has("domain_is_whitelist")) mutable[getProfileKey(DOMAIN_IS_WHITELIST, p)] = exc.getBoolean("domain_is_whitelist")
-                    if (exc.has("exclude_ru_zones_enabled")) mutable[getProfileKey(EXCLUDE_RU_ZONES_ENABLED, p)] = exc.getBoolean("exclude_ru_zones_enabled")
                     if (exc.has("template_domains_enabled")) mutable[getProfileKey(TEMPLATE_DOMAINS_ENABLED, p)] = exc.getBoolean("template_domains_enabled")
                     if (exc.has("direct_domains_black")) mutable[getProfileKey(DIRECT_DOMAINS_BLACK, p)] = exc.getString("direct_domains_black")
                     if (exc.has("direct_domains_white")) mutable[getProfileKey(DIRECT_DOMAINS_WHITE, p)] = exc.getString("direct_domains_white")
@@ -4632,6 +4709,9 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                     if (exc.has("app_routing_all")) mutable[getProfileKey(APP_ROUTING_ALL, p)] = exc.getBoolean("app_routing_all")
                     if (exc.has("lan_bypass")) mutable[getProfileKey(LAN_BYPASS, p)] = exc.getBoolean("lan_bypass")
                     if (exc.has("dns_override")) mutable[getProfileKey(DNS_OVERRIDE, p)] = exc.getString("dns_override")
+                    // a file written before the store's step 16 gets the step's rule: «Список RU доменов» and LAN
+                    // bypass as the update reads them, the list's domains out of the profile's own
+                    if (root.optInt("store_schema", 0) < 16) routingFromOlderFile(mutable, p, RuDomains.of(appContext).toSet())
                 }
                 if (includeSettings && root.has("settings")) {
                     val s = root.getJSONObject("settings")

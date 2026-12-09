@@ -66,7 +66,7 @@ import com.csqtt.client.ui.shell.SecretDrafts
 
 /** The switch itself; [SwitchRow] is the control. A stored value shows as it is, only a change slides. */
 @Composable
-private fun Toggle(checked: Boolean, enabled: Boolean) {
+internal fun Toggle(checked: Boolean, enabled: Boolean) {
     val colors = Csq.colors
     val at by animateDpAsState(if (checked) 21.dp else 3.dp, label = "toggle")
     Box(
@@ -158,10 +158,13 @@ internal fun Field(
             // description on the field was read in place of it
             decorationBox = { text ->
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    // what stands at the label's end says something of the field's value (a hash's status)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(label, style = Type.label, color = colors.muted, minLines = labelLines, modifier = Modifier.padding(start = 2.dp).weight(1f))
-                        labelEnd?.invoke()
+                    // what stands at the label's end says something of the field's value (a hash's status). A field with
+                    // no label (a search box) is said by its placeholder
+                    if (label.isNotEmpty() || labelEnd != null) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(label, style = Type.label, color = colors.muted, minLines = labelLines, modifier = Modifier.padding(start = 2.dp).weight(1f))
+                            labelEnd?.invoke()
+                        }
                     }
                     Row(
                         Modifier.fillMaxWidth().defaultMinSize(minHeight = 46.dp).clip(Shape.field).background(colors.raised)

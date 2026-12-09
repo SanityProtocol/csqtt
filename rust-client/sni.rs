@@ -210,50 +210,6 @@ pub fn extract_dns_info(payload: &[u8]) -> Option<(String, bool, Vec<IpAddr>)> {
     }
 }
 
-pub fn is_ru_zone(host: &str) -> bool {
-    const ASCII_SUFFIXES: &[&[u8]] = &[
-        b".ru",
-        b".su",
-        b".xn--p1ai",
-        b".xn--80adxhks",
-        b".xn--d1acj3b",
-        b".by",
-        b".xn--90ais",
-        b".kz",
-        b".xn--54b7fta0cc",
-    ];
-    const UTF8_SUFFIXES: &[&str] = &[
-        ".\u{440}\u{444}",
-        ".\u{43c}\u{43e}\u{441}\u{43a}\u{432}\u{430}",
-        ".\u{434}\u{435}\u{442}\u{438}",
-        ".\u{431}\u{435}\u{43b}",
-    ];
-    if host.eq_ignore_ascii_case("ru")
-        || host.eq_ignore_ascii_case("su")
-        || host.eq_ignore_ascii_case("xn--p1ai")
-        || host == "\u{440}\u{444}"
-        || host == "\u{43c}\u{43e}\u{441}\u{43a}\u{432}\u{430}"
-        || host == "\u{434}\u{435}\u{442}\u{438}"
-        || host == "\u{431}\u{435}\u{43b}"
-    {
-        return true;
-    }
-    let host_bytes = host.as_bytes();
-    for suffix in ASCII_SUFFIXES {
-        if host_bytes.len() >= suffix.len()
-            && host_bytes[host_bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
-        {
-            return true;
-        }
-    }
-    for suffix in UTF8_SUFFIXES {
-        if host.ends_with(suffix) {
-            return true;
-        }
-    }
-    false
-}
-
 pub static TEMPLATE_DOMAINS_RAW: &str = include_str!("../domains.txt");
 
 pub static TEMPLATE_DOMAINS_SET: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
@@ -305,16 +261,8 @@ pub fn is_domain_in_list(sni: &str, direct_domains: &[String]) -> bool {
     false
 }
 
-pub fn is_direct_domain(
-    sni: &str,
-    exclude_ru_zones: bool,
-    template_domains: bool,
-    direct_domains: &[String],
-) -> bool {
+pub fn is_direct_domain(sni: &str, template_domains: bool, direct_domains: &[String]) -> bool {
     let sni_trimmed = sni.trim_end_matches('.');
-    if exclude_ru_zones && is_ru_zone(sni_trimmed) {
-        return true;
-    }
     if template_domains && is_template_domain(sni_trimmed) {
         return true;
     }
@@ -325,7 +273,6 @@ pub fn is_direct_domain(
 pub fn is_direct_domain_mode(
     sni: &str,
     is_whitelist: bool,
-    exclude_ru_zones: bool,
     template_domains: bool,
     direct_domains: &[String],
     forced_domains: &[String],
@@ -339,7 +286,6 @@ pub fn is_direct_domain_mode(
     } else {
         is_direct_domain(
             sni_trimmed,
-            exclude_ru_zones,
             template_domains,
             direct_domains,
         )
@@ -430,7 +376,6 @@ pub fn evaluate_route(
     domain: Option<&str>,
     domain_routing_enabled: bool,
     domain_is_whitelist: bool,
-    exclude_ru_zones: bool,
     template_domains: bool,
     direct_domains: &[String],
     forced_domains: &[String],
@@ -442,7 +387,7 @@ pub fn evaluate_route(
         return RouteVerdict::Tunnel;
     }
 
-    // `!domain` (M-31) goes through the tunnel ahead of the RU zones, the template, the lists and
+    // `!domain` (M-31) goes through the tunnel ahead of the template, the lists and
     // the IP rules. An empty list (the usual case) costs nothing here.
     if domain_routing_enabled
         && let Some(d) = domain
@@ -454,7 +399,7 @@ pub fn evaluate_route(
     if domain_routing_enabled
         && !domain_is_whitelist
         && let Some(d) = domain
-        && is_direct_domain(d, exclude_ru_zones, template_domains, direct_domains)
+        && is_direct_domain(d, template_domains, direct_domains)
     {
         return RouteVerdict::Direct;
     }
@@ -823,42 +768,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_ru_zone_detection() {
-        assert!(is_ru_zone("yandex.ru"));
-        assert!(is_ru_zone("mail.ru"));
-        assert!(is_ru_zone("gosuslugi.ru"));
-        assert!(is_ru_zone("sub.domain.ru"));
-        assert!(is_ru_zone("test.su"));
-        assert!(is_ru_zone("test.рф"));
-        assert!(is_ru_zone("test.xn--p1ai"));
-        assert!(is_ru_zone("site.xn--80adxhks"));
-        assert!(is_ru_zone("portal.xn--d1acj3b"));
-        assert!(is_ru_zone("gov.by"));
-        assert!(is_ru_zone("site.бел"));
-        assert!(is_ru_zone("kaspi.kz"));
-        assert!(is_ru_zone("ru"));
-        assert!(is_ru_zone("su"));
-
-        assert!(!is_ru_zone("google.com"));
-        assert!(!is_ru_zone("youtube.com"));
-        assert!(!is_ru_zone("discord.gg"));
-        assert!(!is_ru_zone("github.com"));
-        assert!(!is_ru_zone("rust-lang.org"));
-        assert!(!is_ru_zone("notru.com"));
-    }
-
-    #[test]
     fn test_direct_domain_matching() {
         let custom = vec!["discord.com".to_string(), "telegram.org".to_string()];
-        assert!(is_direct_domain("yandex.ru", true, false, &custom));
-        assert!(is_direct_domain("discord.com", false, false, &custom));
-        assert!(is_direct_domain("cdn.discord.com", false, false, &custom));
-        assert!(is_direct_domain("telegram.org", false, false, &custom));
-        assert!(is_direct_domain("api.telegram.org", false, false, &custom));
-        assert!(!is_direct_domain("google.com", true, false, &custom));
-        assert!(!is_direct_domain("yandex.ru", false, false, &custom));
-        assert!(is_direct_domain("yandex.net", false, true, &custom));
-        assert!(!is_direct_domain("yandex.net", false, false, &custom));
+        assert!(is_direct_domain("discord.com", false, &custom));
+        assert!(is_direct_domain("cdn.discord.com", false, &custom));
+        assert!(is_direct_domain("telegram.org", false, &custom));
+        assert!(is_direct_domain("api.telegram.org", false, &custom));
+        assert!(!is_direct_domain("google.com", false, &custom));
+        assert!(!is_direct_domain("yandex.ru", false, &custom));
+        assert!(is_direct_domain("yandex.net", true, &custom));
+        assert!(!is_direct_domain("yandex.net", false, &custom));
     }
 
     #[test]
@@ -875,7 +794,7 @@ mod tests {
     }
 
     #[test]
-    fn force_tunnel_beats_ru_zone() {
+    fn force_tunnel_beats_the_template_and_the_lists() {
         let parsed = parse_direct_domains("!https://www.Panel.Example.ru/login, site.ru; ! , !nodot, foo!bar.ru");
         assert_eq!(parsed, vec!["!panel.example.ru".to_string(), "site.ru".to_string()]);
         let (plain, forced) = split_forced_domains(parsed);
@@ -909,7 +828,6 @@ mod tests {
                 true,
                 false,
                 true,
-                true,
                 &plain,
                 &forced,
                 true,
@@ -917,20 +835,22 @@ mod tests {
                 &every_ip,
             )
         };
-        // ahead of the RU zone, the plain list and an IP rule that sends everything direct
+        // ahead of the template, the plain list and an IP rule that sends everything direct
         assert_eq!(route("panel.example.ru"), RouteVerdict::Tunnel);
         assert_eq!(route("api.panel.example.ru."), RouteVerdict::Tunnel);
         assert_eq!(route("other.example.ru"), RouteVerdict::Direct);
         assert_eq!(route("site.ru"), RouteVerdict::Direct);
         // in the whitelist mode too
         assert_eq!(
-            evaluate_route(&ip, Some("panel.example.ru"), true, true, false, false, &[], &forced, false, false, &[]),
+            evaluate_route(&ip, Some("panel.example.ru"), true, true, false, &[], &forced, false, false, &[]),
             RouteVerdict::Tunnel
         );
         // DNS/SNI learning never marks it direct
-        assert!(!is_direct_domain_mode("panel.example.ru", false, true, true, &plain, &forced));
-        assert!(!is_direct_domain_mode("panel.example.ru", true, false, false, &[], &forced));
-        assert!(is_direct_domain_mode("other.example.ru", false, true, false, &plain, &forced));
+        assert!(!is_direct_domain_mode("panel.example.ru", false, true, &plain, &forced));
+        assert!(!is_direct_domain_mode("panel.example.ru", true, false, &[], &forced));
+        assert!(is_direct_domain_mode("site.ru", false, false, &plain, &forced));
+        // a name under .ru goes direct only by a list now: «RU-зоны» are gone (P3 plan §0 item 21)
+        assert!(!is_direct_domain_mode("other.example.ru", false, false, &plain, &forced));
     }
 
     #[test]
@@ -1155,14 +1075,12 @@ mod tests {
             "special.com",
             true,
             false,
-            false,
             &white_domains,
             &[]
         ));
         assert!(!is_direct_domain_mode(
             "sub.special.com",
             true,
-            false,
             false,
             &white_domains,
             &[]
@@ -1171,7 +1089,6 @@ mod tests {
             "vpn-only.org",
             true,
             false,
-            false,
             &white_domains,
             &[]
         ));
@@ -1179,14 +1096,12 @@ mod tests {
             "google.com",
             true,
             false,
-            false,
             &white_domains,
             &[]
         ));
         assert!(is_direct_domain_mode(
             "yandex.ru",
             true,
-            false,
             false,
             &white_domains,
             &[]
@@ -1200,7 +1115,6 @@ mod tests {
             "blocked.com",
             false,
             false,
-            false,
             &black_domains,
             &[]
         ));
@@ -1208,13 +1122,11 @@ mod tests {
             "sub.blocked.com",
             false,
             false,
-            false,
             &black_domains,
             &[]
         ));
         assert!(!is_direct_domain_mode(
             "normal.com",
-            false,
             false,
             false,
             &black_domains,
@@ -1242,7 +1154,6 @@ mod tests {
         evaluate_route(
             ip,
             None,
-            false,
             false,
             false,
             false,
@@ -1367,7 +1278,6 @@ mod tests {
                 false,
                 false,
                 false,
-                false,
                 &[],
                 &[],
                 false,
@@ -1383,7 +1293,6 @@ mod tests {
                 Some("vk.com"),
                 true,
                 false,
-                true,
                 false,
                 &direct_domains,
                 &[],
@@ -1399,7 +1308,6 @@ mod tests {
                 Some("gosuslugi.ru"),
                 true,
                 false,
-                true,
                 false,
                 &direct_domains,
                 &[],
@@ -1415,7 +1323,6 @@ mod tests {
                 Some("google.com"),
                 true,
                 false,
-                true,
                 false,
                 &direct_domains,
                 &[],
@@ -1431,7 +1338,6 @@ mod tests {
                 None,
                 true,
                 false,
-                true,
                 false,
                 &direct_domains,
                 &[],
@@ -1447,7 +1353,6 @@ mod tests {
                 Some("cloudflare.com"),
                 true,
                 false,
-                true,
                 false,
                 &direct_domains,
                 &[],
@@ -1463,7 +1368,6 @@ mod tests {
                 None,
                 true,
                 false,
-                true,
                 false,
                 &direct_domains,
                 &[],
@@ -1479,7 +1383,6 @@ mod tests {
                 Some("vk.com"),
                 true,
                 false,
-                true,
                 false,
                 &direct_domains,
                 &[],
@@ -1495,7 +1398,6 @@ mod tests {
                 &ip_8_8_8_8,
                 Some("vk.com"),
                 true,
-                false,
                 false,
                 false,
                 &direct_domains,
@@ -1513,7 +1415,6 @@ mod tests {
                 true,
                 false,
                 false,
-                false,
                 &direct_domains,
                 &[],
                 true,
@@ -1529,7 +1430,6 @@ mod tests {
                 true,
                 false,
                 false,
-                false,
                 &direct_domains,
                 &[],
                 true,
@@ -1546,7 +1446,6 @@ mod tests {
                 true,
                 true,
                 false,
-                false,
                 &direct_domains,
                 &[],
                 true,
@@ -1562,7 +1461,6 @@ mod tests {
                 true,
                 true,
                 false,
-                false,
                 &direct_domains,
                 &[],
                 true,
@@ -1577,7 +1475,6 @@ mod tests {
                 Some("unlisted.com"),
                 true,
                 true,
-                false,
                 false,
                 &direct_domains,
                 &[],
@@ -1595,7 +1492,6 @@ mod tests {
                 true,
                 true,
                 false,
-                false,
                 &direct_domains,
                 &[],
                 true,
@@ -1611,7 +1507,6 @@ mod tests {
                 true,
                 true,
                 false,
-                false,
                 &direct_domains,
                 &[],
                 true,
@@ -1626,7 +1521,6 @@ mod tests {
                 Some("unlisted.com"),
                 true,
                 true,
-                false,
                 false,
                 &direct_domains,
                 &[],
@@ -1654,7 +1548,6 @@ mod tests {
                 true,
                 true,
                 false,
-                false,
                 &direct_domains,
                 &[],
                 true,
@@ -1670,7 +1563,6 @@ mod tests {
                 None,
                 true,
                 true,
-                false,
                 false,
                 &direct_domains,
                 &[],
@@ -1689,7 +1581,6 @@ mod tests {
                 true,
                 true,
                 false,
-                false,
                 &direct_domains,
                 &[],
                 true,
@@ -1707,7 +1598,6 @@ mod tests {
                 true,
                 true,
                 false,
-                false,
                 &direct_domains,
                 &[],
                 true,
@@ -1723,7 +1613,6 @@ mod tests {
                 None,
                 true,
                 true,
-                false,
                 false,
                 &direct_domains,
                 &[],

@@ -92,9 +92,10 @@ class LanBypassRoutesTest {
         assertTrue(p.excludedRoutes.isEmpty())
     }
 
-    @Test fun api33AndLaterExcludeTheLocalRanges() {
+    @Test fun api33AndLaterExcludeTheLocalRangesAndKeepTheTunnelsOwnNetwork() {
         val p = plan(VpnSettings(lanBypass = true), sdk = 33)
-        assertEquals(listOf(Ipv4Prefix("0.0.0.0", 0)), p.routes)
+        // the server's own network, the tunnel's /24 (its address, its DNS, its panel), keeps its route into the tunnel
+        assertEquals(listOf(Ipv4Prefix("0.0.0.0", 0), Ipv4Prefix("10.16.0.0", 24)), p.routes)
         assertEquals(VpnPlan.LAN_PREFIXES, p.excludedRoutes)
     }
 
@@ -104,11 +105,13 @@ class LanBypassRoutesTest {
         for (lan in listOf("10.1.2.3", "192.168.1.1", "172.16.0.1", "172.31.255.255", "169.254.1.1", "100.64.0.1", "224.0.0.251", "255.255.255.255")) {
             assertFalse(lan, covers(p.routes, lan))
         }
+        // the tunnel's own network stays in it
+        assertTrue(covers(p.routes, "10.16.0.1"))
         for (public in listOf("0.0.0.1", "1.1.1.1", "8.8.8.8", "100.63.255.255", "100.128.0.0", "172.15.255.255", "172.32.0.0", "192.167.255.255", "223.255.255.255")) {
             assertTrue(public, covers(p.routes, public))
         }
-        // disjoint, and together with the local ranges the whole space
-        val total = p.routes.sumOf { it.size } + VpnPlan.LAN_PREFIXES.sumOf { it.size }
+        // disjoint, and together with the local ranges the whole space (the tunnel's /24 lies inside 10/8)
+        val total = p.routes.filter { it != Ipv4Prefix("10.16.0.0", 24) }.sumOf { it.size } + VpnPlan.LAN_PREFIXES.sumOf { it.size }
         assertEquals(1L shl 32, total)
     }
 
@@ -327,5 +330,96 @@ class VpnSettingsDifferTest {
         // with nothing in the black list the mode alone changes nothing the interface takes
         assertFalse(differ(white, before = VpnSettings(ips = "")))
         assertEquals(plan(VpnSettings(ips = "")), plan(white))
+    }
+}
+
+/**
+ * P3 B5a (plan §0 item 21): «Локальная сеть напрямую» is on by default, and «Сети VPN-сервера остаются в туннеле» for real —
+ * the tunnel's own /24 and the private parts of a list «through the tunnel» in force keep their routes into it.
+ */
+class ServerNetworksStayInTheTunnelTest {
+    private fun covers(prefixes: List<Ipv4Prefix>, ip: String): Boolean {
+        val v = ipv4ToLong(ip)
+        return prefixes.any { v >= it.start && v < it.start + it.size }
+    }
+
+    @Test fun withTheLocalNetworksDirectTheTunnelsOwnNetworkStaysIn() {
+        for (sdk in listOf(26, 34)) {
+            val p = plan(VpnSettings(lanBypass = true), sdk = sdk)
+            assertTrue("$sdk", Ipv4Prefix("10.16.0.0", 24) in p.routes)
+            assertFalse("$sdk: the rest of 10/8 is direct", covers(p.routes.filter { it.length > 0 }, "10.17.0.1"))
+        }
+        // with them in the tunnel there is nothing to keep
+        assertEquals(listOf(Ipv4Prefix("0.0.0.0", 0)), plan(VpnSettings(lanBypass = false)).routes)
+    }
+
+    @Test fun aWhiteListsPrivatePartsStayInTheTunnelAndItsPublicOnesAddNothing() {
+        val p = plan(VpnSettings(lanBypass = true, ipsWhitelist = true, ips = "192.168.5.0/24, 8.8.8.8, 10.1.1.1-10.1.1.6, 0.0.0.0/1"))
+        val kept = p.routes.filter { it.length > 0 }
+        // 192.168.5.0/24 itself; the range as the prefixes that cover it exactly; 0.0.0.0/1 holds the whole of 10/8
+        assertTrue(Ipv4Prefix("192.168.5.0", 24) in kept)
+        assertTrue(Ipv4Prefix("10.0.0.0", 8) in kept)
+        assertFalse(covers(kept, "8.8.8.8"))
+        assertFalse(covers(kept, "192.168.6.1"))
+        // a black list's addresses are no list «through the tunnel»
+        assertEquals(listOf(Ipv4Prefix("0.0.0.0", 0), Ipv4Prefix("10.16.0.0", 24)), plan(VpnSettings(lanBypass = true, ips = "192.168.5.0/24")).routes)
+    }
+
+    @Test fun aServerRulesWhiteListCountsAndTheLocalOneDoesNotWhileItIsInForce() {
+        val rule = ServerRoutingRule(isWhite = false, packages = emptyList(), domains = emptyList(), templateDomains = false, ipIsWhite = true, ips = listOf("172.20.0.0/16"))
+        val p = plan(VpnSettings(lanBypass = true, ipsWhitelist = true, ips = "192.168.5.0/24"), rule = rule)
+        assertTrue(Ipv4Prefix("172.20.0.0", 16) in p.routes)
+        assertFalse(Ipv4Prefix("192.168.5.0", 24) in p.routes)
+    }
+
+    @Test fun aRangeIsCutIntoThePrefixesThatCoverItExactly() {
+        assertEquals(
+            listOf(Ipv4Prefix("10.1.1.1", 32), Ipv4Prefix("10.1.1.2", 31), Ipv4Prefix("10.1.1.4", 31), Ipv4Prefix("10.1.1.6", 32)),
+            VpnPlan.rulePrefixes("10.1.1.1-10.1.1.6"),
+        )
+        assertEquals(listOf(Ipv4Prefix("0.0.0.0", 0)), VpnPlan.rulePrefixes("0.0.0.0-255.255.255.255"))
+        assertTrue(VpnPlan.rulePrefixes("10.1.1.9-10.1.1.1").isEmpty())
+        assertTrue(VpnPlan.rulePrefixes("bad").isEmpty())
+    }
+
+    @Test fun aWhiteListsPrivateEditMakesTheInterfaceAgainOnlyWithTheLocalNetworksDirect() {
+        val before = VpnSettings(lanBypass = true, ipsWhitelist = true, ips = "8.8.8.8")
+        assertTrue(VpnPlan.settingsDiffer(before, before.copy(ips = "8.8.8.8,192.168.5.0/24"), 34))
+        assertFalse(VpnPlan.settingsDiffer(before, before.copy(ips = "8.8.8.8,1.1.1.1"), 34))
+        val inTunnel = before.copy(lanBypass = false)
+        assertFalse(VpnPlan.settingsDiffer(inTunnel, inTunnel.copy(ips = "8.8.8.8,192.168.5.0/24"), 34))
+    }
+}
+
+/** D26: «Ручной DNS» refuses at the field what the interface could not use, by the one rule the VPN is built by. */
+class DnsFieldRefusalTest {
+    @Test fun eachRefusalHasItsReasonAndAUsableValueNone() {
+        assertEquals(DnsRefusal.Count, dnsRefusal("", lanBypass = true))
+        assertEquals(DnsRefusal.Count, dnsRefusal("1.1.1.1, 8.8.8.8, 9.9.9.9", lanBypass = true))
+        assertEquals(DnsRefusal.NotIpv4, dnsRefusal("dns.google", lanBypass = true))
+        assertEquals(DnsRefusal.NotIpv4, dnsRefusal("2001:4860::8888", lanBypass = true))
+        assertEquals(DnsRefusal.Unusable, dnsRefusal("127.0.0.1", lanBypass = true))
+        assertEquals(DnsRefusal.Unusable, dnsRefusal("224.0.0.251", lanBypass = true))
+        assertEquals(DnsRefusal.PrivateNeedsLan, dnsRefusal("192.168.1.1", lanBypass = false))
+        assertNull(dnsRefusal("192.168.1.1", lanBypass = true))
+        assertNull(dnsRefusal(" 1.1.1.1 , 8.8.8.8", lanBypass = false))
+    }
+
+    @Test fun theFieldAndTheInterfaceAgree() {
+        for (text in listOf("", "dns.google", "127.0.0.1", "10.0.0.1", "1.1.1.1", "1.1.1.1 8.8.8.8", "a, 1.1.1.1", "0.1.2.3")) {
+            for (lan in listOf(true, false)) {
+                assertEquals("$text / $lan", dnsRefusal(text, lan) == null, VpnPlan.dnsOverride(text, lan) != null)
+            }
+        }
+    }
+
+    @Test fun theListsProvidersAreTheTablesAndAPairIsShownByItsName() {
+        assertEquals(listOf("Yandex DNS", "Cloudflare DNS", "Google DNS", "AdGuard DNS"), DnsProviders.SHORT.map { it.name })
+        assertEquals(DnsChoice.Server, DnsChoice.of(""))
+        assertEquals(DnsChoice.Provider(DnsProviders.SHORT[1]), DnsChoice.of("1.1.1.1, 1.0.0.1"))
+        // a provider the short list does not offer, or one address of a pair, is the user's own
+        assertEquals(DnsChoice.Manual, DnsChoice.of("9.9.9.9,149.112.112.112"))
+        assertEquals(DnsChoice.Manual, DnsChoice.of("1.1.1.1"))
+        assertEquals("Quad9 DNS", dnsProfileName("9.9.9.9,149.112.112.112"))
     }
 }

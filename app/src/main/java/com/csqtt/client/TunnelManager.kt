@@ -89,22 +89,8 @@ internal fun displayVkHash(hash: String): String = hash.trim().let { value ->
     if (value.length <= 10) value else value.take(10) + "…"
 }
 
-internal fun dnsProfileName(dns: String): String = when (dns.trim()) {
-    "77.88.8.8,77.88.8.1" -> "Yandex DNS"
-    "1.1.1.1,1.0.0.1" -> "Cloudflare DNS"
-    "8.8.8.8,8.8.4.4" -> "Google DNS"
-    "94.140.14.14,94.140.15.14" -> "AdGuard DNS"
-    "111.88.96.54,111.88.96.55", "111.88.96.50,111.88.96.51" -> "Xbox DNS"
-    "83.220.169.155,212.109.195.93" -> "Comms DNS"
-    "193.233.112.67,193.233.112.88", "95.182.120.241,37.230.192.51" -> "Geohide DNS"
-    "9.9.9.9,149.112.112.112" -> "Quad9 DNS"
-    "208.67.222.222,208.67.220.220" -> "OpenDNS"
-    "95.189.32.74,195.208.5.1" -> "Rostelecom DNS"
-    "45.90.28.181,45.90.30.181" -> "NextDNS"
-    "195.208.6.1,195.208.7.1" -> "BI.ZONE DNS"
-    "195.208.4.1,195.208.5.1" -> "НСДИ DNS"
-    else -> "Пользовательский DNS"
-}
+/** A DNS pair by its provider's name ([DnsProviders], the one table); any other pair is the user's own. */
+internal fun dnsProfileName(dns: String): String = DnsProviders.of(dns)?.name ?: "Пользовательский DNS"
 
 internal fun withoutLogStickers(message: String): String = message
     .replace(LOG_STICKERS) { symbol ->
@@ -1811,30 +1797,16 @@ object TunnelManager {
 
         val totalWorkers = coreStreams(params, hashList)
         val cmd = coreBaseCommand(binaryPath, params, totalWorkers, effectiveAuthMode).toMutableList()
-        val isDomainRoutingActive = params.domainRoutingEnabled || params.excludeRuZones || params.templateDomains || params.directDomains.isNotBlank()
+        val isDomainRoutingActive = params.domainRoutingEnabled || params.templateDomains || params.directDomains.isNotBlank()
         if (isDomainRoutingActive) {
             cmd.add("--domain-routing")
             if (params.domainIsWhitelist) {
                 cmd.add("--domain-whitelist")
             }
-            if (params.excludeRuZones && !params.domainIsWhitelist) {
-                cmd.add("--exclude-ru-zones")
-            }
-            if (params.templateDomains && !params.domainIsWhitelist) {
-                cmd.add("--template-domains")
-                val templateFile = java.io.File(context.filesDir, "domains.txt")
-                if (!templateFile.exists() || templateFile.length() == 0L) {
-                    runCatching {
-                        context.assets.open("domains.txt").use { input ->
-                            templateFile.outputStream().use { output -> input.copyTo(output) }
-                        }
-                    }
-                }
-                if (templateFile.exists() && templateFile.length() > 0L) {
-                    cmd.add("--domains-file")
-                    cmd.add(templateFile.absolutePath)
-                }
-            }
+            // «Список RU доменов» is the flag alone: the core holds the list itself (the root domains.txt, built in). Its
+            // domains are not handed over as a file of the user's own any more — that copy in the app's files was never
+            // brought up to date after an update, and its 504 entries counted against the user's own 1024 (B5a)
+            if (params.templateDomains && !params.domainIsWhitelist) cmd.add("--template-domains")
             if (params.directDomains.isNotBlank()) {
                 val userFile = java.io.File(context.filesDir, "user.txt")
                 runCatching {
@@ -3012,28 +2984,6 @@ object TunnelManager {
         true
     }
 
-    /**
-     * M-63: a validated import, written at once from the process-wide scope (leaving the screen never cuts it short),
-     * then one VPN reload if it changed what the interface is built from; the routing observer pushes the domains and
-     * IPs to the core.
-     */
-    internal fun importRoutingRules(ctx: Context, plan: RoutingImportPlan) {
-        val appContext = ctx.applicationContext
-        scope.launch {
-            // the screen's import edits the profile open in it (run-profile review F1)
-            val store = SettingsStore(appContext)
-            val before = store.vpnSettings.first()
-            store.applyRoutingImport(plan)
-            // What the interface takes — the apps, and on Android 13+ the black IP list's routes — decides the reload
-            // (card p3-apply-bar, the operator, 2026-11-28: «Fix it now, same way»): it was made for any file with an
-            // apps section, changed or not, and never for one with IP rules alone, whose routes then waited for a
-            // reconnect. B5g (review F3): the run reads its own profile, so an import into another one leaves the
-            // running VPN alone
-            val differs = VpnPlan.settingsDiffer(before, store.vpnSettings.first(), android.os.Build.VERSION.SDK_INT)
-            if (differs && store.selectedProfileIndex.first() == runTargetProfile()) reloadVpn()
-        }
-    }
-
     /** M-55: one line naming the rule in force; the key keeps one entry, replaced on each change. */
     private fun logEffectiveServerRouting(rule: ServerRoutingRule) {
         updateLog(
@@ -3044,7 +2994,6 @@ object TunnelManager {
                 apps = rule.packages.size,
                 domainsWhite = rule.domainsIsWhite,
                 domains = rule.domains.size,
-                ruZones = false,
                 template = rule.templateDomains,
                 ipsWhite = rule.ipIsWhite,
                 ips = rule.ips.size,
@@ -3070,7 +3019,6 @@ object TunnelManager {
                 apps = apps,
                 domainsWhite = routing.domainIsWhitelist,
                 domains = count(routing.activeDomains),
-                ruZones = routing.useRuZones,
                 template = routing.useTemplate,
                 ipsWhite = routing.ipIsWhitelist,
                 ips = count(routing.activeIps),
@@ -3196,7 +3144,6 @@ data class TunnelParams(
     val customTurnIps: String = "",
     val domainRoutingEnabled: Boolean = false,
     val domainIsWhitelist: Boolean = false,
-    val excludeRuZones: Boolean = false,
     val templateDomains: Boolean = false,
     val directDomains: String = "",
     val ipRoutingEnabled: Boolean = false,
