@@ -99,6 +99,17 @@ class RuListStoreStepTest {
         // a 2.5.3 file without the key holds nothing either way
         assertEquals(false, SettingsStore.fileHolds(JSONObject("{}"), "lan_bypass", older = true))
     }
+
+    @Test
+    fun `an older settings file's own list is cleaned only where that file's switch had copied the list`() {
+        // the verify's V1: a file whose switch was off never copied the list — what it holds of it is the user's own
+        val off = JSONObject("""{"template_domains_enabled": false, "direct_domains_black": "vk.com,mine.example"}""")
+        val on = JSONObject("""{"template_domains_enabled": true, "direct_domains_black": "vk.com,mine.example"}""")
+        assertEquals(false, SettingsStore.fileCopiedRuList(off, older = true))
+        assertEquals(true, SettingsStore.fileCopiedRuList(on, older = true))
+        assertEquals(false, SettingsStore.fileCopiedRuList(on, older = false))
+        assertEquals(false, SettingsStore.fileCopiedRuList(JSONObject("""{"direct_domains_black": "vk.com"}"""), older = true))
+    }
 }
 
 /**

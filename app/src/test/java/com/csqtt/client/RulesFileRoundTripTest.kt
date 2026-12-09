@@ -75,7 +75,9 @@ class RulesFileRoundTripTest {
         val plan = ready("d.example a.example", current)
         assertEquals(1, plan.domainCount)
         val many = (1..1030).joinToString(",") { "\"d$it.example\"" }
-        assertEquals(6, ready("""{"domains": {"blacklist": [$many]}}""").skipped)
+        val capped = ready("""{"domains": {"blacklist": [$many]}}""")
+        // said apart from the malformed: they were only past the cap (the verify's V2)
+        assertEquals(0 to 6, capped.skipped to capped.overCap)
         val empty = RoutingRulesImport.parse(" ", true, true, true, RoutingImportCurrent(), ImportSource.File)
         assertEquals(RoutingImportResult.Refused("Файл пуст"), empty)
         val none = RoutingRulesImport.parse("nothing here", false, false, true, RoutingImportCurrent(), ImportSource.File)

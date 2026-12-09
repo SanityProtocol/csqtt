@@ -239,7 +239,8 @@ private fun OwnRules(
     val domainsSub = when {
         listed.isEmpty() -> stringResource(R.string.routes_not_set)
         routing.domainIsWhitelist -> stringResource(R.string.routes_only, listed.size)
-        direct == 0 -> stringResource(R.string.routes_all_tunnel)
+        // only «!домен»: the row speaks of the user's own, and «Список RU доменов» may still send its own direct (V3)
+        direct == 0 -> stringResource(R.string.routes_forced_only, listed.size)
         else -> stringResource(R.string.routes_except_own, direct)
     }
     val ips = remember(routing.activeIps) { com.csqtt.client.RoutingEntries.parseIpsFromText(routing.activeIps).size }

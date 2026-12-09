@@ -1253,6 +1253,13 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         internal fun fileHolds(exc: org.json.JSONObject, key: String, older: Boolean): Boolean =
             exc.has(key) && !(older && exc.optBoolean(key, true) == false)
 
+        /**
+         * Whether a settings file's own black list holds «Список RU доменов»'s domains as classic's switch copied them: a
+         * file written before store step 16 ([older]) whose switch was on (the verify's V1 of card p3-b5a-routes).
+         */
+        internal fun fileCopiedRuList(exc: org.json.JSONObject, older: Boolean): Boolean =
+            older && exc.has("direct_domains_black") && exc.optBoolean("template_domains_enabled", false)
+
         /** Removes every key of [group] from [profile]'s slot: profile 0's are the base keys. */
         internal fun clearProfileKeys(prefs: MutablePreferences, profile: Int, group: ProfileKeyGroup) {
             for ((name, key) in perProfileKeys) {
@@ -4712,8 +4719,9 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                     if (exc.has("app_routing_all")) mutable[getProfileKey(APP_ROUTING_ALL, p)] = exc.getBoolean("app_routing_all")
                     if (held("lan_bypass")) mutable[getProfileKey(LAN_BYPASS, p)] = exc.getBoolean("lan_bypass")
                     if (exc.has("dns_override")) mutable[getProfileKey(DNS_OVERRIDE, p)] = exc.getString("dns_override")
-                    // and its own black list as classic's switch left it: the list's domains out where the list is on
-                    if (older && exc.has("direct_domains_black")) ruListOutOfOwnDomains(mutable, p, RuDomains.of(appContext).toSet())
+                    // and its own black list as classic's switch left it: the list's domains out where THAT file's list was
+                    // on — one that was off never copied them, and what it holds of them is the user's own (the verify's V1)
+                    if (fileCopiedRuList(exc, older)) ruListOutOfOwnDomains(mutable, p, RuDomains.of(appContext).toSet())
                 }
                 if (includeSettings && root.has("settings")) {
                     val s = root.getJSONObject("settings")

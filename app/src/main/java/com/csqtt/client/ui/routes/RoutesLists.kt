@@ -218,6 +218,7 @@ internal fun RulesTransferSheet(profileArg: String, close: () -> Unit) {
                 val lines = listOfNotNull(
                     context.getString(R.string.routes_imported, parts.joinToString(", ")),
                     plan.skipped.takeIf { it > 0 }?.let { russianPlural(context, R.plurals.routes_imported_skipped, it) },
+                    plan.overCap.takeIf { it > 0 }?.let { russianPlural(context, R.plurals.routes_imported_over_cap, it) },
                     context.getString(R.string.routes_imported_live).takeIf { TunnelManager.running.value && TunnelManager.runTargetProfile() == profile },
                 )
                 say(lines.joinToString(" "), ok = true)

@@ -21,6 +21,8 @@ internal data class RoutingImportPlan(
     val domains: ListsImport? = null,
     val ips: ListsImport? = null,
     val skipped: Int = 0,
+    /** The entries past a list's cap ([RoutingEntries.MAX_LOCAL_ENTRIES]), left out: said apart from the malformed (V2). */
+    val overCap: Int = 0,
     /** Plain text adds to a list: what it brought there that the list did not hold. Null: a file's whole lists. */
     val added: Triple<Int, Int, Int>? = null,
 ) {
@@ -87,11 +89,11 @@ internal object RoutingRulesImport {
         }
         val plan = try {
             if (root != null) {
-                val skipped = intArrayOf(0)
-                fromJson(root, apps, domains, ips, current, skipped).copy(skipped = skipped[0])
+                val skipped = intArrayOf(0, 0)
+                fromJson(root, apps, domains, ips, current, skipped).copy(skipped = skipped[0], overCap = skipped[1])
             } else {
-                val skipped = intArrayOf(0)
-                fromText(trimmed, apps, domains, ips, current, skipped).copy(skipped = skipped[0])
+                val skipped = intArrayOf(0, 0)
+                fromText(trimmed, apps, domains, ips, current, skipped).copy(skipped = skipped[0], overCap = skipped[1])
             }
         } catch (e: SectionError) {
             return RoutingImportResult.Refused("Раздел «${e.section}» повреждён: правила не импортированы")
@@ -200,9 +202,9 @@ internal object RoutingRulesImport {
         if (black.isEmpty() && whiteList.isEmpty() && flat.isNotEmpty()) {
             if (white) whiteList = flat else black = flat
         }
-        // what is past a list's cap is left out, and counted with what was left out (F5)
-        black = black.distinct().also { skipped[0] += (it.size - RoutingEntries.MAX_LOCAL_ENTRIES).coerceAtLeast(0) }.take(RoutingEntries.MAX_LOCAL_ENTRIES)
-        whiteList = whiteList.distinct().also { skipped[0] += (it.size - RoutingEntries.MAX_LOCAL_ENTRIES).coerceAtLeast(0) }.take(RoutingEntries.MAX_LOCAL_ENTRIES)
+        // what is past a list's cap is left out, and counted apart from the malformed (F5, V2): skipped[1]
+        black = black.distinct().also { skipped[1] += (it.size - RoutingEntries.MAX_LOCAL_ENTRIES).coerceAtLeast(0) }.take(RoutingEntries.MAX_LOCAL_ENTRIES)
+        whiteList = whiteList.distinct().also { skipped[1] += (it.size - RoutingEntries.MAX_LOCAL_ENTRIES).coerceAtLeast(0) }.take(RoutingEntries.MAX_LOCAL_ENTRIES)
         // as before: a list is written when it has entries or is the section's active one (an empty active list clears it)
         return ListsImport(
             black = black.takeIf { it.isNotEmpty() || !white },
@@ -264,7 +266,7 @@ internal object RoutingRulesImport {
     ): Pair<ListsImport, Int> {
         val stored = parse(if (white) whiteStored else blackStored)
         val all = (stored + imported).distinct()
-        skipped[0] += (all.size - RoutingEntries.MAX_LOCAL_ENTRIES).coerceAtLeast(0)
+        skipped[1] += (all.size - RoutingEntries.MAX_LOCAL_ENTRIES).coerceAtLeast(0)
         val combined = all.take(RoutingEntries.MAX_LOCAL_ENTRIES)
         return ListsImport(black = combined.takeUnless { white }, white = combined.takeIf { white }, isWhitelist = null) to
             (combined.size - stored.distinct().size).coerceAtLeast(0)

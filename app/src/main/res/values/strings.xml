@@ -694,6 +694,13 @@
         <item quantity="many">Пропущено %1$d записей: неверный формат.</item>
         <item quantity="other">Пропущено %1$d записи: неверный формат.</item>
     </plurals>
+    <plurals name="routes_imported_over_cap">
+        <item quantity="one">Не вошла %1$d запись: в списке не больше 1024.</item>
+        <item quantity="few">Не вошли %1$d записи: в списке не больше 1024.</item>
+        <item quantity="many">Не вошло %1$d записей: в списке не больше 1024.</item>
+        <item quantity="other">Не вошло %1$d записи: в списке не больше 1024.</item>
+    </plurals>
+    <string name="routes_forced_only">Свои: %1$d — всегда через туннель</string>
     <string name="routes_imported_live">Правила применены, туннель не перезапускался.</string>
     <string name="routes_file_name">csqtt-rules.json</string>
 
