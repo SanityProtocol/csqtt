@@ -446,10 +446,8 @@ pub struct VkServer {
 
 #[derive(Default)]
 struct Direct {
-    /// The password ids, made once for the password list they were made of (its SHA-256): a request is looked up, never
-    /// every password's keys derived again
-    ids: ([u8; 32], HashMap<[u8; 32], String>),
-    by_key: HashMap<[u8; 32], u64>,
+    /// When each password's last fresh request was taken.
+    by_password: HashMap<String, u64>,
     by_source: HashMap<std::net::IpAddr, (u64, u32)>,
     /// Answers already sealed, by request nonce: a resend of the request from the same address gets them again — to
     /// that address only (an answer is never reflected to another: the review's F20).
@@ -1056,50 +1054,29 @@ impl VkServer {
         entry.1 <= DIRECT_PER_SOURCE_PER_MIN
     }
 
-    /// The first look at an admitted direct request (no VK yet): its password (by its id among the ones the server knows),
-    /// its MAC and window, a resend of one already answered. Silent for anything a password holder did not send.
-    pub fn take_direct(&self, packet: &[u8], source: std::net::IpAddr, passwords: &[String], now: u64) -> DirectStep {
-        use sha2::Digest;
-        let Some(id) = turn_logins::request_id(packet) else {
-            return DirectStep::Ignore;
-        };
+    /// The first look at an admitted direct request (no VK yet), one its password's key opened within its window (the
+    /// dataplane's trial, F22): a resend of one already answered, one still being made, one too soon after its
+    /// password's last.
+    pub fn take_direct(&self, password: &str, request: &turn_logins::Request, source: std::net::IpAddr, now: u64) -> DirectStep {
         let mut direct = crate::lock_unpoison(&self.direct);
         direct.answered.retain(|_, (at, _, _)| *at + ANSWERED_KEEP_SECS > now);
-        let mut list = sha2::Sha256::new();
-        for password in passwords {
-            list.update(password.as_bytes());
-            list.update([0]);
-        }
-        let fingerprint: [u8; 32] = list.finalize().into();
-        if direct.ids.0 != fingerprint || (direct.ids.1.is_empty() && !passwords.is_empty()) {
-            direct.ids = (fingerprint, passwords.iter().map(|password| (turn_logins::Keys::of(password).id, password.clone())).collect());
-        }
-        let Some(password) = direct.ids.1.get(&id).cloned() else {
-            return DirectStep::Ignore;
-        };
-        let keys = turn_logins::Keys::of(&password);
-        let Some(request) = turn_logins::open_request(packet, &keys, now) else {
-            return DirectStep::Ignore;
-        };
         if let Some((_, from, parts)) = direct.answered.get(&request.nonce) {
             return if *from == source { DirectStep::Again(parts.clone()) } else { DirectStep::Ignore };
         }
         if direct.in_flight.contains(&request.nonce) {
             return DirectStep::Ignore;
         }
-        if direct.by_key.get(&id).is_some_and(|at| *at + DIRECT_PER_KEY_SECS > now) {
+        if direct.by_password.get(password).is_some_and(|at| *at + DIRECT_PER_KEY_SECS > now) {
             return DirectStep::Ignore;
         }
-        direct.by_key.insert(id, now);
+        direct.by_password.insert(password.to_owned(), now);
         direct.in_flight.insert(request.nonce);
-        DirectStep::Fresh { password, request }
+        DirectStep::Fresh { password: password.to_owned(), request: request.clone() }
     }
 
     /// The sealed answer to a fresh direct request, kept for its resends.
     pub fn seal_direct(&self, password: &str, request: &turn_logins::Request, source: std::net::IpAddr, logins: &Logins) -> Vec<Vec<u8>> {
-        let mut answer_nonce = [0u8; 12];
-        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut answer_nonce);
-        let parts = turn_logins::seal_answer(&turn_logins::Keys::of(password), request.nonce, answer_nonce, logins);
+        let parts = turn_logins::seal_answer(&turn_logins::Keys::of(password), request.nonce, logins);
         let mut direct = crate::lock_unpoison(&self.direct);
         direct.in_flight.remove(&request.nonce);
         direct.answered.insert(request.nonce, (now_secs(), source, parts.clone()));
@@ -1501,32 +1478,29 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_direct_request_is_answered_only_to_a_password_and_once_a_key_until_it_is_answered() {
+    fn a_direct_request_is_answered_only_to_its_address_and_once_a_password_until_it_is_answered() {
         let dir = dir("direct");
         let vk = server(&dir, &Arc::new(Script::default()));
-        let keys = turn_logins::Keys::of("pw");
         let now = 1_000_000;
-        let packet = turn_logins::request(&keys, [5; 12], now, 20, Some(7));
-        let passwords = vec!["other".to_owned(), "pw".to_owned()];
+        let opened = |password: &str, at: u64| {
+            let (_, packet) = turn_logins::request(&turn_logins::Keys::of(password), at, 20, Some(7)).unwrap();
+            turn_logins::open_request(&packet, &turn_logins::RequestKey::of(password), at).unwrap()
+        };
+        let first = opened("pw", now);
         let source: std::net::IpAddr = "198.51.100.7".parse().unwrap();
-        assert_eq!(vk.take_direct(&packet, source, &["nope".to_owned()], now), DirectStep::Ignore, "an unknown key: silent");
-        let DirectStep::Fresh { password, request } = vk.take_direct(&packet, source, &passwords, now) else { panic!() };
-        assert_eq!((password.as_str(), request.streams, request.device), ("pw", 20, Some(7)));
-        assert_eq!(vk.take_direct(&packet, source, &passwords, now), DirectStep::Ignore, "a resend while it is made");
+        let DirectStep::Fresh { password, request } = vk.take_direct("pw", &first, source, now) else { panic!() };
+        assert_eq!((password.as_str(), &request), ("pw", &first));
+        assert_eq!(vk.take_direct("pw", &first, source, now), DirectStep::Ignore, "a resend while it is made");
         let logins = Logins { version: turn_logins::VERSION, refused: refusal::BUSY.into(), ..Default::default() };
         let parts = vk.seal_direct(&password, &request, source, &logins);
-        assert_eq!(vk.take_direct(&packet, source, &passwords, now), DirectStep::Again(parts.clone()), "a resend after");
+        assert_eq!(vk.take_direct("pw", &first, source, now), DirectStep::Again(parts.clone()), "a resend after");
         let other: std::net::IpAddr = "203.0.113.99".parse().unwrap();
-        assert_eq!(vk.take_direct(&packet, other, &passwords, now), DirectStep::Ignore, "never reflected to another address");
-        let next = turn_logins::request(&keys, [6; 12], now + 1, 20, Some(7));
-        assert_eq!(vk.take_direct(&next, source, &passwords, now + 1), DirectStep::Ignore, "one a key per 5 s");
-        assert!(matches!(vk.take_direct(&next, source, &passwords, now + 6), DirectStep::Fresh { .. }));
-        let mut forged = turn_logins::request(&keys, [8; 12], now + 7, 20, Some(7));
-        forged[60] ^= 1;
-        assert_eq!(vk.take_direct(&forged, source, &passwords, now + 20), DirectStep::Ignore, "a forged one");
-        // a password added since: the ids are made again for the new list
-        let added = turn_logins::request(&turn_logins::Keys::of("new"), [9; 12], now + 30, 10, None);
-        assert!(matches!(vk.take_direct(&added, source, &[passwords.clone(), vec!["new".to_owned()]].concat(), now + 30), DirectStep::Fresh { .. }));
+        assert_eq!(vk.take_direct("pw", &first, other, now), DirectStep::Ignore, "never reflected to another address");
+        let next = opened("pw", now + 1);
+        assert_eq!(vk.take_direct("pw", &next, source, now + 1), DirectStep::Ignore, "one a password per 5 s");
+        assert!(matches!(vk.take_direct("pw", &next, source, now + 6), DirectStep::Fresh { .. }));
+        // another password's request is its own
+        assert!(matches!(vk.take_direct("new", &opened("new", now + 6), source, now + 6), DirectStep::Fresh { .. }));
         // a source past its share a minute is dropped before anything is looked at; another source is not
         let flood: std::net::IpAddr = "198.51.100.8".parse().unwrap();
         for _ in 0..DIRECT_PER_SOURCE_PER_MIN {

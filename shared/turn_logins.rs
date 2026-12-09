@@ -4,16 +4,17 @@
 //!
 //! A client's first logins cannot come through the tunnel: the tunnel rides VK's relay, which needs a login. So they
 //! come straight from the tunnel's own UDP port (the operator, 2026-12-04, Q30: «why don't we send via the tunnel
-//! port?»): one padded request, authenticated with a key from the connection password, and an answer sealed with
-//! another key from it. To anyone without the password the port stays as silent as it is to any stray packet. Once the
-//! tunnel runs, fresh logins come through it (`TURNLOGINS`, chunked as `HASHES`), and the app keeps the last ones, so a
-//! start within their life needs nothing but VK's relays.
+//! port?»): one request sealed with a key from the connection password, and an answer sealed with another key from it.
+//! Neither carries a mark (card p3-direct-request-disguise, the review's F22): to anyone without the password the
+//! request and each part of its answer are random bytes of a length drawn for each, where a fixed prefix, a fixed length
+//! and the password's id in clear let one DPI rule drop every request, name the server, and link one password's first
+//! starts. The server finds a request's password by trying each password's key on it. To anyone without the password the
+//! port stays as silent as it is to any stray packet. Once the tunnel runs, fresh logins come through it (`TURNLOGINS`,
+//! chunked as `HASHES`), and the app keeps the last ones, so a start within their life needs nothing but VK's relays.
 #![allow(dead_code)]
 
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use hkdf::Hkdf;
-use hmac::digest::KeyInit;
-use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
@@ -61,49 +62,66 @@ pub mod refusal {
     pub const DEVICES: &str = "devices";
 }
 
+/// The logins' own version (the JSON the app keeps and the tunnel pushes), not the wire's: the wire is told apart by its
+/// keys (the HKDF salt names its version).
 pub const VERSION: u32 = 1;
-pub const REQUEST_MAGIC: &[u8; 14] = b"\xffCSQTT_TURN_Q1";
-pub const ANSWER_MAGIC: &[u8; 14] = b"\xffCSQTT_TURN_A1";
-/// A request is padded to this, so that an answer (at most [`MAX_PARTS`] datagrams of at most [`PART_MAX`] bytes, and
-/// only ever to a password's holder) is never much more than what asked for it.
-pub const REQUEST_LEN: usize = 1100;
-pub const PART_MAX: usize = 1000;
+/// A request is this long, drawn for each request. The band's low end bounds every answer part ([`PART_MAX`]).
+pub const REQUEST_MIN: usize = 1000;
+pub const REQUEST_MAX: usize = 1200;
+/// An answer part is this long, drawn for each part: never longer than the shortest request, so no datagram of an answer
+/// is longer than the one that asked for it (and an answer goes only to a password's holder, to the address it came from).
+pub const PART_MIN: usize = 600;
+pub const PART_MAX: usize = REQUEST_MIN;
 pub const MAX_PARTS: usize = 8;
 /// A request older or newer than this is not answered (a replay of a captured one).
 pub const REQUEST_WINDOW_SECS: u64 = 600;
-const HEADER_LEN: usize = 14 + 12 + 32 + 8 + 2 + 16;
+const SALT: &[u8] = b"csqtt turn logins v2";
+const NONCE_LEN: usize = 12;
 const TAG_LEN: usize = 16;
-const ANSWER_HEAD: usize = 14 + 12 + 12 + 1 + 1;
+/// A request's body: when (8), the streams (2), the device (16).
+const BODY_LEN: usize = 8 + 2 + 16;
+const SEALED_BODY: usize = BODY_LEN + TAG_LEN;
+/// An answer part's head, sealed with its chunk: the answer's id (8), the part's place and the count, the chunk's length (2).
+const PART_HEAD: usize = 8 + 1 + 1 + 2;
+/// The bytes of a part that are not its chunk.
+const PART_ROOM: usize = NONCE_LEN + PART_HEAD + TAG_LEN;
 
-/// The three keys a password gives: its id (what a request names it by), the request's MAC key and the answer's key.
+/// The key a request is sealed with — what the server tries on a datagram, one a password (the dataplane keeps them).
+pub struct RequestKey(LessSafeKey);
+
+impl RequestKey {
+    pub fn of(password: &str) -> Self {
+        Self(derive(password, b"request"))
+    }
+}
+
+/// A password's two keys: the request's and the answer's.
 pub struct Keys {
-    pub id: [u8; 32],
-    mac: [u8; 32],
-    seal: [u8; 32],
+    pub request: RequestKey,
+    answer: LessSafeKey,
 }
 
 impl Keys {
     pub fn of(password: &str) -> Self {
-        let hk = Hkdf::<Sha256>::new(Some(b"csqtt turn logins v1"), password.as_bytes());
-        let mut keys = Self { id: [0; 32], mac: [0; 32], seal: [0; 32] };
-        let _ = hk.expand(b"id", &mut keys.id);
-        let _ = hk.expand(b"mac", &mut keys.mac);
-        let _ = hk.expand(b"seal", &mut keys.seal);
-        keys
+        Self { request: RequestKey::of(password), answer: derive(password, b"answer") }
     }
+}
 
-    fn tag(&self, data: &[u8]) -> [u8; TAG_LEN] {
-        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&self.mac).expect("hmac takes any key length");
-        mac.update(data);
-        let full = mac.finalize().into_bytes();
-        let mut tag = [0u8; TAG_LEN];
-        tag.copy_from_slice(&full[..TAG_LEN]);
-        tag
-    }
+fn derive(password: &str, what: &[u8]) -> LessSafeKey {
+    let mut key = [0u8; 32];
+    let _ = Hkdf::<Sha256>::new(Some(SALT), password.as_bytes()).expand(what, &mut key);
+    LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &key).expect("a 32-byte AES-256 key"))
+}
 
-    fn sealing_key(&self) -> LessSafeKey {
-        LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &self.seal).expect("a 32-byte AES-256 key"))
-    }
+fn fill(dest: &mut [u8]) -> Option<()> {
+    aws_lc_rs::rand::fill(dest).ok()
+}
+
+/// A length drawn from `low..=high`.
+fn drawn(low: usize, high: usize) -> Option<usize> {
+    let mut bytes = [0u8; 4];
+    fill(&mut bytes)?;
+    Some(low + u32::from_be_bytes(bytes) as usize % (high - low + 1))
 }
 
 /// A request as the server reads it.
@@ -116,142 +134,160 @@ pub struct Request {
     pub device: Option<u128>,
 }
 
-/// Whether a datagram is a logins request at all — the dataplane's check, before anything is looked up.
-pub fn is_request(packet: &[u8]) -> bool {
-    packet.len() == REQUEST_LEN && packet.starts_with(REQUEST_MAGIC)
+/// Whether a datagram may be a request: its length is in the band — the dataplane's check before it tries any key.
+pub fn may_be_request(packet: &[u8]) -> bool {
+    (REQUEST_MIN..=REQUEST_MAX).contains(&packet.len())
 }
 
-/// The password id a request names (only the shape is checked; [`open_request`] checks the rest).
-pub fn request_id(packet: &[u8]) -> Option<[u8; 32]> {
-    if !is_request(packet) {
-        return None;
+/// The request's length is sealed with it: one cut or grown on the way does not open.
+fn request_aad(len: usize) -> [u8; 2] {
+    (len as u16).to_be_bytes()
+}
+
+/// A request of `streams` streams for `device`, made at `at` (unix s): its nonce (its answer is sealed to it) and the
+/// datagram — the nonce, the sealed body, then random bytes to a length drawn from the band. The datagram opens with the
+/// nonce, so the nonce's first byte is never one the server reads as DTLS (20..=63): its dataplane hands such a datagram
+/// to its DTLS handshakes before anything else. None only when the system gives no random bytes.
+pub fn request(keys: &Keys, at: u64, streams: u16, device: Option<u128>) -> Option<([u8; 12], Vec<u8>)> {
+    let mut nonce = [0u8; NONCE_LEN];
+    loop {
+        fill(&mut nonce)?;
+        if !crate::dtls::is_dtls_packet(&nonce) {
+            break;
+        }
     }
-    packet[26..58].try_into().ok()
-}
-
-/// A request of `streams` streams for `device`, at `at` (unix s), under a fresh random `nonce`.
-pub fn request(keys: &Keys, nonce: [u8; 12], at: u64, streams: u16, device: Option<u128>) -> Vec<u8> {
-    let mut packet = Vec::with_capacity(REQUEST_LEN);
-    packet.extend_from_slice(REQUEST_MAGIC);
+    let len = drawn(REQUEST_MIN, REQUEST_MAX)?;
+    let mut body = Vec::with_capacity(SEALED_BODY);
+    body.extend_from_slice(&at.to_be_bytes());
+    body.extend_from_slice(&streams.to_be_bytes());
+    body.extend_from_slice(&device.unwrap_or(0).to_be_bytes());
+    keys.request
+        .0
+        .seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(request_aad(len)), &mut body)
+        .ok()?;
+    let mut packet = Vec::with_capacity(len);
     packet.extend_from_slice(&nonce);
-    packet.extend_from_slice(&keys.id);
-    packet.extend_from_slice(&at.to_be_bytes());
-    packet.extend_from_slice(&streams.to_be_bytes());
-    packet.extend_from_slice(&device.unwrap_or(0).to_be_bytes());
-    let tag = keys.tag(&packet);
-    packet.extend_from_slice(&tag);
-    packet.resize(REQUEST_LEN, 0);
-    packet
+    packet.extend_from_slice(&body);
+    let sealed_end = packet.len();
+    packet.resize(len, 0);
+    fill(&mut packet[sealed_end..])?;
+    Some((nonce, packet))
 }
 
-/// The request in `packet` if `keys` made it (its MAC holds) and it is within [`REQUEST_WINDOW_SECS`] of `now`.
-pub fn open_request(packet: &[u8], keys: &Keys, now: u64) -> Option<Request> {
-    if !is_request(packet) || packet[26..58] != keys.id {
+/// The request in `packet` if `key`'s password sealed it and it was made within [`REQUEST_WINDOW_SECS`] of `now`; None
+/// for anything else, at the cost of one AES-GCM open of 42 bytes. The random bytes after the sealed body are not read.
+pub fn open_request(packet: &[u8], key: &RequestKey, now: u64) -> Option<Request> {
+    if !may_be_request(packet) {
         return None;
     }
-    let tag = keys.tag(&packet[..HEADER_LEN]);
-    if !bool::from(subtle_eq(&tag, &packet[HEADER_LEN..HEADER_LEN + TAG_LEN])) {
-        return None;
-    }
-    let at = u64::from_be_bytes(packet[58..66].try_into().ok()?);
+    let nonce: [u8; NONCE_LEN] = packet[..NONCE_LEN].try_into().ok()?;
+    let mut sealed = [0u8; SEALED_BODY];
+    sealed.copy_from_slice(&packet[NONCE_LEN..NONCE_LEN + SEALED_BODY]);
+    let body = key
+        .0
+        .open_in_place(Nonce::assume_unique_for_key(nonce), Aad::from(request_aad(packet.len())), &mut sealed)
+        .ok()?;
+    let at = u64::from_be_bytes(body[0..8].try_into().ok()?);
     if at.abs_diff(now) > REQUEST_WINDOW_SECS {
         return None;
     }
-    let streams = u16::from_be_bytes(packet[66..68].try_into().ok()?);
-    let device = u128::from_be_bytes(packet[68..84].try_into().ok()?);
-    Some(Request {
-        nonce: packet[14..26].try_into().ok()?,
-        at,
-        streams,
-        device: (device != 0).then_some(device),
-    })
+    let streams = u16::from_be_bytes(body[8..10].try_into().ok()?);
+    let device = u128::from_be_bytes(body[10..26].try_into().ok()?);
+    Some(Request { nonce, at, streams, device: (device != 0).then_some(device) })
 }
 
-fn subtle_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
-/// The answer to the request `request_nonce`: `logins` sealed under a fresh `answer_nonce`, in datagrams of at most
-/// [`PART_MAX`] sealed bytes. Empty when it would need more than [`MAX_PARTS`].
-pub fn seal_answer(keys: &Keys, request_nonce: [u8; 12], answer_nonce: [u8; 12], logins: &Logins) -> Vec<Vec<u8>> {
-    let Ok(mut sealed) = serde_json::to_vec(logins) else {
+/// The answer to the request `request_nonce`: `logins` in as few parts as hold them, each part sealed on its own under a
+/// fresh nonce (the answer's id, its place and the count inside) and of a length drawn from the part band. Empty when
+/// it would need more than [`MAX_PARTS`], or the system gives no random bytes.
+pub fn seal_answer(keys: &Keys, request_nonce: [u8; 12], logins: &Logins) -> Vec<Vec<u8>> {
+    let Ok(json) = serde_json::to_vec(logins) else {
         return Vec::new();
     };
-    let aad = answer_aad(&request_nonce);
-    if keys
-        .sealing_key()
-        .seal_in_place_append_tag(Nonce::assume_unique_for_key(answer_nonce), Aad::from(&aad[..]), &mut sealed)
-        .is_err()
-    {
+    let count = json.len().div_ceil(PART_MAX - PART_ROOM).max(1);
+    if count > MAX_PARTS {
         return Vec::new();
     }
-    let parts = sealed.len().div_ceil(PART_MAX);
-    if parts == 0 || parts > MAX_PARTS {
+    let mut answer = [0u8; 8];
+    if fill(&mut answer).is_none() {
         return Vec::new();
     }
-    sealed
-        .chunks(PART_MAX)
-        .enumerate()
-        .map(|(index, chunk)| {
-            let mut packet = Vec::with_capacity(ANSWER_HEAD + chunk.len());
-            packet.extend_from_slice(ANSWER_MAGIC);
-            packet.extend_from_slice(&request_nonce);
-            packet.extend_from_slice(&answer_nonce);
-            packet.push(index as u8);
-            packet.push(parts as u8);
-            packet.extend_from_slice(chunk);
-            packet
-        })
-        .collect()
-}
-
-fn answer_aad(request_nonce: &[u8; 12]) -> Vec<u8> {
-    let mut aad = ANSWER_MAGIC.to_vec();
-    aad.extend_from_slice(request_nonce);
-    aad
+    // the chunks as even as they split, so each part has room to vary its length
+    let chunk_len = json.len().div_ceil(count).max(1);
+    let mut parts = Vec::with_capacity(count);
+    for (index, chunk) in json.chunks(chunk_len).enumerate() {
+        let Some(len) = drawn(PART_MIN.max(chunk.len() + PART_ROOM), PART_MAX) else {
+            return Vec::new();
+        };
+        let mut nonce = [0u8; NONCE_LEN];
+        if fill(&mut nonce).is_none() {
+            return Vec::new();
+        }
+        let mut sealed = Vec::with_capacity(len - NONCE_LEN);
+        sealed.extend_from_slice(&answer);
+        sealed.push(index as u8);
+        sealed.push(count as u8);
+        sealed.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+        sealed.extend_from_slice(chunk);
+        sealed.resize(len - NONCE_LEN - TAG_LEN, 0);
+        if keys
+            .answer
+            .seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(&request_nonce[..]), &mut sealed)
+            .is_err()
+        {
+            return Vec::new();
+        }
+        let mut part = Vec::with_capacity(len);
+        part.extend_from_slice(&nonce);
+        part.extend_from_slice(&sealed);
+        parts.push(part);
+    }
+    parts
 }
 
 /// A client's collector of one answer: the datagrams of the answer to its request, in any order; the logins once every
-/// part has come and they open. A datagram of another request, or of another answer to it, is ignored.
+/// part has come and they open. A datagram its key does not open (another request's, another password's, anything) is
+/// ignored; a part of another answer to the same request starts the collection over on that answer.
 pub struct AnswerParts {
     request_nonce: [u8; 12],
-    answer_nonce: Option<[u8; 12]>,
+    answer: Option<[u8; 8]>,
     parts: Vec<Option<Vec<u8>>>,
 }
 
 impl AnswerParts {
     pub fn to(request_nonce: [u8; 12]) -> Self {
-        Self { request_nonce, answer_nonce: None, parts: Vec::new() }
+        Self { request_nonce, answer: None, parts: Vec::new() }
     }
 
     pub fn take(&mut self, packet: &[u8], keys: &Keys) -> Option<Logins> {
-        if packet.len() <= ANSWER_HEAD || !packet.starts_with(ANSWER_MAGIC) || packet[14..26] != self.request_nonce {
+        if packet.len() < PART_ROOM {
             return None;
         }
-        let answer_nonce: [u8; 12] = packet[26..38].try_into().ok()?;
-        let (index, total) = (packet[38] as usize, packet[39] as usize);
-        if total == 0 || total > MAX_PARTS || index >= total {
+        let nonce: [u8; NONCE_LEN] = packet[..NONCE_LEN].try_into().ok()?;
+        let mut sealed = packet[NONCE_LEN..].to_vec();
+        let plain = keys
+            .answer
+            .open_in_place(Nonce::assume_unique_for_key(nonce), Aad::from(&self.request_nonce[..]), &mut sealed)
+            .ok()?;
+        let answer: [u8; 8] = plain[..8].try_into().ok()?;
+        let (index, total) = (plain[8] as usize, plain[9] as usize);
+        let chunk_len = u16::from_be_bytes([plain[10], plain[11]]) as usize;
+        if total == 0 || total > MAX_PARTS || index >= total || chunk_len > plain.len() - PART_HEAD {
             return None;
         }
-        if self.answer_nonce != Some(answer_nonce) {
-            // the first part of an answer, or one of a newer answer to the same request: start over on it
-            self.answer_nonce = Some(answer_nonce);
+        if self.answer != Some(answer) {
+            // the first part of an answer, or one of another answer to the same request: start over on it
+            self.answer = Some(answer);
             self.parts = vec![None; total];
         }
         if self.parts.len() != total {
             return None;
         }
-        self.parts[index] = Some(packet[ANSWER_HEAD..].to_vec());
+        self.parts[index] = Some(plain[PART_HEAD..PART_HEAD + chunk_len].to_vec());
         if self.parts.iter().any(Option::is_none) {
             return None;
         }
-        let mut sealed: Vec<u8> = self.parts.iter().flatten().flatten().copied().collect();
-        let aad = answer_aad(&self.request_nonce);
-        let opened = keys
-            .sealing_key()
-            .open_in_place(Nonce::assume_unique_for_key(answer_nonce), Aad::from(&aad[..]), &mut sealed)
-            .ok()?;
-        let logins: Logins = serde_json::from_slice(opened).ok()?;
+        let json: Vec<u8> = self.parts.iter().flatten().flatten().copied().collect();
+        let logins: Logins = serde_json::from_slice(&json).ok()?;
         (logins.version == VERSION).then_some(logins)
     }
 }
@@ -283,31 +319,71 @@ mod tests {
         }
     }
 
+    /// Whether every datagram of `samples` has the same byte at some place (within the shortest), and how many lengths
+    /// they come in.
+    fn shape(samples: &[Vec<u8>]) -> (Option<usize>, usize) {
+        let shortest = samples.iter().map(Vec::len).min().unwrap();
+        let fixed = (0..shortest).find(|&at| samples.iter().all(|sample| sample[at] == samples[0][at]));
+        let lengths: std::collections::HashSet<usize> = samples.iter().map(Vec::len).collect();
+        (fixed, lengths.len())
+    }
+
     #[test]
     fn a_request_opens_only_under_its_password_and_within_its_window() {
         let keys = Keys::of("pass-1");
-        let packet = request(&keys, [7; 12], 1_000_000, 30, Some(0xabc));
-        assert_eq!(packet.len(), REQUEST_LEN, "padded: an answer is never much more than its request");
-        assert!(is_request(&packet));
-        assert_eq!(request_id(&packet), Some(keys.id));
-        let opened = open_request(&packet, &keys, 1_000_100).unwrap();
-        assert_eq!(opened, Request { nonce: [7; 12], at: 1_000_000, streams: 30, device: Some(0xabc) });
-        assert!(open_request(&packet, &Keys::of("pass-2"), 1_000_100).is_none(), "another password's key");
-        assert!(open_request(&packet, &keys, 1_000_000 + REQUEST_WINDOW_SECS + 1).is_none(), "a replay after the window");
-        let mut forged = packet.clone();
-        forged[66] ^= 1; // the streams changed under the same tag
-        assert!(open_request(&forged, &keys, 1_000_100).is_none());
-        assert!(!is_request(&packet[..REQUEST_LEN - 1]));
-        assert_eq!(open_request(&request(&keys, [1; 12], 5, 10, None), &keys, 5).unwrap().device, None);
+        let (nonce, packet) = request(&keys, 1_000_000, 30, Some(0xabc)).unwrap();
+        assert!((REQUEST_MIN..=REQUEST_MAX).contains(&packet.len()));
+        assert!(may_be_request(&packet));
+        let opened = open_request(&packet, &keys.request, 1_000_100).unwrap();
+        assert_eq!(opened, Request { nonce, at: 1_000_000, streams: 30, device: Some(0xabc) });
+        assert!(open_request(&packet, &RequestKey::of("pass-2"), 1_000_100).is_none(), "another password's key");
+        assert!(open_request(&packet, &keys.request, 1_000_000 + REQUEST_WINDOW_SECS + 1).is_none(), "a replay after the window");
+        assert!(open_request(&packet, &keys.request, 1_000_000 - REQUEST_WINDOW_SECS - 1).is_none(), "one from the future");
+        for at in [0, 12, 20, 37, 53] {
+            let mut forged = packet.clone();
+            forged[at] ^= 1; // the nonce, the sealed body or its tag changed
+            assert!(open_request(&forged, &keys.request, 1_000_100).is_none(), "byte {at} changed");
+        }
+        // its length is sealed: cut or grown, it does not open
+        let mut cut = packet.clone();
+        cut.pop();
+        let mut grown = packet.clone();
+        grown.push(0);
+        assert!(open_request(&cut, &keys.request, 1_000_100).is_none() && open_request(&grown, &keys.request, 1_000_100).is_none());
+        assert!(!may_be_request(&packet[..REQUEST_MIN - 1]) && !may_be_request(&[packet.clone(), vec![0; REQUEST_MAX]].concat()));
+        let (_, none) = request(&keys, 5, 10, None).unwrap();
+        assert_eq!(open_request(&none, &keys.request, 5).unwrap().device, None);
+    }
+
+    #[test]
+    fn requests_carry_no_fixed_byte_and_vary_in_length_and_never_open_as_dtls() {
+        let keys = Keys::of("pass-1");
+        // the same password, time, streams and device every time: what a DPI rule could key on would repeat here
+        let samples: Vec<Vec<u8>> = (0..64).map(|_| request(&keys, 1_000_000, 30, Some(0xabc)).unwrap().1).collect();
+        let (fixed, lengths) = shape(&samples);
+        assert_eq!(fixed, None, "a byte the same in all 64");
+        assert!(lengths >= 32, "64 requests in {lengths} lengths");
+        assert!(samples.iter().all(|sample| !crate::dtls::is_dtls_packet(sample)), "the server's dataplane would read one as DTLS");
+        assert!(samples.iter().all(|sample| open_request(sample, &keys.request, 1_000_000).is_some()));
+    }
+
+    #[test]
+    fn trying_each_password_finds_the_one_that_sealed_a_request_and_no_other() {
+        let keys: Vec<RequestKey> = (0..1000).map(|n| RequestKey::of(&format!("pass-{n}"))).collect();
+        let (_, packet) = request(&Keys::of("pass-737"), 77, 10, None).unwrap();
+        let opened: Vec<usize> = (0..keys.len()).filter(|&n| open_request(&packet, &keys[n], 77).is_some()).collect();
+        assert_eq!(opened, vec![737]);
+        let (_, stranger) = request(&Keys::of("not on this server"), 77, 10, None).unwrap();
+        assert!(keys.iter().all(|key| open_request(&stranger, key, 77).is_none()));
     }
 
     #[test]
     fn an_answer_opens_from_its_parts_in_any_order_and_only_for_its_request() {
         let keys = Keys::of("pass-1");
         let sent = logins(7);
-        let parts = seal_answer(&keys, [3; 12], [9; 12], &sent);
+        let parts = seal_answer(&keys, [3; 12], &sent);
         assert!(parts.len() > 1, "seven groups take more than one datagram");
-        assert!(parts.iter().all(|part| part.len() <= ANSWER_HEAD + PART_MAX));
+        assert!(parts.iter().all(|part| (PART_MIN..=PART_MAX).contains(&part.len())), "no part longer than the shortest request");
         let mut answer = AnswerParts::to([3; 12]);
         let mut got = None;
         for part in parts.iter().rev() {
@@ -318,13 +394,37 @@ mod tests {
         assert!(parts.iter().all(|part| other.take(part, &keys).is_none()), "another request's answer");
         let mut wrong = AnswerParts::to([3; 12]);
         assert!(parts.iter().all(|part| wrong.take(part, &Keys::of("pass-2")).is_none()), "another password");
+        // a part of another answer to the same request starts the collection over on it
+        let again = seal_answer(&keys, [3; 12], &logins(9));
+        assert!(again.len() > 1);
+        let mut mixed = AnswerParts::to([3; 12]);
+        assert!(mixed.take(&parts[0], &keys).is_none());
+        let last = again.iter().map(|part| mixed.take(part, &keys)).last().unwrap();
+        assert_eq!(last, Some(logins(9)));
+        // too many groups for the parts an answer may have: none
+        assert!(seal_answer(&keys, [3; 12], &logins(60)).is_empty());
+    }
+
+    #[test]
+    fn answer_parts_carry_no_fixed_byte_and_vary_in_length() {
+        let keys = Keys::of("pass-1");
+        // the same logins to the same request every time
+        let samples: Vec<Vec<u8>> = (0..64).flat_map(|_| seal_answer(&keys, [3; 12], &logins(1))).collect();
+        assert_eq!(samples.len(), 64, "one group, one part");
+        let (fixed, lengths) = shape(&samples);
+        assert_eq!(fixed, None, "a byte the same in all 64");
+        assert!(lengths >= 32, "64 parts in {lengths} lengths");
+        let refusal = Logins { version: VERSION, refused: refusal::BUSY.into(), ..Default::default() };
+        let small: Vec<Vec<u8>> = (0..64).flat_map(|_| seal_answer(&keys, [3; 12], &refusal)).collect();
+        assert!(small.iter().all(|part| (PART_MIN..=PART_MAX).contains(&part.len())), "a refusal is as long as any part");
+        assert!(shape(&small).1 >= 32);
     }
 
     #[test]
     fn a_refusal_is_an_answer_too_and_usable_keeps_what_has_not_ended() {
         let keys = Keys::of("p");
         let refusal = Logins { version: VERSION, refused: refusal::NO_ACCOUNT.into(), ..Default::default() };
-        let parts = seal_answer(&keys, [1; 12], [2; 12], &refusal);
+        let parts = seal_answer(&keys, [1; 12], &refusal);
         assert_eq!(AnswerParts::to([1; 12]).take(&parts[0], &keys), Some(refusal));
         let mut mixed = logins(2);
         mixed.groups[0][0].until = 5;
@@ -333,5 +433,25 @@ mod tests {
         let left = usable(&mixed, 6);
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].len(), 1);
+    }
+
+    /// The server's cost of a datagram no password made: every password's key tried. `cargo test --release -- --ignored
+    /// --nocapture what_a_stray_datagram_costs` (card p3-direct-request-disguise's measure).
+    #[test]
+    #[ignore]
+    fn what_a_stray_datagram_costs() {
+        for count in [10usize, 100, 1000] {
+            let keys: Vec<RequestKey> = (0..count).map(|n| RequestKey::of(&format!("pass-{n}"))).collect();
+            let (_, stray) = request(&Keys::of("not on this server"), 77, 10, None).unwrap();
+            let rounds = (200_000 / count).max(20);
+            let started = std::time::Instant::now();
+            let mut opened = 0;
+            for _ in 0..rounds {
+                opened += keys.iter().filter(|key| open_request(std::hint::black_box(&stray), key, 77).is_some()).count();
+            }
+            let each = started.elapsed() / rounds as u32;
+            assert_eq!(opened, 0);
+            println!("passwords {count:>5}: a stray datagram {each:?} ({:.0} ns a key)", each.as_nanos() as f64 / count as f64);
+        }
     }
 }

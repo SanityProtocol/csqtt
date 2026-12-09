@@ -854,6 +854,8 @@ struct Credential {
     dtls_server_cipher_key: [u8; 32],
     /// D2: this password's keyed HMAC, to bind a handshake's keys to it (`dtls::PasswordBinding`)
     binding: crate::dtls::PasswordBinding,
+    /// «С сервера»: the key this password's direct requests are sealed with, tried on a datagram that may be one (F22)
+    turn: crate::turn_logins::RequestKey,
 }
 
 #[derive(Default)]
@@ -1546,11 +1548,13 @@ enum ControlEvent {
         sent_carriers: usize,
     },
     IoCounters(IoCounters),
-    /// «С сервера»: a client with no tunnel yet asks the tunnel port for its first TURN logins (Q30).
+    /// «С сервера»: a client with no tunnel yet asks the tunnel port for its first TURN logins (Q30), its request opened
+    /// by its password's key.
     TurnRequest {
         peer: SocketAddr,
         local_ip: Option<IpAddr>,
-        packet: Vec<u8>,
+        password: Arc<str>,
+        request: crate::turn_logins::Request,
     },
 }
 
@@ -1823,6 +1827,7 @@ async fn build_credentials(app: &Arc<App>) -> Result<Arc<CredentialSet>> {
             key
         };
         let dtls_keys = crate::dtls::derive_dtls_srtp_deterministic(&key);
+        let turn = crate::turn_logins::RequestKey::of(&key_source);
         entries.push(Credential {
             password: Arc::<str>::from(key_source),
             key,
@@ -1833,6 +1838,7 @@ async fn build_credentials(app: &Arc<App>) -> Result<Arc<CredentialSet>> {
             dtls_client_hmac: make_hmac_key(&dtls_keys.client_cipher_key),
             dtls_server_cipher_key: dtls_keys.server_cipher_key,
             binding: crate::dtls::PasswordBinding::new(&key),
+            turn,
         });
     }
     Ok(Arc::new(CredentialSet { entries }))
@@ -2207,6 +2213,14 @@ impl ProtocolEngine {
             session_id: session.id,
             reason,
         });
+    }
+
+    /// The password whose request key opens `packet`, and the request, if it is one made within its window.
+    fn open_turn_request(&self, packet: &[u8]) -> Option<(Arc<str>, crate::turn_logins::Request)> {
+        self.credentials.entries.iter().find_map(|credential| {
+            crate::turn_logins::open_request(packet, &credential.turn, self.wall_now)
+                .map(|request| (credential.password.clone(), request))
+        })
     }
 
     fn handle_unknown_legacy(&mut self, peer: SocketAddr, local_ip: Option<IpAddr>, wire: &[u8]) {
@@ -3379,19 +3393,24 @@ impl DataplaneLogic for ProtocolEngine {
         {
             return;
         }
-        if crate::turn_logins::is_request(packet) {
-            // «С сервера»: a first-logins request (an exact size and prefix); answered, or not, off the dataplane, and
-            // no more of them a tick than TURN_REQUESTS_PER_TICK
-            if self.turn_budget > 0 && !self.turn_sources.contains(&peer.ip()) {
-                self.turn_budget -= 1;
-                self.turn_sources.push(peer.ip());
+        // «С сервера»: a first-logins request carries no mark (F22), so a datagram of a request's length is tried with each
+        // password's request key — no more of them a tick than TURN_REQUESTS_PER_TICK, one a source; one that opens is
+        // answered, or not, off the dataplane, and anything else goes on as any unknown datagram
+        if crate::turn_logins::may_be_request(packet)
+            && self.turn_budget > 0
+            && !self.turn_sources.contains(&peer.ip())
+        {
+            self.turn_budget -= 1;
+            self.turn_sources.push(peer.ip());
+            if let Some((password, request)) = self.open_turn_request(packet) {
                 let _ = self.control_tx.try_send(ControlEvent::TurnRequest {
                     peer,
                     local_ip,
-                    packet: packet.to_vec(),
+                    password,
+                    request,
                 });
+                return;
             }
-            return;
         }
         self.handle_unknown_legacy(peer, local_ip, packet);
     }
@@ -4346,31 +4365,31 @@ async fn control_loop(app: Arc<App>, mut receiver: mpsc::Receiver<ControlEvent>)
                 }
                 last_io = counters;
             }
-            ControlEvent::TurnRequest { peer, local_ip, packet } => {
+            ControlEvent::TurnRequest { peer, local_ip, password, request } => {
                 // not under the job permits: an answer may wait on VK for seconds, and vk_server's limits (a source,
-                // a password, one in flight a request) bound what a flood costs before any lookup
+                // a password, one in flight a request) bound what a flood costs before VK is asked
                 let app = app.clone();
-                tokio::spawn(async move { answer_turn_request(app, peer, local_ip, packet).await });
+                tokio::spawn(async move { answer_turn_request(app, peer, local_ip, password, request).await });
             }
         }
     }
 }
 
 /// «С сервера» (Q30): a direct request's answer — the logins of its password and device, or why none, sealed under
-/// the password; nothing at all to a request no password made (vk_server::VkServer::take_direct).
-async fn answer_turn_request(app: Arc<App>, peer: SocketAddr, local_ip: Option<IpAddr>, packet: Vec<u8>) {
-    // a source past its share is dropped before the store is read or any key derived
+/// the password. The dataplane hands on only a request a password's key opened (F22); vk_server::VkServer::take_direct
+/// keeps resends, floods and replays to other addresses unanswered.
+async fn answer_turn_request(
+    app: Arc<App>,
+    peer: SocketAddr,
+    local_ip: Option<IpAddr>,
+    password: Arc<str>,
+    request: crate::turn_logins::Request,
+) {
+    // a source past its share is dropped before anything else is looked at
     if !app.vk.admit(peer.ip(), crate::vk_server::now_secs()) {
         return;
     }
-    let passwords: Vec<String> = {
-        let db = app.db.read().await;
-        std::iter::once(db.main_password.clone())
-            .filter(|password| !password.is_empty())
-            .chain(db.passwords.keys().cloned())
-            .collect()
-    };
-    let parts = match app.vk.take_direct(&packet, peer.ip(), &passwords, crate::vk_server::now_secs()) {
+    let parts = match app.vk.take_direct(&password, &request, peer.ip(), crate::vk_server::now_secs()) {
         crate::vk_server::DirectStep::Ignore => return,
         crate::vk_server::DirectStep::Again(parts) => parts,
         crate::vk_server::DirectStep::Fresh { password, request } => {
@@ -6417,6 +6436,7 @@ mod tests {
             dtls_client_hmac: make_hmac_key(&dtls_keys.client_cipher_key),
             dtls_server_cipher_key: dtls_keys.server_cipher_key,
             binding: crate::dtls::PasswordBinding::new(&key),
+            turn: crate::turn_logins::RequestKey::of(password),
         }
     }
 
@@ -6444,6 +6464,84 @@ mod tests {
 
     fn fixture_wire() -> Vec<u8> {
         hex::decode(crate::wire_protocol::CLIENT_GETCONF_AUDIO_FIXTURE).unwrap()
+    }
+
+    /// A sink that sends nothing: for the dataplane's checks that answer through the control task.
+    struct NoSink;
+
+    impl PacketOutput for NoSink {
+        fn client_data_headroom(&self, _: usize, _: usize, _: usize) -> usize {
+            0
+        }
+
+        fn send_udp_prioritized<F>(&mut self, _: SocketAddr, _: Option<IpAddr>, _: bool, _: bool, _: F) -> bool
+        where
+            F: FnOnce(&mut crate::packet::PacketBuf) -> bool,
+        {
+            false
+        }
+
+        fn send_udp_client_with_headroom<F>(
+            &mut self,
+            _: usize,
+            _: SocketAddr,
+            _: Option<IpAddr>,
+            _: bool,
+            _: bool,
+            _: usize,
+            _: F,
+        ) -> bool
+        where
+            F: FnOnce(&mut crate::packet::PacketBuf) -> bool,
+        {
+            false
+        }
+
+        fn request_udp_flush(&mut self) {}
+
+        fn write_tun(&mut self, _: &[u8]) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_direct_request_is_found_by_its_passwords_key_and_nothing_else_is_taken_for_one() {
+        use crate::turn_logins::{Keys, REQUEST_MIN};
+        let passwords: Vec<String> = (0..50).map(|n| format!("pass-{n}")).collect();
+        let (mut engine, mut events) = fixture_engine_of(&passwords.iter().map(String::as_str).collect::<Vec<_>>());
+        let now = engine.wall_now;
+        let source = |n: u8| -> SocketAddr { format!("198.51.100.{n}:40000").parse().unwrap() };
+        let ask = |password: &str, at: u64| crate::turn_logins::request(&Keys::of(password), at, 20, Some(5)).unwrap();
+        let taken = |events: &mut mpsc::Receiver<ControlEvent>| -> Vec<(String, [u8; 12])> {
+            std::iter::from_fn(|| events.try_recv().ok())
+                .filter_map(|event| match event {
+                    ControlEvent::TurnRequest { password, request, .. } => Some((password.to_string(), request.nonce)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let (nonce, mut packet) = ask("pass-37", now);
+        engine.on_udp(source(1), None, &mut packet, &mut NoSink);
+        assert_eq!(taken(&mut events), vec![("pass-37".to_owned(), nonce)], "its password, by its key");
+        // a datagram of a request's length that no password made, one of another length, one made outside its window
+        let mut stray = vec![0x99; REQUEST_MIN + 50];
+        engine.on_udp(source(2), None, &mut stray, &mut NoSink);
+        let mut short = ask("pass-1", now).1[..REQUEST_MIN - 1].to_vec();
+        engine.on_udp(source(3), None, &mut short, &mut NoSink);
+        let mut stale = ask("pass-1", now - crate::turn_logins::REQUEST_WINDOW_SECS - 5).1;
+        engine.on_udp(source(4), None, &mut stale, &mut NoSink);
+        assert_eq!(taken(&mut events), vec![], "none of them is a request");
+        // one a source a tick, and TURN_REQUESTS_PER_TICK in all; the next tick takes them again
+        let mut again = ask("pass-2", now).1;
+        engine.on_udp(source(1), None, &mut again, &mut NoSink);
+        assert_eq!(taken(&mut events), vec![], "its source's one this tick is spent");
+        for n in 10..10 + TURN_REQUESTS_PER_TICK as u8 {
+            engine.on_udp(source(n), None, &mut ask("pass-3", now).1, &mut NoSink);
+        }
+        assert_eq!(taken(&mut events).len(), TURN_REQUESTS_PER_TICK - 3, "the tick's budget: three were spent above (the short one never tried)");
+        engine.on_tick(&mut NoSink);
+        engine.on_udp(source(1), None, &mut again, &mut NoSink);
+        assert_eq!(taken(&mut events).len(), 1, "the next tick");
     }
 
     #[test]

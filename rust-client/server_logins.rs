@@ -229,15 +229,16 @@ fn credentials_of(login: &Login) -> Result<TurnCredentials> {
     })
 }
 
-/// The direct request (Q30): one padded datagram to the server's tunnel port, resent every 1.5 s, the sealed answer's
-/// parts collected, for at most `timeout`. A timeout is the server being unreachable from this network.
+/// The direct request (Q30): one datagram to the server's tunnel port, sealed and with no mark (F22), resent as it is every
+/// 1.5 s, the sealed answer's parts collected, for at most `timeout`. A timeout is the server being unreachable from this
+/// network.
 pub async fn request(peer: SocketAddr, password: &str, device: Option<u128>, streams: u32, timeout: Duration) -> Result<Logins> {
     let bind: SocketAddr = if peer.is_ipv4() { "0.0.0.0:0".parse()? } else { "[::]:0".parse()? };
     let socket = tokio::net::UdpSocket::bind(bind).await.context("UDP-сокет запроса логинов")?;
     socket.connect(peer).await.context("адрес сервера")?;
     let keys = Keys::of(password);
-    let nonce: [u8; 12] = rand::random();
-    let packet = turn_logins::request(&keys, nonce, now_secs(), streams.min(u32::from(u16::MAX)) as u16, device);
+    let (nonce, packet) = turn_logins::request(&keys, now_secs(), streams.min(u32::from(u16::MAX)) as u16, device)
+        .context("нет случайных байтов для запроса логинов")?;
     let mut answer = AnswerParts::to(nonce);
     let deadline = tokio::time::Instant::now() + timeout;
     let mut buffer = vec![0u8; 2048];
@@ -425,9 +426,9 @@ mod tests {
             let mut buffer = vec![0u8; 2048];
             let (read, from) = server.recv_from(&mut buffer).await.unwrap();
             let keys = Keys::of("pw");
-            let request = turn_logins::open_request(&buffer[..read], &keys, now_secs()).expect("our request opens");
+            let request = turn_logins::open_request(&buffer[..read], &keys.request, now_secs()).expect("our request opens");
             assert_eq!((request.streams, request.device), (30, Some(5)));
-            for part in turn_logins::seal_answer(&keys, request.nonce, [1; 12], &sent) {
+            for part in turn_logins::seal_answer(&keys, request.nonce, &sent) {
                 server.send_to(&part, from).await.unwrap();
             }
         });
@@ -442,9 +443,9 @@ mod tests {
                 let mut buffer = vec![0u8; 2048];
                 let (read, from) = server.recv_from(&mut buffer).await.unwrap();
                 let keys = Keys::of("pw");
-                let request = turn_logins::open_request(&buffer[..read], &keys, now_secs()).unwrap();
+                let request = turn_logins::open_request(&buffer[..read], &keys.request, now_secs()).unwrap();
                 let no = Logins { version: turn_logins::VERSION, refused: why.into(), ..Default::default() };
-                for part in turn_logins::seal_answer(&keys, request.nonce, [2; 12], &no) {
+                for part in turn_logins::seal_answer(&keys, request.nonce, &no) {
                     server.send_to(&part, from).await.unwrap();
                 }
             });
