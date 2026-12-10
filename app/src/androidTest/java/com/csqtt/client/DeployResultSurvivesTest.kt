@@ -118,7 +118,9 @@ class DeployResultSurvivesTest {
                 hold?.await(20, TimeUnit.SECONDS)
                 gate?.await(20, TimeUnit.SECONDS)
                 onEvent(RunEvent.Phase("verify"))
-                val result = if (last?.action == fails) RunResult("failed-rolled-back", "verify", "the unit did not come up", "") else RunResult("ok", "done", "", "")
+                // (a cause as run.sh words it: the card says it in Russian, §0 item 26c)
+                val cause = "the new build does not serve: sanity-csqtt-$created.service is not active"
+                val result = if (last?.action == fails) RunResult("failed-rolled-back", "verify", cause, "") else RunResult("ok", "done", "", "")
                 onEvent(RunEvent.Result(result))
                 return Attached.Done(result)
             }
@@ -278,6 +280,9 @@ class DeployResultSurvivesTest {
             compose.onNodeWithText("Открыть").performScrollTo().performClick()
             // its VPS on the screen once: seen — nothing more called for, while «!» stays with the card
             compose.waitUntil(10_000) { shown("Не удалось: шаг «Проверка службы»") }
+            // the installer's cause in the app's Russian, its names kept; its own words go to the report alone (§0 item 26c)
+            assertTrue(shown("Новая сборка не работает: служба sanity-csqtt-$id.service не запущена"))
+            assertFalse(shown("is not active", substring = true))
             compose.waitUntil(10_000) { notices(ServerNotices.ATTENTION_ID) == 0 }
             assertTrue(compose.onAllNodes(hasContentDescription(WAITING, substring = true)).fetchSemanticsNodes().isNotEmpty())
             compose.waitUntil(5_000) { RunRecord.decode(File(context.filesDir, "deploy/$vps.run").readText())!!.seen }

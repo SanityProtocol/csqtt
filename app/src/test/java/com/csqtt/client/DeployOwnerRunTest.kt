@@ -374,8 +374,14 @@ class DeployOwnerRunTest {
         assertFalse(runFile.exists())
         server.start = { _, _ -> StartOutcome.Refused("no room in /var") }
         assertTrue(owner.run(3, RunRequest(Work.Restart, ours)))
-        assertEquals("Сервер не начал работу: no room in /var", ended(owner).end.cause)
+        // in the app's words (§0 item 26c): one run.sh can give through its row, any other as a refusal; its own words to the report
+        assertEquals("Сервер не начал работу — подробности в отчёте", ended(owner).end.cause)
+        assertEquals("no room in /var", ended(owner).end.detail)
         assertTrue(stateFile.readText().contains("state=choosing"))
+        server.start = { _, _ -> StartOutcome.Refused("run 20261202190000-ffff exists") }
+        assertTrue(owner.run(3, RunRequest(Work.Restart, ours)))
+        assertEquals("Сервер не начал работу: работа 20261202190000-ffff на сервере уже есть. Проверьте сервер снова", ended(owner).end.cause)
+        assertTrue(RunTexts.report(ended(owner).end, "VPS", "2.6.0").contains("\nПодробно: run 20261202190000-ffff exists"))
     }
 
     @Test
@@ -395,7 +401,8 @@ class DeployOwnerRunTest {
         assertEquals(1, writes.records.size)
         val failed = ended(owner).end
         assertEquals(RunEnd.NOT_STARTED, failed.kind)
-        assertTrue(failed.cause, failed.cause.contains("прочитать не удалось (the read-back has no udp_port)"))
+        assertEquals("Настройки подключения с сервера прочитать не удалось: профиль не записан. «Подключиться» у сервера в списке прочитает их снова", failed.cause)
+        assertEquals("the read-back has no udp_port", failed.detail)
         assertEquals("Не удалось прочитать настройки сервера", question()?.title)
         // nor one with no slot left for the profile
         server.connection = { Connection("203.0.113.5", 41111, 41222, null, "MainPass16chars00", "admin", "w", "p", null) }
@@ -515,16 +522,24 @@ class DeployOwnerRunTest {
     @Test
     fun `a certificate that cannot be had is a note beside a result that stands`() {
         val owner = checked()
-        server.result = { plan -> if (plan?.action == "le") RunResult("ok", "done", "the panel keeps its own certificate: TCP 80 is held by nginx", "") else RunResult("ok", "done", "", "") }
+        val taken = "the panel keeps its own certificate: TCP 80 is taken (Let's Encrypt checks the address there)"
+        server.result = { plan -> if (plan?.action == "le") RunResult("ok", "done", taken, "") else RunResult("ok", "done", "", "") }
         assertTrue(owner.run(3, RunRequest(Work.Create)))
         assertTrue(ended(owner).end.ok)
-        assertEquals(listOf("Сертификат Let's Encrypt не получен, панель осталась на своём: TCP 80 is held by nginx"), ended(owner).end.notes)
+        // run.sh's reason in the app's words (§0 item 26c); its own, for an end that has no report, in «Логи»
+        assertEquals(
+            listOf("Сертификат Let's Encrypt не получен, панель осталась на своём: порт TCP 80 занят, а Let's Encrypt проверяет адрес через него. Освободите TCP 80"),
+            ended(owner).end.notes,
+        )
+        assertEquals(taken, ended(owner).end.detail)
+        assertTrue(log.all.toString(), log.all.any { it == "ERR Подробно: $taken" })
         assertEquals(1, writes.records.size)
         // one the box would not start is a note too
         server.start = { id, plan -> if (plan.action == "le") StartOutcome.Refused("no systemd-run") else StartOutcome.Started(id) }
         owner.closeResult(3)
         assertTrue(owner.run(3, RunRequest(Work.Create)))
-        assertEquals(listOf("Сертификат Let's Encrypt не запрошен: no systemd-run"), ended(owner).end.notes)
+        assertEquals(listOf("Сертификат Let's Encrypt не запрошен — подробности в «Логах»"), ended(owner).end.notes)
+        assertEquals("no systemd-run", ended(owner).end.detail)
         assertTrue(ended(owner).end.ok)
     }
 
@@ -1124,7 +1139,11 @@ class DeployOwnerRunTest {
         server.installFails = SshError(SshFailure.OTHER, "authorized_keys: error cannot write /root/.ssh/authorized_keys")
         val owner = owner()
         assertTrue(owner.keyOn(3))
-        assertEquals("на сервере не записать ключ (error cannot write /root/.ssh/authorized_keys)", owner.keyWork.value!!.failure)
+        assertEquals(
+            "на сервере ключ не записан: не удалось записать /root/.ssh/authorized_keys. Проверьте, есть ли место на диске сервера",
+            owner.keyWork.value!!.failure,
+        )
+        assertTrue(log.all.toString(), log.all.any { it.endsWith("(authorized_keys: error cannot write /root/.ssh/authorized_keys)") })
         server.installFails = null
         owner.keyWork.value = null
         writes.keys.clear()

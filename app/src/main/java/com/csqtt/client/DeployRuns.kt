@@ -382,8 +382,11 @@ internal data class RunProgress(
  * What a run ended in. [kind] is the engine's result kind — ok, failed-cleaned, failed-rolled-back,
  * failed-not-rolled-back — or one of the app's own: [NOT_STARTED] (nothing was started: a refusal, a sign-in that
  * failed), [INTERRUPTED] (the run's unit ended with no result: a reboot, a kill), [LOST] (the link was lost and the
- * run may still go on). [step] and [cause] are the engine's own words. [outside]: why the server does not answer from
- * outside, null when it does or was not asked. [instance]: the instance that was read back (for «Проверить снова»).
+ * run may still go on). [step] and [cause] are the engine's own words — for one of the app's own kinds, the app's own
+ * sentence; a card shows [RunTexts.shownCause], never [cause] itself (§0 item 26c). [detail]: the engine's words behind the
+ * app's sentences of this end (its cause, a note's), for «Скопировать отчёт» and «Логи» alone; "" when there are none.
+ * [outside]: why the server does not answer from outside, null when it does or was not asked. [instance]: the instance
+ * that was read back (for «Проверить снова»).
  */
 internal data class RunEnd(
     val request: RunRequest,
@@ -409,6 +412,7 @@ internal data class RunEnd(
      * same. Safe to keep: a start still needs the new tap's own reading of the tunnel.
      */
     val connects: Boolean = false,
+    val detail: String = "",
 ) {
     val ok: Boolean get() = kind.startsWith("ok")
 
@@ -496,7 +500,7 @@ internal data class RunRecord(
         private fun RunEnd.json() = JSONObject()
             .put("kind", kind).put("step", step).put("cause", cause).put("took", tookMs).put("profile", profile ?: -1)
             .put("profile_name", profileName).put("profile_made", profileMade).put("instance", instance).put("version", version).put("run", runId)
-            .put("notes", JSONArray(notes)).put("log", JSONArray(log)).put("resumable", resumable).put("connects", connects)
+            .put("notes", JSONArray(notes)).put("log", JSONArray(log)).put("resumable", resumable).put("connects", connects).put("detail", detail)
             .put("steps", JSONArray(steps.map { JSONObject().put("title", it.title).put("state", it.state.name).put("fact", it.fact ?: JSONObject.NULL) }))
             .apply { outside?.let { put("outside", it) } }
 
@@ -509,7 +513,7 @@ internal data class RunRecord(
                     steps.getJSONObject(at).let { RunStep(it.getString("title"), RowState.valueOf(it.getString("state")), if (it.isNull("fact")) null else it.getString("fact")) }
                 }
             },
-            o.optJSONArray("log").strings(), o.optBoolean("resumable"), o.optBoolean("connects"),
+            o.optJSONArray("log").strings(), o.optBoolean("resumable"), o.optBoolean("connects"), o.optString("detail"),
         )
     }
 }
@@ -786,6 +790,23 @@ internal object RunTexts {
         else -> "Профиль «${end.profileName}» обновлён с сервера"
     }
 
+    /**
+     * The cause a result card shows (§0 item 26c): the app's own Russian, never the engine's words, which go to «Скопировать
+     * отчёт» alone. A run's cause (run.sh's) through [RunCauses], or [RunCauses.SERVER_FAILED] where no row knows it; one of
+     * the app's own kinds as it is — the app's sentence — unless it holds no Russian at all: the engine's words, as an older
+     * build kept them, through the engine's table or said as [RunCauses.INTERNAL]. "" for none, and for the user's own
+     * «Отменить».
+     */
+    fun shownCause(end: RunEnd): String = when {
+        end.cause.isBlank() || end.cancelled -> ""
+        end.kind == RunEnd.NOT_STARTED || end.kind == RunEnd.INTERRUPTED || end.kind == RunEnd.LOST ->
+            if (RunCauses.russian(end.cause)) end.cause
+            // (a lost or cut-off end has no «Скопировать отчёт»: the build that kept it wrote its words to «Логи»)
+            else RunCauses.engine(end.cause) ?: "${RunCauses.INTERNAL} — подробности " +
+                if (end.kind == RunEnd.NOT_STARTED) RunCauses.IN_REPORT else RunCauses.IN_LOGS
+        else -> RunCauses.say(end.cause) ?: RunCauses.SERVER_FAILED
+    }
+
     /** «2 мин 10 с». */
     fun took(ms: Long): String = (ms / 1000).let { s -> if (s >= 60) "${s / 60} мин ${s % 60} с" else "$s с" }
 
@@ -794,6 +815,7 @@ internal object RunTexts {
         appendLine("CSQTT $appVersion · ${named(end.request.work, end.name)} · $vps")
         appendLine("Итог: ${end.kind}" + (if (end.step.isNotEmpty()) " · шаг ${end.step}" else "") + (if (end.runId.isNotEmpty()) " · ${end.runId}" else ""))
         if (end.cause.isNotEmpty()) appendLine("Причина: ${end.cause}")
+        if (end.detail.isNotEmpty()) appendLine("Подробно: ${end.detail}")
         end.outside?.let { appendLine("Снаружи: $it") }
         end.notes.forEach { appendLine(it) }
         if (end.steps.isNotEmpty()) appendLine()

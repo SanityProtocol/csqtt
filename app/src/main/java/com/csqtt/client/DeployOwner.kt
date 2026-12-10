@@ -452,8 +452,10 @@ internal class DeployOwner(
         /** A note was added that the user must read: the end stands as its card (§0 item 26, change 2). */
         @Volatile var heed = false
 
-        fun note(line: String, heed: Boolean = true) {
+        /** [detail]: the engine's words behind [line], for the report and «Логи» alone (§0 item 26c). */
+        fun note(line: String, heed: Boolean = true, detail: String = "") {
             notes += line
+            if (detail.isNotEmpty()) details += detail
             if (heed) this.heed = true
         }
 
@@ -476,6 +478,7 @@ internal class DeployOwner(
         var followed: String? = null
         var base: RunProgress? = null
         val notes = ArrayList<String>()
+        val details = ArrayList<String>()
     }
 
 
@@ -1038,7 +1041,8 @@ internal class DeployOwner(
                 }
             }
         } catch (error: Exception) {
-            notStarted(run, words(error, access))
+            val said = words(error, access)
+            notStarted(run, said.text, detail = said.detail)
         } finally {
             run.box?.let { runCatching { it.close() } }
         }
@@ -1058,15 +1062,31 @@ internal class DeployOwner(
         return on.singleOrNull()?.entry?.installation?.name
     }
 
-    private fun words(error: Throwable, access: VpsAccess?): String {
+    /** A failure in the app's words ([text]) and the engine's own behind them ([detail]; "" when the text is all there is). */
+    private class Words(val text: String, val detail: String = "")
+
+    /**
+     * [error] in the app's own Russian (§0 item 26c): the engine's words go to [Words.detail], never to the screen. One no
+     * row knows is said as an internal error, with where its details are — [where], the report or «Логи».
+     */
+    private fun words(error: Throwable, access: VpsAccess?, where: String = RunCauses.IN_REPORT): Words {
         val login = access?.let { "${it.login.trim()}@${it.host.trim()}:${it.sshPort.trim()}" }.orEmpty()
         return when (error) {
-            is SshError -> ServerTexts.ssh(error.kind, login).let { "${it.fact}. ${it.help}" }
-            is PrivilegeError -> ServerTexts.privilege(error.kind, login).let { "${it.fact}. ${it.help}" }
-            is HostKeyChanged -> "SSH-ключ сервера изменился. Проверьте сервер снова: приложение спросит, доверять ли новому ключу"
-            is ReadBackFailed -> "Настройки подключения с сервера прочитать не удалось (${error.reason})"
-            else -> error.message ?: error.javaClass.simpleName
+            is SshError -> Words(ServerTexts.ssh(error.kind, login).let { "${it.fact}. ${it.help}" })
+            is PrivilegeError -> Words(ServerTexts.privilege(error.kind, login).let { "${it.fact}. ${it.help}" })
+            is HostKeyChanged -> Words("SSH-ключ сервера изменился. Проверьте сервер снова: приложение спросит, доверять ли новому ключу")
+            is ReadBackFailed -> Words("Настройки подключения с сервера прочитать не удалось", error.reason)
+            // (the app's own refusals — «доступ к этому VPS не найден» — are Russian already, and said as they are)
+            else -> (error.message ?: error.javaClass.simpleName).let { said ->
+                if (RunCauses.russian(said)) Words(said) else Words(RunCauses.engine(said) ?: "${RunCauses.INTERNAL} — подробности $where", said)
+            }
         }
+    }
+
+    /** [said]'s text for a line that has no report under it: its engine's words go to «Логи» ([RunCauses.IN_LOGS]). */
+    private fun logged(said: Words, what: String): String {
+        if (said.detail.isNotEmpty()) log.error("$what: ${said.text} (${said.detail})")
+        return said.text
     }
 
     private fun open(run: Live, access: VpsAccess): Box? {
@@ -1093,13 +1113,15 @@ internal class DeployOwner(
     }
 
     /** Nothing was started (or nothing of it is on the server): said as that, over [box] — the list as it stands. */
-    private fun notStarted(run: Live, reason: String, box: ServerBox? = boxOf(run.before), at: Long = now() / 1000) {
+    private fun notStarted(run: Live, reason: String, box: ServerBox? = boxOf(run.before), at: Long = now() / 1000, detail: String = "") {
         val view = run.view.end(RowState.Failed)
         val end = RunEnd(
             run.view.request, view.name, RunEnd.NOT_STARTED, cause = reason, tookMs = now() - view.startedAtMs, steps = view.steps, log = view.log,
-            connects = run.connects,
+            connects = run.connects, detail = detail,
         )
-        if (leave(run, VpsState.Ended(end, box, at))) log.error("${RunTexts.named(end.request.work, end.name)} не начато: $reason")
+        if (leave(run, VpsState.Ended(end, box, at))) {
+            log.error("${RunTexts.named(end.request.work, end.name)} не начато: $reason" + (if (detail.isEmpty()) "" else " ($detail)"))
+        }
     }
 
     /**
@@ -1148,7 +1170,7 @@ internal class DeployOwner(
             }
             is StartOutcome.Refused -> {
                 back()
-                notStarted(run, "Сервер не начал работу: ${outcome.reason}")
+                notStarted(run, RunCauses.startRefused(outcome.reason), detail = outcome.reason)
                 return null
             }
         }
@@ -1184,8 +1206,11 @@ internal class DeployOwner(
                         when {
                             // the run's good news, said in its card where one stands; nothing to read for a good end said once
                             result.ok && result.cause.isEmpty() -> run.note("Сертификат Let's Encrypt получен", heed = false)
-                            result.ok -> run.note("Сертификат Let's Encrypt не получен, панель осталась на своём: ${result.cause.removePrefix("the panel keeps its own certificate: ")}")
-                            else -> run.note("Сертификат Let's Encrypt получить не удалось, панель осталась на своём: ${result.cause}")
+                            result.ok -> run.note(
+                                "Сертификат Let's Encrypt не получен, панель осталась на своём" + leWhy(result.cause.removePrefix("the panel keeps its own certificate: ")),
+                                detail = result.cause,
+                            )
+                            else -> run.note("Сертификат Let's Encrypt получить не удалось, панель осталась на своём" + leWhy(result.cause), detail = result.cause)
                         }
                         return finish(run, box, access, record, RunEnd(request, record.name, "ok", tookMs = took))
                     }
@@ -1208,7 +1233,7 @@ internal class DeployOwner(
                 if (synchronized(lock) { live !== run }) return
                 // a refused sign-in is never tried again (fail2ban counts them); a link that dropped is, a few times
                 val again = error is SshError && error.kind.retryable && failures < retryPausesMs.size
-                if (!again) return lost(run, record, words(error, access))
+                if (!again) return lost(run, record, words(error, access, RunCauses.IN_LOGS))
                 update(run) { it.copy(lost = true) }
                 delay(retryPausesMs[failures++])
             }
@@ -1246,9 +1271,15 @@ internal class DeployOwner(
             return next
         }
         if (outcome is StartOutcome.Started) return next
-        run.note("Сертификат Let's Encrypt не запрошен: " + ((outcome as? StartOutcome.Refused)?.reason ?: "на сервере идёт другая работа"))
+        val refused = (outcome as? StartOutcome.Refused)?.reason
+        if (refused == null) run.note("Сертификат Let's Encrypt не запрошен: на сервере идёт другая работа")
+        else run.note("Сертификат Let's Encrypt не запрошен" + leWhy(refused), detail = refused)
         return null
     }
+
+    /** Why the certificate run did not give one ([cause], the engine's), to follow the note's words; its details in «Логи». */
+    private fun leWhy(cause: String): String =
+        RunCauses.said(cause)?.let { ": ${RunCauses.low(it.text)}" } ?: " — подробности ${RunCauses.IN_LOGS}"
 
     /**
      * Follows run [runId] from its first line. What the card showed of this run before — a link was lost, the process
@@ -1305,12 +1336,16 @@ internal class DeployOwner(
             val connection = try {
                 box.readBack(record.readBack, access.host.trim())
             } catch (failed: ReadBackFailed) {
-                run.note("${words(failed, access)}: профиль не записан. «Подключиться» у сервера в списке прочитает их снова")
+                val said = words(failed, access)
+                run.note("${said.text}: профиль не записан. «Подключиться» у сервера в списке прочитает их снова", detail = said.detail)
                 null
             }
             if (connection != null) {
                 update(run) { it.step(RunTexts.OUTSIDE) }
-                val cause = runCatching { outside(connection).cause(connection) }.getOrElse { "проверить не удалось (${it.message ?: it.javaClass.simpleName})" }
+                val cause = runCatching { outside(connection).cause(connection) }.getOrElse {
+                    log.error("Проверка снаружи: ${it.message ?: it.javaClass.simpleName}")
+                    "проверить не удалось — подробности ${RunCauses.IN_LOGS}"
+                }
                 val written = writes.record(
                     index, request.profile,
                     ServerRecord(
@@ -1355,7 +1390,7 @@ internal class DeployOwner(
             val view = run.view.end(if (report == null) RowState.Failed else RowState.Done)
             end = end.copy(
                 tookMs = now() - view.startedAtMs, notes = run.notes.distinct(), version = record.version, runId = record.runId,
-                steps = view.steps, log = view.log, connects = run.connects,
+                steps = view.steps, log = view.log, connects = run.connects, detail = run.details.distinct().joinToString("; "),
             )
             // a good end is said once and goes (§0 item 26, change 2): its record closed at once, so no process brings it
             // back, and the list under it asks nothing; anything else stands as its card, a question until handled
@@ -1368,6 +1403,8 @@ internal class DeployOwner(
         if (connect && profile != null) connects.value = ConnectAsk(index, profile, now())
         val line = "${RunTexts.named(request.work, end.name)}: ${RunTexts.title(end)}" + (end.cause.takeIf { it.isNotEmpty() && !end.ok }?.let { " — $it" } ?: "")
         if (end.ok) log.ok(line) else log.error(line)
+        // (the engine's words behind the end's own: an ok end has no report to carry them)
+        if (end.detail.isNotEmpty()) log.error("Подробно: ${end.detail}")
         end.outside?.let { log.error("Снаружи не отвечает: $it") }
     }
 
@@ -1402,16 +1439,18 @@ internal class DeployOwner(
      * The link is lost and could not be made again. The run goes on at the server; what was kept of it stays, so it is
      * followed again by its id — by «Подключиться снова», or when the app starts next.
      */
-    private fun lost(run: Live, record: RunRecord, why: String) {
+    private fun lost(run: Live, record: RunRecord, why: Words) {
         // the same run lost again after a process death, its loss seen before it (the record's mark): no news to call for
         // (§0 item 26, change 3) — a run's real end is still news: finish and interrupted write the mark off
         synchronized(lock) {
             if (live === run && kept(run.index)?.takeIf { it.runId == record.runId && it.end == null }?.seen == true) seen += run.index
         }
         val view = run.view
-        val end = RunEnd(record.request, record.name, RunEnd.LOST, step = view.phase, cause = why, tookMs = now() - view.startedAtMs,
-            runId = record.runId, version = record.version, steps = view.steps, log = view.log)
-        if (leave(run, VpsState.Ended(end, null, now() / 1000))) log.error("${RunTexts.named(record.request.work, record.name)}: связь с сервером потеряна ($why)")
+        val end = RunEnd(record.request, record.name, RunEnd.LOST, step = view.phase, cause = why.text, tookMs = now() - view.startedAtMs,
+            runId = record.runId, version = record.version, steps = view.steps, log = view.log, detail = why.detail)
+        if (leave(run, VpsState.Ended(end, null, now() / 1000))) {
+            log.error("${RunTexts.named(record.request.work, record.name)}: связь с сервером потеряна (${why.text}" + (if (why.detail.isEmpty()) ")" else "; ${why.detail})"))
+        }
     }
 
     /** A run kept as going on that nobody follows yet: «Подключиться снова» follows it. */
@@ -1426,7 +1465,7 @@ internal class DeployOwner(
         scope.launch {
             val access = runCatching { access(index) }.getOrNull()
             if (access == null) {
-                lost(run, record, "Доступ к этому VPS по SSH не найден")
+                lost(run, record, Words("Доступ к этому VPS по SSH не найден"))
                 return@launch
             }
             log.begin("${RunTexts.named(record.request.work, record.name)} · ${access.host.trim()}: продолжаем следить")
@@ -1538,7 +1577,7 @@ internal class DeployOwner(
                 access = access(index) ?: error("доступ к этому VPS не найден")
                 opener.open(access, pins) { _, _ -> }.use { box -> box.readBack(state.end.instance, access.host.trim()).let { outside(it).cause(it) } }
             } catch (error: Exception) {
-                "проверить не удалось: ${words(error, access)}"
+                "проверить не удалось: ${RunCauses.low(logged(words(error, access, RunCauses.IN_LOGS), "Проверка снаружи"))}"
             }
             synchronized(lock) {
                 val current = shown.value[index] as? VpsState.Ended ?: return@synchronized
@@ -1598,7 +1637,7 @@ internal class DeployOwner(
                         opener.open(now.copy(byKey = true, privateKey = key.privateKey, keyPassphrase = "", certificate = ""), pins) { _, _ -> }.close()
                     } catch (refused: Exception) {
                         val off = runCatching { box.removeKey(key.publicBlob) }.isSuccess
-                        throw KeyRefused("вход по ключу не удался: ${words(refused, now)}. " +
+                        throw KeyRefused("вход по ключу не удался: ${RunCauses.low(logged(words(refused, now, RunCauses.IN_LOGS), "Вход без пароля"))}. " +
                             (if (off) "Ключ убран, вход по паролю остался" else "Вход по паролю остался; строку ключа убрать не удалось"))
                     }
                 }
@@ -1608,17 +1647,22 @@ internal class DeployOwner(
             } catch (refused: KeyRefused) {
                 work.copy(failure = refused.message)
             } catch (error: Exception) {
-                work.copy(failure = keyWords(error, access))
+                work.copy(failure = logged(keyWords(error, access), "Вход без пароля"))
             }
             keyEnds(end)
         }
         return true
     }
 
-    /** A key's failure in words: the box's own reason where authorized_keys could not be written, else the sign-in's. */
-    private fun keyWords(error: Exception, access: VpsAccess?): String =
-        if (error is SshError && error.detail.startsWith("authorized_keys:")) "на сервере не записать ключ (${error.detail.removePrefix("authorized_keys:").trim()})"
-        else words(error, access)
+    /**
+     * A key's failure in words: the box's own reason where authorized_keys could not be written (the key script's refusal,
+     * through [RunCauses]), else the sign-in's.
+     */
+    private fun keyWords(error: Exception, access: VpsAccess?): Words {
+        if (error !is SshError || !error.detail.startsWith("authorized_keys:")) return words(error, access, RunCauses.IN_LOGS)
+        val said = error.detail.removePrefix("authorized_keys:").trim().removePrefix("error ").let(RunCauses::say)
+        return Words("на сервере ключ не записан" + (said?.let { ": ${RunCauses.low(it)}" } ?: " — подробности ${RunCauses.IN_LOGS}"), error.detail)
+    }
 
     /**
      * «Отключить вход без пароля» (the operator, 2026-12-03: a root login's password asked and checked first): a sign-in
@@ -1644,7 +1688,7 @@ internal class DeployOwner(
                 writes.dropKey(index, password)
                 work.copy(done = "Вход без пароля отключён: ключ приложения убран с сервера, вход по паролю")
             } catch (error: Exception) {
-                work.copy(failure = keyWords(error, access) + ". Ключ приложения остался, вход без пароля работает")
+                work.copy(failure = logged(keyWords(error, access), "Вход без пароля") + ". Ключ приложения остался, вход без пароля работает")
             }
             keyEnds(end)
         }
@@ -1674,7 +1718,7 @@ internal class DeployOwner(
             log.ok("Ключ приложения убран с сервера ${access.host.trim()}")
             true
         } catch (error: Exception) {
-            log.error("Ключ приложения не убран с сервера ${access.host.trim()}: ${keyWords(error, access)}")
+            keyWords(error, access).let { log.error("Ключ приложения не убран с сервера ${access.host.trim()}: ${it.text}" + if (it.detail.isEmpty()) "" else " (${it.detail})") }
             false
         } finally {
             keyWork.value = null
@@ -1693,7 +1737,7 @@ internal class DeployOwner(
                 access = access(index) ?: error("доступ к этому VPS не найден")
                 asked.copy(lines = opener.open(access, pins) { _, _ -> }.use { it.journal(id) })
             } catch (error: Exception) {
-                asked.copy(failure = words(error, access))
+                asked.copy(failure = logged(words(error, access, RunCauses.IN_LOGS), "Журнал $name"))
             }
             // (the sheet was closed, or another was opened, meanwhile: this one's answer is nobody's)
             read.update { if (it === asked) view else it }

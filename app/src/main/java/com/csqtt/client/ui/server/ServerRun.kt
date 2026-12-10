@@ -258,7 +258,7 @@ internal fun ResultCard(entry: VpsEntry, state: VpsState.Ended) {
             Icons.warning, colors.warn, RunTexts.title(end),
             listOfNotNull(
                 end.step.takeIf { it.isNotEmpty() }?.let { stringResource(R.string.server_result_at_step, RunTexts.phase(it) ?: it) },
-                end.cause.takeIf { it.isNotEmpty() }, RunTexts.left(end),
+                RunTexts.shownCause(end).takeIf { it.isNotEmpty() }, RunTexts.left(end),
             ).joinToString(" "),
         ) {
             Btn(stringResource(R.string.server_check), { deploy.check(entry.index) }, small = true)
@@ -292,12 +292,14 @@ internal fun ResultCard(entry: VpsEntry, state: VpsState.Ended) {
         }
         if (!end.ok) {
             if (end.steps.isNotEmpty()) Steps(end.steps.map { it.step() })
-            // a refusal of the app's own is its sentence; the installer's cause is given as the installer said it
-            if (end.cause.isNotEmpty() && !end.cancelled) {
-                if (end.kind == RunEnd.NOT_STARTED) Text(end.cause, style = Type.body, color = colors.text)
+            // a refusal of the app's own is its sentence; the installer's cause in the app's Russian, its own words in the
+            // report alone (§0 item 26c)
+            val cause = RunTexts.shownCause(end)
+            if (cause.isNotEmpty()) {
+                if (end.kind == RunEnd.NOT_STARTED) Text(cause, style = Type.body, color = colors.text)
                 else {
                     Text(stringResource(R.string.server_result_cause), style = Type.sub, color = colors.muted)
-                    Text(end.cause, style = Type.mono, color = colors.text)
+                    Text(cause, style = Type.body, color = colors.text)
                 }
             }
             RunTexts.left(end)?.let { Text(it, style = Type.sub, color = colors.text) }
