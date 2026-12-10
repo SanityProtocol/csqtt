@@ -151,7 +151,11 @@ internal fun Field(
             textStyle = (if (mono) Type.mono else Type.body).copy(color = colors.text),
             cursorBrush = SolidColor(colors.accent),
             keyboardOptions = keyboard,
-            keyboardActions = KeyboardActions(onDone = { if (onDone != null) onDone() else defaultKeyboardAction(ImeAction.Done) }),
+            // the field's own key, Done or Search, does [onDone] where one is given
+            keyboardActions = KeyboardActions(
+                onDone = { if (onDone != null) onDone() else defaultKeyboardAction(ImeAction.Done) },
+                onSearch = { if (onDone != null) onDone() else defaultKeyboardAction(ImeAction.Search) },
+            ),
             visualTransformation = visual,
             modifier = Modifier.fillMaxWidth().semantics { if (error != null) error(error) },
             // the label is drawn inside the field's own node: TalkBack reads it beside what was typed, where a

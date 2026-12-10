@@ -3,6 +3,7 @@ package com.csqtt.client
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasSetTextAction
@@ -177,7 +178,7 @@ class RoutesTabTest {
      * scroll», then «For single selection - keep where they are, so that nothing jumps»; «1: as built»): the row stands
      * above the list, in view however far the list is scrolled; a tick by hand moves no row; a tap on «Готовые списки»
      * ticks the installed apps of the mode's list and the list goes to its start, where they stand with the rest of the
-     * choice — before «Сохранить», which alone stores them.
+     * choice — before «Сохранить» (or a closing that is not «Отмена») stores them.
      */
     @Test
     fun theReadyListsRowStaysAboveTheListAndWhatItAddsIsShownAtTheHeadBeforeSave() {
@@ -210,6 +211,8 @@ class RoutesTabTest {
                 // what it added, ticked, at the head with the rest of the choice, the list at its start — nothing stored yet
                 compose.waitUntil(5_000) { shown("Выбрано: 3 · идут напрямую") }
                 compose.waitUntil(5_000) { displayed("Ящик Авито") && displayed("Ящик Госключ") && displayed("Приложение 05") }
+                compose.onNodeWithText("Ящик Авито").assertIsOn()
+                compose.onNodeWithText("Ящик Госключ").assertIsOn()
                 assertFalse("the end of the list is out of view", displayed("Приложение 40"))
                 assertTrue(runBlocking { slot.routesView.first() }.blackApps.isEmpty())
                 compose.onNodeWithText("Сохранить").performClick()
@@ -218,6 +221,31 @@ class RoutesTabTest {
             }
         } finally {
             InstalledApps.cached = before
+        }
+    }
+
+    /**
+     * While the keyboard is up «Приложения» keeps the search, the count and the list alone (the presets review's F1; the
+     * operator, 2026-12-10: «3: only search + list»): the switch, the mode and «Готовые списки» step aside, and come back
+     * when the keyboard's own search key puts it away.
+     */
+    @Test
+    fun whileTheKeyboardIsUpTheAppsSheetKeepsTheSearchAndTheListAlone() {
+        // the emulator's keyboard shows over a hardware one only when asked to
+        InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand("settings put secure show_ime_with_hard_keyboard 1").close()
+        ActivityScenario.launch(MainActivity::class.java).use {
+            openRoutes()
+            compose.onNodeWithText("Приложения").performClick()
+            compose.waitUntil(10_000) { shown("Готовые списки") }
+            assertTrue(shown("списки ниже не действуют"))
+            val search = compose.onNode(hasSetTextAction() and hasText("Название или package name"))
+            search.performClick()
+            compose.waitUntil(10_000) { !shown("Готовые списки") }
+            assertFalse(shown("списки ниже не действуют"))
+            assertFalse(shown("Только выбранные"))
+            assertTrue(shown("Выбрано: 0 · идут напрямую"))
+            compose.onNode(hasSetTextAction()).performImeAction()
+            compose.waitUntil(10_000) { shown("Готовые списки") && shown("списки ниже не действуют") }
         }
     }
 

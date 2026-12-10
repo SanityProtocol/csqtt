@@ -19,6 +19,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -30,7 +32,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -44,6 +45,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.ImeAction
@@ -142,11 +144,7 @@ internal fun RoutesAppsSheet(profileArg: String, close: () -> Unit) {
     var showSystem by rememberSaveable { mutableStateOf(false) }
     // the choice the order was made from: set when the sheet has its choice, on a mode change and on a search
     var orderedBy by rememberSaveable { mutableStateOf<List<String>?>(null) }
-    // «Готовые списки» added something: the list goes to its start, where the added stand with the rest of the choice —
-    // after the new order is laid out (a lazy list keeps its first item in view by key, so the head would stay above)
     val listState = rememberLazyListState()
-    var toHead by remember { mutableIntStateOf(0) }
-    LaunchedEffect(toHead) { if (toHead > 0) listState.scrollToItem(0) }
     val apps by produceState<List<AppItem>?>(initialValue = InstalledApps.cached) {
         if (value == null) value = withContext(Dispatchers.IO) { InstalledApps.read(context) }
     }
@@ -186,16 +184,22 @@ internal fun RoutesAppsSheet(profileArg: String, close: () -> Unit) {
         title = stringResource(R.string.routes_apps), messages = owners.messages, lazy = true,
     ) {
         if (view == null) return@Sheet
-        SwitchRow(stringResource(R.string.routes_all_tunnel), all, { allDraft = it }, sub = stringResource(R.string.routes_all_apps_sub))
+        // while the keyboard is up the sheet keeps the search, the count and the list alone: the block above would leave
+        // the results a row or none (the review's F1; the operator, 2026-12-10: «3: only search + list»), and it comes
+        // back when the keyboard goes — the keyboard's own search key puts it away
+        val typing = WindowInsets.isImeVisible
+        // the sheet's own window: its field's focus is not the screen's under it
+        val focus = LocalFocusManager.current
+        if (!typing) SwitchRow(stringResource(R.string.routes_all_tunnel), all, { allDraft = it }, sub = stringResource(R.string.routes_all_apps_sub))
         Column(Modifier.alpha(if (all) 0.5f else 1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(stringResource(R.string.routes_through), style = Type.label, color = colors.muted, modifier = Modifier.padding(start = 4.dp))
-            Seg(
+            if (!typing) Text(stringResource(R.string.routes_through), style = Type.label, color = colors.muted, modifier = Modifier.padding(start = 4.dp))
+            if (!typing) Seg(
                 listOf(stringResource(R.string.routes_mode_except), stringResource(R.string.routes_mode_only)),
                 if (white) 1 else 0, { whiteDraft = it == 1 },
             )
             // under the mode its list belongs to, and in view however far the list is scrolled (the operator, 2026-12-10:
             // «have the ready lists item on top so that users don't need to scroll»)
-            PresetsRow(white, enabled = !all && apps != null, loading = apps == null) {
+            if (!typing) PresetsRow(white, enabled = !all && apps != null, loading = apps == null && !all) {
                 val installed = apps.orEmpty().mapTo(HashSet()) { it.packageName }
                 val merged = AppRoutingPresets.merge(chosen, AppRoutingPresets.load(context, white), installed)
                 val added = merged.size - chosen.size
@@ -204,7 +208,10 @@ internal fun RoutesAppsSheet(profileArg: String, close: () -> Unit) {
                     // what was added stands with the rest of the choice, at the head of the list, in view at once — before
                     // «Сохранить» (the operator: «the selected must come on top even before pressing save»)
                     orderedBy = merged.toList()
-                    toHead++
+                    // the list's start in the same layout as the new order: a lazy list keeps its first item in view by
+                    // key, and a scroll asked after it would show the order shuffled round that item for a frame (the
+                    // review's F2)
+                    listState.requestScrollToItem(0)
                 }
                 owners.messages.show(
                     if (added > 0) russianPlural(context, R.plurals.routes_presets_added, added)
@@ -213,7 +220,7 @@ internal fun RoutesAppsSheet(profileArg: String, close: () -> Unit) {
             }
             Field(
                 label = "", value = query, onValueChange = { query = it }, placeholder = stringResource(R.string.routes_search),
-                keyboard = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboard = KeyboardOptions(imeAction = ImeAction.Search), onDone = { focus.clearFocus() },
                 trailing = { Icon(Icons.search, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.muted) },
             )
             // the count and its two actions on one line where they fit; on a narrow screen with a large font the actions
