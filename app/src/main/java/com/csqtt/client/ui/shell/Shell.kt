@@ -396,14 +396,13 @@ private fun tabBadges(): Map<Tab, TabBadge> {
     }
     // «Сервер» says a check that runs, and one that failed (the canvas, F-ServerChecking, F-ServerCheckError); a
     // question waiting there comes over both. A result that did not end well and a changed host key say «!» until dealt
-    // with, seen or not; a check's list only until its VPS was on the screen (§0 item 26a: [serverWaits])
-    val deploy = LocalOwners.current.deploy
-    val servers by deploy.states.collectAsStateWithLifecycle()
-    val unseen by deploy.unseen.collectAsStateWithLifecycle()
+    // with, seen or not; a check's list says it by its question alone, until its VPS was on the screen (§0 item 26a:
+    // [serverWaits])
+    val servers by LocalOwners.current.deploy.states.collectAsStateWithLifecycle()
     when {
         servers.values.any { it is VpsState.Failed } ->
             badges[Tab.Server] = TabBadge(QUESTION_MARK, warn = true, description = stringResource(R.string.server_badge_failed))
-        serverWaits(servers, unseen) ->
+        serverWaits(servers) ->
             badges[Tab.Server] = TabBadge(QUESTION_MARK, warn = true, description = stringResource(R.string.server_badge_waiting))
         servers.values.any { it is VpsState.Running } ->
             badges[Tab.Server] = TabBadge(RUNNING_MARK, warn = false, description = stringResource(R.string.server_badge_running))

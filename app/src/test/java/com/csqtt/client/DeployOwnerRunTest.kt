@@ -233,6 +233,9 @@ class DeployOwnerRunTest {
     private val stateFile get() = File(dir, "3.state")
     private val runFile get() = File(dir, "3.run")
     private fun question() = questions.pending.value.singleOrNull { it.id == "deploy:3" }
+
+    /** «Сервер»'s «!» as the tab draws it (Shell.tabBadges): its own ([serverWaits]), or VPS 3's question over it. */
+    private fun mark(owner: DeployOwner) = serverWaits(owner.states.value) || question() != null
     private fun ended(owner: DeployOwner) = owner.states.value[3] as VpsState.Ended
 
     /** A good end, said once (§0 item 26): the list under it asking nothing, no question, the end with the owner. */
@@ -1343,7 +1346,6 @@ class DeployOwnerRunTest {
      */
     @Test
     fun `a check's list says «!» until its VPS is on the screen, a failure and a changed key until dealt with`() {
-        fun mark(owner: DeployOwner) = serverWaits(owner.states.value, owner.unseen.value)
         // a check that ends off the screen: «!» until the VPS is shown
         val owner = checked()
         assertTrue((owner.states.value[3] as VpsState.Checked).asked)
@@ -1376,6 +1378,70 @@ class DeployOwnerRunTest {
         assertTrue(failed.states.value[3] is VpsState.KeyChanged)
         failed.onScreen.value = 3
         assertTrue("a changed key says «!» until it is answered", mark(failed))
+    }
+
+    /** An owner whose access read waits on [gate] once [slow] says so: the window between check() and its first state. */
+    private fun slowOwner(gate: CountDownLatch, slow: () -> Boolean): DeployOwner =
+        DeployOwner(
+            questions, dir, NoPins,
+            { if (slow()) kotlinx.coroutines.withContext(Dispatchers.IO) { gate.await(5, TimeUnit.SECONDS) }; access },
+            { Reports.CARRIED }, log, CoroutineScope(Dispatchers.Unconfined), now = { Reports.NOW * 1000 }, writes = writes,
+            core = { core }, tunnel = hold, profiles = { phone }, foreground = { front },
+        ).also { owner ->
+            owner.opener = server
+            owner.retryPausesMs = listOf(0, 0)
+            owner.outside = { OutsideCheck(udp = reachable == null, panel = PanelAnswer.Status(200)) }
+            owner.checker = Checker { _, _, _, _ -> server.reports.first() }
+            owner.records(listOf(record))
+        }
+
+    private fun checkEnded(owner: DeployOwner) {
+        val until = System.currentTimeMillis() + 5_000
+        while ((owner.busy.value || owner.states.value[3] !is VpsState.Checked) && System.currentTimeMillis() < until) Thread.sleep(10)
+        assertTrue(owner.states.value[3] is VpsState.Checked)
+        Thread.sleep(300) // end() writes the state before ask() writes the question
+    }
+
+    /**
+     * §0 item 26a, the review's F1: a re-check from «Изменить доступ» — the form closes over the old list while the access is
+     * still read, and that look marks the list the check is about to replace. The mark goes with the list it marks, cleared
+     * where the check takes its place: a new list nobody saw says «!» and is asked on «Главная».
+     */
+    @Test
+    fun `a re-check from the access form that ends off the screen calls for its new list`() {
+        val gate = CountDownLatch(1)
+        var slow = false
+        val owner = slowOwner(gate) { slow }
+        owner.check(3)
+        owner.onScreen.value = 3 // the list, seen
+        assertFalse(mark(owner))
+        owner.onScreen.value = null // «Изменить доступ»: the access form over the list
+        slow = true
+        owner.check(3) // «Проверить сервер»: the check started, its access still being read
+        owner.onScreen.value = 3 // the form closed: the VPS on the screen again, the old list still shown
+        owner.onScreen.value = null // the user goes to «Главная» while the check runs
+        gate.countDown()
+        checkEnded(owner)
+        assertTrue("a new list nobody saw: «!» on «Сервер»", mark(owner))
+        assertEquals("and its question on «Главная»", "Проверка «Хельсинки» готова", question()?.title)
+    }
+
+    /** §0 item 26a, the review's F1: the same re-check watched to its end is seen, and stays seen in the next process. */
+    @Test
+    fun `a re-check from the access form watched to its end stays seen in the next process`() {
+        val gate = CountDownLatch(1)
+        var slow = false
+        val owner = slowOwner(gate) { slow }
+        owner.check(3)
+        owner.onScreen.value = 3
+        owner.onScreen.value = null
+        slow = true
+        owner.check(3)
+        owner.onScreen.value = 3 // the form closed; the user stays and watches the check to its end
+        gate.countDown()
+        checkEnded(owner)
+        assertFalse("watched to its end: no «!»", mark(owner))
+        assertFalse("seen, in the next process too", mark(owner()))
     }
 
     /**

@@ -295,12 +295,13 @@ internal val VpsState.waits: Boolean
     }
 
 /**
- * «Сервер»'s «!» (§0 item 26a; the operator, 2026-12-09: «Gone once seen»): a result that did not end well and a changed
- * host key say it until they are dealt with, seen or not; a check's list only until its VPS was on the screen ([unseen]:
- * [DeployOwner.unseen]) — a check the user ran and watched calls for nothing.
+ * «Сервер»'s own «!» (§0 item 26a; the operator, 2026-12-09: «Gone once seen»): a result that did not end well and a
+ * changed host key, until they are dealt with, seen or not. A check's list says «!» through its question alone — the
+ * question's badge comes over the tab's, and the question goes once its VPS was on the screen ([DeployOwner.see]): a check
+ * the user ran and watched calls for nothing.
  */
-internal fun serverWaits(states: Map<Int, VpsState>, unseen: Set<Int>): Boolean =
-    states.any { (index, state) -> state.waits && (state !is VpsState.Checked || index in unseen) }
+internal fun serverWaits(states: Map<Int, VpsState>): Boolean =
+    states.values.any { it.waits && it !is VpsState.Checked }
 
 /**
  * A run that ended well, said once (§0 item 26, change 2): «Сервер» draws it [SHOWN_MS] from [atMs]; memory alone.
@@ -391,14 +392,6 @@ internal class DeployOwner(
 
     private val shown = MutableStateFlow<Map<Int, VpsState>>(emptyMap())
     val states: StateFlow<Map<Int, VpsState>> = shown.asStateFlow()
-
-    private val notSeen = MutableStateFlow<Set<Int>>(emptySet())
-
-    /**
-     * The VPS whose waiting thing has not been on the screen yet (§0 item 26a): «Сервер»'s «!» for a check's list goes by
-     * it ([serverWaits]). Written with the questions ([ask]), after the mark: a VPS is never here for a frame it was seen in.
-     */
-    val unseen: StateFlow<Set<Int>> = notSeen.asStateFlow()
 
     /**
      * Where «Сервер» stands, for the session and never stored: the VPS the user is on ([picked]: the one the tab last
@@ -696,7 +689,6 @@ internal class DeployOwner(
                 else -> questions.settle(questionId(index))
             }
         }
-        notSeen.value = records.keys.filterTo(HashSet()) { it !in seen && shown.value[it]?.waits == true }
     }
 
     /** «Проверить сервер», «Проверить снова», «Повторить»: one check of VPS [index] at a time. It changes nothing there. */
@@ -705,7 +697,6 @@ internal class DeployOwner(
         synchronized(lock) {
             if (index in runs || live?.index == index || keyBusy(index)) return
             runs[index] = run
-            seen -= index
             working.value = true
             // whatever was kept is replaced by this check, also when it fails: a question about an older inspection
             // does not stand beside a newer failure
@@ -745,6 +736,10 @@ internal class DeployOwner(
                     index, access.name.trim(), access.host.trim(), access.sshPort.trim().toIntOrNull() ?: 0, access.login.trim(), access.byKey, emptyList(),
                 )
             }
+            // the mark goes with the list it marks, here where the check takes the list's place: cleared at check(), a
+            // look at the old list while the access is read (the access form closing over it) marked the new one as seen
+            // (§0 item 26a, the review's F1)
+            seen -= index
             set(index, VpsState.Checking(progress, started))
         }
         log.begin("Проверка сервера ${access.host.trim()}")
