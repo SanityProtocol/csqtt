@@ -2,21 +2,28 @@ package com.csqtt.client
 
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
+import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performTextReplacement
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.csqtt.client.ui.routes.AppItem
+import com.csqtt.client.ui.routes.InstalledApps
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.BeforeClass
 import org.junit.Rule
@@ -159,6 +166,58 @@ class RoutesTabTest {
             openRoutes()
             compose.waitUntil(5_000) { shown("не действует при «Только выбранные»") }
             compose.waitUntil(5_000) { shown("Через туннель — только 1") }
+        }
+    }
+
+    /** On the screen now, not only composed: the row's text inside the window. */
+    private fun displayed(text: String): Boolean = runCatching { compose.onNodeWithText(text).assertIsDisplayed() }.isSuccess
+
+    /**
+     * «Готовые списки» on top (the operator, 2026-12-10: «have the ready lists item on top so that users don't need to
+     * scroll», then «For single selection - keep where they are, so that nothing jumps»; «1: as built»): the row stands
+     * above the list, in view however far the list is scrolled; a tick by hand moves no row; a tap on «Готовые списки»
+     * ticks the installed apps of the mode's list and the list goes to its start, where they stand with the rest of the
+     * choice — before «Сохранить», which alone stores them.
+     */
+    @Test
+    fun theReadyListsRowStaysAboveTheListAndWhatItAddsIsShownAtTheHeadBeforeSave() {
+        val before = InstalledApps.cached
+        // forty plain apps, and two of the direct list's that sort last by name: the list scrolls, and without the move
+        // to its head what a tap adds would stay at its far end
+        InstalledApps.cached = (1..40).map { AppItem("Приложение %02d".format(it), "com.example.app$it", false) } +
+            listOf(AppItem("Ящик Авито", "com.avito.android", false), AppItem("Ящик Госключ", "ru.gosuslugi.goskey", false))
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use {
+                openRoutes()
+                compose.onNodeWithText("Приложения").performClick()
+                compose.waitUntil(10_000) { shown("Приложение 01") }
+                assertTrue("on top: no scroll for it", displayed("Готовые списки"))
+
+                // a tick by hand: the row stays where it is
+                val top = compose.onNodeWithText("Приложение 05").fetchSemanticsNode().boundsInRoot.top
+                compose.onNodeWithText("Приложение 05").performClick()
+                compose.waitUntil(5_000) { shown("Выбрано: 1 · идут напрямую") }
+                compose.waitForIdle()
+                assertEquals(top, compose.onNodeWithText("Приложение 05").fetchSemanticsNode().boundsInRoot.top)
+
+                // the list scrolled to its end: the row is still there
+                compose.onNode(hasScrollToIndexAction()).performScrollToIndex(41)
+                compose.waitUntil(5_000) { displayed("Ящик Госключ") }
+                assertFalse(displayed("Приложение 01"))
+                assertTrue(displayed("Готовые списки"))
+                compose.onNodeWithText("Готовые списки").performClick()
+
+                // what it added, ticked, at the head with the rest of the choice, the list at its start — nothing stored yet
+                compose.waitUntil(5_000) { shown("Выбрано: 3 · идут напрямую") }
+                compose.waitUntil(5_000) { displayed("Ящик Авито") && displayed("Ящик Госключ") && displayed("Приложение 05") }
+                assertFalse("the end of the list is out of view", displayed("Приложение 40"))
+                assertTrue(runBlocking { slot.routesView.first() }.blackApps.isEmpty())
+                compose.onNodeWithText("Сохранить").performClick()
+                compose.waitUntil(5_000) { runBlocking { slot.routesView.first() }.blackApps.isNotEmpty() }
+                assertEquals(setOf("com.example.app5", "com.avito.android", "ru.gosuslugi.goskey"), runBlocking { slot.routesView.first() }.blackApps)
+            }
+        } finally {
+            InstalledApps.cached = before
         }
     }
 

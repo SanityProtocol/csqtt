@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -29,6 +30,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -87,8 +89,8 @@ internal fun appsShown(apps: List<AppItem>, query: String, chosen: Set<String>, 
     return selectedApplicationsFirst(listed, chosen, { it.packageName }, { it.name })
 }
 
-/** The phone's apps, read once a process: CSQTT and VK's own are never in a list (M-62). */
-private object InstalledApps {
+/** The phone's apps, read once a process: CSQTT and VK's own are never in a list (M-62). A device test names its own. */
+internal object InstalledApps {
     @Volatile
     var cached: List<AppItem>? = null
 
@@ -140,6 +142,11 @@ internal fun RoutesAppsSheet(profileArg: String, close: () -> Unit) {
     var showSystem by rememberSaveable { mutableStateOf(false) }
     // the choice the order was made from: set when the sheet has its choice, on a mode change and on a search
     var orderedBy by rememberSaveable { mutableStateOf<List<String>?>(null) }
+    // «Готовые списки» added something: the list goes to its start, where the added stand with the rest of the choice —
+    // after the new order is laid out (a lazy list keeps its first item in view by key, so the head would stay above)
+    val listState = rememberLazyListState()
+    var toHead by remember { mutableIntStateOf(0) }
+    LaunchedEffect(toHead) { if (toHead > 0) listState.scrollToItem(0) }
     val apps by produceState<List<AppItem>?>(initialValue = InstalledApps.cached) {
         if (value == null) value = withContext(Dispatchers.IO) { InstalledApps.read(context) }
     }
@@ -186,6 +193,24 @@ internal fun RoutesAppsSheet(profileArg: String, close: () -> Unit) {
                 listOf(stringResource(R.string.routes_mode_except), stringResource(R.string.routes_mode_only)),
                 if (white) 1 else 0, { whiteDraft = it == 1 },
             )
+            // under the mode its list belongs to, and in view however far the list is scrolled (the operator, 2026-12-10:
+            // «have the ready lists item on top so that users don't need to scroll»)
+            PresetsRow(white, enabled = !all && apps != null, loading = apps == null) {
+                val installed = apps.orEmpty().mapTo(HashSet()) { it.packageName }
+                val merged = AppRoutingPresets.merge(chosen, AppRoutingPresets.load(context, white), installed)
+                val added = merged.size - chosen.size
+                if (added > 0) {
+                    choose(merged)
+                    // what was added stands with the rest of the choice, at the head of the list, in view at once — before
+                    // «Сохранить» (the operator: «the selected must come on top even before pressing save»)
+                    orderedBy = merged.toList()
+                    toHead++
+                }
+                owners.messages.show(
+                    if (added > 0) russianPlural(context, R.plurals.routes_presets_added, added)
+                    else context.getString(R.string.routes_presets_nothing),
+                )
+            }
             Field(
                 label = "", value = query, onValueChange = { query = it }, placeholder = stringResource(R.string.routes_search),
                 keyboard = KeyboardOptions(imeAction = ImeAction.Search),
@@ -211,7 +236,8 @@ internal fun RoutesAppsSheet(profileArg: String, close: () -> Unit) {
             listed?.let { appsShown(it, query, orderedBy.orEmpty().toSet(), showSystem) }
         }
         LazyColumn(
-            Modifier.weight(1f, fill = false).fillMaxWidth().heightIn(min = 120.dp)
+            state = listState,
+            modifier = Modifier.weight(1f, fill = false).fillMaxWidth().heightIn(min = 120.dp)
                 .clip(RoundedCornerShape(20.dp)).background(colors.surface),
         ) {
             if (vkNames.isNotEmpty() && query.isBlank()) {
@@ -222,22 +248,6 @@ internal fun RoutesAppsSheet(profileArg: String, close: () -> Unit) {
                 shown.isEmpty() -> item(key = "none") { Note(stringResource(R.string.routes_apps_none)) }
                 else -> items(shown, key = { it.packageName }, contentType = { "app" }) { app ->
                     AppRow(app, checked = app.packageName in chosen, enabled = !all) { on -> choose(if (on) chosen + app.packageName else chosen - app.packageName) }
-                }
-            }
-            item(key = "presets", contentType = "presets") {
-                PresetsRow(white, enabled = !all && listed != null) {
-                    val installed = listed.orEmpty().mapTo(HashSet()) { it.packageName }
-                    val merged = AppRoutingPresets.merge(chosen, AppRoutingPresets.load(context, white), installed)
-                    val added = merged.size - chosen.size
-                    if (added > 0) {
-                        choose(merged)
-                        // what was added stands with the rest of the choice, at the head of the list
-                        orderedBy = merged.toList()
-                    }
-                    owners.messages.show(
-                        if (added > 0) russianPlural(context, R.plurals.routes_presets_added, added)
-                        else context.getString(R.string.routes_presets_nothing),
-                    )
                 }
             }
         }
@@ -323,14 +333,19 @@ private fun VkRow(names: String, direct: Boolean) {
     }
 }
 
-/** «Готовые списки» (M-61, RU only in P3): the installed apps of the mode's list join the choice, the user's first. */
+/**
+ * «Готовые списки» (M-61, RU only in P3): the installed apps of the mode's list join the choice, the user's first. Above
+ * the list, under the mode; [loading]: the installed apps are not read yet (under «Всё через туннель» the block around it
+ * is faded already).
+ */
 @Composable
-private fun PresetsRow(white: Boolean, enabled: Boolean, onClick: () -> Unit) {
+private fun PresetsRow(white: Boolean, enabled: Boolean, loading: Boolean, onClick: () -> Unit) {
     val colors = Csq.colors
     Row(
-        Modifier.fillMaxWidth().defaultMinSize(minHeight = 56.dp)
-            .then(if (enabled) Modifier.clickable(role = Role.Button, onClick = onClick) else Modifier.alpha(0.5f))
-            .padding(horizontal = 16.dp, vertical = 8.dp),
+        Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp)
+            .then(if (enabled) Modifier.clickable(role = Role.Button, onClick = onClick) else Modifier)
+            .then(if (loading) Modifier.alpha(0.5f) else Modifier)
+            .padding(start = 4.dp, end = 16.dp, top = 4.dp, bottom = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
