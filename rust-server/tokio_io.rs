@@ -338,8 +338,34 @@ impl PacketSink<'_> {
         *self.urgent_udp_flush = true;
     }
 
+    /// Card p3-server-mss-in-code: every packet from a client reaches the TUN here (protocol.rs's whole and reassembled
+    /// paths and InjectTun; flush_tun_tx writes only what this queued), so a SYN of a client that does not clamp itself
+    /// is lowered to the client's own MSS before the kernel sees it, whatever it is bound for: forwarded, the box's own
+    /// address, the transparent proxy. Any other packet costs the test's first compares, no copy.
     #[inline]
     pub fn write_tun(&mut self, payload: &[u8]) -> bool {
+        if crate::mss_clamp::needs_mss_clamp(payload, crate::wire_protocol::TUNNEL_TCP_MSS) {
+            return self.write_tun_clamped(payload);
+        }
+        self.write_tun_as_is(payload)
+    }
+
+    /// A SYN to lower: the packet is borrowed, so the copy is lowered. Once a connection, from old clients only.
+    #[cold]
+    #[inline(never)]
+    fn write_tun_clamped(&mut self, payload: &[u8]) -> bool {
+        let mut storage = [0u8; PACKET_CAPACITY];
+        // longer than any packet the TUN takes (its MTU is 1 500): written as it is, as before
+        let Some(copy) = storage.get_mut(..payload.len()) else {
+            return self.write_tun_as_is(payload);
+        };
+        copy.copy_from_slice(payload);
+        crate::mss_clamp::clamp_tcp_mss(copy, crate::wire_protocol::TUNNEL_TCP_MSS);
+        self.write_tun_as_is(copy)
+    }
+
+    #[inline]
+    fn write_tun_as_is(&mut self, payload: &[u8]) -> bool {
         if self.pending_tun_tx.is_empty() {
             match write_tun_packet(self.tun_fd, payload) {
                 Ok(()) => {
@@ -773,6 +799,9 @@ impl TokioIo {
                     ..
                 } = self;
                 let packet = self.tun_rx.as_mut_slice();
+                // card p3-server-mss-in-code: a SYN-ACK (or SYN) to a client, from a site through the box or from the
+                // box itself, asks it for segments no larger than its own clamp would; in place, the buffer is ours
+                crate::mss_clamp::clamp_tcp_mss(packet, crate::wire_protocol::TUNNEL_TCP_MSS);
                 let mut sink = PacketSink {
                     tun_fd,
                     packet_pool,
@@ -1198,9 +1227,10 @@ impl FirewallRule {
     }
 }
 
-/// Every MSS a server's clamp has set, the current one included: the start removes each pair before the managed rules go
-/// in, so an update drops the pair an older server left. A value missing here would stay beside the new pair, and as
-/// TCPMSS only lowers an MSS, a box updated to a higher one would keep the lower.
+/// Every MSS an earlier server's mangle FORWARD pair set, the last (1 116) included: the start removes each pair, so an
+/// update drops the pair an older server left. Card p3-server-mss-in-code: the server clamps in its own code
+/// (PacketSink::write_tun, read_tun_rx) and installs no pair; one left behind would only lower to the same MSS or above
+/// it, at a cost on every forwarded packet.
 const PURGED_MSS_VALUES: [&str; 9] = [
     "1116", "1120", "1160", "1200", "1240", "1280", "1360", "1400", "1460",
 ];
@@ -1252,7 +1282,6 @@ fn purge_legacy_mss_clamp() {
 
 fn managed_firewall_rules(tun_iface: &str) -> Vec<FirewallRule> {
     let subnet = crate::swgpanel::subnet_cidr();
-    let mss = crate::wire_protocol::TUNNEL_TCP_MSS.to_string();
     vec![
         // P2 Bsrv (DE-F5): the accept for packets from the tunnel sat ahead of Docker's own chains, so a VPN client reached
         // every container port, published or not. Now a flow's first packet enters ForwardScope's chain, which hands what
@@ -1286,24 +1315,6 @@ fn managed_firewall_rules(tun_iface: &str) -> Vec<FirewallRule> {
             "POSTROUTING",
             &["-s", subnet, "!", "-o", tun_iface],
             &["-j", "MASQUERADE"],
-        ),
-        // P1 Bt: a TCP segment's IP packet fits one wire packet (1280 B: a longer one is split in two, which doubles its
-        // exposure to loss on a mobile path), for clients that do not clamp themselves (csq-socks, iOS, 2.5.x apps); card
-        // p3-size-cap: at the client's own MSS, so its datagram is no larger than a VK call's. The legacy purge above
-        // removes the same rules first, so a restart does not stack them
-        FirewallRule::new(
-            "iptables",
-            Some("mangle"),
-            "FORWARD",
-            &["-s", subnet, "-p", "tcp", "-m", "tcp", "--tcp-flags", "SYN,RST", "SYN"],
-            &["-j", "TCPMSS", "--set-mss", &mss],
-        ),
-        FirewallRule::new(
-            "iptables",
-            Some("mangle"),
-            "FORWARD",
-            &["-d", subnet, "-p", "tcp", "-m", "tcp", "--tcp-flags", "SYN,RST", "SYN"],
-            &["-j", "TCPMSS", "--set-mss", &mss],
         ),
         FirewallRule::new(
             "ip6tables",
@@ -1632,23 +1643,172 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_managed_rules_clamp_tcp_syns_both_ways_to_the_tunnel_mss() {
-        // P1 Bt: a TCP segment's IP packet fits one wire packet for clients that do not clamp themselves; card
-        // p3-size-cap: at the client's MSS, which the start's purge lists, so a later server at another MSS removes it
+    fn the_managed_rules_hold_no_mss_clamp_and_the_start_purges_the_last_pair() {
+        // card p3-server-mss-in-code: the server clamps in its own code (write_tun, read_tun_rx), so it installs no mangle
+        // rule; the pair dev servers installed at the client's MSS stays on the purge list, so their box drops it
         let rules = managed_firewall_rules("csqtt0");
-        let clamps: Vec<&FirewallRule> = rules
-            .iter()
-            .filter(|rule| rule.table == Some("mangle") && rule.chain == "FORWARD")
-            .collect();
-        assert_eq!(clamps.len(), 2);
-        for (rule, direction) in clamps.iter().zip(["-s", "-d"]) {
-            assert_eq!(rule.program, "iptables");
-            assert_eq!(rule.spec[0], direction);
-            assert_eq!(rule.spec[1], crate::swgpanel::subnet_cidr());
-            assert!(rule.spec.windows(3).any(|w| w == ["--tcp-flags", "SYN,RST", "SYN"]));
-            assert!(rule.spec.windows(4).any(|w| w == ["-j", "TCPMSS", "--set-mss", "1116"]));
-        }
+        assert!(rules.iter().all(|rule| rule.table != Some("mangle")));
+        assert!(rules.iter().all(|rule| !rule.spec.iter().any(|word| word == "TCPMSS")));
         assert!(PURGED_MSS_VALUES.contains(&crate::wire_protocol::TUNNEL_TCP_MSS.to_string().as_str()));
+    }
+
+    /// A PacketSink whose TUN is a pipe: what write_tun writes at once is read back from the other end.
+    struct PipeTun {
+        read_end: RawFd,
+        write_end: RawFd,
+        packet_pool: PacketPool,
+        udp_tx: Vec<UdpTxSlot>,
+        tun_tx: Vec<TunTxSlot>,
+        free_udp_tx: VecDeque<usize>,
+        pending_udp_tx: VecDeque<usize>,
+        free_tun_tx: VecDeque<usize>,
+        pending_tun_tx: VecDeque<usize>,
+        counters: IoCounters,
+        tun_fatal: bool,
+        urgent_udp_flush: bool,
+        client_in_flight: [u16; 256],
+    }
+
+    impl PipeTun {
+        fn new() -> Self {
+            let mut ends = [0 as RawFd; 2];
+            assert_eq!(unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_NONBLOCK) }, 0);
+            Self {
+                read_end: ends[0],
+                write_end: ends[1],
+                packet_pool: PacketPool::new(4),
+                udp_tx: Vec::new(),
+                tun_tx: (0..4).map(|_| TunTxSlot::new()).collect(),
+                free_udp_tx: VecDeque::new(),
+                pending_udp_tx: VecDeque::new(),
+                free_tun_tx: (0..4).collect(),
+                pending_tun_tx: VecDeque::new(),
+                counters: IoCounters::default(),
+                tun_fatal: false,
+                urgent_udp_flush: false,
+                client_in_flight: [0; 256],
+            }
+        }
+
+        fn write(&mut self, packet: &[u8]) -> bool {
+            let mut sink = PacketSink {
+                tun_fd: self.write_end,
+                packet_pool: &mut self.packet_pool,
+                udp_tx: &mut self.udp_tx,
+                tun_tx: &mut self.tun_tx,
+                free_udp_tx: &mut self.free_udp_tx,
+                pending_udp_tx: &mut self.pending_udp_tx,
+                free_tun_tx: &mut self.free_tun_tx,
+                pending_tun_tx: &mut self.pending_tun_tx,
+                counters: &mut self.counters,
+                tun_fatal: &mut self.tun_fatal,
+                urgent_udp_flush: &mut self.urgent_udp_flush,
+                client_in_flight: &mut self.client_in_flight,
+            };
+            sink.write_tun(packet)
+        }
+
+        fn written(&self) -> Vec<u8> {
+            let mut buffer = [0u8; PACKET_CAPACITY];
+            let read = unsafe { libc::read(self.read_end, buffer.as_mut_ptr().cast(), buffer.len()) };
+            buffer[..usize::try_from(read).unwrap_or(0)].to_vec()
+        }
+    }
+
+    impl Drop for PipeTun {
+        fn drop(&mut self) {
+            unsafe {
+                libc::close(self.read_end);
+                libc::close(self.write_end);
+            }
+        }
+    }
+
+    /// An IPv4 TCP packet from a client (10.66.67.5) to the box (10.66.67.1): the given flags, MSS option (if any) and
+    /// payload, its checksum valid.
+    fn client_segment(flags: u8, mss: Option<u16>, payload: &[u8]) -> Vec<u8> {
+        let mut options = Vec::new();
+        if let Some(mss) = mss {
+            options.extend_from_slice(&[2, 4]);
+            options.extend_from_slice(&mss.to_be_bytes());
+            options.extend_from_slice(&[4, 2, 1, 3, 3, 7, 1, 1, 1, 1]);
+        }
+        let total = 40 + options.len() + payload.len();
+        let mut p = vec![0u8; total];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        p[6] = 0x40;
+        p[8] = 64;
+        p[9] = 6;
+        p[12..16].copy_from_slice(&[10, 66, 67, 5]);
+        p[16..20].copy_from_slice(&[10, 66, 67, 1]);
+        p[20..22].copy_from_slice(&51_000u16.to_be_bytes());
+        p[22..24].copy_from_slice(&46_002u16.to_be_bytes());
+        p[32] = (((20 + options.len()) / 4) << 4) as u8;
+        p[33] = flags;
+        p[34..36].copy_from_slice(&64_240u16.to_be_bytes());
+        p[40..40 + options.len()].copy_from_slice(&options);
+        p[40 + options.len()..].copy_from_slice(payload);
+        let checksum = !tcp_sum(&p);
+        p[36..38].copy_from_slice(&checksum.to_be_bytes());
+        p
+    }
+
+    /// The ones' complement sum over the IPv4 pseudo-header and the segment, its checksum field included: 0xffff for a
+    /// valid one (written apart from mss_clamp's, so the clamp is not checked against itself).
+    fn tcp_sum(p: &[u8]) -> u16 {
+        let segment = &p[20..];
+        let mut words: Vec<u8> = p[12..20].to_vec();
+        words.extend_from_slice(&[0, 6]);
+        words.extend_from_slice(&(segment.len() as u16).to_be_bytes());
+        words.extend_from_slice(segment);
+        if words.len() % 2 == 1 {
+            words.push(0);
+        }
+        let mut sum: u64 = words.chunks(2).map(|w| u64::from(u16::from_be_bytes([w[0], w[1]]))).sum();
+        while sum > 0xffff {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        sum as u16
+    }
+
+    #[test]
+    fn a_clients_syn_reaches_the_tun_at_the_tunnel_mss_and_nothing_else_is_changed() {
+        // card p3-server-mss-in-code: a core that does not clamp itself (2.5.x apps, csq-socks' core, iOS) asks 1 460;
+        // the box sees 1 116, whatever the SYN is bound for — here its own address, which crosses no FORWARD rule
+        let mut tun = PipeTun::new();
+        let syn = client_segment(0x02, Some(1460), &[]);
+        assert!(tun.write(&syn));
+        let written = tun.written();
+        assert_eq!(written.len(), syn.len());
+        assert_eq!(written[42..44], crate::wire_protocol::TUNNEL_TCP_MSS.to_be_bytes());
+        assert_eq!(tcp_sum(&written), 0xffff);
+        // only the MSS and the checksum changed
+        assert_eq!(written[..36], syn[..36]);
+        assert_eq!(written[38..42], syn[38..42]);
+        assert_eq!(written[44..], syn[44..]);
+        // a SYN that already asks for no more, a data segment and a UDP datagram go byte for byte
+        let mut udp = client_segment(0x02, Some(1460), &[9; 30]);
+        udp[9] = 17;
+        for packet in [client_segment(0x02, Some(1116), &[]), client_segment(0x10, None, &[7; 1300]), udp] {
+            assert!(tun.write(&packet));
+            assert_eq!(tun.written(), packet);
+        }
+        assert_eq!(tun.counters.tun_tx_packets, 4);
+    }
+
+    #[test]
+    fn a_syn_queued_behind_a_full_tun_is_queued_lowered() {
+        // what write_tun queues, flush_tun_tx writes later as it is: the queued copy must be the lowered one
+        let mut tun = PipeTun::new();
+        tun.pending_tun_tx.push_back(tun.free_tun_tx.pop_front().unwrap());
+        let syn = client_segment(0x12, Some(1400), &[]);
+        assert!(tun.write(&syn));
+        let slot = *tun.pending_tun_tx.back().unwrap();
+        let queued = tun.tun_tx[slot].buffer.as_ref().unwrap().as_slice().to_vec();
+        assert_eq!(queued[42..44], crate::wire_protocol::TUNNEL_TCP_MSS.to_be_bytes());
+        assert_eq!(tcp_sum(&queued), 0xffff);
+        assert!(tun.written().is_empty());
     }
 
     #[test]

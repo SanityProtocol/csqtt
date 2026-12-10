@@ -1131,13 +1131,8 @@ mod linux {
                 port,
             ))))
             .with_context(|| format!("bind transparent TCP listener on 0.0.0.0:{port}"))?;
-        // P1 Bt: a proxied flow's own leg never crosses mangle FORWARD (TPROXY delivers it here), so the clamp is the
-        // listener's: its SYN-ACKs ask for, and its accepted sockets send, segments that fit one wire packet. Best effort:
-        // a kernel that refuses it costs only the clamp
-        let mss = libc::c_int::from(crate::wire_protocol::TUNNEL_TCP_MSS);
-        if let Err(error) = set_int_option(socket.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_MAXSEG, mss) {
-            eprintln!("[NET] TCP_MAXSEG on the transparent TCP listener: {error}");
-        }
+        // the MSS of these flows, as of every flow of the tunnel, is lowered on the TUN (tokio_io.rs write_tun and
+        // read_tun_rx; card p3-server-mss-in-code): the listener asks for nothing of its own
         socket
             .listen(LISTEN_BACKLOG)
             .context("listen on transparent TCP listener")?;

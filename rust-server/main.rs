@@ -26,6 +26,8 @@ pub mod dtls;
 #[path = "../shared/ip_fragments.rs"]
 mod ip_fragments;
 mod model;
+#[path = "../shared/mss_clamp.rs"]
+mod mss_clamp;
 mod net_setup;
 mod packet;
 mod path_probe;
