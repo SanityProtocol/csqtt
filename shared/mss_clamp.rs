@@ -194,6 +194,9 @@ mod tests {
         untouched(segment(0x02, &linux_syn_options(536), &[]));
         // an ACK with data, no SYN
         untouched(segment(0x10, &[1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 2], &[7; 100]));
+        // a segment that is no SYN but carries an MSS option: the flag decides, so a data packet never has its options
+        // walked (the server runs this on every packet of its TUN)
+        untouched(segment(0x10, &linux_syn_options(1460), &[7; 100]));
         // a SYN with no MSS option
         untouched(segment(0x02, &[4, 2, 1, 1], &[]));
         // UDP
