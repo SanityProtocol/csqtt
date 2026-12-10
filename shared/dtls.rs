@@ -2318,20 +2318,15 @@ impl DtlsServerHandshake {
         }
     }
 
-    /// A ClientHello of this handshake's own client (its random), sent again: the message the client resends while it
-    /// has no answer to it.
+    /// This handshake's ClientHello again, byte for byte (the record's whole fragment: the hello the client sends again
+    /// while it has no answer, as the core and a 2.5.x core resend it), never a part of it.
     fn is_hello_again(&self, fragment: &[u8]) -> bool {
-        let Some(random) = self.client_random else {
-            return false;
-        };
-        parse_handshake_messages(fragment).is_ok_and(|messages| {
-            messages.iter().any(|message| {
-                message.msg_type == HANDSHAKE_TYPE_CLIENT_HELLO
-                    && message.message_seq == 0
-                    && message.fragment_offset == 0
-                    && message.body.get(2..34) == Some(&random[..])
-            })
-        })
+        self.client_random.is_some()
+            && self
+                .transcript
+                .messages()
+                .first()
+                .is_some_and(|hello| hello.as_slice() == fragment)
     }
 
     /// The last flight once more, its records (all epoch 0: the flight that answers the hello) under this handshake's
@@ -2784,6 +2779,15 @@ mod tests {
         // another client's hello on this endpoint is not this handshake's: no answer, as before
         let stranger = DtlsClientHandshake::new().unwrap().start().unwrap();
         assert_eq!(server.handle_datagram(&stranger).unwrap(), None);
+        // nor a stub that carries this hello's head and random but not the hello (the review's F3): 59 bytes would
+        // otherwise draw the ~600-byte flight
+        let mut stub = hello[..DTLS_RECORD_HEADER_LEN + DTLS_HANDSHAKE_HEADER_LEN + 2 + 32].to_vec();
+        let carried = (stub.len() - DTLS_RECORD_HEADER_LEN) as u16;
+        stub[11..13].copy_from_slice(&carried.to_be_bytes());
+        // its handshake header says it carries the 34 bytes it carries (fragment_length), so it parses whole
+        stub[DTLS_RECORD_HEADER_LEN + 9..DTLS_RECORD_HEADER_LEN + 12].copy_from_slice(&[0, 0, 34]);
+        assert_eq!(parse_handshake_messages(&stub[DTLS_RECORD_HEADER_LEN..]).unwrap()[0].body.len(), 34);
+        assert_eq!(server.handle_datagram(&stub).unwrap(), None);
         // the flight did not reach the client, which sends its hello again: the same flight, the next numbers
         let again = server.handle_datagram(&client.retransmit().unwrap().unwrap()).unwrap().expect("an answer");
         let again_records = records_of(&again);

@@ -1547,6 +1547,81 @@ async fn relay_turn_channel_through_a_dtls_man_in_the_middle(
     }
 }
 
+/// A relay whose way back is dead, as VK's 193.203.43.42 was for some allocations (2026-12-10, card
+/// p3-stream-start-resends: it answered the core's TURN requests on the allocation and forwarded none of the server's
+/// datagrams back): the channel is bound, each DTLS datagram the client sends is kept (when, its first record's number,
+/// its handshake type), nothing is ever sent back.
+async fn relay_turn_channel_with_no_way_back(
+    relay: Arc<UdpSocket>,
+    peer: SocketAddr,
+    stop: CancellationToken,
+    sent: Arc<std::sync::Mutex<Vec<(Instant, u64, u8)>>>,
+) {
+    let relay_address = SocketAddr::from(([127, 0, 0, 1], relay.local_addr().unwrap().port()));
+    let client = receive_challenged_allocate(&relay, relay_address).await;
+    receive_create_permission(&relay, client, peer).await;
+    let (channel_wire, channel_client) = recv_datagram(&relay).await;
+    assert_eq!(channel_client, client);
+    let channel_request = assert_authenticated_request(&channel_wire, CHANNEL_BIND_REQUEST);
+    let channel = channel_number(&channel_request);
+    relay
+        .send_to(&empty_authenticated_success(CHANNEL_BIND_SUCCESS, channel_request.transaction()), client)
+        .await
+        .unwrap();
+    let mut buffer = [0u8; 65_535];
+    loop {
+        tokio::select! {
+            _ = stop.cancelled() => return,
+            received = relay.recv_from(&mut buffer) => {
+                let (length, source) = received.unwrap();
+                if source != client {
+                    continue;
+                }
+                if let Some(payload) = parse_channel_payload(&buffer[..length], channel)
+                    && crate::dtls::is_dtls_packet(payload)
+                    && payload.len() > 13
+                {
+                    let mut number = [0u8; 8];
+                    number[2..].copy_from_slice(&payload[5..11]);
+                    sent.lock().unwrap().push((Instant::now(), u64::from_be_bytes(number), payload[13]));
+                }
+            }
+        }
+    }
+}
+
+/// The core's hello to a server it never hears from: resent as a new record each time, on libwebrtc's timer (nothing
+/// measured yet: 500 ms, then doubled), and the handshake gives up 4 s after the hello, so the stream starts over on a
+/// new allocation, where it waited out 8 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handshake_whose_server_is_never_heard_from_gives_up_in_4_s_with_resends_as_new_records() {
+    let peer = SocketAddr::from(([127, 0, 0, 1], 9));
+    let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let stop = CancellationToken::new();
+    let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let relay_task = tokio::spawn(relay_turn_channel_with_no_way_back(relay.clone(), peer, stop.clone(), sent.clone()));
+    let started = Instant::now();
+    let bind = Arc::new(crate::session::ServerBinding::default());
+    let (result, _, configuration) = bind_e2e_session(peer, &relay, bind, 20_261_210, Duration::from_secs(15)).await;
+    let ended = started.elapsed();
+    stop.cancel();
+    let _ = relay_task.await;
+    assert!(configuration.is_none());
+    let error = format!("{:#}", result.expect_err("a handshake with no answer fails the session"));
+    assert!(error.contains("no answer from the server"), "{error}");
+    let sent = sent.lock().unwrap();
+    // only ClientHellos (handshake type 1), each its own record: numbers 0, 1, 2, 3
+    assert_eq!(sent.iter().map(|(_, number, kind)| (*number, *kind)).collect::<Vec<_>>(), [(0, 1), (1, 1), (2, 1), (3, 1)]);
+    let after: Vec<u128> = sent.iter().map(|(at, _, _)| at.duration_since(sent[0].0).as_millis()).collect();
+    for (at, want) in after.iter().zip([0u128, 500, 1_500, 3_500]) {
+        assert!(at.abs_diff(want) <= 150, "sends at {after:?} ms, not 0, 500, 1 500, 3 500");
+    }
+    // given up 4 s after the hello (and its allocation released within 0.7 s), not after 8 s
+    let hello = sent[0].0.duration_since(started);
+    assert!(ended >= hello + Duration::from_millis(3_900), "ended {ended:?}, the hello at {hello:?}");
+    assert!(ended < hello + Duration::from_millis(5_500), "ended {ended:?}, the hello at {hello:?}");
+}
+
 #[cfg(unix)]
 struct LimitedRelayMeter {
     upstream_bytes: AtomicU64,

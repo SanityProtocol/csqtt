@@ -743,6 +743,13 @@ const DTLS_RESEND_MAX: Duration = Duration::from_secs(60);
 // libwebrtc waits on a 250-ms path), not libwebrtc's own 50 ms with no estimate, which would resend before nearly every
 // answer through a relay comes.
 const DTLS_FIRST_RESEND_UNMEASURED: Duration = Duration::from_millis(500);
+// A handshake the server sends nothing to gives up in 4 s, where it waited its whole 8 s. Measured 2026-12-10 (card
+// p3-stream-start-resends, both ends captured): each start lost so was an allocation whose relay forwarded none of the
+// server's datagrams back (17 hellos, each answered, none of the answers arrived), while the relay answered the core's
+// TURN requests on it; only a new allocation helps, and the stream's retry makes one. 4 s holds the timer's first 4–5
+// sends (an answer lost once is back within a second) and a path whose first answer takes up to 4 s, longer than the
+// core's last GETCONF try waits (3 s).
+const DTLS_SILENT_SERVER: Duration = Duration::from_millis(4000);
 
 fn first_resend_wait(round_trip_ms: u32) -> Duration {
     if round_trip_ms == 0 {
@@ -751,9 +758,27 @@ fn first_resend_wait(round_trip_ms: u32) -> Duration {
     (Duration::from_millis(u64::from(round_trip_ms)) * 2).clamp(DTLS_FIRST_RESEND_MIN, DTLS_FIRST_RESEND_MAX)
 }
 
+/// What an answered flight says of the path's round trip: its time from its send, if it went once; if it went again,
+/// the time from its first send, which the round trip is at most — Karn's rule takes no sample from it, but a run
+/// whose kept round trip is under half the path's would resend every flight before its answer and never measure again,
+/// so it raises the kept one (the next flight sent once sets it back).
+#[derive(Debug, PartialEq, Eq)]
+enum RoundTrip {
+    Measured(u32),
+    AtMost(u32),
+}
+
+fn keep_round_trip(kept: &AtomicU32, round_trip: RoundTrip) {
+    match round_trip {
+        RoundTrip::Measured(ms) => kept.store(ms, Ordering::Relaxed),
+        RoundTrip::AtMost(ms) => {
+            kept.fetch_max(ms, Ordering::Relaxed);
+        }
+    }
+}
+
 /// A handshake's resend timer, as libwebrtc and BoringSSL run it: the first wait from the round trip the run last
-/// measured, each resend's wait twice the last, the first again once the server's answer moves the handshake on. A
-/// round trip is measured only on a flight sent once (Karn's rule), from its send to the answer.
+/// measured, each resend's wait twice the last, the first again once the server's answer moves the handshake on.
 struct ResendTimer {
     first: Duration,
     wait: Duration,
@@ -781,10 +806,14 @@ impl ResendTimer {
         self.due = now + self.wait;
     }
 
-    /// The server answered and the next flight went now: the answered flight's round trip if it went once.
-    fn answered(&mut self, now: tokio::time::Instant) -> Option<u32> {
-        let round_trip = (!self.resent)
-            .then(|| u32::try_from(now.duration_since(self.flight_sent).as_millis()).unwrap_or(u32::MAX).max(1));
+    /// The server answered and the next flight went now: what the answered flight says of the round trip.
+    fn answered(&mut self, now: tokio::time::Instant) -> RoundTrip {
+        let since_sent = u32::try_from(now.duration_since(self.flight_sent).as_millis()).unwrap_or(u32::MAX).max(1);
+        let round_trip = if self.resent {
+            RoundTrip::AtMost(since_sent)
+        } else {
+            RoundTrip::Measured(since_sent)
+        };
         self.flight_sent = now;
         self.resent = false;
         self.wait = self.first;
@@ -887,7 +916,17 @@ async fn run_dtls_handshake(
     let mut retransmits = 0u32;
     let mut inbound_datagrams = 0u32;
     while !handshake.is_connected() {
-        if tokio::time::Instant::now() >= deadline {
+        let now = tokio::time::Instant::now();
+        if inbound_datagrams == 0 && now >= started + DTLS_SILENT_SERVER {
+            crate::log_error!(
+                "[СЕССИЯ #{}] DTLS: сервер молчит {} мс (повторов {}): обратного пути у аллокации нет, поток начнётся на новой",
+                config.id,
+                DTLS_SILENT_SERVER.as_millis(),
+                retransmits
+            );
+            bail!("DTLS handshake got no answer from the server");
+        }
+        if now >= deadline {
             crate::log_error!(
                 "[СЕССИЯ #{}] DTLS: таймаут рукопожатия за {} мс (состояние {}, входящих {}, повторов {})",
                 config.id,
@@ -898,6 +937,11 @@ async fn run_dtls_handshake(
             );
             bail!("DTLS handshake did not finish in time");
         }
+        let give_up = if inbound_datagrams == 0 {
+            started + DTLS_SILENT_SERVER
+        } else {
+            deadline
+        };
         tokio::select! {
             biased;
             result = reader.recv() => {
@@ -930,9 +974,7 @@ async fn run_dtls_handshake(
                         writer.send_bytes(&bytes).await?;
                         flight_len = bytes.len();
                         retransmits = 0;
-                        if let Some(measured) = timer.answered(tokio::time::Instant::now()) {
-                            round_trip.store(measured, Ordering::Relaxed);
-                        }
+                        keep_round_trip(round_trip, timer.answered(tokio::time::Instant::now()));
                     }
                     None => {
                         if config.id == 1 && inbound_datagrams <= 2 {
@@ -947,12 +989,19 @@ async fn run_dtls_handshake(
                     }
                 }
             }
-            _ = tokio::time::sleep_until(timer.due) => {
-                retransmits += 1;
-                if let Some(again) = handshake.retransmit()? {
-                    flight_len = again.len();
-                    writer.send_bytes(&again).await?;
+            _ = tokio::time::sleep_until(timer.due.min(give_up)) => {
+                let now = tokio::time::Instant::now();
+                if now < timer.due || now >= give_up {
+                    continue;
                 }
+                let Some(again) = handshake.retransmit()? else {
+                    // nothing waits for an answer (a handshake the server closed): the deadline ends it
+                    timer.resent(now);
+                    continue;
+                };
+                retransmits += 1;
+                flight_len = again.len();
+                writer.send_bytes(&again).await?;
                 timer.resent(tokio::time::Instant::now());
                 if config.id == 1 || retransmits >= 3 {
                     crate::log_error!(
@@ -1964,15 +2013,15 @@ mod tests {
         assert_eq!(timer.due, at(260 + 520));
         timer.resent(at(780));
         assert_eq!(timer.due, at(780 + 1_040));
-        // an answer to a flight that went more than once measures nothing (Karn), and the next flight waits the first
-        // wait again
-        assert_eq!(timer.answered(at(1_900)), None);
+        // an answer to a flight that went more than once measures nothing (Karn): it says the round trip is at most its
+        // time from the first send; the next flight waits the first wait again
+        assert_eq!(timer.answered(at(1_900)), RoundTrip::AtMost(1_900));
         assert_eq!(timer.due, at(1_900 + 260));
         // the next flight went once: its round trip
-        assert_eq!(timer.answered(at(1_900 + 140)), Some(140));
+        assert_eq!(timer.answered(at(1_900 + 140)), RoundTrip::Measured(140));
         assert_eq!(timer.due, at(2_040 + 260));
         // a flight answered at once still measures a round trip, never «none»
-        assert_eq!(ResendTimer::new(0, start).answered(start), Some(1));
+        assert_eq!(ResendTimer::new(0, start).answered(start), RoundTrip::Measured(1));
         // the doubling stops at BoringSSL's 60 s
         let mut long = ResendTimer::new(1_500, start);
         for _ in 0..4 {
@@ -1986,14 +2035,30 @@ mod tests {
     }
 
     #[test]
-    fn a_resend_within_the_handshakes_8_s_comes_as_libwebrtc_sends_it() {
-        // the sends of a flight that gets no answer, on a 130-ms path and on an unmeasured one: 5 sends in the 8 s
-        // either way, where the core sent 17, one each 500 ms
-        for (round_trip, sends) in [(130, vec![0, 260, 780, 1_820, 3_900]), (0, vec![0, 500, 1_500, 3_500, 7_500])] {
+    fn a_kept_round_trip_too_small_for_the_path_is_raised_by_an_answer_to_a_resend() {
+        let kept = AtomicU32::new(20);
+        // Wi-Fi's 20 ms kept, the phone on LTE now: the hello went at 0 and 50 ms, the answer came at 90 ms
+        keep_round_trip(&kept, RoundTrip::AtMost(90));
+        assert_eq!(kept.load(Ordering::Relaxed), 90);
+        // never lowered by an ambiguous answer
+        keep_round_trip(&kept, RoundTrip::AtMost(60));
+        assert_eq!(kept.load(Ordering::Relaxed), 90);
+        // a flight sent once sets it, up or down
+        keep_round_trip(&kept, RoundTrip::Measured(75));
+        assert_eq!(kept.load(Ordering::Relaxed), 75);
+        // the next handshake's first wait is the path's again: no resend before a 75-ms answer
+        assert_eq!(first_resend_wait(kept.load(Ordering::Relaxed)), Duration::from_millis(150));
+    }
+
+    #[test]
+    fn the_resends_before_a_silent_server_ends_the_handshake_come_as_libwebrtc_sends_them() {
+        // the sends of a hello the server never answers, on a 130-ms path and on an unmeasured one, before the
+        // handshake gives up at 4 s: 5 and 4, where the core sent 17 in 8 s, one each 500 ms
+        for (round_trip, sends) in [(130, vec![0, 260, 780, 1_820, 3_900]), (0, vec![0, 500, 1_500, 3_500])] {
             let start = tokio::time::Instant::now();
             let mut timer = ResendTimer::new(round_trip, start);
             let mut at = vec![0u64];
-            while timer.due < start + DTLS_HANDSHAKE_TIMEOUT {
+            while timer.due < start + DTLS_SILENT_SERVER {
                 at.push(timer.due.duration_since(start).as_millis() as u64);
                 let due = timer.due;
                 timer.resent(due);
