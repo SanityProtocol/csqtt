@@ -208,6 +208,42 @@ internal object ServerTexts {
         }
     }
 
+    /**
+     * The engine's note on why an installation is in its state (the classifier's `detail`: «binary missing», «exit-code,
+     * status 1», «exit 1», «disabled»…) in the app's own Russian (P3 plan §0 item 26c's b2: nothing English on «Сервер» but
+     * names); null for none. A note this build does not know is said by its state alone.
+     */
+    fun stateNote(detail: String): String? {
+        val code = Regex("""(?:^|\D)(\d+)$""").find(detail)?.groupValues?.get(1)?.let { " (код $it)" }.orEmpty()
+        return when {
+            detail.isEmpty() -> null
+            RunCauses.russian(detail) -> detail
+            detail == "binary missing" -> "нет файла сервера"
+            detail.startsWith("network-up exit") -> "сеть сервера не поднялась$code"
+            detail.startsWith("tun-recover exit") -> "интерфейс сервера не восстановлен$code"
+            detail == "disabled" -> "не запускается при загрузке"
+            detail.startsWith("exit ") -> "завершился с ошибкой$code"
+            detail == "serving outside its unit" -> "работает в обход своей службы"
+            detail == "no unit or container" -> "без службы и контейнера"
+            // a unit's systemd Result, with its exit status after it
+            else -> when (detail.substringBefore(',').trim()) {
+                "exit-code" -> "завершился с ошибкой$code"
+                "signal" -> "остановлен сигналом$code"
+                "core-dump" -> "аварийно завершился$code"
+                "timeout" -> "не запустился вовремя"
+                "watchdog" -> "завис и был остановлен"
+                "start-limit-hit" -> "слишком много перезапусков подряд"
+                "oom-kill" -> "остановлен: не хватило памяти"
+                "resources" -> "не хватило ресурсов для запуска"
+                "protocol" -> "не сообщил о готовности"
+                // a container's own state (created, paused, dead, removing) or a Result this build does not know
+                "created" -> "контейнер не запущен"
+                "paused" -> "контейнер на паузе"
+                else -> if (detail.startsWith("status ")) "завершился с ошибкой$code" else null
+            }
+        }
+    }
+
     /** «3 дня», «4 ч», «12 мин»: one unit, the largest that fits. */
     fun uptime(seconds: Long): String = when {
         seconds >= 86_400 -> (seconds / 86_400).toInt().let { "$it ${plural(it, "день", "дня", "дней")}" }
@@ -602,8 +638,8 @@ internal object InstanceViews {
         val how = when (install.state) {
             InstallState.RUNNING -> "работает" + (install.uptimeSeconds?.let { " " + ServerTexts.uptime(it) } ?: "")
             InstallState.CRASH_LOOPING ->
-                restarts?.let { "$it ${ServerTexts.plural(it, "перезапуск", "перезапуска", "перезапусков")}" } ?: install.detail
-            else -> install.detail.takeIf { it.isNotEmpty() }
+                restarts?.let { "$it ${ServerTexts.plural(it, "перезапуск", "перезапуска", "перезапусков")}" } ?: ServerTexts.stateNote(install.detail)
+            else -> ServerTexts.stateNote(install.detail)
         }
         val swg = "на swgPanel".takeIf { install.owner == Owner.SWG_BARE || install.owner == Owner.SWG_DOCKER }
         return listOfNotNull(

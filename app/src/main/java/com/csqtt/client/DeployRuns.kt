@@ -634,11 +634,16 @@ internal object RunTexts {
         "finish" to "Завершение",
     )
 
-    /** What a run waits for, as run.sh's heartbeat names it. */
-    fun waiting(what: String): String = when (what) {
-        "the package lock" -> "другая установка пакетов на сервере"
-        "the package manager" -> "установка пакетов"
-        else -> what
+    /**
+     * What a run waits for, as run.sh's heartbeat names it (`run_beat_start`; the package lock with its holder after it,
+     * «the package lock: unattended-upgr (812)»), in words; one this build does not know is no line at all — never the
+     * script's English on the card (P3 plan §0 item 26c's b1).
+     */
+    fun waiting(what: String): String? = when {
+        what == "the package lock" -> "другая установка пакетов на сервере"
+        what.startsWith("the package lock: ") -> "другая установка пакетов на сервере — ${what.removePrefix("the package lock: ")}"
+        what == "the package manager" -> "установка пакетов"
+        else -> Regex("""step (\d+) of (\d+)""").matchEntire(what)?.let { "шаг ${it.groupValues[1]} из ${it.groupValues[2]}" }
     }
 
     /** The card's heading while the work goes on. */
