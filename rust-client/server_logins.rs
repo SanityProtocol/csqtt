@@ -17,8 +17,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-/// The direct request: resent this often while no answer comes, for at most [`DIRECT_TIMEOUT`].
-const DIRECT_RESEND: Duration = Duration::from_millis(1500);
+/// The direct request: resent while no answer comes, for at most [`DIRECT_TIMEOUT`], each gap drawn from this range
+/// (1.5 s on average, as the fixed gap was) so no fixed period marks the requests.
+const DIRECT_RESEND_MS: std::ops::RangeInclusive<u64> = 1000..=2000;
+
+fn direct_resend_gap() -> Duration {
+    use rand::RngExt;
+    Duration::from_millis(rand::rng().random_range(DIRECT_RESEND_MS))
+}
 pub const DIRECT_TIMEOUT: Duration = Duration::from_secs(20);
 pub const BOOTSTRAP_PREFIX: &str = "TURN_LOGINS_BOOTSTRAP:";
 
@@ -229,9 +235,9 @@ fn credentials_of(login: &Login) -> Result<TurnCredentials> {
     })
 }
 
-/// The direct request (Q30): one datagram to the server's tunnel port, sealed and with no mark (F22), sent again every
-/// 1.5 s as a request of its own of the same ask (no two alike: the review's F2), the sealed answer's parts collected, for
-/// at most `timeout`. A timeout is the server being unreachable from this network.
+/// The direct request (Q30): one datagram to the server's tunnel port, sealed and with no mark (F22), sent again after a
+/// gap drawn from 1–2 s as a request of its own of the same ask (no two alike: the review's F2), the sealed answer's
+/// parts collected, for at most `timeout`. A timeout is the server being unreachable from this network.
 pub async fn request(peer: SocketAddr, password: &str, device: Option<u128>, streams: u32, timeout: Duration) -> Result<Logins> {
     let bind: SocketAddr = if peer.is_ipv4() { "0.0.0.0:0".parse()? } else { "[::]:0".parse()? };
     let socket = tokio::net::UdpSocket::bind(bind).await.context("UDP-сокет запроса логинов")?;
@@ -252,7 +258,7 @@ pub async fn request(peer: SocketAddr, password: &str, device: Option<u128>, str
             .context("нет случайных байтов для запроса логинов")?;
         // a send that fails (no route yet) is tried again at the next resend
         let _ = socket.send(&packet).await;
-        let until = (now + DIRECT_RESEND).min(deadline);
+        let until = (now + direct_resend_gap()).min(deadline);
         loop {
             match tokio::time::timeout_at(until, socket.recv(&mut buffer)).await {
                 Ok(Ok(read)) => {
@@ -326,6 +332,19 @@ pub async fn for_start(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_direct_requests_gaps_are_drawn_not_fixed() {
+        let gaps: Vec<u64> = (0..2_000).map(|_| direct_resend_gap().as_millis() as u64).collect();
+        assert!(gaps.iter().all(|gap| (1_000..=2_000).contains(gap)), "{:?} {:?}", gaps.iter().min(), gaps.iter().max());
+        let distinct = gaps.iter().collect::<std::collections::HashSet<_>>().len();
+        assert!(distinct > 500, "{distinct} distinct gaps of 2 000");
+        let mean = gaps.iter().sum::<u64>() as f64 / gaps.len() as f64;
+        // 1.5 s on average, as the fixed gap was: the same number of requests in DIRECT_TIMEOUT (σ of the mean ≈ 6.5 ms)
+        assert!((1_460.0..=1_540.0).contains(&mean), "mean {mean}");
+        // both halves of the range are drawn
+        assert!(gaps.iter().any(|gap| *gap < 1_100) && gaps.iter().any(|gap| *gap > 1_900));
+    }
 
     fn login(name: &str, until: u64) -> Login {
         Login { username: name.into(), credential: "c".into(), urls: vec!["turn:10.0.0.1:3478?transport=udp".into()], until }

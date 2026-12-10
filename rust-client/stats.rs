@@ -1,7 +1,7 @@
 use crate::events::Events;
 use std::sync::{
     Arc,
-    atomic::{AtomicI32, AtomicI64, Ordering},
+    atomic::{AtomicI32, AtomicI64, AtomicU32, Ordering},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -25,6 +25,9 @@ pub struct Stats {
     pub active_connections: AtomicI32,
     /// M-32: `Some` only with `CSQTT_DIAGNOSTICS=1`
     pub diag: Option<Arc<crate::diag::Diagnostics>>,
+    /// The run's last measured DTLS round trip through a relay to the server (ms; 0 = none yet): a hello sent once, to
+    /// the server's answer. The next handshakes time their first resend by it, as libwebrtc times its own by ICE's.
+    pub dtls_round_trip_ms: AtomicU32,
 }
 
 impl Stats {
