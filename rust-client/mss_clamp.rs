@@ -212,22 +212,25 @@ mod tests {
     fn a_full_segment_at_the_clamp_goes_as_no_more_than_1200_bytes() {
         // card p3-size-cap: a segment of TUNNEL_TCP_MSS bytes of payload (its IPv4 packet 40 bytes more), wrapped as the
         // app runs the core (unified) and framed in its 4-byte ChannelData (unpadded over UDP), is at most 1 200 bytes on
-        // the leg to VK's relay; the padding is drawn, so many draws
+        // the leg to VK's relay; the padding is drawn, so many draws. Card p3-size-cap-backlog (B2): the same in the CLI's
+        // `--obfs video`
         use crate::obfs::{ObfsCipher, ObfsConfig, ObfsMode, ObfsState};
         let cipher = ObfsCipher::new(crate::wrap::derive_wrap_key("size-cap").unwrap()).unwrap();
-        let config = ObfsConfig::new(ObfsMode::Unified);
-        let state = ObfsState::new();
         let pool = crate::packet::PacketPool::new(1);
         let inner = usize::from(TUNNEL_TCP_MSS) + 40;
-        let mut largest = 0;
-        for _ in 0..500 {
-            let mut packet = pool.acquire();
-            packet.read_area()[..inner].fill(0x45);
-            packet.set_read_len(inner).unwrap();
-            cipher.wrap(&mut packet, &config, &state).unwrap();
-            largest = largest.max(packet.len() + 4);
+        for mode in [ObfsMode::Unified, ObfsMode::Video] {
+            let config = ObfsConfig::new(mode);
+            let state = ObfsState::new();
+            let mut largest = 0;
+            for _ in 0..500 {
+                let mut packet = pool.acquire();
+                packet.read_area()[..inner].fill(0x45);
+                packet.set_read_len(inner).unwrap();
+                cipher.wrap(&mut packet, &config, &state).unwrap();
+                largest = largest.max(packet.len() + 4);
+            }
+            assert!(largest <= 1200, "{mode:?}: a full segment goes as {largest} bytes");
+            assert!(largest > inner + 4, "{mode:?}: the wrap added nothing: {largest}");
         }
-        assert!(largest <= 1200, "a full segment goes as {largest} bytes");
-        assert!(largest > inner + 4, "the wrap added nothing: {largest}");
     }
 }

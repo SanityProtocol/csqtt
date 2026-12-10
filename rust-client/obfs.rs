@@ -188,7 +188,11 @@ impl ObfsCipher {
                 } else if payload_len < 1000 {
                     rng.random_range(0..config.padding_max.clamp(8, 48)) + 1
                 } else {
-                    const MAX_WIRE_LIMIT: usize = 1280;
+                    // the IPv4 datagram (the chunk + RTP 24, tag 10, ChannelData 4, UDP 8, IPv4 20): 1 228 is 1 200 bytes of
+                    // UDP payload, so the padding never takes a large chunk past it (card p3-size-cap-backlog, B2: at 1 280 a
+                    // full TCP segment at wire_protocol::TUNNEL_TCP_MSS went as up to 1 226 bytes); a chunk up to 1 130
+                    // bytes keeps its 1..32
+                    const MAX_WIRE_LIMIT: usize = 1228;
                     const OVERHEAD: usize = 24 + 10 + 4 + 8 + 20;
                     let current_projected = payload_len.saturating_add(OVERHEAD);
                     let headroom = MAX_WIRE_LIMIT.saturating_sub(current_projected);
@@ -521,6 +525,31 @@ mod tests {
     #[test]
     fn video_roundtrip() {
         roundtrip(ObfsMode::Video);
+    }
+
+    #[test]
+    fn video_trims_only_the_padding_that_would_pass_1200_bytes() {
+        // card p3-size-cap-backlog (B2; the operator: «Trim only the biggest»): a 1 130-B chunk, the largest whose full
+        // 1..32 draw stays within 1 200 bytes with its ChannelData, still draws all of it (1 165..1 196 wrapped), and one
+        // byte more is never padded past 1 200; the draw is random, so many draws
+        let cipher = ObfsCipher::new(derive_wrap_key("video-ceiling").unwrap()).unwrap();
+        let config = ObfsConfig::new(ObfsMode::Video);
+        let state = ObfsState::new();
+        let pool = PacketPool::new(1);
+        let sizes = |chunk: usize| {
+            let (mut smallest, mut largest) = (usize::MAX, 0);
+            for _ in 0..2000 {
+                let mut packet = pool.acquire();
+                packet.read_area()[..chunk].fill(0x45);
+                packet.set_read_len(chunk).unwrap();
+                cipher.wrap(&mut packet, &config, &state).unwrap();
+                smallest = smallest.min(packet.len());
+                largest = largest.max(packet.len());
+            }
+            (smallest, largest)
+        };
+        assert_eq!(sizes(1130), (1130 + 34 + 1, 1130 + 34 + 32));
+        assert_eq!(sizes(1131).1 + 4, 1200);
     }
 
     #[test]
