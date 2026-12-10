@@ -206,7 +206,7 @@ internal fun runStartLine(params: TunnelParams, streams: Int): String {
             DpiSplitMode.HEAVY -> "тяжёлая"
         }
     }
-    parts += "потоки: $streams"
+    parts += if (coreDynamic(params)) "потоки: динамически, до $streams" else "потоки: $streams"
     parts += "SRTP: " + if (params.srtpMode == CsqttConstants.SrtpMode.WRAP) "WRAP-SRTP" else "DTLS-SRTP"
     val access = VkAccess.of(params.vkHashMode, coreAuthMode(params))
     parts += "звонки: " + accessLogName(access)

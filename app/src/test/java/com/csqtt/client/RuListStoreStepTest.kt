@@ -7,6 +7,7 @@ import com.csqtt.client.Store253Snapshots.load
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNull
 import org.junit.Test
 import java.io.File
@@ -50,7 +51,7 @@ class RuListStoreStepTest {
         assertNull(prefs[b("exclude_ru_zones_enabled")])
         assertNull(prefs[b("lan_bypass")])
         assertEquals(before["template_domains_enabled_2"], prefs[b("template_domains_enabled_2")])
-        assertEquals(SettingsStore.STORE_SCHEMA, 16)
+        assertTrue("step 16 is in the store's steps", SettingsStore.STORE_SCHEMA >= 16)
     }
 
     @Test
@@ -60,7 +61,7 @@ class RuListStoreStepTest {
         val routes = listOf("lan_bypass", "template_domains_enabled", "direct_domains_black", "exclude_ru_zones_enabled")
         assertEquals(emptyList<String>(), asMap(fresh).keys.filter { key -> routes.any(key::startsWith) })
         val later = load(
-            """{"strings": {"direct_domains_black": "yandex.ru"}, "ints": {"store_schema_version": 16},
+            """{"strings": {"direct_domains_black": "yandex.ru"}, "ints": {"store_schema_version": ${SettingsStore.STORE_SCHEMA}},
                 "booleans": {"template_domains_enabled": true}}""",
         )
         val before = asMap(later)

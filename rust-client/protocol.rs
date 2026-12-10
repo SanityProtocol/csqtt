@@ -149,6 +149,10 @@ pub fn is_panel_restart_notice(response: &[u8]) -> bool {
     response == PANEL_RESTART_NOTICE
 }
 
+/// Card p3-dynamic-streams: a stream «Динамически» lets go of tells the server so, on itself; only a server whose connect
+/// line said `close-v1` is sent it (rust-server `STREAM_CLOSE`).
+pub const STREAM_CLOSE: &[u8] = b"CLOSE:";
+
 pub fn disconnect_request(password: &str, salt: &str) -> String {
     format!("DISCONNECT:{password}|{salt}")
 }

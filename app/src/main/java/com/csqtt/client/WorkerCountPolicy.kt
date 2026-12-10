@@ -7,8 +7,11 @@ internal object WorkerCountPolicy {
      */
     const val STEP = 10
 
+    /** Whether [count], as a profile holds it, is «Динамически» (card p3-dynamic-streams). */
+    fun dynamic(count: Int): Boolean = count == CsqttConstants.Tunnel.DYNAMIC_STREAMS
+
     /**
-     * What a profile may hold: a whole number of tens, from ten up to [maximum]. The core is started with
+     * What a profile may hold: «Динамически» (0, kept as it is), or a whole number of tens, from ten up to [maximum]. The core is started with
      * `-exact-workers`, so the count held is the count that runs. A count stored off the tens — a 5 or a 15 of the
      * builds that stepped by five — reads as the ten under it, ten at least, wherever it is read (the operator,
      * 2026-12-01: «Doesn't matter, nobody using the app yet»): no store step rewrites it.
@@ -17,6 +20,8 @@ internal object WorkerCountPolicy {
         requested: Int,
         maximum: Int = CsqttConstants.Tunnel.MAX_WORKERS,
     ): Int {
+        // «Динамически» is kept as it is held: 0, never a count (card p3-dynamic-streams)
+        if (requested == CsqttConstants.Tunnel.DYNAMIC_STREAMS) return requested
         val top = (maximum.coerceAtLeast(STEP) / STEP) * STEP
         return (requested.coerceIn(STEP, top) / STEP) * STEP
     }

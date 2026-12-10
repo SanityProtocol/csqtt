@@ -116,6 +116,12 @@ internal fun coreBaseCommand(
             "-peer", params.peer,
             // the count as it is held, a half group too (P3 B3): without the flag the core rounds it down to tens
             "-n", totalWorkers.toString(), "-exact-workers",
+        )
+    )
+    // «Динамически» (card p3-dynamic-streams): the count above is the run's top; the core holds 3 while the phone is quiet
+    if (coreDynamic(params)) add("-dynamic-workers")
+    addAll(
+        listOf(
             "-listen", "${CsqttConstants.Network.LOCAL_LISTEN_HOST}:${params.port}",
             "-tun-uds", "csqtt_tun_uds",
         )
@@ -149,7 +155,7 @@ internal fun coreBaseCommand(
     add(VkIdentity.of(params.vkIdentity).stored)
     if (effectiveAuthMode == CsqttConstants.VkAuth.MODE_ACCOUNT) {
         add("-streams-per-hash")
-        add(params.streamsPerHash.coerceIn(1, CsqttConstants.Tunnel.STREAMS_PER_HASH_MAX).toString())
+        add(PerHashStreams.perLink(params.streamsPerHash).toString())
     }
     if (params.generationId > 0) {
         add("-gen")
@@ -176,8 +182,9 @@ internal fun coreHashes(params: TunnelParams): List<String> = params.vkHashes
  */
 internal fun coreStreams(params: TunnelParams, hashes: List<String> = coreHashes(params)): Int =
     if (coreAuthMode(params) == CsqttConstants.VkAuth.MODE_ACCOUNT) {
-        params.streamsPerHash.coerceIn(1, CsqttConstants.Tunnel.STREAMS_PER_HASH_MAX) *
-            hashes.size.coerceIn(1, CsqttConstants.Tunnel.CORE_VK_HASHES)
+        PerHashStreams.perLink(params.streamsPerHash) * hashes.size.coerceIn(1, CsqttConstants.Tunnel.CORE_VK_HASHES)
+    } else if (WorkerCountPolicy.dynamic(params.workersPerHash)) {
+        CsqttConstants.Tunnel.DYNAMIC_TOP
     } else {
         WorkerCountPolicy.normalizeForHashValues(
             params.workersPerHash,
@@ -185,6 +192,17 @@ internal fun coreStreams(params: TunnelParams, hashes: List<String> = coreHashes
             params.allowHashRedistribution || params.vkHashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS ||
                 params.vkHashMode == CsqttConstants.VkAutoHash.MODE_SERVER,
         )
+    }
+
+/**
+ * Whether the run's core is started «Динамически» (card p3-dynamic-streams): the slider of its way holds 0 — «Потоки на
+ * ссылку» under «По ссылкам», «Потоки» under every other way.
+ */
+internal fun coreDynamic(params: TunnelParams): Boolean =
+    if (coreAuthMode(params) == CsqttConstants.VkAuth.MODE_ACCOUNT) {
+        params.streamsPerHash == PerHashStreams.DYNAMIC
+    } else {
+        WorkerCountPolicy.dynamic(params.workersPerHash)
     }
 
 /** The core's secrets, for its environment (the core reads CSQTT_PASSWORD, CSQTT_VK_HASHES and, B6, CSQTT_DEVICE_KEY). */
@@ -438,6 +456,11 @@ object TunnelManager {
     /** The workers the running process was started with (`-n`), 0 without a run (L-27). */
     val targetWorkers = MutableStateFlow(0)
     /**
+     * Card p3-dynamic-streams: under «Динамически», whether the run holds its top (something loads) or its quiet 3, from
+     * the core's STATS; null for a fixed count, and without a run.
+     */
+    val dynamicBusy = MutableStateFlow<Boolean?>(null)
+    /**
      * P3 §1.3a: how far the running process's start is, for the line under «Подключение…»; null without a process. It
      * follows that process's [TunnelStartupProgress], which only moves forward.
      */
@@ -481,13 +504,26 @@ object TunnelManager {
     }.stateIn(scope, SharingStarted.Eagerly, ConnectionState.Idle)
 
     /**
+     * The count Home counts the streams against (StreamsLine.running): the run's own or the server's limit, and under
+     * «Динамически» the quiet 3 or the most streams up since the loading began (card p3-dynamic-streams).
+     */
+    internal val runningWorkers: StateFlow<Int> = combine(
+        targetWorkers, serverAssignedWorkers, dynamicBusy,
+        combine(dynamicBusy, activeWorkers, readyAhead) { busy, active, ahead -> busy to active + ahead }
+            .scan(null as Boolean? to 0) { (previousBusy, peak), (busy, up) ->
+                busy to StreamsLine.peak(peak, previousBusy, busy, up)
+            },
+    ) { target, limit, busy, (_, peak) -> StreamsLine.running(target, limit, busy, peak) }
+        .stateIn(scope, SharingStarted.Eagerly, 0)
+
+    /**
      * The stream count as Home says it (P3 §1.3a): the core's last report and the streams ready since, so a stream is
      * counted when it says it is ready and not at the next report, up to half a second later.
      */
     internal val shownWorkers: StateFlow<Int> = combine(
-        activeWorkers, readyAhead, targetWorkers, serverAssignedWorkers,
-    ) { active, ahead, target, limit ->
-        streamsShown(active, ahead, StreamsLine.running(target, limit))
+        activeWorkers, readyAhead, runningWorkers,
+    ) { active, ahead, running ->
+        streamsShown(active, ahead, running)
     }.stateIn(scope, SharingStarted.Eagerly, 0)
 
     /**
@@ -495,9 +531,9 @@ object TunnelManager {
      * two seconds more, and a screen made again inside them says it for the rest of them.
      */
     internal val streamsFullSince: StateFlow<Long?> = combine(
-        shownWorkers, targetWorkers, serverAssignedWorkers,
-    ) { shown, target, limit ->
-        shown to StreamsLine.running(target, limit)
+        shownWorkers, runningWorkers,
+    ) { shown, running ->
+        shown to running
     }.scan(null as Long?) { previous, (shown, running) ->
         StreamsLine.fullSince(previous, shown, running, SystemClock.elapsedRealtime())
     }.stateIn(scope, SharingStarted.Eagerly, null)
@@ -931,6 +967,8 @@ object TunnelManager {
                 // §1.9: wanted again with no stream left (the relay dropped them in the phone's sleep). The core makes
                 // them again now; if it cannot, the recovery a zero count starts takes over, as when the count fell
                 val wokeEmpty = rest.onStats(activeWorkers.value, event.active, event.dormant)
+                // the demand first: the line counts the new count against the state it came in
+                dynamicBusy.value = event.busy
                 activeWorkers.value = event.active
                 readyAhead.value = 0
                 dormant.value = rest.connected
@@ -1711,6 +1749,7 @@ object TunnelManager {
                 tunconfThisProcess.value = false
                 serverSilent.value = false
                 targetWorkers.value = 0
+                dynamicBusy.value = null
                 startProgress.value = null
                 serverRoutingActive.value = false
                 activeServerRoutingRule.value = null
@@ -2708,6 +2747,7 @@ object TunnelManager {
         everConnected.value = false
         serverSilent.value = false
         targetWorkers.value = 0
+        dynamicBusy.value = null
         startProgress.value = null
         vpnRebuildPending.set(false)
         serverRoutingActive.value = false

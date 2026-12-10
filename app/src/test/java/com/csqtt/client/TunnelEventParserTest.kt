@@ -15,6 +15,19 @@ class TunnelEventParserTest {
         assertEquals(3, event.active)
         assertEquals(120L, event.bytesUp)
         assertEquals(450L, event.bytesDown)
+        // a fixed count's line, and an older core's, carries no `busy`
+        assertNull(event.busy)
+    }
+
+    /** Card p3-dynamic-streams: a «Динамически» run says whether it holds its top. */
+    @Test
+    fun parsesTheDynamicRunsBusy() {
+        for ((json, busy) in listOf("true" to true, "false" to false)) {
+            val event = TunnelEventParser.parse(
+                "__CSQTT_EVENT__|STATS|{\"active\":3,\"bytes_up\":1,\"bytes_down\":2,\"dormant\":false,\"busy\":$json}"
+            ) as TunnelEventParser.Event.Stats
+            assertEquals(busy, event.busy)
+        }
     }
 
     @Test

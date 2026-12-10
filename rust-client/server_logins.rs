@@ -154,9 +154,7 @@ impl ServerLogins {
     fn rescale(&self) {
         if let Some((target, notify)) = self.scale.get() {
             let workers = self.cap(self.agreed.load(Ordering::Acquire));
-            if target.swap(workers, Ordering::AcqRel) != workers {
-                notify.notify_waiters();
-            }
+            crate::stream_demand::set_target(workers, target, Some(notify));
         }
     }
 

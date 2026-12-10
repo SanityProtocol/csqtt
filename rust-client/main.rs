@@ -31,6 +31,7 @@ mod sni;
 mod spsc_ring;
 mod srtp_mode;
 mod stats;
+mod stream_demand;
 mod stun_codec;
 mod tun;
 mod turn;
@@ -178,6 +179,10 @@ struct Arguments {
     direct_ips: String,
     #[arg(long = "exact-workers", default_value_t = false)]
     exact_workers: bool,
+    /// «Динамически» (card p3-dynamic-streams): the run's count is its top; it holds 3 streams while the phone is
+    /// quiet and grows to the top while something loads (stream_demand.rs)
+    #[arg(long = "dynamic-workers", default_value_t = false)]
+    dynamic_workers: bool,
     /// «По хешам» (`-vk-auth-mode account`): the streams on each hash, 1–10; the core makes the total itself
     #[arg(long = "streams-per-hash", default_value_t = DEFAULT_STREAMS_PER_HASH)]
     streams_per_hash: usize,
@@ -526,6 +531,19 @@ async fn run(arguments: Arguments) -> Result<i32> {
     let initial_workers = workers;
     let scale_notify = Arc::new(tokio::sync::Notify::new());
     let params_workers = Arc::new(AtomicUsize::new(initial_workers));
+    if arguments.dynamic_workers {
+        // before any group starts and before the logins can rescale: the target starts quiet from here
+        stream_demand::install(stream_demand::StreamDemand::new(
+            configured_workers,
+            initial_workers,
+            params_workers.clone(),
+            scale_notify.clone(),
+        ));
+        crate::log_error!(
+            "[ПОТОКИ] Динамически: в простое {}, при загрузке до {configured_workers}",
+            params_workers.load(Ordering::Acquire)
+        );
+    }
     if let Some(held) = server_logins::ACTIVE_LOGINS.get() {
         held.scale_with(params_workers.clone(), scale_notify.clone());
     }
@@ -610,7 +628,11 @@ async fn run(arguments: Arguments) -> Result<i32> {
         cancel: cancel.clone(),
         scale_notify,
     });
-    let required_ready_bots = required_js_ready_bots(groups);
+    // «Динамически» starts quiet: the creator waits for the groups that start, a later group joins the call a bot holds
+    let required_ready_bots = required_js_ready_bots(match stream_demand::active() {
+        Some(_) => context.params.workers.load(Ordering::Acquire).div_ceil(group_size),
+        None => groups,
+    });
     if js_auth_mode && js_calls.is_some() {
         crate::log_error!("[VK JS] Создатель удерживает звонок");
     }
@@ -832,6 +854,7 @@ fn normalize_cli_argument(argument: String) -> String {
         "runtime-threads",
         "workers",
         "exact-workers",
+        "dynamic-workers",
         "streams-per-hash",
     ];
     let Some(rest) = argument.strip_prefix('-') else {

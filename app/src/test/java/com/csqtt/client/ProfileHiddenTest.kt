@@ -55,7 +55,7 @@ class ProfileHiddenTest {
         // a node: its subscription (the sheet's group), the streams it is set to
         assertEquals(url, entries.getValue(5).subscriptionUrl)
         assertEquals(url, entries.getValue(6).subscriptionUrl)
-        assertEquals(20, entries.getValue(5).workers)
+        assertEquals(CsqttConstants.Tunnel.DEFAULT_WORKERS, entries.getValue(5).workers)
         assertEquals("", entries.getValue(1).subscriptionUrl)
         // the owner's server: the port beside its address
         assertEquals(46100, entries.getValue(0).port)

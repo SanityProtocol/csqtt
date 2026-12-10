@@ -12,32 +12,38 @@ import org.junit.Test
  */
 class StreamsMarkTest {
     @Test
-    fun `the stops are the tens from ten up to the profile's maximum`() {
-        assertEquals(listOf(10, 20, 30, 40, 50, 60, 70), StreamsSlider.stops(70))
-        assertEquals(listOf(10, 20, 30, 40, 50, 60, 70, 80, 90, 100), StreamsSlider.stops(100))
-        assertEquals("a subscription's node capped at 40", listOf(10, 20, 30, 40), StreamsSlider.stops(40))
-        assertEquals("a cap between two stops", listOf(10, 20), StreamsSlider.stops(28))
-        assertEquals(listOf(10), StreamsSlider.stops(10))
-        assertEquals("never fewer than one stop", listOf(10), StreamsSlider.stops(3))
+    fun `the stops are «Динамически» and then the tens from ten up to the profile's maximum`() {
+        // card p3-dynamic-streams: «Динамически» first (0), then the stops as before it (the operator, 2026-12-10)
+        assertEquals(listOf(0, 10, 20, 30, 40, 50, 60, 70), StreamsSlider.stops(70))
+        assertEquals(listOf(0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100), StreamsSlider.stops(100))
+        assertEquals("a subscription's node capped at 40", listOf(0, 10, 20, 30, 40), StreamsSlider.stops(40))
+        assertEquals("a cap between two stops", listOf(0, 10, 20), StreamsSlider.stops(28))
+        assertEquals(listOf(0, 10), StreamsSlider.stops(10))
+        assertEquals("never fewer than one ten", listOf(0, 10), StreamsSlider.stops(3))
         // every stop is a count a profile holds, and a start runs, as it is
         for (stop in StreamsSlider.stops(100)) assertEquals(stop, WorkerCountPolicy.normalize(stop))
     }
 
     @Test
-    fun `a value stands where its share of the track is`() {
-        assertEquals(0f, StreamsSlider.fraction(10, 70))
+    fun `a value stands where its share of the track is, «Динамически» at its start, a ten's step before the first ten`() {
+        assertEquals(0f, StreamsSlider.fraction(0, 70))
+        assertEquals(1f / 7, StreamsSlider.fraction(10, 70), 1e-6f)
         assertEquals(1f, StreamsSlider.fraction(70, 70))
-        assertEquals(0.5f, StreamsSlider.fraction(40, 70))
-        assertEquals("a track of one stop has one place", 0f, StreamsSlider.fraction(10, 10))
+        assertEquals(0.5f, StreamsSlider.fraction(50, 100))
+        assertEquals("a track of one ten has two places", 1f, StreamsSlider.fraction(10, 10))
+        // «Динамически» reaches 20, or the way's top when that is less
+        assertEquals(20, StreamsSlider.dynamicReach(70))
+        assertEquals(10, StreamsSlider.dynamicReach(10))
     }
 
     @Test
     fun `a touch lands on the nearest stop`() {
-        assertEquals(10, StreamsSlider.valueAt(0f, 70))
+        assertEquals(0, StreamsSlider.valueAt(0f, 70))
+        assertEquals(10, StreamsSlider.valueAt(0.1f, 70))
         assertEquals(70, StreamsSlider.valueAt(1f, 70))
-        assertEquals(40, StreamsSlider.valueAt(0.5f, 70))
-        assertEquals(20, StreamsSlider.valueAt(0.2f, 70))
-        assertEquals(10, StreamsSlider.valueAt(-3f, 70))
+        assertEquals(40, StreamsSlider.valueAt(0.55f, 70))
+        assertEquals(20, StreamsSlider.valueAt(0.3f, 70))
+        assertEquals(0, StreamsSlider.valueAt(-3f, 70))
         assertEquals(100, StreamsSlider.valueAt(7f, 100))
         assertEquals(10, StreamsSlider.valueAt(0.9f, 10))
         for (stop in StreamsSlider.stops(100)) assertEquals(stop, StreamsSlider.valueAt(StreamsSlider.fraction(stop, 100), 100))
@@ -46,9 +52,9 @@ class StreamsMarkTest {
     @Test
     fun `the server's limit is marked where it lies, and at the end it lies beyond`() {
         assertNull("the server named none", StreamsSlider.mark(null, 70))
-        assertEquals(0.5f, StreamsSlider.mark(40, 70))
-        assertEquals("between two stops", 0.25f, StreamsSlider.mark(25, 70))
-        assertEquals("fewer than the first stop", 0f, StreamsSlider.mark(3, 70))
+        assertEquals(0.5f, StreamsSlider.mark(50, 100))
+        assertEquals("between two stops", 0.25f, StreamsSlider.mark(25, 100))
+        assertEquals("fewer than the first ten", 0.03f, StreamsSlider.mark(3, 100)!!, 1e-6f)
         assertEquals("more than this profile runs", 1f, StreamsSlider.mark(100, 70))
     }
 
@@ -130,10 +136,16 @@ class StreamsMarkTest {
         assertEquals(6, PerHashStreams.total(1, 9))
         assertEquals(0, PerHashStreams.total(3, 0))
         assertEquals("a count is 1–10 whatever is stored", 10, PerHashStreams.total(12, 1))
-        // the track: 1 at its start, 10 at its end, a stop for every count between
-        assertEquals(0f, PerHashStreams.fraction(1), 0f)
+        // card p3-dynamic-streams: «Динамически» (0) runs 3 a link, is kept as it is held, and is never orange
+        assertEquals(18, PerHashStreams.total(PerHashStreams.DYNAMIC, 6))
+        assertEquals(listOf(0, 1, 10, 10), listOf(0, 1, 10, 12).map(PerHashStreams::held))
+        assertEquals(listOf(3, 1, 7), listOf(0, 1, 7).map(PerHashStreams::perLink))
+        assertEquals(false, PerHashStreams.orange(PerHashStreams.DYNAMIC))
+        // the track: «Динамически» at its start, 1 a step after it, 10 at its end, a stop for every count between
+        assertEquals(0f, PerHashStreams.fraction(0), 0f)
+        assertEquals(0.1f, PerHashStreams.fraction(1), 1e-6f)
         assertEquals(1f, PerHashStreams.fraction(10), 0f)
-        assertEquals((1..10).toList(), (1..10).map { PerHashStreams.valueAt(PerHashStreams.fraction(it)) })
+        assertEquals((0..10).toList(), (0..10).map { PerHashStreams.valueAt(PerHashStreams.fraction(it)) })
         // the green ends on the 5 stop, under the scale's «5», no further (the operator, 2026-12-03)
         assertEquals(PerHashStreams.fraction(5), PerHashStreams.edge(), 0f)
     }

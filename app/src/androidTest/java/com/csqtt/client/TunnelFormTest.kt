@@ -188,19 +188,25 @@ class TunnelFormTest {
         }
         fun streams() = runBlocking { slot.workersPerHash.first() }
         val track = hasContentDescription("Потоки")
-        // a finger on the line at a stop: the track's own arithmetic, a stop every ten from 10 to 70
+        // a finger on the line at a stop: the track's own arithmetic, «Динамически» at its start (0), then a stop every
+        // ten from 10 to 70 (card p3-dynamic-streams)
         fun tap(stop: Int) = compose.onNode(track).performScrollTo().performTouchInput {
             val inset = 10.dp.toPx()
-            click(Offset(inset + (width - 2 * inset) * (stop - 10) / 60f, centerY))
+            click(Offset(inset + (width - 2 * inset) * stop / 70f, centerY))
         }
-        fun at(count: Int) = shown(count.toString()) &&
-            compose.onAllNodes(track and hasProgressBarRangeInfo(ProgressBarRangeInfo(count.toFloat(), 10f..70f, 5))).fetchSemanticsNodes().isNotEmpty()
+        fun at(count: Int) = shown(if (count == 0) "Динамически" else count.toString()) &&
+            compose.onAllNodes(track and hasProgressBarRangeInfo(ProgressBarRangeInfo(count.toFloat(), 0f..70f, 6))).fetchSemanticsNodes().isNotEmpty()
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             openTunnel()
             compose.onNodeWithText("Дополнительно").performScrollTo().performClick()
-            compose.waitUntil(5_000) { at(20) }
-            assertTrue(shown("Рекомендуем не больше 50"))
+            // a new profile: «Динамически», its line, and nothing of the zones (card p3-dynamic-streams)
+            compose.waitUntil(5_000) { at(0) }
+            assertTrue(shown("в простое 3 потока, при загрузке до 20"))
+            assertFalse(shown("Рекомендуем не больше 50"))
             assertFalse("no hashes in this way: nothing is said of them", shown("на ссылк", substring = true))
+            tap(20)
+            compose.waitUntil(5_000) { streams() == 20 && at(20) && shown("Рекомендуем не больше 50") }
+            assertFalse(shown("в простое 3 потока", substring = true))
             tap(40)
             compose.waitUntil(5_000) { streams() == 40 }
             assertFalse(shown("Внимание!"))
@@ -219,6 +225,10 @@ class TunnelFormTest {
             compose.onNodeWithText("Понятно").performClick()
             compose.waitUntil(5_000) { streams() == 60 }
             compose.waitUntil(5_000) { at(60) && shown("Больше рекомендуемого: не больше 50") }
+            // back to «Динамически» from the orange zone: nothing is asked
+            tap(0)
+            compose.waitUntil(5_000) { streams() == 0 && at(0) && shown("в простое 3 потока, при загрузке до 20") }
+            assertFalse(shown("Внимание!"))
         }
     }
 
@@ -236,17 +246,20 @@ class TunnelFormTest {
         }
         fun perHash() = runBlocking { slot.streamsPerHash.first() }
         val track = hasContentDescription("Потоки на ссылку")
+        // «Динамически» at the track's start (0), then 1–10 (card p3-dynamic-streams)
         fun tap(stop: Int) = compose.onNode(track).performScrollTo().performTouchInput {
             val inset = 10.dp.toPx()
-            click(Offset(inset + (width - 2 * inset) * (stop - 1) / 9f, centerY))
+            click(Offset(inset + (width - 2 * inset) * stop / 10f, centerY))
         }
         val over = "Больше 5: после смены сети (Wi-Fi ↔ мобильная) часть потоков вернётся только через несколько минут, до 10."
         ActivityScenario.launch(MainActivity::class.java).use {
             openTunnel()
             compose.onNodeWithText("Дополнительно").performScrollTo().performClick()
-            // a new profile's 3, the green zone, and the total: five hashes × 3
-            compose.waitUntil(5_000) { shown("5 ссылок × 3 = 15 потоков") }
+            // a new profile's «Динамически»: 3 in all while quiet, up to 3 a link while loading
+            compose.waitUntil(5_000) { shown("в простое 3 потока, при загрузке до 5 × 3 = 15") }
             assertFalse(shown(over))
+            tap(3)
+            compose.waitUntil(5_000) { perHash() == 3 && shown("5 ссылок × 3 = 15 потоков") }
             tap(5)
             compose.waitUntil(5_000) { perHash() == 5 && shown("5 ссылок × 5 = 25 потоков") }
             assertFalse("5 is still green", shown(over))
@@ -261,6 +274,8 @@ class TunnelFormTest {
             // the hashes a start uses: six at most, the server's and the own (CORE_VK_HASHES)
             runBlocking { slot.saveVkHashesOnly(('A'..'G').joinToString(",") { it.toString().repeat(20) }) }
             compose.waitUntil(5_000) { shown("6 ссылок × 1 = 6 потоков") }
+            tap(0)
+            compose.waitUntil(5_000) { perHash() == 0 && shown("в простое 3 потока, при загрузке до 6 × 3 = 18") }
         }
     }
 
@@ -514,10 +529,10 @@ class TunnelFormTest {
         val atOnce = "Меняется сразу, без переподключения."
         fun bars() = compose.onAllNodes(hasText(ShellTestKit.BAR)).fetchSemanticsNodes().size
         val track = hasContentDescription("Потоки")
-        // the own call's line: a stop every ten from 10 to 70
+        // the own call's line: «Динамически» at its start, then a stop every ten from 10 to 70
         fun tapStreams(count: Int) = compose.onNode(track).performScrollTo().performTouchInput {
             val inset = 10.dp.toPx()
-            click(Offset(inset + (width - 2 * inset) * (count - 10) / 60f, centerY))
+            click(Offset(inset + (width - 2 * inset) * count / 70f, centerY))
         }
         ActivityScenario.launch(MainActivity::class.java).use {
             openTunnel()
@@ -548,7 +563,8 @@ class TunnelFormTest {
                 // the count of streams, by a finger on the line at 30
                 tapStreams(30)
                 compose.waitUntil(5_000) { runBlocking { slot.workersPerHash.first() } == 30 }
-                compose.waitUntil(5_000) { shown("Сейчас: 20") }
+                // the run took the new profile's «Динамически» (card p3-dynamic-streams)
+                compose.waitUntil(5_000) { shown("Сейчас: Динамически") }
                 // the MTU: taken by the running tunnel at once, so nothing of it waits
                 compose.onNodeWithText("1500").performScrollTo().performClick()
                 compose.waitUntil(5_000) { shown("1280") }
@@ -559,9 +575,9 @@ class TunnelFormTest {
                 assertEquals(1, bars())
 
                 // put back, one by one: the row's line goes with its value, the bar with the last of them
-                tapStreams(20)
-                compose.waitUntil(5_000) { runBlocking { slot.workersPerHash.first() } == 20 }
-                compose.waitUntil(5_000) { !shown("Сейчас: 20") }
+                tapStreams(0)
+                compose.waitUntil(5_000) { runBlocking { slot.workersPerHash.first() } == 0 }
+                compose.waitUntil(5_000) { !shown("Сейчас: Динамически") }
                 assertEquals("the captcha's choice still waits", 1, bars())
                 compose.onNode(hasContentDescription("Капча")).performScrollTo().performClick()
                 // the row's line says «Сейчас: WBV»; the list's own «WBV» is the last node with the text alone

@@ -12,7 +12,8 @@ use tokio_util::sync::CancellationToken;
 const TICK: std::time::Duration = std::time::Duration::from_millis(500);
 const HEARTBEAT_TICKS: u32 = 6;
 
-type Snapshot = (i32, i64, i64, bool);
+/// active, up, down, dormant, and under «Динамически» whether the run holds its top (card p3-dynamic-streams)
+type Snapshot = (i32, i64, i64, bool, Option<bool>);
 
 fn should_emit(last: Option<Snapshot>, now: Snapshot, ticks_since_emit: u32) -> bool {
     last != Some(now) || ticks_since_emit >= HEARTBEAT_TICKS
@@ -56,7 +57,10 @@ impl Stats {
             let active = self.active_connections.load(Ordering::Relaxed);
             let up = self.total_bytes_up.load(Ordering::Relaxed);
             let down = self.total_bytes_down.load(Ordering::Relaxed);
-            let now = (active, up, down, !demand.is_wanted());
+            if ticked && let Some(streams) = crate::stream_demand::active() {
+                streams.tick(up + down);
+            }
+            let now = (active, up, down, !demand.is_wanted(), crate::stream_demand::busy());
             if ticked {
                 log_counter += 1;
                 ticks_since_emit += 1;
@@ -71,7 +75,7 @@ impl Stats {
                 }
             }
             if should_emit(last_emitted, now, ticks_since_emit) {
-                events.stats(active, up, down, now.3);
+                events.stats(active, up, down, now.3, now.4);
                 last_emitted = Some(now);
                 ticks_since_emit = 0;
                 // the log line (stderr) rides on a STATS tick: on an idle tunnel both go out together every
@@ -129,19 +133,21 @@ mod tests {
     #[test]
     fn stats_sent_on_change_and_every_3s_otherwise() {
         // The first tick always goes out.
-        assert!(should_emit(None, (0, 0, 0, false), 1));
+        assert!(should_emit(None, (0, 0, 0, false, None), 1));
         // Unchanged: held until the 6th tick (3 s), then sent.
         for ticks in 1..HEARTBEAT_TICKS {
-            assert!(!should_emit(Some((10, 5, 7, false)), (10, 5, 7, false), ticks));
+            assert!(!should_emit(Some((10, 5, 7, false, None)), (10, 5, 7, false, None), ticks));
         }
-        assert!(should_emit(Some((10, 5, 7, false)), (10, 5, 7, false), HEARTBEAT_TICKS));
+        assert!(should_emit(Some((10, 5, 7, false, None)), (10, 5, 7, false, None), HEARTBEAT_TICKS));
         // Any change goes out on the next tick: the worker count, either byte counter.
-        assert!(should_emit(Some((10, 5, 7, false)), (9, 5, 7, false), 1));
-        assert!(should_emit(Some((10, 5, 7, false)), (10, 6, 7, false), 1));
-        assert!(should_emit(Some((10, 5, 7, false)), (10, 5, 8, false), 1));
+        assert!(should_emit(Some((10, 5, 7, false, None)), (9, 5, 7, false, None), 1));
+        assert!(should_emit(Some((10, 5, 7, false, None)), (10, 6, 7, false, None), 1));
+        assert!(should_emit(Some((10, 5, 7, false, None)), (10, 5, 8, false, None), 1));
         // §1.9: the tunnel going to rest, or being wanted again, goes out without waiting for a tick.
-        assert!(should_emit(Some((10, 5, 7, false)), (10, 5, 7, true), 0));
-        assert!(should_emit(Some((0, 5, 7, true)), (0, 5, 7, false), 0));
+        assert!(should_emit(Some((10, 5, 7, false, None)), (10, 5, 7, true, None), 0));
+        assert!(should_emit(Some((0, 5, 7, true, None)), (0, 5, 7, false, None), 0));
+        // «Динамически»: a grow or a shrink is said at once (card p3-dynamic-streams)
+        assert!(should_emit(Some((3, 5, 7, false, Some(false))), (3, 5, 7, false, Some(true)), 0));
         assert_eq!(TICK.as_millis() * HEARTBEAT_TICKS as u128, 3_000);
     }
 }

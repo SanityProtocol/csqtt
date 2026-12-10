@@ -164,7 +164,20 @@ fn is_dpi_control(plain: &[u8]) -> bool {
         || plain == PANEL_RESTART_NOTICE
         || plain.starts_with(b"DENIED:")
         || plain.starts_with(b"DISCONNECT:")
+        || plain == STREAM_CLOSE
         || (plain.len() >= 5 && matches!(plain.first(), Some(20..=22)))
+}
+
+/// Card p3-dynamic-streams: a client's word, on one of its streams, that it lets that stream go («Динамически» after a
+/// load): the server drops that session at once, so its downstream stops going there. A client sends it only to a
+/// server whose connect line said `close-v1` ([`connect_tunconf`]); an older server never gets it.
+const STREAM_CLOSE: &[u8] = b"CLOSE:";
+
+/// The connect line a GETCONF is answered with. `close-v1` goes after `workers=`: every app reads the fifth field as a
+/// base64 routing rule unless it begins with `pad=` or `workers=` (the app's TunnelManager), so a flag before it would be
+/// read as a rule; the hot DNS line, which has no `workers=`, carries no flag.
+fn connect_tunconf(ip: &str, dns: &str, port: impl std::fmt::Display, workers: u16) -> String {
+    pad_tunconf(&format!("TUNCONF:{ip}:{dns}:{port}:stream-v1:workers={workers}:close-v1"))
 }
 
 #[inline(always)]
@@ -4228,6 +4241,7 @@ fn is_control_payload(payload: &[u8]) -> bool {
     payload.starts_with(b"GETCONF:")
         || payload.starts_with(b"GETWORKERS:")
         || payload.starts_with(b"DISCONNECT:")
+        || payload == STREAM_CLOSE
         || payload == b"READY"
         || payload.first().is_some_and(|byte| *byte == 0xff)
 }
@@ -4658,6 +4672,11 @@ async fn process_control_payload(
     if payload.starts_with(b"GETWORKERS:") {
         let text = std::str::from_utf8(payload)?;
         return handle_getworkers(app, &writer, session, text).await;
+    }
+    if payload == STREAM_CLOSE {
+        // the stream the client lets go of: only the session it came on, under that session's own keys
+        drop_exact_session(app, session);
+        return Ok(());
     }
     if payload.starts_with(b"DISCONNECT:") {
         let text = std::str::from_utf8(payload)?;
@@ -5843,10 +5862,7 @@ async fn handle_getconf(
                         if caps.hashes {
                             link_hashes = link_hashes_for_access(&db, &access);
                         }
-                        pad_tunconf(&format!(
-                            "TUNCONF:{}:{}:{}:stream-v1:workers={effective_desired_count}",
-                            ip_str, dns, client_port
-                        ))
+                        connect_tunconf(&ip_str, &dns, client_port, effective_desired_count)
                     } else {
                         "NOCONF".to_owned()
                     }
@@ -6793,6 +6809,21 @@ mod tests {
         assert!(parse_getconf_identity(b"GETCONF:9000|password|-1|salt").is_none());
         assert!(parse_getconf_identity(b"GETCONF:9000|password|+1|salt").is_none());
         assert!(parse_getconf_identity(b"GETCONF:9000||1|salt").is_none());
+    }
+
+    /// Card p3-dynamic-streams: the connect line says `close-v1` after `workers=`, where no app reads a routing rule; a
+    /// client's close is a control payload, never tunnel data.
+    #[test]
+    fn the_connect_line_offers_the_close_where_no_app_reads_a_rule() {
+        let line = connect_tunconf("10.66.67.2", "1.1.1.1", 9000, 20);
+        assert_eq!(line, "TUNCONF:10.66.67.2:1.1.1.1:9000:stream-v1:workers=20:close-v1");
+        // the app: `removePrefix("TUNCONF:").split(":", limit = 5)`, its fifth field a rule unless pad= or workers=
+        let fifth = line.trim_start_matches("TUNCONF:").splitn(5, ':').nth(4).unwrap();
+        assert!(fifth.starts_with("workers="), "{fifth}");
+        assert!(line.split(':').any(|part| part == "workers=20"));
+        assert!(is_control_payload(STREAM_CLOSE));
+        assert!(!is_idle_keepalive(STREAM_CLOSE));
+        assert!(!is_control_payload(b"CLOSE:extra"));
     }
 
     #[test]

@@ -45,7 +45,8 @@ class WorkerCountPolicyTest {
         // the operator, 2026-12-01: «make the step by 10, not by 5» — a ten is the core's group, one VK entry on one
         // hash. A count stored off the tens (a 5 or a 15 of the builds that stepped by five) reads as the plain
         // rule makes it: the ten under it, ten at least («Doesn't matter, nobody using the app yet»)
-        for ((requested, held) in listOf(Int.MIN_VALUE to 10, 0 to 10, 3 to 10, 5 to 10, 9 to 10, 10 to 10, 14 to 10, 15 to 10, 18 to 10, 25 to 20, 95 to 90, 99 to 90, 100 to 100, 250 to 100)) {
+        // 0 is «Динамически» (card p3-dynamic-streams), kept as it is: dynamicIsKeptAsItIsHeldByEveryReaderThatCoerces
+        for ((requested, held) in listOf(Int.MIN_VALUE to 10, -1 to 10, 3 to 10, 5 to 10, 9 to 10, 10 to 10, 14 to 10, 15 to 10, 18 to 10, 25 to 20, 95 to 90, 99 to 90, 100 to 100, 250 to 100)) {
             assertEquals("requested $requested", held, WorkerCountPolicy.normalize(requested))
         }
         assertEquals("a subscription's node capped at 37", 30, WorkerCountPolicy.normalize(100, maximum = 37))
@@ -56,8 +57,10 @@ class WorkerCountPolicyTest {
             """{"strings": {"peer_3": "203.0.113.3", "peer_4": "203.0.113.4", "peer_5": "203.0.113.5"},
                 "ints": {"workers_per_hash_3": 15, "workers_per_hash_4": 5, "store_schema_version": 14}}""",
         )
-        assertEquals(mapOf(3 to 10, 4 to 10, 5 to 20), SettingsStore.profileEntries(stored).associate { it.index to it.workers }.filterKeys { it in 3..5 })
-        assertEquals("a new profile starts at the top of the green zone", StreamsPlan.GREEN_PER_HASH, CsqttConstants.Tunnel.DEFAULT_WORKERS)
+        // a profile that holds no count reads as «Динамически» (card p3-dynamic-streams), where it read as 20 before
+        assertEquals(mapOf(3 to 10, 4 to 10, 5 to 0), SettingsStore.profileEntries(stored).associate { it.index to it.workers }.filterKeys { it in 3..5 })
+        assertEquals("a new profile starts «Динамически»", CsqttConstants.Tunnel.DYNAMIC_STREAMS, CsqttConstants.Tunnel.DEFAULT_WORKERS)
+        assertEquals("«Динамически» grows to the top of the green zone", StreamsPlan.GREEN_PER_HASH, CsqttConstants.Tunnel.DYNAMIC_TOP)
     }
 
     @Test
@@ -113,7 +116,7 @@ class WorkerCountPolicyTest {
 
     @Test
     fun invalidPersistedCountsAreBoundedAndInFives() {
-        for (requested in -1_000..1_000) {
+        for (requested in (-1_000..1_000).filter { it != CsqttConstants.Tunnel.DYNAMIC_STREAMS }) {
             val normalized = WorkerCountPolicy.normalize(requested)
             assertTrue(normalized in WorkerCountPolicy.STEP..CsqttConstants.Tunnel.MAX_WORKERS)
             assertEquals(0, normalized % WorkerCountPolicy.STEP)
@@ -134,7 +137,7 @@ class WorkerCountPolicyTest {
 
     @Test
     fun automaticHashModeAllowsTheFullWorkerRange() {
-        for (requested in -100..300) {
+        for (requested in (-100..300).filter { it != CsqttConstants.Tunnel.DYNAMIC_STREAMS }) {
             val admitted = WorkerCountPolicy.normalize(requested)
             assertTrue(admitted in 5..CsqttConstants.Tunnel.MAX_WORKERS)
             assertEquals(0, admitted % 5)
@@ -144,7 +147,8 @@ class WorkerCountPolicyTest {
 
     @Test
     fun craftedIntentCountsCannotBypassHashAwareRuntimeAdmission() {
-        for (requested in listOf(Int.MIN_VALUE, -1, 0, 4, 28, 109, Int.MAX_VALUE)) {
+        // 0 is «Динамически», which the core grows from 3 to 20 (dynamicIsKeptAsItIsHeldByEveryReaderThatCoerces)
+        for (requested in listOf(Int.MIN_VALUE, -1, 4, 28, 109, Int.MAX_VALUE)) {
             for (hashCount in 1..CsqttConstants.Tunnel.MAX_VK_HASHES) {
                 val admitted = WorkerCountPolicy.normalizeForHashes(requested, hashCount)
                 assertTrue(admitted in 5..WorkerCountPolicy.maximumForHashes(hashCount))
@@ -206,5 +210,17 @@ class WorkerCountPolicyTest {
                 allowRedistribution = false,
             ),
         )
+    }
+
+    /** Card p3-dynamic-streams: «Динамически» is 0 in the key, and every reader that coerces a count keeps it. */
+    @Test
+    fun dynamicIsKeptAsItIsHeldByEveryReaderThatCoerces() {
+        assertEquals(0, WorkerCountPolicy.normalize(0))
+        assertEquals(0, WorkerCountPolicy.normalize(0, maximum = 40))
+        assertEquals(true, WorkerCountPolicy.dynamic(0))
+        assertEquals(false, WorkerCountPolicy.dynamic(10))
+        // a count stays what it was: under ten reads as ten, as before
+        assertEquals(10, WorkerCountPolicy.normalize(5))
+        assertEquals(10, WorkerCountPolicy.normalize(-1))
     }
 }

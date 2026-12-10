@@ -36,6 +36,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.input.pointer.pointerInput
@@ -64,6 +65,7 @@ import com.csqtt.client.TunnelManager
 import com.csqtt.client.TurnSubnetRegistry
 import com.csqtt.client.VkAccess
 import com.csqtt.client.VpnMtu
+import com.csqtt.client.WorkerCountPolicy
 import com.csqtt.client.ui.components.Card
 import com.csqtt.client.ui.components.Field
 import com.csqtt.client.ui.components.IconBtn
@@ -75,6 +77,7 @@ import com.csqtt.client.ui.design.Csq
 import com.csqtt.client.ui.design.Icons
 import com.csqtt.client.ui.design.Shape
 import com.csqtt.client.ui.design.Type
+import com.csqtt.client.ui.design.dynamicInk
 import com.csqtt.client.ui.design.pluralText
 import com.csqtt.client.ui.shell.LocalNav
 import com.csqtt.client.ui.shell.Routes
@@ -342,7 +345,14 @@ private fun Streams(view: TunnelView) {
     // before (150 guests in 5 min met none, M-T7): the line is plain up to its 70, nothing is asked, nothing is said
     val plain = StreamsPlan.plain(view.access, view.identity)
     val zone = if (plain) StreamZone.Green else StreamsPlan.zone(value, calls)
-    val (zoneColor, zoneGround) = if (plain) Csq.colors.accentText to Csq.colors.accentSoft else zone.colors()
+    // «Динамически» (card p3-dynamic-streams) has a colour of its own, no zone's — under «Без входа» too
+    val dynamic = WorkerCountPolicy.dynamic(value)
+    val ink = dynamicInk(colors)
+    val (zoneColor, zoneGround) = when {
+        dynamic -> ink.text to ink.ground
+        plain -> Csq.colors.accentText to Csq.colors.accentSoft
+        else -> zone.colors()
+    }
 
     // where the count does not fit beside the label — a narrow screen, a large font — it goes under the label, whole,
     // and the label is never broken inside its word
@@ -361,7 +371,7 @@ private fun Streams(view: TunnelView) {
         }
         // the count in its pill, as the canvas has it, in its zone's colours
         Text(
-            value.toString(),
+            streamsWord(value),
             style = Type.figure, color = zoneColor, softWrap = false,
             modifier = Modifier.background(zoneGround, Shape.pill).padding(horizontal = 10.dp, vertical = 5.dp),
         )
@@ -384,12 +394,18 @@ private fun Streams(view: TunnelView) {
             }
         },
     )
-    // the count the run asked for, while the one picked here waits for a reconnect
-    view.now(RunKey.STREAMS) { it.streams }?.let { NowLine(it.toString()) }
+    // the count the run asked for, while the one picked here waits for a reconnect; else, under «Динамически», what it
+    // holds now, or what it does
+    val waiting = view.now(RunKey.STREAMS) { it.streams }
+    if (waiting != null) {
+        NowLine(streamsWord(waiting))
+    } else if (dynamic) {
+        DynamicLine(view, stringResource(R.string.tunnel_streams_dynamic_line, pluralText(R.plurals.profile_streams, CsqttConstants.Tunnel.DYNAMIC_QUIET), StreamsSlider.dynamicReach(maximum)))
+    }
     // what is recommended, said while the line has a part above it; in that part, and above it, what the count is
     val recommended = StreamsPlan.totalWithin(StreamsPlan.RECOMMENDED_PER_HASH, calls, maximum)
     when {
-        plain -> Unit
+        plain || dynamic -> Unit
         zone == StreamZone.Red -> Text(
             stringResource(R.string.tunnel_streams_danger_plain, StreamsPlan.ORANGE_PER_HASH),
             style = Type.sub, color = colors.danger,
@@ -423,7 +439,14 @@ private fun StreamsPerHash(view: TunnelView) {
     var dragged by remember(saved) { mutableStateOf<Int?>(null) }
     val value = dragged ?: saved
     val orange = PerHashStreams.orange(value)
-    val (zoneColor, zoneGround) = if (orange) colors.warn to colors.warnSoft else colors.ok to colors.okSoft
+    // «Динамически» (card p3-dynamic-streams): its own colour, as on «Потоки»
+    val dynamic = value == PerHashStreams.DYNAMIC
+    val ink = dynamicInk(colors)
+    val (zoneColor, zoneGround) = when {
+        dynamic -> ink.text to ink.ground
+        orange -> colors.warn to colors.warnSoft
+        else -> colors.ok to colors.okSoft
+    }
     val name = stringResource(R.string.tunnel_streams_per_hash_label)
     Row(Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(name, style = Type.body, color = colors.text)
@@ -433,7 +456,7 @@ private fun StreamsPerHash(view: TunnelView) {
         )
         Spacer(Modifier.weight(1f))
         Text(
-            value.toString(), style = Type.figure, color = zoneColor, softWrap = false,
+            streamsWord(value), style = Type.figure, color = zoneColor, softWrap = false,
             modifier = Modifier.background(zoneGround, Shape.pill).padding(horizontal = 10.dp, vertical = 5.dp),
         )
     }
@@ -442,17 +465,17 @@ private fun StreamsPerHash(view: TunnelView) {
         val picked = dragged
         if (picked != null && picked != saved) TunnelManager.scope.launch { store.saveStreamsPerHash(picked) } else dragged = null
     }
-    val spoken = pluralText(R.plurals.profile_streams, value)
+    val spoken = if (dynamic) stringResource(R.string.tunnel_streams_dynamic) else pluralText(R.plurals.profile_streams, value)
     Canvas(
         Modifier.fillMaxWidth().height(44.dp)
             .semantics {
                 contentDescription = name
                 stateDescription = spoken
                 progressBarRangeInfo = ProgressBarRangeInfo(
-                    value.toFloat(), PerHashStreams.MIN.toFloat()..PerHashStreams.MAX.toFloat(), PerHashStreams.MAX - PerHashStreams.MIN - 1,
+                    value.toFloat(), PerHashStreams.DYNAMIC.toFloat()..PerHashStreams.MAX.toFloat(), PerHashStreams.MAX - PerHashStreams.DYNAMIC - 1,
                 )
                 setProgress { wanted ->
-                    change(Math.round(wanted).coerceIn(PerHashStreams.MIN, PerHashStreams.MAX))
+                    change(Math.round(wanted).coerceIn(PerHashStreams.DYNAMIC, PerHashStreams.MAX))
                     done()
                     true
                 }
@@ -478,18 +501,23 @@ private fun StreamsPerHash(view: TunnelView) {
         val width = size.width - 2 * inset
         val stroke = 4.dp.toPx()
         val thumb = PerHashStreams.fraction(value)
-        // the colour changes at the notch on 5, under the scale's «5»
+        // «Динамически»'s stretch first (0 up to 1); with a number picked the line goes on from it: green, and orange from
+        // the notch on 5, under the scale's «5»
+        val first = PerHashStreams.fraction(PerHashStreams.MIN)
         val edge = PerHashStreams.edge()
-        listOf(0f to edge to colors.ok, edge to 1f to colors.warn).forEach { (span, color) ->
-            val (from, to) = span
-            drawLine(color.copy(alpha = 0.3f), Offset(inset + width * from, y), Offset(inset + width * to, y), stroke, StrokeCap.Butt)
-            val filled = minOf(to, thumb)
-            if (filled > from) drawLine(color, Offset(inset + width * from, y), Offset(inset + width * filled, y), stroke, StrokeCap.Butt)
+        dynamicStretch(ink, dynamic, PerHashStreams.fraction(CsqttConstants.Tunnel.STREAMS_PER_HASH_DYNAMIC_TOP), first, inset, width, y, stroke)
+        if (!dynamic) {
+            listOf(first to edge to colors.ok, edge to 1f to colors.warn).forEach { (span, color) ->
+                val (from, to) = span
+                drawLine(color.copy(alpha = 0.3f), Offset(inset + width * from, y), Offset(inset + width * to, y), stroke, StrokeCap.Butt)
+                val filled = minOf(to, thumb)
+                if (filled > from) drawLine(color, Offset(inset + width * from, y), Offset(inset + width * filled, y), stroke, StrokeCap.Butt)
+            }
+            drawRect(colors.surface, Offset(inset + width * edge - 1.dp.toPx(), y - stroke), Size(2.dp.toPx(), stroke * 2))
         }
-        drawRect(colors.surface, Offset(inset + width * edge - 1.dp.toPx(), y - stroke), Size(2.dp.toPx(), stroke * 2))
         val at = inset + width * thumb
         drawCircle(colors.surface, 10.dp.toPx(), Offset(at, y))
-        drawCircle(zoneColor, 7.dp.toPx(), Offset(at, y))
+        drawCircle(if (dynamic) ink.knob else zoneColor, 7.dp.toPx(), Offset(at, y))
     }
     // the scale: 1, 5 under 5 itself, 10; and the total under it, at its end
     Layout(
@@ -513,16 +541,81 @@ private fun StreamsPerHash(view: TunnelView) {
         }
     }
     val hashes = PerHashStreams.hashes(view.startHashes)
-    Text(
-        stringResource(
-            R.string.tunnel_streams_total, pluralText(R.plurals.hashes_count, hashes), value,
-            pluralText(R.plurals.profile_streams, PerHashStreams.total(value, view.startHashes)),
-        ),
-        style = Type.sub, color = colors.muted, textAlign = TextAlign.End,
-        modifier = Modifier.fillMaxWidth().offset(y = -LineRise),
-    )
-    view.now(RunKey.STREAMS) { it.streams }?.let { NowLine(it.toString()) }
+    val waiting = view.now(RunKey.STREAMS) { it.streams }
+    if (dynamic) {
+        if (waiting == null) {
+            DynamicLine(
+                view,
+                stringResource(
+                    R.string.tunnel_streams_dynamic_per_link, pluralText(R.plurals.profile_streams, CsqttConstants.Tunnel.DYNAMIC_QUIET),
+                    hashes, PerHashStreams.perLink(value), PerHashStreams.total(value, view.startHashes),
+                ),
+            )
+        }
+    } else {
+        Text(
+            stringResource(
+                R.string.tunnel_streams_total, pluralText(R.plurals.hashes_count, hashes), value,
+                pluralText(R.plurals.profile_streams, PerHashStreams.total(value, view.startHashes)),
+            ),
+            style = Type.sub, color = colors.muted, textAlign = TextAlign.End,
+            modifier = Modifier.fillMaxWidth().offset(y = -LineRise),
+        )
+    }
+    waiting?.let { NowLine(streamsWord(it)) }
     if (orange) Text(stringResource(R.string.tunnel_streams_per_hash_over), style = Type.sub, color = colors.warn)
+}
+
+/** A count as a screen says it: «Динамически» for 0 (card p3-dynamic-streams), else the number. */
+@Composable
+internal fun streamsWord(count: Int): String =
+    if (WorkerCountPolicy.dynamic(count)) stringResource(R.string.tunnel_streams_dynamic) else count.toString()
+
+/**
+ * Under a «Динамически» track (card p3-dynamic-streams; the canvas relay-dynamic): while this profile's run holds it,
+ * what the run holds now — «Сейчас: 3 — телефон в простое», «Сейчас: 20 — идёт загрузка»; on a server older than 2.6.0,
+ * which cannot close a stream, the run holds its top and the line says the count alone —, else what it does ([idle]),
+ * short, at the line's end, drawn up to the track as the total of «Потоки на ссылку» is.
+ */
+@Composable
+private fun DynamicLine(view: TunnelView, idle: String) {
+    val busy by TunnelManager.dynamicBusy.collectAsStateWithLifecycle()
+    val shown by TunnelManager.shownWorkers.collectAsStateWithLifecycle()
+    val here = view.running && view.profile == TunnelManager.runTargetProfile()
+    val now = busy.takeIf { here }
+    if (now != null) {
+        NowLine(stringResource(if (now) R.string.tunnel_streams_now_busy else R.string.tunnel_streams_now_quiet, shown))
+    } else if (here && shown > 0) {
+        NowLine(shown.toString())
+    } else {
+        Text(
+            idle, style = Type.sub, color = Csq.colors.muted, textAlign = TextAlign.End,
+            modifier = Modifier.fillMaxWidth().offset(y = -LineRise),
+        )
+    }
+}
+
+/**
+ * The line of a track with «Динамически» first (card p3-dynamic-streams; the operator, 2026-12-10: «C - blue to violet»,
+ * «I don't like the gap»). Picked: blue → violet as far as it grows ([reach]), faint beyond. A number picked: the first
+ * stretch, up to [first], faint blue → violet, and the line goes on from it with no gap.
+ */
+private fun androidx.compose.ui.graphics.drawscope.DrawScope.dynamicStretch(
+    ink: com.csqtt.client.ui.design.DynamicInk, picked: Boolean, reach: Float, first: Float, inset: Float, width: Float, y: Float, stroke: Float,
+) {
+    fun line(from: Float, to: Float, alpha: Float) {
+        if (to <= from) return
+        val brush = Brush.horizontalGradient(
+            listOf(ink.from.copy(alpha = alpha), ink.to.copy(alpha = alpha)), startX = inset + width * from, endX = inset + width * to,
+        )
+        drawLine(brush, Offset(inset + width * from, y), Offset(inset + width * to, y), stroke, StrokeCap.Butt)
+    }
+    if (picked) {
+        line(0f, reach, 1f)
+        if (reach < 1f) drawLine(ink.to.copy(alpha = 0.3f), Offset(inset + width * reach, y), Offset(inset + width, y), stroke, StrokeCap.Butt)
+    } else {
+        line(0f, first, 0.3f)
+    }
 }
 
 /** The track itself. A gesture outlives the composition it began in: what it reads, it reads through state. */
@@ -543,11 +636,14 @@ private fun StreamsTrack(
     val done by rememberUpdatedState(onDone)
     val stops = StreamsSlider.stops(maximum)
     val zone = if (plain) StreamZone.Green else StreamsPlan.zone(value, calls)
-    val count = pluralText(R.plurals.profile_streams, value)
+    val dynamic = WorkerCountPolicy.dynamic(value)
+    val ink = dynamicInk(colors)
+    val count = if (dynamic) stringResource(R.string.tunnel_streams_dynamic) else pluralText(R.plurals.profile_streams, value)
     // the zone is said, not only coloured
-    val spoken = when (zone) {
-        StreamZone.Orange -> stringResource(R.string.tunnel_streams_state_over, count)
-        StreamZone.Red -> stringResource(R.string.tunnel_streams_state_danger, count)
+    val spoken = when {
+        dynamic -> count
+        zone == StreamZone.Orange -> stringResource(R.string.tunnel_streams_state_over, count)
+        zone == StreamZone.Red -> stringResource(R.string.tunnel_streams_state_danger, count)
         else -> count
     }
     val name = stringResource(R.string.tunnel_streams)
@@ -595,9 +691,14 @@ private fun StreamsTrack(
         val width = size.width - 2 * inset
         val thumb = StreamsSlider.fraction(value, maximum)
         val stroke = 4.dp.toPx()
-        // the four zones along the whole line, pale; and up to the thumb in full colour
-        var from = 0f
-        ends.forEachIndexed { index, end ->
+        // «Динамически»'s stretch first (the track's 0 up to the first ten); then, with a number picked, the four zones
+        // along the rest of the line, pale, and up to the thumb in full colour
+        val first = StreamsSlider.fraction(WorkerCountPolicy.STEP, maximum)
+        dynamicStretch(
+            ink, dynamic, StreamsSlider.fraction(StreamsSlider.dynamicReach(maximum), maximum), first, inset, width, y, stroke,
+        )
+        var from = first
+        if (!dynamic) ends.forEachIndexed { index, end ->
             if (end > from) {
                 val color = zoneColors[index]
                 drawLine(color.copy(alpha = 0.3f), Offset(inset + width * from, y), Offset(inset + width * end, y), stroke, StrokeCap.Butt)
@@ -608,7 +709,7 @@ private fun StreamsTrack(
         }
         // where one zone ends and the next begins: a notch in the line, so that the edge is seen without the colours
         // too (two pale zones side by side are near one colour)
-        ends.dropLast(1).filter { it > 0f && it < 1f }.forEach { edge ->
+        if (!dynamic) ends.dropLast(1).filter { it > first && it < 1f }.forEach { edge ->
             drawRect(colors.surface, Offset(inset + width * edge - 1.dp.toPx(), y - stroke), Size(2.dp.toPx(), stroke * 2))
         }
         // the server's limit: a tick across the track, taller than the track, so that it is read without its colour too
@@ -617,7 +718,7 @@ private fun StreamsTrack(
         }
         val at = inset + width * thumb
         drawCircle(colors.surface, 10.dp.toPx(), Offset(at, y))
-        drawCircle(zoneColors[zone.ordinal], 7.dp.toPx(), Offset(at, y))
+        drawCircle(if (dynamic) ink.knob else zoneColors[zone.ordinal], 7.dp.toPx(), Offset(at, y))
     }
 }
 

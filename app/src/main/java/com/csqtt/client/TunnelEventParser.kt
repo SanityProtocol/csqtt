@@ -23,6 +23,11 @@ object TunnelEventParser {
             val bytesDown: Long,
             /** P3 §1.9: the phone slept and nothing has wanted the tunnel since (an older core never says so). */
             val dormant: Boolean = false,
+            /**
+             * Card p3-dynamic-streams: under «Динамически», whether the run holds its top (something loads) or its quiet
+             * 3; null for a fixed count and from a core that predates it.
+             */
+            val busy: Boolean? = null,
         ) : Event()
 
         data class Error(
@@ -131,6 +136,7 @@ object TunnelEventParser {
                 bytesUp = payload.optLong("bytes_up", 0L).coerceAtLeast(0L),
                 bytesDown = payload.optLong("bytes_down", 0L).coerceAtLeast(0L),
                 dormant = payload.optBoolean("dormant", false),
+                busy = if (payload.has("busy")) payload.optBoolean("busy", false) else null,
             )
             "ERROR" -> Event.Error(
                 code = payload.optString("code", ""),

@@ -72,4 +72,38 @@ class StreamsLineTest {
         assertTrue(StreamsLine.shown(connected, false, 6, running, full, nowMs = 1_999))
         assertFalse(StreamsLine.shown(connected, false, 6, running, full, nowMs = 2_000))
     }
+
+    /**
+     * Card p3-dynamic-streams (the build plan's review R7): under «Динамически» the line counts against the quiet 3 while
+     * the run is quiet and against the most streams up since the loading began — a grow is never «missing», a stream
+     * lost after it is.
+     */
+    @Test
+    fun underDynamicAGrowIsNeverMissingAndALostStreamIs() {
+        // a fixed count, or an older core: as before
+        assertEquals(20, StreamsLine.running(20, null, busy = null, peak = 0))
+        assertEquals(10, StreamsLine.running(20, 10, busy = null, peak = 0))
+        // quiet: the quiet 3, or the run's own count when lower
+        assertEquals(3, StreamsLine.running(20, null, busy = false, peak = 20))
+        assertEquals(3, StreamsLine.running(3, null, busy = false, peak = 0))
+        // loading: what was up since it began, between the quiet 3 and the run's own count
+        var peak = StreamsLine.peak(previous = 3, previousBusy = false, busy = true, up = 3)
+        assertEquals(3, StreamsLine.running(20, null, true, peak))
+        for (up in 4..20) {
+            peak = StreamsLine.peak(peak, true, true, up)
+            val running = StreamsLine.running(20, null, true, peak)
+            assertEquals("a grow to $up is not «missing»", up, running)
+            assertFalse(StreamsLine.shown(connected, false, active = up, running = running, fullSince = 0L, nowMs = 60_000))
+        }
+        // one lost after the grow: shown
+        peak = StreamsLine.peak(peak, true, true, 19)
+        assertEquals(20, StreamsLine.running(20, null, true, peak))
+        assertTrue(StreamsLine.shown(connected, false, active = 19, running = 20, fullSince = null, nowMs = 60_000))
+        // the server's limit caps it
+        assertEquals(10, StreamsLine.running(20, 10, true, 20))
+        // the shrink: back to 3, the 20 still up are no news
+        peak = StreamsLine.peak(peak, true, false, 20)
+        assertEquals(3, StreamsLine.running(20, null, false, peak))
+        assertFalse(StreamsLine.shown(connected, false, active = 20, running = 3, fullSince = 0L, nowMs = 60_000))
+    }
 }

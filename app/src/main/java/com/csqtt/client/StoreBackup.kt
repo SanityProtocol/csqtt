@@ -201,6 +201,9 @@ internal object StoreBackup {
         // own list, which the step took back out. The file holds only what was stored, so an absent flag or LAN bypass
         // stays absent, and reads ON as the update reads it
         if (root.optInt("store_schema", 0) < 16) for (index in indices) SettingsStore.ruListOutOfOwnDomains(prefs, index, ruList)
+        // and before its step 17 the stream counts as such a store held them, on the ways settled above: «Потоки» at 20
+        // moves to «Динамически» (streamsToDynamic)
+        if (root.optInt("store_schema", 0) < 17) for (index in indices) SettingsStore.streamsToDynamic(prefs, index)
         SettingsStore.bumpProfileEpoch(prefs)
         val activeKey = intPreferencesKey("active_profile")
         prefs[activeKey]?.let { if (it !in indices) prefs[activeKey] = CsqttConstants.Profiles.MIN_INDEX }

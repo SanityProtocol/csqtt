@@ -87,6 +87,7 @@ import com.csqtt.client.ProfileMenu
 import com.csqtt.client.ProfileOrder
 import com.csqtt.client.ProfileSort
 import com.csqtt.client.R
+import com.csqtt.client.WorkerCountPolicy
 import com.csqtt.client.RowSwipe
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.deleteRefusal
@@ -786,7 +787,7 @@ internal fun profileSheetLine(entry: ProfileEntry): ProfileLine = when (entry.ki
     ProfileKind.Link -> profileLine(entry)
     ProfileKind.Subscription -> {
         val host = linkHost(entry)
-        val streams = pluralText(R.plurals.profile_streams, entry.workers)
+        val streams = if (WorkerCountPolicy.dynamic(entry.workers)) stringResource(R.string.tunnel_streams_dynamic) else pluralText(R.plurals.profile_streams, entry.workers)
         ProfileLine(icon = null, kind = null, text = if (host.isEmpty()) streams else stringResource(R.string.profile_line_two, host, streams))
     }
 }

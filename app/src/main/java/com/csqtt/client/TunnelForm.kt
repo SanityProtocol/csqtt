@@ -105,21 +105,24 @@ internal fun tunnelIssues(
 internal object StreamsSlider {
     private const val STEP = WorkerCountPolicy.STEP
 
-    /** The counts the slider stops at. */
-    fun stops(maximum: Int): List<Int> = (STEP..maximum.coerceAtLeast(STEP) step STEP).toList()
+    /** «Динамически» (card p3-dynamic-streams): the first stop, held as 0 — a ten's step before the first ten. */
+    const val DYNAMIC = CsqttConstants.Tunnel.DYNAMIC_STREAMS
 
-    /** Where [value] stands on the track, from 0 at its start to 1 at its end. */
-    fun fraction(value: Int, maximum: Int): Float {
-        val last = stops(maximum).last()
-        return if (last == STEP) 0f else ((value - STEP).toFloat() / (last - STEP)).coerceIn(0f, 1f)
-    }
+    /** The counts the slider stops at: «Динамически» first, then every ten from ten to [maximum]. */
+    fun stops(maximum: Int): List<Int> = listOf(DYNAMIC) + (STEP..maximum.coerceAtLeast(STEP) step STEP)
+
+    /** Where [value] stands on the track, from 0 at its start («Динамически») to 1 at its end: one step a ten. */
+    fun fraction(value: Int, maximum: Int): Float = (value.toFloat() / stops(maximum).last()).coerceIn(0f, 1f)
 
     /** The stop nearest to a touch at [fraction] of the track. */
     fun valueAt(fraction: Float, maximum: Int): Int {
         val stops = stops(maximum)
-        val wanted = STEP + fraction.coerceIn(0f, 1f) * (stops.last() - STEP)
+        val wanted = fraction.coerceIn(0f, 1f) * stops.last()
         return stops.minBy { kotlin.math.abs(it - wanted) }
     }
+
+    /** How far «Динамически» reaches on the track: what it grows to, the way's top when that is less. */
+    fun dynamicReach(maximum: Int): Int = minOf(CsqttConstants.Tunnel.DYNAMIC_TOP, stops(maximum).last())
 
     /**
      * The server's limit as a place on the track; null when the server named none. A limit the track has no place for
@@ -140,11 +143,20 @@ internal object PerHashStreams {
     const val MAX = CsqttConstants.Tunnel.STREAMS_PER_HASH_MAX
     const val SAFE = CsqttConstants.Tunnel.STREAMS_PER_HASH_SAFE
 
+    /** «Динамически» (card p3-dynamic-streams): 0 in the key, the track's first stop, before 1. */
+    const val DYNAMIC = CsqttConstants.Tunnel.DYNAMIC_STREAMS
+
+    /** What a profile may hold: «Динамически», kept as it is, or a count of 1–10. */
+    fun held(streams: Int): Int = if (streams == DYNAMIC) DYNAMIC else streams.coerceIn(MIN, MAX)
+
+    /** The count on each link the core is started with: «Динамически» grows to [CsqttConstants.Tunnel.STREAMS_PER_HASH_DYNAMIC_TOP]. */
+    fun perLink(streams: Int): Int = if (streams == DYNAMIC) CsqttConstants.Tunnel.STREAMS_PER_HASH_DYNAMIC_TOP else held(streams)
+
     /** Above [SAFE]: the orange part of the line, and its warning. */
     fun orange(streams: Int): Boolean = streams > SAFE
 
-    /** Where [streams] stands on the track, from 0 at 1 to 1 at 10. */
-    fun fraction(streams: Int): Float = (streams.coerceIn(MIN, MAX) - MIN).toFloat() / (MAX - MIN)
+    /** Where [streams] stands on the track, from 0 at «Динамически» to 1 at 10: one step a stream. */
+    fun fraction(streams: Int): Float = held(streams).toFloat() / MAX
 
     /**
      * Where the green part of the line ends and the orange begins, with its notch: at the [SAFE] stop itself, under the
@@ -153,13 +165,13 @@ internal object PerHashStreams {
      */
     fun edge(): Float = fraction(SAFE)
 
-    /** The stop nearest to a touch at [fraction] of the track. */
-    fun valueAt(fraction: Float): Int = MIN + Math.round(fraction.coerceIn(0f, 1f) * (MAX - MIN))
+    /** The stop nearest to a touch at [fraction] of the track: «Динамически» (0) or 1–10. */
+    fun valueAt(fraction: Float): Int = Math.round(fraction.coerceIn(0f, 1f) * MAX)
 
     /** The hashes the total counts: those a start uses, no more than the core takes (CORE_VK_HASHES). */
     fun hashes(startHashes: Int): Int = startHashes.coerceIn(0, CsqttConstants.Tunnel.CORE_VK_HASHES)
 
-    fun total(streams: Int, startHashes: Int): Int = streams.coerceIn(MIN, MAX) * hashes(startHashes)
+    fun total(streams: Int, startHashes: Int): Int = perLink(streams) * hashes(startHashes)
 }
 
 /** Where a count of streams on one hash stands (the operator, 2026-11-27): the slider's four colours. */

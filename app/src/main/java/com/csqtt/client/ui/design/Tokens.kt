@@ -55,6 +55,24 @@ internal val DarkPalette = Palette(
 
 internal val LocalPalette = staticCompositionLocalOf { LightPalette }
 
+/**
+ * «Динамически» of «Потоки» and «Потоки на ссылку» (card p3-dynamic-streams; the operator, 2026-12-10: «Let's go with C -
+ * blue to violet», after magenta and violet): a colour of its own, no zone's — the line [from] → [to], the knob [knob],
+ * the pill's [text] on [ground].
+ */
+@Immutable
+internal class DynamicInk(val from: Color, val to: Color, val knob: Color, val text: Color, val ground: Color)
+
+internal val LightDynamic = DynamicInk(
+    from = Color(0xFF1A73E8), to = Color(0xFF7B4FE0), knob = Color(0xFF1A73E8), text = Color(0xFF5B3FD0), ground = Color(0xFFECEBFD),
+)
+internal val DarkDynamic = DynamicInk(
+    from = Color(0xFF7DB1FF), to = Color(0xFFB9A2FF), knob = Color(0xFF7DB1FF), text = Color(0xFFB9A2FF), ground = Color(0xFF26223F),
+)
+
+/** «Динамически»'s colours on the theme [palette] is. */
+internal fun dynamicInk(palette: Palette): DynamicInk = if (palette.isDark) DarkDynamic else LightDynamic
+
 /** The terminal (logs, the deploy log) and the in-app message keep their own ground in both themes. */
 internal object Ink {
     val termBg = Color(0xFF0E1013)

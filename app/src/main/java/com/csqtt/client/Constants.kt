@@ -58,16 +58,32 @@ object CsqttConstants {
         const val CORE_VK_HASHES = 6
         // the most «Свой звонок» runs (as V2 had it): its one call is held by the account
         const val AUTO_VK_MAX_WORKERS = 70
-        // a new profile's streams (the operator, 2026-11-27): the top of the slider's green zone. Until P3 B3 it was
-        // 10, what the old stored default of 18 ran as (M-84): the store's step 9 writes that 10 into every profile
-        // that ran it, so only profiles made from then on start at this
-        const val DEFAULT_WORKERS = 20
+        // «Динамически» (card p3-dynamic-streams; the operator, 2026-12-10): stored as 0 in a slider's own key —
+        // «Потоки» and «Потоки на ссылку» alike. The core is then started with its top and `-dynamic-workers`: 3 streams
+        // while the phone is quiet, the top while something loads
+        const val DYNAMIC_STREAMS = 0
+        // what «Динамически» grows to on «Потоки»: 20, the count a new profile held before it (40 gains nothing, the
+        // measure's §5); on «Потоки на ссылку» it is [STREAMS_PER_HASH_DYNAMIC_TOP] a link
+        const val DYNAMIC_TOP = 20
+        // what a quiet run holds (the core's stream_demand.rs QUIET_WORKERS), as the screens say it
+        const val DYNAMIC_QUIET = 3
+        // a new profile's streams: «Динамически», first and the default (the operator, 2026-12-10). Until then 20 (from
+        // 2026-11-27; 10 before P3 B3): the store's step 17 moves a profile that held 20 here, and an absent count, which
+        // read as 20, reads as this
+        const val DEFAULT_WORKERS = DYNAMIC_STREAMS
+        // the new profile's count from 2026-11-27 until «Динамически»: a profile holding it moves to «Динамически» (step 17)
+        const val WORKERS_BEFORE_DYNAMIC = 20
         const val WORKERS_BEFORE_DEFAULT_20 = 10
         const val MAX_WORKERS = 100
         // «Потоки на хеш» of «По хешам» (plan VK-ACCOUNT-ENTRY §3.6): 1–10 on each hash, 3 for a new profile (the most
         // hashes the core takes, 6, × 3 = 18, about «Свой звонок»'s 20); above 5 the line turns orange and warns (M13: after a
         // network switch the account's dropped allocations hold that call's 10 for up to 10 minutes)
-        const val STREAMS_PER_HASH_DEFAULT = 3
+        // a new profile's «Потоки на ссылку»: «Динамически» (card p3-dynamic-streams). A profile's absent count read as 3
+        // before it: step 17 writes that 3 into every profile in use that held none, so only new profiles start here
+        const val STREAMS_PER_HASH_DEFAULT = DYNAMIC_STREAMS
+        const val STREAMS_PER_HASH_BEFORE_DYNAMIC = 3
+        // what «Динамически» on «Потоки на ссылку» grows to on each link: the count a new profile held before it
+        const val STREAMS_PER_HASH_DYNAMIC_TOP = 3
         const val STREAMS_PER_HASH_MAX = 10
         const val STREAMS_PER_HASH_SAFE = 5
     }

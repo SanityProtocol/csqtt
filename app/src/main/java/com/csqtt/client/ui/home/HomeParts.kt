@@ -228,11 +228,9 @@ internal fun formatUptime(seconds: Long?): String {
 @Composable
 internal fun rememberStreams(state: ConnectionState): Pair<Int, Int>? {
     val shown by TunnelManager.shownWorkers.collectAsStateWithLifecycle()
-    val target by TunnelManager.targetWorkers.collectAsStateWithLifecycle()
-    val limit by TunnelManager.serverAssignedWorkers.collectAsStateWithLifecycle()
+    val running by TunnelManager.runningWorkers.collectAsStateWithLifecycle()
     val rest by TunnelManager.atRest.collectAsStateWithLifecycle()
     val fullSince by TunnelManager.streamsFullSince.collectAsStateWithLifecycle()
-    val running = StreamsLine.running(target, limit)
     var tick by remember { mutableIntStateOf(0) }
     val left = remember(tick, state, rest, shown, running, fullSince) {
         StreamsLine.holdLeft(state, rest, shown, running, fullSince, SystemClock.elapsedRealtime())

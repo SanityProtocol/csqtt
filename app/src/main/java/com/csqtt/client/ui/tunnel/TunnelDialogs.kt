@@ -145,8 +145,9 @@ internal fun InfoDialog(topic: String, close: () -> Unit) {
         InfoTopic.IDENTITY -> R.string.tunnel_identity to IdentityInfo
         InfoTopic.TRANSPORT -> R.string.info_transport_title to listOf(R.string.info_transport_udp, R.string.info_transport_tcp, R.string.info_transport_when)
         // «Потоки» is the own call's alone (card p3-vk-account-entry): nothing of hashes under its «?» (the review's F3)
-        InfoTopic.STREAMS -> R.string.info_streams_title to listOf(R.string.info_streams, R.string.info_streams_server)
-        InfoTopic.STREAMS_PER_HASH -> R.string.tunnel_streams_per_hash_label to listOf(R.string.info_streams_per_hash)
+        // «Динамически» first, as on its track (card p3-dynamic-streams)
+        InfoTopic.STREAMS -> R.string.info_streams_title to listOf(R.string.info_streams_dynamic, R.string.info_streams, R.string.info_streams_server)
+        InfoTopic.STREAMS_PER_HASH -> R.string.tunnel_streams_per_hash_label to listOf(R.string.info_streams_per_hash_dynamic, R.string.info_streams_per_hash)
         InfoTopic.SRTP -> R.string.info_srtp_title to SrtpChoices.map { it.info }
         InfoTopic.CAPTCHA -> R.string.tunnel_captcha to CaptchaInfo
         InfoTopic.PAUSE -> R.string.server_pause to listOf(R.string.info_pause)

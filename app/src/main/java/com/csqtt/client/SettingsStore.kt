@@ -749,7 +749,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         private val uiCacheStarted = java.util.concurrent.atomic.AtomicBoolean(false)
 
         private val STORE_SCHEMA_VERSION = intPreferencesKey("store_schema_version")
-        internal const val STORE_SCHEMA = 16
+        internal const val STORE_SCHEMA = 17
 
         /** Runs before the process's first read or write of the store, so nothing sees half-migrated data. */
         private class StoreMigrations(private val ruList: Set<String>) : DataMigration<Preferences> {
@@ -909,6 +909,14 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 for (profile in CsqttConstants.Profiles.MIN_INDEX..CsqttConstants.Profiles.MAX_INDEX) {
                     prefs.remove(booleanPreferencesKey(slotKeyName("exclude_ru_zones_enabled", profile)))
                     step { ruListOutOfOwnDomains(prefs, profile, ruList) }
+                }
+            }
+            if (from < 17) {
+                // 2.6.0, P3 card p3-dynamic-streams: «Динамически» is first and the default (the operator, 2026-12-10:
+                // «Profiles at 20 move»). A profile at 20 — held, or read as the default while it held none — moves to it;
+                // any other count stays; «Потоки на ссылку» keeps what it ran ([streamsToDynamic])
+                for (profile in CsqttConstants.Profiles.MIN_INDEX..CsqttConstants.Profiles.MAX_INDEX) {
+                    step { streamsToDynamic(prefs, profile) }
                 }
             }
             prefs[STORE_SCHEMA_VERSION] = STORE_SCHEMA
@@ -1506,9 +1514,9 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             val storedWorkers = prefs[getProfileKey(WORKERS_PER_HASH, profile)]
             val targetWorkers = when {
                 power == null -> storedWorkers ?: CsqttConstants.Tunnel.DEFAULT_WORKERS
-                // a new node starts where every new profile does, or at what its server allows if that is less (the
-                // operator, 2026-11-27: nothing holds a count at 70 any more, and the power may be 100); above it is
-                // the user's own choice on the slider
+                // a new node starts where every new profile does: «Динамически» (card p3-dynamic-streams), whose top the
+                // server's power caps as a ceiling (a count below it would be min(power, the default)); above it is the
+                // user's own choice on the slider
                 storedWorkers == null -> power.coerceAtMost(CsqttConstants.Tunnel.DEFAULT_WORKERS)
                 else -> storedWorkers.coerceAtMost(power)
             }
@@ -1661,8 +1669,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
 
         /** «Потоки на хеш» of [profile]: 1–10, 3 until it is set. */
         internal fun streamsPerHashOf(prefs: Preferences, profile: Int): Int =
-            (prefs[getProfileKey(STREAMS_PER_HASH, profile)] ?: CsqttConstants.Tunnel.STREAMS_PER_HASH_DEFAULT)
-                .coerceIn(1, CsqttConstants.Tunnel.STREAMS_PER_HASH_MAX)
+            PerHashStreams.held(prefs[getProfileKey(STREAMS_PER_HASH, profile)] ?: CsqttConstants.Tunnel.STREAMS_PER_HASH_DEFAULT)
 
         /** The phone's selected VK account: its key in the list; null when none is selected, or the list no longer holds it. */
         internal fun selectedVkAccount(prefs: Preferences): String? =
@@ -1806,6 +1813,24 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
          * than 70 — a subscription's node started at its power, which may be 100 — so 70 is what the profile holds
          * once nothing caps a count any more; with the switch on, up to the core's 100.
          */
+        /**
+         * The store's step 17 (card p3-dynamic-streams): a profile whose «Потоки» is 20 moves to «Динамически» (0); one
+         * that holds no count read as 20 and reads as «Динамически» from now on with nothing written. «Потоки на ссылку»
+         * is not moved (the question was about the 20): a profile on «По ссылкам», where it is in force, that holds none
+         * ran 3, and is given that 3, as a count it holds none of now reads as «Динамически»; on another way it is in
+         * force nowhere, and a later move to «По ссылкам» starts «Динамически», as a new profile does. A backup written
+         * before the step gets the same on its way in (StoreBackup.restore); a settings file the move of its own 20 (an
+         * export always names «Потоки на ссылку»).
+         */
+        internal fun streamsToDynamic(prefs: MutablePreferences, profile: Int) {
+            val workers = getProfileKey(WORKERS_PER_HASH, profile)
+            if (prefs[workers] == CsqttConstants.Tunnel.WORKERS_BEFORE_DYNAMIC) prefs[workers] = CsqttConstants.Tunnel.DYNAMIC_STREAMS
+            val perHash = getProfileKey(STREAMS_PER_HASH, profile)
+            if (prefs[perHash] == null && prefs[getProfileKey(VK_AUTH_MODE, profile)] == CsqttConstants.VkAuth.MODE_ACCOUNT) {
+                prefs[perHash] = CsqttConstants.Tunnel.STREAMS_PER_HASH_BEFORE_DYNAMIC
+            }
+        }
+
         internal fun countAsItRan(count: Int, extra: Boolean?): Int {
             val ran = WorkerCountPolicy.wholeGroups(count)
             return if (extra == true) ran else ran.coerceAtMost(LIMIT_WITHOUT_EXTRA)
@@ -4258,7 +4283,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
 
     suspend fun saveStreamsPerHash(streams: Int) {
         dataStore.edit { prefs ->
-            prefs[getProfileKey(STREAMS_PER_HASH, selectedProfile(prefs))] = streams.coerceIn(1, CsqttConstants.Tunnel.STREAMS_PER_HASH_MAX)
+            prefs[getProfileKey(STREAMS_PER_HASH, selectedProfile(prefs))] = PerHashStreams.held(streams)
         }
     }
 
@@ -4796,17 +4821,25 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                     if (deploy.has("workers_per_hash")) {
                         val count = deploy.getInt("workers_per_hash")
                         // a file written before «Экстра потоки» went names the switch: its count is what it ran as
+                        val ran = if (deploy.has("extra_workers")) countAsItRan(count, deploy.optBoolean("extra_workers")) else WorkerCountPolicy.normalize(count)
+                        // and one written before the store's step 17 its 20, which is «Динамически» now (streamsToDynamic);
+                        // the file's own count only: a count the profile holds, the file naming none, is the user's
                         mutable[getProfileKey(WORKERS_PER_HASH, p)] =
-                            if (deploy.has("extra_workers")) countAsItRan(count, deploy.optBoolean("extra_workers")) else WorkerCountPolicy.normalize(count)
+                            if (root.optInt("store_schema", 0) < 17 && ran == CsqttConstants.Tunnel.WORKERS_BEFORE_DYNAMIC) {
+                                CsqttConstants.Tunnel.DYNAMIC_STREAMS
+                            } else {
+                                ran
+                            }
                     }
                     if (deploy.has("streams_per_hash")) {
-                        mutable[getProfileKey(STREAMS_PER_HASH, p)] = deploy.getInt("streams_per_hash").coerceIn(1, CsqttConstants.Tunnel.STREAMS_PER_HASH_MAX)
+                        mutable[getProfileKey(STREAMS_PER_HASH, p)] = PerHashStreams.held(deploy.getInt("streams_per_hash"))
                     }
                     if (deploy.has("csqtt_link")) writeLinkKeys(mutable, p, deploy.getString("csqtt_link"))
                     if (deploy.has("csqtt_link_mode")) mutable[getProfileKey(CSQTT_LINK_MODE, p)] = deploy.getBoolean("csqtt_link_mode")
                     // the two modes are one way of «Звонки VK»: a file written before the store's step 12 names
                     // them as such a store held them, and gets the step's rule
                     settleVkAccess(mutable, p, asItRan = root.optInt("store_schema", 0) < 12)
+
                 }
                 if (includeExceptions && root.has("exceptions")) {
                     val exc = root.getJSONObject("exceptions")

@@ -144,7 +144,8 @@ class StoreMigrationsTest {
         // 2.5.3 ran a count in whole tens: 18, its default, as 10 — and fewer than ten as five, which is ten now, the
         // fewest a profile runs. Above 70 only «Экстра потоки» ran: with the switch off, or never touched, such a
         // count ran as 70 (P3 B3, step 9)
-        for ((stored, runs) in listOf(0 to 10, 5 to 10, 9 to 10, 10 to 10, 18 to 10, 20 to 20, 70 to 70, 75 to 70, 100 to 70, 250 to 70)) {
+        // a count at 20 is «Динамически» from step 17 on (card p3-dynamic-streams)
+        for ((stored, runs) in listOf(0 to 10, 5 to 10, 9 to 10, 10 to 10, 18 to 10, 20 to 0, 30 to 30, 70 to 70, 75 to 70, 100 to 70, 250 to 70)) {
             val prefs = load("""{"ints": {"workers_per_hash_9": $stored}, "booleans": {"default_role_decided": true}}""")
             SettingsStore.migrateStore(prefs)
             assertEquals("stored $stored", runs, prefs[intPreferencesKey("workers_per_hash_9")])
@@ -168,7 +169,8 @@ class StoreMigrationsTest {
             SettingsStore.migrateStore(prefs)
             return prefs[intPreferencesKey("workers_per_hash_9")]
         }
-        for ((stored, runs) in listOf(5 to 10, 8 to 10, 10 to 10, 18 to 10, 25 to 20, 70 to 70, 75 to 70, 100 to 70)) {
+        // a count that ran as 20 is «Динамически» from step 17 on (card p3-dynamic-streams)
+        for ((stored, runs) in listOf(5 to 10, 8 to 10, 10 to 10, 18 to 10, 25 to 0, 35 to 30, 70 to 70, 75 to 70, 100 to 70)) {
             assertEquals("stored $stored, the switch never touched", runs, after(stored, null))
             assertEquals("stored $stored, the switch off", runs, after(stored, false))
         }
@@ -181,7 +183,7 @@ class StoreMigrationsTest {
     fun `step 10 takes the answered TCP question out of the store, and nothing else`() {
         val (before, after) = migrate(
             """{"strings": {"peer_4": "203.0.113.4", "turn_transport_4": "tcp"},
-                "ints": {"store_schema_version": 9, "workers_per_hash_4": 20},
+                "ints": {"store_schema_version": 9, "workers_per_hash_4": 30},
                 "booleans": {"default_role_decided": true, "tcp_transport_risk_acknowledged": true, "auto_js_risk_acknowledged": true}}""",
         )
         assertEquals(setOf("tcp_transport_risk_acknowledged", "store_schema_version"), changedKeys(before, after))
@@ -501,7 +503,7 @@ class StoreMigrationsTest {
         // a slot nobody uses holds nothing: the profile made in it later is a new one
         assertNull(prefs[intPreferencesKey("workers_per_hash_9")])
         assertNull(prefs[intPreferencesKey("workers_per_hash_5")])
-        assertEquals(20, CsqttConstants.Tunnel.DEFAULT_WORKERS)
+        assertEquals(CsqttConstants.Tunnel.DYNAMIC_STREAMS, CsqttConstants.Tunnel.DEFAULT_WORKERS)
         // a new install has no profile to keep anything for
         val fresh = load("""{"booleans": {"default_role_decided": true}}""")
         SettingsStore.migrateStore(fresh)
@@ -558,5 +560,37 @@ class StoreMigrationsTest {
         assertNull(after["logging_enabled"])
         assertNull(after["detailed_logs"])
         assertEquals(SettingsStore.STORE_SCHEMA, after["store_schema_version"])
+    }
+
+    /**
+     * Step 17 (card p3-dynamic-streams; the operator, 2026-12-10: «Profiles at 20 move»): «Потоки» at 20 — held, or read
+     * as the default while none was held — becomes «Динамически»; any other count stays; «Потоки на ссылку» keeps what it
+     * ran: a profile on «По ссылкам», where it is in force, that held none is given the 3 it read as.
+     */
+    @Test
+    fun step17MovesProfilesAt20ToDynamicAndKeepsTheRest() {
+        val prefs = load(
+            """{"strings": {"peer_1": "203.0.113.1", "peer_2": "203.0.113.2", "peer_3": "203.0.113.3", "peer_4": "203.0.113.4",
+                            "vk_auth_mode_2": "account", "vk_auth_mode_3": "account", "vk_hash_mode_2": "manual", "vk_hash_mode_3": "manual"},
+                "ints": {"store_schema_version": 16, "workers_per_hash_1": 20, "workers_per_hash_2": 30, "workers_per_hash_4": 10,
+                         "streams_per_hash_2": 5},
+                "booleans": {"default_role_decided": true}}""",
+        )
+        SettingsStore.migrateStore(prefs)
+        assertEquals(0, prefs[intPreferencesKey("workers_per_hash_1")])
+        assertEquals(30, prefs[intPreferencesKey("workers_per_hash_2")])
+        assertEquals(10, prefs[intPreferencesKey("workers_per_hash_4")])
+        // a profile that held no count read as 20: it reads as «Динамически» with nothing written
+        assertNull(prefs[intPreferencesKey("workers_per_hash_3")])
+        assertEquals(5, prefs[intPreferencesKey("streams_per_hash_2")])
+        assertEquals("on «По ссылкам» with none held: the 3 it ran", 3, prefs[intPreferencesKey("streams_per_hash_3")])
+        // on another way it is in force nowhere: nothing written, a later move to «По ссылкам» starts «Динамически»
+        assertNull(prefs[intPreferencesKey("streams_per_hash_1")])
+        assertNull(prefs[intPreferencesKey("streams_per_hash_7")])
+        assertEquals(SettingsStore.STORE_SCHEMA, prefs[intPreferencesKey("store_schema_version")])
+        // the step ran once: a profile set to 20 since stays at 20
+        prefs[intPreferencesKey("workers_per_hash_2")] = 20
+        SettingsStore.migrateStore(prefs)
+        assertEquals(20, prefs[intPreferencesKey("workers_per_hash_2")])
     }
 }

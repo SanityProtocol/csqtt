@@ -42,9 +42,10 @@ class ImportKeepsParticipantTest {
     }
 
     @Test
-    fun `a new node starts at 20 or at what its server allows, and keeps its count after that`() {
-        // P3 B3 (the operator, 2026-11-27): nothing holds a count at 70 any more, a subscription's power may be 100,
-        // and every new profile starts at 20
+    fun `a new node starts «Динамически», and keeps its count after that`() {
+        // P3 B3 (the operator, 2026-11-27): nothing holds a count at 70 any more, a subscription's power may be 100.
+        // Card p3-dynamic-streams (the operator, 2026-12-10): every new profile starts «Динамически» (0), whatever its
+        // server allows — the server's limit is a ceiling on what it grows to
         fun link(hashes: Int) = "csqtt://connect?v=2&host=203.0.113.50&peer=46100&password=pw" +
             if (hashes == 0) "" else "&hashes=" + (0 until hashes).joinToString("+") { ('A' + it).toString().repeat(20) }
         fun node(hashes: Int, power: Int) = SubscriptionProfileWrite(
@@ -52,13 +53,12 @@ class ImportKeepsParticipantTest {
         )
         val count = intPreferencesKey(SettingsStore.slotKeyName("workers_per_hash", 3))
         fun started(hashes: Int, power: Int): Int? = mutablePreferencesOf().also { SettingsStore.writeSubscriptionNode(it, node(hashes, power)) }[count]
-        assertEquals(20, started(hashes = 1, power = 100))
-        assertEquals("whatever hashes its link brings", 20, started(hashes = 4, power = 100))
-        assertEquals(20, started(hashes = 0, power = 100))
-        assertEquals(20, started(hashes = 2, power = 20))
-        assertEquals("a power below it is the count", 10, started(hashes = 1, power = 10))
-        assertEquals("in tens", 10, started(hashes = 1, power = 17))
-        assertEquals("a power below the fewest a profile runs", 10, started(hashes = 1, power = 4))
+        assertEquals(0, started(hashes = 1, power = 100))
+        assertEquals("whatever hashes its link brings", 0, started(hashes = 4, power = 100))
+        assertEquals(0, started(hashes = 0, power = 100))
+        assertEquals(0, started(hashes = 2, power = 20))
+        assertEquals("a power below 20 too", 0, started(hashes = 1, power = 10))
+        assertEquals("a power below the fewest a profile runs", 0, started(hashes = 1, power = 4))
 
         // refreshed in its slot, a node keeps the count the user set, within its power
         val prefs = mutablePreferencesOf()
@@ -68,6 +68,10 @@ class ImportKeepsParticipantTest {
         assertEquals(80, prefs[count])
         SettingsStore.writeSubscriptionNode(prefs, node(hashes = 1, power = 50))
         assertEquals(50, prefs[count])
+        // and «Динамически» set by the user stays, whatever the power
+        prefs[count] = CsqttConstants.Tunnel.DYNAMIC_STREAMS
+        SettingsStore.writeSubscriptionNode(prefs, node(hashes = 1, power = 30))
+        assertEquals(0, prefs[count])
     }
 
     @Test

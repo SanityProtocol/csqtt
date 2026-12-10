@@ -224,12 +224,7 @@ fn apply_workers_limit(
 ) {
     let effective = crate::server_logins::cap_agreed(agreed).max(1);
     if let Some(target) = target_workers {
-        let prev = target.swap(effective, Ordering::AcqRel);
-        if prev != effective
-            && let Some(notify) = scale_notify
-        {
-            notify.notify_waiters();
-        }
+        crate::stream_demand::set_target(effective, target, scale_notify);
     }
 }
 
@@ -292,6 +287,12 @@ struct WriterRuntime {
     shutdown: Arc<ShutdownCoordinator>,
     activity: Arc<AtomicU64>,
 }
+
+/// Card p3-dynamic-streams: a stream «Динамически» lets go of says so to the server ([`crate::protocol::STREAM_CLOSE`])
+/// this many times, this far apart, before it ends: the server then stops sending on it at once. A server that is not
+/// told keeps the stream's route for hours (it stamps every session it holds as seen), and what it sends there is lost.
+const CLOSE_SENDS: u32 = 3;
+const CLOSE_GAP: Duration = Duration::from_millis(300);
 
 pub const MAX_ROUTING_CHUNKS: usize = 8192;
 
@@ -1481,7 +1482,7 @@ async fn run_allocated_session(
     };
     if let Some(target) = &runtime.target_workers
         && config.id > target.load(Ordering::Acquire)
-        && config.id > runtime.configured_workers
+        && config.id > crate::stream_demand::kept(runtime.configured_workers)
     {
         return Ok(false);
     }
@@ -1546,22 +1547,7 @@ async fn run_allocated_session(
                 .await;
             (Ok(()), 0)
         }
-        _ = async {
-            if let (Some(notify), Some(target)) = (&runtime.scale_notify, &runtime.target_workers) {
-                loop {
-                    let notified = notify.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    let current_target = target.load(Ordering::Acquire);
-                    if config.id > current_target && config.id > runtime.configured_workers {
-                        break;
-                    }
-                    notified.await;
-                }
-            } else {
-                std::future::pending::<()>().await;
-            }
-        } => {
+        _ = scaled_out(&config, &runtime, incarnation_id, &writer_command_tx) => {
             (Ok(()), 0)
         }
         _ = config.repair.changed(config.id, repair_generation) => {
@@ -1601,6 +1587,41 @@ async fn stop_session_tasks(
             writer.abort();
             let _ = writer.await;
         }
+    }
+}
+
+/// Resolves when the run no longer wants this stream: its id above both the target and the streams kept. Under
+/// «Динамически» (card p3-dynamic-streams) the stream first leaves the upload and tells the server it closes, so the
+/// server's downstream stops going to it before its allocation is released.
+async fn scaled_out(
+    config: &SessionConfig,
+    runtime: &SessionRuntime,
+    incarnation_id: u64,
+    writer: &mpsc::Sender<WriterCommand>,
+) {
+    let (Some(notify), Some(target)) = (&runtime.scale_notify, &runtime.target_workers) else {
+        return std::future::pending().await;
+    };
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if config.id > target.load(Ordering::Acquire)
+            && config.id > crate::stream_demand::kept(runtime.configured_workers)
+        {
+            break;
+        }
+        notified.await;
+    }
+    if !crate::stream_demand::closes() {
+        return;
+    }
+    runtime.dispatcher.unregister(config.id, incarnation_id);
+    for send in 0..CLOSE_SENDS {
+        if send > 0 {
+            tokio::time::sleep(CLOSE_GAP).await;
+        }
+        let _ = send_writer_bytes(writer, crate::protocol::STREAM_CLOSE).await;
     }
 }
 
@@ -1734,6 +1755,8 @@ async fn request_configuration(
                             if value.contains(":stream-v1") || value.contains(":stream-v2") {
                                 config.server_stream_repair.store(true, Ordering::Release);
                             }
+                            // card p3-dynamic-streams: whether this server drops a stream the run lets go of
+                            crate::stream_demand::server_closes(value.contains(":close-v1"));
                             if let Some(agreed) = parse_workers_from_tunconf(&value) {
                                 apply_workers_limit(agreed, scale.target, scale.notify);
                             }
@@ -2014,6 +2037,7 @@ fn turn_path_key(address: &str, config: &SessionConfig) -> Result<Arc<str>> {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
     use anyhow::Result;
     use proptest::prelude::*;

@@ -124,14 +124,20 @@ impl Events {
 
     /// `dormant` (§1.9): the phone slept and nothing has wanted the tunnel since. The app then takes a stream count
     /// of zero for a tunnel at rest, which repairs itself when it is needed, and restarts nothing.
-    pub fn stats(&self, active: i32, bytes_up: i64, bytes_down: i64, dormant: bool) {
+    /// `busy` (card p3-dynamic-streams), under «Динамически» only: whether the run holds its top (something loads) or
+    /// its quiet 3; a fixed count's line carries no such field.
+    pub fn stats(&self, active: i32, bytes_up: i64, bytes_down: i64, dormant: bool, busy: Option<bool>) {
         self.emit("STATS", || {
-            serde_json::json!({
+            let mut line = serde_json::json!({
                 "active": active,
                 "bytes_up": bytes_up,
                 "bytes_down": bytes_down,
                 "dormant": dormant
-            })
+            });
+            if let Some(busy) = busy {
+                line["busy"] = serde_json::Value::Bool(busy);
+            }
+            line
         });
     }
 

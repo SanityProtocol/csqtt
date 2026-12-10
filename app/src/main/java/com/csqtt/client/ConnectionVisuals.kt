@@ -87,6 +87,24 @@ internal object StreamsLine {
         if (serverLimit != null && serverLimit in 1 until target) serverLimit else target
 
     /**
+     * Under «Динамически» (card p3-dynamic-streams; [busy] from the core's STATS, null for a fixed count) the count the
+     * line counts against: while quiet the quiet 3 (or the run's own count when lower), while loading the most streams
+     * up since the loading began ([peak]) — a grow is never «missing», a stream lost after it is.
+     */
+    fun running(target: Int, serverLimit: Int?, busy: Boolean?, peak: Int): Int {
+        val fixed = running(target, serverLimit)
+        return when (busy) {
+            null -> fixed
+            false -> minOf(CsqttConstants.Tunnel.DYNAMIC_QUIET, fixed)
+            true -> peak.coerceIn(minOf(CsqttConstants.Tunnel.DYNAMIC_QUIET, fixed), fixed)
+        }
+    }
+
+    /** The most streams up since the run's [busy] last changed: [up] when it just did, else the larger. */
+    fun peak(previous: Int, previousBusy: Boolean?, busy: Boolean?, up: Int): Int =
+        if (busy != previousBusy) up else maxOf(previous, up)
+
+    /**
      * When the count last became full, on the caller's clock: [previous] while it stays full, [nowMs] the moment it
      * becomes full, null while a stream is missing.
      */

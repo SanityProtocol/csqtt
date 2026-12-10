@@ -969,7 +969,7 @@ async fn supervise_worker(
         if worker_cancel.is_cancelled()
             || context.cancel.is_cancelled()
             || (id > context.params.workers.load(Ordering::Acquire)
-                && id > context.params.configured_workers)
+                && id > crate::stream_demand::kept(context.params.configured_workers))
         {
             return;
         }
@@ -985,7 +985,7 @@ async fn supervise_worker(
                 if worker_cancel.is_cancelled()
                     || context.cancel.is_cancelled()
                     || (id > context.params.workers.load(Ordering::Acquire)
-                        && id > context.params.configured_workers)
+                        && id > crate::stream_demand::kept(context.params.configured_workers))
                 {
                     return;
                 }
@@ -1032,7 +1032,7 @@ async fn worker_loop(
         if worker_cancel.is_cancelled()
             || context.cancel.is_cancelled()
             || (id > context.params.workers.load(Ordering::Acquire)
-                && id > context.params.configured_workers)
+                && id > crate::stream_demand::kept(context.params.configured_workers))
         {
             return;
         }
@@ -1188,7 +1188,7 @@ async fn worker_loop(
         if worker_cancel.is_cancelled()
             || context.cancel.is_cancelled()
             || (id > context.params.workers.load(Ordering::Acquire)
-                && id > context.params.configured_workers)
+                && id > crate::stream_demand::kept(context.params.configured_workers))
             || group_creds.is_unavailable()
             || group_creds.is_exhausted()
         {
@@ -1204,7 +1204,7 @@ async fn worker_loop(
             if lower.contains("invalid_worker_count")
                 || message.contains("превышен лимит потоков")
                 || (id > context.params.workers.load(Ordering::Acquire)
-                    && id > context.params.configured_workers)
+                    && id > crate::stream_demand::kept(context.params.configured_workers))
             {
                 return;
             }

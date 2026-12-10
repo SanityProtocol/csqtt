@@ -105,4 +105,33 @@ class RunStartLineTest {
         assertEquals("Переключение профиля...", ProfileSwitch.notice(target = 3, runProfile = 2))
         assertEquals("Переключение профиля...", ProfileSwitch.notice(target = null, runProfile = 2))
     }
+
+    /**
+     * Card p3-dynamic-streams: «Динамически» (0 in the slider's key) starts the core with its top and `-dynamic-workers`
+     * — 20 on «Потоки», 3 a link on «Потоки на ссылку» — and the log says so; a number starts it as before.
+     */
+    @Test
+    fun `a dynamic profile starts the core at its top with the flag, and the log says it`() {
+        val dynamic = params(streams = CsqttConstants.Tunnel.DYNAMIC_STREAMS)
+        assertTrue(coreDynamic(dynamic))
+        assertEquals(20, coreStreams(dynamic))
+        val command = coreBaseCommand("/native/libclient.so", dynamic, coreStreams(dynamic), CsqttConstants.VkAuth.MODE_CALLS)
+        assertEquals(listOf("-n", "20", "-exact-workers", "-dynamic-workers"), command.subList(command.indexOf("-n"), command.indexOf("-n") + 4))
+        assertTrue(runStartLine(dynamic, coreStreams(dynamic)).contains("потоки: динамически, до 20"))
+        // a number: no flag, the count as held
+        val fixed = params(streams = 40)
+        assertFalse(coreDynamic(fixed))
+        assertFalse(coreBaseCommand("/native/libclient.so", fixed, coreStreams(fixed), CsqttConstants.VkAuth.MODE_CALLS).contains("-dynamic-workers"))
+        // «По ссылкам»: «Потоки на ссылку» decides, 3 a link at the top; «Потоки» does not
+        val links = "a".repeat(20) + "," + "b".repeat(20)
+        val account = params(authMode = CsqttConstants.VkAuth.MODE_ACCOUNT, hashes = links, streams = 40).copy(streamsPerHash = 0)
+        assertTrue(coreDynamic(account))
+        assertEquals(6, coreStreams(account))
+        val accountCommand = coreBaseCommand("/native/libclient.so", account, coreStreams(account), CsqttConstants.VkAuth.MODE_ACCOUNT)
+        assertTrue(accountCommand.contains("-dynamic-workers"))
+        assertEquals("3", accountCommand[accountCommand.indexOf("-streams-per-hash") + 1])
+        val accountFixed = account.copy(streamsPerHash = 5, workersPerHash = 0)
+        assertFalse(coreDynamic(accountFixed))
+        assertEquals(10, coreStreams(accountFixed))
+    }
 }
