@@ -2537,24 +2537,9 @@ action_rebuild_manifest() {
 	[ -f "$rbm_unit" ] && [ -d "$in_state" ] || run_result failed-cleaned "sqc-$rbm_id is not installed here" "check again"
 	[ ! -f "$in_state/manifest.json" ] || run_result failed-cleaned "sqc-$rbm_id has its manifest" "check again"
 	run_phase repair 50
-	# (1) its unit starts it as the app's units do, the form every later run reads its flags in — one ExecStart= line with no
-	# prefix or quotes, each flag `--name value`, its ports and interface named, its panel's login left to its env (the read-back
-	# reads it there), its binary a file of its own (one linked out of current would dangle in the release) — and runs it from
-	# its own folders under its own name, or nothing changes (the card's review F1 F2 F3 F9)
-	rbm_exec=$(sed -n 's/^ExecStart=//p' "$rbm_unit" | head -n 1) rbm_form='' rbm_why=''
-	case $rbm_exec in *\\) rbm_form="its ExecStart= goes on over more lines" ;; [-@:+!]*) rbm_form="its ExecStart= has a prefix" ;; esac
-	case $rbm_exec in *\"* | *\'*) rbm_form="its ExecStart= quotes" ;; esac
-	! printf '%s\n' "$rbm_exec" | tr ' ' '\n' | grep -q '^--[a-z-]*=' || rbm_form="its ExecStart= has a --flag=value"
-	for rbm_f in --listen --web-port --iface; do
-		case " $rbm_exec " in *" $rbm_f "*) ;; *) rbm_form="its ExecStart= names no $rbm_f" ;; esac
-	done
-	case " $rbm_exec " in *" --web-user "* | *" --web-pass "*) rbm_form="its ExecStart= sets the panel's login" ;; esac
-	[ ! -L "$in_root/current/csqtt-server" ] || rbm_form="its binary in current is a link"
-	[ -z "$rbm_form" ] || run_result failed-cleaned "the unit of sqc-$rbm_id does not start it as the app's do: $rbm_form" "check again"
-	case " $rbm_exec " in *" --instance sqc-$rbm_id "*) ;; *) rbm_why="its --instance is not sqc-$rbm_id" ;; esac
-	case " $rbm_exec " in *" --config-dir $in_state "*) ;; *) rbm_why="its --config-dir is not $in_state" ;; esac
-	case "$rbm_exec " in "$in_root/current/csqtt-server "*) ;; *) rbm_why="its binary is not $in_root/current/csqtt-server" ;; esac
-	[ -z "$rbm_why" ] || run_result failed-cleaned "the unit of sqc-$rbm_id does not run it from its own folders: $rbm_why" "check again"
+	# (1) its unit starts it in the app's own form, the one every later run reads, or nothing changes (inst_form_why)
+	rbm_why=$(inst_form_why "$rbm_id")
+	[ -z "$rbm_why" ] || run_result failed-cleaned "the unit of sqc-$rbm_id does not start it as the app's do: $rbm_why" "check again"
 	# (2) current a release: a folder current moved whole (its other files with it; -T, or into an existing release it would
 	# nest) and linked; a box that went down between the two finds the release and links it alone. The server keeps running:
 	# its binary's inode does not move (a crash-restart between the two fails once, and the unit's RestartSec takes it)
@@ -2597,6 +2582,46 @@ unit $rbm_unit"
 	case " $rbm_did " in *" linked "*) rbm_said="$rbm_said; its folder current is the release $rbm_rel" ;; esac
 	case " $rbm_did " in *" unit "*) rbm_said="$rbm_said; its unit has the update line" ;; esac
 	run_result ok "" "the manifest of sqc-$rbm_id is rebuilt$rbm_said"
+}
+
+# The flags the app's own units carry — action_create's cr_flags; HandmadeTest holds the two equal
+INST_FLAGS='--listen --web-port --config-dir --instance --iface --tun-addr --instance-slot --web-bind --host-tuning'
+
+# inst_form_why <id> (after inst_paths): nothing when the instance's unit starts its server in the app's own form, else the
+# first thing that differs. That form is what every run reads of a server: the unit's one ExecStart= line — the binary of its
+# own folder, then the app's flags as `--name value` — and the panel's access in <state>/env alone; the server itself would
+# also take settings from other lines, files and drop-ins, which no run reads (P3 plan §0 item 26b, the fix redesign R1: the
+# allowed form, where a list of forbidden ones kept missing one)
+inst_form_why() {
+	fw_id=$1 fw_u=/etc/systemd/system/$in_unit
+	[ "$(grep -c '^ExecStart=' "$fw_u")" = 1 ] || { echo "its unit has not one ExecStart= line"; return 0; }
+	fw_exec=$(sed -n 's/^ExecStart=//p' "$fw_u")
+	case "$fw_exec " in "$in_root/current/csqtt-server "*) ;; *) echo "its binary is not $in_root/current/csqtt-server"; return 0 ;; esac
+	fw_seen=' '
+	set -f
+	# shellcheck disable=SC2086 # the flags, word by word (no globbing: set -f)
+	set -- ${fw_exec#"$in_root/current/csqtt-server"}
+	set +f
+	while [ $# -gt 0 ]; do
+		case " $INST_FLAGS " in *" $1 "*) ;; *) echo "its ExecStart= has $1, which the app's units do not carry"; return 0 ;; esac
+		case ${2:-} in '' | -* | *\"* | *\'*) echo "its ExecStart= gives $1 no plain value"; return 0 ;; esac
+		fw_seen="$fw_seen$1=$2 "
+		shift 2
+	done
+	for fw_f in --listen --web-port --iface; do
+		case $fw_seen in *" $fw_f="*) ;; *) echo "its ExecStart= names no $fw_f"; return 0 ;; esac
+	done
+	case $fw_seen in *" --config-dir=$in_state "*) ;; *) echo "its --config-dir is not $in_state"; return 0 ;; esac
+	case $fw_seen in *" --instance=sqc-$fw_id "*) ;; *) echo "its --instance is not sqc-$fw_id"; return 0 ;; esac
+	[ "$(grep -c '^EnvironmentFile=' "$fw_u")" = 1 ] && grep -qx "EnvironmentFile=$in_state/env" "$fw_u" ||
+		{ echo "its unit reads settings from another file than $in_state/env"; return 0; }
+	[ -f "$in_state/env" ] || { echo "it has no $in_state/env"; return 0; }
+	! grep -q '^Environment=' "$fw_u" || { echo "its unit sets Environment="; return 0; }
+	for fw_d in /etc/systemd/system /run/systemd/system; do
+		[ ! -d "$fw_d/$in_unit.d" ] || { echo "systemd changes its unit through $fw_d/$in_unit.d"; return 0; }
+	done
+	[ ! -L "$in_root/current/csqtt-server" ] || echo "its binary in current is a link"
+	return 0
 }
 
 # what action_rebuild_manifest changed, put back: the unit's copy, then current as it was (a folder moved back, or the link

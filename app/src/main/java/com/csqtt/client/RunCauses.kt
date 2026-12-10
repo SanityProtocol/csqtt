@@ -230,9 +230,6 @@ internal object RunCauses {
         row("""the unit of sqc-(\S+) does not start it as the app's do: .*""", DETAILS) {
             "Служба sqc-${it[1]} запускает сервер не так, как службы приложения: приложение её не меняло"
         },
-        row("""the unit of sqc-(\S+) does not run it from its own folders: .*""", DETAILS) {
-            "Служба sqc-${it[1]} запускает сервер не из его папок или под другим именем: приложение её не меняло"
-        },
         row("""the build of sqc-(\S+) is not known""", AGAIN) { "Сборка сервера sqc-${it[1]} не определена: приложению нечем назвать её выпуск" },
         row("""cannot turn (\S+) into the release (\S+)""", DISK) { "Не удалось сделать папку ${it[1]} выпуском ${it[2]}" },
         row("""unknown action ?(.*)""", UPDATE) { "Сервер не знает действия ${it[1]}".trim() },

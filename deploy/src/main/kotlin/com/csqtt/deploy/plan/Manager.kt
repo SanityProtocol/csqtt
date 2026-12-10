@@ -204,10 +204,16 @@ object Manager {
             ?: return Entry(install, compatibility, emptyList(), "Сервер в папках приложения, с которым оно не работает: его имя или папки не такие, как у серверов приложения")
         heldBy(install, classification, inv)?.let { return held(install, compatibility, it) }
         // the manifest lost: «Починить» rebuilds it from the live objects by the id, whatever the build; removal is bounded by
-        // our names, as always (§1.3). One the app did not make (its id is no 6 hex) is tidied into the app's form by it (D3)
-        if (manifestLost(install)) return Entry(install, compatibility, listOf(Offer(Action.REBUILD_MANIFEST, recommended = true), Offer(Action.REMOVE)),
-            if (InstanceId.ownShape(id)) "Манифест экземпляра потерян: «Починить» соберёт его заново"
-            else "Сервер создан не этим приложением: «Починить» приведёт его к виду приложения")
+        // our names, as always (§1.3). One the app did not make (its id is no 6 hex) is tidied into the app's form by it (D3),
+        // and offered nothing else until then: its removal keeps its unit's flags for «Восстановить», which reads them in the
+        // form the tidy checks (the fix redesign R2; the operator, 2026-12-10: «Allow only the app's form»)
+        if (manifestLost(install)) return if (InstanceId.ownShape(id)) {
+            Entry(install, compatibility, listOf(Offer(Action.REBUILD_MANIFEST, recommended = true), Offer(Action.REMOVE)),
+                "Манифест экземпляра потерян: «Починить» соберёт его заново")
+        } else {
+            Entry(install, compatibility, listOf(Offer(Action.REBUILD_MANIFEST, recommended = true)),
+                "Сервер создан не этим приложением: «Починить» приведёт его к виду приложения")
+        }
         val newer = compatibility == Compatibility.NEWER_THAN_APP
         val installed = Version.parse(install.build?.version.orEmpty())
         val update = !newer && installed != null && carried > installed

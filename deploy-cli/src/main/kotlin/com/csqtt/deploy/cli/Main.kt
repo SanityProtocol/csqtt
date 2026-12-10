@@ -752,9 +752,10 @@ private fun maintain(session: SshSession, p: Properties, target: File, id: Strin
     val result = root.runScript(Bundle.bytes("lib/marker.sh") + Bundle.bytes("inspect.sh"), reach, deadlineMs = 60_000)
     val report = LineCodec.parse(result.stdoutText) as? Report.Complete ?: return 4.also { println("inspection: report broken") }
     val inventory = Inventory.from(report.lines)
-    val install = Classifier.classify(inventory).installations.firstOrNull {
-        runCatching { com.csqtt.deploy.run.Maintenance.idOf(it) }.getOrNull() == id
-    } ?: return 2.also { println("no instance of ours sqc-$id on this box") }
+    // (by the id the app's list names it by: a kept store a server of another name runs from is none, the fix redesign R3)
+    val installations = Classifier.classify(inventory).installations
+    val install = installations.firstOrNull { com.csqtt.deploy.inspect.InstanceId.of(it, installations) == id }
+        ?: return 2.also { println("no instance of ours sqc-$id on this box") }
     val plan = when (verb) {
         "remove" -> com.csqtt.deploy.run.Maintenance.remove(install, purge = false)
         "purge" -> com.csqtt.deploy.run.Maintenance.remove(install, purge = true)
