@@ -214,7 +214,10 @@ internal object ServerTexts {
      * names); null for none. A note this build does not know is said by its state alone.
      */
     fun stateNote(detail: String): String? {
-        val code = Regex("""(?:^|\D)(\d+)$""").find(detail)?.groupValues?.get(1)?.let { " (код $it)" }.orEmpty()
+        // (a status of 0 is no code: a unit whose pre-step failed reports its main process's 0; for a signal or a core dump
+        // systemd's status is the signal's number, said as a signal)
+        val number = Regex("""(?:^|\D)(\d+)$""").find(detail)?.groupValues?.get(1)?.takeIf { it != "0" }
+        val code = number?.let { " (код $it)" }.orEmpty()
         return when {
             detail.isEmpty() -> null
             RunCauses.russian(detail) -> detail
@@ -227,19 +230,19 @@ internal object ServerTexts {
             detail == "no unit or container" -> "без службы и контейнера"
             // a unit's systemd Result, with its exit status after it
             else -> when (detail.substringBefore(',').trim()) {
-                "exit-code" -> "завершился с ошибкой$code"
-                "signal" -> "остановлен сигналом$code"
-                "core-dump" -> "аварийно завершился$code"
-                "timeout" -> "не запустился вовремя"
+                "exit-code" -> if (number == null) "ошибка при запуске" else "завершился с ошибкой$code"
+                "signal" -> "остановлен сигналом" + number?.let { " $it" }.orEmpty()
+                "core-dump" -> "аварийно завершился" + number?.let { " (сигнал $it)" }.orEmpty()
+                "timeout" -> "не уложился в отведённое время"
                 "watchdog" -> "завис и был остановлен"
                 "start-limit-hit" -> "слишком много перезапусков подряд"
                 "oom-kill" -> "остановлен: не хватило памяти"
-                "resources" -> "не хватило ресурсов для запуска"
+                "resources" -> "systemd не смог подготовить запуск"
                 "protocol" -> "не сообщил о готовности"
                 // a container's own state (created, paused, dead, removing) or a Result this build does not know
                 "created" -> "контейнер не запущен"
                 "paused" -> "контейнер на паузе"
-                else -> if (detail.startsWith("status ")) "завершился с ошибкой$code" else null
+                else -> if (!detail.startsWith("status ")) null else if (number == null) "ошибка при запуске" else "завершился с ошибкой$code"
             }
         }
     }

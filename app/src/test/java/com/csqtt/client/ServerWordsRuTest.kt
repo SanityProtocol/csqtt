@@ -28,7 +28,9 @@ class ServerWordsRuTest {
     fun `a server that stopped or failed says why on its card in Russian`() {
         for ((fields, said) in listOf(
             listOf("active" to "failed", "sub" to "failed", "result" to "exit-code", "status" to "1") to "завершился с ошибкой (код 1)",
-            listOf("active" to "failed", "sub" to "failed", "result" to "signal", "status" to "9") to "остановлен сигналом (код 9)",
+            listOf("active" to "failed", "sub" to "failed", "result" to "signal", "status" to "9") to "остановлен сигналом 9",
+            // a pre-step that failed with another code: the main process's status is 0, no code (the review's F1)
+            listOf("active" to "failed", "sub" to "failed", "result" to "exit-code", "status" to "0", "pre_status" to "1") to "ошибка при запуске",
             listOf("active" to "failed", "sub" to "failed", "result" to "exit-code", "status" to "203") to "нет файла сервера",
             listOf("active" to "failed", "sub" to "failed", "result" to "exit-code", "pre_status" to "21") to "сеть сервера не поднялась (код 21)",
             listOf("active" to "failed", "sub" to "failed", "result" to "start-limit-hit", "status" to "0") to "слишком много перезапусков подряд",
@@ -41,13 +43,16 @@ class ServerWordsRuTest {
     }
 
     @Test
-    fun `every note the classifier gives has its Russian, and one this build does not know says nothing`() {
+    fun `the notes the classifier gives have their Russian, and one this build does not know says nothing`() {
         for ((detail, said) in listOf(
             "binary missing" to "нет файла сервера", "network-up exit 21" to "сеть сервера не поднялась (код 21)",
             "tun-recover exit 23" to "интерфейс сервера не восстановлен (код 23)", "disabled" to "не запускается при загрузке",
             "exit 137" to "завершился с ошибкой (код 137)", "exit-code, status 1" to "завершился с ошибкой (код 1)",
-            "status 2" to "завершился с ошибкой (код 2)", "timeout" to "не запустился вовремя", "oom-kill" to "остановлен: не хватило памяти",
-            "core-dump, status 11" to "аварийно завершился (код 11)", "watchdog" to "завис и был остановлен", "created" to "контейнер не запущен",
+            "exit-code, status 0" to "ошибка при запуске", "exit-code" to "ошибка при запуске", "status 0" to "ошибка при запуске",
+            "status 2" to "завершился с ошибкой (код 2)", "timeout" to "не уложился в отведённое время", "oom-kill" to "остановлен: не хватило памяти",
+            "signal" to "остановлен сигналом", "signal, status 9" to "остановлен сигналом 9", "resources" to "systemd не смог подготовить запуск",
+            "protocol" to "не сообщил о готовности", "start-limit-hit" to "слишком много перезапусков подряд",
+            "core-dump, status 11" to "аварийно завершился (сигнал 11)", "watchdog" to "завис и был остановлен", "created" to "контейнер не запущен",
             "paused" to "контейнер на паузе", "serving outside its unit" to "работает в обход своей службы",
             "no unit or container" to "без службы и контейнера", "Docker остановлен" to "Docker остановлен",
         )) assertEquals(detail, said, ServerTexts.stateNote(detail))
@@ -60,7 +65,9 @@ class ServerWordsRuTest {
         val script = Bundle.bytes("run.sh").toString(Charsets.UTF_8)
         val beats = Regex("""run_beat_start\s+"([^"]*)"""").findAll(script).map { it.groupValues[1] }.toSet()
         assertEquals(setOf("step \$st_i of \${st_n:-3}", "the package lock", "the package manager"), beats)
-        // run_beat_start adds the lock's holder after the lock's name: «the package lock: unattended-upgr (812)»
+        // run_beat_start adds the lock's holder after the lock's name: «the package lock: unattended-upgr (812)» (the review's F3:
+        // the form read from the script, so a changed separator fails here)
+        assertTrue("run_beat_start's holder form", "rb_what=\"\$1: \$rb_who\"" in script)
         for ((beat, said) in listOf(
             "step 2 of 3" to "шаг 2 из 3", "the package lock" to "другая установка пакетов на сервере",
             "the package lock: unattended-upgr (812)" to "другая установка пакетов на сервере — unattended-upgr (812)",
