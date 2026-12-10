@@ -369,6 +369,23 @@ class DeployRunsTest {
     }
 
     @Test
+    fun `the removal of a server the app did not make, or of one whose manifest was lost, says what stays open`() {
+        // P3 plan §0 item 26b D4: its ports opened in firewalld's shared zone or by ufw rules under another comment stay open
+        // (vkcard's «sqc-vkcard (…)» rules); the engine's line reaches the question (the card's verify 3, X1)
+        val open = true to "Порты, открытые для него в общей зоне firewalld или правилами ufw с другим комментарием, останутся открытыми"
+        val tidied = Reports.box(Reports.report(more = Reports.ours("vkcard", 1)))
+        val view = InstanceViews.of(tidied, 3, host, emptyList()).single()
+        for (action in listOf(Action.REMOVE, Action.REMOVE_WITH_STORE)) assertEquals(action.name, open, Confirmations.of(tidied, view, action, 0, host)!!.facts.last())
+        // one the app made: said only while its manifest is lost
+        val whole = Reports.box(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        val wholeView = InstanceViews.of(whole, 3, host, emptyList()).single()
+        assertFalse(Confirmations.of(whole, wholeView, Action.REMOVE, 0, host)!!.facts.contains(open))
+        val lost = Reports.box(Reports.report(more = Reports.ours("0a1b2c", 1).map { it.replace("manifest.json", "env") }))
+        val lostView = InstanceViews.of(lost, 3, host, emptyList()).single()
+        assertEquals(open, Confirmations.of(lost, lostView, Action.REMOVE, 0, host)!!.facts.last())
+    }
+
+    @Test
     fun `a VPS the engine will put no new server on says why, where «Создать новый» would stand`() {
         // six servers of ours: the slots 2–7 are all taken
         val full = Reports.box(Reports.report(more = (2..7).flatMap { Reports.ours("0a1b2${it}", it) }))

@@ -911,7 +911,10 @@ internal object Confirmations {
             (install.state != InstallState.LEFTOVER).let { false to if (it) "Служба, правила файрвола и сертификат" else "Всё, что осталось от сервера" },
             if (install.stores.isEmpty()) null else if (keepsBase) true to "База клиентов: «Восстановить» вернёт сервер с ними"
             else false to "База клиентов: пароли и ссылки всех клиентов",
-        ) else plan.will.map { line -> (line.startsWith("Останется") || line.contains("останется")) to line }
+        ) + // what the engine says stays beyond its first line: the ports its removal cannot find by name, for one whose manifest
+            // was lost or that the app did not make (P3 plan §0 item 26b D4; the card's verify 3, X1)
+            plan.will.drop(1).map { true to it }
+        else plan.will.map { line -> (line.startsWith("Останется") || line.contains("останется")) to line }
         // a server that serves is cut from under its clients; with its base gone they do not come back
         val serves = install.state == InstallState.RUNNING || install.state == InstallState.CRASH_LOOPING
         val losesBase = !keepsBase && install.stores.isNotEmpty() && (ours || work == Work.RemoveLeftovers)
