@@ -1557,6 +1557,17 @@ async fn relay_turn_channel_with_no_way_back(
     stop: CancellationToken,
     sent: Arc<std::sync::Mutex<Vec<(Instant, u64, u8)>>>,
 ) {
+    relay_turn_channel_answering_each_datagram(relay, peer, stop, sent, None).await;
+}
+
+/// A relay whose server answers each of the core's datagrams with `answer`, or never (`None`: a way back that is dead).
+async fn relay_turn_channel_answering_each_datagram(
+    relay: Arc<UdpSocket>,
+    peer: SocketAddr,
+    stop: CancellationToken,
+    sent: Arc<std::sync::Mutex<Vec<(Instant, u64, u8)>>>,
+    answer: Option<Vec<u8>>,
+) {
     let relay_address = SocketAddr::from(([127, 0, 0, 1], relay.local_addr().unwrap().port()));
     let client = receive_challenged_allocate(&relay, relay_address).await;
     receive_create_permission(&relay, client, peer).await;
@@ -1584,6 +1595,9 @@ async fn relay_turn_channel_with_no_way_back(
                     let mut number = [0u8; 8];
                     number[2..].copy_from_slice(&payload[5..11]);
                     sent.lock().unwrap().push((Instant::now(), u64::from_be_bytes(number), payload[13]));
+                    if let Some(answer) = &answer {
+                        relay.send_to(&channel_data(channel, answer), client).await.unwrap();
+                    }
                 }
             }
         }
@@ -1620,6 +1634,41 @@ async fn a_handshake_whose_server_is_never_heard_from_gives_up_in_4_s_with_resen
     let hello = sent[0].0.duration_since(started);
     assert!(ended >= hello + Duration::from_millis(3_900), "ended {ended:?}, the hello at {hello:?}");
     assert!(ended < hello + Duration::from_millis(5_500), "ended {ended:?}, the hello at {hello:?}");
+}
+
+/// A full server's alert (or a hello it refuses) ends the core's handshake at once: one hello, no resend, the session
+/// over within a second with the server's refusal for the worker, where it was logged and the core waited out its 8 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_servers_alert_ends_the_handshake_at_once_with_its_refusal() {
+    let peer = SocketAddr::from(([127, 0, 0, 1], 9));
+    let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let stop = CancellationToken::new();
+    let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let alert = crate::dtls::fatal_alert(crate::dtls::ALERT_INTERNAL_ERROR);
+    let relay_task = tokio::spawn(relay_turn_channel_answering_each_datagram(
+        relay.clone(),
+        peer,
+        stop.clone(),
+        sent.clone(),
+        Some(alert),
+    ));
+    let started = Instant::now();
+    let bind = Arc::new(crate::session::ServerBinding::default());
+    let (result, _, configuration) = bind_e2e_session(peer, &relay, bind, 20_261_211, Duration::from_secs(15)).await;
+    let ended = started.elapsed();
+    stop.cancel();
+    let _ = relay_task.await;
+    assert!(configuration.is_none());
+    let error = result.expect_err("a refused handshake fails the session");
+    let refused = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<crate::session::ServerRefusedHandshake>())
+        .unwrap_or_else(|| panic!("not the server's refusal: {error:#}"));
+    assert_eq!(refused.0, crate::dtls::ALERT_INTERNAL_ERROR);
+    let sent = sent.lock().unwrap();
+    assert_eq!(sent.iter().map(|(_, number, kind)| (*number, *kind)).collect::<Vec<_>>(), [(0, 1)], "one hello, no resend");
+    let hello = sent[0].0.duration_since(started);
+    assert!(ended < hello + Duration::from_millis(1_000), "ended {ended:?}, the hello at {hello:?}");
 }
 
 #[cfg(unix)]

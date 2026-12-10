@@ -303,6 +303,29 @@ pub fn is_client_hello(wire: &[u8]) -> bool {
     extract_client_hello_random(wire).is_some()
 }
 
+/// A server's fatal alert, its first and only record (epoch 0, record 0): its word to a hello it will not take, so the
+/// client ends its handshake at once where it waited out its timeout (15 bytes: less than any hello it answers).
+pub fn fatal_alert(description: u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(DTLS_RECORD_HEADER_LEN + 2);
+    write_dtls_record(CONTENT_TYPE_ALERT, 0, 0, &[ALERT_LEVEL_FATAL, description], &mut out);
+    out
+}
+
+/// `wire` carries `message` whole as an epoch-0 handshake record (a flight sent again carries each of its epoch-0
+/// messages so, under new record numbers or the old ones).
+pub fn carries_handshake_record(wire: &[u8], message: &[u8]) -> bool {
+    parse_dtls_records(wire).is_ok_and(|records| {
+        records
+            .iter()
+            .any(|record| record.epoch == 0 && record.content_type == CONTENT_TYPE_HANDSHAKE && record.fragment == message)
+    })
+}
+
+fn carries_client_hello(fragment: &[u8]) -> bool {
+    parse_handshake_messages(fragment)
+        .is_ok_and(|messages| messages.iter().any(|message| message.msg_type == HANDSHAKE_TYPE_CLIENT_HELLO))
+}
+
 fn hmac_sha256(key: &[u8]) -> HmacSha256 {
     match HmacSha256::new_from_slice(key) {
         Ok(mac) => mac,
@@ -620,6 +643,7 @@ pub const ALERT_HANDSHAKE_FAILURE: u8 = 40;
 pub const ALERT_ILLEGAL_PARAMETER: u8 = 47;
 pub const ALERT_DECODE_ERROR: u8 = 50;
 pub const ALERT_DECRYPT_ERROR: u8 = 51;
+pub const ALERT_INTERNAL_ERROR: u8 = 80;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RecordKeys {
@@ -1483,6 +1507,8 @@ pub struct DtlsClientHandshake {
     // the last flight's records, in clear (content type, epoch, fragment): sealed for each send of it, so a flight sent
     // again is new records, never a copy of the datagram that was lost
     flight: Vec<(u8, u16, Vec<u8>)>,
+    // the alert that ended the handshake (a fatal one or a close_notify): the server's word that it will not go on
+    peer_alert: Option<u8>,
 }
 
 // the hello's extensions, as many as VK's Android app sends
@@ -1532,6 +1558,7 @@ impl DtlsClientHandshake {
             incoming: Vec::new(),
             extension_order: draw_extension_order()?,
             flight: Vec::new(),
+            peer_alert: None,
         })
     }
 
@@ -1541,6 +1568,11 @@ impl DtlsClientHandshake {
 
     pub fn is_connected(&self) -> bool {
         self.state == DtlsHandshakeState::Connected
+    }
+
+    /// The alert that ended the handshake, if one did (its description: 0 a close_notify).
+    pub fn peer_alert(&self) -> Option<u8> {
+        self.peer_alert
     }
 
     pub fn pin_fingerprint(&mut self, fingerprint: [u8; 32]) {
@@ -1631,6 +1663,7 @@ impl DtlsClientHandshake {
         self.srtp_keys = None;
         self.incoming.clear();
         self.flight.clear();
+        self.peer_alert = None;
     }
 
     fn send_client_hello(&mut self, cookie: &[u8]) -> Result<Vec<u8>> {
@@ -1773,10 +1806,12 @@ impl DtlsClientHandshake {
         let (level, description) = (fragment[0], fragment[1]);
         if description == ALERT_CLOSE_NOTIFY {
             self.state = DtlsHandshakeState::Failed;
+            self.peer_alert = Some(description);
             return Ok(());
         }
         if level == ALERT_LEVEL_FATAL {
             self.state = DtlsHandshakeState::Failed;
+            self.peer_alert = Some(description);
             bail!("the peer sent a fatal DTLS alert {description}");
         }
         Ok(())
@@ -2221,6 +2256,12 @@ impl DtlsServerHandshake {
                         }
                     }
                 }
+                // any other ClientHello once this handshake has its own is another client's or a forgery: never
+                // answered, and never given a message number — the reassembler passed one of message_seq 1, 2 … to an
+                // arm that answered it with the ~600-byte flight (a 25-byte datagram was enough), and the client's
+                // ClientKeyExchange, message_seq 1, was then dropped as old
+                (0, CONTENT_TYPE_HANDSHAKE)
+                    if self.state != DtlsHandshakeState::Idle && carries_client_hello(record.fragment) => {}
                 (0, CONTENT_TYPE_HANDSHAKE) => {
                     if self.reassembler.feed(record.fragment).is_err() {
                         continue;
@@ -2295,9 +2336,6 @@ impl DtlsServerHandshake {
         let (msg_type, body) = handshake_message_parts(message)?;
         match msg_type {
             HANDSHAKE_TYPE_CLIENT_HELLO => {
-                if self.state == DtlsHandshakeState::AwaitingClientFlight {
-                    return Ok(self.last_flight.clone());
-                }
                 if self.state != DtlsHandshakeState::Idle {
                     bail!("a ClientHello arrived after the handshake had started");
                 }
@@ -2316,6 +2354,16 @@ impl DtlsServerHandshake {
             HANDSHAKE_TYPE_FINISHED => Ok(Some(self.handle_client_finished(body, message)?)),
             other => bail!("unexpected handshake message {other} in the server"),
         }
+    }
+
+    /// The client's ClientKeyExchange as the handshake took it (the whole message), once it has: what the client's
+    /// flight sent again carries byte for byte, its record aside.
+    pub fn client_key_exchange(&self) -> Option<&[u8]> {
+        self.transcript
+            .messages()
+            .iter()
+            .map(Vec::as_slice)
+            .find(|message| message.first() == Some(&HANDSHAKE_TYPE_CLIENT_KEY_EXCHANGE))
     }
 
     /// This handshake's ClientHello again, byte for byte (the record's whole fragment: the hello the client sends again
@@ -2808,6 +2856,95 @@ mod tests {
         client.handle_datagram(&finished).unwrap();
         assert!(client.is_connected() && server.is_connected());
         assert_eq!(client.srtp_keys(), server.srtp_keys());
+    }
+
+    /// A ClientHello of `message_seq`, empty or of `body`, alone in a record: 25 bytes when empty.
+    fn hello_record(message_seq: u16, body: &[u8]) -> Vec<u8> {
+        let mut message = Vec::new();
+        write_handshake_msg(HANDSHAKE_TYPE_CLIENT_HELLO, message_seq, body, &mut message);
+        let mut wire = Vec::new();
+        write_dtls_record(CONTENT_TYPE_HANDSHAKE, 0, 9, &message, &mut wire);
+        wire
+    }
+
+    #[test]
+    fn a_hello_but_its_clients_own_again_is_never_answered_and_the_handshake_goes_on() {
+        let mut client = DtlsClientHandshake::new().unwrap();
+        let mut server = DtlsServerHandshake::new().unwrap();
+        let server_flight = server.handle_datagram(&client.start().unwrap()).unwrap().unwrap();
+        // 25 bytes, a hello of the next message numbers: the arm that answered them sent the ~600-byte flight
+        let empty = hello_record(1, &[]);
+        assert_eq!(empty.len(), 25);
+        assert_eq!(server.handle_datagram(&empty).unwrap(), None);
+        assert_eq!(server.handle_datagram(&hello_record(2, &[])).unwrap(), None);
+        // another client's whole hello of message_seq 1, several in one record, a part of one: none is answered
+        let stranger = DtlsClientHandshake::new().unwrap().create_client_hello(&[]).marshal().unwrap();
+        assert_eq!(server.handle_datagram(&hello_record(1, &stranger)).unwrap(), None);
+        let mut several = Vec::new();
+        for message_seq in 1..=4 {
+            write_handshake_msg(HANDSHAKE_TYPE_CLIENT_HELLO, message_seq, &[], &mut several);
+        }
+        let mut record = Vec::new();
+        write_dtls_record(CONTENT_TYPE_HANDSHAKE, 0, 10, &several, &mut record);
+        assert_eq!(server.handle_datagram(&record).unwrap(), None);
+        // none took a message number: the client's ClientKeyExchange (message_seq 1) ends the handshake
+        let client_flight = client.handle_datagram(&server_flight).unwrap().unwrap();
+        let finished = server.handle_datagram(&client_flight).unwrap().expect("the server's Finished");
+        client.handle_datagram(&finished).unwrap();
+        assert!(client.is_connected() && server.is_connected());
+        assert_eq!(client.srtp_keys(), server.srtp_keys());
+    }
+
+    #[test]
+    fn a_servers_fatal_alert_ends_the_clients_handshake_with_its_description() {
+        let alert = fatal_alert(ALERT_INTERNAL_ERROR);
+        assert_eq!(alert.len(), 15);
+        assert_eq!(records_of(&alert), vec![(CONTENT_TYPE_ALERT, DTLS12_VERSION, 0, 0, vec![ALERT_LEVEL_FATAL, ALERT_INTERNAL_ERROR])]);
+        for description in [ALERT_INTERNAL_ERROR, ALERT_HANDSHAKE_FAILURE] {
+            let mut client = DtlsClientHandshake::new().unwrap();
+            client.start().unwrap();
+            assert!(client.handle_datagram(&fatal_alert(description)).is_err());
+            assert_eq!((client.state(), client.peer_alert()), (DtlsHandshakeState::Failed, Some(description)));
+        }
+        // a close_notify ends it too (with no error, as before); a warning does not
+        let mut client = DtlsClientHandshake::new().unwrap();
+        client.start().unwrap();
+        let mut warning = Vec::new();
+        write_dtls_record(CONTENT_TYPE_ALERT, 0, 0, &[ALERT_LEVEL_WARNING, 90], &mut warning);
+        assert_eq!(client.handle_datagram(&warning).unwrap(), None);
+        assert_eq!((client.state(), client.peer_alert()), (DtlsHandshakeState::AwaitingServerFlight, None));
+        let mut close = Vec::new();
+        write_dtls_record(CONTENT_TYPE_ALERT, 0, 1, &[ALERT_LEVEL_WARNING, ALERT_CLOSE_NOTIFY], &mut close);
+        assert_eq!(client.handle_datagram(&close).unwrap(), None);
+        assert_eq!((client.state(), client.peer_alert()), (DtlsHandshakeState::Failed, Some(ALERT_CLOSE_NOTIFY)));
+    }
+
+    #[test]
+    fn the_clients_flight_again_carries_its_client_key_exchange_and_nothing_else_does() {
+        let mut client = DtlsClientHandshake::new().unwrap();
+        let mut server = DtlsServerHandshake::new().unwrap();
+        let hello = client.start().unwrap();
+        let server_flight = server.handle_datagram(&hello).unwrap().unwrap();
+        assert_eq!(server.client_key_exchange(), None);
+        let client_flight = client.handle_datagram(&server_flight).unwrap().unwrap();
+        let again = client.retransmit().unwrap().expect("the flight waits for the server's Finished");
+        server.handle_datagram(&client_flight).unwrap().expect("the server's Finished");
+        let key_exchange = server.client_key_exchange().expect("the handshake took one").to_vec();
+        assert_eq!(key_exchange[0], HANDSHAKE_TYPE_CLIENT_KEY_EXCHANGE);
+        // a 2.5.x core's very datagram again and the core's flight sealed anew
+        assert!(carries_handshake_record(&client_flight, &key_exchange));
+        assert!(carries_handshake_record(&again, &key_exchange));
+        // one byte of 20–63, the hello, a ClientKeyExchange of another key, the message in an epoch-1 record: none
+        assert!(!carries_handshake_record(&[22], &key_exchange));
+        assert!(!carries_handshake_record(&hello, &key_exchange));
+        let mut other = key_exchange.clone();
+        *other.last_mut().unwrap() ^= 1;
+        let mut forged = Vec::new();
+        write_dtls_record(CONTENT_TYPE_HANDSHAKE, 0, 3, &other, &mut forged);
+        assert!(!carries_handshake_record(&forged, &key_exchange));
+        let mut epoch_one = Vec::new();
+        write_dtls_record(CONTENT_TYPE_HANDSHAKE, 1, 3, &key_exchange, &mut epoch_one);
+        assert!(!carries_handshake_record(&epoch_one, &key_exchange));
     }
 
     #[test]

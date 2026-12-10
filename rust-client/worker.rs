@@ -1317,6 +1317,10 @@ async fn worker_loop(
                     "[TURN][TCP] Удалённая сторона закрыла TCP-поток; восстановление через {:?}",
                     delay
                 );
+            } else if let Some(refused) = server_refused(error) {
+                fatal_streak = fatal_streak.saturating_add(1);
+                delay = fatal_retry_delay(fatal_streak);
+                crate::log_error!("[ВОРКЕР #{id}] {refused}, повтор через {delay:?}");
             } else if is_local_network_down(error) {
                 context.events.network_timeout();
                 delay = Duration::from_millis(250 + rand::random::<u64>() % 751);
@@ -1480,6 +1484,12 @@ fn same_turn_credentials(left: &TurnCredentials, right: &TurnCredentials) -> boo
     left.username == right.username
         && left.password == right.password
         && left.server_addresses == right.server_addresses
+}
+
+/// The server's alert that ended the stream's handshake: a full server or a hello it refuses — a refusal that lasts, so
+/// the stream waits the long retry (5 s, doubled to 5 min), as for a refused password, where it started over at once.
+fn server_refused(error: &anyhow::Error) -> Option<&crate::session::ServerRefusedHandshake> {
+    error.chain().find_map(|cause| cause.downcast_ref())
 }
 
 fn is_local_network_down(error: &anyhow::Error) -> bool {
@@ -2143,6 +2153,17 @@ mod tests {
         let before = Instant::now();
         assert!(pacer.wait(&cancel).await);
         assert_eq!(Instant::now(), before);
+    }
+
+    #[test]
+    fn a_servers_refusal_is_read_through_the_sessions_context() {
+        let refused = anyhow::Error::new(crate::session::ServerRefusedHandshake(crate::dtls::ALERT_INTERNAL_ERROR))
+            .context("инициализация SRTP");
+        assert_eq!(server_refused(&refused).map(|refusal| refusal.0), Some(crate::dtls::ALERT_INTERNAL_ERROR));
+        assert!(server_refused(&anyhow::anyhow!("DTLS handshake got no answer from the server")).is_none());
+        // what the worker says of it carries none of the words the app stops the tunnel on
+        let said = format!("{}", crate::session::ServerRefusedHandshake(crate::dtls::ALERT_HANDSHAKE_FAILURE));
+        assert!(!said.contains("FATAL_") && !said.contains("AUTH_RETRY"), "{said}");
     }
 
     #[test]

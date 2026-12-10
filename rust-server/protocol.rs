@@ -913,6 +913,15 @@ fn dtls_state_label(state: crate::dtls::DtlsHandshakeState) -> &'static str {
     }
 }
 
+/// A handshake that ended, kept with its last flight for the client's first packet (10 s): its keys, and what tells its
+/// client's datagrams sent again from anything else on the endpoint — its hello's random and its ClientKeyExchange.
+#[derive(Clone)]
+struct NegotiatedHandshake {
+    keys: crate::dtls::DtlsSrtpKeys,
+    client_random: [u8; 32],
+    client_key_exchange: Vec<u8>,
+}
+
 fn insert_bounded_endpoint<T>(
     map: &mut HashMap<EndpointKey, (T, Vec<u8>, u64)>,
     key: EndpointKey,
@@ -1889,7 +1898,7 @@ struct ProtocolEngine {
     last_epoch_sweep_ms: u64,
     batch_now: Instant,
     dtls_handshakes: HashMap<EndpointKey, (crate::dtls::DtlsServerHandshake, Vec<u8>, u64)>,
-    dtls_negotiated: HashMap<EndpointKey, (crate::dtls::DtlsSrtpKeys, Vec<u8>, u64)>,
+    dtls_negotiated: HashMap<EndpointKey, (NegotiatedHandshake, Vec<u8>, u64)>,
     reassembler: crate::wire_protocol::Reassembler,
     next_frag_packet_id: u16,
 }
@@ -2243,7 +2252,7 @@ impl ProtocolEngine {
                     None
                 }
             })
-            .map(|(keys, _, ms)| (*keys, *ms));
+            .map(|(negotiated, _, ms)| (negotiated.keys, *ms));
         // D2: how the session's keys came — Some(true) bound to its password, Some(false) the handshake's own (an old
         // client), None with no handshake (WRAP)
         let mut bound = None;
@@ -2563,7 +2572,10 @@ impl ProtocolEngine {
                 return;
             }
 
-            let Some(dtls_keys) = srtp_keys else {
+            let client_key_exchange = handshake.client_key_exchange().map(<[u8]>::to_vec);
+            let (Some(dtls_keys), Some(client_random), Some(client_key_exchange)) =
+                (srtp_keys, handshake.client_random, client_key_exchange)
+            else {
                 insert_bounded_endpoint(
                     &mut self.dtls_handshakes,
                     key,
@@ -2571,17 +2583,22 @@ impl ProtocolEngine {
                 );
                 return;
             };
+            let negotiated = NegotiatedHandshake {
+                keys: dtls_keys,
+                client_random,
+                client_key_exchange,
+            };
             let flight2 = flight.unwrap_or_default();
             insert_bounded_endpoint(
                 &mut self.dtls_negotiated,
                 endpoint_key,
-                (dtls_keys, flight2.clone(), self.monotonic_ms),
+                (negotiated.clone(), flight2.clone(), self.monotonic_ms),
             );
             if let Some(fb) = fallback_key {
                 insert_bounded_endpoint(
                     &mut self.dtls_negotiated,
                     fb,
-                    (dtls_keys, flight2, self.monotonic_ms),
+                    (negotiated, flight2, self.monotonic_ms),
                 );
             }
             if let Some(app_data) = client_app_data {
@@ -2630,27 +2647,53 @@ impl ProtocolEngine {
             .dtls_negotiated
             .get(&endpoint_key)
             .or_else(|| fallback_key.and_then(|fb| self.dtls_negotiated.get(&fb)));
-        if let Some((_, cached_flight2, _)) = cached_entry {
-            if !crate::dtls::is_client_hello(payload) {
-                self.send_dtls_flight(peer, local_ip, is_channel, cached_flight2, sink);
-                return;
-            } else {
-                self.dtls_negotiated.remove(&endpoint_key);
-                if let Some(fb) = fallback_key {
-                    self.dtls_negotiated.remove(&fb);
+        if let Some((negotiated, cached_flight2, _)) = cached_entry {
+            match crate::dtls::extract_client_hello_random(payload) {
+                // the hello of the handshake that ended, again: a resend that crossed the handshake's end (sent before
+                // its answer came, or reordered on the way) — the keys stay, where the hello removed them and the
+                // stream's GETCONF found none; and nothing is sent: the client had the server's flight, its Finished came
+                Some(random) if random == negotiated.client_random => return,
+                // another hello: a new handshake on the endpoint (a stream started again on the same relay address)
+                Some(_) => {
+                    self.dtls_negotiated.remove(&endpoint_key);
+                    if let Some(fb) = fallback_key {
+                        self.dtls_negotiated.remove(&fb);
+                    }
+                }
+                // the client's flight again (the server's Finished did not reach it) gets the cached answer, nothing else
+                // on the endpoint does — one byte of 20–63 drew the ~75-byte answer
+                None => {
+                    if crate::dtls::carries_handshake_record(payload, &negotiated.client_key_exchange) {
+                        self.send_dtls_flight(peer, local_ip, is_channel, cached_flight2, sink);
+                    }
+                    return;
                 }
             }
         }
 
-        if self.sessions.len() >= MAX_ACTIVE_SESSIONS || self.setup_budget == 0 {
+        let full = self.sessions.len() >= MAX_ACTIVE_SESSIONS;
+        if full || self.setup_budget == 0 {
             eprintln!(
                 "[CSQTT] DTLS: ClientHello от {peer} отброшен (сессий {}, бюджет настройки {})",
                 self.sessions.len(),
                 self.setup_budget
             );
+        }
+        // the tick's setup budget spent: a passing refusal, which the client's next resend gets past — nothing is sent
+        if self.setup_budget == 0 {
             return;
         }
         self.setup_budget -= 1;
+        if full {
+            // a full server refuses for as long as it stays full: a hello gets a fatal alert (15 bytes), so the client
+            // ends its handshake at once and waits its long retry, where it heard nothing, gave up after 4 s and took a
+            // new allocation every ~8 s; within the tick's setup budget, as any answer on this path
+            if crate::dtls::is_client_hello(payload) {
+                let alert = crate::dtls::fatal_alert(crate::dtls::ALERT_INTERNAL_ERROR);
+                self.send_dtls_flight(peer, local_ip, is_channel, &alert, sink);
+            }
+            return;
+        }
 
         let Ok(mut handshake) = crate::dtls::DtlsServerHandshake::new() else {
             eprintln!("[CSQTT] DTLS: не удалось создать сертификат для {peer}");
@@ -2666,7 +2709,14 @@ impl ProtocolEngine {
                 );
             }
             Ok(None) => eprintln!("[CSQTT] DTLS: ClientHello от {peer} без ответа"),
-            Err(error) => eprintln!("[CSQTT] DTLS: ClientHello от {peer} отвергнут ({error})"),
+            Err(error) => {
+                eprintln!("[CSQTT] DTLS: ClientHello от {peer} отвергнут ({error})");
+                // a hello the server will not take is refused for good: a fatal alert, as for a full server
+                if crate::dtls::is_client_hello(payload) {
+                    let alert = crate::dtls::fatal_alert(crate::dtls::ALERT_HANDSHAKE_FAILURE);
+                    self.send_dtls_flight(peer, local_ip, is_channel, &alert, sink);
+                }
+            }
         }
     }
 
@@ -6814,7 +6864,12 @@ mod tests {
     /// A finished handshake with [peer], as handle_dtls leaves it: its keys kept for the first packet.
     fn negotiated(engine: &mut ProtocolEngine, peer: SocketAddr, seed: u8) -> crate::dtls::DtlsSrtpKeys {
         let keys = crate::dtls::derive_dtls_srtp_deterministic(&[seed; 32]);
-        engine.dtls_negotiated.insert(EndpointKey::new(peer, None), (keys, Vec::new(), 0));
+        let negotiated = NegotiatedHandshake {
+            keys,
+            client_random: [seed; 32],
+            client_key_exchange: vec![seed],
+        };
+        engine.dtls_negotiated.insert(EndpointKey::new(peer, None), (negotiated, Vec::new(), 0));
         keys
     }
 
@@ -6878,6 +6933,171 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// A sink that keeps what the engine sends, to whom.
+    #[derive(Default)]
+    struct SentSink(Vec<(SocketAddr, Vec<u8>)>);
+
+    impl PacketOutput for SentSink {
+        fn client_data_headroom(&self, _: usize, _: usize, _: usize) -> usize {
+            0
+        }
+
+        fn send_udp_prioritized<F>(&mut self, peer: SocketAddr, _: Option<IpAddr>, _: bool, _: bool, fill: F) -> bool
+        where
+            F: FnOnce(&mut crate::packet::PacketBuf) -> bool,
+        {
+            let mut buffer = crate::packet::PacketPool::new(1).try_acquire().unwrap();
+            let filled = fill(&mut buffer);
+            if filled {
+                self.0.push((peer, buffer.as_slice().to_vec()));
+            }
+            filled
+        }
+
+        fn send_udp_client_with_headroom<F>(
+            &mut self,
+            _: usize,
+            _: SocketAddr,
+            _: Option<IpAddr>,
+            _: bool,
+            _: bool,
+            _: usize,
+            _: F,
+        ) -> bool
+        where
+            F: FnOnce(&mut crate::packet::PacketBuf) -> bool,
+        {
+            false
+        }
+
+        fn request_udp_flush(&mut self) {}
+
+        fn write_tun(&mut self, _: &[u8]) -> bool {
+            false
+        }
+    }
+
+    /// What the engine sends back to [peer] for a datagram of its.
+    fn answers(engine: &mut ProtocolEngine, peer: SocketAddr, wire: &[u8]) -> Vec<Vec<u8>> {
+        let mut sink = SentSink::default();
+        engine.on_udp(peer, None, &mut wire.to_vec(), &mut sink);
+        sink.0
+            .into_iter()
+            .map(|(to, datagram)| {
+                assert_eq!(to, peer);
+                datagram
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_finished_handshake_keeps_its_keys_through_its_own_hello_and_answers_only_its_clients_flight_again() {
+        let (mut engine, _events) = fixture_engine("hs-password");
+        let peer = SocketAddr::from(([198, 51, 100, 50], 46000));
+        let mut client = crate::dtls::DtlsClientHandshake::new().unwrap();
+        let hello = client.start().unwrap();
+        let hello_again = client.retransmit().unwrap().expect("the hello waits for its answer");
+        let flight = answers(&mut engine, peer, &hello);
+        assert_eq!(flight.len(), 1);
+        let client_flight = client.handle_datagram(&flight[0]).unwrap().unwrap();
+        let client_flight_again = client.retransmit().unwrap().expect("the flight waits for the server's Finished");
+        let finished = answers(&mut engine, peer, &client_flight);
+        assert_eq!(finished.len(), 1);
+        client.handle_datagram(&finished[0]).unwrap();
+        assert!(client.is_connected());
+        let kept = |engine: &ProtocolEngine| engine.dtls_negotiated.get(&EndpointKey::new(peer, None)).map(|entry| entry.0.keys);
+        assert_eq!(kept(&engine), client.srtp_keys().copied());
+        // its hello again, either copy, crossing the handshake's end: nothing sent, the keys stay (they were removed and a
+        // new handshake began)
+        assert_eq!(answers(&mut engine, peer, &hello_again), Vec::<Vec<u8>>::new());
+        assert_eq!(answers(&mut engine, peer, &hello), Vec::<Vec<u8>>::new());
+        assert_eq!(kept(&engine), client.srtp_keys().copied());
+        // its flight again, sealed anew or the very datagram (a 2.5.x core): the server's Finished again
+        assert_eq!(answers(&mut engine, peer, &client_flight_again), finished);
+        assert_eq!(answers(&mut engine, peer, &client_flight), finished);
+        // anything else on the endpoint: nothing — one byte, a record of 20–63 garbage, a forged ClientKeyExchange
+        assert_eq!(answers(&mut engine, peer, &[22]), Vec::<Vec<u8>>::new());
+        assert_eq!(answers(&mut engine, peer, &[20, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 9, 0, 1, 1]), Vec::<Vec<u8>>::new());
+        let mut forged = Vec::new();
+        crate::dtls::write_handshake_msg(crate::dtls::HANDSHAKE_TYPE_CLIENT_KEY_EXCHANGE, 1, &[65; 66], &mut forged);
+        let mut record = Vec::new();
+        crate::dtls::write_dtls_record(crate::dtls::CONTENT_TYPE_HANDSHAKE, 0, 7, &forged, &mut record);
+        assert_eq!(answers(&mut engine, peer, &record), Vec::<Vec<u8>>::new());
+        assert_eq!(kept(&engine), client.srtp_keys().copied());
+        // another hello (a stream started again on the relay address): a new handshake, as before
+        let mut next = crate::dtls::DtlsClientHandshake::new().unwrap();
+        let answered = answers(&mut engine, peer, &next.start().unwrap());
+        assert_eq!(answered.len(), 1);
+        assert!(next.handle_datagram(&answered[0]).unwrap().is_some(), "the new hello's own flight");
+        assert_eq!(kept(&engine), None);
+    }
+
+    #[test]
+    fn a_full_server_refuses_a_hello_with_an_alert_and_a_spent_budget_with_nothing() {
+        let (mut engine, _events) = fixture_engine("full-password");
+        let peer = SocketAddr::from(([198, 51, 100, 51], 46000));
+        let hello = crate::dtls::DtlsClientHandshake::new().unwrap().start().unwrap();
+        // the tick's budget spent, the server not full: nothing (the client's next resend gets in)
+        engine.setup_budget = 0;
+        assert_eq!(answers(&mut engine, peer, &hello), Vec::<Vec<u8>>::new());
+        engine.setup_budget = SETUP_BUDGET_PER_TICK;
+        for n in 0..MAX_ACTIVE_SESSIONS {
+            let address = SocketAddr::from(([10, 1, (n >> 8) as u8, n as u8], 40000));
+            engine.create_legacy_session(
+                address,
+                None,
+                Arc::from("full-password"),
+                DeviceKey::Legacy,
+                [7; 32],
+                111,
+                true,
+                1,
+                "full-salt",
+                None,
+                None,
+            );
+        }
+        assert_eq!(engine.sessions.len(), MAX_ACTIVE_SESSIONS);
+        // full: a hello gets the fatal alert internal_error, 15 bytes, for one setup of the tick's budget
+        let budget = engine.setup_budget;
+        let refused = answers(&mut engine, peer, &hello);
+        assert_eq!(refused, vec![crate::dtls::fatal_alert(crate::dtls::ALERT_INTERNAL_ERROR)]);
+        assert_eq!(refused[0].len(), 15);
+        assert_eq!(budget - engine.setup_budget, 1);
+        assert!(engine.dtls_handshakes.is_empty());
+        // what is not a hello gets nothing
+        assert_eq!(answers(&mut engine, peer, &[22]), Vec::<Vec<u8>>::new());
+        let mut not_hello = Vec::new();
+        crate::dtls::write_dtls_record(crate::dtls::CONTENT_TYPE_HANDSHAKE, 0, 1, &[16, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0], &mut not_hello);
+        assert_eq!(answers(&mut engine, peer, &not_hello), Vec::<Vec<u8>>::new());
+        // full with the tick's budget spent: nothing either
+        engine.setup_budget = 0;
+        assert_eq!(answers(&mut engine, peer, &hello), Vec::<Vec<u8>>::new());
+    }
+
+    #[test]
+    fn a_hello_the_server_will_not_take_is_refused_with_an_alert() {
+        let (mut engine, _events) = fixture_engine("refuse-password");
+        let peer = SocketAddr::from(([198, 51, 100, 52], 46000));
+        let mut hello = crate::dtls::DtlsClientHandshake::new().unwrap().create_client_hello(&[]);
+        hello.extensions.retain(|extension| extension.ext_type != crate::dtls::EXT_USE_SRTP);
+        let mut message = Vec::new();
+        crate::dtls::write_handshake_msg(crate::dtls::HANDSHAKE_TYPE_CLIENT_HELLO, 0, &hello.marshal().unwrap(), &mut message);
+        let mut wire = Vec::new();
+        crate::dtls::write_dtls_record(crate::dtls::CONTENT_TYPE_HANDSHAKE, 0, 0, &message, &mut wire);
+        assert_eq!(
+            answers(&mut engine, peer, &wire),
+            vec![crate::dtls::fatal_alert(crate::dtls::ALERT_HANDSHAKE_FAILURE)]
+        );
+        assert!(engine.dtls_handshakes.is_empty());
+        // a handshake message that is not a hello, refused as well: no alert (only a hello is answered with one)
+        let mut stray = Vec::new();
+        crate::dtls::write_handshake_msg(crate::dtls::HANDSHAKE_TYPE_CLIENT_KEY_EXCHANGE, 1, &[65; 66], &mut stray);
+        let mut record = Vec::new();
+        crate::dtls::write_dtls_record(crate::dtls::CONTENT_TYPE_HANDSHAKE, 0, 1, &stray, &mut record);
+        assert_eq!(answers(&mut engine, peer, &record), Vec::<Vec<u8>>::new());
     }
 
     #[test]

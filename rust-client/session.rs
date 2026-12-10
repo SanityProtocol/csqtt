@@ -141,6 +141,26 @@ impl std::error::Error for TurnAllocateError {
     }
 }
 
+/// The server ended the stream's handshake with an alert: its word that it will not take a stream now (it is full) or
+/// this hello (it refuses it), where it sent nothing and the core gave up after 4 s and started over on a new allocation.
+/// The worker waits its long retry before the stream's next try (`worker::fatal_retry_delay`).
+#[derive(Debug)]
+pub struct ServerRefusedHandshake(pub u8);
+
+impl std::fmt::Display for ServerRefusedHandshake {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let reason = match self.0 {
+            crate::dtls::ALERT_INTERNAL_ERROR => "сервер заполнен",
+            crate::dtls::ALERT_HANDSHAKE_FAILURE => "сервер не принял ClientHello",
+            crate::dtls::ALERT_CLOSE_NOTIFY => "сервер закрыл рукопожатие",
+            _ => "сервер прервал рукопожатие",
+        };
+        write!(formatter, "DTLS: {reason} (alert {})", self.0)
+    }
+}
+
+impl std::error::Error for ServerRefusedHandshake {}
+
 pub struct SessionConfig {
     pub id: usize,
     pub peer: SocketAddr,
@@ -951,7 +971,15 @@ async fn run_dtls_handshake(
             result = reader.recv() => {
                 let packet = result?;
                 inbound_datagrams += 1;
-                let reply = match handshake.handle_datagram(packet.as_slice()) {
+                let outcome = handshake.handle_datagram(packet.as_slice());
+                // the server's alert (full, or a hello it will not take) ends the handshake now, where the alert was
+                // logged and the core waited out its 8 s, resending to a server that had said no
+                if let Some(alert) = handshake.peer_alert() {
+                    let refused = ServerRefusedHandshake(alert);
+                    crate::log_error!("[СЕССИЯ #{}] {refused}: рукопожатие окончено", config.id);
+                    return Err(refused.into());
+                }
+                let reply = match outcome {
                     Ok(reply) => reply,
                     Err(err) => {
                         if config.id == 1 {
