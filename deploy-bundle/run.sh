@@ -2537,9 +2537,15 @@ action_rebuild_manifest() {
 	[ -f "$rbm_unit" ] && [ -d "$in_state" ] || run_result failed-cleaned "sqc-$rbm_id is not installed here" "check again"
 	[ ! -f "$in_state/manifest.json" ] || run_result failed-cleaned "sqc-$rbm_id has its manifest" "check again"
 	run_phase repair 50
-	# (1) its unit starts it in the app's own form, the one every later run reads, or nothing changes (inst_form_why)
-	rbm_why=$(inst_form_why "$rbm_id")
-	[ -z "$rbm_why" ] || run_result failed-cleaned "the unit of sqc-$rbm_id does not start it as the app's do: $rbm_why" "check again"
+	# (1) a server the app did not make (its id no 6 hex): its unit starts it in the app's own form, the one every later run
+	# reads, or nothing changes (inst_form_why); one the app made runs its unit as the app wrote it (the card's review R4)
+	case $rbm_id in
+	[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+	*)
+		rbm_why=$(inst_form_why "$rbm_id")
+		[ -z "$rbm_why" ] || run_result failed-cleaned "the unit of sqc-$rbm_id does not start it as the app's do: $rbm_why" "check again"
+		;;
+	esac
 	# (2) current a release: a folder current moved whole (its other files with it; -T, or into an existing release it would
 	# nest) and linked; a box that went down between the two finds the release and links it alone. The server keeps running:
 	# its binary's inode does not move (a crash-restart between the two fails once, and the unit's RestartSec takes it)
@@ -2593,34 +2599,49 @@ INST_FLAGS='--listen --web-port --config-dir --instance --iface --tun-addr --ins
 # also take settings from other lines, files and drop-ins, which no run reads (P3 plan §0 item 26b, the fix redesign R1: the
 # allowed form, where a list of forbidden ones kept missing one)
 inst_form_why() {
-	fw_id=$1 fw_u=/etc/systemd/system/$in_unit
-	[ "$(grep -c '^ExecStart=' "$fw_u")" = 1 ] || { echo "its unit has not one ExecStart= line"; return 0; }
+	fw_id=$1 fw_u=/etc/systemd/system/$in_unit fw_bin=$in_root/current/csqtt-server
+	[ "$(grep -c '^[[:space:]]*ExecStart[[:space:]]*=' "$fw_u")" = 1 ] && grep -q '^ExecStart=' "$fw_u" ||
+		{ echo "its unit has not one ExecStart= line"; return 0; }
 	fw_exec=$(sed -n 's/^ExecStart=//p' "$fw_u")
-	case "$fw_exec " in "$in_root/current/csqtt-server "*) ;; *) echo "its binary is not $in_root/current/csqtt-server"; return 0 ;; esac
-	fw_seen=' '
+	case "$fw_exec " in "$fw_bin "*) ;; *) echo "its binary is not $fw_bin"; return 0 ;; esac
+	# the line as the app writes it: each flag the app's, once, its value plain, one space between words — what every run's
+	# `--name \(…\)` patterns read (the card's whole-card review R1: blanks, tabs and ${…} were read one way here, another there)
+	fw_seen=' ' fw_norm=$fw_bin
 	set -f
 	# shellcheck disable=SC2086 # the flags, word by word (no globbing: set -f)
-	set -- ${fw_exec#"$in_root/current/csqtt-server"}
+	set -- ${fw_exec#"$fw_bin"}
 	set +f
 	while [ $# -gt 0 ]; do
+		case $1 in *=*) echo "its ExecStart= writes ${1%%=*}=… where the app's write it and its value apart"; return 0 ;; esac
 		case " $INST_FLAGS " in *" $1 "*) ;; *) echo "its ExecStart= has $1, which the app's units do not carry"; return 0 ;; esac
-		case ${2:-} in '' | -* | *\"* | *\'*) echo "its ExecStart= gives $1 no plain value"; return 0 ;; esac
-		fw_seen="$fw_seen$1=$2 "
+		case $fw_seen in *" $1="*) echo "its ExecStart= gives $1 twice"; return 0 ;; esac
+		case ${2:-} in '' | -* | *[!]A-Za-z0-9._:/[-]*) echo "its ExecStart= gives $1 no plain value"; return 0 ;; esac
+		fw_seen="$fw_seen$1=$2 " fw_norm="$fw_norm $1 $2"
 		shift 2
 	done
+	[ "$fw_exec" = "$fw_norm" ] || { echo "its ExecStart= is not one space between its words"; return 0; }
 	for fw_f in --listen --web-port --iface; do
 		case $fw_seen in *" $fw_f="*) ;; *) echo "its ExecStart= names no $fw_f"; return 0 ;; esac
 	done
 	case $fw_seen in *" --config-dir=$in_state "*) ;; *) echo "its --config-dir is not $in_state"; return 0 ;; esac
 	case $fw_seen in *" --instance=sqc-$fw_id "*) ;; *) echo "its --instance is not sqc-$fw_id"; return 0 ;; esac
-	[ "$(grep -c '^EnvironmentFile=' "$fw_u")" = 1 ] && grep -qx "EnvironmentFile=$in_state/env" "$fw_u" ||
-		{ echo "its unit reads settings from another file than $in_state/env"; return 0; }
+	# its settings from <state>/env alone, in lines the runs read as systemd does (inst_env: the first `KEY=`, double quotes
+	# alone taken off; the review's R2 R3)
+	[ "$(grep -c '^[[:space:]]*EnvironmentFile[[:space:]]*=' "$fw_u")" = 1 ] && grep -qx "EnvironmentFile=$in_state/env" "$fw_u" ||
+		{ echo "its EnvironmentFile= is not the app's, EnvironmentFile=$in_state/env"; return 0; }
+	! grep -q '^[[:space:]]*Environment[[:space:]]*=' "$fw_u" || { echo "its unit sets Environment="; return 0; }
 	[ -f "$in_state/env" ] || { echo "it has no $in_state/env"; return 0; }
-	! grep -q '^Environment=' "$fw_u" || { echo "its unit sets Environment="; return 0; }
-	for fw_d in /etc/systemd/system /run/systemd/system; do
-		[ ! -d "$fw_d/$in_unit.d" ] || { echo "systemd changes its unit through $fw_d/$in_unit.d"; return 0; }
+	for fw_k in CSQTT_WEB_USER CSQTT_WEB_PASS CSQTT_WEB_SECRET_PATH CSQTT_PUBLIC_IP CSQTT_PANEL_HOST; do
+		fw_n=$(grep -c "^[[:space:]]*${fw_k}[[:space:]]*=" "$in_state/env")
+		[ "$fw_n" -le 1 ] && [ "$fw_n" = "$(grep -c "^$fw_k=" "$in_state/env")" ] &&
+			! grep "^$fw_k=" "$in_state/env" | cut -d= -f2- | grep -q "[[:space:]\"'\\\\\$]" ||
+			{ echo "its env sets $fw_k in a form the app's env never has"; return 0; }
 	done
-	[ ! -L "$in_root/current/csqtt-server" ] || echo "its binary in current is a link"
+	# (systemd's own list of the drop-ins it reads for the unit, but the one every service on the box takes: Ubuntu's
+	# service.d/10-timeout-abort.conf; P3 plan §0 item 26b, the fix redesign's review, round 9)
+	fw_drop=$(systemctl show -p DropInPaths --value "$in_unit" 2>/dev/null | tr ' ' '\n' | grep -v '/service\.d/' | grep -m 1 .)
+	[ -z "$fw_drop" ] || { echo "systemd changes its unit through $fw_drop"; return 0; }
+	[ ! -L "$fw_bin" ] || echo "its binary in current is a link"
 	return 0
 }
 

@@ -38,9 +38,9 @@ internal object RunCauses {
      * A panel with no password of its own in its env gets a new one at every start of its server (rust-server main.rs,
      * CSQTT_WEB_PASS), which no read-back can know: said so (P3 plan §0 item 26b, D4; the operator, 2026-12-10: «Say why»).
      */
-    fun readBack(reason: String): Said = if (reason == "the read-back has no web_pass") {
+    fun readBack(reason: String, instance: String): Said = if (reason == "the read-back has no web_pass") {
         Said("У панели сервера нет постоянного пароля — сервер задаёт новый при каждом запуске",
-            "Задайте пароль панели (CSQTT_WEB_PASS) в файле env сервера и перезапустите его")
+            "Задайте пароль панели (CSQTT_WEB_PASS) в /var/lib/sanityprotocol/csqtt/$instance/env и перезапустите сервер")
     } else Said("Настройки подключения с сервера прочитать не удалось")
 
     /** A start run.sh refused (StartOutcome.Refused): what the card says of it. */
@@ -230,7 +230,7 @@ internal object RunCauses {
         row("""the unit of sqc-(\S+) does not start it as the app's do: .*""", DETAILS) {
             "Служба sqc-${it[1]} запускает сервер не так, как службы приложения: приложение её не меняло"
         },
-        row("""the build of sqc-(\S+) is not known""", AGAIN) { "Сборка сервера sqc-${it[1]} не определена: приложению нечем назвать её выпуск" },
+        row("""the build of sqc-(\S+) is not known""", AGAIN) { "Сборка сервера sqc-${it[1]} не определена: приложение не знает, как назвать её выпуск" },
         row("""cannot turn (\S+) into the release (\S+)""", DISK) { "Не удалось сделать папку ${it[1]} выпуском ${it[2]}" },
         row("""unknown action ?(.*)""", UPDATE) { "Сервер не знает действия ${it[1]}".trim() },
         // ── a start run.sh refused (StartOutcome.Refused) ──

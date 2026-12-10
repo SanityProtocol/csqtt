@@ -32,7 +32,7 @@ class HandmadeTest {
     private val script = Bundle.bytes("run.sh").toString(Charsets.UTF_8)
 
     private companion object {
-        const val NOTE = "Сервер в папках приложения, с которым оно не работает: его имя или папки не такие, как у серверов приложения"
+        const val NOTE = "Сервер в папках приложения, приложение с ним не работает: он сделан не так, как делает приложение, или его папками пользуется другой сервер"
     }
 
     private fun function(name: String): String {
@@ -169,6 +169,12 @@ class HandmadeTest {
         assertEquals(opened + "при удалении останутся открытыми", will.last())
         assertEquals(opened + "останутся открытыми",
             Proposer.offerPlan(hexEntry, hexEntry.offers.last(), Classifier.classify(hex), hex, Version(2, 6, 0)).will.last())
+        // once tidied (its manifest written) it has every action, and its removal still says what stays open (the review's R6)
+        val tidied = inventory(unit("vkcard"), store("vkcard", "csqtt.db,env,manifest.json"), exe("vkcard", sha))
+        val tidiedEntry = Manager.entries(Classifier.classify(tidied), Version(2, 6, 0), tidied).single()
+        assertTrue(tidiedEntry.offers.map { it.action }.toString(), Action.REMOVE in tidiedEntry.offers.map { it.action })
+        assertEquals(opened + "останутся открытыми", Proposer.offerPlan(tidiedEntry, tidiedEntry.offers.first { it.action == Action.REMOVE },
+            Classifier.classify(tidied), tidied, Version(2, 6, 0)).will.last())
         // the run: by the id, the release named for the build the check hashed, that binary re-checked first (D3)
         val plan = Maintenance.rebuildManifest(entry.installation, inv).planText()
         for (line in listOf("action=rebuild-manifest", "id=vkcard", "release=2.6.0-5a5a5a5a",
@@ -241,16 +247,16 @@ class HandmadeTest {
     }
 
     /** The rebuild's run on a box laid out under [root] (its paths moved there), with [plan]'s values: its lines. */
-    private fun rebuild(root: File, release: String, extra: String = ""): List<String> {
+    private fun rebuild(root: File, release: String, extra: String = "", id: String = "vkcard"): List<String> {
         val body = (flags + "\n" + function("inst_form_why") + function("action_rebuild_manifest") + function("rbm_undo") + function("mf_write"))
             .replace("/etc/systemd/system", "${root.path}/etc").replace("/run/systemd/system", "${root.path}/run")
         return sh("""
             RUN_ID=r1
             inst_paths() { in_root=${root.path}/opt/${'$'}1 in_state=${root.path}/var/${'$'}1 in_unit=sanity-csqtt-${'$'}1.service; }
-            plan() { case ${'$'}1 in id) echo vkcard ;; release) echo '$release' ;; esac; }
+            plan() { case ${'$'}1 in id) echo $id ;; release) echo '$release' ;; esac; }
             run_phase() { :; }
             run_result() { echo "RESULT|${'$'}1|${'$'}2|${'$'}3"; exit 0; }
-            systemctl() { echo "systemctl ${'$'}*"; }
+            systemctl() { if [ "${'$'}1 ${'$'}2" = "show -p" ]; then cat ${root.path}/dropins 2>/dev/null; else echo "systemctl ${'$'}*"; fi; }
             inst_found_host() { echo "ufw rule=41234/udp"; }
         """.trimIndent() + "\n" + body + extra + "\naction_rebuild_manifest\n")
     }
@@ -288,7 +294,12 @@ class HandmadeTest {
                 before.replace("ExecStart=${root.path}/opt/vkcard/current/", "ExecStart=/usr/local/bin/") to
                     "its binary is not ${root.path}/opt/vkcard/current/csqtt-server",
                 before.replace("--iface sqc1", "--iface \"sqc1\"") to "its ExecStart= gives --iface no plain value",
-                before.replace("--tun-addr 10.78", "--tun-addr=10.78") to "its ExecStart= has --tun-addr=10.78.0.1/24, which the app's units do not carry",
+                before.replace("--tun-addr 10.78", "--tun-addr=10.78") to "its ExecStart= writes --tun-addr=… where the app's write it and its value apart",
+                before.replace("--listen 0.0.0.0", "--listen  0.0.0.0") to "its ExecStart= is not one space between its words",
+                before.replace("--web-port 41236", "--web-port\t41236") to "its ExecStart= is not one space between its words",
+                before.replace("--web-port 41236", "--web-port \${CSQTT_WEB_PORT}") to "its ExecStart= gives --web-port no plain value",
+                before.replace("--iface sqc1", "--iface sqc1 --iface sqc2") to "its ExecStart= gives --iface twice",
+                before.replace("--iface sqc1", "--iface sqc1 --password=Secret1") to "its ExecStart= writes --password=… where the app's write it and its value apart",
                 before.replace(" --listen 0.0.0.0:41234", "") to "its ExecStart= names no --listen",
                 before.replace(" --web-port 41236", "") to "its ExecStart= names no --web-port",
                 before.replace(" --iface sqc1", "") to "its ExecStart= names no --iface",
@@ -298,10 +309,11 @@ class HandmadeTest {
                 before.replace("--config-dir $state", "--config-dir /srv/vkcard") to "its --config-dir is not $state",
                 before.replace("sqc-vkcard", "sqc-vkcard2") to "its --instance is not sqc-vkcard",
                 before.replace("ExecStart=", "ExecStart=\nExecStart=") to "its unit has not one ExecStart= line",
-                before.replace("EnvironmentFile=$state/env", "EnvironmentFile=/etc/vkcard.env") to "its unit reads settings from another file than $state/env",
-                before.replace("EnvironmentFile=$state/env", "EnvironmentFile=$state/env\nEnvironmentFile=/etc/vkcard.env") to
-                    "its unit reads settings from another file than $state/env",
+                before.replace("EnvironmentFile=$state/env", "EnvironmentFile=/etc/vkcard.env") to "its EnvironmentFile= is not the app's, EnvironmentFile=$state/env",
+                before.replace("EnvironmentFile=$state/env", "EnvironmentFile=$state/env\n EnvironmentFile=/etc/vkcard.env") to
+                    "its EnvironmentFile= is not the app's, EnvironmentFile=$state/env",
                 before.replace("EnvironmentFile=$state/env", "EnvironmentFile=$state/env\nEnvironment=CSQTT_WEB_PASS=x") to "its unit sets Environment=",
+                before.replace("EnvironmentFile=$state/env", "EnvironmentFile=$state/env\n  Environment = CSQTT_WEB_SECRET_PATH=x") to "its unit sets Environment=",
             )) {
                 unit.writeText(text)
                 assertEquals(form + why + "|check again", rebuild(root, "2.6.0-5a5a5a5a").last())
@@ -309,16 +321,26 @@ class HandmadeTest {
                 assertFalse(Files.isSymbolicLink(File(root, "opt/vkcard/current").toPath()))
             }
             unit.writeText(before)
-            // its settings changed by systemd beside the unit file, or the env file gone
-            for (dir in listOf("etc", "run")) {
-                File(root, "$dir/sanity-csqtt-vkcard.service.d").mkdirs()
-                assertEquals(form + "systemd changes its unit through ${root.path}/$dir/sanity-csqtt-vkcard.service.d|check again",
-                    rebuild(root, "2.6.0-5a5a5a5a").last())
-                File(root, "$dir/sanity-csqtt-vkcard.service.d").delete()
+            // its settings changed by systemd beside the unit file (systemd's own list, but the one every service takes)
+            val ubuntu = "/usr/lib/systemd/system/service.d/10-timeout-abort.conf"
+            for (dropIn in listOf("/etc/systemd/system/sanity-csqtt-vkcard.service.d/override.conf",
+                "/run/systemd/system/sanity-csqtt-.service.d/x.conf", "/usr/lib/systemd/system/sanity-csqtt-vkcard.service.d/y.conf")) {
+                File(root, "dropins").writeText("$ubuntu $dropIn\n")
+                assertEquals(form + "systemd changes its unit through $dropIn|check again", rebuild(root, "2.6.0-5a5a5a5a").last())
             }
-            File(root, "var/vkcard/env").delete()
+            File(root, "dropins").writeText("$ubuntu\n")
+            // its env's lines for what the runs read, in any form but the app's plain `KEY=value` once, or the file gone
+            val env = File(root, "var/vkcard/env")
+            for (bad in listOf("CSQTT_WEB_SECRET_PATH='s3'\n", "CSQTT_WEB_SECRET_PATH=s3\nCSQTT_WEB_SECRET_PATH=s4\n",
+                "CSQTT_WEB_SECRET_PATH=s3 \n", "CSQTT_WEB_SECRET_PATH=s3\r\n", "  CSQTT_WEB_SECRET_PATH=s3\n", "CSQTT_WEB_SECRET_PATH = s3\n",
+                "CSQTT_WEB_SECRET_PATH=s\\3\n")) {
+                env.writeText("CSQTT_WEB_PASS=x\nCSQTT_MAIN_PASSWORD='any \"form\"'\n$bad")
+                assertEquals(bad, form + "its env sets CSQTT_WEB_SECRET_PATH in a form the app's env never has|check again",
+                    rebuild(root, "2.6.0-5a5a5a5a").last())
+            }
+            env.delete()
             assertEquals(form + "it has no $state/env|check again", rebuild(root, "2.6.0-5a5a5a5a").last())
-            File(root, "var/vkcard/env").writeText("CSQTT_WEB_PASS=x\n")
+            env.writeText("CSQTT_WEB_PASS=x\nCSQTT_WEB_SECRET_PATH=s3\n")
             unit.writeText(before)
             // a binary in current that is a link: refused (a relative one out of current would dangle in the release)
             val bin = File(root, "opt/vkcard/current/csqtt-server")
@@ -367,6 +389,31 @@ class HandmadeTest {
             assertEquals("RESULT|ok||the manifest of sqc-vkcard is rebuilt: ufw x1; its folder current is the release 2.6.0-5a5a5a5a",
                 rebuild(root, "2.6.0-5a5a5a5a").last())
             assertTrue(Files.isSymbolicLink(current))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun anInstanceTheAppMadeIsNotJudgedByTheFormItsManifestIsWrittenAsBefore() {
+        // the whole-card review R4: an admin's drop-in or Environment= line on an app-made unit refused its «Починить», which
+        // before the card wrote the manifest alone; an id of 6 hex runs its unit as the app wrote it
+        val root = Files.createTempDirectory("appmade").toFile()
+        try {
+            File(root, "opt/0a1b2c/releases/2.6.0-5a5a5a5a").mkdirs()
+            File(root, "opt/0a1b2c/releases/2.6.0-5a5a5a5a/csqtt-server").writeText("bin")
+            Files.createSymbolicLink(File(root, "opt/0a1b2c/current").toPath(), File(root, "opt/0a1b2c/releases/2.6.0-5a5a5a5a").toPath())
+            File(root, "var/0a1b2c").mkdirs()
+            File(root, "etc").mkdirs()
+            val unit = File(root, "etc/sanity-csqtt-0a1b2c.service")
+            val text = "[Service]\nEnvironmentFile=${root.path}/var/0a1b2c/env\nEnvironment=RUST_LOG=info\n" +
+                "ExecStart=${root.path}/opt/0a1b2c/current/csqtt-server --listen 0.0.0.0:41234 --web-port 41236 " +
+                "--config-dir ${root.path}/var/0a1b2c --instance sqc-0a1b2c --iface sqc0\n" +
+                "ExecStartPost=-/bin/sh -c '[ -e /run/sanity-csqtt-0a1b2c.updating ] || exec rm -f ${root.path}/var/0a1b2c/update.pending'\n"
+            unit.writeText(text)
+            File(root, "dropins").writeText("/etc/systemd/system/sanity-csqtt-0a1b2c.service.d/nice.conf\n")
+            assertEquals("RESULT|ok||the manifest of sqc-0a1b2c is rebuilt: ufw x1", rebuild(root, "", id = "0a1b2c").last())
+            assertEquals(text, unit.readText())
         } finally {
             root.deleteRecursively()
         }

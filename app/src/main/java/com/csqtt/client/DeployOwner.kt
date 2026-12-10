@@ -1336,7 +1336,7 @@ internal class DeployOwner(
             val connection = try {
                 box.readBack(record.readBack, access.host.trim())
             } catch (failed: ReadBackFailed) {
-                val said = RunCauses.readBack(failed.reason)
+                val said = RunCauses.readBack(failed.reason, record.readBack)
                 run.note("${said.fact}: профиль не записан. ${said.advice.ifEmpty { "«Подключиться» у сервера в списке прочитает их снова" }}",
                     detail = failed.reason)
                 null

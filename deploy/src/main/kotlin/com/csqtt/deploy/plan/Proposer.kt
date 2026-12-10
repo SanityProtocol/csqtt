@@ -65,6 +65,9 @@ object Proposer {
     private fun openedElsewhere(after: String = "") =
         "Порты, открытые для него в общей зоне firewalld или правилами ufw с другим комментарием, ${after}останутся открытыми"
 
+    /** A server the app did not make: its id is no 6 hex (P3 plan §0 item 26b). */
+    private fun handmade(install: Installation): Boolean = com.csqtt.deploy.inspect.InstanceId.of(install)?.let { !com.csqtt.deploy.inspect.InstanceId.ownShape(it) } == true
+
     private val IFACE = Regex("^[a-z][a-z0-9]{0,14}$")
 
     fun propose(classification: Classification, inv: Inventory, random: Random = Random.Default): Proposal {
@@ -153,8 +156,9 @@ object Proposer {
         } else null
         val will = foreign?.will ?: when (offer.action) {
             Action.CONNECT -> listOf("Чтение настроек подключения ${install.name} (на сервере ничего не меняется)")
-            Action.REBUILD_MANIFEST -> listOf("${install.name}: его манифест будет собран заново по тому, что есть на сервере; " +
-                "сервер и клиенты не затрагиваются",
+            Action.REBUILD_MANIFEST -> listOf(if (handmade(install)) "${install.name}: манифест будет записан по тому, что есть на " +
+                "сервере; сервер не перезапускается, клиенты не затрагиваются"
+                else "${install.name}: его манифест будет собран заново по тому, что есть на сервере; сервер и клиенты не затрагиваются",
                 // a server put in the app's folders by hand is tidied in place (P3 plan §0 item 26b, D3)
                 "Если сервер ставили не через приложение: папка current станет выпуском приложения (её файлы останутся в нём), " +
                     "в службу добавится строка обновления; сервер не перезапускается",
@@ -166,8 +170,9 @@ object Proposer {
                 "старая установка будет удалена после проверки")
             Action.UPDATE_FROM_21 -> listOf("${install.name} переедет на $carried как ${proposal?.instance}: клиенты 2.1 перестанут подключаться")
             Action.REMOVE -> listOf("${install.name} будет удалён" + (db?.let { "; база $it останется" + if (install.owner == Owner.OURS) " — «Восстановить» вернёт клиентов" else "" } ?: "")) +
-                // its manifest lost: what its removal cannot find by name stays open
-                if (Manager.manifestLost(install)) listOf(openedElsewhere()) else emptyList()
+                // its manifest lost, or a server the app did not make: what its removal cannot find by name stays open (the card's
+                // whole-card review R6: a tidied hand-made server's own ufw rules)
+                if (Manager.manifestLost(install) || handmade(install)) listOf(openedElsewhere()) else emptyList()
             Action.REMOVE_WITH_STORE, Action.REMOVE_LEFTOVERS -> listOf("${install.name} будет удалён" +
                 if (install.stores.isNotEmpty()) " вместе с клиентами и настройками" else "")
             Action.RESTART -> listOf("${install.name} будет перезапущен: клиенты переподключатся")

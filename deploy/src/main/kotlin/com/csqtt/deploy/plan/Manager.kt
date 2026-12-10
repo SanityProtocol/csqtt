@@ -201,7 +201,7 @@ object Manager {
         // in the app's folders under a name no run takes, with names that disagree, or a container someone ran by hand: said,
         // nothing offered (P3 plan §0 item 26b, D2; the operator, 2026-12-10: «Say why, offer nothing risky»)
         val id = InstanceId.of(install, classification.installations)
-            ?: return Entry(install, compatibility, emptyList(), "Сервер в папках приложения, с которым оно не работает: его имя или папки не такие, как у серверов приложения")
+            ?: return Entry(install, compatibility, emptyList(), "Сервер в папках приложения, приложение с ним не работает: он сделан не так, как делает приложение, или его папками пользуется другой сервер")
         heldBy(install, classification, inv)?.let { return held(install, compatibility, it) }
         // the manifest lost: «Починить» rebuilds it from the live objects by the id, whatever the build; removal is bounded by
         // our names, as always (§1.3). One the app did not make (its id is no 6 hex) is tidied into the app's form by it (D3),

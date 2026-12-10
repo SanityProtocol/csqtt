@@ -417,7 +417,7 @@ class DeployOwnerRunTest {
         server.connection = { throw ReadBackFailed("the read-back has no web_pass") }
         assertTrue(owner.run(3, RunRequest(Work.Connect, ours, profile = 6)))
         assertEquals("У панели сервера нет постоянного пароля — сервер задаёт новый при каждом запуске: профиль не записан. " +
-            "Задайте пароль панели (CSQTT_WEB_PASS) в файле env сервера и перезапустите его", ended(owner).end.cause)
+            "Задайте пароль панели (CSQTT_WEB_PASS) в /var/lib/sanityprotocol/csqtt/0a1b2c/env и перезапустите сервер", ended(owner).end.cause)
         assertEquals("the read-back has no web_pass", ended(owner).end.detail)
         // nor one with no slot left for the profile
         server.connection = { Connection("203.0.113.5", 41111, 41222, null, "MainPass16chars00", "admin", "w", "p", null) }
@@ -1187,7 +1187,7 @@ class DeployOwnerRunTest {
         val end = ended(owner).end
         assertEquals(RunEnd.NOT_STARTED, end.kind)
         assertEquals("Сервер изменился с последней проверки: для sanity-csqtt-vk_card.service это действие больше не предлагается " +
-            "(Сервер в папках приложения, с которым оно не работает: его имя или папки не такие, как у серверов приложения)", end.cause)
+            "(Сервер в папках приложения, приложение с ним не работает: он сделан не так, как делает приложение, или его папками пользуется другой сервер)", end.cause)
         assertTrue(server.started.isEmpty())
     }
 

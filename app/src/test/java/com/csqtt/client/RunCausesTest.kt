@@ -229,7 +229,7 @@ class RunCausesTest {
             // «Починить» of a server put in the app's folders by hand (P3 plan §0 item 26b, D3)
             "the unit of sqc-vkcard does not start it as the app's do: its ExecStart= has a --flag=value" to
                 "Служба sqc-vkcard запускает сервер не так, как службы приложения: приложение её не меняло. Подробности в отчёте",
-            "the build of sqc-vkcard is not known" to "Сборка сервера sqc-vkcard не определена: приложению нечем назвать её выпуск. Проверьте сервер снова",
+            "the build of sqc-vkcard is not known" to "Сборка сервера sqc-vkcard не определена: приложение не знает, как назвать её выпуск. Проверьте сервер снова",
         )) assertEquals(cause, said, RunCauses.say(cause))
     }
 
@@ -251,10 +251,10 @@ class RunCausesTest {
     @Test
     fun aReadBackOfAPanelWithNoPasswordOfItsOwnSaysWhyAndWhatToDo() {
         // ReadBack's reason for an env with no CSQTT_WEB_PASS (HandmadeTest holds it from the engine's side; P3 plan §0 item 26b, D4)
-        val none = RunCauses.readBack("the read-back has no web_pass")
+        val none = RunCauses.readBack("the read-back has no web_pass", "vkcard")
         assertEquals("У панели сервера нет постоянного пароля — сервер задаёт новый при каждом запуске", none.fact)
-        assertEquals("Задайте пароль панели (CSQTT_WEB_PASS) в файле env сервера и перезапустите его", none.advice)
-        assertEquals(RunCauses.Said("Настройки подключения с сервера прочитать не удалось"), RunCauses.readBack("the read-back has no udp_port"))
+        assertEquals("Задайте пароль панели (CSQTT_WEB_PASS) в /var/lib/sanityprotocol/csqtt/vkcard/env и перезапустите сервер", none.advice)
+        assertEquals(RunCauses.Said("Настройки подключения с сервера прочитать не удалось"), RunCauses.readBack("the read-back has no udp_port", "vkcard"))
     }
 
     @Test
