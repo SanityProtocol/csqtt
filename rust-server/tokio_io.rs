@@ -1649,7 +1649,8 @@ mod tests {
         let rules = managed_firewall_rules("csqtt0");
         assert!(rules.iter().all(|rule| rule.table != Some("mangle")));
         assert!(rules.iter().all(|rule| !rule.spec.iter().any(|word| word == "TCPMSS")));
-        assert!(PURGED_MSS_VALUES.contains(&crate::wire_protocol::TUNNEL_TCP_MSS.to_string().as_str()));
+        // the literal, not the constant: the pairs were set at 1 116, whatever TUNNEL_TCP_MSS becomes
+        assert!(PURGED_MSS_VALUES.contains(&"1116"));
     }
 
     /// A PacketSink whose TUN is a pipe: what write_tun writes at once is read back from the other end.
@@ -1731,7 +1732,7 @@ mod tests {
         if let Some(mss) = mss {
             options.extend_from_slice(&[2, 4]);
             options.extend_from_slice(&mss.to_be_bytes());
-            options.extend_from_slice(&[4, 2, 1, 3, 3, 7, 1, 1, 1, 1]);
+            options.extend_from_slice(&[4, 2, 1, 3, 3, 7, 1, 1]);
         }
         let total = 40 + options.len() + payload.len();
         let mut p = vec![0u8; total];

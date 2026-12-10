@@ -41,7 +41,7 @@ address nothing listens on. Nothing else changes.
   1 116 in its own code, both ways (as it writes a client's packet to the TUN and as it reads one for a client; the
   client's own clamp, `shared/mss_clamp.rs`, at `wire_protocol::TUNNEL_TCP_MSS`), with or without `--no-nat`: so a client
   that does not clamp itself sends and gets the same full segments as one that does — at most 1 198 bytes on the wire
-  in the unified wrap — whether its connection is forwarded, ends on the box itself (the web panel, sshd) or goes through
+  in this version's unified wrap, 1 200 from a 2.5.3 core's own — whether its connection is forwarded, ends on the box itself (the web panel, sshd) or goes through
   the SOCKS5 exit. It installs no TCPMSS rule; a mangle FORWARD pair an earlier server left (each value one set, 1 116
   included) is purged at a start without `--no-nat`.
 - **`--version` (S6):** prints `csqtt <version> CSQTT-WIRE-3`.
