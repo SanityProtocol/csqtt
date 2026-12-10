@@ -588,7 +588,8 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         private val LAN_BYPASS = profileBoolean("lan_bypass")
         private val DNS_OVERRIDE = profileString("dns_override")
         // B5b (P3 plan §0 item 21): the rule this profile's server last sent, the JSON as it came — written by a run on
-        // the profile, removed by a connect that brings none; the screens' copy, never read by a run — and the choice,
+        // the profile, removed when a connect brings none within its wait (the server says nothing then); the screens'
+        // copy, never read by a run — and the choice,
         // «Свои правила» (true) or «Правила сервера» (absent: what was in force before the choice existed)
         private val SERVER_ROUTING_RULE = profileString("server_routing_rule")
         private val ROUTING_OWN = profileBoolean("routing_own")
@@ -2828,7 +2829,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         dataStore.edit { chooseRulesKeys(it, selectedProfile(it), own) }
     }
 
-    /** B5b: the rule this profile's server sent, as it came; null — a connect that brought none — removes it. */
+    /** B5b: the rule this profile's server sent, as it came; null — none came within a connect's wait — removes it. */
     internal suspend fun saveServerRoutingRule(json: String?) {
         dataStore.edit { noteServerRuleKey(it, selectedProfile(it), json) }
     }

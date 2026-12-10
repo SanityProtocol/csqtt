@@ -651,7 +651,7 @@
         <item quantity="many">Правила скопированы в %1$d профилей</item>
         <item quantity="other">Правила скопированы в %1$d профиля</item>
     </plurals>
-    <string name="routes_copy_restore_failed">Не вернуть: эти правила уже изменились после копирования</string>
+    <string name="routes_copy_restore_failed">Не удалось вернуть: правила изменились после копирования</string>
     <string name="routes_copy_nothing">Правила не скопированы: этих профилей или правил сервера уже нет</string>
     <string name="routes_ru_list">Список RU доменов</string>
     <plurals name="routes_ru_on">

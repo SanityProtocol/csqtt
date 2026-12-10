@@ -86,7 +86,7 @@ class ServerRulesChoiceTest {
         assertEquals("" to "", own.blackDomains to own.blackIps)
     }
 
-    @Test fun `the stored rule is written, replaced by a push, and removed by a connect that brings none`() {
+    @Test fun `the stored rule is written, replaced by a push, and removed when a connect brings none`() {
         val prefs = store()
         assertNull("no rule: no choice to show", view(prefs, 1).serverRule)
         SettingsStore.noteServerRuleKey(prefs, 1, serverJson)

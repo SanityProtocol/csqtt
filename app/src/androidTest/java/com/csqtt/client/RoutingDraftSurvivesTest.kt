@@ -75,7 +75,7 @@ class RoutingDraftSurvivesTest {
             compose.waitUntil(5_000) { compose.onAllNodes(hasSetTextAction()).fetchSemanticsNodes().isNotEmpty() }
             compose.onNode(hasSetTextAction()).performTextReplacement("draft.example")
 
-            // the run starts on the profile and its server's first rule comes with the connect line
+            // the run starts on the profile: its connect line, then its server's first rule in a message of its own
             ShellTestKit.tunnelOn(RUN)
             val process = Any()
             TunnelManager.connectLineForTest(process, null, null)
