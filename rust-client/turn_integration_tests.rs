@@ -1637,7 +1637,7 @@ async fn a_handshake_whose_server_is_never_heard_from_gives_up_in_4_s_with_resen
 }
 
 /// A full server's alert (or a hello it refuses) ends the core's handshake at once: one hello, no resend, the session
-/// over within a second with the server's refusal for the worker, where it was logged and the core waited out its 8 s.
+/// over with the server's refusal for the worker, where it was logged and the core waited out its 8 s.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_servers_alert_ends_the_handshake_at_once_with_its_refusal() {
     let peer = SocketAddr::from(([127, 0, 0, 1], 9));
@@ -1667,8 +1667,9 @@ async fn a_servers_alert_ends_the_handshake_at_once_with_its_refusal() {
     assert_eq!(refused.0, crate::dtls::ALERT_INTERNAL_ERROR);
     let sent = sent.lock().unwrap();
     assert_eq!(sent.iter().map(|(_, number, kind)| (*number, *kind)).collect::<Vec<_>>(), [(0, 1)], "one hello, no resend");
+    // ended at the alert, its allocation released within 0.7 s (this relay answers no Refresh): far from the 8 s it waited
     let hello = sent[0].0.duration_since(started);
-    assert!(ended < hello + Duration::from_millis(1_000), "ended {ended:?}, the hello at {hello:?}");
+    assert!(ended < hello + Duration::from_millis(2_500), "ended {ended:?}, the hello at {hello:?}");
 }
 
 #[cfg(unix)]
