@@ -373,16 +373,25 @@ class DeployRunsTest {
         // P3 plan §0 item 26b D4: its ports opened in firewalld's shared zone or by ufw rules under another comment stay open
         // (vkcard's «sqc-vkcard (…)» rules); the engine's line reaches the question (the card's verify 3, X1)
         val open = true to "Порты, открытые для него в общей зоне firewalld или правилами ufw с другим комментарием, останутся открытыми"
+        val goes = false to "Служба, правила файрвола и сертификат"
+        val keepsBase = true to "База клиентов: «Восстановить» вернёт сервер с ними"
+        val losesBase = false to "База клиентов: пароли и ссылки всех клиентов"
+        fun facts(box: ServerBox, action: Action) = Confirmations.of(box, InstanceViews.of(box, 3, host, emptyList()).single(), action, 0, host)!!.facts
+        // each whole list: the fixed lines, then the engine's line once (the card's verify 4, Y1)
         val tidied = Reports.box(Reports.report(more = Reports.ours("vkcard", 1)))
-        val view = InstanceViews.of(tidied, 3, host, emptyList()).single()
-        for (action in listOf(Action.REMOVE, Action.REMOVE_WITH_STORE)) assertEquals(action.name, open, Confirmations.of(tidied, view, action, 0, host)!!.facts.last())
+        assertEquals(listOf(goes, keepsBase, open), facts(tidied, Action.REMOVE))
+        assertEquals(listOf(goes, losesBase, open), facts(tidied, Action.REMOVE_WITH_STORE))
+        // a hand-made server's kept store («Удалить остатки»)
+        val kept = Reports.box(Reports.report(more = listOf("CSQTT_INV|store|dir=/var/lib/sanityprotocol/csqtt/vkcard|files=csqtt.db,env,unit.saved,manifest.json|" +
+            "lock=none|schema=table:client_groups|env_keys=CSQTT_WEB_PASS|public_ip=|domain=|kept_flags=--listen 0.0.0.0:41111 --web-port 41222 " +
+            "--config-dir /var/lib/sanityprotocol/csqtt/vkcard --instance sqc-vkcard --iface sqc1 --instance-slot 1|kept_release=2.6.0-0a1b2c3d")))
+        assertEquals(listOf(false to "Всё, что осталось от сервера", losesBase, open), facts(kept, Action.REMOVE_LEFTOVERS))
         // one the app made: said only while its manifest is lost
         val whole = Reports.box(Reports.report(more = Reports.ours("0a1b2c", 1)))
-        val wholeView = InstanceViews.of(whole, 3, host, emptyList()).single()
-        assertFalse(Confirmations.of(whole, wholeView, Action.REMOVE, 0, host)!!.facts.contains(open))
+        assertEquals(listOf(goes, keepsBase), facts(whole, Action.REMOVE))
+        assertEquals(listOf(goes, losesBase), facts(whole, Action.REMOVE_WITH_STORE))
         val lost = Reports.box(Reports.report(more = Reports.ours("0a1b2c", 1).map { it.replace("manifest.json", "env") }))
-        val lostView = InstanceViews.of(lost, 3, host, emptyList()).single()
-        assertEquals(open, Confirmations.of(lost, lostView, Action.REMOVE, 0, host)!!.facts.last())
+        assertEquals(listOf(goes, keepsBase, open), facts(lost, Action.REMOVE))
     }
 
     @Test
