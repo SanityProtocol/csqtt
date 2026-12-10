@@ -77,7 +77,9 @@ class RoutingDraftSurvivesTest {
 
             // the run starts on the profile and its server's first rule comes with the connect line
             ShellTestKit.tunnelOn(RUN)
-            TunnelManager.noteServerRule(JSON, rule, newProcess = true, "", "")
+            val process = Any()
+            TunnelManager.connectLineForTest(process, null, null)
+            TunnelManager.routingPushForTest(process, JSON, rule)
             compose.waitUntil(5_000) { runBlocking { run.routesView.first().serverRule } == rule }
 
             compose.onNodeWithText("Сохранить").performClick()

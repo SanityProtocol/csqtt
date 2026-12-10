@@ -253,7 +253,7 @@ internal fun CopyRulesSheet(profileArg: String, close: () -> Unit) {
             val over = done.overCap.takeIf { it > 0 }?.let { " " + russianPlural(context, R.plurals.routes_imported_over_cap, it) }.orEmpty()
             messages.show(said(done) + over, context.getString(R.string.action_restore)) {
                 TunnelManager.scope.launch(Dispatchers.Main) {
-                    if (!reloadingRun(context, targets) { shell.restoreRemoved(done.removed) }) messages.show(context.getString(R.string.restore_failed))
+                    if (!reloadingRun(context, targets) { shell.restoreRemoved(done.removed) }) messages.show(context.getString(R.string.routes_copy_restore_failed))
                 }
             }
         }
@@ -380,16 +380,20 @@ private fun CopyRow(
 }
 
 /**
- * [write], and the VPN made again when it changed what the interface of a run on one of [profiles] is built from — the apps,
- * the IP black list (a copy, its «Вернуть»: [writeRoutes] does it for one profile's own write). The choice between the
- * server's rules and the own reaches the run by its observer (TunnelManager.initObservers).
+ * [write] of own rules — apps, domains, IPs, never DNS or the local networks (a copy, its «Вернуть», an import) — and the
+ * VPN made again when it changed what the interface of a run on one of [profiles] is built from. Not where the profile is
+ * on its server's rule before or after the write: there the own apps build nothing, and a choice the write moved reaches
+ * the run by its observer, which makes the interface again itself (TunnelManager.initObservers) — once, not twice (the
+ * max review's F5). [writeRoutes] is the same for one profile's DNS, LAN and lists.
  */
 internal suspend fun <T> reloadingRun(context: Context, profiles: Collection<Int>, write: suspend () -> T): T {
     val run = TunnelManager.runTargetProfile().takeIf { TunnelManager.running.value && it in profiles }
     val store = run?.let { SettingsStore(context, ProfileScope.Fixed(it)) }
     val before = store?.vpnSettings?.first()
+    val serverBefore = store?.routesView?.first()?.onServer == true
     val result = write()
     if (store != null && before != null && TunnelManager.running.value && TunnelManager.runTargetProfile() == run &&
+        !serverBefore && store.routesView.first().onServer.not() &&
         VpnPlan.settingsDiffer(before, store.vpnSettings.first(), Build.VERSION.SDK_INT)
     ) {
         TunnelManager.reloadVpn()

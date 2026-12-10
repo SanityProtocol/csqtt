@@ -2236,14 +2236,6 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             }
         }
 
-        /**
-         * Runs [change], a deletion, and returns what it changed: every key whose value differs after it, as it stood
-         * before and as the deletion left it. For «Вернуть» (the operator, 2026-11-29): kept in memory while the message
-         * stands, never stored. [slots] are the profiles the deletion empties: every key of theirs is kept as the
-         * deletion left it, changed by it or not — so whatever is written into such a slot while the message stands is
-         * seen by «Вернуть», also a writer that moves no epoch (a refresh's new node) and a key the deletion did not
-         * touch (the mode an emptied last profile keeps; the review's F8).
-         */
         internal fun routingSnapshotOf(prefs: Preferences, profile: Int) = RoutingSnapshot(
             domainIsWhitelist = prefs[getProfileKey(DOMAIN_IS_WHITELIST, profile)] ?: false,
             directDomainsBlack = prefs[getProfileKey(DIRECT_DOMAINS_BLACK, profile)]
@@ -2354,6 +2346,14 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             prefs[getProfileKey(DIRECT_IPS_WHITE, profile)] = r.whiteIps
         }
 
+        /**
+         * Runs [change], a deletion, and returns what it changed: every key whose value differs after it, as it stood
+         * before and as the deletion left it. For «Вернуть» (the operator, 2026-11-29): kept in memory while the message
+         * stands, never stored. [slots] are the profiles the deletion empties: every key of theirs is kept as the
+         * deletion left it, changed by it or not — so whatever is written into such a slot while the message stands is
+         * seen by «Вернуть», also a writer that moves no epoch (a refresh's new node) and a key the deletion did not
+         * touch (the mode an emptied last profile keeps; the review's F8).
+         */
         internal fun removing(prefs: MutablePreferences, slots: Set<Int>, change: (MutablePreferences) -> Unit): Removed {
             val was = HashMap(prefs.asMap())
             // as the store reads it — the stored one, else the open profile, else the first — and not put together again

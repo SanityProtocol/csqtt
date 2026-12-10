@@ -160,7 +160,11 @@ internal data class RuleSet(val allApps: Boolean, val rules: RoutingImportCurren
     }
 
     companion object {
-        /** A server's rule as own rules: each kind's mode and list (the other mode's list empty), its RU list choice. */
+        /**
+         * A server's rule as own rules: each kind's mode and list (the other mode's list empty), its RU list choice. An apps
+         * white list the server named no package in is every app through the tunnel, as the run reads it (VpnPlan,
+         * `packagesListed`) — never an own white list with nothing chosen, which refuses to start (the max review's F2).
+         */
         fun of(rule: ServerRoutingRule): RuleSet {
             var over = 0
             fun capped(list: List<String>): String {
@@ -168,14 +172,15 @@ internal data class RuleSet(val allApps: Boolean, val rules: RoutingImportCurren
                 return list.take(RoutingEntries.MAX_LOCAL_ENTRIES).joinToString(",")
             }
             val apps = rule.packages.filter { it !in VpnPlan.VK_PACKAGES }.toSet()
+            val white = rule.isWhite && rule.packagesListed
             val domains = capped(rule.domains)
             val ips = capped(rule.ips)
             return RuleSet(
                 allApps = false,
                 rules = RoutingImportCurrent(
-                    appsWhitelist = rule.isWhite,
-                    blackApps = if (rule.isWhite) emptySet() else apps,
-                    whiteApps = if (rule.isWhite) apps else emptySet(),
+                    appsWhitelist = white,
+                    blackApps = if (white) emptySet() else apps,
+                    whiteApps = if (white) apps else emptySet(),
                     domainsWhitelist = rule.domainsIsWhite,
                     blackDomains = if (rule.domainsIsWhite) "" else domains,
                     whiteDomains = if (rule.domainsIsWhite) domains else "",

@@ -157,6 +157,10 @@ internal object ShellTestKit {
         TunnelManager.switchTarget = null
         TunnelManager.fakeRun(null, null)
         TunnelManager.applyRunIdentity(TunnelManager.RunIdentity(-1, null, emptyList()))
+        // what a stop forgets of the run's routing (B5b: the rule its server sent), so no later stand-in run has it
+        TunnelManager.resetServerRule()
+        TunnelManager.activeServerRoutingRule.value = null
+        TunnelManager.serverRoutingActive.value = false
     }
 
     const val BAR = "Изменения применятся после переподключения"

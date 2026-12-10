@@ -212,7 +212,9 @@ internal fun RulesTransferSheet(profileArg: String, close: () -> Unit) {
             is RoutingImportResult.Refused -> say(parsed.reason, ok = false)
             is RoutingImportResult.Ready -> {
                 val plan = parsed.plan
-                writeRoutes(owners.drafts, store, profile) { store.applyRoutingImport(plan, base = shown.takeIf { view.onServer }) }
+                // apps, domains and IPs only: the VPN made again as a copy makes it (once, also when the import moves the
+                // profile off its server's rule)
+                reloadingRun(context, listOf(profile)) { store.applyRoutingImport(plan, base = shown.takeIf { view.onServer }) }
                 val parts = listOfNotNull(
                     plan.apps?.let { context.getString(R.string.routes_imported_apps, plan.appCount) },
                     plan.domains?.let { context.getString(R.string.routes_imported_domains, plan.domainCount) },

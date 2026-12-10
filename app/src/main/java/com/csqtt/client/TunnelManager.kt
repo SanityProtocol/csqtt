@@ -1093,7 +1093,7 @@ object TunnelManager {
                             return@launch
                         }
                         val (clientIp, dns) = tunconfAddresses()
-                        noteServerRule(routingJsonStr, rule, newProcess = false, clientIp, dns)
+                        onRoutingPush(identity, routingJsonStr, rule, clientIp, dns)
                     }
                 }
             }
@@ -1295,9 +1295,10 @@ object TunnelManager {
             routingJson = routingJsonStr
         }
         // every new core process sends TUNCONF: a network swap, crash or VK-recovery restart starts the core with the
-        // routing of the tunnel's start, so what is in force now is sent again (review B1, M-57); a line with no rule
-        // says the server has none (B5b: the profile's stored one goes too)
-        noteServerRule(routingJson, newServerRule, newProcess = true, clientIp, dns)
+        // routing of the tunnel's start, so what is in force now is sent again (review B1, M-57). The rule itself comes
+        // in a ROUTING message of its own (rust-server protocol.rs: worker ≤ 1, after the GETCONF answer); a line that
+        // carries one is an older server's
+        onConnectLine(identity, routingJson, newServerRule, clientIp, dns)
 
         activeContext()?.let { ctx ->
             lastVpnStartAttemptMs = SystemClock.elapsedRealtime()
@@ -1713,7 +1714,7 @@ object TunnelManager {
                 startProgress.value = null
                 serverRoutingActive.value = false
                 activeServerRoutingRule.value = null
-                synchronized(routingPushLock) { sentRule = null }
+                resetServerRule()
                 serverAssignedWorkers.value = null
                 lastAppliedDns = null
                 vpnRebuildPending.set(false)
@@ -2711,7 +2712,7 @@ object TunnelManager {
         vpnRebuildPending.set(false)
         serverRoutingActive.value = false
         activeServerRoutingRule.value = null
-        synchronized(routingPushLock) { sentRule = null }
+        resetServerRule()
         serverAssignedWorkers.value = null
         restartJob?.cancel()
         restartJob = null
@@ -2930,17 +2931,83 @@ object TunnelManager {
     private var sentRule: ServerRoutingRule? = null
     private var ownChosen = false
 
+    /** B5b: the core process whose rule is awaited or came ([routingSeen]); under [routingPushLock]. */
+    private var routingProcess: Any? = null
+    private var routingSeen = false
+
     /**
-     * B5b (P3 plan §0 item 21): a rule the server sent — [rule], as [json] came — or, from a connect line ([newProcess]),
-     * none ([json] null). It is the run's, stored on the run's profile for the screens (never read back by a run), and put
-     * in force unless the profile has «Свои правила»: then it is kept, not applied.
+     * How long after a core process's first connect line a server that sent no rule is taken to have none (the max
+     * review's F1): the server sends its rule only to the stream of worker ≤ 1, after that worker's connect line, and says
+     * nothing when it has none. A rule that comes later still applies, and brings the profile's choice back.
      */
-    internal fun noteServerRule(json: String?, rule: ServerRoutingRule?, newProcess: Boolean, clientIp: String, dns: String) {
+    @Volatile
+    internal var ruleWaitMs = 30_000L
+
+    /** The stored rule's writes, one at a time in the order they were asked (DataStore takes them in that order). */
+    private val ruleWrites = Dispatchers.IO.limitedParallelism(1)
+
+    /** A start, a switch onto another profile, a stop: no rule of this run's server is known. */
+    internal fun resetServerRule() = synchronized(routingPushLock) {
+        sentRule = null
+        routingProcess = null
+        routingSeen = false
+    }
+
+    /**
+     * B5b: a connect line of core process [process]. Its first tells the new core what is in force — the rule kept from
+     * the process before it (a network swap, a crash restart) or the own rules — and waits [ruleWaitMs] for the server's
+     * rule: none by then, the server has none. A later line of the same process — the panel's DNS or group edited, a
+     * lost interface, a retry — changes nothing of the rule. A line carrying a rule ([json], an older server's) is its push.
+     */
+    private fun onConnectLine(process: Any, json: String?, rule: ServerRoutingRule?, clientIp: String, dns: String) {
+        if (json != null && rule != null) {
+            onRoutingPush(process, json, rule, clientIp, dns)
+            return
+        }
+        val first = synchronized(routingPushLock) {
+            (routingProcess !== process).also { fresh ->
+                if (fresh) {
+                    routingProcess = process
+                    routingSeen = false
+                }
+            }
+        }
+        if (!first) return
+        settleServerRule(newProcess = true, clientIp, dns)
+        activeScope.launch {
+            delay(ruleWaitMs)
+            val none = synchronized(routingPushLock) { routingProcess === process && !routingSeen }
+            if (none) noteServerRule(null, null, newProcess = false, clientIp, dns)
+        }
+    }
+
+    /**
+     * B5b: the rule core process [process] passed on from its server. The first of a process it has not had a connect line
+     * of yet (the core does not order the two) also tells the new core.
+     */
+    private fun onRoutingPush(process: Any, json: String, rule: ServerRoutingRule, clientIp: String, dns: String) {
+        val first = synchronized(routingPushLock) {
+            (routingProcess !== process).also { routingProcess = process; routingSeen = true }
+        }
+        noteServerRule(json, rule, newProcess = first, clientIp, dns)
+    }
+
+    /** A connect line and a push of a stand-in core process, as the parser hands them on (device tests: no core runs). */
+    internal fun connectLineForTest(process: Any, json: String?, rule: ServerRoutingRule?) = onConnectLine(process, json, rule, "", "")
+    internal fun routingPushForTest(process: Any, json: String, rule: ServerRoutingRule) = onRoutingPush(process, json, rule, "", "")
+
+    /**
+     * B5b (P3 plan §0 item 21): a rule the server sent — [rule], as [json] came — or none ([json] null: none came in
+     * [ruleWaitMs] after a process's first connect line). It is the run's, stored on the run's profile for the screens
+     * (never read back by a run), and put in force unless the profile has «Свои правила»: then it is kept, not applied.
+     * [newProcess]: the first a new core process hears of routing — it is told whatever is in force.
+     */
+    private fun noteServerRule(json: String?, rule: ServerRoutingRule?, newProcess: Boolean, clientIp: String, dns: String) {
         // the profile the arrival belongs to, not the one a later write would look up
         val profile = sourceProfile
         synchronized(routingPushLock) { sentRule = rule }
         if (profile >= 0) (observersContext ?: activeContext())?.let { ctx ->
-            scope.launch { runCatching { SettingsStore(ctx, ProfileScope.Fixed(profile)).saveServerRoutingRule(json) } }
+            scope.launch(ruleWrites) { runCatching { SettingsStore(ctx, ProfileScope.Fixed(profile)).saveServerRoutingRule(json) } }
         }
         settleServerRule(newProcess, clientIp, dns)
     }

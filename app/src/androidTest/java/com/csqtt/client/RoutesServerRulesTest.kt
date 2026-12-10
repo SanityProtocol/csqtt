@@ -68,6 +68,7 @@ class RoutesServerRulesTest {
 
     @After
     fun restore() {
+        TunnelManager.ruleWaitMs = 30_000L
         ShellTestKit.tunnelOff()
         TunnelManager.activeServerRoutingRule.value = null
         TunnelManager.serverRoutingActive.value = false
@@ -93,8 +94,10 @@ class RoutesServerRulesTest {
     fun theSwitchWithTheTunnelOnTakesEffectAtOnceAndTheTunnelStays() {
         runBlocking { run.saveServerRoutingRule(JSON) }
         ShellTestKit.tunnelOn(RUN)
-        // the connect line as the parser hands it on
-        TunnelManager.noteServerRule(JSON, rule, newProcess = true, "", "")
+        // a core process's connect line, then its server's rule, as the parser hands them on
+        val process = Any()
+        TunnelManager.connectLineForTest(process, null, null)
+        TunnelManager.routingPushForTest(process, JSON, rule)
         assertEquals(rule, inForce())
         ActivityScenario.launch(MainActivity::class.java).use {
             openRoutes()
@@ -116,7 +119,9 @@ class RoutesServerRulesTest {
     fun aRulePushedWhileTheProfileIsOnItsOwnRulesIsKeptAndNotApplied() {
         runBlocking { run.saveRoutingOwn(true) }
         ShellTestKit.tunnelOn(RUN)
-        TunnelManager.noteServerRule(JSON, rule, newProcess = true, "", "")
+        val process = Any()
+        TunnelManager.connectLineForTest(process, null, null)
+        TunnelManager.routingPushForTest(process, JSON, rule)
         // the choice reaches the run by its observer: whichever comes first, the own rules end in force
         val until = System.currentTimeMillis() + 5_000
         while (inForce() != null && System.currentTimeMillis() < until) Thread.sleep(20)
@@ -125,10 +130,56 @@ class RoutesServerRulesTest {
 
         val pushedJson = JSON.replace("\"y.example\"", "\"z.example\"")
         val pushed = parseServerRoutingRule(pushedJson)!!
-        TunnelManager.noteServerRule(pushedJson, pushed, newProcess = false, "", "")
+        TunnelManager.routingPushForTest(process, pushedJson, pushed)
         assertEquals("kept for the screens", pushed, runBlocking { awaitStored(pushed) })
         Thread.sleep(300)
         assertNull("not applied", inForce())
+    }
+
+    /**
+     * The server sends its rule in a message of its own after a connect line, and nothing when it has none (rust-server
+     * protocol.rs; the max review's F1): the line alone keeps the rule a process before had, a later line of the same
+     * process — the panel's DNS edited, a lost interface — changes nothing, and only a process whose rule did not come
+     * within the wait takes the server for one with none.
+     */
+    @Test
+    fun theRuleFollowsTheServersOwnMessageNotTheConnectLine() {
+        TunnelManager.ruleWaitMs = 600
+        ShellTestKit.tunnelOn(RUN)
+        val first = Any()
+        TunnelManager.connectLineForTest(first, null, null)
+        assertNull("no rule known yet: the own rules", inForce())
+        TunnelManager.routingPushForTest(first, JSON, rule)
+        assertEquals(rule, inForce())
+        assertEquals(rule, runBlocking { awaitStored(rule) })
+
+        // the same process's line again (the panel's DNS or a group edited; a lost interface): the rule stands
+        TunnelManager.connectLineForTest(first, null, null)
+        Thread.sleep(1_200)
+        assertEquals(rule, inForce())
+        assertEquals("still stored", rule, runBlocking { run.routesView.first().serverRule })
+
+        // a new core process (a network swap): the rule stays in force until its server says it again
+        val second = Any()
+        TunnelManager.connectLineForTest(second, null, null)
+        assertEquals(rule, inForce())
+        TunnelManager.routingPushForTest(second, JSON, rule)
+        Thread.sleep(1_200)
+        assertEquals(rule, inForce())
+        assertEquals(rule, runBlocking { run.routesView.first().serverRule })
+
+        // a process whose server sends no rule within the wait: the server has none — the own rules, the choice goes
+        val third = Any()
+        TunnelManager.connectLineForTest(third, null, null)
+        assertEquals(rule, inForce())
+        val until = System.currentTimeMillis() + 5_000
+        while (runBlocking { run.routesView.first().serverRule } != null && System.currentTimeMillis() < until) Thread.sleep(50)
+        assertNull(runBlocking { run.routesView.first().serverRule })
+        assertNull(inForce())
+        // and a rule that comes later still applies, and is stored again
+        TunnelManager.routingPushForTest(third, JSON, rule)
+        assertEquals(rule, inForce())
+        assertEquals(rule, runBlocking { awaitStored(rule) })
     }
 
     private suspend fun awaitStored(want: ServerRoutingRule): ServerRoutingRule? {

@@ -166,6 +166,17 @@ class ServerRulesChoiceTest {
         assertEquals(RoutingEntries.MAX_LOCAL_ENTRIES, set.rules.blackIps.split(',').size)
     }
 
+    @Test fun `a server's apps list that names none is every app through the tunnel as own rules too`() {
+        // what the run reads as every app through the tunnel (VpnPlan, packagesListed) — an own white list with nothing
+        // chosen would refuse to start (the max review's F2)
+        val rule = ServerRoutingRule(isWhite = true, packages = emptyList(), domains = emptyList(), templateDomains = false, packagesListed = false)
+        val own = RuleSet.of(rule).rules
+        assertFalse(own.appsWhitelist)
+        assertTrue(own.blackApps.isEmpty() && own.whiteApps.isEmpty())
+        // a white list that names packages stays one
+        assertTrue(RuleSet.of(rule.copy(packages = listOf("com.example.a"), packagesListed = true)).rules.appsWhitelist)
+    }
+
     @Test fun `each profile says what it uses now`() {
         val prefs = store()
         SettingsStore.noteServerRuleKey(prefs, 5, serverJson)
