@@ -291,10 +291,12 @@ class RoutesTabTest {
     private fun heading() = compose.onNode(hasText("Приложения") and isHeading()).fetchSemanticsNode().boundsInWindow
 
     /**
-     * While searching, Back, ✕, a drag down and the scrim put the search away first (the operator, 2026-12-10: «When I tap back or
-     * close or slide down - it goes back to the routing home. It should go back to the normal screen before I clicked on
-     * search»): the keyboard goes and the block comes back over the list still filtered by what was typed; the sheet stays
-     * and stores nothing — a slow, long pull of the list too, whose gesture outlasts the search. Out of the search the next Back closes it, storing the choice as any closing but «Отмена» does.
+     * While searching, Back, ✕, a drag down, a pull of the list and the scrim put the search away first (the operator,
+     * 2026-12-10: «When I tap back or close or slide down - it goes back to the routing home. It should go back to the
+     * normal screen before I clicked on search»): the keyboard goes and the block comes back over the list still filtered
+     * by what was typed; the sheet stays where it stood, its size kept, and stores nothing. Out of the search the next Back
+     * closes it, storing the choice as any closing but «Отмена» does. (A pull's step taken when the finger lets go, not
+     * halfway, is held by the bench's real-time pull, not here: under the test's clock the search never ends mid-swipe.)
      */
     @Test
     fun whileSearchingBackTheCloseButtonADragAndTheScrimPutTheSearchAwayFirst() {
@@ -309,6 +311,13 @@ class RoutesTabTest {
                     openRoutes()
                     compose.onNodeWithText("Приложения").performClick()
                     compose.waitUntil(10_000) { shown("Приложение 01") }
+                    // no search: the handle's strip beside the bar is no tap to close (the review's F1 — M3's handle closes
+                    // the sheet on a tap, and is as wide as the sheet only while a pull on it takes a step)
+                    val dp = InstrumentationRegistry.getInstrumentation().targetContext.resources.displayMetrics.density
+                    ShellTestKit.shell("input tap ${(100 * dp).toInt()} ${(heading().top - 12 * dp).toInt()}")
+                    Thread.sleep(1500)
+                    compose.waitForIdle()
+                    assertTrue("a tap beside the handle leaves the sheet open", shown("Сохранить"))
                     // a choice made and not stored yet: what a step out of the search must not store
                     compose.onNodeWithText("Приложение 05").performClick()
                     compose.waitUntil(5_000) { shown("Выбрано: 1 · идут напрямую") }
@@ -318,7 +327,7 @@ class RoutesTabTest {
                         "a drag" to {
                             compose.onNode(hasText("Приложения") and isHeading()).performTouchInput { swipeDown(startY = centerY, endY = centerY + 1600f) }
                         },
-                        // a slow, long pull of the list past its top: the sheet stays still to the end of the gesture
+                        // a slow, long pull of the list past its top
                         "a pull on the list" to {
                             compose.onNode(hasScrollToIndexAction()).performTouchInput { swipeDown(startY = top + 5f, endY = top + 1200f, durationMillis = 900) }
                         },
