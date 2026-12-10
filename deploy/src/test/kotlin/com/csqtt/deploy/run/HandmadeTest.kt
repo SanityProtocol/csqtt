@@ -163,8 +163,14 @@ class HandmadeTest {
         assertEquals("Манифест экземпляра потерян: «Починить» соберёт его заново", hexEntry.note)
         // its «Будет» says what changes and that the server is not restarted; the removal says what stays open (D4)
         val will = Proposer.offerPlan(entry, entry.offers.first(), c, inv, Version(2, 6, 0)).will
-        assertTrue(will.joinToString(), will.any { it.startsWith("Если сервер ставили не через приложение: папка current станет выпуском приложения") &&
-            it.endsWith("сервер не перезапускается") })
+        assertEquals(will.joinToString(), 2, will.size)
+        assertEquals("sanity-csqtt-vkcard.service: папка current станет выпуском приложения (её файлы останутся в нём), в службу " +
+            "добавится строка обновления, манифест будет записан по тому, что есть на сервере; сервер не перезапускается, клиенты не затрагиваются",
+            will.first())
+        // one the app made: its manifest rebuilt, and the same steps said as a condition (the card's verify 2, W5)
+        val hexWill = Proposer.offerPlan(hexEntry, hexEntry.offers.first(), Classifier.classify(hex), hex, Version(2, 6, 0)).will
+        assertTrue(hexWill.joinToString(), hexWill[0].endsWith(": его манифест будет собран заново по тому, что есть на сервере; сервер и клиенты не затрагиваются") &&
+            hexWill[1].startsWith("Если сервер ставили не через приложение: папка current станет выпуском приложения"))
         val opened = "Порты, открытые для него в общей зоне firewalld или правилами ufw с другим комментарием, "
         assertEquals(opened + "при удалении останутся открытыми", will.last())
         assertEquals(opened + "останутся открытыми",
@@ -173,8 +179,15 @@ class HandmadeTest {
         val tidied = inventory(unit("vkcard"), store("vkcard", "csqtt.db,env,manifest.json"), exe("vkcard", sha))
         val tidiedEntry = Manager.entries(Classifier.classify(tidied), Version(2, 6, 0), tidied).single()
         assertTrue(tidiedEntry.offers.map { it.action }.toString(), Action.REMOVE in tidiedEntry.offers.map { it.action })
-        assertEquals(opened + "останутся открытыми", Proposer.offerPlan(tidiedEntry, tidiedEntry.offers.first { it.action == Action.REMOVE },
-            Classifier.classify(tidied), tidied, Version(2, 6, 0)).will.last())
+        for (action in listOf(Action.REMOVE, Action.REMOVE_WITH_STORE)) {
+            assertEquals(action.name, opened + "останутся открытыми", Proposer.offerPlan(tidiedEntry, tidiedEntry.offers.first { it.action == action },
+                Classifier.classify(tidied), tidied, Version(2, 6, 0)).will.last())
+        }
+        // (one the app made says it for «Удалить» only while its manifest is lost, as before the card)
+        val hexWhole = inventory(unit("840cf0"), store("840cf0", "csqtt.db,env,manifest.json"), exe("840cf0", sha))
+        val hexWholeEntry = Manager.entries(Classifier.classify(hexWhole), Version(2, 6, 0), hexWhole).single()
+        assertEquals(listOf("sanity-csqtt-840cf0.service будет удалён вместе с клиентами и настройками"), Proposer.offerPlan(hexWholeEntry,
+            hexWholeEntry.offers.first { it.action == Action.REMOVE_WITH_STORE }, Classifier.classify(hexWhole), hexWhole, Version(2, 6, 0)).will)
         // the run: by the id, the release named for the build the check hashed, that binary re-checked first (D3)
         val plan = Maintenance.rebuildManifest(entry.installation, inv).planText()
         for (line in listOf("action=rebuild-manifest", "id=vkcard", "release=2.6.0-5a5a5a5a",
@@ -337,6 +350,11 @@ class HandmadeTest {
                 env.writeText("CSQTT_WEB_PASS=x\nCSQTT_MAIN_PASSWORD='any \"form\"'\n$bad")
                 assertEquals(bad, form + "its env sets CSQTT_WEB_SECRET_PATH in a form the app's env never has|check again",
                     rebuild(root, "2.6.0-5a5a5a5a").last())
+            }
+            // each of the five keys the runs read, held alike (the card's verify 2, W6)
+            for (key in listOf("CSQTT_WEB_USER", "CSQTT_WEB_PASS", "CSQTT_WEB_SECRET_PATH", "CSQTT_PUBLIC_IP", "CSQTT_PANEL_HOST")) {
+                env.writeText("CSQTT_MAIN_PASSWORD=m\n$key='v'\n")
+                assertEquals(key, form + "its env sets $key in a form the app's env never has|check again", rebuild(root, "2.6.0-5a5a5a5a").last())
             }
             env.delete()
             assertEquals(form + "it has no $state/env|check again", rebuild(root, "2.6.0-5a5a5a5a").last())
