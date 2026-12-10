@@ -20,6 +20,8 @@ import com.csqtt.client.ui.routes.RoutesAppsSheet
 import com.csqtt.client.ui.routes.RoutesListSheet
 import com.csqtt.client.ui.routes.RuListDialog
 import com.csqtt.client.ui.routes.RulesTransferSheet
+import com.csqtt.client.ui.routes.CopyRulesSheet
+import com.csqtt.client.ui.routes.ServerListSheet
 import com.csqtt.client.ui.server.CreateSecretsSheet
 import com.csqtt.client.ui.server.HostKeyDialog
 import com.csqtt.client.ui.server.InstanceDetailsSheet
@@ -90,6 +92,8 @@ internal object Routes {
     const val ROUTES_LIST = "routes-list"
     const val RULES_TRANSFER = "rules-transfer"
     const val RU_LIST = "ru-list"
+    const val SERVER_LIST = "server-list"
+    const val COPY_RULES = "copy-rules"
 
     /** A run's question that is no offer of an installation's: «Создать новый», and «Исправить» a problem of the box. */
     const val CONFIRM_CREATE = "create"
@@ -192,6 +196,9 @@ internal object Routes {
 
     /** «Список RU доменов»: what it is, and the whole list on GitHub. */
     fun ruList() = Dest(RU_LIST, Layer.Dialog)
+    /** B5b: a list of [profile]'s server's rule, to read: [kind] is one of [com.csqtt.client.ui.routes.ServerList]'s. */
+    fun serverList(profile: Int, kind: String) = Dest(SERVER_LIST, Layer.Sheet, "$profile|$kind")
+    fun copyRules(profile: Int) = Dest(COPY_RULES, Layer.Sheet, profile.toString())
 
     /** What stands for a subscription's URL where the URL itself must not be written. */
     fun subscriptionKey(url: String): String = url.trim().hashCode().toString()
@@ -232,6 +239,8 @@ internal object Routes {
         ROUTES_LIST to { dest, close -> RoutesListSheet(dest.arg, close) },
         RULES_TRANSFER to { dest, close -> RulesTransferSheet(dest.arg, close) },
         RU_LIST to { _, close -> RuListDialog(close) },
+        SERVER_LIST to { dest, close -> ServerListSheet(dest.arg, close) },
+        COPY_RULES to { dest, close -> CopyRulesSheet(dest.arg, close) },
     )
 
     /** Set by instrumented tests only: routes of their own beside the app's. */

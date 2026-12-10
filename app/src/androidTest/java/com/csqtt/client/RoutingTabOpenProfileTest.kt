@@ -15,9 +15,9 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * B5g, re-pointed by P3 B5a: a server's routing rule belongs to the run. «Маршруты» shows the rule's rows («Правила
- * сервера») in place of the profile's own only on the profile the run is on; a profile «Туннель» shows during the run
- * keeps its own rules, with the rules' file.
+ * B5g, re-pointed by P3 B5a and B5b: the rule a profile's server last sent is the profile's. «Маршруты» shows it — the
+ * choice «Правила сервера | Свои правила», on the server's rows — for the profile «Туннель» shows, with the tunnel on it,
+ * on another profile or off; a profile whose server sent none has its own rules and no choice.
  */
 @RunWith(AndroidJUnit4::class)
 class RoutingTabOpenProfileTest {
@@ -29,7 +29,7 @@ class RoutingTabOpenProfileTest {
         private const val RUN = 14
         private const val OTHER = 15
         private const val SERVER = "Правила сервера"
-        private const val OWN = "Импорт и экспорт правил"
+        private const val OWN = "Свои правила"
     }
 
     @get:Rule
@@ -51,29 +51,33 @@ class RoutingTabOpenProfileTest {
     private fun shown(text: String): Boolean = compose.onAllNodes(hasText(text)).fetchSemanticsNodes().isNotEmpty()
 
     @Test
-    fun theServerRuleStandsInForTheOwnRulesOnlyOnTheRunsProfile() {
+    fun theServerRuleIsTheProfilesWithTheTunnelOnElsewhereOrOff() {
         runBlocking {
             store.pickConnection(RUN)
             store.saveCsqttLinkMode(false)
+            // what a run on RUN left when its server sent a rule
+            SettingsStore(context, ProfileScope.Fixed(RUN)).saveServerRoutingRule(
+                """{"is_whitelist": false, "packages": ["com.example.bank"], "domains": ["a.example", "b.example"], "template_domains": true}""",
+            )
         }
-        // what a run on RUN holds when its server pushed a rule
         ShellTestKit.tunnelOn(RUN)
-        TunnelManager.activeServerRoutingRule.value = ServerRoutingRule(
-            isWhite = false, packages = listOf("com.example.bank"), domains = listOf("a.example", "b.example"), templateDomains = true,
-        )
-        TunnelManager.serverRoutingActive.value = true
         ActivityScenario.launch(MainActivity::class.java).use {
             compose.waitUntil(10_000) { shown("Маршруты") }
             compose.onNodeWithText("Маршруты").performClick()
-            compose.waitUntil(5_000) { shown(SERVER) && shown("Всё через туннель, кроме 2") && !shown(OWN) }
+            compose.waitUntil(5_000) { shown(SERVER) && shown(OWN) && shown("Всё через туннель, кроме 2") }
 
-            // another profile «Туннель» shows during the run: its own rules
+            // another profile «Туннель» shows during the run: its own rules, no choice
             runBlocking { store.pickConnection(OTHER) }
-            compose.waitUntil(5_000) { shown(OWN) && !shown(SERVER) }
+            compose.waitUntil(5_000) { !shown(OWN) && !shown(SERVER) && shown("Импорт и экспорт правил") }
 
-            // back on the run's profile: the server's rule again
+            // back on the run's profile: the choice again
             runBlocking { store.pickConnection(RUN) }
-            compose.waitUntil(5_000) { shown(SERVER) && !shown(OWN) }
+            compose.waitUntil(5_000) { shown(SERVER) && shown(OWN) }
+
+            // the tunnel off: the rule stays the profile's
+            ShellTestKit.tunnelOff()
+            compose.waitForIdle()
+            compose.waitUntil(5_000) { shown(SERVER) && shown(OWN) && shown("Всё через туннель, кроме 2") }
         }
     }
 }

@@ -114,7 +114,7 @@ internal object InstalledApps {
 }
 
 /** The icons of the rows on screen, kept for the next ones: at most [SIZE] of them, each drawn at 96 px. */
-private object AppIcons {
+internal object AppIcons {
     private const val SIZE = 120
     private const val PX = 96
     private val cache = LruCache<String, ImageBitmap>(SIZE)

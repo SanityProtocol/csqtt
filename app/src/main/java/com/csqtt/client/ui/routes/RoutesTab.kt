@@ -62,6 +62,7 @@ import com.csqtt.client.draftLeft
 import com.csqtt.client.draftStands
 import com.csqtt.client.ui.components.Card
 import com.csqtt.client.ui.components.Field
+import com.csqtt.client.ui.components.Seg
 import com.csqtt.client.ui.components.Select
 import com.csqtt.client.ui.components.SwitchRow
 import com.csqtt.client.ui.components.Toggle
@@ -102,10 +103,12 @@ internal fun writeRoutes(drafts: Drafts, store: SettingsStore, profile: Int, wri
 internal fun dnsLeftKey(profile: Int, epoch: Int) = "tunnel:$profile:$epoch:dns:left"
 
 /**
- * «Маршруты» (the canvas, F-Routes; plan §0 item 21, card B5a): what goes through the tunnel and what goes direct, for the
- * profile «Туннель» shows, named by «Туннель»'s own line. The rules — apps, domains, IPs, «Список RU доменов» — then DNS,
- * then the local networks, then the rules' file. While a run on this profile has a rule its server sent, the rule's rows
- * are shown in place of the profile's own, read only, as the run uses them (B5b adds the choice between the two).
+ * «Маршруты» (the canvas, F-Routes, F-RoutesSynced, F-RoutesOwn; plan §0 item 21, cards B5a and B5b): what goes through
+ * the tunnel and what goes direct, for the profile «Туннель» shows, named by «Туннель»'s own line. A profile whose server
+ * sent a rule — kept from its last connect, with the tunnel on, off or elsewhere — has «Правила сервера | Свои правила»
+ * on top: the server's rows, each opening its list to read, or the profile's own, to change. A switch, like an edit of
+ * the own rules, takes effect at once with the tunnel on (the operator, 2026-12-10: «At once»). Then DNS, the local
+ * networks, «Скопировать правила» and the rules' file.
  */
 @Composable
 internal fun RoutesTab(auth: TunnelAuthSnapshot, epoch: Int, left: MutableMap<String, String>) {
@@ -119,24 +122,26 @@ internal fun RoutesTab(auth: TunnelAuthSnapshot, epoch: Int, left: MutableMap<St
     val connectionIndex by shell.connectionProfile.collectAsStateWithLifecycle(initialValue = null)
     // null until the store has answered: nothing is drawn from a default (§4.2 rule 3)
     val stored by store.routesView.collectAsStateWithLifecycle(initialValue = null)
-    val serverRule by TunnelManager.activeServerRoutingRule.collectAsStateWithLifecycle()
     val config by TunnelManager.config.collectAsStateWithLifecycle()
-    // the run, when it is this profile's: its server's rule and its DNS are this profile's to show
+    // the run, when it is this profile's: its DNS is this profile's to show
     val run = LocalRun.current?.takeIf { it.profile == profile }
     val view = stored
     if (view == null) {
         Spacer(Modifier.fillMaxSize())
         return
     }
-    val rule = serverRule?.takeIf { run != null }
+    val rule = view.serverRule
     val serverDns = config?.takeIf { run != null && it.startsWith("TUNCONF:") }?.removePrefix("TUNCONF:")?.split(":")?.getOrNull(1)
         ?.trim()?.takeIf { it.isNotEmpty() }
     val ruCount = remember { RuDomains.count(context) }
     val entry = entries.firstOrNull { it.index == profile }
     val connection = entries.firstOrNull { it.index == connectionIndex }?.takeIf { shownIsNotConnection(profile, connectionIndex) }
     val write = { block: suspend () -> Unit -> writeRoutes(drafts, store, profile, block) }
-    // what «Приложения» shows first, read while the tab is on screen: the sheet opens with its rows and their icons
-    if (rule == null) LaunchedEffect(profile) { readAppsAhead(context, if (view.appsWhitelist) view.whiteApps else view.blackApps) }
+    // what «Приложения» shows first — the own list or the server's — read while the tab is on screen: the sheet opens with
+    // its rows and their icons
+    LaunchedEffect(profile, view.onServer) {
+        readAppsAhead(context, if (view.onServer && rule != null) rule.packages.toSet() else if (view.appsWhitelist) view.whiteApps else view.blackApps)
+    }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {
         Column(
@@ -149,7 +154,13 @@ internal fun RoutesTab(auth: TunnelAuthSnapshot, epoch: Int, left: MutableMap<St
             }
             if (entry != null) ShownProfile(entry, connection, onTunnel = false)
             if (rule != null) {
-                ServerRules(rule, ruCount)
+                Seg(
+                    listOf(stringResource(R.string.routes_server_rules), stringResource(R.string.routes_own_rules)),
+                    if (view.own) 1 else 0, { picked -> write { store.saveRoutingOwn(picked == 1) } },
+                )
+            }
+            if (rule != null && view.onServer) {
+                ServerRules(rule, ruCount) { kind -> nav.open(Routes.serverList(profile, kind)) }
             } else {
                 OwnRules(
                     view, ruCount,
@@ -170,11 +181,9 @@ internal fun RoutesTab(auth: TunnelAuthSnapshot, epoch: Int, left: MutableMap<St
                 )
                 Text(stringResource(R.string.routes_lan_server), style = Type.sub, color = Csq.colors.muted)
             }
-            // the rules' file is the profile's own rules: not while the server's stand in their place (as classic)
-            if (rule == null) {
-                Card(flush = true) {
-                    RuleRow(Icons.upDown, stringResource(R.string.routes_transfer), null) { nav.open(Routes.rulesTransfer(profile)) }
-                }
+            Card(flush = true) {
+                RuleRow(Icons.copy, stringResource(R.string.routes_copy), null) { nav.open(Routes.copyRules(profile)) }
+                RuleRow(Icons.upDown, stringResource(R.string.routes_transfer), null, divided = true) { nav.open(Routes.rulesTransfer(profile)) }
             }
         }
     }
@@ -260,16 +269,11 @@ private fun OwnRules(
 }
 
 /**
- * The rule a run on this profile has from its server, as the run uses it (M-55's rows): to read, nothing to open or
- * change here (B5b: «Правила сервера | Свои правила», and the server's lists in sheets of their own).
+ * «Правила сервера»: the rule this profile's server last sent (M-55's rows); a row with entries opens its list to read
+ * ([onOpen] with [ServerList]'s kind), «Не настроено» opens nothing, the RU list's switch is the server's, locked.
  */
 @Composable
-private fun ServerRules(rule: ServerRoutingRule, ruCount: Int) {
-    val colors = Csq.colors
-    Column(Modifier.padding(horizontal = 4.dp)) {
-        Text(stringResource(R.string.routes_server_rules), style = Type.section, color = colors.text)
-        Text(stringResource(R.string.routes_server_rules_sub), style = Type.sub, color = colors.muted)
-    }
+private fun ServerRules(rule: ServerRoutingRule, ruCount: Int, onOpen: (String) -> Unit) {
     fun sub(white: Boolean, count: Int, listed: Boolean = count > 0) = when {
         !listed -> null
         white -> R.string.routes_only to count
@@ -279,9 +283,18 @@ private fun ServerRules(rule: ServerRoutingRule, ruCount: Int) {
     val domains = sub(rule.domainsIsWhite, rule.domains.size)
     val ips = sub(rule.ipIsWhite, rule.ips.size)
     Card(flush = true) {
-        RuleRow(Icons.phone, stringResource(R.string.routes_apps), apps?.let { stringResource(it.first, it.second) } ?: stringResource(R.string.routes_all_tunnel), onClick = null)
-        RuleRow(Icons.globe, stringResource(R.string.routes_domains), domains?.let { stringResource(it.first, it.second) } ?: stringResource(R.string.routes_not_set), divided = true, onClick = null)
-        RuleRow(null, stringResource(R.string.routes_ips), ips?.let { stringResource(it.first, it.second) } ?: stringResource(R.string.routes_not_set), divided = true, mark = "IP", onClick = null)
+        RuleRow(
+            Icons.phone, stringResource(R.string.routes_apps), apps?.let { stringResource(it.first, it.second) } ?: stringResource(R.string.routes_all_tunnel),
+            onClick = { onOpen(ServerList.APPS) }.takeIf { rule.packages.isNotEmpty() },
+        )
+        RuleRow(
+            Icons.globe, stringResource(R.string.routes_domains), domains?.let { stringResource(it.first, it.second) } ?: stringResource(R.string.routes_not_set),
+            divided = true, onClick = { onOpen(ServerList.DOMAINS) }.takeIf { rule.domains.isNotEmpty() },
+        )
+        RuleRow(
+            null, stringResource(R.string.routes_ips), ips?.let { stringResource(it.first, it.second) } ?: stringResource(R.string.routes_not_set),
+            divided = true, mark = "IP", onClick = { onOpen(ServerList.IPS) }.takeIf { rule.ips.isNotEmpty() },
+        )
         RuListRow(on = rule.templateDomains, whitelist = rule.domainsIsWhite, count = ruCount, locked = true, onChange = {})
     }
 }

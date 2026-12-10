@@ -87,7 +87,10 @@ internal fun dnsRefusal(text: String, lanBypass: Boolean): DnsRefusal? {
     return null
 }
 
-/** What «Маршруты» shows of a profile's own rules, read at once ([SettingsStore.routesView]); VK's apps are never listed. */
+/**
+ * What «Маршруты» shows of a profile, read at once ([SettingsStore.routesView]): its own rules (VK's apps are never listed),
+ * and since B5b the rule its server last sent ([serverRule]) and the choice between the two ([own]).
+ */
 internal data class RoutesView(
     val appsWhitelist: Boolean = false,
     val blackApps: Set<String> = emptySet(),
@@ -96,7 +99,25 @@ internal data class RoutesView(
     val routing: RoutingSnapshot = RoutingSnapshot(templateDomainsEnabled = true),
     val lanBypass: Boolean = true,
     val dnsOverride: String = "",
+    val serverRule: ServerRoutingRule? = null,
+    val own: Boolean = false,
 ) {
+    /** «Правила сервера» is the choice and there is a rule to follow: the tab shows the server's. */
+    val onServer: Boolean get() = serverRule != null && !own
+
+    /** The profile's own rules, whole. */
+    val ownRules: RuleSet get() = RuleSet(allApps, asImportCurrent)
+
+    /** What the profile uses now — its server's rule or its own: what a copy takes and an export writes (B5b). */
+    val inForce: RuleSet get() = serverRule?.takeIf { onServer }?.let(RuleSet::of) ?: ownRules
+
+    /** What «Скопировать правила» says the profile uses. */
+    val use: RulesUse get() = when {
+        onServer -> RulesUse.Server
+        ownRules.allTunnel -> RulesUse.AllTunnel
+        else -> RulesUse.Own
+    }
+
     /** The rules as an import merges into them and an export writes them ([RoutingRulesImport], [RoutingRulesExport]). */
     val asImportCurrent: RoutingImportCurrent
         get() = RoutingImportCurrent(
@@ -118,5 +139,69 @@ internal sealed interface DnsChoice {
             stored.isBlank() -> Server
             else -> DnsProviders.of(stored)?.takeIf { it in DnsProviders.SHORT }?.let(::Provider) ?: Manual
         }
+    }
+}
+
+/**
+ * A profile's routing rules whole — apps (with «Все с VPN»), domains (with «Список RU доменов»), IPs; not DNS, not the local
+ * networks: what «Скопировать правила» takes from a source and writes to its targets (B5b, P3 plan §0 item 21).
+ * [overCap]: the entries a server's list held past the own lists' cap, left out.
+ */
+internal data class RuleSet(val allApps: Boolean, val rules: RoutingImportCurrent, val overCap: Int = 0) {
+    /** Nothing goes direct: no app, domain or address listed (or «Все с VPN»), the RU list off or not acting. */
+    val allTunnel: Boolean get() {
+        val apps = allApps || (!rules.appsWhitelist && rules.blackApps.isEmpty())
+        val routing = RoutingSnapshot(
+            domainIsWhitelist = rules.domainsWhitelist, directDomainsBlack = rules.blackDomains, directDomainsWhite = rules.whiteDomains,
+            templateDomainsEnabled = rules.templateDomains, ipIsWhitelist = rules.ipsWhitelist, directIpsBlack = rules.blackIps,
+            directIpsWhite = rules.whiteIps,
+        )
+        return apps && !routing.hasDomainRules && !routing.hasIpRules
+    }
+
+    companion object {
+        /** A server's rule as own rules: each kind's mode and list (the other mode's list empty), its RU list choice. */
+        fun of(rule: ServerRoutingRule): RuleSet {
+            var over = 0
+            fun capped(list: List<String>): String {
+                over += (list.size - RoutingEntries.MAX_LOCAL_ENTRIES).coerceAtLeast(0)
+                return list.take(RoutingEntries.MAX_LOCAL_ENTRIES).joinToString(",")
+            }
+            val apps = rule.packages.filter { it !in VpnPlan.VK_PACKAGES }.toSet()
+            val domains = capped(rule.domains)
+            val ips = capped(rule.ips)
+            return RuleSet(
+                allApps = false,
+                rules = RoutingImportCurrent(
+                    appsWhitelist = rule.isWhite,
+                    blackApps = if (rule.isWhite) emptySet() else apps,
+                    whiteApps = if (rule.isWhite) apps else emptySet(),
+                    domainsWhitelist = rule.domainsIsWhite,
+                    blackDomains = if (rule.domainsIsWhite) "" else domains,
+                    whiteDomains = if (rule.domainsIsWhite) domains else "",
+                    ipsWhitelist = rule.ipIsWhite,
+                    blackIps = if (rule.ipIsWhite) "" else ips,
+                    whiteIps = if (rule.ipIsWhite) ips else "",
+                    templateDomains = rule.templateDomains,
+                ),
+                overCap = over,
+            )
+        }
+    }
+}
+
+/** What a profile uses now, as «Скопировать правила» says it of each row. */
+internal enum class RulesUse { Server, Own, AllTunnel }
+
+/** Where a copy takes its rules from: a profile — what it uses now — or the rule a profile's server last sent. */
+internal sealed interface RulesSource {
+    data class Profile(val profile: Int) : RulesSource
+    data class Server(val profile: Int) : RulesSource
+}
+
+/** A copy done: what it changed (for «Вернуть»), how many profiles took it, the entries left out past the cap. */
+internal class CopyDone(val removed: Removed, val profiles: Int, val overCap: Int) {
+    companion object {
+        val NOTHING = CopyDone(Removed.NOTHING, 0, 0)
     }
 }

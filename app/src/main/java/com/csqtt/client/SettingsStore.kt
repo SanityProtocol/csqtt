@@ -587,6 +587,11 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         private val APP_ROUTING_ALL = profileBoolean("app_routing_all")
         private val LAN_BYPASS = profileBoolean("lan_bypass")
         private val DNS_OVERRIDE = profileString("dns_override")
+        // B5b (P3 plan §0 item 21): the rule this profile's server last sent, the JSON as it came — written by a run on
+        // the profile, removed by a connect that brings none; the screens' copy, never read by a run — and the choice,
+        // «Свои правила» (true) or «Правила сервера» (absent: what was in force before the choice existed)
+        private val SERVER_ROUTING_RULE = profileString("server_routing_rule")
+        private val ROUTING_OWN = profileBoolean("routing_own")
 
         private val THEME_MODE = stringPreferencesKey("theme_mode")
         private val IS_DYNAMIC_COLOR = booleanPreferencesKey("is_dynamic_color")
@@ -2239,6 +2244,116 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
          * seen by «Вернуть», also a writer that moves no epoch (a refresh's new node) and a key the deletion did not
          * touch (the mode an emptied last profile keeps; the review's F8).
          */
+        internal fun routingSnapshotOf(prefs: Preferences, profile: Int) = RoutingSnapshot(
+            domainIsWhitelist = prefs[getProfileKey(DOMAIN_IS_WHITELIST, profile)] ?: false,
+            directDomainsBlack = prefs[getProfileKey(DIRECT_DOMAINS_BLACK, profile)]
+                ?: prefs[getProfileKey(DIRECT_DOMAINS, profile)]
+                ?: "",
+            directDomainsWhite = prefs[getProfileKey(DIRECT_DOMAINS_WHITE, profile)] ?: "",
+            templateDomainsEnabled = prefs[getProfileKey(TEMPLATE_DOMAINS_ENABLED, profile)] ?: true,
+            ipIsWhitelist = prefs[getProfileKey(IP_IS_WHITELIST, profile)] ?: false,
+            directIpsBlack = prefs[getProfileKey(DIRECT_IPS_BLACK, profile)] ?: "",
+            directIpsWhite = prefs[getProfileKey(DIRECT_IPS_WHITE, profile)] ?: "",
+        )
+
+        /** «Маршруты» of [profile] in one read: its own rules (VK's apps never listed), its server's last rule, the choice. */
+        internal fun routesViewOf(prefs: Preferences, profile: Int): RoutesView {
+            fun apps(key: Preferences.Key<String>) = prefs[getProfileKey(key, profile)].orEmpty().split(',')
+                .filter { it.isNotBlank() && it !in VpnPlan.VK_PACKAGES }.toSet()
+            return RoutesView(
+                appsWhitelist = prefs[getProfileKey(IS_WHITELIST, profile)] ?: false,
+                blackApps = apps(EXCLUDED_APPS),
+                whiteApps = apps(WHITELIST_APPS),
+                allApps = prefs[getProfileKey(APP_ROUTING_ALL, profile)] ?: false,
+                routing = routingSnapshotOf(prefs, profile),
+                lanBypass = prefs[getProfileKey(LAN_BYPASS, profile)] ?: true,
+                dnsOverride = prefs[getProfileKey(DNS_OVERRIDE, profile)].orEmpty(),
+                serverRule = storedServerRule(prefs, profile),
+                own = prefs[getProfileKey(ROUTING_OWN, profile)] == true,
+            )
+        }
+
+        /** B5b: the rule [profile]'s server last sent, as the parser reads it; none when absent or no longer read. */
+        internal fun storedServerRule(prefs: Preferences, profile: Int): ServerRoutingRule? =
+            prefs[getProfileKey(SERVER_ROUTING_RULE, profile)]?.let(::parseServerRoutingRule)
+
+        /**
+         * M-63's import in [prefs], on [profile]: every selected section of [plan]; with [base] (B5b: the server's rule the
+         * tab showed) that rule written whole as the profile's own first, the plan over it, and «Свои правила» chosen.
+         */
+        internal fun applyRoutingImportKeys(prefs: MutablePreferences, profile: Int, plan: RoutingImportPlan, base: RuleSet?) {
+            if (base != null) {
+                writeRules(prefs, profile, base)
+                prefs[getProfileKey(ROUTING_OWN, profile)] = true
+            }
+            plan.apps?.let { apps ->
+                apps.black?.let { prefs[getProfileKey(EXCLUDED_APPS, profile)] = it.sorted().joinToString(",") }
+                apps.white?.let { prefs[getProfileKey(WHITELIST_APPS, profile)] = it.sorted().joinToString(",") }
+                apps.isWhitelist?.let { prefs[getProfileKey(IS_WHITELIST, profile)] = it }
+                prefs[SPLIT_TUNNEL_WHITELIST_MIGRATED] = true
+            }
+            plan.domains?.let { domains ->
+                domains.isWhitelist?.let { prefs[getProfileKey(DOMAIN_IS_WHITELIST, profile)] = it }
+                domains.templateDomains?.let { prefs[getProfileKey(TEMPLATE_DOMAINS_ENABLED, profile)] = it }
+                domains.black?.let { prefs[getProfileKey(DIRECT_DOMAINS_BLACK, profile)] = it.joinToString(",") }
+                domains.white?.let { prefs[getProfileKey(DIRECT_DOMAINS_WHITE, profile)] = it.joinToString(",") }
+            }
+            plan.ips?.let { ips ->
+                ips.isWhitelist?.let { prefs[getProfileKey(IP_IS_WHITELIST, profile)] = it }
+                prefs[getProfileKey(IP_ROUTING_ENABLED, profile)] = true
+                ips.black?.let { prefs[getProfileKey(DIRECT_IPS_BLACK, profile)] = it.joinToString(",") }
+                ips.white?.let { prefs[getProfileKey(DIRECT_IPS_WHITE, profile)] = it.joinToString(",") }
+            }
+        }
+
+        /** B5b: «Свои правила» ([own]) or «Правила сервера» — the key's absence — on [profile]; nothing else is written. */
+        internal fun chooseRulesKeys(prefs: MutablePreferences, profile: Int, own: Boolean) {
+            val key = getProfileKey(ROUTING_OWN, profile)
+            if (own) prefs[key] = true else prefs.remove(key)
+        }
+
+        /** B5b: [json] — what the server sent — stored on [profile] when it differs; null removes it. */
+        internal fun noteServerRuleKey(prefs: MutablePreferences, profile: Int, json: String?) {
+            val key = getProfileKey(SERVER_ROUTING_RULE, profile)
+            if (json == null) prefs.remove(key) else if (prefs[key] != json) prefs[key] = json
+        }
+
+        /**
+         * B5b «Скопировать правила» in [prefs]: [rules] in place of each target's own — apps, domains, IPs, «Все с VPN» and
+         * «Список RU доменов»; not DNS, not LAN, not the stored rule — and «Свои правила» chosen there (else the copy would
+         * not show where a server's rule is stored). A target that is no profile by now is passed over. What it changed
+         * is kept for «Вернуть» ([restoreRemovedKeys]).
+         */
+        internal fun copyRulesKeys(prefs: MutablePreferences, rules: RuleSet, targets: Collection<Int>): CopyDone {
+            val existing = profileEntries(prefs).mapTo(HashSet()) { it.index }
+            val to = targets.filter { it in existing }.distinct()
+            val removed = removing(prefs, emptySet()) { edit ->
+                for (profile in to) {
+                    writeRules(edit, profile, rules)
+                    edit[getProfileKey(ROUTING_OWN, profile)] = true
+                }
+            }
+            return CopyDone(removed, to.size, rules.overCap)
+        }
+
+        /** [rules] as [profile]'s own, whole (what a copy and an import over the server's rule write). */
+        private fun writeRules(prefs: MutablePreferences, profile: Int, rules: RuleSet) {
+            val r = rules.rules
+            prefs[getProfileKey(APP_ROUTING_ALL, profile)] = rules.allApps
+            prefs[getProfileKey(IS_WHITELIST, profile)] = r.appsWhitelist
+            prefs[getProfileKey(EXCLUDED_APPS, profile)] = r.blackApps.sorted().joinToString(",")
+            prefs[getProfileKey(WHITELIST_APPS, profile)] = r.whiteApps.sorted().joinToString(",")
+            prefs[SPLIT_TUNNEL_WHITELIST_MIGRATED] = true
+            prefs[getProfileKey(DOMAIN_IS_WHITELIST, profile)] = r.domainsWhitelist
+            prefs[getProfileKey(TEMPLATE_DOMAINS_ENABLED, profile)] = r.templateDomains
+            prefs[getProfileKey(DIRECT_DOMAINS_BLACK, profile)] = r.blackDomains
+            prefs[getProfileKey(DIRECT_DOMAINS_WHITE, profile)] = r.whiteDomains
+            prefs[getProfileKey(IP_IS_WHITELIST, profile)] = r.ipsWhitelist
+            prefs[getProfileKey(IP_ROUTING_ENABLED, profile)] = true
+            prefs[getProfileKey(DIRECT_IPS_BLACK, profile)] = r.blackIps
+            prefs[getProfileKey(DIRECT_IPS_WHITE, profile)] = r.whiteIps
+        }
+
         internal fun removing(prefs: MutablePreferences, slots: Set<Int>, change: (MutablePreferences) -> Unit): Removed {
             val was = HashMap(prefs.asMap())
             // as the store reads it — the stored one, else the open profile, else the first — and not put together again
@@ -2697,33 +2812,43 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         }
     }
 
-    /** «Маршруты»: everything the tab shows of the profile's own rules, in one read (B5a). */
-    internal val routesView: Flow<RoutesView> = dataStore.data.map { prefs ->
-        val profile = selectedProfile(prefs)
-        fun apps(key: Preferences.Key<String>) = prefs[getProfileKey(key, profile)].orEmpty().split(',')
-            .filter { it.isNotBlank() && it !in VpnPlan.VK_PACKAGES }.toSet()
-        RoutesView(
-            appsWhitelist = prefs[getProfileKey(IS_WHITELIST, profile)] ?: false,
-            blackApps = apps(EXCLUDED_APPS),
-            whiteApps = apps(WHITELIST_APPS),
-            allApps = prefs[getProfileKey(APP_ROUTING_ALL, profile)] ?: false,
-            routing = routingSnapshotOf(prefs, profile),
-            lanBypass = prefs[getProfileKey(LAN_BYPASS, profile)] ?: true,
-            dnsOverride = prefs[getProfileKey(DNS_OVERRIDE, profile)].orEmpty(),
-        )
+    /** «Маршруты»: everything the tab shows of the profile's rules — its own, its server's and the choice — in one read. */
+    internal val routesView: Flow<RoutesView> = dataStore.data.map { prefs -> routesViewOf(prefs, selectedProfile(prefs)) }.distinctUntilChanged()
+
+    /** B5b: what each profile uses now, for «Скопировать правила»'s rows. */
+    internal val rulesUses: Flow<Map<Int, RulesUse>> = dataStore.data.map { prefs ->
+        profileEntries(prefs).associate { it.index to routesViewOf(prefs, it.index).use }
     }.distinctUntilChanged()
 
-    private fun routingSnapshotOf(prefs: Preferences, profile: Int) = RoutingSnapshot(
-        domainIsWhitelist = prefs[getProfileKey(DOMAIN_IS_WHITELIST, profile)] ?: false,
-        directDomainsBlack = prefs[getProfileKey(DIRECT_DOMAINS_BLACK, profile)]
-            ?: prefs[getProfileKey(DIRECT_DOMAINS, profile)]
-            ?: "",
-        directDomainsWhite = prefs[getProfileKey(DIRECT_DOMAINS_WHITE, profile)] ?: "",
-        templateDomainsEnabled = prefs[getProfileKey(TEMPLATE_DOMAINS_ENABLED, profile)] ?: true,
-        ipIsWhitelist = prefs[getProfileKey(IP_IS_WHITELIST, profile)] ?: false,
-        directIpsBlack = prefs[getProfileKey(DIRECT_IPS_BLACK, profile)] ?: "",
-        directIpsWhite = prefs[getProfileKey(DIRECT_IPS_WHITE, profile)] ?: "",
-    )
+    /** B5b: the choice of the profile this store reads — «Свои правила» (true) or «Правила сервера». */
+    internal val routingOwn: Flow<Boolean> = dataStore.data.map { it[getProfileKey(ROUTING_OWN, selectedProfile(it))] == true }.distinctUntilChanged()
+
+    /** B5b: «Свои правила» or «Правила сервера» on this profile; the server's is the key's absence, as before the choice. */
+    internal suspend fun saveRoutingOwn(own: Boolean) {
+        dataStore.edit { chooseRulesKeys(it, selectedProfile(it), own) }
+    }
+
+    /** B5b: the rule this profile's server sent, as it came; null — a connect that brought none — removes it. */
+    internal suspend fun saveServerRoutingRule(json: String?) {
+        dataStore.edit { noteServerRuleKey(it, selectedProfile(it), json) }
+    }
+
+    /**
+     * B5b «Скопировать правила»: what [source] uses now — read in the same edit — in place of each target's own rules,
+     * with «Свои правила» chosen there, kept for «Вернуть». Nothing is written when the source has nothing to give (its
+     * server's rule went meanwhile).
+     */
+    internal suspend fun copyRules(source: RulesSource, targets: Collection<Int>): CopyDone {
+        var done = CopyDone.NOTHING
+        dataStore.edit { prefs ->
+            val rules = when (source) {
+                is RulesSource.Profile -> routesViewOf(prefs, source.profile).inForce
+                is RulesSource.Server -> storedServerRule(prefs, source.profile)?.let(RuleSet::of)
+            }
+            if (rules != null) done = copyRulesKeys(prefs, rules, targets)
+        }
+        return done
+    }
 
     /** M-57: the active profile's domain and IP rules in one read (the black domain list falls back to the legacy key). */
     internal val routingSnapshot: Flow<RoutingSnapshot> = dataStore.data.map { prefs ->
@@ -4185,29 +4310,13 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         }
     }
 
-    /** M-63: a validated rules import, every selected section in one write. */
-    internal suspend fun applyRoutingImport(plan: RoutingImportPlan) {
-        dataStore.edit { prefs ->
-            val profile = selectedProfile(prefs)
-            plan.apps?.let { apps ->
-                apps.black?.let { prefs[getProfileKey(EXCLUDED_APPS, profile)] = it.sorted().joinToString(",") }
-                apps.white?.let { prefs[getProfileKey(WHITELIST_APPS, profile)] = it.sorted().joinToString(",") }
-                apps.isWhitelist?.let { prefs[getProfileKey(IS_WHITELIST, profile)] = it }
-                prefs[SPLIT_TUNNEL_WHITELIST_MIGRATED] = true
-            }
-            plan.domains?.let { domains ->
-                domains.isWhitelist?.let { prefs[getProfileKey(DOMAIN_IS_WHITELIST, profile)] = it }
-                domains.templateDomains?.let { prefs[getProfileKey(TEMPLATE_DOMAINS_ENABLED, profile)] = it }
-                domains.black?.let { prefs[getProfileKey(DIRECT_DOMAINS_BLACK, profile)] = it.joinToString(",") }
-                domains.white?.let { prefs[getProfileKey(DIRECT_DOMAINS_WHITE, profile)] = it.joinToString(",") }
-            }
-            plan.ips?.let { ips ->
-                ips.isWhitelist?.let { prefs[getProfileKey(IP_IS_WHITELIST, profile)] = it }
-                prefs[getProfileKey(IP_ROUTING_ENABLED, profile)] = true
-                ips.black?.let { prefs[getProfileKey(DIRECT_IPS_BLACK, profile)] = it.joinToString(",") }
-                ips.white?.let { prefs[getProfileKey(DIRECT_IPS_WHITE, profile)] = it.joinToString(",") }
-            }
-        }
+    /**
+     * M-63: a validated rules import, every selected section in one write. [base]: the server's rule the tab shows (B5b,
+     * «Правила сервера»): written whole as the profile's own first, the import over it, and «Свои правила» chosen — else
+     * the import would not show.
+     */
+    internal suspend fun applyRoutingImport(plan: RoutingImportPlan, base: RuleSet? = null) {
+        dataStore.edit { applyRoutingImportKeys(it, selectedProfile(it), plan, base) }
     }
 
     suspend fun saveLanBypass(enabled: Boolean) {
@@ -4564,6 +4673,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             exc.put("app_routing_all", prefs[getProfileKey(APP_ROUTING_ALL, p)] ?: false)
             exc.put("lan_bypass", prefs[getProfileKey(LAN_BYPASS, p)] ?: true)
             exc.put("dns_override", prefs[getProfileKey(DNS_OVERRIDE, p)] ?: "")
+            exc.put("routing_own", prefs[getProfileKey(ROUTING_OWN, p)] == true)
             root.put("exceptions", exc)
         }
 
@@ -4719,6 +4829,10 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                     if (exc.has("app_routing_all")) mutable[getProfileKey(APP_ROUTING_ALL, p)] = exc.getBoolean("app_routing_all")
                     if (held("lan_bypass")) mutable[getProfileKey(LAN_BYPASS, p)] = exc.getBoolean("lan_bypass")
                     if (exc.has("dns_override")) mutable[getProfileKey(DNS_OVERRIDE, p)] = exc.getString("dns_override")
+                    // B5b: the choice goes with the rules; a file from before it holds none and leaves the profile's
+                    if (exc.has("routing_own")) {
+                        if (exc.getBoolean("routing_own")) mutable[getProfileKey(ROUTING_OWN, p)] = true else mutable.remove(getProfileKey(ROUTING_OWN, p))
+                    }
                     // and its own black list as classic's switch left it: the list's domains out where THAT file's list was
                     // on — one that was off never copied them, and what it holds of them is the user's own (the verify's V1)
                     if (fileCopiedRuList(exc, older)) ruListOutOfOwnDomains(mutable, p, RuDomains.of(appContext).toSet())

@@ -1,0 +1,233 @@
+package com.csqtt.client
+
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.BeforeClass
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/**
+ * P3 B5b on a device (plan §0 item 21): «Правила сервера | Свои правила» on a profile whose server sent a rule. With a run
+ * on the profile a switch takes effect at once, the tunnel kept (the operator, 2026-12-10: «At once»); a rule the server
+ * pushes while the profile is on its own rules is kept, not applied; the server's rows open their lists to read;
+ * «Скопировать правила» both ways, with «Вернуть»; the choice travels in the settings file. A stand-in run has no core
+ * process: that the core's line went out is the live proof's.
+ */
+@RunWith(AndroidJUnit4::class)
+class RoutesServerRulesTest {
+    companion object {
+        @JvmStatic
+        @BeforeClass
+        fun noSystemPromptsOverTheApp() = ShellTestKit.noSystemPromptsOverTheApp()
+
+        private const val RUN = 21
+        private const val OTHER = 22
+        private const val SERVER = "Правила сервера"
+        private const val OWN = "Свои правила"
+
+        /** Two apps direct — one the emulator has, one it has not — and two domains direct, the RU list on; no addresses. */
+        private const val JSON = """{"is_whitelist": false, "packages": ["com.example.absent", "com.android.settings"],
+            "domains": ["x.example", "y.example"], "template_domains": true}"""
+    }
+
+    @get:Rule
+    val compose = createEmptyComposeRule()
+
+    private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
+    private val store by lazy { SettingsStore(context) }
+    private val run by lazy { SettingsStore(context, ProfileScope.Fixed(RUN)) }
+    private val other by lazy { SettingsStore(context, ProfileScope.Fixed(OTHER)) }
+    private val rule get() = parseServerRoutingRule(JSON)!!
+
+    @Before
+    fun twoOwnServerProfiles() = runBlocking {
+        store.clearProfile(RUN)
+        store.clearProfile(OTHER)
+        store.pickConnection(OTHER)
+        store.saveCsqttLinkMode(false)
+        other.saveFormAddress("203.0.113.2", null, store.profileEpoch.first())
+        store.pickConnection(RUN)
+        store.saveCsqttLinkMode(false)
+        run.saveFormAddress("203.0.113.1", null, store.profileEpoch.first())
+    }
+
+    @After
+    fun restore() {
+        ShellTestKit.tunnelOff()
+        TunnelManager.activeServerRoutingRule.value = null
+        TunnelManager.serverRoutingActive.value = false
+        runBlocking {
+            store.pickConnection(0)
+            store.deleteProfile(RUN)
+            store.deleteProfile(OTHER)
+        }
+    }
+
+    private fun shown(text: String): Boolean = compose.onAllNodes(hasText(text)).fetchSemanticsNodes().isNotEmpty()
+    private fun inForce() = TunnelManager.activeServerRoutingRule.value
+
+    private fun openRoutes() {
+        compose.waitUntil(10_000) { shown("Маршруты") }
+        compose.onAllNodes(hasText("Маршруты"))[0].performClick()
+        compose.waitUntil(10_000) { shown("Локальная сеть напрямую") }
+    }
+
+    private fun name(profile: Int) = runBlocking { store.profileEntries.first().first { it.index == profile }.name }
+
+    @Test
+    fun theSwitchWithTheTunnelOnTakesEffectAtOnceAndTheTunnelStays() {
+        runBlocking { run.saveServerRoutingRule(JSON) }
+        ShellTestKit.tunnelOn(RUN)
+        // the connect line as the parser hands it on
+        TunnelManager.noteServerRule(JSON, rule, newProcess = true, "", "")
+        assertEquals(rule, inForce())
+        ActivityScenario.launch(MainActivity::class.java).use {
+            openRoutes()
+            compose.waitUntil(5_000) { shown(OWN) && shown("Всё через туннель, кроме 2") }
+            compose.onNodeWithText(OWN).performClick()
+            compose.waitUntil(5_000) { inForce() == null }
+            assertTrue(runBlocking { run.routesView.first().own })
+            assertTrue("the tunnel stays: no stop, no start", TunnelManager.running.value && !TunnelManager.stopping.value && !TunnelManager.starting.value)
+            // the own rows, to change with the tunnel on: none set yet (the first «Свои правила» are empty)
+            compose.waitUntil(5_000) { shown("Всё через туннель") && !shown("Всё через туннель, кроме 2") }
+
+            compose.onNodeWithText(SERVER).performClick()
+            compose.waitUntil(5_000) { inForce() == rule }
+            assertTrue(TunnelManager.running.value && !TunnelManager.stopping.value)
+        }
+    }
+
+    @Test
+    fun aRulePushedWhileTheProfileIsOnItsOwnRulesIsKeptAndNotApplied() {
+        runBlocking { run.saveRoutingOwn(true) }
+        ShellTestKit.tunnelOn(RUN)
+        TunnelManager.noteServerRule(JSON, rule, newProcess = true, "", "")
+        // the choice reaches the run by its observer: whichever comes first, the own rules end in force
+        val until = System.currentTimeMillis() + 5_000
+        while (inForce() != null && System.currentTimeMillis() < until) Thread.sleep(20)
+        assertNull(inForce())
+        assertEquals(rule, runBlocking { awaitStored(rule) })
+
+        val pushedJson = JSON.replace("\"y.example\"", "\"z.example\"")
+        val pushed = parseServerRoutingRule(pushedJson)!!
+        TunnelManager.noteServerRule(pushedJson, pushed, newProcess = false, "", "")
+        assertEquals("kept for the screens", pushed, runBlocking { awaitStored(pushed) })
+        Thread.sleep(300)
+        assertNull("not applied", inForce())
+    }
+
+    private suspend fun awaitStored(want: ServerRoutingRule): ServerRoutingRule? {
+        val until = System.currentTimeMillis() + 5_000
+        while (System.currentTimeMillis() < until) {
+            val held = run.routesView.first().serverRule
+            if (held == want) return held
+            Thread.sleep(20)
+        }
+        return run.routesView.first().serverRule
+    }
+
+    @Test
+    fun theServerRowsOpenTheirListsToReadWithTheTunnelOff() {
+        runBlocking { run.saveServerRoutingRule(JSON) }
+        ActivityScenario.launch(MainActivity::class.java).use {
+            openRoutes()
+            compose.waitUntil(5_000) { shown(SERVER) && shown(OWN) && shown("Всё через туннель, кроме 2") }
+            compose.onNodeWithText("Приложения").performClick()
+            compose.waitUntil(5_000) { shown("2 приложения идут напрямую") }
+            compose.waitUntil(5_000) { shown("не установлено") && shown("com.example.absent") && shown("com.android.settings") }
+            compose.onNode(hasContentDescription("Закрыть")).performClick()
+            compose.waitUntil(5_000) { !shown("2 приложения идут напрямую") }
+
+            compose.onNodeWithText("Домены").performClick()
+            compose.waitUntil(5_000) { shown("2 домена идут напрямую") && shown("x.example") && shown("y.example") }
+            compose.onNode(hasContentDescription("Закрыть")).performClick()
+            compose.waitUntil(5_000) { !shown("x.example") }
+
+            // «Не настроено» opens nothing
+            compose.onNodeWithText("IP-адреса").performClick()
+            compose.waitForIdle()
+            Thread.sleep(500)
+            assertTrue("no sheet", compose.onAllNodes(hasContentDescription("Закрыть")).fetchSemanticsNodes().isEmpty())
+        }
+    }
+
+    @Test
+    fun aCopyToAnotherProfileTakesItOnTheseRulesAndReturnGivesItBack() {
+        runBlocking {
+            run.saveDomainRules(false, "copy.example", "")
+            other.saveDomainRules(false, "mine.example", "")
+            other.saveServerRoutingRule(JSON)
+        }
+        val otherName = name(OTHER)
+        ActivityScenario.launch(MainActivity::class.java).use {
+            openRoutes()
+            compose.onNodeWithText("Скопировать правила").performClick()
+            compose.waitUntil(5_000) { shown("В другие профили") && shown(otherName) }
+            compose.onNodeWithText(otherName).performClick()
+            compose.waitUntil(5_000) { shown("Скопировать в 1") }
+            compose.onNodeWithText("Скопировать в 1").performClick()
+            compose.waitUntil(5_000) { shown("Правила скопированы в 1 профиль") }
+            runBlocking {
+                val got = other.routesView.first()
+                assertEquals("copy.example", got.routing.directDomainsBlack)
+                assertTrue("on its own rules, else the copy would not show", got.own)
+                assertEquals("its server's rule kept", rule, got.serverRule)
+            }
+            compose.onNodeWithText("Вернуть").performClick()
+            compose.waitUntil(5_000) { runBlocking { other.routesView.first().routing.directDomainsBlack == "mine.example" } }
+            assertFalse(runBlocking { other.routesView.first().own })
+        }
+    }
+
+    @Test
+    fun theServerRulesCopiedIntoThisProfileBecomeItsOwnAndShow() {
+        runBlocking { run.saveServerRoutingRule(JSON) }
+        ActivityScenario.launch(MainActivity::class.java).use {
+            openRoutes()
+            compose.onNodeWithText("Скопировать правила").performClick()
+            compose.waitUntil(5_000) { shown("В этот профиль") }
+            compose.onNodeWithText("В этот профиль").performClick()
+            compose.waitUntil(5_000) { shown("сервер этого профиля · 203.0.113.1") }
+            compose.onNodeWithText("сервер этого профиля · 203.0.113.1").performClick()
+            compose.onNodeWithText("Скопировать правила сервера").performClick()
+            compose.waitUntil(5_000) { shown("Правила сервера скопированы") }
+            runBlocking {
+                val got = run.routesView.first()
+                assertTrue(got.own)
+                assertEquals("x.example,y.example", got.routing.directDomainsBlack)
+                assertEquals(setOf("com.example.absent", "com.android.settings"), got.blackApps)
+            }
+            // the tab is on the own rules now: the copied lists, to change
+            compose.waitUntil(5_000) { shown("Всё через туннель, кроме 2 своих") }
+        }
+    }
+
+    @Test
+    fun theChoiceTravelsInTheSettingsFile() = runBlocking {
+        run.saveRoutingOwn(true)
+        val file = store.exportConfigJson(false, false, true, false)
+        run.saveRoutingOwn(false)
+        assertTrue(store.importConfigJson(file, false, false, true, false))
+        assertTrue(run.routesView.first().own)
+        // a file from before the choice holds none, and leaves the profile's
+        run.saveRoutingOwn(false)
+        val older = org.json.JSONObject(file).apply { getJSONObject("exceptions").remove("routing_own") }.toString()
+        assertTrue(store.importConfigJson(older, false, false, true, false))
+        assertFalse(run.routesView.first().own)
+    }
+}

@@ -171,7 +171,7 @@ private const val FILE_LIMIT = (1 shl 20) + 1
 
 /**
  * «Импорт и экспорт правил» (the canvas, F-RulesTransfer; M-63, W20; a sheet like the tab's other parts, the operator,
- * 2026-12-09: «make the export / import same slider-screens like the rest … instead of a popup»): the profile's own rules — the parts ticked — to a
+ * 2026-12-09: «make the export / import same slider-screens like the rest … instead of a popup»): the rules the tab shows — the parts ticked — to a
  * file the user picks or the clipboard, and back from either; an import is checked whole before anything is written, and
  * says what it brought and what it left out.
  */
@@ -201,15 +201,18 @@ internal fun RulesTransferSheet(profileArg: String, close: () -> Unit) {
     val nothing = !apps && !domains && !ipsOn
 
     // the rules as the store holds them when asked, not as this screen drew them: a file picked after the app was made
-    // again comes back before its first frame has read the store (the review's F8)
-    suspend fun exported(): String = RoutingRulesExport.json(store.routesView.first().asImportCurrent, apps, domains, ipsOn)
+    // again comes back before its first frame has read the store (the review's F8). What the tab shows (B5b): under
+    // «Правила сервера» the server's rule is exported, and an import starts from it, becomes the profile's own rules and
+    // puts the profile on «Свои правила» — else the import would not show
+    suspend fun exported(): String = RoutingRulesExport.json(store.routesView.first().inForce.rules, apps, domains, ipsOn)
     suspend fun import(text: String, source: ImportSource) {
         val view = store.routesView.first()
-        when (val parsed = RoutingRulesImport.parse(text, apps, domains, ipsOn, view.asImportCurrent, source)) {
+        val shown = view.inForce
+        when (val parsed = RoutingRulesImport.parse(text, apps, domains, ipsOn, shown.rules, source)) {
             is RoutingImportResult.Refused -> say(parsed.reason, ok = false)
             is RoutingImportResult.Ready -> {
                 val plan = parsed.plan
-                writeRoutes(owners.drafts, store, profile) { store.applyRoutingImport(plan) }
+                writeRoutes(owners.drafts, store, profile) { store.applyRoutingImport(plan, base = shown.takeIf { view.onServer }) }
                 val parts = listOfNotNull(
                     plan.apps?.let { context.getString(R.string.routes_imported_apps, plan.appCount) },
                     plan.domains?.let { context.getString(R.string.routes_imported_domains, plan.domainCount) },

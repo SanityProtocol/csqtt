@@ -609,7 +609,49 @@
     <string name="routes_only">Через туннель — только %1$d</string>
     <string name="routes_only_none">Только выбранные — не выбрано ни одного</string>
     <string name="routes_server_rules">Правила сервера</string>
-    <string name="routes_server_rules_sub">Сервер прислал свои правила: пока туннель работает на этом профиле, действуют они</string>
+    <string name="routes_own_rules">Свои правила</string>
+    <plurals name="routes_server_apps_direct">
+        <item quantity="one">%1$d приложение идёт напрямую</item>
+        <item quantity="few">%1$d приложения идут напрямую</item>
+        <item quantity="many">%1$d приложений идут напрямую</item>
+        <item quantity="other">%1$d приложения идут напрямую</item>
+    </plurals>
+    <plurals name="routes_server_domains_direct">
+        <item quantity="one">%1$d домен идёт напрямую</item>
+        <item quantity="few">%1$d домена идут напрямую</item>
+        <item quantity="many">%1$d доменов идут напрямую</item>
+        <item quantity="other">%1$d домена идут напрямую</item>
+    </plurals>
+    <plurals name="routes_server_ips_direct">
+        <item quantity="one">%1$d адрес идёт напрямую</item>
+        <item quantity="few">%1$d адреса идут напрямую</item>
+        <item quantity="many">%1$d адресов идут напрямую</item>
+        <item quantity="other">%1$d адреса идут напрямую</item>
+    </plurals>
+    <string name="routes_server_apps_only">Через туннель идут только эти приложения, остальные — напрямую</string>
+    <string name="routes_server_domains_only">Через туннель идут только эти домены, остальные — напрямую</string>
+    <string name="routes_server_ips_only">Через туннель идут только эти адреса, остальные — напрямую</string>
+    <string name="routes_server_app_missing">не установлено</string>
+    <string name="routes_copy">Скопировать правила</string>
+    <string name="routes_copy_of">Профиль «%1$s»</string>
+    <string name="routes_copy_to_others">В другие профили</string>
+    <string name="routes_copy_here">В этот профиль</string>
+    <string name="routes_copy_all">Все</string>
+    <string name="routes_copy_server">сервер этого профиля</string>
+    <string name="routes_copy_server_of">сервер этого профиля · %1$s</string>
+    <string name="routes_copy_button">Скопировать</string>
+    <string name="routes_copy_to">Скопировать в %1$d</string>
+    <string name="routes_copy_server_button">Скопировать правила сервера</string>
+    <string name="routes_copy_from">Скопировать из «%1$s»</string>
+    <string name="routes_copied_server">Правила сервера скопированы</string>
+    <string name="routes_copied_from">Правила скопированы из «%1$s»</string>
+    <plurals name="routes_copied_to">
+        <item quantity="one">Правила скопированы в %1$d профиль</item>
+        <item quantity="few">Правила скопированы в %1$d профиля</item>
+        <item quantity="many">Правила скопированы в %1$d профилей</item>
+        <item quantity="other">Правила скопированы в %1$d профиля</item>
+    </plurals>
+    <string name="routes_copy_nothing">Правила не скопированы: этих профилей или правил сервера уже нет</string>
     <string name="routes_ru_list">Список RU доменов</string>
     <plurals name="routes_ru_on">
         <item quantity="one">%1$d домен — идут напрямую</item>

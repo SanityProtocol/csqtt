@@ -242,8 +242,13 @@ class DeployOwnerRunTest {
     private fun mark(owner: DeployOwner) = serverWaits(owner.states.value) || question() != null
     private fun ended(owner: DeployOwner) = owner.states.value[3] as VpsState.Ended
 
-    /** A good end, said once (§0 item 26): the list under it asking nothing, no question, the end with the owner. */
+    /**
+     * A good end, said once (§0 item 26): the list under it asking nothing, no question, the end with the owner. The owner
+     * shows the list, then says the end, one after the other: a test on another thread that waited for the list waits for
+     * the end it reads too (the flaky NPE at the `!!` below, CI 48555108129).
+     */
     private fun said(owner: DeployOwner, vps: Int = 3): RunEnd {
+        await("the good end") { owner.goodEnd.value != null }
         assertEquals(false, (owner.states.value[vps] as VpsState.Checked).asked)
         assertEquals(vps, owner.goodEnd.value!!.vps)
         return owner.goodEnd.value!!.end

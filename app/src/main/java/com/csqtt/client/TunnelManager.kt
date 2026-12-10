@@ -1092,15 +1092,8 @@ object TunnelManager {
                             handleCriticalError("Сервер передал некорректное правило маршрутизации", identity)
                             return@launch
                         }
-                        val activeConf = config.value
-                        var clientIp = ""
-                        var dns = ""
-                        if (activeConf != null && activeConf.startsWith("TUNCONF:")) {
-                            val parts = activeConf.substring("TUNCONF:".length).split(":")
-                            clientIp = parts.getOrNull(0)?.trim().orEmpty()
-                            dns = parts.getOrNull(1)?.trim().orEmpty()
-                        }
-                        applyServerRoutingRule(rule, clientIp, dns)
+                        val (clientIp, dns) = tunconfAddresses()
+                        noteServerRule(routingJsonStr, rule, newProcess = false, clientIp, dns)
                     }
                 }
             }
@@ -1282,6 +1275,7 @@ object TunnelManager {
 
         val b64Routing = parts.getOrNull(4)?.trim()?.takeIf { it.isNotEmpty() && !it.startsWith("pad=") && !it.startsWith("workers=") }
         var newServerRule: ServerRoutingRule? = null
+        var routingJson: String? = null
         if (b64Routing != null) {
             val routingJsonStr = try {
                 val decoded = android.util.Base64.decode(b64Routing, android.util.Base64.DEFAULT)
@@ -1298,14 +1292,12 @@ object TunnelManager {
                 handleCriticalError("Сервер передал некорректное правило маршрутизации", identity)
                 return
             }
+            routingJson = routingJsonStr
         }
-        if (newServerRule != null || activeServerRoutingRule.value != null) {
-            applyServerRoutingRule(newServerRule, clientIp, dns)
-        } else {
-            // every new core process sends TUNCONF: a network swap, crash or VK-recovery restart starts the core with the
-            // routing of the tunnel's start, so the local rules in force now are sent again (review B1, M-57)
-            activeContext()?.let(::pushLocalRouting)
-        }
+        // every new core process sends TUNCONF: a network swap, crash or VK-recovery restart starts the core with the
+        // routing of the tunnel's start, so what is in force now is sent again (review B1, M-57); a line with no rule
+        // says the server has none (B5b: the profile's stored one goes too)
+        noteServerRule(routingJson, newServerRule, newProcess = true, clientIp, dns)
 
         activeContext()?.let { ctx ->
             lastVpnStartAttemptMs = SystemClock.elapsedRealtime()
@@ -1494,6 +1486,7 @@ object TunnelManager {
         if (observersInitialized) return
         observersInitialized = true
         val appContext = context.applicationContext
+        observersContext = appContext
         // P3 B1: the profile a run works on is the one last connected («по последнему подключению»). Written once for a
         // run on a profile, not at every reconnect or restart of the core: a tunnel on a poor network must not write the
         // store each time
@@ -1508,6 +1501,11 @@ object TunnelManager {
                     runCatching { SettingsStore(appContext).markProfileConnected(profile, System.currentTimeMillis()) }
                 }
             }
+        }
+        // B5b: the run profile's «Правила сервера | Свои правила», whoever writes it — the tab, an import, a copy, «Вернуть»,
+        // a restore — reaches the run here alone; with no run it is only noted, for the next connect line
+        scope.launch {
+            SettingsStore(appContext, ProfileScope.Run).routingOwn.collect { own -> withContext(Dispatchers.Main) { chooseOwnRules(own) } }
         }
         scope.launch {
             connectionState.map { it.label }.distinctUntilChanged().collect {
@@ -1715,6 +1713,7 @@ object TunnelManager {
                 startProgress.value = null
                 serverRoutingActive.value = false
                 activeServerRoutingRule.value = null
+                synchronized(routingPushLock) { sentRule = null }
                 serverAssignedWorkers.value = null
                 lastAppliedDns = null
                 vpnRebuildPending.set(false)
@@ -2712,6 +2711,7 @@ object TunnelManager {
         vpnRebuildPending.set(false)
         serverRoutingActive.value = false
         activeServerRoutingRule.value = null
+        synchronized(routingPushLock) { sentRule = null }
         serverAssignedWorkers.value = null
         restartJob?.cancel()
         restartJob = null
@@ -2922,13 +2922,67 @@ object TunnelManager {
      */
     private val routingPushLock = Any()
 
-    fun applyServerRoutingRule(newServerRule: ServerRoutingRule?, clientIp: String, dns: String) {
+    /** The app's context, from [initObservers]: a store write that is no run's own does not wait for a run's context. */
+    @Volatile
+    private var observersContext: Context? = null
+
+    /** B5b: the rule this run's server sent (null: none, or no run), and the run profile's choice; both under [routingPushLock]. */
+    private var sentRule: ServerRoutingRule? = null
+    private var ownChosen = false
+
+    /**
+     * B5b (P3 plan §0 item 21): a rule the server sent — [rule], as [json] came — or, from a connect line ([newProcess]),
+     * none ([json] null). It is the run's, stored on the run's profile for the screens (never read back by a run), and put
+     * in force unless the profile has «Свои правила»: then it is kept, not applied.
+     */
+    internal fun noteServerRule(json: String?, rule: ServerRoutingRule?, newProcess: Boolean, clientIp: String, dns: String) {
+        // the profile the arrival belongs to, not the one a later write would look up
+        val profile = sourceProfile
+        synchronized(routingPushLock) { sentRule = rule }
+        if (profile >= 0) (observersContext ?: activeContext())?.let { ctx ->
+            scope.launch { runCatching { SettingsStore(ctx, ProfileScope.Fixed(profile)).saveServerRoutingRule(json) } }
+        }
+        settleServerRule(newProcess, clientIp, dns)
+    }
+
+    /** B5b: «Правила сервера | Свои правила» of the run's profile, from the one observer of it ([initObservers]). */
+    internal fun chooseOwnRules(own: Boolean) {
+        synchronized(routingPushLock) {
+            if (ownChosen == own) return
+            ownChosen = own
+        }
+        if (!running.value) return
+        val (clientIp, dns) = tunconfAddresses()
+        settleServerRule(newProcess = false, clientIp, dns)
+    }
+
+    /** The client address and the DNS of the connect line in force (empty when there is none). */
+    private fun tunconfAddresses(): Pair<String, String> {
+        val parts = config.value?.takeIf { it.startsWith("TUNCONF:") }?.substring("TUNCONF:".length)?.split(":")
+        return parts?.getOrNull(0)?.trim().orEmpty() to parts?.getOrNull(1)?.trim().orEmpty()
+    }
+
+    /**
+     * What is in force — the server's rule unless «Свои правила» is chosen — computed here, under the lock, from both
+     * inputs, so a push and a choice that race end on the last of each. A connect line ([newProcess]) is a new core
+     * process, which starts with the start's routing: it is always told — the server's line, or the own rules when no rule
+     * is in force; otherwise an unchanged rule does nothing. Then, as before: the M-55 line, and the VPN made again when
+     * its inputs differ.
+     */
+    private fun settleServerRule(newProcess: Boolean, clientIp: String, dns: String) {
         val previousRule: ServerRoutingRule?
+        val newServerRule: ServerRoutingRule?
         synchronized(routingPushLock) {
             previousRule = activeServerRoutingRule.value
+            newServerRule = sentRule.takeUnless { ownChosen }
+            if (newServerRule == previousRule && !newProcess) return
             activeServerRoutingRule.value = newServerRule
             serverRoutingActive.value = (newServerRule != null)
             if (newServerRule != null) pushDomainRouting(newServerRule.toUpdate())
+        }
+        if (newServerRule == null && previousRule == null) {
+            activeContext()?.let(::pushLocalRouting)
+            return
         }
 
         activeContext()?.let { ctx ->
@@ -3014,7 +3068,7 @@ object TunnelManager {
         updateLog(
             "routing_effective",
             describeEffectiveRouting(
-                source = "устройство",
+                source = "свои",
                 appsWhite = appsWhite,
                 apps = apps,
                 domainsWhite = routing.domainIsWhitelist,

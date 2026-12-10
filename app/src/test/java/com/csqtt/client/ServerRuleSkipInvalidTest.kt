@@ -79,7 +79,7 @@ class ServerRuleSkipInvalidTest {
             "[СЕТЬ] Маршрутизация (сервер): приложения — белый список, 3; домены — чёрный список, 12 + список RU; IP — нет",
             line,
         )
-        val all = describeEffectiveRouting("устройство", false, 0, true, 0, true, true, 2)
-        assertEquals("[СЕТЬ] Маршрутизация (устройство): приложения — все с VPN; домены — нет; IP — белый список, 2", all)
+        val all = describeEffectiveRouting("свои", false, 0, true, 0, true, true, 2)
+        assertEquals("[СЕТЬ] Маршрутизация (свои): приложения — все с VPN; домены — нет; IP — белый список, 2", all)
     }
 }
