@@ -203,14 +203,12 @@ fun proposalOfKeptPlan(text: String): Proposal? {
 
 /** An instance of ours to another build, or the same one again («Починить»): P2-PLAN §3 B10. */
 object UpdateRun {
-    private val OURS = Regex("^sanity-csqtt-([0-9a-f]{6})\\.service$")
-
-    private val OURS_IN_DOCKER = Regex("^sanity-csqtt-([0-9a-f]{6})$")
-
-    /** The instance's id, by its unit's name or its container's (P2 B13c); null when the installation is not one of ours. */
+    /**
+     * The instance's id, by its unit's name or its container's (P2 B13c; P3 plan §0 item 26b, InstanceId); null when the
+     * installation is not one of ours — or a kept store, which only «Восстановить» and a removal take (Maintenance.idOf).
+     */
     fun idOf(install: com.csqtt.deploy.inspect.Installation): String? =
-        install.units.firstNotNullOfOrNull { OURS.find(it.id)?.groupValues?.get(1) }
-            ?: install.containers.firstNotNullOfOrNull { OURS_IN_DOCKER.find(it.name)?.groupValues?.get(1) }
+        com.csqtt.deploy.inspect.InstanceId.of(install)?.takeIf { install.units.isNotEmpty() || install.containers.isNotEmpty() }
 
     /**
      * The run: the instance and the build it goes to; what it re-checks first is the unit and the binary the inspection saw
@@ -268,14 +266,28 @@ object Maintenance {
         return report.lines.filter { it.kind == "JOURNAL" }.map { it.fields.firstOrNull().orEmpty() }
     }
 
-    /** The id of an instance of ours: its unit's name, or, for a kept store (a leftover), its state dir. */
-    fun idOf(install: com.csqtt.deploy.inspect.Installation): String = UpdateRun.idOf(install)
-        ?: install.stores.firstNotNullOfOrNull { Regex("^/var/lib/sanityprotocol/csqtt/([0-9a-f]{6})$").find(it.dir)?.groupValues?.get(1) }
+    /**
+     * The id of an instance of ours: its unit's or container's name, or, for a kept store (a leftover: nothing runs it), its
+     * state dir (P3 plan §0 item 26b, InstanceId).
+     */
+    fun idOf(install: com.csqtt.deploy.inspect.Installation): String = com.csqtt.deploy.inspect.InstanceId.of(install)
         ?: throw IllegalArgumentException("${install.name} is not an instance of ours")
 
-    /** «Починить» for an instance of ours whose manifest was lost (§1.3; P2 B11c): rebuilt from its live objects, by the id. */
-    fun rebuildManifest(install: com.csqtt.deploy.inspect.Installation): RunPlan =
-        RunPlan("rebuild-manifest", linkedMapOf("id" to idOf(install)))
+    /**
+     * «Починить» for an instance of ours whose manifest was lost (§1.3; P2 B11c): rebuilt from its live objects, by the id. A
+     * server put in the app's folders by hand is brought into the app's form in place (P3 plan §0 item 26b, D3): its folder
+     * `current` becomes the release [release] names — `<version>-<sha8>` of the build the check hashed, read back by a removal
+     * and the next check (M-150), absent when the check could not tell the version, and the run then refuses — and the run
+     * re-checks that binary first ([inv]'s hash of it: a build swapped in since fails cleaned, never a release named for another).
+     */
+    fun rebuildManifest(install: com.csqtt.deploy.inspect.Installation, inv: com.csqtt.deploy.inspect.Inventory): RunPlan {
+        val exec = install.units.firstOrNull()?.exec.orEmpty()
+        val sha = exec.takeIf { it.isNotEmpty() }?.let { inv.exeAt(it)?.sha }
+        val version = com.csqtt.deploy.plan.Version.parse(install.build?.version.orEmpty())
+        return RunPlan("rebuild-manifest", linkedMapOf("id" to idOf(install)) +
+            (if (sha != null) mapOf("expect_bin" to exec, "expect_sha" to sha) else emptyMap()) +
+            (if (sha != null && version != null) mapOf("release" to "$version-${sha.take(8)}") else emptyMap()))
+    }
 }
 
 /**
@@ -355,7 +367,9 @@ object ReadBack {
             webPort = port("web_port"),
             webBind = f["web_bind"]?.takeIf { it.isNotEmpty() },
             mainPassword = need("main_password"),
-            webUser = need("web_user"),
+            // (an env with no CSQTT_WEB_USER: the server's own default, rust-server main.rs — a server put in the app's folders
+            // by hand, P3 plan §0 item 26b, D3)
+            webUser = f["web_user"].orEmpty().ifEmpty { "admin" },
             webPass = need("web_pass"),
             secretPath = f["secret_path"].orEmpty(),
             certSha256 = f["cert_sha256"]?.takeIf { it.length == 64 },

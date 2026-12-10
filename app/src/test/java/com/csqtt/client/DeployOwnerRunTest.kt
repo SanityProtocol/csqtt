@@ -413,6 +413,12 @@ class DeployOwnerRunTest {
         assertEquals("Настройки подключения с сервера прочитать не удалось: профиль не записан. «Подключиться» у сервера в списке прочитает их снова", failed.cause)
         assertEquals("the read-back has no udp_port", failed.detail)
         assertEquals("Не удалось прочитать настройки сервера", question()?.title)
+        // a panel with no password of its own (P3 plan §0 item 26b, D4): said so, with what to do instead of «Подключиться» again
+        server.connection = { throw ReadBackFailed("the read-back has no web_pass") }
+        assertTrue(owner.run(3, RunRequest(Work.Connect, ours, profile = 6)))
+        assertEquals("У панели сервера нет постоянного пароля — сервер задаёт новый при каждом запуске: профиль не записан. " +
+            "Задайте пароль панели (CSQTT_WEB_PASS) в файле env сервера и перезапустите его", ended(owner).end.cause)
+        assertEquals("the read-back has no web_pass", ended(owner).end.detail)
         // nor one with no slot left for the profile
         server.connection = { Connection("203.0.113.5", 41111, 41222, null, "MainPass16chars00", "admin", "w", "p", null) }
         writes.written = null
@@ -1172,15 +1178,17 @@ class DeployOwnerRunTest {
     }
 
     @Test
-    fun `an engine refusal is said in the app's Russian, its own words kept for the report alone`() {
-        // the operator's screenshot (2026-12-09): «Починить» of a hand-made instance the engine will not take
-        val owner = checked(Reports.report(more = Reports.ours("vkcard", 1, state = "activating")))
-        assertTrue(owner.run(3, RunRequest(Work.Repair, "sanity-csqtt-vkcard.service")))
+    fun `a server in the app's folders under a name the app does not work with is offered nothing, and a tap on it says why`() {
+        // the operator's screenshot (2026-12-09) was «Починить» of a hand-made instance the engine would not take; since P3 plan
+        // §0 item 26b its name, vkcard, is one the app takes (HandmadeTest), and one it does not is offered nothing (D2) — a tap
+        // the check before it had offered ends with the list's note, refused before the engine (its own refusal: RunCausesTest)
+        val owner = checked(Reports.report(more = Reports.ours("vk_card", 1, state = "activating")))
+        assertTrue(owner.run(3, RunRequest(Work.Repair, "sanity-csqtt-vk_card.service")))
         val end = ended(owner).end
         assertEquals(RunEnd.NOT_STARTED, end.kind)
-        assertEquals("Установку sanity-csqtt-vkcard.service создавало не это приложение, и работать с ней оно пока не умеет", end.cause)
-        assertEquals("sanity-csqtt-vkcard.service is not an instance of ours", end.detail)
-        assertTrue(RunTexts.report(end, "VPS", "2.6.0").contains("\nПодробно: sanity-csqtt-vkcard.service is not an instance of ours"))
+        assertEquals("Сервер изменился с последней проверки: для sanity-csqtt-vk_card.service это действие больше не предлагается " +
+            "(Сервер в папках приложения, с которым оно не работает: его имя или папки не такие, как у серверов приложения)", end.cause)
+        assertTrue(server.started.isEmpty())
     }
 
     @Test

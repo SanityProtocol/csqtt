@@ -26,6 +26,16 @@ KEEP=5
 run_dir() { echo "$RUNS/$1"; }
 valid_id() { case $1 in '' | *[!a-z0-9-]*) return 1 ;; *) return 0 ;; esac; }
 
+# An instance's id (P3 plan §0 item 26b, D1; the engine's InstanceId is the same rule, HandmadeTest feeds both): what follows
+# sanity-csqtt- in its unit's or container's name, 1–11 of a-z 0-9 '-' starting with a letter or a digit (the server takes
+# `--instance sqc-<id>` of up to 15), never ending in csqtt (its tag would hold a stock one, which the server refuses), never
+# holding sqc- (inst_sweep takes every rule whose line CONTAINS SQC-<ID>_: removing ab would take the rules of sqc-ab), and
+# none of the app's own names beside its instances (le, deploy-*). A create still makes 6 hex
+inst_id_ok() {
+	case $1 in '' | -* | *[!a-z0-9-]* | *csqtt | *sqc-* | le | deploy-*) return 1 ;; esac
+	[ ${#1} -le 11 ]
+}
+
 cmd_start() {
 	rs_id=$1 rs_up=$2
 	# sudo passes the login's umask (027 on a hardened box) and a parent made under it would shut the login out of tail
@@ -693,7 +703,7 @@ cr_server_undo() {
 # An instance's own iptables objects, by its tag (SQC-<ID>_…, every table, v4 and v6): what its server leaves when it dies
 # rather than stops; bounded by the id, never by a manifest (B8 review F4, B11)
 inst_sweep() {  # inst_sweep <id>
-	is_tag=SQC-$(printf '%s' "$1" | tr 'a-f' 'A-F')_
+	is_tag=SQC-$(printf '%s' "$1" | tr 'a-z' 'A-Z')_
 	for is_ipt in iptables ip6tables; do
 		command -v $is_ipt >/dev/null 2>&1 || continue
 		for is_t in filter nat mangle raw; do
@@ -713,7 +723,7 @@ inst_sweep() {  # inst_sweep <id>
 # restore of the saved rules), taken at each stop, tagged SQC-<ID>_OPEN (§1.5). Writes <state>/open.sh and prints the unit
 # lines that run it.
 inst_open_sh() {  # inst_open_sh <id> <state dir> <openings: port/proto…>
-	io_tag=SQC-$(printf '%s' "$1" | tr 'a-f' 'A-F')_OPEN
+	io_tag=SQC-$(printf '%s' "$1" | tr 'a-z' 'A-Z')_OPEN
 	{
 		printf '#!/bin/sh\n# SanityProtocol csqtt: sqc-%s'"'"'s openings in INPUT, run by its unit (P2 B9)\n' "$1"
 		printf 'for r in'
@@ -1489,7 +1499,7 @@ up_recover() {
 
 action_update() {
 	up_id=$(plan id) up_version=$(plan version) up_sha=$(plan core_sha)
-	case $up_id in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;; *) run_result failed-cleaned "bad instance id $up_id" "update the app" ;; esac
+	inst_id_ok "$up_id" || run_result failed-cleaned "bad instance id $up_id" "update the app"
 	up_root=/opt/sanityprotocol/csqtt/$up_id up_state=/var/lib/sanityprotocol/csqtt/$up_id up_unit=sanity-csqtt-$up_id.service
 	up_target=$up_root/releases/$up_version-$(printf '%.8s' "$up_sha") up_copy=$up_state/pre-update UP_PENDING=$up_state/update.pending
 	# an instance in Docker (P2 B13c): its flags are its docker file's, its server its container on the image `current` names
@@ -1591,7 +1601,7 @@ action_update() {
 # Bounded by construction: what goes is named by the id alone (its two roots, its unit, its SQC-<ID>_ objects, its
 # openings in the manifest's host list, our drop-in when no instance of ours remains), never by a manifest's paths.
 inst_paths() {  # inst_paths <id>: sets in_root in_state in_unit
-	case $1 in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;; *) run_result failed-cleaned "bad instance id $1" "update the app" ;; esac
+	inst_id_ok "$1" || run_result failed-cleaned "bad instance id $1" "update the app"
 	in_root=/opt/sanityprotocol/csqtt/$1 in_state=/var/lib/sanityprotocol/csqtt/$1 in_unit=sanity-csqtt-$1.service
 }
 
@@ -2514,27 +2524,86 @@ action_repair_box() {
 }
 
 # ── rebuild-manifest: «Починить» for an instance of ours whose manifest was lost (§1.3; P2 B11c) ──────────────────────────
-# From what lives, by the id alone: its two roots and its unit; its openings found by their own names (inst_found_host)
+# From what lives, by the id alone: its two roots and its unit; its openings found by their own names (inst_found_host). A
+# server put in the app's folders by hand (P3 plan §0 item 26b, D3; the operator, 2026-12-10: «Tidy it in place») is brought
+# into the app's form in place, keeping its id, ports, interface, subnet, slot, store, env, certificate and passwords: its
+# folder current made the release the check named (`<version>-<sha8>` of the build it hashed — a removal keeps that name and
+# the check reads its version, M-150), its unit given the update line, each step only when needed, and no restart. A
+# failure after the first change puts back what it changed
 action_rebuild_manifest() {
 	rbm_id=$(plan id)
 	inst_paths "$rbm_id"
-	[ -f "/etc/systemd/system/$in_unit" ] && [ -d "$in_state" ] || run_result failed-cleaned "sqc-$rbm_id is not installed here" "check again"
+	rbm_unit=/etc/systemd/system/$in_unit
+	[ -f "$rbm_unit" ] && [ -d "$in_state" ] || run_result failed-cleaned "sqc-$rbm_id is not installed here" "check again"
 	[ ! -f "$in_state/manifest.json" ] || run_result failed-cleaned "sqc-$rbm_id has its manifest" "check again"
 	run_phase repair 50
+	# (1) its unit runs it from its own folders under its own name — what every later run relies on — or nothing changes
+	rbm_exec=$(sed -n 's/^ExecStart=//p' "$rbm_unit" | head -n 1) rbm_why=''
+	case " $rbm_exec " in *" --instance sqc-$rbm_id "*) ;; *) rbm_why="its --instance is not sqc-$rbm_id" ;; esac
+	case " $rbm_exec " in *" --config-dir $in_state "*) ;; *) rbm_why="its --config-dir is not $in_state" ;; esac
+	case "$rbm_exec " in "$in_root/current/csqtt-server "*) ;; *) rbm_why="its binary is not $in_root/current/csqtt-server" ;; esac
+	[ -z "$rbm_why" ] || run_result failed-cleaned "the unit of sqc-$rbm_id does not run it from its own folders: $rbm_why" "check again"
+	# (2) current a release: a folder current moved whole (its other files with it; -T, or into an existing release it would
+	# nest) and linked; a box that went down between the two finds the release and links it alone. The server keeps running:
+	# its binary's inode does not move (a crash-restart between the two fails once, and the unit's RestartSec takes it)
+	rbm_cur=$in_root/current rbm_rel=$(plan release) rbm_did=''
+	if [ ! -L "$rbm_cur" ]; then
+		case $rbm_rel in '' | .* | *[!0-9a-z.-]*) run_result failed-cleaned "the build of sqc-$rbm_id is not known" "check again" ;; esac
+		rbm_to=$in_root/releases/$rbm_rel
+		if [ -d "$rbm_cur" ]; then
+			mkdir -p "$in_root/releases" && mv -T "$rbm_cur" "$rbm_to" || {
+				rmdir "$in_root/releases" 2>/dev/null
+				run_result failed-cleaned "cannot turn $rbm_cur into the release $rbm_to" "check the box's disk"
+			}
+			rbm_did=moved
+		elif [ ! -d "$rbm_to/" ]; then
+			run_result failed-cleaned "sqc-$rbm_id is not installed here" "check again"
+		fi
+		ln -s "$rbm_to" "$rbm_cur" || { rbm_undo; run_result failed-cleaned "cannot turn $rbm_cur into the release $rbm_to" "check the box's disk"; }
+		rbm_did="$rbm_did linked"
+	fi
+	# (3) the unit's update line (inst_unit_text's): without it a boot after an update killed mid-way leaves a record the next
+	# update reads (B10 verify N1); every other line kept, read again by systemd, the server not restarted
+	if ! grep -qF "/run/sanity-csqtt-$rbm_id.updating" "$rbm_unit"; then
+		cp -p "$rbm_unit" "$in_state/unit.rebuild" || { rbm_undo; run_result failed-cleaned "cannot write $in_state/unit.rebuild" "check the box's disk"; }
+		rbm_line=$(printf "ExecStartPost=-/bin/sh -c '[ -e /run/sanity-csqtt-%s.updating ] || exec rm -f %s/update.pending'" "$rbm_id" "$in_state")
+		# (after ExecStart and its continuation lines)
+		awk -v add="$rbm_line" '{print} /^ExecStart=/ && s == 0 {s = 1} s == 1 && !/\\$/ {print add; s = 2}' "$rbm_unit" >"$rbm_unit.new" &&
+			mv -f "$rbm_unit.new" "$rbm_unit" || { rm -f "$rbm_unit.new"; rbm_undo; run_result failed-cleaned "cannot write $rbm_unit" "check the box's disk"; }
+		rbm_did="$rbm_did unit"
+		systemctl daemon-reload
+	fi
 	MF=$in_state/manifest.json MF_ID=$rbm_id
 	MF_OBJECTS="dir $in_state
 dir $in_root
-unit /etc/systemd/system/$in_unit"
+unit $rbm_unit"
 	MF_HOST=$(inst_found_host "$rbm_id")
-	mf_write || run_result failed-cleaned "cannot write $MF" "check the box's disk"
+	mf_write || { rm -f "$MF.new"; rbm_undo; run_result failed-cleaned "cannot write $MF" "check the box's disk"; }
+	rm -f "$in_state/unit.rebuild"
 	run_phase "done" 100
-	run_result ok "" "the manifest of sqc-$rbm_id is rebuilt: $(printf '%s\n' "$MF_HOST" | awk 'NF {print $1}' | sort | uniq -c | awk '{printf "%s%s x%s", s, $2, $1; s = ", "}')"
+	rbm_said=$(printf '%s\n' "$MF_HOST" | awk 'NF {print $1}' | sort | uniq -c | awk '{printf "%s%s x%s", s, $2, $1; s = ", "}')
+	rbm_said=${rbm_said:+: $rbm_said}
+	case " $rbm_did " in *" linked "*) rbm_said="$rbm_said; its folder current is the release $rbm_rel" ;; esac
+	case " $rbm_did " in *" unit "*) rbm_said="$rbm_said; its unit has the update line" ;; esac
+	run_result ok "" "the manifest of sqc-$rbm_id is rebuilt$rbm_said"
+}
+
+# what action_rebuild_manifest changed, put back: the unit's copy, then current as it was (a folder moved back, or the link
+# alone that a box gone down between the two left to make)
+rbm_undo() {
+	case " $rbm_did " in *" unit "*)
+		mv -f "$in_state/unit.rebuild" "$rbm_unit" && systemctl daemon-reload ;;
+	esac
+	rm -f "$in_state/unit.rebuild"
+	case " $rbm_did " in *" linked "*) rm -f "$rbm_cur" ;; esac
+	case " $rbm_did " in *" moved "*) mv -T "$rbm_to" "$rbm_cur" && rmdir "$in_root/releases" 2>/dev/null ;; esac
+	return 0
 }
 
 # journal <instance id> [lines]: «Журнал», the unit's last lines, for the engine alone (root, stdout), each redacted against
 # nothing secret it could print (ours print no password: it never generates one)
 cmd_journal() {
-	case $1 in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;; *) csqtt_emit JOURNAL "bad instance id"; csqtt_end; exit 2 ;; esac
+	inst_id_ok "$1" || { csqtt_emit JOURNAL "bad instance id"; csqtt_end; exit 2; }
 	jn_n=${2:-200}
 	case $jn_n in '' | *[!0-9]*) jn_n=200 ;; esac
 	if [ -f "/var/lib/sanityprotocol/csqtt/$1/docker" ]; then
@@ -2557,7 +2626,7 @@ EOF
 # own binary (the panel may have changed it), and the sha256 of the panel's certificate (DER) for the app's pin.
 cmd_readback() {
 	rb_id=$1
-	case $rb_id in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;; *) csqtt_emit RB error "bad instance id"; csqtt_end; exit 2 ;; esac
+	inst_id_ok "$rb_id" || { csqtt_emit RB error "bad instance id"; csqtt_end; exit 2; }
 	rb_state=/var/lib/sanityprotocol/csqtt/$rb_id rb_unit=/etc/systemd/system/sanity-csqtt-$rb_id.service
 	# (a Docker instance's flags are its docker file's ExecStart= line, as a unit's: P2 B13a)
 	[ -f "$rb_unit" ] || [ ! -f "$rb_state/docker" ] || rb_unit=$rb_state/docker

@@ -33,6 +33,16 @@ internal object RunCauses {
     /** The engine's own refusal (an exception's message) in words; null when no row knows it. */
     fun engine(message: String): String? = match(ENGINE, message)?.text
 
+    /**
+     * A read-back that failed (ReadBackFailed's reason), in words; [Said.advice] is "" when «Подключиться» again is what to do.
+     * A panel with no password of its own in its env gets a new one at every start of its server (rust-server main.rs,
+     * CSQTT_WEB_PASS), which no read-back can know: said so (P3 plan §0 item 26b, D4; the operator, 2026-12-10: «Say why»).
+     */
+    fun readBack(reason: String): Said = if (reason == "the read-back has no web_pass") {
+        Said("У панели сервера нет постоянного пароля — сервер задаёт новый при каждом запуске",
+            "Задайте пароль панели (CSQTT_WEB_PASS) в файле env сервера и перезапустите его")
+    } else Said("Настройки подключения с сервера прочитать не удалось")
+
     /** A start run.sh refused (StartOutcome.Refused): what the card says of it. */
     fun startRefused(reason: String): String =
         said(reason)?.let { "Сервер не начал работу: ${low(it.text)}" } ?: "Сервер не начал работу — подробности $IN_REPORT"
@@ -215,6 +225,13 @@ internal object RunCauses {
         },
         row("""no repair for (.+)""", UPDATE) { "Такого исправления сервер не знает: ${it[1]}" },
         row("""sqc-(\S+) has its manifest""", AGAIN) { "Чинить нечего: у sqc-${it[1]} манифест есть" },
+        // a server put in the app's folders by hand, tidied in place (P3 plan §0 item 26b, D3): what its unit runs is said in
+        // the report, never on the card
+        row("""the unit of sqc-(\S+) does not run it from its own folders: .*""", DETAILS) {
+            "Служба sqc-${it[1]} запускает сервер не из его папок или под другим именем: приложение её не меняло"
+        },
+        row("""the build of sqc-(\S+) is not known""", AGAIN) { "Сборка сервера sqc-${it[1]} не определена: приложению нечем назвать её выпуск" },
+        row("""cannot turn (\S+) into the release (\S+)""", DISK) { "Не удалось сделать папку ${it[1]} выпуском ${it[2]}" },
         row("""unknown action ?(.*)""", UPDATE) { "Сервер не знает действия ${it[1]}".trim() },
         // ── a start run.sh refused (StartOutcome.Refused) ──
         row("""a run id is a-z, 0-9 and -""", UPDATE) { "Сервер не принял номер работы" },

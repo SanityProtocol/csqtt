@@ -56,6 +56,15 @@ object Proposer {
     /** Local-proxy slots: 0 is the stock default instance's (and swg's), 1 the stock side's. */
     val SLOTS = 2..7
     private val ID = Regex("^[0-9a-f]{6}$")
+
+    /**
+     * What the removal of an instance whose manifest was lost leaves open, [after] «останутся»: its openings are found by their
+     * names, and a port in firewalld's shared zone cannot be told from one opened before (B11c verify), nor is a ufw rule under
+     * another comment the instance's by name (a server put in the app's folders by hand, P3 plan §0 item 26b, D4).
+     */
+    private fun openedElsewhere(after: String = "") =
+        "Порты, открытые для него не приложением (правила ufw с другим комментарием, общая зона firewalld), ${after}останутся открытыми"
+
     private val IFACE = Regex("^[a-z][a-z0-9]{0,14}$")
 
     fun propose(classification: Classification, inv: Inventory, random: Random = Random.Default): Proposal {
@@ -146,8 +155,10 @@ object Proposer {
             Action.CONNECT -> listOf("Чтение настроек подключения ${install.name} (на сервере ничего не меняется)")
             Action.REBUILD_MANIFEST -> listOf("${install.name}: его манифест будет собран заново по тому, что есть на сервере; " +
                 "сервер и клиенты не затрагиваются",
-                "Порт, который он открыл в общей зоне firewalld (если такой есть), не отличить от открытого раньше: " +
-                    "при удалении он останется открытым")
+                // a server put in the app's folders by hand is tidied in place (P3 plan §0 item 26b, D3)
+                "Если сервер ставили не через приложение: папка current станет выпуском приложения (её файлы останутся в нём), " +
+                    "в службу добавится строка обновления; сервер не перезапускается",
+                openedElsewhere("при удалении "))
             Action.UPDATE, Action.REPAIR -> if (install.owner == Owner.OURS) {
                 if (installed != null && carried > installed) listOf("${install.name}: тот же экземпляр, сборка $carried вместо $installed, клиенты сохранятся")
                 else listOf("${install.name}: тот же экземпляр, та же сборка заново, клиенты сохранятся")
@@ -155,9 +166,8 @@ object Proposer {
                 "старая установка будет удалена после проверки")
             Action.UPDATE_FROM_21 -> listOf("${install.name} переедет на $carried как ${proposal?.instance}: клиенты 2.1 перестанут подключаться")
             Action.REMOVE -> listOf("${install.name} будет удалён" + (db?.let { "; база $it останется" + if (install.owner == Owner.OURS) " — «Восстановить» вернёт клиентов" else "" } ?: "")) +
-                // its manifest lost: its openings are found by their names, a firewalld default-zone port cannot be (B11c verify)
-                if (Manager.manifestLost(install)) listOf("Порт, который он открыл в общей зоне firewalld (если такой есть), не отличить " +
-                    "от открытого раньше: он останется открытым") else emptyList()
+                // its manifest lost: what its removal cannot find by name stays open
+                if (Manager.manifestLost(install)) listOf(openedElsewhere()) else emptyList()
             Action.REMOVE_WITH_STORE, Action.REMOVE_LEFTOVERS -> listOf("${install.name} будет удалён" +
                 if (install.stores.isNotEmpty()) " вместе с клиентами и настройками" else "")
             Action.RESTART -> listOf("${install.name} будет перезапущен: клиенты переподключатся")

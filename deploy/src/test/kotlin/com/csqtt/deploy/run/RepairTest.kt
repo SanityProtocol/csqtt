@@ -108,14 +108,15 @@ class RepairTest {
         assertTrue(will.first(), will.first().startsWith("${entry.installation.name}: его манифест будет собран заново") && will.none { "сборка" in it })
         // and its removal says what a lost manifest cannot find (B11c verify)
         val remove = com.csqtt.deploy.plan.Proposer.offerPlan(entry, entry.offers.last(), c, inv, Version(2, 6, 0)).will
-        assertTrue(remove.joinToString(), remove.last().startsWith("Порт, который он открыл в общей зоне firewalld"))
+        assertTrue(remove.joinToString(), remove.last().startsWith("Порты, открытые для него не приложением (правила ufw с другим комментарием, общая зона firewalld)"))
         // its removal finds the openings by their names as the rebuild does (B11c review F2)
         val takeDown = script.substringAfter("inst_take_down() {").substringBefore("\n}\n")
         assertTrue(takeDown, "inst_found_host \"$1\"" in takeDown)
         assertTrue("MF_HOST=\$(inst_found_host \"\$rbm_id\")" in script.substringAfter("action_rebuild_manifest() {").substringBefore("\n}\n"))
-        val plan = Maintenance.rebuildManifest(entry.installation).planText()
+        val plan = Maintenance.rebuildManifest(entry.installation, inv).planText()
         assertTrue(plan, "\nid=0a1b2c\n" in "\n$plan" && plan.startsWith("action=rebuild-manifest\n"))
-        assertEquals(setOf("id"), reads("action_rebuild_manifest"))
+        // (and the release a server put in the app's folders by hand becomes: P3 plan §0 item 26b, HandmadeTest)
+        assertEquals(setOf("id", "release"), reads("action_rebuild_manifest"))
         // with its manifest there, the instance is offered what an instance of ours is
         val whole = inventory(ours("0a1b2c", "csqtt.db,env,manifest.json"))
         assertFalse(Manager.entries(Classifier.classify(whole), Version(2, 6, 0), whole).single().offers.map { it.action }

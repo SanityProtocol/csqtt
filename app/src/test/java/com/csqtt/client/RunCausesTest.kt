@@ -36,11 +36,13 @@ class RunCausesTest {
             "le_panel" to "192.168.1.10", "LE_CERTBOT" to "3.0.1", "rb_code" to "B14", "rs_up" to "/tmp/csqtt-run.aB3x",
             "ak_dir" to "/root/.ssh", "ak_file" to "/root/.ssh/authorized_keys", "iv_name" to "UDP", "iv_pid" to "4243",
             "iv_holders" to "4242 ", "fr_live" to " 4242", "2" to "https://example.com/rootfs.tar.gz",
+            "rbm_cur" to "/opt/sanityprotocol/csqtt/vkcard/current", "rbm_to" to "/opt/sanityprotocol/csqtt/vkcard/releases/2.6.0-0a1b2c3d",
+            "rbm_unit" to "/etc/systemd/system/sanity-csqtt-vkcard.service",
         )
 
         /** A program's own words a cause carries: never on the card (they go to the report). */
         val WORDS = mapOf("cr_said" to "bash: cannot execute binary file", "up_said" to "bash: cannot execute binary file",
-            "rs_said" to "bash: cannot execute binary file",
+            "rs_said" to "bash: cannot execute binary file", "rbm_why" to "its --config-dir is not /var/lib/sanityprotocol/csqtt/vkcard",
             // a reason of inst_verify's that a cause quotes: said in its own Russian, its English never on the card
             "up_why" to "$UNIT is not active", "cr_why" to "its container $CTR is not running: exec format error")
 
@@ -224,6 +226,10 @@ class RunCausesTest {
             "the update to 2.6.1-0a1b2c3d left unfinished before does not serve: the server made no csq3" to
                 "Прерванное ранее обновление до 2.6.1-0a1b2c3d не работает: сервер не создал интерфейс csq3",
             "bad instance id vkcard" to "Сервер не принял номер установки vkcard. Обновите приложение",
+            // «Починить» of a server put in the app's folders by hand (P3 plan §0 item 26b, D3)
+            "the unit of sqc-vkcard does not run it from its own folders: its binary is not /opt/sanityprotocol/csqtt/vkcard/current/csqtt-server" to
+                "Служба sqc-vkcard запускает сервер не из его папок или под другим именем: приложение её не меняло. Подробности в отчёте",
+            "the build of sqc-vkcard is not known" to "Сборка сервера sqc-vkcard не определена: приложению нечем назвать её выпуск. Проверьте сервер снова",
         )) assertEquals(cause, said, RunCauses.say(cause))
     }
 
@@ -243,12 +249,22 @@ class RunCausesTest {
     }
 
     @Test
+    fun aReadBackOfAPanelWithNoPasswordOfItsOwnSaysWhyAndWhatToDo() {
+        // ReadBack's reason for an env with no CSQTT_WEB_PASS (HandmadeTest holds it from the engine's side; P3 plan §0 item 26b, D4)
+        val none = RunCauses.readBack("the read-back has no web_pass")
+        assertEquals("У панели сервера нет постоянного пароля — сервер задаёт новый при каждом запуске", none.fact)
+        assertEquals("Задайте пароль панели (CSQTT_WEB_PASS) в файле env сервера и перезапустите его", none.advice)
+        assertEquals(RunCauses.Said("Настройки подключения с сервера прочитать не удалось"), RunCauses.readBack("the read-back has no udp_port"))
+    }
+
+    @Test
     fun theEnginesRefusalOfAnInstanceNotOfOursIsSaidInRussian() {
-        // the operator's screenshot (2026-12-09): «Починить» of a hand-made instance, as the engine refuses it
+        // the operator's screenshot (2026-12-09): «Починить» of a hand-made instance, as the engine refuses it — of a name the
+        // app does not work with since §0 item 26b (vkcard is one it takes)
         val text = listOf(
             "CSQTT_INV|exe|sha=${"ab".repeat(32)}|path=/opt/sanityprotocol/csqtt-vkcard/csqtt-server|size=1|label=v2.6.0|caption=1|startup=2.6.0|swg=1|mrtt=0",
-            "CSQTT_INV|unit|id=sanity-csqtt-vkcard.service|load=loaded|active=active|sub=running|result=success|status=0|restarts=0|pid=0|" +
-                "file_state=enabled|fragment=/etc/systemd/system/sanity-csqtt-vkcard.service|exec=/opt/sanityprotocol/csqtt-vkcard/csqtt-server|" +
+            "CSQTT_INV|unit|id=sanity-csqtt-vk_card.service|load=loaded|active=active|sub=running|result=success|status=0|restarts=0|pid=0|" +
+                "file_state=enabled|fragment=/etc/systemd/system/sanity-csqtt-vk_card.service|exec=/opt/sanityprotocol/csqtt-vkcard/csqtt-server|" +
                 "exec_ok=1|flags=--listen 0.0.0.0:41234 --instance vkcard|pre=|pre_status=|env=",
         ).joinToString("\n") + "\nCSQTT_END|2\n"
         val inv = com.csqtt.deploy.inspect.Inventory.from((com.csqtt.deploy.wire.LineCodec.parse(text) as com.csqtt.deploy.wire.Report.Complete).lines)

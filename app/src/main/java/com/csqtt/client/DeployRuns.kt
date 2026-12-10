@@ -301,7 +301,7 @@ internal object DeployPlans {
                 }
             }
             Work.Restart, Work.Start -> Planned(Maintenance.restart(install), id(), certificate = false, fresh = false, name = install.name)
-            Work.RebuildManifest -> Planned(Maintenance.rebuildManifest(install), null, certificate = false, fresh = false, name = install.name)
+            Work.RebuildManifest -> Planned(Maintenance.rebuildManifest(install, box.inventory), null, certificate = false, fresh = false, name = install.name)
             Work.Remove, Work.RemoveWithStore, Work.RemoveLeftovers -> {
                 // what is left of ours goes whole, as «Удалить вместе с базой» does: there is no server to keep a store for
                 val purge = request.work != Work.Remove

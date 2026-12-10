@@ -759,7 +759,7 @@ private fun maintain(session: SshSession, p: Properties, target: File, id: Strin
         "remove" -> com.csqtt.deploy.run.Maintenance.remove(install, purge = false)
         "purge" -> com.csqtt.deploy.run.Maintenance.remove(install, purge = true)
         "restart" -> com.csqtt.deploy.run.Maintenance.restart(install)
-        "rebuild-manifest" -> com.csqtt.deploy.run.Maintenance.rebuildManifest(install)
+        "rebuild-manifest" -> com.csqtt.deploy.run.Maintenance.rebuildManifest(install, inventory)
         else -> {
             if (coreRunStopped(report)) return 6
             val corePath = p.prop("core") ?: return 2.also { println("the target names no core=<file>") }

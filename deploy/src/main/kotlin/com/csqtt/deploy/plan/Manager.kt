@@ -9,6 +9,7 @@ package com.csqtt.deploy.plan
 
 import com.csqtt.deploy.inspect.Classification
 import com.csqtt.deploy.inspect.InstallState
+import com.csqtt.deploy.inspect.InstanceId
 import com.csqtt.deploy.inspect.Installation
 import com.csqtt.deploy.inspect.Inventory
 import com.csqtt.deploy.inspect.Owner
@@ -197,11 +198,16 @@ object Manager {
 
     private fun ours(install: Installation, compatibility: Compatibility, classification: Classification, carried: Version,
         inv: Inventory): Entry {
+        // in the app's folders under a name no run takes, with names that disagree, or a container someone ran by hand: said,
+        // nothing offered (P3 plan §0 item 26b, D2; the operator, 2026-12-10: «Say why, offer nothing risky»)
+        val id = InstanceId.of(install, classification.installations)
+            ?: return Entry(install, compatibility, emptyList(), "Сервер в папках приложения, с которым оно не работает: его имя или папки не такие, как у серверов приложения")
         heldBy(install, classification, inv)?.let { return held(install, compatibility, it) }
         // the manifest lost: «Починить» rebuilds it from the live objects by the id, whatever the build; removal is bounded by
-        // our names, as always (§1.3)
+        // our names, as always (§1.3). One the app did not make (its id is no 6 hex) is tidied into the app's form by it (D3)
         if (manifestLost(install)) return Entry(install, compatibility, listOf(Offer(Action.REBUILD_MANIFEST, recommended = true), Offer(Action.REMOVE)),
-            "Манифест экземпляра потерян: «Починить» соберёт его заново")
+            if (InstanceId.ownShape(id)) "Манифест экземпляра потерян: «Починить» соберёт его заново"
+            else "Сервер создан не этим приложением: «Починить» приведёт его к виду приложения")
         val newer = compatibility == Compatibility.NEWER_THAN_APP
         val installed = Version.parse(install.build?.version.orEmpty())
         val update = !newer && installed != null && carried > installed

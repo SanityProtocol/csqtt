@@ -1,0 +1,96 @@
+CSQTT_PRE|priv|uid=0
+CSQTT_PRE|running|lock=free|unit=
+CSQTT_PRE|os|id=ubuntu|version=24.04|like=debian|name=Ubuntu 24.04.5 LTS|kernel=6.8.0-139-generic
+CSQTT_PRE|init|systemd=1|version=255|pid1=systemd|systemd_run=1
+CSQTT_PRE|declarative|kind=|etc_ro=0
+CSQTT_PRE|arch|machine=x86_64
+CSQTT_PRE|virt|virt=kvm|wsl=0|container=
+CSQTT_PRE|tun|dev=1|probe=ok|error=|ns=1|module=absent
+CSQTT_PRE|nat|probe=ok|error=|ns=1|iptables=1
+CSQTT_PRE|forwarding|ipv4=1|writable=1
+CSQTT_PRE|ipv4|dev=ens3|via=10.0.2.2|src=10.0.2.15|addrs=10.0.2.15/24 192.168.77.69/24 10.77.0.1/24 10.77.1.1/24 
+CSQTT_PRE|port80|holder=|ss=1
+CSQTT_PRE|firewall|firewalld=inactive|ufw=active|backend=nft|docker_forward=0|nft_drop=|mixed=0|nftables_service=
+CSQTT_PRE|pkg|manager=apt|lock=|audit_lines=0|missing=
+CSQTT_PRE|disk|root_kb=13398980|varlib_kb=13398980|opt_kb=13398980|docker_kb=
+CSQTT_PRE|ram|total_kb=1499116|available_kb=1203140|swap_kb=0
+CSQTT_PRE|clock|epoch=1796924220|ntp=yes
+CSQTT_PRE|rundir|noexec=
+CSQTT_PRE|docker|bin=|version=|flavour=|enabled=|active=|rootless=0
+CSQTT_PRE|le|python=3.12|venv=0|certbot=|timer=inactive|lineages=
+CSQTT_INV|exe|sha=94e92f7734de072c3cce87b35781e21b5f6b8c995775bea204ec98de548e523d|path=/opt/sanityprotocol/csqtt/vkcard/current/csqtt-server|size=12201480|label=v2.6.0|caption=1|startup=2.6.0 (SanityProtocol build of amurcanov 2.5.0)|swg=1|mrtt=0|ctr=0
+CSQTT_INV|bin|path=/opt/sanityprotocol/csqtt/vkcard/current/csqtt-server|sha=94e92f7734de072c3cce87b35781e21b5f6b8c995775bea204ec98de548e523d
+CSQTT_INV|proc|pid=4929|exe=/opt/sanityprotocol/csqtt/vkcard/current/csqtt-server|deleted=0|comm=csqtt-server|unit=sanity-csqtt-vkcard.service|ctr=|tun=sqc0|sha=94e92f7734de072c3cce87b35781e21b5f6b8c995775bea204ec98de548e523d|flags=--listen 0.0.0.0:47488 --web-port 49433 --config-dir /var/lib/sanityprotocol/csqtt/vkcard --instance sqc-vkcard --iface sqc0 --tun-addr 10.77.0.1/24 --instance-slot 2|up=6
+CSQTT_INV|bin|path=/opt/sanityprotocol/csqtt/vkmis/current/csqtt-server|sha=94e92f7734de072c3cce87b35781e21b5f6b8c995775bea204ec98de548e523d
+CSQTT_INV|proc|pid=5390|exe=/opt/sanityprotocol/csqtt/vkmis/current/csqtt-server|deleted=0|comm=csqtt-server|unit=sanity-csqtt-vkmis.service|ctr=|tun=sqc1|sha=94e92f7734de072c3cce87b35781e21b5f6b8c995775bea204ec98de548e523d|flags=--listen 0.0.0.0:59847 --web-port 52332 --config-dir /srv/vkmis --instance sqc-vkmis --iface sqc1 --tun-addr 10.77.1.1/24 --instance-slot 3|up=3
+CSQTT_INV|unit|id=sanity-csqtt-vkcard.service|load=loaded|active=active|sub=running|result=success|status=0|restarts=0|pid=4929|file_state=enabled|fragment=/etc/systemd/system/sanity-csqtt-vkcard.service|exec=/opt/sanityprotocol/csqtt/vkcard/current/csqtt-server|exec_ok=1|flags=--listen 0.0.0.0:47488 --web-port 49433 --config-dir /var/lib/sanityprotocol/csqtt/vkcard --instance sqc-vkcard --iface sqc0 --tun-addr 10.77.0.1/24 --instance-slot 2|pre=|pre_status=|env=/var/lib/sanityprotocol/csqtt/vkcard/env
+CSQTT_INV|unit|id=sanity-csqtt-vkmis.service|load=loaded|active=active|sub=running|result=success|status=0|restarts=0|pid=5390|file_state=enabled|fragment=/etc/systemd/system/sanity-csqtt-vkmis.service|exec=/opt/sanityprotocol/csqtt/vkmis/current/csqtt-server|exec_ok=1|flags=--listen 0.0.0.0:59847 --web-port 52332 --config-dir /srv/vkmis --instance sqc-vkmis --iface sqc1 --tun-addr 10.77.1.1/24 --instance-slot 3|pre=|pre_status=|env=/var/lib/sanityprotocol/csqtt/vkmis/env
+CSQTT_INV|dockerdeps|requires=|wants=
+CSQTT_INV|store|dir=/var/lib/sanityprotocol/csqtt/vkcard|files=csqtt.db,env,.server.lock,web_cert.pem|lock=held|schema=device_limit,table:client_groups,table:counters,table:local_proxy_profiles,table:local_proxy_state,table:meta,table:passwords,table:routing_rules|env_keys=CSQTT_PANEL_HOST,CSQTT_PUBLIC_IP,CSQTT_WEB_PASS,CSQTT_WEB_SECRET_PATH|public_ip=192.168.77.69|domain=|kept_flags=|kept_release=|link=|moved=|kept_docker=|docker_flags=|clients=0
+CSQTT_INV|store|dir=/var/lib/sanityprotocol/csqtt/vkmis|files=csqtt.db,csqtt.db-wal,env,.server.lock,web_cert.pem|lock=free|schema=device_limit,table:client_groups,table:counters,table:local_proxy_profiles,table:local_proxy_state,table:meta,table:passwords,table:routing_rules|env_keys=CSQTT_PANEL_HOST,CSQTT_PUBLIC_IP,CSQTT_WEB_PASS,CSQTT_WEB_SECRET_PATH|public_ip=192.168.77.69|domain=|kept_flags=|kept_release=|link=|moved=|kept_docker=|docker_flags=|clients=0
+CSQTT_INV|store|dir=/srv/vkmis|files=csqtt.db,env,.server.lock,web_cert.pem|lock=held|schema=device_limit,table:client_groups,table:counters,table:local_proxy_profiles,table:local_proxy_state,table:meta,table:passwords,table:routing_rules|env_keys=CSQTT_PANEL_HOST,CSQTT_PUBLIC_IP,CSQTT_WEB_PASS,CSQTT_WEB_SECRET_PATH|public_ip=192.168.77.69|domain=|kept_flags=|kept_release=|link=|moved=|kept_docker=|docker_flags=|clients=0
+CSQTT_INV|tun|name=sqc0|state=UNKNOWN|persist=off
+CSQTT_INV|tun|name=sqc1|state=UNKNOWN|persist=off
+CSQTT_INV|addr|dev=lo|cidr=127.0.0.1/8
+CSQTT_INV|addr|dev=ens3|cidr=10.0.2.15/24
+CSQTT_INV|addr|dev=ens4|cidr=192.168.77.69/24
+CSQTT_INV|addr|dev=sqc0|cidr=10.77.0.1/24
+CSQTT_INV|addr|dev=sqc1|cidr=10.77.1.1/24
+CSQTT_INV|route|dst=10.0.2.0/24|dev=ens3|table=main
+CSQTT_INV|route|dst=10.0.2.2|dev=ens3|table=main
+CSQTT_INV|route|dst=10.0.2.3|dev=ens3|table=main
+CSQTT_INV|route|dst=10.77.0.0/24|dev=sqc0|table=main
+CSQTT_INV|route|dst=10.77.1.0/24|dev=sqc1|table=main
+CSQTT_INV|route|dst=192.168.77.0/24|dev=ens4|table=main
+CSQTT_INV|listen|proto=tcp|addr=0.0.0.0|port=22|comm=sshd|pid=1085
+CSQTT_INV|listen|proto=tcp|addr=0.0.0.0|port=49433|comm=csqtt-server|pid=4929
+CSQTT_INV|listen|proto=tcp|addr=0.0.0.0|port=52332|comm=csqtt-server|pid=5390
+CSQTT_INV|listen|proto=tcp|addr=127.0.0.53%25lo|port=53|comm=systemd-resolve|pid=476
+CSQTT_INV|listen|proto=tcp|addr=127.0.0.54|port=53|comm=systemd-resolve|pid=476
+CSQTT_INV|listen|proto=tcp|addr=::|port=22|comm=sshd|pid=1085
+CSQTT_INV|listen|proto=udp|addr=0.0.0.0|port=47488|comm=csqtt-server|pid=4929
+CSQTT_INV|listen|proto=udp|addr=0.0.0.0|port=59847|comm=csqtt-server|pid=5390
+CSQTT_INV|listen|proto=udp|addr=10.0.2.15%25ens3|port=68|comm=systemd-network|pid=640
+CSQTT_INV|listen|proto=udp|addr=127.0.0.53%25lo|port=53|comm=systemd-resolve|pid=476
+CSQTT_INV|listen|proto=udp|addr=127.0.0.54|port=53|comm=systemd-resolve|pid=476
+CSQTT_INV|fw|v=4|table=mangle|kind=rule|text=-A FORWARD -d 10.77.1.0/24 -p tcp -m tcp --tcp-flags SYN,RST SYN -m comment --comment SQC-VKMIS_MANAGED -j TCPMSS --set-mss 1240
+CSQTT_INV|fw|v=4|table=mangle|kind=rule|text=-A FORWARD -s 10.77.1.0/24 -p tcp -m tcp --tcp-flags SYN,RST SYN -m comment --comment SQC-VKMIS_MANAGED -j TCPMSS --set-mss 1240
+CSQTT_INV|fw|v=4|table=mangle|kind=rule|text=-A FORWARD -d 10.77.0.0/24 -p tcp -m tcp --tcp-flags SYN,RST SYN -m comment --comment SQC-VKCARD_MANAGED -j TCPMSS --set-mss 1240
+CSQTT_INV|fw|v=4|table=mangle|kind=rule|text=-A FORWARD -s 10.77.0.0/24 -p tcp -m tcp --tcp-flags SYN,RST SYN -m comment --comment SQC-VKCARD_MANAGED -j TCPMSS --set-mss 1240
+CSQTT_INV|fw|v=4|table=filter|kind=chain|text=SQC-VKCARD_MANAGED_FWD
+CSQTT_INV|fw|v=4|table=filter|kind=chain|text=SQC-VKMIS_MANAGED_FWD
+CSQTT_INV|fw|v=4|table=filter|kind=rule|text=-A FORWARD -o sqc1 -m comment --comment SQC-VKMIS_MANAGED -j ACCEPT
+CSQTT_INV|fw|v=4|table=filter|kind=rule|text=-A FORWARD -i sqc1 -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment SQC-VKMIS_MANAGED -j ACCEPT
+CSQTT_INV|fw|v=4|table=filter|kind=rule|text=-A FORWARD -i sqc1 -m comment --comment SQC-VKMIS_MANAGED -j SQC-VKMIS_MANAGED_FWD
+CSQTT_INV|fw|v=4|table=filter|kind=rule|text=-A FORWARD -o sqc0 -m comment --comment SQC-VKCARD_MANAGED -j ACCEPT
+CSQTT_INV|fw|v=4|table=filter|kind=rule|text=-A FORWARD -i sqc0 -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment SQC-VKCARD_MANAGED -j ACCEPT
+CSQTT_INV|fw|v=4|table=filter|kind=rule|text=-A FORWARD -i sqc0 -m comment --comment SQC-VKCARD_MANAGED -j SQC-VKCARD_MANAGED_FWD
+CSQTT_INV|fw|v=4|table=filter|kind=rule|text=-A SQC-VKCARD_MANAGED_FWD -o docker+ -m conntrack ! --ctstate DNAT -m comment --comment SQC-VKCARD_MANAGED -j DROP
+CSQTT_INV|fw|v=4|table=filter|kind=rule|text=-A SQC-VKCARD_MANAGED_FWD -o br-+ -m conntrack ! --ctstate DNAT -m comment --comment SQC-VKCARD_MANAGED -j DROP
+CSQTT_INV|fw|v=4|table=filter|kind=rule|text=-A SQC-VKCARD_MANAGED_FWD -o docker+ -m comment --comment SQC-VKCARD_MANAGED -j RETURN
+CSQTT_INV|fw|v=4|table=filter|kind=rule|text=-A SQC-VKCARD_MANAGED_FWD -o br-+ -m comment --comment SQC-VKCARD_MANAGED -j RETURN
+CSQTT_INV|fw|v=4|table=filter|kind=rule|text=-A SQC-VKCARD_MANAGED_FWD -m comment --comment SQC-VKCARD_MANAGED -j ACCEPT
+CSQTT_INV|fw|v=4|table=filter|kind=rule|text=-A SQC-VKMIS_MANAGED_FWD -o docker+ -m conntrack ! --ctstate DNAT -m comment --comment SQC-VKMIS_MANAGED -j DROP
+CSQTT_INV|fw|v=4|table=filter|kind=rule|text=-A SQC-VKMIS_MANAGED_FWD -o br-+ -m conntrack ! --ctstate DNAT -m comment --comment SQC-VKMIS_MANAGED -j DROP
+CSQTT_INV|fw|v=4|table=filter|kind=rule|text=-A SQC-VKMIS_MANAGED_FWD -o docker+ -m comment --comment SQC-VKMIS_MANAGED -j RETURN
+CSQTT_INV|fw|v=4|table=filter|kind=rule|text=-A SQC-VKMIS_MANAGED_FWD -o br-+ -m comment --comment SQC-VKMIS_MANAGED -j RETURN
+CSQTT_INV|fw|v=4|table=filter|kind=rule|text=-A SQC-VKMIS_MANAGED_FWD -m comment --comment SQC-VKMIS_MANAGED -j ACCEPT
+CSQTT_INV|fw|v=4|table=nat|kind=rule|text=-A POSTROUTING -s 10.77.1.0/24 ! -o sqc1 -m comment --comment SQC-VKMIS_MANAGED -j MASQUERADE
+CSQTT_INV|fw|v=4|table=nat|kind=rule|text=-A POSTROUTING -s 10.77.0.0/24 ! -o sqc0 -m comment --comment SQC-VKCARD_MANAGED -j MASQUERADE
+CSQTT_INV|fw|v=6|table=filter|kind=rule|text=-A FORWARD -o sqc1 -m comment --comment SQC-VKMIS_MANAGED -j ACCEPT
+CSQTT_INV|fw|v=6|table=filter|kind=rule|text=-A FORWARD -i sqc1 -m comment --comment SQC-VKMIS_MANAGED -j ACCEPT
+CSQTT_INV|fw|v=6|table=filter|kind=rule|text=-A FORWARD -o sqc0 -m comment --comment SQC-VKCARD_MANAGED -j ACCEPT
+CSQTT_INV|fw|v=6|table=filter|kind=rule|text=-A FORWARD -i sqc0 -m comment --comment SQC-VKCARD_MANAGED -j ACCEPT
+CSQTT_INV|nft|tables=inet qual_egress,ip filter,ip6 filter,ip nat,ip mangle
+CSQTT_INV|file|path=/etc/sysctl.d/99-sanity-csqtt.conf|type=f
+CSQTT_INV|file|path=/etc/systemd/system/sanity-csqtt-vkcard.service|type=f
+CSQTT_INV|file|path=/etc/systemd/system/sanity-csqtt-vkmis.service|type=f
+CSQTT_INV|file|path=/opt/sanityprotocol/csqtt/vkcard|type=d
+CSQTT_INV|file|path=/opt/sanityprotocol/csqtt/vkmis|type=d
+CSQTT_INV|file|path=/var/lib/sanityprotocol/csqtt/vkcard|type=d
+CSQTT_INV|file|path=/var/lib/sanityprotocol/csqtt/vkmis|type=d
+CSQTT_INV|file|path=/var/lib/sanityprotocol/csqtt-deploy/20261210173641-6a6d|type=d
+CSQTT_INV|file|path=/var/lib/sanityprotocol/csqtt-deploy/20261210173645-b465|type=d
+CSQTT_INV|file|path=/var/lib/sanityprotocol/csqtt-deploy/20261210173647-5547|type=d
+CSQTT_INV|file|path=/var/lib/sanityprotocol/csqtt-deploy/20261210173651-d037|type=d
+CSQTT_END|95
