@@ -746,9 +746,13 @@ const DTLS_FIRST_RESEND_UNMEASURED: Duration = Duration::from_millis(500);
 // A handshake the server sends nothing to gives up in 4 s, where it waited its whole 8 s. Measured 2026-12-10 (card
 // p3-stream-start-resends, both ends captured): each start lost so was an allocation whose relay forwarded none of the
 // server's datagrams back (17 hellos, each answered, none of the answers arrived), while the relay answered the core's
-// TURN requests on it; only a new allocation helps, and the stream's retry makes one. 4 s holds the timer's first 4–5
-// sends (an answer lost once is back within a second) and a path whose first answer takes up to 4 s, longer than the
-// core's last GETCONF try waits (3 s).
+// TURN requests on it; only a new allocation helps, and the stream's retry makes one. 4 s hold 4–5 hellos while the
+// run's round trip is under ~285 ms (an answer lost once is back within a second), 3 up to ~665 ms and 2 above (a
+// round trip raised by an answer to a resend, until a flight sent once sets it), and a path whose first answer takes up
+// to 4 s, longer than the core's last GETCONF try waits (3 s). The cost: the core cannot tell a dead way back from a
+// server that does not answer (down, its port blocked, full, refusing the hello without an alert), so while a server is
+// unreachable each stream takes a new allocation every ~8 s (4 s here, the worker's retry up to 4 s), where it took one
+// every ~12 s.
 const DTLS_SILENT_SERVER: Duration = Duration::from_millis(4000);
 
 fn first_resend_wait(round_trip_ms: u32) -> Duration {
@@ -919,7 +923,7 @@ async fn run_dtls_handshake(
         let now = tokio::time::Instant::now();
         if inbound_datagrams == 0 && now >= started + DTLS_SILENT_SERVER {
             crate::log_error!(
-                "[СЕССИЯ #{}] DTLS: сервер молчит {} мс (повторов {}): обратного пути у аллокации нет, поток начнётся на новой",
+                "[СЕССИЯ #{}] DTLS: сервер не ответил за {} мс (повторов {}), поток начнётся на новой аллокации",
                 config.id,
                 DTLS_SILENT_SERVER.as_millis(),
                 retransmits
