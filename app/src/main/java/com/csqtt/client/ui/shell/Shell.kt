@@ -62,8 +62,8 @@ import com.csqtt.client.pickUnlessItEndsTheTunnel
 import com.csqtt.client.reconnectRun
 import com.csqtt.client.reconnectTap
 import com.csqtt.client.runViewFlow
+import com.csqtt.client.serverWaits
 import com.csqtt.client.startBlocker
-import com.csqtt.client.waits
 import com.csqtt.client.ui.components.BarItem
 import com.csqtt.client.ui.components.BottomBar
 import com.csqtt.client.ui.components.Header
@@ -395,13 +395,15 @@ private fun tabBadges(): Map<Tab, TabBadge> {
         badges[Tab.Logs] = TabBadge(if (unread > 99) MANY else unread.toString(), warn = !running, description = spoken)
     }
     // «Сервер» says a check that runs, and one that failed (the canvas, F-ServerChecking, F-ServerCheckError); a
-    // question waiting there comes over both. What waits there says «!» for as long as it waits, whether seen or not: once
-    // seen it is no question for the other screens any more (§0 item 26, change 3)
-    val servers by LocalOwners.current.deploy.states.collectAsStateWithLifecycle()
+    // question waiting there comes over both. A result that did not end well and a changed host key say «!» until dealt
+    // with, seen or not; a check's list only until its VPS was on the screen (§0 item 26a: [serverWaits])
+    val deploy = LocalOwners.current.deploy
+    val servers by deploy.states.collectAsStateWithLifecycle()
+    val unseen by deploy.unseen.collectAsStateWithLifecycle()
     when {
         servers.values.any { it is VpsState.Failed } ->
             badges[Tab.Server] = TabBadge(QUESTION_MARK, warn = true, description = stringResource(R.string.server_badge_failed))
-        servers.values.any { it.waits } ->
+        serverWaits(servers, unseen) ->
             badges[Tab.Server] = TabBadge(QUESTION_MARK, warn = true, description = stringResource(R.string.server_badge_waiting))
         servers.values.any { it is VpsState.Running } ->
             badges[Tab.Server] = TabBadge(RUNNING_MARK, warn = false, description = stringResource(R.string.server_badge_running))

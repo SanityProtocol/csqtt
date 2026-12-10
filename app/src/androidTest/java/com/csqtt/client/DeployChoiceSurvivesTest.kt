@@ -30,8 +30,8 @@ import java.io.File
 
 /**
  * «Сервер» (P3 B4a; K0, §4.2 rule 9; §0 item 26): «Проверить сервер» on a VPS ends in the list of what was found, and
- * the choice it leaves waits — «!» on the tab's badge, after the screen is made again and in a new process; on «Главная»
- * in both layouts and over «Логи» it is a question only until the VPS was on the screen once. «Удалить из приложения» forgets the VPS, the question with it, and
+ * the choice it leaves waits, after the screen is made again and in a new process; on «Главная» in both layouts, over
+ * «Логи» and as «!» on the tab (§0 item 26a) it is a question only until the VPS was on the screen once. «Удалить из приложения» forgets the VPS, the question with it, and
  * «Вернуть» brings the record back. The check is a report the zoo recorded: there is no VPS to sign in to.
  */
 @RunWith(AndroidJUnit4::class)
@@ -98,6 +98,14 @@ class DeployChoiceSurvivesTest {
 
     private fun tab(name: String) = compose.onAllNodes(hasText(name)).onLast().performClick()
 
+    /**
+     * The «Сервер» tab's «!» for what waits there, as TalkBack reads it: «Сервер, <the question's title>» while its question
+     * is asked (a question's badge comes over the tab's own), else «…ждут вашего решения».
+     */
+    private fun waiting(): Boolean = listOf(WAITING, "Сервер, $ASKED").any {
+        compose.onAllNodes(hasContentDescription(it, substring = true)).fetchSemanticsNodes().isNotEmpty()
+    }
+
     @Test
     fun theChoiceAfterACheckIsAQuestionEverywhereUntilTheVpsIsForgotten() {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
@@ -109,14 +117,15 @@ class DeployChoiceSurvivesTest {
             assertTrue(shown("Проверка ничего не меняет на сервере"))
             compose.onNodeWithText("Проверить сервер").performScrollTo().performClick()
 
-            // the list: what was found, with the actions that fit it. It ended on the screen: seen at once — «!» says that
-            // something waits there, and nothing is asked anywhere else (§0 item 26, change 3)
+            // the list: what was found, with the actions that fit it. It ended on the screen: seen at once — nothing is asked
+            // anywhere else (§0 item 26, change 3), and the tab says no «!» (§0 item 26a: «Gone once seen»)
             compose.waitUntil(10_000) { shown(FOUND) }
             assertTrue(shown("1 сервер CSQTT · проверено", substring = true))
             assertTrue(shown("Обновить") && !shown("Подключиться"))
             assertTrue(shown("Создать новый"))
-            compose.waitUntil(5_000) { compose.onAllNodes(hasContentDescription(WAITING, substring = true)).fetchSemanticsNodes().isNotEmpty() }
             assertTrue(owners.questions.pending.value.none { it.id == DeployOwner.questionId(vps) })
+            compose.waitForIdle()
+            assertFalse("a check watched to its end: no «!»", waiting())
 
             // the screen made again from its saved state alone
             scenario.recreateFromSavedStateAlone()
@@ -153,8 +162,10 @@ class DeployChoiceSurvivesTest {
             compose.waitUntil(5_000) { deploy.onScreen.value == null }
             gate.countDown()
 
-            // «Главная», the list: the question as a card, and its button leads to the choice — after «Логи» shows it too
+            // «Главная», the list: the question as a card, and its button leads to the choice — after «Логи» shows it too;
+            // the tab says «!» until the VPS is on the screen (§0 item 26a)
             compose.waitUntil(10_000) { shown(ASKED) }
+            compose.waitUntil(5_000) { waiting() }
             assertTrue(shown("Нашёлся 1 сервер CSQTT. Что с ним сделать?"))
             tab("Логи")
             compose.waitUntil(10_000) { shown(ASKED) }
@@ -168,9 +179,11 @@ class DeployChoiceSurvivesTest {
             compose.onNodeWithText("Перейти").performClick()
             compose.waitUntil(10_000) { shown(FOUND) }
             compose.waitUntil(5_000) { owners.questions.pending.value.none { it.id == DeployOwner.questionId(vps) } }
+            compose.waitUntil(5_000) { !waiting() }
             tab("Главная")
             compose.waitUntil(10_000) { !shown("Перейти") }
             assertFalse(shown(ASKED))
+            assertFalse("seen: no «!» on any tab", waiting())
             tab("Сервер")
             compose.waitUntil(10_000) { shown(FOUND) }
 

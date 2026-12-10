@@ -285,8 +285,7 @@ internal sealed interface VpsState {
 
 /**
  * What waits for the user on «Сервер» (§0 item 26, R3): a result that did not end well (a good end said once is no
- * longer a result: its list asks nothing), a changed host key, a check's list no action was chosen from. «!» stays on
- * the tab while it does, seen or not.
+ * longer a result: its list asks nothing), a changed host key, a check's list no action was chosen from.
  */
 internal val VpsState.waits: Boolean
     get() = when (this) {
@@ -294,6 +293,14 @@ internal val VpsState.waits: Boolean
         is VpsState.Checked -> asked
         else -> false
     }
+
+/**
+ * «Сервер»'s «!» (§0 item 26a; the operator, 2026-12-09: «Gone once seen»): a result that did not end well and a changed
+ * host key say it until they are dealt with, seen or not; a check's list only until its VPS was on the screen ([unseen]:
+ * [DeployOwner.unseen]) — a check the user ran and watched calls for nothing.
+ */
+internal fun serverWaits(states: Map<Int, VpsState>, unseen: Set<Int>): Boolean =
+    states.any { (index, state) -> state.waits && (state !is VpsState.Checked || index in unseen) }
 
 /**
  * A run that ended well, said once (§0 item 26, change 2): «Сервер» draws it [SHOWN_MS] from [atMs]; memory alone.
@@ -384,6 +391,14 @@ internal class DeployOwner(
 
     private val shown = MutableStateFlow<Map<Int, VpsState>>(emptyMap())
     val states: StateFlow<Map<Int, VpsState>> = shown.asStateFlow()
+
+    private val notSeen = MutableStateFlow<Set<Int>>(emptySet())
+
+    /**
+     * The VPS whose waiting thing has not been on the screen yet (§0 item 26a): «Сервер»'s «!» for a check's list goes by
+     * it ([serverWaits]). Written with the questions ([ask]), after the mark: a VPS is never here for a frame it was seen in.
+     */
+    val unseen: StateFlow<Set<Int>> = notSeen.asStateFlow()
 
     /**
      * Where «Сервер» stands, for the session and never stored: the VPS the user is on ([picked]: the one the tab last
@@ -681,6 +696,7 @@ internal class DeployOwner(
                 else -> questions.settle(questionId(index))
             }
         }
+        notSeen.value = records.keys.filterTo(HashSet()) { it !in seen && shown.value[it]?.waits == true }
     }
 
     /** «Проверить сервер», «Проверить снова», «Повторить»: one check of VPS [index] at a time. It changes nothing there. */

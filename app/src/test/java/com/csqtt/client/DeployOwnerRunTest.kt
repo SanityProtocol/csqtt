@@ -1330,10 +1330,52 @@ class DeployOwnerRunTest {
         assertTrue(stateFile.readText().contains("seen=1"))
         val second = owner()
         assertNull(question())
-        assertTrue("its «!» stays: no action was chosen", (second.states.value[3] as VpsState.Checked).asked)
+        assertTrue("the list still asks: no action was chosen", (second.states.value[3] as VpsState.Checked).asked)
         second.check(3)
         assertEquals("Проверка «Хельсинки» готова", question()?.title)
         assertFalse(stateFile.readText().contains("seen=1"))
+    }
+
+    /**
+     * §0 item 26a (the operator, 2026-12-09: «Gone once seen»): «Сервер»'s «!» for a check's list stands only until its VPS
+     * was on the screen, in the next process too; a check that ends with its VPS on the screen raises none at all. A result
+     * that did not end well and a changed host key keep it after they were seen, until dealt with.
+     */
+    @Test
+    fun `a check's list says «!» until its VPS is on the screen, a failure and a changed key until dealt with`() {
+        fun mark(owner: DeployOwner) = serverWaits(owner.states.value, owner.unseen.value)
+        // a check that ends off the screen: «!» until the VPS is shown
+        val owner = checked()
+        assertTrue((owner.states.value[3] as VpsState.Checked).asked)
+        assertTrue(mark(owner))
+        owner.onScreen.value = 3
+        assertFalse("seen: no «!»", mark(owner))
+        owner.onScreen.value = null
+        assertFalse(mark(owner))
+        assertFalse("seen in the process before", mark(owner()))
+
+        // a check that ends with its VPS on the screen: nothing to call for
+        val next = owner()
+        next.onScreen.value = 3
+        server.reports = ArrayDeque(listOf(Reports.report()))
+        next.check(3)
+        assertTrue((next.states.value[3] as VpsState.Checked).asked)
+        assertFalse(mark(next))
+        next.onScreen.value = null
+        assertFalse(mark(next))
+
+        // a run that did not end well, and a changed host key: «!» stays after they were seen
+        val failed = checked(Reports.report(more = Reports.ours("0a1b2c", 1, version = "2.5.9")))
+        server.result = { RunResult("failed-rolled-back", "packages", "apt: another process holds the dpkg lock", "") }
+        assertTrue(failed.run(3, RunRequest(Work.Update, ours)))
+        failed.onScreen.value = 3
+        assertTrue("a failure says «!» until it is put away", mark(failed))
+        failed.onScreen.value = null
+        failed.checker = Checker { _, _, _, _ -> throw HostKeyChanged("203.0.113.5", 22, "SHA256:old", "SHA256:new") }
+        failed.check(3)
+        assertTrue(failed.states.value[3] is VpsState.KeyChanged)
+        failed.onScreen.value = 3
+        assertTrue("a changed key says «!» until it is answered", mark(failed))
     }
 
     /**
