@@ -20,7 +20,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.foundation.layout.imeAnimationTarget
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -45,6 +45,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -61,6 +62,7 @@ import com.csqtt.client.ui.components.BtnKind
 import com.csqtt.client.ui.components.Field
 import com.csqtt.client.ui.components.Seg
 import com.csqtt.client.ui.components.Sheet
+import com.csqtt.client.ui.components.SheetStepBack
 import com.csqtt.client.ui.components.SwitchRow
 import com.csqtt.client.ui.components.TextBtn
 import com.csqtt.client.ui.design.Csq
@@ -91,11 +93,15 @@ internal fun appsShown(apps: List<AppItem>, query: String, chosen: Set<String>, 
     return selectedApplicationsFirst(listed, chosen, { it.packageName }, { it.name })
 }
 
-/** The phone's apps, read once a process: CSQTT and VK's own are never in a list (M-62). A device test names its own. */
+/**
+ * The phone's apps, read once a process: CSQTT and VK's own are never in a list (M-62). A device test names its own. One
+ * read at a time: the sheet opened while «Маршруты» reads ahead ([readAppsAhead]) waits for that read, not a second.
+ */
 internal object InstalledApps {
     @Volatile
     var cached: List<AppItem>? = null
 
+    @Synchronized
     fun read(context: Context): List<AppItem> = cached ?: run {
         val pm = context.packageManager
         pm.getInstalledApplications(0).asSequence()
@@ -112,9 +118,25 @@ private object AppIcons {
     private const val PX = 96
     private val cache = LruCache<String, ImageBitmap>(SIZE)
 
+    /** The icon if it is kept, without reading it: a row draws it in its first frame. */
+    fun kept(packageName: String): ImageBitmap? = cache.get(packageName)
+
     fun read(context: Context, packageName: String): ImageBitmap? = cache.get(packageName) ?: runCatching {
         context.packageManager.getApplicationIcon(packageName).toBitmap(PX, PX).asImageBitmap()
     }.getOrNull()?.also { cache.put(packageName, it) }
+}
+
+/** The rows «Приложения» shows at once on a tall screen: their icons are read ahead. */
+private const val FIRST_ROWS = 12
+
+/**
+ * What «Приложения» shows first, read ahead when «Маршруты» opens, so the sheet has its rows and their icons when it opens
+ * (the operator, 2026-12-10: «apps are loading with a slight delay»): the apps, once a process, and the icons of the first
+ * rows as they stand with [chosen] first.
+ */
+internal suspend fun readAppsAhead(context: Context, chosen: Set<String>) = withContext(Dispatchers.IO) {
+    val apps = InstalledApps.read(context)
+    appsShown(apps, "", chosen, showSystem = false).take(FIRST_ROWS).forEach { AppIcons.read(context, it.packageName) }
 }
 
 /**
@@ -186,10 +208,15 @@ internal fun RoutesAppsSheet(profileArg: String, close: () -> Unit) {
         if (view == null) return@Sheet
         // while the keyboard is up the sheet keeps the search, the count and the list alone: the block above would leave
         // the results a row or none (the review's F1; the operator, 2026-12-10: «3: only search + list»), and it comes
-        // back when the keyboard goes — the keyboard's own search key puts it away
-        val typing = WindowInsets.isImeVisible
+        // back when the keyboard goes — the keyboard's own search key puts it away. Read from where the keyboard is going,
+        // not where it is: the block comes back as the keyboard starts to go, where it waited for the keyboard's animation
+        // to end (the operator: «getting to the normal screen also with a slight delay»)
+        val typing = WindowInsets.imeAnimationTarget.getBottom(LocalDensity.current) > 0
         // the sheet's own window: its field's focus is not the screen's under it
         val focus = LocalFocusManager.current
+        // Back, ✕, a drag down and the scrim put the search away first, the list still filtered by what was typed; the
+        // next one closes the sheet (the operator: «It should go back to the normal screen before I clicked on search»)
+        SheetStepBack(typing) { focus.clearFocus() }
         if (!typing) SwitchRow(stringResource(R.string.routes_all_tunnel), all, { allDraft = it }, sub = stringResource(R.string.routes_all_apps_sub))
         Column(Modifier.alpha(if (all) 0.5f else 1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             if (!typing) Text(stringResource(R.string.routes_through), style = Type.label, color = colors.muted, modifier = Modifier.padding(start = 4.dp))
@@ -282,8 +309,8 @@ private fun Note(text: String) {
 private fun AppRow(app: AppItem, checked: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit) {
     val colors = Csq.colors
     val context = LocalContext.current.applicationContext
-    val icon by produceState<ImageBitmap?>(initialValue = null, app.packageName) {
-        value = withContext(Dispatchers.IO) { AppIcons.read(context, app.packageName) }
+    val icon by produceState(initialValue = AppIcons.kept(app.packageName), app.packageName) {
+        if (value == null) value = withContext(Dispatchers.IO) { AppIcons.read(context, app.packageName) }
     }
     Row(
         Modifier.fillMaxWidth().defaultMinSize(minHeight = 56.dp)

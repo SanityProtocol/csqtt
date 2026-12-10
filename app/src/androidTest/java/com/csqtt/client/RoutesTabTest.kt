@@ -1,5 +1,7 @@
 package com.csqtt.client
 
+import androidx.activity.findViewTreeOnBackPressedDispatcherOwner
+import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.assertIsDisplayed
@@ -8,12 +10,15 @@ import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isHeading
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeDown
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -225,35 +230,134 @@ class RoutesTabTest {
     }
 
     /**
-     * While the keyboard is up «Приложения» keeps the search, the count and the list alone (the presets review's F1; the
-     * operator, 2026-12-10: «3: only search + list»): the switch, the mode and «Готовые списки» step aside, and come back
-     * when the keyboard's own search key puts it away.
+     * The emulator's keyboard shows over a hardware one only when asked to: asked for [block] alone, and put back — the
+     * bench is shared (the presets verify's V1).
      */
-    @Test
-    fun whileTheKeyboardIsUpTheAppsSheetKeepsTheSearchAndTheListAlone() {
-        // the emulator's keyboard shows over a hardware one only when asked to — asked for this test alone, and put back: the
-        // bench is shared (the verify's V1)
+    private fun withTheScreenKeyboard(block: () -> Unit) {
         val ui = InstrumentationRegistry.getInstrumentation().uiAutomation
         val before = android.os.ParcelFileDescriptor.AutoCloseInputStream(ui.executeShellCommand("settings get secure show_ime_with_hard_keyboard"))
             .use { it.readBytes().decodeToString().trim() }
         ShellTestKit.shell("settings put secure show_ime_with_hard_keyboard 1")
         try {
-            ActivityScenario.launch(MainActivity::class.java).use {
-                openRoutes()
-                compose.onNodeWithText("Приложения").performClick()
-                compose.waitUntil(10_000) { shown("Готовые списки") }
-                assertTrue(shown("списки ниже не действуют"))
-                val search = compose.onNode(hasSetTextAction() and hasText("Название или package name"))
-                search.performClick()
-                compose.waitUntil(10_000) { !shown("Готовые списки") }
-                assertFalse(shown("списки ниже не действуют"))
-                assertFalse(shown("Только выбранные"))
-                assertTrue(shown("Выбрано: 0 · идут напрямую"))
-                compose.onNode(hasSetTextAction()).performImeAction()
-                compose.waitUntil(10_000) { shown("Готовые списки") && shown("списки ниже не действуют") }
-            }
+            block()
         } finally {
             ShellTestKit.shell("settings put secure show_ime_with_hard_keyboard ${before.takeIf { it == "1" } ?: "0"}")
+        }
+    }
+
+    /**
+     * While the keyboard is up «Приложения» keeps the search, the count and the list alone (the presets review's F1; the
+     * operator, 2026-12-10: «3: only search + list»): the switch, the mode and «Готовые списки» step aside, and come back
+     * when the keyboard's own search key puts it away.
+     */
+    @Test
+    fun whileTheKeyboardIsUpTheAppsSheetKeepsTheSearchAndTheListAlone() = withTheScreenKeyboard {
+        ActivityScenario.launch(MainActivity::class.java).use {
+            openRoutes()
+            compose.onNodeWithText("Приложения").performClick()
+            compose.waitUntil(10_000) { shown("Готовые списки") }
+            assertTrue(shown("списки ниже не действуют"))
+            val search = compose.onNode(hasSetTextAction() and hasText("Название или package name"))
+            search.performClick()
+            compose.waitUntil(10_000) { !shown("Готовые списки") }
+            assertFalse(shown("списки ниже не действуют"))
+            assertFalse(shown("Только выбранные"))
+            assertTrue(shown("Выбрано: 0 · идут напрямую"))
+            compose.onNode(hasSetTextAction()).performImeAction()
+            compose.waitUntil(10_000) { shown("Готовые списки") && shown("списки ниже не действуют") }
+        }
+    }
+
+    /**
+     * Back as the operator's phone delivers it while the keyboard is up: to the sheet's own window. The emulator's keyboard
+     * takes the key first (it goes down and the sheet stays), so the key cannot show the sheet's side of it.
+     */
+    private fun backToTheSheet() {
+        val view = (compose.onNode(hasSetTextAction()).fetchSemanticsNode().root as ViewRootForTest).view
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            view.findViewTreeOnBackPressedDispatcherOwner()!!.onBackPressedDispatcher.onBackPressed()
+        }
+    }
+
+    /**
+     * While searching, Back, ✕, a drag down and the scrim put the search away first (the operator, 2026-12-10: «When I tap back or
+     * close or slide down - it goes back to the routing home. It should go back to the normal screen before I clicked on
+     * search»): the keyboard goes and the block comes back over the list still filtered by what was typed; the sheet stays
+     * and stores nothing — a slow, long pull of the list too, whose gesture outlasts the search. Out of the search the next Back closes it, storing the choice as any closing but «Отмена» does.
+     */
+    @Test
+    fun whileSearchingBackTheCloseButtonADragAndTheScrimPutTheSearchAwayFirst() {
+        val before = InstalledApps.cached
+        InstalledApps.cached = (1..12).map { AppItem("Приложение %02d".format(it), "com.example.app$it", false) }
+        fun stored() = runBlocking { slot.routesView.first() }.blackApps
+        fun searched() = compose.onAllNodes(hasSetTextAction()).fetchSemanticsNodes().single()
+            .config.getOrNull(SemanticsProperties.EditableText)?.text
+        try {
+            withTheScreenKeyboard {
+                ActivityScenario.launch(MainActivity::class.java).use {
+                    openRoutes()
+                    compose.onNodeWithText("Приложения").performClick()
+                    compose.waitUntil(10_000) { shown("Приложение 01") }
+                    // a choice made and not stored yet: what a step out of the search must not store
+                    compose.onNodeWithText("Приложение 05").performClick()
+                    compose.waitUntil(5_000) { shown("Выбрано: 1 · идут напрямую") }
+                    val ways = listOf<Pair<String, () -> Unit>>(
+                        "Back" to { backToTheSheet() },
+                        "✕" to { compose.onNode(hasContentDescription("Закрыть")).performClick() },
+                        "a drag" to {
+                            compose.onNode(hasText("Приложения") and isHeading()).performTouchInput { swipeDown(startY = centerY, endY = centerY + 1600f) }
+                        },
+                        // a slow, long pull of the list past its top: the sheet stays still to the end of the gesture
+                        "a pull on the list" to {
+                            compose.onNode(hasScrollToIndexAction()).performTouchInput { swipeDown(startY = top + 5f, endY = top + 1200f, durationMillis = 900) }
+                        },
+                        // over the sheet's top, on the screen under it: the scrim
+                        "the scrim" to {
+                            val top = compose.onNode(hasText("Приложения") and isHeading()).fetchSemanticsNode().boundsInWindow.top
+                            ShellTestKit.shell("input tap 540 ${(top / 2).toInt()}")
+                        },
+                    )
+                    for ((way, act) in ways) {
+                        compose.onNode(hasSetTextAction()).performClick()
+                        compose.waitUntil(10_000) { !shown("Готовые списки") }
+                        // typed by the keyboard, as a user does
+                        if (way == "Back") ShellTestKit.shell("input text 05")
+                        compose.waitUntil(5_000) { searched() == "05" }
+                        act()
+                        compose.waitUntil(10_000) { shown("Готовые списки") }
+                        assertTrue("$way: the sheet stays", shown("Сохранить"))
+                        assertEquals("$way: the search stays", "05", searched())
+                        assertFalse("$way: the list stays filtered", shown("Приложение 01"))
+                        assertTrue("$way: nothing stored", stored().isEmpty())
+                    }
+                    // out of the search Back closes the sheet, and the choice is stored by that closing
+                    ShellTestKit.shell("input keyevent 4")
+                    compose.waitUntil(10_000) { !shown("Готовые списки") && shown("Локальная сеть напрямую") }
+                    compose.waitUntil(5_000) { stored().isNotEmpty() }
+                    assertEquals(setOf("com.example.app5"), stored())
+                }
+            }
+        } finally {
+            InstalledApps.cached = before
+        }
+    }
+
+    /**
+     * «Маршруты» reads ahead what «Приложения» shows first (the operator, 2026-12-10: «apps are loading with a slight
+     * delay»): the phone's apps are read while the tab is on screen, before the sheet is opened.
+     */
+    @Test
+    fun theAppsAreReadAheadWhileTheRoutesTabIsOnScreen() {
+        val before = InstalledApps.cached
+        InstalledApps.cached = null
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use {
+                openRoutes()
+                compose.waitUntil(10_000) { InstalledApps.cached != null }
+                assertFalse("the sheet is not open", shown("Готовые списки"))
+            }
+        } finally {
+            InstalledApps.cached = before
         }
     }
 

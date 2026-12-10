@@ -135,6 +135,8 @@ internal fun RoutesTab(auth: TunnelAuthSnapshot, epoch: Int, left: MutableMap<St
     val entry = entries.firstOrNull { it.index == profile }
     val connection = entries.firstOrNull { it.index == connectionIndex }?.takeIf { shownIsNotConnection(profile, connectionIndex) }
     val write = { block: suspend () -> Unit -> writeRoutes(drafts, store, profile, block) }
+    // what «Приложения» shows first, read while the tab is on screen: the sheet opens with its rows and their icons
+    if (rule == null) LaunchedEffect(profile) { readAppsAhead(context, if (view.appsWhitelist) view.whiteApps else view.blackApps) }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {
         Column(

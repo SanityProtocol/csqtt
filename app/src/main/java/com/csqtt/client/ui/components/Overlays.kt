@@ -4,6 +4,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,21 +28,34 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -49,6 +63,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -70,7 +85,76 @@ import kotlinx.coroutines.delay
 internal val LocalSheetFoot = compositionLocalOf<(@Composable () -> Unit)?> { null }
 
 /**
- * A sheet from the bottom edge: a list to pick from, a form. Back, the scrim, a drag down and ✕ all call [onDismiss].
+ * What a sheet's content asks of Back, ✕, a pull down and the scrim before the sheet goes ([SheetStepBack]): a step back
+ * inside the sheet, while it has one.
+ */
+internal class SheetSteps {
+    var back: (() -> Unit)? by mutableStateOf(null)
+
+    /** Takes the content's step back, if it has one: true = taken, and the sheet stays. */
+    fun take(): Boolean = back?.let { it(); true } ?: false
+}
+
+private val LocalSheetSteps = staticCompositionLocalOf<SheetSteps?> { null }
+
+/** How far a pull down goes before it is a step back: past the touch slop, short of the sheet's own 56 dp to hide. */
+private val PULL = 40.dp
+
+/**
+ * A pull down that takes [steps]' step back: a drag on what it is on, or a list in it pulled down past its top (the
+ * list's own scroll first). The pull moves nothing, and the step is taken when the finger lets go, as the sheet's own
+ * drag hides it then: taken halfway, the step would end the pull's hold and hand the rest of the same gesture to the
+ * sheet's own drag.
+ */
+@Composable
+private fun pullDownTakes(steps: SheetSteps): Modifier {
+    val pull = with(LocalDensity.current) { PULL.toPx() }
+    return remember(steps, pull) {
+        var pulled = 0f
+        fun release() {
+            if (pulled > pull) steps.take()
+            pulled = 0f
+        }
+        val list = object : NestedScrollConnection {
+            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                if (source != NestedScrollSource.UserInput || available.y <= 0f) return Offset.Zero
+                pulled += available.y
+                return available
+            }
+
+            // a list's drag ends in a fling, of any speed
+            override suspend fun onPreFling(available: Velocity): Velocity {
+                release()
+                return Velocity.Zero
+            }
+        }
+        Modifier.nestedScroll(list).pointerInput(Unit) {
+            detectVerticalDragGestures(onDragEnd = { release() }, onDragCancel = { pulled = 0f }) { _, dy ->
+                pulled = (pulled + dy).coerceAtLeast(0f)
+            }
+        }
+    }
+}
+
+/**
+ * In a [Sheet]'s content: while [enabled], Back, the sheet's ✕, a pull down and a tap on the scrim call [onBack] and leave
+ * the sheet open — a step back inside it first (a search put away), the sheet's close on the next.
+ */
+@Composable
+internal fun SheetStepBack(enabled: Boolean, onBack: () -> Unit) {
+    val steps = LocalSheetSteps.current ?: return
+    val step by rememberUpdatedState(onBack)
+    DisposableEffect(steps, enabled) {
+        val mine = { step() }
+        if (enabled) steps.back = mine
+        onDispose { if (steps.back === mine) steps.back = null }
+    }
+}
+
+/**
+ * A sheet from the bottom edge: a list to pick from, a form. Back, the scrim, a drag down and ✕ all call [onDismiss] —
+ * after the content's step back while it has one ([SheetStepBack]): then a drag down is a pull that takes the step, and
+ * the sheet does not move.
  * A sheet is a window over the activity's, where the app's short messages are drawn: with [messages] given, the sheet
  * on top shows them itself, at its foot (an «Отменить» must be within reach of the list it undoes). Under its content
  * it carries the shell's foot ([LocalSheetFoot]).
@@ -87,21 +171,33 @@ internal fun Sheet(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val colors = Csq.colors
+    val steps = remember { SheetSteps() }
+    // while the content has a step back the sheet does not move — its own drag is off, on its edges and its foot too — and
+    // a pull takes the step: the sheet's drag ends in a fling that hides it without asking its state (M3 1.5)
+    val stepping = steps.back != null
+    val pull = if (stepping) pullDownTakes(steps) else Modifier
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        // Back and a tap on the scrim ask here before the sheet goes (M3 1.5: its hide asks its state)
+        sheetState = rememberModalBottomSheetState(
+            skipPartiallyExpanded = true,
+            confirmValueChange = remember(steps) { { value -> value != SheetValue.Hidden || !steps.take() } },
+        ),
+        sheetGesturesEnabled = !stepping,
         shape = Shape.sheet,
         containerColor = colors.surface,
         contentColor = colors.text,
         tonalElevation = 0.dp,
         scrimColor = colors.scrim,
         dragHandle = {
-            Box(Modifier.padding(top = 8.dp, bottom = 4.dp).size(36.dp, 4.dp).background(colors.line, RoundedCornerShape(2.dp)))
+            Box(Modifier.fillMaxWidth().then(pull), contentAlignment = Alignment.Center) {
+                Box(Modifier.padding(top = 8.dp, bottom = 4.dp).size(36.dp, 4.dp).background(colors.line, RoundedCornerShape(2.dp)))
+            }
         },
     ) {
         val foot = LocalSheetFoot.current
         // the content takes what room it needs, and scrolls in what is left over the foot
-        Box(Modifier.weight(1f, fill = false), contentAlignment = Alignment.BottomCenter) {
+        Box(Modifier.weight(1f, fill = false).then(pull), contentAlignment = Alignment.BottomCenter) {
             Column(
                 Modifier.fillMaxWidth().then(if (lazy) Modifier else Modifier.verticalScroll(rememberScrollState()))
                     .padding(start = 16.dp, end = 16.dp, bottom = 24.dp),
@@ -113,10 +209,10 @@ internal fun Sheet(
                             Text(title, style = Type.dialogTitle, color = colors.text, modifier = Modifier.semantics { heading() })
                             if (subtitle != null) Text(subtitle, style = Type.sub, color = colors.muted)
                         }
-                        IconBtn(Icons.close, stringResource(R.string.action_close), onDismiss, small = true)
+                        IconBtn(Icons.close, stringResource(R.string.action_close), { if (!steps.take()) onDismiss() }, small = true)
                     }
                 }
-                content()
+                CompositionLocalProvider(LocalSheetSteps provides steps) { content() }
             }
             if (messages != null) MessageHost(messages, Modifier.padding(bottom = 16.dp))
         }
