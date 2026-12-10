@@ -231,21 +231,29 @@ class RoutesTabTest {
      */
     @Test
     fun whileTheKeyboardIsUpTheAppsSheetKeepsTheSearchAndTheListAlone() {
-        // the emulator's keyboard shows over a hardware one only when asked to
-        InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand("settings put secure show_ime_with_hard_keyboard 1").close()
-        ActivityScenario.launch(MainActivity::class.java).use {
-            openRoutes()
-            compose.onNodeWithText("Приложения").performClick()
-            compose.waitUntil(10_000) { shown("Готовые списки") }
-            assertTrue(shown("списки ниже не действуют"))
-            val search = compose.onNode(hasSetTextAction() and hasText("Название или package name"))
-            search.performClick()
-            compose.waitUntil(10_000) { !shown("Готовые списки") }
-            assertFalse(shown("списки ниже не действуют"))
-            assertFalse(shown("Только выбранные"))
-            assertTrue(shown("Выбрано: 0 · идут напрямую"))
-            compose.onNode(hasSetTextAction()).performImeAction()
-            compose.waitUntil(10_000) { shown("Готовые списки") && shown("списки ниже не действуют") }
+        // the emulator's keyboard shows over a hardware one only when asked to — asked for this test alone, and put back: the
+        // bench is shared (the verify's V1)
+        val ui = InstrumentationRegistry.getInstrumentation().uiAutomation
+        val before = android.os.ParcelFileDescriptor.AutoCloseInputStream(ui.executeShellCommand("settings get secure show_ime_with_hard_keyboard"))
+            .use { it.readBytes().decodeToString().trim() }
+        ShellTestKit.shell("settings put secure show_ime_with_hard_keyboard 1")
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use {
+                openRoutes()
+                compose.onNodeWithText("Приложения").performClick()
+                compose.waitUntil(10_000) { shown("Готовые списки") }
+                assertTrue(shown("списки ниже не действуют"))
+                val search = compose.onNode(hasSetTextAction() and hasText("Название или package name"))
+                search.performClick()
+                compose.waitUntil(10_000) { !shown("Готовые списки") }
+                assertFalse(shown("списки ниже не действуют"))
+                assertFalse(shown("Только выбранные"))
+                assertTrue(shown("Выбрано: 0 · идут напрямую"))
+                compose.onNode(hasSetTextAction()).performImeAction()
+                compose.waitUntil(10_000) { shown("Готовые списки") && shown("списки ниже не действуют") }
+            }
+        } finally {
+            ShellTestKit.shell("settings put secure show_ime_with_hard_keyboard ${before.takeIf { it == "1" } ?: "0"}")
         }
     }
 
