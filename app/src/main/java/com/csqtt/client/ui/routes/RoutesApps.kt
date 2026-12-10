@@ -104,11 +104,12 @@ internal object InstalledApps {
     @Synchronized
     fun read(context: Context): List<AppItem> = cached ?: run {
         val pm = context.packageManager
-        pm.getInstalledApplications(0).asSequence()
+        val read = pm.getInstalledApplications(0).asSequence()
             .filter { it.packageName != context.packageName && it.packageName !in VpnPlan.VK_PACKAGES }
             .map { AppItem(it.loadLabel(pm).toString(), it.packageName, (it.flags and ApplicationInfo.FLAG_SYSTEM) != 0) }
             .toList()
-            .also { cached = it }
+        // a list a device test set meanwhile stands (the review's F5)
+        cached ?: read.also { cached = it }
     }
 }
 

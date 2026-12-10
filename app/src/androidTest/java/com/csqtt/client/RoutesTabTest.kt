@@ -1,5 +1,6 @@
 package com.csqtt.client
 
+import androidx.activity.BackEventCompat
 import androidx.activity.findViewTreeOnBackPressedDispatcherOwner
 import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -24,6 +25,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.csqtt.client.ui.routes.AppItem
 import com.csqtt.client.ui.routes.InstalledApps
+import kotlin.math.abs
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -269,15 +271,24 @@ class RoutesTabTest {
     }
 
     /**
-     * Back as the operator's phone delivers it while the keyboard is up: to the sheet's own window. The emulator's keyboard
-     * takes the key first (it goes down and the sheet stays), so the key cannot show the sheet's side of it.
+     * Back as the operator's phone delivers it while the keyboard is up: to the sheet's own window, as gesture navigation
+     * gives it — started, half way, let go. The emulator's keyboard takes the key first (it goes down and the sheet stays),
+     * so the key cannot show the sheet's side of it.
      */
     private fun backToTheSheet() {
         val view = (compose.onNode(hasSetTextAction()).fetchSemanticsNode().root as ViewRootForTest).view
-        InstrumentationRegistry.getInstrumentation().runOnMainSync {
-            view.findViewTreeOnBackPressedDispatcherOwner()!!.onBackPressedDispatcher.onBackPressed()
+        val back = view.findViewTreeOnBackPressedDispatcherOwner()!!.onBackPressedDispatcher
+        val main = InstrumentationRegistry.getInstrumentation()
+        main.runOnMainSync {
+            back.dispatchOnBackStarted(BackEventCompat(0f, 1200f, 0f, BackEventCompat.EDGE_LEFT))
+            back.dispatchOnBackProgressed(BackEventCompat(300f, 1200f, 0.5f, BackEventCompat.EDGE_LEFT))
         }
+        compose.waitForIdle()
+        main.runOnMainSync { back.onBackPressed() }
     }
+
+    /** Where the sheet's heading is drawn: it moves with the sheet, and shrinks with it. */
+    private fun heading() = compose.onNode(hasText("Приложения") and isHeading()).fetchSemanticsNode().boundsInWindow
 
     /**
      * While searching, Back, ✕, a drag down and the scrim put the search away first (the operator, 2026-12-10: «When I tap back or
@@ -317,18 +328,29 @@ class RoutesTabTest {
                             ShellTestKit.shell("input tap 540 ${(top / 2).toInt()}")
                         },
                     )
+                    // «05» typed by the keyboard, as a user does, and put away by its own search key: the sheet at rest over the
+                    // list as it is filtered, where every way must leave it (the review's F2 and F4)
+                    compose.onNode(hasSetTextAction()).performClick()
+                    compose.waitUntil(10_000) { !shown("Готовые списки") }
+                    ShellTestKit.shell("input text 05")
+                    compose.waitUntil(5_000) { searched() == "05" }
+                    compose.onNode(hasSetTextAction()).performImeAction()
+                    compose.waitUntil(10_000) { shown("Готовые списки") }
+                    Thread.sleep(1000)
+                    compose.waitForIdle()
+                    val rest = heading()
                     for ((way, act) in ways) {
                         compose.onNode(hasSetTextAction()).performClick()
                         compose.waitUntil(10_000) { !shown("Готовые списки") }
-                        // typed by the keyboard, as a user does
-                        if (way == "Back") ShellTestKit.shell("input text 05")
-                        compose.waitUntil(5_000) { searched() == "05" }
                         act()
                         compose.waitUntil(10_000) { shown("Готовые списки") }
                         assertTrue("$way: the sheet stays", shown("Сохранить"))
                         assertEquals("$way: the search stays", "05", searched())
                         assertFalse("$way: the list stays filtered", shown("Приложение 01"))
                         assertTrue("$way: nothing stored", stored().isEmpty())
+                        val near = { abs(heading().top - rest.top) < 2f && abs(heading().width - rest.width) < 2f }
+                        runCatching { compose.waitUntil(5_000) { near() } }
+                        assertTrue("$way: the sheet where it was, its size kept: ${heading()} against $rest", near())
                     }
                     // out of the search Back closes the sheet, and the choice is stored by that closing
                     ShellTestKit.shell("input keyevent 4")

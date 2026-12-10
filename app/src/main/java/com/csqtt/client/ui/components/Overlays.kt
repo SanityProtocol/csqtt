@@ -1,5 +1,6 @@
 package com.csqtt.client.ui.components
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -178,7 +179,7 @@ internal fun Sheet(
     val pull = if (stepping) pullDownTakes(steps) else Modifier
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        // Back and a tap on the scrim ask here before the sheet goes (M3 1.5: its hide asks its state)
+        // a tap on the scrim or on the handle asks here before the sheet goes (M3 1.5: its hide asks its state)
         sheetState = rememberModalBottomSheetState(
             skipPartiallyExpanded = true,
             confirmValueChange = remember(steps) { { value -> value != SheetValue.Hidden || !steps.take() } },
@@ -189,12 +190,16 @@ internal fun Sheet(
         contentColor = colors.text,
         tonalElevation = 0.dp,
         scrimColor = colors.scrim,
+        // the handle is M3's tap to close too: as wide as the sheet only while a pull on it takes the step (the review's F1)
         dragHandle = {
-            Box(Modifier.fillMaxWidth().then(pull), contentAlignment = Alignment.Center) {
+            Box(if (stepping) Modifier.fillMaxWidth().then(pull) else Modifier, contentAlignment = Alignment.Center) {
                 Box(Modifier.padding(top = 8.dp, bottom = 4.dp).size(36.dp, 4.dp).background(colors.line, RoundedCornerShape(2.dp)))
             }
         },
     ) {
+        // Back, on top of the sheet's own in its window: M3's would scale the sheet down with the gesture as a close and
+        // leave it so when its hide is refused (the review's F2)
+        BackHandler(enabled = stepping) { steps.take() }
         val foot = LocalSheetFoot.current
         // the content takes what room it needs, and scrolls in what is left over the foot
         Box(Modifier.weight(1f, fill = false).then(pull), contentAlignment = Alignment.BottomCenter) {
