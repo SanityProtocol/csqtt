@@ -1198,6 +1198,13 @@ impl FirewallRule {
     }
 }
 
+/// Every MSS a server's clamp has set, the current one included: the start removes each pair before the managed rules go
+/// in, so an update drops the pair an older server left. A value missing here would stay beside the new pair, and as
+/// TCPMSS only lowers an MSS, a box updated to a higher one would keep the lower.
+const PURGED_MSS_VALUES: [&str; 9] = [
+    "1116", "1120", "1160", "1200", "1240", "1280", "1360", "1400", "1460",
+];
+
 fn purge_legacy_mss_clamp() {
     let subnet = crate::swgpanel::subnet_cidr();
     let mss_source = [
@@ -1222,9 +1229,7 @@ fn purge_legacy_mss_clamp() {
         "SYN,RST",
         "SYN",
     ];
-    for mss in [
-        "1120", "1160", "1200", "1240", "1280", "1360", "1400", "1460",
-    ] {
+    for mss in PURGED_MSS_VALUES {
         let mss_target = ["-j", "TCPMSS", "--set-mss", mss];
         FirewallRule::new(
             "iptables",
@@ -1245,12 +1250,9 @@ fn purge_legacy_mss_clamp() {
     }
 }
 
-/// 1280 − 20 − 20: the largest inner packet sent unsplit, less the IPv4 and TCP headers (P1 Bt).
-pub(crate) const TUNNEL_TCP_MSS: u16 = 1280 - 20 - 20;
-
 fn managed_firewall_rules(tun_iface: &str) -> Vec<FirewallRule> {
     let subnet = crate::swgpanel::subnet_cidr();
-    let mss = TUNNEL_TCP_MSS.to_string();
+    let mss = crate::wire_protocol::TUNNEL_TCP_MSS.to_string();
     vec![
         // P2 Bsrv (DE-F5): the accept for packets from the tunnel sat ahead of Docker's own chains, so a VPN client reached
         // every container port, published or not. Now a flow's first packet enters ForwardScope's chain, which hands what
@@ -1286,8 +1288,9 @@ fn managed_firewall_rules(tun_iface: &str) -> Vec<FirewallRule> {
             &["-j", "MASQUERADE"],
         ),
         // P1 Bt: a TCP segment's IP packet fits one wire packet (1280 B: a longer one is split in two, which doubles its
-        // exposure to loss on a mobile path), for clients that do not clamp themselves (csq-socks, iOS, 2.5.x apps). The
-        // legacy purge above removes the same rules first, so a restart does not stack them
+        // exposure to loss on a mobile path), for clients that do not clamp themselves (csq-socks, iOS, 2.5.x apps); card
+        // p3-size-cap: at the client's own MSS, so its datagram is no larger than a VK call's. The legacy purge above
+        // removes the same rules first, so a restart does not stack them
         FirewallRule::new(
             "iptables",
             Some("mangle"),
@@ -1630,7 +1633,8 @@ mod tests {
 
     #[test]
     fn the_managed_rules_clamp_tcp_syns_both_ways_to_the_tunnel_mss() {
-        // P1 Bt: a TCP segment's IP packet fits one wire packet for clients that do not clamp themselves
+        // P1 Bt: a TCP segment's IP packet fits one wire packet for clients that do not clamp themselves; card
+        // p3-size-cap: at the client's MSS, which the start's purge lists, so a later server at another MSS removes it
         let rules = managed_firewall_rules("csqtt0");
         let clamps: Vec<&FirewallRule> = rules
             .iter()
@@ -1642,9 +1646,9 @@ mod tests {
             assert_eq!(rule.spec[0], direction);
             assert_eq!(rule.spec[1], crate::swgpanel::subnet_cidr());
             assert!(rule.spec.windows(3).any(|w| w == ["--tcp-flags", "SYN,RST", "SYN"]));
-            assert!(rule.spec.windows(4).any(|w| w == ["-j", "TCPMSS", "--set-mss", "1240"]));
+            assert!(rule.spec.windows(4).any(|w| w == ["-j", "TCPMSS", "--set-mss", "1116"]));
         }
-        assert_eq!(TUNNEL_TCP_MSS, 1240);
+        assert!(PURGED_MSS_VALUES.contains(&crate::wire_protocol::TUNNEL_TCP_MSS.to_string().as_str()));
     }
 
     #[test]

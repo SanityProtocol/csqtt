@@ -6726,6 +6726,40 @@ mod tests {
     }
 
     #[test]
+    fn a_full_segment_at_the_clamp_comes_down_as_no_more_than_1200_bytes() {
+        // card p3-size-cap: a segment of TUNNEL_TCP_MSS bytes of payload (its IPv4 packet 40 bytes more), wrapped for the
+        // client and framed in VK's relay's 4-byte ChannelData (unpadded over UDP), is at most 1 200 bytes on the leg to
+        // the phone; the padding is drawn, so many draws
+        let mut session = HotSession::legacy(
+            1,
+            "198.51.100.7:3478".parse().unwrap(),
+            None,
+            Arc::from("size-cap"),
+            DeviceKey::Legacy,
+            [7; 32],
+            96,
+            true,
+            1,
+            "salt",
+            Arc::new(AtomicBool::new(false)),
+            0,
+            0,
+            None,
+        );
+        let mut pool = crate::packet::PacketPool::new(1);
+        let mut output = pool.try_acquire().unwrap();
+        let mut rng = SmallRng::seed_from_u64(7);
+        let plain = vec![0x45; usize::from(crate::wire_protocol::TUNNEL_TCP_MSS) + 40];
+        let mut largest = 0;
+        for _ in 0..500 {
+            let length = wrap_legacy_into(&mut session, &plain, &mut rng, &mut output, Instant::now(), false).unwrap();
+            largest = largest.max(length + 4);
+        }
+        assert!(largest <= 1200, "a full segment comes down as {largest} bytes");
+        assert!(largest > plain.len() + 4, "the wrap added nothing: {largest}");
+    }
+
+    #[test]
     fn replay_window_handles_u16_wrap_and_duplicates() {
         let mut replay = ReplayState::new();
         assert!(replay.accept(65_534));
