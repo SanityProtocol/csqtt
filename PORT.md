@@ -20,7 +20,7 @@ address nothing listens on. Nothing else changes.
 |---|---|---|
 | `--iface` / `--tun-addr` (iface, gw, /24 in dataplane, shard index, route index, address pool) | same consts, plus NEW users: tproxy/proxy-route iptables rules, KernelNetworking firewall rules, MSS purge, `OWNER_TUNNEL_IP` (.2), get_next_ip (.3–.250) | all follow swgpanel |
 | `--no-web` (headless) | same shape | same |
-| `--no-nat` (inert since 2.1.5) | **2.5 changes the HOST at start**: ip_forward, v6 forwarding, rp_filter all/default=2, default_qdisc=fq, tcp_congestion_control=bbr + 6 tcp sysctls, `modprobe tcp_bbr`, iptables FORWARD ACCEPT in/out, nat MASQUERADE `-s subnet ! -o iface`, ip6tables FORWARD, and deletes mangle TCPMSS rules on the subnet | **meaningful again**: under `--no-nat` none of that runs — the node owns forwarding/NAT/firewall (as for 2.1). Only the per-iface `rp_filter=2` of its own TUN stays (scoped to the interface it creates). |
+| `--no-nat` (inert since 2.1.5) | **2.5 changes the HOST at start**: ip_forward, v6 forwarding, rp_filter all/default=2, default_qdisc=fq, tcp_congestion_control=bbr + 6 tcp sysctls, `modprobe tcp_bbr`, iptables FORWARD ACCEPT in/out, nat MASQUERADE `-s subnet ! -o iface`, ip6tables FORWARD, and deletes mangle TCPMSS rules on the subnet (2.6.0 then installs its own pair: «TCP MSS clamp» below) | **meaningful again**: under `--no-nat` none of that runs — the node owns forwarding/NAT/firewall (as for 2.1). Only the per-iface `rp_filter=2` of its own TUN stays (scoped to the interface it creates). |
 | `--desired` reconcile loop | — | ported to the device-less entry; a removal/deactivation cuts live sessions as the stock web panel's delete/toggle do (`derived_keys.remove` + `drop_password_sessions`), then `refresh_credentials` |
 | `--max-passwords` | 2.5 has NO password cap (the pool .3–.250 is the bound) | accepted, inert (every unit passes it) |
 | uplink source check (2.1.9-2) | **native**: `uplink_source_matches` on both write_ingress paths, with a drop counter | IPv4 as stock. Non-IPv4 uplink passes stock's check; under `--desired` it is dropped (parity with 2.1.9-2; our nodes carry no csqtt v6, the TUN has no v6 address). Pre-tunnel `InjectTun` path: stock has no check → ported. |
@@ -37,6 +37,13 @@ address nothing listens on. Nothing else changes.
   sockets (46003/46004) run only for the default instance with its web panel.
 - **`--host-tuning=auto|off` (S5):** `auto` (the default) is 2.5's host-wide set without `ipv6/conf/all/forwarding`;
   `off` writes only its own TUN's `rp_filter`. `--no-nat` implies `off`, as before.
+- **TCP MSS clamp:** a server without `--no-nat` lowers the MSS of the TCP SYNs it forwards from and to its subnet to
+  1 116 (a mangle FORWARD pair tagged like its other rules; removed on a clean stop; a pair an earlier server left at
+  another value is purged at start) — the MSS the client clamps both SYNs to itself (`wire_protocol::TUNNEL_TCP_MSS`),
+  so through the server a client that does not clamp sends and gets the same full segments: at most 1 198 bytes on the
+  wire in the unified wrap. The SOCKS5 exit's listener asks for the same MSS itself; a connection to the server's own
+  address (its web panel) crosses no FORWARD and keeps the client's MSS. Under `--no-nat` there is none (the node owns
+  the firewall).
 - **`--version` (S6):** prints `csqtt <version> CSQTT-WIRE-3`.
 - **`--web-bind <ip>` (D22):** the panel's address, default 0.0.0.0; 127.0.0.1 serves it only to a reverse proxy on the
   same host. Behind an HTTP proxy that appends X-Forwarded-For, `CSQTT_TRUST_XFF=1` counts failed logins per visitor
