@@ -41,9 +41,9 @@ address nothing listens on. Nothing else changes.
   1 116 (a mangle FORWARD pair tagged like its other rules; removed on a clean stop; a pair an earlier server left at
   another value is purged at start) — the MSS the client clamps both SYNs to itself (`wire_protocol::TUNNEL_TCP_MSS`),
   so through the server a client that does not clamp sends and gets the same full segments: at most 1 198 bytes on the
-  wire in the unified wrap. The SOCKS5 exit's listener asks for the same MSS itself; a connection to the server's own
-  address (its web panel) crosses no FORWARD and keeps the client's MSS. Under `--no-nat` there is none (the node owns
-  the firewall).
+  wire in the unified wrap. A connection the server answers itself (its web panel, sshd) crosses no FORWARD and keeps
+  the client's MSS. Under `--no-nat` the server installs no pair (the node owns the firewall). The SOCKS5 exit's
+  listener asks for the same 1 116 itself, with or without `--no-nat`.
 - **`--version` (S6):** prints `csqtt <version> CSQTT-WIRE-3`.
 - **`--web-bind <ip>` (D22):** the panel's address, default 0.0.0.0; 127.0.0.1 serves it only to a reverse proxy on the
   same host. Behind an HTTP proxy that appends X-Forwarded-For, `CSQTT_TRUST_XFF=1` counts failed logins per visitor

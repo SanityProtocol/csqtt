@@ -723,11 +723,12 @@ mod tests {
                 .unwrap();
             let wire = packet.as_slice();
             assert!(is_rtp_packet(wire));
+            // the IPv4 datagram at most video's ceiling: 1 200 bytes of UDP payload (card p3-size-cap-backlog, B2)
             const OVERHEAD_OUTSIDE_RTP: usize = 4 + 8 + 20;
             let total_projected_wire = wire.len() + OVERHEAD_OUTSIDE_RTP;
             assert!(
-                total_projected_wire <= 1280,
-                "total wire {} exceeds 1280 for input size {}",
+                total_projected_wire <= 1228,
+                "total wire {} exceeds 1228 for input size {}",
                 total_projected_wire,
                 size
             );
