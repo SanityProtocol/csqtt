@@ -4,6 +4,14 @@ pub const PATH_ECHO_PREFIX: &[u8] = b"\xffCSQTT_PATH_ECHO_V1";
 #[cfg(test)]
 pub const CLIENT_GETCONF_AUDIO_FIXTURE: &str = "b06f77881122334410203040bede0002325566775199aa005c468ea9f0329817714cb0d49b032855ae1b18c3ee81bf342bdd58cd166bdf23a16575b0ca29cb53618501b45b3ae4bb1fda630bb39ce45dbf5dde3073f99f87f2da0010b786331f3d88ba24fe8cf3be";
 
+/// The largest TCP payload a segment through the tunnel may carry (card p3-size-cap). Its IPv4 packet is at most
+/// 1 156 bytes, which the wrap (the RTP header 24, its padding 1–4, the SRTP tag 10) and the ChannelData 4 make a
+/// datagram of at most 1 198 bytes on the leg to VK's relay: no larger than a VK call's (their app 1 209 / 1 211, the
+/// browser through a relay 1 236 / 1 244, both measured on the wire), and none over 1 200 bytes, where the VK app's call
+/// has about one datagram in a thousand. The client lowers both SYNs' MSS to it (`mss_clamp.rs`).
+#[allow(dead_code)]
+pub const TUNNEL_TCP_MSS: u16 = 1116;
+
 pub const CSQTT_FRAG_MAGIC: u8 = 0xCF;
 pub const MAX_FRAG_PAYLOAD: usize = 1272;
 pub const FRAG_HEADER_LEN: usize = 8;

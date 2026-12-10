@@ -934,7 +934,7 @@ impl Dispatcher {
         self.inspect_domain_routing(&packet);
         // P1 Bt: a SYN-ACK out of the tunnel too, so the phone's own segments fit one wire packet (not in push_inbound,
         // which the direct relay also feeds)
-        crate::mss_clamp::clamp_tcp_mss(packet.as_mut_slice(), crate::mss_clamp::TUNNEL_TCP_MSS);
+        crate::mss_clamp::clamp_tcp_mss(packet.as_mut_slice(), crate::wire_protocol::TUNNEL_TCP_MSS);
         self.push_inbound(packet);
     }
 
@@ -1583,7 +1583,7 @@ impl Dispatcher {
             return;
         }
         // P1 Bt: a SYN into the tunnel asks for segments that fit one wire packet (a direct route keeps its MSS)
-        crate::mss_clamp::clamp_tcp_mss(packet.as_mut_slice(), crate::mss_clamp::TUNNEL_TCP_MSS);
+        crate::mss_clamp::clamp_tcp_mss(packet.as_mut_slice(), crate::wire_protocol::TUNNEL_TCP_MSS);
 
         if packet.len() <= 1280 {
             self.send_to_workers(packet, &workers, true).await;
@@ -2406,7 +2406,7 @@ mod tests {
         };
         dispatcher.return_packet(syn_ack(1460));
         let tunnelled = dispatcher.inbound.pop().expect("the SYN-ACK reaches the TUN queue");
-        assert_eq!(tunnelled.as_slice()[42..44], 1240u16.to_be_bytes());
+        assert_eq!(tunnelled.as_slice()[42..44], crate::wire_protocol::TUNNEL_TCP_MSS.to_be_bytes());
         dispatcher.push_inbound(syn_ack(1460));
         let direct = dispatcher.inbound.pop().expect("the direct relay's SYN-ACK reaches the TUN queue");
         assert_eq!(direct.as_slice()[42..44], 1460u16.to_be_bytes());

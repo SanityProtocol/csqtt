@@ -3,9 +3,9 @@
 //! on a mobile path 2.5's downloads ran ~25–30 % slower than 2.0's (the Bt bench). A SYN or SYN-ACK crossing the tunnel
 //! has its MSS option lowered so both ends send segments whose IP packet fits one wire packet. Any other packet costs a
 //! few byte checks.
-
-/// The largest inner IPv4 packet the dispatcher sends unsplit, less the IPv4 and TCP headers.
-pub const TUNNEL_TCP_MSS: u16 = 1280 - 20 - 20;
+//!
+//! Card p3-size-cap: the MSS is `wire_protocol::TUNNEL_TCP_MSS`, lower than the 1 240 that only kept a segment unsplit,
+//! so a segment's datagram is also no larger than a VK call's (at 1 240 every full segment went as 1 322 bytes).
 
 /// Lowers an IPv4 TCP SYN's (or SYN-ACK's) MSS option to `max_mss` and recomputes the TCP checksum. A packet that is not
 /// a whole IPv4 TCP SYN, carries no MSS option or already asks for no more is left as it is. Returns whether it changed.
@@ -84,6 +84,7 @@ fn tcp_checksum(packet: &[u8], ihl: usize, total: usize) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire_protocol::TUNNEL_TCP_MSS;
 
     /// An IPv4 TCP packet with the given flags and options, its TCP checksum valid.
     fn segment(flags: u8, options: &[u8], payload: &[u8]) -> Vec<u8> {
@@ -130,7 +131,7 @@ mod tests {
         for flags in [0x02, 0x12] {
             let mut p = segment(flags, &linux_syn_options(1460), &[]);
             assert!(clamp_tcp_mss(&mut p, TUNNEL_TCP_MSS));
-            assert_eq!(mss_of(&p), 1240);
+            assert_eq!(mss_of(&p), 1116);
             assert!(checksum_valid(&p));
         }
     }
@@ -142,7 +143,7 @@ mod tests {
         let mut p = segment(0x02, &linux_syn_options(1460), &[]);
         assert_eq!(u16::from_be_bytes([p[36], p[37]]), 0x2bf4);
         assert!(clamp_tcp_mss(&mut p, TUNNEL_TCP_MSS));
-        assert_eq!(u16::from_be_bytes([p[36], p[37]]), 0x2cd0);
+        assert_eq!(u16::from_be_bytes([p[36], p[37]]), 0x2d4c);
     }
 
     #[test]
@@ -152,7 +153,7 @@ mod tests {
         options.extend_from_slice(&[1, 3, 3, 7]);
         let mut p = segment(0x02, &options, &[]);
         assert!(clamp_tcp_mss(&mut p, TUNNEL_TCP_MSS));
-        assert_eq!(u16::from_be_bytes([p[46], p[47]]), 1240);
+        assert_eq!(u16::from_be_bytes([p[46], p[47]]), 1116);
         assert!(checksum_valid(&p));
     }
 
@@ -164,7 +165,7 @@ mod tests {
             assert_eq!(p, before);
         };
         // already at or below the tunnel's MSS
-        untouched(segment(0x02, &linux_syn_options(1240), &[]));
+        untouched(segment(0x02, &linux_syn_options(1116), &[]));
         untouched(segment(0x02, &linux_syn_options(536), &[]));
         // an ACK with data, no SYN
         untouched(segment(0x10, &[1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 2], &[7; 100]));
@@ -205,5 +206,28 @@ mod tests {
         let mut short_ihl = p.clone();
         short_ihl[0] = 0x44;
         assert!(!clamp_tcp_mss(&mut short_ihl, TUNNEL_TCP_MSS));
+    }
+
+    #[test]
+    fn a_full_segment_at_the_clamp_goes_as_no_more_than_1200_bytes() {
+        // card p3-size-cap: a segment of TUNNEL_TCP_MSS bytes of payload (its IPv4 packet 40 bytes more), wrapped as the
+        // app runs the core (unified) and framed in its 4-byte ChannelData (unpadded over UDP), is at most 1 200 bytes on
+        // the leg to VK's relay; the padding is drawn, so many draws
+        use crate::obfs::{ObfsCipher, ObfsConfig, ObfsMode, ObfsState};
+        let cipher = ObfsCipher::new(crate::wrap::derive_wrap_key("size-cap").unwrap()).unwrap();
+        let config = ObfsConfig::new(ObfsMode::Unified);
+        let state = ObfsState::new();
+        let pool = crate::packet::PacketPool::new(1);
+        let inner = usize::from(TUNNEL_TCP_MSS) + 40;
+        let mut largest = 0;
+        for _ in 0..500 {
+            let mut packet = pool.acquire();
+            packet.read_area()[..inner].fill(0x45);
+            packet.set_read_len(inner).unwrap();
+            cipher.wrap(&mut packet, &config, &state).unwrap();
+            largest = largest.max(packet.len() + 4);
+        }
+        assert!(largest <= 1200, "a full segment goes as {largest} bytes");
+        assert!(largest > inner + 4, "the wrap added nothing: {largest}");
     }
 }
