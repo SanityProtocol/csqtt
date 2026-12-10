@@ -256,10 +256,12 @@ internal fun ResultCard(entry: VpsEntry, state: VpsState.Ended) {
     if (end.kind == RunEnd.INTERRUPTED || end.kind == RunEnd.LOST) {
         NoteCard(
             Icons.warning, colors.warn, RunTexts.title(end),
-            listOfNotNull(
-                end.step.takeIf { it.isNotEmpty() }?.let { stringResource(R.string.server_result_at_step, RunTexts.phase(it) ?: it) },
-                RunTexts.shownCause(end).takeIf { it.isNotEmpty() }, RunTexts.left(end),
-            ).joinToString(" "),
+            RunTexts.sentences(
+                listOf(
+                    end.step.takeIf { it.isNotEmpty() }?.let { stringResource(R.string.server_result_at_step, RunTexts.phase(it) ?: it) },
+                    RunTexts.shownCause(end), RunTexts.left(end),
+                ),
+            ),
         ) {
             Btn(stringResource(R.string.server_check), { deploy.check(entry.index) }, small = true)
             when {

@@ -14,6 +14,8 @@ import com.csqtt.deploy.run.RunResult
 import com.csqtt.deploy.run.StartOutcome
 import com.csqtt.deploy.ssh.HostKeyChanged
 import com.csqtt.deploy.ssh.HostKeyPins
+import com.csqtt.deploy.ssh.PrivilegeError
+import com.csqtt.deploy.ssh.PrivilegeFailure
 import com.csqtt.deploy.ssh.SshError
 import com.csqtt.deploy.ssh.SshFailure
 import kotlinx.coroutines.CoroutineScope
@@ -737,6 +739,9 @@ class DeployOwnerRunTest {
         assertTrue(owner.run(3, RunRequest(Work.Restart, ours)))
         assertEquals(RunEnd.NOT_STARTED, ended(owner).end.kind)
         assertTrue(ended(owner).end.cause, ended(owner).end.cause.startsWith("root@203.0.113.5:22 отверг пароль или ключ"))
+        // what sshj said goes to the report, never to the card (§0 item 26c's b3)
+        assertEquals("AUTH: permission denied", ended(owner).end.detail)
+        assertTrue(RunTexts.report(ended(owner).end, "VPS", "2.6.0").contains("\nПодробно: AUTH: permission denied"))
         assertEquals("the check and the one try", 1, server.opens.get())
         owner.closeResult(3)
         // refused while the run is followed (its session lost and signed in to again): lost at once, never tried again
@@ -745,7 +750,27 @@ class DeployOwnerRunTest {
         server.attach = { _, _ -> signIns++; throw SshError(SshFailure.AUTH, "permission denied") }
         assertTrue(owner.run(3, RunRequest(Work.Restart, ours)))
         assertEquals(RunEnd.LOST to 1, ended(owner).end.kind to signIns)
+        assertEquals("AUTH: permission denied", ended(owner).end.detail)
         assertEquals(2, server.opens.get())
+        server.attach = null
+        owner.followAgain(3)
+        owner.closeResult(3)
+        // sudo that refused its password: the same, its words in the report
+        server.open = { throw PrivilegeError(PrivilegeFailure.SUDO_PASSWORD_WRONG, "sudo refused the password") }
+        assertTrue(owner.run(3, RunRequest(Work.Restart, ours)))
+        assertEquals(RunEnd.NOT_STARTED, ended(owner).end.kind)
+        assertTrue(ended(owner).end.cause, ended(owner).end.cause.startsWith("sudo не принял пароль"))
+        assertEquals("SUDO_PASSWORD_WRONG: sudo refused the password", ended(owner).end.detail)
+        owner.closeResult(3)
+        // a key changed while the run is followed: lost, the fingerprints in the report; its cause has no final period, and
+        // the note's next sentence does not run into it (b5)
+        server.open = {}
+        server.attach = { _, _ -> throw HostKeyChanged("203.0.113.5", 22, "SHA256:old", "SHA256:new") }
+        assertTrue(owner.run(3, RunRequest(Work.Restart, ours)))
+        val changed = ended(owner).end
+        assertEquals(RunEnd.LOST, changed.kind)
+        assertEquals("the SSH host key of 203.0.113.5:22 changed: pinned SHA256:old, presented SHA256:new", changed.detail)
+        assertTrue(RunTexts.sentences(listOf(RunTexts.shownCause(changed), RunTexts.left(changed))).contains("доверять ли новому ключу. Работа на сервере идёт"))
         server.attach = null
         owner.followAgain(3)
         owner.closeResult(3)
@@ -789,6 +814,50 @@ class DeployOwnerRunTest {
         server.attach = { _, _ -> Attached.Interrupted }
         assertTrue(third.run(3, RunRequest(Work.Restart, ours)))
         assertFalse(ended(third).end.resumable)
+    }
+
+    @Test
+    fun `a continued create that rolls back says the stock install runs again - and so after the process died`() {
+        val owner = checked()
+        server.attach = { _, emit ->
+            emit(RunEvent.Phase("stage"))
+            Attached.Interrupted
+        }
+        assertTrue(owner.run(3, RunRequest(Work.Create)))
+        val cut = ended(owner).end
+        questions.settle("deploy:3")
+        // «Продолжить»: run.sh's `create` rolls back only a move cut off before whose new server does not serve (mv_settle)
+        server.attach = null
+        server.runs = listOf(RunInfo(cut.runId, active = false, result = "", action = "create"))
+        server.keptPlan = "action=create\nid=abc123\niface=sqc0\nsubnet=10.77.0.0/24\nudp=41000\nweb=41002\nslot=2\nweb_bind=\npublic_ip=203.0.113.5\npanel_host=203.0.113.5\n"
+        server.result = { RunResult("failed-rolled-back", "recover", "the move cut off before does not serve: sqc-abc123 is not active", "the stock install is back as it was") }
+        assertTrue(owner.run(3, RunRequest(Work.Resume, resumeOf = cut.runId)))
+        val move = "Снова работает прежняя установка CSQTT, как до переноса; база нового сервера сохранена."
+        assertEquals("create" to move, ended(owner).end.let { it.action to RunTexts.left(it) })
+        assertEquals(move, RunTexts.left(ended(owner()).end))
+        // an update's way back is to the build before
+        val update = checked(Reports.report(more = Reports.ours("0a1b2c", 1, version = "2.5.9")))
+        server.result = { RunResult("failed-rolled-back", "verify", "the new build does not serve: sqc-0a1b2c is not active", "") }
+        assertTrue(update.run(3, RunRequest(Work.Update, ours)))
+        assertEquals("update" to "Сервер возвращён к прежней сборке, его база не тронута.", ended(update).end.let { it.action to RunTexts.left(it) })
+    }
+
+    @Test
+    fun `a panel on 127_0_0_1 alone gets no certificate's run and no note`() {
+        val owner = checked()
+        val draft = (owner.states.value[3] as VpsState.Checked).box.draft!!
+        server.reports = ArrayDeque(listOf(Reports.report(), Reports.report(more = Reports.ours(draft.id, 2))))
+        // a run whose plan asks for a certificate (a create with no form, as a move and a restore always ask): the read-back
+        // says the panel listens on 127.0.0.1 alone (§0 item 26c's b6)
+        server.connection = {
+            Connection("203.0.113.5", 41111, 41222, "127.0.0.1", "MainPass16chars00", "admin", "WebPass20characters0", "abcdef123456", "ab".repeat(32), panelHost = "203.0.113.5")
+        }
+        assertTrue(owner.run(3, RunRequest(Work.Create)))
+        assertEquals(listOf("create"), server.started.map { it.second.action })
+        val end = said(owner)
+        assertTrue(end.ok)
+        assertEquals(emptyList<String>(), end.notes)
+        assertEquals(1, writes.records.size)
     }
 
     @Test

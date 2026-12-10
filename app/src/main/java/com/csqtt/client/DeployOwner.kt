@@ -1071,15 +1071,16 @@ internal class DeployOwner(
      */
     private fun words(error: Throwable, access: VpsAccess?, where: String = RunCauses.IN_REPORT): Words {
         val login = access?.let { "${it.login.trim()}@${it.host.trim()}:${it.sshPort.trim()}" }.orEmpty()
+        // (what sshj, sudo or the engine said — «AUTH: sign in as root: …» — so a run that ends at the sign-in or at sudo keeps
+        // it for the report too, §0 item 26c's b3)
+        val said = error.message ?: error.javaClass.simpleName
         return when (error) {
-            is SshError -> Words(ServerTexts.ssh(error.kind, login).let { "${it.fact}. ${it.help}" })
-            is PrivilegeError -> Words(ServerTexts.privilege(error.kind, login).let { "${it.fact}. ${it.help}" })
-            is HostKeyChanged -> Words("SSH-ключ сервера изменился. Проверьте сервер снова: приложение спросит, доверять ли новому ключу")
+            is SshError -> Words(ServerTexts.ssh(error.kind, login).let { "${it.fact}. ${it.help}" }, said)
+            is PrivilegeError -> Words(ServerTexts.privilege(error.kind, login).let { "${it.fact}. ${it.help}" }, said)
+            is HostKeyChanged -> Words("SSH-ключ сервера изменился. Проверьте сервер снова: приложение спросит, доверять ли новому ключу", said)
             is ReadBackFailed -> Words("Настройки подключения с сервера прочитать не удалось", error.reason)
             // (the app's own refusals — «доступ к этому VPS не найден» — are Russian already, and said as they are)
-            else -> (error.message ?: error.javaClass.simpleName).let { said ->
-                if (RunCauses.russian(said)) Words(said) else Words(RunCauses.engine(said) ?: "${RunCauses.INTERNAL} — подробности $where", said)
-            }
+            else -> if (RunCauses.russian(said)) Words(said) else Words(RunCauses.engine(said) ?: "${RunCauses.INTERNAL} — подробности $where", said)
         }
     }
 
@@ -1240,14 +1241,20 @@ internal class DeployOwner(
         }
     }
 
-    /** The certificate's run after a create, a move or a restore (deploy-cli's runLe), started; null when none was. */
+    /**
+     * The certificate's run after a create, a move or a restore (deploy-cli's runLe), started; null when none was. A panel on
+     * 127.0.0.1 alone gets none, as a create's form asks none for it (CreateSpec.certificate): run.sh's `le` would end at once
+     * with nothing done, and the result would say a certificate was not had where nothing failed (§0 item 26c's b6).
+     */
     private fun certificate(run: Live, box: Box, access: VpsAccess, record: RunRecord): RunRecord? {
         // (for the address the instance's panel is opened at: the read-back's; a read-back that fails is said by the end)
-        val panelHost = try {
-            box.readBack(record.readBack, access.host.trim()).panelHost
+        val back = try {
+            box.readBack(record.readBack, access.host.trim())
         } catch (_: ReadBackFailed) {
             return null
         }
+        if (back.panelLocalOnly) return null
+        val panelHost = back.panelHost
         val next = record.copy(runId = Runner.newRunId(), stage = RunRecord.CERTIFICATE)
         synchronized(lock) {
             if (live !== run) return null
@@ -1392,6 +1399,7 @@ internal class DeployOwner(
             end = end.copy(
                 tookMs = now() - view.startedAtMs, notes = run.notes.distinct(), version = record.version, runId = record.runId,
                 steps = view.steps, log = view.log, connects = run.connects, detail = run.details.distinct().joinToString("; "),
+                action = record.action,
             )
             // a good end is said once and goes (§0 item 26, change 2): its record closed at once, so no process brings it
             // back, and the list under it asks nothing; anything else stands as its card, a question until handled

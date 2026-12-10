@@ -386,7 +386,8 @@ internal data class RunProgress(
  * sentence; a card shows [RunTexts.shownCause], never [cause] itself (§0 item 26c). [detail]: the engine's words behind the
  * app's sentences of this end (its cause, a note's), for «Скопировать отчёт» and «Логи» alone; "" when there are none.
  * [outside]: why the server does not answer from outside, null when it does or was not asked. [instance]: the instance
- * that was read back (for «Проверить снова»).
+ * that was read back (for «Проверить снова»). [action]: run.sh's action of the plan the run carried (RunRecord.action —
+ * `create` for a create and a move, `update`, `restore`…); "" for an end with no plan, and in one an older build stored.
  */
 internal data class RunEnd(
     val request: RunRequest,
@@ -413,6 +414,7 @@ internal data class RunEnd(
      */
     val connects: Boolean = false,
     val detail: String = "",
+    val action: String = "",
 ) {
     val ok: Boolean get() = kind.startsWith("ok")
 
@@ -501,6 +503,7 @@ internal data class RunRecord(
             .put("kind", kind).put("step", step).put("cause", cause).put("took", tookMs).put("profile", profile ?: -1)
             .put("profile_name", profileName).put("profile_made", profileMade).put("instance", instance).put("version", version).put("run", runId)
             .put("notes", JSONArray(notes)).put("log", JSONArray(log)).put("resumable", resumable).put("connects", connects).put("detail", detail)
+            .put("action", action)
             .put("steps", JSONArray(steps.map { JSONObject().put("title", it.title).put("state", it.state.name).put("fact", it.fact ?: JSONObject.NULL) }))
             .apply { outside?.let { put("outside", it) } }
 
@@ -513,7 +516,7 @@ internal data class RunRecord(
                     steps.getJSONObject(at).let { RunStep(it.getString("title"), RowState.valueOf(it.getString("state")), if (it.isNull("fact")) null else it.getString("fact")) }
                 }
             },
-            o.optJSONArray("log").strings(), o.optBoolean("resumable"), o.optBoolean("connects"), o.optString("detail"),
+            o.optJSONArray("log").strings(), o.optBoolean("resumable"), o.optBoolean("connects"), o.optString("detail"), o.optString("action"),
         )
     }
 }
@@ -779,6 +782,9 @@ internal object RunTexts {
         end.cancelled -> "Сервер остался таким, каким был до начала."
         end.kind == RunEnd.NOT_STARTED -> "На сервере ничего не изменено."
         end.kind == "failed-cleaned" -> "Всё, что успело появиться на сервере, убрано: он такой же, как до начала."
+        // (run.sh's `create` rolls back only a move cut off before whose new server does not serve — mv_settle: the stock
+        // install runs again and ours is kept as a store; an update's way back is to the build before, §0 item 26c's b4)
+        end.kind == "failed-rolled-back" && end.action == "create" -> "Снова работает прежняя установка CSQTT, как до переноса; база нового сервера сохранена."
         end.kind == "failed-rolled-back" -> "Сервер возвращён к прежней сборке, его база не тронута."
         end.kind == "failed-not-rolled-back" -> "Вернуть сервер к прежнему состоянию не удалось: посмотрите «Журнал» и проверьте сервер снова."
         end.kind == RunEnd.INTERRUPTED && end.resumable ->
@@ -787,6 +793,13 @@ internal object RunTexts {
         end.kind == RunEnd.LOST -> "Работа на сервере идёт и без телефона. Подключитесь снова, чтобы увидеть, чем она закончилась."
         else -> null
     }
+
+    /**
+     * [parts] as one paragraph: the non-empty ones, each ended as a sentence — a cause the app says with no final period
+     * («…подробности в «Логах»») gets one, so the next does not run into it (§0 item 26c's b5).
+     */
+    fun sentences(parts: List<String?>): String = parts.mapNotNull { it?.trim()?.takeIf(String::isNotEmpty) }
+        .joinToString(" ") { if (it.last() in ".!?…") it else "$it." }
 
     /** The profile's line of a result that wrote one. */
     fun profile(end: RunEnd): String? = when {

@@ -278,6 +278,12 @@ class DeployRunsTest {
         assertEquals("Установлено: CSQTT 2.6.0", RunTexts.title(end("ok")))
         assertEquals("Не удалось: шаг «Проверка службы»", RunTexts.title(end("failed-rolled-back", "verify")))
         assertEquals("Сервер возвращён к прежней сборке, его база не тронута.", RunTexts.left(end("failed-rolled-back", "verify")))
+        assertEquals("Сервер возвращён к прежней сборке, его база не тронута.", RunTexts.left(end("failed-rolled-back", "verify").copy(action = "update")))
+        // run.sh's `create` rolls back only a move cut off before (mv_settle): the stock install is back, ours kept as a store
+        assertEquals(
+            "Снова работает прежняя установка CSQTT, как до переноса; база нового сервера сохранена.",
+            RunTexts.left(end("failed-rolled-back", "recover", "the move cut off before does not serve: sqc-abc123 is not active").copy(action = "create")),
+        )
         assertEquals("Отменено", RunTexts.title(end("failed-cleaned", "stage", "cancelled")))
         assertEquals("Сервер остался таким, каким был до начала.", RunTexts.left(end("failed-cleaned", "stage", "cancelled")))
         assertEquals("Не начато" to "На сервере ничего не изменено.", RunTexts.title(end(RunEnd.NOT_STARTED)) to RunTexts.left(end(RunEnd.NOT_STARTED)))
@@ -302,16 +308,32 @@ class DeployRunsTest {
     }
 
     @Test
+    fun `a cut-off or lost run's note is sentences - a cause with no final period does not run into the next`() {
+        val lost = RunEnd(RunRequest(Work.Restart, "sqc-abc123"), "sqc-abc123", RunEnd.LOST, step = "switch", cause = "Внутренняя ошибка приложения — подробности в «Логах»")
+        assertEquals(
+            "Шаг «Переключение». Внутренняя ошибка приложения — подробности в «Логах». " + RunTexts.left(lost),
+            RunTexts.sentences(listOf("Шаг «Переключение».", RunTexts.shownCause(lost), RunTexts.left(lost))),
+        )
+        // a sentence that ends as one is left as it is; nothing, blank or null, is said as nothing
+        assertEquals("Соединение оборвалось. Проверьте снова. Готово! Так ли? Ждём…", RunTexts.sentences(listOf(null, "Соединение оборвалось. Проверьте снова.", "", " Готово! ", "Так ли?", "Ждём…")))
+        assertEquals("", RunTexts.sentences(listOf(null, " ")))
+    }
+
+    @Test
     fun `what is kept of a run reads back as it was written, and nothing is read from a damaged file`() {
         val request = RunRequest(Work.Remove, "sanity-csqtt-0a1b2c.service", seed = -42, profile = 6, dropProfiles = listOf(6, 9))
         val end = RunEnd(
             request, "sanity-csqtt-0a1b2c.service", "ok", tookMs = 61_000, profile = 6, profileName = "Хельсинки", outside = "UDP 41111 не отвечает",
             notes = listOf("Профиль «Хельсинки» удалён из приложения"), instance = "0a1b2c", version = "2.6.0", runId = "20261202-0a0a",
             steps = listOf(RunStep("Удаление", RowState.Done), RunStep("Список установок", RowState.Failed, "нет связи")), log = listOf("a|b", "строка \"два\""), resumable = true,
+            detail = "AUTH: sign in as root: denied", action = "remove",
         )
         val record = RunRecord(request, end.name, 1_795_501_700_000, "20261202-0a0a", RunRecord.CERTIFICATE, "0a1b2c", certificate = true, fresh = true,
             version = "2.6.0", action = "remove", end = end, report = "CSQTT_END|0\n", checkedAt = Reports.NOW, closed = true)
         assertEquals(record, RunRecord.decode(record.encode()))
+        // an end an older build stored: no detail, no action
+        val older = org.json.JSONObject(record.encode()).apply { getJSONObject("end").apply { remove("detail"); remove("action") } }.toString()
+        assertEquals("" to "", RunRecord.decode(older)!!.end!!.let { it.detail to it.action })
         // a run under way: no end yet, no profile named, a reachable server has no outside cause
         val live = RunRecord(RunRequest(Work.Create), "sqc-abc123", 5, runId = "r1")
         assertEquals(live, RunRecord.decode(live.encode()))
