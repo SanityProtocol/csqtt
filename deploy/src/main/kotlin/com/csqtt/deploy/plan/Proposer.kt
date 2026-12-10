@@ -63,7 +63,7 @@ object Proposer {
      * another comment the instance's by name (a server put in the app's folders by hand, P3 plan §0 item 26b, D4).
      */
     private fun openedElsewhere(after: String = "") =
-        "Порты, открытые для него не приложением (правила ufw с другим комментарием, общая зона firewalld), ${after}останутся открытыми"
+        "Порты, открытые для него в общей зоне firewalld или правилами ufw с другим комментарием, ${after}останутся открытыми"
 
     private val IFACE = Regex("^[a-z][a-z0-9]{0,14}$")
 

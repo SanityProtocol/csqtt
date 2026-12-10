@@ -227,6 +227,9 @@ internal object RunCauses {
         row("""sqc-(\S+) has its manifest""", AGAIN) { "Чинить нечего: у sqc-${it[1]} манифест есть" },
         // a server put in the app's folders by hand, tidied in place (P3 plan §0 item 26b, D3): what its unit runs is said in
         // the report, never on the card
+        row("""the unit of sqc-(\S+) does not start it as the app's do: .*""", DETAILS) {
+            "Служба sqc-${it[1]} запускает сервер не так, как службы приложения: приложение её не меняло"
+        },
         row("""the unit of sqc-(\S+) does not run it from its own folders: .*""", DETAILS) {
             "Служба sqc-${it[1]} запускает сервер не из его папок или под другим именем: приложение её не меняло"
         },

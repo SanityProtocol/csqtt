@@ -2537,8 +2537,20 @@ action_rebuild_manifest() {
 	[ -f "$rbm_unit" ] && [ -d "$in_state" ] || run_result failed-cleaned "sqc-$rbm_id is not installed here" "check again"
 	[ ! -f "$in_state/manifest.json" ] || run_result failed-cleaned "sqc-$rbm_id has its manifest" "check again"
 	run_phase repair 50
-	# (1) its unit runs it from its own folders under its own name — what every later run relies on — or nothing changes
-	rbm_exec=$(sed -n 's/^ExecStart=//p' "$rbm_unit" | head -n 1) rbm_why=''
+	# (1) its unit starts it as the app's units do, the form every later run reads its flags in — one ExecStart= line with no
+	# prefix or quotes, each flag `--name value`, its ports and interface named, its panel's login left to its env (the read-back
+	# reads it there), its binary a file of its own (one linked out of current would dangle in the release) — and runs it from
+	# its own folders under its own name, or nothing changes (the card's review F1 F2 F3 F9)
+	rbm_exec=$(sed -n 's/^ExecStart=//p' "$rbm_unit" | head -n 1) rbm_form='' rbm_why=''
+	case $rbm_exec in *\\) rbm_form="its ExecStart= goes on over more lines" ;; [-@:+!]*) rbm_form="its ExecStart= has a prefix" ;; esac
+	case $rbm_exec in *\"* | *\'*) rbm_form="its ExecStart= quotes" ;; esac
+	! printf '%s\n' "$rbm_exec" | tr ' ' '\n' | grep -q '^--[a-z-]*=' || rbm_form="its ExecStart= has a --flag=value"
+	for rbm_f in --listen --web-port --iface; do
+		case " $rbm_exec " in *" $rbm_f "*) ;; *) rbm_form="its ExecStart= names no $rbm_f" ;; esac
+	done
+	case " $rbm_exec " in *" --web-user "* | *" --web-pass "*) rbm_form="its ExecStart= sets the panel's login" ;; esac
+	[ ! -L "$in_root/current/csqtt-server" ] || rbm_form="its binary in current is a link"
+	[ -z "$rbm_form" ] || run_result failed-cleaned "the unit of sqc-$rbm_id does not start it as the app's do: $rbm_form" "check again"
 	case " $rbm_exec " in *" --instance sqc-$rbm_id "*) ;; *) rbm_why="its --instance is not sqc-$rbm_id" ;; esac
 	case " $rbm_exec " in *" --config-dir $in_state "*) ;; *) rbm_why="its --config-dir is not $in_state" ;; esac
 	case "$rbm_exec " in "$in_root/current/csqtt-server "*) ;; *) rbm_why="its binary is not $in_root/current/csqtt-server" ;; esac
@@ -2567,8 +2579,7 @@ action_rebuild_manifest() {
 	if ! grep -qF "/run/sanity-csqtt-$rbm_id.updating" "$rbm_unit"; then
 		cp -p "$rbm_unit" "$in_state/unit.rebuild" || { rbm_undo; run_result failed-cleaned "cannot write $in_state/unit.rebuild" "check the box's disk"; }
 		rbm_line=$(printf "ExecStartPost=-/bin/sh -c '[ -e /run/sanity-csqtt-%s.updating ] || exec rm -f %s/update.pending'" "$rbm_id" "$in_state")
-		# (after ExecStart and its continuation lines)
-		awk -v add="$rbm_line" '{print} /^ExecStart=/ && s == 0 {s = 1} s == 1 && !/\\$/ {print add; s = 2}' "$rbm_unit" >"$rbm_unit.new" &&
+		awk -v add="$rbm_line" '{print} /^ExecStart=/ && !s {print add; s = 1}' "$rbm_unit" >"$rbm_unit.new" &&
 			mv -f "$rbm_unit.new" "$rbm_unit" || { rm -f "$rbm_unit.new"; rbm_undo; run_result failed-cleaned "cannot write $rbm_unit" "check the box's disk"; }
 		rbm_did="$rbm_did unit"
 		systemctl daemon-reload

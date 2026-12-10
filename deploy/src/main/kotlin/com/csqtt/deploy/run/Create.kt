@@ -282,8 +282,11 @@ object Maintenance {
      */
     fun rebuildManifest(install: com.csqtt.deploy.inspect.Installation, inv: com.csqtt.deploy.inspect.Inventory): RunPlan {
         val exec = install.units.firstOrNull()?.exec.orEmpty()
-        val sha = exec.takeIf { it.isNotEmpty() }?.let { inv.exeAt(it)?.sha }
-        val version = com.csqtt.deploy.plan.Version.parse(install.build?.version.orEmpty())
+        val exe = exec.takeIf { it.isNotEmpty() }?.let { inv.exeAt(it) }
+        val sha = exe?.sha
+        // (the version of that very binary, as the classifier reads one: a build swapped in without a restart is not the running
+        // one, whose version the installation's build names — the card's review F5)
+        val version = exe?.let { com.csqtt.deploy.plan.Version.parse(it.label.removePrefix("v").ifEmpty { it.startup.substringBefore(" (") }) }
         return RunPlan("rebuild-manifest", linkedMapOf("id" to idOf(install)) +
             (if (sha != null) mapOf("expect_bin" to exec, "expect_sha" to sha) else emptyMap()) +
             (if (sha != null && version != null) mapOf("release" to "$version-${sha.take(8)}") else emptyMap()))

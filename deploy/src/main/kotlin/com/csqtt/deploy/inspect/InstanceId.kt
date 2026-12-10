@@ -49,13 +49,17 @@ object InstanceId {
     }
 
     /**
-     * [of] among the installations of its [box]: a kept store's id only when no unit or container on the box is named for it —
-     * a unit whose --config-dir names another dir is an installation of its own, and a removal of the store by its id would
-     * take that server down (the zoo's handmade group, vkmis).
+     * [of] among the installations of its [box]: a kept store's id only when nothing on the box is named for it or runs from its
+     * root — a unit whose --config-dir names another dir is an installation of its own (the zoo's handmade group, vkmis), and
+     * so is a server of another name started from the id's folder (the card's review F7); a removal of the store by its id
+     * would take that server down.
      */
     fun of(install: Installation, box: List<Installation>): String? = of(install)?.takeIf { id ->
-        install.units.isNotEmpty() || install.containers.isNotEmpty() ||
-            box.none { other -> other.units.any { it.id == "$PREFIX$id.service" } || other.containers.any { it.name == "$PREFIX$id" } }
+        val root = "$ROOT$id/"
+        install.units.isNotEmpty() || install.containers.isNotEmpty() || box.none { other ->
+            other.units.any { it.id == "$PREFIX$id.service" || it.exec.startsWith(root) } || other.procs.any { it.exe.startsWith(root) } ||
+                other.containers.any { c -> c.name == "$PREFIX$id" || c.mounts.any { (host, _) -> "$host/".startsWith(root) } }
+        }
     }
 
     /** An id the app makes (the Proposer's, 6 hex): any other is a server put in the app's folders by hand. */

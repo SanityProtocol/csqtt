@@ -163,7 +163,7 @@ class HandmadeTest {
         val will = Proposer.offerPlan(entry, entry.offers.first(), c, inv, Version(2, 6, 0)).will
         assertTrue(will.joinToString(), will.any { it.startsWith("Если сервер ставили не через приложение: папка current станет выпуском приложения") &&
             it.endsWith("сервер не перезапускается") })
-        val opened = "Порты, открытые для него не приложением (правила ufw с другим комментарием, общая зона firewalld), "
+        val opened = "Порты, открытые для него в общей зоне firewalld или правилами ufw с другим комментарием, "
         assertEquals(opened + "при удалении останутся открытыми", will.last())
         assertEquals(opened + "останутся открытыми", Proposer.offerPlan(entry, entry.offers.last(), c, inv, Version(2, 6, 0)).will.last())
         // the run: by the id, the release named for the build the check hashed, that binary re-checked first (D3)
@@ -176,6 +176,41 @@ class HandmadeTest {
         assertFalse("release=" in Maintenance.rebuildManifest(one(unknown), unknown).planText())
         val unhashed = inventory(unit("vkcard"), store("vkcard"))
         Maintenance.rebuildManifest(one(unhashed), unhashed).planText().let { assertFalse(it, "release=" in it || "expect_sha=" in it) }
+    }
+
+    @Test
+    fun theReleaseIsNamedForTheBinaryOnDiskNotABuildRunningSinceBefore() {
+        // the card's review F5: a build swapped into current with no restart since — the release holds the disk's build, and a
+        // removal records its version (M-150)
+        val disk = "5a".repeat(32)
+        val running = "6b".repeat(32)
+        val inv = inventory(unit("vkcard"), store("vkcard"), exe("vkcard", disk),
+            "CSQTT_INV|bin|path=/opt/sanityprotocol/csqtt/vkcard/current/csqtt-server|sha=$disk",
+            "CSQTT_INV|exe|sha=$running|path=/opt/sanityprotocol/csqtt/vkcard/current/csqtt-server (deleted)|size=1|label=v2.6.1|caption=1|" +
+                "startup=2.6.1|swg=1|mrtt=0",
+            "CSQTT_INV|proc|pid=41|exe=/opt/sanityprotocol/csqtt/vkcard/current/csqtt-server|deleted=1|comm=csqtt-server|" +
+                "unit=sanity-csqtt-vkcard.service|ctr=|tun=sqc1|sha=$running|flags=--config-dir /var/lib/sanityprotocol/csqtt/vkcard|up=93")
+        val install = one(inv)
+        assertEquals("2.6.1", install.build?.version)
+        val plan = Maintenance.rebuildManifest(install, inv).planText()
+        assertTrue(plan, "\nrelease=2.6.0-5a5a5a5a\n" in "\n$plan" && "\nexpect_sha=$disk\n" in "\n$plan")
+    }
+
+    @Test
+    fun aKeptStoreWhoseRootAServerOfAnotherNameRunsFromIsOfferedNothing() {
+        // the card's review F7: a unit of another name started from /opt/sanityprotocol/csqtt/vkcard, its store elsewhere — the
+        // store dir of the same id is no leftover to remove (its removal would take that server's root)
+        val inv = inventory(store("vkcard"), "CSQTT_INV|unit|id=vk-test.service|load=loaded|active=active|sub=running|result=success|" +
+            "status=0|restarts=0|pid=0|file_state=enabled|fragment=/etc/systemd/system/vk-test.service|" +
+            "exec=/opt/sanityprotocol/csqtt/vkcard/current/csqtt-server|exec_ok=1|flags=--listen 0.0.0.0:41234 --config-dir /srv/vkcard|pre=|pre_status=|env=")
+        val c = Classifier.classify(inv)
+        val kept = c.installations.single { it.units.isEmpty() }
+        assertEquals("vkcard", InstanceId.of(kept))
+        assertNull(InstanceId.of(kept, c.installations))
+        for (entry in Manager.entries(c, Version(2, 6, 0), inv)) {
+            assertEquals(entry.installation.name, emptyList<Action>(), entry.offers.map { it.action })
+            assertEquals(entry.installation.name, NOTE, entry.note)
+        }
     }
 
     @Test
@@ -226,8 +261,8 @@ class HandmadeTest {
         File(root, "etc").mkdirs()
         File(root, "etc/sanity-csqtt-vkcard.service").writeText(
             "[Unit]\nDescription=vkcard\n\n[Service]\nEnvironmentFile=${root.path}/var/vkcard/env\n" +
-                "ExecStart=${root.path}/opt/vkcard/current/csqtt-server --listen 0.0.0.0:41234 \\\n" +
-                "  --config-dir ${root.path}/var/vkcard --instance sqc-vkcard --iface sqc1\nRestart=always\n\n[Install]\nWantedBy=multi-user.target\n")
+                "ExecStart=${root.path}/opt/vkcard/current/csqtt-server --listen 0.0.0.0:41234 --web-port 41236 --config-dir ${root.path}/var/vkcard " +
+                "--instance sqc-vkcard --iface sqc1 --tun-addr 10.78.0.1/24\nRestart=always\n\n[Install]\nWantedBy=multi-user.target\n")
         return root
     }
 
@@ -237,21 +272,37 @@ class HandmadeTest {
         try {
             val unit = File(root, "etc/sanity-csqtt-vkcard.service")
             val before = unit.readText()
-            // names that disagree, or names on a continuation line (not read as its own): refused, nothing changed
-            val refused = "RESULT|failed-cleaned|the unit of sqc-vkcard does not run it from its own folders: "
-            for ((text, why) in listOf(
-                before to "its --config-dir is not ${root.path}/var/vkcard",
-                before.replace(" \\\n  --config-dir", " --config-dir").replace("sqc-vkcard", "sqc-vkcard2") to "its --instance is not sqc-vkcard",
-                before.replace(" \\\n  --config-dir", " --config-dir").replace("ExecStart=${root.path}/opt/vkcard/current/", "ExecStart=/usr/local/bin/") to
-                    "its binary is not ${root.path}/opt/vkcard/current/csqtt-server",
+            // a unit not in the form the later runs read its flags in, or with names that disagree: refused, nothing changed
+            val form = "RESULT|failed-cleaned|the unit of sqc-vkcard does not start it as the app's do: "
+            val names = "RESULT|failed-cleaned|the unit of sqc-vkcard does not run it from its own folders: "
+            for ((text, said) in listOf(
+                before.replace(" --tun-addr", " \\\n  --tun-addr") to form + "its ExecStart= goes on over more lines",
+                before.replace("ExecStart=", "ExecStart=-") to form + "its ExecStart= has a prefix",
+                before.replace("--iface sqc1", "--iface \"sqc1\"") to form + "its ExecStart= quotes",
+                before.replace("--tun-addr 10.78", "--tun-addr=10.78") to form + "its ExecStart= has a --flag=value",
+                before.replace(" --listen 0.0.0.0:41234", "") to form + "its ExecStart= names no --listen",
+                before.replace(" --web-port 41236", "") to form + "its ExecStart= names no --web-port",
+                before.replace(" --iface sqc1", "") to form + "its ExecStart= names no --iface",
+                before.replace("--iface sqc1", "--iface sqc1 --web-pass x") to form + "its ExecStart= sets the panel's login",
+                before.replace("--config-dir ${root.path}/var/vkcard", "--config-dir /srv/vkcard") to names + "its --config-dir is not ${root.path}/var/vkcard",
+                before.replace("sqc-vkcard", "sqc-vkcard2") to names + "its --instance is not sqc-vkcard",
+                before.replace("ExecStart=${root.path}/opt/vkcard/current/", "ExecStart=/usr/local/bin/") to
+                    names + "its binary is not ${root.path}/opt/vkcard/current/csqtt-server",
             )) {
                 unit.writeText(text)
-                assertEquals(refused + why + "|check again", rebuild(root, "2.6.0-5a5a5a5a").last())
+                assertEquals(said + "|check again", rebuild(root, "2.6.0-5a5a5a5a").last())
                 assertEquals(text, unit.readText())
                 assertFalse(Files.isSymbolicLink(File(root, "opt/vkcard/current").toPath()))
             }
             unit.writeText(before)
-            unit.writeText(before.replace(" \\\n  --config-dir", " --config-dir").replace("--iface sqc1", "--iface sqc1 \\\n  --tun-addr 10.78.0.1/24"))
+            // a binary in current that is a link: refused (a relative one out of current would dangle in the release)
+            val bin = File(root, "opt/vkcard/current/csqtt-server")
+            bin.delete()
+            Files.createSymbolicLink(bin.toPath(), File("csqtt-server.prev-0a1b2c3d").toPath())
+            assertEquals(form + "its binary in current is a link|check again", rebuild(root, "2.6.0-5a5a5a5a").last())
+            assertTrue(Files.isSymbolicLink(bin.toPath()) && !Files.isSymbolicLink(File(root, "opt/vkcard/current").toPath()))
+            bin.delete()
+            bin.writeText("bin")
             val joined = unit.readText()
             // a release the check could not name: refused, nothing changed
             assertEquals("RESULT|failed-cleaned|the build of sqc-vkcard is not known|check again", rebuild(root, "").last())
@@ -266,7 +317,7 @@ class HandmadeTest {
             assertFalse(File(root, "opt/vkcard/releases").exists())
             assertFalse(File(root, "var/vkcard/unit.rebuild").exists())
             // tidied: current the release (its other files in it, never nested in a release folder already there), the update line
-            // after ExecStart's last line, no restart
+            // after ExecStart, no restart
             File(root, "opt/vkcard/releases/2.6.0-5a5a5a5a").mkdirs()
             val ok = rebuild(root, "2.6.0-5a5a5a5a")
             assertEquals("RESULT|ok||the manifest of sqc-vkcard is rebuilt: ufw x1; its folder current is the release 2.6.0-5a5a5a5a; " +

@@ -43,6 +43,7 @@ class RunCausesTest {
         /** A program's own words a cause carries: never on the card (they go to the report). */
         val WORDS = mapOf("cr_said" to "bash: cannot execute binary file", "up_said" to "bash: cannot execute binary file",
             "rs_said" to "bash: cannot execute binary file", "rbm_why" to "its --config-dir is not /var/lib/sanityprotocol/csqtt/vkcard",
+            "rbm_form" to "its ExecStart= goes on over more lines",
             // a reason of inst_verify's that a cause quotes: said in its own Russian, its English never on the card
             "up_why" to "$UNIT is not active", "cr_why" to "its container $CTR is not running: exec format error")
 
@@ -229,6 +230,8 @@ class RunCausesTest {
             // «Починить» of a server put in the app's folders by hand (P3 plan §0 item 26b, D3)
             "the unit of sqc-vkcard does not run it from its own folders: its binary is not /opt/sanityprotocol/csqtt/vkcard/current/csqtt-server" to
                 "Служба sqc-vkcard запускает сервер не из его папок или под другим именем: приложение её не меняло. Подробности в отчёте",
+            "the unit of sqc-vkcard does not start it as the app's do: its ExecStart= has a --flag=value" to
+                "Служба sqc-vkcard запускает сервер не так, как службы приложения: приложение её не меняло. Подробности в отчёте",
             "the build of sqc-vkcard is not known" to "Сборка сервера sqc-vkcard не определена: приложению нечем назвать её выпуск. Проверьте сервер снова",
         )) assertEquals(cause, said, RunCauses.say(cause))
     }
