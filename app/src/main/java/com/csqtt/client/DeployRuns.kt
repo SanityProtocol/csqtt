@@ -793,17 +793,11 @@ internal object RunTexts {
     /**
      * The cause a result card shows (§0 item 26c): the app's own Russian, never the engine's words, which go to «Скопировать
      * отчёт» alone. A run's cause (run.sh's) through [RunCauses], or [RunCauses.SERVER_FAILED] where no row knows it; one of
-     * the app's own kinds as it is — the app's sentence — unless it holds no Russian at all: the engine's words, as an older
-     * build kept them, through the engine's table or said as [RunCauses.INTERNAL]. "" for none, and for the user's own
-     * «Отменить».
+     * the app's own kinds as it is: the app's sentence. "" for none, and for the user's own «Отменить».
      */
     fun shownCause(end: RunEnd): String = when {
         end.cause.isBlank() || end.cancelled -> ""
-        end.kind == RunEnd.NOT_STARTED || end.kind == RunEnd.INTERRUPTED || end.kind == RunEnd.LOST ->
-            if (RunCauses.russian(end.cause)) end.cause
-            // (a lost or cut-off end has no «Скопировать отчёт»: the build that kept it wrote its words to «Логи»)
-            else RunCauses.engine(end.cause) ?: "${RunCauses.INTERNAL} — подробности " +
-                if (end.kind == RunEnd.NOT_STARTED) RunCauses.IN_REPORT else RunCauses.IN_LOGS
+        end.kind == RunEnd.NOT_STARTED || end.kind == RunEnd.INTERRUPTED || end.kind == RunEnd.LOST -> end.cause
         else -> RunCauses.say(end.cause) ?: RunCauses.SERVER_FAILED
     }
 

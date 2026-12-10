@@ -1655,13 +1655,14 @@ internal class DeployOwner(
     }
 
     /**
-     * A key's failure in words: the box's own reason where authorized_keys could not be written (the key script's refusal,
-     * through [RunCauses]), else the sign-in's.
+     * A key's failure in words: the box's own reason where authorized_keys could not be changed (the key script's refusal,
+     * through [RunCauses]) — a key put on, or one [removing] taken off — else the sign-in's.
      */
-    private fun keyWords(error: Exception, access: VpsAccess?): Words {
+    private fun keyWords(error: Exception, access: VpsAccess?, removing: Boolean = false): Words {
         if (error !is SshError || !error.detail.startsWith("authorized_keys:")) return words(error, access, RunCauses.IN_LOGS)
         val said = error.detail.removePrefix("authorized_keys:").trim().removePrefix("error ").let(RunCauses::say)
-        return Words("на сервере ключ не записан" + (said?.let { ": ${RunCauses.low(it)}" } ?: " — подробности ${RunCauses.IN_LOGS}"), error.detail)
+        val what = if (removing) "с сервера ключ не убран" else "на сервере ключ не записан"
+        return Words(what + (said?.let { ": ${RunCauses.low(it)}" } ?: " — подробности ${RunCauses.IN_LOGS}"), error.detail)
     }
 
     /**
@@ -1688,7 +1689,7 @@ internal class DeployOwner(
                 writes.dropKey(index, password)
                 work.copy(done = "Вход без пароля отключён: ключ приложения убран с сервера, вход по паролю")
             } catch (error: Exception) {
-                work.copy(failure = logged(keyWords(error, access), "Вход без пароля") + ". Ключ приложения остался, вход без пароля работает")
+                work.copy(failure = logged(keyWords(error, access, removing = true), "Вход без пароля") + ". Ключ приложения остался, вход без пароля работает")
             }
             keyEnds(end)
         }
@@ -1718,7 +1719,7 @@ internal class DeployOwner(
             log.ok("Ключ приложения убран с сервера ${access.host.trim()}")
             true
         } catch (error: Exception) {
-            keyWords(error, access).let { log.error("Ключ приложения не убран с сервера ${access.host.trim()}: ${it.text}" + if (it.detail.isEmpty()) "" else " (${it.detail})") }
+            keyWords(error, access, removing = true).let { log.error("Ключ приложения не убран с сервера ${access.host.trim()}: ${it.text}" + if (it.detail.isEmpty()) "" else " (${it.detail})") }
             false
         } finally {
             keyWork.value = null

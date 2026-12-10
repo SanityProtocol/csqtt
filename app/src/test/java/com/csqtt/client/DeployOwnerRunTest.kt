@@ -127,6 +127,7 @@ class DeployOwnerRunTest {
         val signIns = java.util.concurrent.CopyOnWriteArrayList<String>()
         var refuse: (VpsAccess) -> SshError? = { null }
         var installFails: SshError? = null
+        var removeFails: SshError? = null
         val keyLines = java.util.concurrent.CopyOnWriteArrayList<String>()
 
         override fun open(access: VpsAccess, pins: HostKeyPins, stage: (CheckStage, RootWay?) -> Unit): Box {
@@ -143,7 +144,10 @@ class DeployOwnerRunTest {
                     keyLines += "add ${key.publicBlob}"; writes.order?.add("install")
                     return com.csqtt.deploy.ssh.LoginKeyState.ADDED
                 }
-                override fun removeKey(publicBlob: String) = com.csqtt.deploy.ssh.LoginKeyState.REMOVED.also { keyLines += "remove $publicBlob" }
+                override fun removeKey(publicBlob: String): com.csqtt.deploy.ssh.LoginKeyState {
+                    removeFails?.let { throw it }
+                    return com.csqtt.deploy.ssh.LoginKeyState.REMOVED.also { keyLines += "remove $publicBlob" }
+                }
                 override fun inspect(reach: List<String>): String {
                     this@Server.inspect()
                     return if (reports.size > 1) reports.removeFirst() else reports.first()
@@ -1151,6 +1155,27 @@ class DeployOwnerRunTest {
         assertTrue(owner.keyOn(3))
         assertEquals("нужен пароль: впишите его в «Доступ по SSH» и проверьте сервер", owner.keyWork.value!!.failure)
         assertTrue("nothing was saved or signed in to", writes.keys.isEmpty())
+        // a key that could not be taken off is said as that (the review's F6)
+        owner.keyWork.value = null
+        access = access.copy(byKey = true, privateKey = "app-key", password = "", appKeyPub = "AAAAC3NzaAPPKEY")
+        server.removeFails = SshError(SshFailure.OTHER, "authorized_keys: error cannot remove /root/.ssh/authorized_keys")
+        assertTrue(owner.keyOff(3, "root-pass"))
+        assertEquals(
+            "с сервера ключ не убран: не удалось удалить /root/.ssh/authorized_keys. Ключ приложения остался, вход без пароля работает",
+            owner.keyWork.value!!.failure,
+        )
+    }
+
+    @Test
+    fun `an engine refusal is said in the app's Russian, its own words kept for the report alone`() {
+        // the operator's screenshot (2026-12-09): «Починить» of a hand-made instance the engine will not take
+        val owner = checked(Reports.report(more = Reports.ours("vkcard", 1, state = "activating")))
+        assertTrue(owner.run(3, RunRequest(Work.Repair, "sanity-csqtt-vkcard.service")))
+        val end = ended(owner).end
+        assertEquals(RunEnd.NOT_STARTED, end.kind)
+        assertEquals("Установку sanity-csqtt-vkcard.service создавало не это приложение, и работать с ней оно пока не умеет", end.cause)
+        assertEquals("sanity-csqtt-vkcard.service is not an instance of ours", end.detail)
+        assertTrue(RunTexts.report(end, "VPS", "2.6.0").contains("\nПодробно: sanity-csqtt-vkcard.service is not an instance of ours"))
     }
 
     @Test

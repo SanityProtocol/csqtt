@@ -36,13 +36,13 @@ class RunCausesTest {
             "le_panel" to "192.168.1.10", "LE_CERTBOT" to "3.0.1", "rb_code" to "B14", "rs_up" to "/tmp/csqtt-run.aB3x",
             "ak_dir" to "/root/.ssh", "ak_file" to "/root/.ssh/authorized_keys", "iv_name" to "UDP", "iv_pid" to "4243",
             "iv_holders" to "4242 ", "fr_live" to " 4242", "2" to "https://example.com/rootfs.tar.gz",
-            // what a reason of inst_verify's carries into the causes that quote it
-            "up_why" to "$UNIT is not active", "cr_why" to "its container $CTR is not running: exec format error",
         )
 
         /** A program's own words a cause carries: never on the card (they go to the report). */
         val WORDS = mapOf("cr_said" to "bash: cannot execute binary file", "up_said" to "bash: cannot execute binary file",
-            "rs_said" to "bash: cannot execute binary file")
+            "rs_said" to "bash: cannot execute binary file",
+            // a reason of inst_verify's that a cause quotes: said in its own Russian, its English never on the card
+            "up_why" to "$UNIT is not active", "cr_why" to "its container $CTR is not running: exec format error")
 
         /** `$(…)` in a cause, by its command: a name, or a program's words. */
         val COMMANDS = mapOf(
@@ -90,8 +90,9 @@ class RunCausesTest {
         fun runShCauses(): List<String> {
             val text = script("run.sh")
             val verify = text.substringAfter("\ninst_verify() {").substringBefore("\n}\n")
-            return (literals(text, Regex("""(?:run_result failed-[a-z-]+|\bcr_fail|\bup_back|\bup_rollback|\ble_keep|csqtt_emit START (?:refused|failed)) """")) +
-                literals(verify, Regex("""\becho """")) + literals(text, Regex("\\b(?:le_why|rc_cause)=\""))).distinct()
+            return (literals(text, Regex("""(?:run_result failed-[a-z-]+|\bcr_fail|\bup_back|\bup_rollback|\ble_keep|csqtt_emit START (?:refused|failed))\s+"""")) +
+                literals(text, Regex("""run_result ok\s+"""")).map { it.removePrefix("the panel keeps its own certificate: ") }.filter { it.isNotEmpty() } +
+                literals(verify, Regex("""\becho\s+"""")) + literals(text, Regex("\\b(?:le_why|rc_cause)=\""))).distinct()
         }
 
         /**
@@ -137,7 +138,7 @@ class RunCausesTest {
 
         /** `$1` is what the function was given: a cause passed on (`$1; …`), else a role or an id. */
         fun sample(name: String, cause: String): Pair<String, Boolean> = when {
-            name == "1" && cause.startsWith("\$1;") -> "the new build does not serve: $UNIT is not active" to true
+            name == "1" && cause.startsWith("\$1;") -> "the new build does not serve: $UNIT is not active" to false
             name == "1" -> "main" to true
             name in WORDS -> WORDS.getValue(name) to false
             else -> checkNotNull(NAMES[name]) { "give \$$name a sample" } to true
@@ -182,7 +183,7 @@ class RunCausesTest {
 
     @Test
     fun theKeyScriptsRefusalsAreSaidInRussian() {
-        val refusals = literals(script("lib/authkey.sh"), Regex("""\bak_fail """")).filterNot { it == "\$1" }
+        val refusals = literals(script("lib/authkey.sh"), Regex("""\bak_fail\s+"""")).filterNot { it == "\$1" }
         assertTrue("authkey.sh's refusals read: ${refusals.size}", refusals.size >= 6)
         for (refusal in refusals) {
             val text = refusal.replace("\$ak_dir", "/root/.ssh").replace("\$ak_file", "/root/.ssh/authorized_keys")
@@ -208,13 +209,18 @@ class RunCausesTest {
             "the stock container $CTR would not stop" to "Контейнер прежней установки CSQTT $CTR не остановился. Остановите его и повторите",
             "the stock main container would not stop" to "Контейнер прежней установки CSQTT не остановился. Остановите его и удалите снова",
             "UDP 51820 is held by pids none (ours: 4243)" to "Сервер не открыл порт UDP 51820",
-            "TCP 8443 is held by pids 4242 4250  (ours: 4243): docker said" to "Порт TCP 8443 держит не только сервер: процессы 4242 4250",
+            "TCP 8443 is held by pids 4242 4250  (ours: 4243): docker said" to "Порт TCP 8443 заняли другие процессы (4242 4250): сервер его не открыл",
+            "UDP 51820 is held by pids 4242 4243  (ours: 4243)" to "Порт UDP 51820 держит не только сервер: процессы 4242",
+            "the panel listens on 127.0.0.1 only" to "Панель открыта только на 127.0.0.1 — сертификат ей не нужен",
+            "the move cut off before does not serve: its container $CTR is not running: exec format error" to
+                "Прерванный ранее перенос не работает: контейнер $CTR не запущен",
+            "the new build does not serve: $UNIT is not active; cannot switch back to $RELEASE" to
+                "Новая сборка не работает: служба $UNIT не запущена; вернуться к прежней сборке $RELEASE не удалось",
             "the new build does not serve: $UNIT is not active; the store could not be put back: cp: No space" to
-                "Новая сборка не работает: служба $UNIT не запущена; базу вернуть не удалось. " +
-                "Освободите место на диске сервера и нажмите «Починить»: база до обновления сохранена",
+                "Новая сборка не работает: служба $UNIT не запущена; базу вернуть не удалось. Освободите место на диске сервера: база до обновления сохранена",
             "the new build does not serve: $UNIT is not active; the rollback did not serve either: the panel does not answer on 127.0.0.1:8443 (active, current -> $RELEASE)" to
                 "Новая сборка не работает: служба $UNIT не запущена; после отката прежняя сборка тоже не работает: " +
-                "панель сервера не отвечает на 127.0.0.1:8443. Посмотрите «Журнал» установки в списке",
+                "панель сервера не отвечает на 127.0.0.1:8443",
             "the update to 2.6.1-0a1b2c3d left unfinished before does not serve: the server made no csq3" to
                 "Прерванное ранее обновление до 2.6.1-0a1b2c3d не работает: сервер не создал интерфейс csq3",
             "bad instance id vkcard" to "Сервер не принял номер установки vkcard. Обновите приложение",
@@ -261,12 +267,10 @@ class RunCausesTest {
         assertEquals(RunCauses.SERVER_FAILED, RunTexts.shownCause(end("failed-rolled-back", "something run.sh says one day")))
         assertEquals("", RunTexts.shownCause(end("failed-cleaned", "cancelled")))
         assertEquals("", RunTexts.shownCause(end("failed-cleaned", "")))
-        // the app's own sentence as it is; the engine's English an older build kept, through the engine's table or as internal
+        // the app's own kinds: its sentence as it is
         assertEquals("Доступ к этому VPS по SSH не заполнен", RunTexts.shownCause(end(RunEnd.NOT_STARTED, "Доступ к этому VPS по SSH не заполнен")))
-        assertEquals("Установку sanity-csqtt-vkcard.service создавало не это приложение, и работать с ней оно пока не умеет",
-            RunTexts.shownCause(end(RunEnd.NOT_STARTED, "sanity-csqtt-vkcard.service is not an instance of ours")))
-        assertEquals("Внутренняя ошибка приложения — подробности в отчёте", RunTexts.shownCause(end(RunEnd.NOT_STARTED, "the plan cannot carry x")))
-        assertEquals("Внутренняя ошибка приложения — подробности в «Логах»", RunTexts.shownCause(end(RunEnd.LOST, "Broken pipe")))
+        assertEquals("Внутренняя ошибка приложения — подробности в «Логах»",
+            RunTexts.shownCause(end(RunEnd.LOST, "Внутренняя ошибка приложения — подробности в «Логах»")))
     }
 
     @Test

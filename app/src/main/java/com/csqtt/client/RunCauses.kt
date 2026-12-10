@@ -75,11 +75,11 @@ internal object RunCauses {
     private val RUN = listOf(
         // ── an update's way back (up_back): its own cause first, then what went wrong on the way back — before any row
         // that a cause's own words begin with («the new build does not serve: …» would take the whole) ──
-        row("""(.+?); the store could not be put back$TAIL""", "Освободите место на диске сервера и нажмите «Починить»: база до обновления сохранена") {
+        row("""(.+?); the store could not be put back$TAIL""", "Освободите место на диске сервера: база до обновления сохранена") {
             said(it[1])?.fact?.let { why -> "$why; базу вернуть не удалось" }
         },
-        row("""(.+?); cannot switch back to (\S+)""", "Нажмите «Починить»") { said(it[1])?.fact?.let { why -> "$why; вернуться к прежней сборке ${it[2]} не удалось" } },
-        row("""(.+?); the rollback did not serve either: (.+) \([^()]*, current -> [^()]*\)""", "Посмотрите «Журнал» установки в списке") {
+        row("""(.+?); cannot switch back to (\S+)""") { said(it[1])?.fact?.let { why -> "$why; вернуться к прежней сборке ${it[2]} не удалось" } },
+        row("""(.+?); the rollback did not serve either: (.+) \([^()]*, current -> [^()]*\)""") {
             val why = said(it[1])?.fact
             val back = inner(it[2])
             if (why == null || back == null) null else "$why; после отката прежняя сборка тоже не работает: $back"
@@ -110,7 +110,11 @@ internal object RunCauses {
         row("""its container (\S+) is not running$TAIL""") { "Контейнер ${it[1]} не запущен" },
         row("""(\S+) is not active$TAIL""") { "Служба ${it[1]} не запущена" },
         row("""(UDP|TCP) (\d+) is held by pids none \(ours: \S*\)$TAIL""") { "Сервер не открыл порт ${it[1]} ${it[2]}" },
-        row("""(UDP|TCP) (\d+) is held by pids (.+?) \(ours: \S*\)$TAIL""") { "Порт ${it[1]} ${it[2]} держит не только сервер: процессы ${it[3].trim()}" },
+        row("""(UDP|TCP) (\d+) is held by pids (.+?) \(ours: (\S*)\)$TAIL""") {
+            val holders = it[3].split(' ').filter { pid -> pid.isNotEmpty() }
+            if (it[4] in holders) "Порт ${it[1]} ${it[2]} держит не только сервер: процессы ${(holders - it[4]).joinToString(" ")}"
+            else "Порт ${it[1]} ${it[2]} заняли другие процессы (${holders.joinToString(" ")}): сервер его не открыл"
+        },
         row("""the server made no (\S+)$TAIL""") { "Сервер не создал интерфейс ${it[1]}" },
         row("""the panel does not answer on 127\.0\.0\.1:(\d+)$TAIL""") { "Панель сервера не отвечает на 127.0.0.1:${it[1]}" },
         row("""the new build does not serve: (.+)""") { inner(it[1])?.let { why -> "Новая сборка не работает: $why" } },
@@ -122,7 +126,7 @@ internal object RunCauses {
         row("""cannot keep a copy of the store aside$TAIL""", DISK) { "Не удалось отложить копию базы" },
         row("""cannot switch to (\S+)""", AGAIN) { "Не удалось переключиться на сборку ${it[1]}" },
         // ── a move of a stock install ──
-        row("""cannot write (\S+) without its marker condition""", "Сервер работает, пока метка на месте: нажмите «Починить»") { "Не удалось убрать из ${it[1]} условие метки" },
+        row("""cannot write (\S+) without its marker condition""", "Сервер работает, пока метка на месте") { "Не удалось убрать из ${it[1]} условие метки" },
         row("""(\S+) is not the stock \S+ (?:store|unit|container|install's)""", UPDATE) { "${it[1]}: это не часть $STOCK" },
         row("""(\S+) is not a stock certificate""", UPDATE) { "${it[1]} — не сертификат $STOCK" },
         row("""the stock container (\S+) is gone since the check""", AGAIN) { "Контейнер $STOCK ${it[1]} исчез после проверки" },
@@ -184,6 +188,7 @@ internal object RunCauses {
         row("""interface (\S+) exists now""", AGAIN) { "Интерфейс ${it[1]} на сервере теперь уже есть" },
         row("""bad role (\S+)""", UPDATE) { "Приложение назвало незнакомую серверу роль ${it[1]}" },
         // ── the certificate's run: why the panel keeps its own (le_keep, the note says it), and its failures ──
+        row("""the panel listens on 127\.0\.0\.1 only""") { "Панель открыта только на 127.0.0.1 — сертификат ей не нужен" },
         row("""no public IPv4 address or domain name to certify""") { "Нет публичного адреса IPv4 или доменного имени, на которое его выдать" },
         row("""(\S+) is no public address \(Let's Encrypt certifies public ones\)""") { "${it[1]} — не публичный адрес, а Let's Encrypt выдаёт сертификаты только публичным" },
         row("""TCP 80 is taken \(Let's Encrypt checks the address there\)""", "Освободите TCP 80") { "Порт TCP 80 занят, а Let's Encrypt проверяет адрес через него" },
