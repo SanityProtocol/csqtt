@@ -16,6 +16,7 @@ mod events;
 #[path = "../shared/ip_fragments.rs"]
 mod ip_fragments;
 mod logging;
+#[path = "../shared/mss_clamp.rs"]
 mod mss_clamp;
 mod namegen;
 mod obfs;

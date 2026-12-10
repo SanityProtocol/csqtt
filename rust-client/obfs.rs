@@ -932,6 +932,31 @@ mod tests {
         });
     }
 
+    #[test]
+    fn a_full_segment_at_the_clamp_goes_as_no_more_than_1200_bytes() {
+        // card p3-size-cap: a segment of TUNNEL_TCP_MSS bytes of payload (its IPv4 packet 40 bytes more), wrapped as the
+        // app runs the core (unified) and framed in its 4-byte ChannelData (unpadded over UDP), is at most 1 200 bytes on
+        // the leg to VK's relay; the padding is drawn, so many draws. Card p3-size-cap-backlog (B2): the same in the CLI's
+        // `--obfs video`. Here since card p3-server-mss-in-code, where the clamp moved to shared/ (the server has no obfs)
+        let cipher = ObfsCipher::new(derive_wrap_key("size-cap").unwrap()).unwrap();
+        let pool = PacketPool::new(1);
+        let inner = usize::from(crate::wire_protocol::TUNNEL_TCP_MSS) + 40;
+        for mode in [ObfsMode::Unified, ObfsMode::Video] {
+            let config = ObfsConfig::new(mode);
+            let state = ObfsState::new();
+            let mut largest = 0;
+            for _ in 0..500 {
+                let mut packet = pool.acquire();
+                packet.read_area()[..inner].fill(0x45);
+                packet.set_read_len(inner).unwrap();
+                cipher.wrap(&mut packet, &config, &state).unwrap();
+                largest = largest.max(packet.len() + 4);
+            }
+            assert!(largest <= 1200, "{mode:?}: a full segment goes as {largest} bytes");
+            assert!(largest > inner + 4, "{mode:?}: the wrap added nothing: {largest}");
+        }
+    }
+
     proptest! {
         #[test]
         fn arbitrary_wire_input_never_panics(wire in proptest::collection::vec(any::<u8>(), 0..=(PACKET_CAPACITY - PACKET_HEADROOM))) {

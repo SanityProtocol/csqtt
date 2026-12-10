@@ -6,37 +6,62 @@
 //!
 //! Card p3-size-cap: the MSS is `wire_protocol::TUNNEL_TCP_MSS`, lower than the 1 240 that only kept a segment unsplit,
 //! so a segment's datagram is also no larger than a VK call's (at 1 240 every full segment went as 1 322 bytes).
+//!
+//! Shared by both ends: the client clamps the SYNs of its own device, the server those of every client that does not
+//! clamp itself (card p3-server-mss-in-code).
 
 /// Lowers an IPv4 TCP SYN's (or SYN-ACK's) MSS option to `max_mss` and recomputes the TCP checksum. A packet that is not
 /// a whole IPv4 TCP SYN, carries no MSS option or already asks for no more is left as it is. Returns whether it changed.
+#[inline]
 pub fn clamp_tcp_mss(packet: &mut [u8], max_mss: u16) -> bool {
-    if packet.len() < 40 || packet[0] >> 4 != 4 || packet[9] != 6 {
+    let Some(MssOption { ihl, total, at }) = mss_option_to_lower(packet, max_mss) else {
         return false;
+    };
+    packet[ihl + at..ihl + at + 2].copy_from_slice(&max_mss.to_be_bytes());
+    let checksum = tcp_checksum(packet, ihl, total);
+    packet[ihl + 16..ihl + 18].copy_from_slice(&checksum.to_be_bytes());
+    true
+}
+
+/// Whether `clamp_tcp_mss` would change the packet: for a caller that holds it borrowed and copies it only then.
+#[allow(dead_code)]
+#[inline]
+pub fn needs_mss_clamp(packet: &[u8], max_mss: u16) -> bool {
+    mss_option_to_lower(packet, max_mss).is_some()
+}
+
+/// Where a whole IPv4 TCP SYN's MSS option asks for more than `max_mss`: the IP header's length, the packet's total
+/// length and the value's offset within the TCP header.
+struct MssOption {
+    ihl: usize,
+    total: usize,
+    at: usize,
+}
+
+#[inline]
+fn mss_option_to_lower(packet: &[u8], max_mss: u16) -> Option<MssOption> {
+    if packet.len() < 40 || packet[0] >> 4 != 4 || packet[9] != 6 {
+        return None;
     }
     let ihl = usize::from(packet[0] & 0x0f) * 4;
     let total = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
     // a fragment (more to come, or an offset) is never a whole SYN
     if u16::from_be_bytes([packet[6], packet[7]]) & 0x3fff != 0 || ihl < 20 || total > packet.len() || total < ihl + 20 {
-        return false;
+        return None;
     }
     let tcp = &packet[ihl..total];
     if tcp[13] & 0x02 == 0 {
-        return false;
+        return None;
     }
     let data_offset = usize::from(tcp[12] >> 4) * 4;
     if data_offset < 20 || data_offset > tcp.len() {
-        return false;
+        return None;
     }
-    let Some(at) = mss_option_value(&tcp[..data_offset]) else {
-        return false;
-    };
+    let at = mss_option_value(&tcp[..data_offset])?;
     if u16::from_be_bytes([tcp[at], tcp[at + 1]]) <= max_mss {
-        return false;
+        return None;
     }
-    packet[ihl + at..ihl + at + 2].copy_from_slice(&max_mss.to_be_bytes());
-    let checksum = tcp_checksum(packet, ihl, total);
-    packet[ihl + 16..ihl + 18].copy_from_slice(&checksum.to_be_bytes());
-    true
+    Some(MssOption { ihl, total, at })
 }
 
 /// The offset of the MSS option's value within the TCP header, if it has a well-formed one.
@@ -206,31 +231,5 @@ mod tests {
         let mut short_ihl = p.clone();
         short_ihl[0] = 0x44;
         assert!(!clamp_tcp_mss(&mut short_ihl, TUNNEL_TCP_MSS));
-    }
-
-    #[test]
-    fn a_full_segment_at_the_clamp_goes_as_no_more_than_1200_bytes() {
-        // card p3-size-cap: a segment of TUNNEL_TCP_MSS bytes of payload (its IPv4 packet 40 bytes more), wrapped as the
-        // app runs the core (unified) and framed in its 4-byte ChannelData (unpadded over UDP), is at most 1 200 bytes on
-        // the leg to VK's relay; the padding is drawn, so many draws. Card p3-size-cap-backlog (B2): the same in the CLI's
-        // `--obfs video`
-        use crate::obfs::{ObfsCipher, ObfsConfig, ObfsMode, ObfsState};
-        let cipher = ObfsCipher::new(crate::wrap::derive_wrap_key("size-cap").unwrap()).unwrap();
-        let pool = crate::packet::PacketPool::new(1);
-        let inner = usize::from(TUNNEL_TCP_MSS) + 40;
-        for mode in [ObfsMode::Unified, ObfsMode::Video] {
-            let config = ObfsConfig::new(mode);
-            let state = ObfsState::new();
-            let mut largest = 0;
-            for _ in 0..500 {
-                let mut packet = pool.acquire();
-                packet.read_area()[..inner].fill(0x45);
-                packet.set_read_len(inner).unwrap();
-                cipher.wrap(&mut packet, &config, &state).unwrap();
-                largest = largest.max(packet.len() + 4);
-            }
-            assert!(largest <= 1200, "{mode:?}: a full segment goes as {largest} bytes");
-            assert!(largest > inner + 4, "{mode:?}: the wrap added nothing: {largest}");
-        }
     }
 }
