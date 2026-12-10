@@ -762,8 +762,8 @@ class DeployOwnerRunTest {
         assertTrue(ended(owner).end.cause, ended(owner).end.cause.startsWith("sudo не принял пароль"))
         assertEquals("SUDO_PASSWORD_WRONG: sudo refused the password", ended(owner).end.detail)
         owner.closeResult(3)
-        // a key changed while the run is followed: lost, the fingerprints in the report; its cause has no final period, and
-        // the note's next sentence does not run into it (b5)
+        // a key changed while the run is followed: lost, the fingerprints kept with the end and in «Логи» (a lost end's card
+        // has no report button); its cause has no final period, and the note's next sentence does not run into it (b5)
         server.open = {}
         server.attach = { _, _ -> throw HostKeyChanged("203.0.113.5", 22, "SHA256:old", "SHA256:new") }
         assertTrue(owner.run(3, RunRequest(Work.Restart, ours)))
@@ -817,7 +817,7 @@ class DeployOwnerRunTest {
     }
 
     @Test
-    fun `a continued create that rolls back says the stock install runs again - and so after the process died`() {
+    fun `a continued create that rolls back says the stock install is back as it was - and so after the process died`() {
         val owner = checked()
         server.attach = { _, emit ->
             emit(RunEvent.Phase("stage"))
@@ -826,13 +826,16 @@ class DeployOwnerRunTest {
         assertTrue(owner.run(3, RunRequest(Work.Create)))
         val cut = ended(owner).end
         questions.settle("deploy:3")
-        // «Продолжить»: run.sh's `create` rolls back only a move cut off before whose new server does not serve (mv_settle)
+        // «Продолжить» of a move (its kept plan has the move's keys: MoveRun.resumePlan): run.sh's `create` rolls back only a
+        // move cut off before whose new server does not serve (mv_settle)
         server.attach = null
         server.runs = listOf(RunInfo(cut.runId, active = false, result = "", action = "create"))
-        server.keptPlan = "action=create\nid=abc123\niface=sqc0\nsubnet=10.77.0.0/24\nudp=41000\nweb=41002\nslot=2\nweb_bind=\npublic_ip=203.0.113.5\npanel_host=203.0.113.5\n"
+        server.keptPlan = "action=create\nid=abc123\niface=sqc0\nsubnet=10.77.0.0/24\nudp=41000\nweb=41002\nslot=2\nweb_bind=\npublic_ip=203.0.113.5\npanel_host=203.0.113.5\n" +
+            "move_role=main\nmove_unit=csqtt.service\nmove_store=/etc/csqtt\nmove_container=\n"
         server.result = { RunResult("failed-rolled-back", "recover", "the move cut off before does not serve: sqc-abc123 is not active", "the stock install is back as it was") }
         assertTrue(owner.run(3, RunRequest(Work.Resume, resumeOf = cut.runId)))
-        val move = "Снова работает прежняя установка CSQTT, как до переноса; база нового сервера сохранена."
+        assertEquals("the move's own plan again", "main", server.started.last().second.values["move_role"])
+        val move = "Прежняя установка CSQTT возвращена такой, какой была до переноса; база нового сервера сохранена."
         assertEquals("create" to move, ended(owner).end.let { it.action to RunTexts.left(it) })
         assertEquals(move, RunTexts.left(ended(owner()).end))
         // an update's way back is to the build before
@@ -844,16 +847,19 @@ class DeployOwnerRunTest {
 
     @Test
     fun `a panel on 127_0_0_1 alone gets no certificate's run and no note`() {
-        val owner = checked()
-        val draft = (owner.states.value[3] as VpsState.Checked).box.draft!!
-        server.reports = ArrayDeque(listOf(Reports.report(), Reports.report(more = Reports.ours(draft.id, 2))))
-        // a run whose plan asks for a certificate (a create with no form, as a move and a restore always ask): the read-back
-        // says the panel listens on 127.0.0.1 alone (§0 item 26c's b6)
+        // «Восстановить» of a store kept from a server whose panel listened on 127.0.0.1 alone: a restore always asks for a
+        // certificate, and the read-back after it says the panel is the loopback's (§0 item 26c's b6)
+        val kept = "CSQTT_INV|store|dir=/var/lib/sanityprotocol/csqtt/0a1b2c|files=csqtt.db,env,unit.saved,manifest.json|lock=none|" +
+            "schema=table:client_groups|env_keys=CSQTT_WEB_PASS|public_ip=|domain=|kept_flags=--listen 0.0.0.0:41111 --web-port 41222 --web-bind 127.0.0.1 " +
+            "--config-dir /var/lib/sanityprotocol/csqtt/0a1b2c --instance sqc-0a1b2c --iface sqc1 --instance-slot 1|kept_release=2.6.0-0a1b2c3d"
+        val owner = checked(Reports.report(more = listOf(kept)))
+        val store = (owner.states.value[3] as VpsState.Checked).box.entries.single { e -> e.offers.any { it.action == com.csqtt.deploy.plan.Action.RESTORE } }
+        server.reports = ArrayDeque(listOf(Reports.report(more = listOf(kept)), Reports.report(more = Reports.ours("0a1b2c", 1))))
         server.connection = {
             Connection("203.0.113.5", 41111, 41222, "127.0.0.1", "MainPass16chars00", "admin", "WebPass20characters0", "abcdef123456", "ab".repeat(32), panelHost = "203.0.113.5")
         }
-        assertTrue(owner.run(3, RunRequest(Work.Create)))
-        assertEquals(listOf("create"), server.started.map { it.second.action })
+        assertTrue(owner.run(3, RunRequest(Work.Restore, store.installation.name)))
+        assertEquals(listOf("restore"), server.started.map { it.second.action })
         val end = said(owner)
         assertTrue(end.ok)
         assertEquals(emptyList<String>(), end.notes)
@@ -1156,6 +1162,8 @@ class DeployOwnerRunTest {
         assertTrue(owner.keyOn(3))
         val work = owner.keyWork.value!!
         assertTrue(work.failure!!, work.failure!!.startsWith("вход по ключу не удался") && work.failure!!.endsWith("Ключ убран, вход по паролю остался"))
+        // one «Логи» line for it, with what sshj said
+        assertEquals(listOf("ERR Вход без пароля: ${work.failure} (AUTH: publickey refused)"), log.all.filter { it.startsWith("ERR Вход без пароля") })
         assertEquals(listOf("pending 3"), writes.keys)
         assertEquals(2, server.keyLines.size)
         assertTrue(server.keyLines[1].startsWith("remove "))

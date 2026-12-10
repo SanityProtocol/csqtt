@@ -1613,9 +1613,12 @@ internal class DeployOwner(
         free
     }
 
-    private fun keyEnds(work: KeyWork) {
+    /** [detail]: the engine's words behind a failure, in the same «Логи» line (one line a failure). */
+    private fun keyEnds(work: KeyWork, detail: String = "") {
         keyWork.value = work.copy(busy = false)
-        if (work.failure != null) log.error("${if (work.on) "Вход без пароля" else "Отключить вход без пароля"}: ${work.failure}") else work.done?.let(log::ok)
+        if (work.failure != null) {
+            log.error("${if (work.on) "Вход без пароля" else "Отключить вход без пароля"}: ${work.failure}" + if (detail.isEmpty()) "" else " ($detail)")
+        } else work.done?.let(log::ok)
     }
 
     /**
@@ -1630,6 +1633,7 @@ internal class DeployOwner(
         if (!keyStarts(work)) return false
         scope.launch {
             var access: VpsAccess? = null
+            var detail = ""
             val end = try {
                 val now = access(index) ?: error("доступ к этому VPS не найден")
                 access = now
@@ -1646,7 +1650,9 @@ internal class DeployOwner(
                         opener.open(now.copy(byKey = true, privateKey = key.privateKey, keyPassphrase = "", certificate = ""), pins) { _, _ -> }.close()
                     } catch (refused: Exception) {
                         val off = runCatching { box.removeKey(key.publicBlob) }.isSuccess
-                        throw KeyRefused("вход по ключу не удался: ${RunCauses.low(logged(words(refused, now, RunCauses.IN_LOGS), "Вход без пароля"))}. " +
+                        val said = words(refused, now, RunCauses.IN_LOGS)
+                        detail = said.detail
+                        throw KeyRefused("вход по ключу не удался: ${RunCauses.low(said.text)}. " +
                             (if (off) "Ключ убран, вход по паролю остался" else "Вход по паролю остался; строку ключа убрать не удалось"))
                     }
                 }
@@ -1656,9 +1662,11 @@ internal class DeployOwner(
             } catch (refused: KeyRefused) {
                 work.copy(failure = refused.message)
             } catch (error: Exception) {
-                work.copy(failure = logged(keyWords(error, access), "Вход без пароля"))
+                val said = keyWords(error, access)
+                detail = said.detail
+                work.copy(failure = said.text)
             }
-            keyEnds(end)
+            keyEnds(end, detail)
         }
         return true
     }
@@ -1684,6 +1692,7 @@ internal class DeployOwner(
         if (!keyStarts(work)) return false
         scope.launch {
             var access: VpsAccess? = null
+            var detail = ""
             val end = try {
                 val now = access(index) ?: error("доступ к этому VPS не найден")
                 access = now
@@ -1698,9 +1707,11 @@ internal class DeployOwner(
                 writes.dropKey(index, password)
                 work.copy(done = "Вход без пароля отключён: ключ приложения убран с сервера, вход по паролю")
             } catch (error: Exception) {
-                work.copy(failure = logged(keyWords(error, access, removing = true), "Вход без пароля") + ". Ключ приложения остался, вход без пароля работает")
+                val said = keyWords(error, access, removing = true)
+                detail = said.detail
+                work.copy(failure = said.text + ". Ключ приложения остался, вход без пароля работает")
             }
-            keyEnds(end)
+            keyEnds(end, detail)
         }
         return true
     }

@@ -281,7 +281,7 @@ class DeployRunsTest {
         assertEquals("Сервер возвращён к прежней сборке, его база не тронута.", RunTexts.left(end("failed-rolled-back", "verify").copy(action = "update")))
         // run.sh's `create` rolls back only a move cut off before (mv_settle): the stock install is back, ours kept as a store
         assertEquals(
-            "Снова работает прежняя установка CSQTT, как до переноса; база нового сервера сохранена.",
+            "Прежняя установка CSQTT возвращена такой, какой была до переноса; база нового сервера сохранена.",
             RunTexts.left(end("failed-rolled-back", "recover", "the move cut off before does not serve: sqc-abc123 is not active").copy(action = "create")),
         )
         assertEquals("Отменено", RunTexts.title(end("failed-cleaned", "stage", "cancelled")))

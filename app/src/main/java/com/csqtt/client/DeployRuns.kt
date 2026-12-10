@@ -783,8 +783,9 @@ internal object RunTexts {
         end.kind == RunEnd.NOT_STARTED -> "На сервере ничего не изменено."
         end.kind == "failed-cleaned" -> "Всё, что успело появиться на сервере, убрано: он такой же, как до начала."
         // (run.sh's `create` rolls back only a move cut off before whose new server does not serve — mv_settle: the stock
-        // install runs again and ours is kept as a store; an update's way back is to the build before, §0 item 26c's b4)
-        end.kind == "failed-rolled-back" && end.action == "create" -> "Снова работает прежняя установка CSQTT, как до переноса; база нового сервера сохранена."
+        // install is back as it was, started again only if it ran when the move stopped it (a «Починить» move takes a stopped
+        // one), and ours is kept as a store; an update's way back is to the build before, §0 item 26c's b4)
+        end.kind == "failed-rolled-back" && end.action == "create" -> "Прежняя установка CSQTT возвращена такой, какой была до переноса; база нового сервера сохранена."
         end.kind == "failed-rolled-back" -> "Сервер возвращён к прежней сборке, его база не тронута."
         end.kind == "failed-not-rolled-back" -> "Вернуть сервер к прежнему состоянию не удалось: посмотрите «Журнал» и проверьте сервер снова."
         end.kind == RunEnd.INTERRUPTED && end.resumable ->
