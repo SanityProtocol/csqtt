@@ -441,7 +441,8 @@ pub(crate) mod tests {
         // a refresh at a need: the rotated pair is the one in memory at once — the next need uses it (red-green S4)
         let dion = dion_of(&dir, &script);
         *crate::lock_unpoison(&dion.account) = Some(Account { access: tokens(60, 1).0, refresh: new_refresh.clone(), refused: String::new() });
-        let (next_access, next_refresh) = tokens(60 * 3600, 720 * 3600);
+        let (next_access, next_refresh) = tokens(61 * 3600, 721 * 3600);
+        assert_ne!(next_refresh, new_refresh, "a pair of its own");
         script.dion_answer_with_cookies(
             "/platform/v1/auth/refresh/web",
             (200, json!({"access_token": next_access})),
