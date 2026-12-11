@@ -1331,7 +1331,8 @@ class TunnelService : Service() {
             syncOfferNotice(null)
             return
         }
-        val offer = wifiOffer(wifiRules, onWifi, name, declinedHere(onWifi, name))
+        // still on a Wi-Fi while Android prefers mobile data for a moment: the decline stands (the verify's V2)
+        val offer = wifiOffer(wifiRules, onWifi, name, declinedHere(onWifi || hasPhysicalWifiNetwork(), name))
         // «имя сети неизвестно» only once it lasts, on a Wi-Fi the callback reports (the operator's reports on 2.6.0)
         val (lasting, askAgain) = nameUnknown.update(
             unknown = decision == WifiDecision.NAME_UNKNOWN && hasPhysicalWifiNetwork(),

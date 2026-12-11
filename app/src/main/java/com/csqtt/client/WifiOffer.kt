@@ -14,7 +14,8 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.launch
 
 /**
- * «Новая сеть Wi-Fi «…»» under «Спрашивать» while the app is not in front (B5f2's notice; P3 B6a-2's three answers) — quiet,
+ * «Новая сеть Wi-Fi: «…»» under «Спрашивать» while the app is not in front (B5f2's notice; P3 B6a-2's two answers and a
+ * swipe for «Не сейчас») — quiet,
  * once per network a run meets, private on the lock screen. The card on «Главная» asks the same while the app is in front.
  */
 internal object WifiOfferNotice {
@@ -86,9 +87,9 @@ internal object WifiOfferNotice {
 }
 
 /**
- * The notice's three answers. Not exported. «Пауза здесь» / «Без паузы» are taken while the switch is on (the user's word
- * about that network, [SettingsStore.answerWifi]); «Не сейчас» and a swipe mark the network the phone is on — only while
- * the question still names it, so a late swipe of an older notice marks no newer network.
+ * The notice's answers. Not exported. «Пауза здесь» / «Без паузы» are taken while the switch is on (the user's word about
+ * that network, [SettingsStore.answerWifi]); a swipe is «Не сейчас» and marks the network by its name — only while the
+ * question still names it, so a late swipe of an older notice marks no newer network.
  */
 class WifiOfferReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {

@@ -127,9 +127,12 @@ class StoreBackupTest {
         // …and it is the same store a restore of this build's own file gives
         val own = otherPhone().also { StoreBackup.restore(it, StoreBackup.encode(phone(), serverSecrets = true, decrypt = decrypt, exportedAt = 1L), encrypt, decrypt) }
         // but for step 17's 3 on each «По ссылкам» profile that held no «Потоки на ссылку» (card p3-dynamic-streams):
-        // the older app ran 3 there, this build's own file holds none and runs «Динамически»
+        // the older app ran 3 there, this build's own file holds none and runs «Динамически»; and for step 18's «Пауза»
+        // (card p3-b6a-settings): the older file's switch on paused on every Wi-Fi, this build's leaves the phone's value
         val ownMap = asMap(own)
-        assertEquals(ownMap, asMap(restored).filterKeys { !Store253Snapshots.step17PerLink(it, ownMap, asMap(restored)) })
+        assertEquals(WifiUnknown.Pause.stored, restored[stringPreferencesKey("wifi_unknown")])
+        assertNull(own[stringPreferencesKey("wifi_unknown")])
+        assertEquals(ownMap, asMap(restored).filterKeys { !Store253Snapshots.step17PerLink(it, ownMap, asMap(restored)) && it != "wifi_unknown" })
     }
 
     @Test

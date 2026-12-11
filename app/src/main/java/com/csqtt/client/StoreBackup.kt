@@ -172,7 +172,7 @@ internal object StoreBackup {
             putTyped(prefs, key, kind, settings.get(name))
         }
         // a switch the file turns on keeps «Пауза» where this phone holds no «Неизвестные сети» (B6a-2, the review's F1)
-        SettingsStore.wifiSwitchFromFile(prefs)
+        SettingsStore.wifiSwitchFromFile(prefs, root.optInt("store_schema", 0))
         // a backup written before the store's step 15 holds a server's data in its VPS record: it goes to the profiles
         // that link the record, as the step put it. A later file's profiles hold their own, and are left with it: a
         // profile's panel address is not its record's SSH address again

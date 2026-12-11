@@ -181,6 +181,8 @@ class WifiTwoListsTest {
         assertEquals(WifiUnknown.Ask, WifiUnknown.fromStored(null))
         assertEquals(WifiUnknown.Ask, WifiUnknown.fromStored("garbage"))
         assertEquals(WifiUnknown.NoPause, WifiUnknown.fromStored("no_pause"))
+        // a name is matched as Android gives it: «дом» is another network than «Дом»
+        assertEquals(WifiDecision.STAY, wifiDecision(rules(WifiUnknown.NoPause, pause = setOf("Дом")), onWifi = true, name = "дом"))
     }
 
     @Test
@@ -197,18 +199,40 @@ class WifiTwoListsTest {
     }
 
     @Test
-    fun `a file that turns the pause on keeps «Пауза» where the phone holds no «Неизвестные сети», a value it holds stays`() {
-        val restored = store(enabled = true).also(SettingsStore::wifiSwitchFromFile)
+    fun `a file from before step 18 that turns the pause on keeps «Пауза» where the phone holds no «Неизвестные сети»`() {
+        val restored = store(enabled = true).also { SettingsStore.wifiSwitchFromFile(it, fileSchema = 17) }
         assertEquals(WifiUnknown.Pause, SettingsStore.readWifiRules(restored).unknown)
-        val held = store(enabled = true).also { it[stringPreferencesKey("wifi_unknown")] = WifiUnknown.Ask.stored }.also(SettingsStore::wifiSwitchFromFile)
+        val held = store(enabled = true).also { it[stringPreferencesKey("wifi_unknown")] = WifiUnknown.Ask.stored }
+            .also { SettingsStore.wifiSwitchFromFile(it, fileSchema = 0) }
         assertEquals(WifiUnknown.Ask, SettingsStore.readWifiRules(held).unknown)
-        val off = store(enabled = false).also(SettingsStore::wifiSwitchFromFile)
+        val off = store(enabled = false).also { SettingsStore.wifiSwitchFromFile(it, fileSchema = 0) }
         assertNull(off[stringPreferencesKey("wifi_unknown")])
         // a full copy's way in: the switch is a backed-up setting, the phone's «Неизвестные сети» is not
-        val file = """{"format": "${StoreBackup.FORMAT}", "version": ${StoreBackup.VERSION}, "profiles": [], "vps": [],
-            "settings": {"auto_pause_on_wifi": true}}"""
-        val phone = mutablePreferencesOf().also { StoreBackup.restore(it, file, { v -> v }, { v -> v }) }
-        assertEquals(WifiRules(enabled = true, unknown = WifiUnknown.Pause), SettingsStore.readWifiRules(phone))
+        fun file(schema: Int?) = """{"format": "${StoreBackup.FORMAT}", "version": ${StoreBackup.VERSION}, "profiles": [], "vps": [],
+            ${schema?.let { "\"store_schema\": $it," } ?: ""} "settings": {"auto_pause_on_wifi": true}}"""
+        val old = mutablePreferencesOf().also { StoreBackup.restore(it, file(null), { v -> v }, { v -> v }) }
+        assertEquals(WifiRules(enabled = true, unknown = WifiUnknown.Pause), SettingsStore.readWifiRules(old))
+    }
+
+    @Test
+    fun `a file of this build leaves the phone's «Неизвестные сети» — «Спрашивать» and «Без паузы» never become «Пауза»`() {
+        val file = """{"format": "${StoreBackup.FORMAT}", "version": ${StoreBackup.VERSION}, "store_schema": 18, "profiles": [],
+            "vps": [], "settings": {"auto_pause_on_wifi": true}}"""
+        // the same phone after a first switch-on: no key, «Спрашивать»; a new Wi-Fi is not paused on
+        val same = mutablePreferencesOf().also { StoreBackup.restore(it, file, { v -> v }, { v -> v }) }
+        assertNull(same[stringPreferencesKey("wifi_unknown")])
+        assertEquals(WifiDecision.NAME_UNKNOWN, wifiDecision(SettingsStore.readWifiRules(same), onWifi = true, name = null))
+        assertEquals(WifiDecision.STAY, wifiDecision(SettingsStore.readWifiRules(same), onWifi = true, name = "Кафе"))
+        // a phone on «Без паузы» with «Дом» to pause: only «Дом» pauses after the restore
+        val listed = store(enabled = false).also {
+            it[stringPreferencesKey("wifi_unknown")] = WifiUnknown.NoPause.stored
+            it[stringPreferencesKey("wifi_pause_ssids")] = "Дом"
+        }.also { StoreBackup.restore(it, file, { v -> v }, { v -> v }) }
+        SettingsStore.readWifiRules(listed).let {
+            assertEquals(WifiUnknown.NoPause, it.unknown)
+            assertEquals(WifiDecision.PAUSE, wifiDecision(it, onWifi = true, name = "Дом"))
+            assertEquals(WifiDecision.STAY, wifiDecision(it, onWifi = true, name = "Кафе"))
+        }
     }
 
     @Test

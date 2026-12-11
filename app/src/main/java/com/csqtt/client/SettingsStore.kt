@@ -1235,10 +1235,15 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
          * A file that turns the pause on (a backup, a settings file) brings no «Неизвестные сети» of its own: written by
          * an older build, its switch paused on every Wi-Fi, and read as a new install's «Спрашивать» it would pause on none
          * until precise location was granted (card p3-b6a-settings, the review's F1). So a switch on over no stored value
-         * keeps «Пауза» — what it did where it was written; a value this phone holds stays.
+         * keeps «Пауза» — what it did where it was written; a value this phone holds stays. Only for a file written before
+         * store step 18 ([fileSchema]): a later build's file is as blind to «Неизвестные сети» and was written where the
+         * switch may have meant «Спрашивать» or «Без паузы» — turning those into «Пауза» paused on every Wi-Fi (the
+         * verify's V1); such a file leaves the phone's value, and B6a-3's «Сети Wi-Fi» carries it when asked.
          */
-        internal fun wifiSwitchFromFile(prefs: MutablePreferences) {
-            if (prefs[AUTO_PAUSE_ON_WIFI] == true && prefs[WIFI_UNKNOWN] == null) prefs[WIFI_UNKNOWN] = WifiUnknown.Pause.stored
+        internal fun wifiSwitchFromFile(prefs: MutablePreferences, fileSchema: Int) {
+            if (fileSchema < 18 && prefs[AUTO_PAUSE_ON_WIFI] == true && prefs[WIFI_UNKNOWN] == null) {
+                prefs[WIFI_UNKNOWN] = WifiUnknown.Pause.stored
+            }
         }
 
         /** 🗑 of a list's row: out of both; under «Спрашивать» it is asked about again at its next visit. */
@@ -4127,6 +4132,15 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         }
     }
 
+    /** For the device tests alone: «Неизвестные сети» as it was stored, null for none (an absent key reads «Спрашивать»). */
+    @androidx.annotation.VisibleForTesting
+    internal suspend fun wifiUnknownStored(): String? = dataStore.data.first()[WIFI_UNKNOWN]
+
+    @androidx.annotation.VisibleForTesting
+    internal suspend fun putWifiUnknownStored(stored: String?) {
+        dataStore.edit { prefs -> if (stored == null) prefs.remove(WIFI_UNKNOWN) else prefs[WIFI_UNKNOWN] = stored }
+    }
+
     internal suspend fun saveWifiUnknown(unknown: WifiUnknown) {
         dataStore.edit { prefs -> prefs[WIFI_UNKNOWN] = unknown.stored }
     }
@@ -4927,7 +4941,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                     if (s.has("theme_palette")) mutable[THEME_PALETTE] = s.getString("theme_palette")
                     if (s.has("auto_pause_on_wifi")) {
                         mutable[AUTO_PAUSE_ON_WIFI] = s.getBoolean("auto_pause_on_wifi")
-                        wifiSwitchFromFile(mutable)
+                        wifiSwitchFromFile(mutable, root.optInt("store_schema", 0))
                     }
                     importHomeLayout(s, mutable)
                     if (s.has("selected_fingerprint")) mutable[getProfileKey(SELECTED_FINGERPRINT, p)] = s.getString("selected_fingerprint")

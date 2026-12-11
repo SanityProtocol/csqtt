@@ -70,10 +70,12 @@ internal fun WifiRulesSheet(close: () -> Unit) {
     val access = rememberWifiNameAccess()
     val current = rememberCurrentWifi(access.ok, stored?.enabled == true)
     val colors = Csq.colors
-    // a change that makes a name decide something asks Android for it at once, as B5f2's list rule did
+    // a change that makes a name decide something asks Android for it at once, as B5f2's list rule did — only that change:
+    // a move or a delete while names already decide asks nothing (the review's F5; the card says what is missing)
     fun change(after: WifiRules, write: suspend SettingsStore.() -> Unit) {
+        val before = stored
         TunnelManager.scope.launch { store.write() }
-        if (after.needsNames && !access.ok) access.request()
+        if (after.needsNames && before?.needsNames != true && !access.ok) access.request()
     }
     Sheet(close, title = stringResource(R.string.wifi_title)) {
         val rules = stored ?: return@Sheet
@@ -219,8 +221,9 @@ internal fun WifiAddDialog(close: () -> Unit) {
             TunnelManager.scope.launch { store.putWifiNetwork(name, pause) }
             // a first network that decides something asks for precise location, as the sheet's own changes do (the
             // review's F5)
-            val after = stored?.let { put(it, name, pause) }
-            if (after != null && after.needsNames && !access.ok) access.request()
+            val before = stored
+            val after = before?.let { put(it, name, pause) }
+            if (after != null && after.needsNames && !before.needsNames && !access.ok) access.request()
             close()
         }
     }
