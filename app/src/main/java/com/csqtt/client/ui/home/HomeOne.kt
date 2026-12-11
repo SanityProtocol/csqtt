@@ -202,8 +202,9 @@ internal fun HomeOne(view: HomeView) {
                                                 when (notice.cause) {
                                                     StopCause.PROVIDERS_BOTH -> R.string.home_providers_both_text
                                                     StopCause.DION_UNREACHABLE -> R.string.home_dion_unreachable_text
-                                                    StopCause.DION_ROOMS_DEAD -> R.string.home_dion_rooms_text
-                                                    else -> R.string.home_dion_closed_text
+                                                    // D39: with no VK link to choose, the server's calls are the way out
+                                                    StopCause.DION_ROOMS_DEAD -> if (notice.toVk) R.string.home_dion_rooms_text else R.string.home_dion_rooms_text_server
+                                                    else -> if (notice.toVk) R.string.home_dion_closed_text else R.string.home_dion_closed_text_server
                                                 },
                                             ),
                                             colors.muted,

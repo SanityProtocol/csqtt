@@ -134,7 +134,8 @@ internal fun homeNotices(
                 toAuto = StopCause.toAutoHelps(state.reason),
                 links = StopCause.linksHelp(state.reason),
                 toOwnCall = StopCause.toOwnCallHelps(state.reason),
-                toServer = StopCause.toServerHelps(state.reason),
+                // card p3-dion (D39): a Dion stop with no VK link to choose offers «С сервера», as both refusing does
+                toServer = StopCause.toServerHelps(state.reason) || (StopCause.toVkHelps(state.reason) && !vkHas),
                 toVk = StopCause.toVkHelps(state.reason) && vkHas,
             ),
         )

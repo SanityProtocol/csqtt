@@ -510,6 +510,9 @@
     <string name="home_dion_unreachable_text">Сеть не пускает к Dion — запасной сам не включается. Выберите провайдера VK или звонки «С сервера».</string>
     <string name="home_dion_rooms_text">Сервер заменит её сам — новая придёт при подключении. Пока выберите провайдера VK.</string>
     <string name="home_dion_closed_text">Dion не пускает гостей в комнату сервера. Выберите провайдера VK.</string>
+    <!-- card p3-dion, D39: the same stops on a profile with no VK link to choose -->
+    <string name="home_dion_rooms_text_server">Сервер заменит её сам — новая придёт при подключении. Пока звонки может раздать сервер.</string>
+    <string name="home_dion_closed_text_server">Dion не пускает гостей в комнату сервера. Звонки может раздать сервер.</string>
     <string name="access_server_off_link">Ссылка этого сервера не раздаёт звонки</string>
     <string name="access_server_off_own">Сервер не раздаёт звонки VK</string>
     <string name="tunnel_server_calls_line">Звонки раздаёт сервер — вход в VK не нужен.</string>

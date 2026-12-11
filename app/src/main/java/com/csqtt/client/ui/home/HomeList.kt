@@ -549,8 +549,9 @@ private fun ListNotice(notice: HomeNotice, view: HomeView) {
             // card p3-dion (D34, D35): what helps, under the cause
             else if (notice.cause == StopCause.PROVIDERS_BOTH) stringResource(R.string.home_providers_both_text)
             else if (notice.cause == StopCause.DION_UNREACHABLE) stringResource(R.string.home_dion_unreachable_text)
-            else if (notice.cause == StopCause.DION_ROOMS_DEAD) stringResource(R.string.home_dion_rooms_text)
-            else if (notice.cause == StopCause.DION_CLOSED) stringResource(R.string.home_dion_closed_text)
+            // D39: with no VK link to choose, the server's calls are the way out
+            else if (notice.cause == StopCause.DION_ROOMS_DEAD) stringResource(if (notice.toVk) R.string.home_dion_rooms_text else R.string.home_dion_rooms_text_server)
+            else if (notice.cause == StopCause.DION_CLOSED) stringResource(if (notice.toVk) R.string.home_dion_closed_text else R.string.home_dion_closed_text_server)
             else if (notice.cause == StopCause.VK_SIGN_IN) stringResource(R.string.home_stopped_no_account) else notice.refused?.let { refused ->
                 val at = noticeTime(refused.refusedAt)
                 if (refused.userId.isEmpty()) stringResource(R.string.home_stopped_refused, at)

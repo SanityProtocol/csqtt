@@ -203,6 +203,11 @@ class DionTest {
         val vkLess = homeNotices(failed, true, null, false, null, vkHas = false).filterIsInstance<HomeNotice.Stopped>().single()
         val withVk = homeNotices(failed, true, null, false, null, vkHas = true).filterIsInstance<HomeNotice.Stopped>().single()
         assertTrue(!vkLess.toVk && withVk.toVk)
+        // D39: with no VK link to choose, «Включить «С сервера»» — as when both refuse; with one, «Выбрать VK» alone
+        assertTrue(vkLess.toServer && !withVk.toServer)
+        val closed = homeNotices(ConnectionState.Failed(StopCause.DION_CLOSED), true, null, false, null, vkHas = false)
+            .filterIsInstance<HomeNotice.Stopped>().single()
+        assertTrue(closed.toServer && !closed.toVk)
         assertTrue(StopCause.toServerHelps(StopCause.PROVIDERS_BOTH) && !StopCause.toVkHelps(StopCause.PROVIDERS_BOTH))
         for (cause in listOf(StopCause.DION_UNREACHABLE, StopCause.DION_ROOMS_DEAD, StopCause.DION_CLOSED)) assertTrue(cause, StopCause.toVkHelps(cause))
         assertEquals(
