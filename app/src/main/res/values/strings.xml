@@ -410,6 +410,11 @@
     <string name="settings_updates_checked_day">Проверено %1$s в %2$s</string>
     <string name="settings_updates_check">Проверить</string>
     <string name="settings_updates_checking">Проверяем…</string>
+    <!-- the captcha screen (P3 B6b-4, F-Captcha) -->
+    <string name="captcha_title">Проверка VK</string>
+    <string name="captcha_line">VK просит подтвердить, что вы не робот. После ответа подключение продолжится само.</string>
+    <string name="captcha_waiting">ВК пришлёт новую капчу в течение пары минут — экран обновится сам.</string>
+    <string name="captcha_cancel_stop">Отменить и выключить VPN</string>
     <!-- the notification channels, as the board names them (P3 B6b-3, F-Notifications) -->
     <string name="channel_tunnel">CSQTT: туннель</string>
     <string name="channel_captcha">Уведомления защиты (Капча)</string>

@@ -9,10 +9,25 @@ import android.view.ViewGroup
 import android.webkit.*
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.background
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import com.csqtt.client.ui.components.Card
+import com.csqtt.client.ui.components.IconBtn
+import com.csqtt.client.ui.components.Loader
+import com.csqtt.client.ui.components.TextBtn
+import com.csqtt.client.ui.design.Csq
+import com.csqtt.client.ui.design.CsqTheme
+import com.csqtt.client.ui.design.Icons
+import com.csqtt.client.ui.design.Type
+import com.csqtt.client.ui.shell.FirstFrame
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.material3.*
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -77,59 +92,9 @@ class ManlCaptchaActivity : ComponentActivity() {
         })();
     """.trimIndent()
 
-    private val hideElementsJSCode = """
-        (function() {
-            document.addEventListener('click', function(e) {
-                if (e.target.closest('.vkc__ModalCardBase-module__dismiss')) {
-                    window.CsqttCaptcha.onCancelAndStop();
-                }
-            });
-
-            const style = document.createElement('style');
-            style.innerHTML = `
-                .vkc__VisuallyHiddenModalOverlay-module__host,
-                .vkc__ModalOverlay-module__host,
-                .vkc__KaleidoscopeScreen-module__logoBlock,
-                .vkc__KaleidoscopeScreen-module__captchaId,
-                .vkc__SliderCaptcha-module__descriptionLink,
-                .vkc__SliderCaptcha-module__changeTypeButton {
-                    display: none !important;
-                }
-
-                body, html, .vkc__ModalCard-module__host, .vkc__AppRoot-module__host, .vkui__root {
-                    background: transparent !important;
-                    box-shadow: none !important;
-                }
-
-                .vkc__ModalCardBase-module__container {
-                    background: #000000 !important;
-                    box-shadow: none !important;
-                }
-
-                .vkc__ModalCardBase-module__dismiss {
-                    color: #ef4444 !important;
-                    transform: scale(0.8) translateX(-12px) !important;
-                }
-                .vkc__ModalCardBase-module__dismiss svg {
-                    fill: #ef4444 !important;
-                }
-
-                .vkc__RefreshButton-module__text,
-                .vkc__SliderCaptcha-module__description {
-                    color: #ffffff !important;
-                }
-
-                .vkc__SwipeButton-module__track {
-                    background-color: #ffffff !important;
-                }
-
-                .vkc__SwipeButton-module__track span {
-                    color: #0000FF !important;
-                }
-            `;
-            document.head.appendChild(style);
-        })();
-    """.trimIndent()
+    /** The page's styles, set from the screen's colours when its page is drawn ([pageStyles]). */
+    @Volatile
+    private var pageStylesJs: String = ""
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -151,8 +116,12 @@ class ManlCaptchaActivity : ComponentActivity() {
             finish()
         }
 
+        enableEdgeToEdge()
         setContent {
-            MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
+            // «Оформление» as the app last drew it (its first-frame mirror: the store answers later)
+            CsqTheme(remember { FirstFrame(this).themeMode }) {
+                val colors = Csq.colors
+                pageStylesJs = pageStyles(colors.text, colors.muted, colors.raised, colors.accent)
                 // the ask the core is waiting on; between asks the screen waits for the next one (B5h2)
                 val ask by ManlCaptchaWebViewManager.liveAsk.collectAsState()
                 val uri = ask?.takeIf(CaptchaUriPolicy::isAllowed)
@@ -166,100 +135,84 @@ class ManlCaptchaActivity : ComponentActivity() {
                     isLoading = uri != null
                     show(captchaWebView, uri ?: BLANK)
                 }
-                Box(modifier = Modifier.fillMaxSize()) {
-                    Column(
-                        modifier = Modifier.align(Alignment.Center),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Box {
-                            Surface(
-                                modifier = Modifier.fillMaxSize(),
-                                color = Color.Transparent,
-                                tonalElevation = 0.dp,
-                                shadowElevation = 0.dp
-                            ) {
-                                AndroidView(
-                                    modifier = Modifier.fillMaxSize(),
-                                    factory = { ctx ->
-                                        WebView(ctx).apply {
-                                            captchaWebView = this
-                                            setBackgroundColor(android.graphics.Color.TRANSPARENT)
-                                            layoutParams = ViewGroup.LayoutParams(
-                                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                                ViewGroup.LayoutParams.MATCH_PARENT
-                                            )
-                                            settings.apply {
-                                                javaScriptEnabled = true
-                                                domStorageEnabled = true
-                                                mediaPlaybackRequiresUserGesture = false
-                                                loadWithOverviewMode = true
-                                                useWideViewPort = true
-                                                blockNetworkLoads = false
-                                                allowFileAccess = false
-                                                allowContentAccess = false
-                                                cacheMode = WebSettings.LOAD_DEFAULT
-                                            }
-
-                                            addJavascriptInterface(object {
-                                                @JavascriptInterface
-                                                fun onSuccess(token: String) {
-                                                    Log.d("ManlCaptchaWV", "Token received")
-                                                    ManlCaptchaWebViewManager.notifyResult(Result.success(token))
-                                                    finish()
-                                                }
-                                                // VK refused the answer: that ask is over, and the screen waits for the next one
-                                                @JavascriptInterface
-                                                fun onError(err: String) {
-                                                    Log.e("ManlCaptchaWV", "Error: $err")
-                                                    ManlCaptchaWebViewManager.notifyResult(Result.failure(Exception("VK Captcha error: $err")))
-                                                }
-                                                @JavascriptInterface
-                                                fun onCancelAndStop() {
-                                                    Log.d("ManlCaptchaWV", "User clicked VK Close. Stopping tunnel.")
-                                                    TunnelManager.stop()
-                                                    ManlCaptchaWebViewManager.notifyResult(Result.failure(Exception("Cancelled and stopped by user")))
-                                                    finish()
-                                                }
-                                            }, "CsqttCaptcha")
-
-                                             webViewClient = object : WebViewClient() {
-                                                override fun shouldOverrideUrlLoading(
-                                                    view: WebView,
-                                                    request: WebResourceRequest
-                                                ): Boolean = !CaptchaUriPolicy.isAllowed(request.url.toString())
-
-                                                override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
-                                                    super.onPageStarted(view, url, favicon)
-                                                    if (url != BLANK) view?.evaluateJavascript(interceptorJSCode, null)
-                                                }
-                                                override fun onPageFinished(view: WebView?, url: String?) {
-                                                    super.onPageFinished(view, url)
-                                                    // the blank page between asks may finish after the next ask began loading
-                                                    if (url == BLANK) return
-                                                    view?.evaluateJavascript(interceptorJSCode, null)
-                                                    view?.evaluateJavascript(hideElementsJSCode, null)
-                                                    isLoading = false
-                                                }
-                                            }
-                                            webChromeClient = WebChromeClient()
-                                            show(this, uri ?: BLANK)
-                                        }
+                CaptchaScreen(
+                    waiting = uri == null,
+                    loading = isLoading,
+                    // hides the screen: the run keeps waiting, «Нужна капча» opens it again
+                    onClose = { finish() },
+                    onCancelAndStop = { cancelAndStop() },
+                ) {
+                    AndroidView(
+                        modifier = Modifier.fillMaxSize(),
+                        factory = { ctx ->
+                            WebView(ctx).apply {
+                                captchaWebView = this
+                                setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                                layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                                settings.apply {
+                                    javaScriptEnabled = true
+                                    domStorageEnabled = true
+                                    mediaPlaybackRequiresUserGesture = false
+                                    loadWithOverviewMode = true
+                                    useWideViewPort = true
+                                    blockNetworkLoads = false
+                                    allowFileAccess = false
+                                    allowContentAccess = false
+                                    cacheMode = WebSettings.LOAD_DEFAULT
+                                }
+                                addJavascriptInterface(object {
+                                    @JavascriptInterface
+                                    fun onSuccess(token: String) {
+                                        Log.d("ManlCaptchaWV", "Token received")
+                                        ManlCaptchaWebViewManager.notifyResult(Result.success(token))
+                                        finish()
                                     }
-                                )
-                            }
+                                    // VK refused the answer: that ask is over, and the screen waits for the next one
+                                    @JavascriptInterface
+                                    fun onError(err: String) {
+                                        Log.e("ManlCaptchaWV", "Error: $err")
+                                        ManlCaptchaWebViewManager.notifyResult(Result.failure(Exception("VK Captcha error: $err")))
+                                    }
+                                    // VK's own cross, should a page whose classes changed show it: it stops, as before
+                                    @JavascriptInterface
+                                    fun onCancelAndStop() {
+                                        Log.d("ManlCaptchaWV", "User clicked VK Close. Stopping tunnel.")
+                                        runOnUiThread { cancelAndStop() }
+                                    }
+                                }, "CsqttCaptcha")
+                                webViewClient = object : WebViewClient() {
+                                    override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
+                                        !CaptchaUriPolicy.isAllowed(request.url.toString())
 
-                            when {
-                                uri == null -> WaitingForNextCaptcha(onClose = { finish() })
-                                isLoading -> CircularProgressIndicator(
-                                    modifier = Modifier.align(Alignment.Center).size(48.dp),
-                                    color = MaterialTheme.colorScheme.primary
-                                )
+                                    override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                                        super.onPageStarted(view, url, favicon)
+                                        if (url != BLANK) view?.evaluateJavascript(interceptorJSCode, null)
+                                    }
+
+                                    override fun onPageFinished(view: WebView?, url: String?) {
+                                        super.onPageFinished(view, url)
+                                        // the blank page between asks may finish after the next ask began loading
+                                        if (url == BLANK) return
+                                        view?.evaluateJavascript(interceptorJSCode, null)
+                                        view?.evaluateJavascript(pageStylesJs, null)
+                                        isLoading = false
+                                    }
+                                }
+                                webChromeClient = WebChromeClient()
+                                show(this, uri ?: BLANK)
                             }
-                        }
-                    }
+                        },
+                    )
                 }
             }
         }
+    }
+
+    /** «Отменить и выключить VPN»: the run stops, the ask ends, the screen closes (F-Captcha; B1's carry). */
+    private fun cancelAndStop() {
+        cancelAndStopRun()
+        ManlCaptchaWebViewManager.notifyResult(Result.failure(Exception("Cancelled and stopped by user")))
+        finish()
     }
 
     /** Loads [target] once: the WebView's creation and the ask's effect may both ask for it. */
@@ -301,39 +254,104 @@ class ManlCaptchaActivity : ComponentActivity() {
 
 private const val BLANK = "about:blank"
 
+/** How «Отменить и выключить VPN» stops the run; a device test puts a stand-in here (there is no run to stop). */
+@Volatile
+@androidx.annotation.VisibleForTesting
+internal var cancelAndStopRun: () -> Unit = { TunnelManager.stop() }
+
 /**
- * B5h2: the screen between the core's asks. It looks like the VK card it stands in for, so the screen keeps one face.
- * «Закрыть» only hides it: the tunnel goes on, and «Нужна капча» opens it again (the VK card's red cross stops the tunnel,
- * so this one is not red).
+ * F-Captcha (P3 B6b-4): a header «Проверка VK» with ✕ — the screen hides, the run keeps waiting —, what is asked, VK's page
+ * in a card ([page]), in its place between asks the wait for the next one (B5h2), and «Отменить и выключить VPN», the
+ * screen's one stop (VK's own cross is hidden by [pageStyles]).
  */
 @Composable
-private fun WaitingForNextCaptcha(onClose: () -> Unit) {
-    Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-        Surface(
-            modifier = Modifier.widthIn(max = 360.dp).fillMaxWidth(),
-            shape = RoundedCornerShape(24.dp),
-            color = Color.Black,
-            contentColor = Color.White,
+private fun CaptchaScreen(
+    waiting: Boolean,
+    loading: Boolean,
+    onClose: () -> Unit,
+    onCancelAndStop: () -> Unit,
+    page: @Composable () -> Unit,
+) {
+    val colors = Csq.colors
+    Box(Modifier.fillMaxSize().background(colors.bg).windowInsetsPadding(WindowInsets.safeDrawing), contentAlignment = Alignment.TopCenter) {
+        Column(
+            Modifier.widthIn(max = 720.dp).fillMaxSize().padding(start = 16.dp, end = 8.dp, bottom = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Column(
-                modifier = Modifier.padding(start = 24.dp, end = 24.dp, top = 28.dp, bottom = 12.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                CircularProgressIndicator(modifier = Modifier.size(28.dp), color = Color.White, strokeWidth = 2.5.dp)
-                Spacer(Modifier.height(20.dp))
+            Row(Modifier.fillMaxWidth().defaultMinSize(minHeight = 56.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    text = "Эта капча больше не действует. ВК пришлёт новую в течение пары минут\u00A0— экран обновится сам.",
-                    style = MaterialTheme.typography.bodyLarge,
-                    textAlign = TextAlign.Center,
+                    stringResource(R.string.captcha_title), style = Type.dialogTitle, color = colors.text,
+                    modifier = Modifier.weight(1f).semantics { heading() },
                 )
-                Spacer(Modifier.height(12.dp))
-                TextButton(
-                    onClick = onClose,
-                    colors = ButtonDefaults.textButtonColors(contentColor = Color.White.copy(alpha = 0.72f)),
-                ) {
-                    Text("Закрыть")
+                IconBtn(Icons.close, stringResource(R.string.action_close), onClose)
+            }
+            Text(stringResource(R.string.captcha_line), style = Type.sub, color = colors.muted, modifier = Modifier.padding(end = 8.dp))
+            Card(Modifier.weight(1f).padding(end = 8.dp), gap = 0.dp) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    // the page stays composed between asks (its WebView loads the blank page), covered by the wait
+                    page()
+                    if (waiting) {
+                        Column(
+                            Modifier.fillMaxSize().background(colors.surface).padding(24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
+                        ) {
+                            Loader(28.dp, colors.accent)
+                            Text(
+                                stringResource(R.string.captcha_waiting), style = Type.body, color = colors.text,
+                                textAlign = TextAlign.Center, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                            )
+                        }
+                    } else if (loading) {
+                        Loader(28.dp, colors.accent)
+                    }
                 }
             }
+            TextBtn(stringResource(R.string.captcha_cancel_stop), onCancelAndStop, Modifier.align(Alignment.CenterHorizontally), danger = true)
         }
     }
+}
+
+/**
+ * The page's own styles (B5h2's, in the screen's colours since B6b-4): VK's overlay, logo and type switch hidden, its card
+ * transparent on the screen's, its words in [text] / [muted], its slider's track [raised] with an [accent] arrow, and VK's
+ * cross hidden — «Отменить и выключить VPN» is the screen's one stop; its click hook stays for a page whose classes changed.
+ */
+internal fun pageStyles(text: Color, muted: Color, raised: Color, accent: Color): String {
+    fun css(color: Color) = String.format(java.util.Locale.ROOT, "#%06X", 0xFFFFFF and color.toArgb())
+    return """
+        (function() {
+            if (!window.__csqtt_cross_hooked) {
+                window.__csqtt_cross_hooked = true;
+                document.addEventListener('click', function(e) {
+                    if (e.target.closest('.vkc__ModalCardBase-module__dismiss')) window.CsqttCaptcha.onCancelAndStop();
+                });
+            }
+            const old = document.getElementById('csqtt-page-styles');
+            if (old) old.remove();
+            const style = document.createElement('style');
+            style.id = 'csqtt-page-styles';
+            style.innerHTML = `
+                .vkc__VisuallyHiddenModalOverlay-module__host,
+                .vkc__ModalOverlay-module__host,
+                .vkc__KaleidoscopeScreen-module__logoBlock,
+                .vkc__KaleidoscopeScreen-module__captchaId,
+                .vkc__SliderCaptcha-module__descriptionLink,
+                .vkc__SliderCaptcha-module__changeTypeButton,
+                .vkc__ModalCardBase-module__dismiss {
+                    display: none !important;
+                }
+                body, html, .vkc__ModalCard-module__host, .vkc__AppRoot-module__host, .vkui__root,
+                .vkc__ModalCardBase-module__container {
+                    background: transparent !important;
+                    box-shadow: none !important;
+                }
+                .vkc__RefreshButton-module__text, .vkc__SliderCaptcha-module__description { color: ${css(text)} !important; }
+                .vkc__SwipeButton-module__track { background-color: ${css(raised)} !important; }
+                .vkc__SwipeButton-module__track span { color: ${css(accent)} !important; }
+                body { color: ${css(muted)}; }
+            `;
+            document.head.appendChild(style);
+        })();
+    """.trimIndent()
 }

@@ -127,7 +127,7 @@
 
         <activity
             android:name=".ManlCaptchaActivity"
-            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:theme="@style/Theme.CSQTTClient"
             android:launchMode="singleTask"
             android:windowSoftInputMode="adjustResize"
             android:exported="false" />
