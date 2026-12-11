@@ -123,6 +123,12 @@ internal object AppUpdates {
         TunnelManager.scope.launch { store.dropUpdateOffer() }
     }
 
+    /** An offer put up as a check would, for a device test of what a check alone can offer (a prerelease's chip). */
+    @androidx.annotation.VisibleForTesting
+    fun showForTest(release: AppReleaseInfo) {
+        offerState.value = release
+    }
+
     /** What a new process starts with: no offer in memory. For the test of the offer outliving its process. */
     @androidx.annotation.VisibleForTesting
     fun forget() {

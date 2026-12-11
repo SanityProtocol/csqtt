@@ -42,7 +42,8 @@ class UpdateDialogSurvivesTest {
     private val store by lazy { SettingsStore(context) }
     private var intervalBefore = 0
 
-    // a stable release: the bench's build is a stable one, which keeps no prerelease offer (the review's F1)
+    // a stable release: the bench's build is a stable one, which keeps no prerelease offer (the review's F1); the chip has
+    // its own test
     private val offered = AppReleaseInfo(
         "v9.9.9", "https://github.com/SanityProtocol/csqtt/releases/tag/v9.9.9", "2026-11-28T10:00:00Z",
         prerelease = false, notes = "исправления подключения через TCP",
@@ -121,11 +122,33 @@ class UpdateDialogSurvivesTest {
         }
     }
 
-    /** «Обновить» answers the offer: the kept one goes (the review's F5c; the browser itself is not opened here). */
+    /**
+     * «Обновить» answers the offer — the dialog goes, the kept offer with it — and a page no app on the phone opens is said
+     * in the shell's message (the review's F5c and F2, the verify's V2): the tap itself, a page of a scheme nothing opens.
+     */
     @Test
-    fun updateAnswersTheOffer() {
-        AppUpdates.accept(store, offered)
-        compose.waitUntil(5_000) { runBlocking { store.updateOffer.first() } == "" }
+    fun updateAnswersTheOfferAndSaysAPageNothingOpens() {
+        runBlocking { store.saveUpdateOffer(offered.copy(releaseUrl = "x-none://update").toJson()) }
+        AppUpdates.forget()
+        ActivityScenario.launch(MainActivity::class.java).use {
+            compose.waitUntil(10_000) { shown(TITLE) }
+            compose.onNode(hasText("Обновить")).performClick()
+            compose.waitUntil(5_000) { !shown(TITLE) && shown("Не удалось открыть ссылку") }
+            compose.waitUntil(5_000) { runBlocking { store.updateOffer.first() } == "" }
+        }
+    }
+
+    /** A prerelease, as a prerelease build's own check offers one: the «бета» chip (the verify's V1). */
+    @Test
+    fun aPrereleaseCarriesItsChip() {
+        ActivityScenario.launch(MainActivity::class.java).use {
+            compose.waitUntil(10_000) { shown("Главная") || shown(TITLE) }
+            AppUpdates.showForTest(offered.copy(versionTag = "v9.9.9-beta1", prerelease = true))
+            compose.waitUntil(10_000) { shown(TITLE) }
+            assertTrue(shown("csqtt 9.9.9-beta1") && shown("бета"))
+            compose.onNode(hasText("Позже")).performClick()
+            compose.waitUntil(5_000) { !shown(TITLE) }
+        }
     }
 
     /** GitHub's null day and body read as none on the phone's own org.json, which says «null» for them (the review's F5b). */
