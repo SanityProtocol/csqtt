@@ -97,7 +97,7 @@ import com.csqtt.client.ui.design.Csq
 import com.csqtt.client.ui.design.Icons
 import com.csqtt.client.ui.design.Shape
 import com.csqtt.client.ui.design.Type
-import com.csqtt.client.ui.legacy.rememberWifiNameAccess
+import com.csqtt.client.ui.settings.rememberWifiNameAccess
 import com.csqtt.client.ui.profiles.ProfileGroup
 import com.csqtt.client.ui.profiles.SortMenu
 import com.csqtt.client.ui.profiles.profileActs
@@ -576,9 +576,10 @@ private fun ListNotice(notice: HomeNotice, view: HomeView) {
             if (notice.vkChoose) Btn(stringResource(R.string.home_stopped_choose), actions.vkChoose, kind = BtnKind.Primary, small = true)
             if (notice.appSettings) Btn(stringResource(R.string.home_app_settings), actions.appSettings, kind = BtnKind.Primary, small = true)
         }
-        is HomeNotice.WifiOffer -> NoticeCard(Icons.wifi, colors.accentText, WifiCopy.offer(notice.network), notice.rule.rememberEffect, ground = colors.accentSoft) {
-            TextBtn(stringResource(R.string.home_wifi_later), { actions.wifiLater(notice.network) })
-            Btn(stringResource(R.string.home_wifi_remember), { actions.wifiRemember(notice.network, notice.rule) }, kind = BtnKind.Primary, small = true)
+        is HomeNotice.WifiOffer -> NoticeCard(Icons.wifi, colors.accentText, WifiCopy.offer(notice.network), WifiCopy.OFFER_QUESTION, ground = colors.accentSoft) {
+            TextBtn(stringResource(R.string.home_wifi_later), { actions.wifiAnswer(notice.network, null) })
+            Btn(stringResource(R.string.home_wifi_no_pause), { actions.wifiAnswer(notice.network, false) }, small = true)
+            Btn(stringResource(R.string.home_wifi_pause), { actions.wifiAnswer(notice.network, true) }, kind = BtnKind.Primary, small = true)
         }
         HomeNotice.WifiNameUnknown -> {
             // a run started in the background needs nothing from the user: the app's return re-reads the name

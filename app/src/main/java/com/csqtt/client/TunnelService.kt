@@ -165,6 +165,9 @@ class TunnelService : Service() {
     // P3 B4b-2: the Wi-Fi networks «Возобновить» was tapped on: no Wi-Fi pause there until the phone leaves them (under
     // wifiNetworkLock); the next visit to the network pauses again
     private val wifiResumedOn = mutableSetOf<Network>()
+    // P3 B6a-2: the Wi-Fi networks «Не сейчас» was answered on: not asked about again until the phone leaves them (under
+    // wifiNetworkLock, kept as wifiResumedOn's marks are); nothing stored (§1.7)
+    private val wifiDeclinedOn = mutableSetOf<Network>()
     // «имя сети неизвестно» said only once it lasts (under autoPauseMutex, from publishWifiStatus)
     private val nameUnknown = NameUnknownSettle()
 
@@ -428,6 +431,24 @@ class TunnelService : Service() {
         return synchronized(wifiNetworkLock) {
             wifiResumedOn.retainAll(marksKept(wifiResumedOn, physicalWifiNetworks, active))
             wifiResumedOn.isNotEmpty()
+        }
+    }
+
+    /** «Не сейчас» of «Новая сеть Wi-Fi «…»» (P3 B6a-2): the network the phone is on is not asked about until it is left. */
+    private fun declineHere() {
+        val active = activeWifiNetwork()
+        synchronized(wifiNetworkLock) {
+            wifiDeclinedOn += physicalWifiNetworks
+            active?.let { wifiDeclinedOn += it }
+        }
+    }
+
+    /** «Не сейчас» was answered on the Wi-Fi the phone is on, and the phone has not left it since ([resumedHere]'s rule). */
+    private fun declinedHere(): Boolean {
+        val active = activeWifiNetwork()
+        return synchronized(wifiNetworkLock) {
+            wifiDeclinedOn.retainAll(marksKept(wifiDeclinedOn, physicalWifiNetworks, active))
+            wifiDeclinedOn.isNotEmpty()
         }
     }
 
@@ -1152,7 +1173,10 @@ class TunnelService : Service() {
                 TunnelManager.leaveWifiAutoPause()
                 // P3 B4b-2: a stop ends a server's pause too (its run's switch goes off), and every «Возобновить»
                 TunnelManager.workPause.value = null
-                synchronized(wifiNetworkLock) { wifiResumedOn.clear() }
+                synchronized(wifiNetworkLock) {
+                    wifiResumedOn.clear()
+                    wifiDeclinedOn.clear()
+                }
                 // B5f2: no run, nothing decided about the Wi-Fi, nothing offered
                 TunnelManager.wifiStatus.value = null
                 syncOfferNotice(null)
@@ -1314,7 +1338,7 @@ class TunnelService : Service() {
             syncOfferNotice(null)
             return
         }
-        val offer = wifiOffer(wifiRules, onWifi, name)
+        val offer = wifiOffer(wifiRules, onWifi, name, declinedHere())
         // «имя сети неизвестно» only once it lasts, on a Wi-Fi the callback reports (the operator's reports on 2.6.0)
         val (lasting, askAgain) = nameUnknown.update(
             unknown = decision == WifiDecision.NAME_UNKNOWN && hasPhysicalWifiNetwork(),
@@ -1341,7 +1365,7 @@ class TunnelService : Service() {
             postedOffer = null
         }
         if (offer == null || postedOffer != null || MainActivity.isForeground || !offeredNames.add(offer)) return
-        if (WifiOfferNotice.post(applicationContext, offer, wifiRules.rule)) postedOffer = offer
+        if (WifiOfferNotice.post(applicationContext, offer)) postedOffer = offer
     }
 
     /** B5f2: the rule says pause here, and «Возобновить» was not tapped on this network (P3 B4b-2). */
@@ -1787,6 +1811,7 @@ class TunnelService : Service() {
             physicalWifiNetworks.clear()
             wifiNames.clear()
             wifiResumedOn.clear()
+            wifiDeclinedOn.clear()
         }
         TunnelManager.activeScope = TunnelManager.scope
         super.onDestroy()
@@ -1813,12 +1838,22 @@ class TunnelService : Service() {
         private var instance: TunnelService? = null
 
         /**
+         * «Не сейчас» of «Новая сеть Wi-Fi «…»» (P3 B6a-2), on «Главная» or in its notice: the running service marks the
+         * network the phone is on and looks at the Wi-Fi again, which ends the question; with no run there is no question.
+         */
+        internal fun declineWifiOffer() {
+            val service = instance ?: return
+            service.declineHere()
+            service.requestWifiAutoPauseReconciliation()
+        }
+
+        /**
          * B5f2: MainActivity is in front while a run uses a list rule. The app starts the service itself: only a start from
          * the app in front makes a service started in the background (the tile, the widget, a sticky restart) eligible for
          * location, and the service then re-reads the network's name (refreshWifiInFront). «В любой» and no run: nothing.
          */
         internal fun onAppInFront(context: Context) {
-            if (instance == null || TunnelManager.wifiStatus.value?.listRule != true) return
+            if (instance == null || TunnelManager.wifiStatus.value?.namesNeeded != true) return
             runCatching { context.startService(Intent(context, TunnelService::class.java).setAction(ACTION_WIFI_IN_FRONT)) }
         }
     }

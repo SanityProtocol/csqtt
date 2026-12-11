@@ -77,7 +77,8 @@
     <string name="home_app_settings">Настройки приложения</string>
     <string name="home_wifi_network">Сеть «%1$s»</string>
     <string name="home_wifi_later">Не сейчас</string>
-    <string name="home_wifi_remember">Запомнить</string>
+    <string name="home_wifi_pause">Пауза здесь</string>
+    <string name="home_wifi_no_pause">Без паузы</string>
     <string name="home_need_link_title">Нужна ссылка csqtt://</string>
     <string name="home_need_account_title">Войдите в VK</string>
     <string name="home_need_account_text">Этому подключению нужен вход в VK. Войдите в VK или вставьте токен.</string>
@@ -271,6 +272,62 @@
     <string name="action_copy">Копировать</string>
     <string name="action_close">Закрыть</string>
     <string name="quick_settings">Быстрые настройки</string>
+
+    <!-- P3 B6a-2: «Настройки» and «Автопауза при Wi-Fi» -->
+    <string name="settings_title">Настройки</string>
+    <string name="settings_open">Настройки</string>
+    <string name="settings_look">Вид</string>
+    <string name="settings_theme">Оформление</string>
+    <string name="settings_theme_system">Система</string>
+    <string name="settings_theme_light">Светлая</string>
+    <string name="settings_theme_dark">Тёмная</string>
+    <string name="settings_background">Работа в фоне</string>
+    <string name="settings_updates">Обновления</string>
+    <string name="settings_updates_auto">Проверять автоматически</string>
+    <string name="settings_updates_latest">У вас последняя версия %1$s</string>
+    <string name="settings_updates_newer">Есть версия %1$s</string>
+    <string name="settings_updates_failed">Не удалось проверить</string>
+    <string name="settings_updates_never">Ещё не проверяли</string>
+    <string name="settings_updates_checked_today">Проверено в %1$s</string>
+    <string name="settings_updates_checked_day">Проверено %1$s в %2$s</string>
+    <string name="settings_updates_check">Проверить</string>
+    <string name="settings_updates_checking">Проверяем…</string>
+    <string name="wifi_title">Автопауза при Wi-Fi</string>
+    <string name="wifi_switch_sub">VPN делает паузу и возвращается сам</string>
+    <string name="wifi_line_off">выключена</string>
+    <string name="wifi_line_any">пауза в любой сети Wi-Fi</string>
+    <string name="wifi_line_lists">пауза: %1$s · без паузы: %2$d</string>
+    <plurals name="wifi_networks">
+        <item quantity="one">%1$d сеть</item>
+        <item quantity="few">%1$d сети</item>
+        <item quantity="many">%1$d сетей</item>
+        <item quantity="other">%1$d сети</item>
+    </plurals>
+    <string name="wifi_unknown">Неизвестные сети</string>
+    <string name="wifi_unknown_ask">Спрашивать</string>
+    <string name="wifi_unknown_pause">Пауза</string>
+    <string name="wifi_unknown_no_pause">Без паузы</string>
+    <string name="wifi_unknown_ask_sub">спросим один раз</string>
+    <string name="wifi_unknown_pause_sub">в остальных сетях — пауза</string>
+    <string name="wifi_unknown_no_pause_sub">в остальных сетях VPN работает</string>
+    <string name="wifi_current">Текущая сеть</string>
+    <string name="wifi_current_here">телефон сейчас в этой сети</string>
+    <string name="wifi_list_pause">Пауза в этих сетях</string>
+    <string name="wifi_list_no_pause">Без паузы в этих сетях</string>
+    <string name="wifi_list_empty">Нет сетей</string>
+    <string name="wifi_move_pause">→ пауза</string>
+    <string name="wifi_move_no_pause">→ без паузы</string>
+    <string name="wifi_delete">Удалить «%1$s»</string>
+    <string name="wifi_add">Добавить вручную</string>
+    <string name="wifi_add_title">Добавить сеть</string>
+    <string name="wifi_add_name">Имя сети</string>
+    <string name="wifi_location_title">Нужен доступ к точному местоположению</string>
+    <string name="wifi_location_text">Без него Android не сообщает имя сети, и паузы нет.</string>
+    <string name="wifi_location_allow">Разрешить доступ к местоположению</string>
+    <string name="wifi_location_turn_on">Включить геолокацию</string>
+    <string name="info_wifi">Когда телефон подключается к Wi-Fi, VPN встаёт на паузу и сам возвращается, когда телефон уходит из этой сети.</string>
+    <string name="info_wifi_lists">«Пауза в этих сетях» и «Без паузы в этих сетях» — сети, о которых вы решили. «Неизвестные сети» — что делать в остальных: спросить один раз («Пауза здесь», «Без паузы» или «Не сейчас» — тогда спросим при следующем подключении к ней), ставить на паузу или не ставить.</string>
+    <string name="info_wifi_location">Чтобы различать сети, Android требует доступ к точному местоположению и включённую геолокацию. Если имя сети неизвестно, паузы в ней нет. Когда на паузу встаёт любая сеть Wi-Fi, доступ не нужен.</string>
 
     <!-- P3 B6a-1: «Логи» -->
     <string name="logs_empty_title">Событий пока нет</string>

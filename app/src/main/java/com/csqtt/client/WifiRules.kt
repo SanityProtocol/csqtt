@@ -11,42 +11,40 @@ import androidx.core.content.ContextCompat
 import androidx.core.location.LocationManagerCompat
 
 /**
- * B5f2 (M-52…M-54, #19's model with its fixes): which Wi-Fi networks pause the tunnel. «Автопауза при Wi-Fi» stays the
- * switch, the rule says where it acts. The two list rules need the network's name, which Android gives only with precise
- * location: a name it does not give never pauses (M-54), so a background start or location turned off leaves the VPN on,
- * never off on the very network the user excluded.
+ * Which Wi-Fi networks pause the tunnel (B5f2, M-52…M-54; P3 B6a-2, §1.7's two lists): «Автопауза при Wi-Fi» is the switch,
+ * «Пауза в этих сетях» and «Без паузы в этих сетях» name networks, «Неизвестные сети» says what any other one gets. A name
+ * needs precise location, and Android does not give it without: a name it does not give never pauses where the name would
+ * decide (M-54), so a background start or location turned off leaves the VPN on, never off on a network the user excluded.
  */
-internal enum class WifiRule(val stored: String, val label: String, val sentence: String) {
-    ALL("all", "В любой", "VPN встаёт на паузу в любой сети Wi-Fi."),
-    // #19's stored values: its «Только в выбранных сетях» was `blacklist`, its «Во всех, кроме выбранных» `whitelist`
-    ONLY_CHECKED("blacklist", "В отмеченных", "VPN встаёт на паузу только в отмеченных сетях."),
-    EXCEPT_CHECKED("whitelist", "Кроме отмеченных", "VPN встаёт на паузу в любой сети Wi-Fi, кроме отмеченных.");
-
-    val usesNames: Boolean get() = this != ALL
-
-    /** What «Запомнить» does under this rule: a remembered network is a checked one. */
-    val rememberEffect: String
-        get() = if (this == EXCEPT_CHECKED) {
-            "В запомненной сети VPN будет работать без паузы."
-        } else {
-            "В запомненной сети VPN будет вставать на паузу."
-        }
+internal enum class WifiUnknown(val stored: String) {
+    /** A new network is asked about once — «Пауза здесь» / «Без паузы» / «Не сейчас» —, the VPN working until answered. */
+    Ask("ask"),
+    Pause("pause"),
+    NoPause("no_pause");
 
     companion object {
-        fun fromStored(value: String?): WifiRule = entries.firstOrNull { it.stored == value } ?: ALL
+        /** A store that holds none: «Спрашивать» (the operator, 2026-12-11, Q1). */
+        fun fromStored(value: String?): WifiUnknown = entries.firstOrNull { it.stored == value } ?: Ask
     }
 }
 
-/** The rules as stored: a saved network keeps its check across rules (#19), [saved] includes every checked one. */
+/** The rules as stored: a network is in one list at most (every writer moves it out of the other). */
 internal data class WifiRules(
     val enabled: Boolean = false,
-    val rule: WifiRule = WifiRule.ALL,
-    val checked: Set<String> = emptySet(),
-    val saved: Set<String> = emptySet(),
-    val dismissed: Set<String> = emptySet(),
+    val pause: Set<String> = emptySet(),
+    val noPause: Set<String> = emptySet(),
+    val unknown: WifiUnknown = WifiUnknown.Ask,
 ) {
-    /** Names are read, and location used, only while a list rule is on (F2): «В любой» needs neither. */
-    val needsNames: Boolean get() = enabled && rule.usesNames
+    /**
+     * Names are read, and location used, only where a name decides something: to ask, or to tell a listed network from the
+     * rest. «Пауза» with nothing in «без паузы» pauses on any Wi-Fi without one — 2.5.3's and B5f2's «В любой» (F2).
+     */
+    val needsNames: Boolean
+        get() = enabled && when (unknown) {
+            WifiUnknown.Ask -> true
+            WifiUnknown.Pause -> noPause.isNotEmpty()
+            WifiUnknown.NoPause -> pause.isNotEmpty()
+        }
 }
 
 internal enum class WifiDecision { NONE, PAUSE, STAY, NAME_UNKNOWN }
@@ -54,10 +52,13 @@ internal enum class WifiDecision { NONE, PAUSE, STAY, NAME_UNKNOWN }
 /** [name]: the network's name as Android gave it, null when it gave none (no location, a background start). */
 internal fun wifiDecision(rules: WifiRules, onWifi: Boolean, name: String?): WifiDecision = when {
     !rules.enabled || !onWifi -> WifiDecision.NONE
-    rules.rule == WifiRule.ALL -> WifiDecision.PAUSE
-    // M-54, F1: an unknown name never pauses in a list rule
+    !rules.needsNames -> if (rules.unknown == WifiUnknown.Pause) WifiDecision.PAUSE else WifiDecision.STAY
+    // M-54, F1: a name that would decide and is not given never pauses
     name == null -> WifiDecision.NAME_UNKNOWN
-    (name in rules.checked) == (rules.rule == WifiRule.ONLY_CHECKED) -> WifiDecision.PAUSE
+    name in rules.pause -> WifiDecision.PAUSE
+    name in rules.noPause -> WifiDecision.STAY
+    rules.unknown == WifiUnknown.Pause -> WifiDecision.PAUSE
+    // «Без паузы», and «Спрашивать» until the network is answered
     else -> WifiDecision.STAY
 }
 
@@ -90,28 +91,32 @@ internal class WifiNameCache<N> {
     fun current(wifiNetworks: Collection<N>): String? = wifiNetworks.firstNotNullOfOrNull { names[it] }
 }
 
-/** «Запомнить «<сеть>»?»: in a list rule, on a Wi-Fi whose name is known and neither saved nor dismissed. */
-internal fun wifiOffer(rules: WifiRules, onWifi: Boolean, name: String?): String? =
-    name?.takeIf { rules.needsNames && onWifi && it !in rules.saved && it !in rules.dismissed }
+/**
+ * The question «Новая сеть Wi-Fi «…»»: under «Спрашивать», on a Wi-Fi whose name is known and in neither list, unless
+ * «Не сейчас» was answered on this visit ([declinedHere]: the service's mark, kept until the phone leaves the network).
+ */
+internal fun wifiOffer(rules: WifiRules, onWifi: Boolean, name: String?, declinedHere: Boolean = false): String? =
+    name?.takeIf {
+        rules.enabled && rules.unknown == WifiUnknown.Ask && onWifi && !declinedHere && it !in rules.pause && it !in rules.noPause
+    }
 
 /** What the service decided, for the screens and its notification (F6); null while no run is on. */
 internal data class WifiStatus(
-    val rule: WifiRule = WifiRule.ALL,
-    /** The network the phone is on, in a list rule. */
+    /** A name decides here ([WifiRules.needsNames]): the app in front reads it again (TunnelService.onAppInFront). */
+    val namesNeeded: Boolean = false,
+    /** The network the phone is on, where a name decides. */
     val name: String? = null,
-    /** A list rule on a Wi-Fi whose name Android does not give: the rule cannot act. */
+    /** A name would decide on this Wi-Fi and Android does not give it: the rules cannot act. */
     val nameUnknown: Boolean = false,
     val offer: String? = null,
-) {
-    val listRule: Boolean get() = rule.usesNames
-}
+)
 
 /**
  * What the service tells of the Wi-Fi (F6). [lasting]: the name has stayed unknown on a Wi-Fi the callback reports for
  * [NameUnknownSettle.SETTLE_MS] ([NameUnknownSettle]) — «имя сети неизвестно» is said of that alone.
  */
 internal fun wifiStatusOf(rules: WifiRules, decision: WifiDecision, name: String?, offer: String?, lasting: Boolean) = WifiStatus(
-    rule = if (rules.enabled) rules.rule else WifiRule.ALL,
+    namesNeeded = rules.needsNames,
     name = name,
     nameUnknown = decision == WifiDecision.NAME_UNKNOWN && lasting,
     offer = offer,
@@ -150,7 +155,11 @@ internal class NameUnknownSettle {
 
 internal object WifiCopy {
     const val NAME_UNKNOWN = "Автопауза не действует: имя сети Wi-Fi неизвестно"
-    fun offer(name: String) = "Запомнить «$name»?"
+    fun offer(name: String) = "Новая сеть Wi-Fi «$name»"
+    const val OFFER_QUESTION = "Ставить VPN на паузу в этой сети?"
+    const val ANSWER_PAUSE = "Пауза здесь"
+    const val ANSWER_NO_PAUSE = "Без паузы"
+    const val ANSWER_LATER = "Не сейчас"
 }
 
 /** #19's sanitiser: Android's quotes off; its «<unknown ssid>», an empty name and anything multi-line refused. */

@@ -133,20 +133,19 @@ class QuestionsInBothLayoutsTest {
 
     @Test
     fun theWifiQuestions() {
-        val rule = WifiRule.ONLY_CHECKED
         assertEquals(
             listOf(HomeNotice.PausedOn("Дом")),
-            notices(ConnectionState.PausedOnWifi, wifi = WifiStatus(rule, name = "Дом")),
+            notices(ConnectionState.PausedOnWifi, wifi = WifiStatus(namesNeeded = true, name = "Дом")),
         )
         // the network's name is said for a pause only
-        assertEquals(emptyList<HomeNotice>(), notices(ConnectionState.Connected(3), wifi = WifiStatus(rule, name = "Дом")))
+        assertEquals(emptyList<HomeNotice>(), notices(ConnectionState.Connected(3), wifi = WifiStatus(namesNeeded = true, name = "Дом")))
         assertEquals(
             listOf(HomeNotice.WifiNameUnknown),
-            notices(ConnectionState.Connected(3), wifi = WifiStatus(rule, nameUnknown = true)),
+            notices(ConnectionState.Connected(3), wifi = WifiStatus(namesNeeded = true, nameUnknown = true)),
         )
         assertEquals(
-            listOf(HomeNotice.WifiOffer("Office", rule)),
-            notices(ConnectionState.Connected(3), wifi = WifiStatus(rule, name = "Office", offer = "Office")),
+            listOf(HomeNotice.WifiOffer("Office")),
+            notices(ConnectionState.Connected(3), wifi = WifiStatus(namesNeeded = true, name = "Office", offer = "Office")),
         )
     }
 

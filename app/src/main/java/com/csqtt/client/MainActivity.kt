@@ -32,7 +32,8 @@ import com.csqtt.client.ui.home.HomeLayoutSwitch
 import com.csqtt.client.ui.shell.FirstFrame
 import com.csqtt.client.ui.shell.LegacyEffects
 import com.csqtt.client.ui.shell.LegacyFrame
-import com.csqtt.client.ui.shell.LegacyHeaderActions
+import com.csqtt.client.ui.shell.HeaderActions
+import com.csqtt.client.ui.shell.rememberLeftNotes
 import com.csqtt.client.ui.shell.LegacyTab
 import com.csqtt.client.ui.shell.LocalNav
 import com.csqtt.client.ui.shell.LocalOwners
@@ -189,15 +190,21 @@ class MainActivity : ComponentActivity() {
             val dark = isDarkMode(themeMode, isSystemInDarkTheme())
             LaunchedEffect(dark) { systemBars(dark) }
 
+            // the starting window of the next cold start in the theme chosen in «Оформление» (B6a-2; Android 13+), no
+            // recreate now; «Система» gives it back to the system's
+            LaunchedEffect(storedTheme) { storedTheme?.let(::keepSplashTheme) }
+            // above the tabs page: a screen takes the page out of composition (rememberLeftNotes)
+            val tunnelLeft = rememberLeftNotes()
+
             CsqTheme(themeMode) {
                 CompositionLocalProvider(LocalNav provides nav, LocalStore provides appSettingsStore, LocalOwners provides owners) {
                     Shell(
                         hasServer = hasServer,
                         headerActions = {
                             if (nav.tab == Tab.Home) HomeLayoutSwitch(homeLayout)
-                            LegacyHeaderActions(themeMode, onOpenServer = if (hasServer) null else ({ nav.select(Tab.Server) }))
+                            HeaderActions()
                         },
-                        tabContent = { tab -> LegacyTab(tab, homeLayout) },
+                        tabContent = { tab -> LegacyTab(tab, homeLayout, tunnelLeft) },
                     )
                     LegacyFrame { LegacyDialogs() }
                     LegacyEffects()
@@ -205,6 +212,17 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    /** The theme of the next cold start's starting window (Android 13+): the one chosen, or the system's for «Система». */
+    private fun keepSplashTheme(mode: String) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        val style = when (mode) {
+            CsqttConstants.Theme.MODE_LIGHT -> R.style.Theme_CSQTTClient_SplashLight
+            CsqttConstants.Theme.MODE_DARK -> R.style.Theme_CSQTTClient_SplashDark
+            else -> android.content.res.Resources.ID_NULL
+        }
+        runCatching { splashScreen.setSplashScreenTheme(style) }
     }
 
     /** Classic's dialogs the activity itself asks with, until their cards replace them. */

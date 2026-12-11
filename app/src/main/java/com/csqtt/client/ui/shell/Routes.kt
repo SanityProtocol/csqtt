@@ -23,6 +23,9 @@ import com.csqtt.client.ui.routes.RulesTransferSheet
 import com.csqtt.client.ui.routes.CopyRulesSheet
 import com.csqtt.client.ui.routes.ServerListSheet
 import com.csqtt.client.ui.server.CreateSecretsSheet
+import com.csqtt.client.ui.settings.SettingsScreen
+import com.csqtt.client.ui.settings.WifiAddDialog
+import com.csqtt.client.ui.settings.WifiRulesSheet
 import com.csqtt.client.ui.server.HostKeyDialog
 import com.csqtt.client.ui.server.InstanceDetailsSheet
 import com.csqtt.client.ui.server.JournalSheet
@@ -94,6 +97,10 @@ internal object Routes {
     const val RU_LIST = "ru-list"
     const val SERVER_LIST = "server-list"
     const val COPY_RULES = "copy-rules"
+    // «Настройки» (B6a-2): the shell's screen, and its Wi-Fi sheet with «Добавить вручную»
+    const val SETTINGS = "settings"
+    const val WIFI_RULES = "wifi-rules"
+    const val WIFI_ADD = "wifi-add"
 
     /** A run's question that is no offer of an installation's: «Создать новый», and «Исправить» a problem of the box. */
     const val CONFIRM_CREATE = "create"
@@ -200,6 +207,11 @@ internal object Routes {
     fun serverList(profile: Int, kind: String) = Dest(SERVER_LIST, Layer.Sheet, "$profile|$kind")
     fun copyRules(profile: Int) = Dest(COPY_RULES, Layer.Sheet, profile.toString())
 
+    /** «Настройки»: a screen over the tabs, opened by the header's gear. */
+    fun settings() = Dest(SETTINGS, Layer.Screen)
+    fun wifiRules() = Dest(WIFI_RULES, Layer.Sheet)
+    fun wifiAdd() = Dest(WIFI_ADD, Layer.Dialog)
+
     /** What stands for a subscription's URL where the URL itself must not be written. */
     fun subscriptionKey(url: String): String = url.trim().hashCode().toString()
 
@@ -241,6 +253,9 @@ internal object Routes {
         RU_LIST to { _, close -> RuListDialog(close) },
         SERVER_LIST to { dest, close -> ServerListSheet(dest.arg, close) },
         COPY_RULES to { dest, close -> CopyRulesSheet(dest.arg, close) },
+        SETTINGS to { _, close -> SettingsScreen(close) },
+        WIFI_RULES to { _, close -> WifiRulesSheet(close) },
+        WIFI_ADD to { _, close -> WifiAddDialog(close) },
     )
 
     /** Set by instrumented tests only: routes of their own beside the app's. */

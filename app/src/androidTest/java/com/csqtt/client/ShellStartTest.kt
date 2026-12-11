@@ -60,10 +60,11 @@ class ShellStartTest {
             compose.onNodeWithContentDescription("CSQTT").assertExists()
             assertTrue(compose.onAllNodes(hasText("by amurcanov", substring = true)).fetchSemanticsNodes().isEmpty())
             assertTrue(compose.onAllNodes(hasContentDescription("Поддержать разработчика")).fetchSemanticsNodes().isEmpty())
-            // classic's header buttons that are left, once, in the shell's header; the QR button went with the
-            // scanner's move into «Добавить профиль» (B2)
+            // the header's buttons, once: «Настройки» (B6a-2) and classic's import/export until B6a-3; the QR button went
+            // with the scanner's move into «Добавить профиль» (B2)
             compose.waitUntil(10_000) {
-                compose.onAllNodes(hasContentDescription("Быстрые настройки")).fetchSemanticsNodes().size == 1
+                compose.onAllNodes(hasContentDescription("Настройки")).fetchSemanticsNodes().size == 1 &&
+                    compose.onAllNodes(hasContentDescription("Импорт и экспорт конфигурации")).fetchSemanticsNodes().size == 1
             }
             assertTrue(compose.onAllNodes(hasContentDescription("Сканировать QR-код")).fetchSemanticsNodes().isEmpty())
         }
@@ -78,18 +79,8 @@ class ShellStartTest {
             compose.waitUntil(10_000) { !shown("Сервер") }
             compose.waitUntil(10_000) { !FirstFrame(context).hasServer }
 
-            // the way in: «Настройки» → «Установить свой сервер» opens the tab, and it stays while it is open
-            compose.onNodeWithContentDescription("Быстрые настройки").performClick()
-            compose.waitUntil(5_000) { shown("Установить свой сервер") }
-            compose.onNodeWithText("Установить свой сервер").performClick()
-            compose.waitUntil(5_000) { shown("Сервер") && !shown("Установить свой сервер") }
-            compose.onNode(hasText("Сервер") and isSelectable()).assertIsSelected()
-            // left with no server made: the tab leaves the bar
-            compose.onNode(hasText("Логи") and isSelectable()).performClick()
-            compose.waitUntil(5_000) { !shown("Сервер") }
-
-            // the one design's way in (B2): «Добавить профиль» → «Установить свой сервер», from a profile that waits
-            // for its link
+            // the way in (B2; classic's «Настройки» entry went with its dialog, B6a-2): «Добавить профиль» → «Установить
+            // свой сервер», from a profile that waits for its link
             compose.onNodeWithText("Главная").performClick()
             compose.waitUntil(5_000) { shown("QR-код или буфер") }
             compose.onNodeWithText("QR-код или буфер").performClick()
@@ -105,8 +96,9 @@ class ShellStartTest {
             compose.waitUntil(10_000) { shown("Сервер") }
             compose.waitUntil(10_000) { FirstFrame(context).hasServer }
             compose.onNode(hasText("Логи") and isSelectable()).assertIsSelected()
-            compose.onNodeWithContentDescription("Быстрые настройки").performClick()
-            compose.waitUntil(5_000) { shown("Проверить обновления") }
+            // «Настройки» has no way to «Сервер» of its own (B6a-2: F-AddProfile's row is the way in)
+            compose.onNodeWithContentDescription("Настройки").performClick()
+            compose.waitUntil(5_000) { shown("Проверять автоматически") }
             assertTrue(!shown("Установить свой сервер"))
         }
     }

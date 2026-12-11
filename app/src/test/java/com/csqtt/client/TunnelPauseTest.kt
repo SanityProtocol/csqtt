@@ -63,12 +63,12 @@ class TunnelPauseTest {
 
     @Test
     fun `«имя сети неизвестно» is said only once it lasts - never in the moment a Wi-Fi joins or is left`() {
-        val rules = WifiRules(enabled = true, rule = WifiRule.ONLY_CHECKED, checked = setOf("Дом"), saved = setOf("Дом"))
+        val rules = WifiRules(enabled = true, pause = setOf("Дом"), unknown = WifiUnknown.NoPause)
         assertFalse(wifiStatusOf(rules, WifiDecision.NAME_UNKNOWN, null, null, lasting = false).nameUnknown)
         assertTrue(wifiStatusOf(rules, WifiDecision.NAME_UNKNOWN, null, null, lasting = true).nameUnknown)
         assertFalse(wifiStatusOf(rules, WifiDecision.PAUSE, "Дом", null, lasting = true).nameUnknown)
-        assertEquals(WifiRule.ONLY_CHECKED, wifiStatusOf(rules, WifiDecision.NONE, null, null, lasting = false).rule)
-        assertEquals(WifiRule.ALL, wifiStatusOf(rules.copy(enabled = false), WifiDecision.NONE, null, null, lasting = false).rule)
+        assertTrue(wifiStatusOf(rules, WifiDecision.NONE, null, null, lasting = false).namesNeeded)
+        assertFalse(wifiStatusOf(rules.copy(enabled = false), WifiDecision.NONE, null, null, lasting = false).namesNeeded)
         assertEquals("Кафе", wifiStatusOf(rules, WifiDecision.STAY, "Кафе", "Кафе", lasting = false).offer)
 
         // the operator's reports on 2.6.0 (2026-12-03): a saved Wi-Fi joining is reported before Android gives its name, and
@@ -128,7 +128,7 @@ class TunnelPauseTest {
         val work = WorkPause("обновление", "Хельсинки")
         assertEquals(listOf<HomeNotice>(HomeNotice.PausedFor(work)), homeNotices(ConnectionState.PausedForWork, true, null, false, null, pausedFor = work))
         // a Wi-Fi's pause says its network, as before; a cause left over says nothing over another state
-        val wifi = WifiStatus(WifiRule.ONLY_CHECKED, name = "Дом")
+        val wifi = WifiStatus(namesNeeded = true, name = "Дом")
         assertEquals(listOf<HomeNotice>(HomeNotice.PausedOn("Дом")), homeNotices(ConnectionState.PausedOnWifi, true, wifi, false, null, pausedFor = null))
         assertEquals(emptyList<HomeNotice>(), homeNotices(ConnectionState.Connected(3), true, null, false, null, pausedFor = work))
     }

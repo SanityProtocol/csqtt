@@ -5,33 +5,38 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 /**
- * B5f2 (M-54, F1): a list rule on a Wi-Fi whose name Android does not give (no precise location, location off, a start in
- * the background) never pauses — above all in «Кроме отмеченных», where #19 paused on the very network the user excluded.
- * The service's reconcile and both of its guards decide through [wifiPauseAction]; the names come from [WifiNameCache].
+ * B5f2 (M-54, F1; the two lists of P3 B6a-2): where a name decides and Android does not give it (no precise location,
+ * location off, a start in the background), the Wi-Fi never pauses — above all where «Без паузы в этих сетях» holds the
+ * network, as #19 paused on the very network the user excluded. The service's reconcile and both of its guards decide
+ * through [wifiPauseAction]; the names come from [WifiNameCache].
  */
 class UnknownSsidNeverPausesTest {
-    private val except = WifiRules(enabled = true, rule = WifiRule.EXCEPT_CHECKED, checked = setOf("Офис"), saved = setOf("Офис"))
-    private val only = WifiRules(enabled = true, rule = WifiRule.ONLY_CHECKED, checked = setOf("Дом"), saved = setOf("Дом"))
+    private val except = WifiRules(enabled = true, noPause = setOf("Офис"), unknown = WifiUnknown.Pause)
+    private val only = WifiRules(enabled = true, pause = setOf("Дом"), unknown = WifiUnknown.NoPause)
+    private val ask = WifiRules(enabled = true, pause = setOf("Дом"), unknown = WifiUnknown.Ask)
 
     private fun action(rules: WifiRules, name: String?, paused: Boolean = false) =
         wifiPauseAction(rules, onWifi = true, name = name, desiredRunning = true, paused = paused)
 
     @Test
-    fun `an unknown name never pauses in either list rule, and ends a pause in force`() {
-        for (rules in listOf(except, only)) {
-            assertEquals(rules.rule.name, WifiAutoPauseAction.NONE, action(rules, name = null))
-            assertEquals(rules.rule.name, WifiAutoPauseAction.RESUME, action(rules, name = null, paused = true))
+    fun `an unknown name never pauses where a name decides, and ends a pause in force`() {
+        for (rules in listOf(except, only, ask)) {
+            assertEquals(rules.toString(), WifiAutoPauseAction.NONE, action(rules, name = null))
+            assertEquals(rules.toString(), WifiAutoPauseAction.RESUME, action(rules, name = null, paused = true))
         }
         // a known name decides by its check
         assertEquals(WifiAutoPauseAction.PAUSE, action(except, "Кафе"))
         assertEquals(WifiAutoPauseAction.NONE, action(except, "Офис"))
         assertEquals(WifiAutoPauseAction.PAUSE, action(only, "Дом"))
         assertEquals(WifiAutoPauseAction.RESUME, action(only, "Кафе", paused = true))
+        // «Спрашивать» lets an unanswered network through
+        assertEquals(WifiAutoPauseAction.NONE, action(ask, "Кафе"))
+        assertEquals(WifiAutoPauseAction.PAUSE, action(ask, "Дом"))
     }
 
     @Test
-    fun `«В любой» needs no name and pauses as before, off and a stopped run do nothing`() {
-        val any = WifiRules(enabled = true, rule = WifiRule.ALL)
+    fun `«Пауза» with nothing let through needs no name and pauses on any Wi-Fi, off and a stopped run do nothing`() {
+        val any = WifiRules(enabled = true, pause = setOf("Дом"), unknown = WifiUnknown.Pause)
         assertEquals(WifiAutoPauseAction.PAUSE, action(any, name = null))
         assertEquals(WifiAutoPauseAction.RESUME, action(any.copy(enabled = false), name = null, paused = true))
         assertEquals(
@@ -56,7 +61,7 @@ class UnknownSsidNeverPausesTest {
     }
 
     @Test
-    fun `a hand-over keeps the old network's name until it is lost, and «В любой» drops every name`() {
+    fun `a hand-over keeps the old network's name until it is lost, and a clear drops every name`() {
         val cache = WifiNameCache<String>()
         cache.seen("net-1", "Дом")
         cache.seen("net-2", null)
@@ -70,7 +75,7 @@ class UnknownSsidNeverPausesTest {
     }
 
     @Test
-    fun `an unknown name is never offered to remember`() {
-        assertNull(wifiOffer(only, onWifi = true, name = null))
+    fun `an unknown name is never asked about`() {
+        assertNull(wifiOffer(ask, onWifi = true, name = null))
     }
 }

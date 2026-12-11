@@ -5,6 +5,9 @@
 <resources>
     <color name="ic_launcher_background">#1E1E1E</color>
     <color name="app_background">#F5F6F8</color>
+    <!-- the two grounds of app_background, fixed whatever the system's theme: the splash of a theme chosen in the app -->
+    <color name="splash_light">#F5F6F8</color>
+    <color name="splash_dark">#101216</color>
 
     <!-- Google Pixel / Material You Widget Styling - Light Theme fallbacks -->
     <color name="widget_card_background">#FAF8F4</color>

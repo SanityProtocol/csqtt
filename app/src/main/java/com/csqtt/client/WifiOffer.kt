@@ -14,19 +14,19 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.launch
 
 /**
- * B5f2 (the operator, 2026-11-22): «Запомнить «<сеть>»?» while the app is not in front — quiet, once per network a run
- * meets, private on the lock screen. The card on «Подключение» asks the same while the app is in front.
+ * «Новая сеть Wi-Fi «…»» under «Спрашивать» while the app is not in front (B5f2's notice; P3 B6a-2's three answers) — quiet,
+ * once per network a run meets, private on the lock screen. The card on «Главная» asks the same while the app is in front.
  */
 internal object WifiOfferNotice {
     private const val CHANNEL_ID = CsqttConstants.Notifications.WIFI_CHANNEL_ID
     private const val NOTIFICATION_ID = CsqttConstants.Notifications.WIFI_OFFER_NOTIFICATION_ID
-    const val ACTION_REMEMBER = "com.csqtt.client.WIFI_REMEMBER"
+    const val ACTION_PAUSE = "com.csqtt.client.WIFI_PAUSE"
+    const val ACTION_NO_PAUSE = "com.csqtt.client.WIFI_NO_PAUSE"
     const val ACTION_DISMISS = "com.csqtt.client.WIFI_DISMISS"
     const val EXTRA_NAME = "wifi_name"
-    const val EXTRA_RULE = "wifi_rule"
     private const val TITLE = "Новая сеть Wi-Fi"
 
-    fun post(context: Context, name: String, rule: WifiRule): Boolean {
+    fun post(context: Context, name: String): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -44,8 +44,7 @@ internal object WifiOfferNotice {
             context,
             requestCode,
             Intent(context, WifiOfferReceiver::class.java).setAction(action)
-                .putExtra(EXTRA_NAME, name)
-                .putExtra(EXTRA_RULE, rule.stored),
+                .putExtra(EXTRA_NAME, name),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val open = PendingIntent.getActivity(
@@ -62,13 +61,13 @@ internal object WifiOfferNotice {
             .build()
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_c)
-            .setContentTitle(TITLE)
-            .setContentText(WifiCopy.offer(name))
-            .setStyle(NotificationCompat.BigTextStyle().bigText("${WifiCopy.offer(name)} ${rule.rememberEffect}"))
+            .setContentTitle(WifiCopy.offer(name))
+            .setContentText(WifiCopy.OFFER_QUESTION)
             .setContentIntent(open)
             .setDeleteIntent(dismiss)
-            .addAction(0, "Не сейчас", dismiss)
-            .addAction(0, "Запомнить", action(ACTION_REMEMBER, 8))
+            .addAction(0, WifiCopy.ANSWER_PAUSE, action(ACTION_PAUSE, 8))
+            .addAction(0, WifiCopy.ANSWER_NO_PAUSE, action(ACTION_NO_PAUSE, 10))
+            .addAction(0, WifiCopy.ANSWER_LATER, dismiss)
             .setAutoCancel(true)
             .setSilent(true)
             .setOnlyAlertOnce(true)
@@ -84,24 +83,21 @@ internal object WifiOfferNotice {
     }
 }
 
-/** The notice's two actions. Not exported; «Запомнить» acts only under the rule it was offered in, with the switch on. */
+/**
+ * The notice's three answers. Not exported. «Пауза здесь» / «Без паузы» are taken while the switch is on (the user's word
+ * about that network, [SettingsStore.answerWifi]); «Не сейчас» and a swipe mark the network the phone is on — only while
+ * the question still names it, so a late swipe of an older notice marks no newer network.
+ */
 class WifiOfferReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action
-        if (action != WifiOfferNotice.ACTION_REMEMBER && action != WifiOfferNotice.ACTION_DISMISS) return
+        if (action != WifiOfferNotice.ACTION_PAUSE && action != WifiOfferNotice.ACTION_NO_PAUSE && action != WifiOfferNotice.ACTION_DISMISS) return
         val name = normalizeWifiSsid(intent.getStringExtra(WifiOfferNotice.EXTRA_NAME)) ?: return
-        val rule = WifiRule.entries.firstOrNull { it.stored == intent.getStringExtra(WifiOfferNotice.EXTRA_RULE) }
         val app = context.applicationContext
         val pending = goAsync()
         TunnelManager.scope.launch {
             try {
-                val store = SettingsStore(app)
-                if (action == WifiOfferNotice.ACTION_REMEMBER) {
-                    // a stale rule changes nothing: the card on «Подключение» asks again under the rule in force
-                    if (rule != null) store.rememberWifiNetwork(name, rule)
-                } else {
-                    store.dismissWifiNetwork(name)
-                }
+                answerWifiOffer(app, name, action)
                 // a late action of an earlier offer leaves a newer offer's notice alone
                 val offer = TunnelManager.wifiStatus.value?.offer
                 if (offer == null || offer == name) WifiOfferNotice.cancel(app)
@@ -109,5 +105,14 @@ class WifiOfferReceiver : BroadcastReceiver() {
                 pending.finish()
             }
         }
+    }
+}
+
+/** An answer to «Новая сеть Wi-Fi «[name]»» — the notice's, or «Главная»'s card's ([action]: a WifiOfferNotice action). */
+internal suspend fun answerWifiOffer(context: Context, name: String, action: String) {
+    when (action) {
+        WifiOfferNotice.ACTION_PAUSE -> SettingsStore(context).answerWifiNetwork(name, pause = true)
+        WifiOfferNotice.ACTION_NO_PAUSE -> SettingsStore(context).answerWifiNetwork(name, pause = false)
+        else -> if (TunnelManager.wifiStatus.value?.offer == name) TunnelService.declineWifiOffer()
     }
 }

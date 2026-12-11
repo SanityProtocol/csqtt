@@ -77,7 +77,7 @@ import com.csqtt.client.ui.components.TextBtn
 import com.csqtt.client.ui.design.Csq
 import com.csqtt.client.ui.design.Icons
 import com.csqtt.client.ui.design.Type
-import com.csqtt.client.ui.legacy.rememberWifiNameAccess
+import com.csqtt.client.ui.settings.rememberWifiNameAccess
 import com.csqtt.client.ui.server.ink
 import com.csqtt.client.ui.shell.LocalNav
 import com.csqtt.client.ui.shell.LocalStore
@@ -178,10 +178,11 @@ internal fun HomeOne(view: HomeView) {
                                 }
                                 is HomeNotice.WifiOffer -> {
                                     Text(WifiCopy.offer(notice.network), style = Type.bodyStrong, color = colors.text, textAlign = TextAlign.Center)
-                                    NoteLine(notice.rule.rememberEffect, colors.muted)
+                                    NoteLine(WifiCopy.OFFER_QUESTION, colors.muted)
                                     NoteButtons {
-                                        TextBtn(stringResource(R.string.home_wifi_later), { view.actions.wifiLater(notice.network) })
-                                        TextBtn(stringResource(R.string.home_wifi_remember), { view.actions.wifiRemember(notice.network, notice.rule) })
+                                        TextBtn(stringResource(R.string.home_wifi_later), { view.actions.wifiAnswer(notice.network, null) })
+                                        TextBtn(stringResource(R.string.home_wifi_no_pause), { view.actions.wifiAnswer(notice.network, false) })
+                                        TextBtn(stringResource(R.string.home_wifi_pause), { view.actions.wifiAnswer(notice.network, true) })
                                     }
                                 }
                                 is HomeNotice.Stopped -> {

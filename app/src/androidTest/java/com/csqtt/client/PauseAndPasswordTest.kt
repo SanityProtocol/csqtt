@@ -294,7 +294,7 @@ class PauseAndPasswordTest {
             TunnelManager.autoPausedForWifi.value = true
             pausedHome(layout, "Работа на сервере «Хельсинки»", "Пауза")
             // the Wi-Fi's: the same two actions
-            TunnelManager.wifiStatus.value = WifiStatus(WifiRule.ONLY_CHECKED, name = "Дом")
+            TunnelManager.wifiStatus.value = WifiStatus(namesNeeded = true, name = "Дом")
             TunnelManager.autoPausedForWifi.value = true
             pausedHome(layout, "Сеть «Дом»", "Пауза Wi-Fi")
             TunnelManager.wifiStatus.value = null

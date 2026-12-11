@@ -10,4 +10,13 @@
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
     </style>
+
+    <!-- P3 B6a-2: the starting window of the next cold start in the theme chosen in «Оформление» (Android 13+,
+         SplashScreen.setSplashScreenTheme); «Система» is the theme above, which follows the system's -->
+    <style name="Theme.CSQTTClient.SplashLight" parent="Theme.CSQTTClient">
+        <item name="android:windowSplashScreenBackground">@color/splash_light</item>
+    </style>
+    <style name="Theme.CSQTTClient.SplashDark" parent="Theme.CSQTTClient">
+        <item name="android:windowSplashScreenBackground">@color/splash_dark</item>
+    </style>
 </resources>

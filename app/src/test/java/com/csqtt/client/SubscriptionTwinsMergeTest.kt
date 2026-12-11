@@ -183,7 +183,9 @@ class SubscriptionTwinsMergeTest {
             assertEquals(
                 setOf("store_schema_version"),
                 changedKeys(before, asMap(prefs)) - "extra_workers" - "workers_per_hash_2" - "workers_per_hash" - "workers_per_hash_3" - "vk_hash_mode" - "vk_auth_mode_2" -
-                    setOf("vk_access_token_encrypted_2", "vk_access_token_user_id_2", "vk_accounts_v1", "vk_account_selected") - "deploy_main_password_encrypted",
+                    setOf("vk_access_token_encrypted_2", "vk_access_token_user_id_2", "vk_accounts_v1", "vk_account_selected") - "deploy_main_password_encrypted" -
+                    // step 18 (B6a-2): a store with the Wi-Fi pause on keeps «В любой» as «Неизвестные сети: Пауза»
+                    "wifi_unknown",
             )
         }
         val two = store(metaJson(Record(https, minutes = 60), Record("https://other.example.invalid/s/abc")), mapOf(1 to https, 2 to "https://other.example.invalid/s/abc"))

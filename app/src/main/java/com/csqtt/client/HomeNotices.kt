@@ -46,7 +46,7 @@ internal sealed interface HomeNotice {
     data object WifiNameUnknown : HomeNotice
 
     /** A network the lists do not know yet: remember it? */
-    data class WifiOffer(val network: String, val rule: WifiRule) : HomeNotice
+    data class WifiOffer(val network: String) : HomeNotice
 
     /** A profile that waits for its csqtt:// link (D28): nothing to connect to yet. */
     data object NeedLink : HomeNotice
@@ -133,7 +133,7 @@ internal fun homeNotices(
     if (wifi != null) {
         if (state is ConnectionState.PausedOnWifi) wifi.name?.let { add(HomeNotice.PausedOn(it)) }
         if (wifi.nameUnknown && state.powerIsOn) add(HomeNotice.WifiNameUnknown)
-        wifi.offer?.let { add(HomeNotice.WifiOffer(it, wifi.rule)) }
+        wifi.offer?.let { add(HomeNotice.WifiOffer(it)) }
     }
     // only while nothing runs: a run on another profile is not this profile's missing link, nor its missing account. A
     // start refused for no account (the tile, the widget) says it in its own card, which this one would only repeat

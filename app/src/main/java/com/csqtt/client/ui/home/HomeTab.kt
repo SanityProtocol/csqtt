@@ -53,8 +53,9 @@ import com.csqtt.client.Tap
 import com.csqtt.client.TunnelAuthSnapshot
 import com.csqtt.client.connectionStore
 import com.csqtt.client.TunnelManager
+import com.csqtt.client.WifiOfferNotice
+import com.csqtt.client.answerWifiOffer
 import com.csqtt.client.TunnelStart
-import com.csqtt.client.WifiRule
 import com.csqtt.client.connectionVisuals
 import com.csqtt.client.homeNotices
 import com.csqtt.client.startBlocker
@@ -108,8 +109,8 @@ internal class HomeActions(
     val vkChoose: () -> Unit,
     val appSettings: () -> Unit,
     val notificationSettings: () -> Unit,
-    val wifiLater: (String) -> Unit,
-    val wifiRemember: (String, WifiRule) -> Unit,
+    /** «Новая сеть Wi-Fi «…»»'s answer: «Пауза здесь» (true), «Без паузы» (false), «Не сейчас» (null). */
+    val wifiAnswer: (String, Boolean?) -> Unit,
     /** «Сервер», on the VPS a question is about. */
     val openServer: (Int?) -> Unit,
     /** «Отключить VPN» of a paused tunnel (P3 B4b-2): the C itself resumes it. */
@@ -254,8 +255,14 @@ internal fun HomeTab(
                 }
             },
             // on the app's scope: the answer is stored even if the screen goes meanwhile (§4.2 rule 8)
-            wifiLater = { name -> TunnelManager.scope.launch { store.dismissWifiNetwork(name) } },
-            wifiRemember = { name, rule -> TunnelManager.scope.launch { store.rememberWifiNetwork(name, rule) } },
+            wifiAnswer = { name, pause ->
+                val action = when (pause) {
+                    true -> WifiOfferNotice.ACTION_PAUSE
+                    false -> WifiOfferNotice.ACTION_NO_PAUSE
+                    null -> WifiOfferNotice.ACTION_DISMISS
+                }
+                TunnelManager.scope.launch { answerWifiOffer(context.applicationContext, name, action) }
+            },
             stop = { TunnelStart.stop(context) },
             // the run on «Сервер», on that VPS; read back, the VPN starts again — the app in front, the tunnel left as it
             // was meanwhile (§0 item 26, Q6: «Reconnect too»)

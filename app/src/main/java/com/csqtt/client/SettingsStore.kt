@@ -564,11 +564,15 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         private val SPLIT_TUNNEL_WHITELIST_MIGRATED = booleanPreferencesKey("split_tunnel_whitelist_migrated")
         private val AUTO_JS_RISK_ACKNOWLEDGED = booleanPreferencesKey("auto_js_risk_acknowledged")
         private val AUTO_PAUSE_ON_WIFI = booleanPreferencesKey("auto_pause_on_wifi")
-        // B5f2: where the auto-pause acts — #19's keys; the networks the user dismissed («Не сейчас») added
-        private val WIFI_RULE = stringPreferencesKey("wifi_network_list_mode")
-        private val WIFI_CHECKED = stringPreferencesKey("wifi_network_list_ssids")
-        private val WIFI_SAVED = stringPreferencesKey("wifi_saved_ssids")
-        private val WIFI_DISMISSED = stringPreferencesKey("wifi_dismissed_ssids")
+        // P3 B6a-2 (§1.7): where the auto-pause acts — two lists and what any other network gets
+        private val WIFI_PAUSE = stringPreferencesKey("wifi_pause_ssids")
+        private val WIFI_NO_PAUSE = stringPreferencesKey("wifi_no_pause_ssids")
+        private val WIFI_UNKNOWN = stringPreferencesKey("wifi_unknown")
+        // B5f2's (#19's keys, «Не сейчас» added): read once more by store step 18, which takes them out
+        private val WIFI_RULE_18 = stringPreferencesKey("wifi_network_list_mode")
+        private val WIFI_CHECKED_18 = stringPreferencesKey("wifi_network_list_ssids")
+        private val WIFI_SAVED_18 = stringPreferencesKey("wifi_saved_ssids")
+        private val WIFI_DISMISSED_18 = stringPreferencesKey("wifi_dismissed_ssids")
         private val DOMAIN_ROUTING_ENABLED = profileBoolean("domain_routing_enabled")
         private val DOMAIN_IS_WHITELIST = profileBoolean("domain_is_whitelist")
         // «Список RU доменов» (P3 plan §0 item 21): ON when absent (store step 16); the core reads the file, the flag is all
@@ -749,7 +753,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         private val uiCacheStarted = java.util.concurrent.atomic.AtomicBoolean(false)
 
         private val STORE_SCHEMA_VERSION = intPreferencesKey("store_schema_version")
-        internal const val STORE_SCHEMA = 17
+        internal const val STORE_SCHEMA = 18
 
         /** Runs before the process's first read or write of the store, so nothing sees half-migrated data. */
         private class StoreMigrations(private val ruList: Set<String>) : DataMigration<Preferences> {
@@ -918,6 +922,11 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 for (profile in CsqttConstants.Profiles.MIN_INDEX..CsqttConstants.Profiles.MAX_INDEX) {
                     step { streamsToDynamic(prefs, profile) }
                 }
+            }
+            if (from < 18) {
+                // 2.6.0, P3 B6a-2 (§1.7): Wi-Fi's three rules become two lists and what any other network gets, every
+                // network decided as before ([wifiRulesToLists])
+                step { wifiRulesToLists(prefs) }
             }
             prefs[STORE_SCHEMA_VERSION] = STORE_SCHEMA
         }
@@ -1189,56 +1198,77 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 TUNNEL_WAS_RUNNING, TUNNEL_WAS_RUNNING_BOOT, TUNNEL_WAS_RUNNING_UPDATE, PROFILE_EPOCH, VK_ACCOUNTS,
                 VK_ACCOUNT_SELECTED, VK_ACCOUNT_REFUSED, SERVER_LOGINS, SERVER_VK_IDS, BOUND_SERVERS,
                 UI_OWNER_MODE, LAST_STOP_CAUSE, RUN_PROFILE, DEVICE_KEY,
-                // B5f2 (F7): the Wi-Fi rule and the networks' names stay on this phone; a choice to carry them is P3's
-                WIFI_RULE, WIFI_CHECKED, WIFI_SAVED, WIFI_DISMISSED,
+                // B5f2 (F7): the networks' names and what any other network gets stay on this phone; card B6a-3's file
+                // carries them only when asked
+                WIFI_PAUSE, WIFI_NO_PAUSE, WIFI_UNKNOWN,
             ).mapTo(HashSet()) { it.name }
         }
 
-        /** B5f2: the Wi-Fi rules as stored. */
-        internal fun readWifiRules(prefs: Preferences): WifiRules {
-            val checked = decodeWifiSsids(prefs[WIFI_CHECKED])
-            return WifiRules(
-                enabled = prefs[AUTO_PAUSE_ON_WIFI] ?: false,
-                rule = WifiRule.fromStored(prefs[WIFI_RULE]),
-                checked = checked,
-                saved = decodeWifiSsids(prefs[WIFI_SAVED]) + checked,
-                dismissed = decodeWifiSsids(prefs[WIFI_DISMISSED]),
-            )
-        }
+        /** The Wi-Fi rules as stored (P3 B6a-2). */
+        internal fun readWifiRules(prefs: Preferences) = WifiRules(
+            enabled = prefs[AUTO_PAUSE_ON_WIFI] ?: false,
+            pause = decodeWifiSsids(prefs[WIFI_PAUSE]),
+            noPause = decodeWifiSsids(prefs[WIFI_NO_PAUSE]),
+            unknown = WifiUnknown.fromStored(prefs[WIFI_UNKNOWN]),
+        )
 
         /**
-         * «Запомнить»: [name] saved and checked — only under the [rule] the offer was made in, with the switch on, so a
-         * notice from before a change of either changes nothing.
+         * [name] into «Пауза в этих сетях» ([pause]) or «Без паузы в этих сетях», and out of the other: the sheet's
+         * «Добавить вручную» and its move, «Текущая сеть»'s two buttons. False for what is not a network's name.
          */
-        internal fun rememberWifi(prefs: MutablePreferences, name: String, rule: WifiRule): Boolean {
+        internal fun putWifi(prefs: MutablePreferences, name: String, pause: Boolean): Boolean {
             val ssid = normalizeWifiSsid(name) ?: return false
             val current = readWifiRules(prefs)
-            if (!current.enabled || current.rule != rule || !rule.usesNames) return false
-            prefs[WIFI_SAVED] = encodeWifiSsids(current.saved + ssid)
-            prefs[WIFI_CHECKED] = encodeWifiSsids(current.checked + ssid)
+            prefs[WIFI_PAUSE] = encodeWifiSsids(if (pause) current.pause + ssid else current.pause - ssid)
+            prefs[WIFI_NO_PAUSE] = encodeWifiSsids(if (pause) current.noPause - ssid else current.noPause + ssid)
             return true
         }
 
-        internal fun checkWifi(prefs: MutablePreferences, name: String, checked: Boolean) {
-            val ssid = normalizeWifiSsid(name) ?: return
-            val current = readWifiRules(prefs)
-            prefs[WIFI_SAVED] = encodeWifiSsids(current.saved + ssid)
-            prefs[WIFI_CHECKED] = encodeWifiSsids(if (checked) current.checked + ssid else current.checked - ssid)
-        }
+        /**
+         * The question's answer («Пауза здесь» / «Без паузы», on «Главная» or in its notice): taken while the switch is on,
+         * whatever «Неизвестные сети» became meanwhile — it is the user's word about that network. False otherwise.
+         */
+        internal fun answerWifi(prefs: MutablePreferences, name: String, pause: Boolean): Boolean =
+            (prefs[AUTO_PAUSE_ON_WIFI] ?: false) && putWifi(prefs, name, pause)
 
-        /** «Удалить»: out of the list, and never offered again (as «Не сейчас»). */
+        /** 🗑 of a list's row: out of both; under «Спрашивать» it is asked about again at its next visit. */
         internal fun forgetWifi(prefs: MutablePreferences, name: String) {
             val ssid = normalizeWifiSsid(name) ?: return
             val current = readWifiRules(prefs)
-            prefs[WIFI_SAVED] = encodeWifiSsids(current.saved - ssid)
-            prefs[WIFI_CHECKED] = encodeWifiSsids(current.checked - ssid)
-            dismissWifi(prefs, ssid)
+            prefs[WIFI_PAUSE] = encodeWifiSsids(current.pause - ssid)
+            prefs[WIFI_NO_PAUSE] = encodeWifiSsids(current.noPause - ssid)
         }
 
-        /** «Не сейчас» (or the offer's notice swiped away): never offered again. */
-        internal fun dismissWifi(prefs: MutablePreferences, name: String) {
-            val ssid = normalizeWifiSsid(name) ?: return
-            prefs[WIFI_DISMISSED] = encodeWifiSsids(decodeWifiSsids(prefs[WIFI_DISMISSED]) + ssid)
+        /**
+         * Store step 18: B5f2's rule and its networks as the two lists. «В любой» paused everywhere: «Пауза», its
+         * checked networks in «пауза» (they paused anyway), its unchecked ones dropped (they decided nothing); «В
+         * отмеченных»: «Без паузы», checked → «пауза», the rest it kept → «без паузы»; «Кроме отмеченных»: «Пауза»,
+         * checked → «без паузы», the rest → «пауза». Every network is decided as before. «Не сейчас»'s list goes: the
+         * question no longer remembers it. A store that never set the pause up — no rule, no network, the switch not
+         * on — is left without a key: a first switch-on starts at «Спрашивать», as a new install's.
+         */
+        internal fun wifiRulesToLists(prefs: MutablePreferences) {
+            val stored = prefs[WIFI_RULE_18]
+            val checked = decodeWifiSsids(prefs[WIFI_CHECKED_18])
+            val others = decodeWifiSsids(prefs[WIFI_SAVED_18]) - checked
+            // set up: a rule or a network chosen, or the switch on; a switch stored off over nothing (2.5.3 stores hold
+            // one) is no choice, and a first switch-on then starts at «Спрашивать» like a new install's
+            val touched = stored != null || prefs[WIFI_CHECKED_18] != null || prefs[WIFI_SAVED_18] != null ||
+                prefs[AUTO_PAUSE_ON_WIFI] == true
+            if (touched) {
+                val (unknown, pause, noPause) = when (stored) {
+                    "blacklist" -> Triple(WifiUnknown.NoPause, checked, others)
+                    "whitelist" -> Triple(WifiUnknown.Pause, others, checked)
+                    else -> Triple(WifiUnknown.Pause, checked, emptySet())
+                }
+                prefs[WIFI_UNKNOWN] = unknown.stored
+                if (pause.isNotEmpty()) prefs[WIFI_PAUSE] = encodeWifiSsids(pause)
+                if (noPause.isNotEmpty()) prefs[WIFI_NO_PAUSE] = encodeWifiSsids(noPause)
+            }
+            prefs.remove(WIFI_RULE_18)
+            prefs.remove(WIFI_CHECKED_18)
+            prefs.remove(WIFI_SAVED_18)
+            prefs.remove(WIFI_DISMISSED_18)
         }
 
         internal fun slotKeyName(name: String, index: Int): String = if (index == 0) name else "${name}_$index"
@@ -3560,7 +3590,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
     val autoPauseOnWifi: Flow<Boolean> = dataStore.data.map { prefs ->
         prefs[AUTO_PAUSE_ON_WIFI] ?: false
     }
-    /** B5f2: the switch, the rule and the networks. */
+    /** The switch, the two lists and what any other network gets (P3 B6a-2). */
     internal val wifiRules: Flow<WifiRules> = dataStore.data.map { readWifiRules(it) }.distinctUntilChanged()
 
     val themeMode: Flow<String> = dataStore.data.map { it[THEME_MODE] ?: "system" }
@@ -4087,27 +4117,26 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         }
     }
 
-    internal suspend fun saveWifiRule(rule: WifiRule) {
-        dataStore.edit { prefs -> prefs[WIFI_RULE] = rule.stored }
+    internal suspend fun saveWifiUnknown(unknown: WifiUnknown) {
+        dataStore.edit { prefs -> prefs[WIFI_UNKNOWN] = unknown.stored }
     }
 
-    /** False when the rule or the switch changed since the offer was made (a stale notice). */
-    internal suspend fun rememberWifiNetwork(name: String, rule: WifiRule): Boolean {
-        var remembered = false
-        dataStore.edit { prefs -> remembered = rememberWifi(prefs, name, rule) }
-        return remembered
+    /** «Добавить вручную», a row's move, «Текущая сеть»: [name] into one list, out of the other. */
+    internal suspend fun putWifiNetwork(name: String, pause: Boolean): Boolean {
+        var put = false
+        dataStore.edit { prefs -> put = putWifi(prefs, name, pause) }
+        return put
     }
 
-    internal suspend fun checkWifiNetwork(name: String, checked: Boolean) {
-        dataStore.edit { prefs -> checkWifi(prefs, name, checked) }
+    /** The question's answer, taken while the switch is on ([answerWifi]). */
+    internal suspend fun answerWifiNetwork(name: String, pause: Boolean): Boolean {
+        var taken = false
+        dataStore.edit { prefs -> taken = answerWifi(prefs, name, pause) }
+        return taken
     }
 
     internal suspend fun forgetWifiNetwork(name: String) {
         dataStore.edit { prefs -> forgetWifi(prefs, name) }
-    }
-
-    internal suspend fun dismissWifiNetwork(name: String) {
-        dataStore.edit { prefs -> dismissWifi(prefs, name) }
     }
 
     /** «Капча» of «Дополнительно»: the choice, with the path a run takes with it ([captchaChoiceKeys]). */

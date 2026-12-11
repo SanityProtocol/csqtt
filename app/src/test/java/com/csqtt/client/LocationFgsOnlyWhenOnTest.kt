@@ -52,14 +52,15 @@ class LocationFgsOnlyWhenOnTest {
     }
 
     @Test
-    fun `wanted only by a list rule that is on, with precise location`() {
-        val only = WifiRules(enabled = true, rule = WifiRule.ONLY_CHECKED)
-        val except = WifiRules(enabled = true, rule = WifiRule.EXCEPT_CHECKED)
+    fun `wanted only where a name decides, the switch on, with precise location`() {
+        val only = WifiRules(enabled = true, pause = setOf("Дом"), unknown = WifiUnknown.NoPause)
+        val except = WifiRules(enabled = true, noPause = setOf("Офис"), unknown = WifiUnknown.Pause)
         assertTrue(wantsLocationType(only, fineGranted = true))
         assertTrue(wantsLocationType(except, fineGranted = true))
+        assertTrue(wantsLocationType(WifiRules(enabled = true, unknown = WifiUnknown.Ask), fineGranted = true))
         assertFalse(wantsLocationType(only, fineGranted = false))
-        // «В любой» and the switch off never hold location (F2)
-        assertFalse(wantsLocationType(WifiRules(enabled = true, rule = WifiRule.ALL), fineGranted = true))
+        // a pause on any Wi-Fi and the switch off never hold location (F2)
+        assertFalse(wantsLocationType(WifiRules(enabled = true, pause = setOf("Дом"), unknown = WifiUnknown.Pause), fineGranted = true))
         assertFalse(wantsLocationType(only.copy(enabled = false), fineGranted = true))
     }
 }

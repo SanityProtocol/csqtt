@@ -12,7 +12,6 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
@@ -30,11 +29,14 @@ import com.csqtt.client.SettingsStore
 import com.csqtt.client.TunnelAuthSnapshot
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.connectionStore
-import com.csqtt.client.pickProfile
 import com.csqtt.client.FormRefusal
 import com.csqtt.client.RefusalKind
 import com.csqtt.client.RefusedProfile
+import com.csqtt.client.R
+import com.csqtt.client.ui.components.IconBtn
 import com.csqtt.client.ui.design.Csq
+import com.csqtt.client.ui.design.Icons
+import androidx.compose.ui.res.stringResource
 import com.csqtt.client.ui.home.HomeTab
 import com.csqtt.client.ui.routes.RoutesTab
 import com.csqtt.client.ui.legacy.FloatingToolbar
@@ -76,9 +78,19 @@ private val StringMapSaver = listSaver<SnapshotStateMap<String, String>, String>
     restore = { saved -> mutableStateMapOf<String, String>().apply { saved.chunked(2).forEach { (key, value) -> put(key, value) } } },
 )
 
-/** A tab's screen: the new design's where its card is done, else classic's in its frame. */
+/**
+ * The drafts of «Туннель» and «Маршруты» that left with their screen (draftLeft), by field — kept above the tabs page
+ * (B6a-2): a screen («Настройки») takes the page out of composition, and the page's saved state is written before its
+ * fields' last commits run, so a note kept inside it was lost and its draft came back. Saved with the activity, as the
+ * drafts they speak of are: a note that died with the process would let its draft come back.
+ */
 @Composable
-internal fun LegacyTab(tab: Tab, homeLayout: HomeLayout) {
+internal fun rememberLeftNotes(): SnapshotStateMap<String, String> =
+    rememberSaveable(saver = StringMapSaver) { mutableStateMapOf<String, String>() }
+
+/** A tab's screen: the new design's where its card is done, else classic's in its frame. [tunnelLeft]: [rememberLeftNotes]. */
+@Composable
+internal fun LegacyTab(tab: Tab, homeLayout: HomeLayout, tunnelLeft: SnapshotStateMap<String, String>) {
     val store = LocalStore.current
     val nav = LocalNav.current
     val forms = rememberSaveableStateHolder()
@@ -90,10 +102,6 @@ internal fun LegacyTab(tab: Tab, homeLayout: HomeLayout) {
     val context = LocalContext.current.applicationContext
     val connection = remember(context) { connectionStore(context) }
     val homeAuth by connection.tunnelAuthSnapshot.collectAsStateWithLifecycle(initialValue = TunnelAuthSnapshot())
-    // the drafts of «Туннель» that left with their screen (draftLeft), by field: kept here, above the form, because the
-    // form's own saved state is written before its fields' last commit runs. Saved with the screen, as the drafts
-    // they speak of are: a note that died with the process would let its draft come back
-    val tunnelLeft = rememberSaveable(saver = StringMapSaver) { mutableStateMapOf<String, String>() }
     LaunchedEffect(auth.isLoaded, auth.epoch) {
         // a form of another epoch is never drawn again: its notes go
         if (auth.isLoaded) tunnelLeft.keys.filter { leftNoteEpoch(it) != auth.epoch }.forEach(tunnelLeft::remove)
@@ -242,28 +250,13 @@ internal fun LegacyEffects() {
 }
 
 /**
- * Classic's header buttons and the «Настройки» dialog they open, in the shell's header: composed once, so the dialog no
- * longer closes with the tab it was opened on (U6). [onOpenServer] is the way to «Сервер» for a user without one.
+ * The shell's header actions beside Home's layout switch: classic's import/export button (until B6a-3) and the gear, which
+ * opens «Настройки», the shell's screen (B6a-2). Composed once, at the root (U6).
  */
 @Composable
-internal fun LegacyHeaderActions(themeMode: String, onOpenServer: (() -> Unit)?) {
+internal fun HeaderActions() {
     val store = LocalStore.current
     val nav = LocalNav.current
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val activeProfile by store.activeProfile.collectAsStateWithLifecycle(initialValue = 0)
-    val autoPauseOnWifi by store.autoPauseOnWifi.collectAsStateWithLifecycle(initialValue = false)
-    LegacyFrame {
-        FloatingToolbar(
-            settingsStore = store,
-            activeProfile = activeProfile,
-            onActiveProfileChange = { profile -> scope.launch { pickProfile(context, store, profile) } },
-            currentTheme = themeMode,
-            onThemeChange = { mode -> scope.launch { store.saveThemeMode(mode) } },
-            autoPauseOnWifi = autoPauseOnWifi,
-            onAutoPauseOnWifiChange = { enabled -> scope.launch { store.saveAutoPauseOnWifi(enabled) } },
-            onOpenServer = onOpenServer,
-            onAddProfile = { nav.open(Routes.addProfile()) },
-        )
-    }
+    LegacyFrame { FloatingToolbar(store) }
+    IconBtn(Icons.settings, stringResource(R.string.settings_open), { nav.open(Routes.settings()) })
 }

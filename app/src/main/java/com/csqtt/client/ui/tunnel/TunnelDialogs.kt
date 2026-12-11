@@ -52,6 +52,9 @@ internal object InfoTopic {
 
     /** «Приостановить туннель» of a run of «Сервер» (P3 B4b-2; its «?», the plan's «⛔ SESSION 39»). */
     const val PAUSE = "pause"
+
+    /** «Автопауза при Wi-Fi» of «Настройки» (P3 B6a-2). */
+    const val WIFI = "wifi"
 }
 
 /**
@@ -151,6 +154,7 @@ internal fun InfoDialog(topic: String, close: () -> Unit) {
         InfoTopic.SRTP -> R.string.info_srtp_title to SrtpChoices.map { it.info }
         InfoTopic.CAPTCHA -> R.string.tunnel_captcha to CaptchaInfo
         InfoTopic.PAUSE -> R.string.server_pause to listOf(R.string.info_pause)
+        InfoTopic.WIFI -> R.string.wifi_title to listOf(R.string.info_wifi, R.string.info_wifi_lists, R.string.info_wifi_location)
         else -> {
             LaunchedEffect(Unit) { close() }
             return

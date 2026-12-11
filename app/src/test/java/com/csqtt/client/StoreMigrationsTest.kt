@@ -100,6 +100,8 @@ class StoreMigrationsTest {
                 "peer_5", "connection_password_local_5", "csqtt_link_5", "csqtt_link_mode_5",
                 // step 13 (card p3-vk-phone-account): the profile's token is the phone's account from here
                 "vk_access_token_encrypted_2", "vk_access_token_user_id_2", "vk_accounts_v1", "vk_account_selected",
+                // step 18 (B6a-2): the Wi-Fi pause it has on keeps «В любой» as «Неизвестные сети: Пауза»
+                "wifi_unknown",
             ),
             changedKeys(before, after),
         )

@@ -92,8 +92,9 @@ class RoleSwitchesMigrationTest {
             val (before, after) = migrate(prefs)
             assertEquals(
                 "from $version",
+                // and step 18 (B6a-2): the Wi-Fi pause on keeps «В любой» as «Неизвестные сети: Пауза»
                 setOf("battery_saver_mode", "battery_saver_percent", "battery_optimization_prompt_handled",
-                    "permission_intro_shown", "store_schema_version"),
+                    "permission_intro_shown", "store_schema_version", "wifi_unknown"),
                 changed(before, after),
             )
             for (gone in listOf("battery_saver_mode", "battery_saver_percent", "battery_optimization_prompt_handled",
