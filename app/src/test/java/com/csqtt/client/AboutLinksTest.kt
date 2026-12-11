@@ -86,6 +86,8 @@ class AboutLinksTest {
         assertTrue("the note of what was left out", report.contains("ранние записи лога не вошли"))
         assertTrue("the newest record", report.contains("запись 500 "))
         assertFalse("the oldest record", report.contains("запись 1 "))
+        // as many of the newest as fit: the room used to within a couple of records (~220 characters each; the verify's V2)
+        assertTrue("${report.length}", report.length > 20_000 - 2 * 230)
         val small = supportReport("DEVICE", entries.takeLast(3), limit = 20_000, export = export)
         assertFalse(small.contains("не вошли"))
         assertTrue(small.contains("запись 498 ") && small.contains("запись 500 "))

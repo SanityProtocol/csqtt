@@ -29,16 +29,29 @@ internal fun supportReport(
     limit: Int = REPORT_LIMIT,
     export: (List<LogEntry>) -> String = { logExportText(it) },
 ): String {
-    var dropped = 0
-    var text = device + "\n\n" + export(entries)
-    // the newest records that fit: a GitHub issue's body takes 65 536 characters, the issue the report is pasted into
-    while (text.length > limit && dropped < entries.size) {
-        dropped += maxOf(1, (entries.size - dropped) / 8)
-        text = device + "\n\n" + "… ранние записи лога не вошли: $dropped. Весь лог — «Логи» → «Поделиться файлом».\n\n" +
-            export(entries.drop(dropped))
+    val whole = device + "\n\n" + export(entries)
+    if (whole.length <= limit) return whole
+    // the newest records that fit, each measured once (the verify's V2: the whole log was formatted again at every step):
+    // a GitHub issue's body takes 65 536 characters, the issue the report is pasted into
+    val bare = export(emptyList()).length
+    var room = limit - device.length - 2 - leftOut(entries.size).length - bare
+    var kept = 0
+    for (entry in entries.asReversed()) {
+        val size = export(listOf(entry)).length - bare
+        if (size > room) break
+        room -= size
+        kept++
     }
-    return text
+    // a record's size alone and inside the log can differ by its heading: one more out until it fits
+    var dropped = entries.size - kept
+    while (true) {
+        val text = device + "\n\n" + leftOut(dropped) + export(entries.drop(dropped))
+        if (text.length <= limit || dropped >= entries.size) return text
+        dropped++
+    }
 }
+
+private fun leftOut(count: Int): String = "… ранние записи лога не вошли: $count. Весь лог — «Логи» → «Поделиться файлом».\n\n"
 
 /** Under GitHub's 65 536 characters of an issue's body, with room for what the user writes above it. */
 internal const val REPORT_LIMIT = 60_000

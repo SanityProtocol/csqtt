@@ -146,12 +146,23 @@ class SettingsAboutTest {
             compose.waitUntil(10_000) { shown("Продолжить") }
             assertEquals("the period after a recreate", clock, periodClock())
 
+            // going on, it looks again; closed while it runs, it looks no more (the verify's V1)
+            val halted = MonitorSampler.taken.get()
+            compose.onNode(hasText("Продолжить") and hasClickAction()).performClick()
+            compose.waitUntil(10_000) { MonitorSampler.taken.get() > halted }
             Espresso.pressBack()
             compose.waitUntil(5_000) { !open(scenario, Routes.MONITOR) }
             compose.waitForIdle()
             val closed = MonitorSampler.taken.get()
             Thread.sleep(MonitorSampler.EVERY_MS + 1_500)
             assertEquals("the monitor sampled after its sheet was closed", closed, MonitorSampler.taken.get())
+
+            // opened again: a new period, the closed one's gone with its sheet
+            row("Монитор ресурсов").performScrollTo().performClick()
+            compose.waitUntil(5_000) { shown("Замер идёт, только пока это окно открыто") }
+            assertTrue("a new period", seconds(periodClock()) <= 1)
+            Espresso.pressBack()
+            compose.waitUntil(5_000) { !open(scenario, Routes.MONITOR) }
         }
     }
 }
