@@ -471,8 +471,7 @@ pub async fn run_groups(context: Arc<GroupContext>) {
         (0..hash_count).map(|_| Vec::new()).collect();
     let mut next_credential_id = 1usize;
 
-    let mut get_group_credentials = |group_index: usize| -> Arc<GroupCredentials> {
-        let hash_index = group_hash_index(group_index, hash_count);
+    let mut get_group_credentials = |group_index: usize, hash_index: usize| -> Arc<GroupCredentials> {
         let group_index_for_hash = group_index / hash_count;
         let cohort_index = credential_cohort_index(group_index_for_hash);
         while credentials_by_hash[hash_index].len() <= cohort_index {
@@ -491,71 +490,59 @@ pub async fn run_groups(context: Arc<GroupContext>) {
         credentials_by_hash[hash_index][cohort_index].clone()
     };
 
-    let mut tasks = tokio::task::JoinSet::new();
-    let mut spawned_groups = 0usize;
+    let mut tasks = tokio::task::JoinSet::<usize>::new();
+    let mut table = GroupTable::new(context.params.account_entry, hash_count);
 
-    let spawn_groups_up_to =
-        |target_total: usize,
-         tasks: &mut tokio::task::JoinSet<()>,
-         spawned: &mut usize,
-         get_creds: &mut dyn FnMut(usize) -> Arc<GroupCredentials>| {
-            let needed_groups = groups_for(
-                target_total,
-                context.params.group_size,
-                hash_count,
-                context.params.account_entry,
+    // one pass: a dead link hands its group the last assigned group's link (K10), then the groups the target needs start
+    let mut pass = |table: &mut GroupTable, tasks: &mut tokio::task::JoinSet<usize>| {
+        let unavailable: Vec<bool> = availability
+            .iter()
+            .map(|hash| hash.unavailable.load(Ordering::Acquire))
+            .collect();
+        let moved = table.links_died(&unavailable);
+        for group_index in &moved.cancel {
+            table.cancel(*group_index);
+        }
+        if moved.changed {
+            crate::log_error!(
+                "[ГРУППЫ] Ссылка не работает: её потоки переходят на рабочую, ссылок в работе {}",
+                table.assigned()
             );
-            while *spawned < needed_groups {
-                let group_index = *spawned;
-                let group_id = group_index + 1;
-                let group_creds = get_creds(group_index);
-                let group_context = context.clone();
-                let group_cancel = context.cancel.child_token();
-                tasks.spawn(async move {
-                    run_group(group_id, group_context, group_creds, group_cancel).await;
-                });
-                *spawned += 1;
-            }
-        };
-
-    // «Динамически» on «По ссылкам» (card p3-dynamic-streams, review F3): which links work, for the quiet count
-    let report_links = || {
-        if context.params.account_entry {
-            let unavailable: Vec<bool> = availability
-                .iter()
-                .map(|hash| hash.unavailable.load(Ordering::Acquire))
-                .collect();
-            let (first_working, dead) = working_links(&unavailable, context.params.group_size);
-            crate::stream_demand::links(context.params.group_size, first_working, dead);
+            crate::stream_demand::links(context.params.group_size * table.assigned());
+        }
+        let target = context.params.workers.load(Ordering::Acquire);
+        for (group_index, hash_index) in table.to_start(target, context.params.group_size) {
+            let group_id = group_index + 1;
+            let group_creds = get_group_credentials(group_index, hash_index);
+            let group_context = context.clone();
+            let group_cancel = context.cancel.child_token();
+            table.started(group_index, hash_index, group_cancel.clone());
+            tasks.spawn(async move {
+                run_group(group_id, group_context, group_creds, group_cancel).await;
+                group_index
+            });
         }
     };
 
-    let initial_workers = context.params.workers.load(Ordering::Acquire);
-    spawn_groups_up_to(
-        initial_workers,
-        &mut tasks,
-        &mut spawned_groups,
-        &mut get_group_credentials,
-    );
+    pass(&mut table, &mut tasks);
 
     loop {
         tokio::select! {
             biased;
             _ = context.cancel.cancelled() => break,
-            _ = context.scale_notify.notified() => {
-                report_links();
-                let current_workers = context.params.workers.load(Ordering::Acquire);
-                spawn_groups_up_to(current_workers, &mut tasks, &mut spawned_groups, &mut get_group_credentials);
-            }
+            _ = context.scale_notify.notified() => pass(&mut table, &mut tasks),
             result = tasks.join_next(), if !tasks.is_empty() => {
-                if let Some(Err(error)) = result {
-                    crate::log_error!("[СУПЕРВИЗОР] Задача группы завершилась аварийно: {error}");
+                match result {
+                    Some(Ok(group_index)) => table.ended(group_index),
+                    Some(Err(error)) => {
+                        crate::log_error!("[СУПЕРВИЗОР] Задача группы завершилась аварийно: {error}");
+                    }
+                    None => {}
                 }
-                // a dead link's group ended: a notify that came while a branch ran is lost (B4), so look again here
+                // a dead link's group ended, or a group handed its link over: a notify that came while a branch ran is
+                // lost (B4), so look again here
                 if !context.cancel.is_cancelled() {
-                    report_links();
-                    let current_workers = context.params.workers.load(Ordering::Acquire);
-                    spawn_groups_up_to(current_workers, &mut tasks, &mut spawned_groups, &mut get_group_credentials);
+                    pass(&mut table, &mut tasks);
                 }
                 if !context.cancel.is_cancelled() && tasks.is_empty() {
                     break;
@@ -1623,17 +1610,117 @@ fn groups_for(target_total: usize, group_size: usize, hash_count: usize, account
     if account_entry { needed.min(hash_count) } else { needed }
 }
 
-/// «По ссылкам» (account entry: group *g* on hash *g*): the first hash not marked unavailable, and the worker ids of every
-/// group on an unavailable one (bit *i* = id *i*, ids under 128).
-fn working_links(unavailable: &[bool], group_size: usize) -> (Option<usize>, u128) {
-    let group_size = group_size.max(1);
-    let mut dead = 0u128;
-    for (index, _) in unavailable.iter().enumerate().filter(|(_, unavailable)| **unavailable) {
-        for id in (index * group_size + 1..=(index + 1) * group_size).filter(|id| *id < 128) {
-            dead |= 1u128 << id;
+/// Card p3-dynamic-streams, review B7 (K10): which link each group runs on, and which groups run. Under account entry
+/// («По ссылкам») a group's stream numbers belong to the working links, not to a fixed link: when a link dies, its group
+/// takes the link of the last assigned group, which is let go of ([`hand_over`]) — so the numbers in use stay 1..n ×
+/// the working links, the server's stream limit (which refuses a number above it) counts only streams that can run, and
+/// the quiet group (the first) is always on a working link. One group a link at any moment: a group starts only when no
+/// running group holds its link. Other ways: group *g* on link *g* mod the links, as before.
+struct GroupTable {
+    account_entry: bool,
+    hash_count: usize,
+    /// account entry: each group index's link; the assigned ones are always the first
+    links: Vec<Option<usize>>,
+    /// account entry: the links already handed over
+    handled: Vec<bool>,
+    /// the groups started and not to start again, with the link each was started on
+    started: std::collections::HashMap<usize, usize>,
+    /// the running groups' cancels
+    running: std::collections::HashMap<usize, CancellationToken>,
+}
+
+/// What a pass of [`GroupTable::links_died`] changed: the groups to cancel (their link was handed over), and whether the
+/// assignment moved at all.
+struct HandedOver {
+    cancel: Vec<usize>,
+    changed: bool,
+}
+
+impl GroupTable {
+    fn new(account_entry: bool, hash_count: usize) -> Self {
+        Self {
+            account_entry,
+            hash_count,
+            links: (0..hash_count).map(Some).collect(),
+            handled: vec![false; hash_count],
+            started: std::collections::HashMap::new(),
+            running: std::collections::HashMap::new(),
         }
     }
-    (unavailable.iter().position(|unavailable| !unavailable), dead)
+
+    /// The groups that have a link: every link under account entry while it works.
+    fn assigned(&self) -> usize {
+        if self.account_entry { self.links.iter().flatten().count() } else { self.hash_count }
+    }
+
+    fn link_of(&self, group_index: usize) -> Option<usize> {
+        if self.account_entry {
+            self.links.get(group_index).copied().flatten()
+        } else {
+            Some(group_hash_index(group_index, self.hash_count))
+        }
+    }
+
+    /// Links newly unavailable: each hands its group over once.
+    fn links_died(&mut self, unavailable: &[bool]) -> HandedOver {
+        let mut moved = HandedOver { cancel: Vec::new(), changed: false };
+        if !self.account_entry {
+            return moved;
+        }
+        for (hash_index, dead) in unavailable.iter().enumerate().take(self.hash_count) {
+            if *dead && !self.handled[hash_index] {
+                self.handled[hash_index] = true;
+                moved.changed = true;
+                moved.cancel.extend(hand_over(&mut self.links, hash_index));
+            }
+        }
+        moved
+    }
+
+    fn cancel(&self, group_index: usize) {
+        if let Some(cancel) = self.running.get(&group_index) {
+            cancel.cancel();
+        }
+    }
+
+    fn held(&self, hash_index: usize) -> bool {
+        self.running.keys().any(|group| self.started.get(group) == Some(&hash_index))
+    }
+
+    /// The groups to start for a target of [target_total] streams: not started yet, with a link, and under account entry
+    /// a link no running group holds.
+    fn to_start(&self, target_total: usize, group_size: usize) -> Vec<(usize, usize)> {
+        let needed = groups_for(target_total, group_size, self.assigned(), self.account_entry);
+        (0..needed)
+            .filter(|group| !self.started.contains_key(group))
+            .filter_map(|group| self.link_of(group).map(|link| (group, link)))
+            .filter(|(_, link)| !(self.account_entry && self.held(*link)))
+            .collect()
+    }
+
+    fn started(&mut self, group_index: usize, hash_index: usize, cancel: CancellationToken) {
+        self.started.insert(group_index, hash_index);
+        self.running.insert(group_index, cancel);
+    }
+
+    /// A group ended. One handed another link meanwhile may start again on it; one that ended on its own link (its
+    /// credentials exhausted) is not started again, as before.
+    fn ended(&mut self, group_index: usize) {
+        self.running.remove(&group_index);
+        if self.started.get(&group_index).copied() != self.link_of(group_index) {
+            self.started.remove(&group_index);
+        }
+    }
+}
+
+/// Link [dead] stopped working: its group takes the link of the last assigned group, which is returned to be let go of;
+/// a dead link of the last group just leaves it unassigned. The assigned groups stay the first ones.
+fn hand_over(links: &mut [Option<usize>], dead: usize) -> Option<usize> {
+    let group = links.iter().position(|link| *link == Some(dead))?;
+    let last = links.iter().rposition(Option::is_some)?;
+    links[group] = links[last];
+    links[last] = None;
+    (last != group).then_some(last)
 }
 
 fn group_worker_ids(group_id: usize, total_workers: usize, group_size: usize) -> Range<usize> {
@@ -2063,22 +2150,72 @@ mod tests {
         }
     }
 
-    /// Card p3-dynamic-streams (review F3): a quiet «Динамически» run on two links whose first one is dead holds a group on
-    /// the second, and the dead link's ids are not among the streams it keeps.
+    /// Card p3-dynamic-streams (review B7, K10): a dead link's group takes the last assigned group's link, so the stream
+    /// numbers in use stay the first ones — first, middle, last and only link, and two in a row.
     #[test]
-    fn a_quiet_run_with_its_first_link_dead_has_a_group_on_the_second() {
-        assert_eq!(working_links(&[false, false], 3), (Some(0), 0));
-        let (first, dead) = working_links(&[true, false], 3);
-        assert_eq!((first, dead), (Some(1), 0b1110));
-        assert_eq!(working_links(&[true, true], 3), (None, 0b111_1110));
-        let target = Arc::new(AtomicUsize::new(6));
-        let demand = crate::stream_demand::StreamDemand::new(6, 6, target.clone(), Arc::new(tokio::sync::Notify::new()));
-        assert_eq!(groups_for(target.load(Ordering::Acquire), 3, 2, true), 1, "quiet: one group, link 1's");
-        demand.links(crate::stream_demand::links_quiet(3, first.unwrap()), dead);
-        let groups = groups_for(target.load(Ordering::Acquire), 3, 2, true);
-        assert_eq!(groups, 2);
-        assert_eq!(group_hash_index(groups - 1, 2), 1);
-        assert_eq!(group_worker_ids(groups, target.load(Ordering::Acquire), 3).collect::<Vec<_>>(), vec![4, 5, 6]);
+    fn a_dead_link_hands_its_group_the_last_link() {
+        let mut links = vec![Some(0), Some(1), Some(2)];
+        assert_eq!(hand_over(&mut links, 0), Some(2), "the last group lets its link go");
+        assert_eq!(links, vec![Some(2), Some(1), None]);
+        assert_eq!(hand_over(&mut links, 1), None, "the last assigned group's own link: it is just unassigned");
+        assert_eq!(links, vec![Some(2), None, None]);
+        assert_eq!(hand_over(&mut links, 2), None);
+        assert_eq!(links, vec![None, None, None]);
+        assert_eq!(hand_over(&mut links, 2), None, "a link no group holds");
+        let mut middle = vec![Some(0), Some(1), Some(2), Some(3)];
+        assert_eq!(hand_over(&mut middle, 1), Some(3));
+        assert_eq!(middle, vec![Some(0), Some(3), Some(2), None]);
+    }
+
+    /// K10 through the table: a quiet run on two links whose first dies runs its first group (numbers 1–3, under any
+    /// server limit of 3) on the second link; busy, the group on the link handed over is cancelled first, and the dead
+    /// link's group starts only once that link is free.
+    #[test]
+    fn the_first_group_moves_to_a_working_link() {
+        let quiet = |table: &GroupTable| table.to_start(3, 3);
+        let mut table = GroupTable::new(true, 2);
+        assert_eq!(quiet(&table), vec![(0, 0)]);
+        table.started(0, 0, CancellationToken::new());
+        let moved = table.links_died(&[true, false]);
+        assert!(moved.changed);
+        assert_eq!(moved.cancel, vec![1], "the second group hands its link over, though it does not run while quiet");
+        table.cancel(1);
+        assert_eq!(table.assigned(), 1);
+        assert!(quiet(&table).is_empty(), "the dead link's group still runs");
+        table.ended(0);
+        assert_eq!(quiet(&table), vec![(0, 1)], "the first group on the second link");
+        assert!(!table.links_died(&[true, false]).changed, "a link is handed over once");
+
+        // busy on three links: the middle one dies
+        let mut busy = GroupTable::new(true, 3);
+        let cancels: Vec<_> = (0..3).map(|_| CancellationToken::new()).collect();
+        for (group, link) in busy.to_start(9, 3) {
+            busy.started(group, link, cancels[group].clone());
+        }
+        let moved = busy.links_died(&[false, true, false]);
+        assert_eq!(moved.cancel, vec![2]);
+        busy.cancel(2);
+        assert!(cancels[2].is_cancelled());
+        busy.ended(1);
+        assert!(busy.to_start(9, 3).is_empty(), "link 3 is still held by the group handing it over");
+        busy.ended(2);
+        assert_eq!(busy.to_start(9, 3), vec![(1, 2)], "numbers 4–6 on link 3; 7–9 are let go of");
+        assert_eq!(busy.assigned(), 2);
+    }
+
+    /// The other ways keep their mapping, and a group that ended on its own link is not started again.
+    #[test]
+    fn other_ways_and_ended_groups_keep_todays_rules() {
+        let mut guest = GroupTable::new(false, 2);
+        assert_eq!(guest.to_start(30, 10), vec![(0, 0), (1, 1), (2, 0)]);
+        assert!(!guest.links_died(&[true, false]).changed);
+        guest.started(0, 0, CancellationToken::new());
+        guest.ended(0);
+        assert!(!guest.to_start(30, 10).iter().any(|(group, _)| *group == 0), "an ended group started again");
+        let mut account = GroupTable::new(true, 2);
+        account.started(0, 0, CancellationToken::new());
+        account.ended(0);
+        assert!(account.to_start(3, 3).is_empty(), "a group exhausted on its own link started again");
     }
 
     #[test]

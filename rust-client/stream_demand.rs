@@ -16,8 +16,8 @@
 //! server sends there is lost. So the run tells the server, on a stream it keeps, which streams it keeps
 //! (`KEEP:<gen>:<mask>`, session.rs `keep_sender`), and the server drops the rest and answers `KEPT:<gen>`; until that
 //! answer the word is sent again. The word moves ([`StreamDemand::mark`]) at a shrink, when a worker ends above the
-//! streams kept (it may have left a route), when a link dies («По ссылкам», [`links`]) and when a kept stream registers
-//! while the run is quiet (the start, a wake, a server restart). A server says it can in its connect line (`keep-v1`);
+//! streams kept (it may have left a route), when a dead link's numbers go («По ссылкам», [`links`]) and when a kept
+//! stream registers while the run is quiet (the start, a wake, a server restart). A server says it can in its connect line (`keep-v1`);
 //! with one that does not, the run holds its top from its first connect line on ([`server_keeps`]), as a fixed count does.
 //!
 //! A run without `-dynamic-workers` installs nothing here and keeps the fixed count's path unchanged.
@@ -43,9 +43,12 @@ pub const HOLD: Duration = Duration::from_secs(60);
 static ACTIVE: OnceLock<Arc<StreamDemand>> = OnceLock::new();
 
 pub struct StreamDemand {
-    /// what a quiet run holds: [`QUIET_WORKERS`], or under «По ссылкам» the groups up to the first working link ([`links`])
-    quiet: AtomicUsize,
+    /// what a quiet run holds: [`QUIET_WORKERS`], or the top when lower
+    quiet: usize,
     top: usize,
+    /// the stream numbers the run can hold: its top, or under «По ссылкам» n × the working links ([`links`]); a number
+    /// above it is never kept
+    cap: AtomicUsize,
     hold: Duration,
     /// the run's target (`RuntimeParams::workers`) and its scale signal
     target: Arc<AtomicUsize>,
@@ -75,8 +78,6 @@ struct State {
     bytes: i64,
     /// the last busy tick
     busy_at: Option<Instant>,
-    /// the ids of a dead link's group («По ссылкам»): never kept
-    dead: u128,
 }
 
 impl StreamDemand {
@@ -85,8 +86,9 @@ impl StreamDemand {
     pub fn new(top: usize, server: usize, target: Arc<AtomicUsize>, notify: Arc<Notify>) -> Arc<Self> {
         let quiet = QUIET_WORKERS.min(top).max(1);
         let demand = Arc::new(Self {
-            quiet: AtomicUsize::new(quiet),
+            quiet,
             top,
+            cap: AtomicUsize::new(top),
             hold: HOLD,
             target,
             notify,
@@ -95,7 +97,7 @@ impl StreamDemand {
             word: AtomicU32::new(0),
             acked: AtomicU32::new(0),
             keep_notify: Notify::new(),
-            state: Mutex::new(State { server, bytes: 0, busy_at: None, dead: 0 }),
+            state: Mutex::new(State { server, bytes: 0, busy_at: None }),
         });
         demand.write(&demand.lock(), false);
         demand
@@ -111,7 +113,11 @@ impl StreamDemand {
     }
 
     fn quiet(&self) -> usize {
-        self.quiet.load(Ordering::Acquire)
+        self.quiet
+    }
+
+    fn cap(&self) -> usize {
+        self.cap.load(Ordering::Acquire)
     }
 
     pub fn is_busy(&self) -> bool {
@@ -146,10 +152,10 @@ impl StreamDemand {
         self.keep_notify.notify_waiters();
     }
 
-    /// The streams the run keeps now: ids 1..=demand, a dead link's ids out. Bit *i* is worker id *i*.
-    fn kept_mask(&self, state: &State) -> u128 {
-        let top = self.demand().min(127) as u32;
-        (u128::MAX >> (127 - top)) & !1 & !state.dead
+    /// The streams the run keeps now: ids 1..=demand, none above the numbers it can hold. Bit *i* is worker id *i*.
+    fn kept_mask(&self) -> u128 {
+        let top = self.demand().min(self.cap()).min(127) as u32;
+        (u128::MAX >> (127 - top)) & !1
     }
 
     /// The `gen` stream `id` sends now: while the server has not answered the last word and `id` is a stream the run
@@ -162,14 +168,14 @@ impl StreamDemand {
         if generation == self.acked.load(Ordering::Acquire) || id >= 128 {
             return None;
         }
-        (self.kept_mask(&self.lock()) & (1u128 << id) != 0).then_some(generation)
+        (self.kept_mask() & (1u128 << id) != 0).then_some(generation)
     }
 
     /// The word itself, as it is now: `KEEP:<word>:<mask>`. The word is read before the mask (the verify's V3): what moves
     /// the word is written before it moves, so a mask newer than its word is only said again, never one older answered.
     pub fn keep_message(&self) -> String {
         let word = self.word.load(Ordering::Acquire);
-        let mask = self.kept_mask(&self.lock());
+        let mask = self.kept_mask();
         format!("KEEP:{word}:{mask:x}")
     }
 
@@ -186,24 +192,13 @@ impl StreamDemand {
         }
     }
 
-    /// «По ссылкам» (review F3): the quiet run holds the groups up to the first working link — the ones before it, dead
-    /// links, run no stream and their ids ([`State::dead`]) are never kept. `quiet` is that count, at most the top.
-    pub(crate) fn links(&self, quiet: usize, dead: u128) {
-        let quiet = quiet.clamp(1, self.top.max(1));
-        let mut state = self.lock();
-        if state.dead == dead && self.quiet() == quiet {
-            return;
+    /// «По ссылкам» (review B7, K10): a dead link's group took another link's place, and the numbers above n × the
+    /// working links are let go of: said, so the server drops them.
+    pub(crate) fn links(&self, cap: usize) {
+        let cap = cap.min(self.top);
+        if self.cap.swap(cap, Ordering::AcqRel) != cap {
+            self.mark();
         }
-        state.dead = dead;
-        let was_quiet = !self.is_busy();
-        self.quiet.store(quiet, Ordering::Release);
-        if was_quiet && !self.holds_top() {
-            self.demand.store(quiet, Ordering::Release);
-        }
-        crate::log_error!("[ПОТОКИ] Рабочие ссылки: в простое {quiet}");
-        self.write(&state, true);
-        drop(state);
-        self.mark();
     }
 
     /// The server's number (already capped by the logins held) changed: a ceiling on the demand.
@@ -247,9 +242,9 @@ impl StreamDemand {
             crate::log_error!("[ПОТОКИ] Простой {} с: {demand} потока", self.hold.as_secs());
         }
         self.write(&state, true);
-        // a shrink is said; so is a grow while a dead link's ids are out («По ссылкам»): the server's repair round would
-        // otherwise lift its mask at the grow and ask for them each minute (the verify's V4)
-        if demand != self.top || state.dead != 0 {
+        // a shrink is said; so is a grow while numbers are let go of («По ссылкам», a dead link): the server's repair
+        // round would otherwise lift its mask at the grow and ask for them each minute (the verify's V4)
+        if demand != self.top || self.cap() < self.top {
             drop(state);
             self.mark();
         }
@@ -342,19 +337,11 @@ pub fn registered(id: usize) {
     }
 }
 
-/// «По ссылкам» (worker.rs `run_groups`): which links work. `first_working`: the index of the first hash not marked
-/// unavailable, `None` with none left; `dead`: the ids of every group on an unavailable hash.
-pub fn links(group_size: usize, first_working: Option<usize>, dead: u128) {
-    if let (Some(demand), Some(first)) = (ACTIVE.get(), first_working) {
-        demand.links(links_quiet(group_size, first), dead);
+/// «По ссылкам» (worker.rs `run_groups`): the stream numbers the run can hold after a dead link's group moved (K10).
+pub fn links(cap: usize) {
+    if let Some(demand) = ACTIVE.get() {
+        demand.links(cap);
     }
-}
-
-/// The quiet count when the first working link is the `first`-th: the groups before it (dead) and the quiet streams of
-/// its own.
-pub(crate) fn links_quiet(group_size: usize, first: usize) -> usize {
-    let group_size = group_size.max(1);
-    group_size * first + QUIET_WORKERS.min(group_size)
 }
 
 #[cfg(test)]
@@ -511,39 +498,34 @@ mod tests {
         assert_eq!(fixed_or_unknown.keep_due(1), None, "a word before the connect line said keep-v1");
     }
 
-    /// «По ссылкам» (review F3): the first link dead, the quiet run holds the groups up to the next working one, and the
-    /// dead link's ids are never kept; a busy run keeps its top until it shrinks to that.
+    /// «По ссылкам» (review B7, K10): a dead link's group moved and the numbers above n × the working links go — said at
+    /// once, and at every grow while they are out, so the server's round never asks for them.
     #[test]
-    fn a_quiet_run_follows_the_first_working_link() {
+    fn numbers_let_go_with_a_dead_link_are_never_kept() {
         let (demand, target) = keeping(9);
         assert_eq!(at(&target), 3);
-        let dead = 0b1110; // ids 1–3: link 1's group
-        demand.links(6, dead);
-        assert_eq!((at(&target), demand.demand()), (6, 6));
-        let generation = demand.keep_due(4).expect("the dead link is said");
-        assert_eq!(demand.keep_due(1), None, "a dead link's stream says nothing");
-        assert_eq!(demand.keep_message(), format!("KEEP:{generation}:70"));
-        demand.server_kept(generation);
-        demand.links(6, dead);
-        assert_eq!(demand.keep_due(4), None, "the same links said again");
-        // busy: the top, without the dead ids — said, so the server's round never asks for them; quiet again: the working
-        // link's group
+        demand.links(6);
+        let quiet_word = demand.keep_due(1).expect("the numbers let go of are said");
+        assert_eq!(demand.keep_message(), format!("KEEP:{quiet_word}:e"), "quiet: still 1–3");
+        demand.server_kept(quiet_word);
+        demand.links(6);
+        assert_eq!(demand.keep_due(1), None, "the same links said again");
         demand.tick(BUSY_BYTES);
-        assert_eq!(at(&target), 9);
-        let busy_word = demand.keep_due(4).expect("a grow with a dead link is said");
-        assert_eq!(demand.keep_message(), format!("KEEP:{busy_word}:3f0"));
+        assert_eq!(at(&target), 9, "the target stays the top: groups_for caps the groups at the links left");
+        let busy_word = demand.keep_due(4).expect("a grow with numbers let go of is said");
+        assert_eq!(demand.keep_message(), format!("KEEP:{busy_word}:7e"), "busy: 1–6, never 7–9");
+        assert_eq!(demand.keep_due(7), None, "a number let go of says nothing");
+        demand.server_kept(busy_word);
         crate::clock::tests::sleep(HOLD);
         demand.tick(BUSY_BYTES);
-        assert_eq!(at(&target), 6);
-        assert_eq!(demand.keep_message(), format!("KEEP:{}:70", demand.word.load(Ordering::Acquire)));
+        assert_eq!(at(&target), 3);
     }
 
     #[test]
     fn the_kept_mask_covers_every_id_up_to_the_demand() {
         let (demand, _) = keeping(100);
         demand.tick(BUSY_BYTES);
-        let state = demand.lock();
-        assert_eq!(demand.kept_mask(&state), (u128::MAX >> 27) & !1);
-        assert_eq!(demand.kept_mask(&state).count_ones(), 100);
+        assert_eq!(demand.kept_mask(), (u128::MAX >> 27) & !1);
+        assert_eq!(demand.kept_mask().count_ones(), 100);
     }
 }

@@ -1530,6 +1530,15 @@ impl StreamRepairRound {
         !self.last_missing.is_empty()
             || (!self.alive_ids.is_empty() && self.alive_sent < STREAM_ALIVE_REPEAT)
     }
+
+    /// Whether the round stays: while its run has streams here; an active one a minute after the last, an inactive one an
+    /// hour ([`EPOCH_IDLE_TTL_MS`]) — kept so a run that comes back goes on with its sequence (the client skips an ask
+    /// at or below the last it took), then gone: it was kept for good, one a run, until a restart (the verify's B6; a quiet
+    /// «Динамически» run's round is inactive since its KEEP).
+    fn outlives(&self, in_inventory: bool, now_ms: u64) -> bool {
+        let ttl = if self.active() { STREAM_ROUND_ORPHAN_TTL_MS } else { EPOCH_IDLE_TTL_MS };
+        in_inventory || now_ms.saturating_sub(self.last_seen_ms) < ttl
+    }
 }
 
 pub(crate) enum ProtocolCommand {
@@ -3423,11 +3432,8 @@ impl ProtocolEngine {
                 });
             }
         }
-        self.stream_repairs.retain(|identity, round| {
-            inventory.contains_key(identity)
-                || !round.active()
-                || now_ms.saturating_sub(round.last_seen_ms) < STREAM_ROUND_ORPHAN_TTL_MS
-        });
+        self.stream_repairs
+            .retain(|identity, round| round.outlives(inventory.contains_key(identity), now_ms));
         for action in actions.drain(..) {
             let selected_carriers = action.carriers.len();
             let sent_carriers = self.send_stream_control(&action.carriers, &action.payload, sink);
@@ -7048,6 +7054,19 @@ mod tests {
         add(12, "", DeviceKey::Legacy, 0, "", 9);
         let stranger = sessions.get(&11).unwrap().clone();
         assert_eq!(streams_let_go(&sessions, &stranger, &session_epoch_identity(&stranger), 0b10), None);
+    }
+
+    /// The verify's B6: a round whose run has no stream here goes — an active one after a minute, an inactive one after an
+    /// hour — where an inactive one stayed until the server restarted.
+    #[test]
+    fn a_round_whose_run_is_gone_goes() {
+        let mut round = StreamRepairRound { last_seen_ms: 1_000, ..Default::default() };
+        assert!(round.outlives(true, 1_000 + 10 * EPOCH_IDLE_TTL_MS), "a run with streams here lost its round");
+        assert!(round.outlives(false, 1_000 + EPOCH_IDLE_TTL_MS - 1));
+        assert!(!round.outlives(false, 1_000 + EPOCH_IDLE_TTL_MS), "an inactive round outlived its run by an hour");
+        round.last_missing = vec![4];
+        assert!(round.outlives(false, 1_000 + STREAM_ROUND_ORPHAN_TTL_MS - 1));
+        assert!(!round.outlives(false, 1_000 + STREAM_ROUND_ORPHAN_TTL_MS));
     }
 
     /// K9 through the engine: once a run's KEEP reaches it, the repair round no longer asks for the ids the run let go of.
