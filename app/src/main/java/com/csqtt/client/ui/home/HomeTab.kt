@@ -173,6 +173,7 @@ internal fun HomeTab(
     // card p3-dion (D42): whether the connection's server hands out calls — «Туннель»'s own rule (serverCallsOffered)
     val connectionLinkMode by connection.csqttLinkMode.collectAsStateWithLifecycle(initialValue = false)
     val connectionLink by connection.csqttLink.collectAsStateWithLifecycle(initialValue = "")
+    val connectionLinkCalls = remember(connectionLink) { com.csqtt.client.ui.legacy.utils.parseCsqttLink(connectionLink)?.calls }
     val connectionProfile by connection.selectedProfileIndex.collectAsStateWithLifecycle(initialValue = -1)
     val vkRefused by connection.vkAccountRefused.collectAsStateWithLifecycle(initialValue = ConnectionStartCache.refused.orEmpty())
     val notifications = rememberNotificationsEnabled()
@@ -211,7 +212,7 @@ internal fun HomeTab(
             vkHas = connectionHeld.vkHas(connectionIdentity ?: VkIdentity.Auto),
             serverOffers = serverCallsOffered(
                 connectionAccess ?: VkAccess.Around, connectionLinkMode,
-                com.csqtt.client.ui.legacy.utils.parseCsqttLink(connectionLink)?.calls,
+                connectionLinkCalls,
                 com.csqtt.client.ui.tunnel.ServerAccounts.states[connectionProfile]?.status?.offersServerCalls == true,
             ),
         ),

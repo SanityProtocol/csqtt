@@ -507,15 +507,15 @@
     <string name="dion_sign_in_not_sent">Не отправлено — войдите снова</string>
     <string name="home_choose_vk">Выбрать VK</string>
     <string name="home_providers_both_text">Ни VK, ни Dion не дали войти в звонки по ссылкам. «С сервера» звонки раздаёт сервер; если и он не даст — подключение войдёт своим звонком.</string>
-    <string name="home_dion_unreachable_text">Сеть не пускает к Dion — запасной сам не включается. Выберите провайдера VK или звонки «С сервера».</string>
+    <string name="home_dion_unreachable_text">Сеть не пускает к Dion — запасной сам не включается. Выберите провайдера VK.</string>
     <string name="home_dion_rooms_text">Сервер заменит её сам — новая придёт при подключении. Пока выберите провайдера VK.</string>
     <string name="home_dion_closed_text">Dion не пускает гостей в комнату сервера. Выберите провайдера VK.</string>
     <!-- card p3-dion, D42: the provider stops with no VK link to choose — the server's calls where it hands them out, else
          «Свой звонок» -->
-    <string name="home_dion_rooms_text_server">Сервер заменит её сам — новая придёт при подключении. Пока звонки может раздать сервер.</string>
+    <string name="home_dion_rooms_text_server">Сервер заменит её сам — новая придёт при подключении. Или включите «С сервера»: звонки раздаст сервер.</string>
     <string name="home_dion_closed_text_server">Dion не пускает гостей в комнату сервера. Звонки может раздать сервер.</string>
     <string name="home_dion_unreachable_text_server">Сеть не пускает к Dion, а ссылок VK у подключения нет. Звонки может раздать сервер.</string>
-    <string name="home_dion_rooms_text_own">Сервер заменит её сам — новая придёт при подключении. А пока «Свой звонок» войдёт в VK гостем или аккаунтом.</string>
+    <string name="home_dion_rooms_text_own">Сервер заменит её сам — новая придёт при подключении. Или включите «Свой звонок»: он войдёт в VK гостем или аккаунтом.</string>
     <string name="home_dion_closed_text_own">Dion не пускает гостей в комнату сервера. «Свой звонок» войдёт в VK гостем или аккаунтом.</string>
     <string name="home_dion_unreachable_text_own">Сеть не пускает к Dion, а ссылок VK у подключения нет. «Свой звонок» войдёт в VK гостем или аккаунтом.</string>
     <string name="home_providers_both_text_own">Ни VK, ни Dion не дали войти в звонки по ссылкам. «Свой звонок» войдёт в VK гостем или аккаунтом.</string>
