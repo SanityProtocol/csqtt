@@ -48,8 +48,8 @@ class DormantIsConnectedTest {
 
     @Test
     fun `the notification names no stream count at rest`() {
-        assertEquals("Подключено", tunnelNotificationTitle(ConnectionState.Connected(0)))
-        assertEquals("Подключено • Потоков: 10", tunnelNotificationTitle(ConnectionState.Connected(10)))
+        assertEquals("Подключено", tunnelNoticeFor(ConnectionState.Connected(0), "", shown = 0, running = 10).title)
+        assertEquals("Подключено · потоки 10 / 10", tunnelNoticeFor(ConnectionState.Connected(10), "", shown = 10, running = 10).title)
     }
 
     @Test

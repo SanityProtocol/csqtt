@@ -91,7 +91,7 @@
         <service
             android:name=".QuickToggleTileService"
             android:exported="true"
-            android:icon="@drawable/ic_c_logo"
+            android:icon="@drawable/ic_stat_c"
             android:label="@string/app_name"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>
@@ -142,7 +142,7 @@
 
         <receiver
             android:name=".VpnWidgetProvider"
-            android:label="CSQTT ВПН Виджет"
+            android:label="@string/app_name"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />

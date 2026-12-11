@@ -10,7 +10,6 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.content.res.Configuration
 import android.net.wifi.WifiInfo
 import android.os.Build
 import android.os.IBinder
@@ -24,10 +23,8 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
+import com.csqtt.client.ui.design.Tone
 import androidx.core.content.ContextCompat
-import androidx.compose.ui.graphics.toArgb
-import com.csqtt.client.ui.design.DarkPalette
-import com.csqtt.client.ui.design.LightPalette
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CancellationException
@@ -56,8 +53,6 @@ private const val NETWORK_LOSS_GRACE_MS = 2_000L
 // Network callbacks drive the Wi-Fi auto-pause; this poll is only a safety net. The pause now lasts as long as the
 // phone stays on Wi-Fi (hours), so a 1 s poll woke the app every second for all of it.
 private const val AUTO_PAUSE_WIFI_RECONCILE_MS = 15_000L
-// the lock screen shows this tunnel notice: it never names the network (B5f2, F6)
-private const val WIFI_PAUSE_NOTICE = "Ожидание. Автопауза при Wi-Fi"
 private const val AWAIT_NETWORK_SHOWN_AFTER_MS = 5_000L
 private const val AWAIT_NETWORK_RESCAN_MS = 15_000L
 // M-74: the tunnel service refreshes due subscriptions at most this often while connected
@@ -105,6 +100,8 @@ internal sealed class AccountResolution {
 class TunnelService : Service() {
     private val serviceJob = SupervisorJob()
     private val serviceScope = CoroutineScope(serviceJob + Dispatchers.Default)
+    @Volatile
+    private var profileNames: Map<Int, String> = emptyMap()
 
     // P3 §1.9: the CPU and the Wi-Fi radio are held only while that buys something (TunnelLockPolicy)
     private val locks by lazy { TunnelLocks(this) }
@@ -176,6 +173,8 @@ class TunnelService : Service() {
         instance = this
         TunnelManager.activeScope = serviceScope
         createNotificationChannel()
+        // the profiles' names, for the notice's header (F-Notifications' «Хельсинки»): read here, never at a post
+        serviceScope.launch { SettingsStore(applicationContext).profileList.collect { list -> profileNames = list.toMap() } }
 
         connectivityManager = getSystemService(ConnectivityManager::class.java)
         registerAirplaneModeReceiver()
@@ -203,7 +202,7 @@ class TunnelService : Service() {
                 // a start never begins paused for a server's work: only a run's switch over a tunnel that runs asks that
                 TunnelManager.workPause.value = null
                 TunnelManager.beginStartRequest(applicationContext)
-                val notification = createNotification("Запуск...")
+                val notification = createNotification()
                 if (!tryStartPersistentForeground(notification, "запуск VPN")) {
                     TunnelManager.starting.value = false
                     TunnelManager.recordRunFailure(StopCause.FOREGROUND_REFUSED, applicationContext)
@@ -472,7 +471,7 @@ class TunnelService : Service() {
         resourcesReleased = false
         TunnelManager.beginStartRequest(applicationContext)
         val notification = createNotification(
-            if (switching) ProfileSwitch.notice(TunnelManager.switchTarget, TunnelManager.sourceProfile) else "Восстановление соединения...",
+            if (switching) ProfileSwitch.notice(TunnelManager.switchTarget, TunnelManager.sourceProfile) else "Восстановление соединения…",
         )
         if (!tryStartPersistentForeground(notification, "восстановление VPN")) {
             TunnelManager.starting.value = false
@@ -769,7 +768,7 @@ class TunnelService : Service() {
             serviceScope.launch { reconcileWifiAutoPause() }
             return
         }
-        updateNotification("Подключение...")
+        updateNotification("")
         reconcileLocks()
 
         CaptchaWebViewManager.onTunnelStart(applicationContext)
@@ -996,7 +995,7 @@ class TunnelService : Service() {
                         false,
                         LogLevel.NET,
                     )
-                    withContext(Dispatchers.Main) { if (!isStopping) updateNotification(ConnectionState.WaitingForNetwork.label) }
+                    withContext(Dispatchers.Main) { if (!isStopping) updateNotification(createNotification(state = ConnectionState.WaitingForNetwork)) }
                     while (isActive) {
                         delay(AWAIT_NETWORK_RESCAN_MS)
                         // the networks looked at again in case a callback was missed
@@ -1431,7 +1430,7 @@ class TunnelService : Service() {
             false,
             LogLevel.NET,
         )
-        updateNotification("Подключение...")
+        updateNotification("")
         if (!restoreTunnel()) stopTunnel()
     }
 
@@ -1650,12 +1649,12 @@ class TunnelService : Service() {
             return
         }
         val state = TunnelManager.connectionState.value
-        val title = tunnelNotificationTitle(state)
-        val text = statusText(state)
-        // the state's label goes out at once; the stream count and the figures wait for the 5 s spacing
+        val notification = createNotification(statusText(state), state)
+        val said = notification.extras.let { "${it.getCharSequence(Notification.EXTRA_TITLE)}\n${it.getCharSequence(Notification.EXTRA_TEXT)}" }
+        // the state's word goes out at once; the stream count and the figures wait for the 5 s spacing
         if (!notificationThrottle.shouldPost(
                 state = state.label,
-                text = "$title\n$text",
+                text = said,
                 nowMs = SystemClock.elapsedRealtime(),
                 screenOn = true,
                 visible = ::isNotificationVisible,
@@ -1663,11 +1662,7 @@ class TunnelService : Service() {
         ) {
             return
         }
-        getSystemService(NotificationManager::class.java)
-            .notify(
-                TUNNEL_NOTIFICATION_ID,
-                createNotification(text, title = title, captcha = state is ConnectionState.CaptchaNeeded),
-            )
+        getSystemService(NotificationManager::class.java).notify(TUNNEL_NOTIFICATION_ID, notification)
     }
 
     /** The traffic; in a list rule on a Wi-Fi whose name Android does not give, why the pause does not act (B5f2, M-54). */
@@ -1679,17 +1674,13 @@ class TunnelService : Service() {
 
     private fun statusNotification(): Notification {
         val state = TunnelManager.connectionState.value
-        return createNotification(
-            statusText(state),
-            title = tunnelNotificationTitle(state),
-            captcha = state is ConnectionState.CaptchaNeeded,
-        )
+        return createNotification(statusText(state), state)
     }
 
     private fun createNotificationChannel() {
         val channel = NotificationChannel(
             TUNNEL_NOTIFICATION_CHANNEL_ID,
-            "CSQTT Туннель",
+            getString(R.string.channel_tunnel),
             NotificationManager.IMPORTANCE_LOW
         ).apply {
             description = "Уведомление о работе туннеля"
@@ -1702,25 +1693,30 @@ class TunnelService : Service() {
         getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
     }
 
-    /**
-     * A pause's notice (P3 B4b-2): a server's work says which and where («Пауза · работа на сервере»); the Wi-Fi's never
-     * names the network (the lock screen shows it: B5f2, F6). Both have «Возобновить» beside «Отключить».
-     */
-    private fun pausedNotification(): Notification {
-        val work = TunnelManager.pausedForWork.value
-        return if (work == null) createNotification(WIFI_PAUSE_NOTICE, paused = true)
-        else createNotification(work.notice, title = WorkPause.NOTICE_TITLE, paused = true)
-    }
+    /** A pause's notice (P3 B4b-2): the Wi-Fi's or a server's work, with «Возобновить» beside «Отключить». */
+    private fun pausedNotification(): Notification =
+        createNotification(state = if (TunnelManager.pausedForWork.value == null) ConnectionState.PausedOnWifi else ConnectionState.PausedForWork)
 
-    /** [paused]: «Возобновить» comes before «Отключить» (the operator, 2026-12-03), the icon in the pause's colour. */
-    private fun createNotification(
-        text: String,
-        actionName: String = "STOP",
-        actionTitle: String = "Отключить",
-        title: String = "CSQTT",
-        captcha: Boolean = false,
-        paused: Boolean = false,
-    ): Notification = tunnelNotification(this, text, actionName, actionTitle, title, captcha, paused)
+    /**
+     * The tunnel's notice for [state] — by default the state as of now, derived at once from the run's inputs: a
+     * transition posts right after it changes them, before the combined flow has moved (the plan's review, Round 2) —
+     * with [line] under its word where the state has no line of its own (P3 B6b-3, F-Notifications).
+     */
+    private fun createNotification(line: String = "", state: ConnectionState = TunnelManager.currentConnectionState()): Notification {
+        val work = TunnelManager.pausedForWork.value
+        val uptime = TunnelManager.uptime.value
+        return tunnelNotification(
+            this,
+            tunnelNoticeFor(
+                state, line, TunnelManager.shownWorkers.value, TunnelManager.runningWorkers.value,
+                work?.let { WorkPause.NOTICE_TITLE to it.notice },
+            ),
+            profileName = profileNames[TunnelManager.runTargetProfile()],
+            // the run's time, ticked by the system itself (no repost), while the connection carries traffic
+            startedAtWallMs = uptime.startedAtMs.takeIf { it > 0 && showsTraffic(state) }
+                ?.let { System.currentTimeMillis() - (SystemClock.elapsedRealtime() - it) },
+        )
+    }
 
     /** [forRun]: a deploy's foreground never takes the location type (review F3). */
     private fun startPersistentForeground(notification: Notification, forRun: Boolean = true) {
@@ -1743,7 +1739,7 @@ class TunnelService : Service() {
     }
 
     /** A one-off notice at a transition (start, pause, deploy); the status posts that follow are not held back by it. */
-    private fun updateNotification(text: String) = updateNotification(createNotification(text))
+    private fun updateNotification(line: String) = updateNotification(createNotification(line))
 
     private fun updateNotification(notification: Notification) {
         notificationThrottle.invalidate()
@@ -1873,18 +1869,16 @@ class TunnelService : Service() {
 }
 
 /**
- * The tunnel's one notification (TunnelService's), built out of the service so a test reads what it carries. [paused]:
- * «Возобновить» comes before «Отключить» (the operator, 2026-12-03), and the icon is in the pause's colour — both pauses,
- * the Wi-Fi's and a server's work (§0 item 25; the operator, 2026-12-09: «use the "paused" colour for the curtain icon»).
+ * The tunnel's one notification (TunnelService's), built out of the service so a test reads what it carries: [notice]'s
+ * words, its tone's colour (P3 B6b-3; the pause's since §0 item 25), «Решить капчу» while a captcha waits, «Возобновить»
+ * before «Отключить» while paused (the operator, 2026-12-03). [profileName], the board's «Хельсинки», is in the body;
+ * [startedAtWallMs], when given, is the run's start the system's chronometer counts from.
  */
 internal fun tunnelNotification(
     context: Context,
-    text: String,
-    actionName: String = "STOP",
-    actionTitle: String = "Отключить",
-    title: String = "CSQTT",
-    captcha: Boolean = false,
-    paused: Boolean = false,
+    notice: TunnelNotice,
+    profileName: String? = null,
+    startedAtWallMs: Long? = null,
 ): Notification {
     val openIntent = PendingIntent.getActivity(
         context, 0,
@@ -1893,8 +1887,8 @@ internal fun tunnelNotification(
     )
 
     val stopIntent = PendingIntent.getService(
-        context, if (actionName == "STOP") 1 else 2,
-        Intent(context, TunnelService::class.java).apply { action = actionName },
+        context, 1,
+        Intent(context, TunnelService::class.java).apply { action = "STOP" },
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
     )
 
@@ -1904,42 +1898,46 @@ internal fun tunnelNotification(
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
     )
 
+    // the profile's name in the body, never in the title's row, where Android puts a sub text and the time and would cut
+    // the title short («Подключено · пото…» on a 1080 px phone): the only line where there is no other, under the
+    // traffic once the notice is opened
+    val name = profileName?.takeIf { it.isNotBlank() }
+    val text = notice.text.ifEmpty { name.orEmpty() }
+    val opened = listOfNotNull(notice.text.ifEmpty { null }, name).joinToString("\n")
     return NotificationCompat.Builder(context, TUNNEL_NOTIFICATION_CHANNEL_ID)
-        .setContentTitle(title)
+        .setContentTitle(notice.title)
         .setContentText(text.ifEmpty { null })
+        .apply { if (opened.isNotEmpty() && opened != text) setStyle(NotificationCompat.BigTextStyle().bigText(opened)) }
         .setSmallIcon(R.drawable.ic_stat_c)
+        .setColor(toneColor(context, notice.tone))
         .setOngoing(true)
         .setLocalOnly(true)
         .setContentIntent(openIntent)
         .apply {
             // «Нужна капча» (B5h2): the captcha screen, which follows the ask the core is waiting on
-            if (captcha) {
+            if (notice.captcha) {
                 val solve = PendingIntent.getActivity(
                     context, 5, ManlCaptchaWebViewManager.promptIntent(context),
                     PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
                 )
                 addAction(0, "Решить капчу", solve)
             }
-            if (paused) {
+            if (notice.paused) {
                 val resume = PendingIntent.getService(
                     context, 6, Intent(context, TunnelService::class.java).setAction(TunnelService.ACTION_RESUME),
                     PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
                 )
                 addAction(0, "Возобновить", resume)
-                setColor(pauseColor(context))
             }
+            if (startedAtWallMs != null) setWhen(startedAtWallMs).setShowWhen(true).setUsesChronometer(true)
+            else setWhen(0L).setShowWhen(false).setUsesChronometer(false)
         }
-        .addAction(R.drawable.ic_stop, actionTitle, stopIntent)
+        .addAction(R.drawable.ic_stop, "Отключить", stopIntent)
         .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
-
         .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-
         .setCategory(NotificationCompat.CATEGORY_SERVICE)
-        .setOnlyAlertOnce(true) 
-        .setSilent(true) 
-        .setShowWhen(false)
-        .setUsesChronometer(false)
-        .setWhen(0L)
+        .setOnlyAlertOnce(true)
+        .setSilent(true)
         .setPriority(NotificationCompat.PRIORITY_LOW)
         .setDeleteIntent(restoreIntent)
         .build()
@@ -1952,7 +1950,4 @@ internal fun tunnelNotification(
  * The pause's colour (§0 item 25): «Главная»'s own `warn` — the paused C and «Пауза» — of the palette the shade is drawn
  * in, the system's light or dark (an app set to dark over a light system still has a light shade).
  */
-internal fun pauseColor(context: Context): Int {
-    val night = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
-    return (if (night) DarkPalette else LightPalette).warn.toArgb()
-}
+internal fun pauseColor(context: Context): Int = toneColor(context, Tone.NeedsYou)

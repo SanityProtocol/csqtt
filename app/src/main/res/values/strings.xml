@@ -5,7 +5,7 @@
 <resources>
     <string name="app_name">CSQTT</string>
     <string name="widget_disconnected">Отключено</string>
-    <string name="widget_toggle_vpn">Переключить VPN</string>
+    <string name="widget_start">Включить</string>
 
     <!-- The one design (2.6.0, P3). Every string a screen under ui/ shows is here (D12): StringsInResourcesTest. -->
     <string name="brand_name">CSQTT</string>
@@ -410,6 +410,12 @@
     <string name="settings_updates_checked_day">Проверено %1$s в %2$s</string>
     <string name="settings_updates_check">Проверить</string>
     <string name="settings_updates_checking">Проверяем…</string>
+    <!-- the notification channels, as the board names them (P3 B6b-3, F-Notifications) -->
+    <string name="channel_tunnel">CSQTT: туннель</string>
+    <string name="channel_captcha">Уведомления защиты (Капча)</string>
+    <string name="channel_stops">CSQTT: отключения</string>
+    <string name="channel_background">CSQTT: фоновые операции</string>
+    <string name="channel_wifi">CSQTT: новые сети Wi-Fi</string>
     <!-- the update dialog (P3 B6b-2, F-Update; D13, M-91) and «Проверить»'s answers in the shell's message -->
     <string name="update_title">Доступно обновление</string>
     <string name="update_text">Вышла новая версия %1$s. Можно открыть страницу выпуска и обновиться вручную.</string>

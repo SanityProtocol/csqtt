@@ -6,6 +6,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import androidx.core.app.NotificationCompat
+import com.csqtt.client.ui.design.Tone
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -160,7 +161,7 @@ object ManlCaptchaWebViewManager {
 
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "Уведомления защиты (Капча)",
+            context.getString(R.string.channel_captcha),
             NotificationManager.IMPORTANCE_HIGH
         )
         notificationManager.createNotificationChannel(channel)
@@ -176,7 +177,9 @@ object ManlCaptchaWebViewManager {
         )
 
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_dialog_alert)
+            // one icon for every notice, the C; a question: orange (P3 B6b-3, F-Notifications)
+            .setSmallIcon(R.drawable.ic_stat_c)
+            .setColor(toneColor(context, Tone.NeedsYou))
             .setContentTitle("Требуется подтверждение капчи")
             .setContentText("ВК запросил проверку безопасности. Нажмите для решения.")
             .setPriority(NotificationCompat.PRIORITY_HIGH)

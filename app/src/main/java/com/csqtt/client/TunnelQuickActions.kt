@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.VpnService
 import android.widget.Toast
+import com.csqtt.client.ui.shell.Tab
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -199,12 +200,17 @@ internal fun Intent.tunnelSettings(): TunnelStartSettings = TunnelStartSettings(
 )
 
 /** What a tap on the tile or the widget does (M-44). */
-internal enum class QuickTap { IGNORE, STOP, OPEN_CAPTCHA, START }
+internal enum class QuickTap { IGNORE, STOP, OPEN_CAPTCHA, RESUME, START }
 
-/** B5h2 (B5): «Нужна капча» opens the captcha instead of stopping; the app and the notification still stop. */
+/**
+ * B5h2 (B5): «Нужна капча» opens the captcha instead of stopping; the app and the notification still stop. A pause, the
+ * Wi-Fi's or a server's work, is resumed, as Home's C does (P3 B6b-3; the operator, 2026-12-11, Q1: «A»): «Отключить» is
+ * in the notification beside «Возобновить».
+ */
 internal fun quickTapFor(state: ConnectionState, stopping: Boolean): QuickTap = when {
     state is ConnectionState.Stopping || stopping -> QuickTap.IGNORE
     state is ConnectionState.CaptchaNeeded -> QuickTap.OPEN_CAPTCHA
+    state.paused -> QuickTap.RESUME
     state.powerIsOn -> QuickTap.STOP
     else -> QuickTap.START
 }
@@ -221,6 +227,10 @@ internal suspend fun toggleTunnelFromQuickAction(context: Context, open: (Intent
             context.startService(Intent(context, TunnelService::class.java).apply { action = QuickTunnelAction.STOP })
             return
         }
+        QuickTap.RESUME -> {
+            TunnelStart.resume(context)
+            return
+        }
         QuickTap.START -> Unit
     }
     val openMain = Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -232,7 +242,8 @@ internal suspend fun toggleTunnelFromQuickAction(context: Context, open: (Intent
     val startIntent = buildTunnelStartIntent(context)
     if (startIntent == null) {
         context.showRaisedToast("Заполните настройки подключения в CSQTT", Toast.LENGTH_LONG)
-        open(openMain)
+        // the settings it lacks are «Туннель»'s (F-TileWidget)
+        open(Intent(openMain).putExtra(MainActivity.EXTRA_TAB, Tab.Tunnel.name))
         return
     }
     context.startForegroundService(startIntent)

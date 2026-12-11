@@ -68,8 +68,8 @@ class ConnectionStateModelTest {
             assertTrue("$on", on.powerIsOn)
             assertEquals("$on", on is ConnectionState.Connected, on.label == "Подключено")
         }
-        assertEquals("Подключено • Потоков: 18", tunnelNotificationTitle(ConnectionState.Connected(18)))
-        assertEquals("Сервер не отвечает", tunnelNotificationTitle(ConnectionState.ServerNotResponding))
+        assertEquals("Подключено · потоки 18 / 20", tunnelNoticeFor(ConnectionState.Connected(18), "", shown = 18, running = 20).title)
+        assertEquals("Сервер не отвечает", tunnelNoticeFor(ConnectionState.ServerNotResponding, "", shown = 18, running = 20).title)
     }
 
     @Test

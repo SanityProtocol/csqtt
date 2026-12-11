@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
+import com.csqtt.client.ui.design.Tone
 import androidx.core.content.ContextCompat
 
 /**
@@ -447,7 +448,7 @@ internal object StopNotice {
         }
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
         manager.createNotificationChannel(
-            NotificationChannel(CHANNEL_ID, "CSQTT: отключения", NotificationManager.IMPORTANCE_DEFAULT).apply {
+            NotificationChannel(CHANNEL_ID, context.getString(R.string.channel_stops), NotificationManager.IMPORTANCE_DEFAULT).apply {
                 description = "Туннель остановился сам: причина и что сделать"
             },
         )
@@ -459,6 +460,8 @@ internal object StopNotice {
         )
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_c)
+            // stopped by itself: red (P3 B6b-3, F-Notifications' legend)
+            .setColor(toneColor(context, Tone.Failed))
             .setContentTitle("CSQTT отключён")
             .setContentText(cause)
             .setStyle(NotificationCompat.BigTextStyle().bigText(cause))

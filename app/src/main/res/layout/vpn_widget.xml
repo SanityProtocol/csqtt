@@ -1,52 +1,80 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-FileCopyrightText: 2026 amurcanov -->
 <!-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 -->
-
-<RelativeLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<!-- P3 B6b-3, F-TileWidget: the C in its state's tone, «CSQTT» over the state's word, a button with its word. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/widget_container"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@drawable/bg_widget_card"
-    android:padding="12dp">
+    android:gravity="center_vertical"
+    android:orientation="horizontal"
+    android:paddingStart="12dp"
+    android:paddingEnd="12dp"
+    android:paddingTop="8dp"
+    android:paddingBottom="8dp">
+
+    <FrameLayout
+        android:layout_width="36dp"
+        android:layout_height="36dp">
+
+        <ImageView
+            android:id="@+id/widget_roundel"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:importantForAccessibility="no"
+            android:src="@drawable/widget_roundel" />
+
+        <ImageView
+            android:id="@+id/widget_c"
+            android:layout_width="24dp"
+            android:layout_height="24dp"
+            android:layout_gravity="center"
+            android:importantForAccessibility="no"
+            android:src="@drawable/ic_stat_c" />
+    </FrameLayout>
 
     <LinearLayout
-        android:layout_width="wrap_content"
+        android:layout_width="0dp"
         android:layout_height="wrap_content"
-        android:layout_alignParentStart="true"
+        android:layout_marginStart="12dp"
         android:layout_marginEnd="8dp"
-        android:layout_toStartOf="@id/widget_toggle_btn"
-        android:layout_centerVertical="true"
+        android:layout_weight="1"
         android:orientation="vertical">
 
         <TextView
             android:id="@+id/widget_title"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
+            android:ellipsize="end"
+            android:maxLines="1"
             android:text="@string/app_name"
-            android:textColor="#FFFFFF"
-            android:textSize="16sp"
+            android:textColor="@color/widget_text"
+            android:textSize="14sp"
             android:textStyle="bold" />
 
         <TextView
             android:id="@+id/widget_status"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
+            android:ellipsize="end"
+            android:maxLines="1"
             android:text="@string/widget_disconnected"
-            android:textColor="#888888"
-            android:textSize="12sp"
-            android:layout_marginTop="4dp" />
+            android:textColor="@color/widget_muted"
+            android:textSize="12.5sp" />
     </LinearLayout>
 
-    <ImageButton
+    <TextView
         android:id="@+id/widget_toggle_btn"
-        android:layout_width="48dp"
-        android:layout_height="48dp"
-        android:layout_alignParentEnd="true"
-        android:layout_centerVertical="true"
-        android:background="@drawable/bg_widget_button_inactive"
-        android:src="@drawable/ic_c_logo"
-        android:contentDescription="@string/widget_toggle_vpn"
-        android:padding="10dp"
-        android:scaleType="fitCenter" />
-
-</RelativeLayout>
+        android:layout_width="wrap_content"
+        android:layout_height="36dp"
+        android:background="@drawable/bg_widget_button_primary"
+        android:gravity="center"
+        android:maxLines="1"
+        android:paddingStart="14dp"
+        android:paddingEnd="14dp"
+        android:text="@string/widget_start"
+        android:textColor="@color/widget_on_accent"
+        android:textSize="13.5sp"
+        android:textStyle="bold" />
+</LinearLayout>

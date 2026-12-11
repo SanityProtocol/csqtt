@@ -14,6 +14,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import com.csqtt.client.ui.design.Tone
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
@@ -117,6 +118,8 @@ class DeployService : Service() {
         )
         return NotificationCompat.Builder(this, ServerNotices.RUN_CHANNEL)
             .setSmallIcon(R.drawable.ic_stat_c)
+            // at work: blue (P3 B6b-3)
+            .setColor(toneColor(this, Tone.Working))
             .setContentTitle(run?.let { RunTexts.named(it.request.work, it.name) } ?: getString(R.string.server_run_notice))
             .setContentText(run?.let { ServerNotices.progressLine(deploy.vpsTitle(vps), it) }.orEmpty())
             .setProgress(100, run?.percent ?: 0, (run?.percent ?: 0) == 0)
@@ -183,6 +186,8 @@ internal object ServerAttention {
             val line = listOf(question.title, question.text).filter { it.isNotEmpty() }.joinToString(" · ")
             val notification = NotificationCompat.Builder(context, ServerNotices.ATTENTION_CHANNEL)
                 .setSmallIcon(R.drawable.ic_stat_c)
+                // a question orange, a failure red, by the question's own tone (P3 B6b-3)
+                .setColor(toneColor(context, if (question.tone == com.csqtt.client.Tone.Danger) Tone.Failed else Tone.NeedsYou))
                 .setContentTitle(context.getString(R.string.server_attention_title))
                 .setContentText(line)
                 .setStyle(NotificationCompat.BigTextStyle().bigText(line))
@@ -234,6 +239,8 @@ internal object ServerNews {
         )
         val notification = NotificationCompat.Builder(context, ServerNotices.RUN_CHANNEL)
             .setSmallIcon(R.drawable.ic_stat_c)
+            // a good end: green (P3 B6b-3)
+            .setColor(toneColor(context, Tone.Done))
             .setContentTitle(title)
             .setContentText(text)
             .setContentIntent(ServerNotices.open(context, vps))

@@ -327,15 +327,17 @@ class PauseAndPasswordTest {
     /**
      * §0 item 25 (the operator, 2026-12-09: «use the "paused" colour for the curtain icon if paused»): the tunnel's notice
      * while paused — the Wi-Fi's pause and a server's work alike — carries the pause's colour, «Главная»'s own warn of the
-     * shade's light or dark; a notice that is not a pause carries none, as before.
+     * shade's light or dark; since P3 B6b-3 every notice carries its state's colour, a connected one the accent.
      */
     @Test
     fun thePausedNoticeIsInThePausesColourAndNoOtherIs() {
         val pause = pauseColor(context)
         assertTrue(pause in listOf(LightPalette.warn.toArgb(), DarkPalette.warn.toArgb()))
-        assertEquals(pause, tunnelNotification(context, "Ожидание. Автопауза при Wi-Fi", paused = true).color)
-        assertEquals(pause, tunnelNotification(context, WorkPause("обновление", "Хельсинки").notice, title = WorkPause.NOTICE_TITLE, paused = true).color)
-        assertEquals(android.app.Notification.COLOR_DEFAULT, tunnelNotification(context, "Подключено · потоки 3 / 3").color)
+        val work = WorkPause("обновление", "Хельсинки")
+        assertEquals(pause, tunnelNotification(context, tunnelNoticeFor(ConnectionState.PausedOnWifi, "", 0, 0)).color)
+        assertEquals(pause, tunnelNotification(context, tunnelNoticeFor(ConnectionState.PausedForWork, "", 0, 0, WorkPause.NOTICE_TITLE to work.notice)).color)
+        val connected = tunnelNotification(context, tunnelNoticeFor(ConnectionState.Connected(3), "", 3, 3)).color
+        assertTrue(connected != pause && connected in listOf(LightPalette.accent.toArgb(), DarkPalette.accent.toArgb()))
     }
 
     @Test

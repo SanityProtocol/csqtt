@@ -61,7 +61,9 @@ class QuickToggleTileService : TileService() {
         runCatching {
             qsTile?.apply {
                 label = CsqttConstants.General.APP_NAME
-                icon = Icon.createWithResource(this@QuickToggleTileService, R.drawable.ic_c_logo)
+                // the system tints a tile's icon: the one-colour C, a pause sign while paused (the operator, 2026-12-11:
+                // a tile takes no colour of its own, its icon says the pause)
+                icon = Icon.createWithResource(this@QuickToggleTileService, tileIconFor(connection))
                 state = tileStateFor(connection)
                 if (Build.VERSION.SDK_INT >= 29) {
                     subtitle = connection.label
@@ -93,6 +95,9 @@ class QuickToggleTileService : TileService() {
         }
     }
 }
+
+/** The tile's icon (P3 B6b-3): the C, or a pause sign while the run is paused, the Wi-Fi's or a server's work. */
+internal fun tileIconFor(state: ConnectionState): Int = if (state.paused) R.drawable.ic_stat_pause else R.drawable.ic_stat_c
 
 /** The tile follows the connection state (M-44): on while a run is on, unavailable while it stops. */
 internal fun tileStateFor(state: ConnectionState): Int = when {

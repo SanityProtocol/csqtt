@@ -55,6 +55,9 @@ class MainActivity : ComponentActivity() {
         private set
 
     companion object {
+        /** A tab to show at once (the tile's «Заполните настройки…» opens «Туннель»: P3 B6b-3, F-TileWidget). */
+        const val EXTRA_TAB = "com.csqtt.client.TAB"
+
         @Volatile
         var activeActivities = 0
         val isForeground: Boolean
@@ -149,6 +152,7 @@ class MainActivity : ComponentActivity() {
             TunnelManager.scope.launch { runCatching { appSettingsStore.showConnection() } }
             importCsqttLink(intent)
             openServer(intent)
+            openTab(intent)
         }
 
         TunnelManager.initObservers(this)
@@ -257,6 +261,14 @@ class MainActivity : ComponentActivity() {
         setIntent(intent)
         importCsqttLink(intent)
         openServer(intent)
+        openTab(intent)
+    }
+
+    /** [EXTRA_TAB], read once: a recreate must not bring the user back to it. */
+    private fun openTab(intent: Intent?) {
+        val tab = intent?.getStringExtra(EXTRA_TAB)?.let { name -> Tab.entries.firstOrNull { it.name == name } } ?: return
+        intent.removeExtra(EXTRA_TAB)
+        nav.select(tab)
     }
 
     /** A notification of «Сервер» was tapped (a run's progress, «Требуется ваше внимание»): the tab, on that VPS. */

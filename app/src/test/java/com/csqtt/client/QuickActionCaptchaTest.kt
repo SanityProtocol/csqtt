@@ -10,11 +10,13 @@ class QuickActionCaptchaTest {
         assertEquals(QuickTap.OPEN_CAPTCHA, quickTapFor(ConnectionState.CaptchaNeeded, stopping = false))
         for (on in listOf(
             ConnectionState.Preparing, ConnectionState.Connecting, ConnectionState.Connected(3),
-            ConnectionState.Reconnecting, ConnectionState.WaitingForNetwork, ConnectionState.PausedOnWifi, ConnectionState.PausedForWork,
-            ConnectionState.ServerNotResponding,
+            ConnectionState.Reconnecting, ConnectionState.WaitingForNetwork, ConnectionState.ServerNotResponding,
         )) {
             assertEquals("$on", QuickTap.STOP, quickTapFor(on, stopping = false))
         }
+        // a pause is resumed, as Home's C does (P3 B6b-3; the operator, 2026-12-11, Q1: «A»)
+        assertEquals(QuickTap.RESUME, quickTapFor(ConnectionState.PausedOnWifi, stopping = false))
+        assertEquals(QuickTap.RESUME, quickTapFor(ConnectionState.PausedForWork, stopping = false))
         assertEquals(QuickTap.START, quickTapFor(ConnectionState.Idle, stopping = false))
         assertEquals(QuickTap.START, quickTapFor(ConnectionState.Failed("x"), stopping = false))
         assertEquals(QuickTap.IGNORE, quickTapFor(ConnectionState.Stopping, stopping = false))

@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
+import com.csqtt.client.ui.design.Tone
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.launch
 
@@ -37,7 +38,7 @@ internal object WifiOfferNotice {
         }
         val manager = context.getSystemService(NotificationManager::class.java) ?: return false
         manager.createNotificationChannel(
-            NotificationChannel(CHANNEL_ID, "CSQTT: новые сети Wi-Fi", NotificationManager.IMPORTANCE_LOW).apply {
+            NotificationChannel(CHANNEL_ID, context.getString(R.string.channel_wifi), NotificationManager.IMPORTANCE_LOW).apply {
                 description = "Вопрос о новой сети Wi-Fi для автопаузы"
                 setShowBadge(false)
             },
@@ -64,6 +65,8 @@ internal object WifiOfferNotice {
             .build()
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_c)
+            // a question: orange (P3 B6b-3)
+            .setColor(toneColor(context, Tone.NeedsYou))
             .setContentTitle(WifiCopy.offer(name))
             .setContentText(WifiCopy.OFFER_NOTICE)
             .setContentIntent(open)

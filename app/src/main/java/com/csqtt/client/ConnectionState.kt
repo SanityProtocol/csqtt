@@ -161,12 +161,6 @@ internal class VpnIntentGate {
     }
 }
 
-/** The tunnel notification's title (M-89): the state, and the live stream count once connected (none at rest, §1.9). */
-internal fun tunnelNotificationTitle(state: ConnectionState): String = when (state) {
-    is ConnectionState.Connected -> if (state.workers > 0) "Подключено • Потоков: ${state.workers}" else state.label
-    else -> state.label
-}
-
 /** The traffic line is shown only while it means something: connected, or reconnecting after a connection. */
 internal fun showsTraffic(state: ConnectionState): Boolean =
     state is ConnectionState.Connected || state is ConnectionState.Reconnecting

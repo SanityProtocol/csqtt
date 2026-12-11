@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
+import com.csqtt.client.ui.design.Tone
 import androidx.core.content.ContextCompat
 import org.json.JSONObject
 import java.text.SimpleDateFormat
@@ -73,7 +74,7 @@ internal object BackgroundNotice {
         }
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
         manager.createNotificationChannel(
-            NotificationChannel(CHANNEL_ID, "CSQTT: фоновые операции", NotificationManager.IMPORTANCE_LOW).apply {
+            NotificationChannel(CHANNEL_ID, context.getString(R.string.channel_background), NotificationManager.IMPORTANCE_LOW).apply {
                 description = "Подписка не обновилась, ссылки на звонки не переданы серверу"
             },
         )
@@ -85,6 +86,8 @@ internal object BackgroundNotice {
         )
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_c)
+            // what did not work: red (P3 B6b-3)
+            .setColor(toneColor(context, Tone.Failed))
             .setContentTitle(title)
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
