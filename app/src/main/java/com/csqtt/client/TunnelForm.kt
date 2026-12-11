@@ -218,8 +218,10 @@ internal object StreamsPlan {
      * D13 (card p3-teams-guests; the operator, 2026-12-08): the own call's line has no warning zones where no account
      * can be used — «Без входа» — and keeps today's under «Авто» and «Аккаунт VK» (the run may move to the account, D7).
      */
-    fun plain(access: VkAccess, identity: VkIdentity): Boolean =
-        access == VkAccess.Around && access.accountNeed(identity) == AccountNeed.None
+    fun plain(access: VkAccess, identity: VkIdentity, teamsHeld: Boolean = false): Boolean =
+        (access == VkAccess.Around && access.accountNeed(identity, teamsHeld) == AccountNeed.None) ||
+            // card p3-teams-links (D23): a «По ссылкам» run as a guest in VK Teams links — no account at risk
+            access.teamsRun(identity, teamsHeld)
 
     /** The zone of [total] streams over [hashes] calls. */
     fun zone(total: Int, hashes: Int): StreamZone = zone(perHash(total, hashes))
@@ -333,10 +335,12 @@ internal fun linkNote(
     ownHashes: Boolean,
     /** card p3-teams-guests: «По ссылкам» as a guest says its own T6 line instead — links of its own would not help. */
     identity: VkIdentity = VkIdentity.Account,
+    /** card p3-teams-links: the profile holds a VK Teams link a guest can join. */
+    teamsHeld: Boolean = false,
 ): LinkNote? {
     val inUse = ownerHashes.filterNot { it in removed }
     return when {
-        access != VkAccess.Hashes || ownHashes || access.guestCannotJoin(identity) -> null
+        access != VkAccess.Hashes || ownHashes || access.guestCannotJoin(identity, teamsHeld) -> null
         ownerHashes.isEmpty() -> LinkNote.NeedsHashes
         // the owner gave hashes and the participant took every one out: they come back where they went
         inUse.isEmpty() -> LinkNote.AllRemoved

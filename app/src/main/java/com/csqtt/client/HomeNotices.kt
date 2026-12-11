@@ -27,6 +27,8 @@ internal sealed interface HomeNotice {
         val fix: PasswordFix? = null,
         /** A «Без входа» run the guest path could not carry (D15, D16): «Включить «Авто»». */
         val toAuto: Boolean = false,
+        /** Card p3-teams-links (D24): no VK Teams link works — «Ссылки на звонки» beside «Включить «Авто»», no «Логи». */
+        val links: Boolean = false,
     ) : HomeNotice
 
     /** VK asks for a check before the run can go on. */
@@ -119,6 +121,7 @@ internal fun homeNotices(
                     .takeIf { state.reason == StopCause.VK_ACCOUNT_REFUSED && !accountSelected },
                 fix = passwordFix.takeIf { state.reason == StopCause.PASSWORD_REFUSED },
                 toAuto = StopCause.toAutoHelps(state.reason),
+                links = StopCause.linksHelp(state.reason),
             ),
         )
     }

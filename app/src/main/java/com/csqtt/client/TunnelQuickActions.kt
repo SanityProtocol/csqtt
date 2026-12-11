@@ -137,12 +137,17 @@ internal suspend fun SettingsStore.runRead(): RunRead = RunRead(
         link = csqttLink.first(),
         ownHashes = vkHashes.first().split(Regex("[,\\s\\n]+")).map(String::trim).filter(String::isNotEmpty).distinct(),
         removedOwner = linkHashesRemoved.first(),
+        teamsHeld = teamsHeld(),
     ),
     settings = tunnelStartSettings(),
     hashMode = vkHashMode.first(),
     turnSubnet = selectedTurnSubnet.first(),
     turnLimit = turnSubnetIpLimit.first(),
 )
+
+/** Card p3-teams-links: [teamsHeld] of the selected profile, now and after every write of the store («Главная»'s reading). */
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+internal fun SettingsStore.teamsHeldNow(): Flow<Boolean> = writes.conflate().mapLatest { teamsHeld() }.distinctUntilChanged()
 
 /** The profile's reading and its VK account, now and after every write of the store: what a run's record is compared with. */
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)

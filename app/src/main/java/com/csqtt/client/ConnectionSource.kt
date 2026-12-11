@@ -14,6 +14,11 @@ data class ConnectionSource(
  * S8: the owner's hashes the server sent for this password (`{"version":1,"hashes":[…]}`), checked like a link's: 1 to
  * 16 distinct entries of 16–128 characters with no whitespace or separator. Null for anything else, so an empty or
  * broken set never replaces a working one.
+ *
+ * Card p3-teams-links: the server's VK Teams links come in a field of their own, `teams` (never among the hashes, which an
+ * app before the card takes for VK hashes). The push is the server's whole set of both kinds: it is kept as one list —
+ * the hashes, then the Teams links ([CallLinks.isTeams], at most six) — and a push whose `hashes` is empty is taken when
+ * `teams` holds one (an app before the card ignores it).
  */
 internal object ReceivedHashes {
     fun parse(json: String): List<String>? = runCatching {
@@ -21,10 +26,12 @@ internal object ReceivedHashes {
         if (root.optInt("version", 0) != 1) return null
         val array = root.getJSONArray("hashes")
         val hashes = (0 until array.length()).map { array.getString(it).trim() }
-        hashes.takeIf { list ->
-            list.size in 1..16 && list.distinct().size == list.size &&
-                list.all { h -> h.length in 16..128 && h.none { it.isWhitespace() || it == ',' || it == '+' } }
-        }
+        val teamsArray = root.optJSONArray("teams")
+        val teams = (0 until (teamsArray?.length() ?: 0)).map { teamsArray!!.getString(it).trim() }
+            .filter(CallLinks::isTeams).distinct().take(CallLinks.PER_KIND)
+        val hashesValid = hashes.distinct().size == hashes.size && hashes.size <= 16 &&
+            hashes.all { h -> h.length in 16..128 && h.none { it.isWhitespace() || it == ',' || it == '+' } }
+        (hashes + teams).takeIf { hashesValid && it.isNotEmpty() && (hashes.isNotEmpty() || teams.isNotEmpty()) }
     }.getOrNull()
 
     /** The owner's set a participant connects with — and the screen shows (review F4): what the server last sent, else the link's own. */
@@ -43,9 +50,12 @@ internal fun participantHashes(linkHashes: List<String>, removed: Set<String>, o
  * passes is one the switch connects, and one it refuses has its mark. The ways of «Звонки VK» are read here too.
  */
 internal class SourceCalls(
-    /** The hashes a run by hashes is given: the owner's in use and the profile's own ([hashesAStartUses]). */
+    /** The hashes a run by hashes is given: the owner's in use and the profile's own ([hashesAStartUses]), both kinds. */
     val hashes: List<String>,
 ) {
+    /** The profile holds a VK Teams link a guest can join (card p3-teams-links): what the way's rules read ([VkAccess]). */
+    val teamsHeld: Boolean get() = hashes.any(CallLinks::isTeams)
+
     /**
      * Whether a run can enter VK's calls (card p3-vk-account-entry): both ways need the phone's VK account
      * ([storedToken]) — VK lets no guest in since 2026-12-02 — and «По хешам» a hash a start uses: a link's owner's set
@@ -53,11 +63,12 @@ internal class SourceCalls(
      */
     fun ready(stored: VkAccess, storedToken: Boolean, identity: VkIdentity = VkIdentity.Account): Boolean = when {
         // card p3-teams-guests: a way the «Авторизация» lets run without the account needs none; «По ссылкам» as a guest
-        // cannot run at all (its own note says so)
-        stored.guestCannotJoin(identity) -> false
+        // with no VK Teams link cannot run (its own note says so)
+        stored.guestCannotJoin(identity, teamsHeld) -> false
         stored == VkAccess.Server -> true
-        stored.needsAccount(identity) && !storedToken -> false
-        else -> stored != VkAccess.Hashes || hashes.isNotEmpty()
+        stored.needsAccount(identity, teamsHeld) && !storedToken -> false
+        // card p3-teams-links: the links this «Авторизация» uses — «Аккаунт VK» with Teams links only has none
+        else -> stored != VkAccess.Hashes || CallLinks.forIdentity(hashes, identity).isNotEmpty()
     }
 
     companion object {
@@ -79,6 +90,17 @@ internal class SourceCalls(
     }
 }
 
+/**
+ * Card p3-teams-links: whether the selected profile holds a VK Teams link a guest can join — the reading [SourceCalls]
+ * makes for a start (the server's set as last sent, less what was taken out, and the profile's own).
+ */
+internal suspend fun SettingsStore.teamsHeld(): Boolean {
+    val own = vkHashes.first()
+    if (!csqttLinkMode.first()) return SourceCalls.ofOwn(own, emptyMap()).teamsHeld
+    val link = parseCsqttLink(csqttLink.first())
+    return SourceCalls.ofLink(link?.serverSet.orEmpty(), receivedHashes.first(), linkHashesRemoved.first(), own, emptyMap()).teamsHeld
+}
+
 suspend fun resolveConnectionSource(store: SettingsStore): ConnectionSource? {
     val invalidHashes = VkHashValidationCodec.decode(store.vkHashCheckResults.first())
 
@@ -90,8 +112,10 @@ suspend fun resolveConnectionSource(store: SettingsStore): ConnectionSource? {
         val link = parseCsqttLink(rawLink) ?: return null
         TunnelManager.sourceLink = rawLink
         val received = store.receivedHashes.first()
-        TunnelManager.ownerHashes = (link.hashes + received).distinct()
-        val calls = SourceCalls.ofLink(link.hashes, received, store.linkHashesRemoved.first(), store.vkHashes.first(), invalidHashes)
+        // card p3-teams-links: the link's VK Teams links are the server's set too, after its hashes
+        val linkSet = link.serverSet
+        TunnelManager.ownerHashes = (linkSet + received).distinct()
+        val calls = SourceCalls.ofLink(linkSet, received, store.linkHashesRemoved.first(), store.vkHashes.first(), invalidHashes)
         return ConnectionSource(
             peer = link.peerAddress(),
             password = link.password,

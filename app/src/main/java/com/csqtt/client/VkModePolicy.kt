@@ -29,31 +29,44 @@ internal enum class VkAccess(val hashMode: String, val authMode: String) {
      * Round 9): every screen and the start read it here, none derives it again.
      * - «Свой звонок»: «Аккаунт VK» needs it; «Авто» keeps it as the reserve, used only when VK does not let the guest
      *   in; «Без входа» never uses it.
-     * - «По ссылкам»: the links are VK's, which only an account joins — «Авто» goes straight to it (Round 8); «Без
-     *   входа» cannot run at all ([guestCannotJoin]).
+     * - «По ссылкам» (card p3-teams-links, plan §13 A4): a guest joins the VK Teams links ([teamsHeld]: the profile holds
+     *   one), the account the VK hashes. «Авто» with Teams links keeps the account as the reserve; with none it goes
+     *   straight to it (Round 8); «Без входа» needs none, and with no Teams link cannot run ([guestCannotJoin]).
      * - «С сервера»: the server enters; «Авторизация» rules only the run's fallback when the server gives nothing.
      */
-    fun accountNeed(identity: VkIdentity): AccountNeed = when (this) {
+    fun accountNeed(identity: VkIdentity, teamsHeld: Boolean): AccountNeed = when (this) {
         Around -> when (identity) {
             VkIdentity.Account -> AccountNeed.Required
             VkIdentity.Auto -> AccountNeed.Reserve
             VkIdentity.Guest -> AccountNeed.None
         }
-        Hashes -> if (identity == VkIdentity.Guest) AccountNeed.None else AccountNeed.Required
+        Hashes -> when (identity) {
+            VkIdentity.Guest -> AccountNeed.None
+            VkIdentity.Auto -> if (teamsHeld) AccountNeed.Reserve else AccountNeed.Required
+            VkIdentity.Account -> AccountNeed.Required
+        }
         Server -> AccountNeed.None
     }
 
     /** Whether a run needs the account before it starts: a token minted at the start, «Войдите в VK» where there is none. */
-    fun needsAccount(identity: VkIdentity): Boolean = accountNeed(identity) == AccountNeed.Required
+    fun needsAccount(identity: VkIdentity, teamsHeld: Boolean): Boolean = accountNeed(identity, teamsHeld) == AccountNeed.Required
 
     /**
-     * «По ссылкам» + «Без входа»: a guest cannot join a VK call (M-T4, `1114`) and the links sheet holds VK links only
-     * (until card B's VK Teams links), so the start stops before it begins with the T6 note (D14).
+     * «По ссылкам» + «Без входа» with no VK Teams link: a guest cannot join a VK call (M-T4, `1114`), so the start stops
+     * before it begins with T6b's note (D14, card p3-teams-links).
      */
-    fun guestCannotJoin(identity: VkIdentity): Boolean = this == Hashes && identity == VkIdentity.Guest
+    fun guestCannotJoin(identity: VkIdentity, teamsHeld: Boolean): Boolean = this == Hashes && identity == VkIdentity.Guest && !teamsHeld
 
-    /** The core's `-vk-identity` for a run of this way: «По ссылкам» joins as the account whatever «Авто» says (Round 8). */
-    fun coreIdentity(identity: VkIdentity): String = if (this == Hashes) VkIdentity.Account.stored else identity.stored
+    /**
+     * The core's `-vk-identity` for a run of this way: «По ссылкам» with no VK Teams link joins as the account whatever
+     * «Авто» says (Round 8); with Teams links the core is told the user's choice and joins them as a guest (§13 C2).
+     */
+    fun coreIdentity(identity: VkIdentity, teamsHeld: Boolean): String =
+        if (this == Hashes && !teamsHeld) VkIdentity.Account.stored else identity.stored
+
+    /** A run of this way under [identity] joins VK Teams links as a guest first (§13 C3): «Потоки» is its count, not «Потоки на ссылку». */
+    fun teamsRun(identity: VkIdentity, teamsHeld: Boolean): Boolean =
+        this == Hashes && teamsHeld && identity != VkIdentity.Account
 
     /** A link's or a server's `calls` that names this way: none for «Свой звонок». */
     val calls: String get() = when (this) {

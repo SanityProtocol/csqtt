@@ -244,8 +244,11 @@ class TunnelService : Service() {
                         // «Звонки VK»: the way the profile holds, read once with the rest. The run's two modes are that
                         // way's pair; nothing is corrected in the store
                         val access = VkAccess.of(read.hashMode, requestedVkAuthMode)
+                        // card p3-teams-links: the links the start carries hold a VK Teams link a guest can join
+                        val teamsHeld = CallLinks.held(intentHashes)
                         val workersPerHash = WorkerCountPolicy.normalize(
-                            requestedWorkers, maximum = WorkerCountPolicy.maximum(access != VkAccess.Hashes),
+                            requestedWorkers,
+                            maximum = WorkerCountPolicy.maximum(access != VkAccess.Hashes || access.teamsRun(read.identity, teamsHeld)),
                         )
                         awaitVkNetwork()
                         if (!isCurrentStart(requestGeneration)) return@launch
@@ -254,7 +257,7 @@ class TunnelService : Service() {
                         // guest or «С сервера»; and by links the list — a link's owner's set with the participant's own,
                         // or an own server's — as it is
                         val identity = read.identity
-                        if (access.guestCannotJoin(identity)) {
+                        if (access.guestCannotJoin(identity, teamsHeld)) {
                             TunnelManager.starting.value = false
                             TunnelManager.updateLog("vk_guest_links", "[СТОП] ${StopCause.GUEST_NO_LINKS}", 99, true)
                             if (isCurrentStart(requestGeneration)) TunnelManager.recordRunFailure(StopCause.GUEST_NO_LINKS, applicationContext)
@@ -311,7 +314,7 @@ class TunnelService : Service() {
                             vkHashMode = access.hashMode,
                             vkAccessToken = account.token,
                             vkAccount = account.key,
-                            vkIdentity = access.coreIdentity(identity),
+                            vkIdentity = access.coreIdentity(identity, teamsHeld),
                             streamsPerHash = read.settings.streamsPerHash,
                             serverLogins = if (access == VkAccess.Server) {
                                 store.serverLogins(
@@ -531,15 +534,17 @@ class TunnelService : Service() {
                 val settings = read.settings
                 // «Звонки VK», as a START reads it: the way the profile holds
                 val access = VkAccess.of(read.hashMode, sanitizeVkAuthMode(settings.vkAuthMode))
+                // card p3-teams-links: the links the restore carries hold a VK Teams link a guest can join
+                val teamsHeld = CallLinks.held(source.hashes)
                 val workersPerHash = WorkerCountPolicy.normalize(
                     settings.workersPerHash,
-                    maximum = WorkerCountPolicy.maximum(access != VkAccess.Hashes),
+                    maximum = WorkerCountPolicy.maximum(access != VkAccess.Hashes || access.teamsRun(read.identity, teamsHeld)),
                 )
                 awaitVkNetwork()
                 if (!isCurrentStart(requestGeneration)) return@launch
                 // who enters is the connection's «Авторизация» (card p3-teams-guests), as a START reads it
                 val identity = read.identity
-                val resolution = if (access.guestCannotJoin(identity)) {
+                val resolution = if (access.guestCannotJoin(identity, teamsHeld)) {
                     AccountResolution.Failed(null, StopCause.GUEST_NO_LINKS)
                 } else {
                     resolveFor(store, access, identity, source.hashes)
@@ -572,7 +577,7 @@ class TunnelService : Service() {
                     vkHashMode = access.hashMode,
                     vkAccessToken = restored?.token.orEmpty(),
                     vkAccount = restored?.key.orEmpty(),
-                    vkIdentity = access.coreIdentity(identity),
+                    vkIdentity = access.coreIdentity(identity, teamsHeld),
                     streamsPerHash = settings.streamsPerHash,
                     serverLogins = if (access == VkAccess.Server) store.serverLogins(source.peer, source.password) else "",
                     serverBinds = store.serverBinds(source.peer, source.password),
@@ -598,7 +603,7 @@ class TunnelService : Service() {
                 } else {
                     TunnelManager.updateLog(
                         "connection_credentials_error",
-                        if (access.guestCannotJoin(identity)) {
+                        if (access.guestCannotJoin(identity, teamsHeld)) {
                             "[СТОП] ${StopCause.GUEST_NO_LINKS}"
                         } else {
                             (resolution as? AccountResolution.Failed)?.let { failed ->
@@ -612,7 +617,7 @@ class TunnelService : Service() {
                         TunnelManager.recordRunFailure(
                             when {
                                 // «По ссылкам» + «Без входа» (T6): a guest cannot join a VK call
-                                access.guestCannotJoin(identity) -> StopCause.GUEST_NO_LINKS
+                                access.guestCannotJoin(identity, teamsHeld) -> StopCause.GUEST_NO_LINKS
                                 resolution is AccountResolution.Failed -> StopCause.vkCallsNotCreated(resolution.refusal)
                                 else -> StopCause.NO_HASHES
                             },
@@ -649,12 +654,16 @@ class TunnelService : Service() {
      * fresh token where it is required; for «Авто»'s reserve the selected account's key alone — its first token is asked
      * when the run moves to it (`VK_TOKEN_NEEDED`), none is sent at the start; nothing for a guest or «С сервера».
      */
-    private suspend fun resolveFor(store: SettingsStore, access: VkAccess, identity: VkIdentity, hashes: String): AccountResolution =
-        when (access.accountNeed(identity)) {
-            AccountNeed.Required -> resolveAccount(store, access, hashes)
-            AccountNeed.Reserve -> AccountResolution.Ok("", store.vkSelectedAccount.first(), "")
-            AccountNeed.None -> AccountResolution.Ok("", "", "")
+    private suspend fun resolveFor(store: SettingsStore, access: VkAccess, identity: VkIdentity, hashes: String): AccountResolution {
+        // card p3-teams-links: «По ссылкам» gives the core the links its «Авторизация» uses — the guest's VK Teams links,
+        // the account's VK hashes, both under «Авто» (CallLinks.forIdentity) — whatever the account's part
+        val links = if (access == VkAccess.Hashes) CallLinks.forIdentity(CallLinks.split(hashes), identity).joinToString(",") else ""
+        return when (access.accountNeed(identity, CallLinks.held(hashes))) {
+            AccountNeed.Required -> resolveAccount(store, access, if (access == VkAccess.Hashes) links else hashes)
+            AccountNeed.Reserve -> AccountResolution.Ok(links, store.vkSelectedAccount.first(), "")
+            AccountNeed.None -> AccountResolution.Ok(links, "", "")
         }
+    }
 
     /**
      * The account a run of [access] enters its calls with: the phone's selected one — a fresh web token minted from its

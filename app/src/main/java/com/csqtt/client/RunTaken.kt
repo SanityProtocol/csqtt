@@ -28,6 +28,12 @@ internal data class SourceRead(
     val ownHashes: List<String> = emptyList(),
     /** The owner's hashes the participant took out. */
     val removedOwner: Set<String> = emptySet(),
+    /**
+     * Card p3-teams-links: the profile holds a VK Teams link a guest can join (the server's set as last sent, less what was
+     * taken out, and its own) — what «Авторизация»'s rules read ([VkAccess.coreIdentity]). Read with the rest; never a
+     * change of its own (no [RunKey] compares it: a server's push is not the user's change).
+     */
+    val teamsHeld: Boolean = false,
 )
 
 /**
@@ -151,8 +157,8 @@ internal object RunPending {
         differs(
             RunKey.IDENTITY,
             was.identity != now.identity && (
-                now.access.guestCannotJoin(now.identity) ||
-                    was.access.coreIdentity(was.identity) != now.access.coreIdentity(now.identity)
+                now.access.guestCannotJoin(now.identity, b.teamsHeld) ||
+                    was.access.coreIdentity(was.identity, a.teamsHeld) != now.access.coreIdentity(now.identity, b.teamsHeld)
                 ),
         )
 
@@ -267,6 +273,7 @@ private const val EXTRA_PASSWORD = "run_password"
 private const val EXTRA_LINK = "run_link"
 private const val EXTRA_OWN_HASHES = "run_own_hashes"
 private const val EXTRA_REMOVED = "run_removed_hashes"
+private const val EXTRA_TEAMS_HELD = "run_teams_held"
 private const val EXTRA_TURN_SUBNET = "run_turn_subnet"
 private const val EXTRA_TURN_LIMIT = "run_turn_limit"
 
@@ -283,6 +290,7 @@ internal fun Intent.putRunRead(read: RunRead): Intent = apply {
     putExtra(EXTRA_LINK, read.source.link)
     putExtra(EXTRA_OWN_HASHES, ArrayList(read.source.ownHashes))
     putExtra(EXTRA_REMOVED, ArrayList(read.source.removedOwner))
+    putExtra(EXTRA_TEAMS_HELD, read.source.teamsHeld)
     putExtra(EXTRA_TURN_SUBNET, read.turnSubnet)
     putExtra(EXTRA_TURN_LIMIT, read.turnLimit)
 }
@@ -300,6 +308,7 @@ internal fun Intent.runRead(): RunRead? {
             link = getStringExtra(EXTRA_LINK).orEmpty(),
             ownHashes = getStringArrayListExtra(EXTRA_OWN_HASHES).orEmpty(),
             removedOwner = getStringArrayListExtra(EXTRA_REMOVED).orEmpty().toSet(),
+            teamsHeld = getBooleanExtra(EXTRA_TEAMS_HELD, false),
         ),
         settings = tunnelSettings(),
         hashMode = getStringExtra(EXTRA_HASH_MODE) ?: CsqttConstants.VkAutoHash.MODE_MANUAL,

@@ -15,6 +15,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import com.csqtt.client.teamsHeldNow
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.node.Ref
 import androidx.compose.ui.platform.LocalContext
@@ -118,6 +119,8 @@ internal class HomeActions(
     val addVps: () -> Unit = {},
     /** «Включить «Авто»» of a «Без входа» stop (D15, D16): the connection's «Авторизация» becomes «Авто». */
     val toAuto: () -> Unit = {},
+    /** «Ссылки на звонки» of the «no VK Teams link works» stop (D24): the connection's links sheet. */
+    val openLinks: () -> Unit = {},
 )
 
 /**
@@ -154,6 +157,8 @@ internal fun HomeTab(
     val connectionAccess by connection.vkAccess.collectAsStateWithLifecycle(initialValue = null)
     // card p3-teams-guests: whether the connection needs the account is its way AND its «Авторизация» (accountNeed)
     val connectionIdentity by connection.vkIdentity.collectAsStateWithLifecycle(initialValue = null)
+    // card p3-teams-links: «По ссылкам» with VK Teams links keeps the account as «Авто»'s reserve
+    val connectionTeams by remember(connection) { connection.teamsHeldNow() }.collectAsStateWithLifecycle(initialValue = false)
     val vkRefused by connection.vkAccountRefused.collectAsStateWithLifecycle(initialValue = ConnectionStartCache.refused.orEmpty())
     val notifications = rememberNotificationsEnabled()
     val owners = LocalOwners.current
@@ -184,7 +189,7 @@ internal fun HomeTab(
                 val identity = connectionIdentity
                 when {
                     access == null || identity == null -> null
-                    !access.needsAccount(identity) -> false
+                    !access.needsAccount(identity, connectionTeams) -> false
                     else -> vkAccountsKnown?.isEmpty()
                 }
             },
@@ -205,6 +210,12 @@ internal fun HomeTab(
             addProfile = { nav.open(Routes.addProfile()) },
             reviewCertificate = { url -> nav.open(Routes.subCert(url)) },
             vkSignIn = { openVkSignIn(nav, auth.profile) },
+            openLinks = {
+                TunnelManager.scope.launch(Dispatchers.Main) {
+                    store.showConnection()
+                    nav.open(Routes.hashes(auth.profile))
+                }
+            },
             toAuto = {
                 TunnelManager.scope.launch(Dispatchers.Main) {
                     connection.saveVkIdentity(VkIdentity.Auto)

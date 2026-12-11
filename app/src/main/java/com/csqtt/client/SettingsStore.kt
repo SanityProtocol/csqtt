@@ -1138,7 +1138,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
          */
         private fun dropLinkHashesFromOwn(prefs: MutablePreferences, profile: Int) {
             if (prefs[getProfileKey(CSQTT_LINK_MODE, profile)] != true) return
-            val linkHashes = parseCsqttLink(prefs[getProfileKey(CSQTT_LINK, profile)].orEmpty())?.hashes.orEmpty()
+            val linkHashes = parseCsqttLink(prefs[getProfileKey(CSQTT_LINK, profile)].orEmpty())?.serverSet.orEmpty()
             if (linkHashes.isEmpty()) return
             val key = getProfileKey(VK_HASHES, profile)
             val own = prefs[key]?.split(Regex("[,\\s\\n]+"))?.map(String::trim)?.filter(String::isNotEmpty) ?: return
@@ -1657,7 +1657,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             val link = parseCsqttLink(stored) ?: return false
             val key = getProfileKey(RECEIVED_HASHES, profile)
             val before = prefs[key]
-            if (hashes.isEmpty() || hashes == link.hashes) prefs.remove(key) else prefs[key] = hashes.joinToString(",")
+            if (hashes.isEmpty() || hashes == link.serverSet) prefs.remove(key) else prefs[key] = hashes.joinToString(",")
             // the server's word on this link's hashes is as of now, also when it changes nothing. The same word again
             // within ten minutes is not written: every reconnect brings it, and a write wakes every reader of the store
             val stamp = getProfileKey(RECEIVED_HASHES_AT, profile)

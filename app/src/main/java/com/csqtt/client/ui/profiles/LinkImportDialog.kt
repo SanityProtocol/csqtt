@@ -158,7 +158,7 @@ internal fun LinkImportDialog(id: String, close: () -> Unit) {
                 ValueRow(
                     stringResource(R.string.link_hashes),
                     when {
-                        link.hashes.isNotEmpty() -> stringResource(R.string.link_hashes_owner, link.hashes.size)
+                        link.serverSet.isNotEmpty() -> stringResource(R.string.link_hashes_owner, link.serverSet.size)
                         else -> stringResource(R.string.link_hashes_none)
                     },
                 )

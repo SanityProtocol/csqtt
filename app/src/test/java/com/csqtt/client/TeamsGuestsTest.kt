@@ -31,14 +31,15 @@ class TeamsGuestsTest {
         )
         for ((pair, need) in want) {
             val (way, identity) = pair
-            assertEquals("$way $identity", need, way.accountNeed(identity))
-            assertEquals("$way $identity", need == AccountNeed.Required, way.needsAccount(identity))
-            assertEquals("$way $identity", way == VkAccess.Hashes && identity == VkIdentity.Guest, way.guestCannotJoin(identity))
+            // a profile with no VK Teams link (card p3-teams-links: TeamsLinksTest has those that hold one)
+            assertEquals("$way $identity", need, way.accountNeed(identity, teamsHeld = false))
+            assertEquals("$way $identity", need == AccountNeed.Required, way.needsAccount(identity, teamsHeld = false))
+            assertEquals("$way $identity", way == VkAccess.Hashes && identity == VkIdentity.Guest, way.guestCannotJoin(identity, teamsHeld = false))
         }
-        // the core is started as the account for the links whatever «Авто» says, else with the connection's choice
-        assertEquals("account", VkAccess.Hashes.coreIdentity(VkIdentity.Auto))
-        assertEquals("guest", VkAccess.Around.coreIdentity(VkIdentity.Guest))
-        assertEquals("auto", VkAccess.Around.coreIdentity(VkIdentity.Auto))
+        // the core is started as the account for VK links whatever «Авто» says, else with the connection's choice
+        assertEquals("account", VkAccess.Hashes.coreIdentity(VkIdentity.Auto, teamsHeld = false))
+        assertEquals("guest", VkAccess.Around.coreIdentity(VkIdentity.Guest, teamsHeld = false))
+        assertEquals("auto", VkAccess.Around.coreIdentity(VkIdentity.Auto, teamsHeld = false))
     }
 
     @Test

@@ -74,6 +74,7 @@ import com.csqtt.client.SourceCalls
 import com.csqtt.client.AccountNeed
 import com.csqtt.client.ServerWay
 import com.csqtt.client.VkAccess
+import com.csqtt.client.CallLinks
 import com.csqtt.client.VkIdentity
 import com.csqtt.client.VkAccounts
 import com.csqtt.client.TunnelAuthSnapshot
@@ -205,8 +206,13 @@ internal class TunnelView(
     val identity: VkIdentity = VkIdentity.Auto,
     /** D10: the way the profile's server names, and whether the user picked another. */
     val serverWay: ServerWay = ServerWay(VkAccess.Around, picked = false),
+    /** Card p3-teams-links: the profile holds a VK Teams link a guest can join (SourceCalls.teamsHeld). */
+    val teamsHeld: Boolean = false,
 ) {
     val ownerInUse: Int get() = ownerHashes.count { it !in removedOwner }
+
+    /** The server's VK Teams links in use (card p3-teams-links): T6c's count. */
+    val ownerTeamsInUse: Int get() = ownerHashes.count { it !in removedOwner && CallLinks.isTeams(it) }
 
     /** The tunnel is on for this profile. */
     val runsHere: Boolean get() = run != null
@@ -314,14 +320,14 @@ internal fun TunnelTab(
     val results = remember(resultsJson) { VkHashValidationCodec.decode(resultsJson) }
     val own = remember(hashesRaw) { storedHashes(hashesRaw) }
     val ownCount = remember(own, results) { VkHashValidationCodec.active(own, results).size }
-    val ownerHashes = if (linkMode) ReceivedHashes.ownerSet(storedLink?.hashes.orEmpty(), received) else emptyList()
+    val ownerHashes = if (linkMode) ReceivedHashes.ownerSet(storedLink?.serverSet.orEmpty(), received) else emptyList()
     val access = savedAccess
     val vkTokenActive = token.isNotBlank()
     // what a run of the profile connects through, read as the switch reads it — and as the check before a start, a
     // reconnect and a pick does: a refusal of theirs for the hashes always has its mark here (SourceCalls)
     val calls = remember(linkMode, storedLink, received, removedOwner, hashesRaw, results) {
         if (linkMode) {
-            SourceCalls.ofLink(storedLink?.hashes.orEmpty(), received, removedOwner, hashesRaw, results)
+            SourceCalls.ofLink(storedLink?.serverSet.orEmpty(), received, removedOwner, hashesRaw, results)
         } else {
             SourceCalls.ofOwn(hashesRaw, results)
         }
@@ -341,6 +347,7 @@ internal fun TunnelTab(
         linkCalls = storedLink?.calls,
         identity = identity,
         serverWay = serverWay,
+        teamsHeld = calls.teamsHeld,
     )
 
     // the password is typed inside the kit's field: the value it was typed over is noted once it has a draft
@@ -801,7 +808,10 @@ internal fun receivedLine(at: String): Int = if (' ' in at) R.string.tunnel_hash
 private fun LinkNoteCard(view: TunnelView) {
     val colors = Csq.colors
     val nav = LocalNav.current
-    val note = linkNote(view.ownerHashes, view.removedOwner, view.results, view.access, ownHashes = view.ownCount > 0, identity = view.identity) ?: return
+    val note = linkNote(
+        view.ownerHashes, view.removedOwner, view.results, view.access, ownHashes = view.ownCount > 0, identity = view.identity,
+        teamsHeld = view.teamsHeld,
+    ) ?: return
     val (title, chip, kind, text) = when (note) {
         LinkNote.NeedsHashes -> Quad(R.string.tunnel_note_need_title, R.string.tunnel_note_need_chip, ChipKind.Warn, R.string.tunnel_note_need)
         LinkNote.AllRemoved -> Quad(R.string.tunnel_note_removed_title, R.string.tunnel_note_need_chip, ChipKind.Warn, R.string.tunnel_note_removed)
@@ -891,8 +901,8 @@ private fun AccessControls(view: TunnelView) {
         AccountControls(view)
     }
     if (view.access == VkAccess.Hashes) HashesControls(view)
-    // T6 (D14): «По ссылкам» as a guest — the links are VK's, which no guest joins; said before any start
-    if (view.access.guestCannotJoin(view.identity)) {
+    // T6b (D14, card p3-teams-links): «По ссылкам» as a guest with no VK Teams link — said before any start
+    if (view.access.guestCannotJoin(view.identity, view.teamsHeld)) {
         Text(stringResource(R.string.tunnel_guest_no_links), style = Type.sub, color = Csq.colors.danger)
     }
     if (!view.linkMode) ServerAccountControls(view)
@@ -920,7 +930,12 @@ private fun HashesControls(view: TunnelView) {
         // the owner's hashes, never shown, with the participant's own beside them, in one sheet
         NavRow(
             stringResource(R.string.tunnel_owner_hashes),
-            stringResource(R.string.tunnel_owner_hashes_sub, view.ownerInUse, view.ownCount),
+            // T6c (D14, card p3-teams-links): the server's VK Teams links named beside its VK ones
+            if (view.ownerTeamsInUse > 0) {
+                stringResource(R.string.tunnel_owner_hashes_sub_teams, view.ownerTeamsInUse, view.ownerInUse - view.ownerTeamsInUse, view.ownCount)
+            } else {
+                stringResource(R.string.tunnel_owner_hashes_sub, view.ownerInUse, view.ownCount)
+            },
             danger = view.issues.hashes,
             now = view.hashesNow(),
         ) { nav.open(Routes.hashes(view.profile)) }
@@ -958,7 +973,7 @@ private fun AccountControls(view: TunnelView) {
     // card p3-teams-guests: what the pair does with the account (VkAccess.accountNeed) — nothing for a guest (T4, T6);
     // «Авто»'s reserve with the sign-in secondary and its line (T1, D12) or the account named as the reserve (T3); the
     // account itself as before (T5)
-    val need = view.access.accountNeed(view.identity)
+    val need = view.access.accountNeed(view.identity, view.teamsHeld)
     if (need == AccountNeed.None) return
     val reserve = need == AccountNeed.Reserve
     if (!view.accountsListed) {

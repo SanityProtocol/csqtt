@@ -190,11 +190,19 @@ internal fun HomeOne(view: HomeView) {
                                     if (notice.toAuto) {
                                         NoteLine(
                                             stringResource(
-                                                if (notice.cause == StopCause.GUEST_CLOSED) R.string.home_guest_closed_text else R.string.home_guest_unreachable_text,
+                                                when (notice.cause) {
+                                                    StopCause.GUEST_CLOSED -> R.string.home_guest_closed_text
+                                                    StopCause.TEAMS_LINKS_DEAD -> R.string.home_teams_dead_text
+                                                    else -> R.string.home_guest_unreachable_text
+                                                },
                                             ),
                                             colors.muted,
                                         )
-                                        NoteButtons { TextBtn(stringResource(R.string.home_to_auto), view.actions.toAuto) }
+                                        NoteButtons {
+                                            // D24 (card p3-teams-links): a VK Teams link of one's own helps too
+                                            if (notice.links) TextBtn(stringResource(R.string.tunnel_owner_hashes), view.actions.openLinks)
+                                            TextBtn(stringResource(R.string.home_to_auto), view.actions.toAuto)
+                                        }
                                     }
                                     // the server refused the password (P3 B4b-2; the canvas, F-HomeOneRefused, F-HomeOneRefusedNoSsh)
                                     when (val fix = notice.fix) {

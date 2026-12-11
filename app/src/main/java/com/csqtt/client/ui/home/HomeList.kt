@@ -544,6 +544,7 @@ private fun ListNotice(notice: HomeNotice, view: HomeView) {
             // «Без входа» the guest path could not carry (card p3-teams-guests, D15, D16): what helps, under the cause
             else if (notice.cause == StopCause.GUEST_CLOSED) stringResource(R.string.home_guest_closed_text)
             else if (notice.cause == StopCause.GUEST_UNREACHABLE) stringResource(R.string.home_guest_unreachable_text)
+            else if (notice.cause == StopCause.TEAMS_LINKS_DEAD) stringResource(R.string.home_teams_dead_text)
             else if (notice.cause == StopCause.VK_SIGN_IN) stringResource(R.string.home_stopped_no_account) else notice.refused?.let { refused ->
                 val at = noticeTime(refused.refusedAt)
                 if (refused.userId.isEmpty()) stringResource(R.string.home_stopped_refused, at)
@@ -553,9 +554,11 @@ private fun ListNotice(notice: HomeNotice, view: HomeView) {
         ) {
             // a start refused for no account started nothing, so the logs have nothing of it (the canvas's no-account card:
             // «Войти в VK» alone)
-            if (notice.cause != StopCause.VK_SIGN_IN && notice.cause != StopCause.SERVER_UNREACHABLE) {
+            // D24 (card p3-teams-links): the «no VK Teams link works» stop has no «Логи» — its two ways out instead
+            if (notice.cause != StopCause.VK_SIGN_IN && notice.cause != StopCause.SERVER_UNREACHABLE && !notice.links) {
                 Btn(stringResource(R.string.home_stopped_logs), actions.openLogs, small = true)
             }
+            if (notice.links) Btn(stringResource(R.string.tunnel_owner_hashes), actions.openLinks, small = true)
             // the server refused the password (P3 B4b-2): read it from the server, or mend the profile by hand
             when (val fix = notice.fix) {
                 is PasswordFix.FromServer ->

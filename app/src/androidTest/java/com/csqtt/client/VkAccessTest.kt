@@ -467,7 +467,7 @@ class VkAccessTest {
             assertFalse(shown(ACCOUNT))
             assertNull(runBlocking { own.startBlocker() })
             runBlocking { own.saveVkAccess(VkAccess.Hashes) }
-            compose.waitUntil(5_000) { shown("В ссылки VK гостем не войти — выберите «Авто» или «Свой звонок».") }
+            compose.waitUntil(5_000) { shown("Нет ссылок VK Teams — добавьте свою, выберите «Авто» или «Свой звонок».") }
             assertEquals(ConnectionStartBlocker.GuestLinks, runBlocking { own.startBlocker() })
         }
     }

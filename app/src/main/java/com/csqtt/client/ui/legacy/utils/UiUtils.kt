@@ -16,7 +16,15 @@ data class CsqttLink(
      * link with none means, an older server's too. Read only when a profile is MADE from the link (VkAccess.ofCalls).
      */
     val calls: String? = null,
-)
+    /**
+     * The server's VK Teams links (card p3-teams-links, `teams=`): whole, at most six; joined by guests. A key of their
+     * own — an app before the card ignores it, as it ignores any key it does not know.
+     */
+    val teams: List<String> = emptyList(),
+) {
+    /** The server's set a link gives (card p3-teams-links): its VK hashes, then its VK Teams links — the one reading. */
+    val serverSet: List<String> get() = hashes + teams
+}
 
 /** Power/thread limit from an untrusted link or subscription. */
 fun normalizeCsqttPower(value: Int?): Int? =
@@ -186,7 +194,10 @@ private fun parseCsqttV2(uri: java.net.URI): CsqttLink? {
             ?.toIntOrNull(),
     )
     val calls = parameters["calls"]?.let(::decodeQueryComponent)?.takeIf { it == "hashes" || it == "server" }
-    return CsqttLink(host, port, password, hashes, power, calls)
+    // card p3-teams-links: an entry that is not a Teams link is dropped, never the link (a `hashes=` that fails refuses it)
+    val teams = parameters["teams"].orEmpty().split('+').mapNotNull(::decodeQueryComponent).map(String::trim)
+        .filter(com.csqtt.client.CallLinks::isTeams).distinct().take(com.csqtt.client.CallLinks.PER_KIND)
+    return CsqttLink(host, port, password, hashes, power, calls, teams)
 }
 
 private fun parseRawQuery(rawQuery: String): Map<String, String>? {

@@ -347,7 +347,7 @@
     <string name="tunnel_account_reserve">Вход в VK — запасной путь: если VK не пустит гостя.</string>
     <string name="tunnel_account_reserve_on">id %1$s · запасной, если VK не пустит гостя</string>
     <string name="tunnel_account_reserve_on_plain">Подключён · запасной, если VK не пустит гостя</string>
-    <string name="tunnel_guest_no_links">В ссылки VK гостем не войти — выберите «Авто» или «Свой звонок».</string>
+    <string name="tunnel_guest_no_links">Нет ссылок VK Teams — добавьте свою, выберите «Авто» или «Свой звонок».</string>
     <string name="info_identity">Как телефон входит в звонки: гостем или через выбранный аккаунт VK. Действует только для этого подключения и только для «Свой звонок» и «По ссылкам» — при «С сервера» входит сервер.</string>
     <string name="info_identity_auto">Авто. Сначала гостем, без аккаунта. Если VK не пустит гостя — через выбранный аккаунт VK, если вы вошли. Подходит большинству.</string>
     <string name="info_identity_guest">Без входа. Только гостем, аккаунт не используется никогда. Если VK закроет вход гостям, подключение остановится.</string>
@@ -419,6 +419,10 @@
     <string name="tunnel_server">Сервер</string>
     <string name="tunnel_owner_hashes">Ссылки на звонки</string>
     <string name="tunnel_owner_hashes_sub">с сервера — %1$d (скрыты), свои — %2$d</string>
+    <string name="tunnel_owner_hashes_sub_teams">с сервера — %1$d VK Teams, %2$d VK · свои — %3$d</string>
+    <string name="tunnel_streams_teams_guest">гостем по ссылкам VK Teams · %1$s</string>
+    <string name="tunnel_streams_teams_reserve">Если VK не пустит гостя — войдёт аккаунт VK в ссылки VK, до %1$d потоков на каждую.</string>
+    <string name="home_teams_dead_text">Подключение «Без входа» входит только в ссылки VK Teams. Добавьте свою или выберите «Авто» — войдёт через аккаунт VK.</string>
     <string name="tunnel_hashes_received_at">Обновлены сервером в %1$s</string>
     <string name="tunnel_hashes_received_on">Обновлены сервером %1$s</string>
     <string name="tunnel_accept_hint">Если все ссылки на звонки перестанут работать, нужна новая ссылка подключения с сервера.</string>
@@ -509,7 +513,10 @@
     <string name="hashes_sub_participant">Ссылки сервера скрыты, но их можно проверить и убрать</string>
     <string name="hashes_field">Ссылка %1$d</string>
     <string name="hashes_field_main">Ссылка %1$d (основная) *</string>
-    <string name="hashes_placeholder">Ссылка на звонок VK</string>
+    <string name="hashes_placeholder">Ссылка на звонок VK или VK Teams</string>
+    <string name="hashes_not_teams">Это не ссылка на звонок VK Teams: нужна calls.myteam.mail.ru/join/…</string>
+    <string name="hashes_teams_guest">VK Teams · гостем</string>
+    <string name="hashes_teams_order">VK Teams — гостем, без аккаунта: сначала ссылки VK Teams, одна за другой; ссылки VK — если войдёт аккаунт.</string>
     <string name="hashes_ok">Активна</string>
     <string name="hashes_bad">Недействительна</string>
     <string name="hashes_checking">Проверяем…</string>
@@ -526,6 +533,8 @@
     <string name="hashes_check_close">Можно закрыть — проверка продолжится</string>
     <string name="hashes_from_owner">С сервера</string>
     <string name="hashes_owner_n">С сервера %1$d</string>
+    <string name="hashes_owner_teams_n">VK Teams %1$d</string>
+    <string name="hashes_owner_guest">гостем</string>
     <string name="hashes_owner_ok">работает</string>
     <string name="hashes_owner_off">убрана</string>
     <string name="hashes_owner_new">не проверена</string>
@@ -535,7 +544,7 @@
     <string name="hashes_remove">Убрать</string>
     <string name="hashes_return">Вернуть</string>
     <string name="hashes_own">Свои ссылки</string>
-    <string name="hashes_own_hint">Нет ссылок? В VK: Звонки → Создать звонок → Скопировать ссылку и вставьте её сюда. Окно звонка можно закрыть — только не нажимайте «Завершить».</string>
+    <string name="hashes_own_hint">Нет ссылок? В VK: Звонки → Создать звонок → Скопировать ссылку и вставьте её сюда. Окно звонка можно закрыть — только не нажимайте «Завершить». Подходят и ссылки VK Teams (calls.myteam.mail.ru): в них телефон входит без аккаунта.</string>
     <string name="hashes_check_sign_in">Войдите в VK, чтобы проверить</string>
     <string name="hashes_limit">Используются первые %1$d ссылок: сначала с сервера, потом ваши. Ссылки сервера не показываются.</string>
 

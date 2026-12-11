@@ -27,7 +27,7 @@ class VkModePolicyTest {
         assertEquals("server" to "server", VkAccess.Server.hashMode to VkAccess.Server.authMode)
         // under «Аккаунт VK» only the two on the phone's own account need one (§4c.3: «С сервера» needs no account); the
         // other «Авторизация» choices are TeamsGuestsTest's
-        assertEquals(listOf(true, true, false), VkAccess.entries.map { it.needsAccount(VkIdentity.Account) })
+        assertEquals(listOf(true, true, false), VkAccess.entries.map { it.needsAccount(VkIdentity.Account, teamsHeld = false) })
         // a way's pair is read back as that way
         for (way in VkAccess.entries) assertEquals(way, VkAccess.of(way.hashMode, way.authMode))
     }

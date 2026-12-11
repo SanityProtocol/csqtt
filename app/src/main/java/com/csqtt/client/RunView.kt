@@ -55,7 +55,12 @@ internal data class RunUses(
                 srtp = settings.srtpMode,
                 transport = settings.turnTransport,
                 dpi = RunPending.dpiInUse(settings.turnTransport, settings.dpiSplit),
-                streams = if (taken.access == VkAccess.Hashes) settings.streamsPerHash else settings.workersPerHash,
+                // a «По ссылкам» run as a guest in VK Teams links counts «Потоки» (D23)
+                streams = if (taken.access == VkAccess.Hashes && !taken.access.teamsRun(read.identity, read.source.teamsHeld)) {
+                    settings.streamsPerHash
+                } else {
+                    settings.workersPerHash
+                },
                 fingerprint = settings.fingerprint,
                 turnSubnet = read.turnSubnet,
                 turnLimit = read.turnLimit,
@@ -182,7 +187,7 @@ internal fun startBlocker(check: StartCheck): ConnectionStartBlocker? {
     val results = VkHashValidationCodec.decode(check.hashChecks)
     // the calls as the switch and a start read them: one reading for the check and for them (SourceCalls)
     val calls = if (check.linkMode) {
-        SourceCalls.ofLink(link?.hashes.orEmpty(), check.received, check.removedOwner, check.ownHashes, results)
+        SourceCalls.ofLink(link?.serverSet.orEmpty(), check.received, check.removedOwner, check.ownHashes, results)
     } else {
         SourceCalls.ofOwn(check.ownHashes, results)
     }
@@ -204,8 +209,8 @@ internal fun startBlocker(check: StartCheck): ConnectionStartBlocker? {
     if (check.access == VkAccess.Server) return null
     // card p3-teams-guests: «По ссылкам» as a guest never starts (T6); the account only where the way and its
     // «Авторизация» need it (VkAccess.needsAccount) — a guest, and «Авто»'s reserve, start with none
-    if (check.access.guestCannotJoin(check.identity)) return ConnectionStartBlocker.GuestLinks
-    if (check.access.needsAccount(check.identity) && !check.tokenPresent) return ConnectionStartBlocker.Account
+    if (check.access.guestCannotJoin(check.identity, calls.teamsHeld)) return ConnectionStartBlocker.GuestLinks
+    if (check.access.needsAccount(check.identity, calls.teamsHeld) && !check.tokenPresent) return ConnectionStartBlocker.Account
     return policy(calls.ready(check.access, storedToken = true, identity = check.identity))
 }
 

@@ -34,10 +34,16 @@ internal object StopCause {
     const val NO_HASHES = "Нет ссылок VK: добавьте свои или выберите «Свой звонок»"
 
     /**
-     * «По ссылкам» + «Без входа» (card p3-teams-guests, D14 — T6): a VK Teams guest cannot join a VK call (M-T4) and the
-     * links are VK's: stopped before the start, with what to do.
+     * «По ссылкам» + «Без входа» with no VK Teams link (D14 — T6b, card p3-teams-links): a VK Teams guest cannot join a VK
+     * call (M-T4): stopped before the start, with what to do — the links sheet takes VK Teams links too.
      */
-    const val GUEST_NO_LINKS = "В ссылки VK гостем не войти — выберите «Авто» или «Свой звонок»."
+    const val GUEST_NO_LINKS = "Нет ссылок VK Teams — добавьте свою, выберите «Авто» или «Свой звонок»."
+
+    /**
+     * Card p3-teams-links (D24): no VK Teams link of the run can be joined any more — the core's `VK_TEAMS_LINKS_DEAD`.
+     * «Главная» offers «Ссылки на звонки» and «Включить «Авто»»: the account brings the server's new links with it.
+     */
+    const val TEAMS_LINKS_DEAD = "Ссылки VK Teams не работают"
 
     /** «Без входа» (D15): VK refused the guest — VK Teams lets no guest in. «Главная» offers «Включить «Авто»». */
     const val GUEST_CLOSED = "VK закрыл вход гостям"
@@ -45,8 +51,11 @@ internal object StopCause {
     /** «Без входа» (D16): the Teams API did not answer from this network. «Главная» offers «Включить «Авто»». */
     const val GUEST_UNREACHABLE = "Из этой сети нет входа гостем"
 
-    /** The causes «Главная» answers with «Включить «Авто»» (D15, D16). */
-    fun toAutoHelps(cause: String): Boolean = cause == GUEST_CLOSED || cause == GUEST_UNREACHABLE
+    /** The causes «Главная» answers with «Включить «Авто»» (D15, D16, D24). */
+    fun toAutoHelps(cause: String): Boolean = cause == GUEST_CLOSED || cause == GUEST_UNREACHABLE || cause == TEAMS_LINKS_DEAD
+
+    /** The cause «Главная» also answers with «Ссылки на звонки» (D24): a VK Teams link of one's own helps too. */
+    fun linksHelp(cause: String): Boolean = cause == TEAMS_LINKS_DEAD
     const val FOREGROUND_REFUSED = "Android не дал запустить туннель в фоне"
     const val VPN_REVOKED = "VPN отключён Android или другим приложением: включите снова"
     /** B6: the server refused this phone: the password's other devices fill its limit, none silent long enough to give way. */
@@ -243,6 +252,9 @@ internal object RunKeeps {
             else -> null
         }
         return when {
+            // card p3-teams-links (D24): no VK Teams link of the run works — whatever «Авторизация» (under «Авто» the core
+            // says it only when it has no VK link or no account to go on with)
+            code == TEAMS_LINKS_DEAD_EVENT -> CoreFatal.Stop(StopCause.TEAMS_LINKS_DEAD)
             // the guest path could not go on (card p3-teams-guests): «Без входа» stops with it (D15, D16); «Авто» says it
             // only when the phone gave no account to go on with — what helps then is a sign-in (the core's words in «Логи»)
             guest != null && identity == VkIdentity.Auto -> CoreFatal.Stop(StopCause.VK_SIGN_IN, said = "[VK] $guest · аккаунта VK на телефоне нет")
@@ -284,6 +296,9 @@ internal object RunKeeps {
     /** The core's fatal events of the guest path (`vk_guest.rs`). */
     const val GUEST_CLOSED_EVENT = "VK_GUEST_CLOSED"
     const val GUEST_UNREACHABLE_EVENT = "VK_GUEST_UNREACHABLE"
+
+    /** «По ссылкам» as a guest (card p3-teams-links, `vk_guest.rs`): no VK Teams link of the run can be joined. */
+    const val TEAMS_LINKS_DEAD_EVENT = "VK_TEAMS_LINKS_DEAD"
 
     /**
      * «Логи» when a run of «С сервера» goes on as «Свой звонок» (D6; card p3-teams-guests, plan CALL-PROVIDERS §2.2.3:

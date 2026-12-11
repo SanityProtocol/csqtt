@@ -40,7 +40,7 @@ class SourceCallsTest {
     @Test
     fun `no way on the phone's account runs without it, whatever the hashes, and «С сервера» needs neither`() {
         for (calls in listOf(link(hashes = listOf(owner)), link(own = own), SourceCalls.ofOwn(own, none), link(), SourceCalls.ofOwn("", none))) {
-            for (way in VkAccess.entries.filter { it.needsAccount(VkIdentity.Account) }) assertFalse("$way", calls.ready(way, storedToken = false))
+            for (way in VkAccess.entries.filter { it.needsAccount(VkIdentity.Account, teamsHeld = false) }) assertFalse("$way", calls.ready(way, storedToken = false))
             // card p3-vk-server-calls: the server's logins — no account, no hash
             assertTrue(calls.ready(VkAccess.Server, storedToken = false))
             // card p3-teams-guests: «Свой звонок» as a guest, or «Авто» with its reserve, needs no account; «По ссылкам»

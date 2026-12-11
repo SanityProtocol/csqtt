@@ -64,6 +64,7 @@ import com.csqtt.client.StreamsSlider
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.TurnSubnetRegistry
 import com.csqtt.client.VkAccess
+import com.csqtt.client.VkIdentity
 import com.csqtt.client.VpnMtu
 import com.csqtt.client.WorkerCountPolicy
 import com.csqtt.client.ui.components.Card
@@ -193,7 +194,8 @@ private fun More(view: TunnelView) {
     }
 
     // «Потоки на хеш» in «По хешам», the total in «Свой звонок» (plan VK-ACCOUNT-ENTRY §3.6)
-    if (view.access == VkAccess.Hashes) StreamsPerHash(view) else Streams(view)
+    // card p3-teams-links (D23): a «По ссылкам» run as a guest in VK Teams links has «Потоки», the account's «Потоки на ссылку»
+    if (view.access == VkAccess.Hashes && !view.access.teamsRun(view.identity, view.teamsHeld)) StreamsPerHash(view) else Streams(view)
     Mtu(view)
 
     SettingRow(stringResource(R.string.tunnel_fingerprint)) {
@@ -343,7 +345,8 @@ private fun Streams(view: TunnelView) {
     val calls = 1
     // D13 (card p3-teams-guests): «Без входа» has no warning zones — no account to protect, and no measured limit to warn
     // before (150 guests in 5 min met none, M-T7): the line is plain up to its 70, nothing is asked, nothing is said
-    val plain = StreamsPlan.plain(view.access, view.identity)
+    val plain = StreamsPlan.plain(view.access, view.identity, view.teamsHeld)
+    val teamsRun = view.access.teamsRun(view.identity, view.teamsHeld)
     val zone = if (plain) StreamZone.Green else StreamsPlan.zone(value, calls)
     // «Динамически» (card p3-dynamic-streams) has a colour of its own, no zone's — under «Без входа» too
     val dynamic = WorkerCountPolicy.dynamic(value)
@@ -400,7 +403,9 @@ private fun Streams(view: TunnelView) {
     if (waiting != null) {
         NowLine(streamsWord(waiting))
     } else if (dynamic) {
-        DynamicLine(view, stringResource(R.string.tunnel_streams_dynamic_line, pluralText(R.plurals.profile_streams, CsqttConstants.Tunnel.DYNAMIC_QUIET), StreamsSlider.dynamicReach(maximum)))
+        val line = stringResource(R.string.tunnel_streams_dynamic_line, pluralText(R.plurals.profile_streams, CsqttConstants.Tunnel.DYNAMIC_QUIET), StreamsSlider.dynamicReach(maximum))
+        // card p3-teams-links (D23): «По ссылкам»'s guest in VK Teams links counts «Потоки» — the line says whose it is
+        DynamicLine(view, if (teamsRun) stringResource(R.string.tunnel_streams_teams_guest, line) else line)
     }
     // what is recommended, said while the line has a part above it; in that part, and above it, what the count is
     val recommended = StreamsPlan.totalWithin(StreamsPlan.RECOMMENDED_PER_HASH, calls, maximum)
@@ -420,6 +425,10 @@ private fun Streams(view: TunnelView) {
         )
     }
     if (limit != null) Text(stringResource(R.string.tunnel_streams_limit, limit), style = Type.sub, color = colors.muted)
+    // D23: under «Авто» the account is the reserve — what it takes if it steps in, said, with no slider of its own
+    if (teamsRun && view.identity == VkIdentity.Auto) {
+        Text(stringResource(R.string.tunnel_streams_teams_reserve, CsqttConstants.Tunnel.STREAMS_PER_HASH_DYNAMIC_TOP), style = Type.sub, color = colors.muted)
+    }
 }
 
 /**

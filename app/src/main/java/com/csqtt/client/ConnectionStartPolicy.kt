@@ -11,7 +11,7 @@ internal enum class ConnectionStartBlocker(val message: String) {
     Account("нет аккаунта VK"),
 
     /** «По ссылкам» + «Без входа» (card p3-teams-guests, T6): a VK Teams guest cannot join a VK call. */
-    GuestLinks("в ссылки VK гостем не войти"),
+    GuestLinks("нет ссылок VK Teams"),
 }
 
 internal object ConnectionStartPolicy {
