@@ -13,6 +13,8 @@ mod diag;
 mod dispatcher;
 mod dpi_split;
 mod dns;
+#[path = "../shared/dion.rs"]
+mod dion;
 #[path = "../shared/dtls.rs"]
 pub mod dtls;
 mod events;
@@ -134,6 +136,11 @@ struct Arguments {
     /// caller that does not say gets: the way before this card). Any other value refuses to start.
     #[arg(long = "vk-identity", default_value = "account")]
     vk_identity: String,
+    /// «По ссылкам»'s main call provider (card p3-dion, plan CALL-PROVIDERS §17.3 K2, D37): `vk` (what a caller that does
+    /// not say gets) or `dion`; the other is the reserve when the run holds its links. Read under «По ссылкам» only. Any
+    /// other value refuses to start.
+    #[arg(long = "provider", default_value = "vk")]
+    provider: String,
     #[arg(long, default_value = "auto")]
     captcha_mode: String,
     #[arg(long, default_value = "chrome")]
@@ -297,6 +304,11 @@ async fn run(arguments: Arguments) -> Result<i32> {
         bail!("[КЛИЕНТ] Нужны -peer и ссылки VK");
     }
     let identity = vk_guest::Identity::parse(&arguments.vk_identity)?;
+    let dion_first = match arguments.provider.trim().to_ascii_lowercase().as_str() {
+        "vk" => false,
+        "dion" => true,
+        other => bail!("[КЛИЕНТ] Неизвестный провайдер: «{other}» (vk или dion)"),
+    };
     // a VK Teams guest cannot join a VK call (M-T4, 1114), nor an account a Teams one: each kind its own identity
     let call_links = if links_way { parse_links(&arguments.vk) } else { worker::CallLinks::default() };
     let teams_first = links_way && identity != vk_guest::Identity::Account && !call_links.teams.is_empty();
@@ -324,7 +336,13 @@ async fn run(arguments: Arguments) -> Result<i32> {
     // «Авто» starts with no token — its first is asked when the run moves to the account — and «Без входа» uses none
     // (card p3-teams-guests).
     let bootstrap = if js_hash_mode || links_way { Some(read_vk_js_bootstrap(&mut stdin).await?) } else { None };
-    if links_way && identity == vk_guest::Identity::Guest && call_links.teams.is_empty() {
+    // card p3-dion (§17.3 K4): which provider's links the run holds — VK: Teams links a guest joins, VK hashes the account
+    // joins; Dion: rooms a guest joins. The reserve is the other provider, taken only on a refusal and only with its links.
+    let dion_rooms = links_way && !call_links.dion.is_empty();
+    let vk_links = links_way
+        && ((identity != vk_guest::Identity::Account && !call_links.teams.is_empty())
+            || (identity != vk_guest::Identity::Guest && !call_links.vk.is_empty()));
+    if links_way && identity == vk_guest::Identity::Guest && call_links.teams.is_empty() && !dion_rooms {
         // «Без входа» joins Teams links only (the app's start check stops before this)
         events.error(vk_guest::EVENT_LINKS_DEAD, "Нет рабочих ссылок VK Teams", true);
         bail!("[КЛИЕНТ] Нет ссылок VK Teams: «По ссылкам» с -vk-identity guest");
@@ -377,28 +395,91 @@ async fn run(arguments: Arguments) -> Result<i32> {
         None
     };
     // «По ссылкам» with VK Teams links under «Без входа» or «Авто»: the first guest joins before the tunnel starts; «Авто»
-    // whose guest is refused, unanswered or meets only dead links goes on with the account on the VK hashes (§13 C2)
-    let link_run = if teams_first {
+    // whose guest is refused, unanswered or meets only dead links goes on with the account on the VK hashes (§13 C2).
+    // Card p3-dion: the main provider first — Dion's rooms when it is Dion — and the reserve when the main REFUSES by every
+    // identity the run allows and the run holds the reserve's links; no answer is the network's and never moves (rule 2).
+    let transport = || vk_account::HttpTransport::new(&session_profile).map(|transport| Box::new(transport) as Box<dyn vk_guest::GuestTransport>);
+    let dion_run = |reserve: bool| -> Result<Arc<vk_guest::LinkRun>> {
+        let rooms = vk_guest::Links::rooms(call_links.dion.clone(), link_turn(device_id.as_deref()), events.clone());
+        Ok(Arc::new(vk_guest::LinkRun::new(vk_guest::Guests::joining_dion(transport()?, rooms), false, events.clone(), cancel.clone()).with_reserve(reserve)))
+    };
+    let mut link_run = None;
+    let mut vk_refused: Option<String> = None;
+    if dion_first && dion_rooms {
+        let run = dion_run(vk_links)?;
+        match run.start().await {
+            Ok(()) => link_run = Some(run),
+            Err(error) if error.refuses() && vk_links => {
+                crate::log_error!("[DION] {error}. Переход на запасного провайдера: VK");
+                events.provider("vk", &error.to_string());
+            }
+            Err(error) => {
+                let (code, text) = error.dion_event();
+                events.error(code, text, true);
+                bail!("[DION] {error}");
+            }
+        }
+    } else if dion_first && vk_links {
+        // Dion first with no room of the server's: VK is the reserve
+        events.provider("vk", "нет комнаты Dion");
+    } else if dion_first {
+        events.error(vk_guest::EVENT_PROVIDERS_REFUSED, "rooms", true);
+        bail!("[DION] Нет комнаты Dion и ссылок VK");
+    }
+    let dion_reserve = !dion_first && dion_rooms;
+    if link_run.is_none() && teams_first {
         let guests = vk_guest::Guests::joining(
-            Box::new(vk_account::HttpTransport::new(&session_profile)?),
+            transport()?,
             vk_guest::Links::new(call_links.teams.clone(), link_turn(device_id.as_deref()), events.clone()),
         );
         // «Авто» has the account to go on with only where a VK link is (the review's F1): with none it runs as «Без входа»
         let auto = links_auto(identity, &call_links.vk);
-        let run = Arc::new(vk_guest::LinkRun::new(guests, auto, events.clone(), cancel.clone()));
+        let run = Arc::new(vk_guest::LinkRun::new(guests, auto, events.clone(), cancel.clone()).with_reserve(dion_reserve));
         match run.start().await {
-            Ok(()) => Some(run),
+            Ok(()) => link_run = Some(run),
             Err(error) if auto => {
-                account_after_guest(&error, account.as_ref(), &call_links.vk, &events).await?;
-                crate::log_error!("[VK TEAMS] {error}. Переход на аккаунт VK: ссылки VK");
-                events.identity("account", error.reason());
-                None
+                if account_after_guest(&error, account.as_ref(), &call_links.vk, &events, dion_reserve && error.refuses()).await? {
+                    crate::log_error!("[VK TEAMS] {error}. Переход на аккаунт VK: ссылки VK");
+                    events.identity("account", error.reason());
+                } else {
+                    vk_refused = Some(error.to_string());
+                }
             }
+            Err(error) if dion_reserve && error.refuses() => vk_refused = Some(error.to_string()),
             Err(error) => bail!("[VK TEAMS] {error}"),
         }
-    } else {
-        None
-    };
+    } else if link_run.is_none() && dion_reserve {
+        // no VK Teams run: VK's path is the account's on the VK hashes. With a Dion room in the run it must be ready at the
+        // start — a VK link, the phone's account, its first token (asked now under «Авто») — or VK refuses by every
+        // identity the run allows, and Dion carries it (rule 2); without one, today's start goes on and says its own stop
+        let ready = vk_links
+            && match account.as_ref() {
+                Some(account) => match account.first_token().await {
+                    Ok(_) => true,
+                    Err(failure) => {
+                        crate::log_error!("[VK] Аккаунт VK не готов: {failure:#}");
+                        false
+                    }
+                },
+                None => false,
+            };
+        if !ready {
+            vk_refused = Some("нет входа в VK по ссылкам VK".to_owned());
+        }
+    }
+    if let Some(why) = vk_refused {
+        crate::log_error!("[VK] {why}. Переход на запасного провайдера: Dion");
+        events.provider("dion", &why);
+        let run = dion_run(false)?;
+        match run.start().await {
+            Ok(()) => link_run = Some(run),
+            Err(error) => {
+                let (code, text) = error.dion_event();
+                events.error(code, text, true);
+                bail!("[DION] {error}");
+            }
+        }
+    }
     let account_entry = links_way && link_run.is_none();
     if link_run.is_some() {
         vk_auth_mode = "links".to_owned();
@@ -782,33 +863,36 @@ fn link_turn(device_id: Option<&str>) -> usize {
 /// «По ссылкам» under «Авто» whose guest gave nothing at the start (§13 C2): the account on the VK hashes, its first token
 /// asked now when the app gave none. No VK hash, or no account on the phone, ends the run with the guest path's reason (a
 /// stop the app shows, as «Свой звонок»'s card A does); a refused account with the account's words.
+/// Card p3-dion: with `reserve` (a Dion room in the run, and the guest REFUSED) the account's absence is VK refusing by
+/// every identity: no stop is said, `Ok(false)` — the caller goes on with Dion (rule 2). `Ok(true)`: the account is ready.
 async fn account_after_guest(
     error: &vk_guest::GuestError,
     account: Option<&Arc<vk_account::Account>>,
     vk_hashes: &[String],
     events: &Events,
-) -> Result<()> {
+    reserve: bool,
+) -> Result<bool> {
     let guest_stop = |why: &str| {
         let (code, text) = error.event();
         events.error(code, text, true);
         anyhow::anyhow!("[VK TEAMS] {error}: {why}")
     };
     if vk_hashes.is_empty() {
-        return Err(guest_stop("ссылок VK для аккаунта нет"));
+        return if reserve { Ok(false) } else { Err(guest_stop("ссылок VK для аккаунта нет")) };
     }
     let Some(account) = account else {
-        return Err(guest_stop("аккаунта VK нет"));
+        return if reserve { Ok(false) } else { Err(guest_stop("аккаунта VK нет")) };
     };
     if let Err(failure) = account.first_token().await {
         if failure.downcast_ref::<vk_account::NoAccountGiven>().is_some() {
-            return Err(guest_stop("аккаунта VK на телефоне нет"));
+            return if reserve { Ok(false) } else { Err(guest_stop("аккаунта VK на телефоне нет")) };
         }
         if let Some(unusable) = vk_account::unusable_of(&failure) {
             events.error(&unusable.event_code(), &unusable.user_message(), true);
         }
         return Err(failure);
     }
-    Ok(())
+    Ok(true)
 }
 
 async fn leave_js_creator_after_ready_workers(
@@ -924,6 +1008,7 @@ fn normalize_cli_argument(argument: String) -> String {
         "client-ids",
         "vk-auth-mode",
         "vk-identity",
+        "provider",
         "captcha-mode",
         "fingerprint",
         "obfs",
@@ -1553,7 +1638,7 @@ mod worker_count_tests {
         // no VK link for the account: the guest path's stop
         let events = Events::new(true);
         let (account, _) = deferred_account_with(&Arc::new(Script::default()));
-        assert!(account_after_guest(&refused, Some(&account), &[], &events).await.is_err());
+        assert!(account_after_guest(&refused, Some(&account), &[], &events, false).await.is_err());
         assert!(fatal_of(&events)[0].contains(vk_guest::EVENT_GUEST_CLOSED));
         // the phone holds no account: asked once, «» → the guest path's stop
         let events = Events::new(true);
@@ -1568,7 +1653,7 @@ mod worker_count_tests {
             })
         };
         let dead = vk_guest::GuestError::LinksDead;
-        assert!(account_after_guest(&dead, Some(&account), &["hash1".into()], &events).await.is_err());
+        assert!(account_after_guest(&dead, Some(&account), &["hash1".into()], &events, false).await.is_err());
         answer.await.unwrap();
         assert_eq!(asked.load(Ordering::SeqCst), 1);
         assert!(fatal_of(&events)[0].contains(vk_guest::EVENT_LINKS_DEAD), "dead links' own words: {:?}", fatal_of(&events));
@@ -1584,10 +1669,24 @@ mod worker_count_tests {
                 account.submit_answer(&answer_line("vk1.a.fresh"));
             })
         };
-        account_after_guest(&refused, Some(&account), &["hash1".into()], &events).await.unwrap();
+        assert!(account_after_guest(&refused, Some(&account), &["hash1".into()], &events, false).await.unwrap());
         answer.await.unwrap();
         assert_eq!(&*account.current_token(), "vk1.a.fresh");
         assert!(fatal_of(&events).is_empty());
+        // card p3-dion: with a Dion room in the run, no VK link or no account is VK refusing — no stop said, Dion's turn
+        let events = Events::new(true);
+        let (account, _) = deferred_account_with(&Arc::new(Script::default()));
+        assert!(!account_after_guest(&refused, Some(&account), &[], &events, true).await.unwrap());
+        assert!(!account_after_guest(&refused, None, &["hash1".into()], &events, true).await.unwrap());
+        assert!(fatal_of(&events).is_empty());
+    }
+
+    #[test]
+    fn the_provider_flag_is_vk_or_dion_and_reaches_the_run() {
+        // card p3-dion: a flag missing from LONG_FLAGS makes the core exit with code 2 (card p3-teams-guests' lesson)
+        let arguments = Arguments::parse_from(["client", "-provider", "dion", "-vk-identity", "guest"].into_iter().map(|argument| normalize_cli_argument(argument.to_owned())));
+        assert_eq!(arguments.provider, "dion");
+        assert_eq!(Arguments::parse_from(["client"]).provider, "vk", "a caller that says nothing gets VK");
     }
 
     #[test]

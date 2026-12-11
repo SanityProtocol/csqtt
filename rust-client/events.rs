@@ -111,6 +111,12 @@ impl Events {
         self.emit("VK_IDENTITY", || serde_json::json!({"identity": identity, "reason": reason}));
     }
 
+    /// «По ссылкам» on two providers (card p3-dion, plan CALL-PROVIDERS §17.3 K4): the run went on with `provider` (`vk` |
+    /// `dion`), the reserve, because the main one refused — `reason` the main's words. «Логи» says the switch.
+    pub fn provider(&self, provider: &str, reason: &str) {
+        self.emit("PROVIDER", || serde_json::json!({"provider": provider, "reason": reason}));
+    }
+
     pub fn workers(&self, workers: u32) {
         self.emit("WORKERS", || serde_json::json!({"workers": workers}));
     }

@@ -1583,6 +1583,8 @@ fn contains_os_error_code(message: &str, code: i32) -> bool {
 pub struct CallLinks {
     pub vk: Vec<String>,
     pub teams: Vec<String>,
+    /// Dion rooms (card p3-dion), whole (`https://dion.vc/event/<slug>`, `dion::link_slug`): guests join them
+    pub dion: Vec<String>,
 }
 
 /// At most this many of each kind (the VK hashes' cap of the run, `MAX_VK_HASHES`, and the same for Teams links).
@@ -1590,17 +1592,23 @@ pub const MAX_LINKS_OF_A_KIND: usize = 6;
 
 pub fn parse_links(raw: &str) -> CallLinks {
     let mut teams: Vec<String> = Vec::new();
+    let mut dion: Vec<String> = Vec::new();
     for token in raw.split([',', ';', '\n', '\r', '\t', ' ']) {
         if let Some(code) = crate::vk_teams::link_code(token) {
             let link = crate::vk_teams::link_of(code);
             if !teams.contains(&link) && teams.len() < MAX_LINKS_OF_A_KIND {
                 teams.push(link);
             }
+        } else if let Some(slug) = crate::dion::link_slug(token) {
+            let link = crate::dion::link_of(slug);
+            if !dion.contains(&link) && dion.len() < MAX_LINKS_OF_A_KIND {
+                dion.push(link);
+            }
         }
     }
     let mut vk = parse_hashes(raw);
     vk.truncate(MAX_LINKS_OF_A_KIND);
-    CallLinks { vk, teams }
+    CallLinks { vk, teams, dion }
 }
 
 pub fn parse_hashes(raw: &str) -> Vec<String> {
@@ -2049,6 +2057,13 @@ mod tests {
         let many: Vec<String> = (0..8).map(team).chain((0..8).map(|n| format!("abcdefghijklmnop{n}"))).collect();
         let links = parse_links(&many.join(","));
         assert_eq!((links.teams.len(), links.vk.len()), (MAX_LINKS_OF_A_KIND, MAX_LINKS_OF_A_KIND));
+        // card p3-dion: Dion rooms are a third kind, kept whole; no VK hash, no Teams link
+        let room = "https://dion.vc/event/kqz-mtr-wpa";
+        let links = parse_links(&format!("{room},{},abcdefghijklmnop1, HTTPS://DION.VC/event/kqz-mtr-wpa", team(1)));
+        assert_eq!((links.dion, links.teams.len(), links.vk.len()), (vec![room.to_owned()], 1, 1));
+        assert!(parse_hashes(room).is_empty(), "an old core and a hash check drop a room");
+        let rooms: Vec<String> = (0..8).map(|n| format!("https://dion.vc/event/room-{n}")).collect();
+        assert_eq!(parse_links(&rooms.join(",")).dion.len(), MAX_LINKS_OF_A_KIND);
     }
 
     #[test]

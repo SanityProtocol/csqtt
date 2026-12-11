@@ -161,6 +161,10 @@ pub trait Transport: Send + Sync {
 
 pub struct HttpTransport {
     web: Web,
+    /// Dion's requests (card p3-dion): the run's Chrome on macOS, made at its first Dion request — the desktop browser the
+    /// measured shapes named in their `d-*` headers (`dion::Browser`), so the client's identity and those headers agree
+    dion: tokio::sync::OnceCell<(Web, crate::dion::Browser)>,
+    impersonate: primp::Impersonate,
 }
 
 impl HttpTransport {
@@ -170,14 +174,32 @@ impl HttpTransport {
     }
 
     pub fn new(profile: &Profile) -> Result<Self> {
-        let builder = Client::builder()
-            .impersonate(profile.impersonate)
-            .impersonate_os(profile.os)
+        Ok(Self {
+            web: Web::new(Self::client(profile.impersonate, profile.os), &crate::profiles::accept_language())?,
+            dion: tokio::sync::OnceCell::new(),
+            impersonate: profile.impersonate,
+        })
+    }
+
+    fn client(impersonate: primp::Impersonate, os: primp::ImpersonateOS) -> primp::ClientBuilder {
+        Client::builder()
+            .impersonate(impersonate)
+            .impersonate_os(os)
             .timeout(Duration::from_secs(15))
             .connect_timeout(Duration::from_secs(8))
             .redirect(primp::redirect::Policy::limited(5))
-            .dns_resolver(crate::dns::global());
-        Ok(Self { web: Web::new(builder, &crate::profiles::accept_language())? })
+            .dns_resolver(crate::dns::global())
+    }
+
+    /// The Dion client and the browser its `d-*` headers name (card p3-dion).
+    pub(crate) async fn dion_web(&self) -> Result<&(Web, crate::dion::Browser)> {
+        self.dion
+            .get_or_try_init(|| async {
+                let web = Web::new(Self::client(self.impersonate, primp::ImpersonateOS::MacOS), &crate::profiles::accept_language())?;
+                let browser = crate::dion::Browser::of(web.user_agent());
+                Ok::<_, anyhow::Error>((web, browser))
+            })
+            .await
     }
 }
 

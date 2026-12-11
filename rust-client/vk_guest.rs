@@ -24,7 +24,7 @@ use crate::vk_account::{Account, HttpTransport};
 use crate::vk_calls::Gate;
 use crate::vk_js_calls::{ActiveCalls, CredentialBroker};
 use crate::vk_teams::{self, Post, Refusal};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -42,6 +42,13 @@ pub const EVENT_LINKS_DEAD: &str = "VK_TEAMS_LINKS_DEAD";
 /// «По ссылкам» under «Авто»: the guest's run ends with no fatal word so the app starts it again on the account — said in
 /// «Логи» by a word that is not fatal (the canvas, teams-links/logs, #5).
 pub const EVENT_LINK_RUN_RESTARTS: &str = "VK_TEAMS_RESTART";
+/// «По ссылкам» on two providers (card p3-dion, plan CALL-PROVIDERS §17.5): the reserve refused too, or the only provider
+/// refused (`closed`) or had no working room (`rooms`) — the app's stops.
+pub const EVENT_PROVIDERS_REFUSED: &str = "PROVIDERS_REFUSED";
+/// Dion's API did not answer from this network: no switch (rule 2) — the stop says what to do.
+pub const EVENT_DION_UNREACHABLE: &str = "DION_UNREACHABLE";
+const DION_UNREACHABLE_TEXT: &str = "Из этой сети Dion не отвечает";
+const DION_ROOMS_DEAD_TEXT: &str = "Комната Dion не работает";
 const GUEST_CLOSED_TEXT: &str = "VK закрыл вход гостям";
 const GUEST_UNREACHABLE_TEXT: &str = "Из этой сети нет входа гостем";
 const LINKS_DEAD_TEXT: &str = "Нет рабочих ссылок VK Teams";
@@ -75,6 +82,22 @@ type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// connection, a timeout, a body that is not JSON (a block page): «no answer», never a refusal.
 pub trait GuestTransport: Send + Sync {
     fn send<'a>(&'a self, post: &'a Post) -> BoxFuture<'a, Result<(u16, Value)>>;
+
+    /// One request of dion.vc's page (card p3-dion): its status and JSON body.
+    fn dion<'a>(&'a self, _call: &'a crate::dion::Call) -> BoxFuture<'a, Result<(u16, Value)>> {
+        Box::pin(async { bail!("Dion недоступен") })
+    }
+
+    /// A Dion guest's websocket (`crate::dion`): the decisive frame after the subscription, `Value::Null` when the socket
+    /// closed first; an error is a transport failure.
+    fn dion_join<'a>(&'a self, _url: &'a str, _subscribe: String) -> BoxFuture<'a, Result<Value>> {
+        Box::pin(async { bail!("Dion недоступен") })
+    }
+
+    /// A relay host's IPv4 address (a Dion login names its relay by name; the run connects to it by address).
+    fn resolve<'a>(&'a self, host: &'a str) -> BoxFuture<'a, Result<std::net::Ipv4Addr>> {
+        Box::pin(async move { bail!("адрес {host} не найден") })
+    }
 }
 
 impl GuestTransport for HttpTransport {
@@ -90,12 +113,73 @@ impl GuestTransport for HttpTransport {
             }
         })
     }
+
+    /// As dion.vc's page sends it (card p3-dion): a desktop Chrome's fetch, its preflight too. An answer with no JSON body
+    /// (a 404 page, an empty 201) reads as `null`; a block page's status says what it is.
+    fn dion<'a>(&'a self, call: &'a crate::dion::Call) -> BoxFuture<'a, Result<(u16, Value)>> {
+        Box::pin(async move {
+            let (web, browser) = self.dion_web().await?;
+            let answer = web.send(&call.request(browser, &Uuid::new_v4().to_string())).await?;
+            let value = serde_json::from_slice(&answer.body).unwrap_or(Value::Null);
+            Ok((answer.status, value))
+        })
+    }
+
+    fn dion_join<'a>(&'a self, url: &'a str, subscribe: String) -> BoxFuture<'a, Result<Value>> {
+        Box::pin(async move {
+            let user_agent = self.dion_web().await?.0.user_agent().to_owned();
+            let (host, path) = crate::dion::ws_host(url).context("адрес websocket не Dion")?;
+            let address = crate::dns::resolve_socket(&format!("{host}:443")).await?;
+            let tcp = tokio::time::timeout(Duration::from_secs(8), tokio::net::TcpStream::connect(address))
+                .await
+                .context("websocket Dion: соединение не установлено")??;
+            let name = turn_rustls::pki_types::ServerName::try_from(host.to_owned()).context("имя сервера Dion")?;
+            let mut stream = turn_tokio_rustls::TlsConnector::from(crate::turn_stream::tls_config())
+                .connect(name, tcp)
+                .await
+                .context("TLS websocket Dion")?;
+            let mut random = |bytes: &mut [u8]| {
+                let _ = getrandom::fill(bytes);
+            };
+            let mut pending = crate::dion::ws_open(&mut stream, host, path, &user_agent, &mut random).await?;
+            let decisive = async {
+                if crate::dion::ws_read(&mut stream, &mut pending, &mut random).await?.is_none() {
+                    return Ok(Value::Null);
+                }
+                crate::dion::ws_send(&mut stream, &subscribe, &mut random).await?;
+                for _ in 0..crate::dion::FRAMES_BEFORE_JOIN {
+                    let Some(text) = crate::dion::ws_read(&mut stream, &mut pending, &mut random).await? else {
+                        return Ok(Value::Null);
+                    };
+                    let frame: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                    if crate::dion::joined(&frame).is_some() {
+                        return Ok(frame);
+                    }
+                }
+                Ok::<_, anyhow::Error>(Value::Null)
+            }
+            .await;
+            crate::dion::ws_close(&mut stream, &mut random).await;
+            decisive
+        })
+    }
+
+    fn resolve<'a>(&'a self, host: &'a str) -> BoxFuture<'a, Result<std::net::Ipv4Addr>> {
+        Box::pin(async move {
+            match crate::dns::resolve_socket(&format!("{host}:3478")).await?.ip() {
+                std::net::IpAddr::V4(ip) => Ok(ip),
+                std::net::IpAddr::V6(_) => bail!("у {host} нет адреса IPv4"),
+            }
+        })
+    }
 }
 
 /// Why a guest gave no login.
 #[derive(Debug, Clone)]
 pub enum GuestError {
     Refused(Refusal),
+    /// Dion refused the guest (card p3-dion, §15.6): a 401/403, a websocket error, `you_kicked`, no TURN login.
+    DionRefused(String),
     /// The guest path did not answer: three transport tries of one request failed, or the whole mint took 20 s.
     NoAnswer(String),
     /// «По ссылкам»: every VK Teams link of the run is dead — no guest can get a login from them.
@@ -106,7 +190,12 @@ impl GuestError {
     /// A reason «Авто» moves to the account for: guests closed, no answer, or no working link left. A limit and a
     /// captcha are the gate's.
     pub fn switches(&self) -> bool {
-        matches!(self, Self::Refused(Refusal::Closed(_)) | Self::NoAnswer(_) | Self::LinksDead)
+        matches!(self, Self::Refused(Refusal::Closed(_)) | Self::NoAnswer(_) | Self::LinksDead | Self::DionRefused(_))
+    }
+
+    /// A refusal of the provider (rule 2, plan §2.2.2): the reserve's turn. No answer is the network's — never.
+    pub fn refuses(&self) -> bool {
+        matches!(self, Self::Refused(Refusal::Closed(_)) | Self::LinksDead | Self::DionRefused(_))
     }
 
     /// The fatal event a run that cannot go on without the guest path ends with, and its words.
@@ -115,6 +204,16 @@ impl GuestError {
             Self::NoAnswer(_) => (EVENT_GUEST_UNREACHABLE, GUEST_UNREACHABLE_TEXT),
             Self::LinksDead => (EVENT_LINKS_DEAD, LINKS_DEAD_TEXT),
             _ => (EVENT_GUEST_CLOSED, GUEST_CLOSED_TEXT),
+        }
+    }
+
+    /// A Dion run's stop (card p3-dion, §17.5): no answer from this network, else Dion refused — `rooms` when no room of
+    /// the run works, `closed` otherwise (the event's message is the reason the app reads).
+    pub fn dion_event(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::NoAnswer(_) => (EVENT_DION_UNREACHABLE, DION_UNREACHABLE_TEXT),
+            Self::LinksDead => (EVENT_PROVIDERS_REFUSED, "rooms"),
+            _ => (EVENT_PROVIDERS_REFUSED, "closed"),
         }
     }
 
@@ -135,8 +234,9 @@ impl std::fmt::Display for GuestError {
             Self::Refused(Refusal::RateLimited(detail)) => write!(formatter, "лимит VK для гостей ({detail})"),
             Self::Refused(Refusal::Captcha) => write!(formatter, "VK просит капчу у гостя"),
             Self::Refused(Refusal::DeadLink(code, message)) => write!(formatter, "ссылка VK Teams не работает ({code} {message})"),
-            Self::NoAnswer(detail) => write!(formatter, "VK Teams не отвечает ({detail})"),
+            Self::NoAnswer(detail) => write!(formatter, "нет ответа ({detail})"),
             Self::LinksDead => write!(formatter, "{LINKS_DEAD_TEXT}"),
+            Self::DionRefused(detail) => write!(formatter, "Dion не пустил гостя ({detail})"),
         }
     }
 }
@@ -151,6 +251,9 @@ pub struct Guests {
     pairs: tokio::sync::Mutex<HashMap<usize, Pair>>,
     timeout: Duration,
     links: Option<Links>,
+    /// The links are Dion rooms (card p3-dion): a guest of a room, one relay host a login that holds ≥ 120 relays
+    /// (D-M4) — both sets of a pair take it, where a VK Teams login's two hosts are split one a set
+    dion: bool,
 }
 
 /// «По ссылкам»'s VK Teams links of a run, whole (`https://calls.myteam.mail.ru/join/<code>`), and which are dead.
@@ -164,12 +267,18 @@ pub struct Links {
     dead: StdMutex<Vec<bool>>,
     turn: usize,
     events: Events,
+    label: &'static str,
 }
 
 impl Links {
     pub fn new(links: Vec<String>, turn: usize, events: Events) -> Self {
         let dead = StdMutex::new(vec![false; links.len()]);
-        Self { links, dead, turn, events }
+        Self { links, dead, turn, events, label: "VK TEAMS" }
+    }
+
+    /// The run's Dion rooms (card p3-dion): a backup list too, turned by the device id as Teams links are.
+    pub fn rooms(links: Vec<String>, turn: usize, events: Events) -> Self {
+        Self { label: "DION", ..Self::new(links, turn, events) }
     }
 
     /// The link every guest of the run joins: the first working one in the run's order. None: every link is dead.
@@ -183,7 +292,7 @@ impl Links {
     fn died(&self, index: usize, code: i64, message: &str) {
         let first = !std::mem::replace(&mut self.dead.lock().unwrap_or_else(|error| error.into_inner())[index], true);
         if first {
-            crate::log_error!("[VK TEAMS] Ссылка {} не работает: {code} {message}", index + 1);
+            crate::log_error!("[{}] Ссылка {} не работает: {code} {message}", self.label, index + 1);
             self.events.call_unavailable(&self.links[index], code);
         }
     }
@@ -202,12 +311,22 @@ impl Guests {
     }
 
     fn with_timeout(transport: Box<dyn GuestTransport>, timeout: Duration) -> Self {
-        Self { transport, gate: Gate::default(), pairs: tokio::sync::Mutex::new(HashMap::new()), timeout, links: None }
+        Self { transport, gate: Gate::default(), pairs: tokio::sync::Mutex::new(HashMap::new()), timeout, links: None, dion: false }
     }
 
     /// «По ссылкам»: guests that join the run's VK Teams links.
     pub fn joining(transport: Box<dyn GuestTransport>, links: Links) -> Self {
         Self { links: Some(links), ..Self::new(transport) }
+    }
+
+    /// «По ссылкам» on Dion (card p3-dion): guests of the run's Dion rooms.
+    pub fn joining_dion(transport: Box<dyn GuestTransport>, rooms: Links) -> Self {
+        Self { links: Some(rooms), dion: true, ..Self::with_timeout(transport, crate::dion::NO_ANSWER_WITHIN) }
+    }
+
+    /// A pair's halves of a login: one a relay host for VK Teams (ten relays a host and identity), both on Dion's one host.
+    fn halves(&self, credentials: TurnCredentials) -> Vec<TurnCredentials> {
+        if self.dion { vec![credentials.clone(), credentials] } else { split_by_host(&credentials) }
     }
 
     /// The credentials of credential set `id` (1-based, as the worker numbers them): its half of its pair's guest the
@@ -219,18 +338,22 @@ impl Guests {
         let entry = pairs.entry(pair).or_default();
         if !entry.served[half] {
             if entry.halves.is_empty() {
-                entry.halves = split_by_host(&self.mint().await?);
+                entry.halves = self.halves(self.mint().await?);
             }
             entry.served[half] = true;
             if let Some(credentials) = entry.halves.get(half) {
-                crate::log_error!("[VK TEAMS] Набор {id}: гость пары {}, узел {} из {}", pair + 1, half + 1, entry.halves.len());
+                crate::log_error!("[{}] Набор {id}: гость пары {}, место {} из {}", self.label(), pair + 1, half + 1, entry.halves.len());
                 return Ok(credentials.clone());
             }
         }
         drop(pairs);
         let credentials = self.mint().await?;
-        crate::log_error!("[VK TEAMS] Набор {id}: новый гость");
+        crate::log_error!("[{}] Набор {id}: новый гость", self.label());
         Ok(credentials)
+    }
+
+    fn label(&self) -> &'static str {
+        if self.dion { "DION" } else { "VK TEAMS" }
     }
 
     /// The first guest of a start, made before any group asks (a refusal is known before the tunnel starts): it is
@@ -239,7 +362,7 @@ impl Guests {
         let mut pairs = self.pairs.lock().await;
         let entry = pairs.entry(0).or_default();
         if entry.halves.is_empty() {
-            entry.halves = split_by_host(&self.mint().await?);
+            entry.halves = self.halves(self.mint().await?);
         }
         Ok(())
     }
@@ -266,6 +389,7 @@ impl Guests {
         self.gate.pass().await;
         let steps = async {
             match link {
+                Some(link) if self.dion => self.dion_steps(link).await,
                 Some(link) => self.join_steps(link).await,
                 None => self.steps().await,
             }
@@ -278,7 +402,7 @@ impl Guests {
             Ok(_) => self.gate.succeeded(),
             Err(GuestError::Refused(Refusal::RateLimited(_) | Refusal::Captcha)) => {
                 let pause = self.gate.hold();
-                crate::log_error!("[VK TEAMS] Пауза гостей {} с", pause.as_secs());
+                crate::log_error!("[{}] Пауза гостей {} с", self.label(), pause.as_secs());
             }
             Err(_) => {}
         }
@@ -315,6 +439,62 @@ impl Guests {
         let (http, value) = joined?;
         vk_teams::joined(&value, http).map_err(GuestError::Refused)?;
         parse_turn_credentials(&value).map_err(|error| GuestError::Refused(Refusal::Closed(format!("{error:#}"))))
+    }
+
+    /// A fresh guest of the Dion room `link` (card p3-dion, plan §17.3 K3): the room by its slug (gone: a dead link), the
+    /// guest's registration and websocket ticket, the subscription read to `you_joined`, the socket closed at once (D-M3:
+    /// the login outlives it); the login's relay named by its host's address, as every VK login names it.
+    async fn dion_steps(&self, link: &str) -> Result<TurnCredentials, GuestError> {
+        use crate::dion::{self, Refusal as Dion};
+        let to_error = |refusal: Dion| match refusal {
+            Dion::RoomGone(why) => GuestError::Refused(Refusal::DeadLink(404, why)),
+            Dion::Limited(why) => GuestError::Refused(Refusal::RateLimited(why)),
+            Dion::Refused(why) | Dion::SessionLost(why) => GuestError::DionRefused(why),
+        };
+        let slug = dion::link_slug(link).ok_or_else(|| GuestError::Refused(Refusal::DeadLink(0, "не комната Dion".to_owned())))?;
+        let (http, value) = self.dion_call(&dion::room_get(slug)).await?;
+        let event = dion::room_of(&value, http).map_err(to_error)?;
+        let name = vk_teams::guest_name(&Uuid::new_v4().simple().to_string()[..5]);
+        let (http, value) = self.dion_call(&dion::guest_register(&event, &name)).await?;
+        let token = dion::guest_token_of(&value, http).map_err(to_error)?;
+        let session = Uuid::new_v4().to_string();
+        let (http, value) = self.dion_call(&dion::ticket(&session, &token)).await?;
+        let url = dion::ticket_of(&value, http).map_err(to_error)?;
+        let frame = self
+            .transport
+            .dion_join(&url, dion::subscribe_frame(&event, &session))
+            .await
+            .map_err(|error| GuestError::NoAnswer(format!("websocket Dion: {error:#}")))?;
+        let params = match dion::joined(&frame) {
+            Some(joined) => joined.map_err(to_error)?,
+            None => return Err(GuestError::DionRefused("websocket закрыт до входа".to_owned())),
+        };
+        let (username, password, urls) = dion::login_of(params).map_err(to_error)?;
+        let host = crate::vk_calls::turn_url_host(&urls[0]).unwrap_or_default().to_owned();
+        let ip = self.transport.resolve(&host).await.map_err(|error| GuestError::NoAnswer(format!("{error:#}")))?;
+        let addresses: Vec<Arc<str>> = urls
+            .iter()
+            .filter(|url| crate::vk_calls::turn_url_host(url) == Some(host.as_str()))
+            .filter_map(|url| dion::with_ip(url, ip))
+            .map(Arc::from)
+            .collect();
+        Ok(TurnCredentials { username: Arc::from(username), password: Arc::from(password), server_addresses: addresses.into() })
+    }
+
+    /// One Dion request, its transport failures and 5xx tried three times (as [send]).
+    async fn dion_call(&self, call: &crate::dion::Call) -> Result<(u16, Value), GuestError> {
+        let mut last = String::new();
+        for attempt in 0..crate::dion::TRANSPORT_TRIES {
+            match self.transport.dion(call).await {
+                Ok((status, _)) if status >= 500 => last = format!("HTTP {status}"),
+                Ok(answer) => return Ok(answer),
+                Err(error) => last = format!("{error:#}"),
+            }
+            if attempt + 1 < crate::dion::TRANSPORT_TRIES {
+                tokio::time::sleep(Duration::from_millis(250 * (attempt as u64 + 1))).await;
+            }
+        }
+        Err(GuestError::NoAnswer(last))
     }
 
     async fn steps(&self) -> Result<TurnCredentials, GuestError> {
@@ -626,11 +806,24 @@ pub struct LinkRun {
     cancel: CancellationToken,
     /// the run's end, or its stop, is said once
     ended: AtomicBool,
+    /// card p3-dion: the other provider has links of the run to go on with (rule 2, plan §17.3 K4–K5): a refusal goes
+    /// there, at the start through main and in the middle through a restart
+    reserve: bool,
 }
 
 impl LinkRun {
     pub fn new(guests: Guests, auto: bool, events: Events, cancel: CancellationToken) -> Self {
-        Self { guests, auto, events, cancel, ended: AtomicBool::new(false) }
+        Self { guests, auto, events, cancel, ended: AtomicBool::new(false), reserve: false }
+    }
+
+    /// Card p3-dion: the run has a reserve provider (its links are in the run).
+    pub fn with_reserve(mut self, reserve: bool) -> Self {
+        self.reserve = reserve;
+        self
+    }
+
+    fn dion(&self) -> bool {
+        self.guests.dion
     }
 
     /// The run's start: the first link's first guest, before the tunnel starts. Ok: the run is a guest's. An error that
@@ -640,18 +833,24 @@ impl LinkRun {
         match self.guests.first().await {
             Ok(()) => {
                 self.events.identity("guest", "");
-                crate::log_error!("[VK TEAMS] Вход: гость, ссылки VK Teams");
+                if self.dion() {
+                    crate::log_error!("[DION] Вход: гость, комната Dion");
+                } else {
+                    crate::log_error!("[VK TEAMS] Вход: гость, ссылки VK Teams");
+                }
                 Ok(())
             }
             Err(error) if error.switches() => {
-                if !self.auto {
+                // a Dion run's start is main's to end or to move to VK; a Teams run's goes on with the account under
+                // «Авто», or with Dion when it refuses and a room is in the run (card p3-dion), else it stops here
+                if !self.dion() && !self.auto && !(self.reserve && error.refuses()) {
                     let (code, text) = error.event();
                     self.events.error(code, text, true);
                 }
                 Err(error)
             }
             Err(error) => {
-                crate::log_error!("[VK TEAMS] Первый гость: {error}");
+                crate::log_error!("[{}] Первый гость: {error}", self.guests.label());
                 self.events.identity("guest", "");
                 Ok(())
             }
@@ -662,15 +861,24 @@ impl LinkRun {
     pub async fn credentials(&self, credential_id: usize) -> Result<TurnCredentials> {
         match self.guests.credentials(credential_id).await {
             Ok(credentials) => Ok(credentials),
-            Err(error @ (GuestError::Refused(Refusal::Closed(_)) | GuestError::LinksDead)) => {
+            Err(error @ (GuestError::Refused(Refusal::Closed(_)) | GuestError::LinksDead | GuestError::DionRefused(_))) => {
                 if !self.ended.swap(true, Ordering::AcqRel) {
-                    if self.auto {
-                        crate::log_error!("[VK TEAMS] {error}: запуск заканчивается, новый войдёт через аккаунт VK");
-                        let why = if matches!(error, GuestError::LinksDead) { LINKS_DEAD_TEXT } else { GUEST_CLOSED_TEXT };
-                        self.events.error(EVENT_LINK_RUN_RESTARTS, &format!("[VK] {why} — переподключение через аккаунт VK"), false);
+                    let dion = self.dion();
+                    if self.auto || self.reserve {
+                        // the next start moves on: to the account under «Авто», else to the reserve provider (card p3-dion)
+                        let next = if self.auto && !dion { "через аккаунт VK" } else if dion { "через VK" } else { "через Dion" };
+                        let why = match &error {
+                            GuestError::LinksDead if dion => DION_ROOMS_DEAD_TEXT,
+                            GuestError::LinksDead => LINKS_DEAD_TEXT,
+                            GuestError::DionRefused(_) => "Dion не пустил гостя",
+                            _ => GUEST_CLOSED_TEXT,
+                        };
+                        crate::log_error!("[{}] {error}: запуск заканчивается, новый войдёт {next}", self.guests.label());
+                        let tag = if dion { "[DION]" } else { "[VK]" };
+                        self.events.error(EVENT_LINK_RUN_RESTARTS, &format!("{tag} {why} — переподключение {next}"), false);
                         self.cancel.cancel();
                     } else {
-                        let (code, text) = error.event();
+                        let (code, text) = if dion { error.dion_event() } else { error.event() };
                         self.events.error(code, text, true);
                     }
                 }
@@ -1421,5 +1629,210 @@ pub(crate) mod tests {
             assert_eq!(error.reason(), if dead { "" } else { "closed" });
             assert!(errors(&events).is_empty(), "main goes on with the account");
         }
+    }
+
+    // ---------------------------------------------------------------- card p3-dion: «По ссылкам» on Dion
+
+    /// Dion as a local fake: each request answered by its path, healthy unless a queued answer says otherwise; each
+    /// websocket answers a `you_joined` naming one relay host by name unless a queued frame says otherwise.
+    /// A queued answer of the Dion fake: the path it answers, and the answer or a transport failure.
+    type DionQueued = (String, Result<(u16, Value), String>);
+
+    #[derive(Default)]
+    pub(crate) struct DionFake {
+        answers: StdMutex<VecDeque<DionQueued>>,
+        frames: StdMutex<VecDeque<Value>>,
+        pub(crate) sent: StdMutex<Vec<String>>,
+        pub(crate) joins: AtomicUsize,
+    }
+
+    impl DionFake {
+        pub(crate) fn answer(&self, path: &str, http: u16, value: Value) {
+            self.answers.lock().unwrap().push_back((path.to_owned(), Ok((http, value))));
+        }
+
+        pub(crate) fn fail(&self, path: &str) {
+            self.answers.lock().unwrap().push_back((path.to_owned(), Err("connection refused".to_owned())));
+        }
+    }
+
+    pub(crate) struct DionTransport(pub(crate) Arc<DionFake>);
+
+    impl GuestTransport for DionTransport {
+        fn send<'a>(&'a self, _post: &'a Post) -> BoxFuture<'a, Result<(u16, Value)>> {
+            Box::pin(async { panic!("no VK Teams request on a Dion run") })
+        }
+
+        fn dion<'a>(&'a self, call: &'a crate::dion::Call) -> BoxFuture<'a, Result<(u16, Value)>> {
+            Box::pin(async move {
+                let path = call.url.strip_prefix(crate::dion::API).unwrap_or(&call.url).to_owned();
+                self.0.sent.lock().unwrap().push(path.clone());
+                let queued = {
+                    let mut answers = self.0.answers.lock().unwrap();
+                    answers.iter().position(|(expected, _)| *expected == path).map(|at| answers.remove(at).unwrap().1)
+                };
+                match queued {
+                    Some(Ok(answer)) => Ok(answer),
+                    Some(Err(error)) => Err(anyhow::anyhow!(error)),
+                    None if path.starts_with("/conference/v1/events/slug/") => Ok((200, json!({"id": "event-1", "status": "active"}))),
+                    None if path == "/platform/v1/users/register/guest" => Ok((200, json!({"access_token": "g"}))),
+                    None if path == "/conference/v1/connect/wss" => Ok((200, json!({"url": "wss://sockets-pool.dion.vc/ws?t=1"}))),
+                    None => panic!("no answer for {path}"),
+                }
+            })
+        }
+
+        fn dion_join<'a>(&'a self, url: &'a str, subscribe: String) -> BoxFuture<'a, Result<Value>> {
+            Box::pin(async move {
+                assert!(crate::dion::ws_host(url).is_some() && subscribe.contains("subscribe:conference"));
+                let n = self.0.joins.fetch_add(1, Ordering::SeqCst);
+                Ok(self.0.frames.lock().unwrap().pop_front().unwrap_or_else(|| json!({"method": "server:you_joined", "params": {
+                    "ice_servers": [{"urls": ["turn:p1-turn-1003.dion.vc:3478", "turn:p1-turn-1003.dion.vc:443?transport=tcp"],
+                    "username": format!("1765043200:dion{n}"), "credential": "c"}]}})))
+            })
+        }
+
+        fn resolve<'a>(&'a self, host: &'a str) -> BoxFuture<'a, Result<std::net::Ipv4Addr>> {
+            Box::pin(async move {
+                assert!(host.ends_with(".dion.vc"));
+                Ok("185.228.50.66".parse().unwrap())
+            })
+        }
+    }
+
+    const ROOM1: &str = "https://dion.vc/event/room-one";
+    const ROOM2: &str = "https://dion.vc/event/room-two";
+
+    fn dion_guests(dion: &Arc<DionFake>, rooms: &[&str], events: &Events) -> Guests {
+        Guests::joining_dion(
+            Box::new(DionTransport(dion.clone())),
+            Links::rooms(rooms.iter().map(|room| room.to_string()).collect(), 0, events.clone()),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dion_guest_of_the_room_serves_both_sets_of_its_pair_on_its_hosts_address() {
+        let dion = Arc::new(DionFake::default());
+        let events = Events::new(true);
+        let guests = dion_guests(&dion, &[ROOM1], &events);
+        let first = guests.credentials(1).await.unwrap();
+        let second = guests.credentials(2).await.unwrap();
+        assert_eq!(first.username, second.username, "one guest a pair");
+        assert_eq!(hosts_of(&first), vec!["turn:185.228.50.66:3478", "turn:185.228.50.66:443?transport=tcp"]);
+        assert_eq!(dion.joins.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *dion.sent.lock().unwrap(),
+            vec!["/conference/v1/events/slug/room-one", "/platform/v1/users/register/guest", "/conference/v1/connect/wss"]
+        );
+        // a later fetch of a set takes a new guest
+        assert_ne!(guests.credentials(1).await.unwrap().username, first.username);
+        assert_eq!(dion.joins.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_gone_room_is_said_once_its_pair_takes_the_next_and_none_left_is_rooms_dead() {
+        let dion = Arc::new(DionFake::default());
+        let events = Events::new(true);
+        let guests = dion_guests(&dion, &[ROOM1, ROOM2], &events);
+        dion.answer("/conference/v1/events/slug/room-one", 404, Value::Null);
+        guests.credentials(1).await.unwrap();
+        let said: Vec<String> = events.captured().into_iter().filter(|(kind, _)| kind == "CALL_UNAVAILABLE").map(|(_, json)| json).collect();
+        assert_eq!(said.len(), 1);
+        assert!(said[0].contains(ROOM1), "{said:?}");
+        dion.answer("/conference/v1/events/slug/room-two", 200, json!({"id": "e", "status": "finished"}));
+        assert!(matches!(refused(guests.credentials(3).await), GuestError::LinksDead));
+        let sent = dion.sent.lock().unwrap().len();
+        assert!(matches!(refused(guests.credentials(5).await), GuestError::LinksDead));
+        assert_eq!(dion.sent.lock().unwrap().len(), sent, "none left: nothing more asked");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dions_answers_read_as_its_table_says() {
+        let dion = Arc::new(DionFake::default());
+        let events = Events::new(true);
+        let guests = dion_guests(&dion, &[ROOM1], &events);
+        dion.answer("/platform/v1/users/register/guest", 403, json!({"message": "Запрещено"}));
+        let error = refused(guests.credentials(1).await);
+        assert!(matches!(error, GuestError::DionRefused(_)) && error.refuses() && error.switches());
+        dion.frames.lock().unwrap().push_back(json!({"method": "server:you_kicked"}));
+        assert!(matches!(refused(guests.credentials(1).await), GuestError::DionRefused(_)));
+        dion.answer("/platform/v1/users/register/guest", 429, Value::Null);
+        assert!(matches!(refused(guests.credentials(1).await), GuestError::Refused(Refusal::RateLimited(_))));
+        for _ in 0..crate::dion::TRANSPORT_TRIES {
+            dion.fail("/conference/v1/events/slug/room-one");
+        }
+        let error = refused(guests.credentials(1).await);
+        assert!(matches!(error, GuestError::NoAnswer(_)) && !error.refuses(), "no answer is never the reserve's turn");
+        assert_eq!(error.dion_event().0, EVENT_DION_UNREACHABLE);
+    }
+
+    fn dion_run(dion: &Arc<DionFake>, reserve: bool, events: &Events, cancel: &CancellationToken) -> LinkRun {
+        LinkRun::new(dion_guests(dion, &[ROOM1], events), false, events.clone(), cancel.clone()).with_reserve(reserve)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dion_run_starts_without_a_word_of_its_own_and_its_middle_goes_to_vk_or_stops() {
+        // the start's refusal is main's to move to VK or to stop
+        let dion = Arc::new(DionFake::default());
+        dion.answer("/platform/v1/users/register/guest", 403, json!({}));
+        let (events, cancel) = (Events::new(true), CancellationToken::new());
+        assert!(dion_run(&dion, true, &events, &cancel).start().await.unwrap_err().refuses());
+        assert!(errors(&events).is_empty());
+        // in the middle, with VK as the reserve: the run ends with no fatal word, the next start goes to VK
+        let dion = Arc::new(DionFake::default());
+        let (events, cancel) = (Events::new(true), CancellationToken::new());
+        let run = dion_run(&dion, true, &events, &cancel);
+        run.start().await.unwrap();
+        dion.answer("/platform/v1/users/register/guest", 403, json!({}));
+        assert!(run.credentials(3).await.is_err());
+        assert!(cancel.is_cancelled());
+        let said = errors(&events);
+        assert!(said.len() == 1 && said[0].contains(EVENT_LINK_RUN_RESTARTS) && said[0].contains(r#""fatal":false"#), "{said:?}");
+        assert!(said[0].contains("[DION] Dion не пустил гостя — переподключение через VK"), "{said:?}");
+        // with no reserve: the stop, its reason the app reads
+        for (gone, reason) in [(false, "closed"), (true, "rooms")] {
+            let dion = Arc::new(DionFake::default());
+            let (events, cancel) = (Events::new(true), CancellationToken::new());
+            let run = dion_run(&dion, false, &events, &cancel);
+            run.start().await.unwrap();
+            if gone {
+                dion.answer("/conference/v1/events/slug/room-one", 404, Value::Null);
+            } else {
+                dion.answer("/platform/v1/users/register/guest", 403, json!({}));
+            }
+            assert!(run.credentials(3).await.is_err());
+            let said = errors(&events);
+            assert!(said.len() == 1 && said[0].contains(EVENT_PROVIDERS_REFUSED) && said[0].contains(&format!(r#""message":"{reason}""#)), "{said:?}");
+            assert!(said[0].contains(r#""fatal":true"#) && !cancel.is_cancelled());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_teams_run_with_a_dion_room_moves_to_dion_on_a_refusal_but_not_on_no_answer() {
+        // the start: VK refuses its guest, «Без входа» — no stop said, main goes on with Dion
+        let teams = three_links();
+        teams.answer("rapi/auth/guest", 200, json!({"status": {"code": 40300}}));
+        let (events, cancel) = (Events::new(true), CancellationToken::new());
+        let run = link_run(&teams, &[CODE1], false, &events, &cancel).with_reserve(true);
+        assert!(run.start().await.unwrap_err().refuses());
+        assert!(errors(&events).is_empty());
+        // no answer at the start: never the reserve's turn — the network's stop
+        let teams = three_links();
+        for _ in 0..3 {
+            teams.fail("rapi/auth/guest");
+        }
+        let (events, cancel) = (Events::new(true), CancellationToken::new());
+        let run = link_run(&teams, &[CODE1], false, &events, &cancel).with_reserve(true);
+        assert!(run.start().await.is_err());
+        assert!(errors(&events)[0].contains(EVENT_GUEST_UNREACHABLE));
+        // in the middle: a restart toward Dion
+        let teams = three_links();
+        let (events, cancel) = (Events::new(true), CancellationToken::new());
+        let run = link_run(&teams, &[CODE1], false, &events, &cancel).with_reserve(true);
+        run.start().await.unwrap();
+        teams.answer("rapi/auth/guest", 200, json!({"status": {"code": 40300}}));
+        assert!(run.credentials(3).await.is_err());
+        assert!(cancel.is_cancelled());
+        assert!(errors(&events)[0].contains("VK закрыл вход гостям — переподключение через Dion"));
     }
 }

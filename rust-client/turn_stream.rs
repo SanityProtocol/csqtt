@@ -345,7 +345,8 @@ fn copy_channel_data(wire: BytesMut, pool: &Arc<PacketPool>) -> Result<TurnStrea
     Ok(TurnStreamFrame::Data(packet))
 }
 
-fn tls_config() -> Arc<ClientConfig> {
+/// The web's roots for a TLS client (TURN over TLS; card p3-dion's Dion websocket too).
+pub(crate) fn tls_config() -> Arc<ClientConfig> {
     static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
     CONFIG
         .get_or_init(|| {
