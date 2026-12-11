@@ -446,6 +446,10 @@ pub struct VkServer {
     direct: StdMutex<Direct>,
     /// The live worker-1 session of each client that reads `TURNLOGINS` (pushes, the sweep).
     pushes: StdMutex<HashMap<(String, DeviceKey), u64>>,
+    /// Card p3-teams-links: wakes the keeper of the server's VK Teams links at once (the way became «По ссылкам»)
+    pub teams_wake: tokio::sync::Notify,
+    /// When each of the server's VK Teams links was last joined by its check (in memory: a pass runs at start)
+    teams_checked: StdMutex<HashMap<String, u64>>,
 }
 
 #[derive(Default)]
@@ -511,6 +515,8 @@ impl VkServer {
             issuing: tokio::sync::Mutex::new(()),
             direct: StdMutex::new(Direct::default()),
             pushes: StdMutex::new(HashMap::new()),
+            teams_wake: tokio::sync::Notify::new(),
+            teams_checked: StdMutex::new(HashMap::new()),
         }
     }
 
@@ -864,8 +870,18 @@ impl VkServer {
     /// A VK Teams guest's own call (`vk_teams.rs`): its login, the creator hung up at once (a lost answer hangs up the id
     /// sent). After the guest gate; no answer in 20 s, or three transport failures of one request, is «no answer».
     async fn guest_login(&self) -> Result<Login, GuestFail> {
+        self.guest(async {
+            let body = self.guest_call().await?;
+            login_of(&body).ok_or_else(|| GuestFail::Refused(Refusal::Closed("в ответе VK нет логина TURN".to_owned())))
+        })
+        .await
+    }
+
+    /// One guest's `steps`, after the server's one guest gate: no answer in 20 s is «no answer»; a limit or a captcha
+    /// holds the gate.
+    async fn guest<T>(&self, steps: impl std::future::Future<Output = Result<T, GuestFail>>) -> Result<T, GuestFail> {
         self.guest_gate.pass().await;
-        let result = match tokio::time::timeout(vk_teams::NO_ANSWER_WITHIN, self.guest_steps()).await {
+        let result = match tokio::time::timeout(vk_teams::NO_ANSWER_WITHIN, steps).await {
             Ok(result) => result,
             Err(_) => Err(GuestFail::NoAnswer(format!("гость не получен за {} с", vk_teams::NO_ANSWER_WITHIN.as_secs()))),
         };
@@ -880,10 +896,11 @@ impl VkServer {
         result
     }
 
-    async fn guest_steps(&self) -> Result<Login, GuestFail> {
+    /// A guest registered with `scope`, to OK's calls session: (its session key, its call token).
+    async fn guest_session(&self, scope: &str) -> Result<(String, String), GuestFail> {
         let hex = || uuid_v4().replace('-', "");
         let device_id = hex();
-        let (status, body) = self.guest_send(&vk_teams::guest_post(&uuid_v4(), &vk_teams::guest_name(&hex()[..5]), &vk_teams::own_call_scope(&hex()[..12]))).await?;
+        let (status, body) = self.guest_send(&vk_teams::guest_post(&uuid_v4(), &vk_teams::guest_name(&hex()[..5]), scope)).await?;
         let guest = vk_teams::guest_of(&body, status, now_secs()).map_err(GuestFail::Refused)?;
         let (status, body) = self.guest_send(&vk_teams::session_post(&guest, &device_id)).await?;
         let aimsid = vk_teams::aimsid_of(&body, status).map_err(GuestFail::Refused)?;
@@ -891,6 +908,13 @@ impl VkServer {
         let call_token = vk_teams::call_token_of(&body, status).map_err(GuestFail::Refused)?;
         let (status, body) = self.guest_send(&vk_teams::anonym_login_post(&call_token, &device_id)).await?;
         let session_key = vk_teams::session_key_of(&body, status).map_err(GuestFail::Refused)?;
+        Ok((session_key, call_token))
+    }
+
+    /// A guest's own call with a join link, its creator hung up at once (a lost answer hangs up the id sent): the
+    /// creation's answer — its login (`turn_server`) and its link's code (`join_link`).
+    async fn guest_call(&self) -> Result<Value, GuestFail> {
+        let (session_key, call_token) = self.guest_session(&vk_teams::own_call_scope(&uuid_v4().replace('-', "")[..12])).await?;
         let conversation_id = uuid_v4();
         let started = self.guest_send(&vk_teams::start_post(&session_key, &call_token, &conversation_id)).await;
         let leave = match &started {
@@ -902,7 +926,59 @@ impl VkServer {
         }
         let (status, body) = started?;
         vk_teams::started(&body, status).map_err(GuestFail::Refused)?;
-        login_of(&body).ok_or_else(|| GuestFail::Refused(Refusal::Closed("в ответе VK нет логина TURN".to_owned())))
+        Ok(body)
+    }
+
+    // ------------------------------------------------------------ the server's VK Teams links (card p3-teams-links)
+
+    /// A new VK Teams link (plan CALL-PROVIDERS §13 S1): a guest's own call with a join link, its creator hung up at once
+    /// (M-T2: the link outlives it, M-T9: ≥ 72 h). The whole link, never the bare code.
+    pub(crate) async fn teams_link_made(&self) -> Result<String, GuestFail> {
+        let link = self
+            .guest(async {
+                let body = self.guest_call().await?;
+                let code = body.get("join_link").and_then(Value::as_str).unwrap_or_default();
+                let link = vk_teams::link_of(code);
+                match vk_teams::link_code(&link) {
+                    Some(_) => Ok(link),
+                    None => Err(GuestFail::Refused(Refusal::Closed("в ответе VK нет ссылки на звонок".to_owned()))),
+                }
+            })
+            .await?;
+        self.teams_checked(&link);
+        Ok(link)
+    }
+
+    /// The check of one of the server's links (D20, hourly): a fresh guest joins it and hangs up the call the answer
+    /// names. `DeadLink`: no guest can join it any more — the keeper replaces it; any other failure says nothing of the link.
+    pub(crate) async fn teams_link_joins(&self, link: &str) -> Result<(), GuestFail> {
+        let Some(code) = vk_teams::link_code(link) else {
+            return Err(GuestFail::Refused(Refusal::DeadLink(0, "не ссылка VK Teams".to_owned())));
+        };
+        self.guest(async {
+            let (session_key, call_token) = self.guest_session(&vk_teams::join_scope(code)).await?;
+            let joined = self.guest_send(&vk_teams::join_post(&session_key, &call_token, code)).await;
+            if let Ok((_, body)) = &joined
+                && let Some(id) = body.get("id").and_then(Value::as_str).filter(|id| !id.is_empty())
+                && self.guest_send(&vk_teams::hangup_post(&session_key, id)).await.is_err()
+            {
+                eprintln!("[VK SERVER] Гость проверки ссылки не вышел из звонка: ответа нет");
+            }
+            let (status, body) = joined?;
+            vk_teams::joined(&body, status).map_err(GuestFail::Refused)
+        })
+        .await?;
+        self.teams_checked(link);
+        Ok(())
+    }
+
+    fn teams_checked(&self, link: &str) {
+        crate::lock_unpoison(&self.teams_checked).insert(link.to_owned(), now_secs());
+    }
+
+    /// When `link` was last joined (made or checked) since the server started; None: not yet.
+    pub fn teams_checked_at(&self, link: &str) -> Option<u64> {
+        crate::lock_unpoison(&self.teams_checked).get(link).copied()
     }
 
     /// One guest request, its transport failures (and 5xx) tried three times.
@@ -1134,7 +1210,7 @@ fn split_by_host(login: &Login) -> Vec<Login> {
 
 /// Why a guest of the server gave no login.
 #[derive(Debug)]
-enum GuestFail {
+pub(crate) enum GuestFail {
     Refused(Refusal),
     NoAnswer(String),
 }
@@ -1222,8 +1298,13 @@ pub(crate) mod tests {
             "auth.anonymLogin" => (200, serde_json::json!({"session_key": "gsk"})),
             "vchat.startConversation" => (
                 200,
-                serde_json::json!({"id": "c", "turn_server": {"username": format!("{end}:guest{n}"), "credential": "c",
+                serde_json::json!({"id": "c", "join_link": format!("link{n:052}"), "turn_server": {"username": format!("{end}:guest{n}"), "credential": "c",
                     "urls": [format!("turn:203.0.113.{}:19302", 2 * n + 1), format!("turn:203.0.113.{}:19302", 2 * n + 2)]}}),
+            ),
+            "vchat.joinConversationByLink" => (
+                200,
+                serde_json::json!({"id": "j", "turn_server": {"username": format!("{end}:joiner"), "credential": "c",
+                    "urls": ["turn:198.51.100.1:19302", "turn:198.51.100.2:19302"]}}),
             ),
             _ => (200, serde_json::json!({})),
         }
@@ -1248,16 +1329,16 @@ pub(crate) mod tests {
         }
 
         /// The next answer of a guest's `step` (None: a transport failure).
-        fn guest_answer(&self, step: &str, answer: Option<(u16, Value)>) {
+        pub(crate) fn guest_answer(&self, step: &str, answer: Option<(u16, Value)>) {
             self.guest_answers.lock().unwrap().push_back((step.to_owned(), answer));
         }
 
-        fn guest_steps(&self, step: &str) -> usize {
+        pub(crate) fn guest_steps(&self, step: &str) -> usize {
             self.guest_sent.lock().unwrap().iter().filter(|(name, _)| name == step).count()
         }
 
         /// A form field of the n-th guest request of `step`.
-        fn guest_field(&self, step: &str, n: usize, key: &str) -> Option<String> {
+        pub(crate) fn guest_field(&self, step: &str, n: usize, key: &str) -> Option<String> {
             let sent = self.guest_sent.lock().unwrap();
             let (_, body) = sent.iter().filter(|(name, _)| name == step).nth(n)?;
             body.split('&').find_map(|pair| pair.strip_prefix(&format!("{key}="))).map(str::to_owned)
@@ -1323,7 +1404,7 @@ pub(crate) mod tests {
         VkServer::build(dir.to_path_buf(), Box::new(Scripted(script.clone())), false)
     }
 
-    fn dir(name: &str) -> PathBuf {
+    pub(crate) fn dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("csqtt-vk-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

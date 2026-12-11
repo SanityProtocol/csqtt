@@ -459,6 +459,7 @@ fn make_client_link(
     vk_token: bool,
     owner_hashes: &str,
     vk_calls: &str,
+    teams: &[String],
 ) -> String {
     let mut payload = format!(
         "connect?v=2&host={}&peer={}",
@@ -490,13 +491,19 @@ fn make_client_link(
         model::VK_CALLS_SERVER => payload.push_str("&calls=server"),
         _ => {}
     }
+    // the server's VK Teams links (card p3-teams-links): a key of their own, never in `hashes=` — an app before the card
+    // would take them for VK hashes, and it ignores a key it does not know
+    if !teams.is_empty() {
+        payload.push_str("&teams=");
+        payload.push_str(&teams.iter().map(|link| url_encode(link)).collect::<Vec<_>>().join("+"));
+    }
     encrypt_csqtt_link(&payload)
 }
 
 #[inline]
 fn make_main_link(host: &str, port: u16, db: &model::Database) -> String {
     let (own, token_mode, owner) = db.main_link_inputs();
-    make_client_link(host, port, &db.main_password, own, token_mode, owner, db.vk_calls())
+    make_client_link(host, port, &db.main_password, own, token_mode, owner, db.vk_calls(), &crate::teams_links::given(db))
 }
 
 /// The owner's hashes a token-mode participant of `group_id` gets: the group's own, else the server's default.
@@ -513,7 +520,7 @@ fn make_entry_link(
     db: &model::Database,
 ) -> String {
     let (own, token_mode, owner) = db.entry_link_inputs(entry);
-    make_client_link(host, port, password, own, token_mode, owner, db.vk_calls())
+    make_client_link(host, port, password, own, token_mode, owner, db.vk_calls(), &crate::teams_links::given(db))
 }
 
 const CAESAR_SHIFT: u8 = 47;
@@ -1311,6 +1318,12 @@ async fn settings_get(State(state): State<WebState>) -> impl IntoResponse {
         "auto_restart_interval_hours": db.auto_restart_interval_hours(),
         "vk_hashes": vk_hashes,
         "vk_calls": db.vk_calls(),
+        // card p3-teams-links: the server's own VK Teams links, read only — each with when it was last joined (made or
+        // checked) since the server started, null before its first check
+        "teams_links": crate::teams_links::stored(&db.teams_links).iter().map(|link| serde_json::json!({
+            "url": link,
+            "checked": state.app.vk.teams_checked_at(link),
+        })).collect::<Vec<_>>(),
         "vk_account": state.app.vk.status(),
         "peer_port": state.app.listen.port(),
         "restart_required": db.main_password != state.app.startup_main_password
@@ -1478,6 +1491,10 @@ async fn settings_post(
     }
     if let Some(hours) = requested_auto_restart_interval {
         state.app.auto_restart_interval_tx.send_replace(hours);
+    }
+    // the way changed: the keeper of the server's VK Teams links looks at once (it acts only under «По ссылкам», D21)
+    if request.vk_calls.is_some() {
+        state.app.vk.teams_wake.notify_one();
     }
     let main_password_changed = retired_main_password.is_some();
     if let Some(password) = retired_main_password
@@ -1830,6 +1847,11 @@ fn normalize_client_vk_hashes(raw: &str) -> Result<String, &'static str> {
     if hashes.len() > 6 || hashes.iter().any(|hash| hash.len() < 16) {
         return Err("provide 1 to 6 valid VK hashes");
     }
+    // card p3-teams-links: a VK Teams link would ride in `hashes=`, where an app before the card takes it for a VK hash;
+    // the server makes and gives its own
+    if hashes.iter().any(|hash| hash.to_ascii_lowercase().contains(crate::vk_teams::LINK_HOST)) {
+        return Err("Ссылки VK Teams сервер создаёт сам: здесь только ссылки на звонки VK");
+    }
     Ok(hashes.join(","))
 }
 
@@ -1973,6 +1995,7 @@ async fn clients_create(
             request.vk_token,
             owner_hashes(&db, &group_id),
             db.vk_calls(),
+            &crate::teams_links::given(&db),
         );
         let revision = state.app.db_persistence.submit(db.clone());
         (password, expires, revision, link, sub_uuid)
@@ -8126,6 +8149,10 @@ const PANEL_HTML: &str = concat!(
                 </div>
             </div>
             <div class="card">
+                <h3>Ссылки VK Teams — создаются сервером</h3>
+                <div id="teamsLinksBody"><span class="s">Создаются, только пока «Звонки» — «По ссылкам».</span></div>
+            </div>
+            <div class="card">
                 <h3>Аккаунт VK сервера</h3>
                 <span class="s" id="vkAccountState">Нет. Сервер входит в звонки гостем — аккаунт не нужен.</span>
                 <div class="input-group" id="vkAccountGive">
@@ -8140,7 +8167,7 @@ const PANEL_HTML: &str = concat!(
             </div>
             <div class="card">
                 <h3>Ссылки VK</h3>
-                <span class="s">Ссылки на звонки VK для «По ссылкам». В звонки VK входят только через аккаунт VK.</span>
+                <span class="s">Ссылки на звонки VK для «По ссылкам»: в них телефон входит через аккаунт VK — запасной путь, если VK не пустит гостя.</span>
                 <div class="btns">
                     <button class="btn btn-sm" onclick="applyHubVkTokenDirect()">Ссылки сервера</button>
                     <button class="btn btn-sm" onclick="promptBatchAction('clear-token')">Выключить «токен»</button>
@@ -9310,6 +9337,7 @@ const PANEL_HTML: &str = concat!(
             sharedVkHashes = x.vk_hashes || '';
             savedVkCalls = ['hashes', 'server'].includes(x.vk_calls) ? x.vk_calls : 'own';
             renderVkAccount(x.vk_account);
+            renderTeamsLinks(x.teams_links, x.vk_account);
             const vkCallsSelect = document.getElementById('vkCallsSelect');
             if (vkCallsSelect) vkCallsSelect.value = savedVkCalls;
             document.getElementById('mainpass').value = savedMainPassword;
@@ -10933,11 +10961,60 @@ const PANEL_HTML: &str = concat!(
                 savedVkCalls = value;
                 showToast({ hashes: 'Звонки: по ссылкам', server: 'Звонки: с сервера' }[value] || 'Звонки: свой звонок');
                 await loadClients();
+                // the server makes its VK Teams links at once under «По ссылкам» (two guests, a few seconds): the card
+                // reads them again by itself, nothing else of the page
+                refreshTeamsLinks();
+                if (value === 'hashes') setTimeout(refreshTeamsLinks, 10000);
             } else {
                 if (select) select.value = savedVkCalls;
                 const why = r.status === 409 ? await r.text() : '';
                 showToast(why || 'Не удалось сохранить «Звонки»', 'error');
             }
+        }
+
+        // «Ссылки VK Teams — создаются сервером» (card p3-teams-links, plan CALL-PROVIDERS §13 S4, D26): read only — the
+        // server makes and checks them while «Звонки» is «По ссылкам» (D20, D21); each with «Копировать» and when it was
+        // last joined; none: why
+        function renderTeamsLinks(links, vkAccount) {
+            const body = document.getElementById('teamsLinksBody');
+            if (!body) return;
+            const list = Array.isArray(links) ? links : [];
+            if (savedVkCalls !== 'hashes') {
+                body.innerHTML = '<span class="s">Создаются, только пока «Звонки» — «По ссылкам».</span>';
+                return;
+            }
+            if (!list.length) {
+                const closed = vkAccount && vkAccount.guests === 'closed';
+                body.innerHTML = closed
+                    ? '<span class="s" style="color: var(--warn);">Пока нет: VK не пускает гостей. Сервер попробует снова через час.</span>'
+                    : '<span class="s">Пока нет: сервер создаёт их.</span>';
+                return;
+            }
+            const now = Date.now() / 1000;
+            const ago = (at) => {
+                if (!at) return 'ещё не проверена';
+                const minutes = Math.max(0, Math.round((now - at) / 60));
+                return minutes < 1 ? 'проверена только что' : minutes < 60 ? `проверена ${minutes} мин назад` : `проверена ${Math.round(minutes / 60)} ч назад`;
+            };
+            body.innerHTML = '<span class="s">В них телефоны входят гостем, без аккаунта VK. Сервер проверяет каждую раз в час и заменяет ту, '
+                + 'в которую больше не войти; новые приходят на телефоны при подключении и в подписке.</span>'
+                + list.map((link, i) => `<div style="display: flex; align-items: center; gap: 8px; margin-top: 8px;">`
+                    + `<span class="mono" style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${esc(link.url)}</span>`
+                    + `<button class="btn btn-sm" onclick="copyTeamsLink(${i})">Копировать</button></div>`
+                    + `<span class="s">${ago(link.checked)}</span>`).join('');
+            teamsLinksShown = list.map((link) => link.url);
+        }
+        let teamsLinksShown = [];
+        function copyTeamsLink(i) {
+            const url = teamsLinksShown[i];
+            if (!url) return;
+            navigator.clipboard.writeText(url).then(() => showToast('Ссылка скопирована'), () => showToast('Не удалось скопировать', 'error'));
+        }
+        async function refreshTeamsLinks() {
+            const r = await api('/api/settings');
+            if (!r.ok) return;
+            const x = await r.json();
+            renderTeamsLinks(x.teams_links, x.vk_account);
         }
 
         // «Аккаунт VK сервера» (card p3-vk-server-calls, D2, D8; card p3-teams-guests: optional — the server enters as VK
@@ -12013,15 +12090,31 @@ mod tests {
     }
 
     #[test]
+    fn a_link_carries_the_servers_teams_links_under_a_key_of_their_own() {
+        let teams = vec![crate::vk_teams::link_of("abcdefghijklmnopqrstuvwxyz012345")];
+        let link = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "vkhash0123456789", false, "", "hashes", &teams)).unwrap();
+        assert!(link.contains("&hashes=vkhash0123456789&"), "{link}");
+        assert!(link.ends_with("&teams=https%3A%2F%2Fcalls.myteam.mail.ru%2Fjoin%2Fabcdefghijklmnopqrstuvwxyz012345"), "{link}");
+        let hashes = link.split('&').find_map(|pair| pair.strip_prefix("hashes=")).unwrap();
+        assert!(!hashes.contains("myteam"), "an app before card B takes `hashes=` for VK hashes");
+        let none = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "vkhash0123456789", false, "", "hashes", &[])).unwrap();
+        assert!(!none.contains("teams="), "{none}");
+        // the owner's VK-links field refuses a Teams link, which would ride in `hashes=`
+        assert!(normalize_client_vk_hashes("https://calls.myteam.mail.ru/join/abcdefghijklmnopqrstuvwxyz012345").is_err());
+        assert!(normalize_client_vk_hashes("Calls.MyTeam.Mail.Ru/join/abcdefghijklmnop").is_err());
+        assert_eq!(normalize_client_vk_hashes("vkhash0123456789").as_deref(), Ok("vkhash0123456789"));
+    }
+
+    #[test]
     fn a_link_says_calls_only_for_a_way_that_is_not_the_default() {
-        let own = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", false, "h1", "own")).unwrap();
+        let own = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", false, "h1", "own", &[])).unwrap();
         assert!(!own.contains("calls="), "{own}");
         let hashes =
-            decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", false, "h1", "hashes")).unwrap();
+            decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", false, "h1", "hashes", &[])).unwrap();
         assert!(hashes.ends_with("&calls=hashes"), "{hashes}");
         // «С сервера» (D7): `calls=server`, and no port of the panel — a first login comes from the tunnel's port (Q30)
         let server =
-            decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", false, "", "server")).unwrap();
+            decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", false, "", "server", &[])).unwrap();
         assert!(server.ends_with("&calls=server") && !server.contains("api="), "{server}");
         let mut db = crate::model::Database::default();
         assert_eq!(db.vk_calls(), "own");
@@ -12037,7 +12130,7 @@ mod tests {
 
     #[test]
     fn make_client_link_contains_password_and_aes_roundtrip() {
-        let link = make_client_link("1.2.3.4", 46000, "abc1234567890123", "", false, "", "own");
+        let link = make_client_link("1.2.3.4", 46000, "abc1234567890123", "", false, "", "own", &[]);
         assert!(link.starts_with("csqtt://"));
         let decrypted = decrypt_csqtt_link(&link).expect("must decrypt");
         assert!(decrypted.contains("password=abc1234567890123"));
@@ -12048,16 +12141,16 @@ mod tests {
     #[test]
     fn no_link_carries_a_token() {
         // M-169: token mode hands out the owner's hashes, never a token; own hashes win; no owner hashes → no credential
-        let token_mode = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", true, "h1,h2", "own"))
+        let token_mode = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", true, "h1,h2", "own", &[]))
             .expect("must decrypt");
         assert!(token_mode.contains("&hashes=h1+h2"), "{token_mode}");
-        let own = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "own1", true, "h1,h2", "own"))
+        let own = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "own1", true, "h1,h2", "own", &[]))
             .expect("must decrypt");
         assert!(own.contains("&hashes=own1") && !own.contains("h1"), "{own}");
-        let bare = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", true, "", "own"))
+        let bare = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", true, "", "own", &[]))
             .expect("must decrypt");
         assert!(!bare.contains("hashes=") && !bare.contains("token="), "{bare}");
-        let not_token_mode = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", false, "h1", "own"))
+        let not_token_mode = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", false, "h1", "own", &[]))
             .expect("must decrypt");
         assert!(!not_token_mode.contains("hashes="), "{not_token_mode}");
         for link in [token_mode, own, bare, not_token_mode] {
@@ -12105,7 +12198,7 @@ mod tests {
 
     #[test]
     fn owner_link_contains_owner_password_without_workers() {
-        let link = make_client_link("1.2.3.4", 46000, "ownerpass1234567", "", false, "", "own");
+        let link = make_client_link("1.2.3.4", 46000, "ownerpass1234567", "", false, "", "own", &[]);
         let decrypted = decrypt_csqtt_link(&link).expect("must decrypt");
         assert!(decrypted.contains("password=ownerpass1234567"));
         assert!(!decrypted.contains("client="));
@@ -12507,6 +12600,7 @@ mod tests {
                 "copyHubClientLink",
                 "copyPasswordText",
                 "copyQrDlgLink",
+                "copyTeamsLink",
                 "copyText",
                 "createClient",
                 "createClientInCurrentGroup",

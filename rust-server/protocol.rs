@@ -5347,11 +5347,20 @@ fn link_hashes_for_access(db: &Database, access: &CredentialAccess) -> Vec<Strin
 /// S8: the HASHES message for this GETCONF, if one goes out: only to a client that announced `h1` (an old client takes
 /// any unknown message for tunnel data), only on worker ≤ 1 of an accepted session, as ROUTING, and never an empty set
 /// (an empty set never replaces a working one).
-fn hashes_message(caps: &ClientCaps, worker_id: u16, rejected: bool, hashes: &[String]) -> Option<String> {
-    if !caps.hashes || rejected || worker_id > 1 || hashes.is_empty() {
+///
+/// Card p3-teams-links: the server's VK Teams links ride in a field of their own, `teams` — never in `hashes`, which an
+/// app before the card takes for VK hashes and puts in place of the owner's set. The message goes when either list holds
+/// one; an app before the card ignores a message whose `hashes` is empty (ReceivedHashes takes 1–16).
+fn hashes_message(caps: &ClientCaps, worker_id: u16, rejected: bool, hashes: &[String], teams: &[String]) -> Option<String> {
+    if !caps.hashes || rejected || worker_id > 1 || (hashes.is_empty() && teams.is_empty()) {
         return None;
     }
-    serde_json::to_string(&serde_json::json!({ "version": 1, "hashes": hashes })).ok()
+    let message = if teams.is_empty() {
+        serde_json::json!({ "version": 1, "hashes": hashes })
+    } else {
+        serde_json::json!({ "version": 1, "hashes": hashes, "teams": teams })
+    };
+    serde_json::to_string(&message).ok()
 }
 
 /// Sends `json` as `<PREFIX>:START:<n>`, `<PREFIX>:<i>:<n>:<base64 gzip>` in 650-byte chunks, `<PREFIX>:FINISH:<n>`:
@@ -5877,6 +5886,7 @@ async fn handle_getconf(
         changed,
         routing_rule,
         link_hashes,
+        link_teams,
         server_worker_limit,
     ) = {
         let mut db = db_write(app).await?;
@@ -5945,6 +5955,7 @@ async fn handle_getconf(
         let mut tunnel_ip = None;
         let mut routing_rule = None;
         let mut link_hashes = Vec::new();
+        let mut link_teams = Vec::new();
         let response = match access {
             Err(response) => {
                 reject_session = true;
@@ -6030,6 +6041,7 @@ async fn handle_getconf(
                         // S8: only a client that announced it reads HASHES:, so the work is done only for one
                         if caps.hashes {
                             link_hashes = link_hashes_for_access(&db, &access);
+                            link_teams = crate::teams_links::given(&db);
                         }
                         connect_tunconf(&ip_str, &dns, client_port, effective_desired_count)
                     } else {
@@ -6049,6 +6061,7 @@ async fn handle_getconf(
             changed,
             routing_rule,
             link_hashes,
+            link_teams,
             server_worker_limit,
         )
     };
@@ -6158,7 +6171,7 @@ async fn handle_getconf(
         send_chunked(writer, "ROUTING", &serde_json::to_string(&json_val).unwrap_or_default()).await;
     }
     // S8: the hashes the participant's link carries, to a client that reads HASHES:, after the rule, worker ≤ 1 as it
-    if let Some(json) = hashes_message(&caps, worker_id, reject_session, &link_hashes) {
+    if let Some(json) = hashes_message(&caps, worker_id, reject_session, &link_hashes, &link_teams) {
         send_chunked(writer, "HASHES", &json).await;
     }
     // «С сервера» (D5a): a client on it gets its logins at every connect (the same ones while they have an hour), and
@@ -6549,12 +6562,20 @@ mod tests {
     fn hashes_sent_only_with_capability() {
         let set = vec!["hash-a".to_owned(), "hash-b".to_owned()];
         let h1 = ClientCaps { hashes: true, ..Default::default() };
-        let json = hashes_message(&h1, 1, false, &set).expect("a client with h1, worker 1, accepted");
+        let json = hashes_message(&h1, 1, false, &set, &[]).expect("a client with h1, worker 1, accepted");
         assert_eq!(json, r#"{"hashes":["hash-a","hash-b"],"version":1}"#);
-        assert!(hashes_message(&ClientCaps::default(), 1, false, &set).is_none(), "an old client takes it for tunnel data");
-        assert!(hashes_message(&h1, 2, false, &set).is_none(), "worker <= 1 only, as ROUTING");
-        assert!(hashes_message(&h1, 1, true, &set).is_none(), "a rejected session");
-        assert!(hashes_message(&h1, 1, false, &[]).is_none(), "an empty set never replaces a working one");
+        assert!(hashes_message(&ClientCaps::default(), 1, false, &set, &[]).is_none(), "an old client takes it for tunnel data");
+        assert!(hashes_message(&h1, 2, false, &set, &[]).is_none(), "worker <= 1 only, as ROUTING");
+        assert!(hashes_message(&h1, 1, true, &set, &[]).is_none(), "a rejected session");
+        assert!(hashes_message(&h1, 1, false, &[], &[]).is_none(), "an empty set never replaces a working one");
+        // card p3-teams-links: Teams links in a field of their own, never among the hashes; a Teams-only message goes too
+        let teams = vec!["https://calls.myteam.mail.ru/join/abcdefghijklmnopqrstuvwxyz012345".to_owned()];
+        let with: serde_json::Value = serde_json::from_str(&hashes_message(&h1, 1, false, &set, &teams).unwrap()).unwrap();
+        assert_eq!(with["hashes"], serde_json::json!(set));
+        assert_eq!(with["teams"], serde_json::json!(teams));
+        let only: serde_json::Value = serde_json::from_str(&hashes_message(&h1, 1, false, &[], &teams).unwrap()).unwrap();
+        assert_eq!(only["hashes"], serde_json::json!([]), "an app before the card ignores a message with no hash");
+        assert!(!json.contains("teams"), "no Teams links: today's message, byte for byte");
     }
 
     #[test]
@@ -6596,7 +6617,7 @@ mod tests {
     fn hashes_never_carry_token() {
         // the message holds the hash list and its version, nothing else: no field can carry a VK token (M-169)
         let h1 = ClientCaps { hashes: true, ..Default::default() };
-        let json = hashes_message(&h1, 0, false, &["x".to_owned()]).unwrap();
+        let json = hashes_message(&h1, 0, false, &["x".to_owned()], &[]).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         let mut keys: Vec<&str> = value.as_object().unwrap().keys().map(String::as_str).collect();
         keys.sort_unstable();

@@ -387,6 +387,10 @@ pub struct Database {
     /// else (empty) = «Свой звонок», the default; written into its links only when it is not the default (`calls=…`)
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub vk_calls: String,
+    /// The server's own VK Teams links, whole, comma-separated (card p3-teams-links, teams_links.rs): made and checked by
+    /// the server while its way is «По ссылкам»; never exported, never set by hand
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub teams_links: String,
     #[serde(default, alias = "slots")]
     pub passwords: BTreeMap<String, PasswordEntry>,
     pub web_sessions: BTreeMap<String, i64>,
@@ -1309,6 +1313,7 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
         ("vk_hashes", db.vk_hashes.as_str()),
         ("main_routing_rule_id", db.main_routing_rule_id.as_str()),
         ("vk_calls", db.vk_calls.as_str()),
+        ("teams_links", db.teams_links.as_str()),
     ] {
         transaction
             .execute(
@@ -1593,6 +1598,7 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                 "vk_hashes" => db.vk_hashes = value,
                 "main_routing_rule_id" => db.main_routing_rule_id = value,
                 "vk_calls" => db.vk_calls = value,
+                "teams_links" => db.teams_links = value,
                 "main_workers" => {
                     db.main_workers = value
                         .parse::<u32>()
@@ -2289,6 +2295,17 @@ mod tests {
         let old: super::LocalProxyProfile = serde_json::from_str(r#"{"id":"x","name":"x","port":1080}"#).unwrap();
         assert_eq!(old.host, "127.0.0.1");
         assert_eq!(old.socks_addr(), "127.0.0.1:1080".parse().unwrap());
+    }
+
+    #[test]
+    fn the_servers_teams_links_round_trip_through_the_store() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let directory = std::env::temp_dir().join(format!("csqtt-teams-links-test-{unique}"));
+        let mut database = Database::default();
+        database.teams_links = "https://calls.myteam.mail.ru/join/abcdefghijklmnop1,https://calls.myteam.mail.ru/join/abcdefghijklmnop2".to_owned();
+        save_database(&directory, &database).expect("save database");
+        assert_eq!(load_database(&directory).expect("load database").teams_links, database.teams_links);
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[test]
