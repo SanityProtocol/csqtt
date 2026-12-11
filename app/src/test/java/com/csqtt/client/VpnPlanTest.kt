@@ -21,9 +21,17 @@ private fun plan(
 class VkPackagesDirectTest {
     @Test fun everyVkPackageIsCovered() {
         assertEquals(
-            setOf("com.vkontakte.android", "com.vk.im", "com.vk.vkvideo", "com.vk.music", "com.vk.calls"),
+            setOf("com.vkontakte.android", "com.vk.im", "com.vk.vkvideo", "com.vk.music", "com.vk.calls", "ru.mail.biz.avocado"),
             VpnPlan.VK_PACKAGES.toSet(),
         )
+    }
+
+    @Test fun vkTeamsAppIsDirectAsVksAre() {
+        // the operator, 2026-12-11: the tunnel can go through VK Teams calls too, so its app (VK WorkSpace) stays direct
+        val withTeams = setOf("com.android.chrome", "ru.mail.biz.avocado")
+        assertEquals(listOf(OWN, "ru.mail.biz.avocado"), plan(VpnSettings(), installed = withTeams).disallowedApps)
+        val white = plan(VpnSettings(appsWhitelist = true, whitelistApps = setOf("ru.mail.biz.avocado", "com.android.chrome")), installed = withTeams)
+        assertEquals(listOf("com.android.chrome"), white.allowedApps)
     }
 
     @Test fun blacklistAndAllAppsDisallowTheInstalledVkAppsAndCsqttFirst() {

@@ -85,13 +85,16 @@ internal data class VpnPlan(
     fun serverDnsForLog(serverDns: String): String? = serverDns.takeUnless { dnsOverridden }
 
     companion object {
-        /** M-62 / D24: VK's own apps never go through the tunnel that VK carries; shown locked on the classic screen. */
+        /** M-62 / D24: VK's own apps — VK Teams' too — never go through the tunnel that VK carries; shown locked. */
         val VK_PACKAGES = listOf(
             CsqttConstants.General.PACKAGE_VK,
             "com.vk.im",
             "com.vk.vkvideo",
             "com.vk.music",
             CsqttConstants.General.PACKAGE_VK_CALLS,
+            // VK Teams (now VK WorkSpace; RuStore ru.mail.biz.avocado, the Play listing's id): the tunnel can go through its
+            // calls too — cards p3-teams-guests, p3-teams-links (the operator, 2026-12-11)
+            "ru.mail.biz.avocado",
         )
 
         /** Dion's own app (the operator, 2026-12-11: «same as VK»): the tunnel can go through Dion too — card p3-dion. */
