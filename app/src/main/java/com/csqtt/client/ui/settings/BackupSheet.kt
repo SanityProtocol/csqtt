@@ -176,18 +176,22 @@ internal fun BackupSheet(close: () -> Unit) {
     val saveFile = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
         TunnelManager.scope.launch(Dispatchers.Main) {
+            // whether the document was opened for writing: only then did this save change it (the verify's V2)
+            var opened = false
             val error = runCatching {
                 val text = exported()
                 withContext(Dispatchers.IO) {
                     val out = context.contentResolver.openOutputStream(uri, "wt") ?: error(context.getString(R.string.backup_no_stream))
+                    opened = true
                     out.use { it.write(text.toByteArray()) }
                 }
             }.exceptionOrNull()
             if (error == null) {
                 say(context.getString(R.string.backup_saved), ok = true)
             } else {
-                // the empty document the system made for it goes (the review's F7)
-                withContext(Dispatchers.IO) { runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) } }
+                // what this save cut short goes (the review's F7) — a document never opened is left as it was: it may be one
+                // the user picked to write over (the verify's V2)
+                if (opened) withContext(Dispatchers.IO) { runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) } }
                 say(context.getString(R.string.backup_save_failed, error.message ?: error.javaClass.simpleName), ok = false)
             }
         }
@@ -250,7 +254,9 @@ internal fun BackupSheet(close: () -> Unit) {
                 }
             }
         }
-        if (!parts.all) {
+        // what a one-profile file is read into is said on «Импорт» always, where all four parts are its default (the
+        // verify's V1); on «Экспорт» only for a partial copy
+        if (importing || !parts.all) {
             openName?.let { Text(stringResource(R.string.backup_profile, it), style = Type.sub, color = colors.muted, modifier = Modifier.padding(horizontal = 4.dp)) }
         }
         // the file holds connection passwords and call links with the full copy, «Туннель» or «Деплой» (the review's F8)
