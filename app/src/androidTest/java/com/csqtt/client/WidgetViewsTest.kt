@@ -10,6 +10,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -50,8 +51,19 @@ class WidgetViewsTest {
                 // narrower than the row: the C is the button, the word beside it
                 val compact = applied(context, state, 150)
                 assertEquals("$state", look.word, compact.findViewById<TextView>(R.id.widget_status).text.toString())
-                assertEquals("$state", look.button, compact.findViewById<ImageView>(R.id.widget_roundel).contentDescription.toString())
+                assertTrue("$state", compact.findViewById<ImageView>(R.id.widget_roundel).contentDescription.toString().endsWith(look.button))
                 assertNotNull(compact.findViewById<ImageView>(R.id.widget_roundel).drawable)
+            }
+            // at its narrowest the compact form breaks only between words: each word fits the room at the size it is given
+            val density = context.resources.displayMetrics.density
+            for (state in states) for (width in listOf(110, 130)) {
+                val word = applied(context, state, width).findViewById<TextView>(R.id.widget_status)
+                // too long for the smallest size here: the C alone, its word for TalkBack
+                if (word.visibility == View.GONE) continue
+                val room = (width - 50) * density
+                for (part in word.text.toString().split(' ')) {
+                    assertTrue("$state at $width dp: «$part» ${word.paint.measureText(part)} > $room", word.paint.measureText(part) <= room + 1f)
+                }
             }
         }
     }

@@ -90,4 +90,11 @@ class TileWidgetStateTest {
         assertFalse(a.said == NoticeParts(notice, "Хельсинки", 9_000L).said)
         assertEquals(a.said, NoticeParts(notice, "Хельсинки", 1_000L).said)
     }
+
+    @Test
+    fun `the widget's whole row needs more room at a larger font`() {
+        // the verify's V2: «Сервер не отвечает» beside «Отключить» and the fixed parts, at the font's size
+        assertEquals(298, widgetFullFromDp(1.0f))
+        assertEquals(355, widgetFullFromDp(1.3f))
+    }
 }

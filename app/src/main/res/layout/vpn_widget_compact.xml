@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- The widget narrower than its full row (P3 B6b-3, the review's F2): the C is the button, the state's word beside it,
-     on two lines rather than cut; «Подключение…», the longest word, on one at two cells (~140 dp). -->
+     on two lines rather than cut; its size set by the provider so that its longest word fits a line (the verify's V1). -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/widget_container"
     android:layout_width="match_parent"
@@ -25,6 +25,7 @@
         android:layout_height="wrap_content"
         android:layout_marginStart="6dp"
         android:layout_weight="1"
+        android:ellipsize="end"
         android:maxLines="2"
         android:text="@string/widget_disconnected"
         android:textColor="@color/widget_text"

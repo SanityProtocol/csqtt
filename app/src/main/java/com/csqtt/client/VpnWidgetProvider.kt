@@ -7,6 +7,8 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.widget.RemoteViews
+import android.util.TypedValue
+import android.text.TextPaint
 import com.csqtt.client.ui.design.Tone
 import android.view.View
 import android.os.Bundle
@@ -55,10 +57,30 @@ class VpnWidgetProvider : AppWidgetProvider() {
 }
 
 /**
- * The width from which the widget's whole row fits: the C, «CSQTT» over the state's word, and its longest button
- * («Возобновить»), with its paddings (the review's F2: measured off the render, ~266 dp); narrower, the compact form.
+ * The width from which the widget's whole row fits at [fontScale]: its fixed parts (the paddings, the C, the gaps and the
+ * button's own padding, ~108 dp) and its widest pair of words at that size — «Сервер не отвечает» beside «Отключить»,
+ * ~190 dp at 1.0 (the review's F2 and the verify's V2: measured off the render); narrower, the compact form.
  */
-internal const val WIDGET_FULL_FROM_DP = 270
+internal fun widgetFullFromDp(fontScale: Float): Int = (108 + 190 * fontScale).toInt()
+
+/** The compact form's room for its word: the width less the paddings, the C and the gap (6 + 32 + 6 + 6 dp). */
+private const val COMPACT_ROOM_LESS_DP = 50
+private const val COMPACT_WORD_SP = 12f
+private const val COMPACT_WORD_MIN_SP = 8f
+
+/**
+ * The size of the compact form's word at [widthDp]: 12 sp, or less so that the longest of its words fits the room on one
+ * line; null where it would take less than 8 sp.
+ */
+internal fun compactWordSp(context: Context, word: String, widthDp: Int): Float? {
+    val metrics = context.resources.displayMetrics
+    val paint = TextPaint().apply { textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, COMPACT_WORD_SP, metrics) }
+    val longest = word.split(' ').maxOf { paint.measureText(it) }
+    val room = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, (widthDp - COMPACT_ROOM_LESS_DP).toFloat(), metrics)
+    if (longest <= 0f || room <= 0f) return null
+    // 5 % short of the room: the TextView measures a hair wider than a bare paint
+    return (COMPACT_WORD_SP * minOf(1f, room * 0.95f / longest)).takeIf { it >= COMPACT_WORD_MIN_SP }
+}
 
 /** The C's drawable for a tone: its ground and ink are resources, so the launcher draws them in the mode it is in (F1). */
 internal fun widgetRoundel(tone: Tone): Int = when (tone) {
@@ -73,7 +95,7 @@ internal fun widgetRoundel(tone: Tone): Int = when (tone) {
  * word — all of the state's word alone, which is what redraws the widget (TunnelManager); every colour a resource.
  */
 internal fun widgetViews(context: Context, appWidgetId: Int, state: ConnectionState, widthDp: Int = 0): RemoteViews {
-    val full = widthDp == 0 || widthDp >= WIDGET_FULL_FROM_DP
+    val full = widthDp == 0 || widthDp >= widgetFullFromDp(context.resources.configuration.fontScale)
     val views = RemoteViews(context.packageName, if (full) R.layout.vpn_widget else R.layout.vpn_widget_compact)
     val look = widgetLook(state)
     views.setImageViewResource(R.id.widget_roundel, widgetRoundel(look.tone))
@@ -86,7 +108,13 @@ internal fun widgetViews(context: Context, appWidgetId: Int, state: ConnectionSt
         views.setTextViewText(shown, look.button)
     } else {
         // the C is the button: TalkBack says what a tap does
-        views.setContentDescription(R.id.widget_roundel, look.button)
+        // its longest word on one line, so lines break only between words (the verify's V1: hyphenation follows the
+        // phone's language, which a widget cannot set for its text); where even the smallest size cannot hold it (a word
+        // like «Переподключение…» at ~110 dp), the C alone, its tone saying the state and TalkBack the word
+        val size = compactWordSp(context, look.word, widthDp)
+        views.setViewVisibility(R.id.widget_status, if (size != null) View.VISIBLE else View.GONE)
+        if (size != null) views.setTextViewTextSize(R.id.widget_status, TypedValue.COMPLEX_UNIT_SP, size)
+        views.setContentDescription(R.id.widget_roundel, if (size != null) look.button else "${look.word}. ${look.button}")
     }
 
     val openIntent = Intent(context, MainActivity::class.java).apply {
