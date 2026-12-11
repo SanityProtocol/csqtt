@@ -47,7 +47,12 @@ internal object StoreBackup {
     fun isBackup(json: String): Boolean =
         runCatching { JSONObject(json).optString("format") == FORMAT }.getOrDefault(false)
 
-    fun encode(prefs: Preferences, serverSecrets: Boolean, decrypt: (String?) -> String?, exportedAt: Long): String {
+    /** «Сети Wi-Fi» of a full copy (P3 B6a-3): a file written with them replaces the phone's, one without leaves them. */
+    private const val WIFI = "wifi"
+
+    fun hasWifi(json: String): Boolean = runCatching { JSONObject(json).optJSONObject(WIFI) != null }.getOrDefault(false)
+
+    fun encode(prefs: Preferences, serverSecrets: Boolean, decrypt: (String?) -> String?, exportedAt: Long, wifi: Boolean = false): String {
         val values = prefs.asMap()
         fun value(name: String, index: Int): Any? =
             declarations[name]?.let { values[it.make(SettingsStore.slotKeyName(name, index))] }
@@ -89,6 +94,7 @@ internal object StoreBackup {
             if (kindOf(stored) == kind) settings.put(name, stored)
         }
         return JSONObject()
+            .apply { if (wifi) put(WIFI, SettingsStore.wifiForBackup(prefs)) }
             .put("format", FORMAT)
             .put("version", VERSION)
             .put("exported_at", exportedAt)
@@ -206,6 +212,7 @@ internal object StoreBackup {
         // and before its step 17 the stream counts as such a store held them, on the ways settled above: «Потоки» at 20
         // moves to «Динамически» (streamsToDynamic)
         if (root.optInt("store_schema", 0) < 17) for (index in indices) SettingsStore.streamsToDynamic(prefs, index)
+        root.optJSONObject(WIFI)?.let { SettingsStore.wifiFromBackup(prefs, it) }
         SettingsStore.bumpProfileEpoch(prefs)
         val activeKey = intPreferencesKey("active_profile")
         prefs[activeKey]?.let { if (it !in indices) prefs[activeKey] = CsqttConstants.Profiles.MIN_INDEX }

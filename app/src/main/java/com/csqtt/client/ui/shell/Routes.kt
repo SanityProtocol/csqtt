@@ -23,6 +23,8 @@ import com.csqtt.client.ui.routes.RulesTransferSheet
 import com.csqtt.client.ui.routes.CopyRulesSheet
 import com.csqtt.client.ui.routes.ServerListSheet
 import com.csqtt.client.ui.server.CreateSecretsSheet
+import com.csqtt.client.ui.settings.BackupSheet
+import com.csqtt.client.ui.settings.RestoreConfirmDialog
 import com.csqtt.client.ui.settings.SettingsScreen
 import com.csqtt.client.ui.settings.WifiAddDialog
 import com.csqtt.client.ui.settings.WifiRulesSheet
@@ -101,6 +103,9 @@ internal object Routes {
     const val SETTINGS = "settings"
     const val WIFI_RULES = "wifi-rules"
     const val WIFI_ADD = "wifi-add"
+    // «Импорт и экспорт настроек» (B6a-3) and its restore question
+    const val BACKUP = "backup"
+    const val RESTORE_CONFIRM = "restore-confirm"
 
     /** A run's question that is no offer of an installation's: «Создать новый», and «Исправить» a problem of the box. */
     const val CONFIRM_CREATE = "create"
@@ -214,6 +219,10 @@ internal object Routes {
     fun settings() = Dest(SETTINGS, Layer.Screen)
     fun wifiRules() = Dest(WIFI_RULES, Layer.Sheet)
     fun wifiAdd() = Dest(WIFI_ADD, Layer.Dialog)
+    fun backup() = Dest(BACKUP, Layer.Sheet)
+
+    /** «Восстановить полную копию?» of the file [PendingRestore] keeps under [id] (U4). */
+    fun restoreConfirm(id: String) = Dest(RESTORE_CONFIRM, Layer.Dialog, id)
 
     /** What stands for a subscription's URL where the URL itself must not be written. */
     fun subscriptionKey(url: String): String = url.trim().hashCode().toString()
@@ -259,6 +268,8 @@ internal object Routes {
         SETTINGS to { _, close -> SettingsScreen(close) },
         WIFI_RULES to { _, close -> WifiRulesSheet(close) },
         WIFI_ADD to { _, close -> WifiAddDialog(close) },
+        BACKUP to { _, close -> BackupSheet(close) },
+        RESTORE_CONFIRM to { dest, close -> RestoreConfirmDialog(dest.arg, close) },
     )
 
     /** Set by instrumented tests only: routes of their own beside the app's. */

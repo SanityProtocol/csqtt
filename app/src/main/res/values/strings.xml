@@ -272,6 +272,49 @@
     <string name="action_copy">Копировать</string>
     <string name="action_close">Закрыть</string>
 
+    <!-- P3 B6a-3: «Импорт и экспорт настроек» -->
+    <string name="settings_data">Данные</string>
+    <string name="backup_row">Импорт и экспорт настроек</string>
+    <string name="backup_title">Импорт и экспорт</string>
+    <string name="backup_export">Экспорт</string>
+    <string name="backup_import">Импорт</string>
+    <string name="backup_all">Все профили (полная копия)</string>
+    <string name="backup_all_sub">отмечает все части ниже; снять часть — копия станет частичной</string>
+    <string name="backup_parts">Части копии</string>
+    <string name="backup_part_tunnel">Туннель</string>
+    <string name="backup_part_deploy">Деплой</string>
+    <string name="backup_part_routes">Маршрут</string>
+    <string name="backup_part_settings">Настройки</string>
+    <string name="backup_extra">Дополнительно — не входит в полную копию</string>
+    <string name="backup_passwords">Пароли серверов (SSH, панель)</string>
+    <string name="backup_passwords_sub">по умолчанию не попадают в файл</string>
+    <string name="backup_wifi">Сети Wi-Fi</string>
+    <string name="backup_wifi_sub">имена сетей — личные данные</string>
+    <string name="backup_warning">В файле пароли подключения и ссылки на звонки</string>
+    <string name="backup_warning_ssh">В файле пароли подключения, ссылки на звонки, пароли и ключи SSH</string>
+    <string name="backup_warning_keep">Храните его там, где его никто не прочтёт.</string>
+    <string name="backup_copy">Скопировать</string>
+    <string name="backup_save">Сохранить</string>
+    <string name="backup_copied">Скопировано в буфер обмена.</string>
+    <string name="backup_saved">Сохранено в файл.</string>
+    <string name="backup_save_failed">Не удалось сохранить файл: %1$s</string>
+    <string name="backup_from_file">Из файла</string>
+    <string name="backup_from_clipboard">Из буфера</string>
+    <string name="backup_import_hint">Части выше — что взять из файла одного профиля в открытый профиль. Полная копия узнаётся сама и заменяет все профили — перед этим приложение спросит.</string>
+    <string name="backup_empty">В буфере обмена ничего нет.</string>
+    <string name="backup_pick_one">Отметьте хотя бы одну часть.</string>
+    <string name="backup_imported">Импортировано.</string>
+    <string name="backup_import_failed">Не удалось импортировать: это не файл настроек CSQTT.</string>
+    <string name="backup_read_failed">Не удалось прочитать файл: %1$s</string>
+    <string name="backup_too_big">файл слишком большой</string>
+    <string name="backup_vpn_on">Отключите VPN, чтобы восстановить копию.</string>
+    <string name="backup_restore_title">Восстановить полную копию?</string>
+    <string name="backup_restore_text">Все профили, серверы и настройки на этом устройстве будут заменены данными из копии.</string>
+    <string name="backup_restore_wifi">Сети Wi-Fi тоже.</string>
+    <string name="backup_restore_replace">Заменить</string>
+    <string name="backup_restore_failed">Не удалось восстановить: файл повреждён или не является копией CSQTT.</string>
+    <string name="backup_restored">Копия восстановлена</string>
+
     <!-- P3 B6a-2: «Настройки» and «Автопауза при Wi-Fi» -->
     <string name="settings_title">Настройки</string>
     <string name="settings_open">Настройки</string>

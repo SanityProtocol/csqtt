@@ -31,6 +31,7 @@ import com.csqtt.client.WifiRules
 import com.csqtt.client.WifiUnknown
 import com.csqtt.client.isNewerVersion
 import com.csqtt.client.ui.components.Card
+import com.csqtt.client.ui.components.Cell
 import com.csqtt.client.ui.components.IconBtn
 import com.csqtt.client.ui.components.ScreenFrame
 import com.csqtt.client.ui.components.Select
@@ -95,6 +96,15 @@ internal fun SettingsScreen(close: () -> Unit) {
             wifi?.let { rules ->
                 WifiRow(rules, onOpen = { nav.open(Routes.wifiRules()) }, onInfo = { nav.open(Routes.info(InfoTopic.WIFI)) })
             }
+        }
+
+        Section(stringResource(R.string.settings_data))
+        Card(flush = true) {
+            Cell(
+                stringResource(R.string.backup_row), onClick = { nav.open(Routes.backup()) },
+                leading = { Icon(Icons.upDown, contentDescription = null, modifier = Modifier.size(18.dp), tint = Csq.colors.muted) },
+                trailing = { Icon(Icons.chevronRight, contentDescription = null, modifier = Modifier.size(18.dp), tint = Csq.colors.muted) },
+            )
         }
 
         Section(stringResource(R.string.settings_updates))

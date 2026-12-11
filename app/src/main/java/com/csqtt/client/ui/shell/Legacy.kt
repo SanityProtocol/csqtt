@@ -39,7 +39,6 @@ import com.csqtt.client.ui.design.Icons
 import androidx.compose.ui.res.stringResource
 import com.csqtt.client.ui.home.HomeTab
 import com.csqtt.client.ui.routes.RoutesTab
-import com.csqtt.client.ui.legacy.FloatingToolbar
 import com.csqtt.client.ui.logs.LogsTab
 import com.csqtt.client.ui.legacy.design.CsqttDarkExtendedColors
 import com.csqtt.client.ui.legacy.design.CsqttLightExtendedColors
@@ -250,13 +249,11 @@ internal fun LegacyEffects() {
 }
 
 /**
- * The shell's header actions beside Home's layout switch: classic's import/export button (until B6a-3) and the gear, which
- * opens «Настройки», the shell's screen (B6a-2). Composed once, at the root (U6).
+ * The shell's header action beside Home's layout switch: the gear, which opens «Настройки», the shell's screen (B6a-2);
+ * import and export are in it since B6a-3. Composed once, at the root (U6).
  */
 @Composable
 internal fun HeaderActions() {
-    val store = LocalStore.current
     val nav = LocalNav.current
-    LegacyFrame { FloatingToolbar(store) }
     IconBtn(Icons.settings, stringResource(R.string.settings_open), { nav.open(Routes.settings()) })
 }

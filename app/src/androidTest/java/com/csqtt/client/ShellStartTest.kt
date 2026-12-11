@@ -60,12 +60,10 @@ class ShellStartTest {
             compose.onNodeWithContentDescription("CSQTT").assertExists()
             assertTrue(compose.onAllNodes(hasText("by amurcanov", substring = true)).fetchSemanticsNodes().isEmpty())
             assertTrue(compose.onAllNodes(hasContentDescription("Поддержать разработчика")).fetchSemanticsNodes().isEmpty())
-            // the header's buttons, once: «Настройки» (B6a-2) and classic's import/export until B6a-3; the QR button went
-            // with the scanner's move into «Добавить профиль» (B2)
-            compose.waitUntil(10_000) {
-                compose.onAllNodes(hasContentDescription("Настройки")).fetchSemanticsNodes().size == 1 &&
-                    compose.onAllNodes(hasContentDescription("Импорт и экспорт конфигурации")).fetchSemanticsNodes().size == 1
-            }
+            // the header's button, once: «Настройки» (B6a-2), import and export in it since B6a-3; the QR button went with
+            // the scanner's move into «Добавить профиль» (B2)
+            compose.waitUntil(10_000) { compose.onAllNodes(hasContentDescription("Настройки")).fetchSemanticsNodes().size == 1 }
+            assertTrue(compose.onAllNodes(hasContentDescription("Импорт и экспорт конфигурации")).fetchSemanticsNodes().isEmpty())
             assertTrue(compose.onAllNodes(hasContentDescription("Сканировать QR-код")).fetchSemanticsNodes().isEmpty())
         }
     }

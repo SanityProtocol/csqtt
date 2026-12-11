@@ -254,6 +254,43 @@ class StoreBackupTest {
         assertEquals(before, asMap(untouched))
     }
 
+    /** «Сети Wi-Fi» of a full copy (P3 B6a-3): in the file only when asked; a restore takes the file's or leaves the phone's. */
+    @Test
+    fun `the Wi-Fi's networks go in only when asked, and a restore replaces the phone's only with a file that has them`() {
+        fun withWifi(prefs: MutablePreferences, pause: String, noPause: String, unknown: String) = prefs.also {
+            it[stringPreferencesKey("wifi_pause_ssids")] = pause
+            it[stringPreferencesKey("wifi_no_pause_ssids")] = noPause
+            it[stringPreferencesKey("wifi_unknown")] = unknown
+        }
+        val source = withWifi(phone(), "Дом", "Офис", WifiUnknown.Pause.stored)
+        val without = StoreBackup.encode(source, serverSecrets = false, decrypt = decrypt, exportedAt = 1L)
+        assertFalse(StoreBackup.hasWifi(without))
+        assertFalse("a network's name in a file not asked to carry it", "Офис" in without)
+        val with = StoreBackup.encode(source, serverSecrets = false, decrypt = decrypt, exportedAt = 1L, wifi = true)
+        assertTrue(StoreBackup.hasWifi(with))
+
+        // a file without them leaves this phone's lists as they are
+        val kept = withWifi(otherPhone(), "Дача", "", WifiUnknown.Ask.stored).also { StoreBackup.restore(it, without, encrypt, decrypt) }
+        assertEquals(WifiRules(enabled = SettingsStore.readWifiRules(kept).enabled, pause = setOf("Дача"), unknown = WifiUnknown.Ask), SettingsStore.readWifiRules(kept))
+        // a file with them replaces them, the keys it lacks too
+        val replaced = withWifi(otherPhone(), "Дача", "Кафе", WifiUnknown.Ask.stored).also { StoreBackup.restore(it, with, encrypt, decrypt) }
+        SettingsStore.readWifiRules(replaced).let {
+            assertEquals(setOf("Дом"), it.pause)
+            assertEquals(setOf("Офис"), it.noPause)
+            assertEquals(WifiUnknown.Pause, it.unknown)
+        }
+        val partial = withWifi(otherPhone(), "Дача", "Кафе", WifiUnknown.NoPause.stored).also {
+            val root = JSONObject(with)
+            root.getJSONObject("wifi").remove("wifi_no_pause_ssids")
+            root.getJSONObject("wifi").put("wifi_pause_ssids", "\"Дом\"\n<unknown ssid>")
+            StoreBackup.restore(it, root.toString(), encrypt, decrypt)
+        }
+        SettingsStore.readWifiRules(partial).let {
+            assertEquals("an edited name is read as the store reads names", setOf("Дом"), it.pause)
+            assertEquals(emptySet<String>(), it.noPause)
+        }
+    }
+
     @Test
     fun `every app setting is either backed up or listed as left out`() {
         val source = listOf(

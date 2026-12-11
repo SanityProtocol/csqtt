@@ -1246,6 +1246,27 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             }
         }
 
+        /**
+         * The Wi-Fi's networks and «Неизвестные сети» for a full copy that asks for them (P3 B6a-3, «Сети Wi-Fi»): the
+         * three keys as stored, an absent one left out. The switch is a backed-up setting of its own.
+         */
+        internal fun wifiForBackup(prefs: Preferences): JSONObject = JSONObject().apply {
+            prefs[WIFI_PAUSE]?.let { put(WIFI_PAUSE.name, it) }
+            prefs[WIFI_NO_PAUSE]?.let { put(WIFI_NO_PAUSE.name, it) }
+            prefs[WIFI_UNKNOWN]?.let { put(WIFI_UNKNOWN.name, it) }
+        }
+
+        /** A file's Wi-Fi in place of this phone's ([wifiForBackup]'s three keys): what the file leaves out is left out. */
+        internal fun wifiFromBackup(prefs: MutablePreferences, wifi: JSONObject) {
+            for (key in listOf(WIFI_PAUSE, WIFI_NO_PAUSE, WIFI_UNKNOWN)) {
+                prefs.remove(key)
+                (wifi.opt(key.name) as? String)?.let { prefs[key] = it }
+            }
+            // names the phone could not have written (an edited file) are read as the store reads them, never kept as typed
+            prefs[WIFI_PAUSE]?.let { prefs[WIFI_PAUSE] = encodeWifiSsids(decodeWifiSsids(it)) }
+            prefs[WIFI_NO_PAUSE]?.let { prefs[WIFI_NO_PAUSE] = encodeWifiSsids(decodeWifiSsids(it)) }
+        }
+
         /** 🗑 of a list's row: out of both; under «Спрашивать» it is asked about again at its next visit. */
         internal fun forgetWifi(prefs: MutablePreferences, name: String) {
             val ssid = normalizeWifiSsid(name) ?: return
@@ -4782,9 +4803,12 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         return root.toString(2)
     }
 
-    /** The full backup (M-42): every profile, VPS record and app setting; server secrets only by [serverSecrets]. */
-    suspend fun exportBackupJson(serverSecrets: Boolean): String =
-        StoreBackup.encode(dataStore.data.first(), serverSecrets, secureStore::decrypt, System.currentTimeMillis())
+    /**
+     * The full backup (M-42): every profile, VPS record and app setting; server secrets only by [serverSecrets], the Wi-Fi's
+     * networks only by [wifi] (P3 B6a-3).
+     */
+    suspend fun exportBackupJson(serverSecrets: Boolean, wifi: Boolean = false): String =
+        StoreBackup.encode(dataStore.data.first(), serverSecrets, secureStore::decrypt, System.currentTimeMillis(), wifi)
 
     /** Replaces every profile, VPS record and backed-up setting with the backup's; false if it is not a valid backup. */
     suspend fun restoreBackupJson(json: String): Boolean = runCatching {
