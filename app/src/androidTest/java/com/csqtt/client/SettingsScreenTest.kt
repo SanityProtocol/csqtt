@@ -160,10 +160,16 @@ class SettingsScreenTest {
             val above = t.top - r.top
             val below = r.bottom - l.bottom
             assertTrue("above the title $above, under the line $below", abs((above - below).value) <= 3f)
+            // the «?» drawn on the title line, its middle on the title's (the review's F1: a box hung from the line's middle
+            // instead would cover the sub-line, and every measure above would still hold)
+            val q = compose.onNode(hasContentDescription("Подробнее: $WIFI")).getUnclippedBoundsInRoot()
+            assertTrue("the «?»'s middle ${(q.top + q.bottom) / 2}, the title's ${(t.top + t.bottom) / 2}",
+                abs(((q.top + q.bottom) / 2 - (t.top + t.bottom) / 2).value) <= 1f)
             // the «?» is a 36 dp circle whose touch Compose widens to 48 dp: a tap 4 dp above the circle still takes it
             compose.onNode(hasContentDescription("Подробнее: $WIFI")).performTouchInput { click(Offset(centerX, -4.dp.toPx())) }
-            compose.waitUntil(5_000) { stackHas(scenario, Routes.INFO) }
-            Espresso.pressBack()
+            compose.waitUntil(5_000) { stackHas(scenario, Routes.INFO) && shown("Понятно") }
+            // closed by its own button: Back into the dialog's window failed in Espresso on the bench
+            compose.onNode(hasText("Понятно")).performClick()
             compose.waitUntil(5_000) { !stackHas(scenario, Routes.INFO) }
             compose.onNode(hasText(line), useUnmergedTree = true).performClick()
             compose.waitUntil(5_000) { stackHas(scenario, Routes.WIFI_RULES) }
