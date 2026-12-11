@@ -239,7 +239,6 @@ object CsqttConstants {
     }
 
     object Links {
-        const val RELEASES = "https://github.com/SanityProtocol/csqtt/releases"
         const val ISSUES = "https://github.com/SanityProtocol/csqtt/issues"
         const val DEVELOPER_PROFILE = "https://github.com/amurcanov"
         const val REPOSITORY = "https://github.com/SanityProtocol/csqtt"

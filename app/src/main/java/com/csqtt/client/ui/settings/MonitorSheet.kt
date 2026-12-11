@@ -1,5 +1,8 @@
 package com.csqtt.client.ui.settings
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.os.SystemClock
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -8,19 +11,26 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.csqtt.client.MonitorPeriod
+import androidx.lifecycle.repeatOnLifecycle
 import com.csqtt.client.MonitorSampler
 import com.csqtt.client.R
 import com.csqtt.client.TunnelManager
@@ -44,26 +54,53 @@ import java.util.Locale
  */
 @Composable
 internal fun MonitorSheet(close: () -> Unit) {
-    val context = LocalContext.current.applicationContext
+    val context = LocalContext.current
+    val app = context.applicationContext
     val colors = Csq.colors
-    val period = remember { MonitorPeriod(MonitorSampler::share) }
-    var running by remember { mutableStateOf(true) }
+    // the period outlives a recreate of the activity (the review's F2), and goes when the sheet closes
+    val period = remember { MonitorSampler.periodOfTheSheet() }
+    DisposableEffect(Unit) {
+        onDispose { if (context.findActivity()?.isChangingConfigurations != true) MonitorSampler.sheetClosed() }
+    }
+    var running by rememberSaveable { mutableStateOf(true) }
+    var resets by remember { mutableIntStateOf(0) }
     var figures by remember { mutableStateOf(period.figures) }
     var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
-    // the clock's second and the samples, only while the period runs and the sheet is composed
-    LaunchedEffect(running) {
-        if (!running) return@LaunchedEffect
-        period.start(SystemClock.elapsedRealtime())
-        var nextSample = 0L
-        while (isActive) {
-            now = SystemClock.elapsedRealtime()
-            if (now >= nextSample) {
-                val read = withContext(Dispatchers.Default) { MonitorSampler.sample(context) }
-                period.add(read)
-                figures = period.figures
-                nextSample = SystemClock.elapsedRealtime() + MonitorSampler.EVERY_MS
+    // the activity's: inside a sheet LocalLifecycleOwner is the sheet window's, which stays resumed while the app is off the
+    // screen (found by the device test of the review's F1)
+    val lifecycle = (context.findActivity() as? LifecycleOwner)?.lifecycle ?: LocalLifecycleOwner.current.lifecycle
+    // the period runs only while the app is on the screen (K3, M-48; the review's F1): halted at the activity's ON_STOP and
+    // going on at its ON_START, by the callbacks themselves — the shell keeps this sheet composed in the background, and
+    // its coroutines are not dispatched there, so a stop taken in one would be stamped at the return
+    DisposableEffect(lifecycle, running) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> if (running) period.start(SystemClock.elapsedRealtime())
+                Lifecycle.Event.ON_STOP -> period.stop(SystemClock.elapsedRealtime())
+                else -> Unit
             }
-            delay(1_000L - now % 1_000L)
+            now = SystemClock.elapsedRealtime()
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+    // the looks and the clock's second, while it runs and is on the screen
+    LaunchedEffect(running, resets, lifecycle) {
+        if (!running) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            // the first look once the sheet has settled: its opening is not the app's figure (the review's F3)
+            delay(SETTLE_MS)
+            var nextSample = 0L
+            while (isActive) {
+                now = SystemClock.elapsedRealtime()
+                if (now >= nextSample) {
+                    val read = withContext(Dispatchers.Default) { MonitorSampler.sample(app) }
+                    period.add(read)
+                    figures = period.figures
+                    nextSample = SystemClock.elapsedRealtime() + MonitorSampler.EVERY_MS
+                }
+                delay(1_000L - now % 1_000L)
+            }
         }
     }
     val connection by TunnelManager.connectionState.collectAsStateWithLifecycle()
@@ -82,13 +119,17 @@ internal fun MonitorSheet(close: () -> Unit) {
                     period.reset(SystemClock.elapsedRealtime())
                     figures = period.figures
                     now = SystemClock.elapsedRealtime()
+                    // a look at once, not at the old period's next one (the review's F4)
+                    resets++
                 }, small = true)
                 Btn(
                     stringResource(if (running) R.string.monitor_stop else R.string.monitor_go_on),
+                    // «Стоп» halts the period, «Продолжить» goes on with it
                     {
-                        if (running) period.stop(SystemClock.elapsedRealtime())
+                        val at = SystemClock.elapsedRealtime()
+                        if (running) period.stop(at) else period.start(at)
                         running = !running
-                        now = SystemClock.elapsedRealtime()
+                        now = at
                     },
                     kind = BtnKind.Primary, small = true, icon = if (running) Icons.stop else Icons.play,
                 )
@@ -160,6 +201,15 @@ private fun Value(label: String, value: String?) {
         Text(label, style = Type.fact, color = Csq.colors.muted, modifier = Modifier.weight(1f))
         Text(value ?: none(), style = Type.mono, color = Csq.colors.text)
     }
+}
+
+/** How long the sheet settles before its first look. */
+private const val SETTLE_MS = 1_000L
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }
 
 @Composable

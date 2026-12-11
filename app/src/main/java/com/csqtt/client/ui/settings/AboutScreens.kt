@@ -39,6 +39,7 @@ import com.csqtt.client.LogBook
 import com.csqtt.client.Messages
 import com.csqtt.client.R
 import com.csqtt.client.copySensitive
+import com.csqtt.client.deviceLines
 import com.csqtt.client.supportReport
 import com.csqtt.client.ui.components.Btn
 import com.csqtt.client.ui.components.BtnKind
@@ -121,10 +122,16 @@ internal fun AboutScreen(close: () -> Unit) {
             LinkCell(Icons.search, stringResource(R.string.about_issues), divided = true) { open(Links.ISSUES) }
             LinkCell(Icons.warning, stringResource(R.string.about_report_bug), divided = true) { open(Links.NEW_ISSUE) }
             val collected = stringResource(R.string.about_collected)
-            LinkCell(Icons.file, stringResource(R.string.about_collect), stringResource(R.string.about_collect_sub), divided = true) {
-                // copied, not shared: it goes into the issue the row above opens; «Логи» keeps «Поделиться файлом»
-                if (context.copySensitive(REPORT_LABEL, supportReport(LogBook.app.snapshot()))) messages.show(collected)
-            }
+            val notCopied = stringResource(R.string.about_collect_failed)
+            Cell(
+                stringResource(R.string.about_collect), sub = stringResource(R.string.about_collect_sub), divided = true,
+                leading = { Icon(Icons.file, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.muted) },
+                onClick = {
+                    // copied, not shared: it goes into the issue the row above opens; «Логи» keeps «Поделиться файлом»
+                    val report = supportReport(deviceLines(), LogBook.app.snapshot())
+                    messages.show(if (context.copySensitive(REPORT_LABEL, report)) collected else notCopied)
+                },
+            )
         }
         Section(stringResource(R.string.about_licence_section))
         Card(flush = true) {
@@ -169,8 +176,8 @@ internal fun readLicences(context: Context): List<Pair<String, String>> {
 
 /**
  * A licence file's text for a phone's width: its paragraphs (split by blank lines) as running text, the 80-column breaks
- * and the indentation gone; a line that starts an item — «1.», «(a)», «-», «Required Notice:», «Copyright», an address —
- * keeps its own line.
+ * and the indentation gone; a line that starts an item — «1.», «(a)», «-», a rule, a label such as «Required Notice:»,
+ * «Copyright», an address — keeps its own line.
  */
 internal fun reflowLicence(text: String): String =
     text.replace("\r\n", "\n").split(Regex("\n\\s*\n")).map { paragraph ->
@@ -180,7 +187,9 @@ internal fun reflowLicence(text: String): String =
         }.toString()
     }.filter(String::isNotEmpty).joinToString("\n\n")
 
-private val ITEM = Regex("^(\\(?[0-9a-zA-Z]{1,3}[.)]\\s|[-*\u2022]\\s|Required Notice:|Copyright|https?://)")
+// an item, a rule («---»), a label line («Required Notice:», «Source:», «License:»), a copyright, an address: each keeps
+// its own line (the review's F6: primp's and Gooby's notice headers ran together)
+private val ITEM = Regex("^(\\(?[0-9a-zA-Z]{1,3}[.)]\\s|[-*\u2022]\\s|-{3,}$|[A-Z][A-Za-z ]{0,24}:\\s|Copyright|https?://)")
 private val SPACES = Regex(" {2,}")
 
 /** «Gooby-NOTICE.txt» → «Gooby · NOTICE», «primp-LICENSE» → «primp · LICENSE». */
@@ -211,7 +220,7 @@ private fun Section(text: String) {
 private fun Person(initials: String, name: String, role: String, divided: Boolean = false, onClick: () -> Unit) {
     val colors = Csq.colors
     Cell(
-        name, sub = role, divided = divided, onClick = onClick,
+        name, sub = role, divided = divided, onClick = onClick, onClickLabel = stringResource(R.string.about_opens_outside),
         leading = {
             Box(Modifier.size(32.dp).clip(RoundedCornerShape(10.dp)).background(colors.raised), contentAlignment = Alignment.Center) {
                 Text(initials, style = Type.tag, color = colors.muted)
@@ -221,19 +230,19 @@ private fun Person(initials: String, name: String, role: String, divided: Boolea
     )
 }
 
+/** A row that leaves the app: TalkBack says so as its action, the look is the board's (the review's F9). */
 @Composable
 private fun LinkCell(icon: ImageVector, title: String, sub: String? = null, divided: Boolean = false, onClick: () -> Unit) {
     Cell(
-        title, sub = sub, divided = divided, onClick = onClick,
+        title, sub = sub, divided = divided, onClick = onClick, onClickLabel = stringResource(R.string.about_opens_outside),
         leading = { Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp), tint = Csq.colors.muted) },
     )
 }
 
-/** The mark of a row that leaves the app: TalkBack hears it as words. */
+/** The mark of a person's row that leaves the app; the row's action says it to TalkBack. */
 @Composable
 private fun OutsideMark() {
-    Icon(Icons.external, contentDescription = stringResource(R.string.about_opens_outside), modifier = Modifier.size(16.dp),
-        tint = Csq.colors.muted)
+    Icon(Icons.external, contentDescription = null, modifier = Modifier.size(16.dp), tint = Csq.colors.muted)
 }
 
 private const val REPORT_LABEL = "CSQTT Report"

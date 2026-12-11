@@ -28,12 +28,36 @@ internal object MonitorSampler {
             ?: Runtime.getRuntime().availableProcessors()
     }
 
+    /**
+     * The CPU time the monitor's own memory reads took, in clock ticks, taken out of the app's figure (the review's F3 of
+     * B6b-1): the sheet measures the app, not itself.
+     */
+    @Volatile
+    private var ownTicks = 0L
+
+    /**
+     * The period of the open sheet, held here across a recreate of the activity (a theme or a font change: the review's
+     * F2); the sheet drops it when it closes. A process death ends it, as the plan says.
+     */
+    @Volatile
+    private var sheetPeriod: MonitorPeriod? = null
+
+    fun periodOfTheSheet(): MonitorPeriod = sheetPeriod ?: MonitorPeriod(::share).also { sheetPeriod = it }
+
+    fun sheetClosed() {
+        sheetPeriod = null
+    }
+
     /** One look at both processes. Slow ([Debug.getMemoryInfo] takes tens of milliseconds): call it off the main thread. */
-    fun sample(context: Context, nowMs: Long = SystemClock.elapsedRealtime()): MonitorRead {
+    fun sample(context: Context): MonitorRead {
         taken.incrementAndGet()
         val app = Process.myPid()
         val core = TunnelManager.corePid
+        val cpuBefore = SystemClock.currentThreadTimeMillis()
         val memory = Debug.MemoryInfo().also { Debug.getMemoryInfo(it) }
+        ownTicks += (SystemClock.currentThreadTimeMillis() - cpuBefore) * ticksPerSecond / 1000
+        // the clock right before the CPU times, so a slow memory read moves neither
+        val nowMs = SystemClock.elapsedRealtime()
         fun stat(name: String): Long = memory.getMemoryStat(name)?.toLongOrNull() ?: 0L
         val parts = MemoryParts(
             javaKb = stat("summary.java-heap"),
@@ -44,7 +68,7 @@ internal object MonitorSampler {
         )
         return MonitorRead(
             atMs = nowMs,
-            app = cpuOf(app, nowMs),
+            app = cpuOf(app, nowMs)?.let { it.copy(ticks = (it.ticks - ownTicks).coerceAtLeast(0)) },
             core = core?.let { cpuOf(it, nowMs) },
             appPssKb = memory.totalPss.toLong().takeIf { it > 0 } ?: pssOf(context),
             parts = parts,

@@ -30,6 +30,8 @@ class MonitorSamplesTest {
         // 40 ticks of 10 ms in 5 s on 8 cores: 400 ms of 40 000 ms = 1 %
         assertEquals(1.0, share(CpuRead(7, 1000, 0), CpuRead(7, 1040, 5_000))!!, 1e-9)
         assertNull("a restarted core: another process", share(CpuRead(7, 1000, 0), CpuRead(8, 10, 5_000)))
+        // a young core restarted: the new one has more ticks than the old had — still two processes, no share
+        assertNull(share(CpuRead(7, 10, 0), CpuRead(8, 50, 5_000)))
         assertNull(share(CpuRead(7, 1000, 5_000), CpuRead(7, 1040, 5_000)))
         assertNull(share(null, CpuRead(7, 1040, 5_000)))
         // never past 100, whatever the clock says

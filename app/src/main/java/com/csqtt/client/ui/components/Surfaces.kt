@@ -81,12 +81,14 @@ internal fun Cell(
     trailing: (@Composable RowScope.() -> Unit)? = null,
     /** The second line's colour where it says something is wrong with the row; the words say it too. */
     subColor: Color? = null,
+    /** What a tap does, for TalkBack, where the row does not say it (a row that leaves the app). */
+    onClickLabel: String? = null,
 ) {
     val colors = Csq.colors
     val press = when {
         onClick == null -> Modifier
         selected != null -> Modifier.selectable(selected = selected, role = Role.RadioButton, onClick = onClick)
-        else -> Modifier.clickable(role = Role.Button, onClick = onClick)
+        else -> Modifier.clickable(role = Role.Button, onClickLabel = onClickLabel, onClick = onClick)
     }
     Row(
         modifier = modifier

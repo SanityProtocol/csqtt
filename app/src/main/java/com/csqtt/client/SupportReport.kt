@@ -19,10 +19,29 @@ internal fun logExportText(entries: List<LogEntry>, nowMs: Long = System.current
 )
 
 /**
- * «Собрать отчёт для разработчиков» (P3 B6b-1, F-About): the phone's lines, then the log exactly as «Логи» copies it — one
- * way of taking the log, so the report carries no password, token, csqtt link or call hash either.
+ * «Собрать отчёт для разработчиков» (P3 B6b-1, F-About): the phone's lines ([deviceLines]), then the log exactly as «Логи»
+ * copies it — one way of taking the log, so the report carries no password, token, csqtt link or call hash either —, its
+ * oldest records left out where the whole would not fit in an issue (the review's F5).
  */
-internal fun supportReport(entries: List<LogEntry>): String = deviceLines() + "\n\n" + logExportText(entries)
+internal fun supportReport(
+    device: String,
+    entries: List<LogEntry>,
+    limit: Int = REPORT_LIMIT,
+    export: (List<LogEntry>) -> String = { logExportText(it) },
+): String {
+    var dropped = 0
+    var text = device + "\n\n" + export(entries)
+    // the newest records that fit: a GitHub issue's body takes 65 536 characters, the issue the report is pasted into
+    while (text.length > limit && dropped < entries.size) {
+        dropped += maxOf(1, (entries.size - dropped) / 8)
+        text = device + "\n\n" + "… ранние записи лога не вошли: $dropped. Весь лог — «Логи» → «Поделиться файлом».\n\n" +
+            export(entries.drop(dropped))
+    }
+    return text
+}
+
+/** Under GitHub's 65 536 characters of an issue's body, with room for what the user writes above it. */
+internal const val REPORT_LIMIT = 60_000
 
 /** The phone and the build, as classic's «Собрать отчёт» wrote them. */
 internal fun deviceLines(): String {

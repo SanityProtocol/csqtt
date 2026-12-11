@@ -311,10 +311,11 @@
     <string name="about_collect">Собрать отчёт для разработчиков</string>
     <string name="about_collect_sub">версии, устройство, последние события — без паролей и ссылок на звонки</string>
     <string name="about_collected">Отчёт скопирован</string>
+    <string name="about_collect_failed">Не удалось скопировать отчёт</string>
     <string name="about_licence_section">Лицензия</string>
     <string name="about_licence">PolyForm Noncommercial 1.0.0</string>
     <string name="about_licence_sub">© amurcanov · уведомления об использованных компонентах</string>
-    <string name="about_opens_outside">открывается в браузере</string>
+    <string name="about_opens_outside">открыть вне приложения</string>
     <string name="licences_title">Лицензии</string>
     <string name="monitor_title">Монитор ресурсов</string>
     <string name="monitor_sub">Замер идёт, только пока это окно открыто</string>

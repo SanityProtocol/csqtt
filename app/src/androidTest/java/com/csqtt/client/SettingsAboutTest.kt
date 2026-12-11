@@ -1,11 +1,15 @@
 package com.csqtt.client
 
 import android.content.ClipboardManager
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.espresso.Espresso
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -48,6 +52,17 @@ class SettingsAboutTest {
         return has
     }
     private fun row(text: String) = compose.onNode(hasText(text) and hasClickAction())
+    private fun seconds(clock: String): Int = clock.split(':').let { (m, s) -> m.toInt() * 60 + s.toInt() }
+
+    /** «Замер за период»'s «00:07». */
+    private fun periodClock(): String {
+        val clock = Regex("^\\d{2}:\\d{2}$")
+        val isClock = SemanticsMatcher("the period's clock") { node ->
+            node.config.getOrNull(SemanticsProperties.Text)?.any { clock.matches(it.text) } == true
+        }
+        return compose.onAllNodes(isClock, useUnmergedTree = true).fetchSemanticsNodes().first()
+            .config[SemanticsProperties.Text].first { clock.matches(it.text) }.text
+    }
 
     private fun settings(scenario: ActivityScenario<MainActivity>) {
         compose.waitUntil(10_000) { shown("Главная") }
@@ -84,9 +99,13 @@ class SettingsAboutTest {
             assertTrue("the log under the phone's lines", copied.contains("password=${LogRedaction.HIDDEN}"))
             assertFalse("a secret reached the report", copied.contains(PLANTED))
 
-            // «Лицензии»: the shipped files, the app's own first
+            // «Лицензии»: the five shipped files, the app's own first, then by name
             row("PolyForm Noncommercial 1.0.0").performScrollTo().performClick()
-            compose.waitUntil(5_000) { shown("CSQTT · LICENSE") && shown("Gooby · LICENSE") && shown("primp · LICENSE") }
+            val headings = listOf("CSQTT · LICENSE", "Gooby · LICENSE", "Gooby · NOTICE", "Lucide · LICENSE", "primp · LICENSE")
+            compose.waitUntil(5_000) { headings.all(::shown) }
+            // one scrolling column: every heading is laid out, each below the one before it
+            val tops = headings.map { compose.onNode(hasText(it)).fetchSemanticsNode().positionInRoot.y }
+            assertTrue("the headings in order: ${headings.zip(tops)}", tops.zipWithNext().all { (a, b) -> b > a })
             assertTrue(open(scenario, Routes.LICENCES))
             Espresso.pressBack()
             compose.waitUntil(5_000) { !open(scenario, Routes.LICENCES) && open(scenario, Routes.ABOUT) }
@@ -105,6 +124,28 @@ class SettingsAboutTest {
             // two looks are one CPU figure: the second comes 5 s after the first
             compose.waitUntil(15_000) { MonitorSampler.taken.get() >= before + 2 && shown("Java heap") }
             compose.waitUntil(5_000) { compose.onAllNodes(hasText("%", substring = true)).fetchSemanticsNodes().isNotEmpty() }
+            // the app off the screen, the sheet still open: no look, and the period's clock does not count the absence (K3;
+            // the review's F1)
+            val clockBefore = seconds(periodClock())
+            scenario.moveToState(Lifecycle.State.CREATED)
+            val away = MonitorSampler.taken.get()
+            Thread.sleep(MonitorSampler.EVERY_MS + 1_500)
+            assertEquals("the monitor sampled with the app off the screen", away, MonitorSampler.taken.get())
+            scenario.moveToState(Lifecycle.State.RESUMED)
+            compose.waitForIdle()
+            Thread.sleep(1_500)
+            val clockBack = seconds(periodClock())
+            assertTrue("the clock counted the absence: $clockBefore s → $clockBack s", clockBack - clockBefore <= 3)
+            compose.waitUntil(10_000) { MonitorSampler.taken.get() > away }
+
+            // «Стоп», then a recreate (a theme or a font change): still halted, the period as it was (the review's F2)
+            compose.onNode(hasText("Стоп") and hasClickAction()).performClick()
+            compose.waitUntil(5_000) { shown("Продолжить") }
+            val clock = periodClock()
+            scenario.recreate()
+            compose.waitUntil(10_000) { shown("Продолжить") }
+            assertEquals("the period after a recreate", clock, periodClock())
+
             Espresso.pressBack()
             compose.waitUntil(5_000) { !open(scenario, Routes.MONITOR) }
             compose.waitForIdle()
