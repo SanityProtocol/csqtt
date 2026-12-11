@@ -195,6 +195,24 @@ internal fun HomeOne(view: HomeView) {
                                             TextBtn(stringResource(R.string.home_to_own_call), view.actions.toOwnCall)
                                         }
                                     }
+                                    // card p3-dion (D34, D35): both providers refused, or Dion's own stops
+                                    if (notice.toServer || notice.toVk) {
+                                        NoteLine(
+                                            stringResource(
+                                                when (notice.cause) {
+                                                    StopCause.PROVIDERS_BOTH -> R.string.home_providers_both_text
+                                                    StopCause.DION_UNREACHABLE -> R.string.home_dion_unreachable_text
+                                                    StopCause.DION_ROOMS_DEAD -> R.string.home_dion_rooms_text
+                                                    else -> R.string.home_dion_closed_text
+                                                },
+                                            ),
+                                            colors.muted,
+                                        )
+                                        NoteButtons {
+                                            if (notice.toServer) TextBtn(stringResource(R.string.home_to_server), view.actions.toServer)
+                                            if (notice.toVk) TextBtn(stringResource(R.string.home_choose_vk), view.actions.toVk)
+                                        }
+                                    }
                                     // «Без входа» the guest path could not carry (card p3-teams-guests, D15, D16)
                                     if (notice.toAuto) {
                                         NoteLine(

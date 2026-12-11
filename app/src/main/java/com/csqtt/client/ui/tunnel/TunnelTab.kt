@@ -73,6 +73,7 @@ import com.csqtt.client.SettingsStore
 import com.csqtt.client.SourceCalls
 import com.csqtt.client.AccountNeed
 import com.csqtt.client.ServerWay
+import com.csqtt.client.Provider
 import com.csqtt.client.VkAccess
 import com.csqtt.client.CallLinks
 import com.csqtt.client.VkIdentity
@@ -208,6 +209,12 @@ internal class TunnelView(
     val serverWay: ServerWay = ServerWay(VkAccess.Around, picked = false),
     /** Card p3-teams-links: the profile holds a VK Teams link a guest can join (SourceCalls.teamsHeld). */
     val teamsHeld: Boolean = false,
+    /** Card p3-dion: «Провайдер» a run takes ([Provider]), the server's, and whether the user picked one. */
+    val provider: String = Provider.VK,
+    val serverProv: String = Provider.VK,
+    val provPicked: Boolean = false,
+    /** Card p3-dion: the profile holds a Dion room (SourceCalls.dionHeld): Dion can be the reserve. */
+    val dionHeld: Boolean = false,
 ) {
     val ownerInUse: Int get() = ownerHashes.count { it !in removedOwner }
 
@@ -260,6 +267,9 @@ internal fun TunnelTab(
     // card p3-teams-guests: «Авторизация», and D10's server way with whether the user picked another
     val identity by store.vkIdentity.collectAsStateWithLifecycle(initialValue = VkIdentity.Auto)
     val serverWay by store.serverWay.collectAsStateWithLifecycle(initialValue = ServerWay(VkAccess.Around, picked = false))
+    // card p3-dion: «Провайдер» as a run takes it, and the server's with whether the user picked
+    val provider by store.provider.collectAsStateWithLifecycle(initialValue = Provider.VK)
+    val serverProv by store.serverProv.collectAsStateWithLifecycle(initialValue = Provider.VK to false)
     val storedToken by store.vkAccessToken.collectAsStateWithLifecycle(initialValue = null)
     val hashesRaw by store.vkHashes.collectAsStateWithLifecycle(initialValue = "")
     val resultsJson by store.vkHashCheckResults.collectAsStateWithLifecycle(initialValue = "{}")
@@ -342,13 +352,17 @@ internal fun TunnelTab(
         vkTokenActive = vkTokenActive, vkUserId = vkUserId, accountsListed = accounts.isNotEmpty(), ownerHashes = ownerHashes,
         removedOwner = removedOwner, ownCount = ownCount,
         // «Потоки на ссылку»'s total: the VK links the account joins, never the guests' VK Teams links (the review's F9)
-        startHashes = hashesAStartUses(ownerHashes.filterNot { it in removedOwner } + own, results).count { !CallLinks.isTeams(it) }, results = results,
+        startHashes = hashesAStartUses(ownerHashes.filterNot { it in removedOwner } + own, results).count(CallLinks::isVk), results = results,
         running = running, run = run,
         issues = issues,
         linkCalls = storedLink?.calls,
         identity = identity,
         serverWay = serverWay,
         teamsHeld = calls.teamsHeld,
+        provider = provider,
+        serverProv = serverProv.first,
+        provPicked = serverProv.second,
+        dionHeld = calls.dionHeld,
     )
 
     // the password is typed inside the kit's field: the value it was typed over is noted once it has a draft
@@ -878,14 +892,21 @@ private fun AccessControls(view: TunnelView) {
     }
     // the way the run is on, where the profile's is another by now
     view.now(RunKey.ACCESS) { it.access }?.takeIf { it != view.access }?.let { NowLine(accessName(it), end = true) }
+    if (view.access == VkAccess.Hashes) ProviderControls(view)
+    // card p3-dion: on Dion with no VK link to go on with, the phone is a guest whatever «Авторизация» says (D4)
+    val dionOnly = view.access == VkAccess.Hashes && view.provider == Provider.DION && view.dionHeld && view.startHashes == 0 &&
+        view.ownerTeamsInUse == 0
     SettingRow(identityName, onInfo = { nav.open(Routes.info(InfoTopic.IDENTITY)) }) {
         Select(
-            selected = view.identity,
-            options = VkIdentity.entries.map { it to identityName(it) },
-            onSelect = { identity -> TunnelManager.scope.launch { view.store.saveVkIdentity(identity) } },
+            selected = if (dionOnly) null else view.identity,
+            options = if (dionOnly) listOf<Pair<VkIdentity?, String>>(null to stringResource(R.string.identity_guest_only))
+                else VkIdentity.entries.map { it to identityName(it) },
+            onSelect = { identity -> if (identity != null) TunnelManager.scope.launch { view.store.saveVkIdentity(identity) } },
             description = identityName,
+            enabled = !dionOnly,
         )
     }
+    if (dionOnly) Text(stringResource(R.string.identity_dion_off), style = Type.sub, color = Csq.colors.muted)
     view.now(RunKey.IDENTITY) { it.identity }?.takeIf { it != view.identity }?.let { NowLine(identityName(it), end = true) }
     if (view.access == VkAccess.Server) {
         // no account row: the server's account makes the calls (D7); D6's run on the phone's own account says so
@@ -906,7 +927,51 @@ private fun AccessControls(view: TunnelView) {
     if (view.access.guestCannotJoin(view.identity, view.teamsHeld)) {
         Text(stringResource(R.string.tunnel_guest_no_links), style = Type.sub, color = Csq.colors.danger)
     }
-    if (!view.linkMode) ServerAccountControls(view)
+    if (!view.linkMode) {
+        ServerAccountControls(view)
+        // card p3-dion (D35, owner.png): the server's Dion account, below its VK one
+        ServerDionControls(view)
+    }
+}
+
+/**
+ * «Провайдер» of «По ссылкам» (card p3-dion; the operator's D33, D36, D37 — `variants/dion/out/one-tunnel.png`): VK or
+ * Dion, «Как на сервере» first with the server's under it in grey; the other provider is the reserve, said under the field
+ * while the profile holds its links.
+ */
+@Composable
+private fun ProviderControls(view: TunnelView) {
+    val nav = LocalNav.current
+    val name = stringResource(R.string.tunnel_provider)
+    val vk = stringResource(R.string.provider_vk)
+    val dion = stringResource(R.string.provider_dion)
+    val reserveVk = stringResource(R.string.provider_reserve, vk)
+    val reserveDion = stringResource(R.string.provider_reserve, dion)
+    // the reserve a main provider has: its links held — a VK link or a Teams link for VK, a room for Dion
+    fun reserveOf(main: String): String? = when {
+        main == Provider.DION && (view.startHashes > 0 || view.ownerTeamsInUse > 0) -> reserveVk
+        main == Provider.VK && view.dionHeld -> reserveDion
+        else -> null
+    }
+    val serverName = if (view.serverProv == Provider.DION) dion else vk
+    val serverLine = reserveOf(view.serverProv)?.let { "$serverName · ${it.replaceFirstChar(Char::lowercaseChar)}" } ?: serverName
+    SettingRow(name, onInfo = { nav.open(Routes.info(InfoTopic.PROVIDER)) }) {
+        Select<String?>(
+            selected = if (view.provPicked) view.provider else null,
+            options = listOf<Pair<String?, String>>(null to stringResource(R.string.access_as_server), Provider.VK to vk, Provider.DION to dion),
+            onSelect = { picked ->
+                TunnelManager.scope.launch {
+                    if (picked == null) view.store.followServerProvider() else view.store.saveProvider(picked)
+                }
+            },
+            description = name,
+            subs = buildMap {
+                put(null, serverLine)
+                reserveOf(Provider.VK)?.let { put(Provider.VK, it) }
+                reserveOf(Provider.DION)?.let { put(Provider.DION, it) }
+            },
+        )
+    }
 }
 
 /**

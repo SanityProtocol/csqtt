@@ -111,6 +111,19 @@ internal enum class VkAccess(val hashMode: String, val authMode: String) {
 }
 
 /**
+ * «Провайдер» (card p3-dion, plan CALL-PROVIDERS §17.4, the operator's D33–D37): whose relays a «По ссылкам» run uses
+ * first — VK or Dion; the other is the reserve, taken when the main refuses and the profile holds its links. Stored as two
+ * keys a profile (SettingsStore: the server's, the user's pick), the link's `prov` (none: VK).
+ */
+internal object Provider {
+    const val VK = "vk"
+    const val DION = "dion"
+
+    /** A stored or a link's value: `dion`, anything else VK. */
+    fun of(value: String?): String = if (value == DION) DION else VK
+}
+
+/**
  * D10: the way a profile's server names ([way]; «Свой звонок» for one that named none) and whether the user [picked]
  * another — the «Звонки» list's «Как на сервере» (D18).
  */

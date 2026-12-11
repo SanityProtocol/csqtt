@@ -31,6 +31,10 @@ internal sealed interface HomeNotice {
         val links: Boolean = false,
         /** Card p3-teams-links (D27): «Авто» with no VK link for the account — «Включить «Свой звонок»». */
         val toOwnCall: Boolean = false,
+        /** Card p3-dion (D34): both providers refused — «Включить «С сервера»». */
+        val toServer: Boolean = false,
+        /** Card p3-dion (D35): Dion's stops — «Выбрать VK». */
+        val toVk: Boolean = false,
     ) : HomeNotice
 
     /** VK asks for a check before the run can go on. */
@@ -125,6 +129,8 @@ internal fun homeNotices(
                 toAuto = StopCause.toAutoHelps(state.reason),
                 links = StopCause.linksHelp(state.reason),
                 toOwnCall = StopCause.toOwnCallHelps(state.reason),
+                toServer = StopCause.toServerHelps(state.reason),
+                toVk = StopCause.toVkHelps(state.reason),
             ),
         )
     }

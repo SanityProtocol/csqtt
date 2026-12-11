@@ -337,7 +337,9 @@ class Connection(val host: String, val udpPort: Int, val webPort: Int, val webBi
      * The server's «Звонки VK» (plan VK-ACCOUNT-ENTRY §4a.5): `own` or `hashes`; null when the server is older than the
      * setting and says nothing — the profile takes the app's default, «Свой звонок».
      */
-    val vkCalls: String? = null) {
+    val vkCalls: String? = null,
+    /** The server's main call provider (card p3-dion): `vk` or `dion`; null when the server is older and says nothing. */
+    val prov: String? = null) {
     val panelPath: String get() = "/" + secretPath.trim('/').let { if (it.isEmpty()) "" else "$it/" }
     val panelUrl: String get() = "https://${if (':' in panelHost) "[$panelHost]" else panelHost}:$webPort$panelPath"
 
@@ -380,6 +382,7 @@ object ReadBack {
             certNotAfter = f["cert_not_after"]?.takeIf { it.isNotEmpty() },
             certLe = f["cert_le"]?.takeIf { it.isNotEmpty() },
             vkCalls = f["vk_calls"]?.takeIf { it == "own" || it == "hashes" },
+            prov = f["prov"]?.takeIf { it == "vk" || it == "dion" },
         )
     }
 }

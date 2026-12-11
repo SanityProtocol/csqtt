@@ -276,6 +276,12 @@ class CreateTest {
             assertEquals(way, ReadBack.parse(said, "vps.example").vkCalls)
         }
         assertNull(ReadBack.parse(text.replace("CSQTT_END|9", "CSQTT_RB|vk_calls|server\nCSQTT_END|10"), "vps.example").vkCalls)
+        // card p3-dion: the server's main call provider, none from an older server, anything else ignored
+        assertNull(c.prov)
+        for (prov in listOf("vk", "dion")) {
+            assertEquals(prov, ReadBack.parse(text.replace("CSQTT_END|9", "CSQTT_RB|prov|$prov\nCSQTT_END|10"), "vps.example").prov)
+        }
+        assertNull(ReadBack.parse(text.replace("CSQTT_END|9", "CSQTT_RB|prov|teams\nCSQTT_END|10"), "vps.example").prov)
         for ((broken, why) in listOf(
             "CSQTT_RB|error|sqc-0a1b2c is not installed\nCSQTT_END|1\n" to "sqc-0a1b2c is not installed",
             text.replace("CSQTT_END|9\n", "") to "the read-back was cut off",

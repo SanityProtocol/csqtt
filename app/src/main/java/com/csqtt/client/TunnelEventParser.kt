@@ -69,6 +69,8 @@ object TunnelEventParser {
          * run moved to the account (`closed`, `no_answer`), "" otherwise.
          */
         data class Identity(val identity: String, val reason: String) : Event()
+        /** Card p3-dion: the run went on with the reserve [provider] (`vk` | `dion`) — the main one refused, [reason] its words. */
+        data class Provider(val provider: String, val reason: String) : Event()
         data object TunLost : Event()
         /** M-86: the answer to a PROBE command; [ms] only for `synack` and `rst`. */
         data class Probe(val target: String, val port: Int, val ms: Long?, val result: String) : Event()
@@ -124,6 +126,9 @@ object TunnelEventParser {
                 if (groups <= 0) null else Event.ServerLogins(json, groups)
             }
             "TUN_LOST" -> Event.TunLost
+            "PROVIDER" -> payload.optString("provider", "")
+                .takeIf { it == "vk" || it == "dion" }
+                ?.let { Event.Provider(it, payload.optString("reason", "")) }
             "VK_IDENTITY" -> payload.optString("identity", "")
                 .takeIf { it == "guest" || it == "account" }
                 ?.let { Event.Identity(it, payload.optString("reason", "")) }

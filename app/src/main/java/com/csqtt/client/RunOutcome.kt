@@ -58,6 +58,27 @@ internal object StopCause {
      */
     const val NO_VK_LINKS = "Нет ссылок VK для аккаунта"
 
+    /**
+     * Card p3-dion (D34): «По ссылкам» where both providers refused — the main one, then the reserve. «Главная» offers
+     * «Включить «С сервера»»: the server hands its own logins out, and a server that gives none sends the run to its own call.
+     */
+    const val PROVIDERS_BOTH = "VK и Dion не пускают"
+
+    /** Card p3-dion (D35): Dion first, its API not answering from this network — the reserve is not taken (rule 2): «Выбрать VK». */
+    const val DION_UNREACHABLE = "Из этой сети Dion не отвечает"
+
+    /** Card p3-dion (D35): no room of the run works and no VK link to go on with: «Выбрать VK» while the server replaces it. */
+    const val DION_ROOMS_DEAD = "Комната Dion не работает"
+
+    /** Card p3-dion: Dion let no guest in and the run had no VK link to go on with: «Выбрать VK». */
+    const val DION_CLOSED = "Dion не пустил гостя"
+
+    /** The causes «Главная» answers with «Включить «С сервера»» (D34). */
+    fun toServerHelps(cause: String): Boolean = cause == PROVIDERS_BOTH
+
+    /** The causes «Главная» answers with «Выбрать VK» (D35). */
+    fun toVkHelps(cause: String): Boolean = cause == DION_UNREACHABLE || cause == DION_ROOMS_DEAD || cause == DION_CLOSED
+
     /** The causes «Главная» answers with «Включить «Авто»» (D15, D16, D24). */
     fun toAutoHelps(cause: String): Boolean = cause == GUEST_CLOSED || cause == GUEST_UNREACHABLE || cause == TEAMS_LINKS_DEAD
 
@@ -254,7 +275,24 @@ internal object RunKeeps {
      * the core has exited, where [atExit] decides between another account and the stop. Any other fatal word ends the
      * run with what the core said.
      */
-    fun onFatal(code: String, message: String, identity: VkIdentity = VkIdentity.Account, accountLinks: Boolean = true): CoreFatal {
+    fun onFatal(
+        code: String,
+        message: String,
+        identity: VkIdentity = VkIdentity.Account,
+        accountLinks: Boolean = true,
+        providerSwitched: Boolean = false,
+    ): CoreFatal {
+        // card p3-dion (§17.5): both providers refused (a PROVIDER switch came first), else Dion's own reason
+        when (code) {
+            PROVIDERS_REFUSED_EVENT -> return CoreFatal.Stop(
+                when {
+                    providerSwitched -> StopCause.PROVIDERS_BOTH
+                    message == "rooms" -> StopCause.DION_ROOMS_DEAD
+                    else -> StopCause.DION_CLOSED
+                },
+            )
+            DION_UNREACHABLE_EVENT -> return CoreFatal.Stop(StopCause.DION_UNREACHABLE)
+        }
         val refusal = VkRefusal.ofEvent(code)
         val guest = when (code) {
             GUEST_CLOSED_EVENT -> StopCause.GUEST_CLOSED
@@ -314,6 +352,12 @@ internal object RunKeeps {
 
     /** «По ссылкам» as a guest (card p3-teams-links, `vk_guest.rs`): no VK Teams link of the run can be joined. */
     const val TEAMS_LINKS_DEAD_EVENT = "VK_TEAMS_LINKS_DEAD"
+
+    /** «По ссылкам» on two providers (card p3-dion, `vk_guest.rs`): the reserve refused too, or the only one. */
+    const val PROVIDERS_REFUSED_EVENT = "PROVIDERS_REFUSED"
+
+    /** Dion first, its API not answering from this network (card p3-dion). */
+    const val DION_UNREACHABLE_EVENT = "DION_UNREACHABLE"
 
     /** «По ссылкам» under «Авто» (card p3-teams-links): the run ends so its restart moves to the account — not fatal. */
     const val TEAMS_RESTART_EVENT = "VK_TEAMS_RESTART"

@@ -63,13 +63,17 @@ private const val MIN_LENGTH = 16
 
 /**
  * What is stored of the fields: each hash once, links to calls cut down to their hash, what is too short left out — and
- * (card p3-teams-links) a line naming VK Teams' host that is no Teams call link: a VK Teams link is kept whole.
+ * (card p3-teams-links) a line naming VK Teams' host that is no Teams call link: a VK Teams link is kept whole; (card
+ * p3-dion) a line naming Dion's site that is no room link: a room is kept whole.
  */
 internal fun hashesToStore(fields: List<String>): String =
-    fields.map { stripVkUrlStatic(it) }.filter { it.length >= MIN_LENGTH && !notTeamsLink(it) }.distinct().joinToString(",")
+    fields.map { stripVkUrlStatic(it) }.filter { it.length >= MIN_LENGTH && !notTeamsLink(it) && !notDionRoom(it) }.distinct().joinToString(",")
 
 /** A line that names VK Teams' host but is no Teams call link (card p3-teams-links, the canvas teams-links/sheet): refused. */
 internal fun notTeamsLink(line: String): Boolean = CallLinks.namesTeams(line) && !CallLinks.isTeams(line)
+
+/** Card p3-dion (D35, sheet.png): a line that names Dion's site but is not a room link — refused, as [notTeamsLink]. */
+internal fun notDionRoom(line: String): Boolean = CallLinks.namesDion(line) && !CallLinks.isDion(line)
 
 /**
  * «Хеши звонков VK» (the canvas, F-Hashes, F-HashesParticipant): the profile's own hashes, each with what the last
@@ -124,12 +128,14 @@ internal fun HashesSheet(profileArg: String, close: () -> Unit) {
     val ownerInUse = ownerHashes.filterNot { it in removed }
     // card p3-teams-links: the server's VK Teams links first, then its VK ones, each numbered within its kind
     val ownerTeams = ownerHashes.filter(CallLinks::isTeams)
-    val ownerVk = ownerHashes.filterNot(CallLinks::isTeams)
+    // card p3-dion: the server's Dion room first, as the board draws it (sheet.png)
+    val ownerDion = ownerHashes.filter(CallLinks::isDion)
+    val ownerVk = ownerHashes.filter(CallLinks::isVk)
     val teamsHere = ownerTeams.any { it !in removed } || fields.any(CallLinks::isTeams)
     val checking = (check as? VkHashCheck.State.Running)?.profile == profile
     val checkBusy = check is VkHashCheck.State.Running
     // the check asks VK with the account: VK links only — a VK Teams link is a guest's (card p3-teams-links)
-    val toCheck = (ownerInUse + fields.map(String::trim)).filter { it.length >= MIN_LENGTH && !CallLinks.isTeams(it) && !notTeamsLink(it) }.distinct()
+    val toCheck = (ownerInUse + fields.map(String::trim)).filter { it.length >= MIN_LENGTH && CallLinks.isVk(it) && !notTeamsLink(it) && !notDionRoom(it) }.distinct()
     val last = (check as? VkHashCheck.State.Done)?.takeIf { it.profile == profile && it.hashes == toCheck }
     // waited for on the check itself, not on its state as drawn: a check that ends as the one before it did is no
     // change of that state to see
@@ -176,10 +182,11 @@ internal fun HashesSheet(profileArg: String, close: () -> Unit) {
         if (ownerHashes.isNotEmpty()) {
             Section(stringResource(R.string.hashes_from_owner))
             Card(flush = true) {
-                (ownerTeams + ownerVk).forEachIndexed { index, hash ->
+                (ownerDion + ownerTeams + ownerVk).forEachIndexed { index, hash ->
                     val teams = CallLinks.isTeams(hash)
-                    val number = if (teams) ownerTeams.indexOf(hash) else ownerVk.indexOf(hash)
-                    OwnerRow(number, hash in removed, results[hash], divided = index > 0, teams = teams) {
+                    val dion = CallLinks.isDion(hash)
+                    val number = if (dion) ownerDion.indexOf(hash) else if (teams) ownerTeams.indexOf(hash) else ownerVk.indexOf(hash)
+                    OwnerRow(number, hash in removed, results[hash], divided = index > 0, teams = teams, dion = dion) {
                         // taken out and put back at once: each is its own action, with its way back beside it
                         val next = if (hash in removed) removed - hash else removed + hash
                         TunnelManager.scope.launch { store.saveLinkHashesRemoved(next) }
@@ -191,7 +198,7 @@ internal fun HashesSheet(profileArg: String, close: () -> Unit) {
         // where its text starts (the operator, 2026-12-03; the canvas, vk-account-entry/hint: «Свой сервер без хешей — та же строка»)
         Section(stringResource(R.string.hashes_own))
         Text(stringResource(R.string.hashes_own_hint), style = Type.sub, color = colors.muted, modifier = Modifier.padding(start = 4.dp))
-        val rows = if (ownerHashes.isEmpty()) FIELDS else ownHashRows(ownerInUse.count { !CallLinks.isTeams(it) }, fields)
+        val rows = if (ownerHashes.isEmpty()) FIELDS else ownHashRows(ownerInUse.count(CallLinks::isVk), fields)
         for (index in 0 until rows) {
             val value = fields[index]
             val first = fields.indexOfFirst { it.isNotBlank() && it == value }
@@ -200,11 +207,14 @@ internal fun HashesSheet(profileArg: String, close: () -> Unit) {
                 main = index == 0 && ownerHashes.isEmpty(),
                 value = value,
                 status = results[value.trim()],
-                checking = checking && value.trim().length >= MIN_LENGTH && !CallLinks.isTeams(value),
+                checking = checking && value.trim().length >= MIN_LENGTH && CallLinks.isVk(value),
                 teams = CallLinks.isTeams(value),
+                dion = CallLinks.isDion(value),
                 error = when {
                     // card p3-teams-links: VK Teams' host, but not a call link of it
                     notTeamsLink(value) -> stringResource(R.string.hashes_not_teams)
+                    // card p3-dion: Dion's site, but not a room of it
+                    notDionRoom(value) -> stringResource(R.string.hashes_not_dion)
                     value.isNotBlank() && value.length < MIN_LENGTH -> stringResource(R.string.hashes_short)
                     value.isNotBlank() && first != index -> stringResource(R.string.hashes_duplicate)
                     else -> null
@@ -277,12 +287,12 @@ private fun Section(text: String) {
 /** One of the owner's hashes: its number, what the last check said, and never the hash itself (K9). */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun OwnerRow(index: Int, removed: Boolean, status: VkHashValidationStatus?, divided: Boolean, teams: Boolean = false, toggle: () -> Unit) {
+private fun OwnerRow(index: Int, removed: Boolean, status: VkHashValidationStatus?, divided: Boolean, teams: Boolean = false, dion: Boolean = false, toggle: () -> Unit) {
     val colors = Csq.colors
     val (word, kind) = when {
         removed -> R.string.hashes_owner_off to ChipKind.Muted
         // card p3-teams-links: a server's VK Teams link is a guest's — no check of the account's says anything of it
-        teams -> R.string.hashes_owner_guest to ChipKind.Accent
+        teams || dion -> R.string.hashes_owner_guest to ChipKind.Accent
         status == VkHashValidationStatus.Valid -> R.string.hashes_owner_ok to ChipKind.Ok
         status == VkHashValidationStatus.Invalid -> R.string.hashes_owner_bad to ChipKind.Danger
         else -> R.string.hashes_owner_new to ChipKind.Muted
@@ -300,7 +310,7 @@ private fun OwnerRow(index: Int, removed: Boolean, status: VkHashValidationStatu
                 horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp),
                 itemVerticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(stringResource(if (teams) R.string.hashes_owner_teams_n else R.string.hashes_owner_n, index + 1), style = Type.fact, color = colors.text)
+                Text(stringResource(if (dion) R.string.hashes_owner_dion_n else if (teams) R.string.hashes_owner_teams_n else R.string.hashes_owner_n, index + 1), style = Type.fact, color = colors.text)
                 Chip(stringResource(word), kind = kind, small = true)
             }
             Text(
@@ -325,6 +335,8 @@ private fun HashField(
     paste: () -> Unit,
     /** card p3-teams-links: a VK Teams link — a guest's, with no check of the account's. */
     teams: Boolean = false,
+    /** card p3-dion: a Dion room — a guest's too. */
+    dion: Boolean = false,
 ) {
     val colors = Csq.colors
     Field(
@@ -335,6 +347,7 @@ private fun HashField(
             if (value.length >= MIN_LENGTH && error == null) {
                 when {
                     teams -> Chip(stringResource(R.string.hashes_teams_guest), kind = ChipKind.Accent, small = true)
+                    dion -> Chip(stringResource(R.string.hashes_dion_guest), kind = ChipKind.Accent, small = true)
                     checking -> Chip(stringResource(R.string.hashes_checking), kind = ChipKind.Accent, small = true)
                     status == VkHashValidationStatus.Valid -> Chip(stringResource(R.string.hashes_ok), kind = ChipKind.Ok, small = true)
                     status == VkHashValidationStatus.Invalid -> Chip(stringResource(R.string.hashes_bad), kind = ChipKind.Danger, small = true)

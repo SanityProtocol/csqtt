@@ -113,6 +113,8 @@ internal data class RunTaken(
 /** What of a run's settings can wait for a reconnect: one for each control that says «Сейчас: …», and the rest. */
 internal enum class RunKey {
     ADDRESS, PORT, PASSWORD, LINK, OWN_HASHES, OWNER_HASHES, ACCESS, IDENTITY, ACCOUNT,
+    /** «Провайдер» of «По ссылкам» (card p3-dion): the core takes it at its start. */
+    PROVIDER,
     CAPTCHA_MODE, CAPTCHA_SOLVE, SRTP, TRANSPORT, DPI, STREAMS, FINGERPRINT, TURN,
     /** A value the core takes that no control sets (a config import can): the bar alone. */
     OTHER,
@@ -164,6 +166,8 @@ internal object RunPending {
 
         val s = was.settings
         val t = now.settings
+        // «Провайдер» (card p3-dion): read by a «По ссылкам» run alone, so only there a change waits
+        differs(RunKey.PROVIDER, now.access == VkAccess.Hashes && s.provider != t.provider)
         differs(RunKey.CAPTCHA_MODE, s.captchaMode != t.captchaMode)
         differs(RunKey.CAPTCHA_SOLVE, s.captchaSolveMethod != t.captchaSolveMethod)
         differs(RunKey.SRTP, s.srtpMode != t.srtpMode)
@@ -221,6 +225,14 @@ internal fun runStartLine(params: TunnelParams, streams: Int): String {
     parts += "SRTP: " + if (params.srtpMode == CsqttConstants.SrtpMode.WRAP) "WRAP-SRTP" else "DTLS-SRTP"
     val access = VkAccess.of(params.vkHashMode, coreAuthMode(params))
     parts += "звонки: " + accessLogName(access)
+    // card p3-dion (D35): «По ссылкам»'s provider, and its reserve when the run holds the reserve's links — said where Dion
+    // is in it (main or reserve); a VK-only run's line stays as it was
+    if (access == VkAccess.Hashes) {
+        val links = coreHashes(params)
+        val dion = params.provider == Provider.DION
+        val reserve = if (dion) links.any { !CallLinks.isDion(it) } else links.any(CallLinks::isDion)
+        if (dion || reserve) parts += "провайдер: " + (if (dion) "Dion" else "VK") + if (reserve) ", запасной " + (if (dion) "VK" else "Dion") else ""
+    }
     // card p3-teams-guests (D17): the «Авторизация» the run starts with; which identity it is on, the core says
     if (access != VkAccess.Server) parts += "авторизация: " + identityLogName(VkIdentity.of(params.vkIdentity))
     return "[ЗАПУСК] " + parts.joinToString(" · ")

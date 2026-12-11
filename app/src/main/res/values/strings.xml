@@ -446,6 +446,17 @@
     <!-- card p3-teams-guests: «Авторизация» (D4–D6, D9) and D10's way back to the server's (D18) -->
     <string name="access_as_server">Как на сервере</string>
     <string name="tunnel_identity">Авторизация</string>
+    <!-- card p3-dion: «Провайдер» of «По ссылкам» (the operator's D33–D37) -->
+    <string name="tunnel_provider">Провайдер</string>
+    <string name="provider_vk">VK</string>
+    <string name="provider_dion">Dion</string>
+    <string name="provider_reserve">Запасной: %1$s</string>
+    <string name="identity_guest_only">Только гостем</string>
+    <string name="identity_dion_off">В Dion телефон входит только гостем.</string>
+    <string name="info_provider">Чьи серверы несут трафик: VK или Dion. Только для «По ссылкам».</string>
+    <string name="info_provider_reserve">Запасной включается сам, когда основной не пускает в звонки.</string>
+    <string name="info_provider_blocked">Если основной недоступен из вашей сети (сеть его блокирует), запасной сам не включится — выберите его здесь.</string>
+    <string name="info_provider_dion">В Dion телефон всегда входит гостем, без аккаунта.</string>
     <string name="identity_auto">Авто</string>
     <string name="identity_guest">Без входа</string>
     <string name="identity_account">Аккаунт VK</string>
@@ -462,6 +473,39 @@
     <string name="home_guest_closed_text">Подключение «Без входа» не может войти в звонки. «Авто» войдёт через аккаунт VK.</string>
     <string name="home_guest_unreachable_text">Выберите «Авто» и войдите в VK или используйте звонки «С сервера».</string>
     <string name="home_to_auto">Включить «Авто»</string>
+    <!-- card p3-dion: the stops of «По ссылкам» on two providers (the operator's D34, D35) -->
+    <string name="home_to_server">Включить «С сервера»</string>
+    <!-- card p3-dion: the owner's «Аккаунт Dion сервера» (D35, owner.png) -->
+    <string name="server_dion_title">Аккаунт Dion сервера</string>
+    <string name="server_dion_none">Нет. Нужен, чтобы сервер мог раздавать звонки Dion.</string>
+    <string name="server_dion_ok">Работает · %1$s</string>
+    <string name="server_dion_no_room">Работает · комната создаётся</string>
+    <string name="server_dion_not_checked">комната ещё не проверена</string>
+    <string name="server_dion_checked_now">комната проверена только что</string>
+    <string name="server_dion_checked_min">комната проверена %1$d мин назад</string>
+    <string name="server_dion_checked_h">комната проверена %1$d ч назад</string>
+    <string name="server_dion_broken">Вход Dion закончился — войдите заново.</string>
+    <string name="server_dion_closed">Dion не пускает гостей · сервер попробует снова через час</string>
+    <string name="server_dion_sign_in">Войти в Dion</string>
+    <string name="server_dion_paste">Вставить cookie Dion</string>
+    <string name="server_dion_remove">Убрать аккаунт Dion</string>
+    <string name="server_dion_removed">Аккаунт Dion сервера убран</string>
+    <string name="server_dion_remove_title">Убрать аккаунт Dion с сервера?</string>
+    <string name="server_dion_remove_gone">Сервер больше не сможет создать новую комнату Dion</string>
+    <string name="server_dion_remove_kept">Комната сервера и выданные логины работают, пока живут</string>
+    <string name="server_dion_paste_title">Аккаунт Dion для сервера</string>
+    <string name="server_dion_paste_sub">Уйдёт на ваш сервер, на телефоне не останется</string>
+    <string name="server_dion_paste_field">Cookie входа в Dion</string>
+    <string name="server_dion_paste_hint">vc-access-token и vc-refresh-token одного входа. Один вход — один сервер.</string>
+    <string name="dion_sign_in_title">Вход в Dion для сервера</string>
+    <string name="dion_sign_in_note">Вход уйдёт на ваш сервер и сразу сотрётся с телефона.</string>
+    <string name="dion_sign_in_sent">Аккаунт Dion отправлен на сервер</string>
+    <string name="dion_sign_in_not_sent">Не отправлено — войдите снова</string>
+    <string name="home_choose_vk">Выбрать VK</string>
+    <string name="home_providers_both_text">Ни VK, ни Dion не дали войти в звонки по ссылкам. «С сервера» звонки раздаёт сервер; если и он не даст — подключение войдёт своим звонком.</string>
+    <string name="home_dion_unreachable_text">Сеть не пускает к Dion — запасной сам не включается. Выберите провайдера VK или звонки «С сервера».</string>
+    <string name="home_dion_rooms_text">Сервер заменит её сам — новая придёт при подключении. Пока выберите провайдера VK.</string>
+    <string name="home_dion_closed_text">Dion не пускает гостей в комнату сервера. Выберите провайдера VK.</string>
     <string name="access_server_off_link">Ссылка этого сервера не раздаёт звонки</string>
     <string name="access_server_off_own">Сервер не раздаёт звонки VK</string>
     <string name="tunnel_server_calls_line">Звонки раздаёт сервер — вход в VK не нужен.</string>
@@ -626,6 +670,10 @@
     <string name="hashes_placeholder">Ссылка на звонок VK или VK Teams</string>
     <string name="hashes_not_teams">Это не ссылка на звонок VK Teams: нужна calls.myteam.mail.ru/join/…</string>
     <string name="hashes_teams_guest">VK Teams · гостем</string>
+    <!-- card p3-dion: a Dion room in the sheet (D35, sheet.png) -->
+    <string name="hashes_dion_guest">Dion · гостем</string>
+    <string name="hashes_not_dion">Это не ссылка на комнату Dion: нужна dion.vc/event/…</string>
+    <string name="hashes_owner_dion_n">Dion %1$d</string>
     <string name="hashes_teams_order">VK Teams — гостем, без аккаунта: сначала ссылки VK Teams, одна за другой; ссылки VK — если войдёт аккаунт.</string>
     <string name="hashes_ok">Активна</string>
     <string name="hashes_bad">Недействительна</string>
@@ -654,7 +702,7 @@
     <string name="hashes_remove">Убрать</string>
     <string name="hashes_return">Вернуть</string>
     <string name="hashes_own">Свои ссылки</string>
-    <string name="hashes_own_hint">Нет ссылок? В VK: Звонки → Создать звонок → Скопировать ссылку и вставьте её сюда. Окно звонка можно закрыть — только не нажимайте «Завершить». Подходят и ссылки VK Teams (calls.myteam.mail.ru): в них телефон входит без аккаунта.</string>
+    <string name="hashes_own_hint">Нет ссылок? В VK: Звонки → Создать звонок → Скопировать ссылку и вставьте её сюда. Окно звонка можно закрыть — только не нажимайте «Завершить». Подходят и ссылки VK Teams (calls.myteam.mail.ru): в них телефон входит без аккаунта. И комнаты Dion (dion.vc/event/…) — в них тоже гостем.</string>
     <string name="hashes_check_sign_in">Войдите в VK, чтобы проверить</string>
     <string name="hashes_limit">Используются первые %1$d ссылок: сначала с сервера, потом ваши. Ссылки сервера не показываются.</string>
 

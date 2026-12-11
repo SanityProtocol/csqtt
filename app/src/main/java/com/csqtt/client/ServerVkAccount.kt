@@ -89,9 +89,27 @@ internal object ServerVkAccount {
         path: String,
         body: String?,
         read: (JSONObject) -> Status,
-    ): Result {
-        if (panel.webPassword.any { it !in ' '..'~' }) return Result(Outcome.PasswordNotAscii, null)
-        val url = runCatching { URL(panel.url + path) }.getOrElse { return Result(Outcome.Failed("неверный адрес"), null) }
+    ): Result = when (val answer = panelCall(panel, cert, method, path, body)) {
+        is PanelAnswer.Ok -> Result(Outcome.Ok(read(answer.body)), answer.observed)
+        is PanelAnswer.Refused -> Result(Outcome.Refused(answer.code, answer.message), null)
+        PanelAnswer.CertificateChanged -> Result(Outcome.CertificateChanged, null)
+        PanelAnswer.PasswordNotAscii -> Result(Outcome.PasswordNotAscii, null)
+        is PanelAnswer.Failed -> Result(Outcome.Failed(answer.reason), null)
+    }
+
+    /** What the server's panel answered a call (card p3-dion: the Dion account's calls take the same way). */
+    sealed class PanelAnswer {
+        data class Ok(val body: JSONObject, val observed: SubscriptionCertRecord?) : PanelAnswer()
+        data class Refused(val code: Int, val message: String) : PanelAnswer()
+        data object CertificateChanged : PanelAnswer()
+        data object PasswordNotAscii : PanelAnswer()
+        data class Failed(val reason: String) : PanelAnswer()
+    }
+
+    /** One call of the panel's API, its key and its TLS by B5c1's rule. */
+    internal fun panelCall(panel: ServerPanel, cert: SubscriptionCertRecord?, method: String, path: String, body: String?): PanelAnswer {
+        if (panel.webPassword.any { it !in ' '..'~' }) return PanelAnswer.PasswordNotAscii
+        val url = runCatching { URL(panel.url + path) }.getOrElse { return PanelAnswer.Failed("неверный адрес") }
         val pin = SubscriptionCertPin(url.host.trim('[', ']'), panel.webPort, cert, System.currentTimeMillis())
         var connection: HttpURLConnection? = null
         return try {
@@ -114,13 +132,13 @@ internal object ServerVkAccount {
             val code = connection.responseCode
             if (code == 200) {
                 val text = connection.inputStream.bufferedReader().use { it.readText() }
-                Result(Outcome.Ok(read(JSONObject(text))), pin.observed)
+                PanelAnswer.Ok(JSONObject(text), pin.observed)
             } else {
                 val text = runCatching { connection.errorStream?.bufferedReader()?.use { it.readText() } }.getOrNull().orEmpty()
-                Result(Outcome.Refused(code, text.trim().take(200)), null)
+                PanelAnswer.Refused(code, text.trim().take(200))
             }
         } catch (e: Exception) {
-            Result(if (pin.refusedByPin) Outcome.CertificateChanged else Outcome.Failed(e.message ?: e.javaClass.simpleName), null)
+            if (pin.refusedByPin) PanelAnswer.CertificateChanged else PanelAnswer.Failed(e.message ?: e.javaClass.simpleName)
         } finally {
             runCatching { connection?.disconnect() }
         }

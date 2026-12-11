@@ -1,0 +1,76 @@
+package com.csqtt.client
+
+import org.json.JSONObject
+
+/**
+ * «Аккаунт Dion сервера» (card p3-dion; plan CALL-PROVIDERS §17.4 A8, the operator's D29, D35 — `variants/dion/out/owner.png`):
+ * the owner's app gives its server the Dion account the server makes its one room with, over the panel's API, the way the
+ * VK account goes ([ServerVkAccount.panelCall]). `GET api/settings` (the account's state and the room), `POST
+ * api/dion-account` (the two cookies), `DELETE api/dion-account`. The panel answers with the state, never a token; the
+ * phone keeps no Dion session (§2.3).
+ */
+internal object ServerDionAccount {
+    /** The server's Dion account as its panel says it, and its room. */
+    data class Status(
+        val state: String,
+        /** `ok` while Dion lets the server's guests in (or none tried yet), `closed` since one was refused. */
+        val guests: String = ServerVkAccount.GUESTS_OK,
+        /** When a guest last joined the server's room (unix s), 0 for not yet. */
+        val checked: Long = 0L,
+        /** The rotated session is in the server's memory only (its write failed). */
+        val unwritten: Boolean = false,
+        /** The server holds a room. */
+        val room: Boolean = false,
+    ) {
+        val works: Boolean get() = state == ServerVkAccount.STATE_OK
+        val held: Boolean get() = state != ServerVkAccount.STATE_NONE
+    }
+
+    sealed class Outcome {
+        data class Ok(val status: Status) : Outcome()
+        data class Refused(val code: Int, val message: String) : Outcome()
+        data object CertificateChanged : Outcome()
+        data object PasswordNotAscii : Outcome()
+        data class Failed(val reason: String) : Outcome()
+    }
+
+    data class Result(val outcome: Outcome, val observed: SubscriptionCertRecord?)
+
+    fun status(panel: ServerPanel, cert: SubscriptionCertRecord?): Result =
+        call(panel, cert, "GET", "api/settings", null) { body -> statusOf(body.optJSONObject("dion_account"), body.optJSONObject("dion_room")) }
+
+    /** Gives the server its Dion account: the two cookies of a sign-in or a paste. */
+    fun give(panel: ServerPanel, cert: SubscriptionCertRecord?, cookies: String): Result =
+        call(panel, cert, "POST", "api/dion-account", JSONObject().put("cookies", cookies).toString()) { statusOf(it, null) }
+
+    fun remove(panel: ServerPanel, cert: SubscriptionCertRecord?): Result =
+        call(panel, cert, "DELETE", "api/dion-account", null) { statusOf(it, null) }
+
+    internal fun statusOf(account: JSONObject?, room: JSONObject?): Status = Status(
+        state = account?.optString("state").orEmpty().ifEmpty { ServerVkAccount.STATE_NONE },
+        guests = account?.optString("guests").orEmpty().ifEmpty { ServerVkAccount.GUESTS_OK },
+        checked = room?.optLong("checked", 0L) ?: 0L,
+        unwritten = account?.optBoolean("unwritten", false) == true,
+        room = room?.optString("url").orEmpty().isNotEmpty(),
+    )
+
+    private fun call(panel: ServerPanel, cert: SubscriptionCertRecord?, method: String, path: String, body: String?, read: (JSONObject) -> Status): Result =
+        when (val answer = ServerVkAccount.panelCall(panel, cert, method, path, body)) {
+            is ServerVkAccount.PanelAnswer.Ok -> Result(Outcome.Ok(read(answer.body)), answer.observed)
+            is ServerVkAccount.PanelAnswer.Refused -> Result(Outcome.Refused(answer.code, answer.message), null)
+            ServerVkAccount.PanelAnswer.CertificateChanged -> Result(Outcome.CertificateChanged, null)
+            ServerVkAccount.PanelAnswer.PasswordNotAscii -> Result(Outcome.PasswordNotAscii, null)
+            is ServerVkAccount.PanelAnswer.Failed -> Result(Outcome.Failed(answer.reason), null)
+        }
+
+    /** The two cookies a sign-in's page holds, as the panel takes them; null until both are there. */
+    fun cookiesOf(access: String?, refresh: String?): String? {
+        val a = access?.trim().orEmpty()
+        val r = refresh?.trim().orEmpty()
+        return if (a.isEmpty() || r.isEmpty()) null else "vc-access-token=$a; vc-refresh-token=$r"
+    }
+
+    /** A cookie's value from a `Cookie` header as CookieManager gives it. */
+    fun cookieValue(header: String?, name: String): String? =
+        header.orEmpty().split(';').map(String::trim).firstOrNull { it.startsWith("$name=") }?.substringAfter('=')?.takeIf { it.isNotEmpty() }
+}

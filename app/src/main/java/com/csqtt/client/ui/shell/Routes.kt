@@ -47,6 +47,9 @@ import com.csqtt.client.ui.tunnel.VkTokenSheet
 import com.csqtt.client.ui.tunnel.VkSignInDialog
 import com.csqtt.client.ui.tunnel.ServerVkMoveSheet
 import com.csqtt.client.ui.tunnel.ServerVkPasteSheet
+import com.csqtt.client.ui.tunnel.DionSignInDialog
+import com.csqtt.client.ui.tunnel.ServerDionPasteSheet
+import com.csqtt.client.ui.tunnel.ServerDionRemoveDialog
 import com.csqtt.client.ui.tunnel.ServerVkRemoveDialog
 import java.util.UUID
 
@@ -78,6 +81,10 @@ internal object Routes {
     const val SERVER_VK_PASTE = "server-vk-paste"
     const val SERVER_VK_MOVE = "server-vk-move"
     const val SERVER_VK_REMOVE = "server-vk-remove"
+    // «Аккаунт Dion сервера» (card p3-dion): the sign-in for the server, paste, «Убрать»
+    const val DION_SIGN_IN = "dion-sign-in"
+    const val SERVER_DION_PASTE = "server-dion-paste"
+    const val SERVER_DION_REMOVE = "server-dion-remove"
 
     const val TURN_SUBNETS = "turn-subnets"
     const val RISK = "risk"
@@ -159,6 +166,9 @@ internal object Routes {
     fun serverVkPaste(profile: Int) = Dest(SERVER_VK_PASTE, Layer.Sheet, profile.toString())
     fun serverVkMove(profile: Int) = Dest(SERVER_VK_MOVE, Layer.Sheet, profile.toString())
     fun serverVkRemove(profile: Int) = Dest(SERVER_VK_REMOVE, Layer.Dialog, profile.toString())
+    fun dionSignIn(profile: Int) = Dest(DION_SIGN_IN, Layer.Dialog, profile.toString())
+    fun serverDionPaste(profile: Int) = Dest(SERVER_DION_PASTE, Layer.Sheet, profile.toString())
+    fun serverDionRemove(profile: Int) = Dest(SERVER_DION_REMOVE, Layer.Dialog, profile.toString())
     fun turnSubnets(profile: Int) = Dest(TURN_SUBNETS, Layer.Sheet, profile.toString())
 
     /** The warning before a mode or a transport is taken: [kind] of RiskKind, and the [value] asked for (U4). */
@@ -245,6 +255,9 @@ internal object Routes {
         SERVER_VK_PASTE to { dest, close -> ServerVkPasteSheet(dest.arg, close) },
         SERVER_VK_MOVE to { dest, close -> ServerVkMoveSheet(dest.arg, close) },
         SERVER_VK_REMOVE to { dest, close -> ServerVkRemoveDialog(dest.arg, close) },
+        DION_SIGN_IN to { dest, close -> DionSignInDialog(dest.arg, close) },
+        SERVER_DION_PASTE to { dest, close -> ServerDionPasteSheet(dest.arg, close) },
+        SERVER_DION_REMOVE to { dest, close -> ServerDionRemoveDialog(dest.arg, close) },
         TURN_SUBNETS to { dest, close -> TurnSubnetsSheet(dest.arg, close) },
         RISK to { dest, close -> RiskDialog(dest.arg, close) },
         INFO to { dest, close -> InfoDialog(dest.arg, close) },

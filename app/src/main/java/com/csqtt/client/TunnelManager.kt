@@ -83,7 +83,8 @@ internal fun maskOwnerHashes(text: String, ownerHashes: List<String>): String {
             ownerHashes,
             // a VK Teams link is masked by its code (card p3-teams-links): its first 8 characters are `https://`, which
             // would take every web address of the log with it
-            ownerHashes.map { CallLinks.teamsCode(it) ?: it.trim() }.filter { it.length >= 16 }.map { hash ->
+            // and a Dion room by its slug (card p3-dion)
+            ownerHashes.mapNotNull { CallLinks.dionSlug(it) ?: (CallLinks.teamsCode(it) ?: it.trim()).takeIf { value -> value.length >= 16 } }.map { hash ->
                 Regex(Regex.escape(hash.take(8)) + "[A-Za-z0-9_-]*(?:…|\\.\\.\\.)?")
             },
         ).also { ownerHashMask = it }
@@ -103,6 +104,27 @@ internal fun teamsDeadLine(link: String, ownerSet: List<String>, code: Int, reas
     val place = ownerSet.filter(CallLinks::isTeams).indexOfFirst { CallLinks.teamsCode(it) == CallLinks.teamsCode(link) }
     val name = if (place >= 0) "с сервера ${place + 1}" else displayVkHash(CallLinks.teamsCode(link) ?: link)
     return "[VK] Ссылка VK Teams «$name» не работает · ошибка $code — $reason" + if (nextWorks) " · берём следующую ✓" else ""
+}
+
+/**
+ * «Логи»'s line of a run that went on with the reserve provider (card p3-dion; D35, `variants/dion/out/logs.png`): which one
+ * and why the main gave nothing, in the main's words.
+ */
+internal fun providerLine(event: TunnelEventParser.Event.Provider): String {
+    val (name, main) = if (event.provider == Provider.DION) "Dion" to "VK" else "VK" to "Dion"
+    val why = event.reason.trim().takeIf { it.isNotEmpty() }?.let { " ($it)" }.orEmpty()
+    return "[${if (event.provider == Provider.DION) "Dion" else "VK"}] Провайдер: $name — $main не пустил$why"
+}
+
+/**
+ * «Логи»'s line of a dead Dion room (card p3-dion; the operator's D35, `variants/dion/out/logs.png`): a server's room by its
+ * place in the server's set («с сервера 1»), never its slug; one's own by its slug's first characters.
+ */
+internal fun dionDeadLine(link: String, ownerSet: List<String>, code: Int): String {
+    val place = ownerSet.filter(CallLinks::isDion).indexOfFirst { CallLinks.dionSlug(it) == CallLinks.dionSlug(link) }
+    val name = if (place >= 0) "с сервера ${place + 1}" else displayVkHash(CallLinks.dionSlug(link) ?: link)
+    val why = if (code == 404) "404 — комнаты нет" else "ошибка $code"
+    return "[Dion] Комната Dion «$name» не работает · $why"
 }
 
 /** A DNS pair by its provider's name ([DnsProviders], the one table); any other pair is the user's own. */
@@ -169,6 +191,11 @@ internal fun coreBaseCommand(
     // card p3-teams-guests: who enters, the guest or the account (the core refuses a value it does not know)
     add("-vk-identity")
     add(VkIdentity.of(params.vkIdentity).stored)
+    // card p3-dion: «По ссылкам»'s main call provider; the other is the reserve (the core reads it under «По ссылкам» alone)
+    if (effectiveAuthMode == CsqttConstants.VkAuth.MODE_ACCOUNT && params.provider == Provider.DION) {
+        add("-provider")
+        add(Provider.DION)
+    }
     if (effectiveAuthMode == CsqttConstants.VkAuth.MODE_ACCOUNT) {
         add("-streams-per-hash")
         // a Teams run's account, if VK refuses the guest, takes 3 a VK link (D23: «Динамически»'s, as a new profile's)
@@ -202,7 +229,7 @@ internal fun coreHashes(params: TunnelParams): List<String> = params.vkHashes
  */
 internal fun coreTeamsRun(params: TunnelParams): Boolean =
     coreAuthMode(params) == CsqttConstants.VkAuth.MODE_ACCOUNT && VkIdentity.of(params.vkIdentity) != VkIdentity.Account &&
-        coreHashes(params).any(CallLinks::isTeams)
+        coreHashes(params).any(CallLinks::isGuest)
 
 /**
  * The streams a run's core is asked for (`-n`): what its command line carries and what «Логи» say the run started with.
@@ -369,6 +396,9 @@ object TunnelManager {
         val dtlsWorkers = mutableSetOf<Int>()
         // the hashes of this process reported dead (CALL_UNAVAILABLE), in every mode (B5h1 review F1)
         val unavailableHashes = mutableSetOf<String>()
+        // card p3-dion: the run went on with the reserve provider (a PROVIDER event): a later PROVIDERS_REFUSED is both refusing
+        @Volatile
+        var providerSwitched = false
         // set synchronously, before any stop is launched: the reader's exit then never restarts this process (M-47)
         val fatal = FirstFatal()
         // either way of «Звонки VK»: the core could not go on with the run's own VK account — what VK said of it, and the
@@ -682,7 +712,9 @@ object TunnelManager {
      */
     internal fun endGuestStop(context: Context) {
         val cause = failure.value ?: return
-        if (!(StopCause.toAutoHelps(cause) || StopCause.toOwnCallHelps(cause)) || running.value || starting.value) return
+        if (!(StopCause.toAutoHelps(cause) || StopCause.toOwnCallHelps(cause) || StopCause.toServerHelps(cause) || StopCause.toVkHelps(cause)) ||
+            running.value || starting.value
+        ) return
         val appContext = context.applicationContext
         runFatal.set(FirstFatal())
         failure.value = null
@@ -1215,13 +1247,17 @@ object TunnelManager {
                 handleServerAssignedWorkers(event.workers, identity)
             }
             is TunnelEventParser.Event.Identity -> noteVkIdentity(event, identity)
+            is TunnelEventParser.Event.Provider -> {
+                identity.providerSwitched = true
+                updateProcessLog(identity, "provider_${event.provider}", providerLine(event), 30, false, LogLevel.LOG)
+            }
             is TunnelEventParser.Event.Error -> {
                 val params = currentParams
                 val fatal = if (event.fatal) {
                     // card p3-teams-links (the review's F1): whether the run has a VK link its account could join
                     val accountLinks = params == null || coreAuthMode(params) != CsqttConstants.VkAuth.MODE_ACCOUNT ||
-                        coreHashes(params).any { !CallLinks.isTeams(it) }
-                    RunKeeps.onFatal(event.code, event.message, VkIdentity.of(params?.vkIdentity), accountLinks)
+                        coreHashes(params).any(CallLinks::isVk)
+                    RunKeeps.onFatal(event.code, event.message, VkIdentity.of(params?.vkIdentity), accountLinks, identity.providerSwitched)
                 } else {
                     null
                 }
@@ -1344,6 +1380,17 @@ object TunnelManager {
         if (!isNewUnavailableHash) return
         // card p3-teams-links: a VK Teams link of the run is dead — the core joins the next itself, and when none works it
         // stops the run with its own word (VK_TEAMS_LINKS_DEAD): no count of the app's here
+        // card p3-dion: a Dion room of the run is gone — the core takes the next room, else the reserve, else its stop
+        if (CallLinks.isDion(event.hash)) {
+            updateProcessLog(
+                identity = identity,
+                key = "dion_room_dead_${event.hash.takeLast(12)}",
+                message = dionDeadLine(event.hash, ownerSet, event.code),
+                priority = 36,
+                level = LogLevel.OK,
+            )
+            return
+        }
         if (CallLinks.isTeams(event.hash)) {
             // the core says a link as it spells it (`link_of(code)`): compared by code (the review's F8)
             val dead = synchronized(identity.unavailableHashes) { identity.unavailableHashes.mapNotNull(CallLinks::teamsCode).toSet() }
@@ -1370,7 +1417,7 @@ object TunnelManager {
                 .split(Regex("[,\\s\\n]+"))
                 .map(String::trim)
                 .filter(String::isNotEmpty)
-                .filterNot(CallLinks::isTeams)
+                .filter(CallLinks::isVk)
                 .distinct()
                 .count { hash ->
                     synchronized(identity.unavailableHashes) {
@@ -3411,6 +3458,8 @@ data class TunnelParams(
     // «Авторизация» the core is started with (`-vk-identity`, card p3-teams-guests): VkIdentity's stored value; a run
     // that moved from the guest to the account goes on as `account` (its restarts too: the switch is the run's)
     val vkIdentity: String = VkIdentity.Account.stored,
+    // «Провайдер» (`-provider`, card p3-dion): the main call provider of «По ссылкам»; the other is the reserve
+    val provider: String = Provider.VK,
     // «Потоки на хеш» of «По хешам»: the core opens this many streams on every hash it is given
     val streamsPerHash: Int = CsqttConstants.Tunnel.STREAMS_PER_HASH_DEFAULT,
     // «Динамически»'s top (card p3-dynamic-streams, review F8): 20, or the profile's subscription power below it

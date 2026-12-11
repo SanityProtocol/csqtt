@@ -93,6 +93,8 @@ internal data class TunnelStartSettings(
     val vkAuthMode: String,
     /** «Авторизация» of the connection (card p3-teams-guests): VkIdentity's stored value. */
     val vkIdentity: String = VkIdentity.Auto.stored,
+    /** «Провайдер» of the connection (card p3-dion, D37): the user's pick, else the server's — `vk` or `dion`. */
+    val provider: String = Provider.VK,
     val captchaMode: String,
     val captchaSolveMethod: String,
     val fingerprint: String,
@@ -112,6 +114,7 @@ internal suspend fun SettingsStore.tunnelStartSettings(): TunnelStartSettings = 
     protocol = protocol.first(),
     vkAuthMode = vkAuthMode.first(),
     vkIdentity = vkIdentity.first().stored,
+    provider = provider.first(),
     captchaMode = captchaMode.first(),
     captchaSolveMethod = captchaSolveMethod.first(),
     fingerprint = selectedFingerprint.first(),
@@ -162,6 +165,7 @@ internal fun Intent.putTunnelSettings(settings: TunnelStartSettings): Intent = a
     putExtra("protocol", settings.protocol)
     putExtra("vk_auth_mode", settings.vkAuthMode)
     putExtra("vk_identity", settings.vkIdentity)
+    putExtra("provider", settings.provider)
     putExtra("captcha_mode", settings.captchaMode)
     putExtra("captcha_solve_method", settings.captchaSolveMethod)
     putExtra("fingerprint", settings.fingerprint)
@@ -182,6 +186,7 @@ internal fun Intent.tunnelSettings(): TunnelStartSettings = TunnelStartSettings(
     protocol = getStringExtra("protocol") ?: "udp",
     vkAuthMode = getStringExtra("vk_auth_mode") ?: CsqttConstants.VkAuth.MODE_ACCOUNT,
     vkIdentity = VkIdentity.of(getStringExtra("vk_identity")).stored,
+    provider = Provider.of(getStringExtra("provider")),
     captchaMode = getStringExtra("captcha_mode") ?: "auto",
     captchaSolveMethod = getStringExtra("captcha_solve_method") ?: "auto",
     fingerprint = getStringExtra("fingerprint") ?: CsqttConstants.Tunnel.DEFAULT_FINGERPRINT,

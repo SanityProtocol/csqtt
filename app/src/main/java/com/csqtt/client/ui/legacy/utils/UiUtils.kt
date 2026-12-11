@@ -21,9 +21,16 @@ data class CsqttLink(
      * own — an app before the card ignores it, as it ignores any key it does not know.
      */
     val teams: List<String> = emptyList(),
+    /** The server's Dion room (card p3-dion, `dion=`): whole, joined by guests; a key of its own, as `teams`. */
+    val dion: List<String> = emptyList(),
+    /**
+     * The server's main call provider (card p3-dion, `prov=`, D37): `dion`, or null for VK — what a link with none means.
+     * The other is the reserve. Only a «По ссылкам» server's link says it.
+     */
+    val prov: String? = null,
 ) {
-    /** The server's set a link gives (card p3-teams-links): its VK hashes, then its VK Teams links — the one reading. */
-    val serverSet: List<String> get() = hashes + teams
+    /** The server's set a link gives (card p3-teams-links): its VK hashes, its VK Teams links, its Dion room — the one reading. */
+    val serverSet: List<String> get() = hashes + teams + dion
 }
 
 /** Power/thread limit from an untrusted link or subscription. */
@@ -197,7 +204,11 @@ private fun parseCsqttV2(uri: java.net.URI): CsqttLink? {
     // card p3-teams-links: an entry that is not a Teams link is dropped, never the link (a `hashes=` that fails refuses it)
     val teams = parameters["teams"].orEmpty().split('+').mapNotNull(::decodeQueryComponent).map(String::trim)
         .filter(com.csqtt.client.CallLinks::isTeams).distinct().take(com.csqtt.client.CallLinks.PER_KIND)
-    return CsqttLink(host, port, password, hashes, power, calls, teams)
+    // card p3-dion: the server's Dion room, kept the same way; `prov` one of its two values, anything else ignored
+    val dion = parameters["dion"].orEmpty().split('+').mapNotNull(::decodeQueryComponent).map(String::trim)
+        .filter(com.csqtt.client.CallLinks::isDion).distinct().take(com.csqtt.client.CallLinks.PER_KIND)
+    val prov = parameters["prov"]?.let(::decodeQueryComponent)?.takeIf { it == "dion" }
+    return CsqttLink(host, port, password, hashes, power, calls, teams, dion, prov)
 }
 
 private fun parseRawQuery(rawQuery: String): Map<String, String>? {

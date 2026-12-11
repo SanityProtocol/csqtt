@@ -546,6 +546,11 @@ private fun ListNotice(notice: HomeNotice, view: HomeView) {
             else if (notice.cause == StopCause.GUEST_UNREACHABLE) stringResource(R.string.home_guest_unreachable_text)
             else if (notice.cause == StopCause.TEAMS_LINKS_DEAD) stringResource(R.string.home_teams_dead_text)
             else if (notice.cause == StopCause.NO_VK_LINKS) stringResource(R.string.home_no_vk_links_text)
+            // card p3-dion (D34, D35): what helps, under the cause
+            else if (notice.cause == StopCause.PROVIDERS_BOTH) stringResource(R.string.home_providers_both_text)
+            else if (notice.cause == StopCause.DION_UNREACHABLE) stringResource(R.string.home_dion_unreachable_text)
+            else if (notice.cause == StopCause.DION_ROOMS_DEAD) stringResource(R.string.home_dion_rooms_text)
+            else if (notice.cause == StopCause.DION_CLOSED) stringResource(R.string.home_dion_closed_text)
             else if (notice.cause == StopCause.VK_SIGN_IN) stringResource(R.string.home_stopped_no_account) else notice.refused?.let { refused ->
                 val at = noticeTime(refused.refusedAt)
                 if (refused.userId.isEmpty()) stringResource(R.string.home_stopped_refused, at)
@@ -572,6 +577,8 @@ private fun ListNotice(notice: HomeNotice, view: HomeView) {
             }
             if (notice.toAuto) Btn(stringResource(R.string.home_to_auto), actions.toAuto, kind = BtnKind.Primary, small = true)
             if (notice.toOwnCall) Btn(stringResource(R.string.home_to_own_call), actions.toOwnCall, kind = BtnKind.Primary, small = true)
+            if (notice.toServer) Btn(stringResource(R.string.home_to_server), actions.toServer, kind = BtnKind.Primary, small = true)
+            if (notice.toVk) Btn(stringResource(R.string.home_choose_vk), actions.toVk, kind = BtnKind.Primary, small = true)
             if (notice.vkSignIn) Btn(stringResource(R.string.home_stopped_vk), actions.vkSignIn, kind = BtnKind.Primary, small = true)
             if (notice.vkChoose) Btn(stringResource(R.string.home_stopped_choose), actions.vkChoose, kind = BtnKind.Primary, small = true)
             if (notice.appSettings) Btn(stringResource(R.string.home_app_settings), actions.appSettings, kind = BtnKind.Primary, small = true)

@@ -1,0 +1,149 @@
+package com.csqtt.client
+
+import androidx.datastore.preferences.core.MutablePreferences
+import com.csqtt.client.Store253Snapshots.load
+import com.csqtt.client.ui.legacy.utils.parseCsqttLink
+import com.csqtt.client.ui.tunnel.hashesToStore
+import com.csqtt.client.ui.tunnel.notDionRoom
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * Card p3-dion (plan CALL-PROVIDERS §17.4; the operator's D33–D38): Dion rooms beside VK's links — their kind, how a link
+ * and the push carry them, «Провайдер» as two keys a profile, what a run gives its core and says, the stops when Dion or
+ * both providers refuse, and the owner's server account.
+ */
+class DionTest {
+    private val room = "https://dion.vc/event/kqz-mtr-wpa"
+    private val teams = "https://calls.myteam.mail.ru/join/${"T".repeat(56)}"
+    private val vk = "vkhashAAAAAAAAAAAAAA1"
+    private val enc = { value: String -> java.net.URLEncoder.encode(value, "UTF-8") }
+
+    @Test
+    fun `a room is told by its site, as the core tells it`() {
+        // the core's examples (shared/dion.rs a_room_link_is_dions_own_shape_only)
+        assertEquals("kqz-mtr-wpa", CallLinks.dionSlug(room))
+        assertEquals("Ab_9x", CallLinks.dionSlug(" HTTPS://DION.VC/event/Ab_9x "))
+        for (other in listOf(
+            "http://dion.vc/event/kqz-mtr-wpa",
+            "https://dion.vc/kqz-mtr-wpa",
+            "https://www.dion.vc/event/kqz-mtr-wpa",
+            "https://dion.vc.evil/event/kqz-mtr-wpa",
+            "https://dion.vc:443/event/kqz-mtr-wpa",
+            "https://dion.vc/event/kqz-mtr-wpa?x=1",
+            "https://dion.vc/event/kqz/mtr",
+            "https://dion.vc/event/abc",
+            teams,
+            "kqz-mtr-wpa",
+        )) {
+            assertNull(other, CallLinks.dionSlug(other))
+        }
+        assertTrue(CallLinks.isGuest(room) && CallLinks.isGuest(teams) && !CallLinks.isGuest(vk))
+        assertTrue(CallLinks.isVk(vk) && !CallLinks.isVk(room) && !CallLinks.isVk(teams))
+        assertTrue("a guest's link, Teams or Dion", CallLinks.held("$vk,$room"))
+        assertTrue(CallLinks.dionHeld(room) && !CallLinks.dionHeld("$vk,$teams"))
+    }
+
+    @Test
+    fun `a run gives its core the rooms whatever VK's identity, six at most`() {
+        val links = listOf(vk, teams, room)
+        assertEquals(listOf(teams, room), CallLinks.forIdentity(links, VkIdentity.Guest))
+        assertEquals(listOf(vk, room), CallLinks.forIdentity(links, VkIdentity.Account))
+        assertEquals(listOf(teams, vk, room), CallLinks.forIdentity(links, VkIdentity.Auto))
+        val rooms = (0 until 8).map { "https://dion.vc/event/room-$it" }
+        assertEquals(6, CallLinks.capped(rooms + vk).count(CallLinks::isDion))
+        assertEquals(1, CallLinks.capped(rooms + vk).count(CallLinks::isVk))
+    }
+
+    @Test
+    fun `a link and the push carry the room under keys of their own, and the provider`() {
+        val link = parseCsqttLink("csqtt://connect?v=2&host=home.example.net&peer=56000&hashes=$vk&calls=hashes&teams=${enc(teams)}&dion=${enc(room)}+${enc("https://evil.example/x")}&prov=dion")!!
+        assertEquals(listOf(room), link.dion)
+        assertEquals("dion", link.prov)
+        assertEquals(listOf(vk, teams, room), link.serverSet)
+        val plain = parseCsqttLink("csqtt://connect?v=2&host=home.example.net&peer=56000&hashes=$vk&prov=teams")!!
+        assertEquals(emptyList<String>(), plain.dion)
+        assertNull("a value it does not know is VK", plain.prov)
+        assertEquals(listOf(vk, teams, room), ReceivedHashes.parse("""{"version":1,"hashes":["$vk"],"teams":["$teams"],"dion":["$room","garbage"]}"""))
+        assertEquals(listOf(room), ReceivedHashes.parse("""{"version":1,"hashes":[],"dion":["$room"]}"""))
+        assertNull(ReceivedHashes.parse("""{"version":1,"hashes":[],"dion":["https://dion.vc/kqz"]}"""))
+    }
+
+    @Test
+    fun `the provider is the server's until the user picks, and a pick holds through a refresh`() {
+        val prefs: MutablePreferences = load("""{"ints": {"active_profile": 3, "store_schema_version": 16}, "booleans": {"default_role_decided": true}}""")
+        assertEquals(Provider.VK, SettingsStore.providerOf(prefs, 3))
+        SettingsStore.writeServerProv(prefs, 3, "dion")
+        assertEquals(Provider.DION to false, SettingsStore.serverProvOf(prefs, 3))
+        assertEquals(Provider.DION, SettingsStore.providerOf(prefs, 3))
+        prefs[androidx.datastore.preferences.core.stringPreferencesKey(SettingsStore.slotKeyName("prov_user", 3))] = Provider.VK
+        SettingsStore.writeServerProv(prefs, 3, "dion")
+        assertEquals("the user's pick holds", Provider.VK, SettingsStore.providerOf(prefs, 3))
+        assertEquals(Provider.DION to true, SettingsStore.serverProvOf(prefs, 3))
+        SettingsStore.writeServerProv(prefs, 3, null)
+        assertEquals("none is VK", Provider.VK to true, SettingsStore.serverProvOf(prefs, 3))
+        assertEquals(Provider.VK, Provider.of("teams"))
+    }
+
+    private fun params(provider: String = Provider.VK, links: List<String> = listOf(vk, room), identity: String = "auto") = TunnelParams(
+        peer = "203.0.113.7:56000", vkHashes = links.joinToString(","), workersPerHash = 40, port = 9000,
+        connectionPassword = "pw-1234567890", vkHashMode = CsqttConstants.VkAutoHash.MODE_MANUAL,
+        vkAuthMode = CsqttConstants.VkAuth.MODE_ACCOUNT, vkIdentity = identity, provider = provider,
+    )
+
+    @Test
+    fun `a Dion run's core is told its provider, and «Логи» say it where Dion is in the run`() {
+        val dion = params(Provider.DION)
+        val command = coreBaseCommand("/native/libclient.so", dion, coreStreams(dion), coreAuthMode(dion))
+        assertEquals("dion", command[command.indexOf("-provider") + 1])
+        assertTrue("a room is a guest's run: «Потоки»", coreTeamsRun(dion))
+        val vkFirst = params(Provider.VK)
+        assertFalse("VK, the default, is said by nothing", "-provider" in coreBaseCommand("/native/libclient.so", vkFirst, 20, coreAuthMode(vkFirst)))
+        assertTrue(runStartLine(dion, 40).contains("провайдер: Dion, запасной VK"))
+        assertTrue(runStartLine(vkFirst, 40).contains("провайдер: VK, запасной Dion"))
+        assertFalse(runStartLine(params(Provider.VK, listOf(vk)), 40).contains("провайдер"))
+    }
+
+    @Test
+    fun `the core's words are the stops the operator approved`() {
+        assertEquals(CoreFatal.Stop(StopCause.PROVIDERS_BOTH), RunKeeps.onFatal("PROVIDERS_REFUSED", "closed", providerSwitched = true))
+        assertEquals(CoreFatal.Stop(StopCause.DION_ROOMS_DEAD), RunKeeps.onFatal("PROVIDERS_REFUSED", "rooms"))
+        assertEquals(CoreFatal.Stop(StopCause.DION_CLOSED), RunKeeps.onFatal("PROVIDERS_REFUSED", "closed"))
+        assertEquals(CoreFatal.Stop(StopCause.DION_UNREACHABLE), RunKeeps.onFatal("DION_UNREACHABLE", "Из этой сети Dion не отвечает"))
+        assertTrue(StopCause.toServerHelps(StopCause.PROVIDERS_BOTH) && !StopCause.toVkHelps(StopCause.PROVIDERS_BOTH))
+        for (cause in listOf(StopCause.DION_UNREACHABLE, StopCause.DION_ROOMS_DEAD, StopCause.DION_CLOSED)) assertTrue(cause, StopCause.toVkHelps(cause))
+        assertEquals(
+            TunnelEventParser.Event.Provider("dion", "VK закрыл вход гостям"),
+            TunnelEventParser.parse(CsqttConstants.General.CSQTT_EVENT_PREFIX + """PROVIDER|{"provider":"dion","reason":"VK закрыл вход гостям"}"""),
+        )
+        assertEquals("[Dion] Провайдер: Dion — VK не пустил (VK закрыл вход гостям)", providerLine(TunnelEventParser.Event.Provider("dion", "VK закрыл вход гостям")))
+        assertEquals("[Dion] Комната Dion «с сервера 1» не работает · 404 — комнаты нет", dionDeadLine(room, listOf(vk, room), 404))
+    }
+
+    @Test
+    fun `the sheet keeps a room whole and refuses a line of Dion's site that is none`() {
+        assertEquals("$vk,$room", hashesToStore(listOf(vk, room, "https://dion.vc/kqz-mtr-wpa")))
+        assertTrue(notDionRoom("https://dion.vc/kqz-mtr-wpa"))
+        assertFalse(notDionRoom(room))
+        assertFalse(notDionRoom(vk))
+    }
+
+    @Test
+    fun `the owner's server account is read as its panel says it, never a token`() {
+        val status = ServerDionAccount.statusOf(
+            JSONObject("""{"state":"ok","guests":"closed","unwritten":true}"""),
+            JSONObject("""{"url":"$room","checked":1765000000}"""),
+        )
+        assertEquals(ServerDionAccount.Status("ok", "closed", 1765000000L, unwritten = true, room = true), status)
+        assertTrue(status.works && status.held)
+        assertEquals(ServerDionAccount.Status("none"), ServerDionAccount.statusOf(null, null))
+        assertEquals("vc-access-token=A; vc-refresh-token=R", ServerDionAccount.cookiesOf("A", " R "))
+        assertNull(ServerDionAccount.cookiesOf("A", null))
+        assertEquals("A.b", ServerDionAccount.cookieValue("x=1; vc-access-token=A.b; y=2", "vc-access-token"))
+        assertNull(ServerDionAccount.cookieValue("vc-access-token=", "vc-access-token"))
+    }
+}

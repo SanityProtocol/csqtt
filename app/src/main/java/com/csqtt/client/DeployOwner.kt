@@ -1362,6 +1362,7 @@ internal class DeployOwner(
                         // «Звонки VK» of the server (plan VK-ACCOUNT-ENTRY §4a.5): «Создать новый» and «Восстановить» write the
                         // profile's way from it; a profile made by any run takes it too
                         vkCalls = connection.vkCalls,
+                        prov = connection.prov,
                         takesWay = request.work == Work.Create || request.work == Work.Resume || request.work == Work.Restore,
                     ),
                     record.fresh,

@@ -27,6 +27,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import com.csqtt.client.ConnectionStartBlocker
 import com.csqtt.client.ConnectionStartCache
+import com.csqtt.client.Provider
 import com.csqtt.client.VkAccess
 import com.csqtt.client.VkIdentity
 import kotlinx.coroutines.flow.first
@@ -125,6 +126,9 @@ internal class HomeActions(
     val openLinks: () -> Unit = {},
     /** «Включить «Свой звонок»» of the «no VK link for the account» stop (D27): the connection's «Звонки» becomes «Свой звонок». */
     val toOwnCall: () -> Unit = {},
+    /** Card p3-dion (D34, D35): «Включить «С сервера»», «Выбрать VK». */
+    val toServer: () -> Unit = {},
+    val toVk: () -> Unit = {},
 )
 
 /**
@@ -226,6 +230,18 @@ internal fun HomeTab(
                     TunnelManager.endGuestStop(context)
                     // «Свой звонок» under «Авто» enters as a guest, else with the account: with none on the phone, the sign-in
                     if (vkAccounts.isEmpty() && connection.vkIdentity.first() != VkIdentity.Guest) openVkSignIn(nav, auth.profile)
+                }
+            },
+            toServer = {
+                TunnelManager.scope.launch(Dispatchers.Main) {
+                    connection.saveVkAccess(VkAccess.Server)
+                    TunnelManager.endGuestStop(context)
+                }
+            },
+            toVk = {
+                TunnelManager.scope.launch(Dispatchers.Main) {
+                    connection.saveProvider(Provider.VK)
+                    TunnelManager.endGuestStop(context)
                 }
             },
             toAuto = {

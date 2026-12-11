@@ -2777,6 +2777,12 @@ cmd_readback() {
 		printf '%s\n' "$rb_calls"
 		csqtt_marker_count=$((csqtt_marker_count + 1))
 	fi
+	# card p3-dion: the server's main call provider (vk | dion), the same way: an older binary prints none
+	rb_prov=$(printf '%s\n' "$rb_store" | grep '^CSQTT_RB|prov|' | head -n 1)
+	if [ -n "$rb_prov" ]; then
+		printf '%s\n' "$rb_prov"
+		csqtt_marker_count=$((csqtt_marker_count + 1))
+	fi
 	csqtt_end
 }
 

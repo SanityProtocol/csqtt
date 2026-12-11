@@ -28,11 +28,48 @@ internal object CallLinks {
 
     fun isTeams(link: String): Boolean = teamsCode(link) != null
 
+    /** Dion's site, where a room link lives (card p3-dion). */
+    const val DION_HOST = "dion.vc"
+
+    /**
+     * The slug of a Dion room link (card p3-dion), or null for anything else: `https://dion.vc/event/<slug>` — https, the
+     * host as written in any case, no user, port, query or fragment, a slug of 4–64 characters of `A–Z a–z 0–9 - _`. The
+     * core's rule (`shared/dion.rs` `link_slug`); tests hold it to the core's examples. A room is carried WHOLE.
+     */
+    fun dionSlug(link: String): String? {
+        val value = link.trim()
+        if (!value.regionMatches(0, "https://", 0, 8, ignoreCase = true)) return null
+        val rest = value.substring(8)
+        val slash = rest.indexOf('/').takeIf { it >= 0 } ?: return null
+        if (!rest.substring(0, slash).equals(DION_HOST, ignoreCase = true)) return null
+        val path = rest.substring(slash)
+        if (!path.startsWith("/event/")) return null
+        val slug = path.removePrefix("/event/")
+        return slug.takeIf { it.length in 4..64 && it.all { c -> c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' || c == '-' || c == '_' } }
+    }
+
+    fun isDion(link: String): Boolean = dionSlug(link) != null
+
+    /** A VK call link («хеш»): neither a VK Teams link nor a Dion room — the one link the phone's VK account joins. */
+    fun isVk(link: String): Boolean = !isTeams(link) && !isDion(link)
+
+    /** The list holds a Dion room a guest can join (card p3-dion). */
+    fun dionHeld(links: String): Boolean = split(links).any(::isDion)
+
+    /** A line that names Dion's site — a link the sheet refuses when it is not a room link ([isDion]). */
+    fun namesDion(line: String): Boolean = line.contains(DION_HOST, ignoreCase = true)
+
     /** A run's list as it travels (comma-, space- or line-separated): its entries, each once, in order. */
     fun split(links: String): List<String> = links.split(Regex("[,\\s\\n]+")).map(String::trim).filter(String::isNotEmpty).distinct()
 
-    /** The list holds a VK Teams link a guest can join. */
-    fun held(links: String): Boolean = split(links).any(::isTeams)
+    /**
+     * The list holds a link a guest can join: a VK Teams link, or since card p3-dion a Dion room — what the rules of «По
+     * ссылкам» read as «teamsHeld» ([VkAccess]): with one the run has a guest's way besides the VK account.
+     */
+    fun held(links: String): Boolean = split(links).any(::isGuest)
+
+    /** A link a guest joins (card p3-dion): a VK Teams link or a Dion room. */
+    fun isGuest(link: String): Boolean = isTeams(link) || isDion(link)
 
     /** A line that names the Teams host — a link the sheet refuses when it is not a Teams call link ([isTeams]). */
     fun namesTeams(line: String): Boolean = line.contains(TEAMS_HOST, ignoreCase = true)
@@ -44,12 +81,15 @@ internal object CallLinks {
      */
     fun forIdentity(links: List<String>, identity: VkIdentity): List<String> {
         val teams = links.filter(::isTeams).take(PER_KIND)
-        val vk = links.filterNot(::isTeams).take(PER_KIND)
+        val vk = links.filter(::isVk).take(PER_KIND)
+        // card p3-dion: Dion rooms whatever VK's identity — a Dion guest is the one Dion identity, and the core takes them
+        // as the main provider or the reserve (`-provider`)
+        val dion = links.filter(::isDion).take(PER_KIND)
         return when (identity) {
             VkIdentity.Guest -> teams
             VkIdentity.Account -> vk
             VkIdentity.Auto -> teams + vk
-        }
+        } + dion
     }
 
     /**
@@ -59,7 +99,14 @@ internal object CallLinks {
      */
     fun capped(links: List<String>): List<String> {
         var teams = 0
+        var dion = 0
         var vk = 0
-        return links.filter { if (isTeams(it)) teams++ < PER_KIND else vk++ < CsqttConstants.Tunnel.MAX_VK_HASHES }
+        return links.filter {
+            when {
+                isTeams(it) -> teams++ < PER_KIND
+                isDion(it) -> dion++ < PER_KIND
+                else -> vk++ < CsqttConstants.Tunnel.MAX_VK_HASHES
+            }
+        }
     }
 }

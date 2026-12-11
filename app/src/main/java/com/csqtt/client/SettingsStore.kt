@@ -152,6 +152,8 @@ internal class ServerRecord(
     val certSha256: String?,
     /** The server's «Звонки VK» from its read-back: `hashes`, `own`, or null when the server is older than the setting. */
     val vkCalls: String? = null,
+    /** The server's main call provider from its read-back (card p3-dion): `dion`, `vk`, or null for an older server. */
+    val prov: String? = null,
     /** The run writes the server's way into a profile it did not make («Создать новый», «Восстановить»). */
     val takesWay: Boolean = false,
 ) {
@@ -559,6 +561,11 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         // runs: the user's pick, else the server's (writeServerWay, saveVkAccess, followServerWay)
         private val VK_CALLS_SERVER = profileString("vk_calls_server")
         private val VK_CALLS_PICKED = profileBoolean("vk_calls_picked")
+        // card p3-dion: «Провайдер» as the SERVER names it (`prov`: "vk" or "dion") — rewritten by every link, subscription
+        // refresh and read-back — and the user's pick (absent until the user picks; «Как на сервере» removes it). The run
+        // takes the pick, else the server's (D10's pair, two plain keys: nothing older to keep in step)
+        private val PROV_SERVER = profileString("prov_server")
+        private val PROV_USER = profileString("prov_user")
 
         private val IS_WHITELIST = profileBoolean("is_whitelist")
         private val SPLIT_TUNNEL_WHITELIST_MIGRATED = booleanPreferencesKey("split_tunnel_whitelist_migrated")
@@ -1576,6 +1583,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             // the node's `calls` is the server's way: a profile made from it takes it, a refreshed one follows it unless the
             // user picked (D10)
             writeServerWay(prefs, profile, parseCsqttLink(write.link.trim())?.calls, made)
+            writeServerProv(prefs, profile, parseCsqttLink(write.link.trim())?.prov)
 
             val power = write.power?.coerceIn(1, CsqttConstants.Tunnel.MAX_WORKERS)
             val storedWorkers = prefs[getProfileKey(WORKERS_PER_HASH, profile)]
@@ -1830,6 +1838,19 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             }
             writeWayKeys(prefs, profile, server)
         }
+
+        /** Card p3-dion: the provider [profile]'s server names ([Provider.of]: none is VK). */
+        internal fun writeServerProv(prefs: MutablePreferences, profile: Int, prov: String?) {
+            prefs[getProfileKey(PROV_SERVER, profile)] = Provider.of(prov)
+        }
+
+        /** Card p3-dion: the provider a run of [profile] takes — the user's pick, else the server's, else VK. */
+        internal fun providerOf(prefs: Preferences, profile: Int): String =
+            Provider.of(prefs[getProfileKey(PROV_USER, profile)] ?: prefs[getProfileKey(PROV_SERVER, profile)])
+
+        /** Card p3-dion: the server's provider of [profile] and whether the user picked one (the list's «Как на сервере»). */
+        internal fun serverProvOf(prefs: Preferences, profile: Int): Pair<String, Boolean> =
+            Provider.of(prefs[getProfileKey(PROV_SERVER, profile)]) to (prefs[getProfileKey(PROV_USER, profile)] != null)
 
         /** D10: the user picked [access] for [profile] — it holds through every refresh until «Как на сервере». */
         internal fun pickWayKeys(prefs: MutablePreferences, profile: Int, access: VkAccess) {
@@ -2103,6 +2124,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             if (!profileInUse(prefs, profile)) stampAdded(prefs, profile, now)
             useParticipantLink(prefs, profile, link)
             writeServerWay(prefs, profile, parseCsqttLink(link)?.calls, made)
+            writeServerProv(prefs, profile, parseCsqttLink(link)?.prov)
             prefs.remove(getProfileKey(LINK_HASHES_REMOVED, profile))
             dropReceivedHashes(prefs, profile)   // a new link brings its own set
             // D2: a link imported by hand asks its server for bound keys afresh — the way back after the server was
@@ -2200,7 +2222,10 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             prefs[getProfileKey(VPS_REF, profile)] = vps
             // «Звонки» of the server (plan VK-ACCOUNT-ENTRY §4a.5, D10): a profile made for it takes the server's way, and a
             // read-back that says it is followed unless the user picked; one older than the setting says none, «Свой звонок»
-            if (kept == null || record.takesWay) writeServerWay(prefs, profile, record.vkCalls, made = kept == null)
+            if (kept == null || record.takesWay) {
+                writeServerWay(prefs, profile, record.vkCalls, made = kept == null)
+                writeServerProv(prefs, profile, record.prov)
+            }
             // the address a profile dials is the user's once it has one (their own domain for the box, say): the server's
             // is taken by a profile that has none. Ports, passwords and the panel are the server's, always
             if (prefs[getProfileKey(PEER, profile)].isNullOrBlank()) prefs[getProfileKey(PEER, profile)] = record.host
@@ -2793,6 +2818,12 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
     internal val vkIdentity: Flow<VkIdentity> = dataStore.data.map { prefs ->
         VkIdentity.of(prefs[getProfileKey(VK_IDENTITY, selectedProfile(prefs))])
     }.distinctUntilChanged()
+
+    /** Card p3-dion: the provider a run of the selected profile takes ([providerOf]). */
+    internal val provider: Flow<String> = dataStore.data.map { prefs -> providerOf(prefs, selectedProfile(prefs)) }.distinctUntilChanged()
+
+    /** Card p3-dion: the selected profile's server's provider and whether the user picked one («Провайдер»'s «Как на сервере»). */
+    internal val serverProv: Flow<Pair<String, Boolean>> = dataStore.data.map { prefs -> serverProvOf(prefs, selectedProfile(prefs)) }.distinctUntilChanged()
 
     /** D10: the way the selected profile's server names and whether the user picked another (the «Звонки» list's first item). */
     internal val serverWay: Flow<ServerWay> = dataStore.data.map { prefs -> serverWayOf(prefs, selectedProfile(prefs)) }.distinctUntilChanged()
@@ -4068,6 +4099,16 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         }
     }
 
+    /** «Провайдер» (card p3-dion): the user picked [provider] for the selected profile — it holds until «Как на сервере». */
+    internal suspend fun saveProvider(provider: String) {
+        dataStore.edit { prefs -> prefs[getProfileKey(PROV_USER, selectedProfile(prefs))] = Provider.of(provider) }
+    }
+
+    /** «Как на сервере» of «Провайдер» (card p3-dion): the pick goes, the profile follows its server's provider again. */
+    internal suspend fun followServerProvider() {
+        dataStore.edit { prefs -> prefs.remove(getProfileKey(PROV_USER, selectedProfile(prefs))) }
+    }
+
     /** «Как на сервере» (D10, D18): the user's pick goes, and the profile runs the server's way and follows it again. */
     internal suspend fun followServerWay() {
         dataStore.edit { prefs ->
@@ -4755,6 +4796,9 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             deploy.put("vk_identity", VkIdentity.of(prefs[getProfileKey(VK_IDENTITY, p)]).stored)
             prefs[getProfileKey(VK_CALLS_SERVER, p)]?.let { deploy.put("vk_calls_server", it) }
             deploy.put("vk_calls_picked", prefs[getProfileKey(VK_CALLS_PICKED, p)] == true)
+            // card p3-dion: «Провайдер», the server's and the user's pick
+            prefs[getProfileKey(PROV_SERVER, p)]?.let { deploy.put("prov_server", it) }
+            prefs[getProfileKey(PROV_USER, p)]?.let { deploy.put("prov_user", it) }
             // the VK access token is a VK account credential: it stays on this device (an export goes to the clipboard
             // and Downloads). Exports before 2.5.2 carried it blank in practice; the import below leaves a stored one alone.
             deploy.put("workers_per_hash", prefs[getProfileKey(WORKERS_PER_HASH, p)] ?: CsqttConstants.Tunnel.DEFAULT_WORKERS)
@@ -4894,6 +4938,9 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                     } else {
                         mutable.remove(getProfileKey(VK_CALLS_SERVER, p))
                     }
+                    // card p3-dion: «Провайдер» as the file holds it; a file before the card names none
+                    if (deploy.has("prov_server")) mutable[getProfileKey(PROV_SERVER, p)] = Provider.of(deploy.getString("prov_server")) else mutable.remove(getProfileKey(PROV_SERVER, p))
+                    if (deploy.has("prov_user")) mutable[getProfileKey(PROV_USER, p)] = Provider.of(deploy.getString("prov_user")) else mutable.remove(getProfileKey(PROV_USER, p))
                     if (deploy.optBoolean("vk_calls_picked", false)) {
                         mutable[getProfileKey(VK_CALLS_PICKED, p)] = true
                     } else {

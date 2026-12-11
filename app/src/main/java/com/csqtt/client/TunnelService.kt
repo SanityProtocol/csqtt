@@ -318,6 +318,7 @@ class TunnelService : Service() {
                             vkAccessToken = account.token,
                             vkAccount = account.key,
                             vkIdentity = access.coreIdentity(identity, teamsHeld),
+                            provider = read.settings.provider,
                             streamsPerHash = read.settings.streamsPerHash,
                             serverLogins = if (access == VkAccess.Server) {
                                 store.serverLogins(
@@ -592,6 +593,7 @@ class TunnelService : Service() {
                     vkAccessToken = restored?.token.orEmpty(),
                     vkAccount = restored?.key.orEmpty(),
                     vkIdentity = access.coreIdentity(identity, teamsHeld),
+                    provider = settings.provider,
                     streamsPerHash = settings.streamsPerHash,
                     serverLogins = if (access == VkAccess.Server) store.serverLogins(source.peer, source.password) else "",
                     serverBinds = store.serverBinds(source.peer, source.password),

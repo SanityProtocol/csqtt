@@ -42,6 +42,9 @@ internal object InfoTopic {
 
     /** «Авторизация» (card p3-teams-guests; its «?» is the operator's text, D6). */
     const val IDENTITY = "identity"
+
+    /** «Провайдер» of «По ссылкам» (card p3-dion, D35: info.png). */
+    const val PROVIDER = "provider"
     const val TRANSPORT = "transport"
     const val STREAMS = "streams"
 
@@ -146,6 +149,7 @@ internal fun InfoDialog(topic: String, close: () -> Unit) {
     val (title, paragraphs) = when (topic) {
         InfoTopic.ACCESS -> R.string.tunnel_access to AccessInfo
         InfoTopic.IDENTITY -> R.string.tunnel_identity to IdentityInfo
+        InfoTopic.PROVIDER -> R.string.tunnel_provider to listOf(R.string.info_provider, R.string.info_provider_reserve, R.string.info_provider_blocked, R.string.info_provider_dion)
         InfoTopic.TRANSPORT -> R.string.info_transport_title to listOf(R.string.info_transport_udp, R.string.info_transport_tcp, R.string.info_transport_when)
         // «Потоки» is the own call's alone (card p3-vk-account-entry): nothing of hashes under its «?» (the review's F3)
         // «Динамически» first, as on its track (card p3-dynamic-streams)

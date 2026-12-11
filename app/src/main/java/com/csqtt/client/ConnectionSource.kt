@@ -18,7 +18,7 @@ data class ConnectionSource(
  * Card p3-teams-links: the server's VK Teams links come in a field of their own, `teams` (never among the hashes, which an
  * app before the card takes for VK hashes). The push is the server's whole set of both kinds: it is kept as one list —
  * the hashes, then the Teams links ([CallLinks.isTeams], at most six) — and a push whose `hashes` is empty is taken when
- * `teams` holds one (an app before the card ignores it).
+ * `teams` holds one (an app before the card ignores it). Card p3-dion: the Dion room likewise, from `dion`, after them.
  */
 internal object ReceivedHashes {
     fun parse(json: String): List<String>? = runCatching {
@@ -29,9 +29,13 @@ internal object ReceivedHashes {
         val teamsArray = root.optJSONArray("teams")
         val teams = (0 until (teamsArray?.length() ?: 0)).map { teamsArray!!.getString(it).trim() }
             .filter(CallLinks::isTeams).distinct().take(CallLinks.PER_KIND)
+        // card p3-dion: the server's Dion room in a field of its own, read as `teams` is
+        val dionArray = root.optJSONArray("dion")
+        val dion = (0 until (dionArray?.length() ?: 0)).map { dionArray!!.getString(it).trim() }
+            .filter(CallLinks::isDion).distinct().take(CallLinks.PER_KIND)
         val hashesValid = hashes.distinct().size == hashes.size && hashes.size <= 16 &&
             hashes.all { h -> h.length in 16..128 && h.none { it.isWhitespace() || it == ',' || it == '+' } }
-        (hashes + teams).takeIf { hashesValid && it.isNotEmpty() && (hashes.isNotEmpty() || teams.isNotEmpty()) }
+        (hashes + teams + dion).takeIf { hashesValid && it.isNotEmpty() }
     }.getOrNull()
 
     /** The owner's set a participant connects with — and the screen shows (review F4): what the server last sent, else the link's own. */
@@ -53,8 +57,15 @@ internal class SourceCalls(
     /** The hashes a run by hashes is given: the owner's in use and the profile's own ([hashesAStartUses]), both kinds. */
     val hashes: List<String>,
 ) {
-    /** The profile holds a VK Teams link a guest can join (card p3-teams-links): what the way's rules read ([VkAccess]). */
-    val teamsHeld: Boolean get() = hashes.any(CallLinks::isTeams)
+    /**
+     * The profile holds a link a guest can join (card p3-teams-links: a VK Teams link; card p3-dion: or a Dion room) — what
+     * the way's rules read ([VkAccess]): a run with one has a guest's way besides the VK account, its main provider's or
+     * the reserve's.
+     */
+    val teamsHeld: Boolean get() = hashes.any(CallLinks::isGuest)
+
+    /** The profile holds a Dion room (card p3-dion): «Провайдер» names Dion's reserve under it, and the run takes it. */
+    val dionHeld: Boolean get() = hashes.any(CallLinks::isDion)
 
     /**
      * Whether a run can enter VK's calls (card p3-vk-account-entry): both ways need the phone's VK account
