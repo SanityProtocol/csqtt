@@ -294,10 +294,6 @@ struct WriterRuntime {
     words: crate::call_traffic::Words,
 }
 
-/// R4 (card p3-rtcp-idle-like-call): the streams that send silent audio at rest — every stream a «Динамически» run holds
-/// at rest, the first three of a fixed count (the operator, 2026-12-11: «All 3»).
-const SILENT_AUDIO_STREAMS: usize = 3;
-
 /// Card p3-dynamic-streams: when a stream the run keeps says which streams the run keeps (`KEEP:`, [`keep_sender`]): a
 /// moment after the word moved, so the marks of one shrink go as one, then again on these gaps until the server answers.
 const KEEP_FIRST: Duration = Duration::from_millis(100);
@@ -1906,9 +1902,11 @@ async fn writer_loop(
     let mut silence = crate::call_traffic::Silence::default();
     loop {
         // R4 (card p3-rtcp-idle-like-call): silent audio while the rest traffic is on and the run's server takes it, on
-        // streams 1–3 (`Silence`). Each pass of this loop starts the 10-s lease's wait again, so the ticks hold the lease
-        // off; with the rest traffic off it comes back
-        let ticking = id <= SILENT_AUDIO_STREAMS && *words.rest.borrow_and_update() && *words.server.borrow_and_update();
+        // streams 1–3 (`Words::ticks`, `Silence`). Each pass of this loop starts the 10-s lease's wait again — a command,
+        // a tick, an RTCP decoy the reader hands over, a word that changed — so the lease goes only after 10 s with none
+        // of them (with call packets on, a stream that receives RTP sends decoys instead; the server's idle limits are
+        // hours and a device's newest stream counts, review F2/F4); with the rest traffic off the ticks stop
+        let ticking = words.ticks(id);
         let tick = silence.deadline(ticking, tokio::time::Instant::now(), &mut rng);
         let command = tokio::select! {
             biased;
@@ -2885,6 +2883,27 @@ mod tests {
             Ok(false)
         );
         assert_eq!(valid.as_slice(), b"payload");
+        // card p3-rtcp-idle-like-call (R3): the next packet in order is no gap, one past a lost packet is
+        let state = ObfsState::new();
+        let mut sent = Vec::new();
+        for _ in 0..4 {
+            let mut packet = pool.acquire();
+            packet.read_area()[..7].copy_from_slice(b"payload");
+            packet.set_read_len(7).unwrap();
+            cipher.wrap(&mut packet, &config, &state).unwrap();
+            sent.push(packet.as_slice().to_vec());
+        }
+        let mut gaps = ReplayProtection::default();
+        let mut received = |wire: &[u8]| {
+            let mut packet = pool.acquire();
+            packet.read_area()[..wire.len()].copy_from_slice(wire);
+            packet.set_read_len(wire.len()).unwrap();
+            authenticate_inbound(&cipher, &config, &mut gaps, &mut packet)
+        };
+        assert_eq!(received(&sent[0]), Ok(false), "the first");
+        assert_eq!(received(&sent[1]), Ok(false), "the next");
+        assert_eq!(received(&sent[3]), Ok(true), "one lost before it");
+        assert_eq!(received(&sent[2]), Ok(false), "the late one");
 
         let mut replayed = pool.acquire();
         replayed.read_area()[..wire.len()].copy_from_slice(&wire);

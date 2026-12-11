@@ -79,10 +79,24 @@ pub fn words() -> Words {
     })
 }
 
-/// A stream's view of the run's words; a test makes its own.
+/// R4: the streams that send silent audio at rest — every stream a «Динамически» run holds at rest, the first three of a
+/// fixed count (the operator, 2026-12-11: «All 3»).
+pub const SILENT_AUDIO_STREAMS: usize = 3;
+
+/// A stream's view of the run's words.
 pub struct Words {
     pub server: watch::Receiver<bool>,
     pub rest: watch::Receiver<bool>,
+}
+
+impl Words {
+    /// R4's gate, the battery rule's: stream `id` sends silent audio only while the rest traffic is on (the screen) and
+    /// the run's server takes call packets, and only among the first three streams.
+    pub fn ticks(&mut self, id: usize) -> bool {
+        let rest = *self.rest.borrow_and_update();
+        let server = *self.server.borrow_and_update();
+        id <= SILENT_AUDIO_STREAMS && rest && server
+    }
 }
 
 /// R4's pacing: VK's app at rest — every 380–420 ms a comfort noise and 15–25 ms later its DTX packet — when the stream
@@ -192,6 +206,23 @@ mod tests {
         server_says(false);
         assert!(!*words.rest.borrow_and_update());
         assert!(!*words.server.borrow_and_update(), "a server rolled back mid-run is heard");
+    }
+
+    /// R4's gate: streams 1–3 only, and only while the rest traffic is on and the server takes call packets.
+    #[test]
+    fn only_streams_1_to_3_tick_and_only_while_on_and_heard() {
+        let mut words = words();
+        assert!(!words.ticks(1), "at start");
+        server_says(true);
+        assert!(!words.ticks(1), "the server's word alone");
+        rest(true);
+        assert!(words.ticks(1) && words.ticks(3));
+        assert!(!words.ticks(4), "stream 4");
+        rest(false);
+        assert!(!words.ticks(1), "after DIM");
+        rest(true);
+        server_says(false);
+        assert!(!words.ticks(1), "a server without call-v1");
     }
 
     /// R4: no deadline while the stream does not tick; then the pair — a comfort noise, 15–25 ms later its DTX

@@ -441,6 +441,36 @@ mod tests {
     };
     use proptest::prelude::*;
 
+    /// Card p3-rtcp-idle-like-call (C4): silent audio goes unpadded in every mode — VK's DTX packet 39 bytes, its comfort
+    /// noise 58–80 — where any other small payload is padded to 100–150; the 10-s lease stays padded.
+    #[test]
+    fn silent_audio_goes_unpadded_and_the_lease_padded() {
+        let cipher = ObfsCipher::new(derive_wrap_key("password").unwrap()).unwrap();
+        for mode in [ObfsMode::Audio, ObfsMode::Video, ObfsMode::Unified] {
+            let config = ObfsConfig::new(mode);
+            let state = ObfsState::new();
+            for (payload, wire) in [(5usize, 39usize), (24, 58), (46, 80)] {
+                let pool = PacketPool::new(1);
+                let mut packet = pool.acquire();
+                packet.read_area()[..payload].fill(0xff);
+                packet.set_read_len(payload).unwrap();
+                cipher.wrap(&mut packet, &config, &state).unwrap();
+                assert_eq!(packet.len(), wire, "{mode:?} {payload}");
+                assert_eq!(packet.as_slice()[..2], [0x90, 111], "{mode:?}: P = 0, PT 111, M = 0");
+                cipher.unwrap(&mut packet, mode).unwrap();
+                assert_eq!(packet.as_slice(), vec![0xff; payload]);
+            }
+            let pool = PacketPool::new(1);
+            let mut lease = pool.acquire();
+            lease.read_area()[..4].fill(0xff);
+            lease.set_read_len(4).unwrap();
+            cipher.wrap(&mut lease, &config, &state).unwrap();
+            assert!(lease.as_slice()[0] & 0x20 != 0, "{mode:?}: the lease is padded as before");
+            // R4 reads the stream's RTP count: every wrap moves it, silent audio's too
+            assert_eq!(state.sent(), 4, "{mode:?}");
+        }
+    }
+
     fn roundtrip(mode: ObfsMode) {
         let pool = PacketPool::new(1);
         let mut packet = pool.acquire();
