@@ -92,6 +92,23 @@ class DionTest {
         assertEquals(Provider.VK, Provider.of("teams"))
     }
 
+    @Test
+    fun `the push's provider is kept as the server's for the run's link, the user's pick still winning`() {
+        // the review's F15: a phone on a plain link follows the owner's «Провайдер» through the push
+        val runLink = Store253Snapshots.participantLink
+        val prefs = load(Store253Snapshots.participant)   // profile 3 is a link profile
+        SettingsStore.receivedHashesKeys(prefs, 3, listOf(room), runLink, prov = Provider.DION)
+        assertEquals(Provider.DION to false, SettingsStore.serverProvOf(prefs, 3))
+        SettingsStore.receivedHashesKeys(prefs, 3, listOf(room), runLink, prov = Provider.VK)
+        assertEquals(Provider.VK, SettingsStore.providerOf(prefs, 3))
+        // another link by now: the old server's word is not written
+        SettingsStore.receivedHashesKeys(prefs, 3, listOf(room), runLink.replace("198.51.100.9", "198.51.100.10"), prov = Provider.DION)
+        assertEquals(Provider.VK, SettingsStore.providerOf(prefs, 3))
+        prefs[androidx.datastore.preferences.core.stringPreferencesKey(SettingsStore.slotKeyName("prov_user", 3))] = Provider.VK
+        SettingsStore.receivedHashesKeys(prefs, 3, listOf(room), runLink, prov = Provider.DION)
+        assertEquals("the user's pick holds", Provider.VK, SettingsStore.providerOf(prefs, 3))
+    }
+
     private fun params(provider: String = Provider.VK, links: List<String> = listOf(vk, room), identity: String = "auto") = TunnelParams(
         peer = "203.0.113.7:56000", vkHashes = links.joinToString(","), workersPerHash = 40, port = 9000,
         connectionPassword = "pw-1234567890", vkHashMode = CsqttConstants.VkAutoHash.MODE_MANUAL,
@@ -143,6 +160,22 @@ class DionTest {
         assertFalse(dionFirst.vkHas(VkIdentity.Guest))
         assertTrue(dionFirst.copy(teams = true).vkHas(VkIdentity.Guest) && dionFirst.vkHas(VkIdentity.Auto))
         assertFalse(VkAccess.Hashes.guestCannotJoin(VkIdentity.Guest, roomsOnly))
+    }
+
+    @Test
+    fun `a run starts without the account's token exactly where the core asks it later`() {
+        // the verify's V1: «Аккаунт VK» on «По ссылкам» with a room starts with no token — the core defers it (rust-client
+        // deferred_first_token), so the app's start gate lets it through; without a room it needs its token, as before
+        assertTrue(coreStartsWithoutToken(params(Provider.VK, listOf(vk, room), identity = "account")))
+        assertTrue(coreStartsWithoutToken(params(Provider.DION, listOf(room), identity = "account")))
+        assertFalse(coreStartsWithoutToken(params(Provider.VK, listOf(vk), identity = "account")))
+        assertTrue(coreStartsWithoutToken(params(Provider.VK, listOf(vk), identity = "auto")))
+        assertTrue(coreStartsWithoutToken(params(Provider.VK, listOf(teams), identity = "guest")))
+        // «Свой звонок» under «Аккаунт VK» takes no room into account: its token at the start (and V2: its blocker stays)
+        val ownCall = params(Provider.VK, listOf(vk, room), identity = "account")
+            .copy(vkHashMode = CsqttConstants.VkAutoHash.MODE_AUTO_JS, vkAuthMode = CsqttConstants.VkAuth.MODE_AUTO_JS)
+        assertFalse(coreStartsWithoutToken(ownCall))
+        assertTrue(VkAccess.Around.needsAccount(VkIdentity.Account, Held(dion = true)))
     }
 
     @Test

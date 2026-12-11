@@ -449,6 +449,42 @@ class VkAccessTest {
     }
 
     @Test
+    fun providerIsAFieldOfPoSsylkamAloneAndDionAloneEntersAsAGuest() {
+        // card p3-dion (D33, D36, D37; variants/dion/out/one-tunnel.png): «Провайдер» under «По ссылкам» only, «Как на
+        // сервере» with the server's under it; the reserve said while the profile holds its links; on Dion with no VK link
+        // to go on with, «Авторизация» reads «Только гостем» (D4)
+        val room = java.net.URLEncoder.encode("https://dion.vc/event/kqz-mtr-wpa", "UTF-8")
+        runBlocking {
+            link.saveCsqttParticipantLink("csqtt://connect?v=2&host=home.example.net&peer=56000&password=pw&hashes=$OWNER&calls=hashes&dion=$room&prov=dion")
+            link.saveVkIdentity(VkIdentity.Auto)
+            store.pickConnection(LINK)
+        }
+        ActivityScenario.launch(MainActivity::class.java).use {
+            openTunnel("Провайдер")
+            compose.waitUntil(5_000) { shown("Как на сервере") && shown("Dion · запасной: VK") }
+            assertEquals("the run takes the server's Dion", "dion", runBlocking { link.provider.first() })
+            // the user picks VK: the reserve under it is Dion's room
+            // «Провайдер» is the field below «Звонки», so its «Как на сервере» is the last one before the list opens
+            compose.onAllNodes(hasText("Как на сервере")).onLast().performScrollTo().performClick()
+            compose.waitUntil(5_000) { shown("Dion") && shown("VK") }
+            compose.onAllNodes(hasText("VK")).onLast().performClick()
+            compose.waitUntil(5_000) { shown("Запасной: Dion") }
+            assertEquals("vk", runBlocking { link.provider.first() })
+            // «Свой звонок»: no provider at all (VK's alone)
+            runBlocking { link.saveVkAccess(VkAccess.Around) }
+            compose.waitUntil(5_000) { !shown("Провайдер") }
+            // Dion with no VK link: «Только гостем»
+            runBlocking {
+                link.saveCsqttParticipantLink("csqtt://connect?v=2&host=home.example.net&peer=56000&password=pw&calls=hashes&dion=$room&prov=dion")
+                link.followServerProvider()
+                link.saveVkAccess(VkAccess.Hashes)
+            }
+            compose.waitUntil(5_000) { shown("Только гостем") && shown("В Dion телефон входит только гостем.") }
+            assertNull("a guest of Dion's room starts with no account", runBlocking { link.startBlocker() })
+        }
+    }
+
+    @Test
     fun autoAndNoEntryNeedNoAccount() {
         // card p3-teams-guests (T1, T4, T6; D12): «Авто» with no account — the sign-in secondary, its line, a start
         // not refused; «Без входа» — no account row at all; «По ссылкам» + «Без входа» — the red line and a refused start

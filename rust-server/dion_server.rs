@@ -438,6 +438,17 @@ pub(crate) mod tests {
         assert!(cookie.contains(&old_refresh), "the given refresh token is spent once");
         let kept = dion_of(&dir, &script).account().unwrap();
         assert_eq!((kept.access, kept.refresh), (new_access.clone(), new_refresh.clone()), "the rotated pair is what is kept");
+        // a refresh at a need: the rotated pair is the one in memory at once — the next need uses it (red-green S4)
+        let dion = dion_of(&dir, &script);
+        *crate::lock_unpoison(&dion.account) = Some(Account { access: tokens(60, 1).0, refresh: new_refresh.clone(), refused: String::new() });
+        let (next_access, next_refresh) = tokens(60 * 3600, 720 * 3600);
+        script.dion_answer_with_cookies(
+            "/platform/v1/auth/refresh/web",
+            (200, json!({"access_token": next_access})),
+            &[&format!("vc-refresh-token={next_refresh}; Path=/; HttpOnly")],
+        );
+        dion.access().await.unwrap();
+        assert_eq!(crate::lock_unpoison(&dion.account).as_ref().map(|account| account.refresh.clone()), Some(next_refresh.clone()));
         // a refresh that fails in transport is not repeated
         let dion = dion_of(&dir, &script);
         *crate::lock_unpoison(&dion.account) = Some(Account { access: tokens(60, 1).0, refresh: new_refresh.clone(), refused: String::new() });

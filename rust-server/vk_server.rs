@@ -2265,6 +2265,22 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_vk_account_limit_holds_its_gate_and_is_never_dions_turn() {
+        // card p3-dion (D30; red-green S2): VK first with the server's room as its reserve — the account's limit is VK's
+        // gate to wait out, and the room is not asked
+        let dir = dir("vk-limit-room");
+        let script = Arc::new(Script::default());
+        let vk = server(&dir, &script);
+        vk.give(given_cookies(&script)).await.unwrap();
+        *vk.token.lock().await = None;
+        script.answer("web_token", minted(777));
+        script.answer_status("messages.getCallToken", 429);
+        let refused = vk.issue_in("pw", DeviceKey::Id(1), 10, Asker::Connected, &room(false, "room-slug")).await.unwrap_err();
+        assert!(matches!(refused, Refused::Limited(_)), "{refused:?}");
+        assert_eq!(script.dion_steps("/conference/v1/events/slug/room-slug"), 0, "a limit is never the reserve's turn");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn the_dion_account_alone_offers_from_the_server() {
         let dir = dir("dion-works");
         let script = Arc::new(Script::default());

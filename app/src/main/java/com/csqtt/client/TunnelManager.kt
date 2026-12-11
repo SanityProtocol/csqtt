@@ -232,6 +232,17 @@ internal fun coreTeamsRun(params: TunnelParams): Boolean =
     coreAuthMode(params) == CsqttConstants.VkAuth.MODE_ACCOUNT &&
         VkAccess.Hashes.teamsRun(VkIdentity.of(params.vkIdentity), Held.of(coreHashes(params), params.provider))
 
+/**
+ * The core starts this run with no token (card p3-dion, the verify's V1): a guest uses none, «Авто» asks its first one when
+ * it moves to the account, and so does a «По ссылкам» run with a Dion room under any «Авторизация» — the core's own rule
+ * (rust-client `deferred_first_token`). Any other run that enters as the account needs its token at the start.
+ */
+internal fun coreStartsWithoutToken(params: TunnelParams): Boolean {
+    val linksWay = params.vkHashMode != CsqttConstants.VkAutoHash.MODE_AUTO_JS && params.vkHashMode != CsqttConstants.VkAutoHash.MODE_SERVER &&
+        coreAuthMode(params) == CsqttConstants.VkAuth.MODE_ACCOUNT
+    return VkIdentity.of(params.vkIdentity) != VkIdentity.Account || (linksWay && coreHashes(params).any(CallLinks::isDion))
+}
+
 /** What a run's VK account path ending means for its provider (card p3-dion, the review's F4): [dionAfterVk]. */
 internal enum class DionAfterVk {
     /** A VK-first run that holds a Dion room: restart with Dion first (plan §17.3 K5). */
@@ -1290,7 +1301,10 @@ object TunnelManager {
                     // card p3-teams-links (the review's F1): whether the run has a VK link its account could join
                     val accountLinks = params == null || coreAuthMode(params) != CsqttConstants.VkAuth.MODE_ACCOUNT ||
                         coreHashes(params).any(CallLinks::isVk)
-                    RunKeeps.onFatal(event.code, event.message, VkIdentity.of(params?.vkIdentity), accountLinks, identity.providerSwitched)
+                    RunKeeps.onFatal(
+                        event.code, event.message, VkIdentity.of(params?.vkIdentity), accountLinks,
+                        identity.providerSwitched || params?.providerMoved == true,
+                    )
                 } else {
                     null
                 }
@@ -2015,7 +2029,7 @@ object TunnelManager {
         // the account's token, and the install's device id, go to the core in the bootstrap (card p3-vk-account-entry);
         // a guest run's has no token, and «Авто»'s none yet: its first is asked when the run moves to the account
         val accountRun = !serverRun && (jsHashMode || effectiveAuthMode == CsqttConstants.VkAuth.MODE_ACCOUNT)
-        if (accountRun && params.vkAccessToken.isBlank() && VkIdentity.of(params.vkIdentity) == VkIdentity.Account) {
+        if (accountRun && params.vkAccessToken.isBlank() && !coreStartsWithoutToken(params)) {
             failStartLocked("vk_token_error", "Ошибка: нет аккаунта VK")
             return
         }
@@ -2591,8 +2605,12 @@ object TunnelManager {
                         // the account the run goes on with is the run's from here: every restart below starts from it
                         val nextAccount = (accountExit as? AccountExit.GoOn)?.account?.takeIf { fatalCause == null }
                         val dion = identity.toDion && runParams != null && fatalCause == null
-                        // the account's token is asked again if VK's path is taken after Dion (a refused one is not reused)
-                        if (dion && runParams != null) currentParams = runParams.copy(provider = Provider.DION, vkAccessToken = "")
+                        val movedToDion = dion && nextAccount == null
+                        // the account's token is asked again if VK's path is taken after Dion (a refused one is not reused);
+                        // the restart knows VK already gave nothing (the verify's V4)
+                        if (dion && runParams != null) {
+                            currentParams = runParams.copy(provider = Provider.DION, vkAccessToken = "", providerMoved = true)
+                        }
                         val goesOn = (nextAccount != null && runParams != null) || dion ||
                             (serverCalls != null && fatalCause == null && currentParams?.serverFallback == true)
                         // the next account's last token: a stale one the core renews through VK_TOKEN_NEEDED
@@ -2659,7 +2677,9 @@ object TunnelManager {
                             val reason = lastDiagnostic?.let { " Причина: $it" }.orEmpty()
                             updateLog(
                                 "process_restart",
-                                if (goesOn) {
+                                if (movedToDion) {
+                                    "[DION] Переподключение через Dion"
+                                } else if (goesOn) {
                                     RunKeeps.NEXT_LOG
                                 } else {
                                     "✗ Rust-клиент завершился (код ${exitCode ?: "?"}). Перезапуск...$reason"
@@ -3527,6 +3547,8 @@ data class TunnelParams(
     val vkIdentity: String = VkIdentity.Account.stored,
     // «Провайдер» (`-provider`, card p3-dion): the main call provider of «По ссылкам»; the other is the reserve
     val provider: String = Provider.VK,
+    /** Card p3-dion (the verify's V4): the app moved this run to Dion after VK's account path gave nothing (K5). */
+    val providerMoved: Boolean = false,
     // «Потоки на хеш» of «По хешам»: the core opens this many streams on every hash it is given
     val streamsPerHash: Int = CsqttConstants.Tunnel.STREAMS_PER_HASH_DEFAULT,
     // «Динамически»'s top (card p3-dynamic-streams, review F8): 20, or the profile's subscription power below it

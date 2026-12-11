@@ -65,7 +65,8 @@ internal enum class VkAccess(val hashMode: String, val authMode: String) {
      * Card p3-dion (the review's F3, F4): never with a Dion room — the core asks the token when it takes VK's account path,
      * and goes on with Dion when there is none or VK refuses it.
      */
-    fun needsAccount(identity: VkIdentity, held: Held): Boolean = accountNeed(identity, held) == AccountNeed.Required && !held.dion
+    fun needsAccount(identity: VkIdentity, held: Held): Boolean =
+        accountNeed(identity, held) == AccountNeed.Required && !(this == Hashes && held.dion)
 
     fun needsAccount(identity: VkIdentity, teamsHeld: Boolean): Boolean = needsAccount(identity, Held(teams = teamsHeld))
 
