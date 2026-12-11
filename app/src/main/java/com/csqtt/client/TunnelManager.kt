@@ -514,10 +514,10 @@ object TunnelManager {
      */
     val dynamicBusy = MutableStateFlow<Boolean?>(null)
     /**
-     * Card p3-dynamic-old-server-line: a «Динамически» run holds its top for good, its server being older than 2.6.0 (the
-     * core's STATS `held`); false without a run.
+     * Card p3-dynamic-old-server-line: the streams a «Динамически» run holds for good, its server being older than 2.6.0
+     * (the core's STATS `held`); null otherwise and without a run.
      */
-    val dynamicHeld = MutableStateFlow(false)
+    val dynamicHeld = MutableStateFlow<Int?>(null)
     /**
      * P3 §1.3a: how far the running process's start is, for the line under «Подключение…»; null without a process. It
      * follows that process's [TunnelStartupProgress], which only moves forward.
@@ -1837,7 +1837,7 @@ object TunnelManager {
                 serverSilent.value = false
                 targetWorkers.value = 0
                 dynamicBusy.value = null
-                dynamicHeld.value = false
+                dynamicHeld.value = null
                 startProgress.value = null
                 serverRoutingActive.value = false
                 activeServerRoutingRule.value = null
@@ -2038,6 +2038,9 @@ object TunnelManager {
         wrapAuthTimeoutCount = 0
         activeWorkers.value = 0
         readyAhead.value = 0
+        // what the core before said of its streams is not this one's (the review's F3): until its first STATS
+        dynamicBusy.value = null
+        dynamicHeld.value = null
         resetWorkerRecoveryState()
         startLogReader(identity)
         scheduleStartupDiagnostic(identity)
@@ -2840,7 +2843,7 @@ object TunnelManager {
         serverSilent.value = false
         targetWorkers.value = 0
         dynamicBusy.value = null
-        dynamicHeld.value = false
+        dynamicHeld.value = null
         startProgress.value = null
         vpnRebuildPending.set(false)
         serverRoutingActive.value = false

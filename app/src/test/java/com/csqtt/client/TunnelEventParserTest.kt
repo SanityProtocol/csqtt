@@ -34,13 +34,13 @@ class TunnelEventParserTest {
     @Test
     fun parsesTheDynamicRunsHeld() {
         val held = TunnelEventParser.parse(
-            "__CSQTT_EVENT__|STATS|{\"active\":20,\"bytes_up\":1,\"bytes_down\":2,\"dormant\":false,\"held\":true}"
+            "__CSQTT_EVENT__|STATS|{\"active\":19,\"bytes_up\":1,\"bytes_down\":2,\"dormant\":false,\"held\":15}"
         ) as TunnelEventParser.Event.Stats
-        assertEquals(true to null, held.held to held.busy)
+        assertEquals("the count the core holds, not the streams up", 15 to null, held.held to held.busy)
         val older = TunnelEventParser.parse(
             "__CSQTT_EVENT__|STATS|{\"active\":20,\"bytes_up\":1,\"bytes_down\":2,\"dormant\":false}"
         ) as TunnelEventParser.Event.Stats
-        assertEquals("a line with no `held`, an older core's too, is not held", false, older.held)
+        assertEquals("a line with no `held`, an older core's too, is not held", null, older.held)
     }
 
     @Test

@@ -105,12 +105,12 @@ internal object StreamsLine {
 
     /**
      * [here]: the run is this profile's; [busy]/[held]: the core's STATS; [shown]: the streams up. A run on an older
-     * server holds its top for good — «Всегда 20 — сервер не обновлён»; a run that says neither (a fixed count still
-     * running after the slider moved to «Динамически») says its count alone, as before.
+     * server holds its streams for good — «Всегда 20 — сервер не обновлён» with the count it says; a run that says
+     * neither — one that cannot grow (one link of «По ссылкам», a server's limit of 3) — says its count alone.
      */
-    fun dynamicNow(here: Boolean, busy: Boolean?, held: Boolean, shown: Int): DynamicNow = when {
+    fun dynamicNow(here: Boolean, busy: Boolean?, held: Int?, shown: Int): DynamicNow = when {
         !here -> DynamicNow.None
-        held -> DynamicNow.Held
+        held != null -> DynamicNow.Held
         busy == true -> DynamicNow.Busy
         busy == false -> DynamicNow.Quiet
         shown > 0 -> DynamicNow.Count

@@ -109,18 +109,19 @@ class StreamsLineTest {
 
     /**
      * Card p3-dynamic-old-server-line: the line under a «Динамически» track — «Всегда N — сервер не обновлён» only for a run
-     * the core says holds its top; a run saying neither keeps «Сейчас: N»; nothing of a run that is not this profile's.
+     * the core says holds its streams; a run saying neither (one that cannot grow) keeps «Сейчас: N»; nothing of a run
+     * that is not this profile's.
      */
     @Test
     fun `a held run says always, a quiet or busy one says now, another profile's nothing`() {
-        assertEquals(StreamsLine.DynamicNow.Held, StreamsLine.dynamicNow(here = true, busy = null, held = true, shown = 19))
-        assertEquals(StreamsLine.DynamicNow.Busy, StreamsLine.dynamicNow(here = true, busy = true, held = false, shown = 20))
-        assertEquals(StreamsLine.DynamicNow.Quiet, StreamsLine.dynamicNow(here = true, busy = false, held = false, shown = 3))
+        assertEquals(StreamsLine.DynamicNow.Held, StreamsLine.dynamicNow(here = true, busy = null, held = 20, shown = 19))
+        assertEquals(StreamsLine.DynamicNow.Busy, StreamsLine.dynamicNow(here = true, busy = true, held = null, shown = 20))
+        assertEquals(StreamsLine.DynamicNow.Quiet, StreamsLine.dynamicNow(here = true, busy = false, held = null, shown = 3))
         assertEquals(
-            "a fixed count still running after the slider moved: its count, as before",
-            StreamsLine.DynamicNow.Count, StreamsLine.dynamicNow(here = true, busy = null, held = false, shown = 10),
+            "a run that cannot grow (one link, 3 × 1): its count alone",
+            StreamsLine.DynamicNow.Count, StreamsLine.dynamicNow(here = true, busy = null, held = null, shown = 3),
         )
-        assertEquals(StreamsLine.DynamicNow.None, StreamsLine.dynamicNow(here = true, busy = null, held = false, shown = 0))
-        assertEquals(StreamsLine.DynamicNow.None, StreamsLine.dynamicNow(here = false, busy = null, held = true, shown = 20))
+        assertEquals(StreamsLine.DynamicNow.None, StreamsLine.dynamicNow(here = true, busy = null, held = null, shown = 0))
+        assertEquals(StreamsLine.DynamicNow.None, StreamsLine.dynamicNow(here = false, busy = null, held = 20, shown = 20))
     }
 }

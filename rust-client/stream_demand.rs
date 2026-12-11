@@ -165,15 +165,24 @@ impl StreamDemand {
         self.write(&state, true);
     }
 
-    /// The STATS line's `held` (card p3-dynamic-old-server-line): «Динамически» holding its top because the server is older
-    /// than 2.6.0 — the app's line says «Всегда 20 — сервер не обновлён».
-    fn held_now(&self) -> bool {
-        self.dynamic && self.holds_top()
+    /// Whether the run can hold more than its quiet count at all: its top and the server's number above it. One that
+    /// cannot — «По ссылкам» on one link (3 × 1), a server's limit of 3 — is at its count whatever the server.
+    fn grows(&self) -> bool {
+        self.top.min(self.lock().server) > self.quiet
     }
 
-    /// The STATS line's `busy`: «Динамически» on a server that drops what it lets go of; `None` otherwise.
+    /// The STATS line's `held` (card p3-dynamic-old-server-line): the streams a «Динамически» run holds for good because
+    /// its server is older than 2.6.0 — its target, none above a dead link's handover — so the app's line says «Всегда N
+    /// — сервер не обновлён»; `None` when an updated server would hold no fewer (the review's F1).
+    fn held_now(&self) -> Option<usize> {
+        (self.dynamic && self.holds_top() && self.grows())
+            .then(|| self.target.load(Ordering::Acquire).min(self.cap()).max(1))
+    }
+
+    /// The STATS line's `busy`: «Динамически» on a server that drops what it lets go of, for a run that can grow at all;
+    /// `None` otherwise (a run that cannot grow says its count alone).
     fn busy_now(&self) -> Option<bool> {
-        (self.dynamic && !self.holds_top()).then(|| self.is_busy())
+        (self.dynamic && !self.holds_top() && self.grows()).then(|| self.is_busy())
     }
 
     /// Stream `id` registered: under «Динамически», one of the quiet streams while quiet moves the word.
@@ -344,15 +353,16 @@ fn kept_in(demand: Option<&StreamDemand>, configured: usize) -> usize {
     demand.map_or(configured, StreamDemand::demand)
 }
 
-/// Under «Динамически», whether the run holds the top now (the STATS line's `busy`); `None` for a fixed count, and for
-/// a run whose server holds the top (its line then says the count alone).
+/// Under «Динамически», whether the run holds the top now (the STATS line's `busy`); `None` for a fixed count, for a run
+/// whose server holds the top (it says `held` instead) and for one that cannot grow (its line says the count alone).
 pub fn busy() -> Option<bool> {
     ACTIVE.get().and_then(|demand| demand.busy_now())
 }
 
-/// Whether a «Динамически» run holds its top because its server cannot drop what it lets go of (the STATS line's `held`).
-pub fn held() -> bool {
-    ACTIVE.get().is_some_and(|demand| demand.held_now())
+/// The streams a «Динамически» run holds for good because its server cannot drop what it lets go of (the STATS line's
+/// `held`); `None` otherwise.
+pub fn held() -> Option<usize> {
+    ACTIVE.get().and_then(|demand| demand.held_now())
 }
 
 /// A connect line's word on dropping the streams a run does not keep (`keep-v1`), for the run's demand.
@@ -483,9 +493,15 @@ mod tests {
         old.tick(0);
         assert_eq!(at(&old_target), 20, "a run whose server cannot close shrank");
         assert!(old.holds_top());
-        // card p3-dynamic-old-server-line: said as `held`, never as `busy`
-        assert!(old.held_now() && old.busy_now().is_none());
-        assert!(!demand.held_now(), "a run whose server keeps reported held");
+        // card p3-dynamic-old-server-line: said as `held` with what it holds, never as `busy`
+        assert_eq!((old.held_now(), old.busy_now()), (Some(20), None));
+        assert_eq!(demand.held_now(), None, "a run whose server keeps reported held");
+        // after a dead link's handover it holds the working links' streams, not the top (the review's F2)
+        old.links(15);
+        assert_eq!(old.held_now(), Some(15));
+        // a server's limit at the quiet count: an updated server would hold no more — not held, not busy (F1)
+        set_target_in(Some(&old), 3, &old_target, None);
+        assert_eq!((old.held_now(), old.busy_now()), (None, None));
     }
 
     #[test]
@@ -601,7 +617,7 @@ mod tests {
         demand.tick(0);
         assert_eq!((at(&target), demand.demand()), (9, 9), "a fixed count shrank");
         assert_eq!(demand.busy_now(), None, "a fixed count reported busy");
-        assert!(!demand.held_now(), "a fixed count reported held");
+        assert_eq!(demand.held_now(), None, "a fixed count reported held");
         demand.registered(1);
         assert!(demand.keep_due(1).is_none(), "a word before a link died");
         demand.links(6);
@@ -615,8 +631,20 @@ mod tests {
         set_target_in(Some(&old), 6, &target, None);
         old.server_says_it_keeps(false);
         assert_eq!((at(&target), old.demand()), (6, 9), "an older server's connect line moved a fixed run's target");
-        assert!(!old.held_now(), "a fixed count on an older server reported held: it holds its count anyway");
+        assert_eq!(old.held_now(), None, "a fixed count on an older server reported held: it holds its count anyway");
         old.links(6);
         assert_eq!(old.keep_due(1), None, "a word to a server that cannot keep");
+    }
+
+    /// The review's F1 (and its B2): a run that cannot grow — «По ссылкам» on one link, 3 × 1 — says neither `held` on an
+    /// older server nor `busy` on a new one: its line says the count alone.
+    #[test]
+    fn a_run_that_cannot_grow_says_neither_held_nor_busy() {
+        let (one_link, _) = run(3, 3);
+        one_link.server_says_it_keeps(false);
+        assert_eq!((one_link.held_now(), one_link.busy_now()), (None, None));
+        let (new_server, _) = keeping(3);
+        new_server.tick(BUSY_BYTES);
+        assert_eq!(new_server.busy_now(), None, "a one-link run said «телефон в простое» while loading");
     }
 }

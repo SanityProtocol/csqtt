@@ -595,14 +595,13 @@ private fun DynamicLine(view: TunnelView, idle: String) {
     val busy by TunnelManager.dynamicBusy.collectAsStateWithLifecycle()
     val held by TunnelManager.dynamicHeld.collectAsStateWithLifecycle()
     val shown by TunnelManager.shownWorkers.collectAsStateWithLifecycle()
-    val running by TunnelManager.runningWorkers.collectAsStateWithLifecycle()
     val here = view.running && view.profile == TunnelManager.runTargetProfile()
     when (StreamsLine.dynamicNow(here, busy, held, shown)) {
         StreamsLine.DynamicNow.Busy -> NowLine(stringResource(R.string.tunnel_streams_now_busy, shown))
         StreamsLine.DynamicNow.Quiet -> NowLine(stringResource(R.string.tunnel_streams_now_quiet, shown))
-        // the run's own count (or the server's limit under it), not the streams up a moment: it is what it holds
+        // what the core says it holds (the server's limit under the top, a dead link's handover), not the streams up a moment
         StreamsLine.DynamicNow.Held -> Text(
-            stringResource(R.string.tunnel_streams_held, running),
+            stringResource(R.string.tunnel_streams_held, held ?: shown),
             style = Type.sub.copy(fontWeight = FontWeight.Medium), color = Csq.colors.accentText,
         )
         StreamsLine.DynamicNow.Count -> NowLine(shown.toString())
