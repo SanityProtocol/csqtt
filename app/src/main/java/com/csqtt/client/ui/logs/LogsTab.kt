@@ -23,6 +23,7 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
@@ -172,7 +173,9 @@ private fun Filters(level: LogLevelFilter, source: LogSource?, onLevel: (LogLeve
 private fun FilterChip(text: String, selected: Boolean, onClick: () -> Unit) {
     val colors = Csq.colors
     Box(
-        Modifier.defaultMinSize(minHeight = 30.dp)
+        // drawn 30 dp high as the board's, touched as a 48 dp target (the review's F7)
+        Modifier.minimumInteractiveComponentSize()
+            .defaultMinSize(minHeight = 30.dp)
             .clip(Shape.pill)
             .background(if (selected) colors.accentSoft else colors.raised)
             .selectable(selected = selected, role = Role.RadioButton, onClick = onClick)
@@ -251,7 +254,8 @@ private fun Record(entry: LogEntry) {
             append("  ")
             if (!entry.separator) {
                 withStyle(SpanStyle(color = Ink.termTag, background = Ink.termTagBg, fontSize = Type.tag.fontSize, fontWeight = FontWeight.SemiBold)) {
-                    append("\u2009$tag\u2009")
+                    // narrow no-break spaces: a thin space is a break point, and the one after the tag went at a line's end
+                    append("\u202F$tag\u202F")
                 }
                 append("  ")
             }

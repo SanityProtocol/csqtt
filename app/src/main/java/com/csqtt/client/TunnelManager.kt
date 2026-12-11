@@ -40,6 +40,9 @@ import androidx.compose.runtime.Immutable
  * p3-captcha-more: CoreLogLinesTest reads them in the core.
  */
 internal const val CORE_TOKEN_STALE = "[VK] Токен устарел"
+/** «Динамически»'s grow and shrink as the core prints them after «[ПОТОКИ]» (stream_demand.rs; CoreLogLinesTest). */
+internal const val CORE_STREAM_LOAD = "Идёт загрузка"
+internal const val CORE_STREAM_IDLE = "Простой"
 internal const val CORE_TOKEN_FRESH = "[VK] Свежий токен получен"
 internal const val CORE_RATE_LIMIT = "[VK] Лимит запросов VK"
 
@@ -2240,6 +2243,10 @@ object TunnelManager {
                                 text.contains("ChannelBind", true) -> "stream_probe_rebind" to 58
                                 text.contains("проверяю", true) -> "stream_probe_all" to 58
                                 text.contains("Перезапуск", true) -> "stream_probe_restart" to 59
+                                // «Динамически»'s grow and shrink (stream_demand.rs): said at every load and every quiet
+                                // minute, «Логи»'s heartbeat (card p3-b6a-logs; the operator, 2026-12-11: «Hide under «Обычные»»)
+                                text.startsWith(CORE_STREAM_LOAD) -> "stream_load" to 59
+                                text.startsWith(CORE_STREAM_IDLE) -> "stream_idle" to 59
                                 else -> "stream_probe_${text.take(24).hashCode()}" to 59
                             }
                             updateProcessLog(identity, stableKey, "[ПОТОКИ] $text", priority, isRepair, if (isRepair) LogLevel.ERR else LogLevel.LOG)

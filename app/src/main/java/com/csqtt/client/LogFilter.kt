@@ -13,14 +13,15 @@ internal enum class LogSource { Tunnel, Deploy, Vk }
 internal object LogFilter {
     /**
      * The lines a working connection repeats: the TURN status, the stream probes (TunnelManager's four probe keys — every
-     * other «[ПОТОКИ]» line is news: the review's F2), the stream count, a stream ready, a stream's DTLS status, the
+     * other «[ПОТОКИ]» line is news: the review's F2 —, and «Динамически»'s grow and shrink at each load and each quiet
+     * minute: the operator, 2026-12-11, «Hide under «Обычные»»), the stream count, a stream ready, a stream's DTLS status, the
      * captcha WebView's steps but its result and its hand-over to the manual one (F5), the phone's sleeps and the locks,
      * VK's network probe, the TUN interface's MTU and local network, the core's key. Shown under «Подробные» alone. An
      * error is never one.
      */
     private val heartbeatKeys = setOf(
         "stats", "ready", "dtls_status", "sleep", "sleep_lock", "vk_probe", "vpn_mtu", "vpn_lan_bypass", "wrap_status",
-        "stream_probe_ping", "stream_probe_ack", "stream_probe_rebind", "stream_probe_all",
+        "stream_probe_ping", "stream_probe_ack", "stream_probe_rebind", "stream_probe_all", "stream_load", "stream_idle",
     )
     private val heartbeatPrefixes = listOf("turn_permission", "turn_channel", "turn_ready", "turn_refresh", "captcha_wv_")
     private val captchaNews = setOf("captcha_wv_step_4", "captcha_wv_fallback")
@@ -54,9 +55,13 @@ internal object LogFilter {
      * What [level] and [source] (null: every source) leave of [entries], in order. A record is shown under its own heading —
      * a deploy's under the last «Деплой», the tunnel's and VK's under the last «Подключение #N» — put before it when the
      * heading shown last is another (a deploy runs inside a connection: the book's next lines after its heading may be the
-     * connection's — the review's F1); a heading shown again is a copy with an id of its own (the list's keys stay unique).
-     * So «Ошибки» reads as errors under their connection. «Перезапуск приложения» and the reason under it are always kept,
-     * and no heading of the process before them is carried past them.
+     * connection's — the review's F1); a heading shown again is a copy keyed by the record it is put before (`-id`: unique,
+     * as a record gets one copy at most, and stable while that record stays in the book — the verify's V3). So «Ошибки» reads
+     * as errors under their connection. «Перезапуск приложения» and the reason under it are always kept, and no heading of
+     * the process before them is carried past them. Two things are left as the book has them, said (the verify's V1, V2):
+     * a record with no heading of its own kind before it — a start refused before any connection began, written after a
+     * deploy's lines — stays where it is, its tag naming its source; and «Подробные» with every source is the book itself,
+     * where the heartbeat runs between a deploy's lines and a heading put back before each would be every other line.
      */
     fun shown(entries: List<LogEntry>, level: LogLevelFilter, source: LogSource?): List<LogEntry> {
         if (level == LogLevelFilter.Detailed && source == null) return entries
@@ -77,7 +82,7 @@ internal object LogFilter {
                 levelShows(entry, level) && (source == null || source(entry) == source) -> {
                     val heading = if (source(entry) == LogSource.Deploy) deploy else connection
                     if (heading != null && heading !== last) {
-                        out += if (put.add(heading.id)) heading else heading.copy(id = -1L - out.size)
+                        out += if (put.add(heading.id)) heading else heading.copy(id = -entry.id)
                         last = heading
                     }
                     out += entry

@@ -17,4 +17,13 @@ class CoreLogLinesTest {
             assertTrue(begins, core.contains("crate::log_error!(\"$begins"))
         }
     }
+
+    /** Card p3-b6a-logs: «Динамически»'s grow and shrink reach «Логи» under keys of their own, the reader's heartbeat. */
+    @Test
+    fun `the core prints the streams' load and quiet lines as the reader takes them`() {
+        val demand = listOf(File("rust-client/stream_demand.rs"), File("../rust-client/stream_demand.rs")).first(File::isFile).readText()
+        for (begins in listOf(CORE_STREAM_LOAD, CORE_STREAM_IDLE)) {
+            assertTrue(begins, demand.contains("crate::log_error!(\"[ПОТОКИ] $begins"))
+        }
+    }
 }

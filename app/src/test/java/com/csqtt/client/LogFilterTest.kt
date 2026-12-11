@@ -35,7 +35,7 @@ class LogFilterTest {
     fun `the heartbeat is what a working connection repeats, never an error or a heading`() {
         for (key in listOf("stats", "ready", "dtls_status", "sleep", "sleep_lock", "vk_probe", "vpn_mtu", "vpn_lan_bypass",
             "wrap_status", "turn_permission_status", "turn_channel_status", "turn_ready_status", "turn_refresh_status",
-            "stream_probe_ping", "stream_probe_ack", "stream_probe_rebind", "stream_probe_all", "captcha_wv_step_1",
+            "stream_probe_ping", "stream_probe_ack", "stream_probe_rebind", "stream_probe_all", "stream_load", "stream_idle", "captcha_wv_step_1",
             "captcha_wv_auto_step")) {
             assertTrue(key, LogFilter.heartbeat(line(key, "x")))
         }
@@ -94,7 +94,7 @@ class LogFilterTest {
         // the connection's heading shown before the deploy's comes again after it: a copy, its id its own
         val early = line("vpn_start_error", "Ошибка запуска VPN", isError = true)
         val again = LogFilter.shown(listOf(c1, early, deploy, checkFailed, stop), LogLevelFilter.Errors, null)
-        assertEquals(listOf(c1.id, early.id, deploy.id, checkFailed.id, -1L - 4, stop.id), again.map { it.id })
+        assertEquals(listOf(c1.id, early.id, deploy.id, checkFailed.id, -stop.id, stop.id), again.map { it.id })
         assertEquals(c1.message, again[4].message)
         assertTrue(again[4].separator)
         assertEquals("the list's keys are unique", again.size, again.map { it.id }.toSet().size)
@@ -125,7 +125,7 @@ class LogFilterTest {
         assertEquals(listOf(c1, vk), LogFilter.shown(log, LogLevelFilter.Normal, LogSource.Vk))
         // every source: the connection's lines after the deploy's come under the connection's heading again
         assertEquals(
-            listOf(c1.id, start.id, deploy.id, check.id, -1L - 4, vk.id, pause.id),
+            listOf(c1.id, start.id, deploy.id, check.id, -vk.id, vk.id, pause.id),
             LogFilter.shown(log, LogLevelFilter.Normal, null).map { it.id },
         )
     }
