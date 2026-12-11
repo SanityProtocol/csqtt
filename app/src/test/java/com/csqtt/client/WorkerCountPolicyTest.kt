@@ -229,7 +229,8 @@ class WorkerCountPolicyTest {
     fun `the dynamic top is a power below twenty`() {
         assertEquals(20, WorkerCountPolicy.dynamicTop(null))
         assertEquals(10, WorkerCountPolicy.dynamicTop(10))
-        assertEquals(15, WorkerCountPolicy.dynamicTop(15))
+        assertEquals("the line under the slider says 10 for 15 (whole tens): so does the core", 10, WorkerCountPolicy.dynamicTop(15))
+        assertEquals(StreamsSlider.dynamicReach(15), WorkerCountPolicy.dynamicTop(15))
         assertEquals(20, WorkerCountPolicy.dynamicTop(40))
         assertEquals("a power the slider ignores is none", 20, WorkerCountPolicy.dynamicTop(5))
     }

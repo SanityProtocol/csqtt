@@ -1806,9 +1806,11 @@ async fn request_configuration(
                             if value.contains(":stream-v1") || value.contains(":stream-v2") {
                                 config.server_stream_repair.store(true, Ordering::Release);
                             }
-                            // card p3-dynamic-streams: whether this server drops the streams a run does not keep
-                            crate::stream_demand::server_keeps(value.contains(":keep-v1"));
                             if let Some(agreed) = parse_workers_from_tunconf(&value) {
+                                // card p3-dynamic-streams: whether this server drops the streams a run does not keep —
+                                // read from a connect line only: the hot DNS line (no `workers=`, every server since
+                                // 2.5.0) can land here first, and says nothing of it (the verify's B5)
+                                crate::stream_demand::server_keeps(value.contains(":keep-v1"));
                                 apply_workers_limit(agreed, scale.target, scale.notify);
                             }
                             if let Some(sender) = &config_tx {

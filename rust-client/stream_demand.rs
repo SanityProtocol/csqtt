@@ -165,10 +165,12 @@ impl StreamDemand {
         (self.kept_mask(&self.lock()) & (1u128 << id) != 0).then_some(generation)
     }
 
-    /// The word itself, as it is now: `KEEP:<gen>:<mask>`.
+    /// The word itself, as it is now: `KEEP:<word>:<mask>`. The word is read before the mask (the verify's V3): what moves
+    /// the word is written before it moves, so a mask newer than its word is only said again, never one older answered.
     pub fn keep_message(&self) -> String {
+        let word = self.word.load(Ordering::Acquire);
         let mask = self.kept_mask(&self.lock());
-        format!("KEEP:{}:{mask:x}", self.word.load(Ordering::Acquire))
+        format!("KEEP:{word}:{mask:x}")
     }
 
     pub fn keep_notified(&self) -> tokio::sync::futures::Notified<'_> {
@@ -231,6 +233,11 @@ impl StreamDemand {
         } else {
             return;
         };
+        // a shrink only once the server said it drops what the run lets go of: before its first connect line a run
+        // that grew keeps its top (the verify's B5)
+        if demand < self.demand() && !self.server_keeps() {
+            return;
+        }
         if self.demand.swap(demand, Ordering::AcqRel) == demand {
             return;
         }
@@ -240,7 +247,9 @@ impl StreamDemand {
             crate::log_error!("[ПОТОКИ] Простой {} с: {demand} потока", self.hold.as_secs());
         }
         self.write(&state, true);
-        if demand != self.top {
+        // a shrink is said; so is a grow while a dead link's ids are out («По ссылкам»): the server's repair round would
+        // otherwise lift its mask at the grow and ask for them each minute (the verify's V4)
+        if demand != self.top || state.dead != 0 {
             drop(state);
             self.mark();
         }
@@ -374,7 +383,7 @@ mod tests {
 
     #[test]
     fn the_run_holds_the_top_for_the_hold_and_then_goes_quiet() {
-        let (demand, target) = run(20, 20);
+        let (demand, target) = keeping(20);
         demand.tick(BUSY_BYTES);
         crate::clock::tests::sleep(HOLD - Duration::from_secs(1));
         demand.tick(BUSY_BYTES);
@@ -443,7 +452,7 @@ mod tests {
 
     #[test]
     fn a_sleep_is_quiet_time() {
-        let (demand, target) = run(20, 20);
+        let (demand, target) = keeping(20);
         demand.tick(BUSY_BYTES);
         crate::clock::tests::sleep(Duration::from_secs(3600));
         demand.tick(BUSY_BYTES + 100);
@@ -477,6 +486,20 @@ mod tests {
         assert_eq!(demand.keep_due(1), None);
     }
 
+    /// The verify's B5: before a server said `keep-v1` a run that grew keeps its top — a shrink then would leave the
+    /// server routing to the streams let go of — and shrinks once it did.
+    #[test]
+    fn a_run_shrinks_only_once_its_server_said_it_keeps() {
+        let (demand, target) = run(20, 20);
+        demand.tick(BUSY_BYTES);
+        crate::clock::tests::sleep(HOLD);
+        demand.tick(BUSY_BYTES);
+        assert_eq!(at(&target), 20, "a run shrank before its server said keep-v1");
+        demand.server_says_it_keeps(true);
+        demand.tick(BUSY_BYTES);
+        assert_eq!(at(&target), 3);
+    }
+
     #[test]
     fn a_server_that_cannot_close_is_never_told() {
         let (old, _) = run(20, 20);
@@ -503,9 +526,12 @@ mod tests {
         demand.server_kept(generation);
         demand.links(6, dead);
         assert_eq!(demand.keep_due(4), None, "the same links said again");
-        // busy: the top, without the dead ids; quiet again: the working link's group
+        // busy: the top, without the dead ids — said, so the server's round never asks for them; quiet again: the working
+        // link's group
         demand.tick(BUSY_BYTES);
         assert_eq!(at(&target), 9);
+        let busy_word = demand.keep_due(4).expect("a grow with a dead link is said");
+        assert_eq!(demand.keep_message(), format!("KEEP:{busy_word}:3f0"));
         crate::clock::tests::sleep(HOLD);
         demand.tick(BUSY_BYTES);
         assert_eq!(at(&target), 6);

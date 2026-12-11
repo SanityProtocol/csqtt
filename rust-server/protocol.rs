@@ -5179,7 +5179,9 @@ fn keep_streams(app: &Arc<App>, sender: &Arc<Session>, mask: u128) -> bool {
 }
 
 /// The sessions a KEEP drops: (session id, worker id) of the sender's own device and run whose worker id is not kept;
-/// `None` for a sender with no run yet (no GETCONF, no password), which would match every other such session.
+/// `None` for a sender with no run yet (no GETCONF, no password), which would match every other such session. A session
+/// whose GETCONF is still being handled (its worker id not known yet: `u64::MAX`, no route yet) is not dropped: at a
+/// run's start the KEEP of its first stream would otherwise drop the next one mid-GETCONF (the verify's V2).
 fn streams_let_go(
     sessions: &dashmap::DashMap<u64, Arc<Session>>,
     sender: &Session,
@@ -5194,7 +5196,11 @@ fn streams_let_go(
         .filter_map(|entry| {
             let session = entry.value();
             let worker_id = session.worker_id.load(Ordering::Acquire);
-            if session.id == sender.id || session.device != run.device || keeps_worker(mask, worker_id) {
+            if session.id == sender.id
+                || session.device != run.device
+                || worker_id == u64::MAX
+                || keeps_worker(mask, worker_id)
+            {
                 return None;
             }
             let identity = session_epoch_identity(session);
@@ -7024,6 +7030,7 @@ mod tests {
             add(worker, "pw", phone, 5, "run", worker);
         }
         add(7, "pw", phone, 5, "run", 2); // a second session of a kept id stays
+        add(13, "pw", phone, 5, "run", u64::MAX); // its GETCONF still being handled: no worker id yet, no route
         add(8, "pw", phone, 4, "old-run", 5); // another run of the device: not the KEEP's
         add(9, "pw", DeviceKey::Legacy, 5, "run", 5); // another device of the password
         add(10, "other", phone, 5, "run", 5); // another password
