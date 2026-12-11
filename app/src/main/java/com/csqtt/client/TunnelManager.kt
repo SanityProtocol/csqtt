@@ -269,7 +269,11 @@ object TunnelManager {
     @Volatile
     internal var ownerHashes: List<String> = emptyList()
 
-    /** The server's set of the run as its links sheet shows it (what it last sent, else the link's): what «Логи» number by. */
+    /**
+     * The server's set of the run as its links sheet shows it (what it last sent, else the link's): what «Логи» number by.
+     * A push in the middle of the run replaces it, as it replaces the stored set (the verify's V3).
+     */
+    @Volatile
     internal var ownerSet: List<String> = emptyList()
 
     // S8: the profile this run started from (resolveConnectionSource); hashes the server sends are stored for it
@@ -281,9 +285,9 @@ object TunnelManager {
     internal var sourceLink: String? = null
 
     /** The run's own profile, link and owner hashes (resolveConnectionSource writes them for the profile it resolves). */
-    internal data class RunIdentity(val profile: Int, val link: String?, val ownerHashes: List<String>)
+    internal data class RunIdentity(val profile: Int, val link: String?, val ownerHashes: List<String>, val ownerSet: List<String> = emptyList())
 
-    internal fun runIdentity(): RunIdentity = RunIdentity(sourceProfile, sourceLink, ownerHashes)
+    internal fun runIdentity(): RunIdentity = RunIdentity(sourceProfile, sourceLink, ownerHashes, ownerSet)
 
     /**
      * The profile a pick is switching the run to, until switchProfile applies it or the run ends (verify N1): picks and
@@ -298,6 +302,7 @@ object TunnelManager {
         sourceProfile = identity.profile
         sourceLink = identity.link
         ownerHashes = identity.ownerHashes
+        ownerSet = identity.ownerSet
     }
 
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -1153,6 +1158,8 @@ object TunnelManager {
                 if (link != null) {
                     // masked in every later line, like the link's; stored for the next connect, a recovery restart included
                     ownerHashes = (ownerHashes + event.hashes).distinct()
+                    // the push is the server's whole current set (card p3-teams-links, A2): «Логи» number by it from here
+                    ownerSet = event.hashes
                     val profile = sourceProfile
                     activeContext()?.let { ctx ->
                         activeScope.launch {

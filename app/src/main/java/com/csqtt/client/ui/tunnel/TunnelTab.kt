@@ -974,7 +974,8 @@ private fun AccountControls(view: TunnelView) {
     // card p3-teams-guests: what the pair does with the account (VkAccess.accountNeed) — nothing for a guest (T4, T6);
     // «Авто»'s reserve with the sign-in secondary and its line (T1, D12) or the account named as the reserve (T3); the
     // account itself as before (T5)
-    val need = view.access.accountNeed(view.identity, view.teamsHeld)
+    // «Потоки на ссылку»'s count of VK links (the review's F9) is the VK links the account could join
+    val need = view.access.accountNeed(view.identity, view.teamsHeld, vkHeld = view.startHashes > 0)
     if (need == AccountNeed.None) return
     val reserve = need == AccountNeed.Reserve
     if (!view.accountsListed) {

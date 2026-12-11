@@ -426,7 +426,8 @@ private fun Streams(view: TunnelView) {
     }
     if (limit != null) Text(stringResource(R.string.tunnel_streams_limit, limit), style = Type.sub, color = colors.muted)
     // D23: under «Авто» the account is the reserve — what it takes if it steps in, said, with no slider of its own
-    if (teamsRun && view.identity == VkIdentity.Auto) {
+    // (only where a VK link is: with none the account has nothing to join — the verify's V1)
+    if (teamsRun && view.identity == VkIdentity.Auto && view.startHashes > 0) {
         Text(stringResource(R.string.tunnel_streams_teams_reserve, CsqttConstants.Tunnel.STREAMS_PER_HASH_DYNAMIC_TOP), style = Type.sub, color = colors.muted)
     }
 }

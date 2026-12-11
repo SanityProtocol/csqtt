@@ -11017,6 +11017,7 @@ const PANEL_HTML: &str = concat!(
             if (!r.ok) return;
             const x = await r.json();
             renderTeamsLinks(x.teams_links, x.vk_account);
+            renderVkAccount(x.vk_account);
         }
 
         // «Аккаунт VK сервера» (card p3-vk-server-calls, D2, D8; card p3-teams-guests: optional — the server enters as VK
@@ -11026,9 +11027,12 @@ const PANEL_HTML: &str = concat!(
             const state = (st && st.state) || 'none';
             const guests = (st && st.guests) || 'ok';
             const issued = (st && st.issued) || 0;
+            // only «С сервера» uses the server's account (card p3-teams-links, the verify's V2): under the other ways it stays
+            // the reserve whatever VK does with guests
+            const used = state === 'ok' && guests === 'closed' && savedVkCalls === 'server';
             const line = document.getElementById('vkAccountState');
             if (line) {
-                if (state === 'ok' && guests === 'closed') {
+                if (used) {
                     line.textContent = 'id ' + (st.user_id || '—') + ' · используется: VK не пускает гостей · выдано ' + issued + ' ' + loginsWord(issued);
                     line.style.color = 'var(--warn)';
                 } else if (state === 'ok') {
@@ -11051,7 +11055,7 @@ const PANEL_HTML: &str = concat!(
             const note = document.getElementById('vkAccountNote');
             if (note) note.textContent = state !== 'ok'
                 ? 'Запасной путь: сервер войдёт через этот аккаунт, если VK закроет вход гостям. Хранится на сервере зашифрованным, в экспорт не попадает.'
-                : guests === 'closed'
+                : used
                     ? 'Сервер вернётся к гостям сам, как только VK снова их пустит.'
                     : 'Сервер войдёт через этот аккаунт, только если VK закроет вход гостям.';
             const offered = guests === 'ok' || state === 'ok';

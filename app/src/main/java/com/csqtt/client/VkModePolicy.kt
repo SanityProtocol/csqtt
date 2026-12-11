@@ -34,7 +34,7 @@ internal enum class VkAccess(val hashMode: String, val authMode: String) {
      *   straight to it (Round 8); «Без входа» needs none, and with no Teams link cannot run ([guestCannotJoin]).
      * - «С сервера»: the server enters; «Авторизация» rules only the run's fallback when the server gives nothing.
      */
-    fun accountNeed(identity: VkIdentity, teamsHeld: Boolean): AccountNeed = when (this) {
+    fun accountNeed(identity: VkIdentity, teamsHeld: Boolean, vkHeld: Boolean = true): AccountNeed = when (this) {
         Around -> when (identity) {
             VkIdentity.Account -> AccountNeed.Required
             VkIdentity.Auto -> AccountNeed.Reserve
@@ -42,7 +42,9 @@ internal enum class VkAccess(val hashMode: String, val authMode: String) {
         }
         Hashes -> when (identity) {
             VkIdentity.Guest -> AccountNeed.None
-            VkIdentity.Auto -> if (teamsHeld) AccountNeed.Reserve else AccountNeed.Required
+            // with Teams links only the account has nothing to join: the core runs as «Без входа» (the review's F1; the
+            // verify's V1 — «Туннель» offers no reserve it would never use)
+            VkIdentity.Auto -> if (!teamsHeld) AccountNeed.Required else if (vkHeld) AccountNeed.Reserve else AccountNeed.None
             VkIdentity.Account -> AccountNeed.Required
         }
         Server -> AccountNeed.None

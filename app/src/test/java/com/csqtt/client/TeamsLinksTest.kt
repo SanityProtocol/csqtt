@@ -65,6 +65,8 @@ class TeamsLinksTest {
         assertEquals(AccountNeed.Reserve, VkAccess.Hashes.accountNeed(VkIdentity.Auto, teamsHeld = true))
         assertEquals(AccountNeed.None, VkAccess.Hashes.accountNeed(VkIdentity.Guest, teamsHeld = true))
         assertEquals(AccountNeed.Required, VkAccess.Hashes.accountNeed(VkIdentity.Account, teamsHeld = true))
+        // Teams links and no VK link: nothing for the account to join, no reserve offered (the verify's V1)
+        assertEquals(AccountNeed.None, VkAccess.Hashes.accountNeed(VkIdentity.Auto, teamsHeld = true, vkHeld = false))
         // with none: as before card B
         assertEquals(AccountNeed.Required, VkAccess.Hashes.accountNeed(VkIdentity.Auto, teamsHeld = false))
         assertTrue(VkAccess.Hashes.guestCannotJoin(VkIdentity.Guest, teamsHeld = false))
