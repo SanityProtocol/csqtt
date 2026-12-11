@@ -38,8 +38,16 @@ internal object AppUpdates {
     suspend fun restore(store: SettingsStore, localVersion: String) {
         if (!restored.compareAndSet(false, true)) return
         val kept = AppReleaseInfo.fromJson(store.updateOffer.first()) ?: return
-        if (isNewerVersion(localVersion, kept.versionTag)) offerState.compareAndSet(null, kept) else store.dropUpdateOffer()
+        if (keptOfferStands(localVersion, kept)) offerState.compareAndSet(null, kept) else store.dropUpdateOffer()
     }
+
+    /**
+     * Whether a kept offer is still one this build's own check could make (M-91): newer than the build, and a prerelease
+     * only for a prerelease build — a beta's offer left unanswered is dropped by the stable build installed over it (the
+     * review's F1 of B6b-2).
+     */
+    internal fun keptOfferStands(localVersion: String, kept: AppReleaseInfo): Boolean =
+        isNewerVersion(localVersion, kept.versionTag) && (!kept.prerelease || AppVersion.parse(localVersion)?.isPrerelease == true)
 
     /** The hourly check: a newer release is offered unless the user postponed that version. */
     suspend fun checkAutomatic(store: SettingsStore, localVersion: String, reason: String) {

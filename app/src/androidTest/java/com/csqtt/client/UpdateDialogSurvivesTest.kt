@@ -42,9 +42,10 @@ class UpdateDialogSurvivesTest {
     private val store by lazy { SettingsStore(context) }
     private var intervalBefore = 0
 
+    // a stable release: the bench's build is a stable one, which keeps no prerelease offer (the review's F1)
     private val offered = AppReleaseInfo(
-        "v9.9.9-beta1", "https://github.com/SanityProtocol/csqtt/releases/tag/v9.9.9-beta1", "2026-11-28T10:00:00Z",
-        prerelease = true, notes = "исправления подключения через TCP",
+        "v9.9.9", "https://github.com/SanityProtocol/csqtt/releases/tag/v9.9.9", "2026-11-28T10:00:00Z",
+        prerelease = false, notes = "исправления подключения через TCP",
     )
 
     @Before
@@ -71,7 +72,7 @@ class UpdateDialogSurvivesTest {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             // the stored offer comes back at the first start of the process, with its day, its notes and the prerelease chip
             compose.waitUntil(10_000) { shown(TITLE) }
-            assertTrue(shown("csqtt 9.9.9-beta1 · 28 ноября") && shown("исправления подключения через TCP") && shown("бета"))
+            assertTrue(shown("csqtt 9.9.9 · 28\u00A0ноября") && shown("исправления подключения через TCP") && !shown("бета"))
 
             scenario.onActivity { it.nav.select(Tab.Tunnel) }
             compose.waitForIdle()
@@ -87,9 +88,9 @@ class UpdateDialogSurvivesTest {
 
             compose.onNode(hasText("Позже")).performClick()
             compose.waitUntil(5_000) { !shown(TITLE) && shown("Обновление отложено на 24 часа") }
-            runBlocking {
-                assertEquals("", store.updateOffer.first())
-                assertEquals(offered.versionTag, store.updatePostponeVersion.first())
+            // the store's write runs on the app's scope: waited for, not read at once (the review's F5a)
+            compose.waitUntil(5_000) {
+                runBlocking { store.updateOffer.first() == "" && store.updatePostponeVersion.first() == offered.versionTag }
             }
             AppUpdates.forget()
             scenario.recreateFromSavedStateAlone()
@@ -105,15 +106,34 @@ class UpdateDialogSurvivesTest {
             compose.waitUntil(10_000) { shown(TITLE) }
             Espresso.pressBack()
             compose.waitUntil(5_000) { !shown(TITLE) && shown("Обновление отложено на 24 часа") }
-            runBlocking { assertEquals(offered.versionTag, store.updatePostponeVersion.first()) }
+            compose.waitUntil(5_000) { runBlocking { store.updatePostponeVersion.first() } == offered.versionTag }
         }
-        // an offer of a version no newer than this build: not asked, and dropped from the store
-        runBlocking { store.saveUpdateOffer(offered.copy(versionTag = "v1.0.0").toJson()) }
-        AppUpdates.forget()
-        ActivityScenario.launch(MainActivity::class.java).use {
-            compose.waitUntil(10_000) { shown("Главная") }
-            compose.waitUntil(5_000) { runBlocking { store.updateOffer.first() } == "" }
-            assertTrue(!shown(TITLE))
+        // an offer of a version no newer than this build, and a prerelease kept for this stable build (the review's F1): not
+        // asked, and dropped from the store
+        for (stale in listOf(offered.copy(versionTag = "v1.0.0"), offered.copy(versionTag = "v9.9.9-beta1", prerelease = true))) {
+            runBlocking { store.saveUpdateOffer(stale.toJson()) }
+            AppUpdates.forget()
+            ActivityScenario.launch(MainActivity::class.java).use {
+                compose.waitUntil(10_000) { shown("Главная") }
+                compose.waitUntil(5_000) { runBlocking { store.updateOffer.first() } == "" }
+                assertTrue("$stale", !shown(TITLE))
+            }
         }
+    }
+
+    /** «Обновить» answers the offer: the kept one goes (the review's F5c; the browser itself is not opened here). */
+    @Test
+    fun updateAnswersTheOffer() {
+        AppUpdates.accept(store, offered)
+        compose.waitUntil(5_000) { runBlocking { store.updateOffer.first() } == "" }
+    }
+
+    /** GitHub's null day and body read as none on the phone's own org.json, which says «null» for them (the review's F5b). */
+    @Test
+    fun theFeedsNullDayAndBodyAreNoneOnThePhone() {
+        val feed = parseReleaseFeed("""[{"tag_name": "v2.6.1", "html_url": "https://x", "published_at": null, "body": null, "assets": []}]""")!!
+        assertEquals("", feed[0].publishedAt)
+        assertEquals("", feed[0].body)
+        assertEquals("", feed[0].offered().notes)
     }
 }

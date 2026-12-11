@@ -71,6 +71,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.csqtt.client.Messages
+import com.csqtt.client.ui.shell.LocalOwners
 import com.csqtt.client.R
 import com.csqtt.client.ui.design.Csq
 import com.csqtt.client.ui.design.Icons
@@ -166,7 +167,9 @@ internal fun Sheet(
     onDismiss: () -> Unit,
     title: String? = null,
     subtitle: String? = null,
-    messages: Messages? = null,
+    // the shell's own by default (P3 B6b-2, the review's F2): a message raised while any sheet is open — «Обновление
+    // отложено…», «Неверная ссылка CSQTT» — is seen at the sheet's foot, not under its window
+    messages: Messages? = LocalOwners.current.messages,
     /** The content holds a lazy list that scrolls by itself, given the room the sheet has left (weight it). */
     lazy: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,

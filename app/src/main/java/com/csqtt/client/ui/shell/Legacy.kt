@@ -2,9 +2,7 @@ package com.csqtt.client.ui.shell
 
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -19,10 +17,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.SnapshotStateMap
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.unit.Density
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.csqtt.client.CSQTTTypography
 import com.csqtt.client.CsqttConstants
 import com.csqtt.client.HomeLayout
 import com.csqtt.client.SettingsStore
@@ -40,10 +35,6 @@ import androidx.compose.ui.res.stringResource
 import com.csqtt.client.ui.home.HomeTab
 import com.csqtt.client.ui.routes.RoutesTab
 import com.csqtt.client.ui.logs.LogsTab
-import com.csqtt.client.ui.legacy.design.CsqttDarkExtendedColors
-import com.csqtt.client.ui.legacy.design.CsqttLightExtendedColors
-import com.csqtt.client.ui.legacy.design.CsqttMaterialShapes
-import com.csqtt.client.ui.legacy.design.LocalCsqttExtendedColors
 import com.csqtt.client.ui.server.ServerTab
 import com.csqtt.client.ui.tunnel.TunnelTab
 import com.csqtt.client.ui.tunnel.leftNoteEpoch
@@ -54,22 +45,6 @@ import kotlinx.coroutines.launch
  * Classic's screens inside the new shell (P3-PLAN §1.1). Each tab's card replaces its screen here and deletes it; B7
  * deletes this file with what is left.
  */
-
-/** Classic's screens keep what they were drawn for until they go: a pinned font scale, their Material shapes and type. */
-@Composable
-internal fun LegacyFrame(content: @Composable () -> Unit) {
-    val density = LocalDensity.current
-    val pinned = remember(density.density) { Density(density.density, 1f) }
-    CompositionLocalProvider(
-        LocalCsqttExtendedColors provides if (Csq.colors.isDark) CsqttDarkExtendedColors else CsqttLightExtendedColors,
-        LocalDensity provides pinned,
-    ) {
-        MaterialTheme(
-            colorScheme = MaterialTheme.colorScheme, typography = CSQTTTypography, shapes = CsqttMaterialShapes,
-            content = content,
-        )
-    }
-}
 
 /** A map of short texts in the screen's saved state, key and value in turn. */
 private val StringMapSaver = listSaver<SnapshotStateMap<String, String>, String>(

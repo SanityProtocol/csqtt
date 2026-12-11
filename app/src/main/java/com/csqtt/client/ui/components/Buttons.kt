@@ -80,6 +80,8 @@ internal fun Btn(
     enabled: Boolean = true,
     icon: ImageVector? = null,
     busy: Boolean = false,
+    /** What a tap does, for TalkBack, where the word does not say it (a button that leaves the app). */
+    onClickLabel: String? = null,
 ) {
     val colors = Csq.colors
     val ground = when (kind) {
@@ -106,7 +108,7 @@ internal fun Btn(
             .clip(Shape.pill)
             .background(ground)
             .border(1.dp, edge, Shape.pill)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .clickable(enabled = enabled, role = Role.Button, onClickLabel = onClickLabel, onClick = onClick)
             .padding(horizontal = if (small) 12.dp else 16.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically,

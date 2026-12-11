@@ -69,6 +69,7 @@ internal fun UpdateOfferDialog() {
                     openOutside(context, release.releaseUrl, messages)
                 },
                 Modifier.defaultMinSize(minWidth = 140.dp), kind = BtnKind.Primary, icon = Icons.download,
+                onClickLabel = stringResource(R.string.about_opens_outside),
             )
         },
     ) {
@@ -102,6 +103,7 @@ internal fun UpdateOfferDialog() {
  */
 internal fun releaseDay(publishedAt: String, today: LocalDate = LocalDate.now(), zone: ZoneId = ZoneId.systemDefault()): String? {
     val day = runCatching { OffsetDateTime.parse(publishedAt).atZoneSameInstant(zone).toLocalDate() }.getOrNull() ?: return null
-    val pattern = if (day.year == today.year) "d MMMM" else "d MMMM yyyy"
+    // no-break spaces: «28 ноября» never splits across lines (the review's F3)
+    val pattern = if (day.year == today.year) "d\u00A0MMMM" else "d\u00A0MMMM\u00A0yyyy"
     return DateTimeFormatter.ofPattern(pattern, Locale.forLanguageTag("ru")).format(day)
 }
