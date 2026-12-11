@@ -102,8 +102,8 @@ class RunStartLineTest {
     @Test
     fun `the notification names a reconnect onto the run's own profile, and a switch onto another`() {
         assertEquals("Переподключение…", ProfileSwitch.notice(target = 2, runProfile = 2))
-        assertEquals("Переключение профиля...", ProfileSwitch.notice(target = 3, runProfile = 2))
-        assertEquals("Переключение профиля...", ProfileSwitch.notice(target = null, runProfile = 2))
+        assertEquals("Переключение профиля…", ProfileSwitch.notice(target = 3, runProfile = 2))
+        assertEquals("Переключение профиля…", ProfileSwitch.notice(target = null, runProfile = 2))
     }
 
     /**

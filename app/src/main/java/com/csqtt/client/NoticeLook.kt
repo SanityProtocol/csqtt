@@ -32,23 +32,11 @@ internal fun toneColor(context: Context, tone: Tone): Int {
     val palette = if (night) DarkPalette else LightPalette
     return when (tone) {
         Tone.Working -> palette.accent
-        Tone.Off -> palette.muted
+        // «Главная»'s roundel and the board draw off on «track» (the review's F5)
+        Tone.Off -> palette.track
         Tone.NeedsYou -> palette.warn
         Tone.Failed -> palette.danger
         Tone.Done -> palette.ok
-    }.toArgb()
-}
-
-/** The C's own colour on a tone's ground, as «Главная»'s roundel draws it (CRoundel): white, the dark theme's soft grounds. */
-internal fun toneInk(context: Context, tone: Tone): Int {
-    val night = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
-    val palette = if (night) DarkPalette else LightPalette
-    return when (tone) {
-        Tone.Working -> palette.onAccent
-        Tone.Off -> androidx.compose.ui.graphics.Color.White
-        Tone.NeedsYou -> palette.onWarn
-        Tone.Failed -> palette.onDanger
-        Tone.Done -> palette.onOk
     }.toArgb()
 }
 

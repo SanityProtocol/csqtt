@@ -51,7 +51,7 @@ internal object ProfileSwitch {
      * The notification while the service builds the next connection of a run that is on: onto another profile, or —
      * «Переподключить» — onto its own ([target] is where the run goes, null for a switch with no pick).
      */
-    fun notice(target: Int?, runProfile: Int): String = if (target != null && target == runProfile) "Переподключение…" else "Переключение профиля..."
+    fun notice(target: Int?, runProfile: Int): String = if (target != null && target == runProfile) "Переподключение…" else "Переключение профиля…"
 }
 
 /** How a reconnect reaches the service; an instrumented test puts a recorder here (there is no tunnel to reconnect). */

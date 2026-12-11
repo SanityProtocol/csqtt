@@ -14,25 +14,12 @@
     android:paddingTop="8dp"
     android:paddingBottom="8dp">
 
-    <FrameLayout
+    <ImageView
+        android:id="@+id/widget_roundel"
         android:layout_width="36dp"
-        android:layout_height="36dp">
-
-        <ImageView
-            android:id="@+id/widget_roundel"
-            android:layout_width="match_parent"
-            android:layout_height="match_parent"
-            android:importantForAccessibility="no"
-            android:src="@drawable/widget_roundel" />
-
-        <ImageView
-            android:id="@+id/widget_c"
-            android:layout_width="24dp"
-            android:layout_height="24dp"
-            android:layout_gravity="center"
-            android:importantForAccessibility="no"
-            android:src="@drawable/ic_stat_c" />
-    </FrameLayout>
+        android:layout_height="36dp"
+        android:importantForAccessibility="no"
+        android:src="@drawable/widget_roundel_off" />
 
     <LinearLayout
         android:layout_width="0dp"
@@ -64,8 +51,9 @@
             android:textSize="12.5sp" />
     </LinearLayout>
 
+    <!-- two buttons, one shown: their colours come from resources, so the launcher draws them in its mode (the review's F1) -->
     <TextView
-        android:id="@+id/widget_toggle_btn"
+        android:id="@+id/widget_toggle_primary"
         android:layout_width="wrap_content"
         android:layout_height="36dp"
         android:background="@drawable/bg_widget_button_primary"
@@ -77,4 +65,18 @@
         android:textColor="@color/widget_on_accent"
         android:textSize="13.5sp"
         android:textStyle="bold" />
+
+    <TextView
+        android:id="@+id/widget_toggle_outline"
+        android:layout_width="wrap_content"
+        android:layout_height="36dp"
+        android:background="@drawable/bg_widget_button_outline"
+        android:gravity="center"
+        android:maxLines="1"
+        android:paddingStart="14dp"
+        android:paddingEnd="14dp"
+        android:textColor="@color/widget_text"
+        android:textSize="13.5sp"
+        android:textStyle="bold"
+        android:visibility="gone" />
 </LinearLayout>

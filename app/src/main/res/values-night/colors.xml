@@ -12,4 +12,8 @@
     <color name="widget_muted">#AEB3BD</color>
     <color name="widget_accent">#1F6FE0</color>
     <color name="widget_on_accent">#FFFFFF</color>
+    <color name="widget_tone_working">#1F6FE0</color>
+    <color name="widget_tone_off">#6B7382</color>
+    <color name="widget_tone_needs_you">#FFAD68</color>
+    <color name="widget_ink_needs_you">#3A2716</color>
 </resources>

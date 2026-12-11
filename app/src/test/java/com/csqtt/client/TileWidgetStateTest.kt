@@ -80,4 +80,14 @@ class TileWidgetStateTest {
         // the lock screen shows the notice: the Wi-Fi pause names no network (B5f2, F6), the board's «· Дом» left out
         assertEquals("Пауза Wi-Fi", wifi.title)
     }
+
+    @Test
+    fun `a notice is posted again when its body or its run's start changes, not only its title and line`() {
+        // the review's F4: the throttle compares what tells two notices apart; the profile's name is in the body alone
+        val notice = tunnelNoticeFor(ConnectionState.Connected(20), "↓ 1 МБ/с", 20, 20)
+        val a = NoticeParts(notice, "Хельсинки", 1_000L)
+        assertFalse(a.said == NoticeParts(notice, "Дом", 1_000L).said)
+        assertFalse(a.said == NoticeParts(notice, "Хельсинки", 9_000L).said)
+        assertEquals(a.said, NoticeParts(notice, "Хельсинки", 1_000L).said)
+    }
 }

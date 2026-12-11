@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The widget narrower than its full row (P3 B6b-3, the review's F2): the C is the button, the state's word beside it,
+     on two lines rather than cut; «Подключение…», the longest word, on one at two cells (~140 dp). -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_container"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/bg_widget_card"
+    android:gravity="center_vertical"
+    android:orientation="horizontal"
+    android:paddingStart="6dp"
+    android:paddingEnd="6dp"
+    android:paddingTop="4dp"
+    android:paddingBottom="4dp">
+
+    <ImageView
+        android:id="@+id/widget_roundel"
+        android:layout_width="32dp"
+        android:layout_height="32dp"
+        android:src="@drawable/widget_roundel_off" />
+
+    <TextView
+        android:id="@+id/widget_status"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="6dp"
+        android:layout_weight="1"
+        android:maxLines="2"
+        android:text="@string/widget_disconnected"
+        android:textColor="@color/widget_text"
+        android:textSize="12sp" />
+</LinearLayout>

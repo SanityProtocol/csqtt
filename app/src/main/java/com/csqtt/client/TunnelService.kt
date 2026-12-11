@@ -1430,7 +1430,9 @@ class TunnelService : Service() {
             false,
             LogLevel.NET,
         )
-        updateNotification("")
+        // the pause's stop left the run off and the restore has not begun it again: say the start it begins, never the
+        // «Отключено» the inputs read at this moment (the review's F3 of B6b-3)
+        updateNotification(createNotification(state = ConnectionState.Preparing))
         if (!restoreTunnel()) stopTunnel()
     }
 
@@ -1649,12 +1651,12 @@ class TunnelService : Service() {
             return
         }
         val state = TunnelManager.connectionState.value
-        val notification = createNotification(statusText(state), state)
-        val said = notification.extras.let { "${it.getCharSequence(Notification.EXTRA_TITLE)}\n${it.getCharSequence(Notification.EXTRA_TEXT)}" }
-        // the state's word goes out at once; the stream count and the figures wait for the 5 s spacing
+        val parts = noticeParts(statusText(state), state)
+        // the state's word goes out at once; the stream count and the figures wait for the 5 s spacing; the notice is built
+        // only when posted (M-48; the review's F4), its every word and the run's start in the comparison
         if (!notificationThrottle.shouldPost(
                 state = state.label,
-                text = said,
+                text = parts.said,
                 nowMs = SystemClock.elapsedRealtime(),
                 screenOn = true,
                 visible = ::isNotificationVisible,
@@ -1662,7 +1664,7 @@ class TunnelService : Service() {
         ) {
             return
         }
-        getSystemService(NotificationManager::class.java).notify(TUNNEL_NOTIFICATION_ID, notification)
+        getSystemService(NotificationManager::class.java).notify(TUNNEL_NOTIFICATION_ID, parts.build(this))
     }
 
     /** The traffic; in a list rule on a Wi-Fi whose name Android does not give, why the pause does not act (B5f2, M-54). */
@@ -1702,19 +1704,20 @@ class TunnelService : Service() {
      * transition posts right after it changes them, before the combined flow has moved (the plan's review, Round 2) —
      * with [line] under its word where the state has no line of its own (P3 B6b-3, F-Notifications).
      */
-    private fun createNotification(line: String = "", state: ConnectionState = TunnelManager.currentConnectionState()): Notification {
+    private fun createNotification(line: String = "", state: ConnectionState = TunnelManager.currentConnectionState()): Notification =
+        noticeParts(line, state).build(this)
+
+    private fun noticeParts(line: String, state: ConnectionState): NoticeParts {
         val work = TunnelManager.pausedForWork.value
         val uptime = TunnelManager.uptime.value
-        return tunnelNotification(
-            this,
+        return NoticeParts(
             tunnelNoticeFor(
                 state, line, TunnelManager.shownWorkers.value, TunnelManager.runningWorkers.value,
                 work?.let { WorkPause.NOTICE_TITLE to it.notice },
             ),
             profileName = profileNames[TunnelManager.runTargetProfile()],
             // the run's time, ticked by the system itself (no repost), while the connection carries traffic
-            startedAtWallMs = uptime.startedAtMs.takeIf { it > 0 && showsTraffic(state) }
-                ?.let { System.currentTimeMillis() - (SystemClock.elapsedRealtime() - it) },
+            startedAtMs = uptime.startedAtMs.takeIf { it > 0 && showsTraffic(state) },
         )
     }
 
@@ -1951,3 +1954,13 @@ internal fun tunnelNotification(
  * in, the system's light or dark (an app set to dark over a light system still has a light shade).
  */
 internal fun pauseColor(context: Context): Int = toneColor(context, Tone.NeedsYou)
+
+/** What the tunnel's notice is made of; [said] is what tells two of them apart, [build] makes it (only when posted). */
+internal data class NoticeParts(val notice: TunnelNotice, val profileName: String?, val startedAtMs: Long?) {
+    val said: String get() = listOf(notice.title, notice.text, profileName.orEmpty(), startedAtMs?.toString().orEmpty()).joinToString("\n")
+
+    fun build(context: Context): Notification = tunnelNotification(
+        context, notice, profileName,
+        startedAtMs?.let { System.currentTimeMillis() - (SystemClock.elapsedRealtime() - it) },
+    )
+}
