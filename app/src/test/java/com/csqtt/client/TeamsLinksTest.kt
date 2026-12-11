@@ -207,6 +207,14 @@ class TeamsLinksTest {
     }
 
     @Test
+    fun `the server's account is «используется» only on «С сервера» (verify 2's W1)`() {
+        fun status(calls: String) = ServerVkAccount.Status("ok", "7654321", "token", 0, "", calls, guests = "closed")
+        assertTrue(status(VkAccess.CALLS_SERVER).inUse)
+        assertFalse(status(VkAccess.CALLS_HASHES).inUse)
+        assertFalse(status("").inUse)
+    }
+
+    @Test
     fun `the sheet keeps a Teams link whole and drops a Teams address that is no call link`() {
         assertEquals("$teams1,$vk1", hashesToStore(listOf(teams1, "calls.myteam.mail.ru/meet/42mQNvXk7pLr2", vk1, "")))
     }

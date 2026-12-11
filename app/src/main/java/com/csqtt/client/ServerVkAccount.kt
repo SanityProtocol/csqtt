@@ -28,8 +28,11 @@ internal object ServerVkAccount {
          */
         val guests: String = GUESTS_OK,
     ) {
-        /** The account is making the server's logins: VK lets no guest in. */
-        val inUse: Boolean get() = works && guests == GUESTS_CLOSED
+        /**
+         * The account is making the server's logins: VK lets no guest in, on «С сервера» — the one way that uses it (card
+         * p3-teams-links, verify 2's W1: the server's own panel says the same since the verify's V2)
+         */
+        val inUse: Boolean get() = works && guests == GUESTS_CLOSED && offersServerCalls
 
         val works: Boolean get() = state == STATE_OK
         val held: Boolean get() = state != STATE_NONE
