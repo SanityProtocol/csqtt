@@ -161,6 +161,11 @@ mod tests {
         let (links, changed) = refresh(&vk, Vec::new()).await;
         assert!(links.is_empty() && !changed);
         assert_eq!(script.guest_steps("rapi/auth/guest"), 1, "one refused guest, no second try this pass");
+        // the panel says it (the review's F4): guests closed — and open again once a guest of the keeper gets in
+        assert_eq!(vk.status().guests, "closed");
+        let (links, _) = refresh(&vk, Vec::new()).await;
+        assert_eq!(links.len(), KEEP);
+        assert_eq!(vk.status().guests, "ok");
     }
 
     #[test]

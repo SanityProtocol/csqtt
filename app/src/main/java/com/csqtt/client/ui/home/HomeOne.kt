@@ -186,6 +186,14 @@ internal fun HomeOne(view: HomeView) {
                                 }
                                 is HomeNotice.Stopped -> {
                                     NoteLine(notice.cause, colors.danger)
+                                    // «Авто» with no VK link for the account (card p3-teams-links, D27)
+                                    if (notice.toOwnCall) {
+                                        NoteLine(stringResource(R.string.home_no_vk_links_text), colors.muted)
+                                        NoteButtons {
+                                            TextBtn(stringResource(R.string.tunnel_owner_hashes), view.actions.openLinks)
+                                            TextBtn(stringResource(R.string.home_to_own_call), view.actions.toOwnCall)
+                                        }
+                                    }
                                     // «Без входа» the guest path could not carry (card p3-teams-guests, D15, D16)
                                     if (notice.toAuto) {
                                         NoteLine(

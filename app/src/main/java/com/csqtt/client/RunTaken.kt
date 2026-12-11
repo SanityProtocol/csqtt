@@ -169,10 +169,15 @@ internal object RunPending {
         differs(RunKey.SRTP, s.srtpMode != t.srtpMode)
         differs(RunKey.TRANSPORT, s.turnTransport != t.turnTransport)
         differs(RunKey.DPI, dpiInUse(s.turnTransport, s.dpiSplit) != dpiInUse(t.turnTransport, t.dpiSplit))
-        // the slider of the way the run took: «Потоки на хеш» in «По хешам», the total in «Свой звонок»
+        // the slider of the way the run took: «Потоки на хеш» in «По хешам», the total in «Свой звонок» — and in a «По ссылкам»
+        // run as a guest in VK Teams links (card p3-teams-links, D23; the review's F3)
         differs(
             RunKey.STREAMS,
-            if (was.access == VkAccess.Hashes) s.streamsPerHash != t.streamsPerHash else s.workersPerHash != t.workersPerHash,
+            if (was.access == VkAccess.Hashes && !was.access.teamsRun(was.identity, a.teamsHeld)) {
+                s.streamsPerHash != t.streamsPerHash
+            } else {
+                s.workersPerHash != t.workersPerHash
+            },
         )
         differs(RunKey.FINGERPRINT, s.fingerprint != t.fingerprint)
         differs(RunKey.TURN, s.customTurnIps != t.customTurnIps)

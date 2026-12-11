@@ -53,7 +53,8 @@ class TeamsLinksTest {
         assertEquals(listOf(vk1, vk2), CallLinks.forIdentity(links, VkIdentity.Account))
         assertEquals(listOf(teams1, teams2, vk1, vk2), CallLinks.forIdentity(links, VkIdentity.Auto))
         val many = (0 until 8).map { "https://calls.myteam.mail.ru/join/${"t$it".padEnd(20, 'x')}" } + (0 until 8).map { "vkhash${it}".padEnd(20, 'x') }
-        assertEquals(6 to 6, CallLinks.capped(many).partition(CallLinks::isTeams).let { (t, v) -> t.size to v.size })
+        // the core's list: six Teams links, and the VK hashes as many as before this card (review F10)
+        assertEquals(6 to CsqttConstants.Tunnel.MAX_VK_HASHES, CallLinks.capped(many).partition(CallLinks::isTeams).let { (t, v) -> t.size to v.size })
         assertTrue(CallLinks.held("$vk1,$teams1"))
         assertFalse(CallLinks.held("$vk1, $vk2"))
     }
@@ -147,6 +148,42 @@ class TeamsLinksTest {
     }
 
     @Test
+    fun `«Авто» with no VK link for the account stops with «Включить «Свой звонок»», never the sign-in (review F1, D27)`() {
+        for (code in listOf(RunKeeps.GUEST_CLOSED_EVENT, RunKeeps.GUEST_UNREACHABLE_EVENT, RunKeeps.TEAMS_LINKS_DEAD_EVENT)) {
+            val stop = RunKeeps.onFatal(code, "Нет рабочих ссылок VK Teams", VkIdentity.Auto, accountLinks = false) as CoreFatal.Stop
+            assertEquals(code, StopCause.NO_VK_LINKS, stop.cause)
+            assertEquals("[VK] Нет рабочих ссылок VK Teams", stop.said)
+        }
+        assertTrue(StopCause.toOwnCallHelps(StopCause.NO_VK_LINKS))
+        assertTrue(StopCause.linksHelp(StopCause.NO_VK_LINKS))
+        assertFalse(StopCause.toAutoHelps(StopCause.NO_VK_LINKS))
+        // with a VK link the stop means the phone gave no account: the sign-in, as card A's
+        assertEquals(StopCause.VK_SIGN_IN, (RunKeeps.onFatal(RunKeeps.TEAMS_LINKS_DEAD_EVENT, "x", VkIdentity.Auto, accountLinks = true) as CoreFatal.Stop).cause)
+        assertEquals(StopCause.VK_SIGN_IN, (RunKeeps.onFatal(RunKeeps.GUEST_CLOSED_EVENT, "x", VkIdentity.Auto, accountLinks = true) as CoreFatal.Stop).cause)
+    }
+
+    @Test
+    fun `a Teams run moved to the account keeps 3 a VK link for its restarts (review F2)`() {
+        val params = TunnelParams(
+            peer = "203.0.113.7:56000", vkHashes = listOf(teams1, vk1, vk2).joinToString(","), workersPerHash = 40, port = 9000,
+            connectionPassword = "pw-1234567890", vkHashMode = CsqttConstants.VkAutoHash.MODE_MANUAL,
+            vkAuthMode = CsqttConstants.VkAuth.MODE_ACCOUNT, vkIdentity = "auto", streamsPerHash = 8,
+        )
+        val moved = onTheAccount(params)
+        assertEquals("account", moved.vkIdentity)
+        assertEquals("$vk1,$vk2", moved.vkHashes)
+        val command = coreBaseCommand("/native/libclient.so", moved, coreStreams(moved), coreAuthMode(moved))
+        assertEquals("3", command[command.indexOf("-streams-per-hash") + 1])
+        assertEquals(6, coreStreams(moved))
+        assertFalse("-dynamic-workers" in command)
+        // «Потоки» «Динамически» → the account's links «Динамически» too
+        val dynamic = onTheAccount(params.copy(workersPerHash = CsqttConstants.Tunnel.DYNAMIC_STREAMS))
+        assertTrue(coreDynamic(dynamic))
+        // a run of VK links only is as before
+        assertEquals(8, onTheAccount(params.copy(vkHashes = vk1, vkIdentity = "account")).streamsPerHash)
+    }
+
+    @Test
     fun `«Логи» name a dead Teams link by its place, or its code's start, and never mask other addresses`() {
         val server = listOf(vk1, teams1, teams2)
         assertEquals(
@@ -156,6 +193,11 @@ class TeamsLinksTest {
         assertEquals(
             "[VK] Ссылка VK Teams «AbCdEfGhIj…» не работает · ошибка 951 — звонок не найден",
             teamsDeadLine(teams1, listOf(vk1), 951, "звонок не найден", nextWorks = false),
+        )
+        // the core spells a link its own way (any case of the host): its place is found by its code (review F8)
+        assertEquals(
+            "[VK] Ссылка VK Teams «с сервера 1» не работает · ошибка 951 — звонок не найден",
+            teamsDeadLine(teams1, listOf("HTTPS://Calls.MyTeam.Mail.Ru/join/$code"), 951, "звонок не найден", nextWorks = false),
         )
         val masked = maskOwnerHashes("join $teams1 then https://example.com/page", server)
         assertFalse(masked, masked.contains(code))

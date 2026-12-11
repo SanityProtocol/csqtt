@@ -52,6 +52,18 @@ class RunPendingTest {
     private fun pending(taken: RunTaken, now: RunRead, nowAccount: String = accountA) = RunPending.of(taken, now, nowAccount)
 
     @Test
+    fun `a Teams-links run waits on «Потоки», not on «Потоки на ссылку» (card p3-teams-links, review F3)`() {
+        val teams = link.copy(teamsHeld = true)
+        val run = taken(read(teams, settings().copy(vkIdentity = "guest")))
+        assertTrue(RunKey.STREAMS in pending(run, read(teams, settings(streams = 40).copy(vkIdentity = "guest"))))
+        assertFalse(RunKey.STREAMS in pending(run, read(teams, settings(perHash = 8).copy(vkIdentity = "guest"))))
+        // a run of VK links waits on «Потоки на ссылку», as before
+        val vk = taken(read(link))
+        assertTrue(RunKey.STREAMS in pending(vk, read(link, settings(perHash = 8))))
+        assertFalse(RunKey.STREAMS in pending(vk, read(link, settings(streams = 40))))
+    }
+
+    @Test
     fun `nothing waits while the store holds what the run took`() {
         assertEquals(emptySet<RunKey>(), pending(taken(), read()))
         assertEquals(emptySet<RunKey>(), pending(taken(read(link)), read(link)))

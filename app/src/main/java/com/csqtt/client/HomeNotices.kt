@@ -29,6 +29,8 @@ internal sealed interface HomeNotice {
         val toAuto: Boolean = false,
         /** Card p3-teams-links (D24): no VK Teams link works — «Ссылки на звонки» beside «Включить «Авто»», no «Логи». */
         val links: Boolean = false,
+        /** Card p3-teams-links (D27): «Авто» with no VK link for the account — «Включить «Свой звонок»». */
+        val toOwnCall: Boolean = false,
     ) : HomeNotice
 
     /** VK asks for a check before the run can go on. */
@@ -122,6 +124,7 @@ internal fun homeNotices(
                 fix = passwordFix.takeIf { state.reason == StopCause.PASSWORD_REFUSED },
                 toAuto = StopCause.toAutoHelps(state.reason),
                 links = StopCause.linksHelp(state.reason),
+                toOwnCall = StopCause.toOwnCallHelps(state.reason),
             ),
         )
     }

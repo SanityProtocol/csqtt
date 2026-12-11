@@ -2823,6 +2823,8 @@ async fn api_import_post(
             }
             if let Some(stored) = imported_vk_calls(&export.vk_calls, state.app.vk.works()) {
                 db.vk_calls = stored;
+                // the keeper of the server's VK Teams links looks at once (card p3-teams-links; the review's F7)
+                state.app.vk.teams_wake.notify_one();
             }
         }
         state.app.db_persistence.submit(db.clone())

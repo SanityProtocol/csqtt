@@ -934,6 +934,7 @@ impl VkServer {
     /// A new VK Teams link (plan CALL-PROVIDERS §13 S1): a guest's own call with a join link, its creator hung up at once
     /// (M-T2: the link outlives it, M-T9: ≥ 72 h). The whole link, never the bare code.
     pub(crate) async fn teams_link_made(&self) -> Result<String, GuestFail> {
+        self.teams_guests_on()?;
         let link = self
             .guest(async {
                 let body = self.guest_call().await?;
@@ -944,7 +945,8 @@ impl VkServer {
                     None => Err(GuestFail::Refused(Refusal::Closed("в ответе VK нет ссылки на звонок".to_owned()))),
                 }
             })
-            .await?;
+            .await;
+        let link = self.teams_guests_said(link)?;
         self.teams_checked(&link);
         Ok(link)
     }
@@ -955,7 +957,8 @@ impl VkServer {
         let Some(code) = vk_teams::link_code(link) else {
             return Err(GuestFail::Refused(Refusal::DeadLink(0, "не ссылка VK Teams".to_owned())));
         };
-        self.guest(async {
+        self.teams_guests_on()?;
+        let joined = self.guest(async {
             let (session_key, call_token) = self.guest_session(&vk_teams::join_scope(code)).await?;
             let joined = self.guest_send(&vk_teams::join_post(&session_key, &call_token, code)).await;
             if let Ok((_, body)) = &joined
@@ -967,9 +970,34 @@ impl VkServer {
             let (status, body) = joined?;
             vk_teams::joined(&body, status).map_err(GuestFail::Refused)
         })
-        .await?;
+        .await;
+        self.teams_guests_said(joined)?;
         self.teams_checked(link);
         Ok(())
+    }
+
+    /// The live test's «guests closed» (`CSQTT_VK_GUESTS=off`) holds the keeper's guests too (the review's F5).
+    fn teams_guests_on(&self) -> Result<(), GuestFail> {
+        if self.guests_off {
+            return Err(GuestFail::Refused(Refusal::Closed("гости выключены (тест)".to_owned())));
+        }
+        Ok(())
+    }
+
+    /// What the keeper's guest learned of VK's guests, kept as «С сервера»'s mint keeps it (the review's F4): VK refused the
+    /// guest or did not answer — guests closed, which the panel says; a guest got in — guests work again. A dead link, a
+    /// limit and a captcha say nothing of guests.
+    fn teams_guests_said<T>(&self, result: Result<T, GuestFail>) -> Result<T, GuestFail> {
+        match &result {
+            Ok(_) => {
+                crate::lock_unpoison(&self.guests_closed).take();
+            }
+            Err(GuestFail::Refused(Refusal::Closed(_)) | GuestFail::NoAnswer(_)) => {
+                *crate::lock_unpoison(&self.guests_closed) = Some(now_secs());
+            }
+            Err(_) => {}
+        }
+        result
     }
 
     fn teams_checked(&self, link: &str) {

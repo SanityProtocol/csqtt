@@ -99,8 +99,8 @@ internal fun displayVkHash(hash: String): String = hash.trim().let { value ->
  * in the server's set («с сервера 2»), never its code; one's own by its code's first characters; with what the run does —
  * the next link, when one is left.
  */
-internal fun teamsDeadLine(link: String, ownerHashes: List<String>, code: Int, reason: String, nextWorks: Boolean): String {
-    val place = ownerHashes.filter(CallLinks::isTeams).indexOf(link)
+internal fun teamsDeadLine(link: String, ownerSet: List<String>, code: Int, reason: String, nextWorks: Boolean): String {
+    val place = ownerSet.filter(CallLinks::isTeams).indexOfFirst { CallLinks.teamsCode(it) == CallLinks.teamsCode(link) }
     val name = if (place >= 0) "с сервера ${place + 1}" else displayVkHash(CallLinks.teamsCode(link) ?: link)
     return "[VK] Ссылка VK Teams «$name» не работает · ошибка $code — $reason" + if (nextWorks) " · берём следующую ✓" else ""
 }
@@ -188,14 +188,13 @@ internal fun coreBaseCommand(
 
 /**
  * The hashes a run's core is given: one reading for its environment and for the count of its streams. Card
- * p3-teams-links: VK Teams links beside the VK hashes, at most six of each kind (the core's caps); the VK hashes keep
- * today's cap.
+ * p3-teams-links: VK Teams links beside the VK hashes, at most six of each kind — the core's caps (CallLinks.capped).
  */
 internal fun coreHashes(params: TunnelParams): List<String> = params.vkHashes
     .split(Regex("[,\\s\\n]+"))
     .map { it.trim() }
     .filter { it.isNotEmpty() }
-    .let { links -> links.filter(CallLinks::isTeams).take(CallLinks.PER_KIND) + links.filterNot(CallLinks::isTeams).take(CsqttConstants.Tunnel.MAX_VK_HASHES) }
+    .let(CallLinks::capped)
 
 /**
  * «По ссылкам» run as a guest in VK Teams links (card p3-teams-links, §13 C3): the core was given a Teams link and an
@@ -235,6 +234,22 @@ internal fun coreDynamic(params: TunnelParams): Boolean =
         WorkerCountPolicy.dynamic(params.workersPerHash)
     }
 
+/**
+ * A run's parameters once the core said it is on the account (`VK_IDENTITY account`): what its restarts start with. A
+ * «По ссылкам» run that started as a guest in VK Teams links keeps its start's shape (card p3-teams-links, the review's
+ * F2): the account joins the VK links, 3 a link («Динамически» if «Потоки» was, D23), never «Потоки на ссылку» — the core
+ * is given the VK links alone from here.
+ */
+internal fun onTheAccount(params: TunnelParams): TunnelParams = if (coreTeamsRun(params)) {
+    params.copy(
+        vkIdentity = VkIdentity.Account.stored,
+        vkHashes = coreHashes(params).filterNot(CallLinks::isTeams).joinToString(","),
+        streamsPerHash = if (WorkerCountPolicy.dynamic(params.workersPerHash)) PerHashStreams.DYNAMIC else CsqttConstants.Tunnel.STREAMS_PER_HASH_DYNAMIC_TOP,
+    )
+} else {
+    params.copy(vkIdentity = VkIdentity.Account.stored)
+}
+
 /** The core's secrets, for its environment (the core reads CSQTT_PASSWORD, CSQTT_VK_HASHES and, B6, CSQTT_DEVICE_KEY). */
 internal fun coreSecretEnv(password: String, hashes: List<String>, deviceKey: String = ""): Map<String, String> = buildMap {
     if (password.isNotEmpty()) put("CSQTT_PASSWORD", password)
@@ -253,6 +268,9 @@ object TunnelManager {
     // the server owner's VK hashes of the participant link in use, masked in every log line (resolveConnectionSource)
     @Volatile
     internal var ownerHashes: List<String> = emptyList()
+
+    /** The server's set of the run as its links sheet shows it (what it last sent, else the link's): what «Логи» number by. */
+    internal var ownerSet: List<String> = emptyList()
 
     // S8: the profile this run started from (resolveConnectionSource); hashes the server sends are stored for it
     @Volatile
@@ -654,7 +672,7 @@ object TunnelManager {
      */
     internal fun endGuestStop(context: Context) {
         val cause = failure.value ?: return
-        if (!StopCause.toAutoHelps(cause) || running.value || starting.value) return
+        if (!(StopCause.toAutoHelps(cause) || StopCause.toOwnCallHelps(cause)) || running.value || starting.value) return
         val appContext = context.applicationContext
         runFatal.set(FirstFatal())
         failure.value = null
@@ -1174,7 +1192,10 @@ object TunnelManager {
             is TunnelEventParser.Event.Error -> {
                 val params = currentParams
                 val fatal = if (event.fatal) {
-                    RunKeeps.onFatal(event.code, event.message, VkIdentity.of(params?.vkIdentity))
+                    // card p3-teams-links (the review's F1): whether the run has a VK link its account could join
+                    val accountLinks = params == null || coreAuthMode(params) != CsqttConstants.VkAuth.MODE_ACCOUNT ||
+                        coreHashes(params).any { !CallLinks.isTeams(it) }
+                    RunKeeps.onFatal(event.code, event.message, VkIdentity.of(params?.vkIdentity), accountLinks)
                 } else {
                     null
                 }
@@ -1185,7 +1206,8 @@ object TunnelManager {
                         fatal.said?.let { updateProcessLog(identity, "event_error_${event.code}", it, 99, true) }
                         handleCriticalError(fatal.cause, identity)
                     }
-                    null -> updateProcessLog(identity, "event_error_${event.code}", event.message, 99, true)
+                    // «Авто»'s restart onto the account (card p3-teams-links) is a switch line, not an error (the review's F6)
+                    null -> updateProcessLog(identity, "event_error_${event.code}", event.message, 99, event.code != RunKeeps.TEAMS_RESTART_EVENT)
                 }
             }
             is TunnelEventParser.Event.CaptchaRequest -> {
@@ -1297,11 +1319,13 @@ object TunnelManager {
         // card p3-teams-links: a VK Teams link of the run is dead — the core joins the next itself, and when none works it
         // stops the run with its own word (VK_TEAMS_LINKS_DEAD): no count of the app's here
         if (CallLinks.isTeams(event.hash)) {
-            val nextWorks = coreHashes(params).any { CallLinks.isTeams(it) && synchronized(identity.unavailableHashes) { it !in identity.unavailableHashes } }
+            // the core says a link as it spells it (`link_of(code)`): compared by code (the review's F8)
+            val dead = synchronized(identity.unavailableHashes) { identity.unavailableHashes.mapNotNull(CallLinks::teamsCode).toSet() }
+            val nextWorks = coreHashes(params).any { CallLinks.teamsCode(it)?.let { code -> code !in dead } == true }
             updateProcessLog(
                 identity = identity,
                 key = "vk_teams_dead_${event.hash.takeLast(12)}",
-                message = teamsDeadLine(event.hash, ownerHashes, event.code, reason, nextWorks),
+                message = teamsDeadLine(event.hash, ownerSet, event.code, reason, nextWorks),
                 priority = 36,
                 level = LogLevel.OK,
             )
@@ -2611,7 +2635,7 @@ object TunnelManager {
             updateProcessLog(identity, "vk_identity", vkIdentityLine(event, ""), 30, false, LogLevel.LOG)
             return
         }
-        if (VkIdentity.of(params.vkIdentity) != VkIdentity.Account) currentParams = params.copy(vkIdentity = VkIdentity.Account.stored)
+        if (VkIdentity.of(params.vkIdentity) != VkIdentity.Account) currentParams = onTheAccount(params)
         val context = activeContext()
         activeScope.launch {
             val key = context?.let { ctx -> runCatching { SettingsStore(ctx).vkAccountIdOf(currentParams?.vkAccount.orEmpty()) }.getOrDefault("") }.orEmpty()

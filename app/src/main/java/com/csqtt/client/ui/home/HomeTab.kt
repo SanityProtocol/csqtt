@@ -29,6 +29,7 @@ import com.csqtt.client.ConnectionStartBlocker
 import com.csqtt.client.ConnectionStartCache
 import com.csqtt.client.VkAccess
 import com.csqtt.client.VkIdentity
+import kotlinx.coroutines.flow.first
 import com.csqtt.client.VkAccounts
 import com.csqtt.client.VkRefusal
 import com.csqtt.client.ConnectionState
@@ -121,6 +122,8 @@ internal class HomeActions(
     val toAuto: () -> Unit = {},
     /** «Ссылки на звонки» of the «no VK Teams link works» stop (D24): the connection's links sheet. */
     val openLinks: () -> Unit = {},
+    /** «Включить «Свой звонок»» of the «no VK link for the account» stop (D27): the connection's «Звонки» becomes «Свой звонок». */
+    val toOwnCall: () -> Unit = {},
 )
 
 /**
@@ -214,6 +217,14 @@ internal fun HomeTab(
                 TunnelManager.scope.launch(Dispatchers.Main) {
                     store.showConnection()
                     nav.open(Routes.hashes(auth.profile))
+                }
+            },
+            toOwnCall = {
+                TunnelManager.scope.launch(Dispatchers.Main) {
+                    connection.saveVkAccess(VkAccess.Around)
+                    TunnelManager.endGuestStop(context)
+                    // «Свой звонок» under «Авто» enters as a guest, else with the account: with none on the phone, the sign-in
+                    if (vkAccounts.isEmpty() && connection.vkIdentity.first() != VkIdentity.Guest) openVkSignIn(nav, auth.profile)
                 }
             },
             toAuto = {

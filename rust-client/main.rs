@@ -380,10 +380,12 @@ async fn run(arguments: Arguments) -> Result<i32> {
             Box::new(vk_account::HttpTransport::new(&session_profile)?),
             vk_guest::Links::new(call_links.teams.clone(), link_turn(device_id.as_deref()), events.clone()),
         );
-        let run = Arc::new(vk_guest::LinkRun::new(guests, identity == vk_guest::Identity::Auto, events.clone(), cancel.clone()));
+        // «Авто» has the account to go on with only where a VK link is (the review's F1): with none it runs as «Без входа»
+        let auto = links_auto(identity, &call_links.vk);
+        let run = Arc::new(vk_guest::LinkRun::new(guests, auto, events.clone(), cancel.clone()));
         match run.start().await {
             Ok(()) => Some(run),
-            Err(error) if identity == vk_guest::Identity::Auto => {
+            Err(error) if auto => {
                 account_after_guest(&error, account.as_ref(), &call_links.vk, &events).await?;
                 crate::log_error!("[VK TEAMS] {error}. Переход на аккаунт VK: ссылки VK");
                 events.identity("account", error.reason());
@@ -759,6 +761,13 @@ async fn run(arguments: Arguments) -> Result<i32> {
         Some(Termination::TunLost) => Ok(EXIT_TUN_LOST),
         Some(Termination::Fatal) => bail!("аварийное завершение TUN или UDP задачи"),
     }
+}
+
+/// «По ссылкам» under «Авто» goes on with the account only where the run holds a VK link the account can join (§13 C2; the
+/// review's F1): with none, a guest that gets nothing ends the run with the guest's own word — never a restart toward the
+/// account, never a token asked for nothing to join.
+fn links_auto(identity: vk_guest::Identity, vk_links: &[String]) -> bool {
+    identity == vk_guest::Identity::Auto && !vk_links.is_empty()
 }
 
 /// Where a phone's backup list of VK Teams links starts (§13 C3): its device id read as a number, so a server's phones
@@ -1509,6 +1518,13 @@ mod worker_count_tests {
         let default = Arguments::parse_from(["client"]);
         assert!(!default.require_bind);
         assert_eq!(SrtpMode::parse(&default.srtp_mode).unwrap(), SrtpMode::Dtls);
+    }
+
+    #[test]
+    fn auto_on_links_has_the_account_only_where_a_vk_link_is() {
+        assert!(links_auto(vk_guest::Identity::Auto, &["vkhash0123456789".to_owned()]));
+        assert!(!links_auto(vk_guest::Identity::Auto, &[]), "nothing for the account to join: as «Без входа»");
+        assert!(!links_auto(vk_guest::Identity::Guest, &["vkhash0123456789".to_owned()]));
     }
 
     #[test]

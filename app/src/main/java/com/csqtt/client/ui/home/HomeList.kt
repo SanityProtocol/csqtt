@@ -545,6 +545,7 @@ private fun ListNotice(notice: HomeNotice, view: HomeView) {
             else if (notice.cause == StopCause.GUEST_CLOSED) stringResource(R.string.home_guest_closed_text)
             else if (notice.cause == StopCause.GUEST_UNREACHABLE) stringResource(R.string.home_guest_unreachable_text)
             else if (notice.cause == StopCause.TEAMS_LINKS_DEAD) stringResource(R.string.home_teams_dead_text)
+            else if (notice.cause == StopCause.NO_VK_LINKS) stringResource(R.string.home_no_vk_links_text)
             else if (notice.cause == StopCause.VK_SIGN_IN) stringResource(R.string.home_stopped_no_account) else notice.refused?.let { refused ->
                 val at = noticeTime(refused.refusedAt)
                 if (refused.userId.isEmpty()) stringResource(R.string.home_stopped_refused, at)
@@ -570,6 +571,7 @@ private fun ListNotice(notice: HomeNotice, view: HomeView) {
                 null -> Unit
             }
             if (notice.toAuto) Btn(stringResource(R.string.home_to_auto), actions.toAuto, kind = BtnKind.Primary, small = true)
+            if (notice.toOwnCall) Btn(stringResource(R.string.home_to_own_call), actions.toOwnCall, kind = BtnKind.Primary, small = true)
             if (notice.vkSignIn) Btn(stringResource(R.string.home_stopped_vk), actions.vkSignIn, kind = BtnKind.Primary, small = true)
             if (notice.vkChoose) Btn(stringResource(R.string.home_stopped_choose), actions.vkChoose, kind = BtnKind.Primary, small = true)
             if (notice.appSettings) Btn(stringResource(R.string.home_app_settings), actions.appSettings, kind = BtnKind.Primary, small = true)

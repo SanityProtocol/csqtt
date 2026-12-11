@@ -422,6 +422,8 @@
     <string name="tunnel_owner_hashes_sub_teams">с сервера — %1$d VK Teams, %2$d VK · свои — %3$d</string>
     <string name="tunnel_streams_teams_guest">гостем по ссылкам VK Teams · %1$s</string>
     <string name="tunnel_streams_teams_reserve">Если VK не пустит гостя — войдёт аккаунт VK в ссылки VK, до %1$d потоков на каждую.</string>
+    <string name="home_no_vk_links_text">VK не пускает гостя по ссылкам VK Teams, а ссылок VK для аккаунта у подключения нет. «Свой звонок» войдёт гостем или через аккаунт VK.</string>
+    <string name="home_to_own_call">Включить «Свой звонок»</string>
     <string name="home_teams_dead_text">Подключение «Без входа» входит только в ссылки VK Teams. Добавьте свою или выберите «Авто» — войдёт через аккаунт VK.</string>
     <string name="tunnel_hashes_received_at">Обновлены сервером в %1$s</string>
     <string name="tunnel_hashes_received_on">Обновлены сервером %1$s</string>

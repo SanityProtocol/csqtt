@@ -341,7 +341,8 @@ internal fun TunnelTab(
         profile = profile, epoch = epoch, store = store, linkMode = linkMode, access = access,
         vkTokenActive = vkTokenActive, vkUserId = vkUserId, accountsListed = accounts.isNotEmpty(), ownerHashes = ownerHashes,
         removedOwner = removedOwner, ownCount = ownCount,
-        startHashes = hashesAStartUses(ownerHashes.filterNot { it in removedOwner } + own, results).size, results = results,
+        // «Потоки на ссылку»'s total: the VK links the account joins, never the guests' VK Teams links (the review's F9)
+        startHashes = hashesAStartUses(ownerHashes.filterNot { it in removedOwner } + own, results).count { !CallLinks.isTeams(it) }, results = results,
         running = running, run = run,
         issues = issues,
         linkCalls = storedLink?.calls,

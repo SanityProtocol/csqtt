@@ -52,10 +52,14 @@ internal object CallLinks {
         }
     }
 
-    /** The core's list: both kinds kept, at most [PER_KIND] of each, in order (the core tells them apart itself). */
+    /**
+     * The core's list (TunnelManager's coreHashes, the one reading): both kinds kept, in order — at most [PER_KIND] VK
+     * Teams links (the core's cap) and today's count of VK hashes (MAX_VK_HASHES: one more than the core takes, as before
+     * this card).
+     */
     fun capped(links: List<String>): List<String> {
         var teams = 0
         var vk = 0
-        return links.filter { if (isTeams(it)) teams++ < PER_KIND else vk++ < PER_KIND }
+        return links.filter { if (isTeams(it)) teams++ < PER_KIND else vk++ < CsqttConstants.Tunnel.MAX_VK_HASHES }
     }
 }

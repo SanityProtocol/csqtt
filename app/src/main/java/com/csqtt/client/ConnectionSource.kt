@@ -115,6 +115,7 @@ suspend fun resolveConnectionSource(store: SettingsStore): ConnectionSource? {
         // card p3-teams-links: the link's VK Teams links are the server's set too, after its hashes
         val linkSet = link.serverSet
         TunnelManager.ownerHashes = (linkSet + received).distinct()
+        TunnelManager.ownerSet = ReceivedHashes.ownerSet(linkSet, received)
         val calls = SourceCalls.ofLink(linkSet, received, store.linkHashesRemoved.first(), store.vkHashes.first(), invalidHashes)
         return ConnectionSource(
             peer = link.peerAddress(),
@@ -124,6 +125,7 @@ suspend fun resolveConnectionSource(store: SettingsStore): ConnectionSource? {
     }
 
     TunnelManager.ownerHashes = emptyList()
+    TunnelManager.ownerSet = emptyList()
     val basePeer = store.peer.first()
     val passwordState = store.connectionPasswordState.first()
     val password = passwordState.value
