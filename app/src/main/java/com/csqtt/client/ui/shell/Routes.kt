@@ -23,9 +23,13 @@ import com.csqtt.client.ui.routes.RulesTransferSheet
 import com.csqtt.client.ui.routes.CopyRulesSheet
 import com.csqtt.client.ui.routes.ServerListSheet
 import com.csqtt.client.ui.server.CreateSecretsSheet
+import com.csqtt.client.ui.settings.AboutScreen
 import com.csqtt.client.ui.settings.BackupSheet
+import com.csqtt.client.ui.settings.LicencesScreen
+import com.csqtt.client.ui.settings.MonitorSheet
 import com.csqtt.client.ui.settings.RestoreConfirmDialog
 import com.csqtt.client.ui.settings.SettingsScreen
+import com.csqtt.client.ui.settings.WhatsNewSheet
 import com.csqtt.client.ui.settings.WifiAddDialog
 import com.csqtt.client.ui.settings.WifiRulesSheet
 import com.csqtt.client.ui.server.HostKeyDialog
@@ -113,6 +117,10 @@ internal object Routes {
     // «Импорт и экспорт настроек» (B6a-3) and its restore question
     const val BACKUP = "backup"
     const val RESTORE_CONFIRM = "restore-confirm"
+    const val WHATS_NEW = "whats-new"
+    const val ABOUT = "about"
+    const val LICENCES = "licences"
+    const val MONITOR = "monitor"
 
     /** A run's question that is no offer of an installation's: «Создать новый», and «Исправить» a problem of the box. */
     const val CONFIRM_CREATE = "create"
@@ -223,13 +231,19 @@ internal object Routes {
     fun copyRules(profile: Int) = Dest(COPY_RULES, Layer.Sheet, profile.toString())
 
     /** The sheets and dialogs that are parts of a screen: they close with it when a tab is shown (NavModel.select). */
-    val screenParts = setOf(WIFI_RULES, WIFI_ADD, BACKUP)
+    val screenParts = setOf(WIFI_RULES, WIFI_ADD, BACKUP, WHATS_NEW, MONITOR)
 
     /** «Настройки»: a screen over the tabs, opened by the header's gear. */
     fun settings() = Dest(SETTINGS, Layer.Screen)
     fun wifiRules() = Dest(WIFI_RULES, Layer.Sheet)
     fun wifiAdd() = Dest(WIFI_ADD, Layer.Dialog)
     fun backup() = Dest(BACKUP, Layer.Sheet)
+
+    // «О приложении» of «Настройки» (B6b-1): two sheets of the screen, and two screens over it
+    fun whatsNew() = Dest(WHATS_NEW, Layer.Sheet)
+    fun about() = Dest(ABOUT, Layer.Screen)
+    fun licences() = Dest(LICENCES, Layer.Screen)
+    fun monitor() = Dest(MONITOR, Layer.Sheet)
 
     /** «Восстановить полную копию?» of the file [PendingRestore] keeps under [id] (U4). */
     fun restoreConfirm(id: String) = Dest(RESTORE_CONFIRM, Layer.Dialog, id)
@@ -283,6 +297,10 @@ internal object Routes {
         WIFI_ADD to { _, close -> WifiAddDialog(close) },
         BACKUP to { _, close -> BackupSheet(close) },
         RESTORE_CONFIRM to { dest, close -> RestoreConfirmDialog(dest.arg, close) },
+        WHATS_NEW to { _, close -> WhatsNewSheet(close) },
+        ABOUT to { _, close -> AboutScreen(close) },
+        LICENCES to { _, close -> LicencesScreen(close) },
+        MONITOR to { _, close -> MonitorSheet(close) },
     )
 
     /** Set by instrumented tests only: routes of their own beside the app's. */

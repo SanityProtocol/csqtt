@@ -133,6 +133,15 @@ internal object Icons {
     val activity by stroke("M22 12h-4l-3 9L9 3l-3 9H2")
     // «Отключить VPN» of a paused tunnel (P3 B4b-2)
     val power by stroke("M12 2v10", "M18.4 6.6a9 9 0 1 1-12.77.04")
+    // «О приложении» of «Настройки» (P3 B6b-1; boards F-Settings, F-About, F-Monitor)
+    val users by stroke(
+        "M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2", circle(9f, 7f, 4f), "M22 21v-2a4 4 0 0 0-3-3.87", "M16 3.13a4 4 0 0 1 0 7.75",
+    )
+    val gauge by stroke("m12 14 4-4", "M3.34 19a10 10 0 1 1 17.32 0")
+    val send by stroke("m22 2-7 20-4-9-9-4Z", "M22 2 11 13")
+    val code by stroke("m16 18 6-6-6-6", "m8 6-6 6 6 6")
+    val stop by stroke(rect(3f, 3f, 18f, 18f, 2f))
+    val play by stroke("M6 3 20 12 6 21Z")
 
     /** The C of the wordmark on the launcher icon's 108 grid: the app's own glyph everywhere, coloured by state. */
     val c: ImageVector by lazy {
@@ -149,6 +158,7 @@ internal object Icons {
             viewList, viewOne, sort, pin, bellOff, wifi, alert, shield, c,
             pencil, trash, plus, qr, clipboard, server, image, refresh, copy, chevronUp, chevronDown, lock,
             switch, link, chevrons, help, phone, user, activity, search, power, globe, layers, upDown, file, external, share, settings,
+            users, gauge, send, code, stop, play,
         )
 }
 

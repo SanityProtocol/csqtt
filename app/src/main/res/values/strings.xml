@@ -275,6 +275,75 @@
     <!-- P3 B6a-3: «Импорт и экспорт настроек» -->
     <string name="settings_data">Данные</string>
     <string name="backup_row">Импорт и экспорт настроек</string>
+    <!-- «О приложении» of «Настройки» (P3 B6b-1; boards F-Settings, F-WhatsNew, F-About, F-Monitor) -->
+    <string name="settings_about_section">О приложении</string>
+    <string name="whats_new_row">Что нового в %1$s</string>
+    <string name="about_row">О приложении</string>
+    <string name="monitor_row">Монитор ресурсов</string>
+    <string name="whats_new_title">CSQTT %1$s</string>
+    <string name="whats_new_installed">у вас установлена</string>
+    <string name="whats_new_heading">Что нового</string>
+    <!-- the list's final words come with the changelog at P6 (P3 plan, «B6b — DESIGN»); each line true of this build -->
+    <string-array name="whats_new_lines">
+        <item>Одно оформление вместо двух дизайнов; светлая и тёмная темы.</item>
+        <item>«Сервер» стал менеджером установок: проверка, список найденного, обновление или новый сервер рядом.</item>
+        <item>Несколько устройств на одной ссылке — сколько, задаёт владелец в панели.</item>
+        <item>Доступ к VK тремя способами: «Свой звонок», «По ссылкам» и «С сервера».</item>
+        <item>Правила автопаузы Wi-Fi, логи с фильтрами, причина каждой остановки.</item>
+        <item>MTU и обход DPI в настройках профиля; лимит потоков задаёт сервер.</item>
+    </string-array>
+    <string name="whats_new_issues">Задачи</string>
+    <string name="whats_new_report">Сообщить об ошибке</string>
+    <string name="about_title">О приложении</string>
+    <string name="about_app">CSQTT %1$s</string>
+    <string name="about_build">сборка SanityProtocol</string>
+    <string name="about_based_on">на основе csqtt от amurcanov</string>
+    <string name="about_people">Над проектом работали</string>
+    <!-- the operator, 2026-12-11 -->
+    <string name="about_amurcanov_role">создатель оригинала CSQTT</string>
+    <!-- no version in it (the operator, 2026-12-11: «We will eventually get to 2.7») -->
+    <string name="about_sanity_role">эта сборка: приложение, сервер, установка</string>
+    <string name="about_links">Ссылки</string>
+    <string name="about_source">Исходный код на GitHub</string>
+    <string name="about_telegram">Telegram-канал</string>
+    <string name="about_issues">Открыть существующие задачи</string>
+    <string name="about_report_bug">Сообщить об ошибке или сбое</string>
+    <string name="about_collect">Собрать отчёт для разработчиков</string>
+    <string name="about_collect_sub">версии, устройство, последние события — без паролей и ссылок на звонки</string>
+    <string name="about_collected">Отчёт скопирован</string>
+    <string name="about_licence_section">Лицензия</string>
+    <string name="about_licence">PolyForm Noncommercial 1.0.0</string>
+    <string name="about_licence_sub">© amurcanov · уведомления об использованных компонентах</string>
+    <string name="about_opens_outside">открывается в браузере</string>
+    <string name="licences_title">Лицензии</string>
+    <string name="monitor_title">Монитор ресурсов</string>
+    <string name="monitor_sub">Замер идёт, только пока это окно открыто</string>
+    <string name="monitor_period">Замер за период</string>
+    <string name="monitor_reset">Сброс</string>
+    <string name="monitor_stop">Стоп</string>
+    <string name="monitor_go_on">Продолжить</string>
+    <string name="monitor_cpu">CPU · приложение + ядро</string>
+    <string name="monitor_cpu_more">пик %1$s · средний %2$s</string>
+    <string name="monitor_pss">Память PSS · приложение</string>
+    <string name="monitor_core_rss">ядро RSS %1$s</string>
+    <string name="monitor_delta">Δ %1$s</string>
+    <string name="monitor_parts">Состав памяти (PSS)</string>
+    <string name="monitor_every">раз в 5 с</string>
+    <string name="monitor_java">Java heap</string>
+    <string name="monitor_native">Native heap</string>
+    <string name="monitor_graphics">Графика</string>
+    <string name="monitor_code">Код</string>
+    <string name="monitor_other">Стек · прочее · система</string>
+    <string name="monitor_net">Скорость и сеть</string>
+    <string name="monitor_tunnel_on">туннель включён</string>
+    <string name="monitor_tunnel_off">туннель выключен</string>
+    <string name="monitor_streams">Потоки</string>
+    <string name="monitor_speed">Загрузка / отдача</string>
+    <string name="monitor_total">Всего за сессию туннеля</string>
+    <string name="monitor_none">—</string>
+    <string name="monitor_mb">%1$s МБ</string>
+    <string name="monitor_mb_per_s">%1$s МБ/с</string>
+    <string name="monitor_kb_per_s">%1$s КБ/с</string>
     <string name="backup_title">Импорт и экспорт</string>
     <string name="backup_export">Экспорт</string>
     <string name="backup_import">Импорт</string>

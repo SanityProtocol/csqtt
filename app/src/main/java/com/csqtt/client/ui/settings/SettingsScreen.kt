@@ -15,6 +15,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -56,7 +57,7 @@ import java.time.format.DateTimeFormatter
 
 /**
  * «Настройки» (P3 B6a-2; boards F-Settings, F-SettingsDark): the shell's screen, opened by the header's gear on every tab.
- * «Вид», «Работа в фоне» and «Обновления»; B6a-3 adds «Данные», B6b «О приложении». What a row stores is stored at once.
+ * «Вид», «Работа в фоне», «Обновления», «Данные» (B6a-3) and «О приложении» (B6b-1). What a row stores is stored at once.
  */
 @Composable
 internal fun SettingsScreen(close: () -> Unit) {
@@ -138,7 +139,24 @@ internal fun SettingsScreen(close: () -> Unit) {
                 trailing = { Icon(Icons.chevronRight, contentDescription = null, modifier = Modifier.size(18.dp), tint = Csq.colors.muted) },
             )
         }
+
+        // F-Settings: «О приложении» last (B6b-1); the version in its first row is the build's own
+        Section(stringResource(R.string.settings_about_section))
+        Card(flush = true) {
+            NavCell(Icons.info, stringResource(R.string.whats_new_row, local)) { nav.open(Routes.whatsNew()) }
+            NavCell(Icons.users, stringResource(R.string.about_row), divided = true) { nav.open(Routes.about()) }
+            NavCell(Icons.gauge, stringResource(R.string.monitor_row), divided = true) { nav.open(Routes.monitor()) }
+        }
     }
+}
+
+@Composable
+private fun NavCell(icon: ImageVector, title: String, divided: Boolean = false, onClick: () -> Unit) {
+    Cell(
+        title, onClick = onClick, divided = divided,
+        leading = { Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp), tint = Csq.colors.muted) },
+        trailing = { Icon(Icons.chevronRight, contentDescription = null, modifier = Modifier.size(18.dp), tint = Csq.colors.muted) },
+    )
 }
 
 @Composable

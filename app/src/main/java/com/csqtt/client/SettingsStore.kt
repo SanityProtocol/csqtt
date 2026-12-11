@@ -392,8 +392,6 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         // active_profile and leaves this one. Absent (a store from before the two were kept apart): the open profile
         private val CONNECTION_PROFILE = intPreferencesKey("connection_profile")
         private val SHOW_SYSTEM_APPS = booleanPreferencesKey("show_system_apps")
-        private val INFO_ACTIONS_EXPANDED = booleanPreferencesKey("info_actions_expanded")
-        private val INFO_PROJECT_EXPANDED = booleanPreferencesKey("info_project_expanded")
         private val CSQTT_LINK = profileString("csqtt_link")
         private val CSQTT_LINK_MODE = profileBoolean("csqtt_link_mode")
         // the owner's link hashes a participant took out of the connection (per profile, comma-separated)
@@ -1184,7 +1182,6 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         internal val backupGlobalKeys: Map<String, StoredKind> by lazy {
             listOf(
                 ACTIVE_PROFILE to StoredKind.INT, CONNECTION_PROFILE to StoredKind.INT, SHOW_SYSTEM_APPS to StoredKind.BOOLEAN,
-                INFO_ACTIONS_EXPANDED to StoredKind.BOOLEAN, INFO_PROJECT_EXPANDED to StoredKind.BOOLEAN,
                 SUBSCRIPTION_META to StoredKind.STRING, AUTO_JS_RISK_ACKNOWLEDGED to StoredKind.BOOLEAN,
                 VK_DEVICE_ID to StoredKind.STRING,
                 AUTO_PAUSE_ON_WIFI to StoredKind.BOOLEAN,
@@ -2615,8 +2612,6 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
     /** B5h1: the cause of the last stop the user did not ask for, kept until the next start; "" when none. */
     val lastStopCause: Flow<String> = dataStore.data.map { it[LAST_STOP_CAUSE] ?: "" }
     val showSystemApps: Flow<Boolean> = dataStore.data.map { it[SHOW_SYSTEM_APPS] ?: false }
-    val infoActionsExpanded: Flow<Boolean> = dataStore.data.map { it[INFO_ACTIONS_EXPANDED] ?: false }
-    val infoProjectExpanded: Flow<Boolean> = dataStore.data.map { it[INFO_PROJECT_EXPANDED] ?: false }
     val csqttLink: Flow<String> = dataStore.data.map { prefs ->
         val profile = selectedProfile(prefs)
         prefs[getProfileKey(CSQTT_LINK, profile)] ?: ""
@@ -3960,18 +3955,6 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
     suspend fun saveShowSystemApps(enabled: Boolean) {
         dataStore.edit { prefs ->
             prefs[SHOW_SYSTEM_APPS] = enabled
-        }
-    }
-
-    suspend fun saveInfoActionsExpanded(expanded: Boolean) {
-        dataStore.edit { prefs ->
-            prefs[INFO_ACTIONS_EXPANDED] = expanded
-        }
-    }
-
-    suspend fun saveInfoProjectExpanded(expanded: Boolean) {
-        dataStore.edit { prefs ->
-            prefs[INFO_PROJECT_EXPANDED] = expanded
         }
     }
 

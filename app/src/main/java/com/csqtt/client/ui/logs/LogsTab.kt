@@ -1,6 +1,5 @@
 package com.csqtt.client.ui.logs
 
-import android.os.Build
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.interaction.DragInteraction
@@ -50,7 +49,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
-import com.csqtt.client.BuildConfig
 import com.csqtt.client.LogBook
 import com.csqtt.client.LogEntry
 import com.csqtt.client.LogFilter
@@ -61,6 +59,7 @@ import com.csqtt.client.LogText
 import com.csqtt.client.R
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.copySensitive
+import com.csqtt.client.logExportText
 import com.csqtt.client.shareLogFile
 import com.csqtt.client.ui.components.IconBtn
 import com.csqtt.client.ui.components.TermKind
@@ -127,9 +126,9 @@ internal fun LogsTab(modifier: Modifier = Modifier) {
                 // read it (B6a-1 — DESIGN)
                 val any = records.isNotEmpty()
                 IconBtn(Icons.copy, stringResource(R.string.logs_copy), {
-                    if (context.copySensitive(COPY_LABEL, exportText(book.snapshot()))) owners.messages.show(copied)
+                    if (context.copySensitive(COPY_LABEL, logExportText(book.snapshot()))) owners.messages.show(copied)
                 }, enabled = any)
-                IconBtn(Icons.share, stringResource(R.string.logs_share), { context.shareLogFile(exportText(book.snapshot())) }, enabled = any)
+                IconBtn(Icons.share, stringResource(R.string.logs_share), { context.shareLogFile(logExportText(book.snapshot())) }, enabled = any)
                 IconBtn(Icons.trash, stringResource(R.string.logs_clear), {
                     TunnelManager.clearLogs()
                     follow.value = true
@@ -292,15 +291,3 @@ private fun kindOf(entry: LogEntry): TermKind = when {
 private const val RUN_START_KEY = "run_start"
 private const val COPY_LABEL = "CSQTT Logs"
 
-/** The copied or shared log, under a header that says what wrote it and when; no secret is in either (B5g). */
-private fun exportText(entries: List<LogEntry>): String = LogText.export(
-    entries,
-    LogText.header(
-        appVersion = BuildConfig.VERSION_NAME,
-        versionCode = BuildConfig.VERSION_CODE.toLong(),
-        androidRelease = Build.VERSION.RELEASE,
-        sdk = Build.VERSION.SDK_INT,
-        device = "${Build.MANUFACTURER} ${Build.MODEL}",
-        nowMs = System.currentTimeMillis(),
-    ),
-)

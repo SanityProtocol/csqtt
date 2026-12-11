@@ -385,6 +385,8 @@ object TunnelManager {
     private var processIdentity: ProcessIdentity? = null
     @Volatile
     private var nativeProcessPid: Int? = null
+    /** The core's process while one runs: «Монитор ресурсов» reads its CPU time and memory (P3 B6b-1). */
+    internal val corePid: Int? get() = nativeProcessPid
     @Volatile
     private var readerJob: Job? = null
     @Volatile

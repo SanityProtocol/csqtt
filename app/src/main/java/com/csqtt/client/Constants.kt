@@ -243,7 +243,12 @@ object CsqttConstants {
         const val ISSUES = "https://github.com/SanityProtocol/csqtt/issues"
         const val DEVELOPER_PROFILE = "https://github.com/amurcanov"
         const val REPOSITORY = "https://github.com/SanityProtocol/csqtt"
-        const val TELEGRAM = "https://t.me/amurcanov_telegram"
-        const val TELEGRAM_HANDLE = "t.me/amurcanov_telegram"
+        /** A new issue, for «Сообщить об ошибке» (P3 B6b-1). */
+        const val NEW_ISSUE = "https://github.com/SanityProtocol/csqtt/issues/new"
+        /** This build's makers, beside amurcanov's profile in «О приложении». */
+        const val SANITY_PROFILE = "https://github.com/SanityProtocol"
+        /** Our channel (the operator, 2026-11-26): amurcanov's is not linked from this build. */
+        const val TELEGRAM = "https://t.me/swgPanel"
+        const val TELEGRAM_HANDLE = "t.me/swgPanel"
     }
 }
