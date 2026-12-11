@@ -394,7 +394,7 @@ class DeployRunsTest {
     fun `the removal of a server the app did not make, or of one whose manifest was lost, says what stays open`() {
         // P3 plan §0 item 26b D4: its ports opened in firewalld's shared zone or by ufw rules under another comment stay open
         // (vkcard's «sqc-vkcard (…)» rules); the engine's line reaches the question (the card's verify 3, X1)
-        val open = true to "Порты, открытые для него в общей зоне firewalld или правилами ufw с другим комментарием, останутся открытыми"
+        val open = true to "Порты, открытые для него в общей зоне firewalld, правилами ufw с другим комментарием или правилами iptables и nftables, добавленными вручную, останутся открытыми"
         val goes = false to "Служба, правила файрвола и сертификат"
         val keepsBase = true to "База клиентов: «Восстановить» вернёт сервер с ними"
         val losesBase = false to "База клиентов: пароли и ссылки всех клиентов"

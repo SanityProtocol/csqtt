@@ -171,7 +171,7 @@ class HandmadeTest {
         val hexWill = Proposer.offerPlan(hexEntry, hexEntry.offers.first(), Classifier.classify(hex), hex, Version(2, 6, 0)).will
         assertTrue(hexWill.joinToString(), hexWill[0].endsWith(": его манифест будет собран заново по тому, что есть на сервере; сервер и клиенты не затрагиваются") &&
             hexWill[1].startsWith("Если сервер ставили не через приложение: папка current станет выпуском приложения"))
-        val opened = "Порты, открытые для него в общей зоне firewalld или правилами ufw с другим комментарием, "
+        val opened = "Порты, открытые для него в общей зоне firewalld, правилами ufw с другим комментарием или правилами iptables и nftables, добавленными вручную, "
         assertEquals(opened + "при удалении останутся открытыми", will.last())
         assertEquals(opened + "останутся открытыми",
             Proposer.offerPlan(hexEntry, hexEntry.offers.last(), Classifier.classify(hex), hex, Version(2, 6, 0)).will.last())
@@ -261,7 +261,8 @@ class HandmadeTest {
 
     /** The rebuild's run on a box laid out under [root] (its paths moved there), with [plan]'s values: its lines. */
     private fun rebuild(root: File, release: String, extra: String = "", id: String = "vkcard"): List<String> {
-        val body = (flags + "\n" + function("inst_form_why") + function("action_rebuild_manifest") + function("rbm_undo") + function("mf_write"))
+        val body = (flags + "\n" + mainKey + "\n" + function("inst_store_read") + function("inst_env_main_out") + function("inst_form_why") +
+            function("action_rebuild_manifest") + function("rbm_undo") + function("mf_write"))
             .replace("/etc/systemd/system", "${root.path}/etc").replace("/run/systemd/system", "${root.path}/run")
         return sh("""
             RUN_ID=r1
@@ -275,6 +276,15 @@ class HandmadeTest {
     }
 
     private val flags = script.lines().single { it.startsWith("INST_FLAGS=") }
+
+    private val mainKey = script.lines().single { it.startsWith("INST_MAIN_KEY=") }
+
+    /** A server binary whose `--read-store` of a COPY of [state]'s store prints [line], as rust-server's does; anything else fails. */
+    private fun reader(bin: File, state: File, line: String) {
+        bin.writeText("#!/bin/sh\n[ \"\$1\" = --read-store ] && [ \"\$2\" != '${state.path}' ] && [ -f \"\$2/csqtt.db\" ] || exit 1\n" +
+            "printf '%s\\n' '$line'\n")
+        bin.setExecutable(true)
+    }
 
     private fun handmade(): File {
         val root = Files.createTempDirectory("handmade").toFile()
@@ -483,6 +493,152 @@ class HandmadeTest {
             fail("parsed")
         } catch (e: ReadBackFailed) {
             assertEquals("the read-back has no web_pass", e.reason)
+        }
+    }
+
+    /**
+     * A server sets an env's CSQTT_MAIN_PASSWORD over its store at every start (rust-server main.rs), so a main password changed
+     * in its panel came back at the next start (card p3-server-envpass): every line systemd reads as that key leaves the env,
+     * its other lines and its mode as they were, when the store — read from a copy, as the read-back reads it — keeps one.
+     */
+    @Test
+    fun aServersEnvLosesItsMainPasswordOnlyWhenItsStoreKeepsOne() {
+        val root = Files.createTempDirectory("envpass").toFile()
+        try {
+            val state = File(root, "state").apply { mkdirs() }
+            File(state, "csqtt.db").writeText("db")
+            val env = File(state, "env")
+            val bin = File(root, "csqtt-server")
+            fun out(): List<String> = sh(mainKey + "\n" + function("inst_store_read") + function("inst_env_main_out") +
+                "inst_env_main_out '${state.path}' '${bin.path}'\n")
+            val others = "CSQTT_WEB_PASS=x\nCSQTT_MAIN_PASSWORDS=y\n# CSQTT_MAIN_PASSWORD=z\nCSQTT_WEB_SECRET_PATH=s\n"
+            reader(bin, state, "CSQTT_RB|main_password|StorePass16")
+            for (line in listOf("CSQTT_MAIN_PASSWORD=EnvPass\n", "CSQTT_MAIN_PASSWORD='any \"form\"'\n", "  CSQTT_MAIN_PASSWORD = p\n",
+                "\tCSQTT_MAIN_PASSWORD=t\n", "export CSQTT_MAIN_PASSWORD=e\n", "CSQTT_MAIN_PASSWORD=\n")) {
+                env.writeText(others.replace("CSQTT_WEB_SECRET_PATH", line + "CSQTT_WEB_SECRET_PATH") + line)
+                Files.setPosixFilePermissions(env.toPath(), java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"))
+                assertEquals(line, listOf("out"), out())
+                assertEquals(line, others, env.readText())
+                assertEquals(line, "rw-------", java.nio.file.attribute.PosixFilePermissions.toString(Files.getPosixFilePermissions(env.toPath())))
+                assertFalse(File(state, "env.new").exists())
+            }
+            // no main password in the store, or a store the binary cannot read (an older one): the env as it was
+            val kept = "CSQTT_MAIN_PASSWORD=EnvPass\n$others"
+            for (store in listOf("CSQTT_RB|main_password|", "CSQTT_RB|vk_calls|own")) {
+                reader(bin, state, store)
+                env.writeText(kept)
+                assertEquals(store, emptyList<String>(), out())
+                assertEquals(store, kept, env.readText())
+            }
+            bin.writeText("#!/bin/sh\nexit 1\n")
+            env.writeText(kept)
+            assertEquals(emptyList<String>(), out())
+            assertEquals(kept, env.readText())
+            // an env with no such line: the store not even read
+            bin.writeText("#!/bin/sh\ntouch '${root.path}/read'\necho 'CSQTT_RB|main_password|x'\n")
+            env.writeText(others)
+            assertEquals(emptyList<String>(), out())
+            assertEquals(others, env.readText())
+            assertFalse(File(root, "read").exists())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    /** «Починить» of a server made by hand takes the main password out of its env too, and says so; the server not restarted. */
+    @Test
+    fun theTidyTakesTheMainPasswordOutOfTheEnvItsStoreKeepingIt() {
+        val root = handmade()
+        try {
+            val state = File(root, "var/vkcard")
+            File(state, "csqtt.db").writeText("db")
+            val env = File(state, "env")
+            env.writeText("CSQTT_WEB_PASS=x\nCSQTT_MAIN_PASSWORD=EnvPass16chars00\n")
+            reader(File(root, "opt/vkcard/current/csqtt-server"), state, "CSQTT_RB|main_password|EnvPass16chars00")
+            val ok = rebuild(root, "2.6.0-5a5a5a5a")
+            assertEquals("RESULT|ok||the manifest of sqc-vkcard is rebuilt: ufw x1; its folder current is the release 2.6.0-5a5a5a5a; " +
+                "its unit has the update line; its env no longer sets the main password, which its store keeps", ok.last())
+            assertEquals(listOf("systemctl daemon-reload"), ok.filter { it.startsWith("systemctl") })
+            assertEquals("CSQTT_WEB_PASS=x\n", env.readText())
+            // a binary that cannot read the store: the line stays, and the result says nothing of it
+            File(state, "manifest.json").delete()
+            env.writeText("CSQTT_WEB_PASS=x\nCSQTT_MAIN_PASSWORD=EnvPass16chars00\n")
+            File(root, "opt/vkcard/current/csqtt-server").writeText("#!/bin/sh\nexit 1\n")
+            assertEquals("RESULT|ok||the manifest of sqc-vkcard is rebuilt: ufw x1", rebuild(root, "").last())
+            assertEquals("CSQTT_WEB_PASS=x\nCSQTT_MAIN_PASSWORD=EnvPass16chars00\n", env.readText())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    /**
+     * Every other run that starts a server — update, restore, restart (and «Запустить», which is restart) — takes the main password
+     * out right after its switch begins: past the point a cancel is refused, so a cancelled run changes nothing, and before the
+     * start that would read the env.
+     */
+    @Test
+    fun everyRunThatStartsAServerTakesTheMainPasswordOutAtItsSwitchBeforeTheStart() {
+        val call = Regex(""": >"\${'$'}RUN_DIR/switching"\n(\s*#[^\n]*\n)*\s*inst_env_main_out "\${'$'}(up_state|in_state)" "\${'$'}(RUN_DIR/core|in_root/current/csqtt-server)" >/dev/null\n""")
+        for ((f, n) in listOf("action_update" to 1, "action_restore" to 1, "action_restart" to 2)) {
+            val body = function(f)
+            assertEquals(f, n, call.findAll(body).count())
+            assertEquals(f, n, Regex("inst_env_main_out ").findAll(body).count())
+        }
+        // the read-back reads the store through the same reader
+        assertTrue("rb_store=\$(inst_store_read \"\$rb_state\" \"\$rb_bin\")" in function("cmd_readback"))
+    }
+
+    /** What «Будет» says of the main password: where a run of ours takes it out of the env, and the env has one (P3 card p3-server-envpass). */
+    @Test
+    fun thePlanSaysTheMainPasswordLeavesTheEnvWhereARunTakesItOut() {
+        val sha = "0a1b2c3d" + "0".repeat(56)
+        val withKey = store("vkcard", "csqtt.db,env,manifest.json").replace("env_keys=CSQTT_WEB_PASS", "env_keys=CSQTT_MAIN_PASSWORD,CSQTT_WEB_PASS")
+        for ((inv, has) in listOf(inventory(unit("vkcard"), withKey, exe("vkcard", sha)) to true,
+            inventory(unit("vkcard"), store("vkcard", "csqtt.db,env,manifest.json"), exe("vkcard", sha)) to false)) {
+            val c = Classifier.classify(inv)
+            val entry = Manager.entries(c, Version(2, 6, 0), inv).single()
+            for (action in Action.entries) {
+                val will = Proposer.offerPlan(entry, com.csqtt.deploy.plan.Offer(action), c, inv, Version(2, 6, 0)).will
+                val said = action in setOf(Action.REBUILD_MANIFEST, Action.UPDATE, Action.REPAIR, Action.RESTART, Action.START, Action.RESTORE)
+                assertEquals("$action $has", has && said, Proposer.ENV_PASSWORD in will)
+                if (has && said) assertEquals(action.name, Proposer.ENV_PASSWORD, will.last())
+            }
+        }
+    }
+
+    /**
+     * An update reads the release `current` names as its target is spelled (P3 card p3-server-envpass): a link made by hand that
+     * is relative, or names the same release another way, read as another build ran «Починить» as an update, whose failure or
+     * cancel then removed the release the server runs from.
+     */
+    @Test
+    fun anUpdateReadsTheReleaseCurrentNamesAsItsTargetIsSpelled() {
+        val root = Files.createTempDirectory("current").toFile()
+        try {
+            val r = File(root, "opt/x")
+            val a = "${r.path}/releases/2.6.0-aaaaaaaa"
+            val b = "${r.path}/releases/2.6.0-bbbbbbbb"
+            File(a).mkdirs(); File(b).mkdirs()
+            fun read(link: String?, target: String): List<String> {
+                val current = File(r, "current").toPath()
+                Files.deleteIfExists(current)
+                if (link != null) Files.createSymbolicLink(current, java.nio.file.Paths.get(link)) else File(r, "current").mkdirs()
+                return sh("up_root='${r.path}' up_target='$target'\n" + function("up_current") + "up_current\n").also {
+                    if (link == null) File(r, "current").delete()
+                }
+            }
+            for (link in listOf("releases/2.6.0-aaaaaaaa", "./releases/2.6.0-aaaaaaaa", "../x/releases/2.6.0-aaaaaaaa", a, "${r.path}/./releases/2.6.0-aaaaaaaa")) {
+                assertEquals(link, listOf(a), read(link, a))
+            }
+            // another release: named as it is, a relative link from current's folder
+            assertEquals(listOf(b), read("releases/2.6.0-bbbbbbbb", a))
+            assertEquals(listOf(b), read(b, a))
+            // a target not made yet (a real update), and a current that is no link: as before
+            assertEquals(listOf(a), read("releases/2.6.0-aaaaaaaa", "${r.path}/releases/2.6.1-cccccccc"))
+            assertEquals(emptyList<String>(), read(null, a))
+            assertTrue("up_old=\$(up_current) up_new=\$up_target" in function("action_update"))
+        } finally {
+            root.deleteRecursively()
         }
     }
 }

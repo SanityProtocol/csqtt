@@ -781,6 +781,34 @@ env_unquote() { sed '/^".*"$/ { s/^"//; s/"$//; s/\\\(["\\]\)/\1/g; }'; }
 # quoted: every reader goes through here, B12 review F1)
 inst_env() { sed -n "s/^$2=//p" "$1/env" 2>/dev/null | head -n 1 | env_unquote; }
 
+# inst_store_read <state dir> <binary>: what <binary> reads of the store (`--read-store`: `CSQTT_RB|main_password|…` escaped by
+# the server, `CSQTT_RB|vk_calls|…`), from a copy of it, so the live one is never opened by a second process; nothing when the
+# binary cannot read it
+inst_store_read() {
+	sr_copy=$(mktemp -d) || return 0
+	for sr_f in csqtt.db csqtt.db-wal csqtt.db-shm passwords.json passwords.json.imported; do
+		[ ! -f "$1/$sr_f" ] || cp -p "$1/$sr_f" "$sr_copy/"
+	done
+	"$2" --read-store "$sr_copy" 2>/dev/null
+	rm -rf "$sr_copy"
+}
+
+# inst_env_main_out <state dir> <binary>: the main password taken out of a server's env, its store keeping it (card
+# p3-server-envpass). A server sets an env's CSQTT_MAIN_PASSWORD over its store at every start, so a password changed in the
+# panel came back at the next one — a run's restart, a reboot, the panel's own restart when it has one; the app's own env never has it (action_create:
+# the one-shot deploy-overrides.json), a server made by hand may (alb-onyx's vkcard). Every line systemd reads as that key goes,
+# when the store, read as the read-back reads it, holds a main password (the one each start saved there, or the panel's since):
+# the next start keeps it. A store that cannot be read (an old binary, none) keeps the line. Prints «out» when it went
+INST_MAIN_KEY='^[[:space:]]*\(export[[:space:]][[:space:]]*\)\{0,1\}CSQTT_MAIN_PASSWORD[[:space:]]*='
+inst_env_main_out() {
+	grep -q "$INST_MAIN_KEY" "$1/env" 2>/dev/null || return 0
+	inst_store_read "$1" "$2" | grep -q '^CSQTT_RB|main_password|.' || return 0
+	# (its mode and owner kept: the copy first, then written over)
+	cp -p "$1/env" "$1/env.new" && sed "/$INST_MAIN_KEY/d" "$1/env" >"$1/env.new" && mv -f "$1/env.new" "$1/env" ||
+		{ rm -f "$1/env.new"; return 0; }
+	echo out
+}
+
 # ── the move (P2 B12, P2-PLAN §1.7): create's run taking a stock install's place through one marker. Our unit carries
 # ConditionPathExists=<state>/moved and a drop-in on the stock unit its negation: renaming the marker into place moves the
 # box from theirs to ours, and a reboot at any instant starts exactly one of the two ──────────────────────────────────────
@@ -1373,6 +1401,16 @@ up_store_back() {
 	rmdir "$up_state/.restore"
 }
 
+# up_current: the release `current` names, spelled as up_target is (card p3-server-envpass): a link made by hand may be relative
+# (to current's folder) or name the same release another way, and a same build read as another one ran «Починить» as an
+# update, whose failure or cancel then took away the release the server runs from (up_back, action_cleanup)
+up_current() {
+	uc_to=$(readlink "$up_root/current")
+	case $uc_to in /* | '') ;; *) uc_to=$up_root/$uc_to ;; esac
+	if [ -d "$up_target" ] && [ "$up_target" -ef "$uc_to" ]; then uc_to=$up_target; fi
+	printf '%s\n' "$uc_to"
+}
+
 up_prune() {  # the release before stays for one more update; older ones go (an instance in Docker: their images with them)
 	for up_r in "$up_root"/releases/*/; do
 		up_r=${up_r%/}
@@ -1529,7 +1567,7 @@ action_update() {
 	up_said=$("$RUN_DIR/core" $up_flags --version 2>&1 | head -n 1)
 	[ "$up_said" = "csqtt $up_version CSQTT-WIRE-3" ] || run_result failed-cleaned "the new core does not run here with this instance's flags: $up_said" "check the box's architecture"
 	[ ! -f "$UP_PENDING" ] || up_recover
-	up_old=$(readlink "$up_root/current") up_new=$up_target
+	up_old=$(up_current) up_new=$up_target
 	if [ -n "$up_settled" ]; then
 		# what an update left unfinished was settled on this very build, and it serves: nothing is left to do
 		[ "$up_settled" != "$up_new" ] || run_result ok "" "read the connection back"
@@ -1562,6 +1600,8 @@ action_update() {
 	# switch (D4: a cancel is refused from here)
 	run_phase switch 60
 	: >"$RUN_DIR/switching"
+	# (the main password its store keeps, an env's no longer set over it at the start: card p3-server-envpass)
+	inst_env_main_out "$up_state" "$RUN_DIR/core" >/dev/null
 	if [ "$up_new" = "$up_old" ]; then
 		# «Починить»: the same build again, over a damaged or missing binary. Nothing migrates, so its store needs no copy, and
 		# the copy from before the last real update is never overwritten by a build that may be the failing one (V1)
@@ -1912,6 +1952,8 @@ action_restore() {
 	! command -v nft >/dev/null 2>&1 || nft list tables >"$RUN_DIR/nft-before" 2>/dev/null
 	awk '{print $1}' /proc/modules >"$RUN_DIR/modules-before" 2>/dev/null
 	: >"$RUN_DIR/switching"
+	# (the main password its store keeps, an env's no longer set over it at the start: card p3-server-envpass)
+	inst_env_main_out "$in_state" "$RUN_DIR/core" >/dev/null
 	if [ $rs_docker = 1 ]; then
 		mf_add container "$rs_ctr"
 		# shellcheck disable=SC2086 # the flags it ran with
@@ -1946,6 +1988,8 @@ action_restart() {
 		rt_flags=$(sed -n 's|^ExecStart=[^ ]*csqtt-server ||p' "$in_state/docker" | head -n 1)
 		run_phase switch 50
 		: >"$RUN_DIR/switching"
+		# (the main password its store keeps, an env's no longer set over it at the start: card p3-server-envpass)
+		inst_env_main_out "$in_state" "$in_root/current/csqtt-server" >/dev/null
 		# on the build `current` names: a container of another image (an update cut between its flip and its container) is
 		# made again, never restarted on the build before (B13c review F6)
 		rt_img=sanity-csqtt:$(basename "$(readlink "$in_root/current")")
@@ -1968,6 +2012,7 @@ action_restart() {
 		rt_flags=$(sed -n 's|^ExecStart=[^ ]*csqtt-server ||p' "/etc/systemd/system/$in_unit" | head -n 1)
 		run_phase switch 50
 		: >"$RUN_DIR/switching"
+		inst_env_main_out "$in_state" "$in_root/current/csqtt-server" >/dev/null
 		run_cmd systemctl enable "$in_unit"
 		run_cmd systemctl restart "$in_unit" ||
 			run_result failed-not-rolled-back "$in_unit did not start: $(inst_start_lines "$in_unit")" "read its journal («Журнал»)"
@@ -2582,11 +2627,15 @@ unit $rbm_unit"
 	MF_HOST=$(inst_found_host "$rbm_id")
 	mf_write || { rm -f "$MF.new"; rbm_undo; run_result failed-cleaned "cannot write $MF" "check the box's disk"; }
 	rm -f "$in_state/unit.rebuild"
+	# (4) the main password its store keeps alone, an env's set over it at every start (card p3-server-envpass); the server not
+	# restarted: it runs on the store's already
+	[ -z "$(inst_env_main_out "$in_state" "$in_root/current/csqtt-server")" ] || rbm_did="$rbm_did env"
 	run_phase "done" 100
 	rbm_said=$(printf '%s\n' "$MF_HOST" | awk 'NF {print $1}' | sort | uniq -c | awk '{printf "%s%s x%s", s, $2, $1; s = ", "}')
 	rbm_said=${rbm_said:+: $rbm_said}
 	case " $rbm_did " in *" linked "*) rbm_said="$rbm_said; its folder current is the release $rbm_rel" ;; esac
 	case " $rbm_did " in *" unit "*) rbm_said="$rbm_said; its unit has the update line" ;; esac
+	case " $rbm_did " in *" env "*) rbm_said="$rbm_said; its env no longer sets the main password, which its store keeps" ;; esac
 	run_result ok "" "the manifest of sqc-$rbm_id is rebuilt$rbm_said"
 }
 
@@ -2713,13 +2762,8 @@ cmd_readback() {
 		csqtt_emit RB cert_not_after "$(openssl x509 -noout -enddate -in "$rb_state/web_cert.pem" 2>/dev/null | sed 's/^notAfter=//')"
 	fi
 	csqtt_emit RB cert_le "$(cat "$rb_state/le" 2>/dev/null)"
-	# the store is copied, so the live one is never opened by a second process; the server's line is escaped already
-	rb_copy=$(mktemp -d) || { csqtt_emit RB error "no temporary directory"; csqtt_end; exit 1; }
-	for rb_f in csqtt.db csqtt.db-wal csqtt.db-shm passwords.json passwords.json.imported; do
-		[ ! -f "$rb_state/$rb_f" ] || cp -p "$rb_state/$rb_f" "$rb_copy/"
-	done
-	rb_store=$("$rb_bin" --read-store "$rb_copy" 2>/dev/null)
-	rm -rf "$rb_copy"
+	# (the server's line is escaped already; a copy that could not be made reads as a store that could not be read)
+	rb_store=$(inst_store_read "$rb_state" "$rb_bin")
 	rb_main=$(printf '%s\n' "$rb_store" | grep '^CSQTT_RB|main_password|' | head -n 1)
 	if [ -n "$rb_main" ]; then
 		printf '%s\n' "$rb_main"

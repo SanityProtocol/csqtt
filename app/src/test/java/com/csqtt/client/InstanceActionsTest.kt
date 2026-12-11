@@ -60,6 +60,19 @@ class InstanceActionsTest {
     }
 
     @Test
+    fun `a server whose start just failed says it is restarting, with no count of 0`() {
+        // systemd counts a restart only once its RestartSec is over (3 s in the app's units): until then it says 0, which is none
+        // yet (card p3-server-envpass)
+        val systemd = Reports.ours("0a1b2c", 1, state = "activating").map { it.replace("sub=dead", "sub=auto-restart").replace("restarts=7", "restarts=0") }
+        val view = views(Reports.report(more = systemd)).single()
+        assertEquals("перезапускается" to Tone.Danger, view.state)
+        assertEquals("systemd · UDP 41111 · панель 41222", view.sub)
+        // a count there is said as before
+        val counted = views(Reports.report(more = systemd.map { it.replace("restarts=0", "restarts=1") })).single()
+        assertTrue(counted.sub, counted.sub.startsWith("systemd · 1 перезапуск · "))
+    }
+
+    @Test
     fun `a 2_5_3 user's own server is found with «Обновить», and no warning about 2_1 clients`() {
         val view = views(Reports.fixture("v253main-systemd-noble")).single()
         assertEquals("CSQTT 2.5.3 · сборка SanityProtocol", view.title)

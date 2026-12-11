@@ -63,7 +63,17 @@ object Proposer {
      * another comment the instance's by name (a server put in the app's folders by hand, P3 plan §0 item 26b, D4).
      */
     private fun openedElsewhere(after: String = "") =
-        "Порты, открытые для него в общей зоне firewalld или правилами ufw с другим комментарием, ${after}останутся открытыми"
+        "Порты, открытые для него в общей зоне firewalld, правилами ufw с другим комментарием или правилами iptables и nftables, " +
+            "добавленными вручную, ${after}останутся открытыми"
+
+    /** The env key a server sets over its store's main password at every start (rust-server main.rs; card p3-server-envpass). */
+    private const val MAIN_PASSWORD = "CSQTT_MAIN_PASSWORD"
+
+    /** The runs that tidy or start an instance of ours, and so take [MAIN_PASSWORD] out of its env (run.sh inst_env_main_out; «Запустить» is run.sh's restart). */
+    private val ENV_PASSWORD_ACTIONS = setOf(Action.REBUILD_MANIFEST, Action.UPDATE, Action.REPAIR, Action.RESTART, Action.START, Action.RESTORE)
+
+    const val ENV_PASSWORD = "Основной пароль будет убран из файла env: он уже хранится в базе сервера, и пароль, сменённый в панели, " +
+        "перестанет возвращаться к прежнему при перезапуске"
 
     /** A server the app did not make: its id is no 6 hex (P3 plan §0 item 26b). */
     private fun handmade(install: Installation): Boolean = com.csqtt.deploy.inspect.InstanceId.of(install)?.let { !com.csqtt.deploy.inspect.InstanceId.ownShape(it) } == true
@@ -185,10 +195,15 @@ object Proposer {
             Action.RESTORE -> listOf("${install.name} вернётся под тем же именем, с сохранённой базой клиентов")
             Action.CREATE -> listOf("Новый сервер")
         }
+        // a run that tidies or starts an instance of ours takes the main password out of its env, its store keeping it (card
+        // p3-server-envpass; run.sh inst_env_main_out): said where its env has one (a server made by hand; the app's never do)
+        val envPassword = ENV_PASSWORD.takeIf {
+            install.owner == Owner.OURS && offer.action in ENV_PASSWORD_ACTIONS && install.stores.any { MAIN_PASSWORD in it.envKeys }
+        }
         return Plan(offer.action, install.name, proposal,
             Expect(emptySet(), proposal?.iface, proposal?.subnet, unit?.id, binary?.second,
                 binary?.first, install.containers.firstOrNull()?.id, if (move) stockPorts else emptySet()),
-            will, if (offer.action in setOf(Action.CONNECT, Action.JOURNAL)) emptyList() else others, offer.confirm)
+            will + listOfNotNull(envPassword), if (offer.action in setOf(Action.CONNECT, Action.JOURNAL)) emptyList() else others, offer.confirm)
     }
 
     /** The instance a move becomes: our resources, the stock install's client-facing ports (its clients keep dialling them). */

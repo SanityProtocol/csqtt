@@ -637,7 +637,9 @@ internal object InstanceViews {
             Runtime.PROCESS -> "процесс без службы"
             Runtime.NONE -> null
         }
-        val restarts = Regex("(\\d+) restarts").find(install.detail)?.groupValues?.get(1)?.toIntOrNull()
+        // a count of 0 is none yet: systemd counts a restart only once its RestartSec is over (3 s in the app's units), so a
+        // server whose start just failed reads «перезапускается» alone (card p3-server-envpass)
+        val restarts = Regex("(\\d+) restarts").find(install.detail)?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it > 0 }
         val how = when (install.state) {
             InstallState.RUNNING -> "работает" + (install.uptimeSeconds?.let { " " + ServerTexts.uptime(it) } ?: "")
             InstallState.CRASH_LOOPING ->

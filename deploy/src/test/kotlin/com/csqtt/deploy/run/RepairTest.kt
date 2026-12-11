@@ -108,7 +108,7 @@ class RepairTest {
         assertTrue(will.first(), will.first().startsWith("${entry.installation.name}: его манифест будет собран заново") && will.none { "сборка" in it })
         // and its removal says what a lost manifest cannot find (B11c verify)
         val remove = com.csqtt.deploy.plan.Proposer.offerPlan(entry, entry.offers.last(), c, inv, Version(2, 6, 0)).will
-        assertTrue(remove.joinToString(), remove.last().startsWith("Порты, открытые для него в общей зоне firewalld или правилами ufw с другим комментарием"))
+        assertTrue(remove.joinToString(), remove.last().startsWith("Порты, открытые для него в общей зоне firewalld, правилами ufw с другим комментарием или правилами iptables и nftables, добавленными вручную"))
         // its removal finds the openings by their names as the rebuild does (B11c review F2)
         val takeDown = script.substringAfter("inst_take_down() {").substringBefore("\n}\n")
         assertTrue(takeDown, "inst_found_host \"$1\"" in takeDown)
