@@ -165,9 +165,9 @@ class TunnelService : Service() {
     // P3 B4b-2: the Wi-Fi networks «Возобновить» was tapped on: no Wi-Fi pause there until the phone leaves them (under
     // wifiNetworkLock); the next visit to the network pauses again
     private val wifiResumedOn = mutableSetOf<Network>()
-    // P3 B6a-2: the Wi-Fi networks «Не сейчас» was answered on: not asked about again until the phone leaves them (under
-    // wifiNetworkLock, kept as wifiResumedOn's marks are); nothing stored (§1.7)
-    private val wifiDeclinedOn = mutableSetOf<Network>()
+    // P3 B6a-2: the networks «Не сейчас» was answered for, by name: not asked about again until the phone leaves them
+    // (under wifiNetworkLock, kept by declinesKept); nothing stored (§1.7)
+    private val wifiDeclinedNames = mutableSetOf<String>()
     // «имя сети неизвестно» said only once it lasts (under autoPauseMutex, from publishWifiStatus)
     private val nameUnknown = NameUnknownSettle()
 
@@ -434,22 +434,15 @@ class TunnelService : Service() {
         }
     }
 
-    /** «Не сейчас» of «Новая сеть Wi-Fi «…»» (P3 B6a-2): the network the phone is on is not asked about until it is left. */
-    private fun declineHere() {
-        val active = activeWifiNetwork()
-        synchronized(wifiNetworkLock) {
-            wifiDeclinedOn += physicalWifiNetworks
-            active?.let { wifiDeclinedOn += it }
-        }
+    /** «Не сейчас» of «Новая сеть Wi-Fi «[name]»» (P3 B6a-2): that network is not asked about until the phone leaves it. */
+    private fun declineHere(name: String) {
+        synchronized(wifiNetworkLock) { wifiDeclinedNames += name }
     }
 
-    /** «Не сейчас» was answered on the Wi-Fi the phone is on, and the phone has not left it since ([resumedHere]'s rule). */
-    private fun declinedHere(): Boolean {
-        val active = activeWifiNetwork()
-        return synchronized(wifiNetworkLock) {
-            wifiDeclinedOn.retainAll(marksKept(wifiDeclinedOn, physicalWifiNetworks, active))
-            wifiDeclinedOn.isNotEmpty()
-        }
+    /** «Не сейчас» was answered for [name], and the phone has not left it since ([declinesKept]). */
+    private fun declinedHere(onWifi: Boolean, name: String?): Boolean = synchronized(wifiNetworkLock) {
+        wifiDeclinedNames.retainAll(declinesKept(wifiDeclinedNames, onWifi, name))
+        name != null && name in wifiDeclinedNames
     }
 
     /**
@@ -1175,7 +1168,7 @@ class TunnelService : Service() {
                 TunnelManager.workPause.value = null
                 synchronized(wifiNetworkLock) {
                     wifiResumedOn.clear()
-                    wifiDeclinedOn.clear()
+                    wifiDeclinedNames.clear()
                 }
                 // B5f2: no run, nothing decided about the Wi-Fi, nothing offered
                 TunnelManager.wifiStatus.value = null
@@ -1338,7 +1331,7 @@ class TunnelService : Service() {
             syncOfferNotice(null)
             return
         }
-        val offer = wifiOffer(wifiRules, onWifi, name, declinedHere())
+        val offer = wifiOffer(wifiRules, onWifi, name, declinedHere(onWifi, name))
         // «имя сети неизвестно» only once it lasts, on a Wi-Fi the callback reports (the operator's reports on 2.6.0)
         val (lasting, askAgain) = nameUnknown.update(
             unknown = decision == WifiDecision.NAME_UNKNOWN && hasPhysicalWifiNetwork(),
@@ -1355,9 +1348,9 @@ class TunnelService : Service() {
     }
 
     /**
-     * «Запомнить «<сеть>»?» as a quiet notice: posted while the app is not in front, once per network a run meets; it stays
-     * until the offer ends (answered here or on «Подключение», or the network left), so the app opened on another tab
-     * does not lose it (review). Under autoPauseMutex.
+     * «Новая сеть Wi-Fi: «<сеть>»» as a quiet notice (P3 B6a-2): posted while the app is not in front, once per network a
+     * run meets; it stays until the question ends (answered here or on «Главная», declined, or the network left), so the app
+     * opened on another tab does not lose it (review). Under autoPauseMutex.
      */
     private fun syncOfferNotice(offer: String?) {
         if (postedOffer != null && offer != postedOffer) {
@@ -1811,7 +1804,7 @@ class TunnelService : Service() {
             physicalWifiNetworks.clear()
             wifiNames.clear()
             wifiResumedOn.clear()
-            wifiDeclinedOn.clear()
+            wifiDeclinedNames.clear()
         }
         TunnelManager.activeScope = TunnelManager.scope
         super.onDestroy()
@@ -1838,12 +1831,12 @@ class TunnelService : Service() {
         private var instance: TunnelService? = null
 
         /**
-         * «Не сейчас» of «Новая сеть Wi-Fi «…»» (P3 B6a-2), on «Главная» or in its notice: the running service marks the
-         * network the phone is on and looks at the Wi-Fi again, which ends the question; with no run there is no question.
+         * «Не сейчас» of «Новая сеть Wi-Fi: «[name]»» (P3 B6a-2), on «Главная» or in its notice: the running service marks that
+         * network by its name and looks at the Wi-Fi again, which ends the question; with no run there is no question.
          */
-        internal fun declineWifiOffer() {
+        internal fun declineWifiOffer(name: String) {
             val service = instance ?: return
-            service.declineHere()
+            service.declineHere(name)
             service.requestWifiAutoPauseReconciliation()
         }
 

@@ -82,6 +82,13 @@ class WifiTwoListsTest {
             assertEquals(emptySet<String>(), it.pause)
             assertEquals(setOf("Офис"), it.noPause)
         }
+        // and back: «→ пауза» takes it out of «без паузы»
+        assertTrue(SettingsStore.putWifi(prefs, "Офис", pause = true))
+        SettingsStore.readWifiRules(prefs).let {
+            assertEquals(setOf("Офис"), it.pause)
+            assertEquals(emptySet<String>(), it.noPause)
+        }
+        assertTrue(SettingsStore.putWifi(prefs, "Офис", pause = false))
         assertFalse(SettingsStore.putWifi(prefs, "<unknown ssid>", pause = true))
         // an answer of a notice: the user's word about the network, whatever «Неизвестные сети» became meanwhile
         prefs[stringPreferencesKey("wifi_unknown")] = WifiUnknown.Pause.stored
@@ -158,6 +165,50 @@ class WifiTwoListsTest {
         // «В любой»: its checked networks pause as before, the ones it only kept decided nothing and go
         val any = oldStore("all", setOf("Дом"), setOf("Дом", "Дача"), enabled = true).also(SettingsStore::migrateStore)
         assertEquals(rules(WifiUnknown.Pause, pause = setOf("Дом")), SettingsStore.readWifiRules(any))
+    }
+
+    @Test
+    fun `the sanitiser takes Android's quotes off and refuses what is not a name, and a list is stored sorted and clean`() {
+        assertEquals("Дом", normalizeWifiSsid("\"Дом\""))
+        assertEquals("Дом 5G", normalizeWifiSsid("  \"Дом 5G\"  "))
+        // a name Android gives as hex (not UTF-8) is kept as it comes, so it matches itself next time
+        assertEquals("d0b4d0bed0bc", normalizeWifiSsid("d0b4d0bed0bc"))
+        for (junk in listOf("<unknown ssid>", "\"\"", "   ", null, "Дом\nОфис", "Дом\u0000")) assertNull(normalizeWifiSsid(junk))
+        val stored = encodeWifiSsids(listOf("кафе", "\"Дом\"", "Дом", "<unknown ssid>", "Офис"))
+        assertEquals("Дом\nкафе\nОфис", stored)
+        assertEquals(setOf("Дом", "кафе", "Офис"), decodeWifiSsids(stored))
+        assertEquals(emptySet<String>(), decodeWifiSsids(null))
+        assertEquals(WifiUnknown.Ask, WifiUnknown.fromStored(null))
+        assertEquals(WifiUnknown.Ask, WifiUnknown.fromStored("garbage"))
+        assertEquals(WifiUnknown.NoPause, WifiUnknown.fromStored("no_pause"))
+    }
+
+    @Test
+    fun `«Не сейчас» holds for its network while the phone is on it, by name — a newer network beside it is asked about`() {
+        val declined = setOf("Кафе")
+        assertEquals(setOf("Кафе"), declinesKept(declined, onWifi = true, name = "Кафе"))
+        // a moment with no name (a hand-over, a redacted update) keeps it
+        assertEquals(setOf("Кафе"), declinesKept(declined, onWifi = true, name = null))
+        // another network: asked about, and «Кафе» is asked again at its next visit
+        assertEquals(emptySet<String>(), declinesKept(declined, onWifi = true, name = "Офис"))
+        assertEquals(emptySet<String>(), declinesKept(declined, onWifi = false, name = null))
+        val ask = rules(WifiUnknown.Ask)
+        assertEquals("Офис", wifiOffer(ask, onWifi = true, name = "Офис", declinedHere = "Офис" in declinesKept(declined, true, "Офис")))
+    }
+
+    @Test
+    fun `a file that turns the pause on keeps «Пауза» where the phone holds no «Неизвестные сети», a value it holds stays`() {
+        val restored = store(enabled = true).also(SettingsStore::wifiSwitchFromFile)
+        assertEquals(WifiUnknown.Pause, SettingsStore.readWifiRules(restored).unknown)
+        val held = store(enabled = true).also { it[stringPreferencesKey("wifi_unknown")] = WifiUnknown.Ask.stored }.also(SettingsStore::wifiSwitchFromFile)
+        assertEquals(WifiUnknown.Ask, SettingsStore.readWifiRules(held).unknown)
+        val off = store(enabled = false).also(SettingsStore::wifiSwitchFromFile)
+        assertNull(off[stringPreferencesKey("wifi_unknown")])
+        // a full copy's way in: the switch is a backed-up setting, the phone's «Неизвестные сети» is not
+        val file = """{"format": "${StoreBackup.FORMAT}", "version": ${StoreBackup.VERSION}, "profiles": [], "vps": [],
+            "settings": {"auto_pause_on_wifi": true}}"""
+        val phone = mutablePreferencesOf().also { StoreBackup.restore(it, file, { v -> v }, { v -> v }) }
+        assertEquals(WifiRules(enabled = true, unknown = WifiUnknown.Pause), SettingsStore.readWifiRules(phone))
     }
 
     @Test

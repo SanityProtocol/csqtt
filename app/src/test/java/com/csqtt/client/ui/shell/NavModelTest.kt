@@ -52,6 +52,19 @@ class NavModelTest {
     }
 
     @Test
+    fun `a tab shown from outside closes a screen with the sheets that are its parts, and a question stays`() {
+        val nav = NavModel(SavedStateHandle())
+        val question = Routes.hostKey(3)
+        nav.open(question)
+        nav.open(Routes.settings())
+        nav.open(Routes.wifiRules())
+        nav.open(Routes.wifiAdd())
+        nav.select(Tab.Server)
+        assertEquals(Tab.Server, nav.tab)
+        assertEquals(listOf(question), nav.stack)
+    }
+
+    @Test
     fun `a route is open once, the newer argument in the place of the older`() {
         val nav = NavModel(SavedStateHandle())
         nav.open(Routes.linkImport("csqtt://first"))

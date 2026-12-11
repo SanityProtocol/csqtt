@@ -1231,6 +1231,16 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         internal fun answerWifi(prefs: MutablePreferences, name: String, pause: Boolean): Boolean =
             (prefs[AUTO_PAUSE_ON_WIFI] ?: false) && putWifi(prefs, name, pause)
 
+        /**
+         * A file that turns the pause on (a backup, a settings file) brings no «Неизвестные сети» of its own: written by
+         * an older build, its switch paused on every Wi-Fi, and read as a new install's «Спрашивать» it would pause on none
+         * until precise location was granted (card p3-b6a-settings, the review's F1). So a switch on over no stored value
+         * keeps «Пауза» — what it did where it was written; a value this phone holds stays.
+         */
+        internal fun wifiSwitchFromFile(prefs: MutablePreferences) {
+            if (prefs[AUTO_PAUSE_ON_WIFI] == true && prefs[WIFI_UNKNOWN] == null) prefs[WIFI_UNKNOWN] = WifiUnknown.Pause.stored
+        }
+
         /** 🗑 of a list's row: out of both; under «Спрашивать» it is asked about again at its next visit. */
         internal fun forgetWifi(prefs: MutablePreferences, name: String) {
             val ssid = normalizeWifiSsid(name) ?: return
@@ -4915,7 +4925,10 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                     if (s.has("theme_mode")) mutable[THEME_MODE] = s.getString("theme_mode")
                     if (s.has("is_dynamic_color")) mutable[IS_DYNAMIC_COLOR] = s.getBoolean("is_dynamic_color")
                     if (s.has("theme_palette")) mutable[THEME_PALETTE] = s.getString("theme_palette")
-                    if (s.has("auto_pause_on_wifi")) mutable[AUTO_PAUSE_ON_WIFI] = s.getBoolean("auto_pause_on_wifi")
+                    if (s.has("auto_pause_on_wifi")) {
+                        mutable[AUTO_PAUSE_ON_WIFI] = s.getBoolean("auto_pause_on_wifi")
+                        wifiSwitchFromFile(mutable)
+                    }
                     importHomeLayout(s, mutable)
                     if (s.has("selected_fingerprint")) mutable[getProfileKey(SELECTED_FINGERPRINT, p)] = s.getString("selected_fingerprint")
                     if (s.has("selected_turn_subnet")) mutable[getProfileKey(SELECTED_TURN_SUBNET, p)] = s.getString("selected_turn_subnet")

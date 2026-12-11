@@ -13,7 +13,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -61,13 +60,13 @@ internal fun SettingsScreen(close: () -> Unit) {
     val store = LocalStore.current
     val nav = LocalNav.current
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     // null until the store has answered: nothing is drawn from a default (§4.2 rule 3)
     val theme by store.themeMode.collectAsStateWithLifecycle(initialValue = null)
     val wifi by store.wifiRules.collectAsStateWithLifecycle(initialValue = null)
     val interval by store.updateCheckIntervalHours.collectAsStateWithLifecycle(initialValue = null)
     val latest by store.updateLatestVersion.collectAsStateWithLifecycle(initialValue = "")
-    val checkedAt by store.updateLastCheckAt.collectAsStateWithLifecycle(initialValue = 0L)
+    // null until the store has answered: no «Ещё не проверяли» drawn from a default (§4.2 rule 3; the review's F8)
+    val checkedAt by store.updateLastCheckAt.collectAsStateWithLifecycle(initialValue = null)
     val failed by store.updateLastError.collectAsStateWithLifecycle(initialValue = "")
     val checking by AppUpdates.checking.collectAsStateWithLifecycle()
     val local = remember { BuildConfig.VERSION_NAME.removePrefix("v") }
@@ -106,16 +105,19 @@ internal fun SettingsScreen(close: () -> Unit) {
                     checked = hours != CsqttConstants.Update.CHECK_NEVER,
                     onChange = { on ->
                         val stored = if (on) CsqttConstants.Update.DEFAULT_CHECK_INTERVAL_HOURS else CsqttConstants.Update.CHECK_NEVER
-                        scope.launch { store.saveUpdateCheckIntervalHours(stored) }
+                        // on the app's scope: asked for, it is stored whatever becomes of the screen (the review's F8)
+                        TunnelManager.scope.launch { store.saveUpdateCheckIntervalHours(stored) }
                     },
-                    sub = updateResult(local, latest, failed, checkedAt),
+                    sub = checkedAt?.let { updateResult(local, latest, failed, it) },
                 )
             }
             Row(Modifier.fillMaxWidth().padding(bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    if (checkedAt > 0) checkedLine(checkedAt) else stringResource(R.string.settings_updates_never),
-                    style = Type.sub, color = Csq.colors.muted, modifier = Modifier.weight(1f, fill = false),
-                )
+                checkedAt?.let { at ->
+                    Text(
+                        if (at > 0) checkedLine(at) else stringResource(R.string.settings_updates_never),
+                        style = Type.sub, color = Csq.colors.muted, modifier = Modifier.weight(1f, fill = false),
+                    )
+                }
                 TextBtn(
                     stringResource(if (checking) R.string.settings_updates_checking else R.string.settings_updates_check),
                     // a tap while one runs starts nothing: the check runs once at a time (AppUpdates.checkNow)
@@ -167,14 +169,33 @@ private fun wifiLine(rules: WifiRules): String = when {
     )
 }
 
-/** The last check's result, as the store keeps it. */
-@Composable
-private fun updateResult(local: String, latest: String, failed: String, checkedAt: Long): String? = when {
-    checkedAt == 0L -> null
-    latest.isNotBlank() && isNewerVersion("v$local", latest) -> stringResource(R.string.settings_updates_newer, latest.removePrefix("v"))
-    latest.isBlank() && failed.isNotBlank() -> stringResource(R.string.settings_updates_failed)
-    else -> stringResource(R.string.settings_updates_latest, local)
+/** What «Проверять автоматически» says of the last check. */
+internal sealed interface UpdateLine {
+    data class Newer(val version: String) : UpdateLine
+    data object Failed : UpdateLine
+    data object Latest : UpdateLine
 }
+
+/**
+ * The last check's result, as the store keeps it: none before a first check; a newer release known; else whether the last
+ * check failed — a failed check keeps the version found before it, so the error comes before «последняя версия» (the
+ * review's F2 of B6a-2).
+ */
+internal fun updateLine(local: String, latest: String, failed: String, checkedAt: Long): UpdateLine? = when {
+    checkedAt == 0L -> null
+    latest.isNotBlank() && isNewerVersion("v$local", latest) -> UpdateLine.Newer(latest.removePrefix("v"))
+    failed.isNotBlank() -> UpdateLine.Failed
+    else -> UpdateLine.Latest
+}
+
+@Composable
+private fun updateResult(local: String, latest: String, failed: String, checkedAt: Long): String? =
+    when (val line = updateLine(local, latest, failed, checkedAt)) {
+        null -> null
+        is UpdateLine.Newer -> stringResource(R.string.settings_updates_newer, line.version)
+        UpdateLine.Failed -> stringResource(R.string.settings_updates_failed)
+        UpdateLine.Latest -> stringResource(R.string.settings_updates_latest, local)
+    }
 
 /** «Проверено в 20:40», or with its day when it was not today. */
 @Composable

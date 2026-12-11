@@ -52,6 +52,9 @@ import com.csqtt.client.ui.shell.LocalNav
 import com.csqtt.client.ui.shell.LocalStore
 import com.csqtt.client.ui.shell.Routes
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
 
 /**
  * «Автопауза при Wi-Fi» (P3 B6a-2; board F-WifiRules; §1.7): the switch, «Неизвестные сети», the network the phone is on
@@ -65,7 +68,7 @@ internal fun WifiRulesSheet(close: () -> Unit) {
     val nav = LocalNav.current
     val stored by store.wifiRules.collectAsStateWithLifecycle(initialValue = null)
     val access = rememberWifiNameAccess()
-    val current = rememberCurrentWifi(access.ok)
+    val current = rememberCurrentWifi(access.ok, stored?.enabled == true)
     val colors = Csq.colors
     // a change that makes a name decide something asks Android for it at once, as B5f2's list rule did
     fun change(after: WifiRules, write: suspend SettingsStore.() -> Unit) {
@@ -177,28 +180,47 @@ private fun LocationCard(access: WifiNameAccess) {
 }
 
 /**
- * The name of the Wi-Fi the phone is on, read while the sheet is shown and again at each return to it (a grant, the
- * location settings) — with precise location only; null without it or off Wi-Fi.
+ * The name of the Wi-Fi the phone is on, while the switch is on (off, nothing is read: Android notes a read as a location
+ * access — the review's F4): read off the main thread when the sheet is shown, at each return to it (a grant, the
+ * location settings) and every few seconds while it stays open (the phone may join another network meanwhile). With
+ * precise location only; null without it or off Wi-Fi.
  */
 @Composable
-private fun rememberCurrentWifi(accessOk: Boolean): String? {
+private fun rememberCurrentWifi(accessOk: Boolean, enabled: Boolean): String? {
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val name by produceState<String?>(null, accessOk, lifecycle) {
-        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) { value = connectedWifiName(context) }
+    val name by produceState<String?>(null, accessOk, enabled, lifecycle) {
+        if (!enabled) {
+            value = null
+            return@produceState
+        }
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                value = withContext(Dispatchers.IO) { connectedWifiName(context) }
+                delay(CURRENT_WIFI_READ_MS)
+            }
+        }
     }
     return name
 }
+
+private const val CURRENT_WIFI_READ_MS = 5_000L
 
 /** «Добавить вручную»: a network's name, into one list or the other. */
 @Composable
 internal fun WifiAddDialog(close: () -> Unit) {
     val store = LocalStore.current
+    val stored by store.wifiRules.collectAsStateWithLifecycle(initialValue = null)
+    val access = rememberWifiNameAccess()
     var draft by rememberSaveable { mutableStateOf("") }
     val name = normalizeWifiSsid(draft)
     val add = { pause: Boolean ->
         if (name != null) {
             TunnelManager.scope.launch { store.putWifiNetwork(name, pause) }
+            // a first network that decides something asks for precise location, as the sheet's own changes do (the
+            // review's F5)
+            val after = stored?.let { put(it, name, pause) }
+            if (after != null && after.needsNames && !access.ok) access.request()
             close()
         }
     }

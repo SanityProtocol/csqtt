@@ -100,6 +100,17 @@ internal fun wifiOffer(rules: WifiRules, onWifi: Boolean, name: String?, decline
         rules.enabled && rules.unknown == WifiUnknown.Ask && onWifi && !declinedHere && it !in rules.pause && it !in rules.noPause
     }
 
+/**
+ * The names «Не сейчас» was answered for that still stand (card p3-b6a-settings, the review's F3): the one the phone is on,
+ * while it is on it; none off Wi-Fi; all of them while Android gives no name (a moment of a hand-over, a redacted update)
+ * — marked by name, so a newer network beside it is asked about.
+ */
+internal fun declinesKept(declined: Set<String>, onWifi: Boolean, name: String?): Set<String> = when {
+    !onWifi -> emptySet()
+    name == null -> declined
+    else -> declined.filterTo(LinkedHashSet()) { it == name }
+}
+
 /** What the service decided, for the screens and its notification (F6); null while no run is on. */
 internal data class WifiStatus(
     /** A name decides here ([WifiRules.needsNames]): the app in front reads it again (TunnelService.onAppInFront). */
@@ -155,11 +166,12 @@ internal class NameUnknownSettle {
 
 internal object WifiCopy {
     const val NAME_UNKNOWN = "Автопауза не действует: имя сети Wi-Fi неизвестно"
-    fun offer(name: String) = "Новая сеть Wi-Fi «$name»"
-    const val OFFER_QUESTION = "Ставить VPN на паузу в этой сети?"
+    // the boards' words (F-HomeWifi, F-Notifications)
+    fun offer(name: String) = "Новая сеть Wi-Fi: «$name»"
+    const val OFFER_QUESTION = "Ставить туннель на паузу в этой сети? Ответ запомнится, больше не спросим."
+    const val OFFER_NOTICE = "Ставить туннель на паузу в этой сети?"
     const val ANSWER_PAUSE = "Пауза здесь"
     const val ANSWER_NO_PAUSE = "Без паузы"
-    const val ANSWER_LATER = "Не сейчас"
 }
 
 /** #19's sanitiser: Android's quotes off; its «<unknown ssid>», an empty name and anything multi-line refused. */

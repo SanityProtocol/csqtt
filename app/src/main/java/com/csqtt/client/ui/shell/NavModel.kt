@@ -55,9 +55,13 @@ internal class NavModel(private val saved: SavedStateHandle) : ViewModel() {
     var stack: List<Dest> by mutableStateOf(decode(saved.get<ArrayList<String>>(STACK)))
         private set
 
-    /** Shows [tab]: a screen over the tabs would hide it, so the screens close. A question in a dialog stays. */
+    /**
+     * Shows [tab]: a screen over the tabs would hide it, so the screens close, and the sheets and dialogs that are a
+     * screen's own parts with them ([Routes.screenParts]: «Настройки»'s — the review's F6 of B6a-2). A question in a dialog
+     * stays.
+     */
     fun select(tab: Tab) {
-        if (stack.any { it.layer == Layer.Screen }) put(stack.filter { it.layer != Layer.Screen })
+        if (stack.any { it.layer == Layer.Screen }) put(stack.filter { it.layer != Layer.Screen && it.route !in Routes.screenParts })
         this.tab = tab
         saved[TAB] = tab.name
     }

@@ -23,6 +23,8 @@ internal object WifiOfferNotice {
     const val ACTION_PAUSE = "com.csqtt.client.WIFI_PAUSE"
     const val ACTION_NO_PAUSE = "com.csqtt.client.WIFI_NO_PAUSE"
     const val ACTION_DISMISS = "com.csqtt.client.WIFI_DISMISS"
+    /** B5f2's «Запомнить» of a notice posted before the update (the review's F9): it only takes the notice away. */
+    const val ACTION_REMEMBER_OLD = "com.csqtt.client.WIFI_REMEMBER"
     const val EXTRA_NAME = "wifi_name"
     private const val TITLE = "Новая сеть Wi-Fi"
 
@@ -35,7 +37,7 @@ internal object WifiOfferNotice {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return false
         manager.createNotificationChannel(
             NotificationChannel(CHANNEL_ID, "CSQTT: новые сети Wi-Fi", NotificationManager.IMPORTANCE_LOW).apply {
-                description = "Предложение запомнить сеть Wi-Fi для автопаузы"
+                description = "Вопрос о новой сети Wi-Fi для автопаузы"
                 setShowBadge(false)
             },
         )
@@ -62,12 +64,12 @@ internal object WifiOfferNotice {
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_c)
             .setContentTitle(WifiCopy.offer(name))
-            .setContentText(WifiCopy.OFFER_QUESTION)
+            .setContentText(WifiCopy.OFFER_NOTICE)
             .setContentIntent(open)
             .setDeleteIntent(dismiss)
+            // the board's two (F-Notifications): a swipe is «Не сейчас»
             .addAction(0, WifiCopy.ANSWER_PAUSE, action(ACTION_PAUSE, 8))
             .addAction(0, WifiCopy.ANSWER_NO_PAUSE, action(ACTION_NO_PAUSE, 10))
-            .addAction(0, WifiCopy.ANSWER_LATER, dismiss)
             .setAutoCancel(true)
             .setSilent(true)
             .setOnlyAlertOnce(true)
@@ -91,6 +93,10 @@ internal object WifiOfferNotice {
 class WifiOfferReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action
+        if (action == WifiOfferNotice.ACTION_REMEMBER_OLD) {
+            WifiOfferNotice.cancel(context.applicationContext)
+            return
+        }
         if (action != WifiOfferNotice.ACTION_PAUSE && action != WifiOfferNotice.ACTION_NO_PAUSE && action != WifiOfferNotice.ACTION_DISMISS) return
         val name = normalizeWifiSsid(intent.getStringExtra(WifiOfferNotice.EXTRA_NAME)) ?: return
         val app = context.applicationContext
@@ -113,6 +119,6 @@ internal suspend fun answerWifiOffer(context: Context, name: String, action: Str
     when (action) {
         WifiOfferNotice.ACTION_PAUSE -> SettingsStore(context).answerWifiNetwork(name, pause = true)
         WifiOfferNotice.ACTION_NO_PAUSE -> SettingsStore(context).answerWifiNetwork(name, pause = false)
-        else -> if (TunnelManager.wifiStatus.value?.offer == name) TunnelService.declineWifiOffer()
+        else -> if (TunnelManager.wifiStatus.value?.offer == name) TunnelService.declineWifiOffer(name)
     }
 }

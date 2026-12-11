@@ -271,7 +271,6 @@
     <string name="action_clear">Очистить</string>
     <string name="action_copy">Копировать</string>
     <string name="action_close">Закрыть</string>
-    <string name="quick_settings">Быстрые настройки</string>
 
     <!-- P3 B6a-2: «Настройки» and «Автопауза при Wi-Fi» -->
     <string name="settings_title">Настройки</string>

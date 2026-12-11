@@ -42,10 +42,12 @@ class SettingsSheetSurvivesProfileChangeTest {
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
     private val store by lazy { SettingsStore(context) }
     private var switchBefore = false
+    private var unknownBefore = WifiUnknown.Ask
 
     @Before
     fun twoProfilesAndThePauseOn() = runBlocking {
         switchBefore = store.autoPauseOnWifi.first()
+        unknownBefore = store.wifiRules.first().unknown
         for (slot in listOf(SLOT, OTHER)) {
             store.clearProfile(slot)
             store.pickConnection(slot)
@@ -61,6 +63,7 @@ class SettingsSheetSurvivesProfileChangeTest {
     fun putBack() {
         runBlocking {
             store.forgetWifiNetwork(NETWORK)
+            store.saveWifiUnknown(unknownBefore)
             store.saveAutoPauseOnWifi(switchBefore)
             store.pickConnection(0)
             store.deleteProfile(SLOT)

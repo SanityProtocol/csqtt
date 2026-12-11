@@ -30,9 +30,11 @@ class WifiOfferPersistsTest {
     val compose = createEmptyComposeRule()
 
     private val store get() = SettingsStore(InstrumentationRegistry.getInstrumentation().targetContext)
+    private var unknownBefore = WifiUnknown.Ask
 
     @Before
     fun askingOn() = runBlocking {
+        unknownBefore = store.wifiRules.first().unknown
         store.saveAutoPauseOnWifi(true)
         store.saveWifiUnknown(WifiUnknown.Ask)
     }
@@ -41,6 +43,7 @@ class WifiOfferPersistsTest {
     fun backToDefaults() = runBlocking {
         TunnelManager.wifiStatus.value = null
         store.forgetWifiNetwork(NETWORK)
+        store.saveWifiUnknown(unknownBefore)
         store.saveAutoPauseOnWifi(false)
     }
 

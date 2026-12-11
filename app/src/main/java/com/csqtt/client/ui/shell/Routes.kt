@@ -207,6 +207,9 @@ internal object Routes {
     fun serverList(profile: Int, kind: String) = Dest(SERVER_LIST, Layer.Sheet, "$profile|$kind")
     fun copyRules(profile: Int) = Dest(COPY_RULES, Layer.Sheet, profile.toString())
 
+    /** The sheets and dialogs that are parts of a screen: they close with it when a tab is shown (NavModel.select). */
+    val screenParts = setOf(WIFI_RULES, WIFI_ADD)
+
     /** «Настройки»: a screen over the tabs, opened by the header's gear. */
     fun settings() = Dest(SETTINGS, Layer.Screen)
     fun wifiRules() = Dest(WIFI_RULES, Layer.Sheet)
