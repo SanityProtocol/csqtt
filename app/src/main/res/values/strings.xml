@@ -594,6 +594,9 @@
     <!-- after «Сейчас: »: what a «Динамически» run holds now -->
     <string name="tunnel_streams_now_quiet">%1$d — телефон в простое</string>
     <string name="tunnel_streams_now_busy">%1$d — идёт загрузка</string>
+    <!-- card p3-dynamic-old-server-line (the operator, 2026-12-11: «Всегда 20 — сервер не обновлён», no colon): a
+         «Динамически» run on a server older than 2.6.0 holds its top for good -->
+    <string name="tunnel_streams_held">Всегда %1$d — сервер не обновлён</string>
     <!-- «6 ссылок × 3 = 18 потоков»: the links a start uses, the streams on each, the total -->
     <string name="tunnel_streams_total">%1$s × %2$d = %3$s</string>
     <string name="tunnel_srtp_wrap_says">Без DTLS туннель меньше похож на звонок VK. Выбирайте, только если с DTLS-SRTP он не подключается.</string>

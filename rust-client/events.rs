@@ -125,8 +125,9 @@ impl Events {
     /// `dormant` (§1.9): the phone slept and nothing has wanted the tunnel since. The app then takes a stream count
     /// of zero for a tunnel at rest, which repairs itself when it is needed, and restarts nothing.
     /// `busy` (card p3-dynamic-streams), under «Динамически» only: whether the run holds its top (something loads) or
-    /// its quiet 3; a fixed count's line carries no such field.
-    pub fn stats(&self, active: i32, bytes_up: i64, bytes_down: i64, dormant: bool, busy: Option<bool>) {
+    /// its quiet 3; a fixed count's line carries no such field. `held` (card p3-dynamic-old-server-line), only when true:
+    /// a «Динамически» run that holds its top because its server is older than 2.6.0 (it then says no `busy`).
+    pub fn stats(&self, active: i32, bytes_up: i64, bytes_down: i64, dormant: bool, busy: Option<bool>, held: bool) {
         self.emit("STATS", || {
             let mut line = serde_json::json!({
                 "active": active,
@@ -136,6 +137,9 @@ impl Events {
             });
             if let Some(busy) = busy {
                 line["busy"] = serde_json::Value::Bool(busy);
+            }
+            if held {
+                line["held"] = serde_json::Value::Bool(true);
             }
             line
         });
@@ -286,6 +290,21 @@ mod tests {
                 "__CSQTT_EVENT__|ERROR|{\"code\":\"authentication_rejected\",\"fatal\":true,\"message\":\"FATAL_AUTH: invalid password\"}"
             )
         );
+    }
+
+    /// Card p3-dynamic-old-server-line: the STATS line says `held` only for a run that holds (then with no `busy`), and
+    /// `busy` only under «Динамически» — a fixed count's line carries neither.
+    #[test]
+    fn stats_say_held_only_for_a_held_run() {
+        let events = Events::new(true);
+        events.stats(20, 1, 2, false, None, true);
+        events.stats(3, 1, 2, false, Some(false), false);
+        events.stats(10, 1, 2, false, None, false);
+        let lines: Vec<serde_json::Value> =
+            events.captured().iter().map(|(_, json)| serde_json::from_str(json).unwrap()).collect();
+        assert_eq!((lines[0]["held"].as_bool(), lines[0].get("busy")), (Some(true), None));
+        assert_eq!((lines[1].get("held"), lines[1]["busy"].as_bool()), (None, Some(false)));
+        assert_eq!((lines[2].get("held"), lines[2].get("busy")), (None, None));
     }
 
     #[test]

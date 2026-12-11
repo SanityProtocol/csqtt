@@ -514,6 +514,11 @@ object TunnelManager {
      */
     val dynamicBusy = MutableStateFlow<Boolean?>(null)
     /**
+     * Card p3-dynamic-old-server-line: a «Динамически» run holds its top for good, its server being older than 2.6.0 (the
+     * core's STATS `held`); false without a run.
+     */
+    val dynamicHeld = MutableStateFlow(false)
+    /**
      * P3 §1.3a: how far the running process's start is, for the line under «Подключение…»; null without a process. It
      * follows that process's [TunnelStartupProgress], which only moves forward.
      */
@@ -1024,6 +1029,7 @@ object TunnelManager {
                 val wokeEmpty = rest.onStats(activeWorkers.value, event.active, event.dormant)
                 // the demand first: the line counts the new count against the state it came in
                 dynamicBusy.value = event.busy
+                dynamicHeld.value = event.held
                 activeWorkers.value = event.active
                 readyAhead.value = 0
                 dormant.value = rest.connected
@@ -1831,6 +1837,7 @@ object TunnelManager {
                 serverSilent.value = false
                 targetWorkers.value = 0
                 dynamicBusy.value = null
+                dynamicHeld.value = false
                 startProgress.value = null
                 serverRoutingActive.value = false
                 activeServerRoutingRule.value = null
@@ -2833,6 +2840,7 @@ object TunnelManager {
         serverSilent.value = false
         targetWorkers.value = 0
         dynamicBusy.value = null
+        dynamicHeld.value = false
         startProgress.value = null
         vpnRebuildPending.set(false)
         serverRoutingActive.value = false

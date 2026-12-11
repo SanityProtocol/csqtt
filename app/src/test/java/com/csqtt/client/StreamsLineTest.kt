@@ -106,4 +106,21 @@ class StreamsLineTest {
         assertEquals(3, StreamsLine.running(20, null, false, peak))
         assertFalse(StreamsLine.shown(connected, false, active = 20, running = 3, fullSince = 0L, nowMs = 60_000))
     }
+
+    /**
+     * Card p3-dynamic-old-server-line: the line under a «Динамически» track — «Всегда N — сервер не обновлён» only for a run
+     * the core says holds its top; a run saying neither keeps «Сейчас: N»; nothing of a run that is not this profile's.
+     */
+    @Test
+    fun `a held run says always, a quiet or busy one says now, another profile's nothing`() {
+        assertEquals(StreamsLine.DynamicNow.Held, StreamsLine.dynamicNow(here = true, busy = null, held = true, shown = 19))
+        assertEquals(StreamsLine.DynamicNow.Busy, StreamsLine.dynamicNow(here = true, busy = true, held = false, shown = 20))
+        assertEquals(StreamsLine.DynamicNow.Quiet, StreamsLine.dynamicNow(here = true, busy = false, held = false, shown = 3))
+        assertEquals(
+            "a fixed count still running after the slider moved: its count, as before",
+            StreamsLine.DynamicNow.Count, StreamsLine.dynamicNow(here = true, busy = null, held = false, shown = 10),
+        )
+        assertEquals(StreamsLine.DynamicNow.None, StreamsLine.dynamicNow(here = true, busy = null, held = false, shown = 0))
+        assertEquals(StreamsLine.DynamicNow.None, StreamsLine.dynamicNow(here = false, busy = null, held = true, shown = 20))
+    }
 }

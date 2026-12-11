@@ -100,6 +100,23 @@ internal object StreamsLine {
         }
     }
 
+    /** What the line under a «Динамически» track says of this profile's run (card p3-dynamic-old-server-line). */
+    enum class DynamicNow { Quiet, Busy, Held, Count, None }
+
+    /**
+     * [here]: the run is this profile's; [busy]/[held]: the core's STATS; [shown]: the streams up. A run on an older
+     * server holds its top for good — «Всегда 20 — сервер не обновлён»; a run that says neither (a fixed count still
+     * running after the slider moved to «Динамически») says its count alone, as before.
+     */
+    fun dynamicNow(here: Boolean, busy: Boolean?, held: Boolean, shown: Int): DynamicNow = when {
+        !here -> DynamicNow.None
+        held -> DynamicNow.Held
+        busy == true -> DynamicNow.Busy
+        busy == false -> DynamicNow.Quiet
+        shown > 0 -> DynamicNow.Count
+        else -> DynamicNow.None
+    }
+
     /** The most streams up since the run's [busy] last changed: [up] when it just did, else the larger. */
     fun peak(previous: Int, previousBusy: Boolean?, busy: Boolean?, up: Int): Int =
         if (busy != previousBusy) up else maxOf(previous, up)

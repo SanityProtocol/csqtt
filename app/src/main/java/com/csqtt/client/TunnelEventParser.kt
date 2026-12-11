@@ -28,6 +28,11 @@ object TunnelEventParser {
              * 3; null for a fixed count and from a core that predates it.
              */
             val busy: Boolean? = null,
+            /**
+             * Card p3-dynamic-old-server-line: a «Динамически» run that holds its top because its server is older than
+             * 2.6.0 (it then says no [busy]); false from a core that predates it.
+             */
+            val held: Boolean = false,
         ) : Event()
 
         data class Error(
@@ -137,6 +142,7 @@ object TunnelEventParser {
                 bytesDown = payload.optLong("bytes_down", 0L).coerceAtLeast(0L),
                 dormant = payload.optBoolean("dormant", false),
                 busy = if (payload.has("busy")) payload.optBoolean("busy", false) else null,
+                held = payload.optBoolean("held", false),
             )
             "ERROR" -> Event.Error(
                 code = payload.optString("code", ""),

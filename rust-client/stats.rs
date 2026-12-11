@@ -75,7 +75,9 @@ impl Stats {
                 }
             }
             if should_emit(last_emitted, now, ticks_since_emit) {
-                events.stats(active, up, down, now.3, now.4);
+                // `held` rides outside the snapshot: it turns on only with `busy` turning off (the connect line), so that
+                // change emits the line that carries it
+                events.stats(active, up, down, now.3, now.4, crate::stream_demand::held());
                 last_emitted = Some(now);
                 ticks_since_emit = 0;
                 // the log line (stderr) rides on a STATS tick: on an idle tunnel both go out together every

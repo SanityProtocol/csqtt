@@ -49,6 +49,7 @@ import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -59,6 +60,7 @@ import com.csqtt.client.DpiSplitMode
 import com.csqtt.client.R
 import com.csqtt.client.RunKey
 import com.csqtt.client.StreamZone
+import com.csqtt.client.StreamsLine
 import com.csqtt.client.StreamsPlan
 import com.csqtt.client.StreamsSlider
 import com.csqtt.client.TunnelManager
@@ -584,21 +586,27 @@ internal fun streamsWord(count: Int): String =
 /**
  * Under a «Динамически» track (card p3-dynamic-streams; the canvas relay-dynamic): while this profile's run holds it,
  * what the run holds now — «Сейчас: 3 — телефон в простое», «Сейчас: 20 — идёт загрузка»; on a server older than 2.6.0,
- * which cannot close a stream, the run holds its top and the line says the count alone —, else what it does ([idle]),
- * short, at the line's end, drawn up to the track as the total of «Потоки на ссылку» is.
+ * which cannot close a stream, the run holds its top for good: «Всегда 20 — сервер не обновлён» (card
+ * p3-dynamic-old-server-line; the operator, 2026-12-11) —, else what it does ([idle]), short, at the line's end, drawn up
+ * to the track as the total of «Потоки на ссылку» is.
  */
 @Composable
 private fun DynamicLine(view: TunnelView, idle: String) {
     val busy by TunnelManager.dynamicBusy.collectAsStateWithLifecycle()
+    val held by TunnelManager.dynamicHeld.collectAsStateWithLifecycle()
     val shown by TunnelManager.shownWorkers.collectAsStateWithLifecycle()
+    val running by TunnelManager.runningWorkers.collectAsStateWithLifecycle()
     val here = view.running && view.profile == TunnelManager.runTargetProfile()
-    val now = busy.takeIf { here }
-    if (now != null) {
-        NowLine(stringResource(if (now) R.string.tunnel_streams_now_busy else R.string.tunnel_streams_now_quiet, shown))
-    } else if (here && shown > 0) {
-        NowLine(shown.toString())
-    } else {
-        Text(
+    when (StreamsLine.dynamicNow(here, busy, held, shown)) {
+        StreamsLine.DynamicNow.Busy -> NowLine(stringResource(R.string.tunnel_streams_now_busy, shown))
+        StreamsLine.DynamicNow.Quiet -> NowLine(stringResource(R.string.tunnel_streams_now_quiet, shown))
+        // the run's own count (or the server's limit under it), not the streams up a moment: it is what it holds
+        StreamsLine.DynamicNow.Held -> Text(
+            stringResource(R.string.tunnel_streams_held, running),
+            style = Type.sub.copy(fontWeight = FontWeight.Medium), color = Csq.colors.accentText,
+        )
+        StreamsLine.DynamicNow.Count -> NowLine(shown.toString())
+        StreamsLine.DynamicNow.None -> Text(
             idle, style = Type.sub, color = Csq.colors.muted, textAlign = TextAlign.End,
             modifier = Modifier.fillMaxWidth().offset(y = -LineRise),
         )

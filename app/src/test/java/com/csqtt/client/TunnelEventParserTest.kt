@@ -30,6 +30,19 @@ class TunnelEventParserTest {
         }
     }
 
+    /** Card p3-dynamic-old-server-line: a «Динамически» run on an older server says `held` (and no `busy`). */
+    @Test
+    fun parsesTheDynamicRunsHeld() {
+        val held = TunnelEventParser.parse(
+            "__CSQTT_EVENT__|STATS|{\"active\":20,\"bytes_up\":1,\"bytes_down\":2,\"dormant\":false,\"held\":true}"
+        ) as TunnelEventParser.Event.Stats
+        assertEquals(true to null, held.held to held.busy)
+        val older = TunnelEventParser.parse(
+            "__CSQTT_EVENT__|STATS|{\"active\":20,\"bytes_up\":1,\"bytes_down\":2,\"dormant\":false}"
+        ) as TunnelEventParser.Event.Stats
+        assertEquals("a line with no `held`, an older core's too, is not held", false, older.held)
+    }
+
     @Test
     fun parsesFatalError() {
         val event = TunnelEventParser.parse(

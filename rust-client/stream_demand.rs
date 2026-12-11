@@ -165,6 +165,12 @@ impl StreamDemand {
         self.write(&state, true);
     }
 
+    /// The STATS line's `held` (card p3-dynamic-old-server-line): «Динамически» holding its top because the server is older
+    /// than 2.6.0 — the app's line says «Всегда 20 — сервер не обновлён».
+    fn held_now(&self) -> bool {
+        self.dynamic && self.holds_top()
+    }
+
     /// The STATS line's `busy`: «Динамически» on a server that drops what it lets go of; `None` otherwise.
     fn busy_now(&self) -> Option<bool> {
         (self.dynamic && !self.holds_top()).then(|| self.is_busy())
@@ -344,6 +350,11 @@ pub fn busy() -> Option<bool> {
     ACTIVE.get().and_then(|demand| demand.busy_now())
 }
 
+/// Whether a «Динамически» run holds its top because its server cannot drop what it lets go of (the STATS line's `held`).
+pub fn held() -> bool {
+    ACTIVE.get().is_some_and(|demand| demand.held_now())
+}
+
 /// A connect line's word on dropping the streams a run does not keep (`keep-v1`), for the run's demand.
 pub fn server_keeps(keeps: bool) {
     if let Some(demand) = ACTIVE.get() {
@@ -472,6 +483,9 @@ mod tests {
         old.tick(0);
         assert_eq!(at(&old_target), 20, "a run whose server cannot close shrank");
         assert!(old.holds_top());
+        // card p3-dynamic-old-server-line: said as `held`, never as `busy`
+        assert!(old.held_now() && old.busy_now().is_none());
+        assert!(!demand.held_now(), "a run whose server keeps reported held");
     }
 
     #[test]
@@ -587,6 +601,7 @@ mod tests {
         demand.tick(0);
         assert_eq!((at(&target), demand.demand()), (9, 9), "a fixed count shrank");
         assert_eq!(demand.busy_now(), None, "a fixed count reported busy");
+        assert!(!demand.held_now(), "a fixed count reported held");
         demand.registered(1);
         assert!(demand.keep_due(1).is_none(), "a word before a link died");
         demand.links(6);
@@ -600,6 +615,7 @@ mod tests {
         set_target_in(Some(&old), 6, &target, None);
         old.server_says_it_keeps(false);
         assert_eq!((at(&target), old.demand()), (6, 9), "an older server's connect line moved a fixed run's target");
+        assert!(!old.held_now(), "a fixed count on an older server reported held: it holds its count anyway");
         old.links(6);
         assert_eq!(old.keep_due(1), None, "a word to a server that cannot keep");
     }
