@@ -483,7 +483,6 @@ pub async fn run_groups(context: Arc<GroupContext>) {
                 fetch_gate: tokio::sync::Mutex::new(()),
                 failures: AtomicUsize::new(0),
                 availability: availability[hash_index].clone(),
-                exhausted: AtomicBool::new(false),
             }));
             next_credential_id = next_credential_id.saturating_add(1);
         }
@@ -620,7 +619,6 @@ async fn run_group(
                             && !context.cancel.is_cancelled()
                             && id <= total_workers
                             && !group_creds.is_unavailable()
-                            && !group_creds.is_exhausted()
                         {
                             spawn_workers(&mut workers, &mut spawned_worker_ids);
                         }
@@ -633,7 +631,7 @@ async fn run_group(
                 if !group_cancel.is_cancelled()
                     && !context.cancel.is_cancelled()
                     && workers.is_empty()
-                    && (group_creds.is_unavailable() || group_creds.is_exhausted())
+                    && group_creds.is_unavailable()
                 {
                     crate::log_error!("[ГРУППА #{group_id}] Credentials недоступны или исчерпаны, группа остановлена");
                     break;
@@ -671,7 +669,6 @@ pub struct GroupCredentials {
     fetch_gate: tokio::sync::Mutex<()>,
     failures: AtomicUsize,
     availability: Arc<HashAvailability>,
-    exhausted: AtomicBool,
 }
 
 struct CachedCredentials {
@@ -837,16 +834,13 @@ impl GroupCredentials {
         self.availability.unavailable.load(Ordering::Acquire)
     }
 
-    fn is_exhausted(&self) -> bool {
-        self.exhausted.load(Ordering::Acquire)
-    }
 
     fn cancellation_token(&self) -> CancellationToken {
         self.availability.cancel.clone()
     }
 
     async fn get(&self) -> Option<CredentialLease> {
-        if self.is_unavailable() || self.is_exhausted() {
+        if self.is_unavailable() {
             return None;
         }
         if let Some(lease) = self.state.lock().await.reserve() {
@@ -866,7 +860,7 @@ impl GroupCredentials {
             _ = self.availability.cancel.cancelled() => return None,
             guard = self.context.credential_pacer.lock() => guard,
         };
-        if self.is_unavailable() || self.is_exhausted() {
+        if self.is_unavailable() {
             return None;
         }
         let short_hash: String = self.hash.chars().take(8).collect();
@@ -1057,7 +1051,7 @@ async fn worker_loop(
             return;
         }
         let credential_lease = loop {
-            if group_creds.is_unavailable() || group_creds.is_exhausted() {
+            if group_creds.is_unavailable() {
                 return;
             }
             // §1.9: after a sleep, no credential and no allocation until somebody wants the tunnel
@@ -1070,7 +1064,6 @@ async fn worker_loop(
             if worker_cancel.is_cancelled()
                 || context.cancel.is_cancelled()
                 || group_creds.is_unavailable()
-                || group_creds.is_exhausted()
             {
                 return;
             }
@@ -1208,7 +1201,6 @@ async fn worker_loop(
             || context.cancel.is_cancelled()
             || unwanted
             || group_creds.is_unavailable()
-            || group_creds.is_exhausted()
         {
             if unwanted {
                 // card p3-dynamic-streams (review F2): this stream's session may have left a route on the server
@@ -1712,8 +1704,8 @@ impl GroupTable {
         self.running.insert(group_index, cancel);
     }
 
-    /// A group ended. One handed another link meanwhile may start again on it; one that ended on its own link (its
-    /// credentials exhausted) is not started again, as before.
+    /// A group ended. One handed another link meanwhile may start again on it; one that ended on its own link (the run
+    /// stopping) is not started again, as before.
     fn ended(&mut self, group_index: usize) {
         self.running.remove(&group_index);
         if self.started.get(&group_index).copied() != self.link_of(group_index) {
@@ -1879,7 +1871,6 @@ mod tests {
             fetch_gate: tokio::sync::Mutex::new(()),
             failures: AtomicUsize::new(0),
             availability: Arc::new(HashAvailability::new(&cancel)),
-            exhausted: AtomicBool::new(false),
         });
         let _no_fetch = context.credential_pacer.clone().lock_owned().await;
 
@@ -2236,7 +2227,7 @@ mod tests {
         let mut account = GroupTable::new(true, 2);
         account.started(0, 0, CancellationToken::new());
         account.ended(0);
-        assert!(account.to_start(3, 3).is_empty(), "a group exhausted on its own link started again");
+        assert!(account.to_start(3, 3).is_empty(), "a group that ended on its own link started again");
     }
 
     #[test]

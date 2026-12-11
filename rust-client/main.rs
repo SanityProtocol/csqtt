@@ -543,6 +543,13 @@ async fn run(arguments: Arguments) -> Result<i32> {
             "[ПОТОКИ] Динамически: в простое {}, при загрузке до {configured_workers}",
             params_workers.load(Ordering::Acquire)
         );
+    } else if account_entry {
+        // card p3-dynamic-backlog: a fixed count on «По ссылкам» says the numbers a dead link's handover lets go of
+        stream_demand::install(stream_demand::StreamDemand::fixed(
+            configured_workers,
+            params_workers.clone(),
+            scale_notify.clone(),
+        ));
     }
     if let Some(held) = server_logins::ACTIVE_LOGINS.get() {
         held.scale_with(params_workers.clone(), scale_notify.clone());

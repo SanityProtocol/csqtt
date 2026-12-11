@@ -20,7 +20,9 @@
 //! stream registers while the run is quiet (the start, a wake, a server restart). A server says it can in its connect line (`keep-v1`);
 //! with one that does not, the run holds its top from its first connect line on ([`server_keeps`]), as a fixed count does.
 //!
-//! A run without `-dynamic-workers` installs nothing here and keeps the fixed count's path unchanged.
+//! A run without `-dynamic-workers` installs nothing here and keeps the fixed count's path unchanged — but for one thing:
+//! on «По ссылкам» a fixed count installs the fixed form ([`StreamDemand::fixed`], card p3-dynamic-backlog), whose only
+//! use is the word after a dead link moved a group ([`links`]): the numbers let go of keep no server route.
 
 use crate::clock::Instant;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
@@ -43,6 +45,8 @@ pub const HOLD: Duration = Duration::from_secs(60);
 static ACTIVE: OnceLock<Arc<StreamDemand>> = OnceLock::new();
 
 pub struct StreamDemand {
+    /// «Динамически»; false: the fixed form, the word after a dead link only ([`StreamDemand::fixed`])
+    dynamic: bool,
     /// what a quiet run holds: [`QUIET_WORKERS`], or the top when lower
     quiet: usize,
     top: usize,
@@ -86,6 +90,7 @@ impl StreamDemand {
     pub fn new(top: usize, server: usize, target: Arc<AtomicUsize>, notify: Arc<Notify>) -> Arc<Self> {
         let quiet = QUIET_WORKERS.min(top).max(1);
         let demand = Arc::new(Self {
+            dynamic: true,
             quiet,
             top,
             cap: AtomicUsize::new(top),
@@ -101,6 +106,27 @@ impl StreamDemand {
         });
         demand.write(&demand.lock(), false);
         demand
+    }
+
+    /// A fixed count on «По ссылкам» (card p3-dynamic-backlog): the demand is its count for good and the target stays the
+    /// server's number, as with nothing installed; only a dead link's handover moves the word ([`links`]), so the
+    /// numbers let go of are dropped on a server that says `keep-v1`.
+    pub fn fixed(top: usize, target: Arc<AtomicUsize>, notify: Arc<Notify>) -> Arc<Self> {
+        Arc::new(Self {
+            dynamic: false,
+            quiet: top,
+            top,
+            cap: AtomicUsize::new(top),
+            hold: HOLD,
+            target,
+            notify,
+            demand: AtomicUsize::new(top),
+            keeps: AtomicU8::new(UNKNOWN),
+            word: AtomicU32::new(0),
+            acked: AtomicU32::new(0),
+            keep_notify: Notify::new(),
+            state: Mutex::new(State { server: top, bytes: 0, busy_at: None }),
+        })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -130,12 +156,25 @@ impl StreamDemand {
     fn server_says_it_keeps(&self, keeps: bool) {
         let state = self.lock();
         let was = self.keeps.swap(if keeps { KEEPS } else { HOLDS }, Ordering::AcqRel);
-        if keeps || was == HOLDS {
+        // the fixed form holds its count anyway: only the flag
+        if keeps || was == HOLDS || !self.dynamic {
             return;
         }
         crate::log_error!("[ПОТОКИ] Сервер старше 2.6.0 не закрывает отпущенные потоки: держим до {}", self.top);
         self.demand.store(self.top, Ordering::Release);
         self.write(&state, true);
+    }
+
+    /// The STATS line's `busy`: «Динамически» on a server that drops what it lets go of; `None` otherwise.
+    fn busy_now(&self) -> Option<bool> {
+        (self.dynamic && !self.holds_top()).then(|| self.is_busy())
+    }
+
+    /// Stream `id` registered: under «Динамически», one of the quiet streams while quiet moves the word.
+    fn registered(&self, id: usize) {
+        if self.dynamic && self.server_keeps() && !self.is_busy() && id <= self.quiet() {
+            self.mark();
+        }
     }
 
     fn holds_top(&self) -> bool {
@@ -210,7 +249,7 @@ impl StreamDemand {
 
     /// One stats tick: `total_bytes` is the run's byte count so far, both directions.
     pub fn tick(&self, total_bytes: i64) {
-        if self.holds_top() {
+        if self.holds_top() || !self.dynamic {
             return;
         }
         let mut state = self.lock();
@@ -277,7 +316,7 @@ pub fn set_target(server: usize, target: &AtomicUsize, notify: Option<&Arc<Notif
 }
 
 fn set_target_in(demand: Option<&StreamDemand>, server: usize, target: &AtomicUsize, notify: Option<&Arc<Notify>>) {
-    match demand {
+    match demand.filter(|demand| demand.dynamic) {
         Some(demand) => demand.server_says(server),
         None => {
             if target.swap(server, Ordering::AcqRel) != server
@@ -302,7 +341,7 @@ fn kept_in(demand: Option<&StreamDemand>, configured: usize) -> usize {
 /// Under «Динамически», whether the run holds the top now (the STATS line's `busy`); `None` for a fixed count, and for
 /// a run whose server holds the top (its line then says the count alone).
 pub fn busy() -> Option<bool> {
-    ACTIVE.get().filter(|demand| !demand.holds_top()).map(|demand| demand.is_busy())
+    ACTIVE.get().and_then(|demand| demand.busy_now())
 }
 
 /// A connect line's word on dropping the streams a run does not keep (`keep-v1`), for the run's demand.
@@ -330,10 +369,8 @@ pub fn stray() {
 /// Stream `id` registered: one the run keeps, while it is quiet (the run's start, a wake, a server restart), says the
 /// streams kept, so the server drops what the run let go of and its repair round asks for none of them.
 pub fn registered(id: usize) {
-    if let Some(demand) = ACTIVE.get().filter(|demand| demand.server_keeps() && !demand.is_busy())
-        && id <= demand.quiet()
-    {
-        demand.mark();
+    if let Some(demand) = ACTIVE.get() {
+        demand.registered(id);
     }
 }
 
@@ -527,5 +564,39 @@ mod tests {
         demand.tick(BUSY_BYTES);
         assert_eq!(demand.kept_mask(), (u128::MAX >> 27) & !1);
         assert_eq!(demand.kept_mask().count_ones(), 100);
+    }
+
+    fn fixed(top: usize, server: usize) -> (Arc<StreamDemand>, Arc<AtomicUsize>) {
+        let target = Arc::new(AtomicUsize::new(server));
+        let demand = StreamDemand::fixed(top, target.clone(), Arc::new(Notify::new()));
+        demand.server_says_it_keeps(true);
+        (demand, target)
+    }
+
+    /// Card p3-dynamic-backlog: a fixed count on «По ссылкам» keeps today's path — its count, the server's number as its
+    /// target, no tick, no `busy`, no word at a registration — and says only the numbers a dead link's handover let go of.
+    #[test]
+    fn a_fixed_count_says_only_what_a_dead_link_let_go_of() {
+        let (demand, target) = fixed(9, 9);
+        assert_eq!((at(&target), demand.demand(), kept_in(Some(&demand), 9)), (9, 9, 9), "the fixed form touched the target");
+        set_target_in(Some(&demand), 12, &target, None);
+        assert_eq!(at(&target), 12, "the server's number is a fixed run's target, as with nothing installed");
+        set_target_in(Some(&demand), 9, &target, None);
+        demand.tick(0);
+        crate::clock::tests::sleep(HOLD * 2);
+        demand.tick(0);
+        assert_eq!((at(&target), demand.demand()), (9, 9), "a fixed count shrank");
+        assert_eq!(demand.busy_now(), None, "a fixed count reported busy");
+        demand.registered(1);
+        assert!(demand.keep_due(1).is_none(), "a word before a link died");
+        demand.links(6);
+        let word = demand.keep_due(1).expect("a dead link's numbers are said");
+        assert_eq!(demand.keep_message(), format!("KEEP:{word}:7e"));
+        assert_eq!(demand.keep_due(7), None);
+        // an older server: the flag alone — its limit under the count stays the target, nothing is said
+        let (old, old_target) = fixed(9, 9);
+        set_target_in(Some(&old), 6, &old_target, None);
+        old.server_says_it_keeps(false);
+        assert_eq!((at(&old_target), old.demand()), (6, 9), "an older server's connect line moved a fixed run's target");
     }
 }
