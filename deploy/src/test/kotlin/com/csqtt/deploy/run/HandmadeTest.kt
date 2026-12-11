@@ -578,12 +578,20 @@ class HandmadeTest {
      */
     @Test
     fun everyRunThatStartsAServerTakesTheMainPasswordOutAtItsSwitchBeforeTheStart() {
-        val call = Regex(""": >"\${'$'}RUN_DIR/switching"\n(\s*#[^\n]*\n)*\s*inst_env_main_out "\${'$'}(up_state|in_state)" "\${'$'}(RUN_DIR/core|in_root/current/csqtt-server)" >/dev/null\n""")
-        for ((f, n) in listOf("action_update" to 1, "action_restore" to 1, "action_restart" to 2)) {
+        // each with the binary it has: update and restore the app's own core they carry, which reads every store; restart (and
+        // «Запустить») and the tidy the server's own, which an older build cannot read with — what «Будет» says follows this
+        // (Proposer, the review's F1; the verify's V1: a restart that read with a core it never carries kept every line)
+        val core = "\"\$RUN_DIR/core\""
+        val own = "\"\$in_root/current/csqtt-server\""
+        fun call(state: String, binary: String) = Regex(""": >"\${'$'}RUN_DIR/switching"\n(\s*#[^\n]*\n)*\s*""" +
+            Regex.escape("inst_env_main_out \"\$$state\" $binary >/dev/null\n"))
+        for ((f, n, at) in listOf(Triple("action_update", 1, call("up_state", core)), Triple("action_restore", 1, call("in_state", core)),
+            Triple("action_restart", 2, call("in_state", own)))) {
             val body = function(f)
-            assertEquals(f, n, call.findAll(body).count())
+            assertEquals(f, n, at.findAll(body).count())
             assertEquals(f, n, Regex("inst_env_main_out ").findAll(body).count())
         }
+        assertEquals(1, Regex(Regex.escape("inst_env_main_out \"\$in_state\" $own)")).findAll(function("action_rebuild_manifest")).count())
         // the read-back reads the store through the same reader
         assertTrue("rb_store=\$(inst_store_read \"\$rb_state\" \"\$rb_bin\")" in function("cmd_readback"))
     }
