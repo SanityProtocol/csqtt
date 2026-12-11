@@ -4,6 +4,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -76,8 +77,8 @@ class NavRestoreTest {
     fun theTabTheOverlaysAndADraftOutliveATabChangeARecreateAndTheLossOfTheViewModels() {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             compose.waitUntil(10_000) { shown("Логи") }
-            compose.onNodeWithText("Логи").performClick()
-            compose.onNodeWithText("Логи").assertIsSelected()
+            compose.onNode(hasText("Логи") and isSelectable()).performClick()
+            compose.onNode(hasText("Логи") and isSelectable()).assertIsSelected()
 
             scenario.onActivity { it.nav.open(ShellTestKit.screen) }
             compose.waitUntil(5_000) { shown(ShellTestKit.SCREEN_TITLE) }

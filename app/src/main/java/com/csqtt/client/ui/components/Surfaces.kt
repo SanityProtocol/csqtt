@@ -36,6 +36,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.csqtt.client.R
 import com.csqtt.client.ui.design.Csq
@@ -289,7 +290,17 @@ internal fun Term(modifier: Modifier = Modifier, content: @Composable ColumnScop
 
 /** One line of a [Term]: when, what, and how many times in a row it came. */
 @Composable
-internal fun TermLine(text: String, modifier: Modifier = Modifier, kind: TermKind = TermKind.Plain, time: String? = null, repeats: Int = 1) {
+internal fun TermLine(
+    text: String,
+    modifier: Modifier = Modifier,
+    kind: TermKind = TermKind.Plain,
+    time: String? = null,
+    repeats: Int = 1,
+    /** Where the line comes from («ТУННЕЛЬ», «VK»…), a small tag after the time. */
+    tag: String? = null,
+    /** A heading's weight; null: the terminal's own. */
+    weight: FontWeight? = null,
+) {
     val ink = when (kind) {
         TermKind.Plain -> Ink.termText
         TermKind.Muted -> Ink.termMuted
@@ -300,7 +311,13 @@ internal fun TermLine(text: String, modifier: Modifier = Modifier, kind: TermKin
     }
     Row(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         if (time != null) Text(time, style = Type.term, color = Ink.termMuted)
-        Text(text, style = Type.term, color = ink, modifier = Modifier.weight(1f))
+        if (tag != null) {
+            Text(
+                tag, style = Type.tag, color = Ink.termTag, maxLines = 1,
+                modifier = Modifier.padding(top = 2.dp).background(Ink.termTagBg, RoundedCornerShape(6.dp)).padding(horizontal = 5.dp, vertical = 1.dp),
+            )
+        }
+        Text(text, style = if (weight == null) Type.term else Type.term.copy(fontWeight = weight), color = ink, modifier = Modifier.weight(1f))
         if (repeats > 1) {
             Text(
                 "×$repeats", style = Type.tag, color = Ink.termCount,

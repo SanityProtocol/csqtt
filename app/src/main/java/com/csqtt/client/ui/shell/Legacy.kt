@@ -1,10 +1,7 @@
 package com.csqtt.client.ui.shell
 
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -25,8 +22,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
-import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import com.csqtt.client.LogBook
 import com.csqtt.client.CSQTTTypography
 import com.csqtt.client.CsqttConstants
 import com.csqtt.client.HomeLayout
@@ -42,12 +42,11 @@ import com.csqtt.client.ui.design.Csq
 import com.csqtt.client.ui.home.HomeTab
 import com.csqtt.client.ui.routes.RoutesTab
 import com.csqtt.client.ui.legacy.FloatingToolbar
-import com.csqtt.client.ui.legacy.LogsTab
+import com.csqtt.client.ui.logs.LogsTab
 import com.csqtt.client.ui.legacy.design.CsqttDarkExtendedColors
 import com.csqtt.client.ui.legacy.design.CsqttLightExtendedColors
 import com.csqtt.client.ui.legacy.design.CsqttMaterialShapes
 import com.csqtt.client.ui.legacy.design.LocalCsqttExtendedColors
-import com.csqtt.client.ui.server.ServerQuestionCards
 import com.csqtt.client.ui.server.ServerTab
 import com.csqtt.client.ui.tunnel.TunnelTab
 import com.csqtt.client.ui.tunnel.leftNoteEpoch
@@ -215,12 +214,9 @@ internal fun LegacyTab(tab: Tab, homeLayout: HomeLayout) {
         forms.SaveableStateProvider("server") { ServerTab() }
         return
     }
+    // «Логи» is the new design's too (B6a-1), «Сервер»'s questions on it (K0)
     if (tab == Tab.Logs) {
-        // K0: a question of «Сервер» is seen from «Логи» too (the canvas, F-PendingChoice), over classic's tab until B6a
-        Column(Modifier.fillMaxSize()) {
-            ServerQuestionCards(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 10.dp))
-            Box(Modifier.weight(1f)) { LegacyFrame { forms.SaveableStateProvider("logs") { LogsTab() } } }
-        }
+        forms.SaveableStateProvider("logs") { LogsTab() }
         return
     }
     // «Маршруты» is the new design's too (B5a): the profile «Туннель» shows, outside classic's frame. Its saved state is
@@ -248,8 +244,14 @@ internal fun LegacyEffects() {
         }
         wasRunning = running
     }
-    LaunchedEffect(tab) {
-        if (tab == Tab.Logs) TunnelManager.clearUnreadErrors()
+    // the errors are read while «Логи» is on screen with the app in front: one that arrives then raises no badge over the
+    // tab the user is reading (B0's carry, B6a-1)
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(tab, lifecycle) {
+        if (tab != Tab.Logs) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            LogBook.app.unreadErrors.collect { if (it > 0) TunnelManager.clearUnreadErrors() }
+        }
     }
 }
 

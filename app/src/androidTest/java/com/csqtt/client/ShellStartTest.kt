@@ -85,7 +85,7 @@ class ShellStartTest {
             compose.waitUntil(5_000) { shown("Сервер") && !shown("Установить свой сервер") }
             compose.onNode(hasText("Сервер") and isSelectable()).assertIsSelected()
             // left with no server made: the tab leaves the bar
-            compose.onNodeWithText("Логи").performClick()
+            compose.onNode(hasText("Логи") and isSelectable()).performClick()
             compose.waitUntil(5_000) { !shown("Сервер") }
 
             // the one design's way in (B2): «Добавить профиль» → «Установить свой сервер», from a profile that waits
@@ -97,14 +97,14 @@ class ShellStartTest {
             compose.onNodeWithText("Установить свой сервер").performClick()
             compose.waitUntil(5_000) { shown("Сервер") && !shown("Установить свой сервер") }
             compose.onNode(hasText("Сервер") and isSelectable()).assertIsSelected()
-            compose.onNodeWithText("Логи").performClick()
+            compose.onNode(hasText("Логи") and isSelectable()).performClick()
             compose.waitUntil(5_000) { !shown("Сервер") }
 
             // a server appears in the store (a deploy's end, a restore): the tab is there for good, the entry is not
             runBlocking { assertTrue(store.restoreBackupJson(ShellTestKit.backup(withServer = true))) }
             compose.waitUntil(10_000) { shown("Сервер") }
             compose.waitUntil(10_000) { FirstFrame(context).hasServer }
-            compose.onNodeWithText("Логи").assertIsSelected()
+            compose.onNode(hasText("Логи") and isSelectable()).assertIsSelected()
             compose.onNodeWithContentDescription("Быстрые настройки").performClick()
             compose.waitUntil(5_000) { shown("Проверить обновления") }
             assertTrue(!shown("Установить свой сервер"))

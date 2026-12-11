@@ -269,12 +269,27 @@
 
     <string name="action_clear">Очистить</string>
     <string name="action_copy">Копировать</string>
-    <string name="action_share">Поделиться</string>
     <string name="action_close">Закрыть</string>
     <string name="quick_settings">Быстрые настройки</string>
 
+    <!-- P3 B6a-1: «Логи» -->
     <string name="logs_empty_title">Событий пока нет</string>
+    <string name="logs_empty_hint">Включите VPN или запустите установку — события появятся здесь.</string>
+    <string name="logs_filter_empty">Под этот фильтр записей нет</string>
     <string name="logs_copied">Логи скопированы</string>
+    <string name="logs_copy">Копировать логи</string>
+    <string name="logs_share">Поделиться файлом</string>
+    <string name="logs_clear">Очистить логи</string>
+    <string name="logs_level_errors">Ошибки</string>
+    <string name="logs_level_normal">Обычные</string>
+    <string name="logs_level_detailed">Подробные</string>
+    <string name="logs_source_all">Все</string>
+    <string name="logs_source_tunnel">Туннель</string>
+    <string name="logs_source_deploy">Деплой</string>
+    <string name="logs_source_vk">VK</string>
+    <string name="logs_tag_tunnel">ТУННЕЛЬ</string>
+    <string name="logs_tag_deploy">ДЕПЛОЙ</string>
+    <string name="logs_tag_vk">VK</string>
 
     <!-- P3 B3: «Туннель» and its sheets; the corner control of «Одно подключение» -->
     <string name="setting_about">Подробнее: %1$s</string>

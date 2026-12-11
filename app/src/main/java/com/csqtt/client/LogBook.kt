@@ -60,7 +60,7 @@ internal class LogBook(
     /** A new connection (a start, a switch, a restore): «Подключение #N», numbered within this process. */
     fun beginConnection() = section("Подключение #${synchronized(lock) { ++connections }}")
 
-    fun beginDeploy() = section("Деплой")
+    fun beginDeploy() = section(DEPLOY_LABEL)
 
     private fun section(label: String) {
         val now = clock()
@@ -147,6 +147,8 @@ internal class LogBook(
         const val FOLD_WINDOW = 8
         const val SECTION_KEY = "section"
         const val RESTART_LABEL = "Перезапуск приложения"
+        /** The heading of a deploy's lines (LogFilter's «Деплой»). */
+        const val DEPLOY_LABEL = "Деплой"
         /** The record under [RESTART_LABEL]: why the process before it ended (LastExit). */
         const val EXIT_KEY = "app_exit"
 

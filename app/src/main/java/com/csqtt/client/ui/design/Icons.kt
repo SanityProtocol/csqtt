@@ -98,6 +98,8 @@ internal object Icons {
         "M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8", "M21 3v5h-5",
         "M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16", "M8 16H3v5",
     )
+    // «Поделиться файлом» of «Логи» (B6a-1)
+    val share by stroke("M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8", "m16 6-4-4-4 4", "M12 2v13")
     val copy by stroke(rect(8f, 8f, 14f, 14f, 2f), "M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2")
     val chevronUp by stroke("m18 15-6-6-6 6")
     val chevronDown by stroke("m6 9 6 6 6-6")
@@ -144,7 +146,7 @@ internal object Icons {
             key, cloud, terminal, list, arrowLeft, close, check, loader, warning, info, chevronRight, eye, eyeOff, more,
             viewList, viewOne, sort, pin, bellOff, wifi, alert, shield, c,
             pencil, trash, plus, qr, clipboard, server, image, refresh, copy, chevronUp, chevronDown, lock,
-            switch, link, chevrons, help, phone, user, activity, search, power, globe, layers, upDown, file, external,
+            switch, link, chevrons, help, phone, user, activity, search, power, globe, layers, upDown, file, external, share,
         )
 }
 

@@ -84,6 +84,8 @@ internal object Ink {
     val termInfo = Color(0xFF7DB1FF)
     val termCountBg = Color(0xFF2A3140)
     val termCount = Color(0xFFC7CFDC)
+    val termTagBg = Color(0xFF1F2530)
+    val termTag = Color(0xFFAEB7C6)
     val messageBg = Color(0xFF2A2F38)
     val messageAction = Color(0xFF9CC4FF)
 }

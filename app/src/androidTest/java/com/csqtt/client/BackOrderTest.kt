@@ -2,6 +2,7 @@ package com.csqtt.client
 
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -45,7 +46,7 @@ class BackOrderTest {
     fun backClosesTheSheetTheDialogTheScreenReturnsHomeAndLeaves() {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             compose.waitUntil(10_000) { shown("Логи") }
-            compose.onNodeWithText("Логи").performClick()
+            compose.onNode(hasText("Логи") and isSelectable()).performClick()
             scenario.onActivity { it.nav.open(ShellTestKit.screen) }
             compose.waitUntil(5_000) { shown(ShellTestKit.SCREEN_TITLE) }
             scenario.onActivity { it.nav.open(ShellTestKit.dialog) }
@@ -64,7 +65,7 @@ class BackOrderTest {
             Espresso.pressBack()
             compose.waitUntil(5_000) { !shown(ShellTestKit.SCREEN_TITLE) }
             // the tab it was opened over, with the bar again
-            compose.onNodeWithText("Логи").assertIsSelected()
+            compose.onNode(hasText("Логи") and isSelectable()).assertIsSelected()
 
             Espresso.pressBack()
             compose.waitUntil(5_000) {

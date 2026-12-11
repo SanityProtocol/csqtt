@@ -150,6 +150,8 @@ internal fun IconBtn(
     tint: Color = Csq.colors.text,
     glyph: Dp = if (small) 18.dp else 22.dp,
     busy: Boolean = false,
+    /** False: drawn faded, and a tap does nothing (TalkBack says it is unavailable). */
+    enabled: Boolean = true,
 ) {
     val frame = when {
         outlined -> Modifier.size(44.dp, 40.dp).clip(Shape.pill).border(1.dp, Csq.colors.line, Shape.pill)
@@ -158,10 +160,14 @@ internal fun IconBtn(
     Box(
         modifier = modifier
             .then(frame)
-            .clickable(role = Role.Button, onClick = onClick)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .semantics { contentDescription = description },
         contentAlignment = Alignment.Center,
     ) {
-        if (busy) Loader(glyph, tint) else Icon(icon, contentDescription = null, modifier = Modifier.size(glyph), tint = tint)
+        val ink = if (enabled) tint else tint.copy(alpha = DISABLED_ALPHA)
+        if (busy) Loader(glyph, ink) else Icon(icon, contentDescription = null, modifier = Modifier.size(glyph), tint = ink)
     }
 }
+
+/** How much of its colour a control that cannot be used keeps. */
+private const val DISABLED_ALPHA = 0.38f
