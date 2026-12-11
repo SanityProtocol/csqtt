@@ -1571,8 +1571,9 @@ class TunnelService : Service() {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
                 screenOn = intent.action == Intent.ACTION_SCREEN_ON
-                // streams the relay dropped in the phone's sleep are made again now, before the user's first tap
-                if (screenOn) TunnelManager.wake()
+                // on: streams the relay dropped in the phone's sleep are made again now, before the user's first tap, and
+                // the call-like rest traffic goes; off: it stops (card p3-rtcp-idle-like-call)
+                TunnelManager.screen(screenOn)
                 reconcileLocks()
             }
         }
@@ -1583,7 +1584,12 @@ class TunnelService : Service() {
                 IntentFilter(Intent.ACTION_SCREEN_ON).apply { addAction(Intent.ACTION_SCREEN_OFF) },
                 ContextCompat.RECEIVER_NOT_EXPORTED,
             )
-        }.onSuccess { screenReceiver = receiver }
+        }.onSuccess {
+            screenReceiver = receiver
+            // the receiver is in: the screen as it is now is its first word (a receiver that failed says nothing, and
+            // the core's rest traffic stays off)
+            TunnelManager.screen(screenOn)
+        }
         lockWatchJob = serviceScope.launch {
             combine(TunnelManager.connectionState, (application as CsqttApplication).owners.deploy.busy) { _, _ -> }.collect { reconcileLocks() }
         }
@@ -1762,7 +1768,12 @@ class TunnelService : Service() {
         domainRoutingSettingsJob = null
         lockWatchJob?.cancel()
         lockWatchJob = null
-        screenReceiver?.let { receiver -> runCatching { unregisterReceiver(receiver) } }
+        screenReceiver?.let { receiver ->
+            runCatching { unregisterReceiver(receiver) }
+            // no receiver hears the screen any more: a core still running is told «off», the side that keeps no phone
+            // awake (card p3-rtcp-idle-like-call)
+            TunnelManager.screen(false)
+        }
         screenReceiver = null
         stopWifiAutoPauseWatch()
         // P3 B4b-2: what a run asked of this run ends with it (a kill reaches only here)

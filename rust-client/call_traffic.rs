@@ -1,0 +1,243 @@
+//! Card p3-rtcp-idle-like-call: the run's two words on call packets (`crate::call_shape`).
+//!
+//! - **The server takes them (C2):** said by every connect line (a TUNCONF with `workers=`), wherever it lands — the
+//!   stream's own configuration answer or its reader loop after the hot DNS line — `call-v1` or not; one server a run, so
+//!   one word a run, and a server rolled back mid-run says so at its next connect line.
+//! - **The rest traffic (C5):** the silent audio of streams 1–3 at rest. It starts **off**; the app's `WAKE` (the screen
+//!   came on) turns it on and `DIM` (the screen went off) off. A phone whose screen is off sends no silent audio, so the
+//!   server sends nothing back, and an incoming datagram never wakes it into sending more: every failure of the app's
+//!   signalling leaves it off.
+
+use crate::call_shape::{CallState, Draw, Due};
+use crate::packet::{PacketBuf, PacketPool};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::Duration;
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+/// The run's words: one core, one run.
+struct Run {
+    server: watch::Sender<bool>,
+    rest: watch::Sender<bool>,
+    /// What the log said last: 0 nothing yet, 1 «no», 2 «yes».
+    said: AtomicU8,
+}
+
+impl Run {
+    fn new() -> Self {
+        Self {
+            server: watch::channel(false).0,
+            rest: watch::channel(false).0,
+            said: AtomicU8::new(0),
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn with_run<T>(f: impl FnOnce(&Run) -> T) -> T {
+    static RUN: std::sync::LazyLock<Run> = std::sync::LazyLock::new(Run::new);
+    f(&RUN)
+}
+
+/// In a test the run is the test's own thread, as for the clock.
+#[cfg(test)]
+fn with_run<T>(f: impl FnOnce(&Run) -> T) -> T {
+    thread_local! {
+        static RUN: Run = Run::new();
+    }
+    RUN.with(f)
+}
+
+/// A connect line's word (`call-v1` in it or not). The log says it once, and again when it changes: «Логи» shows whether
+/// the run's server was updated.
+pub fn server_says(takes: bool) {
+    let word = if takes { 2 } else { 1 };
+    let changed = with_run(|run| {
+        run.server.send_replace(takes);
+        run.said.swap(word, Ordering::AcqRel) != word
+    });
+    if changed {
+        if takes {
+            crate::log_error!("[ЗВОНОК] Сервер принимает пакеты звонка: потоки шлют RTCP и тишину звонка");
+        } else {
+            crate::log_error!("[ЗВОНОК] Сервер без пакетов звонка (старая версия): потоки шлют только данные");
+        }
+    }
+}
+
+/// The app's `WAKE` (on) and `DIM` (off).
+pub fn rest(on: bool) {
+    with_run(|run| run.rest.send_replace(on));
+}
+
+/// The run's words, for a stream's reader and writer.
+pub fn words() -> Words {
+    with_run(|run| Words {
+        server: run.server.subscribe(),
+        rest: run.rest.subscribe(),
+    })
+}
+
+/// A stream's view of the run's words; a test makes its own.
+pub struct Words {
+    pub server: watch::Receiver<bool>,
+    pub rest: watch::Receiver<bool>,
+}
+
+/// R4's pacing: VK's app at rest — every 380–420 ms a comfort noise and 15–25 ms later its DTX packet — when the stream
+/// sent no other RTP since the pair before. The deadlines are kept across the writer loop's passes: the RTCP the reader
+/// hands the writer would push a fresh wait back on every pass.
+#[derive(Default)]
+pub struct Silence {
+    next: Option<Instant>,
+    pair: Option<Instant>,
+    dtx_due: bool,
+    sent: u64,
+}
+
+impl Silence {
+    /// When the next silent packet is due; none while the stream does not tick, and the pacing starts over.
+    pub fn deadline(&mut self, ticking: bool, now: Instant, draw: &mut impl Draw) -> Option<Instant> {
+        if !ticking {
+            self.next = None;
+            self.dtx_due = false;
+            return None;
+        }
+        Some(*self.next.get_or_insert_with(|| now + gap(crate::call_shape::SILENT_PAIR_GAP_MS, draw)))
+    }
+
+    /// The deadline came, with the stream's RTP count `sent`: the payload length to send now, if any.
+    pub fn fire(&mut self, now: Instant, sent: u64, draw: &mut impl Draw) -> Option<usize> {
+        if self.dtx_due {
+            self.dtx_due = false;
+            self.next = Some(self.pair.map_or(now, |pair| pair.max(now)));
+            return Some(crate::call_shape::DTX_LEN);
+        }
+        let pair = now + gap(crate::call_shape::SILENT_PAIR_GAP_MS, draw);
+        self.pair = Some(pair);
+        if sent != self.sent {
+            // the stream sent RTP since the pair before: no silence to fill
+            self.next = Some(pair);
+            return None;
+        }
+        self.dtx_due = true;
+        self.next = Some(now + gap(crate::call_shape::SILENT_DTX_AFTER_MS, draw));
+        Some(crate::call_shape::comfort_noise_len(draw))
+    }
+
+    /// The stream's RTP count after a deadline's packet, its own included.
+    pub fn sent(&mut self, sent: u64) {
+        self.sent = sent;
+    }
+}
+
+fn gap((lo, hi): (u32, u32), draw: &mut impl Draw) -> Duration {
+    Duration::from_millis(u64::from(draw.draw(lo, hi)))
+}
+
+/// C3: the RTCP decoys `due` brings, each in a packet of the pool's, handed to `send` — only while a packet is free, so a
+/// decoy never takes one data needs.
+pub fn decoys(
+    call: &mut CallState,
+    due: Due,
+    ssrc: u32,
+    pool: &Arc<PacketPool>,
+    draw: &mut impl Draw,
+    mut send: impl FnMut(PacketBuf),
+) {
+    for rtcp in due.each() {
+        let Some(mut decoy) = pool.try_acquire() else {
+            return;
+        };
+        let area = decoy.read_area();
+        if area.len() < crate::call_shape::RTCP_MAX {
+            return;
+        }
+        let len = call.write(rtcp, ssrc, area, draw);
+        if decoy.set_read_len(len).is_ok() {
+            send(decoy);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The lowest of every range.
+    struct Low;
+
+    impl Draw for Low {
+        fn draw(&mut self, lo: u32, _: u32) -> u32 {
+            lo
+        }
+
+        fn fill(&mut self, bytes: &mut [u8]) {
+            bytes.fill(0);
+        }
+    }
+
+    /// C5: the rest traffic starts off; `rest` and `server_says` reach every stream's view.
+    #[test]
+    fn the_rest_traffic_starts_off_and_follows_the_words() {
+        let mut words = words();
+        assert!(!*words.rest.borrow_and_update(), "the rest traffic is on at start");
+        assert!(!*words.server.borrow_and_update(), "a server takes call packets before it said so");
+        rest(true);
+        server_says(true);
+        assert!(words.rest.has_changed().unwrap() && *words.rest.borrow_and_update());
+        assert!(*words.server.borrow_and_update());
+        rest(false);
+        server_says(false);
+        assert!(!*words.rest.borrow_and_update());
+        assert!(!*words.server.borrow_and_update(), "a server rolled back mid-run is heard");
+    }
+
+    /// R4: no deadline while the stream does not tick; then the pair — a comfort noise, 15–25 ms later its DTX
+    /// packet — every 380–420 ms the stream sent nothing else.
+    #[test]
+    fn silence_goes_as_pairs_only_while_on_and_quiet() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut silence = Silence::default();
+        assert_eq!(silence.deadline(false, t0, &mut Low), None, "off: no tick at all");
+        assert_eq!(silence.deadline(true, t0, &mut Low), Some(ms(380)));
+        assert_eq!(silence.deadline(true, ms(100), &mut Low), Some(ms(380)), "a pass does not push it back");
+        // the comfort noise, then its DTX packet 15 ms on
+        assert_eq!(silence.fire(ms(380), 0, &mut Low), Some(24));
+        silence.sent(1);
+        assert_eq!(silence.deadline(true, ms(380), &mut Low), Some(ms(395)));
+        assert_eq!(silence.fire(ms(395), 1, &mut Low), Some(crate::call_shape::DTX_LEN));
+        silence.sent(2);
+        assert_eq!(silence.deadline(true, ms(395), &mut Low), Some(ms(760)), "the next pair 380 ms after this one");
+        // the stream sent data meanwhile: no pair, the next one 380 ms on
+        assert_eq!(silence.fire(ms(760), 9, &mut Low), None);
+        silence.sent(9);
+        assert_eq!(silence.deadline(true, ms(760), &mut Low), Some(ms(1140)));
+        assert_eq!(silence.fire(ms(1140), 9, &mut Low), Some(24));
+        silence.sent(10);
+        // turned off between a pair's two packets: on again, a full gap later, a fresh pair — no DTX left due
+        assert_eq!(silence.deadline(false, ms(1150), &mut Low), None);
+        assert_eq!(silence.deadline(true, ms(2000), &mut Low), Some(ms(2380)));
+        assert_eq!(silence.fire(ms(2380), 10, &mut Low), Some(24));
+    }
+
+    /// C3: the decoys go in free packets only.
+    #[test]
+    fn decoys_take_only_free_packets() {
+        let pool = PacketPool::new(2);
+        let mut call = CallState::new();
+        let due = call.on_rtp(1_000, true, &mut Low);
+        let mut sent = Vec::new();
+        decoys(&mut call, due, 7, &pool, &mut Low, |packet| sent.push(packet));
+        // transport-cc, SR, RR and NACK were due; two packets free
+        assert_eq!(sent.iter().map(|p| (p.as_slice()[1], p.len())).collect::<Vec<_>>(), vec![(205, 38), (200, 70)]);
+        assert!(sent.iter().all(|p| crate::call_shape::is_rtcp(p.as_slice())));
+        drop(sent);
+        let due = call.on_rtp(1_200, false, &mut Low);
+        let mut again = Vec::new();
+        decoys(&mut call, due, 7, &pool, &mut Low, |packet| again.push(packet.len()));
+        assert_eq!(again, vec![38]);
+    }
+}

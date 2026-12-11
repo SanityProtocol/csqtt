@@ -1,6 +1,9 @@
 #![allow(linker_messages)]
 
 mod auth;
+#[path = "../shared/call_shape.rs"]
+mod call_shape;
+mod call_traffic;
 mod captcha;
 mod captcha_slider;
 mod clock;
@@ -1191,7 +1194,12 @@ fn start_control_input(
                 }
                 // §1.9: the screen came on. Streams that did not survive the phone's sleep are made again now, not at
                 // the first packet the user's tap sends
-                "WAKE" => demand.screen_on(),
+                "WAKE" => {
+                    demand.screen_on();
+                    crate::call_traffic::rest(true);
+                }
+                // card p3-rtcp-idle-like-call: the screen went off; the streams' silent audio stops (C5)
+                "DIM" => crate::call_traffic::rest(false),
                 "FINISH_VK_CALLS" => finish_js_calls.store(true, Ordering::Release),
                 "STOP" => {
                     crate::log_error!("[КЛИЕНТ] Получена команда STOP");
@@ -1672,6 +1680,33 @@ mod worker_count_tests {
             })
             .await
             .unwrap_or_else(|_| panic!("{command} left the tunnel at rest"));
+        }
+        cancel.cancel();
+        task.await.unwrap();
+    }
+
+    /// Card p3-rtcp-idle-like-call (C5): the rest traffic starts off; the app's WAKE turns it on, its DIM off.
+    #[tokio::test]
+    async fn wake_and_dim_turn_the_rest_traffic_on_and_off() {
+        let cancel = CancellationToken::new();
+        let dispatcher = Arc::new(Dispatcher::for_test(PacketPool::new(4), 4));
+        let (sender, receiver) = tokio::sync::mpsc::channel(4);
+        let task = start_control_input(
+            cancel.clone(),
+            Arc::new(PauseGate::new()),
+            dispatcher.demand.clone(),
+            CaptchaSolver::new("auto", cancel.clone()),
+            Events::new(false),
+            Arc::new(AtomicBool::new(false)),
+            dispatcher,
+            receiver,
+        );
+        let mut rest = crate::call_traffic::words().rest;
+        assert!(!*rest.borrow_and_update(), "on at start");
+        for (command, on) in [("WAKE", true), ("DIM", false), ("WAKE", true), ("DIM", false)] {
+            sender.send(Ok(command.to_owned())).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), rest.changed()).await.unwrap().unwrap();
+            assert_eq!(*rest.borrow_and_update(), on, "{command}");
         }
         cancel.cancel();
         task.await.unwrap();

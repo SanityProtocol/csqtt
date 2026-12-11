@@ -21,9 +21,10 @@ pub struct StreamRepairCommand {
 }
 
 /// What this client announces in GETCONF (the server's ClientCaps): `h1` = it reads `HASHES:`; a run on «С сервера»
-/// also `t1` = it reads `TURNLOGINS:` (card p3-vk-server-calls).
-pub const CLIENT_CAPS: &str = "h1";
-pub const CLIENT_CAPS_SERVER_LOGINS: &str = "h1,t1";
+/// also `t1` = it reads `TURNLOGINS:` (card p3-vk-server-calls); `c1` = it takes call packets, RTCP and silent audio
+/// (card p3-rtcp-idle-like-call).
+pub const CLIENT_CAPS: &str = "h1,c1";
+pub const CLIENT_CAPS_SERVER_LOGINS: &str = "h1,t1,c1";
 
 fn client_caps() -> &'static str {
     if crate::server_logins::active() { CLIENT_CAPS_SERVER_LOGINS } else { CLIENT_CAPS }
@@ -204,10 +205,10 @@ mod tests {
     #[test]
     fn request_matches_go_contract() {
         let req1 = config_request("9000", "pass1234567890ab", 7, "salt", 4, None, None);
-        assert_eq!(req1, "GETCONF:9000|pass1234567890ab|7|salt|4||caps=h1");
+        assert_eq!(req1, "GETCONF:9000|pass1234567890ab|7|salt|4||caps=h1,c1");
 
         let req2 = config_request("9000", "pass1234567890ab", 7, "salt", 4, Some(36), None);
-        assert_eq!(req2, "GETCONF:9000|pass1234567890ab|7|salt|4|36|caps=h1");
+        assert_eq!(req2, "GETCONF:9000|pass1234567890ab|7|salt|4|36|caps=h1,c1");
     }
 
     #[test]
@@ -248,7 +249,7 @@ mod tests {
         let id = device_id("000102030405060708090a0b0c0d0e0f", "pw").unwrap();
         assert_eq!(
             config_request("9000", "pw", 7, "salt", 1, Some(10), Some(&id)),
-            "GETCONF:9000|pw|7|salt|1|10|caps=h1|dev=3491150b7870d83656cfb30a122e662e"
+            "GETCONF:9000|pw|7|salt|1|10|caps=h1,c1|dev=3491150b7870d83656cfb30a122e662e"
         );
         // fields 0-5 are what a stock 2.5 server reads: the same with an id as without one
         let with = config_request("9000", "pw", 7, "salt", 1, Some(10), Some(&id));
@@ -401,7 +402,7 @@ mod tests {
     #[test]
     fn test_two_stage_handshake_requests_and_responses() {
         let req1 = config_request("45000", "pass123", 789, "salt99", 1, None, None);
-        assert_eq!(req1, "GETCONF:45000|pass123|789|salt99|1||caps=h1");
+        assert_eq!(req1, "GETCONF:45000|pass123|789|salt99|1||caps=h1,c1");
 
         let req2 = workers_request("pass123", 25);
         assert_eq!(req2, "GETWORKERS:pass123|25");

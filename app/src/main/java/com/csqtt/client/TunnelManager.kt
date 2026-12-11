@@ -823,13 +823,26 @@ object TunnelManager {
         dormant.value = false
     }
 
+    /** Card p3-rtcp-idle-like-call (A1): the screen as the service's receiver last reported it, for each core. */
+    private val screenWord = ScreenWord()
+
     /**
-     * P3 §1.9: the screen came on. The core makes the streams its relay dropped in the phone's sleep again now, before
-     * the user's first tap needs them.
+     * The service's screen receiver: on (P3 §1.9: WAKE — the core makes the streams its relay dropped in the phone's sleep
+     * again now, before the user's first tap needs them; and its streams' call-like rest traffic goes) or off (DIM: that
+     * rest traffic stops, so nothing of the tunnel's keeps a dark phone awake).
      */
-    internal fun wake() {
+    internal fun screen(on: Boolean) {
+        screenWord.reported = on
         val identity = processIdentity ?: return
-        activeScope.launch { writeProcessCommand(identity, "WAKE", "wake_command_error") }
+        activeScope.launch { tellScreen(identity) }
+    }
+
+    /** The screen's last word, read under the core's input lock: of two writes crossing, the last says the latest. */
+    private fun tellScreen(identity: ProcessIdentity) {
+        synchronized(identity.inputLock) {
+            val command = screenWord.command() ?: return
+            writeProcessCommand(identity, command, "screen_command_error")
+        }
     }
 
     /** B5f2: a crash restart scheduled while offline, and the job that waits the longest delay for it. */
@@ -2044,6 +2057,8 @@ object TunnelManager {
         resetWorkerRecoveryState()
         startLogReader(identity)
         scheduleStartupDiagnostic(identity)
+        // A1: a core starts with its rest traffic off; one started while the receiver said «on» is told so at once
+        if (screenWord.atStart() != null) activeScope.launch { tellScreen(identity) }
         config.value
             ?.trim()
             ?.takeIf { it.startsWith("TUNCONF:") }
@@ -3418,3 +3433,19 @@ data class TunnelParams(
     // (BoundServers): the core never sends the password under a handshake's own keys (`-require-bind`)
     val serverBinds: Boolean = false,
 )
+
+/**
+ * Card p3-rtcp-idle-like-call (A1): what the service's screen receiver reported last; `null` while it reported nothing —
+ * not registered, or no service — and then the core hears nothing and its rest traffic stays off, the side that never
+ * keeps a phone awake.
+ */
+internal class ScreenWord {
+    @Volatile
+    var reported: Boolean? = null
+
+    /** The command the screen's last word is for the core. */
+    fun command(): String? = reported?.let { on -> if (on) "WAKE" else "DIM" }
+
+    /** For a core just started (its rest traffic off): only an «on» is news to it. */
+    fun atStart(): String? = if (reported == true) "WAKE" else null
+}

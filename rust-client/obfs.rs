@@ -87,6 +87,11 @@ impl ObfsState {
         }
     }
 
+    /// The RTP packets sent with this state so far (R4: a stream that sent none since its last tick is at rest).
+    pub fn sent(&self) -> u64 {
+        self.count.load(Ordering::Relaxed)
+    }
+
     #[inline(always)]
     fn next(&self) -> (u64, u16) {
         let count = self.count.fetch_add(1, Ordering::Relaxed);
@@ -166,7 +171,13 @@ impl ObfsCipher {
         let payload_len = packet.len();
         let elapsed = state.started.elapsed();
         let mut rng = rand::rng();
-        let (payload_type, padding_total, marker_bit) = match config.mode {
+        // card p3-rtcp-idle-like-call (C4): silent audio goes as VK's app's Opus DTX pair does — 58–80 and 39 bytes, no
+        // padding
+        let silent = crate::call_shape::is_silent_audio(packet.as_slice());
+        let (payload_type, padding_total, marker_bit) = if silent {
+            (111u8, 0, false)
+        } else {
+            match config.mode {
             ObfsMode::Audio => {
                 const SRTP_OVERHEAD: usize = 24 + 10;
                 let wire_min = payload_len.saturating_add(SRTP_OVERHEAD);
@@ -236,6 +247,7 @@ impl ObfsCipher {
                     };
                     (96u8, pad, rng.random_range(0..4) == 0)
                 }
+            }
             }
         };
         let timestamp = if payload_type == 111 {
@@ -362,7 +374,7 @@ fn aes_ctr(cipher: &aes::Aes128, iv: &[u8; 16]) -> Aes128Ctr128BE {
     Aes128Ctr128BE::from_core(Aes128CtrCore::inner_iv_init(cipher.clone(), iv.into()))
 }
 
-fn seeded_rng() -> StdRng {
+pub(crate) fn seeded_rng() -> StdRng {
     static FALLBACK_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
     let mut seed = [0u8; 32];
@@ -381,6 +393,16 @@ fn seeded_rng() -> StdRng {
         }
     }
     StdRng::from_seed(seed)
+}
+
+impl crate::call_shape::Draw for StdRng {
+    fn draw(&mut self, lo: u32, hi: u32) -> u32 {
+        self.random_range(lo..=hi)
+    }
+
+    fn fill(&mut self, bytes: &mut [u8]) {
+        self.fill_bytes(bytes);
+    }
 }
 
 #[inline(always)]

@@ -280,13 +280,23 @@ enum WriterCommand {
         data: Bytes,
         completion: oneshot::Sender<Result<()>>,
     },
+    /// Card p3-rtcp-idle-like-call (C3): an RTCP decoy the reader made, sent on the allocation as it is — past the wrap,
+    /// its error ignored, not the stream's activity; dropped when the allocation cannot take it now.
+    Raw(PacketBuf),
 }
 
 struct WriterRuntime {
     commands: mpsc::Receiver<WriterCommand>,
     shutdown: Arc<ShutdownCoordinator>,
     activity: Arc<AtomicU64>,
+    /// R4: the stream's number (silent audio on streams 1–3 only) and the run's words
+    id: usize,
+    words: crate::call_traffic::Words,
 }
+
+/// R4 (card p3-rtcp-idle-like-call): the streams that send silent audio at rest — every stream a «Динамически» run holds
+/// at rest, the first three of a fixed count (the operator, 2026-12-11: «All 3»).
+const SILENT_AUDIO_STREAMS: usize = 3;
 
 /// Card p3-dynamic-streams: when a stream the run keeps says which streams the run keeps (`KEEP:`, [`keep_sender`]): a
 /// moment after the word moved, so the marks of one shrink go as one, then again on these gaps until the server answers.
@@ -479,6 +489,9 @@ struct ReaderRuntime {
     scale_notify: Option<Arc<tokio::sync::Notify>>,
     target_workers: Option<Arc<AtomicUsize>>,
     configured_workers: usize,
+    /// C3: the stream's writer, for its RTCP decoys, and whether the run's server takes them
+    writer: mpsc::Sender<WriterCommand>,
+    server_call: tokio::sync::watch::Receiver<bool>,
 }
 
 pub struct ShutdownCoordinator {
@@ -992,7 +1005,7 @@ async fn run_dtls_handshake(
         tokio::select! {
             biased;
             result = reader.recv() => {
-                let packet = result?;
+                let (packet, _) = result?;
                 inbound_datagrams += 1;
                 let outcome = handshake.handle_datagram(packet.as_slice());
                 // the server's alert (full, or a hello it will not take) ends the handshake now, where the alert was
@@ -1105,14 +1118,21 @@ enum InboundDrop {
     Replay,
 }
 
+/// C2 (card p3-rtcp-idle-like-call): a connect line's word on call packets — a TUNCONF with `workers=`, `call-v1` in it or
+/// not; the hot DNS line (no `workers=`) says nothing.
+fn connect_line_call(config: &str) -> Option<bool> {
+    parse_workers_from_tunconf(config).map(|_| config.contains(":call-v1"))
+}
+
+/// An authenticated packet; `Ok(true)` when its sequence jumped past the highest seen + 1 (R3's gap).
 fn authenticate_inbound(
     cipher: &SessionCipher,
     config: &ObfsConfig,
     replay: &mut ReplayProtection,
     packet: &mut PacketBuf,
-) -> Result<(), InboundDrop> {
+) -> Result<bool, InboundDrop> {
     if cipher.is_plain() {
-        return Ok(());
+        return Ok(false);
     }
     if !is_rtp_packet(packet.as_slice()) {
         return Err(InboundDrop::NonRtp);
@@ -1120,8 +1140,9 @@ fn authenticate_inbound(
     let Ok(sequence) = cipher.unwrap(packet, config.mode) else {
         return Err(InboundDrop::Auth);
     };
+    let before = replay.rtp.highest;
     if replay.rtp.accept_rtp(sequence) {
-        Ok(())
+        Ok(matches!((before, replay.rtp.highest), (Some(before), Some(after)) if after > before + 1))
     } else {
         Err(InboundDrop::Replay)
     }
@@ -1246,13 +1267,18 @@ impl TransportReader {
         }
     }
 
-    async fn recv(&mut self) -> Result<PacketBuf> {
+    /// The next authenticated packet, and whether it came after a gap (R3).
+    async fn recv(&mut self) -> Result<(PacketBuf, bool)> {
         loop {
             let mut packet = self
                 .receiver
                 .recv()
                 .await
                 .context("TURN allocation receive")?;
+            // card p3-rtcp-idle-like-call (C3): the server's RTCP is expected, answered by nothing, no fault
+            if crate::call_shape::is_rtcp(packet.as_slice()) {
+                continue;
+            }
             let recv_cipher = self.shared.recv_cipher.load();
             match authenticate_inbound(
                 &recv_cipher,
@@ -1260,7 +1286,7 @@ impl TransportReader {
                 &mut self.replay,
                 &mut packet,
             ) {
-                Ok(()) => return Ok(packet),
+                Ok(gap) => return Ok((packet, gap)),
                 Err(drop) => {
                     if let Some(counters) = &self.counters {
                         match drop {
@@ -1542,6 +1568,8 @@ async fn run_allocated_session(
             commands: writer_command_rx,
             shutdown: runtime.shutdown.clone(),
             activity: writer_activity,
+            id: config.id,
+            words: crate::call_traffic::words(),
         },
         session_cancel.clone(),
     ));
@@ -1557,6 +1585,8 @@ async fn run_allocated_session(
             scale_notify: runtime.scale_notify.clone(),
             target_workers: runtime.target_workers.clone(),
             configured_workers: runtime.configured_workers,
+            writer: writer_command_tx.clone(),
+            server_call: crate::call_traffic::words().server,
         },
         session_cancel.clone(),
     ));
@@ -1748,7 +1778,7 @@ async fn request_configuration(
             match tokio::time::timeout_at(deadline, reader.recv()).await {
                 Ok(result) => {
                     let packet = match result {
-                        Ok(p) => p,
+                        Ok((p, _)) => p,
                         Err(e) => {
                             return Err(e.context("ошибка чтения ответа GETCONF"));
                         }
@@ -1806,6 +1836,11 @@ async fn request_configuration(
                             if value.contains(":stream-v1") || value.contains(":stream-v2") {
                                 config.server_stream_repair.store(true, Ordering::Release);
                             }
+                            // card p3-rtcp-idle-like-call (C2): whether this server takes call packets, from every
+                            // connect line, here and in the reader loop
+                            if let Some(takes) = connect_line_call(&value) {
+                                crate::call_traffic::server_says(takes);
+                            }
                             if let Some(agreed) = parse_workers_from_tunconf(&value) {
                                 // card p3-dynamic-streams: whether this server drops the streams a run does not keep —
                                 // read from a connect line only: the hot DNS line (no `workers=`, every server since
@@ -1862,10 +1897,19 @@ async fn writer_loop(
         mut commands,
         shutdown,
         activity,
+        id,
+        mut words,
     } = runtime;
     let keepalive_interval = Duration::from_secs(10);
     let mut sleeps = crate::clock::sleeps();
+    let mut rng = crate::obfs::seeded_rng();
+    let mut silence = crate::call_traffic::Silence::default();
     loop {
+        // R4 (card p3-rtcp-idle-like-call): silent audio while the rest traffic is on and the run's server takes it, on
+        // streams 1–3 (`Silence`). Each pass of this loop starts the 10-s lease's wait again, so the ticks hold the lease
+        // off; with the rest traffic off it comes back
+        let ticking = id <= SILENT_AUDIO_STREAMS && *words.rest.borrow_and_update() && *words.server.borrow_and_update();
+        let tick = silence.deadline(ticking, tokio::time::Instant::now(), &mut rng);
         let command = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(()),
@@ -1879,8 +1923,20 @@ async fn writer_loop(
             _ = crate::clock::wait(keepalive_interval, &mut sleeps) => {
                 None
             }
+            _ = tokio::time::sleep_until(tick.unwrap_or_else(tokio::time::Instant::now)), if tick.is_some() => {
+                let sent = transport.write_state.sent();
+                if let Some(len) = silence.fire(tokio::time::Instant::now(), sent, &mut rng) {
+                    let _ = transport.send_bytes(&[0xff; crate::call_shape::COMFORT_NOISE_LEN.1 as usize][..len]).await;
+                }
+                silence.sent(transport.write_state.sent());
+                continue;
+            }
+            Ok(()) = words.rest.changed() => continue,
+            Ok(()) = words.server.changed() => continue,
         };
         match command {
+            // a decoy is no activity of the stream's
+            Some(WriterCommand::Raw(packet)) => send_raw(&transport, packet).await,
             Some(cmd) => {
                 handle_writer_command(&mut transport, cmd).await?;
                 shutdown.mark_activity(&activity);
@@ -1902,6 +1958,17 @@ async fn handle_writer_command(
             let _ = completion.send(result);
             Ok(())
         }
+        WriterCommand::Raw(packet) => {
+            send_raw(transport, packet).await;
+            Ok(())
+        }
+    }
+}
+
+/// C3: an RTCP decoy goes on the allocation as it is, only when it can take it now; an error is no fault of the stream's.
+async fn send_raw(transport: &TransportWriter, packet: PacketBuf) {
+    if transport.shared.allocation.is_sendable() {
+        let _ = transport.shared.allocation.send(packet).await;
     }
 }
 
@@ -1931,15 +1998,38 @@ async fn reader_loop(
         scale_notify,
         target_workers,
         configured_workers,
+        writer,
+        mut server_call,
     } = runtime;
     let counters = transport.counters.clone();
     let mut dropped_non_ip = 0u64;
+    // C3 (card p3-rtcp-idle-like-call): this stream's feedback for the RTP it receives, while the run's server takes it
+    let mut call = crate::call_shape::CallState::new();
+    let mut takes_call = *server_call.borrow_and_update();
+    let mut rng = crate::obfs::seeded_rng();
+    let started = tokio::time::Instant::now();
     loop {
-        let packet = tokio::select! {
+        let (packet, gap) = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(()),
             result = transport.recv() => result?,
         };
+        if server_call.has_changed().unwrap_or(false) {
+            takes_call = *server_call.borrow_and_update();
+        }
+        if takes_call {
+            let now_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let due = call.on_rtp(now_ms, gap, &mut rng);
+            let ssrc = transport.shared.config.ssrc;
+            // the writer's queue only if it has room
+            crate::call_traffic::decoys(&mut call, due, ssrc, &transport.shared.pool, &mut rng, |decoy| {
+                let _ = writer.try_send(WriterCommand::Raw(decoy));
+            });
+        }
+        // the server's silent audio: its answer to this stream's, no fault and no data
+        if crate::call_shape::is_silent_audio(packet.as_slice()) {
+            continue;
+        }
         if is_panel_restart_notice(packet.as_slice()) {
             events.panel_restart();
             continue;
@@ -1977,6 +2067,9 @@ async fn reader_loop(
         }
         if packet.as_slice().starts_with(b"TUNCONF:") {
             if let Ok(ConfigResponse::Config(config)) = parse_config_response(packet.as_slice()) {
+                if let Some(takes) = connect_line_call(&config) {
+                    crate::call_traffic::server_says(takes);
+                }
                 if let Some(agreed) = parse_workers_from_tunconf(&config) {
                     apply_workers_limit(agreed, target_workers.as_ref(), scale_notify.as_ref());
                 }
@@ -2242,7 +2335,7 @@ mod tests {
         };
         assert_eq!(
             build_registration_payload(&config).as_ref(),
-            b"GETCONF:9000|pass1234|7|generation-id|1|18|caps=h1"
+            b"GETCONF:9000|pass1234|7|generation-id|1|18|caps=h1,c1"
         );
         // B6: a run with a device id puts it on every GETCONF the session sends
         let config = SessionConfig {
@@ -2251,7 +2344,7 @@ mod tests {
         };
         assert_eq!(
             build_registration_payload(&config).as_ref(),
-            b"GETCONF:9000|pass1234|7|generation-id|1|18|caps=h1|dev=3491150b7870d83656cfb30a122e662e"
+            b"GETCONF:9000|pass1234|7|generation-id|1|18|caps=h1,c1|dev=3491150b7870d83656cfb30a122e662e"
         );
     }
 
@@ -2276,7 +2369,7 @@ mod tests {
                 assert_eq!(data.as_ref(), b"DISCONNECT:device|salt");
                 completion
             }
-            None => panic!("shutdown did not select the active control stream"),
+            Some(WriterCommand::Raw(_)) | None => panic!("shutdown did not select the active control stream"),
         };
         assert!(completion.send(Ok(())).is_ok());
         assert!(shutdown.observe_control_response(b"OK:disconnected"));
@@ -2318,6 +2411,13 @@ mod tests {
     }
 
     #[test]
+    fn a_connect_line_says_whether_its_server_takes_call_packets_and_the_dns_line_nothing() {
+        assert_eq!(connect_line_call("10.66.67.2:1.1.1.1:9000:stream-v1:workers=20:keep-v1:call-v1"), Some(true));
+        assert_eq!(connect_line_call("10.66.67.2:1.1.1.1:9000:stream-v1:workers=20:keep-v1"), Some(false));
+        assert_eq!(connect_line_call("10.66.67.2:1.1.1.1:0:stream-v1"), None, "the hot DNS line");
+    }
+
+    #[test]
     fn the_servers_kept_answer_is_read() {
         assert_eq!(crate::protocol::parse_stream_kept(b"KEPT:7"), Some(7));
         assert_eq!(crate::protocol::parse_stream_kept(b"KEPT:"), None);
@@ -2343,7 +2443,7 @@ mod tests {
             .unwrap_or(None);
         let completion = match command {
             Some(WriterCommand::SendBytes { completion, .. }) => completion,
-            None => panic!("shutdown did not select a live control stream"),
+            Some(WriterCommand::Raw(_)) | None => panic!("shutdown did not select a live control stream"),
         };
         assert!(completion.send(Ok(())).is_ok());
         assert!(shutdown.observe_control_response(b"OK:disconnected"));
@@ -2782,7 +2882,7 @@ mod tests {
         valid.set_read_len(wire.len()).unwrap();
         assert_eq!(
             authenticate_inbound(&cipher, &config, &mut replay, &mut valid),
-            Ok(())
+            Ok(false)
         );
         assert_eq!(valid.as_slice(), b"payload");
 
@@ -3087,7 +3187,7 @@ mod tests {
         let request = crate::protocol::config_request("9000", "pw", 7, "salt", 1, None, None);
         let fields: Vec<&str> = request.strip_prefix("GETCONF:").unwrap().split('|').collect();
         assert_eq!(fields.len(), 7);
-        assert_eq!(fields[6], "caps=h1");
+        assert_eq!(fields[6], "caps=h1,c1");
     }
 
     #[test]

@@ -20,6 +20,8 @@ pub(crate) fn collect_allocator_thread_heap() -> bool {
     false
 }
 
+#[path = "../shared/call_shape.rs"]
+mod call_shape;
 mod dataplane;
 #[path = "../shared/dtls.rs"]
 pub mod dtls;
