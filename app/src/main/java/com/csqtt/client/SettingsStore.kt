@@ -2377,7 +2377,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         /** «Маршруты» of [profile] in one read: its own rules (VK's apps never listed), its server's last rule, the choice. */
         internal fun routesViewOf(prefs: Preferences, profile: Int): RoutesView {
             fun apps(key: Preferences.Key<String>) = prefs[getProfileKey(key, profile)].orEmpty().split(',')
-                .filter { it.isNotBlank() && it !in VpnPlan.VK_PACKAGES }.toSet()
+                .filter { it.isNotBlank() && it !in VpnPlan.DIRECT_PACKAGES }.toSet()
             return RoutesView(
                 appsWhitelist = prefs[getProfileKey(IS_WHITELIST, profile)] ?: false,
                 blackApps = apps(EXCLUDED_APPS),

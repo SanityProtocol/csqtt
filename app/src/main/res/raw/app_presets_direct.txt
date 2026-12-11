@@ -41,7 +41,6 @@ ru.rutube.app
 ru.vk.store
 ru.oneme.app
 com.bitrix24.android
-center.basis.dion
 ru.mts.mymts
 ru.megafon.mlk
 ru.beeline.services

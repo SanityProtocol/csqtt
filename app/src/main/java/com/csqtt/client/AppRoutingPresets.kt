@@ -11,7 +11,7 @@ internal object AppRoutingPresets {
     /** One package per line; `#` starts a comment. */
     fun parse(text: String): List<String> = text.lineSequence()
         .map { it.substringBefore('#').trim() }
-        .filter { it.isNotEmpty() && RoutingEntries.isValidPackage(it) && it !in VpnPlan.VK_PACKAGES }
+        .filter { it.isNotEmpty() && RoutingEntries.isValidPackage(it) && it !in VpnPlan.DIRECT_PACKAGES }
         .distinct()
         .toList()
 

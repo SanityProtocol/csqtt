@@ -3415,7 +3415,7 @@ object TunnelManager {
         val allApps = store.appRoutingAll.first()
         val appsWhite = !allApps && store.isWhitelist.first()
         val apps = if (allApps) 0 else (if (appsWhite) store.whitelistApps.first() else store.excludedApps.first())
-            .split(",").count { it.isNotBlank() && it !in VpnPlan.VK_PACKAGES }
+            .split(",").count { it.isNotBlank() && it !in VpnPlan.DIRECT_PACKAGES }
         fun count(list: String) = list.split(",").count { it.isNotBlank() }
         updateLog(
             "routing_effective",

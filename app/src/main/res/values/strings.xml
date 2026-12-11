@@ -903,6 +903,7 @@
     <string name="routes_system_hide">Без системных</string>
     <string name="routes_clear_all">Снять все</string>
     <string name="routes_vk_sub">всегда напрямую: через VK идёт сам туннель</string>
+    <string name="routes_dion_sub">всегда напрямую: через Dion идёт сам туннель</string>
     <string name="routes_apps_loading">Загружаем список приложений…</string>
     <string name="routes_apps_none">Ничего не найдено</string>
     <string name="routes_presets">Готовые списки</string>

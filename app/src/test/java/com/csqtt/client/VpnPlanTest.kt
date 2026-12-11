@@ -42,6 +42,15 @@ class VkPackagesDirectTest {
         assertEquals("Whitelist пуст: выберите хотя бы одно установленное приложение", onlyVk.failure)
     }
 
+    @Test fun dionIsAlwaysDirectAsVkIs() {
+        // the operator, 2026-12-11 («same as VK»): the tunnel can go through Dion's calls too — card p3-dion
+        assertEquals(VpnPlan.VK_PACKAGES + "center.basis.dion", VpnPlan.DIRECT_PACKAGES)
+        val withDion = setOf("com.android.chrome", "com.vk.im", "center.basis.dion")
+        assertEquals(listOf(OWN, "center.basis.dion", "com.vk.im"), plan(VpnSettings(), installed = withDion).disallowedApps)
+        val white = plan(VpnSettings(appsWhitelist = true, whitelistApps = setOf("center.basis.dion", "com.android.chrome")), installed = withDion)
+        assertEquals(listOf("com.android.chrome"), white.allowedApps)
+    }
+
     @Test fun aServerBlacklistAlsoKeepsVkDirect() {
         val rule = ServerRoutingRule(isWhite = false, packages = listOf("org.telegram.messenger"), domains = emptyList(), templateDomains = false)
         assertEquals(listOf(OWN, "com.vk.im", "com.vkontakte.android", "org.telegram.messenger"), plan(rule = rule).disallowedApps)
@@ -229,10 +238,14 @@ class VpnMtuTest {
 class AppRoutingPresetsTest {
     @Test
     fun theRussianServicesPresetHoldsTheAppsTheOperatorNamed() {
-        // the operator, 2026-12-11: Dion, Zvuk and Yandex Key go directly with the other Russian services
+        // the operator, 2026-12-11: Zvuk and Yandex Key go directly with the other Russian services; Dion is always direct,
+        // as VK is, so no preset names it (a preset of an always-direct app would be dropped by parse anyway)
         val module = listOf(java.io.File("src/main"), java.io.File("app/src/main")).first { it.isDirectory }
-        val direct = AppRoutingPresets.parse(java.io.File(module, "res/raw/app_presets_direct.txt").readText())
-        for (app in listOf("center.basis.dion", "com.zvooq.openplay", "ru.yandex.key")) assertTrue(app, app in direct)
+        val text = java.io.File(module, "res/raw/app_presets_direct.txt").readText()
+        val direct = AppRoutingPresets.parse(text)
+        for (app in listOf("com.zvooq.openplay", "ru.yandex.key")) assertTrue(app, app in direct)
+        assertFalse("Dion is always direct, never a preset's", "center.basis.dion" in text)
+        assertTrue(AppRoutingPresets.parse("center.basis.dion\ncom.vk.im\n").isEmpty())
     }
 
     @Test fun theListsAreExactPackagesAndHoldNoVkApp() {

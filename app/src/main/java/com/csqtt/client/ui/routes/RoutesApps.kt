@@ -105,7 +105,7 @@ internal object InstalledApps {
     fun read(context: Context): List<AppItem> = cached ?: run {
         val pm = context.packageManager
         val read = pm.getInstalledApplications(0).asSequence()
-            .filter { it.packageName != context.packageName && it.packageName !in VpnPlan.VK_PACKAGES }
+            .filter { it.packageName != context.packageName && it.packageName !in VpnPlan.DIRECT_PACKAGES }
             .map { AppItem(it.loadLabel(pm).toString(), it.packageName, (it.flags and ApplicationInfo.FLAG_SYSTEM) != 0) }
             .toList()
         // a list a device test set meanwhile stands (the review's F5)
@@ -175,6 +175,13 @@ internal fun RoutesAppsSheet(profileArg: String, close: () -> Unit) {
         value = withContext(Dispatchers.IO) {
             val pm = context.packageManager
             VpnPlan.VK_PACKAGES.mapNotNull { pkg -> runCatching { pm.getApplicationInfo(pkg, 0).loadLabel(pm).toString() }.getOrNull() }
+        }
+    }
+    // Dion's app (the operator, 2026-12-11: «same as VK»): its own locked row, when installed
+    val dionNames by produceState(initialValue = emptyList<String>()) {
+        value = withContext(Dispatchers.IO) {
+            val pm = context.packageManager
+            VpnPlan.DION_PACKAGES.mapNotNull { pkg -> runCatching { pm.getApplicationInfo(pkg, 0).loadLabel(pm).toString() }.getOrNull() }
         }
     }
 
@@ -278,6 +285,9 @@ internal fun RoutesAppsSheet(profileArg: String, close: () -> Unit) {
             if (vkNames.isNotEmpty() && query.isBlank()) {
                 item(key = "vk", contentType = "vk") { VkRow(vkNames.joinToString(", "), direct = !white) }
             }
+            if (dionNames.isNotEmpty() && query.isBlank()) {
+                item(key = "dion", contentType = "vk") { VkRow(dionNames.joinToString(", "), direct = !white, sub = R.string.routes_dion_sub) }
+            }
             when {
                 shown == null -> item(key = "loading") { Note(stringResource(R.string.routes_apps_loading)) }
                 shown.isEmpty() -> item(key = "none") { Note(stringResource(R.string.routes_apps_none)) }
@@ -348,11 +358,12 @@ internal fun CheckBox(checked: Boolean, locked: Boolean = false) {
 }
 
 /**
- * VK's apps (D24): always direct — the tunnel itself goes through VK — so locked: ticked in «Всё, кроме выбранных» (they
- * are among those that go direct), not ticked in «Только выбранные» (they are not among those that go through it).
+ * VK's apps (D24), and Dion's (card p3-dion, «same as VK»): always direct — the tunnel itself goes through their calls — so
+ * locked: ticked in «Всё, кроме выбранных» (they are among those that go direct), not ticked in «Только выбранные» (they are
+ * not among those that go through it). [sub]: the provider's line.
  */
 @Composable
-private fun VkRow(names: String, direct: Boolean) {
+private fun VkRow(names: String, direct: Boolean, sub: Int = R.string.routes_vk_sub) {
     val colors = Csq.colors
     Row(
         Modifier.fillMaxWidth().defaultMinSize(minHeight = 56.dp).background(colors.raised).padding(horizontal = 16.dp, vertical = 8.dp),
@@ -362,7 +373,7 @@ private fun VkRow(names: String, direct: Boolean) {
         KindMark(Icons.lock)
         Column(Modifier.weight(1f)) {
             Text(names, style = Type.body, color = colors.text)
-            Text(stringResource(R.string.routes_vk_sub), style = Type.sub, color = colors.muted)
+            Text(stringResource(sub), style = Type.sub, color = colors.muted)
         }
         CheckBox(direct, locked = true)
     }

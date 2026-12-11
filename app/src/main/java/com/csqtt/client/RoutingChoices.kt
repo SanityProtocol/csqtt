@@ -171,7 +171,7 @@ internal data class RuleSet(val allApps: Boolean, val rules: RoutingImportCurren
                 over += (list.size - RoutingEntries.MAX_LOCAL_ENTRIES).coerceAtLeast(0)
                 return list.take(RoutingEntries.MAX_LOCAL_ENTRIES).joinToString(",")
             }
-            val apps = rule.packages.filter { it !in VpnPlan.VK_PACKAGES }.toSet()
+            val apps = rule.packages.filter { it !in VpnPlan.DIRECT_PACKAGES }.toSet()
             val white = rule.isWhite && rule.packagesListed
             val domains = capped(rule.domains)
             val ips = capped(rule.ips)

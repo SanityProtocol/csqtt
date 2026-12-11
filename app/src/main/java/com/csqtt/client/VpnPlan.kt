@@ -94,6 +94,15 @@ internal data class VpnPlan(
             CsqttConstants.General.PACKAGE_VK_CALLS,
         )
 
+        /** Dion's own app (the operator, 2026-12-11: «same as VK»): the tunnel can go through Dion too — card p3-dion. */
+        val DION_PACKAGES = listOf("center.basis.dion")
+
+        /**
+         * Every app that never goes through the tunnel because the tunnel itself may go through its calls: VK's and Dion's.
+         * The one list the plan, the lists, the presets and the server's rule read; each provider's own row names its own.
+         */
+        val DIRECT_PACKAGES = VK_PACKAGES + DION_PACKAGES
+
         /** M-64: private, link-local, CGNAT, multicast and reserved IPv4 (PR #52's 224/3 included). */
         val LAN_PREFIXES = listOf("10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/3")
             .map { requireNotNull(Ipv4Prefix.parse(it)) }
@@ -237,7 +246,7 @@ internal data class VpnPlan(
             settings: VpnSettings,
             installed: (String) -> Boolean,
         ): VpnPlan {
-            val transport = (listOf(ownPackage) + VK_PACKAGES).toSet()
+            val transport = (listOf(ownPackage) + DIRECT_PACKAGES).toSet()
             val override = settings.dnsOverride.takeIf { it.isNotBlank() }?.let { dnsOverride(it, settings.lanBypass) }
             val serverDnsList = serverDns.split(",").map(String::trim)
                 // IPv4 only (M-66); Android refuses a loopback or any-address resolver, so those fall back too (review F1)
