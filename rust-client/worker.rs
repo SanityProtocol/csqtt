@@ -493,8 +493,9 @@ pub async fn run_groups(context: Arc<GroupContext>) {
     let mut tasks = tokio::task::JoinSet::<usize>::new();
     let mut table = GroupTable::new(context.params.account_entry, hash_count);
 
-    // one pass: a dead link hands its group the last assigned group's link (K10), then the groups the target needs start
-    let mut pass = |table: &mut GroupTable, tasks: &mut tokio::task::JoinSet<usize>| {
+    // one pass: a dead link hands its group the last assigned group's link (K10) — before a group's end is read, so a
+    // group that ended on a dead link is known to have a new one — then the groups the target needs start
+    let mut pass = |table: &mut GroupTable, tasks: &mut tokio::task::JoinSet<usize>, ended: Option<usize>| {
         let unavailable: Vec<bool> = availability
             .iter()
             .map(|hash| hash.unavailable.load(Ordering::Acquire))
@@ -502,6 +503,9 @@ pub async fn run_groups(context: Arc<GroupContext>) {
         let moved = table.links_died(&unavailable);
         for group_index in &moved.cancel {
             table.cancel(*group_index);
+        }
+        if let Some(group_index) = ended {
+            table.ended(group_index);
         }
         if moved.changed {
             crate::log_error!(
@@ -524,25 +528,30 @@ pub async fn run_groups(context: Arc<GroupContext>) {
         }
     };
 
-    pass(&mut table, &mut tasks);
+    pass(&mut table, &mut tasks, None);
 
     loop {
         tokio::select! {
             biased;
             _ = context.cancel.cancelled() => break,
-            _ = context.scale_notify.notified() => pass(&mut table, &mut tasks),
+            _ = context.scale_notify.notified() => pass(&mut table, &mut tasks, None),
             result = tasks.join_next(), if !tasks.is_empty() => {
-                match result {
-                    Some(Ok(group_index)) => table.ended(group_index),
+                let ended = match result {
+                    Some(Ok(group_index)) => Some(group_index),
                     Some(Err(error)) => {
                         crate::log_error!("[СУПЕРВИЗОР] Задача группы завершилась аварийно: {error}");
+                        None
                     }
-                    None => {}
-                }
+                    None => None,
+                };
                 // a dead link's group ended, or a group handed its link over: a notify that came while a branch ran is
                 // lost (B4), so look again here
-                if !context.cancel.is_cancelled() {
-                    pass(&mut table, &mut tasks);
+                if context.cancel.is_cancelled() {
+                    if let Some(group_index) = ended {
+                        table.ended(group_index);
+                    }
+                } else {
+                    pass(&mut table, &mut tasks, ended);
                 }
                 if !context.cancel.is_cancelled() && tasks.is_empty() {
                     break;
@@ -1713,14 +1722,20 @@ impl GroupTable {
     }
 }
 
-/// Link [dead] stopped working: its group takes the link of the last assigned group, which is returned to be let go of;
-/// a dead link of the last group just leaves it unassigned. The assigned groups stay the first ones.
-fn hand_over(links: &mut [Option<usize>], dead: usize) -> Option<usize> {
-    let group = links.iter().position(|link| *link == Some(dead))?;
-    let last = links.iter().rposition(Option::is_some)?;
+/// Link [dead] stopped working: its group takes the link of the last assigned group, and a dead link of the last group
+/// just leaves it unassigned; the assigned groups stay the first ones. Returns the groups to cancel: the dead link's own
+/// — its workers are started again every 500 ms on a dead link and never end it (`supervise_worker`; the second verify's
+/// W1), so it ends only by its cancel, and then starts again on its new link — and the last one, whose link it takes.
+fn hand_over(links: &mut [Option<usize>], dead: usize) -> Vec<usize> {
+    let Some(group) = links.iter().position(|link| *link == Some(dead)) else {
+        return Vec::new();
+    };
+    let Some(last) = links.iter().rposition(Option::is_some) else {
+        return Vec::new();
+    };
     links[group] = links[last];
     links[last] = None;
-    (last != group).then_some(last)
+    if last == group { vec![group] } else { vec![group, last] }
 }
 
 fn group_worker_ids(group_id: usize, total_workers: usize, group_size: usize) -> Range<usize> {
@@ -2155,15 +2170,15 @@ mod tests {
     #[test]
     fn a_dead_link_hands_its_group_the_last_link() {
         let mut links = vec![Some(0), Some(1), Some(2)];
-        assert_eq!(hand_over(&mut links, 0), Some(2), "the last group lets its link go");
+        assert_eq!(hand_over(&mut links, 0), vec![0, 2], "the dead link's group ends by its cancel; the last lets its link go");
         assert_eq!(links, vec![Some(2), Some(1), None]);
-        assert_eq!(hand_over(&mut links, 1), None, "the last assigned group's own link: it is just unassigned");
+        assert_eq!(hand_over(&mut links, 1), vec![1], "the last assigned group's own link: it is just unassigned");
         assert_eq!(links, vec![Some(2), None, None]);
-        assert_eq!(hand_over(&mut links, 2), None);
+        assert_eq!(hand_over(&mut links, 2), vec![0]);
         assert_eq!(links, vec![None, None, None]);
-        assert_eq!(hand_over(&mut links, 2), None, "a link no group holds");
+        assert!(hand_over(&mut links, 2).is_empty(), "a link no group holds");
         let mut middle = vec![Some(0), Some(1), Some(2), Some(3)];
-        assert_eq!(hand_over(&mut middle, 1), Some(3));
+        assert_eq!(hand_over(&mut middle, 1), vec![1, 3]);
         assert_eq!(middle, vec![Some(0), Some(3), Some(2), None]);
     }
 
@@ -2175,11 +2190,15 @@ mod tests {
         let quiet = |table: &GroupTable| table.to_start(3, 3);
         let mut table = GroupTable::new(true, 2);
         assert_eq!(quiet(&table), vec![(0, 0)]);
-        table.started(0, 0, CancellationToken::new());
+        let first = CancellationToken::new();
+        table.started(0, 0, first.clone());
         let moved = table.links_died(&[true, false]);
         assert!(moved.changed);
-        assert_eq!(moved.cancel, vec![1], "the second group hands its link over, though it does not run while quiet");
-        table.cancel(1);
+        assert_eq!(moved.cancel, vec![0, 1], "the dead link's group, and the second, which hands its link over");
+        for group in &moved.cancel {
+            table.cancel(*group);
+        }
+        assert!(first.is_cancelled(), "the dead link's group never ends by itself (its workers restart on a dead link)");
         assert_eq!(table.assigned(), 1);
         assert!(quiet(&table).is_empty(), "the dead link's group still runs");
         table.ended(0);
@@ -2193,9 +2212,11 @@ mod tests {
             busy.started(group, link, cancels[group].clone());
         }
         let moved = busy.links_died(&[false, true, false]);
-        assert_eq!(moved.cancel, vec![2]);
-        busy.cancel(2);
-        assert!(cancels[2].is_cancelled());
+        assert_eq!(moved.cancel, vec![1, 2]);
+        for group in &moved.cancel {
+            busy.cancel(*group);
+        }
+        assert!(cancels[1].is_cancelled() && cancels[2].is_cancelled() && !cancels[0].is_cancelled());
         busy.ended(1);
         assert!(busy.to_start(9, 3).is_empty(), "link 3 is still held by the group handing it over");
         busy.ended(2);
