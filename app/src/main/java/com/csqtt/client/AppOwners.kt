@@ -123,9 +123,11 @@ internal class Message(val id: Long, val text: String, val action: String?, inte
 /**
  * The app's short messages (M-90's rule, kept): one at a time, a new one takes the place of the one shown. A message
  * confirms what the user just did; a result they rely on is never only here (rule 8). Its time runs from when it was
- * raised, whatever draws it: one nobody saw in time is not shown hours later, at the next opening of the app.
+ * raised, whatever draws it: one nobody saw in time is not shown hours later, at the next opening of the app. The clock is
+ * elapsedRealtime, which runs on in deep sleep (P3 B6b-2, B0's carry: nanoTime stands still there, and a message raised
+ * before a sleep came back after it).
  */
-internal class Messages(private val now: () -> Long = { System.nanoTime() / 1_000_000 }) {
+internal class Messages(private val now: () -> Long = { android.os.SystemClock.elapsedRealtime() }) {
     private val shown = MutableStateFlow<Message?>(null)
     val current: StateFlow<Message?> = shown.asStateFlow()
     private val ids = java.util.concurrent.atomic.AtomicLong()

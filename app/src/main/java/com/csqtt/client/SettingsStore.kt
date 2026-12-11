@@ -616,11 +616,8 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         private val UPDATE_CHECK_INTERVAL_HOURS = intPreferencesKey("update_check_interval_hours")
         private val UPDATE_POSTPONE_UNTIL = longPreferencesKey("update_postpone_until")
         private val UPDATE_POSTPONE_VERSION = stringPreferencesKey("update_postpone_version")
-        private val UPDATE_DIALOG_LAST_SHOWN_VERSION = stringPreferencesKey("update_dialog_last_shown_version")
-        private val UPDATE_DIALOG_LAST_SHOWN_AT = longPreferencesKey("update_dialog_last_shown_at")
-        private val UPDATE_DIALOG_LAST_ACTION_VERSION = stringPreferencesKey("update_dialog_last_action_version")
-        private val UPDATE_DIALOG_LAST_ACTION = stringPreferencesKey("update_dialog_last_action")
-        private val UPDATE_DIALOG_LAST_ACTION_AT = longPreferencesKey("update_dialog_last_action_at")
+        // the release offered and not yet answered (P3 B6b-2: the dialog outlives a process death), AppReleaseInfo's JSON
+        private val UPDATE_OFFER = stringPreferencesKey("update_offer")
 
         private val CLIENT_ID_CHECK_RESULTS = stringPreferencesKey("client_id_check_results")
         private val VK_HASH_CHECK_RESULTS = profileString("vk_hash_check_results")
@@ -1196,8 +1193,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             listOf(
                 STORE_SCHEMA_VERSION, DEPLOY_PROFILE_NAMES_CLEANED, DEFAULT_ROLE_DECIDED, SPLIT_TUNNEL_WHITELIST_MIGRATED,
                 UPDATE_LAST_CHECK_AT, UPDATE_LATEST_VERSION, UPDATE_LAST_ERROR,
-                UPDATE_POSTPONE_UNTIL, UPDATE_POSTPONE_VERSION, UPDATE_DIALOG_LAST_SHOWN_VERSION, UPDATE_DIALOG_LAST_SHOWN_AT,
-                UPDATE_DIALOG_LAST_ACTION_VERSION, UPDATE_DIALOG_LAST_ACTION, UPDATE_DIALOG_LAST_ACTION_AT,
+                UPDATE_POSTPONE_UNTIL, UPDATE_POSTPONE_VERSION, UPDATE_OFFER,
                 CLIENT_ID_CHECK_RESULTS, CONNECTION_GENERATION, TUNNEL_LAST_DIAGNOSTIC, TUNNEL_LAST_DIAGNOSTIC_AT,
                 TUNNEL_WAS_RUNNING, TUNNEL_WAS_RUNNING_BOOT, TUNNEL_WAS_RUNNING_UPDATE, PROFILE_EPOCH, VK_ACCOUNTS,
                 VK_ACCOUNT_SELECTED, VK_ACCOUNT_REFUSED, SERVER_LOGINS, SERVER_VK_IDS, BOUND_SERVERS,
@@ -3692,6 +3688,8 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
     }
     val updatePostponeUntil: Flow<Long> = dataStore.data.map { it[UPDATE_POSTPONE_UNTIL] ?: 0L }
     val updatePostponeVersion: Flow<String> = dataStore.data.map { it[UPDATE_POSTPONE_VERSION] ?: "" }
+    /** The offered release's JSON ([AppReleaseInfo.toJson]), empty when none waits for an answer. */
+    val updateOffer: Flow<String> = dataStore.data.map { it[UPDATE_OFFER] ?: "" }
 
     // Last in the class, after every property: Kotlin assigns them top to bottom, and the collectors below start on
     // other threads at once. Above the flows they read, a collector could run before its flow was assigned and call
@@ -3911,26 +3909,21 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         }
     }
 
-    suspend fun saveUpdatePostpone(version: String, until: Long) {
+    suspend fun saveUpdateOffer(json: String) {
+        dataStore.edit { prefs -> prefs[UPDATE_OFFER] = json }
+    }
+
+    /** «Позже»: the version waits [until], and the kept offer goes in the same write — a kill between them leaves neither alone. */
+    suspend fun saveUpdatePostponeDroppingOffer(version: String, until: Long) {
         dataStore.edit { prefs ->
             prefs[UPDATE_POSTPONE_VERSION] = version
             prefs[UPDATE_POSTPONE_UNTIL] = until
+            prefs.remove(UPDATE_OFFER)
         }
     }
 
-    suspend fun saveUpdateDialogShown(version: String, shownAt: Long) {
-        dataStore.edit { prefs ->
-            prefs[UPDATE_DIALOG_LAST_SHOWN_VERSION] = version
-            prefs[UPDATE_DIALOG_LAST_SHOWN_AT] = shownAt
-        }
-    }
-
-    suspend fun saveUpdateDialogAction(version: String, action: String, actedAt: Long) {
-        dataStore.edit { prefs ->
-            prefs[UPDATE_DIALOG_LAST_ACTION_VERSION] = version
-            prefs[UPDATE_DIALOG_LAST_ACTION] = action
-            prefs[UPDATE_DIALOG_LAST_ACTION_AT] = actedAt
-        }
+    suspend fun dropUpdateOffer() {
+        dataStore.edit { prefs -> prefs.remove(UPDATE_OFFER) }
     }
 
     /** A look (lookProfileKeys): the screens show [profile]; the connection stays. */

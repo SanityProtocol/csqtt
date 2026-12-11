@@ -5,7 +5,6 @@ import android.content.Intent
 import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
-import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -14,7 +13,6 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
-import androidx.core.net.toUri
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -26,15 +24,14 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import com.csqtt.client.ui.design.CsqTheme
 import com.csqtt.client.ui.design.isDarkMode
 import com.csqtt.client.ui.design.systemBars
-import com.csqtt.client.ui.legacy.AppUpdateDialog
 import com.csqtt.client.ui.legacy.utils.parseCsqttLink
 import com.csqtt.client.ui.home.HomeLayoutSwitch
 import com.csqtt.client.ui.shell.FirstFrame
 import com.csqtt.client.ui.shell.LegacyEffects
-import com.csqtt.client.ui.shell.LegacyFrame
 import com.csqtt.client.ui.shell.HeaderActions
 import com.csqtt.client.ui.shell.rememberLeftNotes
 import com.csqtt.client.ui.shell.LegacyTab
+import com.csqtt.client.ui.settings.UpdateOfferDialog
 import com.csqtt.client.ui.shell.LocalNav
 import com.csqtt.client.ui.shell.LocalOwners
 import com.csqtt.client.ui.shell.LocalStore
@@ -208,7 +205,7 @@ class MainActivity : ComponentActivity() {
                         },
                         tabContent = { tab -> LegacyTab(tab, homeLayout, tunnelLeft) },
                     )
-                    LegacyFrame { LegacyDialogs() }
+                    UpdateOfferDialog()
                     LegacyEffects()
                     UpdateCheckSchedule()
                 }
@@ -227,28 +224,6 @@ class MainActivity : ComponentActivity() {
         runCatching { splashScreen.setSplashScreenTheme(style) }
     }
 
-    /** Classic's dialogs the activity itself asks with, until their cards replace them. */
-    @Composable
-    private fun LegacyDialogs() {
-        // M-91: the offer lives in AppUpdates, so a recreate shows it again until it is answered (lost-prompt audit B6)
-        val pendingRelease by AppUpdates.offer.collectAsStateWithLifecycle()
-        pendingRelease?.let { release ->
-            AppUpdateDialog(
-                release = release,
-                onPostpone = {
-                    AppUpdates.postpone(appSettingsStore, release)
-                    // a toast, over classic's «Настройки» when the check was started there; the shell's own message
-                    // is drawn under a dialog (B6b moves the toasts, once «Настройки» is the shell's)
-                    showRaisedToast(getString(R.string.update_postponed), Toast.LENGTH_SHORT)
-                },
-                onUpdate = {
-                    AppUpdates.accept(appSettingsStore, release)
-                    openReleaseUrl(release.releaseUrl)
-                },
-            )
-        }
-    }
-
     /** P1's hourly update check (M-91), only while the app is on screen (§4.2 rule 1). */
     @Composable
     private fun UpdateCheckSchedule() {
@@ -258,6 +233,8 @@ class MainActivity : ComponentActivity() {
             initialValue = DEFAULT_UPDATE_CHECK_INTERVAL_HOURS,
         )
         val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+        // an offer a process death left unanswered comes back first, without the network (P3 B6b-2, K1)
+        LaunchedEffect(Unit) { AppUpdates.restore(settingsStore, currentVersion) }
         LaunchedEffect(updateCheckIntervalHours, lifecycleOwner) {
             if (CsqttConstants.Update.CHECK_DISABLED || updateCheckIntervalHours == UPDATE_CHECK_NEVER) return@LaunchedEffect
 
@@ -272,14 +249,6 @@ class MainActivity : ComponentActivity() {
                     if (isActive) AppUpdates.checkAutomatic(settingsStore, currentVersion, if (waitMs > 0) "periodic" else "startup")
                 }
             }
-        }
-    }
-
-    private fun openReleaseUrl(url: String) {
-        try {
-            startActivity(Intent(Intent.ACTION_VIEW, url.toUri()).apply { addCategory(Intent.CATEGORY_BROWSABLE) })
-        } catch (_: Exception) {
-            showRaisedToast(getString(R.string.link_not_opened), Toast.LENGTH_SHORT)
         }
     }
 
@@ -303,7 +272,8 @@ class MainActivity : ComponentActivity() {
         val raw = intent.dataString ?: return
         // the link is a question (M-70): it stays in the navigation until the user answers it, a newer link in its place
         if (parseCsqttLink(raw) == null) {
-            showRaisedToast(getString(R.string.link_invalid), Toast.LENGTH_SHORT)
+            // the shell's message (P3 B6b-2): raised before the shell is drawn, it is shown when it is, within its time
+            owners.messages.show(getString(R.string.link_invalid))
         } else {
             nav.open(Routes.linkImport(PendingLink.put(this, raw.trim())))
         }

@@ -46,6 +46,7 @@ import com.csqtt.client.ui.design.Icons
 import com.csqtt.client.ui.design.Type
 import com.csqtt.client.ui.design.pluralText
 import com.csqtt.client.ui.shell.LocalNav
+import com.csqtt.client.ui.shell.LocalOwners
 import com.csqtt.client.ui.shell.LocalStore
 import com.csqtt.client.ui.shell.Routes
 import com.csqtt.client.ui.tunnel.InfoTopic
@@ -63,6 +64,7 @@ import java.time.format.DateTimeFormatter
 internal fun SettingsScreen(close: () -> Unit) {
     val store = LocalStore.current
     val nav = LocalNav.current
+    val owners = LocalOwners.current
     val context = LocalContext.current
     // null until the store has answered: nothing is drawn from a default (§4.2 rule 3)
     val theme by store.themeMode.collectAsStateWithLifecycle(initialValue = null)
@@ -125,7 +127,7 @@ internal fun SettingsScreen(close: () -> Unit) {
                 TextBtn(
                     stringResource(if (checking) R.string.settings_updates_checking else R.string.settings_updates_check),
                     // a tap while one runs starts nothing: the check runs once at a time (AppUpdates.checkNow)
-                    { AppUpdates.checkNow(context, store, "v$local") },
+                    { AppUpdates.checkNow(context, store, "v$local") { answer -> owners.messages.show(answer) } },
                 )
             }
         }

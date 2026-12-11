@@ -22,7 +22,7 @@ class OwnersTest {
 
     @Test
     fun `a new message takes the place of the one shown, and a late dismiss of the old one leaves it`() {
-        val messages = Messages()
+        val messages = Messages(now = { 0L })
         messages.show("Скопировано")
         val first = messages.current.value!!
         messages.show("Обновление отложено на 24 часа")
@@ -54,7 +54,7 @@ class OwnersTest {
 
     @Test
     fun `a message's action runs once and takes the message away`() {
-        val messages = Messages()
+        val messages = Messages(now = { 0L })
         var undone = 0
         messages.show("Порядок изменён", action = "Отменить") { undone++ }
         val shown = messages.current.value!!

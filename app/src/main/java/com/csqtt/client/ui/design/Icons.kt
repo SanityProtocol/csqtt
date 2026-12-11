@@ -142,6 +142,8 @@ internal object Icons {
     val code by stroke("m16 18 6-6-6-6", "m8 6-6 6 6 6")
     val stop by stroke(rect(3f, 3f, 18f, 18f, 2f))
     val play by stroke("M6 3 20 12 6 21Z")
+    // «Обновить» of the update dialog (B6b-2, F-Update)
+    val download by stroke("M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4", "m7 10 5 5 5-5", "M12 15V3")
 
     /** The C of the wordmark on the launcher icon's 108 grid: the app's own glyph everywhere, coloured by state. */
     val c: ImageVector by lazy {
@@ -158,7 +160,7 @@ internal object Icons {
             viewList, viewOne, sort, pin, bellOff, wifi, alert, shield, c,
             pencil, trash, plus, qr, clipboard, server, image, refresh, copy, chevronUp, chevronDown, lock,
             switch, link, chevrons, help, phone, user, activity, search, power, globe, layers, upDown, file, external, share, settings,
-            users, gauge, send, code, stop, play,
+            users, gauge, send, code, stop, play, download,
         )
 }
 

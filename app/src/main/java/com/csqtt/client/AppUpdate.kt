@@ -4,13 +4,12 @@ import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
+import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 
 const val UPDATE_CHECK_NEVER = CsqttConstants.Update.CHECK_NEVER
 const val DEFAULT_UPDATE_CHECK_INTERVAL_HOURS = CsqttConstants.Update.DEFAULT_CHECK_INTERVAL_HOURS
-const val UPDATE_DIALOG_ACTION_POSTPONED = CsqttConstants.Update.ACTION_POSTPONED
-const val UPDATE_DIALOG_ACTION_UPDATE = CsqttConstants.Update.ACTION_UPDATE
 
 private const val UPDATE_LOG_TAG = CsqttConstants.General.APP_NAME
 private const val GITHUB_RELEASES_URL = CsqttConstants.Update.GITHUB_RELEASES_URL
@@ -38,10 +37,53 @@ fun updateCheckDelayMs(nowMs: Long, lastCheckMs: Long, intervalMs: Long): Long =
     else -> (lastCheckMs + intervalMs - nowMs).coerceAtLeast(0L)
 }
 
+/**
+ * A release offered to the user (F-Update): its tag and page, the day it was published (GitHub's `published_at`, as
+ * given), whether it is a prerelease, and its notes' first line (P3 B6b-2). Kept in the store while it waits for an
+ * answer ([toJson] / [fromJson]), so a process death does not lose the question.
+ */
 data class AppReleaseInfo(
     val versionTag: String,
     val releaseUrl: String,
-)
+    val publishedAt: String = "",
+    val prerelease: Boolean = false,
+    val notes: String = "",
+) {
+    fun toJson(): String = JSONObject()
+        .put("tag", versionTag).put("url", releaseUrl).put("published", publishedAt).put("prerelease", prerelease).put("notes", notes)
+        .toString()
+
+    companion object {
+        /** A kept offer, or null for none or one this build cannot read. */
+        fun fromJson(text: String): AppReleaseInfo? = runCatching {
+            if (text.isBlank()) return null
+            val json = JSONObject(text)
+            AppReleaseInfo(
+                versionTag = json.getString("tag").takeIf { it.isNotBlank() } ?: return null,
+                releaseUrl = json.getString("url").takeIf { it.isNotBlank() } ?: return null,
+                publishedAt = json.optString("published"),
+                prerelease = json.optBoolean("prerelease"),
+                notes = json.optString("notes"),
+            )
+        }.getOrNull()
+    }
+}
+
+/**
+ * The line under a release's version in the dialog: the first line of its notes that says something, its Markdown marks
+ * gone (a heading's «#», a list's «-», emphasis, a link's address), one line; empty for notes that have none. Our
+ * release notes open with their summary (P6 writes them so).
+ */
+internal fun releaseNotesLine(body: String): String = body.lineSequence()
+    .map { line ->
+        line.trim()
+            .replace(Regex("^(#+|[-*+>]|\\d+[.)])\\s+"), "")
+            .replace(Regex("\\[([^]]*)]\\([^)]*\\)"), "$1")
+            .replace(Regex("\\*{1,3}|`+|__"), "")
+            .trim()
+    }
+    .firstOrNull { it.isNotEmpty() }
+    .orEmpty()
 
 /** One release of our feed, as GitHub's releases list gives it (M-91). */
 internal data class FeedRelease(
@@ -50,6 +92,8 @@ internal data class FeedRelease(
     val prerelease: Boolean,
     val draft: Boolean,
     val assets: List<String>,
+    val publishedAt: String = "",
+    val body: String = "",
 )
 
 /**
@@ -88,6 +132,9 @@ fun isNewerVersion(local: String, remote: String): Boolean {
     return remoteVersion > localVersion
 }
 
+/** What the dialog offers of a release of the feed. */
+internal fun FeedRelease.offered(): AppReleaseInfo = AppReleaseInfo(tag, url, publishedAt, prerelease, releaseNotesLine(body))
+
 /** GitHub's releases list, newest first, or null when it could not be read. */
 internal fun parseReleaseFeed(json: String): List<FeedRelease>? {
     val array = runCatching { JSONArray(json) }.getOrNull() ?: return null
@@ -103,6 +150,8 @@ internal fun parseReleaseFeed(json: String): List<FeedRelease>? {
             prerelease = release.optBoolean("prerelease"),
             draft = release.optBoolean("draft"),
             assets = (0 until (assets?.length() ?: 0)).mapNotNull { assets?.optJSONObject(it)?.optString("name") },
+            publishedAt = release.optString("published_at").takeUnless { release.isNull("published_at") }.orEmpty(),
+            body = release.optString("body").takeUnless { release.isNull("body") }.orEmpty(),
         )
     }
 }
@@ -130,7 +179,7 @@ internal fun pickLatest(feed: List<FeedRelease>, localVersion: String, applicati
 suspend fun fetchLatestRelease(localVersion: String): Result<AppReleaseInfo?> = withContext(Dispatchers.IO) {
     val feed = fetchGitHubApi(GITHUB_RELEASES_URL)?.let(::parseReleaseFeed)
         ?: return@withContext Result.failure(IllegalStateException("the releases list could not be read"))
-    Result.success(pickLatest(feed, localVersion, BuildConfig.APPLICATION_ID)?.let { AppReleaseInfo(it.tag, it.url) })
+    Result.success(pickLatest(feed, localVersion, BuildConfig.APPLICATION_ID)?.let(FeedRelease::offered))
 }
 
 private fun fetchGitHubApi(url: String): String? {

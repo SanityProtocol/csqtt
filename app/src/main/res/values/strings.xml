@@ -410,6 +410,20 @@
     <string name="settings_updates_checked_day">Проверено %1$s в %2$s</string>
     <string name="settings_updates_check">Проверить</string>
     <string name="settings_updates_checking">Проверяем…</string>
+    <!-- the update dialog (P3 B6b-2, F-Update; D13, M-91) and «Проверить»'s answers in the shell's message -->
+    <string name="update_title">Доступно обновление</string>
+    <string name="update_text">Вышла новая версия %1$s. Можно открыть страницу выпуска и обновиться вручную.</string>
+    <string name="update_release">csqtt %1$s</string>
+    <string name="update_release_day">csqtt %1$s · %2$s</string>
+    <string name="update_prerelease">бета</string>
+    <string name="update_later_note">«Позже» — напомнить через сутки.</string>
+    <string name="update_later">Позже</string>
+    <string name="update_update">Обновить</string>
+    <string name="update_none_published">Опубликованных версий пока нет</string>
+    <string name="update_is_latest">У вас уже последняя версия: %1$s</string>
+    <string name="update_rate_limited">GitHub ограничил проверки: попробуйте через %1$d мин</string>
+    <string name="update_failed_known">Не удалось проверить. Последняя известная версия: %1$s</string>
+    <string name="update_failed">Не удалось проверить обновления</string>
     <string name="wifi_title">Автопауза при Wi-Fi</string>
     <string name="wifi_switch_sub">VPN делает паузу и возвращается сам</string>
     <string name="wifi_line_off">выключена</string>

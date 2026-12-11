@@ -129,8 +129,6 @@ object CsqttConstants {
     object Update {
         const val DEFAULT_CHECK_INTERVAL_HOURS = 1   // the operator, 2026-11-19: hourly
         const val CHECK_NEVER = -1
-        const val ACTION_POSTPONED = "postponed"
-        const val ACTION_UPDATE = "update"
 
         const val GITHUB_RELEASES_URL =
             "https://api.github.com/repos/SanityProtocol/csqtt/releases?per_page=30"

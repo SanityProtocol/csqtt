@@ -2,23 +2,24 @@ package com.csqtt.client
 
 import android.content.Context
 import android.util.Log
-import android.widget.Toast
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * M-91 (B5g): the update check's owner, above the screens (APP-PLAN §4.2 rule 8). The hourly check while the app is on
- * screen and «Проверить обновления» both run here, and an offer stays in [offer] until it is answered, so a recreate (a
- * theme or a locale change) or leaving «Инфо» loses neither the offer nor the button's check (the lost-prompt audit's
- * B6). The answers' store writes run in the app's scope too.
+ * screen and «Проверить» of «Настройки» both run here, and an offer stays in [offer] until it is answered — and in the
+ * store with it (P3 B6b-2), so a recreate, a tab change or a process death loses neither the offer nor the button's check.
+ * The answers' store writes run in the app's scope.
  */
 internal object AppUpdates {
     private const val POSTPONE_MS = 24L * 60L * 60L * 1000L
-    private const val CHECK_FAILED = "Не удалось проверить"
+    // the store's mark of a failed check, which «Настройки» reads as «Не удалось проверить»; not shown as it is
+    private const val CHECK_FAILED = "failed"
 
     private val offerState = MutableStateFlow<AppReleaseInfo?>(null)
     /** A newer release the user has not answered yet: the dialog. */
@@ -26,6 +27,19 @@ internal object AppUpdates {
     private val checkingState = MutableStateFlow(false)
     /** The button's check is running. */
     val checking: StateFlow<Boolean> = checkingState
+    private val restored = AtomicBoolean(false)
+
+    /**
+     * The offer a process death left unanswered, shown again at the activity's first start in this process, without the
+     * network (K1). One the installed build has caught up with is dropped. No postpone check: a kept offer exists only
+     * until it is answered, and the postpone was weighed before it was offered — «Проверить» offers a postponed version on
+     * purpose.
+     */
+    suspend fun restore(store: SettingsStore, localVersion: String) {
+        if (!restored.compareAndSet(false, true)) return
+        val kept = AppReleaseInfo.fromJson(store.updateOffer.first()) ?: return
+        if (isNewerVersion(localVersion, kept.versionTag)) offerState.compareAndSet(null, kept) else store.dropUpdateOffer()
+    }
 
     /** The hourly check: a newer release is offered unless the user postponed that version. */
     suspend fun checkAutomatic(store: SettingsStore, localVersion: String, reason: String) {
@@ -38,11 +52,14 @@ internal object AppUpdates {
         if (latest == null || !isNewerVersion(localVersion, latest.versionTag)) return
         val postponed = isPostponed(latest.versionTag, store.updatePostponeVersion.first(), store.updatePostponeUntil.first(), checkedAt)
         Log.i("CSQTT", "Update check: local=$localVersion remote=${latest.versionTag} postponed=$postponed reason=$reason")
-        if (!postponed) offer(store, latest, checkedAt)
+        if (!postponed) offer(store, latest)
     }
 
-    /** «Проверить обновления»: in the app's scope, so leaving «Инфо» does not cancel it; a postponed version is offered. */
-    fun checkNow(context: Context, store: SettingsStore, localVersion: String) {
+    /**
+     * «Проверить»: in the app's scope, so leaving «Настройки» does not cancel it; a postponed version is offered. A newer
+     * release opens the dialog; any other result is [answer]ed in words, for the shell's message.
+     */
+    fun checkNow(context: Context, store: SettingsStore, localVersion: String, answer: (String) -> Unit) {
         if (!checkingState.compareAndSet(expect = false, update = true)) return
         val app = context.applicationContext
         TunnelManager.scope.launch {
@@ -54,12 +71,12 @@ internal object AppUpdates {
                 store.saveUpdateState(checkedAt, latest?.versionTag ?: known.takeIf { result.isFailure }.orEmpty(),
                     if (result.isFailure) CHECK_FAILED else "")
                 val message = when {
-                    result.isFailure -> failureMessage(known)
-                    latest == null -> "Опубликованных версий пока нет"
-                    isNewerVersion(localVersion, latest.versionTag) -> null.also { offer(store, latest, checkedAt) }
-                    else -> "У вас уже последняя версия: ${latest.versionTag}"
+                    result.isFailure -> failureMessage(app, known)
+                    latest == null -> app.getString(R.string.update_none_published)
+                    isNewerVersion(localVersion, latest.versionTag) -> null.also { offer(store, latest) }
+                    else -> app.getString(R.string.update_is_latest, latest.versionTag.removePrefix("v"))
                 }
-                if (message != null) withContext(Dispatchers.Main) { app.showRaisedToast(message, Toast.LENGTH_SHORT) }
+                if (message != null) withContext(Dispatchers.Main) { answer(message) }
             } finally {
                 checkingState.value = false
             }
@@ -70,35 +87,38 @@ internal object AppUpdates {
     internal fun isPostponed(version: String, postponedVersion: String, postponedUntil: Long, now: Long): Boolean =
         version == postponedVersion && now < postponedUntil
 
-    private fun failureMessage(known: String): String {
+    private fun failureMessage(context: Context, known: String): String {
         val waitMs = updateCooldownRemainingMs()
         return when {
-            waitMs > 0 -> "GitHub ограничил проверки: попробуйте через ${(waitMs + 59_999) / 60_000} мин"
-            known.isNotBlank() -> "$CHECK_FAILED. Последняя известная версия: $known"
-            else -> "$CHECK_FAILED обновления"
+            waitMs > 0 -> context.getString(R.string.update_rate_limited, ((waitMs + 59_999) / 60_000).toInt())
+            known.isNotBlank() -> context.getString(R.string.update_failed_known, known.removePrefix("v"))
+            else -> context.getString(R.string.update_failed)
         }
     }
 
-    private suspend fun offer(store: SettingsStore, release: AppReleaseInfo, at: Long) {
-        store.saveUpdateDialogShown(release.versionTag, at)
+    private suspend fun offer(store: SettingsStore, release: AppReleaseInfo) {
+        store.saveUpdateOffer(release.toJson())
         offerState.value = release
     }
 
-    /** «Позже»: the dialog closes now; this version waits a day. */
+    /** «Позже» (and Back, and a tap beside the dialog): it closes now; this version waits a day; the kept offer goes with it. */
     fun postpone(store: SettingsStore, release: AppReleaseInfo) {
         offerState.value = null
         TunnelManager.scope.launch {
-            val now = System.currentTimeMillis()
-            store.saveUpdatePostpone(version = release.versionTag, until = now + POSTPONE_MS)
-            store.saveUpdateDialogAction(release.versionTag, UPDATE_DIALOG_ACTION_POSTPONED, now)
+            store.saveUpdatePostponeDroppingOffer(version = release.versionTag, until = System.currentTimeMillis() + POSTPONE_MS)
         }
     }
 
-    /** «Обновить»: the dialog closes now; the caller opens the release page. */
+    /** «Обновить»: the dialog closes now; the caller opens the release page. The next hourly check offers it again until installed. */
     fun accept(store: SettingsStore, release: AppReleaseInfo) {
         offerState.value = null
-        TunnelManager.scope.launch {
-            store.saveUpdateDialogAction(release.versionTag, UPDATE_DIALOG_ACTION_UPDATE, System.currentTimeMillis())
-        }
+        TunnelManager.scope.launch { store.dropUpdateOffer() }
+    }
+
+    /** What a new process starts with: no offer in memory. For the test of the offer outliving its process. */
+    @androidx.annotation.VisibleForTesting
+    fun forget() {
+        offerState.value = null
+        restored.set(false)
     }
 }
