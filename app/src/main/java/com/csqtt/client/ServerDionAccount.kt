@@ -21,6 +21,8 @@ internal object ServerDionAccount {
         val unwritten: Boolean = false,
         /** The server holds a room. */
         val room: Boolean = false,
+        /** The server's panel knows Dion at all: one older than card p3-dion says nothing of it (the review's F8). */
+        val known: Boolean = true,
     ) {
         val works: Boolean get() = state == ServerVkAccount.STATE_OK
         val held: Boolean get() = state != ServerVkAccount.STATE_NONE
@@ -52,6 +54,7 @@ internal object ServerDionAccount {
         checked = room?.optLong("checked", 0L) ?: 0L,
         unwritten = account?.optBoolean("unwritten", false) == true,
         room = room?.optString("url").orEmpty().isNotEmpty(),
+        known = account != null,
     )
 
     private fun call(panel: ServerPanel, cert: SubscriptionCertRecord?, method: String, path: String, body: String?, read: (JSONObject) -> Status): Result =

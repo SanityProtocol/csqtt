@@ -282,7 +282,8 @@ internal object RunKeeps {
         accountLinks: Boolean = true,
         providerSwitched: Boolean = false,
     ): CoreFatal {
-        // card p3-dion (§17.5): both providers refused (a PROVIDER switch came first), else Dion's own reason
+        // card p3-dion (§17.5): both providers refused (a PROVIDER switch came first), else Dion's own reason. After a switch
+        // the reserve's own stop — no answer from it either — is both giving nothing (the review's F5, F6)
         when (code) {
             PROVIDERS_REFUSED_EVENT -> return CoreFatal.Stop(
                 when {
@@ -291,7 +292,9 @@ internal object RunKeeps {
                     else -> StopCause.DION_CLOSED
                 },
             )
-            DION_UNREACHABLE_EVENT -> return CoreFatal.Stop(StopCause.DION_UNREACHABLE)
+            DION_UNREACHABLE_EVENT -> return CoreFatal.Stop(if (providerSwitched) StopCause.PROVIDERS_BOTH else StopCause.DION_UNREACHABLE)
+            GUEST_CLOSED_EVENT, GUEST_UNREACHABLE_EVENT, TEAMS_LINKS_DEAD_EVENT ->
+                if (providerSwitched) return CoreFatal.Stop(StopCause.PROVIDERS_BOTH)
         }
         val refusal = VkRefusal.ofEvent(code)
         val guest = when (code) {

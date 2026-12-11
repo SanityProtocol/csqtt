@@ -53,7 +53,7 @@ class RunPendingTest {
 
     @Test
     fun `a Teams-links run waits on «Потоки», not on «Потоки на ссылку» (card p3-teams-links, review F3)`() {
-        val teams = link.copy(teamsHeld = true)
+        val teams = link.copy(held = Held(teams = true))
         val run = taken(read(teams, settings().copy(vkIdentity = "guest")))
         assertTrue(RunKey.STREAMS in pending(run, read(teams, settings(streams = 40).copy(vkIdentity = "guest"))))
         assertFalse(RunKey.STREAMS in pending(run, read(teams, settings(perHash = 8).copy(vkIdentity = "guest"))))

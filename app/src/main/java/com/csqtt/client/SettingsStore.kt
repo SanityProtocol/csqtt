@@ -1724,12 +1724,16 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             hashes: List<String>,
             sourceLink: String,
             now: Long = System.currentTimeMillis(),
+            /** Card p3-dion (the review's F15): the server's «Провайдер» the push names; null — a caller that read none. */
+            prov: String? = null,
         ): Boolean {
             if (profile !in profileIndices || prefs[getProfileKey(CSQTT_LINK_MODE, profile)] != true) return false
             // only while the profile still holds the link the run started with (review F2): a new link takes no old set
             val stored = prefs[getProfileKey(CSQTT_LINK, profile)].orEmpty()
             if (stored != sourceLink) return false
             val link = parseCsqttLink(stored) ?: return false
+            // the push is the server's word as of now, as a link's or a subscription's: the user's own pick still wins
+            if (prov != null) writeServerProv(prefs, profile, prov)
             val key = getProfileKey(RECEIVED_HASHES, profile)
             val before = prefs[key]
             if (hashes.isEmpty() || hashes == link.serverSet) prefs.remove(key) else prefs[key] = hashes.joinToString(",")
@@ -3630,9 +3634,9 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
     }
 
     /** S8: true when [profile]'s stored set changed (written only for a link profile). */
-    internal suspend fun saveReceivedHashes(profile: Int, hashes: List<String>, sourceLink: String): Boolean {
+    internal suspend fun saveReceivedHashes(profile: Int, hashes: List<String>, sourceLink: String, prov: String? = null): Boolean {
         var changed = false
-        dataStore.edit { prefs -> changed = receivedHashesKeys(prefs, profile, hashes, sourceLink) }
+        dataStore.edit { prefs -> changed = receivedHashesKeys(prefs, profile, hashes, sourceLink, prov = prov) }
         return changed
     }
 

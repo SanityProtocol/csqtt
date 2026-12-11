@@ -5451,7 +5451,7 @@ fn link_hashes_for_access(db: &Database, access: &CredentialAccess) -> Vec<Strin
 /// Card p3-teams-links: the server's VK Teams links ride in a field of their own, `teams` — never in `hashes`, which an
 /// app before the card takes for VK hashes and puts in place of the owner's set. The message goes when either list holds
 /// one; an app before the card ignores a message whose `hashes` is empty (ReceivedHashes takes 1–16).
-fn hashes_message(caps: &ClientCaps, worker_id: u16, rejected: bool, hashes: &[String], teams: &[String], dion: &[String]) -> Option<String> {
+fn hashes_message(caps: &ClientCaps, worker_id: u16, rejected: bool, hashes: &[String], teams: &[String], dion: &[String], prov: &str) -> Option<String> {
     if !caps.hashes || rejected || worker_id > 1 || (hashes.is_empty() && teams.is_empty() && dion.is_empty()) {
         return None;
     }
@@ -5462,6 +5462,10 @@ fn hashes_message(caps: &ClientCaps, worker_id: u16, rejected: bool, hashes: &[S
     // card p3-dion: the server's Dion room, a field of its own (an app before the card reads named fields only)
     if !dion.is_empty() {
         message["dion"] = serde_json::json!(dion);
+    }
+    // and «Провайдер» when it is Dion (the review's F15): a phone on a plain link follows the owner's change; none is VK
+    if prov == crate::model::PROV_DION {
+        message["prov"] = serde_json::json!(prov);
     }
     serde_json::to_string(&message).ok()
 }
@@ -6274,7 +6278,7 @@ async fn handle_getconf(
         send_chunked(writer, "ROUTING", &serde_json::to_string(&json_val).unwrap_or_default()).await;
     }
     // S8: the hashes the participant's link carries, to a client that reads HASHES:, after the rule, worker ≤ 1 as it
-    if let Some(json) = hashes_message(&caps, worker_id, reject_session, &link_hashes, &link_calls.teams, &link_calls.dion) {
+    if let Some(json) = hashes_message(&caps, worker_id, reject_session, &link_hashes, &link_calls.teams, &link_calls.dion, link_calls.prov) {
         send_chunked(writer, "HASHES", &json).await;
     }
     // «С сервера» (D5a): a client on it gets its logins at every connect (the same ones while they have an hour), and
@@ -6665,25 +6669,28 @@ mod tests {
     fn hashes_sent_only_with_capability() {
         let set = vec!["hash-a".to_owned(), "hash-b".to_owned()];
         let h1 = ClientCaps { hashes: true, ..Default::default() };
-        let json = hashes_message(&h1, 1, false, &set, &[], &[]).expect("a client with h1, worker 1, accepted");
+        let json = hashes_message(&h1, 1, false, &set, &[], &[], "").expect("a client with h1, worker 1, accepted");
         assert_eq!(json, r#"{"hashes":["hash-a","hash-b"],"version":1}"#);
-        assert!(hashes_message(&ClientCaps::default(), 1, false, &set, &[], &[]).is_none(), "an old client takes it for tunnel data");
-        assert!(hashes_message(&h1, 2, false, &set, &[], &[]).is_none(), "worker <= 1 only, as ROUTING");
-        assert!(hashes_message(&h1, 1, true, &set, &[], &[]).is_none(), "a rejected session");
-        assert!(hashes_message(&h1, 1, false, &[], &[], &[]).is_none(), "an empty set never replaces a working one");
+        assert!(hashes_message(&ClientCaps::default(), 1, false, &set, &[], &[], "").is_none(), "an old client takes it for tunnel data");
+        assert!(hashes_message(&h1, 2, false, &set, &[], &[], "").is_none(), "worker <= 1 only, as ROUTING");
+        assert!(hashes_message(&h1, 1, true, &set, &[], &[], "").is_none(), "a rejected session");
+        assert!(hashes_message(&h1, 1, false, &[], &[], &[], "").is_none(), "an empty set never replaces a working one");
         // card p3-teams-links: Teams links in a field of their own, never among the hashes; a Teams-only message goes too
         let teams = vec!["https://calls.myteam.mail.ru/join/abcdefghijklmnopqrstuvwxyz012345".to_owned()];
-        let with: serde_json::Value = serde_json::from_str(&hashes_message(&h1, 1, false, &set, &teams, &[]).unwrap()).unwrap();
+        let with: serde_json::Value = serde_json::from_str(&hashes_message(&h1, 1, false, &set, &teams, &[], "").unwrap()).unwrap();
         assert_eq!(with["hashes"], serde_json::json!(set));
         assert_eq!(with["teams"], serde_json::json!(teams));
-        let only: serde_json::Value = serde_json::from_str(&hashes_message(&h1, 1, false, &[], &teams, &[]).unwrap()).unwrap();
+        let only: serde_json::Value = serde_json::from_str(&hashes_message(&h1, 1, false, &[], &teams, &[], "").unwrap()).unwrap();
         assert_eq!(only["hashes"], serde_json::json!([]), "an app before the card ignores a message with no hash");
         // card p3-dion: the server's Dion room in a field of its own; a room alone goes too
         let room = vec!["https://dion.vc/event/kqz-mtr-wpa".to_owned()];
-        let dion: serde_json::Value = serde_json::from_str(&hashes_message(&h1, 1, false, &[], &[], &room).unwrap()).unwrap();
+        let dion: serde_json::Value = serde_json::from_str(&hashes_message(&h1, 1, false, &[], &[], &room, "").unwrap()).unwrap();
         assert_eq!((dion["dion"].clone(), dion["hashes"].clone()), (serde_json::json!(room), serde_json::json!([])));
-        assert!(dion.get("teams").is_none());
-        assert!(!json.contains("teams"), "no Teams links: today's message, byte for byte");
+        assert!(dion.get("teams").is_none() && dion.get("prov").is_none(), "VK, the default, is said by nothing");
+        // the review's F15: Dion first reaches a phone on a plain link through the push
+        let first: serde_json::Value = serde_json::from_str(&hashes_message(&h1, 1, false, &[], &[], &room, "dion").unwrap()).unwrap();
+        assert_eq!(first["prov"], "dion");
+        assert!(!json.contains("teams") && !json.contains("prov"), "no Teams links, VK first: today's message, byte for byte");
     }
 
     #[test]
@@ -6725,7 +6732,7 @@ mod tests {
     fn hashes_never_carry_token() {
         // the message holds the hash list and its version, nothing else: no field can carry a VK token (M-169)
         let h1 = ClientCaps { hashes: true, ..Default::default() };
-        let json = hashes_message(&h1, 0, false, &["x".to_owned()], &[], &[]).unwrap();
+        let json = hashes_message(&h1, 0, false, &["x".to_owned()], &[], &[], "").unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         let mut keys: Vec<&str> = value.as_object().unwrap().keys().map(String::as_str).collect();
         keys.sort_unstable();

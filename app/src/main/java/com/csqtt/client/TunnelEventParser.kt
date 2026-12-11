@@ -58,7 +58,8 @@ object TunnelEventParser {
         data class Bind(val state: String) : Event()
         data class Routing(val routing: String) : Event()
         /** S8: the owner's hashes the server sent, already checked (ReceivedHashes). */
-        data class Hashes(val hashes: List<String>) : Event()
+        /** [prov]: the server's «Провайдер» the push names (card p3-dion). */
+        data class Hashes(val hashes: List<String>, val prov: String = com.csqtt.client.Provider.VK) : Event()
         /** «С сервера»: TURN logins the server gave the run ([json], the server's own), [groups] of them; for the cache. */
         data class ServerLogins(val json: String, val groups: Int) : Event() {
             override fun toString(): String = "ServerLogins(groups=$groups)"
@@ -120,7 +121,7 @@ object TunnelEventParser {
             }
             "CONFIG" -> Event.Config(payload.optString("config", ""))
             "ROUTING" -> Event.Routing(payload.optString("routing", ""))
-            "HASHES" -> ReceivedHashes.parse(payload.optString("hashes", ""))?.let { Event.Hashes(it) }
+            "HASHES" -> payload.optString("hashes", "").let { json -> ReceivedHashes.parse(json)?.let { Event.Hashes(it, ReceivedHashes.provOf(json)) } }
             "TURN_LOGINS" -> serverLoginsOf(payload)?.let { json ->
                 val groups = runCatching { JSONObject(json).optJSONArray("groups")?.length() ?: 0 }.getOrDefault(-1)
                 if (groups <= 0) null else Event.ServerLogins(json, groups)

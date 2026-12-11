@@ -38,6 +38,12 @@ internal object ReceivedHashes {
         (hashes + teams + dion).takeIf { hashesValid && it.isNotEmpty() }
     }.getOrNull()
 
+    /**
+     * Card p3-dion (the review's F15): the server's «Провайдер» in a push — `dion`, or VK where it says none (a server
+     * before the card has no Dion to name).
+     */
+    fun provOf(json: String): String = Provider.of(runCatching { org.json.JSONObject(json).optString("prov") }.getOrNull())
+
     /** The owner's set a participant connects with — and the screen shows (review F4): what the server last sent, else the link's own. */
     fun ownerSet(linkHashes: List<String>, received: List<String>): List<String> = received.ifEmpty { linkHashes }
 }
@@ -57,27 +63,26 @@ internal class SourceCalls(
     /** The hashes a run by hashes is given: the owner's in use and the profile's own ([hashesAStartUses]), both kinds. */
     val hashes: List<String>,
 ) {
-    /**
-     * The profile holds a link a guest can join (card p3-teams-links: a VK Teams link; card p3-dion: or a Dion room) — what
-     * the way's rules read ([VkAccess]): a run with one has a guest's way besides the VK account, its main provider's or
-     * the reserve's.
-     */
-    val teamsHeld: Boolean get() = hashes.any(CallLinks::isGuest)
+    /** The profile holds a VK Teams link a guest can join (card p3-teams-links). */
+    val teamsHeld: Boolean get() = hashes.any(CallLinks::isTeams)
 
     /** The profile holds a Dion room (card p3-dion): «Провайдер» names Dion's reserve under it, and the run takes it. */
     val dionHeld: Boolean get() = hashes.any(CallLinks::isDion)
+
+    /** What the profile holds for a run with [provider] the main ([Held]): what the way's rules read ([VkAccess]). */
+    fun held(provider: String): Held = Held.of(hashes, provider)
 
     /**
      * Whether a run can enter VK's calls (card p3-vk-account-entry): both ways need the phone's VK account
      * ([storedToken]) — VK lets no guest in since 2026-12-02 — and «По хешам» a hash a start uses: a link's owner's set
      * with the participant's own, as the list stands, or an own server's. «Свой звонок» needs no hash (§4a.4).
      */
-    fun ready(stored: VkAccess, storedToken: Boolean, identity: VkIdentity = VkIdentity.Account): Boolean = when {
+    fun ready(stored: VkAccess, storedToken: Boolean, identity: VkIdentity = VkIdentity.Account, provider: String = Provider.VK): Boolean = when {
         // card p3-teams-guests: a way the «Авторизация» lets run without the account needs none; «По ссылкам» as a guest
         // with no VK Teams link cannot run (its own note says so)
-        stored.guestCannotJoin(identity, teamsHeld) -> false
+        stored.guestCannotJoin(identity, held(provider)) -> false
         stored == VkAccess.Server -> true
-        stored.needsAccount(identity, teamsHeld) && !storedToken -> false
+        stored.needsAccount(identity, held(provider)) && !storedToken -> false
         // card p3-teams-links: the links this «Авторизация» uses — «Аккаунт VK» with Teams links only has none
         else -> stored != VkAccess.Hashes || CallLinks.forIdentity(hashes, identity).isNotEmpty()
     }
@@ -102,14 +107,17 @@ internal class SourceCalls(
 }
 
 /**
- * Card p3-teams-links: whether the selected profile holds a VK Teams link a guest can join — the reading [SourceCalls]
- * makes for a start (the server's set as last sent, less what was taken out, and the profile's own).
+ * Card p3-teams-links, p3-dion: what the selected profile holds for a run ([Held]) — the reading [SourceCalls] makes for a
+ * start (the server's set as last sent, less what was taken out, and the profile's own), with its «Провайдер».
  */
-internal suspend fun SettingsStore.teamsHeld(): Boolean {
+internal suspend fun SettingsStore.held(): Held {
     val own = vkHashes.first()
-    if (!csqttLinkMode.first()) return SourceCalls.ofOwn(own, emptyMap()).teamsHeld
-    val link = parseCsqttLink(csqttLink.first())
-    return SourceCalls.ofLink(link?.serverSet.orEmpty(), receivedHashes.first(), linkHashesRemoved.first(), own, emptyMap()).teamsHeld
+    val calls = if (!csqttLinkMode.first()) {
+        SourceCalls.ofOwn(own, emptyMap())
+    } else {
+        SourceCalls.ofLink(parseCsqttLink(csqttLink.first())?.serverSet.orEmpty(), receivedHashes.first(), linkHashesRemoved.first(), own, emptyMap())
+    }
+    return calls.held(provider.first())
 }
 
 suspend fun resolveConnectionSource(store: SettingsStore): ConnectionSource? {

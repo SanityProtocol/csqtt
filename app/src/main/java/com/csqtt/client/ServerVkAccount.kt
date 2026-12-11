@@ -27,12 +27,15 @@ internal object ServerVkAccount {
          * (`closed`: the account, when it holds one, makes the logins); a panel older than the card says nothing — `ok`.
          */
         val guests: String = GUESTS_OK,
+        /** Card p3-dion: the server's «Провайдер» (`dion`, else VK's), as its panel says it. */
+        val prov: String = "",
     ) {
         /**
          * The account is making the server's logins: VK lets no guest in, on «С сервера» — the one way that uses it (card
-         * p3-teams-links, verify 2's W1: the server's own panel says the same since the verify's V2)
+         * p3-teams-links, verify 2's W1: the server's own panel says the same since the verify's V2) — and VK is the main
+         * provider (card p3-dion, the review's F7: with Dion first the account is VK's reserve, as the panel says)
          */
-        val inUse: Boolean get() = works && guests == GUESTS_CLOSED && offersServerCalls
+        val inUse: Boolean get() = works && guests == GUESTS_CLOSED && offersServerCalls && prov != Provider.DION
 
         val works: Boolean get() = state == STATE_OK
         val held: Boolean get() = state != STATE_NONE
@@ -60,7 +63,9 @@ internal object ServerVkAccount {
     const val GUESTS_CLOSED = "closed"
 
     fun status(panel: ServerPanel, cert: SubscriptionCertRecord?): Result =
-        call(panel, cert, "GET", "api/settings", null) { body -> statusOf(body.optJSONObject("vk_account"), body.optString("vk_calls")) }
+        call(panel, cert, "GET", "api/settings", null) { body ->
+            statusOf(body.optJSONObject("vk_account"), body.optString("vk_calls")).copy(prov = body.optString("prov"))
+        }
 
     /** Gives the server an account: a sign-in's or a pasted [cookies], or a permanent [token]. [via]: sign-in, move, paste. */
     fun give(panel: ServerPanel, cert: SubscriptionCertRecord?, cookies: String, token: String, via: String): Result {

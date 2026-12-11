@@ -463,6 +463,10 @@
     <string name="tunnel_account_reserve">Вход в VK — запасной путь: если VK не пустит гостя.</string>
     <string name="tunnel_account_reserve_on">id %1$s · запасной, если VK не пустит гостя</string>
     <string name="tunnel_account_reserve_on_plain">Подключён · запасной, если VK не пустит гостя</string>
+    <!-- card p3-dion: Dion first, the account is VK's reserve path -->
+    <string name="tunnel_account_reserve_dion">Вход в VK — запасной путь: если Dion не пустит гостя.</string>
+    <string name="tunnel_account_reserve_on_dion">id %1$s · запасной, если Dion не пустит гостя</string>
+    <string name="tunnel_account_reserve_on_plain_dion">Подключён · запасной, если Dion не пустит гостя</string>
     <string name="tunnel_guest_no_links">Нет ссылок VK Teams — добавьте свою, выберите «Авто» или «Свой звонок».</string>
     <string name="info_identity">Как телефон входит в звонки: гостем или через выбранный аккаунт VK. Действует только для этого подключения и только для «Свой звонок» и «По ссылкам» — при «С сервера» входит сервер.</string>
     <string name="info_identity_auto">Авто. Сначала гостем, без аккаунта. Если VK не пустит гостя — через выбранный аккаунт VK, если вы вошли. Подходит большинству.</string>

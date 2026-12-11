@@ -109,6 +109,11 @@ internal fun homeNotices(
     passwordFix: PasswordFix? = null,
     /** The phone holds no VK account at all; null while the list is not read yet — nothing is said of what is missing then. */
     noAccount: Boolean? = false,
+    /**
+     * Card p3-dion (the review's F6): the profile holds a VK link its «Авторизация» can use ([Held.vkHas]) — only then does
+     * «Выбрать VK» on a Dion stop lead anywhere.
+     */
+    vkHas: Boolean = true,
 ): List<HomeNotice> = buildList {
     if (!notificationsEnabled) add(HomeNotice.NotificationsOff)
     for (question in questions) {
@@ -130,7 +135,7 @@ internal fun homeNotices(
                 links = StopCause.linksHelp(state.reason),
                 toOwnCall = StopCause.toOwnCallHelps(state.reason),
                 toServer = StopCause.toServerHelps(state.reason),
-                toVk = StopCause.toVkHelps(state.reason),
+                toVk = StopCause.toVkHelps(state.reason) && vkHas,
             ),
         )
     }

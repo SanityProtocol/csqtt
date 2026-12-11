@@ -124,7 +124,8 @@ internal fun ServerDionControls(view: TunnelView) {
     if (hasPanel != true) return
     LaunchedEffect(view.profile) { ServerDionAccounts.refresh(view.store, view.profile, context) }
     val ui = ServerDionAccounts.states[view.profile] ?: ServerDionUi()
-    val status = ui.status ?: return
+    // a server older than card p3-dion has no Dion account to take (the review's F8): no block, no sign-in that cannot land
+    val status = ui.status?.takeIf { it.known } ?: return
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Column(Modifier.weight(1f)) {
             Text(stringResource(R.string.server_dion_title), style = Type.body, color = colors.text)

@@ -65,6 +65,7 @@ import com.csqtt.client.StreamsPlan
 import com.csqtt.client.StreamsSlider
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.TurnSubnetRegistry
+import com.csqtt.client.Held
 import com.csqtt.client.VkAccess
 import com.csqtt.client.VkIdentity
 import com.csqtt.client.VpnMtu
@@ -197,7 +198,7 @@ private fun More(view: TunnelView) {
 
     // «Потоки на хеш» in «По хешам», the total in «Свой звонок» (plan VK-ACCOUNT-ENTRY §3.6)
     // card p3-teams-links (D23): a «По ссылкам» run as a guest in VK Teams links has «Потоки», the account's «Потоки на ссылку»
-    if (view.access == VkAccess.Hashes && !view.access.teamsRun(view.identity, view.teamsHeld)) StreamsPerHash(view) else Streams(view)
+    if (view.access == VkAccess.Hashes && !view.access.teamsRun(view.identity, view.held)) StreamsPerHash(view) else Streams(view)
     Mtu(view)
 
     SettingRow(stringResource(R.string.tunnel_fingerprint)) {
@@ -347,8 +348,8 @@ private fun Streams(view: TunnelView) {
     val calls = 1
     // D13 (card p3-teams-guests): «Без входа» has no warning zones — no account to protect, and no measured limit to warn
     // before (150 guests in 5 min met none, M-T7): the line is plain up to its 70, nothing is asked, nothing is said
-    val plain = StreamsPlan.plain(view.access, view.identity, view.teamsHeld)
-    val teamsRun = view.access.teamsRun(view.identity, view.teamsHeld)
+    val plain = StreamsPlan.plain(view.access, view.identity, view.held)
+    val teamsRun = view.access.teamsRun(view.identity, view.held)
     val zone = if (plain) StreamZone.Green else StreamsPlan.zone(value, calls)
     // «Динамически» (card p3-dynamic-streams) has a colour of its own, no zone's — under «Без входа» too
     val dynamic = WorkerCountPolicy.dynamic(value)

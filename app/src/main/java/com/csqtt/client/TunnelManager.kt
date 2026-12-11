@@ -224,12 +224,41 @@ internal fun coreHashes(params: TunnelParams): List<String> = params.vkHashes
     .let(CallLinks::capped)
 
 /**
- * «По ссылкам» run as a guest in VK Teams links (card p3-teams-links, §13 C3): the core was given a Teams link and an
- * identity that tries the guest. Its count is «Потоки», the own call's (D23), not «Потоки на ссылку».
+ * «По ссылкам» run that starts as a guest (card p3-teams-links, §13 C3; card p3-dion): the core was given a Teams link and an
+ * identity that tries the guest, or a Dion room as its main path ([VkAccess.teamsRun], the review's F2). Its count is
+ * «Потоки», the own call's (D23), not «Потоки на ссылку».
  */
 internal fun coreTeamsRun(params: TunnelParams): Boolean =
-    coreAuthMode(params) == CsqttConstants.VkAuth.MODE_ACCOUNT && VkIdentity.of(params.vkIdentity) != VkIdentity.Account &&
-        coreHashes(params).any(CallLinks::isGuest)
+    coreAuthMode(params) == CsqttConstants.VkAuth.MODE_ACCOUNT &&
+        VkAccess.Hashes.teamsRun(VkIdentity.of(params.vkIdentity), Held.of(coreHashes(params), params.provider))
+
+/** What a run's VK account path ending means for its provider (card p3-dion, the review's F4): [dionAfterVk]. */
+internal enum class DionAfterVk {
+    /** A VK-first run that holds a Dion room: restart with Dion first (plan §17.3 K5). */
+    Move,
+
+    /** Dion first, so VK was the reserve of a Dion that refused: both give nothing. */
+    Both,
+
+    /** No room: VK's own stop. */
+    None,
+}
+
+internal fun dionAfterVk(params: TunnelParams): DionAfterVk = when {
+    coreAuthMode(params) != CsqttConstants.VkAuth.MODE_ACCOUNT || coreHashes(params).none(CallLinks::isDion) -> DionAfterVk.None
+    params.provider == Provider.DION -> DionAfterVk.Both
+    else -> DionAfterVk.Move
+}
+
+/**
+ * Card p3-dion: the run's core is on Dion now — it started there (rule 2: [Held.dionMain]) and said no switch, or it
+ * started on VK and moved to Dion (a `PROVIDER` event, [switched]).
+ */
+internal fun coreOnDion(params: TunnelParams, switched: Boolean): Boolean {
+    val started = coreAuthMode(params) == CsqttConstants.VkAuth.MODE_ACCOUNT &&
+        Held.of(coreHashes(params), params.provider).dionMain(VkIdentity.of(params.vkIdentity))
+    return started != switched
+}
 
 /**
  * The streams a run's core is asked for (`-n`): what its command line carries and what «Логи» say the run started with.
@@ -399,6 +428,10 @@ object TunnelManager {
         // card p3-dion: the run went on with the reserve provider (a PROVIDER event): a later PROVIDERS_REFUSED is both refusing
         @Volatile
         var providerSwitched = false
+        // card p3-dion (the review's F4; plan §17.3 K5): VK's account path ended — every VK link dead, or VK refused the
+        // account — in a run that holds a Dion room: the exit restarts it with Dion first, once
+        @Volatile
+        var toDion = false
         // set synchronously, before any stop is launched: the reader's exit then never restarts this process (M-47)
         val fatal = FirstFatal()
         // either way of «Звонки VK»: the core could not go on with the run's own VK account — what VK said of it, and the
@@ -1214,7 +1247,7 @@ object TunnelManager {
                     val profile = sourceProfile
                     activeContext()?.let { ctx ->
                         activeScope.launch {
-                            if (SettingsStore(ctx).saveReceivedHashes(profile, event.hashes, link)) {
+                            if (SettingsStore(ctx).saveReceivedHashes(profile, event.hashes, link, event.prov)) {
                                 updateProcessLog(
                                     identity,
                                     "server_hashes",
@@ -1425,8 +1458,19 @@ object TunnelManager {
                     }
                 }
             if (remaining == 0 && isCurrent(identity)) {
-                recordRunFailure(StopCause.ALL_HASHES_DEAD)
-                stop()
+                when (dionAfterVk(params)) {
+                    // card p3-dion (the review's F4): VK's account path has nothing left — the run goes on with Dion's room
+                    DionAfterVk.Move -> moveToDion(identity, "[VK] Все ссылки VK не работают — переподключение через Dion")
+                    // VK was the reserve of a Dion that refused: both give nothing
+                    DionAfterVk.Both -> {
+                        recordRunFailure(StopCause.PROVIDERS_BOTH)
+                        stop()
+                    }
+                    DionAfterVk.None -> {
+                        recordRunFailure(StopCause.ALL_HASHES_DEAD)
+                        stop()
+                    }
+                }
             }
         }
     }
@@ -2528,7 +2572,12 @@ object TunnelManager {
                         // p3-vk-phone-account)
                         if (held != null && accountExit !is AccountExit.None) updateLog("vk_account_refused", held.word, 99, true)
                         accountExit.dead?.let { refuseRunAccount(restartContext, it) }
-                        if (accountExit is AccountExit.Stop && identity.fatal.record(withoutLogStickers(accountExit.cause))) {
+                        // card p3-dion (the review's F4): VK refused the account of a VK run that holds a Dion room — the
+                        // run goes on with Dion first, as after its VK links all died; the account stays marked as above
+                        if (accountExit is AccountExit.Stop && runParams != null && dionAfterVk(runParams) == DionAfterVk.Move) {
+                            identity.toDion = true
+                            updateLog("provider_move_dion", "[VK] Аккаунт VK не пустили — переподключение через Dion", 99, true)
+                        } else if (accountExit is AccountExit.Stop && identity.fatal.record(withoutLogStickers(accountExit.cause))) {
                             recordRunFailure(accountExit.cause)
                             updateLog("circuit_breaker", "[СТОП] ${accountExit.cause}", -1, true)
                         }
@@ -2541,7 +2590,10 @@ object TunnelManager {
                             ?: Long.MAX_VALUE
                         // the account the run goes on with is the run's from here: every restart below starts from it
                         val nextAccount = (accountExit as? AccountExit.GoOn)?.account?.takeIf { fatalCause == null }
-                        val goesOn = (nextAccount != null && runParams != null) ||
+                        val dion = identity.toDion && runParams != null && fatalCause == null
+                        // the account's token is asked again if VK's path is taken after Dion (a refused one is not reused)
+                        if (dion && runParams != null) currentParams = runParams.copy(provider = Provider.DION, vkAccessToken = "")
+                        val goesOn = (nextAccount != null && runParams != null) || dion ||
                             (serverCalls != null && fatalCause == null && currentParams?.serverFallback == true)
                         // the next account's last token: a stale one the core renews through VK_TOKEN_NEEDED
                         if (nextAccount != null && runParams != null) {
@@ -2692,6 +2744,21 @@ object TunnelManager {
      * word is held, the core ends, and its exit decides (RunKeeps.serverCallsExit): «Свой звонок» on the phone's selected
      * account for this run, the stored way untouched, or the stop that says what to do.
      */
+    /**
+     * Card p3-dion (the review's F4; plan §17.3 K5): the run's core is ended so that its exit restarts it with Dion first —
+     * the core never switches providers live. [said] goes to «Логи».
+     */
+    private fun moveToDion(identity: ProcessIdentity, said: String) {
+        if (identity.toDion) return
+        identity.toDion = true
+        updateProcessLog(identity, "provider_move_dion", said, 99, true)
+        activeScope.launch {
+            if (isCurrent(identity) && identity.process.isAlive) {
+                withContext(Dispatchers.IO) { terminateExactProcess(identity.process, identity.shutdownGraceMs) }
+            }
+        }
+    }
+
     private fun holdServerCalls(fatal: CoreFatal.ServerCalls, identity: ProcessIdentity) {
         identity.serverCalls = fatal
         activeScope.launch {
@@ -2711,7 +2778,7 @@ object TunnelManager {
     private fun noteVkIdentity(event: TunnelEventParser.Event.Identity, identity: ProcessIdentity) {
         val params = currentParams ?: return
         if (event.identity != "account") {
-            updateProcessLog(identity, "vk_identity", vkIdentityLine(event, ""), 30, false, LogLevel.LOG)
+            updateProcessLog(identity, "vk_identity", vkIdentityLine(event, "", dion = coreOnDion(params, identity.providerSwitched)), 30, false, LogLevel.LOG)
             return
         }
         if (VkIdentity.of(params.vkIdentity) != VkIdentity.Account) currentParams = onTheAccount(params)

@@ -29,11 +29,11 @@ internal data class SourceRead(
     /** The owner's hashes the participant took out. */
     val removedOwner: Set<String> = emptySet(),
     /**
-     * Card p3-teams-links: the profile holds a VK Teams link a guest can join (the server's set as last sent, less what was
-     * taken out, and its own) — what «Авторизация»'s rules read ([VkAccess.coreIdentity]). Read with the rest; never a
-     * change of its own (no [RunKey] compares it: a server's push is not the user's change).
+     * Card p3-teams-links, p3-dion: what the profile holds for a run (the server's set as last sent, less what was taken
+     * out, and its own; its «Провайдер») — what «Авторизация»'s rules read ([VkAccess.coreIdentity]). Read with the rest;
+     * never a change of its own (no [RunKey] compares it: a server's push is not the user's change).
      */
-    val teamsHeld: Boolean = false,
+    val held: Held = Held(),
 )
 
 /**
@@ -159,8 +159,8 @@ internal object RunPending {
         differs(
             RunKey.IDENTITY,
             was.identity != now.identity && (
-                now.access.guestCannotJoin(now.identity, b.teamsHeld) ||
-                    was.access.coreIdentity(was.identity, a.teamsHeld) != now.access.coreIdentity(now.identity, b.teamsHeld)
+                now.access.guestCannotJoin(now.identity, b.held) ||
+                    was.access.coreIdentity(was.identity, a.held) != now.access.coreIdentity(now.identity, b.held)
                 ),
         )
 
@@ -177,7 +177,7 @@ internal object RunPending {
         // run as a guest in VK Teams links (card p3-teams-links, D23; the review's F3)
         differs(
             RunKey.STREAMS,
-            if (was.access == VkAccess.Hashes && !was.access.teamsRun(was.identity, a.teamsHeld)) {
+            if (was.access == VkAccess.Hashes && !was.access.teamsRun(was.identity, a.held)) {
                 s.streamsPerHash != t.streamsPerHash
             } else {
                 s.workersPerHash != t.workersPerHash
@@ -227,14 +227,19 @@ internal fun runStartLine(params: TunnelParams, streams: Int): String {
     parts += "звонки: " + accessLogName(access)
     // card p3-dion (D35): «По ссылкам»'s provider, and its reserve when the run holds the reserve's links — said where Dion
     // is in it (main or reserve); a VK-only run's line stays as it was
+    val held = Held.of(coreHashes(params), params.provider)
+    val identity = VkIdentity.of(params.vkIdentity)
     if (access == VkAccess.Hashes) {
-        val links = coreHashes(params)
-        val dion = params.provider == Provider.DION
-        val reserve = if (dion) links.any { !CallLinks.isDion(it) } else links.any(CallLinks::isDion)
+        // the main the core starts on (rule 2: Dion first with a room, or a room and nothing of VK's), its reserve where held
+        val dion = held.dionMain(identity)
+        val reserve = if (dion) held.vkHas(identity) else held.dion
         if (dion || reserve) parts += "провайдер: " + (if (dion) "Dion" else "VK") + if (reserve) ", запасной " + (if (dion) "VK" else "Dion") else ""
     }
-    // card p3-teams-guests (D17): the «Авторизация» the run starts with; which identity it is on, the core says
-    if (access != VkAccess.Server) parts += "авторизация: " + identityLogName(VkIdentity.of(params.vkIdentity))
+    // card p3-teams-guests (D17): the «Авторизация» the run starts with; which identity it is on, the core says. A run with
+    // nothing but Dion's rooms is a guest whatever is stored (card p3-dion, D4; the review's F9)
+    if (access != VkAccess.Server) {
+        parts += "авторизация: " + if (access == VkAccess.Hashes && held.dionOnly) "только гостем" else identityLogName(identity)
+    }
     return "[ЗАПУСК] " + parts.joinToString(" · ")
 }
 
@@ -255,8 +260,9 @@ private fun identityLogName(identity: VkIdentity): String = when (identity) {
  * «Вход: аккаунт id N» ([accountId]: the run's account's VK id, "" when the list does not say it), with why an «Авто» run
  * moved — never a token.
  */
-internal fun vkIdentityLine(event: TunnelEventParser.Event.Identity, accountId: String): String {
-    if (event.identity != "account") return "[VK] Вход: гость"
+internal fun vkIdentityLine(event: TunnelEventParser.Event.Identity, accountId: String, dion: Boolean = false): String {
+    // card p3-dion (D35, logs.png; the review's F9): a guest of Dion's room is said as Dion's
+    if (event.identity != "account") return if (dion) "[DION] Вход: гость Dion" else "[VK] Вход: гость"
     val why = when (event.reason) {
         "closed" -> " — VK не пустил гостя"
         "no_answer" -> " — из этой сети нет входа гостем"
@@ -291,6 +297,9 @@ private const val EXTRA_LINK = "run_link"
 private const val EXTRA_OWN_HASHES = "run_own_hashes"
 private const val EXTRA_REMOVED = "run_removed_hashes"
 private const val EXTRA_TEAMS_HELD = "run_teams_held"
+private const val EXTRA_VK_HELD = "run_vk_held"
+private const val EXTRA_DION_HELD = "run_dion_held"
+private const val EXTRA_DION_FIRST = "run_dion_first"
 private const val EXTRA_TURN_SUBNET = "run_turn_subnet"
 private const val EXTRA_TURN_LIMIT = "run_turn_limit"
 
@@ -307,7 +316,10 @@ internal fun Intent.putRunRead(read: RunRead): Intent = apply {
     putExtra(EXTRA_LINK, read.source.link)
     putExtra(EXTRA_OWN_HASHES, ArrayList(read.source.ownHashes))
     putExtra(EXTRA_REMOVED, ArrayList(read.source.removedOwner))
-    putExtra(EXTRA_TEAMS_HELD, read.source.teamsHeld)
+    putExtra(EXTRA_TEAMS_HELD, read.source.held.teams)
+    putExtra(EXTRA_VK_HELD, read.source.held.vk)
+    putExtra(EXTRA_DION_HELD, read.source.held.dion)
+    putExtra(EXTRA_DION_FIRST, read.source.held.dionFirst)
     putExtra(EXTRA_TURN_SUBNET, read.turnSubnet)
     putExtra(EXTRA_TURN_LIMIT, read.turnLimit)
 }
@@ -325,7 +337,12 @@ internal fun Intent.runRead(): RunRead? {
             link = getStringExtra(EXTRA_LINK).orEmpty(),
             ownHashes = getStringArrayListExtra(EXTRA_OWN_HASHES).orEmpty(),
             removedOwner = getStringArrayListExtra(EXTRA_REMOVED).orEmpty().toSet(),
-            teamsHeld = getBooleanExtra(EXTRA_TEAMS_HELD, false),
+            held = Held(
+                teams = getBooleanExtra(EXTRA_TEAMS_HELD, false),
+                vk = getBooleanExtra(EXTRA_VK_HELD, true),
+                dion = getBooleanExtra(EXTRA_DION_HELD, false),
+                dionFirst = getBooleanExtra(EXTRA_DION_FIRST, false),
+            ),
         ),
         settings = tunnelSettings(),
         hashMode = getStringExtra(EXTRA_HASH_MODE) ?: CsqttConstants.VkAutoHash.MODE_MANUAL,

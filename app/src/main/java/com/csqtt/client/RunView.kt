@@ -56,7 +56,7 @@ internal data class RunUses(
                 transport = settings.turnTransport,
                 dpi = RunPending.dpiInUse(settings.turnTransport, settings.dpiSplit),
                 // a «По ссылкам» run as a guest in VK Teams links counts «Потоки» (D23)
-                streams = if (taken.access == VkAccess.Hashes && !taken.access.teamsRun(read.identity, read.source.teamsHeld)) {
+                streams = if (taken.access == VkAccess.Hashes && !taken.access.teamsRun(read.identity, read.source.held)) {
                     settings.streamsPerHash
                 } else {
                     settings.workersPerHash
@@ -179,6 +179,8 @@ internal data class StartCheck(
     val received: List<String>,
     /** «Авторизация» as stored (card p3-teams-guests): whether the way needs the account at all. */
     val identity: VkIdentity = VkIdentity.Account,
+    /** «Провайдер» as stored (card p3-dion): with a Dion room the run starts without the account ([Held]). */
+    val provider: String = Provider.VK,
 )
 
 /** Why a start of a profile that holds [check] would be refused; null when it would not. */
@@ -209,9 +211,10 @@ internal fun startBlocker(check: StartCheck): ConnectionStartBlocker? {
     if (check.access == VkAccess.Server) return null
     // card p3-teams-guests: «По ссылкам» as a guest never starts (T6); the account only where the way and its
     // «Авторизация» need it (VkAccess.needsAccount) — a guest, and «Авто»'s reserve, start with none
-    if (check.access.guestCannotJoin(check.identity, calls.teamsHeld)) return ConnectionStartBlocker.GuestLinks
-    if (check.access.needsAccount(check.identity, calls.teamsHeld) && !check.tokenPresent) return ConnectionStartBlocker.Account
-    return policy(calls.ready(check.access, storedToken = true, identity = check.identity))
+    val held = calls.held(check.provider)
+    if (check.access.guestCannotJoin(check.identity, held)) return ConnectionStartBlocker.GuestLinks
+    if (check.access.needsAccount(check.identity, held) && !check.tokenPresent) return ConnectionStartBlocker.Account
+    return policy(calls.ready(check.access, storedToken = true, identity = check.identity, provider = check.provider))
 }
 
 /** [startBlocker] of the store's profile, read now. */
@@ -233,6 +236,7 @@ internal suspend fun SettingsStore.startBlocker(): ConnectionStartBlocker? {
             removedOwner = linkHashesRemoved.first(),
             received = receivedHashes.first(),
             identity = vkIdentity.first(),
+            provider = provider.first(),
         ),
     )
 }

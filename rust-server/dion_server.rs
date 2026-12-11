@@ -6,8 +6,8 @@
 //!
 //! - **The account** (S1): its two cookies, `vc-access-token` and `vc-refresh-token`, sealed with AES-256-GCM under the
 //!   server's one key file, beside the store and never in it — the panel's export cannot carry it. Kept: the two tokens
-//!   and `refused`. The refresh token ROTATES on every refresh: a refresh is sent ONCE, never repeated (a lost answer may
-//!   have rotated it), one at a time, only when the access token has < 1 h left at a need, or the refresh token < 7 days
+//!   and `refused`. The refresh token ROTATES on every refresh: a refresh request is sent once, with no retry inside it (a
+//!   lost answer may have rotated it — the next need sends the kept token again, the one way back), one at a time, only when the access token has < 1 h left at a need, or the refresh token < 7 days
 //!   (the keep-alive, whenever an account is set); the new pair is kept in memory at once (the old one may be spent) and
 //!   written before the new access token is used — a failed write is said and written again at the next pass. A crash
 //!   between Dion's answer and the write strands the session: the owner gives it again (the stated limit).
@@ -270,7 +270,8 @@ impl Dion {
     }
 
     /// A new regular room (the keeper's: one writer of the room): a generated slug, then the room on it. The creation is
-    /// sent once — a lost answer is never repeated into a second room (VBridge's rule too).
+    /// sent once, with no retry inside it (VBridge's rule too); a lost answer leaves that room unknown, and the next pass
+    /// makes another — one more empty room in the account's list (the review's F12, rare: the request reached Dion).
     pub async fn room_made(&self) -> Result<String, Fail> {
         let access = self.access().await?;
         let reply = self.call(&dion::slug_generate(&access)).await?;

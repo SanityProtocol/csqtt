@@ -29,46 +29,74 @@ internal enum class VkAccess(val hashMode: String, val authMode: String) {
      * Round 9): every screen and the start read it here, none derives it again.
      * - «Свой звонок»: «Аккаунт VK» needs it; «Авто» keeps it as the reserve, used only when VK does not let the guest
      *   in; «Без входа» never uses it.
-     * - «По ссылкам» (card p3-teams-links, plan §13 A4): a guest joins the VK Teams links ([teamsHeld]: the profile holds
-     *   one), the account the VK hashes. «Авто» with Teams links keeps the account as the reserve; with none it goes
-     *   straight to it (Round 8); «Без входа» needs none, and with no Teams link cannot run ([guestCannotJoin]).
+     * - «По ссылкам» (card p3-teams-links, plan §13 A4): a guest joins the VK Teams links, the account the VK hashes.
+     *   «Авто» with Teams links keeps the account as the reserve; with none it goes straight to it (Round 8); «Без входа»
+     *   needs none, and with no Teams link cannot run ([guestCannotJoin]). Card p3-dion (the review's F3, F4): with no VK
+     *   link beside a Dion room the account is never used; with Dion first it is VK's reserve path; with VK first it keeps
+     *   its role — but a run with a room never needs it to START ([needsAccount]): Dion carries it when VK cannot.
      * - «С сервера»: the server enters; «Авторизация» rules only the run's fallback when the server gives nothing.
      */
-    fun accountNeed(identity: VkIdentity, teamsHeld: Boolean, vkHeld: Boolean = true): AccountNeed = when (this) {
+    fun accountNeed(identity: VkIdentity, held: Held): AccountNeed = when (this) {
         Around -> when (identity) {
             VkIdentity.Account -> AccountNeed.Required
             VkIdentity.Auto -> AccountNeed.Reserve
             VkIdentity.Guest -> AccountNeed.None
         }
-        Hashes -> when (identity) {
-            VkIdentity.Guest -> AccountNeed.None
+        Hashes -> when {
+            identity == VkIdentity.Guest -> AccountNeed.None
+            // card p3-dion: a room and no VK link — the account has nothing to join (the review's F3); Dion first — the
+            // account is VK's reserve path, asked when taken
+            held.dion && !held.vk -> AccountNeed.None
+            held.dionMain(identity) -> AccountNeed.Reserve
             // with Teams links only the account has nothing to join: the core runs as «Без входа» (the review's F1; the
             // verify's V1 — «Туннель» offers no reserve it would never use)
-            VkIdentity.Auto -> if (!teamsHeld) AccountNeed.Required else if (vkHeld) AccountNeed.Reserve else AccountNeed.None
-            VkIdentity.Account -> AccountNeed.Required
+            identity == VkIdentity.Auto -> if (!held.teams) AccountNeed.Required else if (held.vk) AccountNeed.Reserve else AccountNeed.None
+            else -> AccountNeed.Required
         }
         Server -> AccountNeed.None
     }
 
-    /** Whether a run needs the account before it starts: a token minted at the start, «Войдите в VK» where there is none. */
-    fun needsAccount(identity: VkIdentity, teamsHeld: Boolean): Boolean = accountNeed(identity, teamsHeld) == AccountNeed.Required
+    /** [accountNeed] of a run that holds no Dion room: its VK Teams links ([teamsHeld]) and its VK links ([vkHeld]). */
+    fun accountNeed(identity: VkIdentity, teamsHeld: Boolean, vkHeld: Boolean = true): AccountNeed =
+        accountNeed(identity, Held(teams = teamsHeld, vk = vkHeld))
 
     /**
-     * «По ссылкам» + «Без входа» with no VK Teams link: a guest cannot join a VK call (M-T4, `1114`), so the start stops
-     * before it begins with T6b's note (D14, card p3-teams-links).
+     * Whether a run needs the account before it starts: a token minted at the start, «Войдите в VK» where there is none.
+     * Card p3-dion (the review's F3, F4): never with a Dion room — the core asks the token when it takes VK's account path,
+     * and goes on with Dion when there is none or VK refuses it.
      */
-    fun guestCannotJoin(identity: VkIdentity, teamsHeld: Boolean): Boolean = this == Hashes && identity == VkIdentity.Guest && !teamsHeld
+    fun needsAccount(identity: VkIdentity, held: Held): Boolean = accountNeed(identity, held) == AccountNeed.Required && !held.dion
+
+    fun needsAccount(identity: VkIdentity, teamsHeld: Boolean): Boolean = needsAccount(identity, Held(teams = teamsHeld))
+
+    /**
+     * «По ссылкам» + «Без входа» with no VK Teams link and no Dion room: a guest cannot join a VK call (M-T4, `1114`), so the
+     * start stops before it begins with T6b's note (D14, card p3-teams-links).
+     */
+    fun guestCannotJoin(identity: VkIdentity, held: Held): Boolean =
+        this == Hashes && identity == VkIdentity.Guest && !held.teams && !held.dion
+
+    fun guestCannotJoin(identity: VkIdentity, teamsHeld: Boolean): Boolean = guestCannotJoin(identity, Held(teams = teamsHeld))
 
     /**
      * The core's `-vk-identity` for a run of this way: «По ссылкам» with no VK Teams link joins as the account whatever
-     * «Авто» says (Round 8); with Teams links the core is told the user's choice and joins them as a guest (§13 C2).
+     * «Авто» says (Round 8); with Teams links — or a Dion room, whose run defers the account's first token (card p3-dion)
+     * — the core is told the user's choice (§13 C2).
      */
-    fun coreIdentity(identity: VkIdentity, teamsHeld: Boolean): String =
-        if (this == Hashes && !teamsHeld) VkIdentity.Account.stored else identity.stored
+    fun coreIdentity(identity: VkIdentity, held: Held): String =
+        if (this == Hashes && !held.teams && !held.dion) VkIdentity.Account.stored else identity.stored
 
-    /** A run of this way under [identity] joins VK Teams links as a guest first (§13 C3): «Потоки» is its count, not «Потоки на ссылку». */
-    fun teamsRun(identity: VkIdentity, teamsHeld: Boolean): Boolean =
-        this == Hashes && teamsHeld && identity != VkIdentity.Account
+    fun coreIdentity(identity: VkIdentity, teamsHeld: Boolean): String = coreIdentity(identity, Held(teams = teamsHeld))
+
+    /**
+     * A run of this way under [identity] starts as a guest (§13 C3): «Потоки» is its count, not «Потоки на ссылку». A VK
+     * Teams guest under VK, or Dion's guest where Dion is the run's main path (card p3-dion, the review's F2: a room held
+     * as VK's reserve leaves the account's run its «Потоки на ссылку»).
+     */
+    fun teamsRun(identity: VkIdentity, held: Held): Boolean =
+        this == Hashes && (held.dionMain(identity) || (held.teams && identity != VkIdentity.Account))
+
+    fun teamsRun(identity: VkIdentity, teamsHeld: Boolean): Boolean = teamsRun(identity, Held(teams = teamsHeld))
 
     /** A link's or a server's `calls` that names this way: none for «Свой звонок». */
     val calls: String get() = when (this) {
@@ -121,6 +149,34 @@ internal object Provider {
 
     /** A stored or a link's value: `dion`, anything else VK. */
     fun of(value: String?): String = if (value == DION) DION else VK
+}
+
+/**
+ * What a «По ссылкам» profile holds for a run (card p3-dion, the review's F2 F3 F10) — the one input of [VkAccess]'s rules:
+ * VK Teams links (a guest's), VK call links (the account's), Dion rooms (Dion's guest's), and whether Dion is the main
+ * provider ([Provider]). A rule that is given two Booleans reads a run with no room.
+ */
+internal data class Held(val teams: Boolean = false, val vk: Boolean = true, val dion: Boolean = false, val dionFirst: Boolean = false) {
+    /** VK has something for [identity]: a guest's VK Teams link, or the account's VK link — the core's `vk_links`. */
+    fun vkHas(identity: VkIdentity): Boolean = (identity != VkIdentity.Account && teams) || (identity != VkIdentity.Guest && vk)
+
+    /** The run starts on Dion: Dion first with a room, or a room and nothing of VK's for [identity] (rule 2, the core's). */
+    fun dionMain(identity: VkIdentity): Boolean = dion && (dionFirst || !vkHas(identity))
+
+    /** No VK link of any kind: Dion's guest is the one way in, whatever «Авторизация» says («Только гостем», D4). */
+    val dionOnly: Boolean get() = dion && !teams && !vk
+
+    companion object {
+        /** What [links] (a run's list, both kinds) hold, with [provider] the main. */
+        fun of(links: List<String>, provider: String): Held = Held(
+            teams = links.any(CallLinks::isTeams),
+            vk = links.any(CallLinks::isVk),
+            dion = links.any(CallLinks::isDion),
+            dionFirst = provider == Provider.DION,
+        )
+
+        fun of(links: String, provider: String): Held = of(CallLinks.split(links), provider)
+    }
 }
 
 /**

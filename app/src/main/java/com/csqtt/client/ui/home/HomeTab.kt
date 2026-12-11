@@ -15,7 +15,8 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
-import com.csqtt.client.teamsHeldNow
+import com.csqtt.client.heldNow
+import com.csqtt.client.Held
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.node.Ref
 import androidx.compose.ui.platform.LocalContext
@@ -165,8 +166,9 @@ internal fun HomeTab(
     val connectionAccess by connection.vkAccess.collectAsStateWithLifecycle(initialValue = null)
     // card p3-teams-guests: whether the connection needs the account is its way AND its «Авторизация» (accountNeed)
     val connectionIdentity by connection.vkIdentity.collectAsStateWithLifecycle(initialValue = null)
-    // card p3-teams-links: «По ссылкам» with VK Teams links keeps the account as «Авто»'s reserve
-    val connectionTeams by remember(connection) { connection.teamsHeldNow() }.collectAsStateWithLifecycle(initialValue = false)
+    // card p3-teams-links, p3-dion: «По ссылкам» with VK Teams links keeps the account as «Авто»'s reserve; with a Dion room
+    // the run starts without it
+    val connectionHeld by remember(connection) { connection.heldNow() }.collectAsStateWithLifecycle(initialValue = Held())
     val vkRefused by connection.vkAccountRefused.collectAsStateWithLifecycle(initialValue = ConnectionStartCache.refused.orEmpty())
     val notifications = rememberNotificationsEnabled()
     val owners = LocalOwners.current
@@ -197,10 +199,11 @@ internal fun HomeTab(
                 val identity = connectionIdentity
                 when {
                     access == null || identity == null -> null
-                    !access.needsAccount(identity, connectionTeams) -> false
+                    !access.needsAccount(identity, connectionHeld) -> false
                     else -> vkAccountsKnown?.isEmpty()
                 }
             },
+            vkHas = connectionHeld.vkHas(connectionIdentity ?: VkIdentity.Auto),
         ),
         actions = HomeActions(
             tap = start.tap,

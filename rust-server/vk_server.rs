@@ -77,6 +77,8 @@ const KEY_FILE: &str = "vk-account.key";
 const SEALED_FILE: &str = "vk-account.sealed";
 /// The issued logins, sealed with the account's key: a restart keeps rule (a) and «the same ones to a reconnect» (F5)
 const LOGINS_FILE: &str = "vk-logins.sealed";
+/// The account mint's words for VK's 429: the mint's caller reads it as a limit ([Refused::Limited]).
+const MINT_LIMITED: &str = "VK просит подождать";
 /// The live test's switch (card p3-teams-guests, M-T11 (c)): `off` — the server tries no guest, as if VK had closed them.
 pub const GUESTS_ENV: &str = "CSQTT_VK_GUESTS";
 /// A guest that got no answer (20 s at most, three tries a request) is not asked again for this long while the server
@@ -714,7 +716,7 @@ impl VkServer {
         if reply.status == 429 {
             // VK asked to wait: the next mint waits out the gate's pause, never asks again at once (the verify of F10)
             let pause = self.gate.hold();
-            bail!("VK просит подождать, пауза {} с", pause.as_secs());
+            bail!("{MINT_LIMITED}, пауза {} с", pause.as_secs());
         }
         let Some((token, until, user_id)) = vk_calls::web_token_of(&reply.body) else {
             // only VK's «unauthorized» ends the session (the app's VkWebToken reads it so); any other answer may pass
@@ -794,6 +796,8 @@ impl VkServer {
                 self.refuse_account("вход в VK закончился".to_owned());
                 Err(Refused::NoAccount)
             }
+            // card p3-dion (the review's F11): VK's limit holds the gate — never the reserve's turn (D30)
+            Err(error) if error.to_string().contains(MINT_LIMITED) => Err(Refused::Limited(format!("{error:#}"))),
             Err(error) => Err(Refused::Busy(format!("{error:#}"))),
         }
     }
@@ -2052,7 +2056,8 @@ pub(crate) mod tests {
         // HTTP 429 on the mint itself: the gate pauses too (the verify of F10)
         *vk.token.lock().await = None;
         script.answer_status("web_token", 429);
-        assert!(matches!(vk.issue("pw", DeviceKey::Legacy, 10, Asker::Connected).await.unwrap_err(), Refused::Busy(_)));
+        // card p3-dion (the review's F11): a limit, never the reserve's turn (D30)
+        assert!(matches!(vk.issue("pw", DeviceKey::Legacy, 10, Asker::Connected).await.unwrap_err(), Refused::Limited(_)));
         let waited = tokio::time::Instant::now();
         vk.gate.pass().await;
         assert!(waited.elapsed() >= Duration::from_secs(30), "the gate holds after a mint's 429: {:?}", waited.elapsed());

@@ -62,14 +62,8 @@ internal object CallLinks {
     /** A run's list as it travels (comma-, space- or line-separated): its entries, each once, in order. */
     fun split(links: String): List<String> = links.split(Regex("[,\\s\\n]+")).map(String::trim).filter(String::isNotEmpty).distinct()
 
-    /**
-     * The list holds a link a guest can join: a VK Teams link, or since card p3-dion a Dion room — what the rules of «По
-     * ссылкам» read as «teamsHeld» ([VkAccess]): with one the run has a guest's way besides the VK account.
-     */
-    fun held(links: String): Boolean = split(links).any(::isGuest)
-
-    /** A link a guest joins (card p3-dion): a VK Teams link or a Dion room. */
-    fun isGuest(link: String): Boolean = isTeams(link) || isDion(link)
+    /** The list holds a VK Teams link a guest can join (card p3-teams-links); what a run holds of every kind is [Held]. */
+    fun held(links: String): Boolean = split(links).any(::isTeams)
 
     /** A line that names the Teams host — a link the sheet refuses when it is not a Teams call link ([isTeams]). */
     fun namesTeams(line: String): Boolean = line.contains(TEAMS_HOST, ignoreCase = true)

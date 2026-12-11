@@ -54,6 +54,8 @@ const GUEST_UNREACHABLE_TEXT: &str = "Из этой сети нет входа �
 const LINKS_DEAD_TEXT: &str = "Нет рабочих ссылок VK Teams";
 /// The run's stand-in hash for a guest own call: its groups' credentials are the guests' (`OwnCall::credentials`).
 pub const GUEST_HASH: &str = "teams";
+/// A Dion link run's stand-in hash (card p3-dion): the credential lines name the provider they ask.
+pub const DION_HASH: &str = "dion";
 
 /// «Авторизация» of the connection: `-vk-identity`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -822,7 +824,7 @@ impl LinkRun {
         self
     }
 
-    fn dion(&self) -> bool {
+    pub(crate) fn dion(&self) -> bool {
         self.guests.dion
     }
 
@@ -1808,8 +1810,9 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_teams_run_with_a_dion_room_moves_to_dion_on_a_refusal_but_not_on_no_answer() {
-        // the start: VK refuses its guest, «Без входа» — no stop said, main goes on with Dion
+    async fn a_teams_run_with_a_reserve_leaves_a_refusal_unsaid_and_says_its_no_answer() {
+        // the start: VK refuses its guest, «Без входа» — no stop said, the refusal returned for rule_two (its matrix tests
+        // in main.rs hold the move to Dion)
         let teams = three_links();
         teams.answer("rapi/auth/guest", 200, json!({"status": {"code": 40300}}));
         let (events, cancel) = (Events::new(true), CancellationToken::new());
