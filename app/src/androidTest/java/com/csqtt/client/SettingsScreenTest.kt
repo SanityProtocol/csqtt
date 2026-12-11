@@ -2,6 +2,8 @@ package com.csqtt.client
 
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
@@ -9,6 +11,9 @@ import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.click
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.performTextReplacement
 import androidx.test.core.app.ActivityScenario
 import androidx.test.espresso.Espresso
@@ -25,6 +30,8 @@ import org.junit.Before
 import org.junit.BeforeClass
 import org.junit.Rule
 import org.junit.Test
+import androidx.compose.ui.unit.dp
+import kotlin.math.abs
 import org.junit.runner.RunWith
 
 /**
@@ -41,6 +48,7 @@ class SettingsScreenTest {
 
         private const val SLOT = 16
         private const val PORT = "Порт"
+        private const val WIFI = "Автопауза при Wi-Fi"
     }
 
     @get:Rule
@@ -79,6 +87,11 @@ class SettingsScreenTest {
     private fun typed(label: String): String? = compose.onAllNodes(hasSetTextAction() and hasText(label))
         .fetchSemanticsNodes().firstOrNull()?.config?.getOrNull(SemanticsProperties.EditableText)?.text
     private fun port() = runBlocking { slot.serverPeerPort.first() }
+    private fun stackHas(scenario: ActivityScenario<MainActivity>, route: String): Boolean {
+        var has = false
+        scenario.onActivity { activity -> has = activity.nav.stack.any { it.route == route } }
+        return has
+    }
     private fun screenOpen(scenario: ActivityScenario<MainActivity>): Boolean {
         var open = false
         scenario.onActivity { activity -> open = activity.nav.stack.any { it.route == Routes.SETTINGS && it.layer == Layer.Screen } }
@@ -123,6 +136,37 @@ class SettingsScreenTest {
             compose.waitForIdle()
             Thread.sleep(1_000)
             assertEquals("the draft left by the gear came back over the store", 46000, port())
+        }
+    }
+
+    /**
+     * «Автопауза при Wi-Fi» (the operator, 2026-12-11, «A»): its line right under the title, as much space above the title as
+     * under the line — the «?»'s 48 dp box once made the title line that tall, ~15 dp between them and the line pressed to
+     * the card's edge — and the «?» as easy to tap as before (a tap just above its circle opens the explanation), a tap on
+     * the line the networks' sheet.
+     */
+    @Test
+    fun theWifiRowsLineSitsUnderItsTitleWithEvenSpaceAndBothTapsStillWork() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            compose.waitUntil(10_000) { shown("Главная") }
+            scenario.onActivity { it.nav.open(Routes.settings()) }
+            compose.waitUntil(5_000) { shown(WIFI) }
+            val row = compose.onNode(hasText(WIFI) and hasClickAction())
+            val line = row.fetchSemanticsNode().config[SemanticsProperties.Text].map { it.text }.first { it != WIFI }
+            val r = row.getUnclippedBoundsInRoot()
+            val t = compose.onNode(hasText(WIFI), useUnmergedTree = true).getUnclippedBoundsInRoot()
+            val l = compose.onNode(hasText(line), useUnmergedTree = true).getUnclippedBoundsInRoot()
+            assertTrue("title to line: ${l.top - t.bottom}", l.top - t.bottom <= 4.dp)
+            val above = t.top - r.top
+            val below = r.bottom - l.bottom
+            assertTrue("above the title $above, under the line $below", abs((above - below).value) <= 3f)
+            // the «?» is a 36 dp circle whose touch Compose widens to 48 dp: a tap 4 dp above the circle still takes it
+            compose.onNode(hasContentDescription("Подробнее: $WIFI")).performTouchInput { click(Offset(centerX, -4.dp.toPx())) }
+            compose.waitUntil(5_000) { stackHas(scenario, Routes.INFO) }
+            Espresso.pressBack()
+            compose.waitUntil(5_000) { !stackHas(scenario, Routes.INFO) }
+            compose.onNode(hasText(line), useUnmergedTree = true).performClick()
+            compose.waitUntil(5_000) { stackHas(scenario, Routes.WIFI_RULES) }
         }
     }
 }

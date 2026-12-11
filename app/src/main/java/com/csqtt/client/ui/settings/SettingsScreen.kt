@@ -15,11 +15,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.csqtt.client.AppUpdates
@@ -147,25 +149,36 @@ private fun Section(text: String) {
     )
 }
 
-/** «Автопауза при Wi-Fi»: what it does now in one line, a «?», and the way into its sheet. */
+/**
+ * «Автопауза при Wi-Fi»: what it does now in one line, a «?», and the way into its sheet. The line sits right under the title
+ * with as much space above as below (the operator, 2026-12-11, «A»): the «?» keeps its 48 dp touch box, drawn over the title
+ * line instead of making it 48 dp tall — a tap on the line right under the «?» opens the explanation, the stated trade-off.
+ */
 @Composable
 private fun WifiRow(rules: WifiRules, onOpen: () -> Unit, onInfo: () -> Unit) {
     val colors = Csq.colors
     Row(
         Modifier.fillMaxWidth().defaultMinSize(minHeight = 56.dp).clickable(role = Role.Button, onClick = onOpen)
-            .padding(start = 16.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
+            .padding(start = 16.dp, end = 12.dp, top = 14.dp, bottom = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(stringResource(R.string.wifi_title), style = Type.body, color = colors.text, modifier = Modifier.weight(1f, fill = false))
-                IconBtn(Icons.help, stringResource(R.string.setting_about, stringResource(R.string.wifi_title)), onInfo, small = true, tint = colors.faint)
+                IconBtn(Icons.help, stringResource(R.string.setting_about, stringResource(R.string.wifi_title)), onInfo, small = true, tint = colors.faint,
+                    modifier = Modifier.overTheLine())
             }
             Text(wifiLine(rules), style = Type.sub, color = colors.muted)
         }
         Icon(Icons.chevronRight, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.muted)
     }
+}
+
+/** No height in its row: the content measured whole and centred on the row's middle, so a box taller than the text overhangs it. */
+private fun Modifier.overTheLine(): Modifier = layout { measurable, constraints ->
+    val placeable = measurable.measure(constraints.copy(minHeight = 0, maxHeight = Constraints.Infinity))
+    layout(placeable.width, 0) { placeable.place(0, -placeable.height / 2) }
 }
 
 /** The row's line: off; every Wi-Fi pauses (nothing is let through); else the two lists' counts (the board's). */
