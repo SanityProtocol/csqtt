@@ -633,7 +633,7 @@ async fn run_group(
                     && workers.is_empty()
                     && group_creds.is_unavailable()
                 {
-                    crate::log_error!("[ГРУППА #{group_id}] Credentials недоступны или исчерпаны, группа остановлена");
+                    crate::log_error!("[ГРУППА #{group_id}] Credentials недоступны, группа остановлена");
                     break;
                 }
             }
@@ -833,7 +833,6 @@ impl GroupCredentials {
     fn is_unavailable(&self) -> bool {
         self.availability.unavailable.load(Ordering::Acquire)
     }
-
 
     fn cancellation_token(&self) -> CancellationToken {
         self.availability.cancel.clone()
@@ -1705,7 +1704,7 @@ impl GroupTable {
     }
 
     /// A group ended. One handed another link meanwhile may start again on it; one that ended on its own link (the run
-    /// stopping) is not started again, as before.
+    /// stopping, or outside account entry its link dead) is not started again, as before.
     fn ended(&mut self, group_index: usize) {
         self.running.remove(&group_index);
         if self.started.get(&group_index).copied() != self.link_of(group_index) {

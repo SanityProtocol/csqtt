@@ -577,8 +577,8 @@ mod tests {
     /// target, no tick, no `busy`, no word at a registration — and says only the numbers a dead link's handover let go of.
     #[test]
     fn a_fixed_count_says_only_what_a_dead_link_let_go_of() {
-        let (demand, target) = fixed(9, 9);
-        assert_eq!((at(&target), demand.demand(), kept_in(Some(&demand), 9)), (9, 9, 9), "the fixed form touched the target");
+        let (demand, target) = fixed(9, 6);
+        assert_eq!((at(&target), demand.demand(), kept_in(Some(&demand), 9)), (6, 9, 9), "the fixed form touched the target");
         set_target_in(Some(&demand), 12, &target, None);
         assert_eq!(at(&target), 12, "the server's number is a fixed run's target, as with nothing installed");
         set_target_in(Some(&demand), 9, &target, None);
@@ -593,10 +593,14 @@ mod tests {
         let word = demand.keep_due(1).expect("a dead link's numbers are said");
         assert_eq!(demand.keep_message(), format!("KEEP:{word}:7e"));
         assert_eq!(demand.keep_due(7), None);
-        // an older server: the flag alone — its limit under the count stays the target, nothing is said
-        let (old, old_target) = fixed(9, 9);
-        set_target_in(Some(&old), 6, &old_target, None);
+        // an older server (its first connect line says no keep-v1): the flag alone — its limit under the count stays the
+        // target — and nothing is said at a dead link
+        let target = Arc::new(AtomicUsize::new(9));
+        let old = StreamDemand::fixed(9, target.clone(), Arc::new(Notify::new()));
+        set_target_in(Some(&old), 6, &target, None);
         old.server_says_it_keeps(false);
-        assert_eq!((at(&old_target), old.demand()), (6, 9), "an older server's connect line moved a fixed run's target");
+        assert_eq!((at(&target), old.demand()), (6, 9), "an older server's connect line moved a fixed run's target");
+        old.links(6);
+        assert_eq!(old.keep_due(1), None, "a word to a server that cannot keep");
     }
 }
