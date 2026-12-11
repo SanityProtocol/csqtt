@@ -1576,6 +1576,33 @@ fn contains_os_error_code(message: &str, code: i32) -> bool {
     })
 }
 
+/// The links a run is given, by kind (card p3-teams-links, plan CALL-PROVIDERS §13 C1): VK call hashes, which only an
+/// account joins, and VK Teams links, which guests join — told apart by the host (`vk_teams::link_code`) and each kept
+/// whole. One list carries both (`CSQTT_VK_HASHES`); a core before this card dropped a Teams link (`normalize_hash`).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct CallLinks {
+    pub vk: Vec<String>,
+    pub teams: Vec<String>,
+}
+
+/// At most this many of each kind (the VK hashes' cap of the run, `MAX_VK_HASHES`, and the same for Teams links).
+pub const MAX_LINKS_OF_A_KIND: usize = 6;
+
+pub fn parse_links(raw: &str) -> CallLinks {
+    let mut teams: Vec<String> = Vec::new();
+    for token in raw.split([',', ';', '\n', '\r', '\t', ' ']) {
+        if let Some(code) = crate::vk_teams::link_code(token) {
+            let link = crate::vk_teams::link_of(code);
+            if !teams.contains(&link) && teams.len() < MAX_LINKS_OF_A_KIND {
+                teams.push(link);
+            }
+        }
+    }
+    let mut vk = parse_hashes(raw);
+    vk.truncate(MAX_LINKS_OF_A_KIND);
+    CallLinks { vk, teams }
+}
+
 pub fn parse_hashes(raw: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     raw.split([',', ';', '\n', '\r', '\t', ' '])
@@ -1842,6 +1869,7 @@ mod tests {
                 crate::captcha::CaptchaSolver::new("auto", cancel.clone()),
                 None,
                 None,
+                None,
                 events.clone(),
             )),
             demand: dispatcher.demand.clone(),
@@ -2002,6 +2030,25 @@ mod tests {
     #[test]
     fn rejects_unrelated_http_urls() {
         assert!(parse_hashes("https://example.com/not-a-call").is_empty());
+    }
+
+    #[test]
+    fn links_are_told_apart_by_kind_and_teams_links_kept_whole() {
+        let code = |n: usize| format!("{}{n}", "T".repeat(55));
+        let team = |n: usize| format!("https://calls.myteam.mail.ru/join/{}", code(n));
+        let raw = format!("abcdefghijklmnop1,{},https://vk.com/call/join/abcdefghijklmnop2 {} ;{}", team(1), team(2), team(1));
+        let links = parse_links(&raw);
+        assert_eq!(links.vk, vec!["abcdefghijklmnop1", "abcdefghijklmnop2"]);
+        assert_eq!(links.teams, vec![team(1), team(2)], "whole, deduplicated, in order");
+        // a hash check and the account's run see no Teams link: today's reader drops it
+        assert_eq!(parse_hashes(&raw), links.vk);
+        // a Teams code alone is a VK hash (it is never carried bare), a near miss is neither kind
+        assert_eq!(parse_links(&code(3)).teams, Vec::<String>::new());
+        assert!(parse_links(&format!("https://www.calls.myteam.mail.ru/join/{}", code(4))).teams.is_empty());
+        // six of each kind at most
+        let many: Vec<String> = (0..8).map(team).chain((0..8).map(|n| format!("abcdefghijklmnop{n}"))).collect();
+        let links = parse_links(&many.join(","));
+        assert_eq!((links.teams.len(), links.vk.len()), (MAX_LINKS_OF_A_KIND, MAX_LINKS_OF_A_KIND));
     }
 
     #[test]

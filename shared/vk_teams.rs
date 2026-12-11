@@ -89,6 +89,10 @@ pub enum Refusal {
     /// OK's 14 (a captcha) on the guest path: no solver takes this shape (anton48 does not solve it either); the gate
     /// pauses and the stream says «VK просит капчу».
     Captcha,
+    /// A join's answer only ([joined], card p3-teams-links): the link itself cannot be joined — its call is gone (VK's
+    /// dead-call codes, «call not found», `join_link.decode_error`) or it is not a Teams call (OK's 1114, «Can't join
+    /// conversation of type VK from client of type VK_TEAMS», M-T4). The next link is tried; guests are not closed.
+    DeadLink(i64, String),
 }
 
 impl Refusal {
@@ -298,8 +302,9 @@ pub fn hangup_post(session_key: &str, conversation_id: &str) -> Post {
     post
 }
 
-/// `vchat.joinConversationByLink` of a Teams link's code (anton48's capabilities 253F): card B's, kept here so the
-/// shapes stay one copy. A Teams guest cannot join a VK call (M-T4, `1114`).
+/// `vchat.joinConversationByLink` of a Teams link's code (anton48's capabilities 253F; the guest registered with
+/// [join_scope]). Its answer carries the login (`turn_server`) and the conversation's `id`, hung up at once. A Teams guest
+/// cannot join a VK call (M-T4, `1114`): [joined].
 pub fn join_post(session_key: &str, call_token: &str, code: &str) -> Post {
     Post::form(
         CALLS_API.to_owned(),
@@ -315,6 +320,56 @@ pub fn join_post(session_key: &str, call_token: &str, code: &str) -> Post {
             ("capabilities", "253F"),
         ],
     )
+}
+
+// ---------------------------------------------------------------- Teams links (card p3-teams-links)
+
+/// The host of a VK Teams (VK WorkSpace) call link: what makes a link that kind, here and in the app (anton48's rule).
+pub const LINK_HOST: &str = "calls.myteam.mail.ru";
+
+/// The code of a VK Teams call link, or None for anything else: `https://calls.myteam.mail.ru/join/<code>` — https, the
+/// host as written (any case, no `www.`), no user, port, query or fragment, a code of 16–128 characters of
+/// `A–Z a–z 0–9 - _` (anton48 `CallListLink.callLink`, the same rule). The one Rust copy: the core and the server ask
+/// it; a link is always carried WHOLE, never as its code, which would read as a VK hash.
+pub fn link_code(link: &str) -> Option<&str> {
+    let link = link.trim();
+    let scheme = link.get(..8)?;
+    if !scheme.eq_ignore_ascii_case("https://") {
+        return None;
+    }
+    let rest = &link[8..];
+    let (host, path) = rest.split_at(rest.find('/')?);
+    if !host.eq_ignore_ascii_case(LINK_HOST) {
+        return None;
+    }
+    let code = path.strip_prefix("/join/")?;
+    let token = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_';
+    ((16..=128).contains(&code.len()) && code.bytes().all(token)).then_some(code)
+}
+
+/// The link of a code a Teams call's creation answered (its `join_link`, M-T1: a code, not a URL).
+pub fn link_of(code: &str) -> String {
+    format!("https://{LINK_HOST}/join/{code}")
+}
+
+/// The scope a guest who joins a link registers with: `calls/` and the link's code (the measured shape; anton48's).
+pub fn join_scope(code: &str) -> String {
+    format!("calls/{code}")
+}
+
+/// What a join (`vchat.joinConversationByLink`) answered: Ok, or the refusal it is. The link's own trouble — a dead call
+/// or OK's 1114 — is [`Refusal::DeadLink`]: on this step it is the link's, never guests closed (which would move «Авто»
+/// to the account, or stop «Без входа», while the next link works). Everything else as [ok_status].
+pub fn joined(value: &Value, http: u16) -> Result<(), Refusal> {
+    const STEP: &str = "vchat.joinConversationByLink";
+    if http == 429 {
+        return Err(Refusal::RateLimited(format!("{STEP}: HTTP 429")));
+    }
+    match Answer::of(value, Site::Ok) {
+        Answer::DeadCall(code, message) => Err(Refusal::DeadLink(code, message)),
+        Answer::Other(1114, message) => Err(Refusal::DeadLink(1114, message)),
+        _ => ok_status(value, http, STEP),
+    }
 }
 
 /// A login's relay hosts, each once, in the order the login names them (a Teams login names two, M-T1).
@@ -435,6 +490,54 @@ pub(crate) mod tests {
         );
         assert_eq!(guest_of(&json!({"status": {"code": 20000}, "results": {"token": "t", "sn": "s"}}), 200, 99).unwrap().ts, "99");
         assert!(matches!(aimsid_of(&json!({"response": {"statusCode": 200, "data": {}}}), 200), Err(Refusal::Closed(_))));
+    }
+
+    #[test]
+    fn a_teams_link_is_told_by_its_host_and_kept_whole() {
+        let code = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdEfGhIjKlMnOpQr";
+        let link = link_of(code);
+        assert_eq!(link, format!("https://calls.myteam.mail.ru/join/{code}"));
+        assert_eq!(link_code(&link), Some(code));
+        assert_eq!(link_code(&format!("  HTTPS://Calls.MyTeam.Mail.Ru/join/{code} ")), Some(code));
+        for other in [
+            format!("http://calls.myteam.mail.ru/join/{code}"),
+            format!("https://www.calls.myteam.mail.ru/join/{code}"),
+            format!("https://calls.myteam.mail.ru:443/join/{code}"),
+            format!("https://user@calls.myteam.mail.ru/join/{code}"),
+            format!("https://calls.myteam.mail.ru/join/{code}?x=1"),
+            format!("https://calls.myteam.mail.ru/join/{code}#x"),
+            format!("https://calls.myteam.mail.ru/join/{code}/"),
+            format!("https://calls.myteam.mail.ru/call/join/{code}"),
+            "https://calls.myteam.mail.ru/join/short".to_owned(),
+            format!("https://calls.myteam.mail.ru/join/{}", "a".repeat(129)),
+            "https://calls.myteam.mail.ru/join/abcdefghijklmnop%20".to_owned(),
+            format!("https://vk.com/call/join/{code}"),
+            code.to_owned(),
+            String::new(),
+        ] {
+            assert_eq!(link_code(&other), None, "{other}");
+        }
+        assert_eq!(link_code(&format!("https://calls.myteam.mail.ru/join/{}", "a".repeat(128))).map(str::len), Some(128));
+        assert_eq!(join_scope("c0de"), "calls/c0de");
+    }
+
+    #[test]
+    fn a_joins_answer_tells_a_dead_link_from_guests_closed() {
+        let dead = |value: Value| matches!(joined(&value, 200), Err(Refusal::DeadLink(..)));
+        // M-T4's two measured refusals (teams/run3.log)
+        assert!(dead(json!({"error_code": 1114, "error_msg": "VCHAT_DETAILED_ERROR : <...> Can't join conversation of type VK from client of type VK_TEAMS"})));
+        assert!(dead(json!({"error_code": 1114, "error_msg": "VCHAT_DETAILED_ERROR : join_link.decode_error"})));
+        assert!(dead(json!({"error_code": 1107, "error_msg": "EXTERNAL_API_ERROR : 9000:Call not found"})));
+        assert!(dead(json!({"error_code": 951, "error_msg": "x"})));
+        // guests closed, a limit and a captcha stay what they are
+        assert!(matches!(joined(&json!({"error_code": 9005, "error_msg": "x"}), 200), Err(Refusal::Closed(_))));
+        assert!(matches!(joined(&json!({"error_code": 9, "error_msg": "flood control"}), 200), Err(Refusal::RateLimited(_))));
+        assert!(matches!(joined(&json!({}), 429), Err(Refusal::RateLimited(_))));
+        assert_eq!(joined(&json!({"error_code": 14, "error_msg": "captcha"}), 200), Err(Refusal::Captcha));
+        assert!(matches!(joined(&json!({"error_code": 2, "error_msg": "x"}), 200), Err(Refusal::Closed(_))));
+        assert_eq!(joined(&json!({"id": "c", "turn_server": {}}), 200), Ok(()));
+        // the other steps still read a dead call as their own trouble (card A's table, unchanged)
+        assert!(matches!(ok_status(&json!({"error_code": 951, "error_msg": "x"}), 200, "s"), Err(Refusal::Closed(_))));
     }
 
     #[test]

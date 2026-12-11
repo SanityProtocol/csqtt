@@ -141,6 +141,8 @@ pub struct VkAuth {
     auto_js: Option<Arc<OwnCall>>,
     /// «По хешам» (`account`): the account that joins the server's calls
     account: Option<Arc<Account>>,
+    /// «По ссылкам» as a guest (`links`, card p3-teams-links): the run's VK Teams links, joined by guests
+    links: Option<Arc<crate::vk_guest::LinkRun>>,
     profile: Profile,
     credentials: Arc<[VkCredentials]>,
     captcha: Arc<CaptchaSolver>,
@@ -169,6 +171,7 @@ impl VkAuth {
         captcha: Arc<CaptchaSolver>,
         auto_js: Option<Arc<OwnCall>>,
         account: Option<Arc<Account>>,
+        links: Option<Arc<crate::vk_guest::LinkRun>>,
         events: Events,
     ) -> Self {
         let mode = if mode.eq_ignore_ascii_case("auto_js") {
@@ -179,6 +182,8 @@ impl VkAuth {
             "legacy"
         } else if mode.eq_ignore_ascii_case("server") {
             "server"
+        } else if mode.eq_ignore_ascii_case("links") {
+            "links"
         } else {
             "vkcalls"
         };
@@ -186,6 +191,7 @@ impl VkAuth {
             mode: Arc::from(mode),
             auto_js,
             account,
+            links,
             profile,
             credentials: load_credentials(client_ids).into(),
             captcha,
@@ -247,6 +253,13 @@ impl VkAuth {
                     self.note_account_failure(error);
                 }
                 return result;
+            }
+            // «По ссылкам» as a guest (card p3-teams-links): a fresh guest joins one of the run's VK Teams links
+            "links" => {
+                return match self.links.as_ref() {
+                    Some(links) => links.credentials(stream_id / 100).await,
+                    None => Err(anyhow::anyhow!("ссылок VK Teams нет")),
+                };
             }
             // «С сервера»: the logins the server made under its own account; no VK request of the core's own
             "server" => {
@@ -1047,6 +1060,7 @@ mod tests {
             CaptchaSolver::new("auto", tokio_util::sync::CancellationToken::new()),
             None,
             None,
+            None,
             events.clone(),
         )
     }
@@ -1059,6 +1073,7 @@ mod tests {
             ("ACCOUNT", "account"),
             ("auto_js", "auto_js"),
             ("legacy", "legacy"),
+            ("links", "links"),
             ("vkcalls", "vkcalls"),
             ("something", "vkcalls"),
         ] {

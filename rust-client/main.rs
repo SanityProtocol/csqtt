@@ -89,7 +89,7 @@ use turn_endpoint::TurnTransportMode;
 use turn_ip_pool::{TurnIpPool, parse_custom_turn_ips};
 use worker::{
     DemandGate, GROUPS_PER_CREDENTIAL, GroupContext, PauseGate, RuntimeParams,
-    WORKER_START_INTERVAL, WORKERS_PER_GROUP, WorkerStartPacer, parse_hashes, run_groups,
+    WORKER_START_INTERVAL, WORKERS_PER_GROUP, WorkerStartPacer, parse_hashes, parse_links, run_groups,
 };
 use wrap::derive_wrap_key;
 
@@ -278,7 +278,9 @@ async fn run(arguments: Arguments) -> Result<i32> {
     // «С сервера» (card p3-vk-server-calls): the server's logins, no VK account and no VK request of the core's own
     let server_mode = arguments.vk_hash_mode == "server";
     let mut vk_auth_mode = if server_mode { "server".to_owned() } else { arguments.vk_auth_mode.clone() };
-    let account_entry = !js_hash_mode && !server_mode && vk_auth_mode.eq_ignore_ascii_case("account");
+    // «По ссылкам» (`-vk-auth-mode account`): VK hashes joined by the account, VK Teams links joined by guests — which
+    // the run takes is decided at its start (card p3-teams-links, plan CALL-PROVIDERS §13 C2)
+    let links_way = !js_hash_mode && !server_mode && vk_auth_mode.eq_ignore_ascii_case("account");
     let js_auth_mode = if vk_auth_mode == "auto_js" && !js_hash_mode {
         crate::log_error!(
             "[КЛИЕНТ] Предупреждение: режим «Свой звонок» неприменим без своего звонка, переключаем на vkcalls"
@@ -292,11 +294,10 @@ async fn run(arguments: Arguments) -> Result<i32> {
         bail!("[КЛИЕНТ] Нужны -peer и ссылки VK");
     }
     let identity = vk_guest::Identity::parse(&arguments.vk_identity)?;
-    // a VK Teams guest cannot join a VK call (M-T4, 1114): «По ссылкам» into VK links is the account's
-    if account_entry && identity == vk_guest::Identity::Guest {
-        bail!("[КЛИЕНТ] В ссылки VK гостем не войти: «По ссылкам» с -vk-identity guest");
-    }
-    let own_identity = if js_hash_mode { identity } else { vk_guest::Identity::Account };
+    // a VK Teams guest cannot join a VK call (M-T4, 1114), nor an account a Teams one: each kind its own identity
+    let call_links = if links_way { parse_links(&arguments.vk) } else { worker::CallLinks::default() };
+    let teams_first = links_way && identity != vk_guest::Identity::Account && !call_links.teams.is_empty();
+    let own_identity = if js_hash_mode || links_way { identity } else { vk_guest::Identity::Account };
     let password = std::env::var("CSQTT_PASSWORD").unwrap_or_default();
     if password.is_empty() {
         bail!("[КЛИЕНТ] Нужен пароль в переменной CSQTT_PASSWORD");
@@ -319,7 +320,12 @@ async fn run(arguments: Arguments) -> Result<i32> {
     // first on stdin, and the app's fresh tokens later (`VK_TOKEN:`, taken off the control lines). «Свой звонок» under
     // «Авто» starts with no token — its first is asked when the run moves to the account — and «Без входа» uses none
     // (card p3-teams-guests).
-    let bootstrap = if js_hash_mode || account_entry { Some(read_vk_js_bootstrap(&mut stdin).await?) } else { None };
+    let bootstrap = if js_hash_mode || links_way { Some(read_vk_js_bootstrap(&mut stdin).await?) } else { None };
+    if links_way && identity == vk_guest::Identity::Guest && call_links.teams.is_empty() {
+        // «Без входа» joins Teams links only (the app's start check stops before this)
+        events.error(vk_guest::EVENT_LINKS_DEAD, "Нет рабочих ссылок VK Teams", true);
+        bail!("[КЛИЕНТ] Нет ссылок VK Teams: «По ссылкам» с -vk-identity guest");
+    }
     let account = match bootstrap {
         Some(bootstrap) if own_identity != vk_guest::Identity::Guest => {
             let hook = vk_account::CaptchaHook {
@@ -367,10 +373,38 @@ async fn run(arguments: Arguments) -> Result<i32> {
     } else {
         None
     };
+    // «По ссылкам» with VK Teams links under «Без входа» or «Авто»: the first guest joins before the tunnel starts; «Авто»
+    // whose guest is refused, unanswered or meets only dead links goes on with the account on the VK hashes (§13 C2)
+    let link_run = if teams_first {
+        let guests = vk_guest::Guests::joining(
+            Box::new(vk_account::HttpTransport::new(&session_profile)?),
+            vk_guest::Links::new(call_links.teams.clone(), link_turn(device_id.as_deref()), events.clone()),
+        );
+        let run = Arc::new(vk_guest::LinkRun::new(guests, identity == vk_guest::Identity::Auto, events.clone(), cancel.clone()));
+        match run.start().await {
+            Ok(()) => Some(run),
+            Err(error) if identity == vk_guest::Identity::Auto => {
+                account_after_guest(&error, account.as_ref(), &call_links.vk, &events).await?;
+                crate::log_error!("[VK TEAMS] {error}. Переход на аккаунт VK: ссылки VK");
+                events.identity("account", error.reason());
+                None
+            }
+            Err(error) => bail!("[VK TEAMS] {error}"),
+        }
+    } else {
+        None
+    };
+    let account_entry = links_way && link_run.is_none();
+    if link_run.is_some() {
+        vk_auth_mode = "links".to_owned();
+    }
     let hash_source = if let Some(own_call) = own_call.as_ref() {
         let (hash, active) = own_call.start().await?;
         js_calls = active;
         hash
+    } else if link_run.is_some() {
+        // one stand-in hash: every group's credentials are a guest's join of one of the links (vk_guest::Links)
+        vk_guest::GUEST_HASH.to_owned()
     } else if server_mode {
         // one stand-in hash: every group is the server's, its credentials the group's logins (server_logins::get)
         "server".to_owned()
@@ -446,6 +480,7 @@ async fn run(arguments: Arguments) -> Result<i32> {
         captcha.clone(),
         own_call.clone(),
         account.clone().filter(|_| account_entry),
+        link_run.clone(),
         events.clone(),
     ));
     let stats = Arc::new(Stats {
@@ -724,6 +759,44 @@ async fn run(arguments: Arguments) -> Result<i32> {
         Some(Termination::TunLost) => Ok(EXIT_TUN_LOST),
         Some(Termination::Fatal) => bail!("аварийное завершение TUN или UDP задачи"),
     }
+}
+
+/// Where a phone's backup list of VK Teams links starts (§13 C3): its device id read as a number, so a server's phones
+/// spread over the server's links; 0 without one (an old app, csq-socks).
+fn link_turn(device_id: Option<&str>) -> usize {
+    device_id.and_then(|hex| u64::from_str_radix(hex.get(..12)?, 16).ok()).unwrap_or(0) as usize
+}
+
+/// «По ссылкам» under «Авто» whose guest gave nothing at the start (§13 C2): the account on the VK hashes, its first token
+/// asked now when the app gave none. No VK hash, or no account on the phone, ends the run with the guest path's reason (a
+/// stop the app shows, as «Свой звонок»'s card A does); a refused account with the account's words.
+async fn account_after_guest(
+    error: &vk_guest::GuestError,
+    account: Option<&Arc<vk_account::Account>>,
+    vk_hashes: &[String],
+    events: &Events,
+) -> Result<()> {
+    let guest_stop = |why: &str| {
+        let (code, text) = error.event();
+        events.error(code, text, true);
+        anyhow::anyhow!("[VK TEAMS] {error}: {why}")
+    };
+    if vk_hashes.is_empty() {
+        return Err(guest_stop("ссылок VK для аккаунта нет"));
+    }
+    let Some(account) = account else {
+        return Err(guest_stop("аккаунта VK нет"));
+    };
+    if let Err(failure) = account.first_token().await {
+        if failure.downcast_ref::<vk_account::NoAccountGiven>().is_some() {
+            return Err(guest_stop("аккаунта VK на телефоне нет"));
+        }
+        if let Some(unusable) = vk_account::unusable_of(&failure) {
+            events.error(&unusable.event_code(), &unusable.user_message(), true);
+        }
+        return Err(failure);
+    }
+    Ok(())
 }
 
 async fn leave_js_creator_after_ready_workers(
@@ -1436,6 +1509,61 @@ mod worker_count_tests {
         let default = Arguments::parse_from(["client"]);
         assert!(!default.require_bind);
         assert_eq!(SrtpMode::parse(&default.srtp_mode).unwrap(), SrtpMode::Dtls);
+    }
+
+    #[test]
+    fn a_phones_turn_is_its_device_id_and_none_is_zero() {
+        assert_eq!(link_turn(None), 0);
+        assert_eq!(link_turn(Some("not hex at all, no")), 0);
+        assert_eq!(link_turn(Some("00000000000b0123456789abcdef0123")), 11);
+        assert_ne!(link_turn(Some("a1b2c3d4e5f60718293a4b5c6d7e8f90")) % 2, link_turn(Some("a1b2c3d4e5f70718293a4b5c6d7e8f90")) % 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn auto_on_links_moves_to_the_account_only_with_vk_links_and_an_account() {
+        use crate::vk_account::tests::{Script, answer_line, deferred_account_with};
+        let refused = vk_guest::GuestError::Refused(crate::vk_teams::Refusal::Closed("x".into()));
+        let fatal_of = |events: &Events| -> Vec<String> {
+            events.captured().into_iter().filter(|(kind, _)| kind == "ERROR").map(|(_, json)| json).collect()
+        };
+        // no VK link for the account: the guest path's stop
+        let events = Events::new(true);
+        let (account, _) = deferred_account_with(&Arc::new(Script::default()));
+        assert!(account_after_guest(&refused, Some(&account), &[], &events).await.is_err());
+        assert!(fatal_of(&events)[0].contains(vk_guest::EVENT_GUEST_CLOSED));
+        // the phone holds no account: asked once, «» → the guest path's stop
+        let events = Events::new(true);
+        let (account, asked) = deferred_account_with(&Arc::new(Script::default()));
+        let answer = {
+            let (account, asked) = (account.clone(), asked.clone());
+            tokio::spawn(async move {
+                while asked.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                account.submit_answer(&answer_line(""));
+            })
+        };
+        let dead = vk_guest::GuestError::LinksDead;
+        assert!(account_after_guest(&dead, Some(&account), &["hash1".into()], &events).await.is_err());
+        answer.await.unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert!(fatal_of(&events)[0].contains(vk_guest::EVENT_LINKS_DEAD), "dead links' own words: {:?}", fatal_of(&events));
+        // a token given: the run goes on with the account, nothing said
+        let events = Events::new(true);
+        let (account, asked) = deferred_account_with(&Arc::new(Script::default()));
+        let answer = {
+            let (account, asked) = (account.clone(), asked.clone());
+            tokio::spawn(async move {
+                while asked.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                account.submit_answer(&answer_line("vk1.a.fresh"));
+            })
+        };
+        account_after_guest(&refused, Some(&account), &["hash1".into()], &events).await.unwrap();
+        answer.await.unwrap();
+        assert_eq!(&*account.current_token(), "vk1.a.fresh");
+        assert!(fatal_of(&events).is_empty());
     }
 
     #[test]

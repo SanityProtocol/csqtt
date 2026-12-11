@@ -1145,6 +1145,7 @@ impl std::fmt::Display for GuestFail {
             Self::Refused(Refusal::Closed(detail)) => write!(formatter, "VK закрыл вход гостям ({detail})"),
             Self::Refused(Refusal::RateLimited(detail)) => write!(formatter, "лимит VK для гостей ({detail})"),
             Self::Refused(Refusal::Captcha) => write!(formatter, "VK просит капчу у гостя"),
+            Self::Refused(Refusal::DeadLink(code, message)) => write!(formatter, "ссылка VK Teams не работает ({code} {message})"),
             Self::NoAnswer(detail) => write!(formatter, "VK Teams не отвечает ({detail})"),
         }
     }

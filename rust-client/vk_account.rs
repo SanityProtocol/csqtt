@@ -388,6 +388,16 @@ impl Account {
         Ok(fresh)
     }
 
+    /// «Авто»'s first token, asked now when the app gave none (card p3-teams-links: «По ссылкам» moves to the account at
+    /// its start, before the tunnel, as «Свой звонок»'s does in its own call's first request). [NoAccountGiven]: the phone
+    /// holds no account.
+    pub async fn first_token(&self) -> Result<()> {
+        if self.current_token().is_empty() {
+            self.fresh_token("").await?;
+        }
+        Ok(())
+    }
+
     /// One request, its transport failures retried, VK's captcha answered through the solver and the request sent
     /// again with its answer (§2.8). A 14 the solver cannot take fails with [`VkCaptchaRefused`].
     pub async fn request(

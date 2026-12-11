@@ -12,6 +12,11 @@
 //!   gets no answer (three transport tries, or 20 s). The account's first token is asked then with `VK_TOKEN_NEEDED`;
 //!   none ends the run with the guest path's reason. A limit or a captcha is the gate's, never a reason to switch.
 //!   «Без входа» never switches; «Аккаунт VK» never tries the guest. `VK_IDENTITY` says which the run is on.
+//!
+//! «По ссылкам» as a guest (card p3-teams-links, plan CALL-PROVIDERS §13): the run's VK Teams links, each joined by fresh
+//! guests (`calls/<code>`, `joinConversationByLink`, a hang-up after the join) — the same pairs, gate and 20 s as the own
+//! call, a join in place of a creation ([`LinkRun`]). A link that cannot be joined is dead for the run (said once as a dead
+//! hash is) and the pair takes the next working link.
 
 use crate::auth::{TurnCredentials, VkRateLimitError, VkRateLimitType, parse_turn_credentials};
 use crate::events::Events;
@@ -32,8 +37,14 @@ use uuid::Uuid;
 /// The fatal events a run that cannot go on as a guest ends with (the app's stop causes, D15 / D16).
 pub const EVENT_GUEST_CLOSED: &str = "VK_GUEST_CLOSED";
 pub const EVENT_GUEST_UNREACHABLE: &str = "VK_GUEST_UNREACHABLE";
+/// «По ссылкам» as a guest: no VK Teams link of the run can be joined (none given, or every one dead).
+pub const EVENT_LINKS_DEAD: &str = "VK_TEAMS_LINKS_DEAD";
+/// «По ссылкам» under «Авто»: the guest's run ends with no fatal word so the app starts it again on the account — said in
+/// «Логи» by a word that is not fatal (the canvas, teams-links/logs, #5).
+pub const EVENT_LINK_RUN_RESTARTS: &str = "VK_TEAMS_RESTART";
 const GUEST_CLOSED_TEXT: &str = "VK закрыл вход гостям";
 const GUEST_UNREACHABLE_TEXT: &str = "Из этой сети нет входа гостем";
+const LINKS_DEAD_TEXT: &str = "Нет рабочих ссылок VK Teams";
 /// The run's stand-in hash for a guest own call: its groups' credentials are the guests' (`OwnCall::credentials`).
 pub const GUEST_HASH: &str = "teams";
 
@@ -87,26 +98,31 @@ pub enum GuestError {
     Refused(Refusal),
     /// The guest path did not answer: three transport tries of one request failed, or the whole mint took 20 s.
     NoAnswer(String),
+    /// «По ссылкам»: every VK Teams link of the run is dead — no guest can get a login from them.
+    LinksDead,
 }
 
 impl GuestError {
-    /// A reason «Авто» moves to the account for: guests closed, or no answer. A limit and a captcha are the gate's.
+    /// A reason «Авто» moves to the account for: guests closed, no answer, or no working link left. A limit and a
+    /// captcha are the gate's.
     pub fn switches(&self) -> bool {
-        matches!(self, Self::Refused(Refusal::Closed(_)) | Self::NoAnswer(_))
+        matches!(self, Self::Refused(Refusal::Closed(_)) | Self::NoAnswer(_) | Self::LinksDead)
     }
 
     /// The fatal event a run that cannot go on without the guest path ends with, and its words.
-    fn event(&self) -> (&'static str, &'static str) {
+    pub fn event(&self) -> (&'static str, &'static str) {
         match self {
             Self::NoAnswer(_) => (EVENT_GUEST_UNREACHABLE, GUEST_UNREACHABLE_TEXT),
+            Self::LinksDead => (EVENT_LINKS_DEAD, LINKS_DEAD_TEXT),
             _ => (EVENT_GUEST_CLOSED, GUEST_CLOSED_TEXT),
         }
     }
 
-    /// `VK_IDENTITY`'s reason for a switch.
-    fn reason(&self) -> &'static str {
+    /// `VK_IDENTITY`'s reason for a switch: none for dead links, whose own `CALL_UNAVAILABLE` lines said it (plan §13 C5).
+    pub fn reason(&self) -> &'static str {
         match self {
             Self::NoAnswer(_) => "no_answer",
+            Self::LinksDead => "",
             _ => "closed",
         }
     }
@@ -118,19 +134,59 @@ impl std::fmt::Display for GuestError {
             Self::Refused(Refusal::Closed(detail)) => write!(formatter, "{GUEST_CLOSED_TEXT} ({detail})"),
             Self::Refused(Refusal::RateLimited(detail)) => write!(formatter, "лимит VK для гостей ({detail})"),
             Self::Refused(Refusal::Captcha) => write!(formatter, "VK просит капчу у гостя"),
+            Self::Refused(Refusal::DeadLink(code, message)) => write!(formatter, "ссылка VK Teams не работает ({code} {message})"),
             Self::NoAnswer(detail) => write!(formatter, "VK Teams не отвечает ({detail})"),
+            Self::LinksDead => write!(formatter, "{LINKS_DEAD_TEXT}"),
         }
     }
 }
 
 impl std::error::Error for GuestError {}
 
-/// The guests of a run: the gate, and each pair of credential sets' guest split by relay host.
+/// The guests of a run: the gate, and each pair of credential sets' guest split by relay host. A guest makes its own call
+/// («Свой звонок»), or joins one of the run's VK Teams links («По ссылкам», [`Links`]).
 pub struct Guests {
     transport: Box<dyn GuestTransport>,
     gate: Gate,
     pairs: tokio::sync::Mutex<HashMap<usize, Pair>>,
     timeout: Duration,
+    links: Option<Links>,
+}
+
+/// «По ссылкам»'s VK Teams links of a run, whole (`https://calls.myteam.mail.ru/join/<code>`), and which are dead.
+///
+/// **A backup list (D19, M-T12 2026-12-11: no gain from several links at once — VK caps an allocation, not a relay
+/// host):** one link carries the run; the next takes over when it dies. The list starts at link `turn` mod k, so the
+/// phones of one server, each turning by its own device id, start on different links of the server's set instead of all
+/// on its first (plan §13 C3).
+pub struct Links {
+    links: Vec<String>,
+    dead: StdMutex<Vec<bool>>,
+    turn: usize,
+    events: Events,
+}
+
+impl Links {
+    pub fn new(links: Vec<String>, turn: usize, events: Events) -> Self {
+        let dead = StdMutex::new(vec![false; links.len()]);
+        Self { links, dead, turn, events }
+    }
+
+    /// The link every guest of the run joins: the first working one in the run's order. None: every link is dead.
+    fn place(&self) -> Option<usize> {
+        let dead = self.dead.lock().unwrap_or_else(|error| error.into_inner());
+        let count = self.links.len();
+        (0..count).map(|step| (self.turn + step) % count).find(|index| !dead[*index])
+    }
+
+    /// Link `index` cannot be joined: dead for the rest of the run, said once (as a dead hash is: `CALL_UNAVAILABLE`).
+    fn died(&self, index: usize, code: i64, message: &str) {
+        let first = !std::mem::replace(&mut self.dead.lock().unwrap_or_else(|error| error.into_inner())[index], true);
+        if first {
+            crate::log_error!("[VK TEAMS] Ссылка {} не работает: {code} {message}", index + 1);
+            self.events.call_unavailable(&self.links[index], code);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -146,7 +202,12 @@ impl Guests {
     }
 
     fn with_timeout(transport: Box<dyn GuestTransport>, timeout: Duration) -> Self {
-        Self { transport, gate: Gate::default(), pairs: tokio::sync::Mutex::new(HashMap::new()), timeout }
+        Self { transport, gate: Gate::default(), pairs: tokio::sync::Mutex::new(HashMap::new()), timeout, links: None }
+    }
+
+    /// «По ссылкам»: guests that join the run's VK Teams links.
+    pub fn joining(transport: Box<dyn GuestTransport>, links: Links) -> Self {
+        Self { links: Some(links), ..Self::new(transport) }
     }
 
     /// The credentials of credential set `id` (1-based, as the worker numbers them): its half of its pair's guest the
@@ -183,10 +244,33 @@ impl Guests {
         Ok(())
     }
 
-    /// One guest's own call, after the gate: its whole login. No answer within 20 s is «no answer».
+    /// One guest's login: its own call, or a join of the run's link — a dead link's guest takes the next working link at
+    /// once, a guest of its own each. None left: [`GuestError::LinksDead`], with no request.
     async fn mint(&self) -> Result<TurnCredentials, GuestError> {
+        let Some(links) = self.links.as_ref() else {
+            return self.guest(None).await;
+        };
+        loop {
+            let Some(index) = links.place() else {
+                return Err(GuestError::LinksDead);
+            };
+            match self.guest(Some(&links.links[index])).await {
+                Err(GuestError::Refused(Refusal::DeadLink(code, message))) => links.died(index, code, &message),
+                result => return result,
+            }
+        }
+    }
+
+    /// One guest, after the gate: its whole login. No answer within 20 s is «no answer».
+    async fn guest(&self, link: Option<&str>) -> Result<TurnCredentials, GuestError> {
         self.gate.pass().await;
-        let result = match tokio::time::timeout(self.timeout, self.steps()).await {
+        let steps = async {
+            match link {
+                Some(link) => self.join_steps(link).await,
+                None => self.steps().await,
+            }
+        };
+        let result = match tokio::time::timeout(self.timeout, steps).await {
             Ok(result) => result,
             Err(_) => Err(GuestError::NoAnswer(format!("гость не получен за {} с", self.timeout.as_secs()))),
         };
@@ -201,10 +285,11 @@ impl Guests {
         result
     }
 
-    async fn steps(&self) -> Result<TurnCredentials, GuestError> {
+    /// A guest registered with `scope`, to OK's calls session: (its session key, its call token).
+    async fn session(&self, scope: &str) -> Result<(String, String), GuestError> {
         let hex = |count: usize| Uuid::new_v4().simple().to_string()[..count].to_owned();
         let device_id = Uuid::new_v4().simple().to_string();
-        let (http, value) = self.send(&vk_teams::guest_post(&Uuid::new_v4().to_string(), &vk_teams::guest_name(&hex(5)), &vk_teams::own_call_scope(&hex(12)))).await?;
+        let (http, value) = self.send(&vk_teams::guest_post(&Uuid::new_v4().to_string(), &vk_teams::guest_name(&hex(5)), scope)).await?;
         let guest = vk_teams::guest_of(&value, http, crate::server_logins::now_secs()).map_err(GuestError::Refused)?;
         let (http, value) = self.send(&vk_teams::session_post(&guest, &device_id)).await?;
         let aimsid = vk_teams::aimsid_of(&value, http).map_err(GuestError::Refused)?;
@@ -212,6 +297,29 @@ impl Guests {
         let call_token = vk_teams::call_token_of(&value, http).map_err(GuestError::Refused)?;
         let (http, value) = self.send(&vk_teams::anonym_login_post(&call_token, &device_id)).await?;
         let session_key = vk_teams::session_key_of(&value, http).map_err(GuestError::Refused)?;
+        Ok((session_key, call_token))
+    }
+
+    /// A fresh guest joins `link` and hangs up the conversation the answer names (none named: nothing to hang up — a join
+    /// sends no id of its own); its login is the answer's.
+    async fn join_steps(&self, link: &str) -> Result<TurnCredentials, GuestError> {
+        let code = vk_teams::link_code(link).ok_or_else(|| GuestError::Refused(Refusal::DeadLink(0, "не ссылка VK Teams".to_owned())))?;
+        let (session_key, call_token) = self.session(&vk_teams::join_scope(code)).await?;
+        let joined = self.send(&vk_teams::join_post(&session_key, &call_token, code)).await;
+        if let Ok((_, value)) = &joined
+            && let Some(id) = value.get("id").and_then(Value::as_str).filter(|id| !id.is_empty())
+            && self.send(&vk_teams::hangup_post(&session_key, id)).await.is_err()
+        {
+            crate::log_error!("[VK TEAMS] Гость ссылки не вышел из звонка: ответа нет");
+        }
+        let (http, value) = joined?;
+        vk_teams::joined(&value, http).map_err(GuestError::Refused)?;
+        parse_turn_credentials(&value).map_err(|error| GuestError::Refused(Refusal::Closed(format!("{error:#}"))))
+    }
+
+    async fn steps(&self) -> Result<TurnCredentials, GuestError> {
+        let hex = |count: usize| Uuid::new_v4().simple().to_string()[..count].to_owned();
+        let (session_key, call_token) = self.session(&vk_teams::own_call_scope(&hex(12))).await?;
         let conversation_id = Uuid::new_v4().to_string();
         let started = self.send(&vk_teams::start_post(&session_key, &call_token, &conversation_id)).await;
         // the creator leaves at once, whatever came back: a lost answer leaves the id it sent (anton48's lesson)
@@ -506,6 +614,84 @@ impl OwnCall {
     }
 }
 
+/// «По ссылкам» as a guest (card p3-teams-links, plan CALL-PROVIDERS §13 C2–C6): the run's VK Teams links, joined by
+/// guests. Under «Авто» the start's refusal goes on with the account on the VK hashes (main), and one in the middle of a
+/// run ends the run without a stop: the app starts it again (its restart of a run that ended with no fatal word), and that
+/// start goes to the account — a live move between the two runs' shapes (ten streams a guest's group, one held set a VK
+/// hash) is not made inside a run. «Без входа» stops with the guest path's words.
+pub struct LinkRun {
+    guests: Guests,
+    auto: bool,
+    events: Events,
+    cancel: CancellationToken,
+    /// the run's end, or its stop, is said once
+    ended: AtomicBool,
+}
+
+impl LinkRun {
+    pub fn new(guests: Guests, auto: bool, events: Events, cancel: CancellationToken) -> Self {
+        Self { guests, auto, events, cancel, ended: AtomicBool::new(false) }
+    }
+
+    /// The run's start: the first link's first guest, before the tunnel starts. Ok: the run is a guest's. An error that
+    /// moves «Авто» comes back for main to go on with the account; under «Без входа» it is said here as the stop it is.
+    /// A limit or a captcha: the gate waits it out and the groups ask again.
+    pub async fn start(&self) -> Result<(), GuestError> {
+        match self.guests.first().await {
+            Ok(()) => {
+                self.events.identity("guest", "");
+                crate::log_error!("[VK TEAMS] Вход: гость, ссылки VK Teams");
+                Ok(())
+            }
+            Err(error) if error.switches() => {
+                if !self.auto {
+                    let (code, text) = error.event();
+                    self.events.error(code, text, true);
+                }
+                Err(error)
+            }
+            Err(error) => {
+                crate::log_error!("[VK TEAMS] Первый гость: {error}");
+                self.events.identity("guest", "");
+                Ok(())
+            }
+        }
+    }
+
+    /// The credentials of credential set `credential_id`.
+    pub async fn credentials(&self, credential_id: usize) -> Result<TurnCredentials> {
+        match self.guests.credentials(credential_id).await {
+            Ok(credentials) => Ok(credentials),
+            Err(error @ (GuestError::Refused(Refusal::Closed(_)) | GuestError::LinksDead)) => {
+                if !self.ended.swap(true, Ordering::AcqRel) {
+                    if self.auto {
+                        crate::log_error!("[VK TEAMS] {error}: запуск заканчивается, новый войдёт через аккаунт VK");
+                        let why = if matches!(error, GuestError::LinksDead) { LINKS_DEAD_TEXT } else { GUEST_CLOSED_TEXT };
+                        self.events.error(EVENT_LINK_RUN_RESTARTS, &format!("[VK] {why} — переподключение через аккаунт VK"), false);
+                        self.cancel.cancel();
+                    } else {
+                        let (code, text) = error.event();
+                        self.events.error(code, text, true);
+                    }
+                }
+                bail!("{error}")
+            }
+            Err(GuestError::Refused(refusal @ (Refusal::RateLimited(_) | Refusal::Captcha))) => {
+                let captcha = refusal == Refusal::Captcha;
+                Err(VkRateLimitError {
+                    limit_type: if captcha { VkRateLimitType::CaptchaLimit } else { VkRateLimitType::RateLimit },
+                    code: if captcha { 14 } else { 0 },
+                    message: GuestError::Refused(refusal).to_string(),
+                    cooldown: Duration::from_secs(30),
+                }
+                .into())
+            }
+            // no answer in the middle of a run (card A's F2): this set is asked again later, the streams up stay up
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -524,6 +710,8 @@ pub(crate) mod tests {
         pub(crate) hosts: StdMutex<Vec<&'static str>>,
         pub(crate) delay: StdMutex<Option<Duration>>,
         minted: AtomicUsize,
+        /// a joined link's relay pair, by its code (card B: every guest of one link gets that link's pair, M-T9)
+        pub(crate) link_hosts: StdMutex<HashMap<String, Vec<&'static str>>>,
     }
 
     pub(crate) fn step_of(post: &Post) -> String {
@@ -563,7 +751,7 @@ pub(crate) mod tests {
             body.split('&').find_map(|pair| pair.strip_prefix(&format!("{key}="))).map(str::to_owned)
         }
 
-        fn healthy_answer(&self, step: &str) -> (u16, Value) {
+        fn healthy_answer(&self, step: &str, post: &Post) -> (u16, Value) {
             match step {
                 "rapi/auth/guest" => (200, json!({"status": {"code": 20000}, "results": {"token": "gt", "sn": "g1", "ts": 1765000000}})),
                 "wim/aim/startSession" => (200, json!({"response": {"statusCode": 200, "data": {"aimsid": "aim"}}})),
@@ -573,6 +761,13 @@ pub(crate) mod tests {
                     let n = self.minted.fetch_add(1, Ordering::SeqCst);
                     let urls: Vec<String> = self.hosts.lock().unwrap().iter().map(|host| format!("turn:{host}:19302")).collect();
                     (200, json!({"id": "answered", "turn_server": {"username": format!("1765028800:guest{n}"), "credential": "c", "urls": urls}}))
+                }
+                "vchat.joinConversationByLink" => {
+                    let n = self.minted.fetch_add(1, Ordering::SeqCst);
+                    let code = post.body.split('&').find_map(|pair| pair.strip_prefix("joinLink=")).unwrap_or_default();
+                    let hosts = self.link_hosts.lock().unwrap().get(code).cloned().unwrap_or_else(|| self.hosts.lock().unwrap().clone());
+                    let urls: Vec<String> = hosts.iter().map(|host| format!("turn:{host}:19302")).collect();
+                    (200, json!({"id": "joined", "turn_server": {"username": format!("1765028800:joiner{n}"), "credential": "c", "urls": urls}}))
                 }
                 _ => (200, json!({})),
             }
@@ -597,7 +792,7 @@ pub(crate) mod tests {
                 match queued {
                     Some(Ok(answer)) => Ok(answer),
                     Some(Err(error)) => Err(anyhow::anyhow!(error)),
-                    None if self.0.healthy.load(Ordering::SeqCst) => Ok(self.0.healthy_answer(&step)),
+                    None if self.0.healthy.load(Ordering::SeqCst) => Ok(self.0.healthy_answer(&step, post)),
                     None => panic!("no answer for {step}"),
                 }
             })
@@ -1020,5 +1215,211 @@ pub(crate) mod tests {
         assert!(active.is_some());
         assert!(teams.steps().is_empty());
         assert_eq!(identities(&events), vec![r#"{"identity":"account","reason":""}"#]);
+    }
+    // ------------------------------------------------------------ «По ссылкам» as a guest (card p3-teams-links)
+
+    const CODE1: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1";
+    const CODE2: &str = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB2";
+    const CODE3: &str = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC3";
+
+    const JOIN: [&str; 6] = [
+        "rapi/auth/guest",
+        "wim/aim/startSession",
+        "rapi/okcalls/getAuthToken",
+        "auth.anonymLogin",
+        "vchat.joinConversationByLink",
+        "vchat.hangupConversation",
+    ];
+
+    /// Three links, each on a relay pair of its own.
+    fn three_links() -> Arc<Teams> {
+        let teams = Teams::healthy();
+        let mut hosts = teams.link_hosts.lock().unwrap();
+        hosts.insert(CODE1.to_owned(), vec!["203.0.113.11", "203.0.113.12"]);
+        hosts.insert(CODE2.to_owned(), vec!["203.0.113.21", "203.0.113.22"]);
+        hosts.insert(CODE3.to_owned(), vec!["203.0.113.31", "203.0.113.32"]);
+        drop(hosts);
+        teams
+    }
+
+    fn joining(teams: &Arc<Teams>, codes: &[&str], events: &Events) -> Guests {
+        turned(teams, codes, 0, events)
+    }
+
+    fn turned(teams: &Arc<Teams>, codes: &[&str], turn: usize, events: &Events) -> Guests {
+        let links = codes.iter().map(|code| vk_teams::link_of(code)).collect();
+        Guests::joining(Box::new(Fake(teams.clone())), Links::new(links, turn, events.clone()))
+    }
+
+    fn joins_of(teams: &Teams) -> Vec<String> {
+        let sent = teams.sent.lock().unwrap();
+        sent.iter()
+            .filter(|(step, _)| step == "vchat.joinConversationByLink")
+            .filter_map(|(_, post)| post.body.split('&').find_map(|pair| pair.strip_prefix("joinLink=")).map(str::to_owned))
+            .collect()
+    }
+
+    fn unavailable(events: &Events) -> Vec<String> {
+        events.captured().into_iter().filter(|(kind, _)| kind == "CALL_UNAVAILABLE").map(|(_, json)| json).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_link_is_joined_by_a_fresh_guest_of_its_scope_who_hangs_up_the_joined_call() {
+        let teams = three_links();
+        let events = Events::new(true);
+        let credentials = joining(&teams, &[CODE1], &events).credentials(1).await.unwrap();
+        assert_eq!(teams.steps(), JOIN);
+        let scope: Value = serde_json::from_str(&teams.sent.lock().unwrap()[0].1.body).unwrap();
+        assert_eq!(scope["params"]["scopes"], json!([format!("calls/{CODE1}")]), "the joiner's scope is the link's code");
+        assert_eq!(teams.field(4, "joinLink").as_deref(), Some(CODE1));
+        assert_eq!(teams.field(4, "capabilities").as_deref(), Some("253F"));
+        assert_eq!(teams.field(5, "conversationId").as_deref(), Some("joined"), "the hang-up names the joined call");
+        assert_eq!(hosts_of(&credentials), vec!["turn:203.0.113.11:19302"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_guest_carries_twenty_streams_and_one_link_carries_the_run() {
+        // 40 streams = 4 sets = 2 guests, both on the first link's pair; the other links wait (a backup, D19 / M-T12)
+        let teams = three_links();
+        let events = Events::new(true);
+        let guests = joining(&teams, &[CODE1, CODE2, CODE3], &events);
+        let hosts: Vec<Vec<String>> = futures_join(&guests, 4).await;
+        assert_eq!(joins_of(&teams), vec![CODE1, CODE1]);
+        assert_eq!(hosts.concat(), ["turn:203.0.113.11:19302", "turn:203.0.113.12:19302", "turn:203.0.113.11:19302", "turn:203.0.113.12:19302"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_phone_starts_at_the_link_its_turn_names_and_goes_round_the_list() {
+        let teams = three_links();
+        teams.answer("vchat.joinConversationByLink", 200, json!({"error_code": 951, "error_msg": "Call not found"}));
+        teams.answer("vchat.joinConversationByLink", 200, json!({"error_code": 951, "error_msg": "Call not found"}));
+        let events = Events::new(true);
+        // turn 5 of three links starts at link 3; links 3 and 1 dead → link 2
+        let guests = turned(&teams, &[CODE1, CODE2, CODE3], 5, &events);
+        guests.credentials(1).await.unwrap();
+        assert_eq!(joins_of(&teams), vec![CODE3, CODE1, CODE2]);
+    }
+
+    /// Credential sets 1..=n, in order: each one's hosts.
+    async fn futures_join(guests: &Guests, sets: usize) -> Vec<Vec<String>> {
+        let mut out = Vec::new();
+        for id in 1..=sets {
+            out.push(hosts_of(&guests.credentials(id).await.unwrap()));
+        }
+        out
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dead_link_is_said_once_and_its_pair_joins_the_next_link_at_once() {
+        for refusal in [
+            json!({"error_code": 1107, "error_msg": "EXTERNAL_API_ERROR : 9000:Call not found"}),
+            json!({"error_code": 1114, "error_msg": "VCHAT_DETAILED_ERROR : <...> Can't join conversation of type VK from client of type VK_TEAMS"}),
+        ] {
+            let teams = three_links();
+            teams.answer("vchat.joinConversationByLink", 200, refusal);
+            let events = Events::new(true);
+            let guests = joining(&teams, &[CODE1, CODE2], &events);
+            let credentials = guests.credentials(1).await.unwrap();
+            assert_eq!(hosts_of(&credentials), vec!["turn:203.0.113.21:19302"], "the run moved to link 2");
+            assert_eq!(joins_of(&teams), vec![CODE1, CODE2]);
+            let said = unavailable(&events);
+            assert_eq!(said.len(), 1);
+            assert!(said[0].contains(&vk_teams::link_of(CODE1)), "said with its whole link: {said:?}");
+            // the next pair never asks the dead link again
+            guests.credentials(3).await.unwrap();
+            assert_eq!(joins_of(&teams), vec![CODE1, CODE2, CODE2]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_link_dead_asks_vk_nothing_more() {
+        let teams = three_links();
+        for _ in 0..2 {
+            teams.answer("vchat.joinConversationByLink", 200, json!({"error_code": 951, "error_msg": "Call not found"}));
+        }
+        let events = Events::new(true);
+        let guests = joining(&teams, &[CODE1, CODE2], &events);
+        assert!(matches!(refused(guests.credentials(1).await), GuestError::LinksDead));
+        let sent = teams.steps().len();
+        assert!(matches!(refused(guests.credentials(3).await), GuestError::LinksDead));
+        assert_eq!(teams.steps().len(), sent, "no request once every link is dead");
+        assert_eq!(unavailable(&events).len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn guests_closed_on_a_join_is_not_a_dead_link() {
+        let teams = three_links();
+        teams.answer("auth.anonymLogin", 200, json!({"error_code": 960, "error_msg": "anonymous calls are disabled"}));
+        let events = Events::new(true);
+        let guests = joining(&teams, &[CODE1, CODE2], &events);
+        assert!(matches!(refused(guests.credentials(1).await), GuestError::Refused(Refusal::Closed(_))));
+        assert!(unavailable(&events).is_empty());
+        assert!(joins_of(&teams).is_empty(), "the next link is not tried for guests closed");
+    }
+
+    fn link_run(teams: &Arc<Teams>, codes: &[&str], auto: bool, events: &Events, cancel: &CancellationToken) -> LinkRun {
+        LinkRun::new(joining(teams, codes, events), auto, events.clone(), cancel.clone())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_entry_a_link_run_stops_with_the_guest_paths_words() {
+        // at the start: VK refuses guests
+        let teams = three_links();
+        teams.answer("rapi/auth/guest", 200, json!({"status": {"code": 40300}}));
+        let (events, cancel) = (Events::new(true), CancellationToken::new());
+        assert!(link_run(&teams, &[CODE1], false, &events, &cancel).start().await.is_err());
+        assert!(errors(&events)[0].contains(EVENT_GUEST_CLOSED));
+        // in the middle: every link dead → the links' stop, said once; the run is not cancelled (the stop ends it)
+        let teams = three_links();
+        let (events, cancel) = (Events::new(true), CancellationToken::new());
+        let run = link_run(&teams, &[CODE1], false, &events, &cancel);
+        run.start().await.unwrap();
+        assert_eq!(identities(&events), vec![r#"{"identity":"guest","reason":""}"#]);
+        teams.answer("vchat.joinConversationByLink", 200, json!({"error_code": 951, "error_msg": "Call not found"}));
+        assert!(run.credentials(3).await.is_err());
+        assert!(run.credentials(5).await.is_err());
+        let said = errors(&events);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains(EVENT_LINKS_DEAD) && said[0].contains(r#""fatal":true"#));
+        assert!(!cancel.is_cancelled());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn auto_ends_a_link_run_without_a_stop_when_guests_close_in_its_middle() {
+        let teams = three_links();
+        let (events, cancel) = (Events::new(true), CancellationToken::new());
+        let run = link_run(&teams, &[CODE1], true, &events, &cancel);
+        run.start().await.unwrap();
+        // no answer: asked again later, nothing ends
+        for _ in 0..3 {
+            teams.fail("rapi/auth/guest");
+        }
+        assert!(run.credentials(3).await.is_err());
+        assert!(!cancel.is_cancelled());
+        // VK refuses the guest: the run ends with no fatal word, so the app starts it again and the start moves on
+        teams.answer("rapi/auth/guest", 200, json!({"status": {"code": 40300}}));
+        assert!(run.credentials(3).await.is_err());
+        assert!(cancel.is_cancelled());
+        let said = errors(&events);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains(EVENT_LINK_RUN_RESTARTS) && said[0].contains(r#""fatal":false"#), "said, never fatal: {said:?}");
+        assert!(said[0].contains("VK закрыл вход гостям — переподключение через аккаунт VK"), "{said:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn auto_comes_back_from_a_refused_start_for_the_account_and_says_nothing_itself() {
+        for dead in [false, true] {
+            let teams = three_links();
+            if dead {
+                teams.answer("vchat.joinConversationByLink", 200, json!({"error_code": 951, "error_msg": "Call not found"}));
+            } else {
+                teams.answer("rapi/auth/guest", 200, json!({"status": {"code": 40300}}));
+            }
+            let (events, cancel) = (Events::new(true), CancellationToken::new());
+            let error = link_run(&teams, &[CODE1], true, &events, &cancel).start().await.unwrap_err();
+            assert!(error.switches());
+            assert_eq!(error.reason(), if dead { "" } else { "closed" });
+            assert!(errors(&events).is_empty(), "main goes on with the account");
+        }
     }
 }
