@@ -196,9 +196,13 @@ object Proposer {
             Action.CREATE -> listOf("Новый сервер")
         }
         // a run that tidies or starts an instance of ours takes the main password out of its env, its store keeping it (card
-        // p3-server-envpass; run.sh inst_env_main_out): said where its env has one (a server made by hand; the app's never do)
+        // p3-server-envpass; run.sh inst_env_main_out): said where its env has one (a server made by hand; the app's never do).
+        // The tidy, a restart and a start read the store with the server's own binary, which reads it from the app's build on
+        // (--read-store came with 2.6.0): an older one keeps the line, so it is not said there (the card's review F1); an update,
+        // a repair and a restore read with the app's own core
+        val reads = offer.action !in setOf(Action.REBUILD_MANIFEST, Action.RESTART, Action.START) || (installed != null && installed >= carried)
         val envPassword = ENV_PASSWORD.takeIf {
-            install.owner == Owner.OURS && offer.action in ENV_PASSWORD_ACTIONS && install.stores.any { MAIN_PASSWORD in it.envKeys }
+            install.owner == Owner.OURS && offer.action in ENV_PASSWORD_ACTIONS && reads && install.stores.any { MAIN_PASSWORD in it.envKeys }
         }
         return Plan(offer.action, install.name, proposal,
             Expect(emptySet(), proposal?.iface, proposal?.subnet, unit?.id, binary?.second,

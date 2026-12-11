@@ -593,15 +593,20 @@ class HandmadeTest {
     fun thePlanSaysTheMainPasswordLeavesTheEnvWhereARunTakesItOut() {
         val sha = "0a1b2c3d" + "0".repeat(56)
         val withKey = store("vkcard", "csqtt.db,env,manifest.json").replace("env_keys=CSQTT_WEB_PASS", "env_keys=CSQTT_MAIN_PASSWORD,CSQTT_WEB_PASS")
-        for ((inv, has) in listOf(inventory(unit("vkcard"), withKey, exe("vkcard", sha)) to true,
-            inventory(unit("vkcard"), store("vkcard", "csqtt.db,env,manifest.json"), exe("vkcard", sha)) to false)) {
+        val starts = setOf(Action.REBUILD_MANIFEST, Action.UPDATE, Action.REPAIR, Action.RESTART, Action.START, Action.RESTORE)
+        // an older build than the app's cannot read its store (--read-store came with 2.6.0): its own tidy, restart and start keep
+        // the line, so only the runs that read with the app's own core say it (the card's review F1)
+        val carriedCore = setOf(Action.UPDATE, Action.REPAIR, Action.RESTORE)
+        for ((inv, said) in listOf(inventory(unit("vkcard"), withKey, exe("vkcard", sha)) to starts,
+            inventory(unit("vkcard"), store("vkcard", "csqtt.db,env,manifest.json"), exe("vkcard", sha)) to emptySet(),
+            inventory(unit("vkcard"), withKey, exe("vkcard", sha, label = "v2.5.3", startup = "2.5.3")) to carriedCore)) {
             val c = Classifier.classify(inv)
             val entry = Manager.entries(c, Version(2, 6, 0), inv).single()
+            assertEquals(inv.toString(), if (said == carriedCore) "2.5.3" else "2.6.0", entry.installation.build?.version)
             for (action in Action.entries) {
                 val will = Proposer.offerPlan(entry, com.csqtt.deploy.plan.Offer(action), c, inv, Version(2, 6, 0)).will
-                val said = action in setOf(Action.REBUILD_MANIFEST, Action.UPDATE, Action.REPAIR, Action.RESTART, Action.START, Action.RESTORE)
-                assertEquals("$action $has", has && said, Proposer.ENV_PASSWORD in will)
-                if (has && said) assertEquals(action.name, Proposer.ENV_PASSWORD, will.last())
+                assertEquals("$action ${said.size}", action in said, Proposer.ENV_PASSWORD in will)
+                if (action in said) assertEquals(action.name, Proposer.ENV_PASSWORD, will.last())
             }
         }
     }
