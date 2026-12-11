@@ -984,11 +984,9 @@ private fun ProviderControls(view: TunnelView) {
  * last said its «Звонки VK» is «С сервера»; and a profile on it already, so it can be left and taken back.
  */
 @Composable
-private fun serverCallsOffered(view: TunnelView): Boolean {
-    if (view.access == VkAccess.Server) return true
-    if (view.linkMode) return view.linkCalls == VkAccess.CALLS_SERVER
-    return ServerAccounts.states[view.profile]?.status?.offersServerCalls == true
-}
+private fun serverCallsOffered(view: TunnelView): Boolean = com.csqtt.client.serverCallsOffered(
+    view.access, view.linkMode, view.linkCalls, ServerAccounts.states[view.profile]?.status?.offersServerCalls == true,
+)
 
 /** The hashes a way by hashes connects through: a link's owner's set with the participant's own, or the profile's own alone. */
 @Composable

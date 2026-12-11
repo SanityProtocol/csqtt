@@ -31,7 +31,7 @@ internal sealed interface HomeNotice {
         val links: Boolean = false,
         /** Card p3-teams-links (D27): «Авто» with no VK link for the account — «Включить «Свой звонок»». */
         val toOwnCall: Boolean = false,
-        /** Card p3-dion (D34): both providers refused — «Включить «С сервера»». */
+        /** Card p3-dion (D34, D42): a provider stop whose server hands out calls — «Включить «С сервера»». */
         val toServer: Boolean = false,
         /** Card p3-dion (D35): Dion's stops — «Выбрать VK». */
         val toVk: Boolean = false,
@@ -114,6 +114,8 @@ internal fun homeNotices(
      * «Выбрать VK» on a Dion stop lead anywhere.
      */
     vkHas: Boolean = true,
+    /** Card p3-dion (D42): the connection's server hands out calls ([serverCallsOffered]) — only then «Включить «С сервера»». */
+    serverOffers: Boolean = false,
 ): List<HomeNotice> = buildList {
     if (!notificationsEnabled) add(HomeNotice.NotificationsOff)
     for (question in questions) {
@@ -133,9 +135,11 @@ internal fun homeNotices(
                 fix = passwordFix.takeIf { state.reason == StopCause.PASSWORD_REFUSED },
                 toAuto = StopCause.toAutoHelps(state.reason),
                 links = StopCause.linksHelp(state.reason),
-                toOwnCall = StopCause.toOwnCallHelps(state.reason),
-                // card p3-dion (D39): a Dion stop with no VK link to choose offers «С сервера», as both refusing does
-                toServer = StopCause.toServerHelps(state.reason) || (StopCause.toVkHelps(state.reason) && !vkHas),
+                // card p3-dion (D42): a provider stop offers «Выбрать VK» where the profile has VK to go to, else «С сервера»
+                // where the server hands out calls, else «Свой звонок»
+                toOwnCall = StopCause.toOwnCallHelps(state.reason) ||
+                    (StopCause.providerStop(state.reason) && !(StopCause.toVkHelps(state.reason) && vkHas) && !serverOffers),
+                toServer = StopCause.providerStop(state.reason) && !(StopCause.toVkHelps(state.reason) && vkHas) && serverOffers,
                 toVk = StopCause.toVkHelps(state.reason) && vkHas,
             ),
         )
@@ -246,5 +250,33 @@ internal object TunnelStart {
             99,
             true,
         )
+    }
+}
+
+/**
+ * The line under a provider stop's cause (card p3-dion, D34, D35, D42): what helps, said for the button it has — «Выбрать
+ * VK», «Включить «С сервера»» or «Включить «Свой звонок»». Null for any other stop. Both layouts read it.
+ */
+internal fun providerStopText(notice: HomeNotice.Stopped): Int? {
+    val vk = notice.toVk
+    val server = notice.toServer
+    return when (notice.cause) {
+        StopCause.PROVIDERS_BOTH -> if (server) R.string.home_providers_both_text else R.string.home_providers_both_text_own
+        StopCause.DION_UNREACHABLE -> when {
+            vk -> R.string.home_dion_unreachable_text
+            server -> R.string.home_dion_unreachable_text_server
+            else -> R.string.home_dion_unreachable_text_own
+        }
+        StopCause.DION_ROOMS_DEAD -> when {
+            vk -> R.string.home_dion_rooms_text
+            server -> R.string.home_dion_rooms_text_server
+            else -> R.string.home_dion_rooms_text_own
+        }
+        StopCause.DION_CLOSED -> when {
+            vk -> R.string.home_dion_closed_text
+            server -> R.string.home_dion_closed_text_server
+            else -> R.string.home_dion_closed_text_own
+        }
+        else -> null
     }
 }

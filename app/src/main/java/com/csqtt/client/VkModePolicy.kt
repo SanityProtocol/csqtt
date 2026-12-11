@@ -181,6 +181,18 @@ internal data class Held(val teams: Boolean = false, val vk: Boolean = true, val
 }
 
 /**
+ * Whether «С сервера» can be chosen for a profile (D8) — the one rule «Туннель»'s list and «Главная»'s provider stops read
+ * (card p3-dion, the operator's D42): a profile on it already (so it can be left and taken back); a link that says
+ * `calls=server`; an own server whose panel last said it hands out calls ([ownServerOffers]). A server that gives its links
+ * a Dion room is on «По ссылкам» and refuses «С сервера»'s logins, so its links never offer it.
+ */
+internal fun serverCallsOffered(access: VkAccess, linkMode: Boolean, linkCalls: String?, ownServerOffers: Boolean): Boolean = when {
+    access == VkAccess.Server -> true
+    linkMode -> linkCalls == VkAccess.CALLS_SERVER
+    else -> ownServerOffers
+}
+
+/**
  * D10: the way a profile's server names ([way]; «Свой звонок» for one that named none) and whether the user [picked]
  * another — the «Звонки» list's «Как на сервере» (D18).
  */

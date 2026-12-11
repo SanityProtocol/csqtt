@@ -203,11 +203,29 @@ class DionTest {
         val vkLess = homeNotices(failed, true, null, false, null, vkHas = false).filterIsInstance<HomeNotice.Stopped>().single()
         val withVk = homeNotices(failed, true, null, false, null, vkHas = true).filterIsInstance<HomeNotice.Stopped>().single()
         assertTrue(!vkLess.toVk && withVk.toVk)
-        // D39: with no VK link to choose, «Включить «С сервера»» — as when both refuse; with one, «Выбрать VK» alone
-        assertTrue(vkLess.toServer && !withVk.toServer)
+        // D42: with no VK link to choose — «Включить «С сервера»» where the server hands out calls, else «Включить «Свой
+        // звонок»»; with one, «Выбрать VK» alone. Each with the line for its button
+        assertTrue(vkLess.toOwnCall && !vkLess.toServer && !withVk.toOwnCall && !withVk.toServer)
+        val offered = homeNotices(failed, true, null, false, null, vkHas = false, serverOffers = true).filterIsInstance<HomeNotice.Stopped>().single()
+        assertTrue(offered.toServer && !offered.toOwnCall && !offered.toVk)
+        assertEquals(R.string.home_dion_rooms_text, providerStopText(withVk))
+        assertEquals(R.string.home_dion_rooms_text_server, providerStopText(offered))
+        assertEquals(R.string.home_dion_rooms_text_own, providerStopText(vkLess))
         val closed = homeNotices(ConnectionState.Failed(StopCause.DION_CLOSED), true, null, false, null, vkHas = false)
             .filterIsInstance<HomeNotice.Stopped>().single()
-        assertTrue(closed.toServer && !closed.toVk)
+        assertTrue(closed.toOwnCall && !closed.toVk && providerStopText(closed) == R.string.home_dion_closed_text_own)
+        val both = homeNotices(ConnectionState.Failed(StopCause.PROVIDERS_BOTH), true, null, false, null).filterIsInstance<HomeNotice.Stopped>().single()
+        assertTrue(both.toOwnCall && !both.toServer && providerStopText(both) == R.string.home_providers_both_text_own)
+        val bothOffered = homeNotices(ConnectionState.Failed(StopCause.PROVIDERS_BOTH), true, null, false, null, serverOffers = true)
+            .filterIsInstance<HomeNotice.Stopped>().single()
+        assertTrue(bothOffered.toServer && !bothOffered.toOwnCall && providerStopText(bothOffered) == R.string.home_providers_both_text)
+        // the one rule «Туннель» and «Главная» read: a «По ссылкам» link (the only kind a server gives a room) never offers it
+        assertFalse(serverCallsOffered(VkAccess.Hashes, linkMode = true, linkCalls = VkAccess.CALLS_HASHES, ownServerOffers = true))
+        assertTrue(serverCallsOffered(VkAccess.Hashes, linkMode = true, linkCalls = VkAccess.CALLS_SERVER, ownServerOffers = false))
+        assertTrue(serverCallsOffered(VkAccess.Hashes, linkMode = false, linkCalls = null, ownServerOffers = true))
+        assertTrue(serverCallsOffered(VkAccess.Server, linkMode = true, linkCalls = null, ownServerOffers = false))
+        // no other stop gets a provider line
+        assertNull(providerStopText(homeNotices(ConnectionState.Failed(StopCause.NO_VK_LINKS), true, null, false, null).filterIsInstance<HomeNotice.Stopped>().single()))
         assertTrue(StopCause.toServerHelps(StopCause.PROVIDERS_BOTH) && !StopCause.toVkHelps(StopCause.PROVIDERS_BOTH))
         for (cause in listOf(StopCause.DION_UNREACHABLE, StopCause.DION_ROOMS_DEAD, StopCause.DION_CLOSED)) assertTrue(cause, StopCause.toVkHelps(cause))
         assertEquals(

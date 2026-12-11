@@ -58,6 +58,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.lerp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.csqtt.client.StopCause
+import com.csqtt.client.providerStopText
 import com.csqtt.client.ConnectionState
 import com.csqtt.client.HomeNotice
 import com.csqtt.client.HomePick
@@ -188,30 +189,20 @@ internal fun HomeOne(view: HomeView) {
                                 is HomeNotice.Stopped -> {
                                     NoteLine(notice.cause, colors.danger)
                                     // «Авто» with no VK link for the account (card p3-teams-links, D27)
-                                    if (notice.toOwnCall) {
+                                    if (notice.toOwnCall && notice.cause == StopCause.NO_VK_LINKS) {
                                         NoteLine(stringResource(R.string.home_no_vk_links_text), colors.muted)
                                         NoteButtons {
                                             TextBtn(stringResource(R.string.tunnel_owner_hashes), view.actions.openLinks)
                                             TextBtn(stringResource(R.string.home_to_own_call), view.actions.toOwnCall)
                                         }
                                     }
-                                    // card p3-dion (D34, D35): both providers refused, or Dion's own stops
-                                    if (notice.toServer || notice.toVk) {
-                                        NoteLine(
-                                            stringResource(
-                                                when (notice.cause) {
-                                                    StopCause.PROVIDERS_BOTH -> R.string.home_providers_both_text
-                                                    StopCause.DION_UNREACHABLE -> R.string.home_dion_unreachable_text
-                                                    // D39: with no VK link to choose, the server's calls are the way out
-                                                    StopCause.DION_ROOMS_DEAD -> if (notice.toVk) R.string.home_dion_rooms_text else R.string.home_dion_rooms_text_server
-                                                    else -> if (notice.toVk) R.string.home_dion_closed_text else R.string.home_dion_closed_text_server
-                                                },
-                                            ),
-                                            colors.muted,
-                                        )
+                                    // card p3-dion (D34, D35, D42): both providers refused, or Dion's own stops — the line for its button
+                                    providerStopText(notice)?.let { text ->
+                                        NoteLine(stringResource(text), colors.muted)
                                         NoteButtons {
                                             if (notice.toServer) TextBtn(stringResource(R.string.home_to_server), view.actions.toServer)
                                             if (notice.toVk) TextBtn(stringResource(R.string.home_choose_vk), view.actions.toVk)
+                                            if (notice.toOwnCall) TextBtn(stringResource(R.string.home_to_own_call), view.actions.toOwnCall)
                                         }
                                     }
                                     // «Без входа» the guest path could not carry (card p3-teams-guests, D15, D16)

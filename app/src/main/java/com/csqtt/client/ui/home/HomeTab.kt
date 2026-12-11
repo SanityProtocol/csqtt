@@ -16,6 +16,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import com.csqtt.client.heldNow
+import com.csqtt.client.serverCallsOffered
 import com.csqtt.client.Held
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.node.Ref
@@ -169,6 +170,10 @@ internal fun HomeTab(
     // card p3-teams-links, p3-dion: «По ссылкам» with VK Teams links keeps the account as «Авто»'s reserve; with a Dion room
     // the run starts without it
     val connectionHeld by remember(connection) { connection.heldNow() }.collectAsStateWithLifecycle(initialValue = Held())
+    // card p3-dion (D42): whether the connection's server hands out calls — «Туннель»'s own rule (serverCallsOffered)
+    val connectionLinkMode by connection.csqttLinkMode.collectAsStateWithLifecycle(initialValue = false)
+    val connectionLink by connection.csqttLink.collectAsStateWithLifecycle(initialValue = "")
+    val connectionProfile by connection.selectedProfileIndex.collectAsStateWithLifecycle(initialValue = -1)
     val vkRefused by connection.vkAccountRefused.collectAsStateWithLifecycle(initialValue = ConnectionStartCache.refused.orEmpty())
     val notifications = rememberNotificationsEnabled()
     val owners = LocalOwners.current
@@ -204,6 +209,11 @@ internal fun HomeTab(
                 }
             },
             vkHas = connectionHeld.vkHas(connectionIdentity ?: VkIdentity.Auto),
+            serverOffers = serverCallsOffered(
+                connectionAccess ?: VkAccess.Around, connectionLinkMode,
+                com.csqtt.client.ui.legacy.utils.parseCsqttLink(connectionLink)?.calls,
+                com.csqtt.client.ui.tunnel.ServerAccounts.states[connectionProfile]?.status?.offersServerCalls == true,
+            ),
         ),
         actions = HomeActions(
             tap = start.tap,

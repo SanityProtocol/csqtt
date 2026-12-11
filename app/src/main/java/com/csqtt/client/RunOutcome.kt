@@ -73,8 +73,11 @@ internal object StopCause {
     /** Card p3-dion: Dion let no guest in and the run had no VK link to go on with: «Выбрать VK». */
     const val DION_CLOSED = "Dion не пустил гостя"
 
-    /** The causes «Главная» answers with «Включить «С сервера»» (D34). */
+    /** The causes «Главная» answers with «Включить «С сервера»» (D34) — where the server hands out calls (D42). */
     fun toServerHelps(cause: String): Boolean = cause == PROVIDERS_BOTH
+
+    /** «По ссылкам»'s provider stops (card p3-dion): both refused, and Dion's three. */
+    fun providerStop(cause: String): Boolean = toServerHelps(cause) || toVkHelps(cause)
 
     /** The causes «Главная» answers with «Выбрать VK» (D35). */
     fun toVkHelps(cause: String): Boolean = cause == DION_UNREACHABLE || cause == DION_ROOMS_DEAD || cause == DION_CLOSED
