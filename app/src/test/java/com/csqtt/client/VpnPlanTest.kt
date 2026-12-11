@@ -227,6 +227,14 @@ class VpnMtuTest {
 
 /** M-61: presets are offered, never applied; the user's choices come first. */
 class AppRoutingPresetsTest {
+    @Test
+    fun theRussianServicesPresetHoldsTheAppsTheOperatorNamed() {
+        // the operator, 2026-12-11: Dion, Zvuk and Yandex Key go directly with the other Russian services
+        val module = listOf(java.io.File("src/main"), java.io.File("app/src/main")).first { it.isDirectory }
+        val direct = AppRoutingPresets.parse(java.io.File(module, "res/raw/app_presets_direct.txt").readText())
+        for (app in listOf("center.basis.dion", "com.zvooq.openplay", "ru.yandex.key")) assertTrue(app, app in direct)
+    }
+
     @Test fun theListsAreExactPackagesAndHoldNoVkApp() {
         val parsed = AppRoutingPresets.parse("# header\ncom.android.chrome\n\nnot a package\ncom.vk.im\ncom.android.chrome # again\n")
         assertEquals(listOf("com.android.chrome"), parsed)
