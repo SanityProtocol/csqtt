@@ -355,6 +355,10 @@ pub const VK_CALLS_OWN: &str = "own";
 pub const VK_CALLS_HASHES: &str = "hashes";
 /// «С сервера» (card p3-vk-server-calls): the server hands out TURN logins under its own VK account
 pub const VK_CALLS_SERVER: &str = "server";
+/// The server's main call provider (card p3-dion, D37): `vk` (the default, stored empty) or `dion`; the other is the
+/// reserve whenever it can make a login
+pub const PROV_VK: &str = "vk";
+pub const PROV_DION: &str = "dion";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -391,6 +395,14 @@ pub struct Database {
     /// the server while its way is «По ссылкам»; never exported, never set by hand
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub teams_links: String,
+    /// The main call provider (card p3-dion, D37): `dion`, or empty for VK — the other is the reserve; in the links only
+    /// under «По ссылкам» (`prov=dion`), the one way whose phone reads it
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub prov: String,
+    /// The slug of the server's Dion room (card p3-dion, dion_server.rs): made and checked by the keeper, its only writer;
+    /// never exported, never set by hand
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dion_room: String,
     #[serde(default, alias = "slots")]
     pub passwords: BTreeMap<String, PasswordEntry>,
     pub web_sessions: BTreeMap<String, i64>,
@@ -455,6 +467,16 @@ impl Database {
             VK_CALLS_SERVER => VK_CALLS_SERVER,
             _ => VK_CALLS_OWN,
         }
+    }
+
+    /// The main call provider: `dion` or `vk` (card p3-dion).
+    pub fn prov(&self) -> &'static str {
+        if self.prov == PROV_DION { PROV_DION } else { PROV_VK }
+    }
+
+    /// The order «С сервера»'s logins are made in (card p3-dion): the main provider and the room.
+    pub fn call_order(&self) -> crate::vk_server::Order {
+        crate::vk_server::Order { dion_first: self.prov() == PROV_DION, room: self.dion_room.clone() }
     }
 
     /// `link_hashes`'s inputs for the main password: its own hashes, else the server's default.
@@ -1314,6 +1336,8 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
         ("main_routing_rule_id", db.main_routing_rule_id.as_str()),
         ("vk_calls", db.vk_calls.as_str()),
         ("teams_links", db.teams_links.as_str()),
+        ("prov", db.prov.as_str()),
+        ("dion_room", db.dion_room.as_str()),
     ] {
         transaction
             .execute(
@@ -1599,6 +1623,8 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                 "main_routing_rule_id" => db.main_routing_rule_id = value,
                 "vk_calls" => db.vk_calls = value,
                 "teams_links" => db.teams_links = value,
+                "prov" => db.prov = value,
+                "dion_room" => db.dion_room = value,
                 "main_workers" => {
                     db.main_workers = value
                         .parse::<u32>()
@@ -2305,6 +2331,23 @@ mod tests {
         database.teams_links = "https://calls.myteam.mail.ru/join/abcdefghijklmnop1,https://calls.myteam.mail.ru/join/abcdefghijklmnop2".to_owned();
         save_database(&directory, &database).expect("save database");
         assert_eq!(load_database(&directory).expect("load database").teams_links, database.teams_links);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn the_provider_and_the_dion_room_round_trip_through_the_store() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let directory = std::env::temp_dir().join(format!("csqtt-dion-store-test-{unique}"));
+        let mut database = Database::default();
+        assert_eq!((database.prov(), database.call_order()), (super::PROV_VK, crate::vk_server::Order::default()));
+        database.prov = super::PROV_DION.to_owned();
+        database.dion_room = "kqz-mtr-wpa".to_owned();
+        save_database(&directory, &database).expect("save database");
+        let loaded = load_database(&directory).expect("load database");
+        assert_eq!((loaded.prov.as_str(), loaded.dion_room.as_str()), (super::PROV_DION, "kqz-mtr-wpa"));
+        assert_eq!(loaded.call_order(), crate::vk_server::Order { dion_first: true, room: "kqz-mtr-wpa".to_owned() });
+        database.prov = "anything".to_owned();
+        assert_eq!(database.prov(), super::PROV_VK, "an unknown value is VK");
         let _ = std::fs::remove_dir_all(&directory);
     }
 

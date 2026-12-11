@@ -18,10 +18,15 @@
 //!   hosts, and no two unexpired logins of the server ever share a host: a host's 10 relays are the ACCOUNT's, and a
 //!   client's dropped relays hold its host ~600 s for every login of it (M18), so a reconnect takes the group's other
 //!   login. A login is handed out until VK's own end (8 h) less 30 min, and the same ones go to a reconnect.
+//! - **Two providers** (card p3-dion, plan CALL-PROVIDERS §15, D30/D37): VK, or Dion (`dion_server.rs`) — the store's
+//!   `prov` names the main one, the other is the reserve. Each login tries the main's path (VK: a guest, then the account;
+//!   Dion: a guest of the server's room), then the reserve's when the main gave none for any reason but its own gate (a
+//!   limit, a captcha): the server's network failing toward the main says nothing of a phone's path to either's relays.
 //! - **Delivery** (D5): through the tunnel (`TURNLOGINS` at GETCONF and from a sweep when a group has under 1 h left),
 //!   kept by the app for its next start, and — for a first start, before any tunnel — one request straight to the
 //!   tunnel's UDP port (Q30, `turn_logins`), answered only to a holder of a password.
 
+use crate::dion_server::Dion;
 use crate::protocol::DeviceKey;
 use crate::turn_logins::{self, Login, Logins, refusal};
 use crate::vk_calls::{self, Answer, Gate, Site};
@@ -32,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Mutex as StdMutex;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 pub const STREAMS_PER_GROUP: u32 = 10;
@@ -151,6 +156,31 @@ impl Store {
         }
     }
 
+    /// A sealed file of the server's (`file`, sealed with `aad` under the one key): its plain bytes, None when absent.
+    pub(crate) fn load_sealed(&self, file: &str, aad: &'static [u8]) -> Result<Option<Vec<u8>>> {
+        let path = self.dir.join(file);
+        let sealed = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).with_context(|| format!("чтение {}", path.display())),
+        };
+        let key = self.key(false)?.context("нет ключа сервера")?;
+        Ok(Some(open_with(&key, aad, sealed.trim())?))
+    }
+
+    pub(crate) fn save_sealed(&self, file: &str, aad: &'static [u8], plain: &[u8]) -> Result<()> {
+        let key = self.key(true)?.expect("created");
+        write_private(&self.dir.join(file), seal_with(&key, aad, plain)?.as_bytes())
+    }
+
+    pub(crate) fn remove_file(&self, file: &str) -> Result<()> {
+        match std::fs::remove_file(self.dir.join(file)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub fn load(&self) -> Result<Option<Account>> {
         let path = self.dir.join(SEALED_FILE);
         let sealed = match std::fs::read_to_string(&path) {
@@ -220,7 +250,18 @@ pub(crate) fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> 
     std::fs::rename(&temporary, path).with_context(|| format!("запись {}", path.display()))
 }
 
+const VK_AAD: &[u8] = b"csqtt vk account";
+
 fn seal(key: &[u8; 32], plain: &[u8]) -> Result<String> {
+    seal_with(key, VK_AAD, plain)
+}
+
+fn open(key: &[u8; 32], sealed: &str) -> Result<Vec<u8>> {
+    open_with(key, VK_AAD, sealed)
+}
+
+/// Sealed with AES-256-GCM, `aad` naming what it is (the VK account and its table, the Dion account).
+fn seal_with(key: &[u8; 32], aad: &'static [u8], plain: &[u8]) -> Result<String> {
     use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
     use base64::Engine;
     let mut nonce = [0u8; 12];
@@ -228,14 +269,14 @@ fn seal(key: &[u8; 32], plain: &[u8]) -> Result<String> {
     let sealing = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key).map_err(|_| anyhow!("ключ"))?);
     let mut buffer = plain.to_vec();
     sealing
-        .seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(b"csqtt vk account"), &mut buffer)
+        .seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(aad), &mut buffer)
         .map_err(|_| anyhow!("шифрование аккаунта VK"))?;
     let mut out = nonce.to_vec();
     out.extend_from_slice(&buffer);
     Ok(base64::engine::general_purpose::STANDARD.encode(out))
 }
 
-fn open(key: &[u8; 32], sealed: &str) -> Result<Vec<u8>> {
+fn open_with(key: &[u8; 32], aad: &'static [u8], sealed: &str) -> Result<Vec<u8>> {
     use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
     use base64::Engine;
     let bytes = base64::engine::general_purpose::STANDARD.decode(sealed).context("аккаунт VK сервера повреждён")?;
@@ -248,7 +289,7 @@ fn open(key: &[u8; 32], sealed: &str) -> Result<Vec<u8>> {
     let plain = opening
         .open_in_place(
             Nonce::assume_unique_for_key(nonce.try_into().expect("12 bytes")),
-            Aad::from(b"csqtt vk account"),
+            Aad::from(aad),
             &mut buffer,
         )
         .map_err(|_| anyhow!("аккаунт VK сервера не расшифровывается этим ключом"))?;
@@ -413,6 +454,8 @@ pub enum Refused {
     Devices,
     /// VK limited the account, asked for a captcha, or could not be reached: later.
     Busy(String),
+    /// A limit or a captcha holds a provider's gate (card p3-dion): later — and never the reserve's turn (D30).
+    Limited(String),
 }
 
 impl Refused {
@@ -420,14 +463,18 @@ impl Refused {
         match self {
             Self::NoAccount => refusal::NO_ACCOUNT,
             Self::Devices => refusal::DEVICES,
-            Self::Busy(_) => refusal::BUSY,
+            Self::Busy(_) | Self::Limited(_) => refusal::BUSY,
         }
     }
 }
 
 pub struct VkServer {
     store: Store,
-    http: Box<dyn Http>,
+    http: Arc<dyn Http>,
+    /// The second provider (card p3-dion): the server's Dion account, its room's guests
+    pub dion: Dion,
+    /// Who made the last login handed out: the panel's «Сейчас логины даёт» (in memory)
+    minting: StdMutex<Option<Maker>>,
     /// The guest gate (plan CALL-PROVIDERS §3.3): ≥ 400 ms between two guests, a limit's pause; the account has its own
     guest_gate: Gate,
     /// When VK last refused or left unanswered a guest of the server (None: guests work, or none was tried)
@@ -491,6 +538,8 @@ impl VkServer {
     }
 
     fn build(dir: PathBuf, http: Box<dyn Http>, guests_off: bool) -> Self {
+        let http: Arc<dyn Http> = Arc::from(http);
+        let dion = Dion::new(Store::new(dir.clone()), http.clone());
         let store = Store::new(dir);
         let account = match store.load() {
             Ok(account) => account,
@@ -503,6 +552,8 @@ impl VkServer {
         Self {
             store,
             http,
+            dion,
+            minting: StdMutex::new(None),
             guest_gate: Gate::default(),
             guests_closed: StdMutex::new(guests_off.then(now_secs)),
             guests_off,
@@ -525,9 +576,15 @@ impl VkServer {
     }
 
     /// Whether «С сервера» can be offered (D8, as card p3-teams-guests reads it: plan CALL-PROVIDERS §3.5): while
-    /// guests give logins (or none was tried yet) or the account VK has not refused does.
+    /// guests give logins (or none was tried yet) or the account VK has not refused does — or, since card p3-dion, while
+    /// the server's Dion account works (either provider is the other's reserve, D37: «can mint» needs no order).
     pub fn works(&self) -> bool {
-        self.guests_work() || self.account_works()
+        self.guests_work() || self.account_works() || self.dion.works()
+    }
+
+    /// Who made the last login handed out: `vk-guest`, `vk-account` or `dion` (None: none yet).
+    pub fn minting(&self) -> Option<&'static str> {
+        crate::lock_unpoison(&self.minting).map(Maker::name)
     }
 
     fn account_works(&self) -> bool {
@@ -750,12 +807,12 @@ impl VkServer {
             }
             Answer::RateLimited(..) => {
                 let pause = self.gate.hold();
-                Refused::Busy(format!("лимит запросов VK, пауза {} с", pause.as_secs()))
+                Refused::Limited(format!("лимит запросов VK, пауза {} с", pause.as_secs()))
             }
             Answer::Captcha => {
                 // the server has no one to solve it: it waits as for a rate limit, never asks again at once
                 let pause = self.gate.hold();
-                Refused::Busy(format!("VK просит капчу, пауза {} с", pause.as_secs()))
+                Refused::Limited(format!("VK просит капчу, пауза {} с", pause.as_secs()))
             }
             other => Refused::Busy(format!("{other:?}")),
         }
@@ -824,12 +881,47 @@ impl VkServer {
         Ok(id)
     }
 
-    /// One login (plan CALL-PROVIDERS §2.2.2, per mint): a VK Teams guest's; when VK refuses the guest or does not
-    /// answer, the account's — if the server holds one VK has not refused. `true`: the account made it. A limit or a
-    /// captcha of the guest path holds its gate and is «busy», never the account's turn.
-    async fn mint(&self, taken: &HashSet<String>) -> Result<(Login, bool), Refused> {
+    /// One login (plan CALL-PROVIDERS §2.2.2, per mint) in the store's provider order (card p3-dion, D30/D37): the main's
+    /// path, then the reserve's when the main gave none for any reason but its own gate — a limit or a captcha holds the
+    /// gate and is «busy», never the reserve's turn. Dion is a reserve only with a room to join; VK always is (its guests).
+    async fn mint(&self, taken: &HashSet<String>, order: &Order) -> Result<(Login, Maker), Refused> {
+        let room = !order.room.is_empty();
+        let first = if order.dion_first { self.mint_dion(order, true).await } else { self.mint_vk(taken, room).await };
+        let refused = match first {
+            Ok(made) => return Ok(self.made(made)),
+            Err(Next::Gate(refused)) => return Err(refused),
+            Err(Next::Path(refused)) => refused,
+        };
+        let second = if order.dion_first {
+            self.mint_vk(taken, false).await
+        } else if room {
+            self.mint_dion(order, false).await
+        } else {
+            return Err(refused);
+        };
+        match second {
+            Ok(made) => Ok(self.made(made)),
+            Err(Next::Gate(reserve) | Next::Path(reserve)) => {
+                eprintln!("[VK SERVER] Логин не дал ни основной провайдер ({refused:?}), ни запасной ({reserve:?})");
+                Err(refused)
+            }
+        }
+    }
+
+    /// A login made: who made it is kept for the panel, and a change of provider said once.
+    fn made(&self, (login, maker): (Login, Maker)) -> (Login, Maker) {
+        let before = crate::lock_unpoison(&self.minting).replace(maker);
+        if before.is_some_and(|before| before.dion() != maker.dion()) {
+            eprintln!("[VK SERVER] Логины TURN теперь даёт {}", if maker.dion() { "Dion" } else { "VK" });
+        }
+        (login, maker)
+    }
+
+    /// VK's path: a VK Teams guest's login; when VK refuses the guest or does not answer, the account's — if the server
+    /// holds one VK has not refused. `reserve`: another provider can make the login, so a guest with no answer rests.
+    async fn mint_vk(&self, taken: &HashSet<String>, reserve: bool) -> Result<(Login, Maker), Next> {
         let account_works = self.account_works();
-        let resting = account_works && now_secs() < *crate::lock_unpoison(&self.guests_unanswered_until);
+        let resting = (account_works || reserve) && now_secs() < *crate::lock_unpoison(&self.guests_unanswered_until);
         let guest_failed = if self.guests_off {
             "гости выключены (тест)".to_owned()
         } else if resting {
@@ -840,12 +932,14 @@ impl VkServer {
                     if crate::lock_unpoison(&self.guests_closed).take().is_some() {
                         eprintln!("[VK SERVER] VK снова пускает гостей: логины гостей");
                     }
-                    return Ok((login, false));
+                    return Ok((login, Maker::VkGuest));
                 }
                 Err(GuestFail::Refused(Refusal::RateLimited(detail))) => {
-                    return Err(Refused::Busy(format!("лимит VK для гостей: {detail}")));
+                    return Err(Next::Gate(Refused::Limited(format!("лимит VK для гостей: {detail}"))));
                 }
-                Err(GuestFail::Refused(Refusal::Captcha)) => return Err(Refused::Busy("VK просит капчу у гостя".to_owned())),
+                Err(GuestFail::Refused(Refusal::Captcha)) => {
+                    return Err(Next::Gate(Refused::Limited("VK просит капчу у гостя".to_owned())));
+                }
                 Err(fail) => {
                     if matches!(fail, GuestFail::NoAnswer(_)) {
                         *crate::lock_unpoison(&self.guests_unanswered_until) = now_secs() + GUEST_RETRY_AFTER_NO_ANSWER_SECS;
@@ -861,9 +955,33 @@ impl VkServer {
         };
         match self.account() {
             // no account to go on with: the server tries its guests again at the next login
-            None => Err(Refused::Busy(format!("{guest_failed}; аккаунта VK сервера нет"))),
-            Some(account) if !account.refused.is_empty() => Err(Refused::NoAccount),
-            Some(account) => self.make_login(&account.device_id, taken).await.map(|login| (login, true)),
+            None => Err(Next::Path(Refused::Busy(format!("{guest_failed}; аккаунта VK сервера нет")))),
+            Some(account) if !account.refused.is_empty() => Err(Next::Path(Refused::NoAccount)),
+            Some(account) => match self.make_login(&account.device_id, taken).await {
+                Ok(login) => Ok((login, Maker::VkAccount)),
+                Err(refused @ Refused::Limited(_)) => Err(Next::Gate(refused)),
+                Err(refused) => Err(Next::Path(refused)),
+            },
+        }
+    }
+
+    /// Dion's path (card p3-dion): a guest of the server's room. No room yet, or the room gone: nothing now — the keeper
+    /// (`teams_links::keeper`, the room's one writer) makes one at its next pass (at start, hourly, when an account is
+    /// given). A mint never wakes it: a wake runs the whole pass, VK Teams links' joins included, and mints come often.
+    /// `reserve`: VK can make the login, so a guest with no answer rests.
+    async fn mint_dion(&self, order: &Order, reserve: bool) -> Result<(Login, Maker), Next> {
+        if order.room.is_empty() {
+            return Err(Next::Path(Refused::Busy("нет комнаты Dion сервера".to_owned())));
+        }
+        if reserve && self.dion.resting() {
+            return Err(Next::Path(Refused::Busy("Dion не отвечал, пауза".to_owned())));
+        }
+        match self.dion.login(&order.room).await {
+            Ok(login) => Ok((login, Maker::Dion)),
+            Err(crate::dion_server::Fail::Refused(crate::dion::Refusal::Limited(detail))) => {
+                Err(Next::Gate(Refused::Limited(format!("лимит Dion: {detail}"))))
+            }
+            Err(fail) => Err(Next::Path(Refused::Busy(fail.to_string()))),
         }
     }
 
@@ -1060,7 +1178,13 @@ impl VkServer {
     /// refresh (the review's F13). A reconnect gets the same ones. A group beyond `streams` is no longer the client's;
     /// its hosts stay held to VK's end. A direct request from a device the table does not hold is refused while as many
     /// of the password's devices as it may have wait — got logins, never connected (the review's F2, the verify's N2).
+    #[cfg(test)]
     pub async fn issue(&self, password: &str, device: DeviceKey, streams: u32, asker: Asker) -> Result<Logins, Refused> {
+        self.issue_in(password, device, streams, asker, &Order::default()).await
+    }
+
+    /// [issue] in the store's provider order (card p3-dion): its caller reads `prov` and the room from its snapshot.
+    pub async fn issue_in(&self, password: &str, device: DeviceKey, streams: u32, asker: Asker, order: &Order) -> Result<Logins, Refused> {
         let wanted = streams.div_ceil(STREAMS_PER_GROUP).clamp(1, MAX_GROUPS) as usize;
         let _one = self.issuing.lock().await;
         let key = (password.to_owned(), device);
@@ -1087,19 +1211,27 @@ impl VkServer {
         'groups: for slot in slots.iter_mut().filter(|slot| slot.is_none()) {
             let mut group = Vec::with_capacity(LOGINS_PER_GROUP);
             while group.len() < LOGINS_PER_GROUP {
-                match self.mint(&taken).await {
+                match self.mint(&taken, order).await {
+                    // a Dion guest's login names one relay host that holds ≥ 120 allocations (D-M2, D-M4): it fills every
+                    // place left (card p3-dion, plan §15.4 S4) — left to the VK guest's split, a one-host login would take
+                    // one place and a second guest the other. A reconnect's dropped relays stay far inside its count.
+                    Ok((login, Maker::Dion)) => {
+                        while group.len() < LOGINS_PER_GROUP {
+                            group.push(login.clone());
+                        }
+                    }
                     // a guest's login names two relay hosts with ten allocations on each, its own (M-T1): it fills the
                     // group's two places itself, one host each — the decided shape (plan CALL-PROVIDERS §3.5, the review's
                     // F6). A login on one host takes one place, and the next guest the other.
-                    Ok((login, false)) => {
+                    Ok((login, Maker::VkGuest)) => {
                         for place in split_by_host(&login) {
                             if group.len() < LOGINS_PER_GROUP {
                                 group.push(place);
                             }
                         }
                     }
-                    Ok((login, by_account)) => {
-                        if by_account {
+                    Ok((login, Maker::VkAccount)) => {
+                        {
                             // rule (a) and the drop hold are the account's: its relays a host are its own ten
                             let mut table = crate::lock_unpoison(&self.table);
                             let held_to = login.until + END_MARGIN_SECS + HOST_HOLD_AFTER_END_SECS;
@@ -1255,6 +1387,43 @@ impl std::fmt::Display for GuestFail {
     }
 }
 
+/// Who made a login (card p3-dion).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Maker {
+    VkGuest,
+    VkAccount,
+    Dion,
+}
+
+impl Maker {
+    fn name(self) -> &'static str {
+        match self {
+            Self::VkGuest => "vk-guest",
+            Self::VkAccount => "vk-account",
+            Self::Dion => "dion",
+        }
+    }
+
+    fn dion(self) -> bool {
+        self == Self::Dion
+    }
+}
+
+/// The provider order a login is made in (card p3-dion, D37): the store's `prov` (Dion first, or VK) and its room's slug
+/// (empty: none yet), read by the issue's caller from its snapshot — the server keeps no copy of either.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Order {
+    pub dion_first: bool,
+    pub room: String,
+}
+
+/// Why a provider's path gave no login: its gate holds (a limit, a captcha: wait, never the reserve's turn), or the path
+/// gave none (the reserve's turn).
+enum Next {
+    Gate(Refused),
+    Path(Refused),
+}
+
 /// Every relay host a login names.
 fn hosts_of(login: &Login) -> Vec<String> {
     let mut hosts: Vec<String> = login.urls.iter().filter_map(|url| vk_calls::turn_url_host(url)).map(str::to_owned).collect();
@@ -1287,7 +1456,7 @@ pub fn login_of(params: &Value) -> Option<Login> {
     })
 }
 
-fn uuid_v4() -> String {
+pub(crate) fn uuid_v4() -> String {
     let mut bytes = [0u8; 16];
     rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut bytes);
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
@@ -1312,6 +1481,39 @@ pub(crate) mod tests {
         guest_answers: StdMutex<VecDeque<(String, Option<(u16, Value)>)>>,
         pub(crate) guest_sent: StdMutex<Vec<(String, String)>>,
         guest_minted: std::sync::atomic::AtomicUsize,
+        /// Dion (card p3-dion), as a healthy one answers unless a queued answer (None: a transport failure) says otherwise
+        dion_answers: StdMutex<VecDeque<(String, Option<DionAnswer>)>>,
+        /// (path, cookie, bearer) of each Dion request
+        dion_sent: StdMutex<Vec<DionSent>>,
+        dion_frames: StdMutex<VecDeque<Value>>,
+        dion_joins: std::sync::atomic::AtomicUsize,
+        dion_slugs: std::sync::atomic::AtomicUsize,
+    }
+
+    type DionAnswer = (u16, Value, Vec<String>);
+    type DionSent = (String, Option<String>, Option<String>);
+
+    /// A healthy Dion's answer to `path` (the call's body for a room's creation).
+    fn healthy_dion(path: &str, body: Option<&str>, n: usize) -> (u16, Value) {
+        match path {
+            "/conference/v1/events/slug/generate" => (200, serde_json::json!({"slug": format!("made-slug{n}")})),
+            p if p.starts_with("/conference/v1/events/slug/") => (200, serde_json::json!({"id": "event-1", "status": "active"})),
+            "/conference/v1/events" => {
+                let slug = body.and_then(|body| serde_json::from_str::<Value>(body).ok()).and_then(|body| body.get("slug").cloned());
+                (201, serde_json::json!({"slug": slug, "is_temporary": false, "status": "active"}))
+            }
+            "/platform/v1/users/register/guest" => (200, serde_json::json!({"access_token": "guest-token"})),
+            "/conference/v1/connect/wss" => (200, serde_json::json!({"url": "wss://sockets-pool.dion.vc/ws?ticket=t1"})),
+            "/platform/v1/whoami" => (200, serde_json::json!({"is_authorized": true, "is_guest": false})),
+            _ => (500, Value::Null),
+        }
+    }
+
+    /// A healthy `you_joined`: one relay host by name, a UDP and a TCP URL, a 12 h login.
+    fn healthy_joined() -> Value {
+        serde_json::json!({"method": "server:you_joined", "params": {"ice_servers": [{"urls": [
+            "turn:p1-turn-1003.dion.vc:3478", "turn:p1-turn-1003.dion.vc:443?transport=tcp"],
+            "username": format!("{}:dion-guest", now_secs() + 12 * 3600), "credential": "c"}]}})
     }
 
     /// A healthy VK Teams' answer to a guest's step; the n-th call's login on two hosts of its own.
@@ -1365,6 +1567,34 @@ pub(crate) mod tests {
             self.guest_sent.lock().unwrap().iter().filter(|(name, _)| name == step).count()
         }
 
+        /// The next answer of Dion's `path` (None: a transport failure).
+        pub(crate) fn dion_answer(&self, path: &str, answer: Option<(u16, Value)>) {
+            self.dion_answers.lock().unwrap().push_back((path.to_owned(), answer.map(|(status, body)| (status, body, Vec::new()))));
+        }
+
+        pub(crate) fn dion_answer_with_cookies(&self, path: &str, (status, body): (u16, Value), cookies: &[&str]) {
+            let cookies = cookies.iter().map(|cookie| cookie.to_string()).collect();
+            self.dion_answers.lock().unwrap().push_back((path.to_owned(), Some((status, body, cookies))));
+        }
+
+        pub(crate) fn dion_steps(&self, path: &str) -> usize {
+            self.dion_sent.lock().unwrap().iter().filter(|(name, _, _)| name == path).count()
+        }
+
+        /// The cookie the n-th request of `path` carried.
+        pub(crate) fn dion_sent_cookie(&self, path: &str, n: usize) -> Option<String> {
+            self.dion_sent.lock().unwrap().iter().filter(|(name, _, _)| name == path).nth(n).and_then(|(_, cookie, _)| cookie.clone())
+        }
+
+        /// The decisive frame of the next guest's websocket (a healthy `you_joined` otherwise).
+        pub(crate) fn dion_frame(&self, frame: Value) {
+            self.dion_frames.lock().unwrap().push_back(frame);
+        }
+
+        pub(crate) fn dion_join_frames(&self) -> usize {
+            self.dion_joins.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
         /// A form field of the n-th guest request of `step`.
         pub(crate) fn guest_field(&self, step: &str, n: usize, key: &str) -> Option<String> {
             let sent = self.guest_sent.lock().unwrap();
@@ -1406,6 +1636,46 @@ pub(crate) mod tests {
             })
         }
 
+        fn dion<'a>(&'a self, call: &'a crate::dion::Call) -> BoxFuture<'a, Result<Reply>> {
+            Box::pin(async move {
+                let path = call.url.strip_prefix(crate::dion::API).unwrap_or(&call.url).to_owned();
+                self.0.dion_sent.lock().unwrap().push((path.clone(), call.cookie.clone(), call.bearer.clone()));
+                let queued = {
+                    let mut answers = self.0.dion_answers.lock().unwrap();
+                    answers.iter().position(|(name, _)| *name == path).map(|at| answers.remove(at).unwrap().1)
+                };
+                match queued {
+                    Some(Some((status, body, set_cookies))) => Ok(Reply { status, set_cookies, body }),
+                    Some(None) => anyhow::bail!("connection refused"),
+                    None => {
+                        let n = if path == "/conference/v1/events/slug/generate" {
+                            self.0.dion_slugs.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+                        } else {
+                            0
+                        };
+                        let (status, body) = healthy_dion(&path, call.body.as_deref(), n);
+                        Ok(Reply { status, set_cookies: Vec::new(), body })
+                    }
+                }
+            })
+        }
+
+        fn dion_join<'a>(&'a self, url: &'a str, subscribe: String) -> BoxFuture<'a, Result<Value>> {
+            Box::pin(async move {
+                assert!(crate::dion::ws_host(url).is_some(), "a ticket's address");
+                assert!(subscribe.contains("subscribe:conference"));
+                self.0.dion_joins.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(self.0.dion_frames.lock().unwrap().pop_front().unwrap_or_else(healthy_joined))
+            })
+        }
+
+        fn resolve<'a>(&'a self, host: &'a str) -> BoxFuture<'a, Result<std::net::Ipv4Addr>> {
+            Box::pin(async move {
+                assert!(host.ends_with(".dion.vc"), "{host}");
+                Ok("185.228.50.66".parse().unwrap())
+            })
+        }
+
         fn post<'a>(&'a self, url: &'a str, body: String, cookie: Option<&'a str>) -> BoxFuture<'a, Result<Reply>> {
             Box::pin(async move {
                 let method = method_of(url, &body);
@@ -1419,6 +1689,11 @@ pub(crate) mod tests {
                 Ok(Reply { status: 200, set_cookies, body })
             })
         }
+    }
+
+    /// The script as the server's HTTP (card p3-dion's own tests build a `Dion` on it).
+    pub(crate) fn scripted(script: &Arc<Script>) -> Arc<dyn Http> {
+        Arc::new(Scripted(script.clone()))
     }
 
     /// A server whose guests VK has closed (`CSQTT_VK_GUESTS=off`): the account makes every login, as before card
@@ -1761,14 +2036,16 @@ pub(crate) mod tests {
         // HTTP 429 is VK's rate limit: the gate pauses, nothing asked again at once
         script.answer("web_token", minted(777));
         script.answer_status("messages.getCallToken", 429);
-        assert!(matches!(vk.issue("pw", DeviceKey::Legacy, 10, Asker::Connected).await.unwrap_err(), Refused::Busy(_)));
+        // a limit holds the gate: «busy» on the wire, and never the reserve provider's turn (card p3-dion, D30)
+        let limited = vk.issue("pw", DeviceKey::Legacy, 10, Asker::Connected).await.unwrap_err();
+        assert!(matches!(limited, Refused::Limited(_)) && limited.code() == refusal::BUSY, "{limited:?}");
         assert_eq!(script.methods().iter().filter(|m| *m == "messages.getCallToken").count(), 1, "no retry of a 429");
         let waited = tokio::time::Instant::now();
         vk.gate.pass().await;
         assert!(waited.elapsed() >= Duration::from_secs(30), "the gate holds after a 429: {:?}", waited.elapsed());
         // a captcha: no one on the server solves it, so it holds the same pause
         script.answer("messages.getCallToken", serde_json::json!({"error": {"error_code": 14, "error_msg": "Captcha needed"}}));
-        assert!(matches!(vk.issue("pw", DeviceKey::Legacy, 10, Asker::Connected).await.unwrap_err(), Refused::Busy(_)));
+        assert!(matches!(vk.issue("pw", DeviceKey::Legacy, 10, Asker::Connected).await.unwrap_err(), Refused::Limited(_)));
         let waited = tokio::time::Instant::now();
         vk.gate.pass().await;
         assert!(waited.elapsed() >= Duration::from_secs(30), "the gate holds after a captcha: {:?}", waited.elapsed());
@@ -1898,13 +2175,99 @@ pub(crate) mod tests {
         let sent = script.methods().len();
         script.guest_answer("rapi/auth/guest", Some((429, Value::Null)));
         let refused = vk.issue("pw", DeviceKey::Id(1), 10, Asker::Connected).await.unwrap_err();
-        assert!(matches!(refused, Refused::Busy(_)), "{refused:?}");
+        assert!(matches!(refused, Refused::Limited(_)), "{refused:?}");
+        assert_eq!(refused.code(), refusal::BUSY);
         assert_eq!(script.methods().len(), sent, "no account request for a limit");
         assert_eq!(vk.status().guests, "ok");
         // the gate's pause holds the next guest
         let before = tokio::time::Instant::now();
         vk.issue("pw", DeviceKey::Id(1), 10, Asker::Connected).await.unwrap();
         assert!(before.elapsed() >= vk_calls::LIMIT_PAUSE_FIRST);
+    }
+
+    fn room(dion_first: bool, room: &str) -> Order {
+        Order { dion_first, room: room.to_owned() }
+    }
+
+    fn dion_group(group: &[Login]) -> bool {
+        group.len() == LOGINS_PER_GROUP
+            && group[0] == group[1]
+            && group[0].urls == ["turn:185.228.50.66:3478", "turn:185.228.50.66:443?transport=tcp"]
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn vk_refusing_with_no_account_the_dion_room_is_the_reserve_and_one_guest_fills_a_group() {
+        let dir = dir("dion-reserve");
+        let script = Arc::new(Script::default());
+        let vk = guest_server(&dir, &script);
+        script.guest_answer("rapi/auth/guest", guests_closed());
+        let logins = vk.issue_in("pw", DeviceKey::Id(1), 10, Asker::Connected, &room(false, "room-slug")).await.unwrap();
+        assert_eq!(logins.groups.len(), 1);
+        assert!(dion_group(&logins.groups[0]), "{:?}", logins.groups[0]);
+        assert_eq!(script.dion_join_frames(), 1, "one Dion guest a group");
+        assert_eq!(vk.minting(), Some("dion"));
+        assert_eq!(vk.status().issued, 0, "Dion's logins are not the VK account's");
+        assert!(vk.status().guests == "closed" && vk.dion.status().guests == "ok");
+        // VK lets guests in again: the next login is VK's, by itself
+        let other = vk.issue_in("pw", DeviceKey::Id(2), 10, Asker::Connected, &room(false, "room-slug")).await.unwrap();
+        assert!(!dion_group(&other.groups[0]));
+        assert_eq!((vk.minting(), script.dion_join_frames()), (Some("vk-guest"), 1));
+        // with no room, VK has no reserve: its own refusal stands
+        script.guest_answer("rapi/auth/guest", guests_closed());
+        let refused = vk.issue_in("pw", DeviceKey::Id(3), 10, Asker::Connected, &room(false, "")).await.unwrap_err();
+        assert!(matches!(&refused, Refused::Busy(detail) if detail.contains("аккаунта VK сервера нет")), "{refused:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dion_first_makes_the_logins_and_with_no_room_or_a_refusal_vk_does() {
+        let dir = dir("dion-first");
+        let script = Arc::new(Script::default());
+        let vk = guest_server(&dir, &script);
+        let logins = vk.issue_in("pw", DeviceKey::Id(1), 20, Asker::Connected, &room(true, "room-slug")).await.unwrap();
+        assert!(logins.groups.len() == 2 && logins.groups.iter().all(|group| dion_group(group)));
+        assert_eq!((script.dion_join_frames(), script.guest_steps("rapi/auth/guest")), (2, 0), "no VK guest tried");
+        // no room yet: VK makes it
+        let vk_made = vk.issue_in("pw", DeviceKey::Id(2), 10, Asker::Connected, &room(true, "")).await.unwrap();
+        assert!(!dion_group(&vk_made.groups[0]));
+        assert_eq!(script.guest_steps("rapi/auth/guest"), 1);
+        // Dion refuses its guest: VK makes it, and the panel says Dion's guests are closed
+        script.dion_answer("/platform/v1/users/register/guest", Some((403, serde_json::json!({"message": "Запрещено"}))));
+        vk.issue_in("pw", DeviceKey::Id(3), 10, Asker::Connected, &room(true, "room-slug")).await.unwrap();
+        assert_eq!((vk.minting(), vk.dion.status().guests), (Some("vk-guest"), "closed"));
+        // Dion does not answer: VK makes it, and Dion rests — the next ask does not wait on it again
+        for _ in 0..crate::dion::TRANSPORT_TRIES {
+            script.dion_answer("/conference/v1/events/slug/room-slug", None);
+        }
+        vk.issue_in("pw", DeviceKey::Id(4), 10, Asker::Connected, &room(true, "room-slug")).await.unwrap();
+        let joins = script.dion_join_frames();
+        let rooms_read = script.dion_steps("/conference/v1/events/slug/room-slug");
+        vk.issue_in("pw", DeviceKey::Id(5), 10, Asker::Connected, &room(true, "room-slug")).await.unwrap();
+        assert_eq!((script.dion_join_frames(), script.dion_steps("/conference/v1/events/slug/room-slug")), (joins, rooms_read));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dion_limit_holds_its_gate_and_is_never_vks_turn() {
+        let dir = dir("dion-limit");
+        let script = Arc::new(Script::default());
+        let vk = guest_server(&dir, &script);
+        script.dion_answer("/platform/v1/users/register/guest", Some((429, Value::Null)));
+        let refused = vk.issue_in("pw", DeviceKey::Id(1), 10, Asker::Connected, &room(true, "room-slug")).await.unwrap_err();
+        assert!(matches!(refused, Refused::Limited(_)), "{refused:?}");
+        assert_eq!(script.guest_steps("rapi/auth/guest"), 0, "no VK guest for Dion's limit");
+        let before = tokio::time::Instant::now();
+        vk.issue_in("pw", DeviceKey::Id(1), 10, Asker::Connected, &room(true, "room-slug")).await.unwrap();
+        assert!(before.elapsed() >= vk_calls::LIMIT_PAUSE_FIRST, "Dion's gate held the next guest");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_dion_account_alone_offers_from_the_server() {
+        let dir = dir("dion-works");
+        let script = Arc::new(Script::default());
+        let vk = server(&dir, &script);
+        assert!(!vk.works(), "guests off, no VK account, no Dion account");
+        let (access, refresh) = crate::dion_server::tests::tokens(50 * 3600, 600 * 3600);
+        vk.dion.give(&format!("vc-access-token={access}; vc-refresh-token={refresh}")).await.unwrap();
+        assert!(vk.works());
     }
 
     #[tokio::test(start_paused = true)]

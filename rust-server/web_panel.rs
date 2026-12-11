@@ -103,6 +103,9 @@ struct SettingsRequest {
     /// «Звонки VK»: `own` | `hashes` (plan VK-ACCOUNT-ENTRY §4a.2)
     #[serde(default)]
     vk_calls: Option<String>,
+    /// «Провайдер» (card p3-dion, D37): `vk` | `dion` — the other is the reserve
+    #[serde(default)]
+    prov: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -459,7 +462,7 @@ fn make_client_link(
     vk_token: bool,
     owner_hashes: &str,
     vk_calls: &str,
-    teams: &[String],
+    calls: &crate::teams_links::LinkCalls,
 ) -> String {
     let mut payload = format!(
         "connect?v=2&host={}&peer={}",
@@ -493,9 +496,19 @@ fn make_client_link(
     }
     // the server's VK Teams links (card p3-teams-links): a key of their own, never in `hashes=` — an app before the card
     // would take them for VK hashes, and it ignores a key it does not know
-    if !teams.is_empty() {
+    if !calls.teams.is_empty() {
         payload.push_str("&teams=");
-        payload.push_str(&teams.iter().map(|link| url_encode(link)).collect::<Vec<_>>().join("+"));
+        payload.push_str(&calls.teams.iter().map(|link| url_encode(link)).collect::<Vec<_>>().join("+"));
+    }
+    // card p3-dion (plan §17.2 R1): the server's Dion room, whole, a key of its own as the Teams links', and its main
+    // provider when it is Dion (VK, the default, is said by nothing) — an app or csq-socks before the card ignores both
+    if !calls.dion.is_empty() {
+        payload.push_str("&dion=");
+        payload.push_str(&calls.dion.iter().map(|link| url_encode(link)).collect::<Vec<_>>().join("+"));
+    }
+    if !calls.prov.is_empty() {
+        payload.push_str("&prov=");
+        payload.push_str(calls.prov);
     }
     encrypt_csqtt_link(&payload)
 }
@@ -503,7 +516,7 @@ fn make_client_link(
 #[inline]
 fn make_main_link(host: &str, port: u16, db: &model::Database) -> String {
     let (own, token_mode, owner) = db.main_link_inputs();
-    make_client_link(host, port, &db.main_password, own, token_mode, owner, db.vk_calls(), &crate::teams_links::given(db))
+    make_client_link(host, port, &db.main_password, own, token_mode, owner, db.vk_calls(), &crate::teams_links::link_calls(db))
 }
 
 /// The owner's hashes a token-mode participant of `group_id` gets: the group's own, else the server's default.
@@ -520,7 +533,7 @@ fn make_entry_link(
     db: &model::Database,
 ) -> String {
     let (own, token_mode, owner) = db.entry_link_inputs(entry);
-    make_client_link(host, port, password, own, token_mode, owner, db.vk_calls(), &crate::teams_links::given(db))
+    make_client_link(host, port, password, own, token_mode, owner, db.vk_calls(), &crate::teams_links::link_calls(db))
 }
 
 const CAESAR_SHIFT: u8 = 47;
@@ -1325,6 +1338,14 @@ async fn settings_get(State(state): State<WebState>) -> impl IntoResponse {
             "checked": state.app.vk.teams_checked_at(link),
         })).collect::<Vec<_>>(),
         "vk_account": state.app.vk.status(),
+        // card p3-dion: the main provider, who made the last login, the Dion account (never a token) and its room
+        "prov": db.prov(),
+        "minting": state.app.vk.minting(),
+        "dion_account": state.app.vk.dion.status(),
+        "dion_room": (!db.dion_room.is_empty()).then(|| serde_json::json!({
+            "url": crate::dion::link_of(&db.dion_room),
+            "checked": state.app.vk.dion.checked_at(&db.dion_room),
+        })),
         "peer_port": state.app.listen.port(),
         "restart_required": db.main_password != state.app.startup_main_password
     }))
@@ -1370,6 +1391,57 @@ async fn vk_account_delete(State(state): State<WebState>) -> Response {
         eprintln!("[SETTINGS] Failed to persist settings: {error}");
     }
     log_event(&state.app, "INFO", "VK", "Аккаунт VK сервера убран");
+    Json(status).into_response()
+}
+
+/// «Аккаунт Dion сервера» (card p3-dion, D29): its state — never a token.
+async fn dion_account_get(State(state): State<WebState>) -> Response {
+    Json(state.app.vk.dion.status()).into_response()
+}
+
+/// What the owner gives for the server's Dion account: its two cookies, pasted (the panel, the app's «Вставить») or sent
+/// by the owner's app after its «Войти в Dion».
+#[derive(Deserialize)]
+struct DionGiven {
+    #[serde(default)]
+    cookies: String,
+}
+
+/// The owner gives the server its Dion account: checked with Dion before it is kept; a refusal says why (422). The keeper
+/// looks at once, so the server's room is made now, not at the next hour.
+async fn dion_account_post(State(state): State<WebState>, Json(given): Json<DionGiven>) -> Response {
+    match state.app.vk.dion.give(&given.cookies).await {
+        Ok(status) => {
+            log_event(&state.app, "INFO", "DION", "Аккаунт Dion сервера задан");
+            state.app.vk.teams_wake.notify_one();
+            Json(status).into_response()
+        }
+        Err(error) => (StatusCode::UNPROCESSABLE_ENTITY, format!("{error:#}")).into_response(),
+    }
+}
+
+/// «Убрать»: the Dion account leaves the server; its room stays (guests need no account). «С сервера» leaves with it only
+/// when nothing else can make a login (as the VK account's «Убрать»).
+async fn dion_account_delete(State(state): State<WebState>) -> Response {
+    let status = match state.app.vk.dion.remove().await {
+        Ok(status) => status,
+        Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")).into_response(),
+    };
+    let revision = {
+        let mut db = state.app.db.write().await;
+        if db.vk_calls() != model::VK_CALLS_SERVER || state.app.vk.works() {
+            None
+        } else {
+            db.vk_calls = String::new();
+            Some(state.app.db_persistence.submit(db.clone()))
+        }
+    };
+    if let Some(revision) = revision
+        && let Err(error) = state.app.db_persistence.wait(revision).await
+    {
+        eprintln!("[SETTINGS] Failed to persist settings: {error}");
+    }
+    log_event(&state.app, "INFO", "DION", "Аккаунт Dion сервера убран");
     Json(status).into_response()
 }
 
@@ -1436,9 +1508,16 @@ async fn settings_post(
         // D8 (card p3-teams-guests): «С сервера» while VK Teams guests or a working VK account give logins
         Some(model::VK_CALLS_SERVER) if state.app.vk.works() => Some(model::VK_CALLS_SERVER.to_owned()),
         Some(model::VK_CALLS_SERVER) => {
-            return (StatusCode::CONFLICT, "«С сервера» недоступен: VK не пускает гостей, а аккаунта VK сервера нет").into_response();
+            return (StatusCode::CONFLICT, "«С сервера» недоступен: VK не пускает гостей, а аккаунтов VK и Dion у сервера нет")
+                .into_response();
         }
         Some(_) => return (StatusCode::BAD_REQUEST, "vk_calls must be own, hashes or server").into_response(),
+    };
+    let requested_prov = match request.prov.as_deref() {
+        None => None,
+        Some(model::PROV_VK) => Some(String::new()),
+        Some(model::PROV_DION) => Some(model::PROV_DION.to_owned()),
+        Some(_) => return (StatusCode::BAD_REQUEST, "prov must be vk or dion").into_response(),
     };
     let requested_auto_restart_interval = request.auto_restart_interval_hours;
     let (revision, retired_main_password, applied_dns) = {
@@ -1472,6 +1551,9 @@ async fn settings_post(
         if let Some(calls) = requested_vk_calls {
             db.vk_calls = calls;
         }
+        if let Some(prov) = requested_prov {
+            db.prov = prov;
+        }
         (
             state.app.db_persistence.submit(db.clone()),
             retired_main_password,
@@ -1492,8 +1574,9 @@ async fn settings_post(
     if let Some(hours) = requested_auto_restart_interval {
         state.app.auto_restart_interval_tx.send_replace(hours);
     }
-    // the way changed: the keeper of the server's VK Teams links looks at once (it acts only under «По ссылкам», D21)
-    if request.vk_calls.is_some() {
+    // the way or the provider changed: the keeper looks at once — the server's VK Teams links (only under «По ссылкам»,
+    // D21) and its Dion room (card p3-dion)
+    if request.vk_calls.is_some() || request.prov.is_some() {
         state.app.vk.teams_wake.notify_one();
     }
     let main_password_changed = retired_main_password.is_some();
@@ -1995,7 +2078,7 @@ async fn clients_create(
             request.vk_token,
             owner_hashes(&db, &group_id),
             db.vk_calls(),
-            &crate::teams_links::given(&db),
+            &crate::teams_links::link_calls(&db),
         );
         let revision = state.app.db_persistence.submit(db.clone());
         (password, expires, revision, link, sub_uuid)
@@ -2625,6 +2708,10 @@ struct ServerExportData {
     /// account), so `server` is taken only by a server that holds a working one
     #[serde(default)]
     vk_calls: String,
+    /// «Провайдер» (card p3-dion): `vk` or `dion`; none in an older file, which keeps the server's own. The Dion account
+    /// and its room are never in the file
+    #[serde(default)]
+    prov: String,
     groups: std::collections::BTreeMap<String, ClientGroup>,
     routing_rules: std::collections::BTreeMap<String, RoutingRule>,
     clients: Vec<ExportClientEntry>,
@@ -2701,6 +2788,7 @@ async fn api_export_get(State(state): State<WebState>) -> impl IntoResponse {
         vk_access_token: String::new(), // never exported: the server holds no VK token (M-169)
         vk_hashes: db.vk_hashes.clone(),
         vk_calls: db.vk_calls().to_owned(),
+        prov: db.prov().to_owned(),
         groups: db.groups.clone(),
         routing_rules: db.routing_rules.clone(),
         clients,
@@ -2825,6 +2913,11 @@ async fn api_import_post(
                 db.vk_calls = stored;
                 // the keeper of the server's VK Teams links looks at once (card p3-teams-links; the review's F7)
                 state.app.vk.teams_wake.notify_one();
+            }
+            match export.prov.as_str() {
+                model::PROV_VK => db.prov = String::new(),
+                model::PROV_DION => db.prov = model::PROV_DION.to_owned(),
+                _ => {}
             }
         }
         state.app.db_persistence.submit(db.clone())
@@ -5574,6 +5667,7 @@ fn web_router(app: &Arc<App>) -> Router {
         .route("/api/memory/trim", post(memory_trim))
         .route("/api/settings", get(settings_get).post(settings_post))
         .route("/api/vk-account", get(vk_account_get).post(vk_account_post).delete(vk_account_delete))
+        .route("/api/dion-account", get(dion_account_get).post(dion_account_post).delete(dion_account_delete))
         .route("/api/clients", get(clients_get).post(clients_create))
         .route(
             "/api/clients/{password}",
@@ -8147,11 +8241,34 @@ const PANEL_HTML: &str = concat!(
                         <option value="hashes">По ссылкам</option>
                         <option value="server" id="vkCallsServerOption">С сервера</option>
                     </select>
-                    <span class="hint" id="vkCallsServerNote" style="display: none; color: var(--warn);">«С сервера» недоступен: VK не пускает гостей, а аккаунта VK сервера нет.</span>
+                    <span class="hint" id="vkCallsServerNote" style="display: none; color: var(--warn);">«С сервера» недоступен: VK не пускает гостей, а аккаунтов VK и Dion у сервера нет.</span>
+                </div>
+                <div class="input-group" id="provGroup" style="display: none;">
+                    <label for="provSelect">Провайдер</label>
+                    <select id="provSelect" onchange="saveProv()">
+                        <option value="vk">VK</option>
+                        <option value="dion">Dion</option>
+                    </select>
+                    <span class="hint" id="provReserve">Запасной: Dion — нужен аккаунт Dion сервера</span>
+                    <span class="hint">Чьи серверы несут трафик. Запасной сервер берёт сам, когда основной не даёт логинов.</span>
+                    <span class="hint" id="provNow" style="display: none;"></span>
                 </div>
             </div>
             <div class="card">
-                <h3>Ссылки VK Teams — создаются сервером</h3>
+                <h3>Аккаунт Dion сервера</h3>
+                <span class="s" id="dionAccountState">Нет. Dion сервер не использует.</span>
+                <div class="input-group" id="dionAccountGive">
+                    <label for="dionAccountInput">Cookie входа в Dion</label>
+                    <input id="dionAccountInput" placeholder="vc-access-token=…; vc-refresh-token=…" autocomplete="off" spellcheck="false">
+                </div>
+                <div class="btns">
+                    <button class="btn btn-tonal btn-sm" id="dionAccountSaveBtn" onclick="saveDionAccount()">Сохранить</button>
+                    <button class="btn btn-sm" id="dionAccountRemoveBtn" style="display: none;" onclick="removeDionAccount()">Убрать</button>
+                </div>
+                <span class="s" id="dionAccountNote"></span>
+            </div>
+            <div class="card">
+                <h3>Ссылки VK Teams и комната Dion — создаются сервером</h3>
                 <div id="teamsLinksBody"><span class="s">Создаются, только пока «Звонки» — «По ссылкам».</span></div>
             </div>
             <div class="card">
@@ -9338,8 +9455,7 @@ const PANEL_HTML: &str = concat!(
                 : 0;
             sharedVkHashes = x.vk_hashes || '';
             savedVkCalls = ['hashes', 'server'].includes(x.vk_calls) ? x.vk_calls : 'own';
-            renderVkAccount(x.vk_account);
-            renderTeamsLinks(x.teams_links, x.vk_account);
+            renderCalls(x);
             const vkCallsSelect = document.getElementById('vkCallsSelect');
             if (vkCallsSelect) vkCallsSelect.value = savedVkCalls;
             document.getElementById('mainpass').value = savedMainPassword;
@@ -10549,6 +10665,7 @@ const PANEL_HTML: &str = concat!(
                 filtered.vk_access_token = data.vk_access_token;
                 filtered.vk_hashes = data.vk_hashes;
                 filtered.vk_calls = data.vk_calls;
+                filtered.prov = data.prov;
             }
             return filtered;
         }
@@ -10962,6 +11079,7 @@ const PANEL_HTML: &str = concat!(
             if (r.ok) {
                 savedVkCalls = value;
                 showToast({ hashes: 'Звонки: по ссылкам', server: 'Звонки: с сервера' }[value] || 'Звонки: свой звонок');
+                if (lastCalls) renderProv(lastCalls);
                 await loadClients();
                 // the server makes its VK Teams links at once under «По ссылкам» (two guests, a few seconds): the card
                 // reads them again by itself, nothing else of the page
@@ -10977,10 +11095,11 @@ const PANEL_HTML: &str = concat!(
         // «Ссылки VK Teams — создаются сервером» (card p3-teams-links, plan CALL-PROVIDERS §13 S4, D26): read only — the
         // server makes and checks them while «Звонки» is «По ссылкам» (D20, D21); each with «Копировать» and when it was
         // last joined; none: why
-        function renderTeamsLinks(links, vkAccount) {
+        function renderTeamsLinks(links, vkAccount, dionRoom) {
             const body = document.getElementById('teamsLinksBody');
             if (!body) return;
-            const list = Array.isArray(links) ? links : [];
+            // card p3-dion: the server's Dion room goes to phones beside its Teams links, under «По ссылкам» alone
+            const list = (Array.isArray(links) ? links : []).concat(dionRoom && dionRoom.url ? [dionRoom] : []);
             if (savedVkCalls !== 'hashes') {
                 body.innerHTML = '<span class="s">Создаются, только пока «Звонки» — «По ссылкам».</span>';
                 return;
@@ -10998,7 +11117,7 @@ const PANEL_HTML: &str = concat!(
                 const minutes = Math.max(0, Math.round((now - at) / 60));
                 return minutes < 1 ? 'проверена только что' : minutes < 60 ? `проверена ${minutes} мин назад` : `проверена ${Math.round(minutes / 60)} ч назад`;
             };
-            body.innerHTML = '<span class="s">В них телефоны входят гостем, без аккаунта VK. Сервер проверяет каждую раз в час и заменяет ту, '
+            body.innerHTML = '<span class="s">В них телефоны входят гостем, без аккаунта. Сервер проверяет их раз в час и заменяет ту, '
                 + 'в которую больше не войти; новые приходят на телефоны при подключении и в подписке.</span>'
                 + list.map((link, i) => `<div style="display: flex; align-items: center; gap: 8px; margin-top: 8px;">`
                     + `<span class="mono" style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${esc(link.url)}</span>`
@@ -11015,9 +11134,145 @@ const PANEL_HTML: &str = concat!(
         async function refreshTeamsLinks() {
             const r = await api('/api/settings');
             if (!r.ok) return;
-            const x = await r.json();
-            renderTeamsLinks(x.teams_links, x.vk_account);
+            renderCalls(await r.json());
+        }
+
+        // card p3-dion: the cards of «Звонки» drawn from one /api/settings answer — the Dion account first (whether it
+        // works is part of «С сервера»'s offer), then VK's, the provider field and the server's links
+        let lastCalls = null;
+        let savedProv = 'vk';
+        let dionWorksNow = false;
+        function renderCalls(x) {
+            lastCalls = x;
+            savedProv = x.prov === 'dion' ? 'dion' : 'vk';
+            renderDionAccount(x.dion_account, x.dion_room);
             renderVkAccount(x.vk_account);
+            renderProv(x);
+            renderTeamsLinks(x.teams_links, x.vk_account, x.dion_room);
+        }
+
+        // «Провайдер» (card p3-dion, D35–D37): VK or Dion, the other the reserve — under «С сервера» and «По ссылкам»,
+        // hidden under «Свой звонок» (VK's alone); the reserve said under it, and under «С сервера» who makes the logins now
+        function renderProv(x) {
+            const group = document.getElementById('provGroup');
+            if (!group) return;
+            group.style.display = savedVkCalls === 'own' ? 'none' : '';
+            const select = document.getElementById('provSelect');
+            if (select) select.value = savedProv;
+            const reserve = document.getElementById('provReserve');
+            if (reserve) {
+                if (savedProv === 'dion') {
+                    reserve.textContent = dionWorksNow ? 'Запасной: VK' : 'Dion — нет аккаунта Dion сервера: логины даст запасной VK';
+                    reserve.style.color = dionWorksNow ? '' : 'var(--warn)';
+                } else {
+                    reserve.textContent = dionWorksNow ? 'Запасной: Dion' : 'Запасной: Dion — нужен аккаунт Dion сервера';
+                    reserve.style.color = '';
+                }
+            }
+            const now = document.getElementById('provNow');
+            if (!now) return;
+            const names = { 'vk-guest': 'VK — гости VK Teams', 'vk-account': 'VK — аккаунт VK сервера', dion: 'Dion' };
+            const name = savedVkCalls === 'server' && x ? names[x.minting] : null;
+            now.style.display = name ? '' : 'none';
+            if (!name) return;
+            const reserveInUse = (x.minting === 'dion') !== (savedProv === 'dion');
+            let why = '';
+            if (reserveInUse) {
+                why = x.minting === 'dion'
+                    ? (x.vk_account && x.vk_account.guests === 'closed' ? ' — VK не пускает гостей' : ' — VK не дал логинов')
+                    : (x.dion_account && x.dion_account.guests === 'closed' ? ' — Dion не пускает гостей' : ' — Dion не дал логинов');
+            }
+            now.innerHTML = 'Сейчас логины даёт: <b>' + esc(name + why) + '</b>';
+            now.style.color = reserveInUse ? 'var(--warn)' : '';
+        }
+
+        async function saveProv() {
+            const select = document.getElementById('provSelect');
+            const value = select && select.value === 'dion' ? 'dion' : 'vk';
+            if (value === savedProv) return;
+            const r = await api('/api/settings', { method: 'POST', body: JSON.stringify({ prov: value }) });
+            if (r.ok) {
+                savedProv = value;
+                showToast(value === 'dion' ? 'Провайдер: Dion' : 'Провайдер: VK');
+                await loadClients();
+                refreshTeamsLinks();
+            } else {
+                if (select) select.value = savedProv;
+                showToast('Не удалось сохранить «Провайдер»', 'error');
+            }
+        }
+
+        // «Аккаунт Dion сервера» (card p3-dion, D29): its state, the paste of its two cookies, «Убрать». The account only
+        // makes the server's one permanent room; the server's guests join it
+        function renderDionAccount(st, room) {
+            const state = (st && st.state) || 'none';
+            dionWorksNow = state === 'ok';
+            const line = document.getElementById('dionAccountState');
+            if (line) {
+                let text = 'Нет. Dion сервер не использует.';
+                let color = '';
+                if (state === 'broken') {
+                    text = 'Вход Dion закончился — войдите заново. Один вход — один сервер: тот же вход на другом сервере или в браузере обрывает этот.';
+                    color = 'var(--danger)';
+                } else if (state === 'ok' && st.guests === 'closed') {
+                    text = 'Dion не пускает гостей · сервер попробует снова через час';
+                    color = 'var(--warn)';
+                } else if (state === 'ok') {
+                    const checked = room && room.checked;
+                    const minutes = checked ? Math.max(0, Math.round((Date.now() / 1000 - checked) / 60)) : null;
+                    text = 'Работает · ' + (!room ? 'комната создаётся'
+                        : minutes === null ? 'комната ещё не проверена'
+                        : minutes < 1 ? 'комната проверена только что'
+                        : minutes < 60 ? `комната проверена ${minutes} мин назад`
+                        : `комната проверена ${Math.round(minutes / 60)} ч назад`);
+                }
+                if (st && st.unwritten) {
+                    text += ' · новый вход не записан на диск: он в памяти, запись снова через час';
+                    color = 'var(--warn)';
+                }
+                line.textContent = text;
+                line.style.color = color;
+            }
+            const give = document.getElementById('dionAccountGive');
+            if (give) give.style.display = state === 'ok' ? 'none' : '';
+            const save = document.getElementById('dionAccountSaveBtn');
+            if (save) save.style.display = state === 'ok' ? 'none' : '';
+            const remove = document.getElementById('dionAccountRemoveBtn');
+            if (remove) remove.style.display = state === 'none' ? 'none' : '';
+            const note = document.getElementById('dionAccountNote');
+            if (note) note.textContent = state === 'ok'
+                ? 'Комната на сервере Dion — одна, постоянная: в неё входят гости сервера. Сервер проверяет её раз в час. Хранится на сервере зашифрованным, в экспорт не попадает.'
+                : 'Как взять: откройте dion.vc в окне инкогнито, войдите, скопируйте cookie vc-access-token и vc-refresh-token (инструменты разработчика → Application → Cookies) и закройте окно, не нажимая «Выйти». Один вход — один сервер.';
+        }
+
+        async function saveDionAccount() {
+            const input = document.getElementById('dionAccountInput');
+            const raw = input ? input.value.trim() : '';
+            if (!raw) return;
+            const button = document.getElementById('dionAccountSaveBtn');
+            if (button) button.disabled = true;
+            const r = await api('/api/dion-account', { method: 'POST', body: JSON.stringify({ cookies: raw }) });
+            if (button) button.disabled = false;
+            if (r.ok) {
+                if (input) input.value = '';
+                showToast('Аккаунт Dion сервера задан');
+                await refreshTeamsLinks();
+                // the server makes its room at once (a few seconds): the cards read it again by themselves
+                setTimeout(refreshTeamsLinks, 8000);
+            } else {
+                showToast((await r.text()) || 'Dion не принял вход', 'error');
+            }
+        }
+
+        async function removeDionAccount() {
+            if (!confirm('Убрать аккаунт Dion с сервера? Комната сервера останется, но новую сервер сделать не сможет. Выданные логины работают до своего срока.')) return;
+            const r = await api('/api/dion-account', { method: 'DELETE' });
+            if (r.ok) {
+                await loadSettings();
+                showToast('Аккаунт Dion сервера убран');
+            } else {
+                showToast('Не удалось убрать аккаунт Dion сервера', 'error');
+            }
         }
 
         // «Аккаунт VK сервера» (card p3-vk-server-calls, D2, D8; card p3-teams-guests: optional — the server enters as VK
@@ -11029,7 +11284,7 @@ const PANEL_HTML: &str = concat!(
             const issued = (st && st.issued) || 0;
             // only «С сервера» uses the server's account (card p3-teams-links, the verify's V2): under the other ways it stays
             // the reserve whatever VK does with guests
-            const used = state === 'ok' && guests === 'closed' && savedVkCalls === 'server';
+            const used = state === 'ok' && guests === 'closed' && savedVkCalls === 'server' && savedProv !== 'dion';
             const line = document.getElementById('vkAccountState');
             if (line) {
                 if (used) {
@@ -11058,7 +11313,8 @@ const PANEL_HTML: &str = concat!(
                 : used
                     ? 'Сервер вернётся к гостям сам, как только VK снова их пустит.'
                     : 'Сервер войдёт через этот аккаунт, только если VK закроет вход гостям.';
-            const offered = guests === 'ok' || state === 'ok';
+            // card p3-dion: either provider is the other's reserve, so a working Dion account offers it too
+            const offered = guests === 'ok' || state === 'ok' || dionWorksNow;
             const option = document.getElementById('vkCallsServerOption');
             if (option) option.disabled = !offered;
             const off = document.getElementById('vkCallsServerNote');
@@ -12098,13 +12354,18 @@ mod tests {
     #[test]
     fn a_link_carries_the_servers_teams_links_under_a_key_of_their_own() {
         let teams = vec![crate::vk_teams::link_of("abcdefghijklmnopqrstuvwxyz012345")];
-        let link = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "vkhash0123456789", false, "", "hashes", &teams)).unwrap();
+        let link = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "vkhash0123456789", false, "", "hashes", &crate::teams_links::LinkCalls { teams: teams.clone(), ..Default::default() })).unwrap();
         assert!(link.contains("&hashes=vkhash0123456789&"), "{link}");
         assert!(link.ends_with("&teams=https%3A%2F%2Fcalls.myteam.mail.ru%2Fjoin%2Fabcdefghijklmnopqrstuvwxyz012345"), "{link}");
         let hashes = link.split('&').find_map(|pair| pair.strip_prefix("hashes=")).unwrap();
         assert!(!hashes.contains("myteam"), "an app before card B takes `hashes=` for VK hashes");
-        let none = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "vkhash0123456789", false, "", "hashes", &[])).unwrap();
+        let none = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "vkhash0123456789", false, "", "hashes", &crate::teams_links::LinkCalls::default())).unwrap();
         assert!(!none.contains("teams="), "{none}");
+        // card p3-dion: the room whole under `dion=`, Dion first as `prov=dion`, after the Teams links
+        let calls = crate::teams_links::LinkCalls { teams: teams.clone(), dion: vec![crate::dion::link_of("kqz-mtr-wpa")], prov: "dion" };
+        let dion = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "vkhash0123456789", false, "", "hashes", &calls)).unwrap();
+        assert!(dion.ends_with("&dion=https%3A%2F%2Fdion.vc%2Fevent%2Fkqz-mtr-wpa&prov=dion"), "{dion}");
+        assert!(!none.contains("dion=") && !none.contains("prov="), "VK first with no room says nothing: {none}");
         // the owner's VK-links field refuses a Teams link, which would ride in `hashes=`
         assert!(normalize_client_vk_hashes("https://calls.myteam.mail.ru/join/abcdefghijklmnopqrstuvwxyz012345").is_err());
         assert!(normalize_client_vk_hashes("Calls.MyTeam.Mail.Ru/join/abcdefghijklmnop").is_err());
@@ -12113,14 +12374,14 @@ mod tests {
 
     #[test]
     fn a_link_says_calls_only_for_a_way_that_is_not_the_default() {
-        let own = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", false, "h1", "own", &[])).unwrap();
+        let own = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", false, "h1", "own", &crate::teams_links::LinkCalls::default())).unwrap();
         assert!(!own.contains("calls="), "{own}");
         let hashes =
-            decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", false, "h1", "hashes", &[])).unwrap();
+            decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", false, "h1", "hashes", &crate::teams_links::LinkCalls::default())).unwrap();
         assert!(hashes.ends_with("&calls=hashes"), "{hashes}");
         // «С сервера» (D7): `calls=server`, and no port of the panel — a first login comes from the tunnel's port (Q30)
         let server =
-            decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", false, "", "server", &[])).unwrap();
+            decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", false, "", "server", &crate::teams_links::LinkCalls::default())).unwrap();
         assert!(server.ends_with("&calls=server") && !server.contains("api="), "{server}");
         let mut db = crate::model::Database::default();
         assert_eq!(db.vk_calls(), "own");
@@ -12136,7 +12397,7 @@ mod tests {
 
     #[test]
     fn make_client_link_contains_password_and_aes_roundtrip() {
-        let link = make_client_link("1.2.3.4", 46000, "abc1234567890123", "", false, "", "own", &[]);
+        let link = make_client_link("1.2.3.4", 46000, "abc1234567890123", "", false, "", "own", &crate::teams_links::LinkCalls::default());
         assert!(link.starts_with("csqtt://"));
         let decrypted = decrypt_csqtt_link(&link).expect("must decrypt");
         assert!(decrypted.contains("password=abc1234567890123"));
@@ -12147,16 +12408,16 @@ mod tests {
     #[test]
     fn no_link_carries_a_token() {
         // M-169: token mode hands out the owner's hashes, never a token; own hashes win; no owner hashes → no credential
-        let token_mode = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", true, "h1,h2", "own", &[]))
+        let token_mode = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", true, "h1,h2", "own", &crate::teams_links::LinkCalls::default()))
             .expect("must decrypt");
         assert!(token_mode.contains("&hashes=h1+h2"), "{token_mode}");
-        let own = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "own1", true, "h1,h2", "own", &[]))
+        let own = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "own1", true, "h1,h2", "own", &crate::teams_links::LinkCalls::default()))
             .expect("must decrypt");
         assert!(own.contains("&hashes=own1") && !own.contains("h1"), "{own}");
-        let bare = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", true, "", "own", &[]))
+        let bare = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", true, "", "own", &crate::teams_links::LinkCalls::default()))
             .expect("must decrypt");
         assert!(!bare.contains("hashes=") && !bare.contains("token="), "{bare}");
-        let not_token_mode = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", false, "h1", "own", &[]))
+        let not_token_mode = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", false, "h1", "own", &crate::teams_links::LinkCalls::default()))
             .expect("must decrypt");
         assert!(!not_token_mode.contains("hashes="), "{not_token_mode}");
         for link in [token_mode, own, bare, not_token_mode] {
@@ -12204,7 +12465,7 @@ mod tests {
 
     #[test]
     fn owner_link_contains_owner_password_without_workers() {
-        let link = make_client_link("1.2.3.4", 46000, "ownerpass1234567", "", false, "", "own", &[]);
+        let link = make_client_link("1.2.3.4", 46000, "ownerpass1234567", "", false, "", "own", &crate::teams_links::LinkCalls::default());
         let decrypted = decrypt_csqtt_link(&link).expect("must decrypt");
         assert!(decrypted.contains("password=ownerpass1234567"));
         assert!(!decrypted.contains("client="));
@@ -12386,6 +12647,29 @@ mod tests {
         names.iter().map(|name| name.to_string()).collect()
     }
 
+    #[tokio::test]
+    async fn the_provider_is_vk_or_dion_and_the_dion_accounts_removal_keeps_a_way_that_still_works() {
+        use axum::extract::{Json, State};
+        let app = router_app("");
+        let state = || super::WebState { app: app.clone() };
+        let post = |value: serde_json::Value| serde_json::from_value::<super::SettingsRequest>(value).unwrap();
+        let response = super::settings_post(State(state()), Json(post(serde_json::json!({"prov": "dion"})))).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert_eq!(app.db.read().await.prov(), "dion");
+        let response = super::settings_post(State(state()), Json(post(serde_json::json!({"prov": "teams"})))).await;
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(app.db.read().await.prov(), "dion", "a bad value changes nothing");
+        let response = super::settings_post(State(state()), Json(post(serde_json::json!({"prov": "vk"})))).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert_eq!(app.db.read().await.prov, "", "VK is the default, stored empty");
+        // the Dion account's «Убрать» on «С сервера»: the way stays while VK's guests can still make logins
+        app.db.write().await.vk_calls = "server".to_owned();
+        let response = super::dion_account_delete(State(state())).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert_eq!(app.db.read().await.vk_calls(), "server");
+        let _ = std::fs::remove_dir_all(&app.config_dir);
+    }
+
     #[test]
     fn an_export_carries_the_servers_vk_calls_and_an_older_file_keeps_it() {
         assert_eq!(super::imported_vk_calls("hashes", false).as_deref(), Some("hashes"));
@@ -12398,7 +12682,9 @@ mod tests {
             "vk_access_token":"","vk_hashes":"","groups":{},"routing_rules":{},"clients":[]}"#;
         let parsed: super::ServerExportData = serde_json::from_str(older).unwrap();
         assert_eq!(parsed.vk_calls, "");
+        assert_eq!(parsed.prov, "", "an older file names no provider: the server keeps its own");
         assert!(PANEL_HTML.contains("filtered.vk_calls = data.vk_calls;"), "the download keeps it with the settings");
+        assert!(PANEL_HTML.contains("filtered.prov = data.prov;"));
     }
 
     #[test]
@@ -12415,6 +12701,7 @@ mod tests {
                 "/api/clients/{}",
                 "/api/clients/{}/toggle",
                 "/api/clients/{}/unbind",
+                "/api/dion-account",
                 "/api/export",
                 "/api/groups",
                 "/api/groups/{}",
@@ -12647,13 +12934,16 @@ mod tests {
                 "openRoutingRulesDlg",
                 "openTemplateDomainsDlg",
                 "promptBatchAction",
+                "removeDionAccount",
                 "removeVkAccount",
                 "saveAutoRestartInterval",
                 "saveClientChanges",
+                "saveDionAccount",
                 "saveDnsSettings",
                 "saveGroupSettings",
                 "saveMainPassword",
                 "saveProfileDlg",
+                "saveProv",
                 "saveRoutingRule",
                 "saveVkAccount",
                 "saveVkCalls",

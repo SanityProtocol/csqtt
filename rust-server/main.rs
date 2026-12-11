@@ -23,6 +23,9 @@ pub(crate) fn collect_allocator_thread_heap() -> bool {
 #[path = "../shared/call_shape.rs"]
 mod call_shape;
 mod dataplane;
+#[path = "../shared/dion.rs"]
+mod dion;
+mod dion_server;
 #[path = "../shared/dtls.rs"]
 pub mod dtls;
 #[path = "../shared/ip_fragments.rs"]
@@ -240,7 +243,8 @@ struct Args {
 }
 
 /// `--read-store`'s report in deploy v3's line protocol (deploy-bundle/lib/marker.sh): the main password, escaped like every
-/// marker field, the server's «Звонки VK» (`own` | `hashes`), then the end line. A directory with no store is an error (no end line, a non-zero exit), never an empty
+/// marker field, the server's «Звонки VK» (`own` | `hashes`), its main call provider (`vk` | `dion`, card p3-dion: the
+/// deploy's new profile takes it as the link's `prov`; a bundle before the card greps the lines it knows), then the end line. A directory with no store is an error (no end line, a non-zero exit), never an empty
 /// password that would read like a server's.
 fn read_store_report(dir: &std::path::Path) -> Result<String> {
     if !model::holds_store(dir) {
@@ -249,7 +253,7 @@ fn read_store_report(dir: &std::path::Path) -> Result<String> {
     let db = load_database(dir)?;
     let password = db.main_password.replace('%', "%25").replace('|', "%7C").replace('\r', "%0D").replace('\n', "%0A");
     // «Звонки VK» of the server (plan VK-ACCOUNT-ENTRY §4a.5): the deploy's profile takes the server's way from it
-    Ok(format!("CSQTT_RB|main_password|{password}\nCSQTT_RB|vk_calls|{}\nCSQTT_END|1\n", db.vk_calls()))
+    Ok(format!("CSQTT_RB|main_password|{password}\nCSQTT_RB|vk_calls|{}\nCSQTT_RB|prov|{}\nCSQTT_END|1\n", db.vk_calls(), db.prov()))
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -2445,7 +2449,7 @@ mod version_tests {
         let directory = scratch("sqlite");
         let db = model::Database { main_password: "p|a%ss\r\nwörd".into(), ..Default::default() };
         save_database(&directory, &db).unwrap();
-        assert_eq!(read_store_report(&directory).unwrap(), "CSQTT_RB|main_password|p%7Ca%25ss%0D%0Awörd\nCSQTT_RB|vk_calls|own\nCSQTT_END|1\n");
+        assert_eq!(read_store_report(&directory).unwrap(), "CSQTT_RB|main_password|p%7Ca%25ss%0D%0Awörd\nCSQTT_RB|vk_calls|own\nCSQTT_RB|prov|vk\nCSQTT_END|1\n");
         let _ = std::fs::remove_dir_all(directory);
     }
 
@@ -2457,12 +2461,16 @@ mod version_tests {
         save_database(&directory, &db).unwrap();
         assert_eq!(
             read_store_report(&directory).unwrap(),
-            "CSQTT_RB|main_password|main-pass-0001\nCSQTT_RB|vk_calls|hashes\nCSQTT_END|1\n"
+            "CSQTT_RB|main_password|main-pass-0001\nCSQTT_RB|vk_calls|hashes\nCSQTT_RB|prov|vk\nCSQTT_END|1\n"
         );
         // «С сервера»: the deploy's own profile is made on it too (its account stays on the box, never in the store)
         let db = model::Database { main_password: "main-pass-0001".into(), vk_calls: "server".into(), ..Default::default() };
         save_database(&directory, &db).unwrap();
         assert!(read_store_report(&directory).unwrap().contains("CSQTT_RB|vk_calls|server\n"));
+        // card p3-dion: the main provider
+        let db = model::Database { main_password: "main-pass-0001".into(), prov: "dion".into(), ..Default::default() };
+        save_database(&directory, &db).unwrap();
+        assert!(read_store_report(&directory).unwrap().contains("CSQTT_RB|prov|dion\n"));
         let _ = std::fs::remove_dir_all(directory);
     }
 
@@ -2478,7 +2486,7 @@ mod version_tests {
             "priv_key":"k","pub_key":"p","up_bytes":0,"down_bytes":0,"last_generation_id":0}},"web_sessions":{},
             "logging_active":null}"#;
         std::fs::write(directory.join("passwords.json"), json).unwrap();
-        assert_eq!(read_store_report(&directory).unwrap(), "CSQTT_RB|main_password|old-20-main\nCSQTT_RB|vk_calls|own\nCSQTT_END|1\n");
+        assert_eq!(read_store_report(&directory).unwrap(), "CSQTT_RB|main_password|old-20-main\nCSQTT_RB|vk_calls|own\nCSQTT_RB|prov|vk\nCSQTT_END|1\n");
         let _ = std::fs::remove_dir_all(directory);
     }
 
@@ -2509,7 +2517,7 @@ mod version_tests {
         )
         .unwrap();
         drop(conn);
-        assert_eq!(read_store_report(&directory).unwrap(), "CSQTT_RB|main_password|old-21-main\nCSQTT_RB|vk_calls|own\nCSQTT_END|1\n");
+        assert_eq!(read_store_report(&directory).unwrap(), "CSQTT_RB|main_password|old-21-main\nCSQTT_RB|vk_calls|own\nCSQTT_RB|prov|vk\nCSQTT_END|1\n");
         let _ = std::fs::remove_dir_all(directory);
     }
 

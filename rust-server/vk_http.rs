@@ -3,7 +3,8 @@
 //! through the core's vendored primp as the core's own requests do (`vk_web.rs`, the operator's choice, 2026-12-08:
 //! docs HTTPS-FINGERPRINT-MEASUREMENT §10): Chrome's hello, h2 where VK offers it, one connection per host kept between
 //! requests, the web client's headers and its preflights, on Android (a Linux phone, as the server's own TCP says) and
-//! at a Chrome version drawn once for this server and kept (the operator's D2).
+//! at a Chrome version drawn once for this server and kept (the operator's D2). Dion's requests (card p3-dion) go the same
+//! way from a desktop Chrome, and its websocket through rustls.
 
 use crate::vk_web::{self, Family, Web};
 use anyhow::{Context, Result, bail};
@@ -38,6 +39,18 @@ pub trait Http: Send + Sync {
 
     /// One request of a VK Teams guest (card p3-teams-guests), as its web page sends it (`vk_teams::Post::request`).
     fn send<'a>(&'a self, post: &'a crate::vk_teams::Post) -> BoxFuture<'a, Result<Reply>>;
+
+    /// One request of dion.vc's page (card p3-dion: a guest's step, the server account's refresh or room).
+    fn dion<'a>(&'a self, call: &'a crate::dion::Call) -> BoxFuture<'a, Result<Reply>>;
+
+    /// A Dion guest's websocket (`url`, a ticket [crate::dion::ticket_of] passed): its first frame read, `subscribe` sent,
+    /// then the frames read until the decisive one — `you_joined`, an error, `you_kicked` ([crate::dion::joined]) — which
+    /// is returned, the socket closed at once (D-M3: the login outlives it). `Value::Null`: the socket closed or sent
+    /// [crate::dion::FRAMES_BEFORE_JOIN] frames first. An error is a transport failure.
+    fn dion_join<'a>(&'a self, url: &'a str, subscribe: String) -> BoxFuture<'a, Result<Value>>;
+
+    /// A relay host's IPv4 address (a Dion login names its relay by name; the server hands it out by address).
+    fn resolve<'a>(&'a self, host: &'a str) -> BoxFuture<'a, Result<std::net::Ipv4Addr>>;
 }
 
 /// The server's browser: one client for the account's requests and one for the guests' (their connect waits differ),
@@ -50,6 +63,10 @@ pub struct Https {
 struct Clients {
     account: Web,
     guests: Web,
+    /// Dion's requests (card p3-dion): Chrome on macOS, the desktop browser the measured shapes named in their `d-*`
+    /// headers (`dion::Browser`), so the client's identity and those headers agree
+    dion: Web,
+    dion_browser: crate::dion::Browser,
 }
 
 impl Https {
@@ -61,18 +78,25 @@ impl Https {
         self.clients
             .get_or_try_init(|| async {
                 let version = Family::Chrome.version_for_key(&browser_key(&self.dir));
-                let client = |connect: Duration| {
+                let client = |connect: Duration, os: ImpersonateOS| {
                     Web::new(
                         Client::builder()
                             .impersonate(version)
-                            .impersonate_os(ImpersonateOS::Android)
+                            .impersonate_os(os)
                             .timeout(TOTAL_TIMEOUT)
                             .connect_timeout(connect)
                             .redirect(primp::redirect::Policy::limited(5)),
                         &vk_web::accept_language(LANGUAGES),
                     )
                 };
-                let clients = Clients { account: client(CONNECT_TIMEOUT)?, guests: client(GUEST_CONNECT_TIMEOUT)? };
+                let dion = client(GUEST_CONNECT_TIMEOUT, ImpersonateOS::MacOS)?;
+                let dion_browser = crate::dion::Browser::of(dion.user_agent());
+                let clients = Clients {
+                    account: client(CONNECT_TIMEOUT, ImpersonateOS::Android)?,
+                    guests: client(GUEST_CONNECT_TIMEOUT, ImpersonateOS::Android)?,
+                    dion,
+                    dion_browser,
+                };
                 eprintln!("[VK SERVER] Браузер запросов к VK: {}", clients.account.user_agent());
                 Ok::<_, anyhow::Error>(clients)
             })
@@ -100,6 +124,84 @@ impl Http for Https {
             reply_of(web.send(&post.request()).await.context("VK Teams не ответил")?)
         })
     }
+
+    fn dion<'a>(&'a self, call: &'a crate::dion::Call) -> BoxFuture<'a, Result<Reply>> {
+        Box::pin(async move {
+            let clients = self.clients().await?;
+            let request = call.request(&clients.dion_browser, &crate::vk_server::uuid_v4());
+            if request.cookie.as_deref().is_some_and(|cookie| cookie.contains(['\r', '\n'])) {
+                bail!("cookie с переводом строки");
+            }
+            reply_of(clients.dion.send(&request).await.context("Dion не ответил")?)
+        })
+    }
+
+    fn dion_join<'a>(&'a self, url: &'a str, subscribe: String) -> BoxFuture<'a, Result<Value>> {
+        Box::pin(async move {
+            let user_agent = self.clients().await?.dion.user_agent().to_owned();
+            let (host, path) = crate::dion::ws_host(url).context("адрес websocket не Dion")?;
+            let tcp = tokio::time::timeout(GUEST_CONNECT_TIMEOUT, tokio::net::TcpStream::connect((host, 443)))
+                .await
+                .context("websocket Dion: соединение не установлено")??;
+            let name = rustls::pki_types::ServerName::try_from(host.to_owned()).context("имя сервера Dion")?;
+            let mut stream = tls_connector()?.connect(name, tcp).await.context("TLS websocket Dion")?;
+            let mut random = |bytes: &mut [u8]| rand::RngCore::fill_bytes(&mut rand::thread_rng(), bytes);
+            let mut pending = crate::dion::ws_open(&mut stream, host, path, &user_agent, &mut random).await?;
+            let decisive = async {
+                // the server's greeting first (`server:notify:main:connected`), then the subscription
+                if crate::dion::ws_read(&mut stream, &mut pending, &mut random).await?.is_none() {
+                    return Ok(Value::Null);
+                }
+                crate::dion::ws_send(&mut stream, &subscribe, &mut random).await?;
+                for _ in 0..crate::dion::FRAMES_BEFORE_JOIN {
+                    let Some(text) = crate::dion::ws_read(&mut stream, &mut pending, &mut random).await? else {
+                        return Ok(Value::Null);
+                    };
+                    let frame: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                    if crate::dion::joined(&frame).is_some() {
+                        return Ok(frame);
+                    }
+                }
+                Ok::<_, anyhow::Error>(Value::Null)
+            }
+            .await;
+            crate::dion::ws_close(&mut stream, &mut random).await;
+            decisive
+        })
+    }
+
+    fn resolve<'a>(&'a self, host: &'a str) -> BoxFuture<'a, Result<std::net::Ipv4Addr>> {
+        Box::pin(async move {
+            if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+                return Ok(ip);
+            }
+            tokio::net::lookup_host((host, 0))
+                .await
+                .with_context(|| format!("адрес {host} не найден"))?
+                .find_map(|address| match address.ip() {
+                    std::net::IpAddr::V4(ip) => Some(ip),
+                    std::net::IpAddr::V6(_) => None,
+                })
+                .with_context(|| format!("у {host} нет адреса IPv4"))
+        })
+    }
+}
+
+/// The TLS of Dion's websocket: rustls with the web's roots (webpki-roots, already in the lock through primp). Not a
+/// Chrome hello — primp has no websocket (plan §15.3's stated limit).
+fn tls_connector() -> Result<tokio_rustls::TlsConnector> {
+    static CONFIG: std::sync::OnceLock<std::sync::Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    if let Some(config) = CONFIG.get() {
+        return Ok(tokio_rustls::TlsConnector::from(config.clone()));
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .context("TLS")?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(tokio_rustls::TlsConnector::from(CONFIG.get_or_init(|| std::sync::Arc::new(config)).clone()))
 }
 
 /// This server's browser key, read from its file or made once and kept (0600, beside the account's key). A server that
