@@ -1826,7 +1826,11 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             val workers = getProfileKey(WORKERS_PER_HASH, profile)
             if (prefs[workers] == CsqttConstants.Tunnel.WORKERS_BEFORE_DYNAMIC) prefs[workers] = CsqttConstants.Tunnel.DYNAMIC_STREAMS
             val perHash = getProfileKey(STREAMS_PER_HASH, profile)
-            if (prefs[perHash] == null && prefs[getProfileKey(VK_AUTH_MODE, profile)] == CsqttConstants.VkAuth.MODE_ACCOUNT) {
+            // «По ссылкам» as the app reads the way (review F7): a 2.5.3 profile on `vkcalls`, or with no auth mode, is on
+            // it too; an empty slot also reads as it, so only a profile in use
+            val onLinks = VkAccess.of(prefs[getProfileKey(VK_HASH_MODE, profile)], prefs[getProfileKey(VK_AUTH_MODE, profile)]) ==
+                VkAccess.Hashes
+            if (prefs[perHash] == null && onLinks && profileInUse(prefs, profile)) {
                 prefs[perHash] = CsqttConstants.Tunnel.STREAMS_PER_HASH_BEFORE_DYNAMIC
             }
         }
@@ -2560,6 +2564,12 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             ?: maximum
     }
     val workersMaximum: Flow<Int> = dataStore.data.map { prefs -> workersMaximum(prefs) }
+
+    /** «Динамически»'s top for a run of [profile] (card p3-dynamic-streams, review F8): 20, or its subscription's power. */
+    suspend fun dynamicTopOf(profile: Int): Int {
+        if (profile !in CsqttConstants.Profiles.MIN_INDEX..CsqttConstants.Profiles.MAX_INDEX) return CsqttConstants.Tunnel.DYNAMIC_TOP
+        return WorkerCountPolicy.dynamicTop(dataStore.data.first()[getProfileKey(SUBSCRIPTION_POWER, profile)])
+    }
     val workersPerHash: Flow<Int> = dataStore.data.map { prefs ->
         val profile = selectedProfile(prefs)
         val current = prefs[getProfileKey(WORKERS_PER_HASH, profile)] ?: CsqttConstants.Tunnel.DEFAULT_WORKERS

@@ -80,7 +80,15 @@ internal object Store253Snapshots {
 
     fun asMap(prefs: Preferences): Map<String, Any> = prefs.asMap().mapKeys { it.key.name }
 
-    /** The keys whose value differs, appeared or went. */
+    /**
+     * The keys whose value differs, appeared or went. Step 17 (card p3-dynamic-streams) gives every profile in use on
+     * «По ссылкам» that held no «Потоки на ссылку» the 3 it ran: that one write — absent, then 3 — is its own tests'
+     * (StoreMigrationsTest, DynamicStreamsStoreTest), not every step's; any other change of the count is still noticed.
+     */
     fun changedKeys(before: Map<String, Any>, after: Map<String, Any>): Set<String> =
-        (before.keys + after.keys).filter { before[it] != after[it] }.toSet()
+        (before.keys + after.keys).filter { before[it] != after[it] && !step17PerLink(it, before, after) }.toSet()
+
+    /** Step 17's write of the 3 a «По ссылкам» profile ran, where it held none (see [changedKeys]). */
+    fun step17PerLink(key: String, before: Map<String, Any>, after: Map<String, Any>): Boolean =
+        key.startsWith("streams_per_hash") && before[key] == null && after[key] == 3
 }

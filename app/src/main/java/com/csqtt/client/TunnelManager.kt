@@ -184,7 +184,8 @@ internal fun coreStreams(params: TunnelParams, hashes: List<String> = coreHashes
     if (coreAuthMode(params) == CsqttConstants.VkAuth.MODE_ACCOUNT) {
         PerHashStreams.perLink(params.streamsPerHash) * hashes.size.coerceIn(1, CsqttConstants.Tunnel.CORE_VK_HASHES)
     } else if (WorkerCountPolicy.dynamic(params.workersPerHash)) {
-        CsqttConstants.Tunnel.DYNAMIC_TOP
+        // review F8: a subscription node's power below the top is its top
+        minOf(params.dynamicTop, CsqttConstants.Tunnel.DYNAMIC_TOP)
     } else {
         WorkerCountPolicy.normalizeForHashValues(
             params.workersPerHash,
@@ -508,12 +509,14 @@ object TunnelManager {
      * «Динамически» the quiet 3 or the most streams up since the loading began (card p3-dynamic-streams).
      */
     internal val runningWorkers: StateFlow<Int> = combine(
-        targetWorkers, serverAssignedWorkers, dynamicBusy,
-        combine(dynamicBusy, activeWorkers, readyAhead) { busy, active, ahead -> busy to active + ahead }
+        targetWorkers, serverAssignedWorkers,
+        // review F6: `busy` from this scan alone, and the peak of the core's own count — the streams ready since its last
+        // report count in what Home shows ([shownWorkers]), never in what it counts against, so no half update latches
+        combine(dynamicBusy, activeWorkers) { busy, active -> busy to active }
             .scan(null as Boolean? to 0) { (previousBusy, peak), (busy, up) ->
                 busy to StreamsLine.peak(peak, previousBusy, busy, up)
             },
-    ) { target, limit, busy, (_, peak) -> StreamsLine.running(target, limit, busy, peak) }
+    ) { target, limit, (busy, peak) -> StreamsLine.running(target, limit, busy, peak) }
         .stateIn(scope, SharingStarted.Eagerly, 0)
 
     /**
@@ -1401,15 +1404,18 @@ object TunnelManager {
     }
 
     private fun scheduleWorkerZeroRecovery(identity: ProcessIdentity) {
-        // the run's own count: what was asked for, or the server's limit below it
-        val runs = minOf(targetWorkers.value, serverAssignedWorkers.value ?: Int.MAX_VALUE)
-        val target = workerRecoveryPolicy.armAtZero(runs) ?: return
+        // the run's own count: what was asked for, or the server's limit below it; under «Динамически» what the run holds
+        // now — the quiet 3, or the most streams up in this loading (card p3-dynamic-streams, review F4)
+        val dynamic = dynamicBusy.value != null
+        val runs = if (dynamic) runningWorkers.value else minOf(targetWorkers.value, serverAssignedWorkers.value ?: Int.MAX_VALUE)
+        val target = workerRecoveryPolicy.armAtZero(runs, atMostRuns = dynamic) ?: return
         if (workerRecoveryJob?.isActive == true) return
         workerRecoveryJob = activeScope.launch {
             try {
                 delay(WORKER_ZERO_CONFIRMATION_MS)
                 if (!isCurrent(identity) || !running.value || !rest.recovers) return@launch
-                if (!workerRecoveryPolicy.shouldRecover(activeWorkers.value, target)) return@launch
+                val holds = if (dynamicBusy.value != null) runningWorkers.value else target
+                if (!workerRecoveryPolicy.shouldRecover(activeWorkers.value, target, holds)) return@launch
                 val context = activeContext() ?: return@launch
                 requestTransportRestart(
                     context.applicationContext,
@@ -3302,6 +3308,8 @@ data class TunnelParams(
     val vkIdentity: String = VkIdentity.Account.stored,
     // «Потоки на хеш» of «По хешам»: the core opens this many streams on every hash it is given
     val streamsPerHash: Int = CsqttConstants.Tunnel.STREAMS_PER_HASH_DEFAULT,
+    // «Динамически»'s top (card p3-dynamic-streams, review F8): 20, or the profile's subscription power below it
+    val dynamicTop: Int = CsqttConstants.Tunnel.DYNAMIC_TOP,
     val customTurnIps: String = "",
     val domainRoutingEnabled: Boolean = false,
     val domainIsWhitelist: Boolean = false,

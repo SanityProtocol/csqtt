@@ -11,6 +11,14 @@ internal object WorkerCountPolicy {
     fun dynamic(count: Int): Boolean = count == CsqttConstants.Tunnel.DYNAMIC_STREAMS
 
     /**
+     * «Динамически»'s top for a profile whose subscription gives [power] (review F8): 20, or the power below it — read
+     * as the slider's maximum reads it (10…100, anything else none).
+     */
+    fun dynamicTop(power: Int?): Int =
+        power?.takeIf { it in STEP..CsqttConstants.Tunnel.MAX_WORKERS }?.coerceAtMost(CsqttConstants.Tunnel.DYNAMIC_TOP)
+            ?: CsqttConstants.Tunnel.DYNAMIC_TOP
+
+    /**
      * What a profile may hold: «Динамически» (0, kept as it is), or a whole number of tens, from ten up to [maximum]. The core is started with
      * `-exact-workers`, so the count held is the count that runs. A count stored off the tens — a 5 or a 15 of the
      * builds that stepped by five — reads as the ten under it, ten at least, wherever it is read (the operator,

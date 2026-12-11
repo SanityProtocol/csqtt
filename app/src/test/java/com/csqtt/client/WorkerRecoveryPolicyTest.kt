@@ -67,4 +67,38 @@ class WorkerRecoveryPolicyTest {
         full.observe(10)
         assertEquals(10, full.armAtZero(runCount = 40))
     }
+
+    /**
+     * Card p3-dynamic-streams (review F4): under «Динамически» the recovery counts against what the run holds now — a
+     * quiet run back at its 3 after a blip is not restarted, one that never grew is armed, and one that went quiet before
+     * the recovery was due is held to its 3.
+     */
+    @Test
+    fun `a dynamic run is armed at what it holds now`() {
+        val grown = WorkerRecoveryPolicy()
+        grown.observe(20)
+        grown.observe(0)
+        val armed = grown.armAtZero(3, atMostRuns = true)
+        assertEquals(3, armed)
+        assertFalse("its quiet 3 came back", grown.shouldRecover(3, armed!!, holds = 3))
+        assertTrue("still none after the wait", grown.shouldRecover(0, armed, holds = 3))
+
+        val neverGrew = WorkerRecoveryPolicy()
+        neverGrew.observe(3)
+        neverGrew.observe(0)
+        assertEquals("a run that stayed quiet is armed too", 3, neverGrew.armAtZero(3, atMostRuns = true))
+
+        val busy = WorkerRecoveryPolicy()
+        busy.observe(20)
+        busy.observe(0)
+        val busyArmed = busy.armAtZero(20, atMostRuns = true)
+        assertEquals(20, busyArmed)
+        assertFalse("it went quiet while the recovery waited: its 3 are all it holds", busy.shouldRecover(3, busyArmed!!, holds = 3))
+
+        val fixed = WorkerRecoveryPolicy()
+        fixed.observe(20)
+        fixed.observe(0)
+        assertEquals("a fixed count is armed at its peak, as before", 20, fixed.armAtZero(20))
+        assertTrue(fixed.shouldRecover(3, 20))
+    }
 }

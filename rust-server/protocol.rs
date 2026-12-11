@@ -164,20 +164,43 @@ fn is_dpi_control(plain: &[u8]) -> bool {
         || plain == PANEL_RESTART_NOTICE
         || plain.starts_with(b"DENIED:")
         || plain.starts_with(b"DISCONNECT:")
-        || plain == STREAM_CLOSE
+        || plain.starts_with(STREAM_KEEP)
         || (plain.len() >= 5 && matches!(plain.first(), Some(20..=22)))
 }
 
-/// Card p3-dynamic-streams: a client's word, on one of its streams, that it lets that stream go («Динамически» after a
-/// load): the server drops that session at once, so its downstream stops going there. A client sends it only to a
-/// server whose connect line said `close-v1` ([`connect_tunconf`]); an older server never gets it.
-const STREAM_CLOSE: &[u8] = b"CLOSE:";
+/// Card p3-dynamic-streams: `KEEP:<gen>:<mask>`, a client's word on one of its live streams of the streams its run keeps
+/// («Динамически» after a load, a dead link's streams): bit *i* of the hex u128 is worker id *i*. The server drops every
+/// other session of that device's run ([`keep_streams`]) — a stream the run let go of would otherwise get its downstream
+/// for hours — and answers `KEPT:<gen>`. A client sends it only to a server whose connect line said `keep-v1`
+/// ([`connect_tunconf`]); an older server never gets it.
+const STREAM_KEEP: &[u8] = b"KEEP:";
+const STREAM_KEPT: &[u8] = b"KEPT:";
+const STREAM_KEEP_MAX_LEN: usize = 50;
 
-/// The connect line a GETCONF is answered with. `close-v1` goes after `workers=`: every app reads the fifth field as a
+/// `KEEP:<gen>:<mask>` → (gen, mask); a mask that keeps nothing, or anything malformed, is no KEEP.
+fn parse_stream_keep(payload: &[u8]) -> Option<(u32, u128)> {
+    if payload.len() > STREAM_KEEP_MAX_LEN {
+        return None;
+    }
+    let text = std::str::from_utf8(payload.strip_prefix(STREAM_KEEP)?).ok()?;
+    let (generation, mask) = text.split_once(':')?;
+    if mask.is_empty() || mask.len() > 32 || !mask.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let generation = generation.parse::<u32>().ok()?;
+    let mask = u128::from_str_radix(mask, 16).ok()?;
+    (mask != 0).then_some((generation, mask))
+}
+
+fn keeps_worker(mask: u128, worker_id: u64) -> bool {
+    worker_id < 128 && mask & (1u128 << worker_id) != 0
+}
+
+/// The connect line a GETCONF is answered with. `keep-v1` goes after `workers=`: every app reads the fifth field as a
 /// base64 routing rule unless it begins with `pad=` or `workers=` (the app's TunnelManager), so a flag before it would be
 /// read as a rule; the hot DNS line, which has no `workers=`, carries no flag.
 fn connect_tunconf(ip: &str, dns: &str, port: impl std::fmt::Display, workers: u16) -> String {
-    pad_tunconf(&format!("TUNCONF:{ip}:{dns}:{port}:stream-v1:workers={workers}:close-v1"))
+    pad_tunconf(&format!("TUNCONF:{ip}:{dns}:{port}:stream-v1:workers={workers}:keep-v1"))
 }
 
 #[inline(always)]
@@ -1385,6 +1408,13 @@ impl StreamInventory {
         }
     }
 
+    fn present_outside(&self, mask: u128) -> bool {
+        self.present
+            .iter()
+            .enumerate()
+            .any(|(worker, present)| *present && !keeps_worker(mask, worker as u64))
+    }
+
     fn fill_missing(&self, out: &mut Vec<u16>) {
         let desired = usize::from(self.desired_count).min(MAX_STREAM_WORKERS);
         for worker in 1..=desired {
@@ -1406,9 +1436,31 @@ struct StreamRepairRound {
     alive_sent_ms: u64,
     alive_sent: u8,
     last_seen_ms: u64,
+    /// the ids the run's last KEEP keeps (card p3-dynamic-streams): no other id is missing until one registers
+    kept: Option<u128>,
 }
 
 impl StreamRepairRound {
+    /// A KEEP: the ids outside `mask` are not missing, and nothing missing before it is announced alive.
+    fn keep(&mut self, mask: u128) {
+        self.kept = Some(mask);
+        self.last_missing.clear();
+        self.alive_ids.clear();
+        self.alive_sent = 0;
+    }
+
+    /// The missing ids the run still wants: a stream registered outside its last KEEP means it grew, and the mask goes.
+    fn wanted_missing(&mut self, streams: &StreamInventory, missing: &mut Vec<u16>) {
+        let Some(mask) = self.kept else {
+            return;
+        };
+        if streams.present_outside(mask) {
+            self.kept = None;
+        } else {
+            missing.retain(|worker| keeps_worker(mask, u64::from(*worker)));
+        }
+    }
+
     fn repair_payload(
         &mut self,
         missing: &[u16],
@@ -1522,6 +1574,13 @@ pub(crate) enum ProtocolCommand {
     ReplaceCredentials(Arc<CredentialSet>),
     DropSession {
         session_id: u64,
+    },
+    /// Card p3-dynamic-streams: a run's KEEP — its repair round asks only for the ids in `mask` until one outside registers
+    KeepStreams {
+        password: String,
+        generation_id: u64,
+        session_salt: String,
+        mask: u128,
     },
     DropPassword {
         password: String,
@@ -3337,6 +3396,7 @@ impl ProtocolEngine {
             round.last_seen_ms = now_ms;
             self.stream_missing_scratch.clear();
             streams.fill_missing(&mut self.stream_missing_scratch);
+            round.wanted_missing(streams, &mut self.stream_missing_scratch);
             let missing = self.stream_missing_scratch.as_slice();
             if missing.is_empty() {
                 round.recovered(streams.desired_count, now_ms);
@@ -3666,6 +3726,23 @@ impl DataplaneLogic for ProtocolEngine {
                 if let Some(slot) = self.by_id.get(&session_id).copied() {
                     self.remove_slot_with_reason(slot, "requested-session-drop");
                 }
+            }
+            ProtocolCommand::KeepStreams {
+                password,
+                generation_id,
+                session_salt,
+                mask,
+            } => {
+                let round = self
+                    .stream_repairs
+                    .entry(StreamIdentity {
+                        password,
+                        generation_id,
+                        session_salt,
+                    })
+                    .or_default();
+                round.keep(mask);
+                self.stream_inventory_dirty = true;
             }
             ProtocolCommand::SendRaw { peer, local_ip, payload } => {
                 sink.send_udp_prioritized(peer, local_ip, false, true, |output| output.copy_from(&payload));
@@ -4241,7 +4318,7 @@ fn is_control_payload(payload: &[u8]) -> bool {
     payload.starts_with(b"GETCONF:")
         || payload.starts_with(b"GETWORKERS:")
         || payload.starts_with(b"DISCONNECT:")
-        || payload == STREAM_CLOSE
+        || payload.starts_with(STREAM_KEEP)
         || payload == b"READY"
         || payload.first().is_some_and(|byte| *byte == 0xff)
 }
@@ -4267,6 +4344,7 @@ fn should_flush_udp_immediately(payload: &[u8]) -> bool {
         || payload.starts_with(b"DISCONNECT:")
         || payload.starts_with(STREAM_REPAIR_PREFIX)
         || payload.starts_with(STREAM_ALIVE_PREFIX)
+        || payload.starts_with(STREAM_KEPT)
         || payload == b"READY"
         || payload == b"READY_OK"
         || payload == PANEL_RESTART_NOTICE
@@ -4673,9 +4751,13 @@ async fn process_control_payload(
         let text = std::str::from_utf8(payload)?;
         return handle_getworkers(app, &writer, session, text).await;
     }
-    if payload == STREAM_CLOSE {
-        // the stream the client lets go of: only the session it came on, under that session's own keys
-        drop_exact_session(app, session);
+    if payload.starts_with(STREAM_KEEP) {
+        // the streams the client's run keeps, on one of them: the rest of that run's sessions go
+        if let Some((generation, mask)) = parse_stream_keep(payload)
+            && keep_streams(app, session, mask)
+        {
+            writer.write(format!("KEPT:{generation}").as_bytes()).await?;
+        }
         return Ok(());
     }
     if payload.starts_with(b"DISCONNECT:") {
@@ -5048,6 +5130,81 @@ pub fn purge_stale_password_sessions(
             );
         }
     }
+}
+
+/// A KEEP (card p3-dynamic-streams): every session of the sender's own device and run (password, generation, salt) whose
+/// worker id is not in `mask` goes, the sender never; the engine's repair round stops asking for those ids
+/// (`ProtocolCommand::KeepStreams`) until one registers again. A sender with no run yet (no GETCONF: no password) is
+/// nobody's: nothing goes, and no answer.
+fn keep_streams(app: &Arc<App>, sender: &Arc<Session>, mask: u128) -> bool {
+    let run = session_epoch_identity(sender);
+    let Some(dropped) = streams_let_go(&app.sessions, sender, &run, mask) else {
+        return false;
+    };
+    let mut ids = Vec::with_capacity(dropped.len());
+    for (session_id, worker_id) in dropped {
+        let _ = command(app, ProtocolCommand::DropSession { session_id });
+        if let Some((_, removed)) = app
+            .sessions
+            .remove_if(&session_id, |_, current| current.id == session_id)
+        {
+            removed.cancel_token.cancel();
+            ids.push(worker_id);
+        }
+    }
+    let _ = command(
+        app,
+        ProtocolCommand::KeepStreams {
+            password: run.password.clone(),
+            generation_id: run.generation_id,
+            session_salt: run.session_salt.clone(),
+            mask,
+        },
+    );
+    if !ids.is_empty() {
+        ids.sort_unstable();
+        log_event(
+            app,
+            "INFO",
+            "STREAM",
+            &format!(
+                "Streams let go: pass={}{} gen={} dropped={ids:?}",
+                secret_tag(&run.password),
+                sender.device.log_tag(),
+                run.generation_id
+            ),
+        );
+    }
+    true
+}
+
+/// The sessions a KEEP drops: (session id, worker id) of the sender's own device and run whose worker id is not kept;
+/// `None` for a sender with no run yet (no GETCONF, no password), which would match every other such session.
+fn streams_let_go(
+    sessions: &dashmap::DashMap<u64, Arc<Session>>,
+    sender: &Session,
+    run: &SessionEpochIdentity,
+    mask: u128,
+) -> Option<Vec<(u64, u64)>> {
+    if run.password.is_empty() {
+        return None;
+    }
+    let dropped = sessions
+        .iter()
+        .filter_map(|entry| {
+            let session = entry.value();
+            let worker_id = session.worker_id.load(Ordering::Acquire);
+            if session.id == sender.id || session.device != run.device || keeps_worker(mask, worker_id) {
+                return None;
+            }
+            let identity = session_epoch_identity(session);
+            (identity.password == run.password
+                && identity.generation_id == run.generation_id
+                && identity.session_salt == run.session_salt)
+                .then_some((session.id, worker_id))
+        })
+        .collect();
+    Some(dropped)
 }
 
 fn purge_replaced_worker_sessions(
@@ -6811,19 +6968,153 @@ mod tests {
         assert!(parse_getconf_identity(b"GETCONF:9000||1|salt").is_none());
     }
 
-    /// Card p3-dynamic-streams: the connect line says `close-v1` after `workers=`, where no app reads a routing rule; a
-    /// client's close is a control payload, never tunnel data.
+    /// Card p3-dynamic-streams: the connect line says `keep-v1` after `workers=`, where no app reads a routing rule; a
+    /// client's KEEP is a control payload, never tunnel data, and the server's KEPT goes out at once.
     #[test]
-    fn the_connect_line_offers_the_close_where_no_app_reads_a_rule() {
+    fn the_connect_line_offers_the_keep_where_no_app_reads_a_rule() {
         let line = connect_tunconf("10.66.67.2", "1.1.1.1", 9000, 20);
-        assert_eq!(line, "TUNCONF:10.66.67.2:1.1.1.1:9000:stream-v1:workers=20:close-v1");
+        assert_eq!(line, "TUNCONF:10.66.67.2:1.1.1.1:9000:stream-v1:workers=20:keep-v1");
         // the app: `removePrefix("TUNCONF:").split(":", limit = 5)`, its fifth field a rule unless pad= or workers=
         let fifth = line.trim_start_matches("TUNCONF:").splitn(5, ':').nth(4).unwrap();
         assert!(fifth.starts_with("workers="), "{fifth}");
         assert!(line.split(':').any(|part| part == "workers=20"));
-        assert!(is_control_payload(STREAM_CLOSE));
-        assert!(!is_idle_keepalive(STREAM_CLOSE));
-        assert!(!is_control_payload(b"CLOSE:extra"));
+        assert!(is_control_payload(b"KEEP:7:e"));
+        assert!(!is_idle_keepalive(b"KEEP:7:e"));
+        assert!(should_flush_udp_immediately(b"KEPT:7"));
+    }
+
+    #[test]
+    fn a_keep_reads_its_generation_and_mask_and_nothing_malformed() {
+        assert_eq!(parse_stream_keep(b"KEEP:7:e"), Some((7, 0b1110)));
+        assert_eq!(parse_stream_keep(b"KEEP:0:70"), Some((0, 0x70)));
+        let all = format!("KEEP:{}:{}", u32::MAX, "f".repeat(32));
+        assert_eq!(parse_stream_keep(all.as_bytes()), Some((u32::MAX, u128::MAX)));
+        for bad in [
+            &b"KEEP:"[..],
+            b"KEEP:7",
+            b"KEEP:7:",
+            b"KEEP:7:0",
+            b"KEEP:x:e",
+            b"KEEP:-1:e",
+            b"KEEP:7:+e",
+            b"KEEP:7:e:1",
+            b"KEEP:7:fffffffffffffffffffffffffffffffff",
+            b"KEPT:7:e",
+        ] {
+            assert_eq!(parse_stream_keep(bad), None, "{}", String::from_utf8_lossy(bad));
+        }
+        assert!(keeps_worker(0b1110, 1) && keeps_worker(0b1110, 3));
+        assert!(!keeps_worker(0b1110, 0) && !keeps_worker(0b1110, 4) && !keeps_worker(u128::MAX, 128));
+    }
+
+    /// A KEEP drops exactly the sessions of the sender's own device and run whose worker id it does not keep: never the
+    /// sender, nor another run (an older epoch), another device or another password.
+    #[test]
+    fn a_keep_lets_go_only_its_own_runs_other_streams() {
+        let debug = Arc::new(AtomicBool::new(false));
+        let address: SocketAddr = "127.0.0.1:46001".parse().unwrap();
+        let sessions = dashmap::DashMap::new();
+        let phone = DeviceKey::Id(7);
+        let add = |id: u64, password: &str, device: DeviceKey, generation: u64, salt: &str, worker: u64| {
+            let session = Session::new(id, address, password, device, generation, salt, false, debug.clone(), 100);
+            session.worker_id.store(worker, Ordering::Release);
+            sessions.insert(id, session);
+        };
+        for worker in 1..=6 {
+            add(worker, "pw", phone, 5, "run", worker);
+        }
+        add(7, "pw", phone, 5, "run", 2); // a second session of a kept id stays
+        add(8, "pw", phone, 4, "old-run", 5); // another run of the device: not the KEEP's
+        add(9, "pw", DeviceKey::Legacy, 5, "run", 5); // another device of the password
+        add(10, "other", phone, 5, "run", 5); // another password
+        let sender = sessions.get(&1).unwrap().clone();
+        let run = session_epoch_identity(&sender);
+        let mut gone = streams_let_go(&sessions, &sender, &run, 0b1110).unwrap();
+        gone.sort_unstable();
+        assert_eq!(gone, vec![(4, 4), (5, 5), (6, 6)]);
+        // a dead link below the kept streams (K2): ids 1–3 go, 4–6 stay; the sender itself is never dropped
+        let mut gone = streams_let_go(&sessions, &sender, &run, 0b111_0000).unwrap();
+        gone.sort_unstable();
+        assert_eq!(gone, vec![(2, 2), (3, 3), (7, 2)]);
+        // a session with no run yet (before its GETCONF) is nobody's: it would match every other one with none
+        add(11, "", DeviceKey::Legacy, 0, "", 5);
+        add(12, "", DeviceKey::Legacy, 0, "", 9);
+        let stranger = sessions.get(&11).unwrap().clone();
+        assert_eq!(streams_let_go(&sessions, &stranger, &session_epoch_identity(&stranger), 0b10), None);
+    }
+
+    /// K9 through the engine: once a run's KEEP reaches it, the repair round no longer asks for the ids the run let go of.
+    #[test]
+    fn a_keep_reaches_the_engines_repair_round() {
+        let (mut engine, mut events) = fixture_engine("wire-password");
+        let wire = fixture_wire();
+        engine.setup_budget = 10;
+        for worker in 1..=3u16 {
+            let peer = SocketAddr::from(([198, 51, 100, 30], 47000 + worker));
+            engine.handle_unknown_legacy(peer, None, &wire);
+            let id = engine.sessions.iter().find(|(_, session)| session.peer == peer).unwrap().1.id;
+            assert!(engine.activate_tunnel(id, [10, 66, 67, 2], u64::from(worker), worker, 20));
+        }
+        let (password, generation_id, session_salt) = {
+            let session = engine.sessions.iter().next().unwrap().1;
+            (session.cold.password.to_string(), session.cold.generation_id, session.cold.session_salt.clone())
+        };
+        let mut repairs = |engine: &mut ProtocolEngine, at_ms: u64| {
+            engine.monotonic_ms = at_ms;
+            engine.reconcile_streams(&mut NoSink);
+            let mut asked = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                if let ControlEvent::StreamRepair { missing, .. } = event {
+                    asked.push(missing);
+                }
+            }
+            asked
+        };
+        assert!(repairs(&mut engine, 10_000).is_empty(), "asked inside the grace");
+        let at = 10_000 + STREAM_REPAIR_GRACE_MS;
+        assert_eq!(repairs(&mut engine, at), vec![(4..=20).collect::<Vec<u16>>()], "a quiet run with no KEEP is asked");
+        engine.on_command(
+            ProtocolCommand::KeepStreams { password, generation_id, session_salt, mask: 0b1110 },
+            &mut NoSink,
+        );
+        let later = at + STREAM_REPAIR_ESCALATE_MS + STREAM_RECONCILE_INTERVAL_MS;
+        assert!(repairs(&mut engine, later).is_empty(), "the round asked for ids the run let go of");
+        assert!(repairs(&mut engine, later + 2 * STREAM_REPAIR_ESCALATE_MS).is_empty());
+    }
+
+    /// The repair round asks only for the ids a run's KEEP keeps, says none of the others came back, and asks for all
+    /// again once a stream outside the KEEP registers (the run grew).
+    #[test]
+    fn a_keep_quiets_the_repair_round_until_the_run_grows() {
+        let mut inventory = StreamInventory::new();
+        inventory.desired_count = 20;
+        for worker in 1..=3 {
+            inventory.present[worker] = true;
+        }
+        let mut round = StreamRepairRound::default();
+        let mut missing = Vec::new();
+        inventory.fill_missing(&mut missing);
+        assert_eq!(missing.len(), 17);
+        round.last_missing = missing.clone();
+        round.keep(0b1110);
+        round.wanted_missing(&inventory, &mut missing);
+        assert!(missing.is_empty(), "{missing:?}");
+        round.recovered(20, 1_000);
+        assert!(round.alive_payload(1_000).is_none(), "ids the run let go of were announced alive");
+        // stream 2 lost while quiet: still asked for
+        inventory.present[2] = false;
+        let mut missing = Vec::new();
+        inventory.fill_missing(&mut missing);
+        round.wanted_missing(&inventory, &mut missing);
+        assert_eq!(missing, vec![2]);
+        // the run grew: stream 4 registered, every missing id counts again
+        inventory.present[2] = true;
+        inventory.present[4] = true;
+        let mut missing = Vec::new();
+        inventory.fill_missing(&mut missing);
+        round.wanted_missing(&inventory, &mut missing);
+        assert_eq!(missing, (5..=20).collect::<Vec<u16>>());
+        assert!(round.kept.is_none());
     }
 
     #[test]

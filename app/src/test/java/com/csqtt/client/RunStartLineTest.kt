@@ -118,6 +118,10 @@ class RunStartLineTest {
         val command = coreBaseCommand("/native/libclient.so", dynamic, coreStreams(dynamic), CsqttConstants.VkAuth.MODE_CALLS)
         assertEquals(listOf("-n", "20", "-exact-workers", "-dynamic-workers"), command.subList(command.indexOf("-n"), command.indexOf("-n") + 4))
         assertTrue(runStartLine(dynamic, coreStreams(dynamic)).contains("потоки: динамически, до 20"))
+        // review F8: a subscription node's power below 20 is the top
+        val node = dynamic.copy(dynamicTop = 10)
+        assertEquals(10, coreStreams(node))
+        assertEquals(20, coreStreams(dynamic.copy(dynamicTop = 40)))
         // a number: no flag, the count as held
         val fixed = params(streams = 40)
         assertFalse(coreDynamic(fixed))

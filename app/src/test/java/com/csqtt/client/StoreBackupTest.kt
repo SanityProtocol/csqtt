@@ -126,7 +126,10 @@ class StoreBackupTest {
         assertEquals("203.0.113.5", restored[stringPreferencesKey("deploy_ip")])
         // …and it is the same store a restore of this build's own file gives
         val own = otherPhone().also { StoreBackup.restore(it, StoreBackup.encode(phone(), serverSecrets = true, decrypt = decrypt, exportedAt = 1L), encrypt, decrypt) }
-        assertEquals(asMap(own), asMap(restored))
+        // but for step 17's 3 on each «По ссылкам» profile that held no «Потоки на ссылку» (card p3-dynamic-streams):
+        // the older app ran 3 there, this build's own file holds none and runs «Динамически»
+        val ownMap = asMap(own)
+        assertEquals(ownMap, asMap(restored).filterKeys { !Store253Snapshots.step17PerLink(it, ownMap, asMap(restored)) })
     }
 
     @Test

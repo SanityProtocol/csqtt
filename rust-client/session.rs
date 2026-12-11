@@ -288,11 +288,17 @@ struct WriterRuntime {
     activity: Arc<AtomicU64>,
 }
 
-/// Card p3-dynamic-streams: a stream «Динамически» lets go of says so to the server ([`crate::protocol::STREAM_CLOSE`])
-/// this many times, this far apart, before it ends: the server then stops sending on it at once. A server that is not
-/// told keeps the stream's route for hours (it stamps every session it holds as seen), and what it sends there is lost.
-const CLOSE_SENDS: u32 = 3;
-const CLOSE_GAP: Duration = Duration::from_millis(300);
+/// Card p3-dynamic-streams: when a stream the run keeps says which streams the run keeps (`KEEP:`, [`keep_sender`]): a
+/// moment after the word moved, so the marks of one shrink go as one, then again on these gaps until the server answers.
+const KEEP_FIRST: Duration = Duration::from_millis(100);
+const KEEP_AGAIN: [Duration; 6] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(16),
+    Duration::from_secs(30),
+];
 
 pub const MAX_ROUTING_CHUNKS: usize = 8192;
 
@@ -479,6 +485,8 @@ pub struct ShutdownCoordinator {
     state: Mutex<ShutdownState>,
     changed: tokio::sync::Notify,
     next_activity: AtomicU64,
+    /// the run's own stop: a session cancelled while it stands (a dead link's, review B2) ends without DISCONNECT
+    run: Option<CancellationToken>,
 }
 
 struct ShutdownState {
@@ -509,6 +517,17 @@ impl ShutdownCoordinator {
             }),
             changed: tokio::sync::Notify::new(),
             next_activity: AtomicU64::new(1),
+            run: None,
+        }
+    }
+
+    /// A run's: only its own stop (`run` cancelled) says DISCONNECT, which drops every session of the device on the
+    /// server. A session cancelled for anything else — its link's call ended («По ссылкам») — ends alone (review B2: it
+    /// said DISCONNECT, and the other links' streams were cut on the server while the phone kept them).
+    pub fn for_run(run: CancellationToken) -> Self {
+        Self {
+            run: Some(run),
+            ..Self::new()
         }
     }
 
@@ -538,6 +557,9 @@ impl ShutdownCoordinator {
     }
 
     async fn request_disconnect(&self, password: &str, salt: &str) {
+        if self.run.as_ref().is_some_and(|run| !run.is_cancelled()) {
+            return;
+        }
         let leader = {
             let mut state = self.lock_state();
             if state.active {
@@ -1512,6 +1534,7 @@ async fn run_allocated_session(
         attempt.ready();
     }
     config.repair.mark_ready(config.id);
+    crate::stream_demand::registered(config.id);
     let _active = ActiveConnection::new(runtime.stats.clone(), runtime.events.clone());
     let mut writer = tokio::spawn(writer_loop(
         writer_transport,
@@ -1547,7 +1570,10 @@ async fn run_allocated_session(
                 .await;
             (Ok(()), 0)
         }
-        _ = scaled_out(&config, &runtime, incarnation_id, &writer_command_tx) => {
+        _ = scaled_out(&config, &runtime) => {
+            (Ok(()), 0)
+        }
+        _ = keep_sender(config.id, &writer_command_tx) => {
             (Ok(()), 0)
         }
         _ = config.repair.changed(config.id, repair_generation) => {
@@ -1591,14 +1617,9 @@ async fn stop_session_tasks(
 }
 
 /// Resolves when the run no longer wants this stream: its id above both the target and the streams kept. Under
-/// «Динамически» (card p3-dynamic-streams) the stream first leaves the upload and tells the server it closes, so the
-/// server's downstream stops going to it before its allocation is released.
-async fn scaled_out(
-    config: &SessionConfig,
-    runtime: &SessionRuntime,
-    incarnation_id: u64,
-    writer: &mpsc::Sender<WriterCommand>,
-) {
+/// «Динамически» the server learns it from a stream the run keeps ([`keep_sender`]), not from this one, whose path may
+/// be dead (card p3-dynamic-streams, review F1).
+async fn scaled_out(config: &SessionConfig, runtime: &SessionRuntime) {
     let (Some(notify), Some(target)) = (&runtime.scale_notify, &runtime.target_workers) else {
         return std::future::pending().await;
     };
@@ -1613,15 +1634,45 @@ async fn scaled_out(
         }
         notified.await;
     }
-    if !crate::stream_demand::closes() {
-        return;
-    }
-    runtime.dispatcher.unregister(config.id, incarnation_id);
-    for send in 0..CLOSE_SENDS {
-        if send > 0 {
-            tokio::time::sleep(CLOSE_GAP).await;
+}
+
+/// Card p3-dynamic-streams (review F1, F2): while the run's word on the streams it keeps is unanswered and this stream
+/// is one of them, says it on this stream — [`KEEP_FIRST`] after it moved, then on [`KEEP_AGAIN`]'s gaps (the last
+/// one for good) on the boot clock, so a wake says it at once. Every stream kept says it: one live path is enough. Never
+/// resolves.
+async fn keep_sender(id: usize, writer: &mpsc::Sender<WriterCommand>) {
+    let Some(demand) = crate::stream_demand::active() else {
+        return std::future::pending().await;
+    };
+    let mut sleeps = crate::clock::sleeps();
+    let mut said: Option<(u32, usize)> = None;
+    loop {
+        let notified = demand.keep_notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let Some(generation) = demand.keep_due(id) else {
+            said = None;
+            notified.await;
+            continue;
+        };
+        let gap = match said {
+            Some((said_generation, sends)) if said_generation == generation => {
+                KEEP_AGAIN[(sends - 1).min(KEEP_AGAIN.len() - 1)]
+            }
+            _ => KEEP_FIRST,
+        };
+        tokio::select! {
+            _ = crate::clock::wait(gap, &mut sleeps) => {}
+            _ = &mut notified => continue,
         }
-        let _ = send_writer_bytes(writer, crate::protocol::STREAM_CLOSE).await;
+        let Some(generation) = demand.keep_due(id) else {
+            continue;
+        };
+        let _ = send_writer_bytes(writer, demand.keep_message().as_bytes()).await;
+        said = Some(match said {
+            Some((said_generation, sends)) if said_generation == generation => (generation, sends + 1),
+            _ => (generation, 1),
+        });
     }
 }
 
@@ -1755,8 +1806,8 @@ async fn request_configuration(
                             if value.contains(":stream-v1") || value.contains(":stream-v2") {
                                 config.server_stream_repair.store(true, Ordering::Release);
                             }
-                            // card p3-dynamic-streams: whether this server drops a stream the run lets go of
-                            crate::stream_demand::server_closes(value.contains(":close-v1"));
+                            // card p3-dynamic-streams: whether this server drops the streams a run does not keep
+                            crate::stream_demand::server_keeps(value.contains(":keep-v1"));
                             if let Some(agreed) = parse_workers_from_tunconf(&value) {
                                 apply_workers_limit(agreed, scale.target, scale.notify);
                             }
@@ -1907,6 +1958,10 @@ async fn reader_loop(
             }
             continue;
         }
+        if let Some(generation) = crate::protocol::parse_stream_kept(packet.as_slice()) {
+            crate::stream_demand::server_kept(generation);
+            continue;
+        }
         if let Some(command) = parse_stream_alive(packet.as_slice()) {
             let max_workers = target_workers
                 .as_ref()
@@ -2037,7 +2092,6 @@ fn turn_path_key(address: &str, config: &SessionConfig) -> Result<Arc<str>> {
 
 #[cfg(test)]
 mod tests {
-
     use super::*;
     use anyhow::Result;
     use proptest::prelude::*;
@@ -2232,6 +2286,41 @@ mod tests {
         assert!(newer_rx.try_recv().is_err());
         drop(older);
         drop(newer);
+    }
+
+    /// Review B2 (card p3-dynamic-streams): a run's session cancelled while the run stands — its link's call ended —
+    /// says no DISCONNECT, which would drop every session of the device on the server; the run's own stop still does.
+    #[tokio::test]
+    async fn only_the_runs_own_stop_says_disconnect() {
+        let run = CancellationToken::new();
+        let shutdown = Arc::new(ShutdownCoordinator::for_run(run.clone()));
+        let (tx, mut rx) = mpsc::channel(1);
+        let stream = shutdown.register(1, tx);
+        tokio::time::timeout(Duration::from_secs(1), shutdown.request_disconnect("device", "salt"))
+            .await
+            .expect("a link's cancel waited on a DISCONNECT");
+        assert!(rx.try_recv().is_err(), "a link's cancel said DISCONNECT");
+        run.cancel();
+        let coordinator = shutdown.clone();
+        let task = tokio::spawn(async move { coordinator.request_disconnect("device", "salt").await });
+        match tokio::time::timeout(Duration::from_secs(1), rx.recv()).await {
+            Ok(Some(WriterCommand::SendBytes { data, completion })) => {
+                assert_eq!(data.as_ref(), b"DISCONNECT:device|salt");
+                let _ = completion.send(Ok(()));
+            }
+            _ => panic!("the run's stop said no DISCONNECT"),
+        }
+        assert!(shutdown.observe_control_response(b"OK:disconnected"));
+        assert!(tokio::time::timeout(Duration::from_secs(1), task).await.is_ok());
+        drop(stream);
+    }
+
+    #[test]
+    fn the_servers_kept_answer_is_read() {
+        assert_eq!(crate::protocol::parse_stream_kept(b"KEPT:7"), Some(7));
+        assert_eq!(crate::protocol::parse_stream_kept(b"KEPT:"), None);
+        assert_eq!(crate::protocol::parse_stream_kept(b"KEPT:x"), None);
+        assert_eq!(crate::protocol::parse_stream_kept(b"KEEP:7"), None);
     }
 
     #[tokio::test]

@@ -571,7 +571,9 @@ class StoreMigrationsTest {
     fun step17MovesProfilesAt20ToDynamicAndKeepsTheRest() {
         val prefs = load(
             """{"strings": {"peer_1": "203.0.113.1", "peer_2": "203.0.113.2", "peer_3": "203.0.113.3", "peer_4": "203.0.113.4",
-                            "vk_auth_mode_2": "account", "vk_auth_mode_3": "account", "vk_hash_mode_2": "manual", "vk_hash_mode_3": "manual"},
+                            "vk_auth_mode_2": "account", "vk_auth_mode_3": "account", "vk_hash_mode_2": "manual", "vk_hash_mode_3": "manual",
+                            "vk_auth_mode_4": "auto_js", "peer_5": "203.0.113.5", "vk_auth_mode_5": "server",
+                            "peer_6": "203.0.113.6", "vk_auth_mode_6": "vkcalls"},
                 "ints": {"store_schema_version": 16, "workers_per_hash_1": 20, "workers_per_hash_2": 30, "workers_per_hash_4": 10,
                          "streams_per_hash_2": 5},
                 "booleans": {"default_role_decided": true}}""",
@@ -584,8 +586,13 @@ class StoreMigrationsTest {
         assertNull(prefs[intPreferencesKey("workers_per_hash_3")])
         assertEquals(5, prefs[intPreferencesKey("streams_per_hash_2")])
         assertEquals("on «По ссылкам» with none held: the 3 it ran", 3, prefs[intPreferencesKey("streams_per_hash_3")])
-        // on another way it is in force nowhere: nothing written, a later move to «По ссылкам» starts «Динамически»
-        assertNull(prefs[intPreferencesKey("streams_per_hash_1")])
+        // review F7: «По ссылкам» as the app reads the way — no auth mode, 2.5.3's vkcalls — ran 3 a link too
+        assertEquals(3, prefs[intPreferencesKey("streams_per_hash_1")])
+        assertEquals(3, prefs[intPreferencesKey("streams_per_hash_6")])
+        // on another way it is in force nowhere, nor in an empty slot: nothing written, a later move to «По ссылкам»
+        // starts «Динамически»
+        assertNull(prefs[intPreferencesKey("streams_per_hash_4")])
+        assertNull(prefs[intPreferencesKey("streams_per_hash_5")])
         assertNull(prefs[intPreferencesKey("streams_per_hash_7")])
         assertEquals(SettingsStore.STORE_SCHEMA, prefs[intPreferencesKey("store_schema_version")])
         // the step ran once: a profile set to 20 since stays at 20

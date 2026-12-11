@@ -624,7 +624,8 @@ async fn run(arguments: Arguments) -> Result<i32> {
         config_in_flight: Arc::new(AtomicBool::new(false)),
         server_stream_repair: Arc::new(AtomicBool::new(false)),
         repair,
-        shutdown: Arc::new(ShutdownCoordinator::new()),
+        // review B2: only the run's own stop says DISCONNECT
+        shutdown: Arc::new(ShutdownCoordinator::for_run(cancel.clone())),
         cancel: cancel.clone(),
         scale_notify,
     });

@@ -518,6 +518,18 @@ pub async fn run_groups(context: Arc<GroupContext>) {
             }
         };
 
+    // «Динамически» on «По ссылкам» (card p3-dynamic-streams, review F3): which links work, for the quiet count
+    let report_links = || {
+        if context.params.account_entry {
+            let unavailable: Vec<bool> = availability
+                .iter()
+                .map(|hash| hash.unavailable.load(Ordering::Acquire))
+                .collect();
+            let (first_working, dead) = working_links(&unavailable, context.params.group_size);
+            crate::stream_demand::links(context.params.group_size, first_working, dead);
+        }
+    };
+
     let initial_workers = context.params.workers.load(Ordering::Acquire);
     spawn_groups_up_to(
         initial_workers,
@@ -531,12 +543,19 @@ pub async fn run_groups(context: Arc<GroupContext>) {
             biased;
             _ = context.cancel.cancelled() => break,
             _ = context.scale_notify.notified() => {
+                report_links();
                 let current_workers = context.params.workers.load(Ordering::Acquire);
                 spawn_groups_up_to(current_workers, &mut tasks, &mut spawned_groups, &mut get_group_credentials);
             }
             result = tasks.join_next(), if !tasks.is_empty() => {
                 if let Some(Err(error)) = result {
                     crate::log_error!("[СУПЕРВИЗОР] Задача группы завершилась аварийно: {error}");
+                }
+                // a dead link's group ended: a notify that came while a branch ran is lost (B4), so look again here
+                if !context.cancel.is_cancelled() {
+                    report_links();
+                    let current_workers = context.params.workers.load(Ordering::Acquire);
+                    spawn_groups_up_to(current_workers, &mut tasks, &mut spawned_groups, &mut get_group_credentials);
                 }
                 if !context.cancel.is_cancelled() && tasks.is_empty() {
                     break;
@@ -908,6 +927,8 @@ impl GroupCredentials {
                 if let Some(call) = error.downcast_ref::<CallUnavailable>() {
                     self.availability.mark_unavailable();
                     self.context.events.call_unavailable(&self.hash, call.code);
+                    // «Динамически» on «По ссылкам» (review F3): the quiet streams move to a working link (run_groups)
+                    self.context.scale_notify.notify_waiters();
                     return None;
                 }
                 let failures = self.failures.fetch_add(1, Ordering::Relaxed);
@@ -1185,13 +1206,18 @@ async fn worker_loop(
             }
         }
         drop(config_guard);
+        let unwanted = id > context.params.workers.load(Ordering::Acquire)
+            && id > crate::stream_demand::kept(context.params.configured_workers);
         if worker_cancel.is_cancelled()
             || context.cancel.is_cancelled()
-            || (id > context.params.workers.load(Ordering::Acquire)
-                && id > crate::stream_demand::kept(context.params.configured_workers))
+            || unwanted
             || group_creds.is_unavailable()
             || group_creds.is_exhausted()
         {
+            if unwanted {
+                // card p3-dynamic-streams (review F2): this stream's session may have left a route on the server
+                crate::stream_demand::stray();
+            }
             return;
         }
         if context.paused.is_paused() {
@@ -1595,6 +1621,19 @@ fn normalize_hash(input: &str) -> Option<String> {
 fn groups_for(target_total: usize, group_size: usize, hash_count: usize, account_entry: bool) -> usize {
     let needed = target_total.div_ceil(group_size.max(1));
     if account_entry { needed.min(hash_count) } else { needed }
+}
+
+/// «По ссылкам» (account entry: group *g* on hash *g*): the first hash not marked unavailable, and the worker ids of every
+/// group on an unavailable one (bit *i* = id *i*, ids under 128).
+fn working_links(unavailable: &[bool], group_size: usize) -> (Option<usize>, u128) {
+    let group_size = group_size.max(1);
+    let mut dead = 0u128;
+    for (index, _) in unavailable.iter().enumerate().filter(|(_, unavailable)| **unavailable) {
+        for id in (index * group_size + 1..=(index + 1) * group_size).filter(|id| *id < 128) {
+            dead |= 1u128 << id;
+        }
+    }
+    (unavailable.iter().position(|unavailable| !unavailable), dead)
 }
 
 fn group_worker_ids(group_id: usize, total_workers: usize, group_size: usize) -> Range<usize> {
@@ -2022,6 +2061,24 @@ mod tests {
                 [total / 2, total / 2]
             );
         }
+    }
+
+    /// Card p3-dynamic-streams (review F3): a quiet «Динамически» run on two links whose first one is dead holds a group on
+    /// the second, and the dead link's ids are not among the streams it keeps.
+    #[test]
+    fn a_quiet_run_with_its_first_link_dead_has_a_group_on_the_second() {
+        assert_eq!(working_links(&[false, false], 3), (Some(0), 0));
+        let (first, dead) = working_links(&[true, false], 3);
+        assert_eq!((first, dead), (Some(1), 0b1110));
+        assert_eq!(working_links(&[true, true], 3), (None, 0b111_1110));
+        let target = Arc::new(AtomicUsize::new(6));
+        let demand = crate::stream_demand::StreamDemand::new(6, 6, target.clone(), Arc::new(tokio::sync::Notify::new()));
+        assert_eq!(groups_for(target.load(Ordering::Acquire), 3, 2, true), 1, "quiet: one group, link 1's");
+        demand.links(crate::stream_demand::links_quiet(3, first.unwrap()), dead);
+        let groups = groups_for(target.load(Ordering::Acquire), 3, 2, true);
+        assert_eq!(groups, 2);
+        assert_eq!(group_hash_index(groups - 1, 2), 1);
+        assert_eq!(group_worker_ids(groups, target.load(Ordering::Acquire), 3).collect::<Vec<_>>(), vec![4, 5, 6]);
     }
 
     #[test]
