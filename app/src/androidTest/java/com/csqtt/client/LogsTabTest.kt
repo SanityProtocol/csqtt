@@ -3,6 +3,7 @@ package com.csqtt.client
 import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.ui.test.assertIsSelected
+import androidx.lifecycle.Lifecycle
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isSelectable
@@ -46,7 +47,8 @@ class LogsTabTest {
     @get:Rule
     val compose = createEmptyComposeRule()
 
-    private fun shown(text: String, substring: Boolean = false): Boolean =
+    // a record is one text — its time, its source's tag and its words — so a line is found inside it
+    private fun shown(text: String, substring: Boolean = true): Boolean =
         compose.onAllNodes(hasText(text, substring = substring)).fetchSemanticsNodes().isNotEmpty()
 
     private fun tab(name: String) = compose.onNode(hasText(name) and isSelectable())
@@ -112,12 +114,27 @@ class LogsTabTest {
             scenario.recreateFromSavedStateAlone()
             vkAloneIsShown("from the saved state alone")
 
-            // an error that arrives while «Логи» is on screen is read at once: no badge over the tab being read
+            // an error a source filter hides is not read: with «VK» alone on screen a tunnel error keeps its badge (the
+            // review's F3)
             TunnelManager.updateLog("late_error", LATE_ERROR, 99, isError = true)
-            compose.waitUntil(5_000) { LogBook.app.unreadErrors.value == 0 }
             compose.waitForIdle()
             Thread.sleep(500)
+            assertEquals("an error «VK» hides was read", 1, LogBook.app.unreadErrors.value)
+            // every source on screen: it is read, and one that arrives then raises no badge over the tab being read
+            chip("Все").performClick()
+            compose.waitUntil(5_000) { LogBook.app.unreadErrors.value == 0 && shown(LATE_ERROR) }
+            TunnelManager.updateLog("late_error_2", "$LATE_ERROR 2", 99, isError = true)
+            compose.waitUntil(5_000) { shown("$LATE_ERROR 2") }
+            compose.waitForIdle()
             assertEquals("a badge over the open «Логи»", 0, LogBook.app.unreadErrors.value)
+
+            // the app not in front: the tab is not being read (the review's F9) — the error waits, and is read on return
+            scenario.moveToState(Lifecycle.State.STARTED)
+            TunnelManager.updateLog("paused_error", "$LATE_ERROR 3", 99, isError = true)
+            Thread.sleep(1_000)
+            assertEquals("read with the app not in front", 1, LogBook.app.unreadErrors.value)
+            scenario.moveToState(Lifecycle.State.RESUMED)
+            compose.waitUntil(5_000) { LogBook.app.unreadErrors.value == 0 }
 
             // on another tab it raises the badge, and «Логи» opened reads it
             tab("Главная").performClick()
@@ -127,6 +144,8 @@ class LogsTabTest {
             assertEquals(1, LogBook.app.unreadErrors.value)
             tab("Логи").performClick()
             compose.waitUntil(5_000) { LogBook.app.unreadErrors.value == 0 }
+            chip("VK").performClick()
+            vkAloneIsShown("chosen again")
 
             // «Копировать логи» with «VK» alone on screen: the whole log is copied, the lines the filter hides too
             compose.onNode(hasContentDescription("Копировать логи")).performClick()

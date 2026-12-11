@@ -12,25 +12,33 @@ internal enum class LogSource { Tunnel, Deploy, Vk }
  */
 internal object LogFilter {
     /**
-     * The lines a working connection repeats: the TURN status, the stream probes, the stream count, a stream ready, a
-     * stream's DTLS status, the captcha WebView's steps, the phone's sleeps and the locks, VK's network probe, the TUN
-     * interface's MTU and local network, the core's key. Shown under «Подробные» alone. An error is never one.
+     * The lines a working connection repeats: the TURN status, the stream probes (TunnelManager's four probe keys — every
+     * other «[ПОТОКИ]» line is news: the review's F2), the stream count, a stream ready, a stream's DTLS status, the
+     * captcha WebView's steps but its result and its hand-over to the manual one (F5), the phone's sleeps and the locks,
+     * VK's network probe, the TUN interface's MTU and local network, the core's key. Shown under «Подробные» alone. An
+     * error is never one.
      */
     private val heartbeatKeys = setOf(
         "stats", "ready", "dtls_status", "sleep", "sleep_lock", "vk_probe", "vpn_mtu", "vpn_lan_bypass", "wrap_status",
+        "stream_probe_ping", "stream_probe_ack", "stream_probe_rebind", "stream_probe_all",
     )
-    private val heartbeatPrefixes = listOf("turn_permission", "turn_channel", "turn_ready", "turn_refresh", "stream_probe_", "captcha_wv_")
+    private val heartbeatPrefixes = listOf("turn_permission", "turn_channel", "turn_ready", "turn_refresh", "captcha_wv_")
+    private val captchaNews = setOf("captcha_wv_step_4", "captcha_wv_fallback")
+
+    /** VK's own words that its keys do not say (the review's F4): a refusal at a restore, the server's hashes. */
+    private val vkKeys = setOf("err_vk_dns", "server_logins", "connection_credentials_error", "server_hashes")
 
     fun source(entry: LogEntry): LogSource = when {
         entry.separator -> if (entry.message == LogBook.DEPLOY_LABEL) LogSource.Deploy else LogSource.Tunnel
         entry.key.startsWith("deploy_") -> LogSource.Deploy
-        entry.key.startsWith("vk_") || entry.key.startsWith("captcha") || entry.key == "err_vk_dns" ||
-            entry.key == "server_logins" || entry.message.startsWith("[VK") || entry.message.startsWith("[КАПЧА") -> LogSource.Vk
+        entry.key.startsWith("vk_") || entry.key.startsWith("captcha") || entry.key in vkKeys ||
+            entry.message.startsWith("[VK") || entry.message.startsWith("[КАПЧА") -> LogSource.Vk
         else -> LogSource.Tunnel
     }
 
     fun heartbeat(entry: LogEntry): Boolean =
-        !entry.isError && !entry.separator && (entry.key in heartbeatKeys || heartbeatPrefixes.any(entry.key::startsWith))
+        !entry.isError && !entry.separator && entry.key !in captchaNews &&
+            (entry.key in heartbeatKeys || heartbeatPrefixes.any(entry.key::startsWith))
 
     private fun levelShows(entry: LogEntry, level: LogLevelFilter): Boolean = when (level) {
         LogLevelFilter.Errors -> entry.isError
@@ -43,26 +51,34 @@ internal object LogFilter {
         (entry.separator && entry.message == LogBook.RESTART_LABEL) || entry.key == LogBook.EXIT_KEY
 
     /**
-     * What [level] and [source] (null: every source) leave of [entries], in order. A heading («Подключение #N»,
-     * «Деплой») is kept when a record under it is — up to the next heading — so «Ошибки» reads as errors under their
-     * connection; «Перезапуск приложения» and the reason under it are always kept.
+     * What [level] and [source] (null: every source) leave of [entries], in order. A record is shown under its own heading —
+     * a deploy's under the last «Деплой», the tunnel's and VK's under the last «Подключение #N» — put before it when the
+     * heading shown last is another (a deploy runs inside a connection: the book's next lines after its heading may be the
+     * connection's — the review's F1); a heading shown again is a copy with an id of its own (the list's keys stay unique).
+     * So «Ошибки» reads as errors under their connection. «Перезапуск приложения» and the reason under it are always kept,
+     * and no heading of the process before them is carried past them.
      */
     fun shown(entries: List<LogEntry>, level: LogLevelFilter, source: LogSource?): List<LogEntry> {
         if (level == LogLevelFilter.Detailed && source == null) return entries
         val out = ArrayList<LogEntry>(entries.size)
-        var heading: LogEntry? = null
+        var connection: LogEntry? = null
+        var deploy: LogEntry? = null
+        var last: LogEntry? = null
+        val put = HashSet<Long>()
         for (entry in entries) {
             when {
                 always(entry) -> {
-                    heading = null
+                    connection = null
+                    deploy = null
+                    last = null
                     out += entry
                 }
-                // a heading is its source's: «Деплой» over a deploy's lines, «Подключение #N» over the tunnel's and VK's
-                entry.separator -> if (source == null || (source(entry) == LogSource.Deploy) == (source == LogSource.Deploy)) heading = entry
+                entry.separator -> if (source(entry) == LogSource.Deploy) deploy = entry else connection = entry
                 levelShows(entry, level) && (source == null || source(entry) == source) -> {
-                    heading?.let {
-                        out += it
-                        heading = null
+                    val heading = if (source(entry) == LogSource.Deploy) deploy else connection
+                    if (heading != null && heading !== last) {
+                        out += if (put.add(heading.id)) heading else heading.copy(id = -1L - out.size)
+                        last = heading
                     }
                     out += entry
                 }

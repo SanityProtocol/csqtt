@@ -22,6 +22,9 @@ class LogFilterTest {
         assertEquals(LogSource.Vk, LogFilter.source(line("general_error_1", "[VK JS] Звонок VK создан ✓")))
         assertEquals(LogSource.Vk, LogFilter.source(line("err_vk_dns", "[СЕТЬ] DNS до VK недоступен: login.vk.ru", isError = true)))
         assertEquals(LogSource.Vk, LogFilter.source(line("server_logins", "[OK] Логины с сервера получены · групп 2")))
+        // the same VK refusal at a restore as at a start, and the server's hashes (the review's F4)
+        assertEquals(LogSource.Vk, LogFilter.source(line("connection_credentials_error", "Не удалось получить доступ VK", isError = true)))
+        assertEquals(LogSource.Vk, LogFilter.source(line("server_hashes", "Хеши с сервера получены: 3")))
         assertEquals(LogSource.Tunnel, LogFilter.source(line("run_start", "[ЗАПУСК] UDP · потоки: 20")))
         assertEquals(LogSource.Tunnel, LogFilter.source(line("turn_refresh_status", "[TURN] Refresh")))
         assertEquals(LogSource.Tunnel, LogFilter.source(heading("Подключение #3")))
@@ -32,9 +35,15 @@ class LogFilterTest {
     fun `the heartbeat is what a working connection repeats, never an error or a heading`() {
         for (key in listOf("stats", "ready", "dtls_status", "sleep", "sleep_lock", "vk_probe", "vpn_mtu", "vpn_lan_bypass",
             "wrap_status", "turn_permission_status", "turn_channel_status", "turn_ready_status", "turn_refresh_status",
-            "stream_probe_ping", "stream_probe_123", "captcha_wv_step_1")) {
+            "stream_probe_ping", "stream_probe_ack", "stream_probe_rebind", "stream_probe_all", "captcha_wv_step_1",
+            "captcha_wv_auto_step")) {
             assertTrue(key, LogFilter.heartbeat(line(key, "x")))
         }
+        // every other «[ПОТОКИ]» line is news (the review's F2): it says why «Динамически» does not shrink
+        assertFalse(LogFilter.heartbeat(line("stream_probe_${"Сервер старше 2.6.0 не закрыв".hashCode()}", "[ПОТОКИ] Сервер старше 2.6.0 не закрывает отпущенные потоки")))
+        // the captcha WebView's result and its hand-over to the manual one are news too (F5)
+        assertFalse(LogFilter.heartbeat(line("captcha_wv_step_4", "[КАПЧА WBV] Капча решена ✓")))
+        assertFalse(LogFilter.heartbeat(line("captcha_wv_fallback", "[КАПЧА WBV] 2 таймаута авто, открыт ручной WebView")))
         assertFalse(LogFilter.heartbeat(line("stream_probe_restart", "[ПОТОКИ] Перезапуск", isError = true)))
         assertFalse(LogFilter.heartbeat(line("captcha_wv_err", "[КАПЧА WBV] Таймаут WebView", isError = true)))
         assertFalse(LogFilter.heartbeat(line("turn_error_77", "[TURN] allocation failed", isError = true)))
@@ -73,6 +82,25 @@ class LogFilterTest {
     }
 
     @Test
+    fun `a record is shown under its own heading, a deploy run inside a connection whatever the source chosen (the review's F1)`() {
+        val c1 = heading("Подключение #1")
+        val deploy = heading(LogBook.DEPLOY_LABEL)
+        val checkFailed = line("deploy_1_00002", "[ДЕПЛОЙ] SSH: вход не удался", isError = true)
+        val stop = line("circuit_breaker", "[СТОП] Сервер не отвечает", isError = true)
+        val refused = line("vk_account_refused", "VK не принял аккаунт", isError = true)
+        val log = listOf(c1, line("run_start", "UDP"), deploy, line("deploy_1_00001", "[ДЕПЛОЙ] Проверка"), checkFailed, stop, refused)
+        // the connection's errors after the deploy's heading are under the connection's — never under «Деплой»
+        assertEquals(listOf(deploy, checkFailed, c1, stop, refused), LogFilter.shown(log, LogLevelFilter.Errors, null))
+        // the connection's heading shown before the deploy's comes again after it: a copy, its id its own
+        val early = line("vpn_start_error", "Ошибка запуска VPN", isError = true)
+        val again = LogFilter.shown(listOf(c1, early, deploy, checkFailed, stop), LogLevelFilter.Errors, null)
+        assertEquals(listOf(c1.id, early.id, deploy.id, checkFailed.id, -1L - 4, stop.id), again.map { it.id })
+        assertEquals(c1.message, again[4].message)
+        assertTrue(again[4].separator)
+        assertEquals("the list's keys are unique", again.size, again.map { it.id }.toSet().size)
+    }
+
+    @Test
     fun `a new process's heading and the reason the one before ended stand under any filter`() {
         val restart = heading(LogBook.RESTART_LABEL)
         val exit = line(LogBook.EXIT_KEY, "Приложение закрыто системой: не хватило памяти")
@@ -95,7 +123,11 @@ class LogFilterTest {
         assertEquals(listOf(deploy, check), LogFilter.shown(log, LogLevelFilter.Normal, LogSource.Deploy))
         assertEquals(listOf(c1, start, pause), LogFilter.shown(log, LogLevelFilter.Normal, LogSource.Tunnel))
         assertEquals(listOf(c1, vk), LogFilter.shown(log, LogLevelFilter.Normal, LogSource.Vk))
-        assertEquals(log, LogFilter.shown(log, LogLevelFilter.Normal, null))
+        // every source: the connection's lines after the deploy's come under the connection's heading again
+        assertEquals(
+            listOf(c1.id, start.id, deploy.id, check.id, -1L - 4, vk.id, pause.id),
+            LogFilter.shown(log, LogLevelFilter.Normal, null).map { it.id },
+        )
     }
 
     @Test

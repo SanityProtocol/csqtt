@@ -22,11 +22,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.repeatOnLifecycle
-import com.csqtt.client.LogBook
 import com.csqtt.client.CSQTTTypography
 import com.csqtt.client.CsqttConstants
 import com.csqtt.client.HomeLayout
@@ -229,12 +225,11 @@ internal fun LegacyTab(tab: Tab, homeLayout: HomeLayout) {
 }
 
 /**
- * What classic's main screen did beside drawing: the pause after a stop before the next start, and «Логи» read. At the
- * root, beside the shell, so it runs whatever is on screen.
+ * What classic's main screen did beside drawing: the pause after a stop before the next start. At the root, beside the
+ * shell, so it runs whatever is on screen. («Логи» are read by their tab itself since B6a-1's review: it knows its filter.)
  */
 @Composable
 internal fun LegacyEffects() {
-    val tab = LocalNav.current.tab
     val running by TunnelManager.running.collectAsStateWithLifecycle()
     val pausedOnWifi by TunnelManager.autoPausedForWifi.collectAsStateWithLifecycle()
     var wasRunning by remember { mutableStateOf(running) }
@@ -243,15 +238,6 @@ internal fun LegacyEffects() {
             TunnelManager.startCooldown(CsqttConstants.Timeouts.VPN_PERMISSION_COOLDOWN_MS)
         }
         wasRunning = running
-    }
-    // the errors are read while «Логи» is on screen with the app in front: one that arrives then raises no badge over the
-    // tab the user is reading (B0's carry, B6a-1)
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(tab, lifecycle) {
-        if (tab != Tab.Logs) return@LaunchedEffect
-        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            LogBook.app.unreadErrors.collect { if (it > 0) TunnelManager.clearUnreadErrors() }
-        }
     }
 }
 
