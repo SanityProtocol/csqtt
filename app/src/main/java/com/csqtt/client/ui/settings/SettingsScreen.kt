@@ -98,15 +98,6 @@ internal fun SettingsScreen(close: () -> Unit) {
             }
         }
 
-        Section(stringResource(R.string.settings_data))
-        Card(flush = true) {
-            Cell(
-                stringResource(R.string.backup_row), onClick = { nav.open(Routes.backup()) },
-                leading = { Icon(Icons.upDown, contentDescription = null, modifier = Modifier.size(18.dp), tint = Csq.colors.muted) },
-                trailing = { Icon(Icons.chevronRight, contentDescription = null, modifier = Modifier.size(18.dp), tint = Csq.colors.muted) },
-            )
-        }
-
         Section(stringResource(R.string.settings_updates))
         Card(gap = 0.dp) {
             interval?.let { hours ->
@@ -134,6 +125,16 @@ internal fun SettingsScreen(close: () -> Unit) {
                     { AppUpdates.checkNow(context, store, "v$local") },
                 )
             }
+        }
+
+        // F-Settings: «Данные» after «Обновления» (the review's F11)
+        Section(stringResource(R.string.settings_data))
+        Card(flush = true) {
+            Cell(
+                stringResource(R.string.backup_row), onClick = { nav.open(Routes.backup()) },
+                leading = { Icon(Icons.upDown, contentDescription = null, modifier = Modifier.size(18.dp), tint = Csq.colors.muted) },
+                trailing = { Icon(Icons.chevronRight, contentDescription = null, modifier = Modifier.size(18.dp), tint = Csq.colors.muted) },
+            )
         }
     }
 }

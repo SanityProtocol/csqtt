@@ -1,5 +1,12 @@
 package com.csqtt.client.ui.settings
 
+import com.csqtt.client.LinkImport
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.runtime.produceState
+import android.provider.DocumentsContract
 import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
@@ -91,6 +98,10 @@ internal fun BackupSheet(close: () -> Unit) {
     var resultText by rememberSaveable { mutableStateOf<String?>(null) }
     var resultOk by rememberSaveable { mutableStateOf(true) }
     val parts = BackupParts(tunnel, deploy, routes, settings)
+    // the profile a one-profile file is read from and written into: the open one, which «Настройки» covers (F8)
+    val active by store.activeProfile.collectAsStateWithLifecycle(initialValue = null)
+    val entries by store.profileEntries.collectAsStateWithLifecycle(initialValue = emptyList())
+    val openName = entries.firstOrNull { it.index == active }?.name
     fun set(next: BackupParts) {
         tunnel = next.tunnel
         deploy = next.deploy
@@ -108,18 +119,29 @@ internal fun BackupSheet(close: () -> Unit) {
     } else {
         store.exportConfigJson(includeTunnel = tunnel, includeDeploy = deploy, includeExceptions = routes, includeSettings = settings)
     }
-    suspend fun import(text: String) {
+    suspend fun import(text: String, fromFile: Boolean) {
+        // the sections of a one-profile file the chosen parts take (the review's F5: a file holding none is said so)
+        val taken = runCatching { org.json.JSONObject(text) }.getOrNull()?.let { root ->
+            listOf(tunnel to "tunnel", deploy to "deploy", routes to "exceptions", settings to "settings").filter { (on, key) -> on && root.has(key) }
+        }
         when {
-            text.isBlank() -> say(context.getString(R.string.backup_empty), ok = false)
+            text.isBlank() -> say(context.getString(if (fromFile) R.string.backup_file_empty else R.string.backup_empty), ok = false)
             StoreBackup.isBackup(text) -> {
-                // a full copy replaces everything: it asks first, and never while the VPN runs on what it replaces
-                if (TunnelManager.running.value) {
+                // a full copy replaces everything: it asks first, and never while a run owns the store — running, starting,
+                // stopping or paused (the review's F2: LinkImport's rule)
+                if (LinkImport.tunnelBusy()) {
                     say(context.getString(R.string.backup_vpn_on), ok = false)
                 } else {
-                    nav.open(Routes.restoreConfirm(PendingRestore.put(context, text)))
+                    // kept encrypted off the main thread: a file may be 2 MiB (the review's F10); a keystore that fails says so
+                    // (F7)
+                    val id = withContext(Dispatchers.IO) { runCatching { PendingRestore.put(context, text) }.getOrNull() }
+                    if (id == null) say(context.getString(R.string.backup_keep_failed), ok = false)
+                    else nav.open(Routes.restoreConfirm(id))
                 }
             }
             parts.none -> say(context.getString(R.string.backup_pick_one), ok = false)
+            taken == null -> say(context.getString(R.string.backup_import_failed), ok = false)
+            taken.isEmpty() -> say(context.getString(R.string.backup_no_parts), ok = false)
             else -> {
                 val vpnBefore = store.vpnSettings.first()
                 val ok = runCatching {
@@ -136,7 +158,17 @@ internal fun BackupSheet(close: () -> Unit) {
                 ) {
                     TunnelManager.reloadVpn()
                 }
-                say(context.getString(R.string.backup_imported), ok = true)
+                val names = taken.joinToString(", ") { (_, key) ->
+                    context.getString(
+                        when (key) {
+                            "tunnel" -> R.string.backup_part_tunnel
+                            "deploy" -> R.string.backup_part_deploy
+                            "exceptions" -> R.string.backup_part_routes
+                            else -> R.string.backup_part_settings
+                        },
+                    ).lowercase()
+                }
+                say(context.getString(R.string.backup_imported_parts, names), ok = true)
             }
         }
     }
@@ -144,12 +176,20 @@ internal fun BackupSheet(close: () -> Unit) {
     val saveFile = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
         TunnelManager.scope.launch(Dispatchers.Main) {
-            val text = exported()
-            val error = withContext(Dispatchers.IO) {
-                runCatching { context.contentResolver.openOutputStream(uri, "wt")!!.use { it.write(text.toByteArray()) } }.exceptionOrNull()
+            val error = runCatching {
+                val text = exported()
+                withContext(Dispatchers.IO) {
+                    val out = context.contentResolver.openOutputStream(uri, "wt") ?: error(context.getString(R.string.backup_no_stream))
+                    out.use { it.write(text.toByteArray()) }
+                }
+            }.exceptionOrNull()
+            if (error == null) {
+                say(context.getString(R.string.backup_saved), ok = true)
+            } else {
+                // the empty document the system made for it goes (the review's F7)
+                withContext(Dispatchers.IO) { runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) } }
+                say(context.getString(R.string.backup_save_failed, error.message ?: error.javaClass.simpleName), ok = false)
             }
-            if (error == null) say(context.getString(R.string.backup_saved), ok = true)
-            else say(context.getString(R.string.backup_save_failed, error.message ?: error.javaClass.simpleName), ok = false)
         }
     }
     val openFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
@@ -157,14 +197,22 @@ internal fun BackupSheet(close: () -> Unit) {
         TunnelManager.scope.launch(Dispatchers.Main) {
             val read = withContext(Dispatchers.IO) {
                 runCatching {
-                    context.contentResolver.openInputStream(uri)!!.use { input ->
-                        val bytes = input.readNBytes(FILE_LIMIT + 1)
-                        require(bytes.size <= FILE_LIMIT) { context.getString(R.string.backup_too_big) }
-                        bytes.toString(Charsets.UTF_8)
+                    (context.contentResolver.openInputStream(uri) ?: error(context.getString(R.string.backup_no_stream))).use { input ->
+                        // read in steps up to one byte past the limit: InputStream.readNBytes is Android 13's alone (the
+                        // review's F1), as «Маршруты»'s file reads it
+                        val out = java.io.ByteArrayOutputStream()
+                        val buffer = ByteArray(8192)
+                        while (out.size() <= FILE_LIMIT) {
+                            val n = input.read(buffer, 0, minOf(buffer.size, FILE_LIMIT + 1 - out.size()))
+                            if (n < 0) break
+                            out.write(buffer, 0, n)
+                        }
+                        require(out.size() <= FILE_LIMIT) { context.getString(R.string.backup_too_big) }
+                        out.toString(Charsets.UTF_8.name())
                     }
                 }
             }
-            read.fold({ import(it) }, { say(context.getString(R.string.backup_read_failed, it.message ?: it.javaClass.simpleName), ok = false) })
+            read.fold({ import(it, fromFile = true) }, { say(context.getString(R.string.backup_read_failed, it.message ?: it.javaClass.simpleName), ok = false) })
         }
     }
 
@@ -202,7 +250,11 @@ internal fun BackupSheet(close: () -> Unit) {
                 }
             }
         }
-        if (!importing && !parts.none) {
+        if (!parts.all) {
+            openName?.let { Text(stringResource(R.string.backup_profile, it), style = Type.sub, color = colors.muted, modifier = Modifier.padding(horizontal = 4.dp)) }
+        }
+        // the file holds connection passwords and call links with the full copy, «Туннель» or «Деплой» (the review's F8)
+        if (!importing && (parts.all || tunnel || deploy)) {
             Note(
                 stringResource(if (passwords && parts.all) R.string.backup_warning_ssh else R.string.backup_warning),
                 stringResource(R.string.backup_warning_keep), Icons.lock, colors.warn, colors.warnSoft,
@@ -217,7 +269,7 @@ internal fun BackupSheet(close: () -> Unit) {
                 )
                 Btn(
                     stringResource(R.string.backup_from_clipboard),
-                    { TunnelManager.scope.launch(Dispatchers.Main) { import(readClipboard(context)) } },
+                    { TunnelManager.scope.launch(Dispatchers.Main) { import(readClipboard(context), fromFile = false) } },
                     Modifier.weight(1f), icon = Icons.clipboard,
                 )
             } else {
@@ -225,7 +277,8 @@ internal fun BackupSheet(close: () -> Unit) {
                     stringResource(R.string.backup_copy),
                     {
                         TunnelManager.scope.launch(Dispatchers.Main) {
-                            if (context.copySensitive(COPY_LABEL, exported())) say(context.getString(R.string.backup_copied), ok = true)
+                            val copied = runCatching { context.copySensitive(COPY_LABEL, exported()) }.getOrDefault(false)
+                            say(context.getString(if (copied) R.string.backup_copied else R.string.backup_copy_failed), ok = copied)
                         }
                     },
                     Modifier.weight(1f), kind = BtnKind.Primary, icon = Icons.copy, enabled = !parts.none,
@@ -237,7 +290,12 @@ internal fun BackupSheet(close: () -> Unit) {
             }
         }
         resultText?.let { text ->
-            Note(text, null, if (resultOk) Icons.check else Icons.alert, if (resultOk) colors.ok else colors.danger, if (resultOk) colors.okSoft else colors.dangerSoft)
+            // TalkBack hears it, as it heard classic's toasts (the review's F9)
+            Note(
+                text, null, if (resultOk) Icons.check else Icons.alert, if (resultOk) colors.ok else colors.danger,
+                if (resultOk) colors.okSoft else colors.dangerSoft,
+                Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            )
         }
     }
 }
@@ -288,9 +346,9 @@ private fun MasterRow(title: String, sub: String, state: Boolean?, onTap: () -> 
 
 /** A line on its own tinted ground: the warning, a result. */
 @Composable
-private fun Note(title: String, text: String?, icon: androidx.compose.ui.graphics.vector.ImageVector, tint: Color, ground: Color) {
+private fun Note(title: String, text: String?, icon: androidx.compose.ui.graphics.vector.ImageVector, tint: Color, ground: Color, modifier: Modifier = Modifier) {
     Row(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(ground).padding(horizontal = 12.dp, vertical = 10.dp),
+        modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(ground).padding(horizontal = 12.dp, vertical = 10.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp), tint = tint)
@@ -312,27 +370,36 @@ internal fun RestoreConfirmDialog(id: String, close: () -> Unit) {
     val store = LocalStore.current
     val nav = LocalNav.current
     val owners = LocalOwners.current
-    val json = remember(id) { PendingRestore.get(context, id) }
+    // read off the main thread (a file of up to 2 MiB, decrypted after a process death: the review's F10); nothing is
+    // drawn until it answers, and a file no longer kept closes the question
+    val kept by produceState<KeptFile?>(null, id) { value = withContext(Dispatchers.IO) { KeptFile(PendingRestore.get(context, id)) } }
+    val file = kept ?: return
+    val json = file.json
     if (json == null) {
         // answered, replaced by a newer file, or the app started afresh: nothing to ask
         LaunchedEffect(id) { close() }
         return
     }
+    val withWifi = remember(json) { StoreBackup.hasWifi(json) }
     var refused by rememberSaveable { mutableStateOf<String?>(null) }
-    var working by rememberSaveable { mutableStateOf(false) }
+    // in memory alone: a restore under way is this composition's, and one made again finds it over (the review's F6)
+    var working by remember { mutableStateOf(false) }
     val cancel = {
-        PendingRestore.clear(context, id)
-        close()
+        if (!working) {
+            PendingRestore.clear(context, id)
+            close()
+        }
     }
     DialogFrame(
-        stringResource(R.string.backup_restore_title), cancel,
+        // a tap beside it is no answer: the file it asks about would be lost with it (the review's F3; LinkImportDialog's)
+        stringResource(R.string.backup_restore_title), cancel, dismissOnOutside = false,
         actions = {
-            Btn(stringResource(R.string.action_cancel), cancel, small = true)
+            Btn(stringResource(R.string.action_cancel), cancel, small = true, enabled = !working)
             Btn(
                 stringResource(R.string.backup_restore_replace),
                 {
-                    // the VPN can have been started while the question stood
-                    if (TunnelManager.running.value) {
+                    // a run may have started, or be paused, while the question stood (the review's F2: LinkImport's rule)
+                    if (LinkImport.tunnelBusy()) {
                         refused = context.getString(R.string.backup_vpn_on)
                     } else {
                         working = true
@@ -351,12 +418,15 @@ internal fun RestoreConfirmDialog(id: String, close: () -> Unit) {
                         }
                     }
                 },
-                kind = BtnKind.Primary, small = true, busy = working,
+                kind = BtnKind.Primary, small = true, busy = working, enabled = !working,
             )
         },
     ) {
         Text(stringResource(R.string.backup_restore_text), style = Type.fact, color = Csq.colors.text)
-        if (StoreBackup.hasWifi(json)) Text(stringResource(R.string.backup_restore_wifi), style = Type.fact, color = Csq.colors.text)
+        if (withWifi) Text(stringResource(R.string.backup_restore_wifi), style = Type.fact, color = Csq.colors.text)
         refused?.let { Text(it, style = Type.sub, color = Csq.colors.danger) }
     }
 }
+
+/** What [PendingRestore] gave for a question's id once read: the file, or null when none is kept for it. */
+private class KeptFile(val json: String?)

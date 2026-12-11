@@ -102,6 +102,42 @@ class RestoreConfirmSurvivesTest {
         }
     }
 
+    /**
+     * The sheet's own way in (the review's F11): a full copy from the clipboard is refused while a run owns the store — here
+     * paused on its Wi-Fi (F2) — and asked about once it is off; «Заменить» closes the sheet under the question.
+     */
+    @Test
+    fun aFullCopyFromTheClipboardIsRefusedWhileARunIsPausedAndAskedOnceItIsOff() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            compose.waitUntil(10_000) { shown("Главная") }
+            scenario.onActivity {
+                (it.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager)
+                    .setPrimaryClip(android.content.ClipData.newPlainText("csqtt", file))
+                it.nav.open(Routes.settings())
+                it.nav.open(Routes.backup())
+            }
+            compose.waitUntil(10_000) { shown("Все профили (полная копия)") }
+            compose.onNode(hasText("Импорт")).performClick()
+            compose.waitUntil(5_000) { shown("Из буфера") }
+
+            TunnelManager.autoPausedForWifi.value = true
+            try {
+                compose.onNode(hasText("Из буфера")).performClick()
+                compose.waitUntil(5_000) { shown("Отключите VPN, чтобы восстановить копию.") }
+                assertFalse(shown(TITLE))
+            } finally {
+                TunnelManager.autoPausedForWifi.value = false
+            }
+
+            compose.onNode(hasText("Из буфера")).performClick()
+            compose.waitUntil(10_000) { shown(TITLE) }
+            compose.onNode(hasText("Заменить")).performClick()
+            compose.waitUntil(10_000) { !shown(TITLE) && shown("Копия восстановлена") }
+            scenario.onActivity { assertEquals(listOf(Routes.settings()), it.nav.stack) }
+            runBlocking { assertEquals("203.0.113.77", SettingsStore(context, ProfileScope.Fixed(0)).peer.first()) }
+        }
+    }
+
     @Test
     fun replaceRestoresTheFileAndSaysSo() {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->

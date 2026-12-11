@@ -303,7 +303,13 @@
     <string name="backup_import_hint">Части выше — что взять из файла одного профиля в открытый профиль. Полная копия узнаётся сама и заменяет все профили — перед этим приложение спросит.</string>
     <string name="backup_empty">В буфере обмена ничего нет.</string>
     <string name="backup_pick_one">Отметьте хотя бы одну часть.</string>
-    <string name="backup_imported">Импортировано.</string>
+    <string name="backup_imported_parts">Импортировано: %1$s.</string>
+    <string name="backup_no_parts">В файле нет отмеченных частей.</string>
+    <string name="backup_file_empty">Файл пуст.</string>
+    <string name="backup_keep_failed">Не удалось подготовить копию к восстановлению.</string>
+    <string name="backup_no_stream">файл недоступен</string>
+    <string name="backup_copy_failed">Не удалось скопировать.</string>
+    <string name="backup_profile">Профиль: %1$s</string>
     <string name="backup_import_failed">Не удалось импортировать: это не файл настроек CSQTT.</string>
     <string name="backup_read_failed">Не удалось прочитать файл: %1$s</string>
     <string name="backup_too_big">файл слишком большой</string>

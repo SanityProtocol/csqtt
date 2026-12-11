@@ -1247,13 +1247,14 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         }
 
         /**
-         * The Wi-Fi's networks and «Неизвестные сети» for a full copy that asks for them (P3 B6a-3, «Сети Wi-Fi»): the
-         * three keys as stored, an absent one left out. The switch is a backed-up setting of its own.
+         * The Wi-Fi's networks and «Неизвестные сети» for a full copy that asks for them (P3 B6a-3, «Сети Wi-Fi»): the lists
+         * as stored, an absent one left out, and «Неизвестные сети» as it reads — «Спрашивать» left at its default travels
+         * as such, never as no value (card B6a-2's verify, its note for this card). The switch is a backed-up setting.
          */
         internal fun wifiForBackup(prefs: Preferences): JSONObject = JSONObject().apply {
             prefs[WIFI_PAUSE]?.let { put(WIFI_PAUSE.name, it) }
             prefs[WIFI_NO_PAUSE]?.let { put(WIFI_NO_PAUSE.name, it) }
-            prefs[WIFI_UNKNOWN]?.let { put(WIFI_UNKNOWN.name, it) }
+            put(WIFI_UNKNOWN.name, readWifiRules(prefs).unknown.stored)
         }
 
         /** A file's Wi-Fi in place of this phone's ([wifiForBackup]'s three keys): what the file leaves out is left out. */

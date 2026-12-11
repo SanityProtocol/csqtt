@@ -269,6 +269,10 @@ class StoreBackupTest {
         val with = StoreBackup.encode(source, serverSecrets = false, decrypt = decrypt, exportedAt = 1L, wifi = true)
         assertTrue(StoreBackup.hasWifi(with))
 
+        // «Спрашивать» left at its default travels as such: the source's value, never no value
+        val asking = StoreBackup.encode(withWifi(phone(), "Дом", "", WifiUnknown.Ask.stored).also { it.remove(stringPreferencesKey("wifi_unknown")) },
+            serverSecrets = false, decrypt = decrypt, exportedAt = 1L, wifi = true)
+        assertEquals(WifiUnknown.Ask.stored, JSONObject(asking).getJSONObject("wifi").getString("wifi_unknown"))
         // a file without them leaves this phone's lists as they are
         val kept = withWifi(otherPhone(), "Дача", "", WifiUnknown.Ask.stored).also { StoreBackup.restore(it, without, encrypt, decrypt) }
         assertEquals(WifiRules(enabled = SettingsStore.readWifiRules(kept).enabled, pause = setOf("Дача"), unknown = WifiUnknown.Ask), SettingsStore.readWifiRules(kept))
