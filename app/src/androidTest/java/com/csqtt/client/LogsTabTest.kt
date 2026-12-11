@@ -2,7 +2,11 @@ package com.csqtt.client
 
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
@@ -80,6 +84,24 @@ class LogsTabTest {
         chip("VK").assertIsSelected()
     }
 
+    /** A chip drawn 30 dp high (the board's) is a 48 dp target: Compose's hit test widens it (the operator's «B», W1). */
+    @Test
+    fun aTapBesideAChipChoosesIt() {
+        ActivityScenario.launch(MainActivity::class.java).use {
+            compose.waitUntil(10_000) { shown("Логи") }
+            tab("Логи").performClick()
+            compose.waitUntil(10_000) { shown(START) }
+            chip("Подробные").performClick()
+            // 8 dp above the drawn pill: the level row is the first, above it the title's band with nothing to tap
+            chip("Ошибки").performTouchInput {
+                val pillTop = ((height - 30.dp.toPx()) / 2f).coerceAtLeast(0f)
+                click(Offset(centerX, pillTop - 8.dp.toPx()))
+            }
+            compose.waitForIdle()
+            chip("Ошибки").assertIsSelected()
+        }
+    }
+
     @Test
     fun theFiltersOutliveATabChangeARecreateAndTheSavedStateAloneTheBadgeFollowsWhatIsOnScreenAndCopyTakesItAll() {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
@@ -131,7 +153,10 @@ class LogsTabTest {
             // the app not in front: the tab is not being read (the review's F9) — the error waits, and is read on return
             scenario.moveToState(Lifecycle.State.STARTED)
             TunnelManager.updateLog("paused_error", "$LATE_ERROR 3", 99, isError = true)
+            // the effects get their turn: a reader with no RESUMED gate would read it now (the check's backlog, D2)
+            compose.waitForIdle()
             Thread.sleep(1_000)
+            compose.waitForIdle()
             assertEquals("read with the app not in front", 1, LogBook.app.unreadErrors.value)
             scenario.moveToState(Lifecycle.State.RESUMED)
             compose.waitUntil(5_000) { LogBook.app.unreadErrors.value == 0 }

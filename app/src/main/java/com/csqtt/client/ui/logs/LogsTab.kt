@@ -23,7 +23,6 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material3.Text
-import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
@@ -173,9 +172,9 @@ private fun Filters(level: LogLevelFilter, source: LogSource?, onLevel: (LogLeve
 private fun FilterChip(text: String, selected: Boolean, onClick: () -> Unit) {
     val colors = Csq.colors
     Box(
-        // drawn 30 dp high as the board's, touched as a 48 dp target (the review's F7)
-        Modifier.minimumInteractiveComponentSize()
-            .defaultMinSize(minHeight = 30.dp)
+        // drawn 30 dp high as the board's; Compose's hit test already widens a smaller target to 48 dp, and a 48 dp layout
+        // box spread the rows ~24 dp apart (the review's F7, the check's W1; the operator, 2026-12-11: «B: as the board»)
+        Modifier.defaultMinSize(minHeight = 30.dp)
             .clip(Shape.pill)
             .background(if (selected) colors.accentSoft else colors.raised)
             .selectable(selected = selected, role = Role.RadioButton, onClick = onClick)
