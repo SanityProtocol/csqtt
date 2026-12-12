@@ -125,7 +125,6 @@ internal fun dionDeadLine(link: String, ownerSet: List<String>, code: Int): Stri
     return "[Dion] Комната Dion «$name» не работает · $why"
 }
 
-/** A DNS pair by its provider's name ([DnsProviders], the one table); any other pair is the user's own. */
 /** «Логи»'s key of the core's line on its run's server — call packets ([ЗВОНОК]) or ICE checks ([ICE]) — or null. */
 internal fun serverWordKey(lineTrim: String): String? = when {
     lineTrim.startsWith("[ICE]") -> "server_ice"
@@ -133,6 +132,7 @@ internal fun serverWordKey(lineTrim: String): String? = when {
     else -> null
 }
 
+/** A DNS pair by its provider's name ([DnsProviders], the one table); any other pair is the user's own. */
 internal fun dnsProfileName(dns: String): String = DnsProviders.of(dns)?.name ?: "Пользовательский DNS"
 
 internal fun withoutLogStickers(message: String): String = message

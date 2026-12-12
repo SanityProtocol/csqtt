@@ -9477,7 +9477,9 @@ mod tests {
             None,
             GetconfWords { call: false, rtp: false },
         );
-        let mut ended = vec![EndpointKey::new(phone, local), EndpointKey::new(phone, None)];
+        // the copy with no local address first: only the merge gives the kept key the address its session is under
+        // (the verify's V1)
+        let mut ended = vec![EndpointKey::new(phone, None), EndpointKey::new(phone, local)];
         engine.ice_maintenance(&mut ended);
         assert_eq!(unknown(&engine), 0, "the phone's own handshake");
         let stranger = SocketAddr::from(([198, 51, 100, 81], 47000));

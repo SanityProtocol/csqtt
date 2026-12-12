@@ -2212,7 +2212,7 @@ async fn consent_goes_both_ways_while_the_screen_is_on() {
         let relay_task = tokio::spawn(relay_an_opening(relay.clone(), peer, Answers::Peer, stop.clone(), seen.clone()));
         let bind = Arc::new(crate::session::ServerBinding::default());
         let (result, _, configuration) =
-            e2e_session(peer, &relay, bind, generation, Duration::from_secs(15), look, Duration::from_secs(9)).await;
+            e2e_session(peer, &relay, bind, generation, Duration::from_secs(15), look, Duration::from_secs(12)).await;
         stop.cancel();
         let _ = relay_task.await;
         assert!(configuration.as_deref().is_some_and(|c| c.contains(":ice-v1")), "{look:?}: {result:?}");
@@ -2223,7 +2223,8 @@ async fn consent_goes_both_ways_while_the_screen_is_on() {
             .collect();
         let client_checks: Vec<Instant> =
             parsed.iter().filter(|(_, up, kind, _)| *up && *kind == crate::ice::BINDING_REQUEST).map(|p| p.0).collect();
-        assert!(client_checks.len() >= 3, "{look:?}: the client's checks at {client_checks:?}");
+        // four or more, so a look's gap is told from VK's (2.3–2.7 s) by more than chance (the verify's V2)
+        assert!(client_checks.len() >= 4, "{look:?}: the client's checks at {client_checks:?}");
         for pair in client_checks.windows(2) {
             let ms = pair[1].duration_since(pair[0]).as_millis() as u64;
             assert!((gap.0 - 40..=gap.1 + 60).contains(&ms), "{look:?}: a check {ms} ms after the last");
