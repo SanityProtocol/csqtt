@@ -569,7 +569,8 @@ fn split_by_host(credentials: &TurnCredentials) -> Vec<TurnCredentials> {
     }
     hosts
         .iter()
-        .map(|host| TurnCredentials { look: credentials.look,
+        .map(|host| TurnCredentials {
+            look: credentials.look,
             username: credentials.username.clone(),
             password: credentials.password.clone(),
             server_addresses: urls
@@ -1100,6 +1101,8 @@ pub(crate) mod tests {
         let credentials = guests.credentials(1).await.unwrap();
         assert_eq!(teams.steps(), MINT);
         assert_eq!(hosts_of(&credentials), vec!["turn:198.51.100.1:19302"]);
+        // card p3-ice-in-channel: a VK Teams guest's streams check as a browser guest of Teams
+        assert_eq!(credentials.look, crate::ice::Look::Teams);
         // the hang-up names the call the answer named
         assert_eq!(teams.field(5, "conversationId").as_deref(), Some("answered"));
         // the session's device id is the anonymLogin's, and each guest gets its own
@@ -1876,6 +1879,8 @@ pub(crate) mod tests {
         let second = guests.credentials(2).await.unwrap();
         assert_eq!(first.username, second.username, "one guest a pair");
         assert_eq!(hosts_of(&first), vec!["turn:185.228.50.66:3478", "turn:185.228.50.66:443?transport=tcp"]);
+        // card p3-ice-in-channel: a Dion guest's streams check as a browser to Dion's SFU, each host's set too
+        assert_eq!((first.look, second.look), (crate::ice::Look::Dion, crate::ice::Look::Dion));
         assert_eq!(dion.joins.load(Ordering::SeqCst), 1);
         assert_eq!(
             *dion.sent.lock().unwrap(),

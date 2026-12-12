@@ -1134,10 +1134,16 @@ enum InboundDrop {
 
 /// C2 (card p3-rtcp-idle-like-call): a connect line's words — a TUNCONF with `workers=`: on call packets (`call-v1`),
 /// card p3-rtp-header-like-vk, on numbering voice and video apart (`rtp-v1`) and, card p3-ice-in-channel, on answering
-/// ICE checks (`ice-v1`); the hot DNS line (no `workers=`) says nothing.
+/// ICE checks (`ice-v1`). With no `workers=`: the hot DNS line (`…:0:stream-v1`, every server since 2.5.0) says nothing;
+/// any other is the connect line of a server before 2.5.0 (`ip:dns[:port[:stream-v2]]`, its workers in TUNWORKERS),
+/// which says none of the words — a run on it hears «old» and stops waiting a second for each stream's checks (card
+/// p3-ice-in-channel, review A's F1).
 fn connect_line_words(config: &str) -> Option<(bool, bool, bool)> {
-    parse_workers_from_tunconf(config)
-        .map(|_| (config.contains(":call-v1"), config.contains(":rtp-v1"), config.contains(":ice-v1")))
+    match parse_workers_from_tunconf(config) {
+        Some(_) => Some((config.contains(":call-v1"), config.contains(":rtp-v1"), config.contains(":ice-v1"))),
+        None if config.trim_end().ends_with(":0:stream-v1") => None,
+        None => Some((false, false, false)),
+    }
 }
 
 fn hear_connect_line(config: &str) {
@@ -2503,6 +2509,11 @@ mod tests {
         );
         assert_eq!(connect_line_words("10.66.67.2:1.1.1.1:9000:stream-v1:workers=20:keep-v1"), Some((false, false, false)));
         assert_eq!(connect_line_words("10.66.67.2:1.1.1.1:0:stream-v1"), None, "the hot DNS line");
+        assert_eq!(connect_line_words("TUNCONF:10.66.67.2:2001:db8::1,1.1.1.1:0:stream-v1"), None, "its DNS may be IPv6");
+        // a server before 2.5.0: a connect line with none of the words (its workers come in TUNWORKERS)
+        for old in ["10.66.66.2:1.1.1.1:9000:stream-v2", "TUNCONF:10.66.66.2:1.1.1.1:9000", "10.66.66.2:1.1.1.1"] {
+            assert_eq!(connect_line_words(old), Some((false, false, false)), "{old}");
+        }
     }
 
     #[test]

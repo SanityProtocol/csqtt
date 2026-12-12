@@ -1615,9 +1615,10 @@ async fn settings_post(
         state.app.auto_restart_interval_tx.send_replace(hours);
     }
     // card p3-ice-in-channel: the dataplane takes the switch on its next tick (100 ms), only once the store has it — the
-    // panel never says «on» over a server that would come back up open
+    // panel never says «on» over a server that would come back up open — and takes the store's value, not this request's:
+    // two posts that overlap end on what the store holds (the review's F4)
     if let Some(on) = request.ice_lock {
-        state.app.ice_lock.store(on, Ordering::Relaxed);
+        state.app.ice_lock.store(state.app.db.read().await.ice_lock, Ordering::Relaxed);
         log_event(&state.app, "INFO", "ICE", if on { "Защита от сканеров включена" } else { "Защита от сканеров выключена" });
     }
     // the way or the provider changed: the keeper looks at once — the server's VK Teams links (only under «По ссылкам»,

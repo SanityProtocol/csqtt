@@ -126,6 +126,13 @@ internal fun dionDeadLine(link: String, ownerSet: List<String>, code: Int): Stri
 }
 
 /** A DNS pair by its provider's name ([DnsProviders], the one table); any other pair is the user's own. */
+/** «Логи»'s key of the core's line on its run's server — call packets ([ЗВОНОК]) or ICE checks ([ICE]) — or null. */
+internal fun serverWordKey(lineTrim: String): String? = when {
+    lineTrim.startsWith("[ICE]") -> "server_ice"
+    lineTrim.startsWith("[ЗВОНОК]") -> "server_call"
+    else -> null
+}
+
 internal fun dnsProfileName(dns: String): String = DnsProviders.of(dns)?.name ?: "Пользовательский DNS"
 
 internal fun withoutLogStickers(message: String): String = message
@@ -2267,9 +2274,9 @@ object TunnelManager {
 
                     // the run's server, in the core's words: whether it takes call packets (card p3-rtcp-idle-like-call) and
                     // ICE checks (card p3-ice-in-channel) — said once a run, again when the server is updated or rolled back
-                    if (lineTrim.startsWith("[ЗВОНОК]") || lineTrim.startsWith("[ICE]")) {
-                        val key = if (lineTrim.startsWith("[ICE]")) "server_ice" else "server_call"
-                        updateProcessLog(identity, key, lineTrim, 27, false, LogLevel.NET)
+                    val serverWord = serverWordKey(lineTrim)
+                    if (serverWord != null) {
+                        updateProcessLog(identity, serverWord, lineTrim, 27, false, LogLevel.NET)
                         return@forEachLine
                     }
 

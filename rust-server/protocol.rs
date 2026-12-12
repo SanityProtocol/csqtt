@@ -86,6 +86,9 @@ const ICE_ID_SECS: u64 = 1_200;
 const ICE_ID_LIMIT: usize = 1 << 17;
 /// How often the unknown count goes to the store while it moves
 const ICE_UNKNOWN_PUBLISH_MS: u64 = 60_000;
+/// The most «clock off» keys a tick sends the control thread (the review's F3): a flood of stale checks must not crowd the
+/// channel the sessions' events share; the control thread writes a key once an hour anyway (F22's 8 a tick)
+const ICE_CLOCK_EVENTS_PER_TICK: usize = 8;
 const UNAUTHENTICATED_SETUP_LOG_INTERVAL_MS: u64 = 10_000;
 pub(crate) static SESSION_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 static ROUTE_REGISTRATION_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -2080,6 +2083,8 @@ struct ProtocolEngine {
     ice_unknown_published: u64,
     last_ice_unknown_publish_ms: u64,
     ice_ended: Vec<EndpointKey>,
+    /// «clock off» events this tick may still send (ICE_CLOCK_EVENTS_PER_TICK)
+    ice_clock_budget: usize,
 }
 
 struct StreamControlAction {
@@ -2177,6 +2182,7 @@ impl ProtocolEngine {
             ice_unknown_published: 0,
             last_ice_unknown_publish_ms: 0,
             ice_ended: Vec::new(),
+            ice_clock_budget: ICE_CLOCK_EVENTS_PER_TICK,
         };
         engine.publish_session_gauges();
         engine.publish_memory_gauges();
@@ -2807,10 +2813,13 @@ impl ProtocolEngine {
             Some((credential.password.clone(), credential.ice.slot_of(&message.transaction, now_slot), pair))
         })?;
         let fresh = slot.is_some_and(|slot| crate::ice::fresh(slot, now_slot));
-        if !fresh {
+        let reused = self.ice_id_set.contains(&message.transaction);
+        // a stale minute names the key «clock off» — not an id that opened before (a capture replayed later, the review's
+        // F3), and a few a tick
+        if !fresh && !reused && self.ice_clock_budget > 0 {
+            self.ice_clock_budget -= 1;
             let _ = self.control_tx.try_send(ControlEvent::IceKey { password, seen: IceSeen::ClockOff });
         }
-        let reused = self.ice_id_set.contains(&message.transaction);
         if self.ice_locked && (!fresh || reused) {
             return None;
         }
@@ -4224,6 +4233,7 @@ impl DataplaneLogic for ProtocolEngine {
         self.setup_budget = SETUP_BUDGET_PER_TICK;
         self.turn_budget = TURN_REQUESTS_PER_TICK;
         self.ice_locked = self.ice_lock.load(Ordering::Relaxed);
+        self.ice_clock_budget = ICE_CLOCK_EVENTS_PER_TICK;
         self.turn_sources.clear();
         if self
             .monotonic_ms
@@ -9144,8 +9154,8 @@ mod tests {
         // the browser's next check 2.656 s on: answered, and the SFU checks right behind it
         engine.monotonic_ms = 12_656;
         assert_eq!(answers(&mut engine, peer, &ice_check_as("call-password", b"Dn01", false, crate::ice::Look::Dion).1).len(), 2);
-        // and on its own ~2 s timer, on any inbound packet
-        engine.monotonic_ms = 14_700;
+        // and on its own ~2 s timer (1.95–2.05 s after the last, so due by 14 706 at the latest), on any inbound packet
+        engine.monotonic_ms = 14_710;
         assert_eq!(answers(&mut engine, peer, &client_srtp_seq(&key, 2, b"data")).len(), 1);
         // a Teams-looking check from a new address is answered (the opening), a browser peer's way on a session
         let (teams, check) = ice_check_as("call-password", b"Tm01", false, crate::ice::Look::Teams);
@@ -9242,6 +9252,31 @@ mod tests {
         assert_eq!(engine.ice_ids.len(), 2, "at(2)'s and at(5)'s");
         assert!(answers(&mut engine, at(6), &bare_binding()).is_empty());
         assert_eq!(unknown(&engine), 3, "remembered no longer: counted again");
+    }
+
+    /// The review's F3: a check that opened, replayed once its minute is stale (a capture sent again later), names no key
+    /// «clock off»; stale checks of different ids do, at most ICE_CLOCK_EVENTS_PER_TICK a tick, so a flood never crowds
+    /// the control channel the sessions' events share.
+    #[test]
+    fn a_replay_names_no_clock_and_stale_checks_send_a_few_events_a_tick() {
+        let (mut engine, mut events) = fixture_engine("lock-password");
+        engine.on_tick(&mut NoSink);
+        let at = |host: u8| SocketAddr::from(([198, 51, 100, host], 49000));
+        let (_, check) = opening_check(&engine, "lock-password", b"Rp01", 0);
+        assert_eq!(answers(&mut engine, at(1), &check).len(), 1);
+        engine.wall_now += 11 * 60;
+        assert_eq!(answers(&mut engine, at(2), &check).len(), 1, "the lock is off: answered");
+        assert!(ice_events(&mut events).is_empty(), "a replayed id is no phone's clock");
+        for index in 0..20u8 {
+            let c = [b'S', b't', b'0' + index / 10, b'0' + index % 10];
+            let (_, stale) = opening_check(&engine, "lock-password", &c, -11);
+            assert_eq!(answers(&mut engine, at(10 + index), &stale).len(), 1);
+        }
+        assert_eq!(ice_events(&mut events).len(), ICE_CLOCK_EVENTS_PER_TICK);
+        engine.on_tick(&mut NoSink);
+        let (_, stale) = opening_check(&engine, "lock-password", b"St99", -11);
+        assert_eq!(answers(&mut engine, at(40), &stale).len(), 1);
+        assert_eq!(ice_events(&mut events).len(), 1, "the next tick sends again");
     }
 
     /// §3b.1, the lock on (the operator's «Stay silent»): a hello is answered only from an address a fresh, unused, valid
@@ -9400,7 +9435,50 @@ mod tests {
         let published: Vec<u64> =
             std::iter::from_fn(|| events.try_recv().ok()).filter_map(|e| if let ControlEvent::IceUnknown(n) = e { Some(n) } else { None }).collect();
         assert_eq!(published, [1]);
+        // moved again within the minute: nothing yet; a minute after the last: the new count (the review's F5)
+        let unknowns = |events: &mut mpsc::Receiver<ControlEvent>| -> Vec<u64> {
+            std::iter::from_fn(|| events.try_recv().ok())
+                .filter_map(|e| if let ControlEvent::IceUnknown(n) = e { Some(n) } else { None })
+                .collect()
+        };
+        assert!(answers(&mut engine, SocketAddr::from(([198, 51, 100, 73], 47000)), &bare_binding()).is_empty());
+        tick_after(&mut engine, 1_000);
+        assert!(unknowns(&mut events).is_empty(), "within the minute");
         tick_after(&mut engine, 60_000);
-        assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|e| matches!(e, ControlEvent::IceUnknown(_))), "unmoved: nothing");
+        assert_eq!(unknowns(&mut events), [2]);
+        tick_after(&mut engine, 60_000);
+        assert!(unknowns(&mut events).is_empty(), "unmoved: nothing");
+    }
+
+    /// The review's F5: a handshake is kept under its local address and with none (IP_PKTINFO gives every IPv4 datagram
+    /// its local address); once it ends, both copies are one address — the session it made, keyed with the local address,
+    /// keeps its phone out of the unknown count, and a stranger's two copies count once.
+    #[test]
+    fn a_handshakes_two_copies_are_one_address_when_it_ends() {
+        let (mut engine, _events) = fixture_engine("lock-password");
+        engine.on_tick(&mut NoSink);
+        let local = Some(IpAddr::from([203, 0, 113, 5]));
+        let phone = SocketAddr::from(([198, 51, 100, 80], 47000));
+        engine.create_legacy_session(
+            phone,
+            local,
+            Arc::from("lock-password"),
+            DeviceKey::Legacy,
+            [8; 32],
+            111,
+            true,
+            7,
+            "lock-salt",
+            Some((0x1234_5678, 1)),
+            None,
+            GetconfWords { call: false, rtp: false },
+        );
+        let mut ended = vec![EndpointKey::new(phone, local), EndpointKey::new(phone, None)];
+        engine.ice_maintenance(&mut ended);
+        assert_eq!(unknown(&engine), 0, "the phone's own handshake");
+        let stranger = SocketAddr::from(([198, 51, 100, 81], 47000));
+        let mut ended = vec![EndpointKey::new(stranger, None), EndpointKey::new(stranger, local)];
+        engine.ice_maintenance(&mut ended);
+        assert_eq!(unknown(&engine), 1);
     }
 }

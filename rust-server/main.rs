@@ -649,6 +649,31 @@ async fn cpu_loop(app: Arc<App>) {
     }
 }
 
+/// Card p3-ice-in-channel (the review's F2): a start more than this long after the last sign of a build that counts starts
+/// the count again — the panel then says from when, so an empty list after a rollback to an older build (which counts
+/// nothing) never reads as «no old apps»
+const ICE_COUNT_GAP_SECS: i64 = 86_400;
+
+fn ice_counting_starts(db: &mut model::Database, now: i64) {
+    if db.ice_count_since == 0 || now.saturating_sub(db.ice_count_seen) > ICE_COUNT_GAP_SECS {
+        db.ice_count_since = now;
+    }
+    db.ice_count_seen = now;
+}
+
+/// Once an hour the store says this build is counting (`ice_count_seen`; the start wrote it first).
+async fn ice_count_heartbeat(app: Arc<App>) {
+    let mut ticker = tokio::time::interval(Duration::from_secs(3_600));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await;
+    loop {
+        ticker.tick().await;
+        let mut db = app.db.write().await;
+        db.ice_count_seen = now();
+        app.db_persistence.submit(db.clone());
+    }
+}
+
 const PASSWORD_EPOCH_IDLE_TTL_MS: u64 = 60 * 60 * 1_000;
 const PASSWORD_EPOCH_SWEEP_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
@@ -1342,12 +1367,10 @@ async fn async_main() -> Result<()> {
         args.web_pass
     };
 
-    // card p3-ice-in-channel (plan §3b.2): the lock's counts start with the first start of a build that keeps them, and
-    // the unknown count with each start
+    // card p3-ice-in-channel (plan §3b.2): the lock's counts start with the first start of a build that keeps them (and
+    // again after a gap, the review's F2), the unknown count with each start
     let started = now();
-    if db.ice_count_since == 0 {
-        db.ice_count_since = started;
-    }
+    ice_counting_starts(&mut db, started);
     db.ice_unknown = format!("0 {started}");
     let ice_lock = db.ice_lock;
 
@@ -1554,6 +1577,7 @@ async fn async_main() -> Result<()> {
         tokio::spawn(protocol::password_janitor(app.clone()));
     }
     tokio::spawn(password_epoch_sweeper(app.clone()));
+    tokio::spawn(ice_count_heartbeat(app.clone()));
 
     tokio::spawn(cpu_loop(app.clone()));
 
@@ -2649,5 +2673,26 @@ mod panel_cert_tests {
         assert_eq!(super::panel_cert_address(None, || None), "");
         // a panel host given, the routed address is never asked
         assert_eq!(super::panel_cert_address(Some("203.0.113.7".into()), || -> Option<std::net::IpAddr> { panic!("asked") }), "203.0.113.7");
+    }
+}
+
+#[cfg(test)]
+mod ice_count_tests {
+    /// Card p3-ice-in-channel, the review's F2: the count's date is set at the first start, kept over a restart within a
+    /// day of the last heartbeat, and set again after a longer gap — a rollback to an older build counted nothing, so an
+    /// empty list then must read «counting since today», not «no old apps».
+    #[test]
+    fn counting_starts_again_after_a_day_with_no_build_that_counts() {
+        let mut db = crate::model::Database::default();
+        super::ice_counting_starts(&mut db, 1_000_000);
+        assert_eq!((db.ice_count_since, db.ice_count_seen), (1_000_000, 1_000_000));
+        // five days of heartbeats, then a restart an hour after the last one: the date stays
+        db.ice_count_seen = 1_000_000 + 5 * 86_400;
+        super::ice_counting_starts(&mut db, 1_000_000 + 5 * 86_400 + 3_600);
+        assert_eq!(db.ice_count_since, 1_000_000);
+        // eight days on an older build (no heartbeat), then this one again: counting starts over
+        let back = 1_000_000 + 13 * 86_400 + 3_600;
+        super::ice_counting_starts(&mut db, back);
+        assert_eq!((db.ice_count_since, db.ice_count_seen), (back, back));
     }
 }

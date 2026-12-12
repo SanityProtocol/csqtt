@@ -420,10 +420,15 @@ pub struct Database {
     /// `ice_lock`; off unless stored
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ice_lock: bool,
-    /// Card p3-ice-in-channel: when (Unix s) this server first counted the keys the lock would cut — set once, at the
-    /// first start of a build with the card; the panel says counting started then while it is under 7 days old
+    /// Card p3-ice-in-channel: when (Unix s) this server started counting the keys the lock would cut — at the first
+    /// start of a build with the card, and again at a start after no such build ran for over a day (`ice_count_seen`, the
+    /// review's F2: an older build counts nothing); the panel says counting started then while it is under 7 days old
     #[serde(default, skip_serializing_if = "is_zero")]
     pub ice_count_since: i64,
+    /// Card p3-ice-in-channel: the last time (Unix s) a build that counts was running — written at each start and once
+    /// an hour
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub ice_count_seen: i64,
     /// Card p3-ice-in-channel: `<count> <server start, Unix s>` — the addresses no key could be tied to since that start,
     /// for a reader of the store alone (the swg panel)
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1418,6 +1423,7 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
     for (key, value) in [
         ("ice_lock", db.ice_lock.then(|| "1".to_owned())),
         ("ice_count_since", (db.ice_count_since != 0).then(|| db.ice_count_since.to_string())),
+        ("ice_count_seen", (db.ice_count_seen != 0).then(|| db.ice_count_seen.to_string())),
         ("ice_unknown", (!db.ice_unknown.is_empty()).then(|| db.ice_unknown.clone())),
         ("main_old_app_at", optional_time(db.main_old_app_at)),
         ("main_clock_off_at", optional_time(db.main_clock_off_at)),
@@ -1701,6 +1707,7 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                 "logging_active" => db.logging_active = Some(value == "1"),
                 "ice_lock" => db.ice_lock = value == "1",
                 "ice_count_since" => db.ice_count_since = value.parse().unwrap_or_default(),
+                "ice_count_seen" => db.ice_count_seen = value.parse().unwrap_or_default(),
                 "ice_unknown" => db.ice_unknown = value,
                 "main_old_app_at" => db.main_old_app_at = value.parse().ok(),
                 "main_clock_off_at" => db.main_clock_off_at = value.parse().ok(),
@@ -2992,6 +2999,7 @@ mod tests {
         let mut db = Database {
             ice_lock: true,
             ice_count_since: 1_800_000_000,
+            ice_count_seen: 1_800_000_050,
             ice_unknown: "37 1800000100".into(),
             main_old_app_at: Some(1_800_000_200),
             ..Database::default()
@@ -3006,6 +3014,7 @@ mod tests {
         let restored = load_database(&directory).unwrap();
         assert!(restored.ice_lock);
         assert_eq!((restored.ice_count_since, restored.ice_unknown.as_str()), (1_800_000_000, "37 1800000100"));
+        assert_eq!(restored.ice_count_seen, 1_800_000_050);
         assert_eq!((restored.main_old_app_at, restored.main_clock_off_at), (Some(1_800_000_200), None));
         assert_eq!(restored.passwords["seen"].old_app_at, Some(1_800_000_300));
         assert_eq!(restored.passwords["seen"].clock_off_at, Some(1_800_000_400));

@@ -522,6 +522,11 @@ impl<'a> Message<'a> {
             if kind == target {
                 return Some((offset, value));
             }
+            // RFC 5389 §15.4: past MESSAGE-INTEGRITY only FINGERPRINT counts — anything else there is unauthenticated (an
+            // on-path party could add USE-CANDIDATE and change the look the server plays, review A's F5)
+            if kind == ATTR_MESSAGE_INTEGRITY && target != ATTR_FINGERPRINT {
+                return None;
+            }
             offset = next;
         }
         None
@@ -643,6 +648,27 @@ mod tests {
     #[test]
     fn crc32_is_the_ieee_one() {
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+    }
+
+    /// Review A's F5: an attribute added after MESSAGE-INTEGRITY (FINGERPRINT made again) is not read — the check still
+    /// verifies (MESSAGE-INTEGRITY covers what precedes it) and keeps its look.
+    #[test]
+    fn nothing_after_message_integrity_is_read_but_fingerprint() {
+        let pair = key().pair(*b"wxyz", Look::Vk);
+        let check = client_check(&pair, &client_transaction(&key(), &[5; 8], 100), &[1; 8], 1, false, Look::Vk);
+        let fp = check.len() - 8;
+        let mut tampered = check[..fp].to_vec();
+        tampered.extend_from_slice(&[0x00, 0x25, 0, 0]); // USE-CANDIDATE: a browser's mark
+        let length = (tampered.len() + 8 - 20) as u16;
+        tampered[2..4].copy_from_slice(&length.to_be_bytes());
+        let crc = crc32(&tampered) ^ FINGERPRINT_XOR;
+        tampered.extend_from_slice(&[0x80, 0x28, 0, 4]);
+        tampered.extend_from_slice(&crc.to_be_bytes());
+        let message = Message::parse(&tampered).unwrap();
+        assert!(message.verify(&pair.ps));
+        assert_eq!(message.attribute(ATTR_USE_CANDIDATE), None);
+        assert_eq!(Look::of_check(&message), Look::Vk);
+        assert_eq!(Look::of_check(&Message::parse(&check).unwrap()), Look::Vk);
     }
 
     /// A second implementation's word (plan §7): RFC 5769's sample request and IPv4 response, as published — its

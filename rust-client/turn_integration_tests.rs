@@ -225,7 +225,8 @@ fn assert_libwebrtc_request(message: &StunMessage<'_>) {
     );
 }
 
-/// The keepalive Binding (and the stream's first datagram): 28 bytes, 0x8021 alone.
+/// The keepalive Binding (and the stream's first datagram): VK's app's, 28 bytes, 0x8021 alone — or, card
+/// p3-ice-in-channel, a browser look's bare 20-byte Binding (a test of the look checks which).
 fn is_keepalive_binding(wire: &[u8]) -> bool {
     let Ok(message) = StunMessage::decode(wire) else {
         return false;
@@ -233,7 +234,9 @@ fn is_keepalive_binding(wire: &[u8]) -> bool {
     if message.class() != StunClass::Request || message.method() != 1 {
         return false;
     }
-    assert_keepalive_form(wire);
+    if wire.len() != 20 {
+        assert_keepalive_form(wire);
+    }
     true
 }
 
@@ -1720,6 +1723,8 @@ struct Opening {
     checks: Vec<(Instant, Vec<u8>)>,
     answers: Vec<Instant>,
     bind: Option<Instant>,
+    /// after the ChannelBind, each STUN message in the channel: when, from the client (or the server), the message
+    channel: Vec<(Instant, bool, Vec<u8>)>,
 }
 
 impl Opening {
@@ -1764,6 +1769,9 @@ async fn relay_an_opening(
         if source == peer {
             if let Answers::Peer = answers {
                 if let Some(channel) = channel {
+                    if crate::ice::is_stun(wire) {
+                        seen.lock().unwrap().channel.push((Instant::now(), false, wire.to_vec()));
+                    }
                     relay.send_to(&channel_data(channel, wire), client).await.unwrap();
                 } else {
                     let indication = crate::ice::data_indication(&crate::ice::drawn_transaction(&[7; 12]), peer, wire);
@@ -1780,6 +1788,9 @@ async fn relay_an_opening(
             && let Some(payload) = parse_channel_payload(wire, channel)
         {
             if let Answers::Peer = answers {
+                if crate::ice::is_stun(payload) {
+                    seen.lock().unwrap().channel.push((Instant::now(), true, payload.to_vec()));
+                }
                 relay.send_to(payload, peer).await.unwrap();
             }
             continue;
@@ -1911,13 +1922,13 @@ async fn a_run_that_knows_its_server_is_old_still_checks_once_and_binds_at_once(
 /// all — not at the 8-s deadline a datagram from the server would have moved it to.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_answer_after_the_channelbind_is_the_checks_and_never_the_handshakes() {
-    let (sent, answered, hello, ended) = a_handshake_the_server_never_answers(true).await;
-    let answered = answered.expect("the late answer never went");
+    let seen = a_handshake_the_server_never_answers(Behind::LateAnswer, crate::ice::Look::Vk).await;
+    let answered = seen.behind_at.expect("the late answer never went");
     // the hello, its resends — and no check again after the answer: the answer was the checks'
-    assert!(sent.iter().filter(|(_, check)| !check).count() >= 3, "{sent:?}");
-    assert!(sent.iter().all(|(at, check)| !check || *at < answered), "a check went again after its answer: {sent:?}");
-    assert!(ended >= hello + Duration::from_millis(3_900), "ended {ended:?}, the hello at {hello:?}");
-    assert!(ended < hello + Duration::from_millis(5_500), "ended {ended:?}, the hello at {hello:?}");
+    assert!(seen.sent.iter().filter(|(_, stun)| stun.is_none()).count() >= 3, "{:?}", seen.sent);
+    assert!(seen.sent.iter().all(|(at, stun)| stun.is_none() || *at < answered), "a check went again after its answer");
+    assert!(seen.ended >= seen.hello + Duration::from_millis(3_900), "ended {:?}, the hello at {:?}", seen.ended, seen.hello);
+    assert!(seen.ended < seen.hello + Duration::from_millis(5_500), "ended {:?}, the hello at {:?}", seen.ended, seen.hello);
 }
 
 /// Plan §3.3: an opening check nobody answers goes again through the channel while the handshake runs, every 0.9–1.1 s
@@ -1925,76 +1936,174 @@ async fn an_answer_after_the_channelbind_is_the_checks_and_never_the_handshakes(
 /// the stream) — and the handshake still ends 4 s after its hello: a check is no answer from the server.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unanswered_check_goes_again_through_the_channel_during_the_handshake() {
-    let (sent, _, hello, ended) = a_handshake_the_server_never_answers(false).await;
-    let checks: Vec<Instant> = sent.iter().filter(|(_, check)| *check).map(|(at, _)| *at).collect();
+    let seen = a_handshake_the_server_never_answers(Behind::Nothing, crate::ice::Look::Vk).await;
+    let checks: Vec<Instant> = seen.sent.iter().filter(|(_, stun)| stun.is_some()).map(|(at, _)| *at).collect();
     assert!((3..=4).contains(&checks.len()), "checks in the channel at {checks:?}");
     for pair in checks.windows(2) {
         let gap = pair[1].duration_since(pair[0]);
         assert!((Duration::from_millis(850)..Duration::from_millis(1_250)).contains(&gap), "a check {gap:?} after the last");
     }
-    assert!(ended >= hello + Duration::from_millis(3_900), "ended {ended:?}, the hello at {hello:?}");
-    assert!(ended < hello + Duration::from_millis(5_500), "ended {ended:?}, the hello at {hello:?}");
+    assert!(seen.ended >= seen.hello + Duration::from_millis(3_900), "ended {:?}, the hello at {:?}", seen.ended, seen.hello);
+    assert!(seen.ended < seen.hello + Duration::from_millis(5_500), "ended {:?}, the hello at {:?}", seen.ended, seen.hello);
 }
 
-/// A stream whose server never answers its hello, through a relay recording what the client sends in the channel (when,
-/// a check or not); with `late_answer` the relay sends the server's answer to the opening check as ChannelData right
-/// behind the hello. What was sent, when that answer went, when the hello went and the session ended (from its start).
-async fn a_handshake_the_server_never_answers(
-    late_answer: bool,
-) -> (Vec<(Instant, bool)>, Option<Instant>, Duration, Duration) {
+/// Plan §3.5, review A's F2 (M2): the server's check in the channel is answered at once, by the session's reader, under
+/// the client's pwd and naming the server's address — even before the handshake ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_servers_check_in_the_channel_is_answered_at_once() {
+    let seen = a_handshake_the_server_never_answers(Behind::ServerCheck, crate::ice::Look::Vk).await;
+    let asked = seen.behind_at.expect("the server's check never went");
+    let answers: Vec<&(Instant, Option<Vec<u8>>)> = seen
+        .sent
+        .iter()
+        .filter(|(_, stun)| stun.as_deref().and_then(crate::ice::Message::parse).is_some_and(|m| m.kind == crate::ice::BINDING_SUCCESS))
+        .collect();
+    assert_eq!(answers.len(), 1, "one answer to the one check");
+    let (at, answer) = answers[0];
+    let answer = crate::ice::Message::parse(answer.as_deref().unwrap()).unwrap();
+    assert!(answer.verify(&seen.pair.pc), "under the client's pwd");
+    assert_eq!(answer.transaction, seen.asked_id);
+    assert_eq!(answer.xor_mapped_address(), Some(SocketAddr::from(([127, 0, 0, 1], 9))));
+    assert!(at.duration_since(asked) < Duration::from_millis(300), "answered {:?} after", at.duration_since(asked));
+}
+
+/// Plan §11 «Yes, in card 6», review A's F2 (M4, M6): a stream whose TURN login is a Dion guest's looks like a browser to
+/// Dion's SFU from its first datagram — its keepalive a bare 20-byte Binding, its opening check USE-CANDIDATE with a
+/// 16-character server ufrag and no 0x8021 — and a VK login's like VK's app.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_takes_the_look_of_its_login() {
+    let dion = a_handshake_the_server_never_answers(Behind::Nothing, crate::ice::Look::Dion).await;
+    assert!(!dion.keepalives.is_empty() && dion.keepalives.iter().all(|k| k.len() == 20), "{:?}", dion.keepalives);
+    let check = crate::ice::Message::parse(&dion.first_check).unwrap();
+    assert_eq!(crate::ice::Look::of_check(&check), crate::ice::Look::Dion);
+    assert_eq!(check.ufrags().unwrap().0.len(), crate::ice::SFU_UFRAG_LEN);
+    assert_eq!(check.attribute(0x8021), None);
+    let vk = a_handshake_the_server_never_answers(Behind::Nothing, crate::ice::Look::Vk).await;
+    assert!(!vk.keepalives.is_empty() && vk.keepalives.iter().all(|k| k.len() == 28), "{:?}", vk.keepalives);
+    let check = crate::ice::Message::parse(&vk.first_check).unwrap();
+    assert_eq!(crate::ice::Look::of_check(&check), crate::ice::Look::Vk);
+    assert!(check.attribute(0x8021).is_some());
+}
+
+/// What the relay sends right behind the client's hello in [a_handshake_the_server_never_answers].
+#[derive(Clone, Copy, PartialEq)]
+enum Behind {
+    Nothing,
+    /// the server's answer to the opening check, come late (as ChannelData)
+    LateAnswer,
+    /// a check of the server's own (as ChannelData)
+    ServerCheck,
+}
+
+/// A stream through a relay that records it, to a server that never answers the hello: what the client sent in the
+/// channel (when; a STUN message's bytes, None for the handshake's), its keepalive Bindings, its first opening check,
+/// what went behind the hello and when, when the hello went and the session ended (from its start).
+struct NeverAnswered {
+    sent: Vec<(Instant, Option<Vec<u8>>)>,
+    keepalives: Vec<Vec<u8>>,
+    first_check: Vec<u8>,
+    behind_at: Option<Instant>,
+    asked_id: [u8; 12],
+    pair: crate::ice::Pair,
+    hello: Duration,
+    ended: Duration,
+}
+
+async fn a_handshake_the_server_never_answers(behind: Behind, look: crate::ice::Look) -> NeverAnswered {
     let peer = SocketAddr::from(([127, 0, 0, 1], 9));
     let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let stop = CancellationToken::new();
-    // what the client sent in the channel (when, a check or not), and when the late answer went to it
-    let sent = Arc::new(Mutex::new((Vec::<(Instant, bool)>::new(), None::<Instant>)));
+    #[derive(Default)]
+    struct Kept {
+        sent: Vec<(Instant, Option<Vec<u8>>)>,
+        keepalives: Vec<Vec<u8>>,
+        first_check: Option<Vec<u8>>,
+        behind_at: Option<Instant>,
+        asked_id: [u8; 12],
+        pair: Option<crate::ice::Pair>,
+    }
+    let kept = Arc::new(Mutex::new(Kept::default()));
     let relay_task = tokio::spawn({
-        let (relay, stop, sent) = (relay.clone(), stop.clone(), sent.clone());
+        let (relay, stop, kept) = (relay.clone(), stop.clone(), kept.clone());
         async move {
             let relay_address = SocketAddr::from(([127, 0, 0, 1], relay.local_addr().unwrap().port()));
-            let client = receive_challenged_allocate(&relay, relay_address).await;
-            receive_create_permission(&relay, client, peer).await;
             let key = crate::ice::IceKey::of(&derive_wrap_key("e2e-local-password-20260830").unwrap());
-            let mut first_check: Option<Vec<u8>> = None;
             let mut channel = None;
             let mut buffer = [0u8; 65_535];
+            let mut allocated = false;
+            let mut client = None;
             loop {
                 let (length, source) = tokio::select! {
                     _ = stop.cancelled() => return,
                     received = relay.recv_from(&mut buffer) => received.unwrap(),
                 };
-                let wire = &buffer[..length];
-                if source != client || is_keepalive_binding(wire) {
+                let wire = buffer[..length].to_vec();
+                if is_keepalive_binding(&wire) {
+                    kept.lock().unwrap().keepalives.push(wire.clone());
+                    continue;
+                }
+                if !allocated {
+                    // the Allocate pair (challenge, then the authenticated one) and the CreatePermission
+                    let first = StunMessage::decode(&wire).unwrap();
+                    assert_eq!(first.method(), 3);
+                    relay.send_to(&challenge_response(first.transaction()), source).await.unwrap();
+                    let (authenticated_wire, _) = recv_datagram(&relay).await;
+                    let authenticated = assert_authenticated_request(&authenticated_wire, 3);
+                    relay.send_to(&allocate_success(authenticated.transaction(), relay_address), source).await.unwrap();
+                    receive_create_permission(&relay, source, peer).await;
+                    allocated = true;
+                    client = Some(source);
+                    continue;
+                }
+                let client = client.unwrap();
+                if source != client {
                     continue;
                 }
                 if let Some(number) = channel
-                    && let Some(payload) = parse_channel_payload(wire, number)
+                    && let Some(payload) = parse_channel_payload(&wire, number)
                 {
-                    let check = crate::ice::is_stun(payload);
-                    let late = {
-                        let mut sent = sent.lock().unwrap();
-                        sent.0.push((Instant::now(), check));
-                        late_answer && !check && sent.1.is_none()
+                    let stun = crate::ice::is_stun(payload).then(|| payload.to_vec());
+                    let hello = stun.is_none();
+                    let first_hello = {
+                        let mut kept = kept.lock().unwrap();
+                        kept.sent.push((Instant::now(), stun));
+                        hello && kept.behind_at.is_none()
                     };
-                    if late {
-                        // the server's answer to the first check, under the session's password, come late
-                        let check = first_check.clone().expect("no check before the ChannelBind");
+                    if first_hello && behind != Behind::Nothing {
+                        let (check, pair) = {
+                            let kept = kept.lock().unwrap();
+                            (kept.first_check.clone().expect("no check before the ChannelBind"), kept.pair.unwrap())
+                        };
                         let check = crate::ice::Message::parse(&check).unwrap();
-                        let (s, c) = check.ufrags().unwrap();
-                        let pair = key.pair_of(c.try_into().unwrap(), s).unwrap();
-                        let answer = crate::ice::answer(&check.transaction, relay_address, &pair.ps);
-                        relay.send_to(&channel_data(number, &answer), client).await.unwrap();
-                        sent.lock().unwrap().1 = Some(Instant::now());
+                        let (datagram, id) = match behind {
+                            Behind::LateAnswer => (crate::ice::answer(&check.transaction, relay_address, &pair.ps), check.transaction),
+                            _ => {
+                                let id = crate::ice::drawn_transaction(&[3; 12]);
+                                (crate::ice::server_check(&pair, &id, &[9; 8], 2, look), id)
+                            }
+                        };
+                        relay.send_to(&channel_data(number, &datagram), client).await.unwrap();
+                        let mut kept = kept.lock().unwrap();
+                        kept.behind_at = Some(Instant::now());
+                        kept.asked_id = id;
                     }
                     continue;
                 }
-                if let Some(message) = crate::ice::Message::parse(wire)
+                if let Some(message) = crate::ice::Message::parse(&wire)
                     && message.kind == crate::ice::SEND_INDICATION
                 {
-                    first_check.get_or_insert_with(|| message.data().unwrap().to_vec());
+                    let mut kept = kept.lock().unwrap();
+                    if kept.first_check.is_none() {
+                        let check = message.data().unwrap().to_vec();
+                        let parsed = crate::ice::Message::parse(&check).unwrap();
+                        let (s, c) = parsed.ufrags().unwrap();
+                        kept.pair = key.pair_of(c.try_into().unwrap(), s);
+                        kept.first_check = Some(check);
+                    }
                     continue;
                 }
-                let method = StunMessage::decode(wire).unwrap().method();
-                let request = assert_authenticated_request(wire, method);
+                let method = StunMessage::decode(&wire).unwrap().method();
+                let request = assert_authenticated_request(&wire, method);
                 let reply = match method {
                     CHANNEL_BIND_REQUEST => {
                         channel.get_or_insert(channel_number(&request));
@@ -2012,16 +2121,26 @@ async fn a_handshake_the_server_never_answers(
     });
     let started = Instant::now();
     let bind = Arc::new(crate::session::ServerBinding::default());
-    let (result, _, configuration) = bind_e2e_session(peer, &relay, bind, 20_261_212, Duration::from_secs(15)).await;
+    let (result, _, configuration) =
+        e2e_session(peer, &relay, bind, 20_261_212, Duration::from_secs(15), look, Duration::ZERO).await;
     let ended = started.elapsed();
     stop.cancel();
     let _ = relay_task.await;
     assert!(configuration.is_none());
     let error = format!("{:#}", result.expect_err("a handshake with no answer fails the session"));
     assert!(error.contains("no answer from the server"), "not the silent server's end: {error}");
-    let (sent, answered) = std::mem::take(&mut *sent.lock().unwrap());
-    let hello = sent.iter().find(|(_, check)| !check).expect("no hello").0.duration_since(started);
-    (sent, answered, hello, ended)
+    let kept = std::mem::take(&mut *kept.lock().unwrap());
+    let hello = kept.sent.iter().find(|(_, stun)| stun.is_none()).expect("no hello").0.duration_since(started);
+    NeverAnswered {
+        sent: kept.sent,
+        keepalives: kept.keepalives,
+        first_check: kept.first_check.expect("no opening check"),
+        behind_at: kept.behind_at,
+        asked_id: kept.asked_id,
+        pair: kept.pair.expect("the check's pair"),
+        hello,
+        ended,
+    }
 }
 
 /// Card p3-ice-in-channel, end to end: one stream through a relay that passes the opening as VK's does, to the server at
@@ -2072,6 +2191,128 @@ async fn a_server_from_before_the_checks_costs_the_stream_one_second() {
         (Duration::from_millis(950)..Duration::from_millis(1_450)).contains(&bound),
         "the ChannelBind {bound:?} after the check"
     );
+}
+
+/// Plan §3.5, review A's F2 (M1, M17, M20): with the screen on and a server that says `ice-v1`, a stream checks through
+/// its channel every 2.3–2.7 s on VK's look (2.62–2.69 s on a browser's), the server answers each and checks back, and
+/// the client answers every check of the server's. One thread: the run's words (call_traffic's test run is a thread's)
+/// are the session's.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires a separately started CSQTT WSL server and CSQTT_E2E_PEER"]
+async fn consent_goes_both_ways_while_the_screen_is_on() {
+    let peer = e2e_peer("CSQTT_E2E_PEER").expect("CSQTT_E2E_PEER is required");
+    crate::call_traffic::rest(true);
+    for (look, gap, generation) in [
+        (crate::ice::Look::Vk, (2_300u64, 2_700u64), 20_261_215u64),
+        (crate::ice::Look::Dion, (2_620, 2_690), 20_261_216),
+    ] {
+        let relay = Arc::new(UdpSocket::bind("0.0.0.0:0").await.unwrap());
+        let stop = CancellationToken::new();
+        let seen = Arc::new(Mutex::new(Opening::default()));
+        let relay_task = tokio::spawn(relay_an_opening(relay.clone(), peer, Answers::Peer, stop.clone(), seen.clone()));
+        let bind = Arc::new(crate::session::ServerBinding::default());
+        let (result, _, configuration) =
+            e2e_session(peer, &relay, bind, generation, Duration::from_secs(15), look, Duration::from_secs(9)).await;
+        stop.cancel();
+        let _ = relay_task.await;
+        assert!(configuration.as_deref().is_some_and(|c| c.contains(":ice-v1")), "{look:?}: {result:?}");
+        let channel = std::mem::take(&mut seen.lock().unwrap().channel);
+        let parsed: Vec<(Instant, bool, u16, [u8; 12])> = channel
+            .iter()
+            .filter_map(|(at, up, wire)| crate::ice::Message::parse(wire).map(|m| (*at, *up, m.kind, m.transaction)))
+            .collect();
+        let client_checks: Vec<Instant> =
+            parsed.iter().filter(|(_, up, kind, _)| *up && *kind == crate::ice::BINDING_REQUEST).map(|p| p.0).collect();
+        assert!(client_checks.len() >= 3, "{look:?}: the client's checks at {client_checks:?}");
+        for pair in client_checks.windows(2) {
+            let ms = pair[1].duration_since(pair[0]).as_millis() as u64;
+            assert!((gap.0 - 40..=gap.1 + 60).contains(&ms), "{look:?}: a check {ms} ms after the last");
+        }
+        let server_checks: Vec<[u8; 12]> =
+            parsed.iter().filter(|(_, up, kind, _)| !*up && *kind == crate::ice::BINDING_REQUEST).map(|p| p.3).collect();
+        assert!(server_checks.len() >= 2, "{look:?}: the server's checks: {}", server_checks.len());
+        // every one answered but perhaps the last (it may have come as the session was ended)
+        for id in &server_checks[..server_checks.len() - 1] {
+            assert!(
+                parsed.iter().any(|(_, up, kind, answered)| *up && *kind == crate::ice::BINDING_SUCCESS && answered == id),
+                "{look:?}: a check of the server's not answered"
+            );
+        }
+        let answered = parsed.iter().filter(|(_, up, kind, _)| !*up && *kind == crate::ice::BINDING_SUCCESS).count();
+        assert!(answered >= client_checks.len() - 1, "{look:?}: {answered} answers to {} checks", client_checks.len());
+    }
+}
+
+/// Review A's F2 (M3): over TURN-TCP the stream's opening goes the same way — the check in a Send indication, its answer
+/// in a Data indication on the stream (the control path that also takes the pool's deficit), and the ChannelBind right
+/// after it, not 1 s later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_tcp_stream_binds_on_its_checks_answer() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_address = listener.local_addr().unwrap();
+    let relay: SocketAddr = "127.0.0.1:49010".parse().unwrap();
+    let peer: SocketAddr = "127.0.0.1:39010".parse().unwrap();
+    let ice = Arc::new(crate::ice_stream::StreamIce::new(&[6u8; 32], peer, crate::ice::Look::Vk));
+    let ps = ice.pair().ps;
+    let server_task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let initial = StunMessage::decode(&recv_stream_message(&mut stream).await).unwrap().transaction();
+        stream.write_all(&challenge_response(initial)).await.unwrap();
+        let authenticated_wire = recv_stream_message(&mut stream).await;
+        let authenticated = assert_authenticated_request(&authenticated_wire, ALLOCATE_REQUEST);
+        stream.write_all(&allocate_success(authenticated.transaction(), relay)).await.unwrap();
+        let permission_wire = recv_stream_message(&mut stream).await;
+        let permission = assert_authenticated_request(&permission_wire, CREATE_PERMISSION_REQUEST);
+        stream.write_all(&empty_authenticated_success(CREATE_PERMISSION_SUCCESS, permission.transaction())).await.unwrap();
+        // the check in a Send indication; its answer in a Data indication
+        let indication = recv_stream_message(&mut stream).await;
+        let indication = crate::ice::Message::parse(&indication).unwrap();
+        assert_eq!(indication.kind, crate::ice::SEND_INDICATION);
+        let checked = Instant::now();
+        let check = crate::ice::Message::parse(indication.data().unwrap()).unwrap();
+        let answer = crate::ice::answer(&check.transaction, relay, &ps);
+        stream
+            .write_all(&crate::ice::data_indication(&crate::ice::drawn_transaction(&[7; 12]), peer, &answer))
+            .await
+            .unwrap();
+        // the nominating check, then the ChannelBind at once
+        let nominating = recv_stream_message(&mut stream).await;
+        assert_eq!(crate::ice::Message::parse(&nominating).unwrap().kind, crate::ice::SEND_INDICATION);
+        let channel_wire = recv_stream_message(&mut stream).await;
+        let bound = checked.elapsed();
+        let channel_request = assert_authenticated_request(&channel_wire, CHANNEL_BIND_REQUEST);
+        stream
+            .write_all(&empty_authenticated_success(CHANNEL_BIND_SUCCESS, channel_request.transaction()))
+            .await
+            .unwrap();
+        let refresh_wire = recv_stream_message(&mut stream).await;
+        let refresh = assert_authenticated_request(&refresh_wire, REFRESH_REQUEST);
+        stream.write_all(&refresh_zero_success(refresh.transaction())).await.unwrap();
+        bound
+    });
+    let endpoint = format!("turn:127.0.0.1:{}?transport=tcp", server_address.port());
+    let allocation = TurnAllocation::connect(
+        TurnConnectTarget {
+            look: crate::ice::Look::Vk,
+            address: &endpoint,
+            override_host: None,
+            override_port: None,
+            transport_mode: TurnTransportMode::TcpTls,
+            dpi_split: crate::dpi_split::DpiSplit::OFF,
+        },
+        Arc::from(USERNAME),
+        Arc::from(PASSWORD),
+        peer,
+        PacketPool::new(4),
+    )
+    .await
+    .unwrap();
+    allocation.set_ice(ice.clone());
+    tokio::time::timeout(Duration::from_secs(5), allocation.prepare_channel()).await.unwrap().unwrap();
+    assert!(ice.answered());
+    allocation.deallocate().await;
+    let bound = tokio::time::timeout(Duration::from_secs(3), server_task).await.unwrap().unwrap();
+    assert!(bound < Duration::from_millis(400), "the ChannelBind {bound:?} after the check");
 }
 
 #[cfg(unix)]
@@ -2910,6 +3151,20 @@ async fn bind_e2e_session(
     generation: u64,
     wait: Duration,
 ) -> (Result<bool>, Vec<(String, String)>, Option<String>) {
+    e2e_session(peer, relay, bind, generation, wait, crate::ice::Look::Vk, Duration::ZERO).await
+}
+
+/// [bind_e2e_session] with the TURN login's look (card p3-ice-in-channel: whose client the stream's checks look like),
+/// kept running `hold` after its configuration came.
+async fn e2e_session(
+    peer: SocketAddr,
+    relay: &UdpSocket,
+    bind: Arc<crate::session::ServerBinding>,
+    generation: u64,
+    wait: Duration,
+    look: crate::ice::Look,
+    hold: Duration,
+) -> (Result<bool>, Vec<(String, String)>, Option<String>) {
     let endpoint = format!("turn:127.0.0.1:{}?transport=udp", relay.local_addr().unwrap().port());
     let cancel = CancellationToken::new();
     let pool = PacketPool::new(96);
@@ -2947,7 +3202,7 @@ async fn bind_e2e_session(
             configured_workers: 1,
         },
         TurnCredentials {
-            look: crate::ice::Look::Vk,
+            look,
             username: Arc::from(USERNAME),
             password: Arc::from(PASSWORD),
             server_addresses: vec![Arc::from(endpoint.as_str())].into(),
@@ -2971,6 +3226,7 @@ async fn bind_e2e_session(
     ));
     let configuration = tokio::time::timeout(wait, config_rx.recv()).await.ok().flatten();
     if configuration.is_some() {
+        tokio::time::sleep(hold).await;
         cancel.cancel();
     }
     let result = tokio::time::timeout(Duration::from_secs(20), session)

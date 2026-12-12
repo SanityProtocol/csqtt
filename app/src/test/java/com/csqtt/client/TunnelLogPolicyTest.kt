@@ -7,6 +7,15 @@ import org.junit.Test
 
 class TunnelLogPolicyTest {
     @Test
+    fun theCoresLinesOnItsServerReachTheLog() {
+        // card p3-ice-in-channel (the operator: «Show [ICE] and [ЗВОНОК]»), review A's F6: each under its own key, once a run
+        assertEquals("server_ice", serverWordKey("[ICE] Сервер отвечает на проверки: потоки открываются и держатся проверками"))
+        assertEquals("server_call", serverWordKey("[ЗВОНОК] Сервер принимает пакеты звонка: потоки шлют RTCP и тишину звонка"))
+        assertEquals(null, serverWordKey("[СЕССИЯ #1] Relay: 10.0.0.1:50000"))
+        assertEquals(null, serverWordKey("ошибка [ICE] в середине"))
+    }
+
+    @Test
     fun removesStatusStickersFromVisibleLogs() {
         assertEquals(
             "VPN TUN: разрешение Android VPN было отозвано",
