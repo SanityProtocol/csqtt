@@ -1,6 +1,9 @@
 package com.csqtt.client
 
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -334,9 +337,17 @@ internal fun SettingsStore.dionKeep(): DionKeep {
  * sent; the old one is never sent again. 401/403 strikes the tokens, keeps the room; no answer changes nothing.
  * Stated limits: an app killed between Dion's answer and the write strands the session (sign in again); a phone that
  * starts no tunnel for 30 days loses it — its room still works, only a dead room then asks for a sign-in.
+ *
+ * The work runs to its end whatever happens to its caller ([detached], the review's F1): a caller's bound (a start's
+ * 15 s, a remake's 30 s) or its own end (a new START, the service's stop) only stops its WAIT — a refresh Dion has answered
+ * is always written, so the spent refresh token is never sent again, and a room made late is the account's next start's.
  */
 internal object DionSession {
     private val lock = Mutex()
+    private val work = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /** [block] under the one lock, in the session's own scope: cancelling the caller never cancels it. */
+    private suspend fun <T> detached(block: suspend () -> T): T = work.async { lock.withLock { block() } }.await()
 
     /** The transport (a test's fake in its place). */
     @Volatile
@@ -372,11 +383,11 @@ internal object DionSession {
      * its room made with the fresh access token (60 h: no refresh) — a room that cannot be made now is made at the next
      * start that uses Dion.
      */
-    suspend fun signIn(store: DionKeep, access: String, refresh: String): SignIn = lock.withLock {
+    suspend fun signIn(store: DionKeep, access: String, refresh: String): SignIn = detached sign@{
         val who = runCatching { DionApi.who(transport.send(DionApi.whoami(access))) }.getOrElse { DionApi.Who.Failed(it.message ?: "нет ответа") }
         val email = when (who) {
             is DionApi.Who.Account -> who.email
-            is DionApi.Who.Lost -> return@withLock SignIn.Failed(who.why)
+            is DionApi.Who.Lost -> return@sign SignIn.Failed(who.why)
             // no answer from whoami: the session is taken all the same, the list names it «Аккаунт N» alone
             is DionApi.Who.Failed -> ""
         }
@@ -390,7 +401,7 @@ internal object DionSession {
     suspend fun roomForStart(store: DionKeep): String {
         val key = store.dionSelectedAccount() ?: return ""
         store.dionRoomOf(key).takeIf(DionApi::slugOk)?.let { return DionApi.link(it) }
-        val made = withTimeoutOrNull(START_MS) { lock.withLock { store.dionRoomOf(key).ifEmpty { makeRoomLocked(store, key) } } }.orEmpty()
+        val made = withTimeoutOrNull(START_MS) { detached { store.dionRoomOf(key).ifEmpty { makeRoomLocked(store, key) } } }.orEmpty()
         return made.takeIf(DionApi::slugOk)?.let(DionApi::link).orEmpty()
     }
 
@@ -403,16 +414,21 @@ internal object DionSession {
         val key = store.dionRoomGone(slug) ?: store.dionSelectedAccount() ?: return ""
         // an account that holds another room already (the dead one was a deleted account's) runs on it: none is made
         val made = withTimeoutOrNull(REMAKE_MS) {
-            lock.withLock { store.dionRoomOf(key).takeIf { it.isNotEmpty() && it != slug } ?: makeRoomLocked(store, key) }
+            detached { store.dionRoomOf(key).takeIf { it.isNotEmpty() && it != slug } ?: makeRoomLocked(store, key) }
         }.orEmpty()
         return made.takeIf(DionApi::slugOk)?.let(DionApi::link).orEmpty()
+    }
+
+    /** The own room [deadLink] died again in a run that remade it once (§20.4): struck from its account, none made now. */
+    suspend fun roomDied(store: DionKeep, deadLink: String) {
+        CallLinks.dionSlug(deadLink)?.let { slug -> detached { store.dionRoomGone(slug) } }
     }
 
     /** The keep-alive (A4 b), after a tunnel start: the selected account's refresh token with under 7 days left is renewed. */
     suspend fun keepAlive(store: DionKeep) {
         val key = store.dionSelectedAccount() ?: return
-        lock.withLock {
-            val ends = store.dionEntry(key)?.takeIf { it.session }?.sessionEnds ?: return@withLock
+        detached {
+            val ends = store.dionEntry(key)?.takeIf { it.session }?.sessionEnds ?: return@detached
             if (ends != 0L && ends - nowS() < KEEP_ALIVE_UNDER_S) refreshLocked(store, key)
         }
     }

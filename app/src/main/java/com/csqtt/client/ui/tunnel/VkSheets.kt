@@ -262,6 +262,8 @@ internal fun VkAccountsSheet(profileArg: String, close: () -> Unit) {
     val hasPanel by produceState<Boolean?>(null, profile) { value = store.serverPanelWithCert(profile) != null }
     val serverName by produceState("", profile) { value = store.profileEntries.first().firstOrNull { it.index == profile }?.name.orEmpty() }
     val own = hasPanel == true
+    // opened before «Туннель» read the panel (from «Главная»'s stop): the sheet reads it itself (the review's F8)
+    LaunchedEffect(own) { if (own && ServerAccounts.states[profile] == null) ServerAccounts.refresh(store, profile, context) }
     // a token being typed is dropped when the sheet is left, not when the screen is made again under it
     val leave = {
         SecretDrafts.clear(tokenDraftKey(profile))

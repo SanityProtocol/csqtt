@@ -1,5 +1,6 @@
 package com.csqtt.client
 
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.After
@@ -285,6 +286,104 @@ class DionAccountTest {
         lapsed.dionRoomMade("u1", "dead-room")
         lapsed.dionStrike("u1", lapsed.dionTokens("u1")!!.sealedRefresh)
         assertEquals("", DionSession.remake(lapsed, "https://dion.vc/event/dead-room"))
+    }
+
+    @Test
+    fun `a refresh whose caller is cancelled still writes the pair Dion rotated, and the spent token is never sent again`() = runBlocking {
+        // the review's F1: a start's 15 s, a remake's 30 s, a new START or the service's stop end only the WAIT
+        val asked = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val answer = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val slow = DionApi.Transport { call ->
+            if (call.url.endsWith("/auth/refresh/web")) {
+                asked.complete(Unit)
+                answer.await()
+            }
+            dion.send(call)
+        }
+        DionSession.transport = slow
+        val keep = FakeKeep()
+        keep.saveDionAccount("u1", jwt(JSONObject().put("exp", NOW + 60).put("user_id", "u1")), refresh(30), NOW + 30 * 86400, "")
+        val spent = keep.dionTokens("u1")!!.refresh
+        val caller = launch(kotlinx.coroutines.Dispatchers.Default) { DionSession.roomForStart(keep) }
+        try {
+            kotlinx.coroutines.withTimeout(5_000) { asked.await() }
+            caller.cancel()
+            caller.join()
+        } finally {
+            // Dion answers after the caller is gone (and the session's lock is never left held for the next test)
+            answer.complete(Unit)
+        }
+        kotlinx.coroutines.withTimeout(5_000) { while (keep.dionTokens("u1")!!.refresh == spent) kotlinx.coroutines.delay(10) }
+        assertEquals("the room was made too, for the next start", "new-room-1", kotlinx.coroutines.withTimeout(5_000) {
+            var room = ""
+            while (room.isEmpty()) { room = keep.dionRoomOf("u1"); kotlinx.coroutines.delay(10) }
+            room
+        })
+        // the next start takes the kept room: nothing more is sent, the spent token never
+        dion.sent.clear()
+        assertEquals("https://dion.vc/event/new-room-1", DionSession.roomForStart(keep))
+        assertTrue(dion.sent.isEmpty())
+    }
+
+    @Test
+    fun `a twice-dead room leaves its account`() = runBlocking {
+        // the review's F6: no third room in the run, and the next start does not take the dead one again
+        val keep = FakeKeep()
+        keep.saveDionAccount("u1", access(60), refresh(30), NOW + 30 * 86400, "")
+        keep.dionRoomMade("u1", "dead-twice")
+        DionSession.roomDied(keep, "https://dion.vc/event/dead-twice")
+        assertEquals("", keep.dionRoomOf("u1"))
+        assertTrue(dion.sent.isEmpty())
+    }
+
+    @Test
+    fun `an own call's recovery keeps, remakes or drops the room, and VK alone under «Свой аккаунт» gets its token`() {
+        val dead = "https://dion.vc/event/own-room"
+        // the room died: made again once, marked; Dion stays the main
+        val remade = ownCallRestart(own(), dead, "https://dion.vc/event/new-room")
+        assertTrue(remade.roomRemade && remade.vkHashes == "https://dion.vc/event/new-room" && remade.provider == Provider.DION)
+        // not made again (or a second death): VK alone, no room, never Dion
+        val alone = ownCallRestart(own(), dead, "")
+        assertTrue(alone.vkHashes.isEmpty() && alone.provider == Provider.VK && !coreOwnRoom(alone))
+        // a VK own call died: the room stays, nothing marked
+        assertEquals(own(), ownCallRestart(own(), "deadvkhash", ""))
+        // a run with no room: as before the card
+        assertEquals("", ownCallRestart(own(hashes = ""), "deadvkhash", "x").vkHashes)
+        // the review's F2: «Свой аккаунт» on VK alone enters as the account at once — a run that started on the room held
+        // no token, so the restart's is minted; «Авто» asks it later, and a room still in the run defers it
+        assertTrue(restartNeedsToken(ownCallRestart(own(identity = "account"), dead, "")))
+        assertFalse(restartNeedsToken(ownCallRestart(own(identity = "account"), dead, "https://dion.vc/event/new-room")))
+        assertFalse(restartNeedsToken(ownCallRestart(own(identity = "auto"), dead, "")))
+        assertFalse(restartNeedsToken(ownCallRestart(own(identity = "account"), dead, "").copy(vkAccessToken = "vk1.a.held")))
+    }
+
+    @Test
+    fun `VK closing its guests in the middle of an own call that holds the room moves it to Dion, never no answer`() {
+        // the review's F4 (§20.7): VK the main, the phone's room the reserve, no VK account to go on with
+        assertTrue(ownCallMovesToDion(own(Provider.VK), RunKeeps.GUEST_CLOSED_EVENT))
+        assertFalse("rule 2: no answer is the network's", ownCallMovesToDion(own(Provider.VK), "VK_GUEST_UNREACHABLE"))
+        assertFalse("Dion was the main: VK was its reserve — both gave nothing", ownCallMovesToDion(own(Provider.DION), RunKeeps.GUEST_CLOSED_EVENT))
+        assertFalse("no room: VK's own stop", ownCallMovesToDion(own(Provider.VK, hashes = ""), RunKeeps.GUEST_CLOSED_EVENT))
+        assertFalse(ownCallMovesToDion(null, RunKeeps.GUEST_CLOSED_EVENT))
+    }
+
+    @Test
+    fun `the provider field's line names the reserve, in orange only where the user's pick cannot serve (D48)`() {
+        // Dion picked and usable: «Запасной: VK», grey
+        assertEquals(OwnLine(Provider.VK, warn = false), ownProviderLine(Provider.DION, VkIdentity.Auto, vkSelected = false, dionUsable = true))
+        // Dion picked, no usable Dion account, or «Без входа»: VK serves it — «Запасной: VK» in orange
+        assertEquals(OwnLine(Provider.VK, warn = true), ownProviderLine(Provider.DION, VkIdentity.Auto, vkSelected = false, dionUsable = false))
+        assertEquals(OwnLine(Provider.VK, warn = true), ownProviderLine(Provider.DION, VkIdentity.Guest, vkSelected = true, dionUsable = true))
+        // VK picked under «Свой аккаунт» with no VK account, Dion usable: Dion serves it — orange
+        assertEquals(OwnLine(Provider.DION, warn = true), ownProviderLine(Provider.VK, VkIdentity.Account, vkSelected = false, dionUsable = true))
+        // the review's F10: neither can serve — no line (the start says «Войдите в VK»)
+        assertEquals(OwnLine(null, warn = false), ownProviderLine(Provider.DION, VkIdentity.Account, vkSelected = false, dionUsable = false))
+        // VK picked, no Dion account: no reserve at all
+        assertEquals(OwnLine(null, warn = false), ownProviderLine(Provider.VK, VkIdentity.Auto, vkSelected = false, dionUsable = false))
+        // the review's F3: the orange choices are the user's own — «Как на сервере» (null) never, whatever the server set
+        assertEquals(setOf<String?>(Provider.DION), ownWarnChoices(VkIdentity.Auto, vkSelected = true, dionUsable = false))
+        assertEquals(emptySet<String?>(), ownWarnChoices(VkIdentity.Auto, vkSelected = true, dionUsable = true))
+        assertFalse(null in ownWarnChoices(VkIdentity.Guest, vkSelected = false, dionUsable = false))
     }
 
     // ------------------------------------------------------------ «Свой звонок»'s providers and «Туннель»'s rows

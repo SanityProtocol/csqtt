@@ -766,18 +766,11 @@ class TunnelService : Service() {
                 val nextGeneration = store.reserveConnectionGeneration(
                     proposed = if (previous.generationId == Long.MAX_VALUE) Long.MAX_VALUE else previous.generationId + 1,
                 )
-                val next = previous.copy(
-                    vkHashes = recoveredRoom(store, previous, hash),
-                    generationId = nextGeneration,
-                    sessionSalt = newTunnelSessionId(),
-                ).let { remade ->
-                    // card p3-dion-account (§20.4): a dead own room is made again once a run; with no room the run is VK's
-                    when {
-                        !CallLinks.isDion(hash) || !coreOwnRoom(previous) -> remade
-                        coreOwnRoom(remade) -> remade.copy(roomRemade = true)
-                        else -> remade.copy(provider = Provider.VK)
-                    }
-                }
+                val restart = ownCallRestart(previous, hash, recoveredRoom(store, previous, hash))
+                    .copy(generationId = nextGeneration, sessionSalt = newTunnelSessionId())
+                // VK alone under «Свой аккаунт» enters with its token at once (the review's F2): a run that started on the
+                // room held none — the core deferred it — so it is minted now, as a start mints it
+                val next = if (restartNeedsToken(restart)) restart.copy(vkAccessToken = runToken(store, restart.vkAccount)) else restart
                 launch(Dispatchers.Main) {
                     if (startGeneration != generation) return@launch
                     TunnelManager.start(applicationContext, next, isSwitching = true)
@@ -798,10 +791,19 @@ class TunnelService : Service() {
     private suspend fun recoveredRoom(store: SettingsStore, previous: TunnelParams, hash: String): String = when {
         !coreOwnRoom(previous) -> ""
         !CallLinks.isDion(hash) -> previous.vkHashes
-        previous.roomRemade -> ""
+        // a second death in the run: no third room, and the dead one leaves its account (the review's F6)
+        previous.roomRemade -> "".also { DionSession.roomDied(store.dionKeep(), hash) }
         else -> DionSession.remake(store.dionKeep(), hash).also { room ->
             if (room.isEmpty()) TunnelManager.updateLog("dion_no_room", "[Dion] Новую комнату Dion не создать — дальше через VK", 36, false)
         }
+    }
+
+    /** The run's VK account [key]'s token for a restart: a fresh web token, or the pasted one, or the last it holds; "" for none. */
+    private suspend fun runToken(store: SettingsStore, key: String): String = when (val fresh = store.freshVkToken(key)) {
+        is SettingsStore.FreshToken.Minted -> fresh.token
+        is SettingsStore.FreshToken.Held -> fresh.token
+        is SettingsStore.FreshToken.Unavailable -> store.vkAccountToken(key)
+        is SettingsStore.FreshToken.Refused -> ""
     }
 
     private fun tryStartPersistentForeground(notification: Notification, operation: String): Boolean {
@@ -2030,3 +2032,18 @@ internal data class NoticeParts(val notice: TunnelNotice, val profileName: Strin
         startedAtMs?.let { System.currentTimeMillis() - (SystemClock.elapsedRealtime() - it) },
     )
 }
+
+/**
+ * An own call's restart after [hash] died (card p3-dion-account, plan CALL-PROVIDERS §20.4): a dead VK call keeps the run's
+ * own room (the core makes the new call); the run's own room dead goes on on [room], the room made again — marked, so a
+ * second death runs VK alone — or with none on VK alone. A run with no room carries none, as before the card.
+ */
+internal fun ownCallRestart(previous: TunnelParams, hash: String, room: String): TunnelParams {
+    if (!coreOwnRoom(previous)) return previous.copy(vkHashes = "")
+    if (!CallLinks.isDion(hash)) return previous
+    val next = previous.copy(vkHashes = room)
+    return if (coreOwnRoom(next)) next.copy(roomRemade = true) else next.copy(provider = Provider.VK)
+}
+
+/** A restart that enters as the account at once and holds no token (the review's F2): its token is minted for it. */
+internal fun restartNeedsToken(restart: TunnelParams): Boolean = !coreStartsWithoutToken(restart) && restart.vkAccessToken.isBlank()

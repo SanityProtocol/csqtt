@@ -79,7 +79,10 @@ import com.csqtt.client.Held
 import com.csqtt.client.OwnProviders
 import com.csqtt.client.Whose
 import com.csqtt.client.accountRows
+import com.csqtt.client.OwnLine
 import com.csqtt.client.ownCall
+import com.csqtt.client.ownProviderLine
+import com.csqtt.client.ownWarnChoices
 import com.csqtt.client.VkAccess
 import com.csqtt.client.CallLinks
 import com.csqtt.client.VkIdentity
@@ -303,7 +306,8 @@ internal fun TunnelTab(
     // the accounts the phone holds: what the account's place is drawn from, so null until the store has answered
     val storedAccounts by store.vkAccounts.collectAsStateWithLifecycle(initialValue = null)
     // card p3-dion-account: the phone's Dion accounts and the selected one — every connection's own call on Dion
-    val dionAccounts by store.dionAccounts.collectAsStateWithLifecycle(initialValue = emptyList())
+    // null until the store has answered, as VK's: a signed-in phone never flashes «Войти в Dion» (the review's F9)
+    val storedDion by store.dionAccounts.collectAsStateWithLifecycle(initialValue = null)
     val dionSelected by store.dionSelected.collectAsStateWithLifecycle(initialValue = "")
     val dionUsable by store.dionUsable.collectAsStateWithLifecycle(initialValue = false)
     val running by TunnelManager.running.collectAsStateWithLifecycle()
@@ -316,7 +320,8 @@ internal fun TunnelTab(
     val savedAccess = storedAccess
     val token = storedToken
     val accounts = storedAccounts
-    if (peer == null || port == null || savedAccess == null || token == null || accounts == null) {
+    val dionAccounts = storedDion
+    if (peer == null || port == null || savedAccess == null || token == null || accounts == null || dionAccounts == null) {
         Spacer(Modifier.fillMaxSize())
         return
     }
@@ -993,13 +998,11 @@ private fun ProviderControls(view: TunnelView) {
     val reserveDion = stringResource(R.string.provider_reserve, dion)
     val ownWay = view.access == VkAccess.Around
     // under «Свой звонок»: the run [main] would take — its own reserve, or, where it cannot serve, the one that does
-    fun ownOf(main: String): OwnProviders = ownCall(main, view.identity, view.vkTokenActive, view.dionUsable)
-    fun skipped(main: String): Boolean = ownWay && ownOf(main).main != main
+    fun lineOf(main: String): OwnLine = ownProviderLine(main, view.identity, view.vkTokenActive, view.dionUsable)
     // the reserve a main provider has: its links held — for VK a link its «Авторизация» joins (the core's: the review's
     // F10), a room for Dion
     fun reserveOf(main: String): String? = when {
-        ownWay && skipped(main) -> if (ownOf(main).main == Provider.DION) reserveDion else reserveVk
-        ownWay -> ownOf(main).reserve?.let { if (it == Provider.DION) reserveDion else reserveVk }
+        ownWay -> lineOf(main).reserve?.let { if (it == Provider.DION) reserveDion else reserveVk }
         main == Provider.DION && view.held.vkHas(view.identity) -> reserveVk
         main == Provider.VK && view.dionHeld -> reserveDion
         else -> null
@@ -1022,11 +1025,9 @@ private fun ProviderControls(view: TunnelView) {
                 reserveOf(Provider.VK)?.let { put(Provider.VK, it) }
                 reserveOf(Provider.DION)?.let { put(Provider.DION, it) }
             },
-            warnSubs = buildSet {
-                if (skipped(view.serverProv)) add(null)
-                if (skipped(Provider.VK)) add(Provider.VK)
-                if (skipped(Provider.DION)) add(Provider.DION)
-            },
+            // the user's own pick only (D48): the server's choice under «Как на сервере» stays grey, D18 — a server set to
+            // Dion colours no phone orange (§20.6 P3, §22 Round 7; the review's F3)
+            warnSubs = if (ownWay) ownWarnChoices(view.identity, view.vkTokenActive, view.dionUsable) else emptySet(),
         )
     }
 }

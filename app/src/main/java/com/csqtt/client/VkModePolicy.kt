@@ -209,6 +209,32 @@ internal fun ownCall(provider: String, identity: VkIdentity, vkSelected: Boolean
     }
 }
 
+/**
+ * «Провайдер»'s line for a choice [main] under «Свой звонок» (card p3-dion-account, D48): the provider named after
+ * «Запасной:», and whether it is a warning (orange). The pick serving the call: its reserve, grey (none: no line). The pick
+ * that cannot while the other can (Dion with no usable Dion account or under «Без входа»; VK under «Свой аккаунт» with no
+ * VK account): the one that serves it, orange. Neither can: no line — the start says «Войдите в VK» (the review's F10).
+ * The server's choice under «Как на сервере» is never drawn orange (D18, §22 Round 7; the review's F3): its caller says so.
+ */
+internal data class OwnLine(val reserve: String?, val warn: Boolean)
+
+internal fun ownProviderLine(main: String, identity: VkIdentity, vkSelected: Boolean, dionUsable: Boolean): OwnLine {
+    val own = ownCall(main, identity, vkSelected, dionUsable)
+    val runs = if (own.main == Provider.DION) dionUsable && identity != VkIdentity.Guest else identity != VkIdentity.Account || vkSelected
+    return when {
+        !runs -> OwnLine(null, warn = false)
+        own.main != Provider.of(main) -> OwnLine(own.main, warn = true)
+        else -> OwnLine(own.reserve, warn = false)
+    }
+}
+
+/**
+ * The choices of «Провайдер»'s list drawn orange under «Свой звонок» (D48): the user's own picks that cannot serve the call
+ * ([ownProviderLine]) — never «Как на сервере» (null): the server's choice colours no phone (D18; the review's F3).
+ */
+internal fun ownWarnChoices(identity: VkIdentity, vkSelected: Boolean, dionUsable: Boolean): Set<String?> =
+    listOf(Provider.VK, Provider.DION).filter { ownProviderLine(it, identity, vkSelected, dionUsable).warn }.toSet()
+
 /** Whose account a «Туннель» row names (card p3-dion-account, plan CALL-PROVIDERS §20.13 O5, D47). */
 internal enum class Whose { Phone, Server, None }
 

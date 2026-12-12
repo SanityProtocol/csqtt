@@ -476,7 +476,8 @@ class VkAccessTest {
             compose.waitUntil(5_000) { shown("Запасной: Dion") }
             assertEquals("vk", runBlocking { link.provider.first() })
             // card p3-dion-account (D43, D48): «Свой звонок» keeps the field — with no Dion account on the phone the user's VK has
-            // no reserve, and the server's Dion, which cannot serve the own call, reads «запасной: VK» (orange)
+            // no reserve, and the server's Dion, which cannot serve the own call, reads «запасной: VK» — grey: the server's
+            // choice colours no phone (D18, §22 Round 7; the review's F3)
             runBlocking { link.saveVkAccess(VkAccess.Around) }
             compose.waitUntil(5_000) { shown("Провайдер") && !shown("Запасной: Dion") }
             runBlocking { link.followServerProvider() }

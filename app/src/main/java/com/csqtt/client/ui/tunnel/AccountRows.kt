@@ -122,7 +122,8 @@ internal fun DionRow(view: TunnelView) {
     NavRow(
         stringResource(R.string.tunnel_dion_account),
         entry?.let { dionLine(it, it.email.ifEmpty { stringResource(R.string.vk_account_n, index + 1) }) } ?: stringResource(R.string.dion_choose),
-        danger = entry == null,
+        // neither a room nor a sign-in is red, as in its list (D45; the review's F7)
+        danger = entry == null || !entry.usable(System.currentTimeMillis() / 1000),
     ) { nav.open(Routes.dionAccounts(view.profile)) }
 }
 
@@ -172,6 +173,8 @@ internal fun DionAccountsSheet(profileArg: String, close: () -> Unit) {
     val serverName by produceState("", profile) { value = store.profileEntries.first().firstOrNull { it.index == profile }?.name.orEmpty() }
     var deleting by rememberSaveable { mutableStateOf<String?>(null) }
     val own = hasPanel == true
+    // opened before «Туннель» read the panel (from «Главная»): the sheet reads it itself (the review's F8)
+    LaunchedEffect(own) { if (own && ServerDionAccounts.states[profile] == null) ServerDionAccounts.refresh(store, profile, context) }
     Sheet(
         onDismiss = close, title = stringResource(R.string.dion_accounts_title),
         subtitle = if (own) null else stringResource(R.string.vk_accounts_sub), messages = messages,

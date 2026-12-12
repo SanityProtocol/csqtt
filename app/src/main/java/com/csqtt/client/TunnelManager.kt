@@ -265,6 +265,14 @@ internal enum class DionAfterVk {
     None,
 }
 
+/**
+ * Card p3-dion-account (the review's F4; plan §20.7): an own call with VK as the main and the phone's room as its reserve,
+ * whose VK guests were refused in the middle of the run with no account to go on with (the core's fatal guest-closed
+ * word): it moves to Dion as K5 moves it after a refused account. No answer never moves it (rule 2).
+ */
+internal fun ownCallMovesToDion(params: TunnelParams?, code: String): Boolean =
+    params != null && code == RunKeeps.GUEST_CLOSED_EVENT && coreOwnRoom(params) && dionAfterVk(params) == DionAfterVk.Move
+
 internal fun dionAfterVk(params: TunnelParams): DionAfterVk = when {
     // card p3-dion-account (§20.5 K5): an own call that holds the phone's room moves as a «По ссылкам» run does
     coreOwnRoom(params) -> if (params.provider == Provider.DION) DionAfterVk.Both else DionAfterVk.Move
@@ -1313,6 +1321,12 @@ object TunnelManager {
             }
             is TunnelEventParser.Event.Error -> {
                 val params = currentParams
+                // card p3-dion-account (the review's F4): VK closed its guests in the middle of an own call that holds the
+                // phone's room as the reserve, with no VK account to go on with — the run moves to Dion (K5), no stop
+                if (event.fatal && ownCallMovesToDion(params, event.code)) {
+                    moveToDion(identity, "[VK] VK закрыл вход гостям — переподключение через Dion")
+                    return true
+                }
                 val fatal = if (event.fatal) {
                     // card p3-teams-links (the review's F1): whether the run has a VK link its account could join
                     val accountLinks = params == null || coreAuthMode(params) != CsqttConstants.VkAuth.MODE_ACCOUNT ||
