@@ -499,7 +499,12 @@ impl Guests {
             .filter_map(|url| dion::with_ip(url, ip))
             .map(Arc::from)
             .collect();
-        Ok(TurnCredentials { look: crate::ice::Look::Dion, username: Arc::from(username), password: Arc::from(password), server_addresses: addresses.into() })
+        Ok(TurnCredentials {
+            username: Arc::from(username),
+            password: Arc::from(password),
+            server_addresses: addresses.into(),
+            look: crate::ice::Look::Dion,
+        })
     }
 
     /// One Dion request, its transport failures and 5xx tried three times (as [send]).

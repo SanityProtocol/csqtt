@@ -282,9 +282,11 @@ pub fn drawn_transaction(random: &[u8; 12]) -> [u8; 12] {
 }
 
 /// MESSAGE-INTEGRITY's HMAC-SHA1, keyed by a pwd (short-term credentials: the pwd itself, zero-padded to the block).
-fn sha1_mac(pwd: &[u8; PWD_LEN]) -> Hmac<Sha1> {
+/// HMAC-SHA1 keyed by a pwd (short-term credentials: the pwd itself, at most a block): 24 characters here, any length in
+/// RFC 5769's vectors.
+fn sha1_mac(pwd: &[u8]) -> Hmac<Sha1> {
     let mut key = [0u8; 64];
-    key[..PWD_LEN].copy_from_slice(pwd);
+    key[..pwd.len()].copy_from_slice(pwd);
     <Hmac<Sha1> as KeyInit>::new(&key.into())
 }
 
@@ -567,6 +569,10 @@ impl<'a> Message<'a> {
 
     /// MESSAGE-INTEGRITY under `pwd` (and FINGERPRINT, when there is one): one HMAC-SHA1 and one CRC.
     pub fn verify(&self, pwd: &[u8; PWD_LEN]) -> bool {
+        self.verify_key(pwd)
+    }
+
+    fn verify_key(&self, pwd: &[u8]) -> bool {
         let Some((offset, integrity)) = self.find(ATTR_MESSAGE_INTEGRITY) else {
             return false;
         };
@@ -637,6 +643,45 @@ mod tests {
     #[test]
     fn crc32_is_the_ieee_one() {
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+    }
+
+    /// A second implementation's word (plan §7): RFC 5769's sample request and IPv4 response, as published — its
+    /// MESSAGE-INTEGRITY and FINGERPRINT verify here, its USERNAME (padded with spaces, not zeros) reads as two ufrags,
+    /// its XOR-MAPPED-ADDRESS as 192.0.2.1:32853; a byte changed in any attribute's value, the request no longer verifies.
+    #[test]
+    fn rfc_5769s_vectors_verify_and_read() {
+        const PWD: &[u8] = b"VOkJxbRl1RmTxUk/WvJxBt";
+        let request: &[u8] = &[
+            0x00, 0x01, 0x00, 0x58, 0x21, 0x12, 0xa4, 0x42, 0xb7, 0xe7, 0xa7, 0x01, 0xbc, 0x34, 0xd6, 0x86, 0xfa, 0x87,
+            0xdf, 0xae, 0x80, 0x22, 0x00, 0x10, 0x53, 0x54, 0x55, 0x4e, 0x20, 0x74, 0x65, 0x73, 0x74, 0x20, 0x63, 0x6c,
+            0x69, 0x65, 0x6e, 0x74, 0x00, 0x24, 0x00, 0x04, 0x6e, 0x00, 0x01, 0xff, 0x80, 0x29, 0x00, 0x08, 0x93, 0x2f,
+            0xf9, 0xb1, 0x51, 0x26, 0x3b, 0x36, 0x00, 0x06, 0x00, 0x09, 0x65, 0x76, 0x74, 0x6a, 0x3a, 0x68, 0x36, 0x76,
+            0x59, 0x20, 0x20, 0x20, 0x00, 0x08, 0x00, 0x14, 0x9a, 0xea, 0xa7, 0x0c, 0xbf, 0xd8, 0xcb, 0x56, 0x78, 0x1e,
+            0xf2, 0xb5, 0xb2, 0xd3, 0xf2, 0x49, 0xc1, 0xb5, 0x71, 0xa2, 0x80, 0x28, 0x00, 0x04, 0xe5, 0x7a, 0x3b, 0xcf,
+        ];
+        let response: &[u8] = &[
+            0x01, 0x01, 0x00, 0x3c, 0x21, 0x12, 0xa4, 0x42, 0xb7, 0xe7, 0xa7, 0x01, 0xbc, 0x34, 0xd6, 0x86, 0xfa, 0x87,
+            0xdf, 0xae, 0x80, 0x22, 0x00, 0x0b, 0x74, 0x65, 0x73, 0x74, 0x20, 0x76, 0x65, 0x63, 0x74, 0x6f, 0x72, 0x20,
+            0x00, 0x20, 0x00, 0x08, 0x00, 0x01, 0xa1, 0x47, 0xe1, 0x12, 0xa6, 0x43, 0x00, 0x08, 0x00, 0x14, 0x2b, 0x91,
+            0xf5, 0x99, 0xfd, 0x9e, 0x90, 0xc3, 0x8c, 0x74, 0x89, 0xf9, 0x2a, 0xf9, 0xba, 0x53, 0xf0, 0x6b, 0xe7, 0xd7,
+            0x80, 0x28, 0x00, 0x04, 0xc0, 0x7d, 0x4c, 0x96,
+        ];
+        assert!(is_stun(request) && is_stun(response));
+        let message = Message::parse(request).unwrap();
+        assert_eq!(message.kind, BINDING_REQUEST);
+        assert!(message.verify_key(PWD), "the request's MESSAGE-INTEGRITY and FINGERPRINT");
+        assert_eq!(message.ufrags(), Some((&b"evtj"[..], &b"h6vY"[..])));
+        assert!(!message.is_controlling(), "ICE-CONTROLLED");
+        let message = Message::parse(response).unwrap();
+        assert_eq!(message.kind, BINDING_SUCCESS);
+        assert!(message.verify_key(PWD), "the response's");
+        assert_eq!(message.xor_mapped_address(), Some("192.0.2.1:32853".parse().unwrap()));
+        assert!(!message.verify_key(b"VOkJxbRl1RmTxUk/WvJxBu"), "another pwd");
+        for at in [30, 55, 66, 90, 105] {
+            let mut changed = request.to_vec();
+            changed[at] ^= 1;
+            assert!(!Message::parse(&changed).unwrap().verify_key(PWD), "byte {at} changed");
+        }
     }
 
     #[test]

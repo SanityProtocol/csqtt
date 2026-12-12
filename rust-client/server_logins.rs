@@ -226,7 +226,8 @@ fn credentials_of(login: &Login) -> Result<TurnCredentials> {
     if addresses.is_empty() {
         bail!("в логине сервера нет адреса TURN");
     }
-    Ok(TurnCredentials { look: crate::turn_logins::look_of(login),
+    Ok(TurnCredentials {
+        look: crate::turn_logins::look_of(login),
         username: Arc::from(login.username.as_str()),
         password: Arc::from(login.credential.as_str()),
         server_addresses: addresses.into(),

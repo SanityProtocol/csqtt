@@ -930,7 +930,8 @@ pub(crate) fn parse_turn_credentials(response: &Value) -> Result<TurnCredentials
     if addresses.is_empty() {
         bail!("no valid TURN addresses found");
     }
-    Ok(TurnCredentials { look: crate::ice::Look::Vk,
+    Ok(TurnCredentials {
+        look: crate::ice::Look::Vk,
         username: Arc::from(username),
         password: Arc::from(password),
         server_addresses: addresses.into(),

@@ -2144,7 +2144,8 @@ mod tests {
 
     #[test]
     fn under_account_entry_a_set_is_never_replaced_by_the_core_itself() {
-        let credentials = TurnCredentials { look: crate::ice::Look::Vk,
+        let credentials = TurnCredentials {
+            look: crate::ice::Look::Vk,
             username: Arc::from("joined"),
             password: Arc::from("secret"),
             server_addresses: Arc::from([Arc::from("turn.example:3478")]),
@@ -2590,13 +2591,15 @@ mod tests {
     #[test]
     fn credential_identity_includes_secret_and_not_only_turn_addresses() {
         let addresses: Arc<[Arc<str>]> = Arc::from([Arc::from("turn.example:3478")]);
-        let first = TurnCredentials { look: crate::ice::Look::Vk,
+        let first = TurnCredentials {
+            look: crate::ice::Look::Vk,
             username: Arc::from("first"),
             password: Arc::from("secret-a"),
             server_addresses: addresses.clone(),
         };
         let same = first.clone();
-        let replacement = TurnCredentials { look: crate::ice::Look::Vk,
+        let replacement = TurnCredentials {
+            look: crate::ice::Look::Vk,
             username: Arc::from("second"),
             password: Arc::from("secret-b"),
             server_addresses: addresses,
@@ -2608,7 +2611,8 @@ mod tests {
     #[test]
     fn credential_cache_never_reuses_a_credential_after_nine_allocate_attempts() {
         let addresses: Arc<[Arc<str>]> = Arc::from([Arc::from("turn.example:3478")]);
-        let credentials = TurnCredentials { look: crate::ice::Look::Vk,
+        let credentials = TurnCredentials {
+            look: crate::ice::Look::Vk,
             username: Arc::from("first"),
             password: Arc::from("secret-a"),
             server_addresses: addresses,
@@ -2627,17 +2631,20 @@ mod tests {
     #[test]
     fn quota_rotation_is_bounded_and_resets_after_successful_allocate() {
         let addresses: Arc<[Arc<str>]> = Arc::from([Arc::from("turn.example:3478")]);
-        let first = TurnCredentials { look: crate::ice::Look::Vk,
+        let first = TurnCredentials {
+            look: crate::ice::Look::Vk,
             username: Arc::from("first"),
             password: Arc::from("secret-a"),
             server_addresses: addresses.clone(),
         };
-        let second = TurnCredentials { look: crate::ice::Look::Vk,
+        let second = TurnCredentials {
+            look: crate::ice::Look::Vk,
             username: Arc::from("second"),
             password: Arc::from("secret-b"),
             server_addresses: addresses.clone(),
         };
-        let third = TurnCredentials { look: crate::ice::Look::Vk,
+        let third = TurnCredentials {
+            look: crate::ice::Look::Vk,
             username: Arc::from("third"),
             password: Arc::from("secret-c"),
             server_addresses: addresses,
@@ -2681,12 +2688,14 @@ mod tests {
     #[test]
     fn quota_rejected_credentials_are_never_reused() {
         let addresses: Arc<[Arc<str>]> = Arc::from([Arc::from("turn.example:3478")]);
-        let rejected = TurnCredentials { look: crate::ice::Look::Vk,
+        let rejected = TurnCredentials {
+            look: crate::ice::Look::Vk,
             username: Arc::from("first"),
             password: Arc::from("secret-a"),
             server_addresses: addresses.clone(),
         };
-        let fresh = TurnCredentials { look: crate::ice::Look::Vk,
+        let fresh = TurnCredentials {
+            look: crate::ice::Look::Vk,
             username: Arc::from("second"),
             password: Arc::from("secret-b"),
             server_addresses: addresses,
@@ -2705,12 +2714,14 @@ mod tests {
     #[test]
     fn allocation_mismatch_retries_once_then_rotates_and_resets_after_allocate() {
         let addresses: Arc<[Arc<str>]> = Arc::from([Arc::from("turn.example:3478")]);
-        let first = TurnCredentials { look: crate::ice::Look::Vk,
+        let first = TurnCredentials {
+            look: crate::ice::Look::Vk,
             username: Arc::from("first"),
             password: Arc::from("secret-a"),
             server_addresses: addresses.clone(),
         };
-        let second = TurnCredentials { look: crate::ice::Look::Vk,
+        let second = TurnCredentials {
+            look: crate::ice::Look::Vk,
             username: Arc::from("second"),
             password: Arc::from("secret-b"),
             server_addresses: addresses,
