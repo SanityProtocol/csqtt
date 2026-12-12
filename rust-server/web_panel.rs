@@ -106,6 +106,9 @@ struct SettingsRequest {
     /// «Провайдер» (card p3-dion, D37): `vk` | `dion` — the other is the reserve
     #[serde(default)]
     prov: Option<String>,
+    /// «Защита от сканеров» (card p3-ice-in-channel, plan §3b)
+    #[serde(default)]
+    ice_lock: Option<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -1347,8 +1350,42 @@ async fn settings_get(State(state): State<WebState>) -> impl IntoResponse {
             "checked": state.app.vk.dion.checked_at(&db.dion_room),
         })),
         "peer_port": state.app.listen.port(),
-        "restart_required": db.main_password != state.app.startup_main_password
+        "restart_required": db.main_password != state.app.startup_main_password,
+        "ice_lock": ice_lock_view(&db, &state.app, now()),
     }))
+}
+
+/// Card p3-ice-in-channel (plan §3b.2): how far back the lock's list looks.
+const ICE_LIST_SECS: i64 = 7 * 86_400;
+
+/// Card p3-ice-in-channel (plan §3b.3): «Защита от сканеров» for the panel — the switch; the keys the lock would cut, each
+/// with when it last came on an app that sends no checks (`old_app`) or with its phone's clock off (`clock_off`) in the
+/// last 7 days, most recent first; the addresses no key could be tied to since the server started; and since when the
+/// server counts (the panel says so while that is under 7 days).
+fn ice_lock_view(db: &model::Database, app: &App, now: i64) -> serde_json::Value {
+    let recent = |at: Option<i64>| at.filter(|at| now.saturating_sub(*at) < ICE_LIST_SECS);
+    let owner = ("Владелец", db.main_old_app_at, db.main_clock_off_at);
+    let mut keys: Vec<(&str, Option<i64>, Option<i64>)> = std::iter::once(owner)
+        .chain(
+            db.passwords
+                .iter()
+                .filter(|(password, _)| **password != db.main_password)
+                .map(|(_, entry)| (entry.name.as_str(), entry.old_app_at, entry.clock_off_at)),
+        )
+        .map(|(name, old_app, clock_off)| (name, recent(old_app), recent(clock_off)))
+        .filter(|(_, old_app, clock_off)| old_app.is_some() || clock_off.is_some())
+        .collect();
+    keys.sort_by_key(|(name, old_app, clock_off)| (std::cmp::Reverse(old_app.max(clock_off).unwrap_or(0)), *name));
+    serde_json::json!({
+        "on": db.ice_lock,
+        "keys": keys.iter().map(|(name, old_app, clock_off)| serde_json::json!({
+            "name": name,
+            "old_app": old_app,
+            "clock_off": clock_off,
+        })).collect::<Vec<_>>(),
+        "unknown": app.ice_unknown.load(Ordering::Relaxed),
+        "since": db.ice_count_since,
+    })
 }
 
 /// «Аккаунт VK сервера» (D2): its state — never its cookies or token.
@@ -1554,6 +1591,9 @@ async fn settings_post(
         if let Some(prov) = requested_prov {
             db.prov = prov;
         }
+        if let Some(on) = request.ice_lock {
+            db.ice_lock = on;
+        }
         (
             state.app.db_persistence.submit(db.clone()),
             retired_main_password,
@@ -1573,6 +1613,12 @@ async fn settings_post(
     }
     if let Some(hours) = requested_auto_restart_interval {
         state.app.auto_restart_interval_tx.send_replace(hours);
+    }
+    // card p3-ice-in-channel: the dataplane takes the switch on its next tick (100 ms), only once the store has it — the
+    // panel never says «on» over a server that would come back up open
+    if let Some(on) = request.ice_lock {
+        state.app.ice_lock.store(on, Ordering::Relaxed);
+        log_event(&state.app, "INFO", "ICE", if on { "Защита от сканеров включена" } else { "Защита от сканеров выключена" });
     }
     // the way or the provider changed: the keeper looks at once — the server's VK Teams links (only under «По ссылкам»,
     // D21) and its Dion room (card p3-dion)
@@ -2068,6 +2114,8 @@ async fn clients_create(
                 sub_uuid: sub_uuid.clone(),
                 workers: validated_workers,
                 device_limit,
+                old_app_at: None,
+                clock_off_at: None,
             },
         );
         let link = make_client_link(
@@ -2879,6 +2927,8 @@ async fn api_import_post(
                             sub_uuid,
                             workers: c.workers.filter(|&w| (3..=100).contains(&w)),
                             device_limit: c.device_limit.filter(|limit| model::DEVICE_LIMIT_RANGE.contains(limit)),
+                            old_app_at: None,
+                            clock_off_at: None,
                         },
                     );
                     added_clients += 1;
@@ -4012,6 +4062,8 @@ async fn group_admin_client_create(
         sub_uuid: sub_uuid.clone(),
         workers: validated_workers,
         device_limit: None,
+        old_app_at: None,
+        clock_off_at: None,
     };
     db.passwords.insert(pass.clone(), entry);
     let snapshot = db.clone();
@@ -7885,6 +7937,21 @@ const PANEL_HTML: &str = concat!(
                             <button id="saveAutoRestartIntervalBtn" class="btn btn-tonal btn-wide" onclick="saveAutoRestartInterval()" disabled>Сохранить</button>
                         </div>
                     </div>
+                    <div class="card setting-card" id="iceLockCard">
+                        <h3>Защита от сканеров</h3>
+                        <span class="s">Сервер ответит только новым приложениям csqtt. Сканеры и старые приложения не получат никакого ответа.</span>
+                        <div class="toggle-row">
+                            <label for="iceLockToggle">Включить защиту</label>
+                            <label class="switch">
+                                <input type="checkbox" id="iceLockToggle" onchange="toggleIceLock()">
+                                <span class="slider"></span>
+                            </label>
+                        </div>
+                        <div class="cells">
+                            <div class="cell dense"><svg class="ic" aria-hidden="true"><use id="iceLockIcon" href="#i-alert"></use></svg><span class="grow"><span class="t" id="iceLockLine"></span></span><button class="ib sm" type="button" title="Подробнее" aria-label="Подробнее" onclick="openIceLockDlg()"><svg class="ic" aria-hidden="true"><use href="#i-help"></use></svg></button></div>
+                        </div>
+                        <span class="hint" id="iceLockSince" hidden></span>
+                    </div>
                     <div class="card setting-card local-proxy-panel">
                         <div class="ch">
                             <h3>Локальный прокси SOCKS5 UDP</h3>
@@ -7922,6 +7989,24 @@ const PANEL_HTML: &str = concat!(
         <div class="dlg-actions">
             <button class="btn btn-ghost" onclick="document.getElementById('confirmDlg').close()">Отмена</button>
             <button class="btn btn-primary" id="confirmActionBtn">Подтвердить</button>
+        </div>
+    </dialog>
+
+    <dialog id="iceLockDlg" class="w440">
+        <h2 id="iceLockDlgTitle">Кто не подключится с защитой</h2>
+        <div id="iceLockDlgBody"></div>
+        <div class="dlg-actions">
+            <button class="btn btn-ghost" onclick="document.getElementById('iceLockDlg').close()">Закрыть</button>
+        </div>
+    </dialog>
+
+    <dialog id="iceLockConfirmDlg" class="w440">
+        <h2>Включить защиту?</h2>
+        <p id="iceLockConfirmText"></p>
+        <div class="cells scroll" id="iceLockConfirmKeys"></div>
+        <div class="dlg-actions">
+            <button class="btn btn-ghost" onclick="document.getElementById('iceLockConfirmDlg').close()">Отмена</button>
+            <button class="btn btn-primary" onclick="confirmIceLock()">Включить</button>
         </div>
     </dialog>
 
@@ -9045,7 +9130,7 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <div class="api-card-body">
                     <p style="font-size: 12px; color: var(--text-muted);">
-                        Получение и сохранение настроек: DNS, MTU, stealth-домены маскировки, интервал автоперезапуска, лимиты.
+                        Получение и сохранение настроек: DNS, MTU, stealth-домены маскировки, интервал автоперезапуска, лимиты, защита от сканеров (<code>ice_lock</code>).
                     </p>
                 </div>
             </div>
@@ -9456,6 +9541,7 @@ const PANEL_HTML: &str = concat!(
             sharedVkHashes = x.vk_hashes || '';
             savedVkCalls = ['hashes', 'server'].includes(x.vk_calls) ? x.vk_calls : 'own';
             renderCalls(x);
+            renderIceLock(x.ice_lock);
             const vkCallsSelect = document.getElementById('vkCallsSelect');
             if (vkCallsSelect) vkCallsSelect.value = savedVkCalls;
             document.getElementById('mainpass').value = savedMainPassword;
@@ -11787,6 +11873,112 @@ const PANEL_HTML: &str = concat!(
             }
         }
 
+        // card p3-ice-in-channel (plan §3b.3, the operator's «Variant 2» and confirm «B»): «Защита от сканеров» — one line in
+        // the card, the keys and the unknown addresses behind its (?), the keys again in the confirm at switch-on
+        let iceLock = { on: false, keys: [], unknown: 0, since: 0 };
+        function plural(n, one, few, many) {
+            const tens = n % 100, ones = n % 10;
+            return tens >= 11 && tens <= 14 ? many : ones === 1 ? one : ones >= 2 && ones <= 4 ? few : many;
+        }
+        function iceDaysAgo(at) {
+            const days = Math.floor((Date.now() / 1000 - at) / 86400);
+            return days <= 0 ? 'сегодня' : days === 1 ? 'вчера' : `${days} ${plural(days, 'день', 'дня', 'дней')} назад`;
+        }
+        // one row a key and reason, most recent first
+        function iceLockRows() {
+            const rows = [];
+            for (const key of iceLock.keys) {
+                const name = key.name || 'Клиент';
+                if (key.old_app) rows.push({ name, at: key.old_app, icon: 'user', reason: 'Старое приложение', fix: 'Старое приложение. Нужно обновить.' });
+                if (key.clock_off) rows.push({ name, at: key.clock_off, icon: 'clock', reason: 'Часы на телефоне сбиты', fix: 'Часы на телефоне сбиты. Нужно включить автоматическое время.' });
+            }
+            return rows.sort((a, b) => b.at - a.at);
+        }
+        function iceRowCell(row, full) {
+            return `<div class="cell dense"><svg class="ic" aria-hidden="true"><use href="#i-${row.icon}"></use></svg>`
+                + `<span class="grow"><span class="t">${esc(row.name)}</span><span class="s">${full ? row.fix : row.reason}</span></span>`
+                + `<span class="chip sm">${iceDaysAgo(row.at)}</span></div>`;
+        }
+        function iceSinceText() {
+            if (!iceLock.since || Date.now() / 1000 - iceLock.since >= 7 * 86400) return '';
+            const day = new Date(iceLock.since * 1000).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' });
+            return `Счёт идёт с ${day}, меньше 7 дней.`;
+        }
+        function renderIceLock(view) {
+            if (!view) return;
+            iceLock = view;
+            const toggle = document.getElementById('iceLockToggle');
+            if (toggle) toggle.checked = !!view.on;
+            const count = (view.keys || []).length;
+            let icon = 'alert', line;
+            if (view.on) {
+                line = `Неизвестных отклонено: ${view.unknown}`;
+            } else if (count) {
+                line = `${count} ${plural(count, 'ключ не подключится', 'ключа не подключатся', 'ключей не подключатся')} с защитой`;
+            } else {
+                icon = 'check';
+                line = 'Старых приложений нет';
+            }
+            document.getElementById('iceLockIcon')?.setAttribute('href', `#i-${icon}`);
+            const lineEl = document.getElementById('iceLockLine');
+            if (lineEl) lineEl.textContent = line;
+            const since = document.getElementById('iceLockSince');
+            if (since) {
+                since.textContent = iceSinceText();
+                since.hidden = !since.textContent;
+            }
+        }
+        function openIceLockDlg() {
+            const rows = iceLockRows();
+            document.getElementById('iceLockDlgTitle').textContent = iceLock.on ? 'Кого не пускает защита' : 'Кто не подключится с защитой';
+            const keys = rows.length
+                ? '<div class="cell-title">Ключи за последние 7 дней</div>' + rows.map((row) => iceRowCell(row, true)).join('')
+                : `<div class="cell dense"><svg class="ic" aria-hidden="true"><use href="#i-check"></use></svg><span class="grow"><span class="t">Старых приложений нет</span><span class="s">За последние 7 дней все ключи подключались новым приложением с верными часами.</span></span></div>`;
+            const unknown = `<div class="cell dense"><svg class="ic" aria-hidden="true"><use href="#i-alert"></use></svg><span class="grow">`
+                + `<span class="t">Неизвестные адреса: ${iceLock.unknown}</span><span class="s">`
+                + (iceLock.on ? 'С запуска сервера. Защита им не ответила: это сканеры или старые приложения.'
+                    : 'С запуска сервера. Не назвали ни одного ключа — скорее всего, сканеры.')
+                + '</span></span></div>';
+            const since = iceSinceText();
+            document.getElementById('iceLockDlgBody').innerHTML = `<div class="cells">${keys}</div><div class="cells" style="margin-top: 12px;">${unknown}</div>`
+                + (since ? `<span class="hint">${since}</span>` : '');
+            document.getElementById('iceLockDlg').showModal();
+        }
+        async function toggleIceLock() {
+            const toggle = document.getElementById('iceLockToggle');
+            const on = toggle.checked;
+            const rows = iceLockRows();
+            if (on && rows.length) {
+                // the switch stays off until the owner says «Включить»
+                toggle.checked = false;
+                const count = iceLock.keys.length;
+                document.getElementById('iceLockConfirmText').textContent =
+                    `${count} ${plural(count, 'ключ подключался', 'ключа подключались', 'ключей подключались')} за последние 7 дней `
+                    + `старым приложением или со сбитыми часами. С защитой ${count === 1 ? 'он не подключится' : 'они не подключатся'}, пока это не исправят.`;
+                document.getElementById('iceLockConfirmKeys').innerHTML = rows.map((row) => iceRowCell(row, false)).join('');
+                document.getElementById('iceLockConfirmDlg').showModal();
+                return;
+            }
+            await saveIceLock(on);
+        }
+        async function confirmIceLock() {
+            document.getElementById('iceLockConfirmDlg').close();
+            await saveIceLock(true);
+        }
+        async function saveIceLock(on) {
+            const toggle = document.getElementById('iceLockToggle');
+            toggle.disabled = true;
+            const r = await api('/api/settings', { method: 'POST', body: JSON.stringify({ ice_lock: on }) });
+            toggle.disabled = false;
+            if (!r.ok) {
+                toggle.checked = !!iceLock.on;
+                showToast('Не удалось сохранить', 'error');
+                return;
+            }
+            showToast(on ? 'Защита включена' : 'Защита выключена');
+            await loadSettings();
+        }
+
         async function toggleLoggingActive() {
             const active = document.getElementById('loggingActiveToggle').checked;
             let r = await api("/api/logs/toggle", {
@@ -12669,6 +12861,112 @@ mod tests {
         assert!(own_branch.contains("reserve.style.color = '';"), "grey: the server's choice colours nothing (D18)");
     }
 
+    /// Card p3-ice-in-channel (plan §3b.2–§3b.3): the card's numbers — the keys seen on an app with no checks or with a
+    /// clock off in the last 7 days (the owner's from its own rows), most recent first, none older; the unknown count;
+    /// since when the server counts — and the switch, which reaches the dataplane only after the store has it.
+    #[tokio::test]
+    async fn the_lock_card_lists_the_last_7_days_and_its_switch_reaches_the_dataplane_after_the_store() {
+        use axum::extract::{Json, State};
+        let app = router_app("");
+        let now = 1_800_000_000;
+        {
+            let mut db = app.db.write().await;
+            let entry = |name: &str, old_app_at, clock_off_at| crate::model::PasswordEntry {
+                name: name.into(),
+                old_app_at,
+                clock_off_at,
+                ..crate::model::PasswordEntry::default()
+            };
+            db.passwords.insert("alice-password-01".into(), entry("Алиса", Some(now - 86_400), None));
+            db.passwords.insert("bob-password-0001".into(), entry("Боб", None, Some(now - 3 * 86_400)));
+            db.passwords.insert("vera-password-001".into(), entry("Вера", Some(now - 8 * 86_400), None));
+            db.passwords.insert("gleb-password-001".into(), entry("Глеб", None, None));
+            db.main_clock_off_at = Some(now - 60);
+            db.ice_count_since = now - 2 * 86_400;
+        }
+        app.ice_unknown.store(37, std::sync::atomic::Ordering::Relaxed);
+        let view = super::ice_lock_view(&*app.db.read().await, &app, now);
+        assert_eq!(
+            view,
+            serde_json::json!({
+                "on": false,
+                "keys": [
+                    {"name": "Владелец", "old_app": null, "clock_off": now - 60},
+                    {"name": "Алиса", "old_app": now - 86_400, "clock_off": null},
+                    {"name": "Боб", "old_app": null, "clock_off": now - 3 * 86_400},
+                ],
+                "unknown": 37,
+                "since": now - 2 * 86_400,
+            })
+        );
+        let post = |value: serde_json::Value| serde_json::from_value::<super::SettingsRequest>(value).unwrap();
+        let state = || super::WebState { app: app.clone() };
+        let response = super::settings_post(State(state()), Json(post(serde_json::json!({"ice_lock": true})))).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert!(app.ice_lock.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(crate::model::load_database(&app.config_dir).unwrap().ice_lock, "the store had it first");
+        let response = super::settings_post(State(state()), Json(post(serde_json::json!({"ice_lock": false})))).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert!(!app.ice_lock.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!crate::model::load_database(&app.config_dir).unwrap().ice_lock);
+        // a settings change that does not name it leaves it alone
+        app.ice_lock.store(true, std::sync::atomic::Ordering::Relaxed);
+        app.db.write().await.ice_lock = true;
+        let response = super::settings_post(State(state()), Json(post(serde_json::json!({"prov": "vk"})))).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert!(app.ice_lock.load(std::sync::atomic::Ordering::Relaxed) && app.db.read().await.ice_lock);
+        let _ = std::fs::remove_dir_all(&app.config_dir);
+    }
+
+    /// Card p3-ice-in-channel (plan §3b.2): a key seen on an old app or with its clock off is written at most once an hour,
+    /// the owner's into its own rows; a key the store no longer holds is passed over.
+    #[tokio::test]
+    async fn a_key_is_noted_once_an_hour_and_the_owners_in_its_rows() {
+        use crate::protocol::{IceSeen, note_ice_key};
+        let app = router_app("");
+        app.db.write().await.passwords.insert("alice-password-01".into(), crate::model::PasswordEntry::default());
+        let t = 1_800_000_000;
+        note_ice_key(&app, "alice-password-01", IceSeen::OldApp, t).await;
+        note_ice_key(&app, "alice-password-01", IceSeen::OldApp, t + 3_599).await;
+        assert_eq!(app.db.read().await.passwords["alice-password-01"].old_app_at, Some(t));
+        note_ice_key(&app, "alice-password-01", IceSeen::OldApp, t + 3_600).await;
+        note_ice_key(&app, "alice-password-01", IceSeen::ClockOff, t + 10).await;
+        let db = app.db.read().await.clone();
+        assert_eq!(db.passwords["alice-password-01"].old_app_at, Some(t + 3_600));
+        assert_eq!(db.passwords["alice-password-01"].clock_off_at, Some(t + 10));
+        note_ice_key(&app, "owner-main-password", IceSeen::OldApp, t).await;
+        note_ice_key(&app, "gone-password-001", IceSeen::OldApp, t).await;
+        let db = app.db.read().await.clone();
+        assert_eq!((db.main_old_app_at, db.main_clock_off_at), (Some(t), None));
+        assert!(!db.passwords.contains_key("gone-password-001"));
+        let revision = app.db_persistence.submit(db);
+        app.db_persistence.wait(revision).await.unwrap();
+        let stored = crate::model::load_database(&app.config_dir).unwrap();
+        assert_eq!(stored.passwords["alice-password-01"].clock_off_at, Some(t + 10));
+        assert_eq!(stored.main_old_app_at, Some(t));
+        let _ = std::fs::remove_dir_all(&app.config_dir);
+    }
+
+    /// Card p3-ice-in-channel (plan §3b.4): a server run by the swg panel takes the lock from desired.json — on with
+    /// `"ice_lock": true`, off once it goes — kept in its store as standalone.
+    #[tokio::test]
+    async fn a_desired_server_locks_on_the_panels_word_and_unlocks_when_it_goes() {
+        let app = router_app("");
+        let path = app.config_dir.join("desired.json");
+        std::fs::write(&path, r#"{"passwords": [], "ice_lock": true}"#).unwrap();
+        crate::swgpanel_reconcile_desired(&app, &path).await;
+        assert!(app.ice_lock.load(std::sync::atomic::Ordering::Relaxed) && app.db.read().await.ice_lock);
+        std::fs::write(&path, r#"{"passwords": []}"#).unwrap();
+        crate::swgpanel_reconcile_desired(&app, &path).await;
+        assert!(!app.ice_lock.load(std::sync::atomic::Ordering::Relaxed) && !app.db.read().await.ice_lock);
+        // an unreadable file changes nothing
+        app.ice_lock.store(true, std::sync::atomic::Ordering::Relaxed);
+        std::fs::write(&path, "{").unwrap();
+        crate::swgpanel_reconcile_desired(&app, &path).await;
+        assert!(app.ice_lock.load(std::sync::atomic::Ordering::Relaxed));
+        let _ = std::fs::remove_dir_all(&app.config_dir);
+    }
+
     #[tokio::test]
     async fn the_provider_is_vk_or_dion_and_the_dion_accounts_removal_keeps_a_way_that_still_works() {
         use axum::extract::{Json, State};
@@ -12909,6 +13207,7 @@ mod tests {
                 "clearHubSearch",
                 "clearLogs",
                 "clearMainSearch",
+                "confirmIceLock",
                 "copyClientSubLink",
                 "copyGroupAdminLink",
                 "copyGroupSubLink",
@@ -12946,6 +13245,7 @@ mod tests {
                 "openEditClientDlgByPassword",
                 "openEditRoutingRuleDlg",
                 "openGroupDlg",
+                "openIceLockDlg",
                 "openImportExportDlg",
                 "openLinksAndTokensDlg",
                 "openNewClientDlg",
@@ -12974,6 +13274,7 @@ mod tests {
                 "switchImportExportTab",
                 "switchTab",
                 "toggleGroupInlineEdit",
+                "toggleIceLock",
                 "toggleLoggingActive",
                 "togglePasswordReveal",
                 "toggleRuleTargetItem",
@@ -13232,6 +13533,8 @@ mod tests {
             logs: std::sync::Mutex::new(std::collections::VecDeque::new()),
             logging_active: AtomicBool::new(false),
             stream_debug_active: std::sync::Arc::new(AtomicBool::new(false)),
+            ice_lock: std::sync::Arc::new(AtomicBool::new(false)),
+            ice_unknown: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             log_file_path: dir.join("csqtt.log"),
             proxy_route: tokio::sync::RwLock::new(None),
             proxy_operation: tokio::sync::Mutex::new(()),

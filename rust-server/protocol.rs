@@ -74,6 +74,18 @@ const SETUP_BUDGET_PER_TICK: usize = 1024;
 /// address at most one of them a tick, so one flooding address never takes the others' share (the review's F21)
 const TURN_REQUESTS_PER_TICK: usize = 8;
 const DTLS_TABLE_LIMIT: usize = 1024;
+/// Card p3-ice-in-channel (plan §3b.2): how long an address a check opened may start a handshake, and how long an
+/// unknown address is remembered so it counts once
+const ICE_OPENED_MS: u64 = 30_000;
+/// The most addresses either map keeps: past it a new opening is not kept (its hello waits for a later check) and a new
+/// unknown address is not counted — the count is a floor under a flood
+const ICE_ADDRESS_LIMIT: usize = 65_536;
+/// How long an opening check's id is kept (twice the 10-minute freshness window), and the most kept: a server opening more
+/// than ~110 streams a second for 20 minutes shortens its own replay guard
+const ICE_ID_SECS: u64 = 1_200;
+const ICE_ID_LIMIT: usize = 1 << 17;
+/// How often the unknown count goes to the store while it moves
+const ICE_UNKNOWN_PUBLISH_MS: u64 = 60_000;
 const UNAUTHENTICATED_SETUP_LOG_INTERVAL_MS: u64 = 10_000;
 pub(crate) static SESSION_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 static ROUTE_REGISTRATION_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -1663,6 +1675,15 @@ pub(crate) enum ProtocolCommand {
     },
 }
 
+/// Card p3-ice-in-channel: why a key goes into the lock's list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IceSeen {
+    /// a DTLS session made by a GETCONF without `i1`: an app that sends no checks
+    OldApp,
+    /// a valid opening check whose minute is more than 10 from the server's
+    ClockOff,
+}
+
 enum ControlEvent {
     SessionCreated(Arc<Session>),
     SessionClosed {
@@ -1690,6 +1711,10 @@ enum ControlEvent {
         sent_carriers: usize,
     },
     IoCounters(IoCounters),
+    /// Card p3-ice-in-channel (plan §3b.2): a key seen on an app that sends no checks, or with its phone's clock off
+    IceKey { password: Arc<str>, seen: IceSeen },
+    /// Card p3-ice-in-channel: the unknown addresses since the server started, once a minute while the count moves
+    IceUnknown(u64),
     /// «С сервера»: a client with no tunnel yet asks the tunnel port for its first TURN logins (Q30), its request opened
     /// by its password's key.
     TurnRequest {
@@ -1767,6 +1792,8 @@ pub async fn start(app: Arc<App>) -> Result<ProtocolRuntime> {
         let shared = EngineShared {
             global_up: app.bytes_from_client.clone(),
             global_down: app.bytes_to_client.clone(),
+            ice_lock: app.ice_lock.clone(),
+            ice_unknown: app.ice_unknown.clone(),
         };
         move || {
             let (credentials, epochs) = latest_engine_state();
@@ -2038,6 +2065,21 @@ struct ProtocolEngine {
     /// Card p3-ice-in-channel: the server's own checks' tie-breaker and network id, drawn once a start
     ice_tie_breaker: [u8; 8],
     ice_network_id: u16,
+    /// Card p3-ice-in-channel (plan §3b.2): the lock's switch, and its value as the last tick read it
+    ice_lock: Arc<AtomicBool>,
+    ice_locked: bool,
+    /// addresses a valid opening check opened, and when (ms) — kept with the lock on or off
+    ice_opened: HashMap<SocketAddr, u64>,
+    /// the ids of the checks that opened, with when (wall s), oldest first, and the same as a set
+    ice_ids: VecDeque<([u8; 12], u64)>,
+    ice_id_set: HashSet<[u8; 12]>,
+    /// unknown addresses of the last 30 s (each counted once), the count since the server started (outlives a
+    /// dataplane restart), and what of it went to the store last
+    ice_unknown_seen: HashMap<SocketAddr, u64>,
+    ice_unknown: Arc<AtomicU64>,
+    ice_unknown_published: u64,
+    last_ice_unknown_publish_ms: u64,
+    ice_ended: Vec<EndpointKey>,
 }
 
 struct StreamControlAction {
@@ -2058,6 +2100,9 @@ struct StreamRepairLog {
 struct EngineShared {
     global_up: Arc<AtomicU64>,
     global_down: Arc<AtomicU64>,
+    /// Card p3-ice-in-channel: the lock's switch and the unknown count (App's)
+    ice_lock: Arc<AtomicBool>,
+    ice_unknown: Arc<AtomicU64>,
 }
 
 impl ProtocolEngine {
@@ -2122,6 +2167,16 @@ impl ProtocolEngine {
             next_frag_packet_id: 1,
             ice_tie_breaker,
             ice_network_id,
+            ice_locked: shared.ice_lock.load(Ordering::Relaxed),
+            ice_lock: shared.ice_lock,
+            ice_opened: HashMap::new(),
+            ice_ids: VecDeque::new(),
+            ice_id_set: HashSet::new(),
+            ice_unknown_seen: HashMap::new(),
+            ice_unknown: shared.ice_unknown,
+            ice_unknown_published: 0,
+            last_ice_unknown_publish_ms: 0,
+            ice_ended: Vec::new(),
         };
         engine.publish_session_gauges();
         engine.publish_memory_gauges();
@@ -2564,6 +2619,8 @@ impl ProtocolEngine {
             self.report_unauthenticated_setup(peer, wire.len());
             return;
         };
+        // card p3-ice-in-channel: a session on a handshake's keys is DTLS's, the one the lock gates; a WRAP one is not
+        let old_app = (bound.is_some() && !getconf_ice(&plain)).then(|| password.clone());
         let slot = self.create_legacy_session(
             peer,
             local_ip,
@@ -2606,6 +2663,9 @@ impl ProtocolEngine {
             );
         }
         self.place_new_session(slot, plain);
+        if let Some(password) = old_app {
+            self.note_old_app(password);
+        }
     }
 
     fn record_uplink_source_drop(&mut self, slot: usize) {
@@ -2647,10 +2707,9 @@ impl ProtocolEngine {
     /// Card p3-ice-in-channel (plan §3.6): a client's check. From an address with a session, the session's password is
     /// known: its pair (made at the first valid check, again when the run's ufrag changes) verifies it, it is answered
     /// and counts as the session's inbound, and the server's own check may follow. From a new address — the stream's
-    /// opening — one of the tick's setup slots, as any stranger's datagram, then each password whose ufrag for the
-    /// check's `C` is the check's `S` (one HMAC a password), and its pwd. Anything that does not verify gets nothing: a
-    /// scanner learns nothing, and a spoofed source draws less than it sends (an answer is 64 bytes, a check 104).
-    /// The client's answer to the server's own check needs nothing.
+    /// opening — [`Self::open_by_check`]. Anything that does not verify gets nothing: a scanner learns nothing, and a
+    /// spoofed source draws less than it sends (an answer is 64 bytes, a check 104). The client's answer to the server's
+    /// own check needs nothing.
     fn handle_stun(
         &mut self,
         peer: SocketAddr,
@@ -2658,6 +2717,10 @@ impl ProtocolEngine {
         packet: &[u8],
         sink: &mut impl PacketOutput,
     ) {
+        let Some(slot) = self.session_at(EndpointKey::new(peer, local_ip)) else {
+            self.open_by_check(peer, local_ip, packet, sink);
+            return;
+        };
         let Some(message) = crate::ice::Message::parse(packet) else {
             return;
         };
@@ -2671,13 +2734,7 @@ impl ProtocolEngine {
             return;
         };
         let look = crate::ice::Look::of_check(&message);
-        let slot = self
-            .by_peer
-            .get(&EndpointKey::new(peer, local_ip))
-            .copied()
-            .or_else(|| local_ip.and_then(|_| self.by_peer.get(&EndpointKey::new(peer, None)).copied()))
-            .filter(|slot| self.sessions.contains(*slot));
-        if let Some(slot) = slot {
+        {
             let pair = match self.sessions[slot].ice.as_deref() {
                 Some(state) if state.pair.c == c && state.pair.s() == s => Some(state.pair),
                 _ => {
@@ -2707,22 +2764,128 @@ impl ProtocolEngine {
             }
             send_stun(sink, peer, local_ip, &crate::ice::answer(&message.transaction, peer, &pair.ps));
             self.own_check(slot, sink);
-            return;
         }
+    }
+
+    /// The live session at `key`, or at its address with no local address (as `handle_dtls` looks).
+    fn session_at(&self, key: EndpointKey) -> Option<usize> {
+        self.by_peer
+            .get(&key)
+            .copied()
+            .or_else(|| key.local_ip.and_then(|_| self.by_peer.get(&EndpointKey::new(key.peer, None)).copied()))
+            .filter(|slot| self.sessions.contains(*slot))
+    }
+
+    /// Card p3-ice-in-channel (plan §3.6, §3b.2): a STUN message from an address with no session — a stream's opening
+    /// check. One of the tick's setup slots, as any stranger's datagram, then each password whose ufrag for the check's
+    /// `C` is its `S` (one HMAC a password) and its pwd. A valid check opens the address for 30 s: with the lock off on
+    /// its MESSAGE-INTEGRITY alone, with it on only when its minute is within 10 of the server's and its id never opened
+    /// before; one that opens is answered. A valid check whose minute is stale marks its key «clock off», lock on or
+    /// off. Anything that does not open — a stranger's Binding, a check under no password or tampered with, under the
+    /// lock a stale or replayed one — gets nothing, and its address counts unknown.
+    fn open_by_check(&mut self, peer: SocketAddr, local_ip: Option<IpAddr>, packet: &[u8], sink: &mut impl PacketOutput) {
         if self.setup_budget == 0 {
             return;
         }
         self.setup_budget -= 1;
-        let Some(pair) = self
-            .credentials
-            .entries
-            .iter()
-            .filter_map(|credential| credential.ice.pair_of(&c, s))
-            .find(|pair| message.verify(&pair.ps))
-        else {
+        match self.opening_answer(peer, packet) {
+            Some(answer) => send_stun(sink, peer, local_ip, &answer),
+            None => self.note_unknown(peer),
+        }
+    }
+
+    fn opening_answer(&mut self, peer: SocketAddr, packet: &[u8]) -> Option<Vec<u8>> {
+        let message = crate::ice::Message::parse(packet)?;
+        if message.kind != crate::ice::BINDING_REQUEST || !message.is_controlling() {
+            return None;
+        }
+        let (s, c) = message.ufrags()?;
+        let c = <[u8; crate::ice::UFRAG_LEN]>::try_from(c).ok()?;
+        let now_slot = u32::try_from(self.wall_now / 60).unwrap_or(u32::MAX);
+        let (password, slot, pair) = self.credentials.entries.iter().find_map(|credential| {
+            let pair = credential.ice.pair_of(&c, s).filter(|pair| message.verify(&pair.ps))?;
+            Some((credential.password.clone(), credential.ice.slot_of(&message.transaction, now_slot), pair))
+        })?;
+        let fresh = slot.is_some_and(|slot| crate::ice::fresh(slot, now_slot));
+        if !fresh {
+            let _ = self.control_tx.try_send(ControlEvent::IceKey { password, seen: IceSeen::ClockOff });
+        }
+        let reused = self.ice_id_set.contains(&message.transaction);
+        if self.ice_locked && (!fresh || reused) {
+            return None;
+        }
+        if fresh && !reused {
+            if self.ice_ids.len() >= ICE_ID_LIMIT
+                && let Some((oldest, _)) = self.ice_ids.pop_front()
+            {
+                self.ice_id_set.remove(&oldest);
+            }
+            self.ice_ids.push_back((message.transaction, self.wall_now));
+            self.ice_id_set.insert(message.transaction);
+        }
+        if self.ice_opened.len() < ICE_ADDRESS_LIMIT || self.ice_opened.contains_key(&peer) {
+            self.ice_opened.insert(peer, self.monotonic_ms);
+        }
+        Some(crate::ice::answer(&message.transaction, peer, &pair.ps))
+    }
+
+    /// Card p3-ice-in-channel (plan §3b.2): an address no key could be tied to, counted once while it is remembered.
+    fn note_unknown(&mut self, peer: SocketAddr) {
+        if self.ice_unknown_seen.len() >= ICE_ADDRESS_LIMIT || self.ice_unknown_seen.contains_key(&peer) {
             return;
-        };
-        send_stun(sink, peer, local_ip, &crate::ice::answer(&message.transaction, peer, &pair.ps));
+        }
+        self.ice_unknown_seen.insert(peer, self.monotonic_ms);
+        self.ice_unknown.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Card p3-ice-in-channel (plan §3b.2), once a second: a handshake that ended with no session from an address no
+    /// check opened counts it unknown (a scanner, or an old app's failed start); opened and unknown addresses go after
+    /// 30 s, opening ids after 20 minutes; the count goes to the store once a minute while it moves. `ended`: the
+    /// handshake entries just pruned — a handshake is kept under its local address and with none, so one address's
+    /// entries are taken together, under the key that has one.
+    fn ice_maintenance(&mut self, ended: &mut Vec<EndpointKey>) {
+        ended.sort_unstable_by_key(|key| key.peer);
+        ended.dedup_by(|later, kept| {
+            if later.peer != kept.peer {
+                return false;
+            }
+            kept.local_ip = kept.local_ip.or(later.local_ip);
+            true
+        });
+        for key in ended.drain(..) {
+            if !self.ice_admits(key) {
+                self.note_unknown(key.peer);
+            }
+        }
+        let now = self.monotonic_ms;
+        self.ice_opened.retain(|_, at| now.saturating_sub(*at) <= ICE_OPENED_MS);
+        self.ice_unknown_seen.retain(|_, at| now.saturating_sub(*at) <= ICE_OPENED_MS);
+        while let Some((id, at)) = self.ice_ids.front()
+            && self.wall_now.saturating_sub(*at) > ICE_ID_SECS
+        {
+            self.ice_id_set.remove(id);
+            self.ice_ids.pop_front();
+        }
+        let count = self.ice_unknown.load(Ordering::Relaxed);
+        if count != self.ice_unknown_published
+            && now.saturating_sub(self.last_ice_unknown_publish_ms) >= ICE_UNKNOWN_PUBLISH_MS
+            && self.control_tx.try_send(ControlEvent::IceUnknown(count)).is_ok()
+        {
+            self.ice_unknown_published = count;
+            self.last_ice_unknown_publish_ms = now;
+        }
+    }
+
+    /// Card p3-ice-in-channel (plan §3b.1): whether a handshake may start from `key` under the lock — its address opened
+    /// by a check in the last 30 s, or holding a session (its own relay allocation starting a stream again).
+    fn ice_admits(&self, key: EndpointKey) -> bool {
+        self.ice_opened.contains_key(&key.peer) || self.session_at(key).is_some()
+    }
+
+    /// Card p3-ice-in-channel (plan §3b.2): a DTLS session made by a GETCONF without `i1` — an app that sends no checks,
+    /// which the lock would cut — goes to the control thread for the panel's list (it writes a key once an hour).
+    fn note_old_app(&self, password: Arc<str>) {
+        let _ = self.control_tx.try_send(ControlEvent::IceKey { password, seen: IceSeen::OldApp });
     }
 
     /// Card p3-ice-in-channel (plan §3.5): the server's own consent check to a session whose client checked within the
@@ -2862,10 +3025,12 @@ impl ProtocolEngine {
                             "[CSQTT] DTLS: рукопожатие с {peer} завершено, SRTP-ключи согласованы, GETCONF {} байт внутри DTLS",
                             app_data.len()
                         );
+                        let password: Arc<str> = Arc::from(password);
+                        let old_app = (!getconf_ice(&app_data)).then(|| password.clone());
                         let slot = self.create_legacy_session(
                             peer,
                             local_ip,
-                            Arc::from(password),
+                            password,
                             device,
                             dtls_keys.client_cipher_key,
                             111,
@@ -2879,6 +3044,9 @@ impl ProtocolEngine {
                         log_session_keys(peer, false);
                         if let Some(session) = self.sessions.get(slot) {
                             self.publish_created_session(session, app_data);
+                        }
+                        if let Some(password) = old_app {
+                            self.note_old_app(password);
                         }
                     }
                     _ => {
@@ -2924,6 +3092,13 @@ impl ProtocolEngine {
             }
         }
 
+        // card p3-ice-in-channel (plan §3b.1, the operator's «Stay silent»): under the lock a handshake starts only from an
+        // address a fresh check opened, or one holding a session — before the setup budget and the «full» alert, so a
+        // scanner's hello gets nothing at all; one map lookup a new hello, nothing on the data path
+        if self.ice_locked && !self.ice_admits(endpoint_key) {
+            self.note_unknown(peer);
+            return;
+        }
         let full = self.sessions.len() >= MAX_ACTIVE_SESSIONS;
         if full || self.setup_budget == 0 {
             eprintln!(
@@ -4048,6 +4223,7 @@ impl DataplaneLogic for ProtocolEngine {
         }
         self.setup_budget = SETUP_BUDGET_PER_TICK;
         self.turn_budget = TURN_REQUESTS_PER_TICK;
+        self.ice_locked = self.ice_lock.load(Ordering::Relaxed);
         self.turn_sources.clear();
         if self
             .monotonic_ms
@@ -4083,10 +4259,23 @@ impl DataplaneLogic for ProtocolEngine {
                 );
                 self.remove_slot_with_reason(slot, reason);
             }
-            self.dtls_handshakes
-                .retain(|_, (_, _, created_ms)| monotonic_ms.saturating_sub(*created_ms) <= 10_000);
-            self.dtls_negotiated
-                .retain(|_, (_, _, created_ms)| monotonic_ms.saturating_sub(*created_ms) <= 10_000);
+            let mut ended = std::mem::take(&mut self.ice_ended);
+            self.dtls_handshakes.retain(|key, (_, _, created_ms)| {
+                let keep = monotonic_ms.saturating_sub(*created_ms) <= 10_000;
+                if !keep {
+                    ended.push(*key);
+                }
+                keep
+            });
+            self.dtls_negotiated.retain(|key, (_, _, created_ms)| {
+                let keep = monotonic_ms.saturating_sub(*created_ms) <= 10_000;
+                if !keep {
+                    ended.push(*key);
+                }
+                keep
+            });
+            self.ice_maintenance(&mut ended);
+            self.ice_ended = ended;
         }
         self.reconcile_streams(sink);
         self.sweep_idle_epochs();
@@ -4670,6 +4859,15 @@ async fn control_loop(app: Arc<App>, mut receiver: mpsc::Receiver<ControlEvent>)
                 }
                 last_io = counters;
             }
+            ControlEvent::IceKey { password, seen } => note_ice_key(&app, &password, seen, now()).await,
+            ControlEvent::IceUnknown(count) => {
+                let mut db = app.db.write().await;
+                let value = format!("{count} {}", app.started);
+                if db.ice_unknown != value {
+                    db.ice_unknown = value;
+                    app.db_persistence.submit(db.clone());
+                }
+            }
             ControlEvent::TurnRequest { peer, local_ip, password, request } => {
                 // not under the job permits: an answer may wait on VK for seconds, and vk_server's limits (a source,
                 // a password, one in flight a request) bound what a flood costs before VK is asked
@@ -4678,6 +4876,32 @@ async fn control_loop(app: Arc<App>, mut receiver: mpsc::Receiver<ControlEvent>)
             }
         }
     }
+}
+
+/// Card p3-ice-in-channel (plan §3b.2): how long a key's `old_app_at` / `clock_off_at` stands before it is written again.
+const ICE_NOTE_SECS: i64 = 3_600;
+
+/// Card p3-ice-in-channel (plan §3b.2): a key seen on an app that sends no checks, or with its phone's clock off, into
+/// the store for the lock's list — at most once an hour a key (the time it holds is the model's), so a run's streams cost
+/// one write; the owner's key in its meta rows (a store from before may also hold it as a row, which the panel passes
+/// over). A key the store no longer holds is passed over.
+pub(crate) async fn note_ice_key(app: &App, password: &str, seen: IceSeen, now: i64) {
+    let due = |at: Option<i64>| at.is_none_or(|at| now.saturating_sub(at) >= ICE_NOTE_SECS);
+    let mut guard = app.db.write().await;
+    let db = &mut *guard;
+    let main = secret_eq(password, &db.main_password);
+    let at = match (main, db.passwords.get_mut(password), seen) {
+        (true, _, IceSeen::OldApp) => &mut db.main_old_app_at,
+        (true, _, IceSeen::ClockOff) => &mut db.main_clock_off_at,
+        (false, Some(entry), IceSeen::OldApp) => &mut entry.old_app_at,
+        (false, Some(entry), IceSeen::ClockOff) => &mut entry.clock_off_at,
+        (false, None, _) => return,
+    };
+    if !due(*at) {
+        return;
+    }
+    *at = Some(now);
+    app.db_persistence.submit(db.clone());
 }
 
 /// «С сервера» (Q30): a direct request's answer — the logins of its password and device, or why none, sealed under
@@ -5473,6 +5697,9 @@ struct ClientCaps {
     call: bool,
     /// `r1`: numbers voice and video each on its own SSRC, and takes them so (card p3-rtp-header-like-vk)
     rtp: bool,
+    /// `i1`: opens each stream with an ICE check and keeps them going (card p3-ice-in-channel) — a key whose DTLS session
+    /// comes without it is listed as one the lock would cut
+    ice: bool,
 }
 
 impl ClientCaps {
@@ -5489,6 +5716,7 @@ impl ClientCaps {
                 "t1" => caps.turn_logins = true,
                 "c1" => caps.call = true,
                 "r1" => caps.rtp = true,
+                "i1" => caps.ice = true,
                 _ => {}
             }
         }
@@ -5515,6 +5743,14 @@ fn getconf_words(payload: &[u8]) -> GetconfWords {
     let parts: Vec<&str> = content.trim().split('|').collect();
     let caps = ClientCaps::from_getconf(&parts);
     GetconfWords { call: caps.call, rtp: caps.rtp }
+}
+
+/// Card p3-ice-in-channel: whether a GETCONF's client checks (`i1`).
+fn getconf_ice(payload: &[u8]) -> bool {
+    std::str::from_utf8(payload)
+        .ok()
+        .and_then(|text| text.strip_prefix("GETCONF:"))
+        .is_some_and(|content| ClientCaps::from_getconf(&content.trim().split('|').collect::<Vec<_>>()).ice)
 }
 
 /// S8: the hashes this credential's link carries (web_panel's link builders take the same inputs).
@@ -6916,6 +7152,8 @@ mod tests {
             EngineShared {
                 global_up: Arc::new(AtomicU64::new(0)),
                 global_down: Arc::new(AtomicU64::new(0)),
+                ice_lock: Arc::new(AtomicBool::new(false)),
+                ice_unknown: Arc::new(AtomicU64::new(0)),
             },
         );
         (engine, control_rx)
@@ -8916,5 +9154,253 @@ mod tests {
         assert!(verified_answer(&answers(&mut engine, stranger, &check)[0], &teams.ps, stranger));
         let (dion, check) = ice_check_as("call-password", b"Dn02", true, crate::ice::Look::Dion);
         assert!(verified_answer(&answers(&mut engine, stranger, &check)[0], &dion.ps, stranger));
+    }
+
+    // ---- card p3-ice-in-channel, 6b: the lock ----
+
+    /// An opening check of [password] made [slot_offset] minutes from the engine's clock (its own, so a minute turning
+    /// over between the two never moves the window).
+    fn opening_check(engine: &ProtocolEngine, password: &str, c: &[u8; 4], slot_offset: i64) -> (crate::ice::Pair, Vec<u8>) {
+        let key = crate::ice::IceKey::of(&derive_wrap_key(password).unwrap());
+        let pair = key.pair(*c, crate::ice::Look::Vk);
+        let slot = u32::try_from(engine.wall_now as i64 / 60 + slot_offset).unwrap();
+        let id = crate::ice::client_transaction(&key, &rand::random::<[u8; 8]>(), slot);
+        (pair, crate::ice::client_check(&pair, &id, &[1; 8], 3, true, crate::ice::Look::Vk))
+    }
+
+    fn hello() -> Vec<u8> {
+        crate::dtls::DtlsClientHandshake::new().unwrap().start().unwrap()
+    }
+
+    /// A plain STUN Binding with no attributes: what a STUN scanner sends.
+    fn bare_binding() -> Vec<u8> {
+        let mut binding = vec![0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42];
+        binding.extend_from_slice(&[7; 12]);
+        binding
+    }
+
+    /// The engine's clock `ms` on, and a tick: its 1-s maintenance runs.
+    fn tick_after(engine: &mut ProtocolEngine, ms: u64) {
+        engine.started = engine.started.checked_sub(Duration::from_millis(ms)).unwrap();
+        engine.on_tick(&mut NoSink);
+    }
+
+    fn ice_events(events: &mut mpsc::Receiver<ControlEvent>) -> Vec<(String, IceSeen)> {
+        let mut seen = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let ControlEvent::IceKey { password, seen: why } = event {
+                seen.push((password.to_string(), why));
+            }
+        }
+        seen
+    }
+
+    fn unknown(engine: &ProtocolEngine) -> u64 {
+        engine.ice_unknown.load(Ordering::Relaxed)
+    }
+
+    /// §3b.1–§3b.2, the lock off (every server today): every hello is answered and nothing is refused; a valid check opens
+    /// its address on its MESSAGE-INTEGRITY alone, stale or seen before, and a stale one names its key «clock off»; what no
+    /// key can be tied to — a stranger's Binding, a handshake that ended with no session from an address no check opened —
+    /// counts once while it is remembered.
+    #[test]
+    fn the_lock_off_answers_every_hello_and_counts_what_no_check_opened() {
+        let (mut engine, mut events) = fixture_engine("lock-password");
+        engine.on_tick(&mut NoSink);
+        assert!(!engine.ice_locked);
+        let at = |host: u8| SocketAddr::from(([198, 51, 100, host], 47000));
+        // a stranger's hello: answered, as on every server since 2.5
+        assert_eq!(answers(&mut engine, at(1), &hello()).len(), 1);
+        // a fresh check opens its address and keeps its id; its hello is answered
+        let (pair, check) = opening_check(&engine, "lock-password", b"Op01", 0);
+        assert!(verified_answer(&answers(&mut engine, at(2), &check)[0], &pair.ps, at(2)));
+        assert!(engine.ice_opened.contains_key(&at(2)) && engine.ice_ids.len() == 1);
+        assert_eq!(answers(&mut engine, at(2), &hello()).len(), 1);
+        // the same check replayed from elsewhere, and a stale one: still answered with the lock off
+        assert_eq!(answers(&mut engine, at(3), &check).len(), 1);
+        let (stale_pair, stale) = opening_check(&engine, "lock-password", b"Op02", -11);
+        assert!(verified_answer(&answers(&mut engine, at(4), &stale)[0], &stale_pair.ps, at(4)));
+        assert_eq!(ice_events(&mut events), [("lock-password".to_owned(), IceSeen::ClockOff)]);
+        assert_eq!(engine.ice_ids.len(), 1, "neither a replayed nor a stale id is kept");
+        // within the window either side: not stale
+        let (_, edge) = opening_check(&engine, "lock-password", b"Op03", 10);
+        assert_eq!(answers(&mut engine, at(5), &edge).len(), 1);
+        assert!(ice_events(&mut events).is_empty());
+        // a stranger's Binding: nothing, counted once while remembered
+        assert!(answers(&mut engine, at(6), &bare_binding()).is_empty());
+        assert!(answers(&mut engine, at(6), &bare_binding()).is_empty());
+        assert_eq!(unknown(&engine), 1);
+        // 11 s on: the stranger's handshake ended with no session and counts; the checked address's does not
+        assert_eq!(engine.dtls_handshakes.len(), 2);
+        tick_after(&mut engine, 11_000);
+        assert!(engine.dtls_handshakes.is_empty());
+        assert_eq!(unknown(&engine), 2);
+        assert!(engine.ice_opened.contains_key(&at(2)), "an opened address stays 30 s");
+        // 30 s on: opened and unknown addresses go, the ids stay (20 minutes)
+        tick_after(&mut engine, 31_000);
+        assert!(engine.ice_opened.is_empty() && engine.ice_unknown_seen.is_empty());
+        assert_eq!(engine.ice_ids.len(), 2, "at(2)'s and at(5)'s");
+        assert!(answers(&mut engine, at(6), &bare_binding()).is_empty());
+        assert_eq!(unknown(&engine), 3, "remembered no longer: counted again");
+    }
+
+    /// §3b.1, the lock on (the operator's «Stay silent»): a hello is answered only from an address a fresh, unused, valid
+    /// check opened, or one holding a session; anything else gets nothing — not a setup slot, not the «full» alert — and
+    /// counts unknown; a stale check is not answered and names its key; a replayed one opens nothing; turning it on ends no
+    /// session, and a WRAP client's GETCONF still makes one.
+    #[test]
+    fn the_lock_answers_a_hello_only_where_a_fresh_check_opened() {
+        let (mut engine, mut events) = fixture_engine_of(&["call-password", "wire-password"]);
+        let (session_peer, _, _) = call_session(&mut engine, 60, false);
+        engine.ice_lock.store(true, Ordering::Relaxed);
+        engine.on_tick(&mut NoSink);
+        assert!(engine.ice_locked);
+        assert_eq!(engine.sessions.len(), 1, "turning it on ends nobody's session");
+        let at = |host: u8| SocketAddr::from(([198, 51, 100, host], 48000));
+        // a stranger's hello: silence, no setup slot spent, no handshake kept, counted
+        let budget = engine.setup_budget;
+        assert!(answers(&mut engine, at(1), &hello()).is_empty());
+        assert_eq!(engine.setup_budget, budget);
+        assert!(engine.dtls_handshakes.is_empty());
+        assert_eq!(unknown(&engine), 1);
+        // a fresh check: answered, and its address's hello too
+        let (pair, check) = opening_check(&engine, "call-password", b"Lk01", 0);
+        assert!(verified_answer(&answers(&mut engine, at(2), &check)[0], &pair.ps, at(2)));
+        assert_eq!(answers(&mut engine, at(2), &hello()).len(), 1);
+        // the same check replayed from another address: nothing, and nothing for its hello
+        assert!(answers(&mut engine, at(3), &check).is_empty());
+        assert!(answers(&mut engine, at(3), &hello()).is_empty());
+        // a stale one: not answered, its key named; its address's hello refused
+        let (_, stale) = opening_check(&engine, "call-password", b"Lk02", -11);
+        assert!(answers(&mut engine, at(4), &stale).is_empty());
+        assert!(answers(&mut engine, at(4), &hello()).is_empty());
+        assert_eq!(ice_events(&mut events), [("call-password".to_owned(), IceSeen::ClockOff)]);
+        // a check under no password and a stranger's Binding: nothing
+        let (_, foreign) = opening_check(&engine, "not-a-password", b"Lk03", 0);
+        assert!(answers(&mut engine, at(5), &foreign).is_empty());
+        assert!(answers(&mut engine, at(6), &bare_binding()).is_empty());
+        assert_eq!(unknown(&engine), 5, "at(3), at(4), at(5), at(6) beside at(1)");
+        // a session's own address (its relay allocation starting a stream again): its hello is answered
+        assert_eq!(answers(&mut engine, session_peer, &hello()).len(), 1);
+        // a WRAP client's GETCONF (sealed under its password, nothing for a scanner to learn) makes its session
+        engine.on_udp(at(7), None, &mut fixture_wire(), &mut NoSink);
+        assert!(engine.session_at(EndpointKey::new(at(7), None)).is_some());
+        // off again: a stranger's hello is answered
+        engine.ice_lock.store(false, Ordering::Relaxed);
+        engine.on_tick(&mut NoSink);
+        assert_eq!(answers(&mut engine, at(8), &hello()).len(), 1);
+    }
+
+    /// §3b.1: the gate comes before the «full» alert — a full server under the lock sends a stranger's hello nothing,
+    /// where an open full one answers it with the 15-byte alert.
+    #[test]
+    fn a_full_locked_server_sends_a_strangers_hello_no_alert() {
+        let (mut engine, _events) = fixture_engine("full-password");
+        for n in 0..MAX_ACTIVE_SESSIONS {
+            let address = SocketAddr::from(([10, 2, (n >> 8) as u8, n as u8], 40000));
+            engine.create_legacy_session(
+                address,
+                None,
+                Arc::from("full-password"),
+                DeviceKey::Legacy,
+                [7; 32],
+                111,
+                true,
+                1,
+                "full-salt",
+                None,
+                None,
+                GetconfWords::default(),
+            );
+        }
+        let stranger = SocketAddr::from(([198, 51, 100, 99], 46000));
+        assert_eq!(answers(&mut engine, stranger, &hello()).len(), 1, "open: the alert");
+        engine.ice_lock.store(true, Ordering::Relaxed);
+        engine.on_tick(&mut NoSink);
+        assert!(answers(&mut engine, SocketAddr::from(([198, 51, 100, 98], 46000)), &hello()).is_empty());
+    }
+
+    /// §3b.2: the key of a DTLS session whose GETCONF says no `i1` — an app that sends no checks, which the lock would cut —
+    /// goes to the control thread after the session's own events, on either way a DTLS session is made; one with `i1`
+    /// does not, nor a WRAP session (the lock does not cut it).
+    #[test]
+    fn a_dtls_session_without_i1_names_its_key_and_no_other_does() {
+        let (mut engine, mut events) = fixture_engine_of(&["call-password", "wire-password"]);
+        let old = "GETCONF:9000|call-password|7|salt|1|20|caps=h1,c1,r1";
+        let new = "GETCONF:9000|call-password|7|salt|1|20|caps=h1,c1,r1,i1";
+        assert!(getconf_ice(new.as_bytes()) && !getconf_ice(old.as_bytes()));
+        assert!(!getconf_ice(b"GETCONF:9000|caps=i1|7|salt|1|20"), "field 1 is the password");
+        // the GETCONF inside the handshake's last flight
+        for (host, getconf, named) in [(90u8, old, true), (91, new, false)] {
+            let peer = SocketAddr::from(([198, 51, 100, host], 46000));
+            let mut client = crate::dtls::DtlsClientHandshake::new().unwrap();
+            let flight = answers(&mut engine, peer, &client.start().unwrap());
+            let mut last = client.handle_datagram(&flight[0]).unwrap().unwrap();
+            last.extend_from_slice(&client.write_application_data(getconf.as_bytes()).unwrap());
+            answers(&mut engine, peer, &last);
+            assert!(engine.session_at(EndpointKey::new(peer, None)).is_some());
+            let kinds: Vec<&str> = std::iter::from_fn(|| events.try_recv().ok())
+                .map(|event| match event {
+                    ControlEvent::SessionCreated(_) => "created",
+                    ControlEvent::IceKey { password, seen: IceSeen::OldApp } if &*password == "call-password" => "old app",
+                    _ => "other",
+                })
+                .filter(|kind| *kind != "other")
+                .collect();
+            assert_eq!(kinds, if named { vec!["created", "old app"] } else { vec!["created"] }, "{getconf}: the session's own first");
+        }
+        // the first GETCONF on the handshake's keys (bound, or an old client's own)
+        for (host, getconf, named) in [(92u8, old, true), (93, new, false)] {
+            let peer = SocketAddr::from(([198, 51, 100, host], 46000));
+            let handshake = negotiated(&mut engine, peer, host);
+            let bound = bound_key("call-password", &handshake);
+            engine.handle_unknown_legacy(peer, None, &client_srtp(&bound.client_cipher_key, getconf.as_bytes()));
+            assert!(engine.session_at(EndpointKey::new(peer, None)).is_some());
+            let expected = if named { vec![("call-password".to_owned(), IceSeen::OldApp)] } else { vec![] };
+            assert_eq!(ice_events(&mut events), expected, "{getconf}");
+        }
+        // WRAP: no handshake, no name
+        engine.handle_unknown_legacy(SocketAddr::from(([198, 51, 100, 94], 46000)), None, &fixture_wire());
+        assert_eq!(engine.sessions.len(), 5);
+        assert!(ice_events(&mut events).is_empty());
+    }
+
+    /// §3b.2: opening ids are kept 20 minutes and at most 2^17, oldest out first; the unknown count goes to the store once
+    /// a minute while it moves.
+    #[test]
+    fn opening_ids_age_out_and_the_unknown_count_is_published_while_it_moves() {
+        let (mut engine, mut events) = fixture_engine("lock-password");
+        engine.on_tick(&mut NoSink);
+        let peer = SocketAddr::from(([198, 51, 100, 70], 47000));
+        let (_, check) = opening_check(&engine, "lock-password", b"Id01", 0);
+        assert_eq!(answers(&mut engine, peer, &check).len(), 1);
+        let id: [u8; 12] = crate::ice::Message::parse(&check).unwrap().transaction;
+        // an id kept 1 200 s still refuses its replay under the lock; past that it is gone
+        engine.ice_ids[0].1 = engine.wall_now - ICE_ID_SECS + 5;
+        tick_after(&mut engine, 1_000);
+        assert!(engine.ice_id_set.contains(&id));
+        engine.ice_ids[0].1 = engine.wall_now - ICE_ID_SECS - 1;
+        tick_after(&mut engine, 1_000);
+        assert!(engine.ice_ids.is_empty() && engine.ice_id_set.is_empty());
+        // the cap: the oldest goes first
+        for n in 0..ICE_ID_LIMIT as u32 {
+            let mut fake = [b'A'; 12];
+            fake[..4].copy_from_slice(&n.to_be_bytes());
+            engine.ice_ids.push_back((fake, engine.wall_now));
+            engine.ice_id_set.insert(fake);
+        }
+        let (_, check) = opening_check(&engine, "lock-password", b"Id02", 0);
+        assert_eq!(answers(&mut engine, SocketAddr::from(([198, 51, 100, 71], 47000)), &check).len(), 1);
+        assert_eq!(engine.ice_ids.len(), ICE_ID_LIMIT);
+        assert!(!engine.ice_id_set.contains(&[0, 0, 0, 0, b'A', b'A', b'A', b'A', b'A', b'A', b'A', b'A']));
+        // the count: published once it moves and a minute has passed since the last
+        while events.try_recv().is_ok() {}
+        assert!(answers(&mut engine, SocketAddr::from(([198, 51, 100, 72], 47000)), &bare_binding()).is_empty());
+        tick_after(&mut engine, 60_000);
+        let published: Vec<u64> =
+            std::iter::from_fn(|| events.try_recv().ok()).filter_map(|e| if let ControlEvent::IceUnknown(n) = e { Some(n) } else { None }).collect();
+        assert_eq!(published, [1]);
+        tick_after(&mut engine, 60_000);
+        assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|e| matches!(e, ControlEvent::IceUnknown(_))), "unmoved: nothing");
     }
 }

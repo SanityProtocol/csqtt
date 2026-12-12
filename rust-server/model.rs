@@ -183,6 +183,14 @@ pub struct PasswordEntry {
     /// every password a server had before B6 gets 3. A server run by swg-panel (`--desired`) counts no devices (P4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_limit: Option<u32>,
+    /// Card p3-ice-in-channel (plan §3b.2): the last time (Unix s) a DTLS session of the key was made by a client that
+    /// sends no ICE checks (no `i1` in its GETCONF) — a key the lock would cut; written at most once an hour
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_app_at: Option<i64>,
+    /// Card p3-ice-in-channel: the last time (Unix s) a valid opening check of the key came with a stale minute — a phone
+    /// whose clock is more than 10 minutes off, which the lock refuses; written at most once an hour
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_off_at: Option<i64>,
 }
 
 /// B6b: a password's device limit when none is stored (the operator, 2026-11-23: a new peer starts at 3).
@@ -200,6 +208,10 @@ impl PasswordEntry {
 }
 
 pub const DEFAULT_LOCAL_PROXY_PORT: u16 = 45000;
+
+fn is_zero(value: &i64) -> bool {
+    *value == 0
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalProxyProfile {
@@ -403,6 +415,24 @@ pub struct Database {
     /// never exported, never set by hand
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub dion_room: String,
+    /// Card p3-ice-in-channel (plan §3b): «Защита от сканеров» — a DTLS hello is answered only from an address a fresh
+    /// ICE check opened. Standalone the panel writes it (meta row `ice_lock`), under `--desired` desired.json's
+    /// `ice_lock`; off unless stored
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ice_lock: bool,
+    /// Card p3-ice-in-channel: when (Unix s) this server first counted the keys the lock would cut — set once, at the
+    /// first start of a build with the card; the panel says counting started then while it is under 7 days old
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub ice_count_since: i64,
+    /// Card p3-ice-in-channel: `<count> <server start, Unix s>` — the addresses no key could be tied to since that start,
+    /// for a reader of the store alone (the swg panel)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ice_unknown: String,
+    /// Card p3-ice-in-channel: the owner's key's `old_app_at` / `clock_off_at` (it has no `passwords` row)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_old_app_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_clock_off_at: Option<i64>,
     #[serde(default, alias = "slots")]
     pub passwords: BTreeMap<String, PasswordEntry>,
     pub web_sessions: BTreeMap<String, i64>,
@@ -1042,7 +1072,9 @@ CREATE TABLE IF NOT EXISTS passwords (
     routing_rule_id TEXT   NOT NULL DEFAULT '',
     sub_uuid       TEXT    NOT NULL DEFAULT '',
     workers        INTEGER,
-    device_limit   INTEGER
+    device_limit   INTEGER,
+    old_app_at     INTEGER,
+    clock_off_at   INTEGER
 );
 CREATE TABLE IF NOT EXISTS local_proxy_profiles (
     id         TEXT PRIMARY KEY,
@@ -1296,6 +1328,14 @@ fn ensure_password_columns(connection: &Connection) -> Result<()> {
             .execute("ALTER TABLE passwords ADD COLUMN device_limit INTEGER", [])
             .context("add device_limit column")?;
     }
+    // card p3-ice-in-channel: NULL = never seen; swg-noded reads the store by named columns, so new ones are invisible to it
+    for column in ["old_app_at", "clock_off_at"] {
+        if !columns.iter().any(|existing| existing == column) {
+            connection
+                .execute(&format!("ALTER TABLE passwords ADD COLUMN {column} INTEGER"), [])
+                .with_context(|| format!("add {column} column"))?;
+        }
+    }
     Ok(())
 }
 
@@ -1372,6 +1412,28 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
         transaction
             .execute("DELETE FROM meta WHERE key = 'logging_active'", [])
             .context("clear logging_active")?;
+    }
+    // card p3-ice-in-channel: each row only while it says something (absent = off / never)
+    let optional_time = |time: Option<i64>| time.map(|at| at.to_string());
+    for (key, value) in [
+        ("ice_lock", db.ice_lock.then(|| "1".to_owned())),
+        ("ice_count_since", (db.ice_count_since != 0).then(|| db.ice_count_since.to_string())),
+        ("ice_unknown", (!db.ice_unknown.is_empty()).then(|| db.ice_unknown.clone())),
+        ("main_old_app_at", optional_time(db.main_old_app_at)),
+        ("main_clock_off_at", optional_time(db.main_clock_off_at)),
+    ] {
+        match value {
+            Some(value) => transaction
+                .execute(
+                    "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    rusqlite::params![key, value],
+                )
+                .with_context(|| format!("write {key}"))?,
+            None => transaction
+                .execute("DELETE FROM meta WHERE key = ?1", rusqlite::params![key])
+                .with_context(|| format!("clear {key}"))?,
+        };
     }
     transaction
         .execute(
@@ -1486,8 +1548,9 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
                 "INSERT INTO passwords (
                     password, ip, expires_at, down_bytes, up_bytes,
                     vk_hash, ports, is_deactivated, name, vk_hashes, vk_token_enabled,
-                    dtls_port, wg_port, local_port, group_id, routing_rule_id, sub_uuid, workers, device_limit
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                    dtls_port, wg_port, local_port, group_id, routing_rule_id, sub_uuid, workers, device_limit,
+                    old_app_at, clock_off_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
                 ON CONFLICT(password) DO UPDATE SET
                     ip = excluded.ip,
                     expires_at = excluded.expires_at,
@@ -1506,7 +1569,9 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
                     routing_rule_id = excluded.routing_rule_id,
                     sub_uuid = excluded.sub_uuid,
                     workers = excluded.workers,
-                    device_limit = excluded.device_limit",
+                    device_limit = excluded.device_limit,
+                    old_app_at = excluded.old_app_at,
+                    clock_off_at = excluded.clock_off_at",
             )
             .context("prepare passwords insert")?;
         for (password, entry) in &db.passwords {
@@ -1531,6 +1596,8 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
                     entry.sub_uuid,
                     entry.workers.map(|w| w as i64),
                     entry.device_limit.map(i64::from),
+                    entry.old_app_at,
+                    entry.clock_off_at,
                 ])
                 .with_context(|| format!("write password {}", secret_tag(password)))?;
         }
@@ -1632,6 +1699,11 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                         .and_then(|w| (3..=100).contains(&w).then_some(w));
                 }
                 "logging_active" => db.logging_active = Some(value == "1"),
+                "ice_lock" => db.ice_lock = value == "1",
+                "ice_count_since" => db.ice_count_since = value.parse().unwrap_or_default(),
+                "ice_unknown" => db.ice_unknown = value,
+                "main_old_app_at" => db.main_old_app_at = value.parse().ok(),
+                "main_clock_off_at" => db.main_clock_off_at = value.parse().ok(),
                 _ => {}
             }
         }
@@ -1649,7 +1721,8 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
             .prepare(
                 "SELECT password, ip, expires_at, down_bytes, up_bytes,
                         vk_hash, ports, is_deactivated, name, vk_hashes, vk_token_enabled,
-                        dtls_port, wg_port, local_port, group_id, routing_rule_id, sub_uuid, workers, device_limit
+                        dtls_port, wg_port, local_port, group_id, routing_rule_id, sub_uuid, workers, device_limit,
+                        old_app_at, clock_off_at
                  FROM passwords",
             )
             .context("prepare passwords select")?;
@@ -1694,6 +1767,8 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                 sub_uuid,
                 workers,
                 device_limit,
+                old_app_at: row.get::<_, Option<i64>>(19).ok().flatten(),
+                clock_off_at: row.get::<_, Option<i64>>(20).ok().flatten(),
             };
             db.passwords.insert(password, entry);
         }
@@ -2901,6 +2976,55 @@ mod tests {
         persistence.wait(final_revision).await.unwrap();
         let restored = load_database(&directory).unwrap();
         assert_eq!(restored.main_up_bytes, 4096);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    /// Card p3-ice-in-channel: the lock's switch, its counts and a key's two times survive a restart; a row is stored only
+    /// while it says something (absent = off / never), so a store written with the lock off has no `ice_lock` row.
+    #[tokio::test]
+    async fn the_lock_and_its_counts_survive_a_restart() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("csqtt-ice-lock-test-{unique}"));
+        let persistence = DatabasePersistence::new(directory.clone()).unwrap();
+        let mut db = Database {
+            ice_lock: true,
+            ice_count_since: 1_800_000_000,
+            ice_unknown: "37 1800000100".into(),
+            main_old_app_at: Some(1_800_000_200),
+            ..Database::default()
+        };
+        db.passwords.insert(
+            "seen".into(),
+            PasswordEntry { old_app_at: Some(1_800_000_300), clock_off_at: Some(1_800_000_400), ..PasswordEntry::default() },
+        );
+        db.passwords.insert("never".into(), PasswordEntry::default());
+        let revision = persistence.submit(db.clone());
+        persistence.wait(revision).await.unwrap();
+        let restored = load_database(&directory).unwrap();
+        assert!(restored.ice_lock);
+        assert_eq!((restored.ice_count_since, restored.ice_unknown.as_str()), (1_800_000_000, "37 1800000100"));
+        assert_eq!((restored.main_old_app_at, restored.main_clock_off_at), (Some(1_800_000_200), None));
+        assert_eq!(restored.passwords["seen"].old_app_at, Some(1_800_000_300));
+        assert_eq!(restored.passwords["seen"].clock_off_at, Some(1_800_000_400));
+        assert_eq!((restored.passwords["never"].old_app_at, restored.passwords["never"].clock_off_at), (None, None));
+        // off again: the rows go
+        db.ice_lock = false;
+        db.main_old_app_at = None;
+        let revision = persistence.submit(db);
+        persistence.wait(revision).await.unwrap();
+        let rows: Vec<String> = rusqlite::Connection::open(directory.join(super::DATABASE_FILE))
+            .unwrap()
+            .prepare("SELECT key FROM meta WHERE key IN ('ice_lock', 'main_old_app_at', 'ice_count_since')")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows, ["ice_count_since"]);
+        assert!(!load_database(&directory).unwrap().ice_lock);
         let _ = std::fs::remove_dir_all(directory);
     }
 

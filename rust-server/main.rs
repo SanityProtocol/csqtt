@@ -407,6 +407,11 @@ pub struct App {
     pub logs: std::sync::Mutex<std::collections::VecDeque<String>>,
     pub logging_active: std::sync::atomic::AtomicBool,
     pub stream_debug_active: Arc<AtomicBool>,
+    /// Card p3-ice-in-channel (plan §3b.2): «Защита от сканеров» as the dataplane reads it each tick — set from the store at
+    /// start and by its one writer after the store has it (the panel standalone, desired.json under `--desired`)
+    pub ice_lock: Arc<AtomicBool>,
+    /// Card p3-ice-in-channel: addresses no key could be tied to since the server started (the dataplane counts them)
+    pub ice_unknown: Arc<AtomicU64>,
     pub log_file_path: std::path::PathBuf,
     pub proxy_route: RwLock<Option<Arc<proxy_route::ProxyRoute>>>,
     pub proxy_operation: tokio::sync::Mutex<()>,
@@ -1337,6 +1342,15 @@ async fn async_main() -> Result<()> {
         args.web_pass
     };
 
+    // card p3-ice-in-channel (plan §3b.2): the lock's counts start with the first start of a build that keeps them, and
+    // the unknown count with each start
+    let started = now();
+    if db.ice_count_since == 0 {
+        db.ice_count_since = started;
+    }
+    db.ice_unknown = format!("0 {started}");
+    let ice_lock = db.ice_lock;
+
     save_database(&args.config_dir, &db)?;
     if deploy_overrides_path.exists() {
         std::fs::remove_file(&deploy_overrides_path).with_context(|| {
@@ -1381,11 +1395,13 @@ async fn async_main() -> Result<()> {
         total_connections: AtomicU64::new(0),
         cpu_percent: AtomicU64::new(0),
         cpu_cores: AtomicU64::new(1),
-        started: now(),
+        started,
         derived_keys: DashMap::new(),
         logs: std::sync::Mutex::new(std::collections::VecDeque::with_capacity(LOG_RING_CAPACITY)),
         logging_active: std::sync::atomic::AtomicBool::new(logging_active_val),
         stream_debug_active: Arc::new(AtomicBool::new(false)),
+        ice_lock: Arc::new(AtomicBool::new(ice_lock)),
+        ice_unknown: Arc::new(AtomicU64::new(0)),
         log_file_path: args.config_dir.join("csqtt.log"),
         proxy_route: RwLock::new(None),
         proxy_operation: tokio::sync::Mutex::new(()),
@@ -1627,6 +1643,9 @@ struct SwgDesiredFile {
     // One routing rule for every password of this server (the panel's App routing). Absent → no rule.
     #[serde(default)]
     app_routing: Option<SwgAppRouting>,
+    // card p3-ice-in-channel (plan §3b.4): the panel's «Защита от сканеров» for this instance; absent → off
+    #[serde(default)]
+    ice_lock: bool,
 }
 
 // The panel's App routing, in its own words; mapped onto csqtt's RoutingRule by swgpanel_app_rule. The panel validates it
@@ -1872,9 +1891,14 @@ async fn swgpanel_reconcile_desired(app: &Arc<App>, path: &std::path::Path) {
             }
         }
         changed |= swgpanel_apply_routing(&mut db, &desired, &main_pw);
-        if changed {
+        // card p3-ice-in-channel: the lock is the panel's here — kept in the store as standalone, the dataplane told
+        // after; it changes no credential
+        let lock_changed = db.ice_lock != desired.ice_lock;
+        db.ice_lock = desired.ice_lock;
+        if changed || lock_changed {
             app.db_persistence.submit(db.clone());
         }
+        app.ice_lock.store(desired.ice_lock, Ordering::Relaxed);
     }
     for pw in &removed {
         app.derived_keys.remove(pw);
@@ -2370,6 +2394,7 @@ mod swg_app_routing_tests {
         let desired = SwgDesiredFile {
             app_routing: Some(r("all", &[], "direct", &["ya.ru"], false, "direct", &[])),
             passwords: vec![pw("a", None), pw("b", Some(tg.clone())), pw("c", Some(tg)), pw("d", Some(SwgAppRouting::default()))],
+            ice_lock: false,
         };
         assert!(swgpanel_apply_routing(&mut db, &desired, "owner"));
         let id = |p: &str| db.passwords[p].routing_rule_id.clone();
@@ -2381,7 +2406,7 @@ mod swg_app_routing_tests {
         // the same desired again changes nothing (stable ids, no churn)
         assert!(!swgpanel_apply_routing(&mut db, &desired, "owner"));
         // the server rule and the overrides gone: every swg rule dropped, every password cleared
-        let bare = SwgDesiredFile { app_routing: None, passwords: vec![pw("a", None), pw("b", None), pw("c", None), pw("d", None)] };
+        let bare = SwgDesiredFile { app_routing: None, ice_lock: false, passwords: vec![pw("a", None), pw("b", None), pw("c", None), pw("d", None)] };
         assert!(swgpanel_apply_routing(&mut db, &bare, "owner"));
         assert!(db.routing_rules.is_empty());
         assert!(db.passwords.values().all(|e| e.routing_rule_id.is_empty()));
@@ -2391,10 +2416,10 @@ mod swg_app_routing_tests {
     fn a_rule_nobody_uses_any_more_is_dropped_and_others_are_kept() {
         let mut db = db_with(&["a"]);
         db.routing_rules.insert("user-made".into(), model::RoutingRule { id: "user-made".into(), ..Default::default() });
-        let one = SwgDesiredFile { app_routing: None, passwords: vec![pw("a", Some(r("only", &["com.x"], "direct", &[], false, "direct", &[])))] };
+        let one = SwgDesiredFile { app_routing: None, ice_lock: false, passwords: vec![pw("a", Some(r("only", &["com.x"], "direct", &[], false, "direct", &[])))] };
         swgpanel_apply_routing(&mut db, &one, "owner");
         let first = db.passwords["a"].routing_rule_id.clone();
-        let two = SwgDesiredFile { app_routing: None, passwords: vec![pw("a", Some(r("only", &["com.y"], "direct", &[], false, "direct", &[])))] };
+        let two = SwgDesiredFile { app_routing: None, ice_lock: false, passwords: vec![pw("a", Some(r("only", &["com.y"], "direct", &[], false, "direct", &[])))] };
         swgpanel_apply_routing(&mut db, &two, "owner");
         assert!(!db.routing_rules.contains_key(&first), "the old override's rule is gone");
         assert!(db.routing_rules.contains_key("user-made"), "a rule the panel did not make is never touched");
