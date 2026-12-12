@@ -6,7 +6,7 @@
 //! The credentials are the run's ufrag and the password's ICE key ([`crate::ice`]); every check's id carries the minute
 //! it was made (the freshness tag a locked server reads) and is new, as libwebrtc's pings are new transactions.
 
-use crate::ice::{self, IceKey, Message, Pair};
+use crate::ice::{self, IceKey, Look, Message, Pair};
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::{
@@ -24,6 +24,7 @@ pub struct StreamIce {
     tie_breaker: [u8; 8],
     network_id: u16,
     peer: SocketAddr,
+    look: Look,
     outstanding: Mutex<VecDeque<[u8; 12]>>,
     answered: AtomicBool,
     notify: Notify,
@@ -45,11 +46,13 @@ fn now_slot() -> u32 {
 
 impl StreamIce {
     /// `wrap_key`: the password's (the session's own, as its handshake binding's); `peer`: the server's address.
-    pub fn new(wrap_key: &[u8; 32], peer: SocketAddr) -> Self {
+    /// `look`: the call service of the stream's TURN login, whose client its checks look like.
+    pub fn new(wrap_key: &[u8; 32], peer: SocketAddr, look: Look) -> Self {
         let run = crate::call_traffic::run_ice();
         let key = IceKey::of(wrap_key);
         Self {
-            pair: key.pair(run.c),
+            pair: key.pair(run.c, look),
+            look,
             key,
             tie_breaker: run.tie_breaker,
             network_id: run.network_id,
@@ -85,7 +88,16 @@ impl StreamIce {
             }
             outstanding.push_back(id);
         }
-        ice::client_check(&self.pair, &id, &self.tie_breaker, self.network_id, nominate)
+        ice::client_check(&self.pair, &id, &self.tie_breaker, self.network_id, nominate, self.look)
+    }
+
+    pub fn look(&self) -> Look {
+        self.look
+    }
+
+    /// Whether an answered pair gets its own nominating check (VK's app's 0xC001); a browser nominates on every check.
+    pub fn nominates(&self) -> bool {
+        !self.look.browser()
     }
 
     /// Whether a check of this stream's was answered (the server takes checks).
@@ -118,7 +130,7 @@ impl StreamIce {
             // the server's check: USERNAME `C:S`, keyed by the client's pwd; the answer names where it came from (the
             // server's address, through the relay)
             ice::BINDING_REQUEST
-                if message.ufrags() == Some((self.pair.c, self.pair.s)) && message.verify(&self.pair.pc) =>
+                if message.ufrags() == Some((&self.pair.c[..], self.pair.s())) && message.verify(&self.pair.pc) =>
             {
                 Some(ice::answer(&message.transaction, self.peer, &self.pair.pc))
             }
@@ -156,7 +168,7 @@ mod tests {
     use super::*;
 
     fn stream() -> StreamIce {
-        StreamIce::new(&[3u8; 32], "198.51.100.20:4433".parse().unwrap())
+        StreamIce::new(&[3u8; 32], "198.51.100.20:4433".parse().unwrap(), Look::Vk)
     }
 
     #[test]
@@ -183,15 +195,15 @@ mod tests {
     fn the_servers_check_is_answered_and_nothing_else() {
         let ice = stream();
         let pair = *ice.pair();
-        let check = ice::server_check(&pair, &ice::drawn_transaction(&[1; 12]), &[9; 8], 2);
+        let check = ice::server_check(&pair, &ice::drawn_transaction(&[1; 12]), &[9; 8], 2, Look::Vk);
         let answer = ice.input(&check).expect("answered");
         let message = Message::parse(&answer).unwrap();
         assert_eq!(message.kind, ice::BINDING_SUCCESS);
         assert!(message.verify(&pair.pc));
         assert_eq!(message.xor_mapped_address(), Some(ice.peer()));
         // another run's ufrags, or the client's own check echoed, get nothing
-        let other = IceKey::of(&[3u8; 32]).pair(*b"zzzz");
-        assert!(ice.input(&ice::server_check(&other, &ice::drawn_transaction(&[2; 12]), &[9; 8], 2)).is_none());
+        let other = IceKey::of(&[3u8; 32]).pair(*b"zzzz", Look::Vk);
+        assert!(ice.input(&ice::server_check(&other, &ice::drawn_transaction(&[2; 12]), &[9; 8], 2, Look::Vk)).is_none());
         assert!(ice.input(&ice.check(false)).is_none());
         assert!(ice.input(b"\x80\x6f garbage").is_none());
     }
@@ -206,5 +218,20 @@ mod tests {
         assert!(!ice.answered());
         ice.input_indication(&ice::data_indication(&ice::drawn_transaction(&[5; 12]), ice.peer(), &answer));
         assert!(ice.answered());
+    }
+
+    /// M1: a Dion login's stream checks as a browser to Dion's SFU (USERNAME `S16:C4`, USE-CANDIDATE, no VK attribute)
+    /// and answers the SFU's checks; it sends no separate nominating check.
+    #[test]
+    fn a_dion_stream_checks_as_a_browser_to_an_sfu() {
+        let ice = StreamIce::new(&[3u8; 32], "198.51.100.20:4433".parse().unwrap(), Look::Dion);
+        assert!(!ice.nominates());
+        let check = ice.check(false);
+        let message = Message::parse(&check).unwrap();
+        assert_eq!(Look::of_check(&message), Look::Dion);
+        assert_eq!(message.ufrags().unwrap().0.len(), ice::SFU_UFRAG_LEN);
+        let pair = *ice.pair();
+        let sfu = ice::server_check(&pair, &ice::drawn_transaction(&[1; 12]), &[9; 8], 2, Look::Dion);
+        assert!(ice.input(&sfu).is_some_and(|answer| Message::parse(&answer).is_some_and(|m| m.verify(&pair.pc))));
     }
 }

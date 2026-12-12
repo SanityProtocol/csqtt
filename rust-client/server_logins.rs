@@ -226,7 +226,7 @@ fn credentials_of(login: &Login) -> Result<TurnCredentials> {
     if addresses.is_empty() {
         bail!("в логине сервера нет адреса TURN");
     }
-    Ok(TurnCredentials {
+    Ok(TurnCredentials { look: crate::turn_logins::look_of(login),
         username: Arc::from(login.username.as_str()),
         password: Arc::from(login.credential.as_str()),
         server_addresses: addresses.into(),
@@ -345,7 +345,7 @@ mod tests {
     }
 
     fn login(name: &str, until: u64) -> Login {
-        Login { username: name.into(), credential: "c".into(), urls: vec!["turn:10.0.0.1:3478?transport=udp".into()], until }
+        Login { username: name.into(), credential: "c".into(), urls: vec!["turn:10.0.0.1:3478?transport=udp".into()], until, kind: String::new() }
     }
 
     fn logins(groups: Vec<Vec<Login>>) -> Logins {

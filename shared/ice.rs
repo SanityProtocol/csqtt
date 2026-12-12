@@ -6,6 +6,10 @@
 //!   ([`IceKey::pair`]). A pwd never travels; a check's MESSAGE-INTEGRITY is keyed by the receiver's.
 //! - **The messages** are VK's Android app's (VK 8.186, measured 2026-12-12, plan §3.2): the client's check is the
 //!   relayed controlling side's, the server's the controlled side's, an answer the same three attributes on both.
+//! - **The look** ([`Look`], the operator 2026-12-12 «Yes, in card 6», M1): a stream looks like the client of the call
+//!   service its relay is — VK's Android app on VK's relays, a browser guest on VK Teams' and Dion's — and the server like
+//!   that call's other end: VK's app, a browser peer (Teams' guests' calls stay peer to peer), Dion's SFU. The server
+//!   reads the look from the check (its ufrag's length, USE-CANDIDATE), so no word says it.
 //! - **The freshness tag** ([`IceKey::tag`]): the last 4 characters of a client check's transaction id carry the minute
 //!   it was made, sealed by the password's key, so a server under the lock (D11) opens an address only for a check made
 //!   in the last ten minutes and never seen before. To an observer the 12 characters are base64 drawn like any other.
@@ -29,6 +33,7 @@ const ATTR_XOR_PEER_ADDRESS: u16 = 0x0012;
 const ATTR_DATA: u16 = 0x0013;
 const ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
 const ATTR_PRIORITY: u16 = 0x0024;
+const ATTR_USE_CANDIDATE: u16 = 0x0025;
 /// VK's own attribute: on every Binding the app's controlling side sends, never on an answer or a controlled check
 const ATTR_VK: u16 = 0x8021;
 const VK_VALUE: [u8; 4] = [0xfc, 0x09, 0xb4, 0x6f];
@@ -44,6 +49,8 @@ const FINGERPRINT_XOR: u32 = 0x5354_554e;
 pub const MAX_LEN: usize = 548;
 /// A ufrag's length: libwebrtc's 4 base64 characters (both sides measured).
 pub const UFRAG_LEN: usize = 4;
+/// Dion's SFU's ufrag: 16 characters (M1).
+pub const SFU_UFRAG_LEN: usize = 16;
 /// A pwd's length: libwebrtc's 24 characters.
 pub const PWD_LEN: usize = 24;
 /// The tag's minutes: a check's minute is read within this many of the reader's own (F22's 600-s window).
@@ -51,14 +58,64 @@ pub const FRESH_SLOTS: u32 = 10;
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-/// PRIORITY of the client's checks: VK's relayed controlling checks (prflx type 110, local preference 32 545, the low
-/// byte 0 as VK's app sends it).
+/// PRIORITY of VK's app's relayed controlling checks: prflx type 110, local preference 32 545, the low byte 0 as the app
+/// sends it.
 pub const CLIENT_PRIORITY: u32 = (110 << 24) | (32_545 << 8);
-/// PRIORITY of the server's checks: VK's controlled side (local preference 32 545, component 1).
-pub const SERVER_PRIORITY: u32 = (110 << 24) | (32_545 << 8) | 255;
-/// GOOG-NETWORK-INFO's cost: a Wi-Fi network's (VK's app on Wi-Fi sends 10, on mobile data 900; the core does not know
-/// which, plan §3.2's reversal, and the server is no phone).
+/// PRIORITY of a browser's checks and of VK's app's controlled side: local preference 32 545, component 1 (M0, M1).
+pub const PEER_PRIORITY: u32 = (110 << 24) | (32_545 << 8) | 255;
+/// PRIORITY of Dion's SFU's checks: a host candidate's (type 126, local preference 65 535, component 1, M1).
+pub const SFU_PRIORITY: u32 = (126 << 24) | (65_535 << 8) | 255;
+/// GOOG-NETWORK-INFO's cost: a Wi-Fi network's (VK's app on Wi-Fi sends 10, on mobile data 900; a phone's browser the
+/// same; the core does not know which, plan §3.2's reversal, and the server is no phone).
 pub const NETWORK_COST: u16 = 10;
+
+/// Which call service's client a stream's checks look like — and so which other end the server plays.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Look {
+    /// VK's Android app at both ends (VK's relays).
+    #[default]
+    Vk,
+    /// A browser guest and a browser peer (VK Teams' relays: its guests' calls stay peer to peer, M1).
+    Teams,
+    /// A browser guest and Dion's SFU (Dion's relays).
+    Dion,
+}
+
+impl Look {
+    /// The server's ufrag length in this look's checks.
+    pub fn server_ufrag_len(self) -> usize {
+        if self == Self::Dion { SFU_UFRAG_LEN } else { UFRAG_LEN }
+    }
+
+    /// A browser's checks: USE-CANDIDATE on each, no VK attribute, no separate nominating check.
+    pub fn browser(self) -> bool {
+        self != Self::Vk
+    }
+
+    /// The client's consent gap: VK's app 2.51 s, a browser 2.656 s (M0, M1).
+    pub fn client_consent_ms(self) -> (u32, u32) {
+        if self.browser() { (2_620, 2_690) } else { (2_300, 2_700) }
+    }
+
+    /// The server's own consent gap: VK's app 2.506 s, a browser peer 2.656 s, Dion's SFU 2.000 s (M0, M1).
+    pub fn server_consent_ms(self) -> (u64, u64) {
+        match self {
+            Self::Vk => (2_300, 2_700),
+            Self::Teams => (2_620, 2_690),
+            Self::Dion => (1_950, 2_050),
+        }
+    }
+
+    /// The look of a client's check, as the server reads it: an SFU's ufrag → Dion; USE-CANDIDATE → a browser (Teams);
+    /// else VK's app.
+    pub fn of_check(message: &Message<'_>) -> Self {
+        match message.ufrags() {
+            Some((server, _)) if server.len() == SFU_UFRAG_LEN => Self::Dion,
+            _ if message.find(ATTR_USE_CANDIDATE).is_some() => Self::Teams,
+            _ => Self::Vk,
+        }
+    }
+}
 
 /// The STUN test of the server's classifier (plan §3.6): first byte 0 or 1, the magic cookie, the length field the
 /// datagram's own, at most [`MAX_LEN`]. Data (first byte ≥ 0x80) fails the first test.
@@ -97,33 +154,32 @@ pub fn draw(random: &[u8], out: &mut [u8]) {
 #[derive(Clone)]
 pub struct IceKey(Hmac<Sha256>);
 
-/// One run's credentials: the client's ufrag `c`, the server's `s`, the server's pwd `ps` (keys the client's checks and
-/// the server's answers) and the client's `pc` (the server's checks and the client's answers).
+/// One run's credentials: the client's ufrag `c`, the server's `s` (its first `s_len` characters: 4, or Dion's SFU's 16),
+/// the server's pwd `ps` (keys the client's checks and the server's answers) and the client's `pc` (the server's checks
+/// and the client's answers).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pair {
     pub c: [u8; UFRAG_LEN],
-    pub s: [u8; UFRAG_LEN],
+    s: [u8; SFU_UFRAG_LEN],
+    s_len: usize,
     pub ps: [u8; PWD_LEN],
     pub pc: [u8; PWD_LEN],
 }
 
 impl Pair {
+    pub fn s(&self) -> &[u8] {
+        &self.s[..self.s_len]
+    }
+
     /// USERNAME of the client's checks, the receiver's ufrag first (RFC 8445 §7.2.2): `S:C`.
-    pub fn client_username(&self) -> [u8; 9] {
-        username(&self.s, &self.c)
+    pub fn client_username(&self) -> Vec<u8> {
+        [self.s(), b":", &self.c].concat()
     }
 
     /// USERNAME of the server's checks: `C:S`.
-    pub fn server_username(&self) -> [u8; 9] {
-        username(&self.c, &self.s)
+    pub fn server_username(&self) -> Vec<u8> {
+        [&self.c[..], b":", self.s()].concat()
     }
-}
-
-fn username(first: &[u8; 4], second: &[u8; 4]) -> [u8; 9] {
-    let mut out = [b':'; 9];
-    out[..4].copy_from_slice(first);
-    out[5..].copy_from_slice(second);
-    out
 }
 
 impl IceKey {
@@ -142,20 +198,36 @@ impl IceKey {
         mac.finalize().into_bytes().into()
     }
 
-    /// The server's ufrag for the client's `c` — one HMAC, what the server tries for each password on a check from a
-    /// new address (24 bits: a false match about 1 in 16.7 M a password).
-    pub fn server_ufrag(&self, c: &[u8; UFRAG_LEN]) -> [u8; UFRAG_LEN] {
-        let mut out = [0u8; UFRAG_LEN];
+    /// The server's ufrag for the client's `c`, 16 characters, of which a look takes the first 4 or all — one HMAC, what
+    /// the server tries for each password on a check from a new address (24 bits at the least: a false match about 1 in
+    /// 16.7 M a password).
+    pub fn server_ufrag(&self, c: &[u8; UFRAG_LEN]) -> [u8; SFU_UFRAG_LEN] {
+        let mut out = [0u8; SFU_UFRAG_LEN];
         b64_into(&self.mac(b"su", c), &mut out);
         out
     }
 
-    pub fn pair(&self, c: [u8; UFRAG_LEN]) -> Pair {
+    /// The run's pair for `c` in `look`.
+    pub fn pair(&self, c: [u8; UFRAG_LEN], look: Look) -> Pair {
+        self.pair_with(c, self.server_ufrag(&c), look.server_ufrag_len())
+    }
+
+    fn pair_with(&self, c: [u8; UFRAG_LEN], s: [u8; SFU_UFRAG_LEN], s_len: usize) -> Pair {
         let mut ps = [0u8; PWD_LEN];
         let mut pc = [0u8; PWD_LEN];
         b64_into(&self.mac(b"sp", &c), &mut ps);
         b64_into(&self.mac(b"cp", &c), &mut pc);
-        Pair { c, s: self.server_ufrag(&c), ps, pc }
+        Pair { c, s, s_len, ps, pc }
+    }
+
+    /// The pair a check names, if its `S` is this password's for its `C` (either length): one HMAC to tell, three when
+    /// it is.
+    pub fn pair_of(&self, c: &[u8; UFRAG_LEN], s: &[u8]) -> Option<Pair> {
+        let full = self.server_ufrag(c);
+        if !(s.len() == UFRAG_LEN || s.len() == SFU_UFRAG_LEN) || full[..s.len()] != *s {
+            return None;
+        }
+        Some(self.pair_with(*c, full, s.len()))
     }
 
     /// The 4 tag characters for a client check whose first 8 id characters are `drawn`, made in minute `slot` (Unix
@@ -312,22 +384,38 @@ fn read_xor_address(value: &[u8], transaction: &[u8; 12]) -> Option<SocketAddr> 
     }
 }
 
-/// The client's check (VK's relayed controlling side, 104 bytes; 112 with the nomination of the opening check):
-/// `0x8021 USERNAME GOOG-NETWORK-INFO ICE-CONTROLLING [0xC001] PRIORITY MESSAGE-INTEGRITY FINGERPRINT`, keyed by `ps`.
+fn network_info(network_id: u16) -> [u8; 4] {
+    let mut network = [0u8; 4];
+    network[..2].copy_from_slice(&network_id.to_be_bytes());
+    network[2..].copy_from_slice(&NETWORK_COST.to_be_bytes());
+    network
+}
+
+/// The client's check, keyed by `ps`. VK's app (relayed, controlling; 104 bytes, 112 with the nomination that follows the
+/// pair's first answer): `0x8021 USERNAME GOOG-NETWORK-INFO ICE-CONTROLLING [0xC001] PRIORITY MESSAGE-INTEGRITY
+/// FINGERPRINT`. A browser (Teams, Dion: 100 / 112 bytes): `USERNAME GOOG-NETWORK-INFO ICE-CONTROLLING USE-CANDIDATE
+/// PRIORITY MESSAGE-INTEGRITY FINGERPRINT` on every check, `nominate` meaning nothing more.
 pub fn client_check(
     pair: &Pair,
     transaction: &[u8; 12],
     tie_breaker: &[u8; 8],
     network_id: u16,
     nominate: bool,
+    look: Look,
 ) -> Vec<u8> {
-    let mut network = [0u8; 4];
-    network[..2].copy_from_slice(&network_id.to_be_bytes());
-    network[2..].copy_from_slice(&NETWORK_COST.to_be_bytes());
+    if look.browser() {
+        return Builder::new(BINDING_REQUEST, transaction)
+            .attribute(ATTR_USERNAME, &pair.client_username())
+            .attribute(ATTR_NETWORK_INFO, &network_info(network_id))
+            .attribute(ATTR_ICE_CONTROLLING, tie_breaker)
+            .attribute(ATTR_USE_CANDIDATE, &[])
+            .attribute(ATTR_PRIORITY, &PEER_PRIORITY.to_be_bytes())
+            .finish_signed(&pair.ps);
+    }
     let mut builder = Builder::new(BINDING_REQUEST, transaction)
         .attribute(ATTR_VK, &VK_VALUE)
         .attribute(ATTR_USERNAME, &pair.client_username())
-        .attribute(ATTR_NETWORK_INFO, &network)
+        .attribute(ATTR_NETWORK_INFO, &network_info(network_id))
         .attribute(ATTR_ICE_CONTROLLING, tie_breaker);
     if nominate {
         builder = builder.attribute(ATTR_NOMINATION, &1u32.to_be_bytes());
@@ -337,17 +425,21 @@ pub fn client_check(
         .finish_signed(&pair.ps)
 }
 
-/// The server's check (VK's controlled side, 96 bytes): `USERNAME GOOG-NETWORK-INFO ICE-CONTROLLED PRIORITY
-/// MESSAGE-INTEGRITY FINGERPRINT`, keyed by `pc`; no 0x8021 (the controlled side sends none).
-pub fn server_check(pair: &Pair, transaction: &[u8; 12], tie_breaker: &[u8; 8], network_id: u16) -> Vec<u8> {
-    let mut network = [0u8; 4];
-    network[..2].copy_from_slice(&network_id.to_be_bytes());
-    network[2..].copy_from_slice(&NETWORK_COST.to_be_bytes());
-    Builder::new(BINDING_REQUEST, transaction)
-        .attribute(ATTR_USERNAME, &pair.server_username())
-        .attribute(ATTR_NETWORK_INFO, &network)
+/// The server's check, keyed by `pc`. As VK's app or a browser peer (controlled, 96 bytes): `USERNAME GOOG-NETWORK-INFO
+/// ICE-CONTROLLED PRIORITY MESSAGE-INTEGRITY FINGERPRINT`, no 0x8021 (the controlled side sends none). As Dion's SFU (100
+/// bytes): `USERNAME ICE-CONTROLLED PRIORITY MESSAGE-INTEGRITY FINGERPRINT`, a host's PRIORITY, no network info.
+pub fn server_check(pair: &Pair, transaction: &[u8; 12], tie_breaker: &[u8; 8], network_id: u16, look: Look) -> Vec<u8> {
+    let builder = Builder::new(BINDING_REQUEST, transaction).attribute(ATTR_USERNAME, &pair.server_username());
+    if look == Look::Dion {
+        return builder
+            .attribute(ATTR_ICE_CONTROLLED, tie_breaker)
+            .attribute(ATTR_PRIORITY, &SFU_PRIORITY.to_be_bytes())
+            .finish_signed(&pair.pc);
+    }
+    builder
+        .attribute(ATTR_NETWORK_INFO, &network_info(network_id))
         .attribute(ATTR_ICE_CONTROLLED, tie_breaker)
-        .attribute(ATTR_PRIORITY, &SERVER_PRIORITY.to_be_bytes())
+        .attribute(ATTR_PRIORITY, &PEER_PRIORITY.to_be_bytes())
         .finish_signed(&pair.pc)
 }
 
@@ -448,13 +540,13 @@ impl<'a> Message<'a> {
         kinds
     }
 
-    /// The USERNAME of a check, `<receiver>:<sender>` with 4-character ufrags.
-    pub fn ufrags(&self) -> Option<([u8; UFRAG_LEN], [u8; UFRAG_LEN])> {
+    /// The USERNAME of a check, `<receiver>:<sender>`: the two ufrags, each 4 or 16 characters.
+    pub fn ufrags(&self) -> Option<(&'a [u8], &'a [u8])> {
         let value = self.attribute(ATTR_USERNAME)?;
-        if value.len() != 9 || value[4] != b':' {
-            return None;
-        }
-        Some((value[..4].try_into().ok()?, value[5..].try_into().ok()?))
+        let colon = value.iter().position(|&byte| byte == b':')?;
+        let (first, second) = (&value[..colon], &value[colon + 1..]);
+        let fits = |ufrag: &[u8]| ufrag.len() == UFRAG_LEN || ufrag.len() == SFU_UFRAG_LEN;
+        (fits(first) && fits(second)).then_some((first, second))
     }
 
     pub fn xor_peer_address(&self) -> Option<SocketAddr> {
@@ -549,17 +641,17 @@ mod tests {
 
     #[test]
     fn each_message_carries_vks_attributes_in_vks_order_and_size() {
-        let pair = key().pair(*b"Ab9+");
+        let pair = key().pair(*b"Ab9+", Look::Vk);
         let id = client_transaction(&key(), &[1; 8], 29_000_000);
-        let check = client_check(&pair, &id, &[2; 8], 3, false);
+        let check = client_check(&pair, &id, &[2; 8], 3, false, Look::Vk);
         assert_eq!(kinds(&check), [ATTR_VK, ATTR_USERNAME, ATTR_NETWORK_INFO, ATTR_ICE_CONTROLLING, ATTR_PRIORITY,
             ATTR_MESSAGE_INTEGRITY, ATTR_FINGERPRINT]);
         assert_eq!(check.len(), 104);
-        let opening = client_check(&pair, &id, &[2; 8], 3, true);
+        let opening = client_check(&pair, &id, &[2; 8], 3, true, Look::Vk);
         assert_eq!(kinds(&opening), [ATTR_VK, ATTR_USERNAME, ATTR_NETWORK_INFO, ATTR_ICE_CONTROLLING,
             ATTR_NOMINATION, ATTR_PRIORITY, ATTR_MESSAGE_INTEGRITY, ATTR_FINGERPRINT]);
         assert_eq!(opening.len(), 112);
-        let server = server_check(&pair, &drawn_transaction(&[9; 12]), &[3; 8], 2);
+        let server = server_check(&pair, &drawn_transaction(&[9; 12]), &[3; 8], 2, Look::Vk);
         assert_eq!(kinds(&server), [ATTR_USERNAME, ATTR_NETWORK_INFO, ATTR_ICE_CONTROLLED, ATTR_PRIORITY,
             ATTR_MESSAGE_INTEGRITY, ATTR_FINGERPRINT]);
         assert_eq!(server.len(), 96);
@@ -576,23 +668,23 @@ mod tests {
 
     #[test]
     fn a_check_verifies_under_its_receivers_pwd_only() {
-        let pair = key().pair(*b"wxyz");
-        let check = client_check(&pair, &client_transaction(&key(), &[5; 8], 100), &[1; 8], 1, false);
+        let pair = key().pair(*b"wxyz", Look::Vk);
+        let check = client_check(&pair, &client_transaction(&key(), &[5; 8], 100), &[1; 8], 1, false, Look::Vk);
         let message = Message::parse(&check).unwrap();
         assert!(message.verify(&pair.ps));
         assert!(!message.verify(&pair.pc));
-        assert_eq!(message.ufrags(), Some((pair.s, pair.c)));
+        assert_eq!(message.ufrags(), Some((pair.s(), &pair.c[..])));
         let mut changed = check.clone();
         changed[30] ^= 1;
         assert!(!Message::parse(&changed).is_some_and(|m| m.verify(&pair.ps)));
-        let other = IceKey::of(&[8u8; 32]).pair(*b"wxyz");
-        assert_ne!(other.s, pair.s);
+        let other = IceKey::of(&[8u8; 32]).pair(*b"wxyz", Look::Vk);
+        assert_ne!(other.s(), pair.s());
         assert!(!message.verify(&other.ps));
     }
 
     #[test]
     fn the_answer_names_the_sender_and_verifies() {
-        let pair = key().pair(*b"AAAA");
+        let pair = key().pair(*b"AAAA", Look::Vk);
         let id = drawn_transaction(&[3; 12]);
         for mapped in ["203.0.113.9:1234", "[2001:db8::1]:443"] {
             let mapped: SocketAddr = mapped.parse().unwrap();
@@ -639,8 +731,8 @@ mod tests {
 
     #[test]
     fn the_classifier_takes_whole_stun_and_nothing_else() {
-        let pair = key().pair(*b"abcd");
-        let check = client_check(&pair, &drawn_transaction(&[1; 12]), &[0; 8], 1, false);
+        let pair = key().pair(*b"abcd", Look::Vk);
+        let check = client_check(&pair, &drawn_transaction(&[1; 12]), &[0; 8], 1, false, Look::Vk);
         assert!(is_stun(&check));
         assert!(!is_stun(&check[..check.len() - 4]), "a length field not the datagram's");
         let mut long = check.clone();
@@ -656,12 +748,44 @@ mod tests {
 
     #[test]
     fn a_pair_is_drawn_from_c_and_the_password() {
-        let first = key().pair(*b"Q1w2");
-        assert_eq!(first, key().pair(*b"Q1w2"));
-        let second = key().pair(*b"Q1w3");
-        assert_ne!(first.s, second.s);
+        let first = key().pair(*b"Q1w2", Look::Vk);
+        assert_eq!(first, key().pair(*b"Q1w2", Look::Vk));
+        let second = key().pair(*b"Q1w3", Look::Vk);
+        assert_ne!(first.s(), second.s());
         assert_ne!(first.ps, second.ps);
         assert_ne!(first.ps, first.pc);
-        assert!(first.ps.iter().chain(&first.s).all(|c| B64.contains(c)));
+        assert!(first.ps.iter().chain(first.s()).all(|c| B64.contains(c)));
+    }
+
+    /// M1: a browser's checks (Teams, Dion) carry USE-CANDIDATE and no VK attribute; Dion's SFU checks without network
+    /// info, under a 16-character ufrag; the server tells each look from the check alone.
+    #[test]
+    fn each_look_is_its_services_form_and_the_server_reads_it_back() {
+        let id = drawn_transaction(&[8; 12]);
+        let teams = key().pair(*b"Tm00", Look::Teams);
+        let check = client_check(&teams, &id, &[2; 8], 1, true, Look::Teams);
+        assert_eq!(kinds(&check), [ATTR_USERNAME, ATTR_NETWORK_INFO, ATTR_ICE_CONTROLLING, ATTR_USE_CANDIDATE,
+            ATTR_PRIORITY, ATTR_MESSAGE_INTEGRITY, ATTR_FINGERPRINT]);
+        assert_eq!(check.len(), 100);
+        assert_eq!(Look::of_check(&Message::parse(&check).unwrap()), Look::Teams);
+        let dion = key().pair(*b"Dn00", Look::Dion);
+        assert_eq!(dion.s().len(), SFU_UFRAG_LEN);
+        assert_eq!(dion.s()[..UFRAG_LEN], *key().pair(*b"Dn00", Look::Vk).s(), "one HMAC for both lengths");
+        let check = client_check(&dion, &id, &[2; 8], 1, false, Look::Dion);
+        assert_eq!(check.len(), 112, "USERNAME S16:C4");
+        let message = Message::parse(&check).unwrap();
+        assert_eq!(Look::of_check(&message), Look::Dion);
+        let (s, c) = message.ufrags().unwrap();
+        assert_eq!(key().pair_of(&c.try_into().unwrap(), s), Some(dion));
+        let sfu = server_check(&dion, &id, &[3; 8], 1, Look::Dion);
+        assert_eq!(kinds(&sfu), [ATTR_USERNAME, ATTR_ICE_CONTROLLED, ATTR_PRIORITY, ATTR_MESSAGE_INTEGRITY,
+            ATTR_FINGERPRINT]);
+        assert_eq!(sfu.len(), 100);
+        assert!(Message::parse(&sfu).unwrap().verify(&dion.pc));
+        let vk = client_check(&key().pair(*b"Vk00", Look::Vk), &id, &[2; 8], 1, false, Look::Vk);
+        assert_eq!(Look::of_check(&Message::parse(&vk).unwrap()), Look::Vk);
+        // a ufrag of another length, or one that is not this password's, names no pair
+        assert_eq!(key().pair_of(b"Dn00", &dion.s()[..8]), None);
+        assert_eq!(IceKey::of(&[1u8; 32]).pair_of(b"Dn00", dion.s()), None);
     }
 }

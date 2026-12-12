@@ -235,6 +235,8 @@ pub struct TurnConnectTarget<'a> {
     pub override_port: Option<&'a str>,
     pub transport_mode: TurnTransportMode,
     pub dpi_split: crate::dpi_split::DpiSplit,
+    /// Card p3-ice-in-channel: whose client the allocation's keepalive looks like (the login's)
+    pub look: crate::ice::Look,
 }
 
 #[derive(Clone)]
@@ -463,6 +465,7 @@ impl TurnAllocation {
             outbound_writer: Mutex::new(outbound_writer),
             deallocated: AtomicBool::new(false),
         });
+        allocation.core.set_look(target.look);
         if control_transport == TurnControlTransport::Datagram {
             if let Err(error) = allocation.core.start_keepalive() {
                 allocation.shared.fail(Arc::from(format!("{error:#}")));
@@ -632,7 +635,7 @@ impl TurnAllocation {
                 }
             }
         }
-        if ice.answered() && self.core.send_indication(&ice.check(true)).is_ok() {
+        if ice.answered() && ice.nominates() && self.core.send_indication(&ice.check(true)).is_ok() {
             self.shared.wake.notify_one();
         }
     }

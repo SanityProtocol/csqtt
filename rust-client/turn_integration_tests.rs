@@ -460,7 +460,7 @@ async fn connect(
     tokio::time::timeout(
         Duration::from_secs(5),
         TurnAllocation::connect(
-            TurnConnectTarget {
+            TurnConnectTarget { look: crate::ice::Look::Vk,
                 address: &server.to_string(),
                 override_host: None,
                 override_port: None,
@@ -545,7 +545,7 @@ async fn tcp_turn_flow(dpi_split: crate::dpi_split::DpiSplit) {
     });
     let endpoint = format!("turn:127.0.0.1:{}?transport=tcp", server_address.port());
     let allocation = TurnAllocation::connect(
-        TurnConnectTarget {
+        TurnConnectTarget { look: crate::ice::Look::Vk,
             address: &endpoint,
             override_host: None,
             override_port: None,
@@ -1098,7 +1098,7 @@ async fn final_allocate_errors_preserve_stun_codes() {
         let result = tokio::time::timeout(
             Duration::from_secs(5),
             TurnAllocation::connect(
-                TurnConnectTarget {
+                TurnConnectTarget { look: crate::ice::Look::Vk,
                     address: &server_address.to_string(),
                     override_host: None,
                     override_port: None,
@@ -1274,7 +1274,7 @@ async fn cancelled_connect_deallocates_server_allocation_after_late_success() {
 
     let connect_task = tokio::spawn(async move {
         TurnAllocation::connect(
-            TurnConnectTarget {
+            TurnConnectTarget { look: crate::ice::Look::Vk,
                 address: &server_address.to_string(),
                 override_host: None,
                 override_port: None,
@@ -2231,7 +2231,7 @@ async fn windows_client_reaches_wsl_server_through_a_real_turn_channel_and_dispa
             repair: RepairState::new(9),
             configured_workers: 1,
         },
-        TurnCredentials {
+        TurnCredentials { look: crate::ice::Look::Vk,
             username: Arc::from(USERNAME),
             password: Arc::from(PASSWORD),
             server_addresses: vec![Arc::from(endpoint)].into(),
@@ -2415,7 +2415,7 @@ async fn windows_client_reaches_wsl_server_over_dtls_srtp() {
             repair: RepairState::new(9),
             configured_workers: 1,
         },
-        TurnCredentials {
+        TurnCredentials { look: crate::ice::Look::Vk,
             username: Arc::from(USERNAME),
             password: Arc::from(PASSWORD),
             server_addresses: vec![Arc::from(endpoint.as_str())].into(),
@@ -2579,7 +2579,7 @@ async fn bind_e2e_session(
             repair: RepairState::new(9),
             configured_workers: 1,
         },
-        TurnCredentials {
+        TurnCredentials { look: crate::ice::Look::Vk,
             username: Arc::from(USERNAME),
             password: Arc::from(PASSWORD),
             server_addresses: vec![Arc::from(endpoint.as_str())].into(),
@@ -2781,7 +2781,7 @@ async fn getconf_timeout_recovers_without_terminating_the_tunnel() {
             repair: RepairState::new(1),
             configured_workers: 1,
         },
-        TurnCredentials {
+        TurnCredentials { look: crate::ice::Look::Vk,
             username: Arc::from(USERNAME),
             password: Arc::from(PASSWORD),
             server_addresses: vec![Arc::from(first_endpoint)].into(),
@@ -2858,7 +2858,7 @@ async fn getconf_timeout_recovers_without_terminating_the_tunnel() {
             repair: RepairState::new(1),
             configured_workers: 1,
         },
-        TurnCredentials {
+        TurnCredentials { look: crate::ice::Look::Vk,
             username: Arc::from(USERNAME),
             password: Arc::from(PASSWORD),
             server_addresses: vec![Arc::from(second_endpoint)].into(),
@@ -2975,7 +2975,7 @@ async fn running_client_receives_hot_dns_configuration_without_reconnect() {
             repair: RepairState::new(1),
             configured_workers: 1,
         },
-        TurnCredentials {
+        TurnCredentials { look: crate::ice::Look::Vk,
             username: Arc::from(USERNAME),
             password: Arc::from(PASSWORD),
             server_addresses: vec![Arc::from(endpoint)].into(),
@@ -3168,7 +3168,7 @@ async fn owner_hashes_arrive_after_tunconf() {
             repair: RepairState::new(1),
             configured_workers: 1,
         },
-        TurnCredentials {
+        TurnCredentials { look: crate::ice::Look::Vk,
             username: Arc::from(USERNAME),
             password: Arc::from(PASSWORD),
             server_addresses: vec![Arc::from(endpoint)].into(),
@@ -3322,7 +3322,7 @@ async fn nine_windows_workers_register_with_a_wsl_server_without_missing_or_dupl
                 repair: repair.clone(),
                 configured_workers: WORKERS,
             },
-            TurnCredentials {
+            TurnCredentials { look: crate::ice::Look::Vk,
                 username: Arc::from(USERNAME),
                 password: Arc::from(PASSWORD),
                 server_addresses: vec![Arc::from(endpoint)].into(),
@@ -3782,7 +3782,7 @@ async fn linux_workers_hold_per_stream_rate_through_server_dataplane() {
                 repair: repair.clone(),
                 configured_workers: workers,
             },
-            TurnCredentials {
+            TurnCredentials { look: crate::ice::Look::Vk,
                 username: Arc::from(USERNAME),
                 password: Arc::from(PASSWORD),
                 server_addresses: vec![relay_runtime.endpoints[id - 1].clone()].into(),
@@ -4039,7 +4039,7 @@ async fn assert_fatal_auth_case(wrap_pwd: &str, session_pwd: &str, expected_need
             repair: RepairState::new(1),
             configured_workers: 1,
         },
-        TurnCredentials {
+        TurnCredentials { look: crate::ice::Look::Vk,
             username: Arc::from(USERNAME),
             password: Arc::from(PASSWORD),
             server_addresses: vec![Arc::from(endpoint)].into(),
@@ -4197,7 +4197,7 @@ async fn streams_partial_death_keeps_tunnel_and_dataplane_alive() {
                 repair: repair.clone(),
                 configured_workers: WORKERS,
             },
-            TurnCredentials {
+            TurnCredentials { look: crate::ice::Look::Vk,
                 username: Arc::from(USERNAME),
                 password: Arc::from(PASSWORD),
                 server_addresses: vec![Arc::from(endpoint)].into(),
@@ -5176,7 +5176,7 @@ async fn repair_round_under_load_restores_missing_workers() {
                 repair: repair.clone(),
                 configured_workers: DESIRED,
             },
-            TurnCredentials {
+            TurnCredentials { look: crate::ice::Look::Vk,
                 username: Arc::from(USERNAME),
                 password: Arc::from(PASSWORD),
                 server_addresses: vec![endpoint].into(),
@@ -5445,7 +5445,7 @@ impl E2eDevice {
                 repair: RepairState::new(1),
                 configured_workers: 1,
             },
-            TurnCredentials {
+            TurnCredentials { look: crate::ice::Look::Vk,
                 username: Arc::from(USERNAME),
                 password: Arc::from(PASSWORD),
                 server_addresses: vec![Arc::from(endpoint)].into(),

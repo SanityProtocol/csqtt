@@ -17,7 +17,7 @@
 //!   named by address (the host resolved here), so a phone takes it as it takes every VK login.
 
 use crate::dion::{self, Refusal};
-use crate::turn_logins::Login;
+use crate::turn_logins::{KIND_DION, Login};
 use crate::vk_calls::Gate;
 use crate::vk_http::{Http, Reply};
 use crate::vk_server::{Store, now_secs, uuid_v4};
@@ -341,7 +341,8 @@ impl Dion {
             .filter_map(|url| dion::with_ip(url, ip))
             .collect();
         let end = crate::vk_calls::turn_login_expiry(&username).unwrap_or_else(|| now_secs() + LOGIN_LIFE_SECS);
-        Ok(Login { username, credential, urls, until: end.saturating_sub(END_MARGIN_SECS) })
+        // card p3-ice-in-channel: a Dion login — its streams check as Dion's browser guests do
+        Ok(Login { username, credential, urls, until: end.saturating_sub(END_MARGIN_SECS), kind: KIND_DION.to_owned() })
     }
 
     /// One request, its transport failures and 5xx tried three times — for the steps a repeat cannot hurt.

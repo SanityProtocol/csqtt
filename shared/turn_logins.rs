@@ -30,6 +30,22 @@ pub struct Login {
     pub urls: Vec<String>,
     #[serde(rename = "e")]
     pub until: u64,
+    /// Card p3-ice-in-channel: whose call the login is of — [`KIND_TEAMS`] a VK Teams guest's, [`KIND_DION`] Dion's; none
+    /// (every login before) VK's. The client's checks look like that service's client. An older client ignores it.
+    #[serde(rename = "k", default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
+}
+
+pub const KIND_TEAMS: &str = "t";
+pub const KIND_DION: &str = "d";
+
+/// The look of a login's streams (card p3-ice-in-channel).
+pub fn look_of(login: &Login) -> crate::ice::Look {
+    match login.kind.as_str() {
+        KIND_TEAMS => crate::ice::Look::Teams,
+        KIND_DION => crate::ice::Look::Dion,
+        _ => crate::ice::Look::Vk,
+    }
 }
 
 /// What the server hands a client: one group of logins per 10 streams, each group two logins on two relay hosts (the
@@ -330,7 +346,7 @@ mod tests {
     use super::*;
 
     fn login(name: &str, until: u64) -> Login {
-        Login { username: name.into(), credential: "c".into(), urls: vec!["turn:1.2.3.4:3478?transport=udp".into()], until }
+        Login { username: name.into(), credential: "c".into(), urls: vec!["turn:1.2.3.4:3478?transport=udp".into()], until, kind: String::new() }
     }
 
     fn logins(groups: usize) -> Logins {
@@ -481,4 +497,22 @@ mod tests {
             println!("passwords {count:>5}: a stray datagram {each:?} ({:.0} ns a key)", each.as_nanos() as f64 / count as f64);
         }
     }
+
+    /// Card p3-ice-in-channel: a login says whose call it is of ("k"), read back as its streams' look; a login without it
+    /// (every server before) is VK's, and a login with it reads in an older client as before (the field is unknown there).
+    #[test]
+    fn a_login_carries_its_call_service_and_an_old_one_reads_as_vk() {
+        let mut dion = login("d", 100);
+        dion.kind = KIND_DION.to_owned();
+        let json = serde_json::to_string(&dion).unwrap();
+        assert!(json.contains("\"k\":\"d\""));
+        let back: Login = serde_json::from_str(&json).unwrap();
+        assert_eq!(look_of(&back), crate::ice::Look::Dion);
+        let teams = Login { kind: KIND_TEAMS.to_owned(), ..login("t", 100) };
+        assert_eq!(look_of(&teams), crate::ice::Look::Teams);
+        let old: Login = serde_json::from_str(r#"{"u":"u","p":"c","a":["turn:1.2.3.4:3478"],"e":5}"#).unwrap();
+        assert_eq!(look_of(&old), crate::ice::Look::Vk);
+        assert!(!serde_json::to_string(&old).unwrap().contains("\"k\""), "a VK login says nothing new");
+    }
 }
+

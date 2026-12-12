@@ -1166,10 +1166,12 @@ struct HotSessionCold {
     out_key: Option<[u8; 32]>,
 }
 
-/// Card p3-ice-in-channel (plan §3.5–§3.6): what the server keeps of a session whose client checks — the run's pair, when
-/// its last valid check came, when the server's own is due.
+/// Card p3-ice-in-channel (plan §3.5–§3.6): what the server keeps of a session whose client checks — the run's pair, the
+/// look of its checks (the call's other end the server plays), when its last valid check came, when the server's own is
+/// due.
 struct SessionIce {
     pair: crate::ice::Pair,
+    look: crate::ice::Look,
     client_ms: u64,
     own_due_ms: u64,
 }
@@ -1177,8 +1179,6 @@ struct SessionIce {
 /// The server checks a session only while its client checked within this long (its checks stop at screen off; the
 /// server's stop with them, within 6 s).
 const CONSENT_HEARD_MS: u64 = 6_000;
-/// The server's own consent: every 2.3–2.7 s (VK's controlled side: 2.506 s, M0).
-const CONSENT_GAP_MS: std::ops::RangeInclusive<u64> = 2_300..=2_700;
 
 /// Card p3-ice-in-channel: a check or an answer to `peer`, as it is (the relay puts it in the client's channel).
 fn send_stun(sink: &mut impl PacketOutput, peer: SocketAddr, local_ip: Option<IpAddr>, message: &[u8]) {
@@ -2667,6 +2667,10 @@ impl ProtocolEngine {
         let Some((s, c)) = message.ufrags() else {
             return;
         };
+        let Ok(c) = <[u8; crate::ice::UFRAG_LEN]>::try_from(c) else {
+            return;
+        };
+        let look = crate::ice::Look::of_check(&message);
         let slot = self
             .by_peer
             .get(&EndpointKey::new(peer, local_ip))
@@ -2675,27 +2679,31 @@ impl ProtocolEngine {
             .filter(|slot| self.sessions.contains(*slot));
         if let Some(slot) = slot {
             let pair = match self.sessions[slot].ice.as_deref() {
-                Some(state) if state.pair.c == c => Some(state.pair),
+                Some(state) if state.pair.c == c && state.pair.s() == s => Some(state.pair),
                 _ => {
                     let password = &self.sessions[slot].cold.password;
                     self.credentials
                         .entries
                         .iter()
                         .find(|credential| credential.password == *password)
-                        .map(|credential| credential.ice.pair(c))
+                        .and_then(|credential| credential.ice.pair_of(&c, s))
                 }
             };
-            let Some(pair) = pair.filter(|pair| pair.s == s && message.verify(&pair.ps)) else {
+            let Some(pair) = pair.filter(|pair| message.verify(&pair.ps)) else {
                 return;
             };
             let now = self.monotonic_ms;
             let session = &mut self.sessions[slot];
             session.last_inbound_ms = now;
             match session.ice.as_deref_mut() {
-                Some(state) if state.pair.c == c => state.client_ms = now,
-                _ => {
-                    session.ice = Some(Box::new(SessionIce { pair, client_ms: now, own_due_ms: now }));
+                Some(state) if state.pair == pair => {
+                    state.client_ms = now;
+                    // Dion's SFU checks right behind each answer to the browser's check (M1)
+                    if state.look == crate::ice::Look::Dion {
+                        state.own_due_ms = now;
+                    }
                 }
+                _ => session.ice = Some(Box::new(SessionIce { pair, look, client_ms: now, own_due_ms: now })),
             }
             send_stun(sink, peer, local_ip, &crate::ice::answer(&message.transaction, peer, &pair.ps));
             self.own_check(slot, sink);
@@ -2709,8 +2717,7 @@ impl ProtocolEngine {
             .credentials
             .entries
             .iter()
-            .filter(|credential| credential.ice.server_ufrag(&c) == s)
-            .map(|credential| credential.ice.pair(c))
+            .filter_map(|credential| credential.ice.pair_of(&c, s))
             .find(|pair| message.verify(&pair.ps))
         else {
             return;
@@ -2719,7 +2726,8 @@ impl ProtocolEngine {
     }
 
     /// Card p3-ice-in-channel (plan §3.5): the server's own consent check to a session whose client checked within the
-    /// last 6 s, 2.3–2.7 s after the server's last — sent on the session's first inbound packet past that time (a valid
+    /// last 6 s, its look's gap after the server's last (VK's app 2.3–2.7 s, a browser 2.62–2.69 s, Dion's SFU ~2 s, and
+    /// the SFU's also right behind each answer) — sent on the session's first inbound packet past that time (a valid
     /// check of the client's included), so no timer a session is kept. Its first goes right behind the answer to the
     /// session's first check, as the controlled side's triggered check.
     #[inline]
@@ -2734,9 +2742,10 @@ impl ProtocolEngine {
         if now < state.own_due_ms || now.saturating_sub(state.client_ms) > CONSENT_HEARD_MS {
             return;
         }
-        state.own_due_ms = now + self.rng.gen_range(CONSENT_GAP_MS);
+        let (from, to) = state.look.server_consent_ms();
+        state.own_due_ms = now + self.rng.gen_range(from..=to);
         let id = crate::ice::drawn_transaction(&self.rng.r#gen::<[u8; 12]>());
-        let check = crate::ice::server_check(&state.pair, &id, &self.ice_tie_breaker, self.ice_network_id);
+        let check = crate::ice::server_check(&state.pair, &id, &self.ice_tie_breaker, self.ice_network_id, state.look);
         let (peer, local_ip) = (session.peer, session.local_ip);
         send_stun(sink, peer, local_ip, &check);
     }
@@ -8763,11 +8772,15 @@ mod tests {
 
     /// A run's pair under [password], and a client check of it (the opening one when [nominate]).
     fn ice_check(password: &str, c: &[u8; 4], nominate: bool) -> (crate::ice::Pair, Vec<u8>) {
+        ice_check_as(password, c, nominate, crate::ice::Look::Vk)
+    }
+
+    fn ice_check_as(password: &str, c: &[u8; 4], nominate: bool, look: crate::ice::Look) -> (crate::ice::Pair, Vec<u8>) {
         let key = crate::ice::IceKey::of(&derive_wrap_key(password).unwrap());
-        let pair = key.pair(*c);
+        let pair = key.pair(*c, look);
         let slot = u32::try_from(wall_clock() / 60).unwrap();
         let id = crate::ice::client_transaction(&key, &rand::random::<[u8; 8]>(), slot);
-        (pair, crate::ice::client_check(&pair, &id, &[1; 8], 3, nominate))
+        (pair, crate::ice::client_check(&pair, &id, &[1; 8], 3, nominate, look))
     }
 
     fn verified_answer(datagram: &[u8], pwd: &[u8; 24], peer: SocketAddr) -> bool {
@@ -8794,7 +8807,8 @@ mod tests {
         tampered[40] ^= 1;
         assert!(answers(&mut engine, peer, &tampered).is_empty());
         // the controlled side's check (a server's, reflected) and an answer open nothing
-        let reflected = crate::ice::server_check(&pair, &crate::ice::drawn_transaction(&[2; 12]), &[3; 8], 1);
+        let reflected =
+            crate::ice::server_check(&pair, &crate::ice::drawn_transaction(&[2; 12]), &[3; 8], 1, crate::ice::Look::Vk);
         assert!(answers(&mut engine, peer, &reflected).is_empty());
         assert!(answers(&mut engine, peer, &sent[0]).is_empty());
     }
@@ -8835,7 +8849,7 @@ mod tests {
         let own = crate::ice::Message::parse(&sent[1]).unwrap();
         assert_eq!(own.kind, crate::ice::BINDING_REQUEST);
         assert!(own.verify(&pair.pc) && !own.is_controlling());
-        assert_eq!(own.ufrags(), Some((pair.c, pair.s)));
+        assert_eq!(own.ufrags(), Some((&pair.c[..], pair.s())));
         assert_eq!(engine.sessions[slot].last_inbound_ms, 10_000);
         // within 2.3 s: data and checks bring no check of the server's
         engine.monotonic_ms = 12_299;
@@ -8872,5 +8886,35 @@ mod tests {
         assert!(engine.sessions[slot].ice.is_none());
         assert!(crate::ice::is_stun(&ice_check("call-password", b"abcd", false).1));
         assert!(!crate::ice::is_stun(&client_srtp_seq(&key, 5, b"data")));
+    }
+
+    /// M1: a Dion-looking check (an SFU's 16-character ufrag) is answered as Dion's SFU answers: its own check comes right
+    /// behind every answer and every ~2 s, without network info and with a host's PRIORITY; a Teams-looking one (USE-
+    /// CANDIDATE) as a browser peer; the opening finds either look's password.
+    #[test]
+    fn the_server_plays_the_other_end_of_the_checks_look() {
+        let (mut engine, _events) = fixture_engine("call-password");
+        let (peer, key, _slot) = call_session(&mut engine, 34, false);
+        engine.monotonic_ms = 10_000;
+        let (pair, check) = ice_check_as("call-password", b"Dn01", false, crate::ice::Look::Dion);
+        let sent = answers(&mut engine, peer, &check);
+        assert_eq!(sent.len(), 2);
+        assert!(verified_answer(&sent[0], &pair.ps, peer));
+        let own = crate::ice::Message::parse(&sent[1]).unwrap();
+        assert_eq!(own.attribute_kinds(), [0x0006, 0x8029, 0x0024, 0x0008, 0x8028], "no GOOG-NETWORK-INFO");
+        assert_eq!(own.attribute(0x0024), Some(&crate::ice::SFU_PRIORITY.to_be_bytes()[..]));
+        // the browser's next check 2.656 s on: answered, and the SFU checks right behind it
+        engine.monotonic_ms = 12_656;
+        assert_eq!(answers(&mut engine, peer, &ice_check_as("call-password", b"Dn01", false, crate::ice::Look::Dion).1).len(), 2);
+        // and on its own ~2 s timer, on any inbound packet
+        engine.monotonic_ms = 14_700;
+        assert_eq!(answers(&mut engine, peer, &client_srtp_seq(&key, 2, b"data")).len(), 1);
+        // a Teams-looking check from a new address is answered (the opening), a browser peer's way on a session
+        let (teams, check) = ice_check_as("call-password", b"Tm01", false, crate::ice::Look::Teams);
+        let stranger = SocketAddr::from(([198, 51, 100, 35], 47000));
+        engine.setup_budget = 4;
+        assert!(verified_answer(&answers(&mut engine, stranger, &check)[0], &teams.ps, stranger));
+        let (dion, check) = ice_check_as("call-password", b"Dn02", true, crate::ice::Look::Dion);
+        assert!(verified_answer(&answers(&mut engine, stranger, &check)[0], &dion.ps, stranger));
     }
 }

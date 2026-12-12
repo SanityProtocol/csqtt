@@ -188,28 +188,27 @@ impl Words {
     }
 }
 
-/// Consent's pacing: a check every 2.3–2.7 s from the stream's own start (VK's app: 2.51 s; each stream's timer its
-/// own, as two agents' are), kept across the writer loop's passes as [`Silence`]'s.
+/// Consent's pacing: a check every `gap` from the stream's own start (VK's app 2.3–2.7 s around its 2.51 s, a browser
+/// 2.62–2.69 s around its 2.656 s: `ice::Look::client_consent_ms`; each stream's timer its own, as two agents' are), kept
+/// across the writer loop's passes as [`Silence`]'s.
 #[derive(Default)]
 pub struct Consent {
     next: Option<Instant>,
 }
 
-pub const CONSENT_GAP_MS: (u32, u32) = (2_300, 2_700);
-
 impl Consent {
     /// When the next check is due; none while the stream does not check, and the pacing starts over.
-    pub fn deadline(&mut self, on: bool, now: Instant, draw: &mut impl Draw) -> Option<Instant> {
+    pub fn deadline(&mut self, on: bool, every: (u32, u32), now: Instant, draw: &mut impl Draw) -> Option<Instant> {
         if !on {
             self.next = None;
             return None;
         }
-        Some(*self.next.get_or_insert_with(|| now + gap(CONSENT_GAP_MS, draw)))
+        Some(*self.next.get_or_insert_with(|| now + gap(every, draw)))
     }
 
     /// The deadline came: the next one.
-    pub fn fire(&mut self, now: Instant, draw: &mut impl Draw) {
-        self.next = Some(now + gap(CONSENT_GAP_MS, draw));
+    pub fn fire(&mut self, every: (u32, u32), now: Instant, draw: &mut impl Draw) {
+        self.next = Some(now + gap(every, draw));
     }
 }
 
@@ -394,16 +393,19 @@ mod tests {
 
     #[test]
     fn consent_goes_every_2_3_to_2_7_s_only_while_on() {
+        const VK: (u32, u32) = (2_300, 2_700);
+        assert_eq!(crate::ice::Look::Vk.client_consent_ms(), VK);
+        assert_eq!(crate::ice::Look::Dion.client_consent_ms(), (2_620, 2_690), "a browser's 2.656 s");
         let t0 = Instant::now();
         let ms = |n: u64| t0 + Duration::from_millis(n);
         let mut consent = Consent::default();
-        assert_eq!(consent.deadline(false, t0, &mut Low), None);
-        assert_eq!(consent.deadline(true, t0, &mut Low), Some(ms(2_300)));
-        assert_eq!(consent.deadline(true, ms(1_000), &mut Low), Some(ms(2_300)), "a pass does not push it back");
-        consent.fire(ms(2_300), &mut Low);
-        assert_eq!(consent.deadline(true, ms(2_300), &mut Low), Some(ms(4_600)));
-        assert_eq!(consent.deadline(false, ms(3_000), &mut Low), None);
-        assert_eq!(consent.deadline(true, ms(9_000), &mut Low), Some(ms(11_300)), "on again: a full gap later");
+        assert_eq!(consent.deadline(false, VK, t0, &mut Low), None);
+        assert_eq!(consent.deadline(true, VK, t0, &mut Low), Some(ms(2_300)));
+        assert_eq!(consent.deadline(true, VK, ms(1_000), &mut Low), Some(ms(2_300)), "a pass does not push it back");
+        consent.fire(VK, ms(2_300), &mut Low);
+        assert_eq!(consent.deadline(true, VK, ms(2_300), &mut Low), Some(ms(4_600)));
+        assert_eq!(consent.deadline(false, VK, ms(3_000), &mut Low), None);
+        assert_eq!(consent.deadline(true, VK, ms(9_000), &mut Low), Some(ms(11_300)), "on again: a full gap later");
     }
 
     /// C3: the decoys go in free packets only.

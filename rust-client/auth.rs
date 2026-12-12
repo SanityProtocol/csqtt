@@ -34,6 +34,8 @@ pub struct TurnCredentials {
     pub username: Arc<str>,
     pub password: Arc<str>,
     pub server_addresses: Arc<[Arc<str>]>,
+    /// Card p3-ice-in-channel: whose call the login is of — the stream's checks look like that service's client
+    pub look: crate::ice::Look,
 }
 
 #[derive(Debug)]
@@ -928,7 +930,7 @@ pub(crate) fn parse_turn_credentials(response: &Value) -> Result<TurnCredentials
     if addresses.is_empty() {
         bail!("no valid TURN addresses found");
     }
-    Ok(TurnCredentials {
+    Ok(TurnCredentials { look: crate::ice::Look::Vk,
         username: Arc::from(username),
         password: Arc::from(password),
         server_addresses: addresses.into(),

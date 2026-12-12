@@ -273,7 +273,7 @@ mod tests {
 
     #[test]
     fn credential_fingerprint_covers_identity_secret_and_endpoints() {
-        let credentials = TurnCredentials {
+        let credentials = TurnCredentials { look: crate::ice::Look::Vk,
             username: Arc::from("user-a"),
             password: Arc::from("secret-a"),
             server_addresses: vec![Arc::from("192.0.2.1:19302")].into(),

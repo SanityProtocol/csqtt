@@ -994,7 +994,10 @@ impl VkServer {
     async fn guest_login(&self) -> Result<Login, GuestFail> {
         self.guest(async {
             let body = self.guest_call().await?;
-            login_of(&body).ok_or_else(|| GuestFail::Refused(Refusal::Closed("в ответе VK нет логина TURN".to_owned())))
+            // card p3-ice-in-channel: a VK Teams guest's login — its streams check as Teams' browser guests do
+            login_of(&body)
+                .map(|login| Login { kind: crate::turn_logins::KIND_TEAMS.to_owned(), ..login })
+                .ok_or_else(|| GuestFail::Refused(Refusal::Closed("в ответе VK нет логина TURN".to_owned())))
         })
         .await
     }
@@ -1457,6 +1460,7 @@ pub fn login_of(params: &Value) -> Option<Login> {
         credential: credential.to_owned(),
         urls,
         until: end.saturating_sub(END_MARGIN_SECS),
+        kind: String::new(),
     })
 }
 
@@ -1928,7 +1932,7 @@ pub(crate) mod tests {
         let dir = dir("sweep");
         let vk = server(&dir, &Arc::new(Script::default()));
         let now = now_secs();
-        let login = |until: u64, host: &str| Login { username: "u".into(), credential: "c".into(), urls: vec![format!("turn:{host}:1")], until };
+        let login = |until: u64, host: &str| Login { username: "u".into(), credential: "c".into(), urls: vec![format!("turn:{host}:1")], until, kind: String::new() };
         {
             let mut table = vk.table.lock().unwrap();
             table.clients.insert(("a".into(), DeviceKey::Id(1)), Client { groups: vec![vec![login(now + 600, "h1"), login(now + 9000, "h2")]], connected: true });

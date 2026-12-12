@@ -245,6 +245,8 @@ struct Inner {
     channel_failures: u8,
     keepalive: Option<Instant>,
     /// The keepalive Binding sent last and not yet answered: its answer moves the next one to 10 s after it.
+    /// Card p3-ice-in-channel: whose client the keepalive looks like (VK's app: 0x8021; a browser: a bare Binding)
+    look: crate::ice::Look,
     keepalive_transaction: Option<[u8; 12]>,
     /// The last look at the deadlines: a long way back means nothing was sent meanwhile.
     last_poll: Option<Instant>,
@@ -363,6 +365,7 @@ impl NativeCore {
                 permission_failures: 0,
                 channel_failures: 0,
                 keepalive: None,
+                look: crate::ice::Look::Vk,
                 keepalive_transaction: None,
                 last_poll: None,
                 unverified: false,
@@ -377,6 +380,11 @@ impl NativeCore {
 
     /// The stream's first word to the TURN server, as libwebrtc's on a shared socket: a Binding, the start of the 10-s
     /// keepalive series (over TCP and TLS nothing: the connection is kept by TCP's own keepalive).
+    /// Card p3-ice-in-channel: the call service whose client this allocation looks like, before its keepalive starts.
+    pub(crate) fn set_look(&self, look: crate::ice::Look) {
+        self.lock().look = look;
+    }
+
     pub(crate) fn start_keepalive(&self) -> Result<()> {
         let mut inner = self.lock();
         inner.require_open("TURN keepalive start")?;
@@ -858,10 +866,15 @@ impl Inner {
             return;
         }
         let transaction = transaction_id();
-        let Ok(packet) = MessageBuilder::with_transaction(METHOD_BINDING as u16, transaction)
-            .attribute(ATTR_VK_STUN_CUSTOM, &VK_STUN_CUSTOM_VALUE)
-            .finish_request()
-        else {
+        // card p3-ice-in-channel: a browser's keepalive (VK Teams', Dion's guests) is a bare 20-byte Binding (Chrome 155,
+        // M1), VK's app's carries 0x8021
+        let builder = MessageBuilder::with_transaction(METHOD_BINDING as u16, transaction);
+        let builder = if self.look.browser() {
+            builder
+        } else {
+            builder.attribute(ATTR_VK_STUN_CUSTOM, &VK_STUN_CUSTOM_VALUE)
+        };
+        let Ok(packet) = builder.finish_request() else {
             return;
         };
         self.keepalive_transaction = Some(transaction);

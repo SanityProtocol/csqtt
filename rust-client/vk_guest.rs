@@ -412,7 +412,11 @@ impl Guests {
             }
         };
         let result = match tokio::time::timeout(self.timeout, steps).await {
-            Ok(result) => result,
+            // card p3-ice-in-channel: a guest's login is a browser guest's — VK Teams', or Dion's
+            Ok(result) => result.map(|credentials| TurnCredentials {
+                look: if self.dion { crate::ice::Look::Dion } else { crate::ice::Look::Teams },
+                ..credentials
+            }),
             Err(_) => Err(GuestError::NoAnswer(format!("гость не получен за {} с", self.timeout.as_secs()))),
         };
         match &result {
@@ -495,7 +499,7 @@ impl Guests {
             .filter_map(|url| dion::with_ip(url, ip))
             .map(Arc::from)
             .collect();
-        Ok(TurnCredentials { username: Arc::from(username), password: Arc::from(password), server_addresses: addresses.into() })
+        Ok(TurnCredentials { look: crate::ice::Look::Dion, username: Arc::from(username), password: Arc::from(password), server_addresses: addresses.into() })
     }
 
     /// One Dion request, its transport failures and 5xx tried three times (as [send]).
@@ -560,7 +564,7 @@ fn split_by_host(credentials: &TurnCredentials) -> Vec<TurnCredentials> {
     }
     hosts
         .iter()
-        .map(|host| TurnCredentials {
+        .map(|host| TurnCredentials { look: credentials.look,
             username: credentials.username.clone(),
             password: credentials.password.clone(),
             server_addresses: urls

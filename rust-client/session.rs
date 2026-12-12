@@ -1400,6 +1400,7 @@ async fn run_session_inner(
         attempt.endpoint(&target_display, format!("{:?}", config.turn_transport));
     }
     let cancel = runtime.cancel.clone();
+    let look = credentials.look;
     let turn_host = config.turn_host.clone();
     let turn_port = config.turn_port.clone();
     let turn_transport = config.turn_transport;
@@ -1413,6 +1414,7 @@ async fn run_session_inner(
             override_port: turn_port.as_deref(),
             transport_mode: turn_transport,
             dpi_split: config.dpi_split,
+            look: credentials.look,
         },
         credentials.username,
         credentials.password,
@@ -1436,7 +1438,7 @@ async fn run_session_inner(
     crate::log_error!("[СЕССИЯ #{}] Relay: {}", config.id, allocation.local_addr());
     // card p3-ice-in-channel: the stream opens with a check and keeps them going (plan §3.3–§3.5), whatever follows —
     // DTLS or WRAP, over UDP or a TURN stream
-    allocation.set_ice(Arc::new(crate::ice_stream::StreamIce::new(session_wrap_key(&config), config.peer)));
+    allocation.set_ice(Arc::new(crate::ice_stream::StreamIce::new(session_wrap_key(&config), config.peer, look)));
     if let Some(attempt) = &attempt {
         attempt.stage("channel");
     }
@@ -1977,7 +1979,8 @@ async fn writer_loop(
         let ticking = words.ticks(id);
         let tick = silence.deadline(ticking, tokio::time::Instant::now(), &mut rng);
         let consents = ice.is_some() && words.consents();
-        let check_due = consent.deadline(consents, tokio::time::Instant::now(), &mut rng);
+        let gap = ice.as_ref().map_or((0, 0), |ice| ice.look().client_consent_ms());
+        let check_due = consent.deadline(consents, gap, tokio::time::Instant::now(), &mut rng);
         let command = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(()),
@@ -2003,7 +2006,7 @@ async fn writer_loop(
                 if let Some(ice) = &ice {
                     send_ice(&transport.shared, &ice.check(false)).await;
                 }
-                consent.fire(tokio::time::Instant::now(), &mut rng);
+                consent.fire(gap, tokio::time::Instant::now(), &mut rng);
                 continue;
             }
             Ok(()) = words.rest.changed() => continue,
