@@ -11151,17 +11151,24 @@ const PANEL_HTML: &str = concat!(
             renderTeamsLinks(x.teams_links, x.vk_account, x.dion_room);
         }
 
-        // «Провайдер» (card p3-dion, D35–D37): VK or Dion, the other the reserve — under «С сервера» and «По ссылкам»,
-        // hidden under «Свой звонок» (VK's alone); the reserve said under it, and under «С сервера» who makes the logins now
+        // «Провайдер» (card p3-dion, D35–D37): VK or Dion, the other the reserve — under every way (card p3-dion-account,
+        // D43: under «Свой звонок» a phone signed in to Dion in the app makes its own call there); the reserve said under it,
+        // and under «С сервера» who makes the logins now
         function renderProv(x) {
             const group = document.getElementById('provGroup');
             if (!group) return;
-            group.style.display = savedVkCalls === 'own' ? 'none' : '';
+            group.style.display = '';
             const select = document.getElementById('provSelect');
             if (select) select.value = savedProv;
             const reserve = document.getElementById('provReserve');
             if (reserve) {
-                if (savedProv === 'dion') {
+                if (savedVkCalls === 'own') {
+                    // a phone's own call: the phone's own Dion account makes its room — the server's plays no part (D43)
+                    reserve.textContent = savedProv === 'dion'
+                        ? 'Свой звонок в Dion — у тех, кто вошёл в Dion в приложении; у остальных VK'
+                        : 'Запасной: Dion — у тех, кто вошёл в Dion в приложении';
+                    reserve.style.color = '';
+                } else if (savedProv === 'dion') {
                     reserve.textContent = dionWorksNow ? 'Запасной: VK' : 'Dion — нет аккаунта Dion сервера: логины даст запасной VK';
                     reserve.style.color = dionWorksNow ? '' : 'var(--warn)';
                 } else {
@@ -12645,6 +12652,21 @@ mod tests {
 
     fn set(names: &[&str]) -> BTreeSet<String> {
         names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn the_provider_stands_under_every_way_and_under_own_calls_names_the_phones_dion() {
+        // card p3-dion-account (D43, S-1): «Провайдер» is shown under «Свой звонок» too, its line there the phones' own
+        // Dion — never the server's Dion-account warning, which speaks of the server's logins
+        let body = PANEL_HTML.split("function renderProv(x) {").nth(1).and_then(|rest| rest.split("\n        }\n").next()).unwrap();
+        assert!(body.contains("group.style.display = '';") && !body.contains("group.style.display = savedVkCalls"), "shown under every way");
+        let own = body.find("if (savedVkCalls === 'own') {").expect("an own-call branch");
+        assert!(body[own..].starts_with("if (savedVkCalls === 'own') {\n                    // a phone's own call"));
+        let own_branch = &body[own..body.find("} else if (savedProv === 'dion') {").unwrap()];
+        assert!(own_branch.contains("'Свой звонок в Dion — у тех, кто вошёл в Dion в приложении; у остальных VK'"));
+        assert!(own_branch.contains("'Запасной: Dion — у тех, кто вошёл в Dion в приложении'"));
+        assert!(!own_branch.contains("аккаунт"), "no word of the server's account there");
+        assert!(own_branch.contains("reserve.style.color = '';"), "grey: the server's choice colours nothing (D18)");
     }
 
     #[tokio::test]

@@ -25,8 +25,9 @@ pub fn stored(value: &str) -> Vec<String> {
 }
 
 /// What a phone's link and the tunnel's push carry of the server's calls besides its VK hashes (card p3-dion, plan
-/// §17.2 R1): its VK Teams links, its Dion room and its main provider — each only under «По ссылкам», the one way whose
-/// phone reads them (D21; a `prov` left in the store after a way change must not reach a «Свой звонок» phone).
+/// §17.2 R1): its VK Teams links and its Dion room only under «По ссылкам», the one way whose phone joins them (D21); its
+/// main provider under «По ссылкам» and «Свой звонок» (card p3-dion-account, D43: a «Свой звонок» phone signed in to Dion
+/// makes its own call there) — never under «С сервера», whose order is the server's alone (P1).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LinkCalls {
     pub teams: Vec<String>,
@@ -37,13 +38,16 @@ pub struct LinkCalls {
 }
 
 pub fn link_calls(db: &crate::model::Database) -> LinkCalls {
-    if db.vk_calls != crate::model::VK_CALLS_HASHES {
-        return LinkCalls::default();
-    }
-    LinkCalls {
-        teams: stored(&db.teams_links),
-        dion: (!db.dion_room.is_empty()).then(|| crate::dion::link_of(&db.dion_room)).into_iter().collect(),
-        prov: if db.prov() == crate::model::PROV_DION { crate::model::PROV_DION } else { "" },
+    let prov = if db.prov() == crate::model::PROV_DION { crate::model::PROV_DION } else { "" };
+    match db.vk_calls() {
+        crate::model::VK_CALLS_HASHES => LinkCalls {
+            teams: stored(&db.teams_links),
+            dion: (!db.dion_room.is_empty()).then(|| crate::dion::link_of(&db.dion_room)).into_iter().collect(),
+            prov,
+        },
+        // «Свой звонок»: the provider alone — no Teams link and no room, which are «По ссылкам»'s
+        crate::model::VK_CALLS_OWN => LinkCalls { prov, ..LinkCalls::default() },
+        _ => LinkCalls::default(),
     }
 }
 
@@ -277,7 +281,10 @@ mod tests {
         // card p3-dion: the room and the provider ride beside them, under «По ссылкам» alone too
         db.dion_room = "kqz-mtr-wpa".to_owned();
         db.prov = crate::model::PROV_DION.to_owned();
-        assert_eq!(link_calls(&db), LinkCalls::default(), "«Свой звонок»: none (D21)");
+        // card p3-dion-account (D43): «Свой звонок» gets the provider alone — no Teams link, no room (D21)
+        assert_eq!(link_calls(&db), LinkCalls { prov: "dion", ..LinkCalls::default() }, "«Свой звонок»: the provider alone");
+        db.vk_calls = "something-else".to_owned();
+        assert_eq!(link_calls(&db).prov, "dion", "a way the store does not know reads «Свой звонок», as the link writes it");
         db.vk_calls = crate::model::VK_CALLS_SERVER.to_owned();
         assert_eq!(link_calls(&db), LinkCalls::default(), "«С сервера»: the order is the server's alone (P1)");
         db.vk_calls = crate::model::VK_CALLS_HASHES.to_owned();
@@ -287,5 +294,7 @@ mod tests {
         db.prov = String::new();
         db.dion_room = String::new();
         assert_eq!((link_calls(&db).dion.len(), link_calls(&db).prov), (0, ""), "VK first and no room: nothing said");
+        db.vk_calls = crate::model::VK_CALLS_OWN.to_owned();
+        assert_eq!(link_calls(&db), LinkCalls::default(), "«Свой звонок» on VK: nothing said");
     }
 }
