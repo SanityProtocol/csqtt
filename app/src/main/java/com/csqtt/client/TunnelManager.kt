@@ -2074,7 +2074,7 @@ object TunnelManager {
         }
         // the account's token, and the install's device id, go to the core in the bootstrap (card p3-vk-account-entry);
         // a guest run's has no token, and «Авто»'s none yet: its first is asked when the run moves to the account
-        val accountRun = !serverRun && (jsHashMode || effectiveAuthMode == CsqttConstants.VkAuth.MODE_ACCOUNT)
+        val accountRun = coreAccountRun(params)
         if (accountRun && params.vkAccessToken.isBlank() && !coreStartsWithoutToken(params)) {
             failStartLocked("vk_token_error", "Ошибка: нет аккаунта VK")
             return
@@ -2143,17 +2143,9 @@ object TunnelManager {
             return
         }
         if (accountRun) {
-            val bootstrap = JSONObject()
-                .put("token", params.vkAccessToken)
-                .put("device_id", vkDeviceId)
-                .toString()
-            val encoded = Base64.encodeToString(
-                bootstrap.toByteArray(Charsets.UTF_8),
-                Base64.NO_WRAP,
-            )
             try {
                 startedProcess.outputStream.write(
-                    "VK_JS_BOOTSTRAP:$encoded\n".toByteArray(Charsets.UTF_8),
+                    (accountBootstrapLine(params.vkAccessToken, vkDeviceId) + "\n").toByteArray(Charsets.UTF_8),
                 )
                 startedProcess.outputStream.flush()
             } catch (e: Exception) {
@@ -2167,12 +2159,8 @@ object TunnelManager {
             }
         }
         if (serverRun) {
-            // the logins the phone kept (none: an empty line), the core's first stdin line as the account's bootstrap is
-            val kept = params.serverLogins.takeIf { it.isNotBlank() }
-                ?.let { Base64.encodeToString(it.toByteArray(Charsets.UTF_8), Base64.NO_WRAP) }
-                .orEmpty()
             try {
-                startedProcess.outputStream.write("TURN_LOGINS_BOOTSTRAP:$kept\n".toByteArray(Charsets.UTF_8))
+                startedProcess.outputStream.write((serverLoginsBootstrapLine(params.serverLogins) + "\n").toByteArray(Charsets.UTF_8))
                 startedProcess.outputStream.flush()
             } catch (e: Exception) {
                 startedProcess.destroy()
@@ -3490,28 +3478,13 @@ object TunnelManager {
         val params = currentParams ?: return
         val context = activeContext() ?: return
         val store = activeSettingsStore ?: SettingsStore(context, ProfileScope.Run)
-        // «Авто» (card p3-teams-guests): a run that started with no token asks for its FIRST one when it moves to the
-        // account — the account the phone has selected now; none answers "" and the run ends with the guest path's reason
         val first = params.vkAccessToken.isBlank()
-        val key = if (first) runCatching { store.vkSelectedAccount.first() }.getOrDefault(params.vkAccount) else params.vkAccount
-        val token = when (val fresh = runCatching { store.freshVkToken(key) }.getOrNull()) {
-            is SettingsStore.FreshToken.Minted -> fresh.token
-            // a pasted token has nothing fresher, but as a first token it is the account's own
-            is SettingsStore.FreshToken.Held -> if (first) fresh.token else ""
-            is SettingsStore.FreshToken.Refused -> ""
-            is SettingsStore.FreshToken.Unavailable -> {
-                updateProcessLog(identity, "vk_token_refresh", "[VK] Свежий токен не получен: ${fresh.reason}", 60, true)
-                // a first token the mint could not get: the last the phone holds, else nothing — the core asks again
-                val held = if (first && key.isNotBlank()) runCatching { store.vkAccountToken(key) }.getOrDefault("") else ""
-                if (held.isBlank()) return
-                held
-            }
-            null -> return
-        }
+        val answer = tokenNeededAnswer(store, params.vkAccount, first) { reason ->
+            updateProcessLog(identity, "vk_token_refresh", "[VK] Свежий токен не получен: $reason", 60, true)
+        } ?: return
         // the run's own from here: its restarts start on the account with it (a stale one is renewed as always)
-        if (first && token.isNotBlank()) currentParams = currentParams?.copy(vkAccessToken = token, vkAccount = key)
-        val answer = Base64.encodeToString(JSONObject().put("token", token).toString().toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-        writeProcessCommand(identity, "VK_TOKEN:$answer", "vk_token_write_err")
+        if (first && answer.token.isNotBlank()) currentParams = currentParams?.copy(vkAccessToken = answer.token, vkAccount = answer.key)
+        writeProcessCommand(identity, answer.line, "vk_token_write_err")
     }
 
     private fun writeCaptchaResult(result: String, identity: ProcessIdentity) {

@@ -143,41 +143,65 @@ internal suspend fun SettingsStore.held(): Held {
 /** The phone's selected Dion account can serve an own call now (card p3-dion-account): a room, or a sign-in to make one. */
 internal suspend fun SettingsStore.dionUsableNow(): Boolean = dionUsable.first()
 
-suspend fun resolveConnectionSource(store: SettingsStore): ConnectionSource? {
-    val invalidHashes = VkHashValidationCodec.decode(store.vkHashCheckResults.first())
+/**
+ * The connection a start of [store]'s profile makes ([source]: null when it has none), and what that start leaves for its
+ * run (S8): the profile the server's hashes belong to, the link it came from, the server's set (null: kept as it was).
+ * Read without writing anything — card B9's ping of a profile reads it so; [resolveConnectionSource] is a start's.
+ */
+internal class SourceReading(
+    val profile: Int,
+    val link: String?,
+    val owner: Pair<List<String>, List<String>>?,
+    val source: ConnectionSource?,
+)
 
-    // S8: hashes the server sends during this run belong to the profile it started from, whatever is active by then
-    TunnelManager.sourceProfile = store.selectedProfileIndex.first()
-    TunnelManager.sourceLink = null
+internal suspend fun readConnectionSource(store: SettingsStore): SourceReading {
+    val invalidHashes = VkHashValidationCodec.decode(store.vkHashCheckResults.first())
+    val profile = store.selectedProfileIndex.first()
     if (store.csqttLinkMode.first()) {
         val rawLink = store.csqttLink.first()
-        val link = parseCsqttLink(rawLink) ?: return null
-        TunnelManager.sourceLink = rawLink
+        val link = parseCsqttLink(rawLink) ?: return SourceReading(profile, null, null, null)
         val received = store.receivedHashes.first()
         // card p3-teams-links: the link's VK Teams links are the server's set too, after its hashes
         val linkSet = link.serverSet
-        TunnelManager.ownerHashes = (linkSet + received).distinct()
-        TunnelManager.ownerSet = ReceivedHashes.ownerSet(linkSet, received)
+        val owner = (linkSet + received).distinct() to ReceivedHashes.ownerSet(linkSet, received)
         val calls = SourceCalls.ofLink(linkSet, received, store.linkHashesRemoved.first(), store.vkHashes.first(), invalidHashes)
-        return ConnectionSource(
-            peer = link.peerAddress(),
-            password = link.password,
-            hashes = calls.hashes.joinToString(","),
+        return SourceReading(
+            profile, rawLink, owner,
+            ConnectionSource(
+                peer = link.peerAddress(),
+                password = link.password,
+                hashes = calls.hashes.joinToString(","),
+            ),
         )
     }
 
-    TunnelManager.ownerHashes = emptyList()
-    TunnelManager.ownerSet = emptyList()
+    val none = emptyList<String>() to emptyList<String>()
     val basePeer = store.peer.first()
     val passwordState = store.connectionPasswordState.first()
     val password = passwordState.value
-    if (basePeer.isBlank()) return null
+    if (basePeer.isBlank()) return SourceReading(profile, null, none, null)
     val serverPeerPort = store.serverPeerPort.first().takeIf { it in 1..65535 }
         ?: CsqttConstants.Network.DEFAULT_SERVER_PEER_PORT
     val peer = if (basePeer.contains(':')) basePeer else "$basePeer:$serverPeerPort"
-    return ConnectionSource(
-        peer = peer,
-        password = password,
-        hashes = SourceCalls.ofOwn(store.vkHashes.first(), invalidHashes).hashes.joinToString(","),
+    return SourceReading(
+        profile, null, none,
+        ConnectionSource(
+            peer = peer,
+            password = password,
+            hashes = SourceCalls.ofOwn(store.vkHashes.first(), invalidHashes).hashes.joinToString(","),
+        ),
     )
+}
+
+suspend fun resolveConnectionSource(store: SettingsStore): ConnectionSource? {
+    val reading = readConnectionSource(store)
+    // S8: hashes the server sends during this run belong to the profile it started from, whatever is active by then
+    TunnelManager.sourceProfile = reading.profile
+    TunnelManager.sourceLink = reading.link
+    reading.owner?.let { (hashes, set) ->
+        TunnelManager.ownerHashes = hashes
+        TunnelManager.ownerSet = set
+    }
+    return reading.source
 }

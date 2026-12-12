@@ -550,105 +550,21 @@ class TunnelService : Service() {
                 // the run takes of it and what it keeps as its record are the same reading. The settings were read
                 // one by one after the wait for a network, and the hash mode a second time there
                 val read = store.runRead()
-                val settings = read.settings
-                // «Звонки VK», as a START reads it: the way the profile holds
-                val access = VkAccess.of(read.hashMode, sanitizeVkAuthMode(settings.vkAuthMode))
-                // card p3-teams-links, p3-dion: what the links the restore carries hold, with the run's «Провайдер»
-                val held = Held.of(source.hashes, settings.provider)
-                val workersPerHash = WorkerCountPolicy.normalize(
-                    settings.workersPerHash,
-                    maximum = WorkerCountPolicy.maximum(access != VkAccess.Hashes || access.teamsRun(read.identity, held)),
-                )
                 awaitVkNetwork()
                 if (!isCurrentStart(requestGeneration)) return@launch
-                // who enters is the connection's «Авторизация» (card p3-teams-guests), as a START reads it
-                val identity = read.identity
-                // card p3-dion-account (§20.6 P2): as a START, the phone's room where its Dion is in an own call
-                val own = if (access == VkAccess.Around) ownStart(store, settings.provider, identity) else null
-                val resolution = if (access.guestCannotJoin(identity, held)) {
-                    AccountResolution.Failed(null, StopCause.GUEST_NO_LINKS)
-                } else {
-                    resolveFor(store, access, identity, source.hashes, own?.held ?: held)
-                }
-                val restored = resolution as? AccountResolution.Ok
-                val routing = store.routingSnapshot.first()   // M-57: one read, the same rule as every push
-
-                val params = TunnelParams(
-                    peer = source.peer,
-                    vkHashes = own?.room ?: restored?.hashes.orEmpty(),
-                    secondaryVkHash = settings.secondaryVkHash,
-                    workersPerHash = workersPerHash,
-                    dynamicTop = store.dynamicTopOf(read.profile),
-                    port = 0,
-                    sni = settings.sni,
-                    connectionPassword = source.password,
-                    obfsMode = settings.obfsMode,
-                    turnTransport = settings.turnTransport,
-                    dpiSplit = settings.dpiSplit,
-                    srtpMode = sanitizeSrtpMode(settings.srtpMode),
-                    customTurnIps = settings.customTurnIps,
-                    vkAuthMode = access.authMode,
-                    captchaMode = sanitizeCaptchaMode(settings.captchaMode),
-                    captchaSolveMethod = settings.captchaSolveMethod,
-                    fingerprint = settings.fingerprint,
-                    clientIds = settings.clientIds,
-                    generationId = genId,
-                    sessionSalt = salt,
-                    allowHashRedistribution = access != VkAccess.Hashes,
-                    vkHashMode = access.hashMode,
-                    vkAccessToken = restored?.token.orEmpty(),
-                    vkAccount = restored?.key.orEmpty(),
-                    vkIdentity = access.coreIdentity(identity, held),
-                    provider = own?.providers?.main ?: settings.provider,
-                    streamsPerHash = settings.streamsPerHash,
-                    serverLogins = if (access == VkAccess.Server) store.serverLogins(source.peer, source.password) else "",
-                    serverBinds = store.serverBinds(source.peer, source.password),
-                    domainRoutingEnabled = routing.hasDomainRules,
-                    domainIsWhitelist = routing.domainIsWhitelist,
-                    templateDomains = routing.useTemplate,
-                    directDomains = routing.activeDomains,
-                    ipRoutingEnabled = routing.hasIpRules,
-                    ipIsWhitelist = routing.ipIsWhitelist,
-                    directIps = routing.activeIps,
-                )
-                if (
-                    params.peer.isNotEmpty() && restored != null &&
-                    (
-                        params.vkHashes.isNotEmpty() ||
-                            params.vkHashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS ||
-                            params.vkHashMode == CsqttConstants.VkAutoHash.MODE_SERVER
-                    )
-                ) {
-                    launch(Dispatchers.Main) {
-                        if (isCurrentStart(requestGeneration)) startTunnel(params, if (switching) pickedIdentity else null, read)
+                when (val run = storedRunParams(store, source, read, genId, salt)) {
+                    is StoredRun.Ready -> {
+                        launch(Dispatchers.Main) {
+                            if (isCurrentStart(requestGeneration)) startTunnel(run.params, if (switching) pickedIdentity else null, read)
+                        }
+                        keepDionAlive(store)
                     }
-                    keepDionAlive(store)
-                } else {
-                    TunnelManager.updateLog(
-                        "connection_credentials_error",
-                        if (access.guestCannotJoin(identity, held)) {
-                            "[СТОП] ${StopCause.GUEST_NO_LINKS}"
-                        } else {
-                            (resolution as? AccountResolution.Failed)?.let { failed ->
-                                failed.refusal?.logLine ?: "[ERR] Звонки: аккаунт VK не ответил${failed.reason?.let { " · $it" }.orEmpty()}"
-                            } ?: "[ПОДКЛЮЧЕНИЕ] В ссылке и настройках нет действующих ссылок VK."
-                        },
-                        99,
-                        true,
-                    )
-                    if (isCurrentStart(requestGeneration)) {
-                        TunnelManager.recordRunFailure(
-                            when {
-                                // «По ссылкам» + «Без входа» (T6): a guest cannot join a VK call
-                                access.guestCannotJoin(identity, held) -> StopCause.GUEST_NO_LINKS
-                                resolution is AccountResolution.Failed -> StopCause.vkCallsNotCreated(resolution.refusal)
-                                else -> StopCause.NO_HASHES
-                            },
-                            applicationContext,
-                        )
-                    }
-                    launch(Dispatchers.Main) {
-                        if (isCurrentStart(requestGeneration)) stopTunnel(finishVkCalls = true)
+                    is StoredRun.Refused -> {
+                        TunnelManager.updateLog("connection_credentials_error", run.log, 99, true)
+                        if (isCurrentStart(requestGeneration)) TunnelManager.recordRunFailure(run.cause, applicationContext)
+                        launch(Dispatchers.Main) {
+                            if (isCurrentStart(requestGeneration)) stopTunnel(finishVkCalls = true)
+                        }
                     }
                 }
             } catch (e: CancellationException) {
@@ -673,71 +589,12 @@ class TunnelService : Service() {
     }
 
     /**
-     * What a run of [access] under [identity] takes of the phone's VK account ([VkAccess.accountNeed], the one rule): a
-     * fresh token where it is required; for «Авто»'s reserve the selected account's key alone — its first token is asked
-     * when the run moves to it (`VK_TOKEN_NEEDED`), none is sent at the start; nothing for a guest or «С сервера».
-     */
-    private suspend fun resolveFor(store: SettingsStore, access: VkAccess, identity: VkIdentity, hashes: String, held: Held): AccountResolution {
-        // card p3-teams-links: «По ссылкам» gives the core the links its «Авторизация» uses — the guest's VK Teams links,
-        // the account's VK hashes, both under «Авто» (CallLinks.forIdentity) — whatever the account's part
-        val links = if (access == VkAccess.Hashes) CallLinks.forIdentity(CallLinks.split(hashes), identity).joinToString(",") else ""
-        return when (access.accountNeed(identity, held)) {
-            // card p3-dion: with a Dion room the start mints nothing — the core asks the first token when it takes VK's
-            // account path, and a refusal moves the run to Dion instead of stopping it (the review's F4)
-            // card p3-dion-account: nor under «Свой звонок» with the phone's Dion in the run (VkAccess.needsAccount)
-            AccountNeed.Required -> if (access.needsAccount(identity, held)) {
-                resolveAccount(store, access, if (access == VkAccess.Hashes) links else hashes)
-            } else {
-                AccountResolution.Ok(links, store.vkSelectedAccount.first(), "")
-            }
-            AccountNeed.Reserve -> AccountResolution.Ok(links, store.vkSelectedAccount.first(), "")
-            AccountNeed.None -> AccountResolution.Ok(links, "", "")
-        }
-    }
-
-    /** «Свой звонок»'s start (card p3-dion-account): its providers, the phone's room ("" for none) and what it holds. */
-    private class OwnStart(val providers: OwnProviders, val room: String, val held: Held)
-
-    /**
-     * «Свой звонок»'s providers for a start (card p3-dion-account, plan CALL-PROVIDERS §20.4, §20.6 P1 P2): [ownCall] over
-     * the profile's «Провайдер», its «Авторизация» and the phone's two accounts; with Dion in the run (the main or the
-     * reserve) the selected account's room — kept, or made now within 15 s. A room that cannot be made leaves VK alone,
-     * «Логи» says so; nothing stops.
-     */
-    private suspend fun ownStart(store: SettingsStore, provider: String, identity: VkIdentity): OwnStart {
-        val vkSelected = store.vkAccessToken.first().isNotBlank()
-        var providers = ownCall(provider, identity, vkSelected, store.dionUsableNow())
-        var room = ""
-        if (providers.dion) {
-            room = DionSession.roomForStart(store.dionKeep())
-            if (room.isEmpty()) {
-                TunnelManager.updateLog("dion_no_room", "[Dion] Комнату Dion не создать — звонок через VK", 30, false)
-                providers = ownCall(provider, identity, vkSelected, dionUsable = false)
-            }
-        }
-        return OwnStart(providers, room, providers.held(vkSelected, identity))
-    }
-
-    /**
      * The keep-alive (card p3-dion-account, §20.3 A4 b): at every tunnel start, once the run is on its way and never before
      * it, the selected Dion account's sign-in with under 7 days left is renewed — so one kept only as VK's reserve does not
      * lapse unseen.
      */
     private fun keepDionAlive(store: SettingsStore) {
         serviceScope.launch { runCatching { DionSession.keepAlive(store.dionKeep()) } }
-    }
-
-    /**
-     * The account a run of [access] enters its calls with: the phone's selected one — a fresh web token minted from its
-     * cookies, or its pasted token (SettingsStore.freshVkToken), or with no answer to the mint the last token it holds
-     * ([AccountResolution.of]) — and for «По хешам» the [hashes] as they are. With none selected, or one whose web session
-     * ended, the start says which (VkRefusal) and VK is not asked for calls.
-     */
-    private suspend fun resolveAccount(store: SettingsStore, access: VkAccess, hashes: String): AccountResolution {
-        val key = store.vkSelectedAccount.first()
-        val fresh = store.freshVkToken(key)
-        val held = if (fresh is SettingsStore.FreshToken.Unavailable) store.vkAccountToken(key) else ""
-        return AccountResolution.of(access, hashes, key, fresh, held)
     }
 
     /**
@@ -1586,30 +1443,6 @@ class TunnelService : Service() {
         capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
             capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
             capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-
-    private fun sanitizeCaptchaMode(mode: String?): String {
-        return when (mode?.lowercase()) {
-            "auto" -> "auto"
-            "rjs" -> "rjs"
-            "wv" -> "wv"
-            else -> "auto"
-        }
-    }
-
-    private fun sanitizeVkAuthMode(mode: String?): String {
-        return when (mode?.lowercase()) {
-            CsqttConstants.VkAuth.MODE_AUTO_JS -> CsqttConstants.VkAuth.MODE_AUTO_JS
-            CsqttConstants.VkAuth.MODE_SERVER -> CsqttConstants.VkAuth.MODE_SERVER
-            else -> CsqttConstants.VkAuth.MODE_ACCOUNT
-        }
-    }
-
-    private fun sanitizeSrtpMode(mode: String?): String {
-        return when (mode?.lowercase()) {
-            CsqttConstants.SrtpMode.WRAP -> CsqttConstants.SrtpMode.WRAP
-            else -> CsqttConstants.SrtpMode.DTLS
-        }
-    }
 
     /**
      * P3 §1.9: the locks follow what the tunnel is doing. Asked on every change of the connection state and of a deploy,
