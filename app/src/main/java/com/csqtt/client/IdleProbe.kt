@@ -5,6 +5,7 @@ import android.os.SystemClock
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.first
@@ -14,6 +15,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.InputStream
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.cancellation.CancellationException
+import kotlin.coroutines.coroutineContext
 
 /**
  * Card p3-b9-ping (P3 plan B9-3): a profile's ping with the VPN off — the profile started as its connection would be, by
@@ -37,38 +40,59 @@ internal object IdleProbe {
     @Volatile
     internal var current: Process? = null
 
-    /** The core [kill] ended: its close says nothing more to it. */
+    /**
+     * How many times [kill] was called: a check notes it when it begins, and a core of a check begun before the last kill
+     * is never started and never told STOP (the review's F5: a kill can fall between a spawn and [current]).
+     */
     @Volatile
-    private var killed: Process? = null
+    internal var kills = 0L
+        private set
 
     /**
-     * A tunnel start (TunnelManager.beginStartRequest): the check's core ends at once. Not by STOP — the session's
-     * DISCONNECT drops every session of the phone on that server, the new run's too (rust-server handle_disconnect, B6).
+     * A tunnel start (TunnelManager.beginStartRequest, under PingOwner's lock): the check's core ends at once. Not by STOP —
+     * the session's DISCONNECT drops every session of the phone on that server, the new run's too (rust-server
+     * handle_disconnect, B6).
      */
     fun kill() {
-        val process = current ?: return
-        killed = process
-        process.destroyForcibly()
+        kills++
+        current?.destroyForcibly()
     }
 
     /** [entry]'s figure; cancelled, its core is ended as a user's stop ends it. */
     suspend fun check(context: Context, entry: ProfileEntry, causes: PingCauses): PingFigure = withContext(Dispatchers.IO) {
-        val app = context.applicationContext
-        val store = SettingsStore(app, ProfileScope.Fixed(entry.index))
-        val source = readConnectionSource(store).source
-            ?: return@withContext PingFigure.of(entry, cause = StopCause.NO_CONNECTION_SOURCE)
-        if (!store.csqttLinkMode.first() && store.connectionPasswordState.first().state == StoredSecretState.Unreadable) {
-            return@withContext PingFigure.of(entry, cause = StopCause.PASSWORD_UNREADABLE)
-        }
-        val read = store.runRead()
-        when (val run = storedRunParams(store, source, read, System.currentTimeMillis() / 1000L, newTunnelSessionId())) {
-            is StoredRun.Refused -> PingFigure.of(entry, cause = run.cause)
-            is StoredRun.Ready -> figureOf(entry, probe(app, store, checkParams(run.params), causes), causes)
+        val epoch = kills
+        try {
+            val app = context.applicationContext
+            val store = SettingsStore(app, ProfileScope.Fixed(entry.index))
+            val source = readConnectionSource(store).source
+                ?: return@withContext PingFigure.of(entry, cause = StopCause.NO_CONNECTION_SOURCE)
+            if (!store.csqttLinkMode.first() && store.connectionPasswordState.first().state == StoredSecretState.Unreadable) {
+                return@withContext PingFigure.of(entry, cause = StopCause.PASSWORD_UNREADABLE)
+            }
+            val read = store.runRead()
+            when (val run = storedRunParams(store, source, read, System.currentTimeMillis() / 1000L, newTunnelSessionId())) {
+                is StoredRun.Refused -> PingFigure.of(entry, cause = run.cause)
+                is StoredRun.Ready -> figureOf(entry, probe(app, store, run.params, causes, epoch), causes)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // the review's F4: what a start's restore catches — a store or key store that fails — ends this row, not the app
+            PingFigure.of(entry, cause = causes.failed)
         }
     }
 
-    /** A check's core takes one stream: the profile's count is a run's, not a ping's. */
-    internal fun checkParams(params: TunnelParams): TunnelParams = params.copy(workersPerHash = 1, streamsPerHash = 1)
+    /**
+     * The check's core command (the review's F2): the profile's run with one stream (the core makes it its floor, 3, where
+     * it counts by itself) and one a link where the account joins links, never «Динамически»; no -tun-uds and no routing
+     * flags — the core relays to its local socket, and nothing of the phone's traffic is its.
+     */
+    internal fun checkCommand(binary: String, params: TunnelParams): List<String> {
+        val one = params.copy(workersPerHash = 1, streamsPerHash = 1)
+        val line = coreBaseCommand(binary, one, 1, coreAuthMode(one))
+        val at = line.indexOf("-tun-uds")
+        return if (at < 0) line else line.filterIndexed { i, _ -> i != at && i != at + 1 }
+    }
 
     internal fun figureOf(entry: ProfileEntry, end: CoreEnd, causes: PingCauses): PingFigure = when (end) {
         is CoreEnd.Answer -> tunnelFigure(end.probe, entry, causes)
@@ -77,52 +101,58 @@ internal object IdleProbe {
     }
 
     /** At most one hand-over (the plan's B9-3): a second core's own would end the check with what it said. */
-    private suspend fun probe(app: Context, store: SettingsStore, first: TunnelParams, causes: PingCauses): CoreEnd {
+    private suspend fun probe(app: Context, store: SettingsStore, first: TunnelParams, causes: PingCauses, epoch: Long): CoreEnd {
         val deadline = SystemClock.elapsedRealtime() + CAP_MS
         var params = first
         repeat(2) { round ->
-            val process = start(app, store, params) ?: return CoreEnd.Cause(causes.failed)
+            // the account a «С сервера» run with no logins goes on with: the phone's selected one, as the run reads it at
+            // its exit (the review's F1)
+            val selected = store.vkSelectedAccount.first()
+            val process = start(app, store, params, epoch) ?: return CoreEnd.Cause(causes.failed)
             val end = try {
-                CoreCheck(params, causes, round == 0, { line -> write(process, line) }, { account, first ->
+                CoreCheck(params, causes, round == 0, selected, { line -> write(process, line) }, { account, first ->
                     tokenNeededAnswer(store, account, first) {}
                 }).run(process.inputStream, deadline - SystemClock.elapsedRealtime())
             } finally {
-                close(process)
+                close(process, epoch)
             }
             if (end !is CoreEnd.Next) return end
             val next = end.params
-            params = if (next.serverFallback && VkIdentity.of(next.vkIdentity) == VkIdentity.Account) {
-                next.copy(vkAccessToken = runCatching { store.vkAccountToken(next.vkAccount) }.getOrDefault(""))
-            } else {
-                next
-            }
+            // «Свой звонок» under «Свой аккаунт» enters with the account's token at once, as the run's restart takes it
+            params = if (VkIdentity.of(next.vkIdentity) == VkIdentity.Account) next.copy(vkAccessToken = store.vkAccountToken(next.vkAccount)) else next
         }
         return CoreEnd.Cause(causes.failed)
     }
 
-    private suspend fun start(app: Context, store: SettingsStore, params: TunnelParams): Process? {
+    private suspend fun start(app: Context, store: SettingsStore, params: TunnelParams, epoch: Long): Process? {
         val binary = File(app.applicationInfo.nativeLibraryDir, CsqttConstants.Tunnel.BINARY_NAME)
         if (!binary.isFile) return null
         val hashes = coreHashes(params)
-        // no -tun-uds and no routing flags: the core relays to its local socket, and nothing of the phone's traffic is its
-        val command = coreBaseCommand(binary.absolutePath, params, coreStreams(params, hashes), coreAuthMode(params))
-            .filterNot { it == "-dynamic-workers" }
-            .let { line -> line.indexOf("-tun-uds").takeIf { it >= 0 }?.let { at -> line.filterIndexed { i, _ -> i != at && i != at + 1 } } ?: line }
-        val deviceKey = runCatching { store.deviceKey() }.getOrDefault("")
-        val process = runCatching {
-            ProcessBuilder(command).directory(app.filesDir).redirectErrorStream(true).apply {
+        val deviceKey = store.deviceKey()
+        val bootstrap = when {
+            params.vkHashMode == CsqttConstants.VkAutoHash.MODE_SERVER -> serverLoginsBootstrapLine(params.serverLogins)
+            coreAccountRun(params) -> accountBootstrapLine(params.vkAccessToken, store.vkDeviceId())
+            else -> null
+        }
+        coroutineContext.ensureActive()
+        if (kills != epoch) return null
+        val process = try {
+            ProcessBuilder(checkCommand(binary.absolutePath, params)).directory(app.filesDir).redirectErrorStream(true).apply {
                 environment()["LD_LIBRARY_PATH"] = app.applicationInfo.nativeLibraryDir
                 environment()[CsqttConstants.Tunnel.PROCESS_ENV_EVENTS] = "1"
                 environment()["RAYON_NUM_THREADS"] = "2"
                 environment().putAll(coreSecretEnv(params.connectionPassword, hashes, deviceKey))
                 environment().putAll(coreLocaleEnv(android.os.LocaleList.getDefault().toLanguageTags()))
             }.start()
-        }.getOrNull() ?: return null
+        } catch (e: java.io.IOException) {
+            return null
+        }
         current = process
-        val bootstrap = when {
-            params.vkHashMode == CsqttConstants.VkAutoHash.MODE_SERVER -> serverLoginsBootstrapLine(params.serverLogins)
-            coreAccountRun(params) -> accountBootstrapLine(params.vkAccessToken, runCatching { store.vkDeviceId() }.getOrDefault(""))
-            else -> null
+        // a kill between the check above and [current]: the core is ended before it says a word to anyone
+        if (kills != epoch) {
+            process.destroyForcibly()
+            current = null
+            return null
         }
         if (bootstrap != null && !write(process, bootstrap)) {
             process.destroyForcibly()
@@ -138,20 +168,19 @@ internal object IdleProbe {
         }
     }.isSuccess
 
-    /** As a user's stop: the own call finished, then STOP; what does not end in [CLOSE_MS] is killed. */
-    internal suspend fun close(process: Process) = withContext(NonCancellable + Dispatchers.IO) {
-        if (process.isAlive && killed !== process) write(process, "FINISH_VK_CALLS\nSTOP")
+    /** As a user's stop: the own call finished, then STOP; what does not end in [CLOSE_MS] is killed. Killed: not a word. */
+    internal suspend fun close(process: Process, epoch: Long) = withContext(NonCancellable + Dispatchers.IO) {
+        if (process.isAlive && kills == epoch) write(process, "FINISH_VK_CALLS\nSTOP")
         if (!runCatching { process.waitFor(CLOSE_MS, TimeUnit.MILLISECONDS) }.getOrDefault(false)) {
             process.destroyForcibly()
             runCatching { process.waitFor(2, TimeUnit.SECONDS) }
         }
         runCatching { process.outputStream.close() }
         if (current === process) current = null
-        if (killed === process) killed = null
     }
 }
 
-/** How a check's core ended. [Next]: the run's hand-over — a new core with these parameters. */
+/** How a check's core ended. [Next]: the run's hand-over («С сервера» with no logins) — a new core with these parameters. */
 internal sealed interface CoreEnd {
     data class Answer(val probe: TunnelProbe) : CoreEnd
 
@@ -165,12 +194,16 @@ internal sealed interface CoreEnd {
 /**
  * One core of a check, read line by line ([run]): apart from Android and the process, for the tests. [send] writes a
  * line to the core; [token] is the answer to `VK_TOKEN_NEEDED` for an account (its key, whether the core asks its first).
- * [handOver]: this core may hand over to another.
+ * [handOver]: this core may hand over to another; [selected]: the phone's selected VK account, the one «С сервера» with no
+ * logins goes on with. «Авто» moving to the account needs no hand-over: at a start the core goes on in its own process
+ * (rust-client main.rs, `Took::Runs(None)`), asking its first token here; only a refetch mid-run ends the core
+ * (`VK_TEAMS_RESTART`), which a check of 60 s does not reach (the review's F3).
  */
 internal class CoreCheck(
     private val params: TunnelParams,
     private val causes: PingCauses,
     private val handOver: Boolean,
+    private val selected: String,
     private val send: (String) -> Boolean,
     private val token: suspend (account: String, first: Boolean) -> TokenAnswer?,
 ) {
@@ -179,7 +212,6 @@ internal class CoreCheck(
     private var asked = false
     private var account = params.vkAccount
     private var hasToken = params.vkAccessToken.isNotBlank()
-    private var onAccount = false
     private var providerSwitched = false
     private var serverCalls: CoreFatal.ServerCalls? = null
 
@@ -238,10 +270,6 @@ internal class CoreCheck(
             }
             is TunnelEventParser.Event.Probe -> CoreEnd.Answer(TunnelProbe(event.result, event.ms, event.target))
             is TunnelEventParser.Event.CaptchaRequest -> CoreEnd.Cause(causes.captcha)
-            is TunnelEventParser.Event.Identity -> {
-                if (event.identity == "account") onAccount = true
-                null
-            }
             is TunnelEventParser.Event.Provider -> {
                 providerSwitched = true
                 null
@@ -277,13 +305,10 @@ internal class CoreCheck(
     internal fun atEnd(): CoreEnd {
         val word = serverCalls
         if (word != null) {
-            return when (val exit = RunKeeps.serverCallsExit(word, params.vkAccount, VkIdentity.of(params.vkIdentity))) {
+            return when (val exit = RunKeeps.serverCallsExit(word, selected, VkIdentity.of(params.vkIdentity))) {
                 is ServerCallsExit.Stop -> CoreEnd.Cause(exit.cause)
                 is ServerCallsExit.OwnCall -> if (handOver) CoreEnd.Next(serverFallbackParams(params, exit.account, "")) else CoreEnd.Cause(causes.failed)
             }
-        }
-        if (onAccount && VkIdentity.of(params.vkIdentity) != VkIdentity.Account) {
-            return if (handOver) CoreEnd.Next(onTheAccount(params)) else CoreEnd.Cause(causes.failed)
         }
         return CoreEnd.Cause(causes.failed)
     }

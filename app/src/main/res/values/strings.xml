@@ -27,6 +27,7 @@
     <string name="secret_hide">Скрыть пароль</string>
     <string name="ping_unit">мс</string>
     <string name="ping_no_answer">нет ответа</string>
+    <string name="ping_failed">ошибка</string>
     <string name="ping_none_figure">—</string>
     <plurals name="ping_ms_spoken">
         <item quantity="one">%1$d миллисекунда</item>

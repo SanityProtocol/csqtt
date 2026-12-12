@@ -33,9 +33,12 @@ internal fun pingGrade(ms: Int?): PingGrade = when {
     else -> PingGrade.Bad
 }
 
-/** A profile's ping: bars, the figure over «мс»; «нет ответа» for none. Read aloud as «38 миллисекунд». */
+/**
+ * A profile's ping: bars, the figure over «мс»; «нет ответа» for none, «ошибка» where no check could be made ([failed],
+ * card p3-b9-ping: its row says why). Read aloud as «38 миллисекунд».
+ */
 @Composable
-internal fun MsPill(ms: Int?, modifier: Modifier = Modifier) {
+internal fun MsPill(ms: Int?, modifier: Modifier = Modifier, failed: Boolean = false) {
     val colors = Csq.colors
     val grade = pingGrade(ms)
     val ink = when (grade) {
@@ -46,7 +49,8 @@ internal fun MsPill(ms: Int?, modifier: Modifier = Modifier) {
         PingGrade.NoAnswer -> colors.faint
     }
     val figure = ms?.takeIf { grade != PingGrade.NoAnswer }
-    val spoken = if (figure != null) pluralText(R.plurals.ping_ms_spoken, figure) else stringResource(R.string.ping_no_answer)
+    val none = stringResource(if (failed) R.string.ping_failed else R.string.ping_no_answer)
+    val spoken = if (figure != null) pluralText(R.plurals.ping_ms_spoken, figure) else none
     Row(
         modifier.clearAndSetSemantics { contentDescription = spoken },
         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -63,7 +67,7 @@ internal fun MsPill(ms: Int?, modifier: Modifier = Modifier) {
         }
         Column(horizontalAlignment = Alignment.End) {
             Text(figure?.toString() ?: stringResource(R.string.ping_none_figure), style = Type.figure, color = ink)
-            Text(stringResource(if (figure != null) R.string.ping_unit else R.string.ping_no_answer), style = Type.unit, color = colors.muted)
+            Text(if (figure != null) stringResource(R.string.ping_unit) else none, style = Type.unit, color = colors.muted)
         }
     }
 }

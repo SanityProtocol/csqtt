@@ -288,11 +288,14 @@ private val DotsGlyph = 18.dp
  */
 internal class ProfileLine(val icon: ImageVector?, val kind: String?, val text: String, val ping: PingCell? = null)
 
-/** A row's ping (card p3-b9-ping): the loader while its check runs, else its last figure — [Figure.ms] null reads «нет ответа». */
+/**
+ * A row's ping (card p3-b9-ping): the loader while its check runs, else its last figure — [Figure.ms] null reads «нет
+ * ответа», or «ошибка» where the check could not be made ([Figure.failed]: its cause is the row's second line; F-HomePing).
+ */
 internal sealed interface PingCell {
     data object Checking : PingCell
 
-    data class Figure(val ms: Int?) : PingCell
+    data class Figure(val ms: Int?, val failed: Boolean = false) : PingCell
 }
 
 /** This line with [entry]'s ping from [pings]: the loader or its figure, and a check's cause in the place of the text. */
@@ -300,7 +303,7 @@ internal fun ProfileLine.withPing(entry: ProfileEntry, pings: PingState): Profil
     val figure = pings.figure(entry)
     val cell = when {
         pings.checking == entry.index -> PingCell.Checking
-        figure != null -> PingCell.Figure(figure.ms)
+        figure != null -> PingCell.Figure(figure.ms, failed = figure.cause != null)
         else -> null
     }
     return ProfileLine(icon, kind, figure?.cause ?: text, cell)
@@ -453,7 +456,7 @@ internal fun ProfileRow(
                     val checking = stringResource(R.string.ping_checking)
                     Loader(18.dp, colors.muted, Modifier.padding(start = 12.dp).semantics { contentDescription = checking })
                 }
-                is PingCell.Figure -> MsPill(ping.ms, Modifier.padding(start = 12.dp))
+                is PingCell.Figure -> MsPill(ping.ms, Modifier.padding(start = 12.dp), failed = ping.failed)
                 null -> Unit
             }
             if (menu) {

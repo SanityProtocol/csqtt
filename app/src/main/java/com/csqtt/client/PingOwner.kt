@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.coroutines.coroutineContext
 
 /**
@@ -215,7 +216,9 @@ internal class PingWork(
         fun of(app: Context): PingWork {
             val causes = PingCauses.of(app)
             return PingWork(
-                causes, { phoneOnline(app) }, { entry -> IdleProbe.check(app, entry, causes) }, { TunnelManager.probe() },
+                causes, { phoneOnline(app) }, { entry -> IdleProbe.check(app, entry, causes) },
+                // the run's process is read where the run writes it, as the main screen's ping did
+                { withContext(Dispatchers.Main) { TunnelManager.probe() } },
                 { line -> TunnelManager.updateLog("ping_idle", line, 30, false, LogLevel.PING) },
             )
         }

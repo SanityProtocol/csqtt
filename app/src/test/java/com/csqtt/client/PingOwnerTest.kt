@@ -167,7 +167,7 @@ class PingOwnerTest {
         val line = ProfileLine(null, null, "host")
         assertEquals(PingCell.Checking, line.withPing(a, state).ping)
         assertEquals("host", line.withPing(a, state).text)
-        assertEquals(PingCell.Figure(null), line.withPing(b, state).ping)
+        assertEquals(PingCell.Figure(null, failed = true), line.withPing(b, state).ping)
         assertEquals("VK просит капчу", line.withPing(b, state).text)
         assertEquals(PingCell.Figure(null), line.withPing(c, state).ping)
         assertEquals("host", line.withPing(c, state).text)
