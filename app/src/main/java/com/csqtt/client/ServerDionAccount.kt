@@ -73,6 +73,12 @@ internal object ServerDionAccount {
         return if (a.isEmpty() || r.isEmpty()) null else "vc-access-token=$a; vc-refresh-token=$r"
     }
 
+    /**
+     * The access JWT of a sign-in's page, under either of its names: Dion's page sets `vc-authentication-token` now
+     * (card p3-dion-account's D-M7, 2026-12-12: the same JWT, the same claims) and set `vc-access-token` until 2026-12-08.
+     */
+    fun accessOf(header: String?): String? = cookieValue(header, "vc-authentication-token") ?: cookieValue(header, "vc-access-token")
+
     /** A cookie's value from a `Cookie` header as CookieManager gives it. */
     fun cookieValue(header: String?, name: String): String? =
         header.orEmpty().split(';').map(String::trim).firstOrNull { it.startsWith("$name=") }?.substringAfter('=')?.takeIf { it.isNotEmpty() }

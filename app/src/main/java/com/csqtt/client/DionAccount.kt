@@ -32,9 +32,14 @@ internal object DionApi {
         override fun toString(): String = "Call(get=$get, url=$url)"
     }
 
-    /** The refresh: both tokens as the page's cookies, no body; the answer rotates the refresh token. */
-    fun refresh(access: String, refresh: String) =
-        Call(false, "$API/platform/v1/auth/refresh/web", null, null, "vc-access-token=$access; vc-refresh-token=$refresh")
+    /**
+     * The refresh: both tokens as the page's cookies, no body; the answer rotates the refresh token. The access token under
+     * both of its names (dion.rs `refresh`: `vc-access-token` until 2026-12-08, `vc-authentication-token` by 2026-12-12).
+     */
+    fun refresh(access: String, refresh: String) = Call(
+        false, "$API/platform/v1/auth/refresh/web", null, null,
+        "vc-access-token=$access; vc-authentication-token=$access; vc-refresh-token=$refresh",
+    )
 
     /** Who the access token is — an account, its email under `profile`. */
     fun whoami(access: String) = Call(true, "$API/platform/v1/whoami", null, access, null)

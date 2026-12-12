@@ -23,7 +23,7 @@ class DionAccountTest {
     @Test
     fun `the four account calls are the Rust copy's literal requests`() {
         assertEquals(
-            DionApi.Call(false, "https://api.dion.vc/platform/v1/auth/refresh/web", null, null, "vc-access-token=A1; vc-refresh-token=R1"),
+            DionApi.Call(false, "https://api.dion.vc/platform/v1/auth/refresh/web", null, null, "vc-access-token=A1; vc-authentication-token=A1; vc-refresh-token=R1"),
             DionApi.refresh("A1", "R1"),
         )
         assertEquals(DionApi.Call(true, "https://api.dion.vc/platform/v1/whoami", null, "A1", null), DionApi.whoami("A1"))
@@ -51,12 +51,21 @@ class DionAccountTest {
         assertFalse("a GET has no body", "Content-Type" in names(DionApi.slugGenerate("A1")))
         assertTrue("Content-Type" in names(DionApi.roomCreate("abc-def-ghi", "A1")))
         val refresh = DionApi.headers(DionApi.refresh("A1", "R1"), "id-1").toMap()
-        assertEquals("vc-access-token=A1; vc-refresh-token=R1", refresh["Cookie"])
+        assertEquals("vc-access-token=A1; vc-authentication-token=A1; vc-refresh-token=R1", refresh["Cookie"])
         assertNull("the refresh carries no bearer", refresh["Authorization"])
         val order = names(DionApi.whoami("A1"))
         assertTrue("the request id before the browser's lines, as the Rust copy", order.indexOf("x-request-id") < order.indexOf("d-platform"))
         // the Rust copy's Display of a call never prints a token
         assertFalse(DionApi.refresh("A1", "R1").toString().contains("R1"))
+    }
+
+    @Test
+    fun `a sign-in's page gives the access token under its new name or its old one`() {
+        // D-M7 (2026-12-12): Dion's page set vc-authentication-token and vc-refresh-token — no vc-access-token
+        assertEquals("A.b.c", ServerDionAccount.accessOf("dion-web-theme-mode=dark; vc-authentication-token=A.b.c; vc-refresh-token=R.s.t"))
+        assertEquals("A.b.c", ServerDionAccount.accessOf("vc-access-token=A.b.c; vc-refresh-token=R.s.t"))
+        assertNull(ServerDionAccount.accessOf("vc-refresh-token=R.s.t"))
+        assertNull(ServerDionAccount.accessOf(null))
     }
 
     // ------------------------------------------------------------ the answers

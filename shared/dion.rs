@@ -152,10 +152,12 @@ pub fn ticket(session_id: &str, guest_token: &str) -> Call {
 }
 
 /// The account's refresh: both tokens as the page's cookies, no body. The answer's `access_token` and the ROTATED
-/// `vc-refresh-token` of its `Set-Cookie` ([refreshed]).
+/// `vc-refresh-token` of its `Set-Cookie` ([refreshed]). The access token goes under both of its names: Dion's page set
+/// `vc-access-token` until 2026-12-08 (D-M1's refresh answered 200 with it) and `vc-authentication-token` by 2026-12-12
+/// (card p3-dion-account's D-M7: the same JWT, the same claims, 60 h).
 pub fn refresh(access: &str, refresh: &str) -> Call {
     let mut call = Call::post("/platform/v1/auth/refresh/web", None, None);
-    call.cookie = Some(format!("vc-access-token={access}; vc-refresh-token={refresh}"));
+    call.cookie = Some(format!("vc-access-token={access}; vc-authentication-token={access}; vc-refresh-token={refresh}"));
     call
 }
 
@@ -368,7 +370,8 @@ pub fn cookies_of(given: &str) -> Option<(String, String)> {
             let Some((name, value)) = pair.trim().split_once('=') else { continue };
             let value = value.trim().trim_matches('"');
             match name.trim() {
-                "vc-access-token" if jwt(value) => access = Some(value.to_owned()),
+                // the access JWT under either of its names (D-M7, 2026-12-12: Dion's page renamed it)
+                "vc-access-token" | "vc-authentication-token" if jwt(value) => access = Some(value.to_owned()),
                 "vc-refresh-token" if jwt(value) => refresh = Some(value.to_owned()),
                 _ => {}
             }
@@ -641,7 +644,13 @@ pub(crate) mod tests {
         let shape = |call: Call| (call.get, call.url, call.body, call.bearer, call.cookie);
         assert_eq!(
             shape(refresh("A1", "R1")),
-            (false, "https://api.dion.vc/platform/v1/auth/refresh/web".to_owned(), None, None, Some("vc-access-token=A1; vc-refresh-token=R1".to_owned()))
+            (
+                false,
+                "https://api.dion.vc/platform/v1/auth/refresh/web".to_owned(),
+                None,
+                None,
+                Some("vc-access-token=A1; vc-authentication-token=A1; vc-refresh-token=R1".to_owned())
+            )
         );
         assert_eq!(shape(whoami("A1")), (true, "https://api.dion.vc/platform/v1/whoami".to_owned(), None, Some("A1".to_owned()), None));
         assert_eq!(
@@ -755,6 +764,8 @@ pub(crate) mod tests {
         assert_eq!(cookies_of(&format!("vc-refresh-token={refresh}\nvc-access-token=\"{access}\"")), both);
         assert_eq!(cookies_of(&format!("{refresh} {access}")), both);
         assert_eq!(cookies_of(&format!("vc-access-token={access}")), None);
+        // card p3-dion-account (D-M7, 2026-12-12): Dion's page names the access JWT vc-authentication-token now
+        assert_eq!(cookies_of(&format!("vc-authentication-token={access}; vc-refresh-token={refresh}")), both);
         assert_eq!(cookies_of("remixsid=1; p=2"), None);
     }
 
@@ -772,7 +783,7 @@ pub(crate) mod tests {
         let get = room_get("kqz-mtr-wpa").request(&Browser::of(mac), "req-3");
         assert_eq!((get.method.as_str(), get.url.as_str()), ("GET", "https://api.dion.vc/conference/v1/events/slug/kqz-mtr-wpa"));
         let refresh = refresh("A", "R");
-        assert_eq!(refresh.cookie.as_deref(), Some("vc-access-token=A; vc-refresh-token=R"));
+        assert_eq!(refresh.cookie.as_deref(), Some("vc-access-token=A; vc-authentication-token=A; vc-refresh-token=R"));
     }
 
     #[tokio::test]

@@ -213,7 +213,9 @@ internal fun DionSignInDialog(profileArg: String, close: () -> Unit) {
             delay(1000)
             val manager = CookieManager.getInstance()
             val headers = DION_ORIGINS.map { manager.getCookie(it) }
-            val access = headers.firstNotNullOfOrNull { ServerDionAccount.cookieValue(it, "vc-access-token") }
+            // the access JWT under either name: Dion's page sets vc-authentication-token now (D-M7, 2026-12-12; vc-access-token
+            // until 2026-12-08) — a sign-in that waited for the old name never ended
+            val access = headers.firstNotNullOfOrNull { ServerDionAccount.accessOf(it) }
             val refresh = headers.firstNotNullOfOrNull { ServerDionAccount.cookieValue(it, "vc-refresh-token") }
             val cookies = ServerDionAccount.cookiesOf(access, refresh) ?: continue
             sent = true
