@@ -9151,11 +9151,15 @@ mod tests {
         let own = crate::ice::Message::parse(&sent[1]).unwrap();
         assert_eq!(own.attribute_kinds(), [0x0006, 0x8029, 0x0024, 0x0008, 0x8028], "no GOOG-NETWORK-INFO");
         assert_eq!(own.attribute(0x0024), Some(&crate::ice::SFU_PRIORITY.to_be_bytes()[..]));
-        // the browser's next check 2.656 s on: answered, and the SFU checks right behind it
-        engine.monotonic_ms = 12_656;
+        // a check before the SFU's own ~2-s timer is due (1 s on): answered, and the SFU checks right behind it all the
+        // same — the trigger, not the timer (red-green's SD)
+        engine.monotonic_ms = 11_000;
         assert_eq!(answers(&mut engine, peer, &ice_check_as("call-password", b"Dn01", false, crate::ice::Look::Dion).1).len(), 2);
-        // and on its own ~2 s timer (1.95–2.05 s after the last, so due by 14 706 at the latest), on any inbound packet
-        engine.monotonic_ms = 14_710;
+        // the browser's next check 2.656 s on: answered, and the SFU checks right behind it
+        engine.monotonic_ms = 13_656;
+        assert_eq!(answers(&mut engine, peer, &ice_check_as("call-password", b"Dn01", false, crate::ice::Look::Dion).1).len(), 2);
+        // and on its own ~2 s timer (1.95–2.05 s after the last, so due by 15 706 at the latest), on any inbound packet
+        engine.monotonic_ms = 15_710;
         assert_eq!(answers(&mut engine, peer, &client_srtp_seq(&key, 2, b"data")).len(), 1);
         // a Teams-looking check from a new address is answered (the opening), a browser peer's way on a session
         let (teams, check) = ice_check_as("call-password", b"Tm01", false, crate::ice::Look::Teams);
