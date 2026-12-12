@@ -3,13 +3,14 @@ package com.csqtt.client
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.os.Bundle
 import android.util.Log
+import android.view.ContextThemeWrapper
 import android.view.ViewGroup
 import android.webkit.*
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.res.stringResource
@@ -25,8 +26,11 @@ import com.csqtt.client.ui.design.Csq
 import com.csqtt.client.ui.design.CsqTheme
 import com.csqtt.client.ui.design.Icons
 import com.csqtt.client.ui.design.Type
+import com.csqtt.client.ui.design.isDarkMode
+import com.csqtt.client.ui.design.systemBars
 import com.csqtt.client.ui.shell.FirstFrame
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -92,6 +96,10 @@ class ManlCaptchaActivity : ComponentActivity() {
         })();
     """.trimIndent()
 
+    /** The page's WebView, for a device test that asks the page what it is told of light and dark. */
+    @androidx.annotation.VisibleForTesting
+    internal val webViewForTest: WebView? get() = captchaWebView
+
     /** The page's styles, set from the screen's colours when its page is drawn ([pageStyles]). */
     @Volatile
     private var pageStylesJs: String = ""
@@ -116,10 +124,13 @@ class ManlCaptchaActivity : ComponentActivity() {
             finish()
         }
 
-        enableEdgeToEdge()
+        // «Оформление» as the app last drew it (its first-frame mirror: the store answers later), for the bars, the screen
+        // and VK's page alike (the review's F1 F2: the bars followed the phone, the page the light window theme)
+        val mode = FirstFrame(this).themeMode
+        val dark = isDarkMode(mode, resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES)
+        systemBars(dark)
         setContent {
-            // «Оформление» as the app last drew it (its first-frame mirror: the store answers later)
-            CsqTheme(remember { FirstFrame(this).themeMode }) {
+            CsqTheme(mode) {
                 val colors = Csq.colors
                 pageStylesJs = pageStyles(colors.text, colors.muted, colors.raised, colors.accent)
                 // the ask the core is waiting on; between asks the screen waits for the next one (B5h2)
@@ -145,7 +156,8 @@ class ManlCaptchaActivity : ComponentActivity() {
                     AndroidView(
                         modifier = Modifier.fillMaxSize(),
                         factory = { ctx ->
-                            WebView(ctx).apply {
+                            // a window theme of the screen's darkness: the WebView tells VK's page light or dark by it
+                            WebView(ContextThemeWrapper(ctx, if (dark) android.R.style.Theme_Material_NoActionBar else android.R.style.Theme_Material_Light_NoActionBar)).apply {
                                 captchaWebView = this
                                 setBackgroundColor(android.graphics.Color.TRANSPARENT)
                                 layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
@@ -172,12 +184,6 @@ class ManlCaptchaActivity : ComponentActivity() {
                                     fun onError(err: String) {
                                         Log.e("ManlCaptchaWV", "Error: $err")
                                         ManlCaptchaWebViewManager.notifyResult(Result.failure(Exception("VK Captcha error: $err")))
-                                    }
-                                    // VK's own cross, should a page whose classes changed show it: it stops, as before
-                                    @JavascriptInterface
-                                    fun onCancelAndStop() {
-                                        Log.d("ManlCaptchaWV", "User clicked VK Close. Stopping tunnel.")
-                                        runOnUiThread { cancelAndStop() }
                                     }
                                 }, "CsqttCaptcha")
                                 webViewClient = object : WebViewClient() {
@@ -222,13 +228,17 @@ class ManlCaptchaActivity : ComponentActivity() {
         view.loadUrl(target)
     }
 
+    // an opaque screen stops the activity under it: counted as the app in front, as its translucent self let the activity
+    // under it be, so a notice meant for the background does not pop up over it (the review's F4)
     override fun onStart() {
         super.onStart()
         ManlCaptchaWebViewManager.screenStarted = true
+        MainActivity.activeActivities++
     }
 
     override fun onStop() {
         ManlCaptchaWebViewManager.screenStarted = false
+        MainActivity.activeActivities = (MainActivity.activeActivities - 1).coerceAtLeast(0)
         super.onStop()
     }
 
@@ -264,6 +274,7 @@ internal var cancelAndStopRun: () -> Unit = { TunnelManager.stop() }
  * in a card ([page]), in its place between asks the wait for the next one (B5h2), and «Отменить и выключить VPN», the
  * screen's one stop (VK's own cross is hidden by [pageStyles]).
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CaptchaScreen(
     waiting: Boolean,
@@ -285,8 +296,12 @@ private fun CaptchaScreen(
                 )
                 IconBtn(Icons.close, stringResource(R.string.action_close), onClose)
             }
-            Text(stringResource(R.string.captcha_line), style = Type.sub, color = colors.muted, modifier = Modifier.padding(end = 8.dp))
-            Card(Modifier.weight(1f).padding(end = 8.dp), gap = 0.dp) {
+            // the line gives the page its room while the keyboard is up (VK's text captcha; the review's F6)
+            if (!WindowInsets.isImeVisible) {
+                Text(stringResource(R.string.captcha_line), style = Type.sub, color = colors.muted, modifier = Modifier.padding(end = 8.dp))
+            }
+            // flush: VK's page gets the card's whole width (the review's F6)
+            Card(Modifier.weight(1f).padding(end = 8.dp), flush = true) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     // the page stays composed between asks (its WebView loads the blank page), covered by the wait
                     page()
@@ -315,18 +330,13 @@ private fun CaptchaScreen(
 /**
  * The page's own styles (B5h2's, in the screen's colours since B6b-4): VK's overlay, logo and type switch hidden, its card
  * transparent on the screen's, its words in [text] / [muted], its slider's track [raised] with an [accent] arrow, and VK's
- * cross hidden — «Отменить и выключить VPN» is the screen's one stop; its click hook stays for a page whose classes changed.
+ * cross hidden — «Отменить и выключить VPN» is the screen's one stop (a page whose classes changed shows VK's cross again, which
+ * closes VK's own card and stops nothing; the review's F3).
  */
 internal fun pageStyles(text: Color, muted: Color, raised: Color, accent: Color): String {
     fun css(color: Color) = String.format(java.util.Locale.ROOT, "#%06X", 0xFFFFFF and color.toArgb())
     return """
         (function() {
-            if (!window.__csqtt_cross_hooked) {
-                window.__csqtt_cross_hooked = true;
-                document.addEventListener('click', function(e) {
-                    if (e.target.closest('.vkc__ModalCardBase-module__dismiss')) window.CsqttCaptcha.onCancelAndStop();
-                });
-            }
             const old = document.getElementById('csqtt-page-styles');
             if (old) old.remove();
             const style = document.createElement('style');

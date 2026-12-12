@@ -26,7 +26,7 @@ import java.util.concurrent.atomic.AtomicInteger
 /**
  * The captcha screen (P3 B6b-4, F-Captcha): its header and line, the wait between asks in the page's place, ✕ that hides
  * the screen and leaves the need, and «Отменить и выключить VPN», which stops the run and closes it (B1's carry: «to be
- * closed before any release»).
+ * closed before any release»); the screen counts as the app in front, and «Оформление» reaches VK's page and the bars.
  */
 @RunWith(AndroidJUnit4::class)
 class CaptchaScreenTest {
@@ -66,8 +66,11 @@ class CaptchaScreenTest {
 
     @Test
     fun theScreenSaysWhatItAsksHidesOnCloseAndStopsOnCancel() {
+        val activeBefore = MainActivity.activeActivities
         ActivityScenario.launch<ManlCaptchaActivity>(ManlCaptchaWebViewManager.promptIntent(context)).use { scenario ->
             compose.waitUntil(10_000) { shown("Проверка VK") }
+            // the opaque screen stops the activity under it: it counts as the app in front (the review's F4)
+            assertTrue("the screen counts as the app in front", MainActivity.isForeground)
             assertTrue(shown("VK просит подтвердить, что вы не робот. После ответа подключение продолжится само."))
             assertTrue("the wait in the page's place", shown("ВК пришлёт новую капчу в течение пары минут — экран обновится сам."))
             assertTrue(shown("Отменить и выключить VPN"))
@@ -77,12 +80,45 @@ class CaptchaScreenTest {
             compose.waitUntil(5_000) { scenario.state == Lifecycle.State.DESTROYED }
             assertTrue(ManlCaptchaWebViewManager.needed.value)
             assertEquals(0, stops.get())
+            assertEquals("the screen's count given back", activeBefore, MainActivity.activeActivities)
         }
         ActivityScenario.launch<ManlCaptchaActivity>(ManlCaptchaWebViewManager.promptIntent(context)).use { scenario ->
             compose.waitUntil(10_000) { shown("Отменить и выключить VPN") }
             compose.onNode(hasText("Отменить и выключить VPN") and hasClickAction()).performClick()
             compose.waitUntil(5_000) { scenario.state == Lifecycle.State.DESTROYED }
             assertEquals("the run stopped once", 1, stops.get())
+        }
+    }
+
+    /**
+     * «Оформление» reaches VK's page and the system bars (the review's F1 F2): with «Тёмная» the page is told dark
+     * (`prefers-color-scheme`) and the status bar's icons are light, with «Светлая» the other way, whatever the phone's mode.
+     */
+    @Test
+    fun thePageAndTheBarsFollowTheAppsTheme() {
+        val frame = com.csqtt.client.ui.shell.FirstFrame(context)
+        val before = Triple(frame.themeMode, frame.hasServer, frame.homeLayout)
+        try {
+            for ((mode, dark) in listOf(CsqttConstants.Theme.MODE_DARK to true, CsqttConstants.Theme.MODE_LIGHT to false)) {
+                frame.keep(mode, before.second, before.third)
+                ActivityScenario.launch<ManlCaptchaActivity>(ManlCaptchaWebViewManager.promptIntent(context)).use { scenario ->
+                    compose.waitUntil(10_000) { shown("Проверка VK") }
+                    var told: String? = null
+                    var lightIcons = false
+                    compose.waitUntil(10_000) {
+                        scenario.onActivity { activity ->
+                            lightIcons = !androidx.core.view.WindowCompat.getInsetsController(activity.window, activity.window.decorView)
+                                .isAppearanceLightStatusBars
+                            activity.webViewForTest?.evaluateJavascript("matchMedia('(prefers-color-scheme: dark)').matches") { told = it }
+                        }
+                        told != null
+                    }
+                    assertEquals("$mode: the page told", dark.toString(), told)
+                    assertEquals("$mode: the status bar's icons light", dark, lightIcons)
+                }
+            }
+        } finally {
+            frame.keep(before.first, before.second, before.third)
         }
     }
 }
