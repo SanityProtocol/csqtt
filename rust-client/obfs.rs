@@ -8,9 +8,10 @@ use hmac::{Hmac, Mac};
 use rand::RngExt;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use sha1::Sha1;
-use std::sync::Arc;
+use crate::rtp_shape::{HEADER_MAX, Kind, RtpShape};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 type Aes128Ctr128BE = ctr::Ctr128BE<aes::Aes128>;
 type Aes128CtrCore = ctr::CtrCore<aes::Aes128, ctr::flavors::Ctr128BE>;
@@ -35,32 +36,35 @@ impl ObfsMode {
 
 #[derive(Clone, Copy, Debug)]
 pub struct ObfsConfig {
-    pub padding_max: usize,
+    /// The stream's audio SSRC (and its only one toward a server that numbers one row: no `rtp-v1`).
     pub ssrc: u32,
+    /// Card p3-rtp-header-like-vk: the stream's video SSRC, toward a server that said `rtp-v1`.
+    pub video_ssrc: u32,
     pub mode: ObfsMode,
 }
 
 impl ObfsConfig {
     pub fn new(mode: ObfsMode) -> Self {
-        let padding_max = match mode {
-            ObfsMode::Audio => 24,
-            ObfsMode::Video => 60,
-            ObfsMode::Unified => 48,
-        };
-        Self {
-            padding_max,
-            ssrc: seeded_rng().next_u32(),
-            mode,
+        let mut rng = seeded_rng();
+        let ssrc = rng.next_u32();
+        let mut video_ssrc = rng.next_u32();
+        while video_ssrc == ssrc {
+            video_ssrc = rng.next_u32();
         }
+        Self { ssrc, video_ssrc, mode }
+    }
+
+    #[inline(always)]
+    fn ssrcs(&self) -> [u32; 2] {
+        [self.ssrc, self.video_ssrc]
     }
 }
 
 pub struct ObfsState {
     count: AtomicU64,
-    initial_timestamp: u32,
-    initial_abs_send_time: u32,
-    initial_sequence: u16,
-    transport_init: u16,
+    /// Card p3-rtp-header-like-vk: the stream's RTP numbering and clocks; the dispatcher's tasks and the session's writer
+    /// both wrap on a stream.
+    shape: Mutex<RtpShape>,
     started: Instant,
 }
 
@@ -72,17 +76,17 @@ impl Default for ObfsState {
 
 impl ObfsState {
     pub fn new() -> Self {
-        let mut rng = seeded_rng();
         let wall_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
+        Self::with_shape(RtpShape::new(wall_ms, &mut seeded_rng()))
+    }
+
+    fn with_shape(shape: RtpShape) -> Self {
         Self {
             count: AtomicU64::new(0),
-            initial_timestamp: rng.next_u32(),
-            initial_abs_send_time: (((wall_ms * 262_144) / 1_000) as u32) & 0x00ff_ffff,
-            initial_sequence: rng.next_u32() as u16,
-            transport_init: rng.next_u32() as u16,
+            shape: Mutex::new(shape),
             started: Instant::now(),
         }
     }
@@ -90,13 +94,6 @@ impl ObfsState {
     /// The RTP packets sent with this state so far (R4: a stream that sent none since its last tick is at rest).
     pub fn sent(&self) -> u64 {
         self.count.load(Ordering::Relaxed)
-    }
-
-    #[inline(always)]
-    fn next(&self) -> (u64, u16) {
-        let count = self.count.fetch_add(1, Ordering::Relaxed);
-        let transport = self.transport_init.wrapping_add(count as u16);
-        (count, transport)
     }
 }
 
@@ -146,167 +143,44 @@ impl ObfsCipher {
         })
     }
 
+    /// Card p3-rtp-header-like-vk: the payload under VK's app's header — no padding, P = 0 ([`crate::rtp_shape`]); its
+    /// kind by the mode and, unified, by its size (silent audio is audio in every mode, card p3-rtcp-idle-like-call);
+    /// video on its own SSRC once the run's server said `rtp-v1`.
     pub fn wrap(
         &self,
         packet: &mut PacketBuf,
         config: &ObfsConfig,
         state: &ObfsState,
     ) -> Result<()> {
-        let (count, transport_sequence) = state.next();
-        let sequence = state.initial_sequence.wrapping_add(count as u16);
-        self.wrap_internal(packet, config, state, sequence, transport_sequence)
-    }
-
-    fn wrap_internal(
-        &self,
-        packet: &mut PacketBuf,
-        config: &ObfsConfig,
-        state: &ObfsState,
-        sequence: u16,
-        transport_sequence: u16,
-    ) -> Result<()> {
         if packet.is_empty() {
             bail!("obfs: empty payload");
         }
         let payload_len = packet.len();
-        let elapsed = state.started.elapsed();
-        let mut rng = rand::rng();
-        // card p3-rtcp-idle-like-call (C4): silent audio goes as VK's app's Opus DTX pair does — 58–80 and 39 bytes, no
-        // padding
         let silent = crate::call_shape::is_silent_audio(packet.as_slice());
-        let (payload_type, padding_total, marker_bit) = if silent {
-            (111u8, 0, false)
-        } else {
-            match config.mode {
-            ObfsMode::Audio => {
-                const SRTP_OVERHEAD: usize = 24 + 10;
-                let wire_min = payload_len.saturating_add(SRTP_OVERHEAD);
-                let pad = if config.padding_max == 0 {
-                    1
-                } else if wire_min < 100 {
-                    let target: usize = rng.random_range(100..=150);
-                    target.saturating_sub(wire_min).max(1)
-                } else if payload_len < 1000 {
-                    rng.random_range(0..config.padding_max.clamp(4, 24)) + 1
-                } else {
-                    1
-                };
-                (111u8, pad, false)
-            }
-            ObfsMode::Video => {
-                let pad = if config.padding_max == 0 {
-                    1
-                } else if payload_len < 1000 {
-                    rng.random_range(0..config.padding_max.clamp(8, 48)) + 1
-                } else {
-                    // the IPv4 datagram (the chunk + RTP 24, tag 10, ChannelData 4, UDP 8, IPv4 20): 1 228 is 1 200 bytes of
-                    // UDP payload, so the padding never takes a large chunk past it (card p3-size-cap-backlog, B2: at 1 280 a
-                    // full TCP segment at wire_protocol::TUNNEL_TCP_MSS went as up to 1 226 bytes); a chunk up to 1 130
-                    // bytes keeps its 1..32
-                    const MAX_WIRE_LIMIT: usize = 1228;
-                    const OVERHEAD: usize = 24 + 10 + 4 + 8 + 20;
-                    let current_projected = payload_len.saturating_add(OVERHEAD);
-                    let headroom = MAX_WIRE_LIMIT.saturating_sub(current_projected);
-                    if headroom > 1 {
-                        let jitter_limit = headroom.min(32);
-                        rng.random_range(0..jitter_limit) + 1
-                    } else {
-                        1
-                    }
-                };
-                (96u8, pad, rng.random_range(0..5) == 0)
-            }
-            ObfsMode::Unified => {
-                const MAX_WIRE_LIMIT: usize = 1350;
-                const OVERHEAD: usize = 24 + 10 + 4 + 8 + 20;
-                const SRTP_OVERHEAD: usize = 24 + 10;
-                let current_projected = payload_len.saturating_add(OVERHEAD);
-                let wire_min = payload_len.saturating_add(SRTP_OVERHEAD);
-                if wire_min < 100 {
-                    let target: usize = rng.random_range(100..=150);
-                    let pad = target.saturating_sub(wire_min).max(1);
-                    (111u8, pad, false)
-                } else if payload_len <= 350 {
-                    let pad = rng.random_range(1..=2);
-                    (111u8, pad, false)
-                } else if current_projected <= 1050 {
-                    let headroom = 1050usize.saturating_sub(current_projected);
-                    let pad = if headroom > 1 {
-                        rng.random_range(1..=headroom.min(4))
-                    } else {
-                        1
-                    };
-                    (96u8, pad, true)
-                } else {
-                    let headroom = MAX_WIRE_LIMIT.saturating_sub(current_projected);
-                    let pad = if headroom > 1 {
-                        let jitter_limit = headroom.min(4);
-                        rng.random_range(1..=jitter_limit)
-                    } else {
-                        1
-                    };
-                    (96u8, pad, rng.random_range(0..4) == 0)
-                }
-            }
-            }
+        let kind = match config.mode {
+            _ if silent => Kind::Audio,
+            ObfsMode::Audio => Kind::Audio,
+            ObfsMode::Video => Kind::Video,
+            ObfsMode::Unified if payload_len <= 350 => Kind::Audio,
+            ObfsMode::Unified => Kind::Video,
         };
-        let timestamp = if payload_type == 111 {
-            let frame_idx = (elapsed.as_millis() / 20) as u32;
-            state
-                .initial_timestamp
-                .wrapping_add(frame_idx.wrapping_mul(960))
-        } else {
-            state
-                .initial_timestamp
-                .wrapping_add(duration_ticks(elapsed, rtp_clock_rate(payload_type)))
-        };
-        let padding_random = padding_total.saturating_sub(1);
-        let tail = padding_total + 10;
         let range = packet.range();
-        if range.start < 24
-            || range
-                .end
-                .checked_add(tail)
-                .is_none_or(|end| end > PACKET_CAPACITY)
-        {
+        if range.start < HEADER_MAX || range.end.checked_add(10).is_none_or(|end| end > PACKET_CAPACITY) {
             bail!("obfs: packet exceeds buffer capacity");
         }
-        let absolute_send_time = state
-            .initial_abs_send_time
-            .wrapping_add(duration_ticks(elapsed, 262_144))
-            & 0x00ff_ffff;
-        let header = packet.prepend(24)?;
-        header.fill(0);
-        header[0] = if padding_total > 0 { 0xb0 } else { 0x90 };
-        header[1] = payload_type & 0x7f;
-        if marker_bit {
-            header[1] |= 0x80;
-        }
-        header[2..4].copy_from_slice(&sequence.to_be_bytes());
-        header[4..8].copy_from_slice(&timestamp.to_be_bytes());
-        header[8..12].copy_from_slice(&config.ssrc.to_be_bytes());
-        header[12..14].copy_from_slice(&0xbedeu16.to_be_bytes());
-        header[14..16].copy_from_slice(&2u16.to_be_bytes());
-        header[16] = 0x32;
-        header[17] = (absolute_send_time >> 16) as u8;
-        header[18] = (absolute_send_time >> 8) as u8;
-        header[19] = absolute_send_time as u8;
-        header[20] = 0x51;
-        header[21..23].copy_from_slice(&transport_sequence.to_be_bytes());
+        let split = crate::call_traffic::server_splits();
+        let header = {
+            let mut shape = state.shape.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            shape.next(kind, state.started.elapsed(), split, silent, payload_len, config.ssrcs(), &mut rand::rng())
+        };
+        state.count.fetch_add(1, Ordering::Relaxed);
+        packet.prepend(header.len)?.copy_from_slice(header.as_slice());
         let range = packet.range();
-        let payload_start = range.start + 24;
-        let payload_end = payload_start + payload_len;
-        let tag_start = payload_end + padding_total;
-
-        packet.extend_tail(padding_total + 10)?;
+        let payload_start = range.start + header.len;
+        let tag_start = range.end;
+        packet.extend_tail(10)?;
         let storage = packet.storage_mut();
-        if padding_total > 0 {
-            if padding_random > 0 {
-                rng.fill_bytes(&mut storage[payload_end..payload_end + padding_random]);
-            }
-            storage[tag_start - 1] = padding_total as u8;
-        }
-        let iv = srtp_iv(config.ssrc, sequence, timestamp);
+        let iv = srtp_iv(header.ssrc, header.seq, header.ts);
         let mut cipher = aes_ctr(&self.aes, &iv);
         cipher.apply_keystream(&mut storage[payload_start..tag_start]);
         let mut mac = self.hmac.clone();
@@ -405,19 +279,14 @@ impl crate::call_shape::Draw for StdRng {
     }
 }
 
-#[inline(always)]
-fn rtp_clock_rate(payload_type: u8) -> u32 {
-    if payload_type == 96 { 90_000 } else { 48_000 }
-}
+impl crate::call_shape::Draw for rand::rngs::ThreadRng {
+    fn draw(&mut self, lo: u32, hi: u32) -> u32 {
+        self.random_range(lo..=hi)
+    }
 
-#[inline(always)]
-fn duration_ticks(elapsed: Duration, clock_rate: u32) -> u32 {
-    let rate = u64::from(clock_rate);
-    elapsed
-        .as_secs()
-        .wrapping_mul(rate)
-        .wrapping_add(u64::from(elapsed.subsec_nanos()).wrapping_mul(rate) / 1_000_000_000)
-        as u32
+    fn fill(&mut self, bytes: &mut [u8]) {
+        self.fill_bytes(bytes);
+    }
 }
 
 fn srtp_iv(ssrc: u32, sequence: u16, timestamp: u32) -> [u8; 16] {
@@ -439,33 +308,40 @@ mod tests {
         packet::{PACKET_HEADROOM, PacketPool},
         wrap::derive_wrap_key,
     };
+    use std::time::Duration;
+
+    impl ObfsState {
+        /// A fixed shape on a clock that reads zero for the test's length (a start a second ahead saturates).
+        fn fixed(shape: RtpShape) -> Self {
+            Self { started: Instant::now() + Duration::from_secs(1), ..Self::with_shape(shape) }
+        }
+    }
     use proptest::prelude::*;
 
-    /// Card p3-rtcp-idle-like-call (C4): silent audio goes unpadded in every mode — VK's DTX packet 39 bytes, its comfort
-    /// noise 58–80 — where any other small payload is padded to 100–150; the 10-s lease stays padded.
+    /// Card p3-rtcp-idle-like-call (C4), card p3-rtp-header-like-vk: silent audio goes at VK's sizes under VK's 28-byte
+    /// audio header — its DTX packet 39 bytes, its comfort noise 58–80 — P = 0, PT 111, M = 0, in every mode; the client's
+    /// 10-s lease (4 bytes, no silence) goes as its mode's other packets do: 42 bytes of audio but in `video`.
     #[test]
-    fn silent_audio_goes_unpadded_and_the_lease_padded() {
+    fn silent_audio_and_the_lease_go_at_vks_sizes() {
         let cipher = ObfsCipher::new(derive_wrap_key("password").unwrap()).unwrap();
         for mode in [ObfsMode::Audio, ObfsMode::Video, ObfsMode::Unified] {
             let config = ObfsConfig::new(mode);
             let state = ObfsState::new();
-            for (payload, wire) in [(5usize, 39usize), (24, 58), (46, 80)] {
+            for (payload, wire) in [(1usize, 39usize), (20, 58), (42, 80), (4, 42)] {
                 let pool = PacketPool::new(1);
                 let mut packet = pool.acquire();
                 packet.read_area()[..payload].fill(0xff);
                 packet.set_read_len(payload).unwrap();
                 cipher.wrap(&mut packet, &config, &state).unwrap();
-                assert_eq!(packet.len(), wire, "{mode:?} {payload}");
-                assert_eq!(packet.as_slice()[..2], [0x90, 111], "{mode:?}: P = 0, PT 111, M = 0");
+                if payload == 4 && mode == ObfsMode::Video {
+                    assert_eq!(packet.as_slice()[0], 0x90, "the lease in `video`: P = 0");
+                } else {
+                    assert_eq!(packet.len(), wire, "{mode:?} {payload}");
+                    assert_eq!(packet.as_slice()[..2], [0x90, 111], "{mode:?}: P = 0, PT 111, M = 0");
+                }
                 cipher.unwrap(&mut packet, mode).unwrap();
                 assert_eq!(packet.as_slice(), vec![0xff; payload]);
             }
-            let pool = PacketPool::new(1);
-            let mut lease = pool.acquire();
-            lease.read_area()[..4].fill(0xff);
-            lease.set_read_len(4).unwrap();
-            cipher.wrap(&mut lease, &config, &state).unwrap();
-            assert!(lease.as_slice()[0] & 0x20 != 0, "{mode:?}: the lease is padded as before");
             // R4 reads the stream's RTP count: every wrap moves it, silent audio's too
             assert_eq!(state.sent(), 4, "{mode:?}");
         }
@@ -539,34 +415,33 @@ mod tests {
     sized_roundtrip_case!(unified_roundtrip_512_bytes, ObfsMode::Unified, 512, 0x6c);
     sized_roundtrip_case!(unified_roundtrip_1024_bytes, ObfsMode::Unified, 1024, 0xb7);
 
+    fn fixture_state() -> ObfsState {
+        ObfsState::fixed(RtpShape::fixed(0x7788, 0x1122_3344, 0x0bad_cafe, 0x0055_6677, 0x99aa))
+    }
+
+    fn fixture_config(mode: ObfsMode) -> ObfsConfig {
+        ObfsConfig { ssrc: 0x1020_3040, video_ssrc: 0x5060_7080, mode }
+    }
+
+    /// The server's contract test opens this fixture; the one a 2.5 client made (P = 1, ids 3 and 5) still opens here, as
+    /// on the server.
     #[test]
     fn stable_getconf_audio_fixture_matches_server_contract() {
         let payload = b"GETCONF:46000|wire-device|wire-password|7|wire-salt|1|27|CSQTT-WIRE-2";
-        let pool = PacketPool::new(1);
+        let pool = PacketPool::new(2);
         let mut packet = pool.acquire();
         packet.read_area()[..payload.len()].copy_from_slice(payload);
         packet.set_read_len(payload.len()).unwrap();
-        let config = ObfsConfig {
-            padding_max: 0,
-            ssrc: 0x1020_3040,
-            mode: ObfsMode::Audio,
-        };
-        let state = ObfsState {
-            count: AtomicU64::new(0),
-            initial_timestamp: 0x1122_3344,
-            initial_abs_send_time: 0x0055_6677,
-            initial_sequence: 0x7788,
-            transport_init: 0x99aa,
-            started: Instant::now() + Duration::from_secs(1),
-        };
-        ObfsCipher::new(derive_wrap_key("wire-password").unwrap())
-            .unwrap()
-            .wrap(&mut packet, &config, &state)
-            .unwrap();
-        assert_eq!(
-            hex::encode(packet.as_slice()),
-            crate::wire_protocol::CLIENT_GETCONF_AUDIO_FIXTURE,
-        );
+        let cipher = ObfsCipher::new(derive_wrap_key("wire-password").unwrap()).unwrap();
+        cipher.wrap(&mut packet, &fixture_config(ObfsMode::Audio), &fixture_state()).unwrap();
+        assert_eq!(hex::encode(packet.as_slice()), crate::wire_protocol::CLIENT_GETCONF_AUDIO_FIXTURE);
+        let old = hex::decode(crate::wire_protocol::CLIENT_GETCONF_AUDIO_FIXTURE_2_5).unwrap();
+        let mut packet = pool.acquire();
+        packet.read_area()[..old.len()].copy_from_slice(&old);
+        packet.set_read_len(old.len()).unwrap();
+        assert_eq!(old[0], 0xb0, "the 2.5 wrap padded");
+        cipher.unwrap(&mut packet, ObfsMode::Audio).unwrap();
+        assert_eq!(packet.as_slice(), payload);
     }
 
     #[test]
@@ -579,29 +454,28 @@ mod tests {
         roundtrip(ObfsMode::Video);
     }
 
+    /// Card p3-rtp-header-like-vk (the operator, 2026-12-12: «Drop the extra bytes»): no packet is padded — its length is
+    /// its payload's, the header's (28 audio, 24 or 28 video) and the tag's, and P is never set, in every mode and size.
     #[test]
-    fn video_trims_only_the_padding_that_would_pass_1200_bytes() {
-        // card p3-size-cap-backlog (B2; the operator: «Trim only the biggest»): a 1 130-B chunk, the largest whose full
-        // 1..32 draw stays within 1 200 bytes with its ChannelData, still draws all of it (1 165..1 196 wrapped), and one
-        // byte more is never padded past 1 200; the draw is random, so many draws
-        let cipher = ObfsCipher::new(derive_wrap_key("video-ceiling").unwrap()).unwrap();
-        let config = ObfsConfig::new(ObfsMode::Video);
-        let state = ObfsState::new();
+    fn no_packet_is_padded() {
+        let cipher = ObfsCipher::new(derive_wrap_key("no-padding").unwrap()).unwrap();
         let pool = PacketPool::new(1);
-        let sizes = |chunk: usize| {
-            let (mut smallest, mut largest) = (usize::MAX, 0);
-            for _ in 0..2000 {
+        for mode in [ObfsMode::Audio, ObfsMode::Video, ObfsMode::Unified] {
+            let config = ObfsConfig::new(mode);
+            let state = ObfsState::new();
+            for size in (1..=1_300).step_by(13) {
                 let mut packet = pool.acquire();
-                packet.read_area()[..chunk].fill(0x45);
-                packet.set_read_len(chunk).unwrap();
+                packet.read_area()[..size].fill(0x45);
+                packet.set_read_len(size).unwrap();
                 cipher.wrap(&mut packet, &config, &state).unwrap();
-                smallest = smallest.min(packet.len());
-                largest = largest.max(packet.len());
+                let wire = packet.as_slice();
+                let header = 16 + 4 * usize::from(u16::from_be_bytes([wire[14], wire[15]]));
+                assert_eq!(wire[0], 0x90, "{mode:?} {size}: P = 0, X = 1");
+                assert_eq!(wire.len(), size + header + 10, "{mode:?} {size}");
+                let audio = wire[1] & 0x7f == 111;
+                assert!(if audio { header == 28 } else { header == 24 || header == 28 }, "{mode:?} {size}: {header}");
             }
-            (smallest, largest)
-        };
-        assert_eq!(sizes(1130), (1130 + 34 + 1, 1130 + 34 + 32));
-        assert_eq!(sizes(1131).1 + 4, 1200);
+        }
     }
 
     #[test]
@@ -621,9 +495,8 @@ mod tests {
             assert_eq!(wire[0] >> 6, 2);
             assert_eq!(wire[1] & 0x7f, payload_type);
             assert_eq!(&wire[12..14], &0xbedeu16.to_be_bytes());
-            assert_eq!(&wire[14..16], &2u16.to_be_bytes());
-            assert_eq!(wire[16], 0x32);
-            assert_eq!(wire[20], 0x51);
+            // card p3-rtp-header-like-vk: VK's abs-send-time 2 and transport-cc 3 lead every packet
+            assert_eq!((wire[16], wire[20]), (0x22, 0x31));
             assert!(
                 !wire
                     .windows(plaintext.len())
@@ -636,15 +509,6 @@ mod tests {
                     .any(|slice| slice == b"connection-password")
             );
         }
-    }
-
-    #[test]
-    fn rtp_clocks_follow_elapsed_media_time() {
-        let frame = Duration::from_millis(20);
-        assert_eq!(duration_ticks(frame, rtp_clock_rate(111)), 960);
-        assert_eq!(duration_ticks(frame, rtp_clock_rate(96)), 1_800);
-        assert_eq!(duration_ticks(Duration::from_secs(1), 48_000), 48_000);
-        assert_eq!(duration_ticks(Duration::from_secs(1), 90_000), 90_000);
     }
 
     #[test]
@@ -676,64 +540,29 @@ mod tests {
     fn unwraps_go_audio_and_video_vectors() {
         let cipher = ObfsCipher::new(derive_wrap_key("cross-language-password").unwrap()).unwrap();
         let pool = PacketPool::new(4);
-        let mut packet = pool.acquire();
         let payload = b"cross-language-payload";
-        packet.read_area()[..payload.len()].copy_from_slice(payload);
-        packet.set_read_len(payload.len()).unwrap();
-        let config = ObfsConfig {
-            padding_max: 0,
-            ssrc: 0x709a_0949,
-            mode: ObfsMode::Audio,
-        };
-        let state = ObfsState {
-            count: AtomicU64::new(0),
-            initial_timestamp: 0x7b25_bb36,
-            initial_abs_send_time: 0x0011_eb85,
-            initial_sequence: 0xcb1b,
-            transport_init: 0x2bb6,
-            started: Instant::now() + Duration::from_secs(1),
-        };
-        cipher.wrap(&mut packet, &config, &state).unwrap();
-        let audio_wire = packet.as_slice().to_vec();
-
-        let video_wire = {
+        for mode in [ObfsMode::Audio, ObfsMode::Video] {
             let mut packet = pool.acquire();
             packet.read_area()[..payload.len()].copy_from_slice(payload);
             packet.set_read_len(payload.len()).unwrap();
-            let config_video = ObfsConfig {
-                padding_max: 0,
-                ssrc: 0x709a_0949,
-                mode: ObfsMode::Video,
-            };
-            let state_video = ObfsState {
-                count: AtomicU64::new(0),
-                initial_timestamp: 0x7b25_bb36,
-                initial_abs_send_time: 0x0011_eb85,
-                initial_sequence: 0xcb1b,
-                transport_init: 0x2bb6,
-                started: Instant::now() + Duration::from_secs(1),
-            };
-            cipher
-                .wrap(&mut packet, &config_video, &state_video)
-                .unwrap();
-            packet.as_slice().to_vec()
-        };
-
-        for (wire, mode) in [(audio_wire, ObfsMode::Audio), (video_wire, ObfsMode::Video)] {
+            cipher.wrap(&mut packet, &fixture_config(mode), &fixture_state()).unwrap();
+            let wire = packet.as_slice().to_vec();
             let mut packet = pool.acquire();
             packet.read_area()[..wire.len()].copy_from_slice(&wire);
             packet.set_read_len(wire.len()).unwrap();
-            cipher.unwrap(&mut packet, mode).unwrap();
+            assert_eq!(cipher.unwrap(&mut packet, mode).unwrap(), 0x7788);
             assert_eq!(packet.as_slice(), b"cross-language-payload");
         }
     }
 
+    /// Card p3-rtp-header-like-vk: a small payload goes at its own size, 38 bytes more (VK's 28-byte audio header and the
+    /// tag) — 42–118 bytes, VK's voice range (39–112), where it was padded to 100–150.
     #[test]
-    fn small_packet_adaptive_padding_reaches_opus_range() {
+    fn small_packets_go_at_their_own_size() {
         let cipher = ObfsCipher::new(derive_wrap_key("adaptive-pad-password").unwrap()).unwrap();
         let pool = PacketPool::new(1);
         let config = ObfsConfig::new(ObfsMode::Audio);
-        for size in [40, 52, 64, 80] {
+        for size in [4, 40, 52, 64, 80] {
             let payload = vec![0xaa; size];
             let mut packet = pool.acquire();
             packet.read_area()[..payload.len()].copy_from_slice(&payload);
@@ -741,20 +570,8 @@ mod tests {
             cipher
                 .wrap(&mut packet, &config, &ObfsState::new())
                 .unwrap();
-            let wire = packet.as_slice();
-            assert!(is_rtp_packet(wire));
-            assert!(
-                wire.len() >= 100,
-                "wire len {} should be at least 100 bytes for input size {}",
-                wire.len(),
-                size
-            );
-            assert!(
-                wire.len() <= 150,
-                "wire len {} should be at most 150 bytes for input size {}",
-                wire.len(),
-                size
-            );
+            assert!(is_rtp_packet(packet.as_slice()));
+            assert_eq!(packet.len(), size + 38);
             cipher.unwrap(&mut packet, ObfsMode::Audio).unwrap();
             assert_eq!(packet.as_slice(), payload.as_slice());
         }
@@ -765,27 +582,30 @@ mod tests {
         let cipher = ObfsCipher::new(derive_wrap_key("mtu-boundary-password").unwrap()).unwrap();
         let pool = PacketPool::new(1);
         let config = ObfsConfig::new(ObfsMode::Video);
-        for size in [1000, 1100, 1120, 1160] {
-            let payload = vec![0xbb; size];
-            let mut packet = pool.acquire();
-            packet.read_area()[..payload.len()].copy_from_slice(&payload);
-            packet.set_read_len(payload.len()).unwrap();
-            cipher
-                .wrap(&mut packet, &config, &ObfsState::new())
-                .unwrap();
-            let wire = packet.as_slice();
-            assert!(is_rtp_packet(wire));
-            // the IPv4 datagram at most video's ceiling: 1 200 bytes of UDP payload (card p3-size-cap-backlog, B2)
-            const OVERHEAD_OUTSIDE_RTP: usize = 4 + 8 + 20;
-            let total_projected_wire = wire.len() + OVERHEAD_OUTSIDE_RTP;
-            assert!(
-                total_projected_wire <= 1228,
-                "total wire {} exceeds 1228 for input size {}",
-                total_projected_wire,
-                size
-            );
-            cipher.unwrap(&mut packet, ObfsMode::Video).unwrap();
-            assert_eq!(packet.as_slice(), payload.as_slice());
+        let state = ObfsState::new();
+        // card p3-rtp-header-like-vk: up to 1 162 bytes the datagram stays within 1 200 (the optional elements go only
+        // where they fit), lone packets and frames alike
+        for size in [1000, 1100, 1120, 1156, 1158, 1159, 1162] {
+            for _ in 0..8 {
+                let payload = vec![0xbb; size];
+                let mut packet = pool.acquire();
+                packet.read_area()[..payload.len()].copy_from_slice(&payload);
+                packet.set_read_len(payload.len()).unwrap();
+                cipher.wrap(&mut packet, &config, &state).unwrap();
+                let wire = packet.as_slice();
+                assert!(is_rtp_packet(wire));
+                // the IPv4 datagram at most video's ceiling: 1 200 bytes of UDP payload (card p3-size-cap-backlog, B2)
+                const OVERHEAD_OUTSIDE_RTP: usize = 4 + 8 + 20;
+                let total_projected_wire = wire.len() + OVERHEAD_OUTSIDE_RTP;
+                assert!(
+                    total_projected_wire <= 1228,
+                    "total wire {} exceeds 1228 for input size {}",
+                    total_projected_wire,
+                    size
+                );
+                cipher.unwrap(&mut packet, ObfsMode::Video).unwrap();
+                assert_eq!(packet.as_slice(), payload.as_slice());
+            }
         }
     }
 
@@ -820,8 +640,7 @@ mod tests {
                 .unwrap();
             packet.as_slice().to_vec()
         };
-        let authenticated_end = 24 + payload.len() + 16;
-        for index in 0..authenticated_end {
+        for index in 0..wire.len() {
             let mut tampered = wire.clone();
             tampered[index] ^= 1;
             let mut packet = pool.acquire();
@@ -932,15 +751,10 @@ mod tests {
                     total_wire,
                     size
                 );
-            } else if total_wire <= 1050 {
-                assert_eq!(pt, 96);
-                assert!(
-                    wire[1] & 0x80 != 0,
-                    "expected marker bit 1 on P-frame wire size {total_wire}"
-                );
             } else {
                 assert_eq!(pt, 96);
             }
+            assert_eq!(wire[0] & 0x20, 0, "P never (card p3-rtp-header-like-vk)");
 
             cipher.unwrap(&mut packet, ObfsMode::Unified).unwrap();
             assert_eq!(packet.as_slice(), payload.as_slice());
@@ -988,7 +802,8 @@ mod tests {
     fn a_full_segment_at_the_clamp_goes_as_no_more_than_1200_bytes() {
         // card p3-size-cap: a segment of TUNNEL_TCP_MSS bytes of payload (its IPv4 packet 40 bytes more), wrapped as the
         // app runs the core (unified) and framed in its 4-byte ChannelData (unpadded over UDP), is at most 1 200 bytes on
-        // the leg to VK's relay; the padding is drawn, so many draws. Card p3-size-cap-backlog (B2): the same in the CLI's
+        // the leg to VK's relay; frames and the mid's first moments vary the header, so many packets (card
+        // p3-rtp-header-like-vk: 1 194 or 1 198, unpadded). Card p3-size-cap-backlog (B2): the same in the CLI's
         // `--obfs video`. Here since card p3-server-mss-in-code, where the clamp moved to shared/ (the server has no obfs)
         let cipher = ObfsCipher::new(derive_wrap_key("size-cap").unwrap()).unwrap();
         let pool = PacketPool::new(1);

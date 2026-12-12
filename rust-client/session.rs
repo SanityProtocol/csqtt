@@ -698,9 +698,11 @@ struct ReplayWindow {
 const REPLAY_WINDOW_BITS: usize = 16_384;
 const REPLAY_WORD_BITS: usize = 64;
 
+/// A window a kind (card p3-rtp-header-like-vk): a new server numbers voice and video each on its own SSRC; a window a
+/// kind takes an older server's one counter too (its kind switches are forward jumps in each).
 #[derive(Default)]
 struct ReplayProtection {
-    rtp: ReplayWindow,
+    rtp: [ReplayWindow; 2],
 }
 
 impl Default for ReplayWindow {
@@ -1114,10 +1116,18 @@ enum InboundDrop {
     Replay,
 }
 
-/// C2 (card p3-rtcp-idle-like-call): a connect line's word on call packets — a TUNCONF with `workers=`, `call-v1` in it or
-/// not; the hot DNS line (no `workers=`) says nothing.
-fn connect_line_call(config: &str) -> Option<bool> {
-    parse_workers_from_tunconf(config).map(|_| config.contains(":call-v1"))
+/// C2 (card p3-rtcp-idle-like-call): a connect line's words — a TUNCONF with `workers=`: on call packets (`call-v1`) and,
+/// card p3-rtp-header-like-vk, on numbering voice and video apart (`rtp-v1`); the hot DNS line (no `workers=`) says
+/// nothing.
+fn connect_line_words(config: &str) -> Option<(bool, bool)> {
+    parse_workers_from_tunconf(config).map(|_| (config.contains(":call-v1"), config.contains(":rtp-v1")))
+}
+
+fn hear_connect_line(config: &str) {
+    if let Some((call, rtp)) = connect_line_words(config) {
+        crate::call_traffic::server_says(call);
+        crate::call_traffic::server_numbers_apart(rtp);
+    }
 }
 
 /// An authenticated packet; `Ok(true)` when its sequence jumped past the highest seen + 1 (R3's gap).
@@ -1133,12 +1143,13 @@ fn authenticate_inbound(
     if !is_rtp_packet(packet.as_slice()) {
         return Err(InboundDrop::NonRtp);
     }
+    let window = &mut replay.rtp[crate::rtp_shape::Kind::of_pt(packet.as_slice()[1] & 0x7f).index()];
     let Ok(sequence) = cipher.unwrap(packet, config.mode) else {
         return Err(InboundDrop::Auth);
     };
-    let before = replay.rtp.highest;
-    if replay.rtp.accept_rtp(sequence) {
-        Ok(matches!((before, replay.rtp.highest), (Some(before), Some(after)) if after > before + 1))
+    let before = window.highest;
+    if window.accept_rtp(sequence) {
+        Ok(matches!((before, window.highest), (Some(before), Some(after)) if after > before + 1))
     } else {
         Err(InboundDrop::Replay)
     }
@@ -1834,9 +1845,7 @@ async fn request_configuration(
                             }
                             // card p3-rtcp-idle-like-call (C2): whether this server takes call packets, from every
                             // connect line, here and in the reader loop
-                            if let Some(takes) = connect_line_call(&value) {
-                                crate::call_traffic::server_says(takes);
-                            }
+                            hear_connect_line(&value);
                             if let Some(agreed) = parse_workers_from_tunconf(&value) {
                                 // card p3-dynamic-streams: whether this server drops the streams a run does not keep —
                                 // read from a connect line only: the hot DNS line (no `workers=`, every server since
@@ -2018,9 +2027,9 @@ async fn reader_loop(
         if takes_call {
             let now_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             let due = call.on_rtp(now_ms, gap, &mut rng);
-            let ssrc = transport.shared.config.ssrc;
+            let ssrcs = [transport.shared.config.ssrc, transport.shared.config.video_ssrc];
             // the writer's queue only if it has room
-            crate::call_traffic::decoys(&mut call, due, ssrc, &transport.shared.pool, &mut rng, |decoy| {
+            crate::call_traffic::decoys(&mut call, due, ssrcs, &transport.shared.pool, &mut rng, |decoy| {
                 let _ = writer.try_send(WriterCommand::Raw(decoy));
             });
         }
@@ -2065,9 +2074,7 @@ async fn reader_loop(
         }
         if packet.as_slice().starts_with(b"TUNCONF:") {
             if let Ok(ConfigResponse::Config(config)) = parse_config_response(packet.as_slice()) {
-                if let Some(takes) = connect_line_call(&config) {
-                    crate::call_traffic::server_says(takes);
-                }
+                hear_connect_line(&config);
                 if let Some(agreed) = parse_workers_from_tunconf(&config) {
                     apply_workers_limit(agreed, target_workers.as_ref(), scale_notify.as_ref());
                 }
@@ -2333,7 +2340,7 @@ mod tests {
         };
         assert_eq!(
             build_registration_payload(&config).as_ref(),
-            b"GETCONF:9000|pass1234|7|generation-id|1|18|caps=h1,c1"
+            b"GETCONF:9000|pass1234|7|generation-id|1|18|caps=h1,c1,r1"
         );
         // B6: a run with a device id puts it on every GETCONF the session sends
         let config = SessionConfig {
@@ -2342,7 +2349,7 @@ mod tests {
         };
         assert_eq!(
             build_registration_payload(&config).as_ref(),
-            b"GETCONF:9000|pass1234|7|generation-id|1|18|caps=h1,c1|dev=3491150b7870d83656cfb30a122e662e"
+            b"GETCONF:9000|pass1234|7|generation-id|1|18|caps=h1,c1,r1|dev=3491150b7870d83656cfb30a122e662e"
         );
     }
 
@@ -2410,9 +2417,13 @@ mod tests {
 
     #[test]
     fn a_connect_line_says_whether_its_server_takes_call_packets_and_the_dns_line_nothing() {
-        assert_eq!(connect_line_call("10.66.67.2:1.1.1.1:9000:stream-v1:workers=20:keep-v1:call-v1"), Some(true));
-        assert_eq!(connect_line_call("10.66.67.2:1.1.1.1:9000:stream-v1:workers=20:keep-v1"), Some(false));
-        assert_eq!(connect_line_call("10.66.67.2:1.1.1.1:0:stream-v1"), None, "the hot DNS line");
+        assert_eq!(
+            connect_line_words("10.66.67.2:1.1.1.1:9000:stream-v1:workers=20:keep-v1:call-v1:rtp-v1"),
+            Some((true, true))
+        );
+        assert_eq!(connect_line_words("10.66.67.2:1.1.1.1:9000:stream-v1:workers=20:keep-v1:call-v1"), Some((true, false)));
+        assert_eq!(connect_line_words("10.66.67.2:1.1.1.1:9000:stream-v1:workers=20:keep-v1"), Some((false, false)));
+        assert_eq!(connect_line_words("10.66.67.2:1.1.1.1:0:stream-v1"), None, "the hot DNS line");
     }
 
     #[test]
@@ -2841,6 +2852,44 @@ mod tests {
         assert!(dropped.load(Ordering::Acquire));
     }
 
+    /// Card p3-rtp-header-like-vk, old peers both ways. Toward a server that has not said `rtp-v1` the wrap numbers voice
+    /// and video on one counter, and ONE window — the 2.5.0 / 2.5.3 receiver's, the code here unchanged — takes every
+    /// packet of a long mixed stream, payload exact; once the server said it, voice and video go on their own SSRCs and
+    /// counters and a window a kind takes every packet; ONE window then would not (the card's T0: why the split waits for
+    /// the word).
+    #[test]
+    fn old_and_new_receivers_take_every_packet_of_their_form() {
+        let pool = PacketPool::new(4);
+        let cipher = SessionCipher::Obfs(Arc::new(ObfsCipher::new([0x52; 32]).unwrap()));
+        let config = ObfsConfig::new(ObfsMode::Unified);
+        for split in [false, true] {
+            crate::call_traffic::server_numbers_apart(split);
+            let state = ObfsState::new();
+            let mut one = ReplayWindow::default();
+            let mut per_kind = ReplayProtection::default();
+            let (mut one_dropped, mut ssrcs) = (0, std::collections::BTreeSet::new());
+            for i in 0..100_000usize {
+                let size = if i % 3 == 0 { 80 } else { 900 };
+                let mut packet = pool.acquire();
+                packet.read_area()[..size].fill((i % 251) as u8);
+                packet.set_read_len(size).unwrap();
+                cipher.wrap(&mut packet, &config, &state).unwrap();
+                let wire = packet.as_slice().to_vec();
+                ssrcs.insert(u32::from_be_bytes(wire[8..12].try_into().unwrap()));
+                let sequence = u16::from_be_bytes([wire[2], wire[3]]);
+                one_dropped += usize::from(!one.accept_rtp(sequence));
+                assert_eq!(authenticate_inbound(&cipher, &config, &mut per_kind, &mut packet).map(|_| ()), Ok(()), "{split} {i}");
+                assert_eq!(packet.as_slice(), vec![(i % 251) as u8; size]);
+            }
+            if split {
+                assert_eq!(ssrcs.len(), 2, "voice and video on their own SSRCs");
+                assert!(one_dropped > 0, "one window takes two counters: T0's drops");
+            } else {
+                assert_eq!((ssrcs.len(), one_dropped), (1, 0), "one SSRC, one counter: a 2.5 window takes it all");
+            }
+        }
+    }
+
     #[test]
     fn plaintext_corruption_and_replay_never_authenticate() {
         let pool = PacketPool::new(5);
@@ -3206,7 +3255,7 @@ mod tests {
         let request = crate::protocol::config_request("9000", "pw", 7, "salt", 1, None, None);
         let fields: Vec<&str> = request.strip_prefix("GETCONF:").unwrap().split('|').collect();
         assert_eq!(fields.len(), 7);
-        assert_eq!(fields[6], "caps=h1,c1");
+        assert_eq!(fields[6], "caps=h1,c1,r1");
     }
 
     #[test]

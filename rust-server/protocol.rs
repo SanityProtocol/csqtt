@@ -13,7 +13,7 @@ use crate::{
 use anyhow::{Context, Result, anyhow, bail};
 use ctr::cipher::{InnerIvInit, KeyInit, StreamCipher};
 use hmac::{Hmac, Mac};
-use rand::{Rng, RngCore, SeedableRng, rngs::OsRng, rngs::SmallRng};
+use rand::{Rng, RngCore, SeedableRng, rngs::SmallRng};
 use sha1::Sha1;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -201,9 +201,11 @@ fn keeps_worker(mask: u128, worker_id: u64) -> bool {
 /// The connect line a GETCONF is answered with. `keep-v1` goes after `workers=`: every app reads the fifth field as a
 /// base64 routing rule unless it begins with `pad=` or `workers=` (the app's TunnelManager), so a flag before it would be
 /// read as a rule; the hot DNS line, which has no `workers=`, carries no flag. `call-v1` (card p3-rtcp-idle-like-call):
-/// this server answers a client that sent `c1` with call packets, so the client may send them.
+/// this server answers a client that sent `c1` with call packets, so the client may send them. `rtp-v1` (card
+/// p3-rtp-header-like-vk): this server keeps a replay window a kind for a client that sent `r1`, so the client may number
+/// its voice and video apart.
 fn connect_tunconf(ip: &str, dns: &str, port: impl std::fmt::Display, workers: u16) -> String {
-    pad_tunconf(&format!("TUNCONF:{ip}:{dns}:{port}:stream-v1:workers={workers}:keep-v1:call-v1"))
+    pad_tunconf(&format!("TUNCONF:{ip}:{dns}:{port}:stream-v1:workers={workers}:keep-v1:call-v1:rtp-v1"))
 }
 
 #[inline(always)]
@@ -990,16 +992,16 @@ fn uplink_source_matches(packet: &[u8], tunnel_ip: Option<[u8; 4]>) -> bool {
     }
 }
 
-#[derive(Clone, Copy)]
+/// The session's downlink RTP (card p3-rtp-header-like-vk: [`crate::rtp_shape`]): its two SSRCs, the shape that numbers
+/// and clocks its packets, and the last packet's PT and sequence (the DPI sampler's).
+#[derive(Clone)]
 struct OutState {
     ssrc: u32,
-    initial_seq: u16,
-    initial_ts: u32,
-    initial_abs_send_time: u32,
+    video_ssrc: u32,
     started: Instant,
-    count: u64,
+    shape: crate::rtp_shape::RtpShape,
     payload_type: u8,
-    transport_seq: u16,
+    seq: u16,
 }
 
 impl crate::call_shape::Draw for SmallRng {
@@ -1014,40 +1016,24 @@ impl crate::call_shape::Draw for SmallRng {
 
 impl OutState {
     fn new(payload_type: u8) -> Self {
-        let mut random = [0u8; 12];
-        OsRng.fill_bytes(&mut random);
+        let mut rng = SmallRng::from_entropy();
+        let ssrc = rng.next_u32();
+        let mut video_ssrc = rng.next_u32();
+        while video_ssrc == ssrc {
+            video_ssrc = rng.next_u32();
+        }
         let wall_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
         Self {
-            ssrc: u32::from_be_bytes(random[0..4].try_into().unwrap_or_default()),
-            initial_seq: u16::from_be_bytes(random[4..6].try_into().unwrap_or_default()),
-            initial_ts: u32::from_be_bytes(random[6..10].try_into().unwrap_or_default()),
-            initial_abs_send_time: (((wall_ms * 262_144) / 1_000) as u32) & 0x00ff_ffff,
+            ssrc,
+            video_ssrc,
             started: Instant::now(),
-            count: 0,
+            shape: crate::rtp_shape::RtpShape::new(wall_ms, &mut rng),
             payload_type,
-            transport_seq: u16::from_be_bytes(random[10..12].try_into().unwrap_or_default()),
+            seq: 0,
         }
-    }
-
-    #[inline(always)]
-    fn clocks_for_type(&self, now: Instant, pt: u8) -> (u32, u32) {
-        let elapsed = now.saturating_duration_since(self.started);
-        let ts = if pt == 111 {
-            let frame_idx = (elapsed.as_millis() / 20) as u32;
-            self.initial_ts.wrapping_add(frame_idx.wrapping_mul(960))
-        } else {
-            self.initial_ts
-                .wrapping_add(duration_ticks(elapsed, rtp_clock_rate(pt)))
-        };
-        (
-            ts,
-            self.initial_abs_send_time
-                .wrapping_add(duration_ticks(elapsed, 262_144))
-                & 0x00ff_ffff,
-        )
     }
 }
 
@@ -1186,7 +1172,9 @@ pub(crate) struct HotSession {
     out_aes: aes::Aes128,
     out_hmac: Hmac<Sha1>,
     output: OutState,
-    replay: ReplayState,
+    /// One window, or (card p3-rtp-header-like-vk) a window a kind for a client that said `r1` ([`HotSession::apart`]): an
+    /// older client's sessions use the first alone; the second allocates its bitmap only when used.
+    replay: [ReplayState; 2],
     tunnel_ip: Option<[u8; 4]>,
     registration_id: Option<u64>,
     worker_id: u16,
@@ -1201,12 +1189,20 @@ pub(crate) struct HotSession {
     /// Card p3-rtcp-idle-like-call: the feedback state of a session whose GETCONF said `c1`; `None`: the client takes no
     /// call packets, and none go to it.
     call: Option<crate::call_shape::CallState>,
+    /// Card p3-rtp-header-like-vk: the client said `r1` — it numbers voice and video apart, and takes them so.
+    apart: bool,
     cold: Box<HotSessionCold>,
     #[cfg(feature = "diagnostics")]
     debug: HotDebug,
 }
 
 impl HotSession {
+    /// The replay window a received packet of payload type `pt` is checked in.
+    #[inline(always)]
+    fn window(&mut self, pt: u8) -> &mut ReplayState {
+        &mut self.replay[if self.apart { crate::rtp_shape::Kind::of_pt(pt).index() } else { 0 }]
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn legacy(
         id: u64,
@@ -1252,7 +1248,7 @@ impl HotSession {
                 .map(make_hmac_key)
                 .unwrap_or_else(|| make_hmac_key(&key)),
             output: OutState::new(payload_type),
-            replay: ReplayState::new(),
+            replay: [ReplayState::new(), ReplayState::new()],
             tunnel_ip: None,
             registration_id: None,
             worker_id: 0,
@@ -1265,6 +1261,7 @@ impl HotSession {
             is_srtp,
             pending_tunnel: false,
             call: None,
+            apart: false,
             cold: Box::new(HotSessionCold {
                 password,
                 generation_id,
@@ -2209,7 +2206,7 @@ impl ProtocolEngine {
         session_salt: &str,
         replay_seq: Option<u16>,
         out_key: Option<[u8; 32]>,
-        call: bool,
+        words: GetconfWords,
     ) -> usize {
         let endpoint_key = EndpointKey::new(peer, local_ip);
         if let Some(old_slot) = self.by_peer.get(&endpoint_key).copied() {
@@ -2232,10 +2229,11 @@ impl ProtocolEngine {
             self.wall_now,
             out_key,
         );
+        session.apart = words.rtp;
         if let Some(seq) = replay_seq {
-            let _ = session.replay.accept(seq);
+            let _ = session.window(payload_type).accept(seq);
         }
-        session.call = call.then(crate::call_shape::CallState::new);
+        session.call = words.call.then(crate::call_shape::CallState::new);
         let slot = self.sessions.insert(session);
         self.by_peer.insert(endpoint_key, slot);
         self.by_id.insert(id, slot);
@@ -2537,7 +2535,7 @@ impl ProtocolEngine {
             &session_salt,
             Some(decoded.seq),
             out_key,
-            getconf_takes_call(&plain),
+            getconf_words(&plain),
         );
         if let Some(bound) = bound {
             log_session_keys(peer, bound);
@@ -2729,7 +2727,7 @@ impl ProtocolEngine {
                             session_salt,
                             None,
                             Some(dtls_keys.server_cipher_key),
-                            getconf_takes_call(&app_data),
+                            getconf_words(&app_data),
                         );
                         log_session_keys(peer, false);
                         if let Some(session) = self.sessions.get(slot) {
@@ -2915,7 +2913,7 @@ impl ProtocolEngine {
                     let is_srtp = decoded.is_srtp;
                     let payload = plain.to_vec();
                     let session_salt = incoming_salt.to_owned();
-                    let call = getconf_takes_call(&payload);
+                    let words = getconf_words(&payload);
                     self.remove_slot_with_reason(slot, "epoch-replaced");
                     let new_slot = self.create_legacy_session(
                         peer,
@@ -2929,7 +2927,7 @@ impl ProtocolEngine {
                         &session_salt,
                         Some(decoded.seq),
                         out_key,
-                        call,
+                        words,
                     );
                     self.place_new_session(new_slot, payload);
                     return true;
@@ -2939,8 +2937,9 @@ impl ProtocolEngine {
         }
         let (accepted, gap) = {
             let session = &mut self.sessions[slot];
-            let gap = session.replay.jumps(decoded.seq);
-            (session.replay.accept(decoded.seq), gap)
+            let window = session.window(decoded.payload_type);
+            let gap = window.jumps(decoded.seq);
+            (window.accept(decoded.seq), gap)
         };
         if !accepted {
             return true;
@@ -3094,7 +3093,8 @@ impl ProtocolEngine {
                 if storage.len() < crate::call_shape::RTCP_MAX {
                     return false;
                 }
-                let len = call.write(rtcp, session.output.ssrc, storage, &mut self.rng);
+                let ssrcs = [session.output.ssrc, session.output.video_ssrc];
+                let len = call.write(rtcp, ssrcs, session.apart, storage, &mut self.rng);
                 output.set_len(len)
             });
         }
@@ -3998,21 +3998,6 @@ fn build_srtp_iv(ssrc: u32, seq: u16, timestamp: u32) -> [u8; 16] {
     iv
 }
 
-#[inline(always)]
-fn rtp_clock_rate(payload_type: u8) -> u32 {
-    if payload_type == 96 { 90_000 } else { 48_000 }
-}
-
-#[inline(always)]
-fn duration_ticks(elapsed: Duration, clock_rate: u32) -> u32 {
-    let rate = u64::from(clock_rate);
-    elapsed
-        .as_secs()
-        .wrapping_mul(rate)
-        .wrapping_add(u64::from(elapsed.subsec_nanos()).wrapping_mul(rate) / 1_000_000_000)
-        as u32
-}
-
 fn rtp_header_len(wire: &[u8]) -> Result<usize> {
     if wire.len() < 13 || wire[0] >> 6 != 2 {
         bail!("invalid RTP packet");
@@ -4168,12 +4153,7 @@ fn send_data_client<S: PacketOutput>(
             "TUN-Server",
             &peer.to_string(),
             session.output.payload_type,
-            u64::from(
-                session
-                    .output
-                    .initial_seq
-                    .wrapping_add(session.output.count.wrapping_sub(1) as u16),
-            ),
+            u64::from(session.output.seq),
             plain,
             wire_len,
             &session.cold.password,
@@ -4222,12 +4202,7 @@ fn send_legacy_plain<S: PacketOutput>(
             "TUN-Server",
             &peer.to_string(),
             session.output.payload_type,
-            u64::from(
-                session
-                    .output
-                    .initial_seq
-                    .wrapping_add(session.output.count.wrapping_sub(1) as u16),
-            ),
+            u64::from(session.output.seq),
             plain,
             wire_len,
             &session.cold.password,
@@ -4238,6 +4213,8 @@ fn send_legacy_plain<S: PacketOutput>(
     sent
 }
 
+/// Card p3-rtp-header-like-vk: the payload under VK's app's header, no padding ([`crate::rtp_shape`]): audio up to 350
+/// bytes and silent audio, video above; video on its own SSRC for a client that said `r1`.
 fn wrap_legacy_into(
     session: &mut HotSession,
     plain: &[u8],
@@ -4246,96 +4223,34 @@ fn wrap_legacy_into(
     batch_now: Instant,
     count_crypto: bool,
 ) -> Result<usize> {
-    let count = session.output.count;
-    session.output.count = session.output.count.wrapping_add(1);
-    let seq = session.output.initial_seq.wrapping_add(count as u16);
-    let (payload_type, padding, marker_bit) = {
-        const OVERHEAD: usize = 24 + 10 + 4 + 8 + 20;
-        const SRTP_OVERHEAD: usize = 24 + 10;
-        let current_projected = plain.len().saturating_add(OVERHEAD);
-        let wire_min = plain.len().saturating_add(SRTP_OVERHEAD);
-        if crate::call_shape::is_silent_audio(plain) {
-            // R5 (card p3-rtcp-idle-like-call): silent audio goes as VK's app's Opus DTX pair does — 58–80 and 39 bytes, no
-            // padding
-            (111u8, 0, false)
-        } else if wire_min < 100 {
-            let target: usize = rng.gen_range(100..=150);
-            let pad = target.saturating_sub(wire_min).max(1);
-            (111u8, pad, false)
-        } else if plain.len() <= 350 {
-            let pad = rng.gen_range(1..=2);
-            (111u8, pad, false)
-        } else if current_projected <= 1050 {
-            let headroom = 1050usize.saturating_sub(current_projected);
-            let pad = if headroom > 1 {
-                rng.gen_range(1..=headroom.min(4))
-            } else {
-                1
-            };
-            (96u8, pad, true)
-        } else {
-            const MAX_WIRE_LIMIT: usize = 1350;
-            let headroom = MAX_WIRE_LIMIT.saturating_sub(current_projected);
-            let pad = if headroom > 1 {
-                let jitter_limit = headroom.min(4);
-                rng.gen_range(1..=jitter_limit)
-            } else {
-                1
-            };
-            (96u8, pad, rng.gen_range(0..4u8) == 0)
-        }
-    };
-    let effective_len = plain.len();
-    let (timestamp, abs_send_time) = session.output.clocks_for_type(batch_now, payload_type);
-    let transport_seq = session.output.transport_seq;
-    session.output.transport_seq = session.output.transport_seq.wrapping_add(1);
-    let mut header = [0u8; 24];
-    header[0] = if padding > 0 { 0xb0 } else { 0x90 };
-    header[1] = payload_type & 0x7f;
-    if marker_bit {
-        header[1] |= 0x80;
-    }
-    header[2..4].copy_from_slice(&seq.to_be_bytes());
-    header[4..8].copy_from_slice(&timestamp.to_be_bytes());
-    header[8..12].copy_from_slice(&session.output.ssrc.to_be_bytes());
-    header[12..14].copy_from_slice(&[0xbe, 0xde]);
-    header[14..16].copy_from_slice(&2u16.to_be_bytes());
-    header[16] = 0x32;
-    let abs_bytes = abs_send_time.to_be_bytes();
-    header[17..20].copy_from_slice(&abs_bytes[1..4]);
-    header[20] = 0x51;
-    header[21..23].copy_from_slice(&transport_seq.to_be_bytes());
-    header[23] = 0;
+    use crate::rtp_shape::Kind;
+    let silent = crate::call_shape::is_silent_audio(plain);
+    // R5 (card p3-rtcp-idle-like-call): silent audio goes as VK's app's Opus DTX pair does — 58–80 and 39 bytes
+    let kind = if silent || plain.len() <= 350 { Kind::Audio } else { Kind::Video };
+    let ssrcs = [session.output.ssrc, session.output.video_ssrc];
+    let elapsed = batch_now.saturating_duration_since(session.output.started);
+    let header = session.output.shape.next(kind, elapsed, session.apart, silent, plain.len(), ssrcs, rng);
+    session.output.payload_type = header.bytes[1] & 0x7f;
+    session.output.seq = header.seq;
     let storage = output.storage_mut();
-    let ciphertext_len = effective_len
-        .checked_add(padding)
-        .ok_or_else(|| anyhow!("SRTP length overflow"))?;
-    let total = 24usize
-        .checked_add(ciphertext_len)
+    let total = header
+        .len
+        .checked_add(plain.len())
         .and_then(|value| value.checked_add(10))
         .ok_or_else(|| anyhow!("SRTP length overflow"))?;
     if total > storage.len() {
         bail!("SRTP output exceeds packet capacity");
     }
-    storage[..24].copy_from_slice(&header);
-    storage[24..24 + plain.len()].copy_from_slice(plain);
-    if effective_len > plain.len() {
-        storage[24 + plain.len()..24 + effective_len].fill(0);
-    }
-    if padding > 0 {
-        let random_padding = padding - 1;
-        if random_padding != 0 {
-            rng.fill_bytes(&mut storage[24 + effective_len..24 + effective_len + random_padding]);
-        }
-        storage[24 + ciphertext_len - 1] = padding as u8;
-    }
-    let iv = build_srtp_iv(session.output.ssrc, seq, timestamp);
+    let message_len = header.len + plain.len();
+    storage[..header.len].copy_from_slice(header.as_slice());
+    storage[header.len..message_len].copy_from_slice(plain);
+    let iv = build_srtp_iv(header.ssrc, header.seq, header.ts);
     let mut cipher = aes_ctr(&session.out_aes, &iv);
-    cipher.apply_keystream(&mut storage[24..24 + ciphertext_len]);
+    cipher.apply_keystream(&mut storage[header.len..message_len]);
     let mut mac = session.out_hmac.clone();
-    mac.update(&storage[..24 + ciphertext_len]);
+    mac.update(&storage[..message_len]);
     let tag = mac.finalize().into_bytes();
-    storage[24 + ciphertext_len..total].copy_from_slice(&tag[..10]);
+    storage[message_len..total].copy_from_slice(&tag[..10]);
     if !output.set_len(total) {
         bail!("SRTP output length rejected");
     }
@@ -5397,6 +5312,8 @@ struct ClientCaps {
     turn_logins: bool,
     /// `c1`: takes call packets — RTCP and silent audio (card p3-rtcp-idle-like-call)
     call: bool,
+    /// `r1`: numbers voice and video each on its own SSRC, and takes them so (card p3-rtp-header-like-vk)
+    rtp: bool,
 }
 
 impl ClientCaps {
@@ -5412,6 +5329,7 @@ impl ClientCaps {
                 "h1" => caps.hashes = true,
                 "t1" => caps.turn_logins = true,
                 "c1" => caps.call = true,
+                "r1" => caps.rtp = true,
                 _ => {}
             }
         }
@@ -5419,17 +5337,25 @@ impl ClientCaps {
     }
 }
 
-/// S2 (card p3-rtcp-idle-like-call): whether the client of a GETCONF takes call packets (`c1`). Read where each session
-/// is made from the GETCONF that makes it — on the dataplane, once a session.
-fn getconf_takes_call(payload: &[u8]) -> bool {
+/// What a GETCONF's client said of its packets: S2 (card p3-rtcp-idle-like-call) whether it takes call packets (`c1`);
+/// card p3-rtp-header-like-vk whether it numbers voice and video apart (`r1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct GetconfWords {
+    call: bool,
+    rtp: bool,
+}
+
+/// Read where each session is made from the GETCONF that makes it — on the dataplane, once a session.
+fn getconf_words(payload: &[u8]) -> GetconfWords {
     let Some(content) = std::str::from_utf8(payload)
         .ok()
         .and_then(|text| text.strip_prefix("GETCONF:"))
     else {
-        return false;
+        return GetconfWords::default();
     };
     let parts: Vec<&str> = content.trim().split('|').collect();
-    ClientCaps::from_getconf(&parts).call
+    let caps = ClientCaps::from_getconf(&parts);
+    GetconfWords { call: caps.call, rtp: caps.rtp }
 }
 
 /// S8: the hashes this credential's link carries (web_panel's link builders take the same inputs).
@@ -7038,15 +6964,6 @@ mod tests {
     }
 
     #[test]
-    fn rtp_clocks_follow_elapsed_media_time() {
-        let frame = Duration::from_millis(20);
-        assert_eq!(duration_ticks(frame, rtp_clock_rate(111)), 960);
-        assert_eq!(duration_ticks(frame, rtp_clock_rate(96)), 1_800);
-        assert_eq!(duration_ticks(Duration::from_secs(1), 48_000), 48_000);
-        assert_eq!(duration_ticks(Duration::from_secs(1), 90_000), 90_000);
-    }
-
-    #[test]
     fn a_full_segment_at_the_clamp_comes_down_as_no_more_than_1200_bytes() {
         // card p3-size-cap: a segment of TUNNEL_TCP_MSS bytes of payload (its IPv4 packet 40 bytes more), wrapped for the
         // client and framed in VK's relay's 4-byte ChannelData (unpadded over UDP), is at most 1 200 bytes on the leg to
@@ -7122,7 +7039,8 @@ mod tests {
     fn the_connect_line_offers_the_keep_where_no_app_reads_a_rule() {
         let line = connect_tunconf("10.66.67.2", "1.1.1.1", 9000, 20);
         // card p3-rtcp-idle-like-call (S3): `call-v1` after `keep-v1`, the fifth field still starting `workers=`
-        assert_eq!(line, "TUNCONF:10.66.67.2:1.1.1.1:9000:stream-v1:workers=20:keep-v1:call-v1");
+        // card p3-rtp-header-like-vk: `rtp-v1` after `call-v1`
+        assert_eq!(line, "TUNCONF:10.66.67.2:1.1.1.1:9000:stream-v1:workers=20:keep-v1:call-v1:rtp-v1");
         // the app: `removePrefix("TUNCONF:").split(":", limit = 5)`, its fifth field a rule unless pad= or workers=
         let fifth = line.trim_start_matches("TUNCONF:").splitn(5, ':').nth(4).unwrap();
         assert!(fifth.starts_with("workers="), "{fifth}");
@@ -7285,6 +7203,21 @@ mod tests {
         let base = "TUNCONF:10.66.67.2:1.1.1.1:9000:stream-v1";
         let padded = pad_tunconf(base);
         assert_eq!(padded, base);
+    }
+
+    /// Card p3-rtp-header-like-vk: a 2.5 client's GETCONF (P = 1, its own extension ids) opens as this tree's does.
+    #[test]
+    fn a_2_5_clients_getconf_still_opens() {
+        let wire = hex::decode(crate::wire_protocol::CLIENT_GETCONF_AUDIO_FIXTURE_2_5).unwrap();
+        let key = derive_wrap_key("wire-password").unwrap();
+        let mut packet = wire.clone();
+        let decoded = unwrap_legacy_in_place(&make_aes_key(&key), &make_hmac_key(&key), &mut packet, None, false).unwrap();
+        assert_eq!(decoded.range.get(&packet), b"GETCONF:46000|wire-device|wire-password|7|wire-salt|1|27|CSQTT-WIRE-2");
+        let (mut engine, _events) = fixture_engine("wire-password");
+        engine.handle_unknown_legacy(SocketAddr::from(([198, 51, 100, 11], 46000)), None, &wire);
+        assert_eq!(engine.sessions.len(), 1);
+        let (_, session) = engine.sessions.iter().next().unwrap();
+        assert!(!session.apart, "a 2.5 client said no `r1`");
     }
 
     #[test]
@@ -7534,7 +7467,7 @@ mod tests {
             "call-salt",
             Some(1),
             None,
-            call,
+            GetconfWords { call, rtp: false },
         );
         (peer, key, slot)
     }
@@ -7580,10 +7513,16 @@ mod tests {
     fn c1_makes_a_call_session_wherever_a_session_is_made() {
         let with = "GETCONF:9000|call-password|7|salt|1|20|caps=h1,c1";
         let without = "GETCONF:9000|call-password|7|salt|1|20|caps=h1";
-        assert!(getconf_takes_call(with.as_bytes()));
-        assert!(!getconf_takes_call(without.as_bytes()));
-        assert!(!getconf_takes_call(b"GETCONF:9000|caps=c1|7|salt|1|20"), "field 1 is the password");
-        assert!(!getconf_takes_call(b"READY"));
+        assert!(getconf_words(with.as_bytes()).call);
+        assert!(!getconf_words(without.as_bytes()).call);
+        assert!(!getconf_words(b"GETCONF:9000|caps=c1|7|salt|1|20").call, "field 1 is the password");
+        assert!(!getconf_words(b"READY").call);
+        // card p3-rtp-header-like-vk: `r1` alone of the words
+        let words = |caps: &str| getconf_words(format!("GETCONF:9000|pw|7|salt|1|20|caps={caps}").as_bytes());
+        assert_eq!(words("h1,c1,r1"), GetconfWords { call: true, rtp: true });
+        assert_eq!(words("h1,t1,c1,r1"), GetconfWords { call: true, rtp: true });
+        assert_eq!(words("h1,r1"), GetconfWords { call: false, rtp: true });
+        assert_eq!(words("h1,c1"), GetconfWords { call: true, rtp: false });
         let call_of = |engine: &ProtocolEngine, peer: SocketAddr| {
             let slot = engine.by_peer[&EndpointKey::new(peer, None)];
             engine.sessions[slot].call.is_some()
@@ -7628,11 +7567,11 @@ mod tests {
         assert_eq!(rtcp.iter().map(|d| (d[1], d[0] & 31, d.len())).collect::<Vec<_>>(), vec![(205, 15, 38), (200, 0, 70), (201, 1, 46)]);
         assert!(rtcp.iter().all(|d| d[4..8] == engine.sessions[slot].output.ssrc.to_be_bytes()), "the session's own SSRC");
         assert_eq!(rtp.len(), 1);
-        assert!(crate::call_shape::is_silent_audio(&rtp[0]) && rtp[0].len() >= 24, "{:?}", rtp[0]);
+        assert!(crate::call_shape::is_silent_audio(&rtp[0]) && rtp[0].len() >= 20, "{:?}", rtp[0]);
         // its DTX packet 20 ms later: a DTX packet back, no feedback within the gap
         engine.monotonic_ms += 20;
-        let (rtcp, rtp) = call_answers(&mut engine, peer, &key, 4, &[0xff; 5]);
-        assert_eq!((rtcp.len(), rtp), (0, vec![vec![0xff; 5]]));
+        let (rtcp, rtp) = call_answers(&mut engine, peer, &key, 4, &[0xff; crate::call_shape::DTX_LEN]);
+        assert_eq!((rtcp.len(), rtp), (0, vec![vec![0xff; crate::call_shape::DTX_LEN]]));
         // data after a gap in the sequence, 100 ms on: transport-wide feedback for both, and a NACK
         engine.monotonic_ms += 100;
         let (rtcp, rtp) = call_answers(&mut engine, peer, &key, 9, b"READY");
@@ -7641,15 +7580,16 @@ mod tests {
         // a plain session: its silent audio is a keepalive as on every server since 2.5.0, answered by nothing
         let (peer, key, _) = call_session(&mut engine, 81, false);
         assert_eq!(call_answers(&mut engine, peer, &key, 2, &[0xff; 30]), (vec![], vec![]));
-        assert_eq!(call_answers(&mut engine, peer, &key, 3, &[0xff; 5]), (vec![], vec![]));
+        assert_eq!(call_answers(&mut engine, peer, &key, 3, &[0xff; crate::call_shape::DTX_LEN]), (vec![], vec![]));
     }
 
-    /// The server's silent audio goes as VK's DTX pair does: 39 bytes and 58–80, no padding.
+    /// The server's silent audio goes as VK's DTX pair does: 39 bytes and 58–80, no padding (card p3-rtp-header-like-vk: a
+    /// 1-byte DTX payload and 20–42 of comfort noise under the 28-byte audio header).
     #[test]
     fn silent_audio_goes_unpadded() {
         let (mut engine, _events) = fixture_engine("call-password");
         let (peer, key, _) = call_session(&mut engine, 82, true);
-        for (seq, payload, sizes) in [(2u16, 5usize, 39..=39), (3, 30, 58..=80)] {
+        for (seq, payload, sizes) in [(2u16, crate::call_shape::DTX_LEN, 39..=39), (3, 30, 58..=80)] {
             let mut sink = SentSink::default();
             engine.on_udp(peer, None, &mut client_srtp_seq(&key, seq, &vec![0xff; payload]), &mut sink);
             let audio: Vec<_> = sink.0.iter().map(|(_, d)| d).filter(|d| !crate::call_shape::is_rtcp(d)).collect();
@@ -7657,6 +7597,106 @@ mod tests {
             assert!(sizes.contains(&audio[0].len()), "{}", audio[0].len());
             assert_eq!(audio[0][0], 0x90, "P = 0");
         }
+    }
+
+    fn client_srtp_kind(key: &[u8; 32], pt: u8, ssrc: u32, seq: u16, plain: &[u8]) -> Vec<u8> {
+        let mut wire = client_srtp_seq(key, seq, plain);
+        // re-sealed under its own PT and SSRC
+        let timestamp = 960u32;
+        wire.truncate(wire.len() - 10);
+        let start = 12;
+        aes_ctr(&make_aes_key(key), &build_srtp_iv(0x1234_5678, seq, timestamp)).apply_keystream(&mut wire[start..]);
+        wire[1] = pt;
+        wire[8..12].copy_from_slice(&ssrc.to_be_bytes());
+        aes_ctr(&make_aes_key(key), &build_srtp_iv(ssrc, seq, timestamp)).apply_keystream(&mut wire[start..]);
+        let mut mac = make_hmac_key(key);
+        mac.update(&wire);
+        let tag = mac.finalize().into_bytes();
+        wire.extend_from_slice(&tag[..10]);
+        wire
+    }
+
+    fn rtp_session(engine: &mut ProtocolEngine, host: u8, words: GetconfWords) -> (SocketAddr, [u8; 32], usize) {
+        let peer = SocketAddr::from(([198, 51, 100, host], 46000));
+        let key = [host; 32];
+        let slot = engine.create_legacy_session(
+            peer, None, Arc::from("call-password"), DeviceKey::Legacy, key, 111, true, 7, "call-salt", Some(1), None, words,
+        );
+        (peer, key, slot)
+    }
+
+    /// Card p3-rtp-header-like-vk: a client that said `r1` numbers its voice and its video each on its own counter, and
+    /// a window a kind takes every packet of both; any other session keeps the one window an older server keeps — which
+    /// drops the far counter's packets as replays (the card's T0, why the split waits for `r1`).
+    #[test]
+    fn an_r1_session_takes_voice_and_video_numbered_apart() {
+        let (mut engine, _events) = fixture_engine("call-password");
+        for (host, rtp, expected) in [(90u8, true, 30usize), (91, false, 15)] {
+            let (peer, key, _) = rtp_session(&mut engine, host, GetconfWords { call: false, rtp });
+            let mut answered = 0;
+            for i in 0..15u16 {
+                for (pt, ssrc, seq) in [(111u8, 0xa0a0_a0a0u32, 2 + i), (96, 0xb0b0_b0b0, 40_000 + i)] {
+                    answered += answers(&mut engine, peer, &client_srtp_kind(&key, pt, ssrc, seq, b"READY")).len();
+                }
+            }
+            assert_eq!(answered, expected, "r1 {rtp}");
+        }
+    }
+
+    /// Card p3-rtp-header-like-vk: toward an `r1` client the server's voice and video go on their own SSRCs, each
+    /// numbered on its own and contiguous; toward any other one SSRC and one counter, as an older client's one window
+    /// needs. VK's extension ids, P never, a 28-byte audio header.
+    #[test]
+    fn the_downlink_numbers_voice_and_video_apart_only_for_r1() {
+        let (mut engine, _events) = fixture_engine("call-password");
+        let mut rng = SmallRng::seed_from_u64(3);
+        let mut pool = crate::packet::PacketPool::new(1);
+        for (host, rtp) in [(92u8, true), (93, false)] {
+            let (_, _, slot) = rtp_session(&mut engine, host, GetconfWords { call: false, rtp });
+            let mut sent: Vec<(u32, u16, u8, usize)> = Vec::new();
+            for i in 0..40usize {
+                let plain = vec![0x45u8; if i % 3 == 0 { 900 } else { 100 }];
+                let mut output = pool.try_acquire().unwrap();
+                let len = wrap_legacy_into(&mut engine.sessions[slot], &plain, &mut rng, &mut output, Instant::now(), false)
+                    .unwrap();
+                let wire = &output.as_slice()[..len];
+                assert_eq!(wire[0], 0x90, "P = 0, X = 1");
+                assert_eq!((wire[16], wire[20]), (0x22, 0x31), "abs-send-time 2, transport-cc 3");
+                let header = 16 + 4 * usize::from(u16::from_be_bytes([wire[14], wire[15]]));
+                assert_eq!(len, header + plain.len() + 10, "no padding");
+                let ssrc = u32::from_be_bytes(wire[8..12].try_into().unwrap());
+                sent.push((ssrc, u16::from_be_bytes([wire[2], wire[3]]), wire[1] & 0x7f, header));
+                pool.recycle(output);
+            }
+            let output = &engine.sessions[slot].output;
+            for (ssrc, pt) in [(output.ssrc, 111u8), (output.video_ssrc, 96)] {
+                let of: Vec<_> = sent.iter().filter(|(s, ..)| *s == ssrc).collect();
+                if !rtp && pt == 96 {
+                    assert!(of.is_empty(), "no video SSRC toward a client without r1");
+                    continue;
+                }
+                assert!(of.windows(2).all(|w| w[1].1 == w[0].1.wrapping_add(1)), "contiguous on {ssrc:#x}: {of:?}");
+                if rtp {
+                    assert!(of.iter().all(|(_, _, p, _)| *p == pt), "{ssrc:#x} carries one kind");
+                }
+            }
+            assert!(sent.iter().filter(|(_, _, p, _)| *p == 111).all(|(.., h)| *h == 28), "VK's audio header");
+        }
+    }
+
+    /// Card p3-rtp-header-like-vk: an `r1` call session sends its SR from its audio SSRC and the rest from its video SSRC.
+    #[test]
+    fn an_r1_call_session_sends_rtcp_from_both_ssrcs() {
+        let (mut engine, _events) = fixture_engine("call-password");
+        let (peer, key, slot) = rtp_session(&mut engine, 94, GetconfWords { call: true, rtp: true });
+        engine.monotonic_ms = 10_000;
+        let (rtcp, _) = call_answers(&mut engine, peer, &key, 2, b"READY");
+        let output = &engine.sessions[slot].output;
+        let from = |d: &Vec<u8>| u32::from_be_bytes(d[4..8].try_into().unwrap());
+        assert_eq!(
+            rtcp.iter().map(|d| (d[1], from(d))).collect::<Vec<_>>(),
+            vec![(205, output.video_ssrc), (200, output.ssrc), (201, output.video_ssrc)]
+        );
     }
 
     #[test]
@@ -7724,7 +7764,7 @@ mod tests {
                 "full-salt",
                 None,
                 None,
-                false,
+                GetconfWords::default(),
             );
         }
         assert_eq!(engine.sessions.len(), MAX_ACTIVE_SESSIONS);
@@ -8149,7 +8189,7 @@ mod tests {
                 salt,
                 None,
                 None,
-                false,
+                GetconfWords::default(),
             );
             engine.sessions[slot].id
         }

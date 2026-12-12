@@ -22,6 +22,8 @@ pub(crate) fn collect_allocator_thread_heap() -> bool {
 
 #[path = "../shared/call_shape.rs"]
 mod call_shape;
+#[path = "../shared/rtp_shape.rs"]
+mod rtp_shape;
 mod dataplane;
 #[path = "../shared/dion.rs"]
 mod dion;

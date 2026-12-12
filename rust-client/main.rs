@@ -30,6 +30,8 @@ mod probe;
 mod profiles;
 mod protocol;
 mod repair;
+#[path = "../shared/rtp_shape.rs"]
+mod rtp_shape;
 mod session;
 mod sni;
 #[path = "../shared/spsc_ring.rs"]

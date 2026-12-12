@@ -5,9 +5,9 @@
 //!
 //! - **Silent audio:** Opus DTX as VK's Android app sends it (measured 2026-12-11, docs/VK-CALL-WIRE-MEASUREMENT.md §8):
 //!   every ~400 ms a comfort-noise packet, then ~20 ms later a TOC-only one — RTP packets in the stream's own wrap (PT
-//!   111, no padding) whose payloads are 24–46 and 5 bytes of `0xff` (58–80 and 39 bytes on the wire). Every server since
-//!   2.5.0 takes any all-`0xff` payload as an idle keepalive; a new peer knows them by their length (the client's 10-s
-//!   lease is 4 bytes).
+//!   111, no padding) whose payloads are 20–42 and 1 byte of `0xff` (58–80 and 39 bytes on the wire under VK's 28-byte
+//!   audio header, card p3-rtp-header-like-vk; VK's own payloads are 24–41 and 1). Every server since 2.5.0 takes any
+//!   all-`0xff` payload as an idle keepalive; a new peer knows them by their length (the client's 10-s lease is 4 bytes).
 //! - **RTCP:** shaped as SRTCP and sent raw, never in the stream's wrap — nothing reads it: the 8 clear bytes of one RTCP
 //!   packet (its sender SSRC is the side's own RTP SSRC on the stream), random bytes for the encrypted rest, `E = 1` and
 //!   a 31-bit index that counts up by one per RTCP packet the side sends on the stream, and a 10-byte random tag.
@@ -23,15 +23,16 @@ pub fn is_rtcp(packet: &[u8]) -> bool {
     packet.len() >= 8 && packet[0] >> 6 == 2 && (192..=223).contains(&packet[1])
 }
 
-/// The DTX packet's payload: with csqtt's 24-byte header and the 10-byte tag, 39 bytes, VK's.
-pub const DTX_LEN: usize = 5;
+/// The DTX packet's payload: with the 28-byte audio header and the 10-byte tag, 39 bytes — VK's TOC-only packet.
+pub const DTX_LEN: usize = 1;
 /// The comfort-noise packet's payload: 58–80 bytes on the wire (VK's app: 58–75 from a phone, 79 from the emulator).
-pub const COMFORT_NOISE_LEN: (u32, u32) = (24, 46);
+pub const COMFORT_NOISE_LEN: (u32, u32) = (20, 42);
 
-/// Silent audio's payload: 5–46 bytes, all `0xff` (the client's 10-s lease is 4; a control word is text).
+/// Silent audio's payload: 1 or 20–42 bytes, all `0xff` (the client's 10-s lease is 4; a control word is text).
 #[inline(always)]
 pub fn is_silent_audio(payload: &[u8]) -> bool {
-    (DTX_LEN..=COMFORT_NOISE_LEN.1 as usize).contains(&payload.len()) && payload.iter().all(|byte| *byte == 0xff)
+    (payload.len() == DTX_LEN || (COMFORT_NOISE_LEN.0 as usize..=COMFORT_NOISE_LEN.1 as usize).contains(&payload.len()))
+        && payload.iter().all(|byte| *byte == 0xff)
 }
 
 /// The length of the silent-audio packet that answers one of `received` bytes: a DTX packet a DTX packet, a comfort
@@ -115,15 +116,15 @@ impl Due {
 }
 
 /// A call-shaped stream's feedback state on one side: four deadlines (ms on the caller's monotonic clock), the SRTCP index
-/// of the last RTCP packet sent (libsrtp's: the first is 1) and the packets received since the last transport-wide
-/// feedback.
+/// of the last RTCP packet each sender SSRC sent (libsrtp's: the first is 1; [audio, video]) and the packets received
+/// since the last transport-wide feedback.
 #[derive(Clone, Debug, Default)]
 pub struct CallState {
     next_transport_cc: u64,
     next_sr: u64,
     next_rr: u64,
     next_nack: u64,
-    index: u32,
+    index: [u32; 2],
     received: u16,
 }
 
@@ -159,9 +160,13 @@ impl CallState {
         due
     }
 
-    /// Writes `rtcp` as SRTCP from `ssrc` into `out` (at least [`RTCP_MAX`] bytes) and returns its length; the stream's
-    /// SRTCP index moves on by one first.
-    pub fn write(&mut self, rtcp: Rtcp, ssrc: u32, out: &mut [u8], draw: &mut impl Draw) -> usize {
+    /// Writes `rtcp` as SRTCP into `out` (at least [`RTCP_MAX`] bytes) and returns its length; its sender's SRTCP index
+    /// moves on by one first. The sender, as VK's app (docs/VK-CALL-WIRE-MEASUREMENT.md §8; card p3-rtp-header-like-vk):
+    /// the SR from the audio SSRC, the rest from the video SSRC — `ssrcs` = [audio, video] — while the stream is split;
+    /// the audio SSRC, the stream's one, while it is not.
+    pub fn write(&mut self, rtcp: Rtcp, ssrcs: [u32; 2], split: bool, out: &mut [u8], draw: &mut impl Draw) -> usize {
+        let sender = usize::from(split && !matches!(rtcp, Rtcp::Sr));
+        let ssrc = ssrcs[sender];
         // (RC/FMT, PT, the first RTCP packet's length, the whole compound's)
         let (first, pt, length, body) = match rtcp {
             // header + media SSRC, base sequence, status count, reference time and feedback count (20), one run-length
@@ -177,7 +182,8 @@ impl CallState {
             // header, media SSRC and one FCI
             Rtcp::Nack => (1, 205, 8 + 4 + 4, 8 + 4 + 4),
         };
-        self.index = (self.index + 1) & 0x7fff_ffff;
+        self.index[sender] = (self.index[sender] + 1) & 0x7fff_ffff;
+        let index = self.index[sender];
         let total = body + SRTCP_TRAILER;
         let out = &mut out[..total];
         out[0] = 0x80 | first;
@@ -185,7 +191,7 @@ impl CallState {
         out[2..4].copy_from_slice(&((length / 4 - 1) as u16).to_be_bytes());
         out[4..8].copy_from_slice(&ssrc.to_be_bytes());
         draw.fill(&mut out[8..body]);
-        out[body..body + 4].copy_from_slice(&(0x8000_0000 | self.index).to_be_bytes());
+        out[body..body + 4].copy_from_slice(&(0x8000_0000 | index).to_be_bytes());
         draw.fill(&mut out[body + 4..]);
         total
     }
@@ -234,27 +240,32 @@ mod tests {
     }
 
     #[test]
-    fn silent_audio_is_five_to_46_ff() {
+    fn silent_audio_is_one_or_20_to_42_ff() {
         assert!(!is_silent_audio(&[0xff; 4]), "the client's 10-s lease");
-        for n in 5..=46 {
+        assert!(is_silent_audio(&[0xff]), "DTX");
+        for n in 2..20 {
+            assert!(!is_silent_audio(&vec![0xff; n]), "{n}");
+        }
+        for n in 20..=42 {
             assert!(is_silent_audio(&vec![0xff; n]), "{n}");
         }
-        assert!(!is_silent_audio(&[0xff; 47]));
-        assert!(!is_silent_audio(&[0xff, 0xff, 0xff, 0xff, 0xfe]));
+        assert!(!is_silent_audio(&[0xff; 43]));
+        assert!(!is_silent_audio(&[0xfe]));
+        assert!(!is_silent_audio(&[0xff; 19].iter().chain(&[0xfe]).copied().collect::<Vec<_>>()));
         assert!(!is_silent_audio(b"\xffCSQTT_LEASE"));
-        // on the wire, with csqtt's 24-byte header and the 10-byte tag: VK's DTX packet and its comfort noise
-        assert_eq!(24 + DTX_LEN + 10, 39);
-        assert_eq!(24 + COMFORT_NOISE_LEN.0 as usize + 10, 58);
-        assert_eq!(24 + COMFORT_NOISE_LEN.1 as usize + 10, 80);
+        // on the wire, with VK's 28-byte audio header and the 10-byte tag: VK's DTX packet and its comfort noise
+        assert_eq!(crate::rtp_shape::HEADER_MAX + DTX_LEN + 10, 39);
+        assert_eq!(crate::rtp_shape::HEADER_MAX + COMFORT_NOISE_LEN.0 as usize + 10, 58);
+        assert_eq!(crate::rtp_shape::HEADER_MAX + COMFORT_NOISE_LEN.1 as usize + 10, 80);
     }
 
     #[test]
     fn an_answer_is_of_the_kind_it_answers() {
         let mut draw = Seq(vec![0, u32::MAX, 7], 0);
         assert_eq!(silent_answer_len(DTX_LEN, &mut draw), DTX_LEN);
-        assert_eq!(silent_answer_len(24, &mut draw), 24);
-        assert_eq!(silent_answer_len(46, &mut draw), 46);
-        assert_eq!(silent_answer_len(30, &mut draw), 31);
+        assert_eq!(silent_answer_len(20, &mut draw), 20);
+        assert_eq!(silent_answer_len(42, &mut draw), 42);
+        assert_eq!(silent_answer_len(30, &mut draw), 27);
     }
 
     /// R1: one transport-wide feedback a 50–100 ms at most, reporting the packets since the last one.
@@ -330,7 +341,7 @@ mod tests {
             (Rtcp::TransportCc(TCC_MAX_REPORTED), RTCP_MAX, 205, 15, RTCP_MAX - 14),
         ];
         for (index, (rtcp, size, pt, first, length)) in cases.into_iter().enumerate() {
-            let n = state.write(rtcp, 0x0102_0304, &mut out, &mut draw);
+            let n = state.write(rtcp, [0x0102_0304, 0x0506_0708], false, &mut out, &mut draw);
             assert_eq!(n, size, "{rtcp:?}");
             let wire = &out[..n];
             assert!(is_rtcp(wire), "{rtcp:?}");
@@ -345,11 +356,28 @@ mod tests {
 
     #[test]
     fn the_index_wraps_in_31_bits() {
-        let mut state = CallState { index: 0x7fff_fffe, ..CallState::new() };
+        let mut state = CallState { index: [0x7fff_fffe, 0], ..CallState::new() };
         let mut out = [0u8; RTCP_MAX];
-        let n = state.write(Rtcp::Rr, 1, &mut out, &mut lowest());
+        let n = state.write(Rtcp::Rr, [1, 2], false, &mut out, &mut lowest());
         assert_eq!(&out[n - 14..n - 10], &[0xff, 0xff, 0xff, 0xff]);
-        let n = state.write(Rtcp::Rr, 1, &mut out, &mut lowest());
+        let n = state.write(Rtcp::Rr, [1, 2], false, &mut out, &mut lowest());
         assert_eq!(&out[n - 14..n - 10], &[0x80, 0, 0, 0]);
+    }
+
+    /// Card p3-rtp-header-like-vk: a split stream's SR goes from its audio SSRC and the rest from its video SSRC, as VK's
+    /// app sends them, each sender with its own SRTCP index from 1.
+    #[test]
+    fn a_split_stream_sends_rtcp_from_both_ssrcs() {
+        let mut state = CallState::new();
+        let mut out = [0u8; RTCP_MAX];
+        let mut sent = |rtcp| {
+            let n = state.write(rtcp, [0x0a0a_0a0a, 0x0b0b_0b0b], true, &mut out, &mut lowest());
+            (out[4], u32::from_be_bytes(out[n - 14..n - 10].try_into().unwrap()) & 0x7fff_ffff)
+        };
+        assert_eq!(sent(Rtcp::TransportCc(1)), (0x0b, 1));
+        assert_eq!(sent(Rtcp::Sr), (0x0a, 1));
+        assert_eq!(sent(Rtcp::Rr), (0x0b, 2));
+        assert_eq!(sent(Rtcp::Nack), (0x0b, 3));
+        assert_eq!(sent(Rtcp::Sr), (0x0a, 2));
     }
 }

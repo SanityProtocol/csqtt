@@ -7,11 +7,14 @@
 //!   came on) turns it on and `DIM` (the screen went off) off. A phone whose screen is off sends no silent audio, so the
 //!   server sends nothing back, and an incoming datagram never wakes it into sending more: every failure of the app's
 //!   signalling leaves it off.
+//! - **The server numbers voice and video apart (card p3-rtp-header-like-vk):** `rtp-v1` in every connect line, as
+//!   `call-v1`; read by every wrap of the run ([`server_splits`]): video goes on its own SSRC with its own sequence only
+//!   toward a server that said it, since an older one keeps one replay window a stream.
 
 use crate::call_shape::{CallState, Draw, Due};
 use crate::packet::{PacketBuf, PacketPool};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -22,6 +25,8 @@ struct Run {
     rest: watch::Sender<bool>,
     /// What the log said last: 0 nothing yet, 1 «no», 2 «yes».
     said: AtomicU8,
+    /// `rtp-v1`: read on every packet's wrap.
+    splits: AtomicBool,
 }
 
 impl Run {
@@ -30,6 +35,7 @@ impl Run {
             server: watch::channel(false).0,
             rest: watch::channel(false).0,
             said: AtomicU8::new(0),
+            splits: AtomicBool::new(false),
         }
     }
 }
@@ -64,6 +70,17 @@ pub fn server_says(takes: bool) {
             crate::log_error!("[ЗВОНОК] Сервер без пакетов звонка (старая версия): потоки шлют только данные");
         }
     }
+}
+
+/// A connect line's word on numbering (`rtp-v1` in it or not).
+pub fn server_numbers_apart(splits: bool) {
+    with_run(|run| run.splits.store(splits, Ordering::Relaxed));
+}
+
+/// Whether the run's server numbers voice and video apart: every wrap reads it.
+#[inline(always)]
+pub fn server_splits() -> bool {
+    with_run(|run| run.splits.load(Ordering::Relaxed))
 }
 
 /// The app's `WAKE` (on) and `DIM` (off).
@@ -155,7 +172,7 @@ fn gap((lo, hi): (u32, u32), draw: &mut impl Draw) -> Duration {
 pub fn decoys(
     call: &mut CallState,
     due: Due,
-    ssrc: u32,
+    ssrcs: [u32; 2],
     pool: &Arc<PacketPool>,
     draw: &mut impl Draw,
     mut send: impl FnMut(PacketBuf),
@@ -168,7 +185,7 @@ pub fn decoys(
         if area.len() < crate::call_shape::RTCP_MAX {
             return;
         }
-        let len = call.write(rtcp, ssrc, area, draw);
+        let len = call.write(rtcp, ssrcs, server_splits(), area, draw);
         if decoy.set_read_len(len).is_ok() {
             send(decoy);
         }
@@ -236,7 +253,7 @@ mod tests {
         assert_eq!(silence.deadline(true, t0, &mut Low), Some(ms(380)));
         assert_eq!(silence.deadline(true, ms(100), &mut Low), Some(ms(380)), "a pass does not push it back");
         // the comfort noise, then its DTX packet 15 ms on
-        assert_eq!(silence.fire(ms(380), 0, &mut Low), Some(24));
+        assert_eq!(silence.fire(ms(380), 0, &mut Low), Some(crate::call_shape::COMFORT_NOISE_LEN.0 as usize));
         silence.sent(1);
         assert_eq!(silence.deadline(true, ms(380), &mut Low), Some(ms(395)));
         assert_eq!(silence.fire(ms(395), 1, &mut Low), Some(crate::call_shape::DTX_LEN));
@@ -246,12 +263,12 @@ mod tests {
         assert_eq!(silence.fire(ms(760), 9, &mut Low), None);
         silence.sent(9);
         assert_eq!(silence.deadline(true, ms(760), &mut Low), Some(ms(1140)));
-        assert_eq!(silence.fire(ms(1140), 9, &mut Low), Some(24));
+        assert_eq!(silence.fire(ms(1140), 9, &mut Low), Some(crate::call_shape::COMFORT_NOISE_LEN.0 as usize));
         silence.sent(10);
         // turned off between a pair's two packets: on again, a full gap later, a fresh pair — no DTX left due
         assert_eq!(silence.deadline(false, ms(1150), &mut Low), None);
         assert_eq!(silence.deadline(true, ms(2000), &mut Low), Some(ms(2380)));
-        assert_eq!(silence.fire(ms(2380), 10, &mut Low), Some(24));
+        assert_eq!(silence.fire(ms(2380), 10, &mut Low), Some(crate::call_shape::COMFORT_NOISE_LEN.0 as usize));
     }
 
     /// C3: the decoys go in free packets only.
@@ -261,14 +278,14 @@ mod tests {
         let mut call = CallState::new();
         let due = call.on_rtp(1_000, true, &mut Low);
         let mut sent = Vec::new();
-        decoys(&mut call, due, 7, &pool, &mut Low, |packet| sent.push(packet));
+        decoys(&mut call, due, [7, 8], &pool, &mut Low, |packet| sent.push(packet));
         // transport-cc, SR, RR and NACK were due; two packets free
         assert_eq!(sent.iter().map(|p| (p.as_slice()[1], p.len())).collect::<Vec<_>>(), vec![(205, 38), (200, 70)]);
         assert!(sent.iter().all(|p| crate::call_shape::is_rtcp(p.as_slice())));
         drop(sent);
         let due = call.on_rtp(1_200, false, &mut Low);
         let mut again = Vec::new();
-        decoys(&mut call, due, 7, &pool, &mut Low, |packet| again.push(packet.len()));
+        decoys(&mut call, due, [7, 8], &pool, &mut Low, |packet| again.push(packet.len()));
         assert_eq!(again, vec![38]);
     }
 }

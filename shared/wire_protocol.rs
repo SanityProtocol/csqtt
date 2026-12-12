@@ -1,11 +1,15 @@
 #[allow(dead_code)]
 pub const PATH_ECHO_PREFIX: &[u8] = b"\xffCSQTT_PATH_ECHO_V1";
 
+/// A client's GETCONF as this tree wraps it (card p3-rtp-header-like-vk: VK's 28-byte audio header, no padding).
 #[cfg(test)]
-pub const CLIENT_GETCONF_AUDIO_FIXTURE: &str = "b06f77881122334410203040bede0002325566775199aa005c468ea9f0329817714cb0d49b032855ae1b18c3ee81bf342bdd58cd166bdf23a16575b0ca29cb53618501b45b3ae4bb1fda630bb39ce45dbf5dde3073f99f87f2da0010b786331f3d88ba24fe8cf3be";
+pub const CLIENT_GETCONF_AUDIO_FIXTURE: &str = "906f77881122334410203040bede0003225566773199aa403010b1005c468ea9f0329817714cb0d49b032855ae1b18c3ee81bf342bdd58cd166bdf23a16575b0ca29cb53618501b45b3ae4bb1fda630bb39ce45dbf5dde3073f99f87f2da0010b7f5c5d2bc05bdd4f1cad0";
+/// The same GETCONF as a 2.5 client wraps it (P = 1, abs-send-time 3, transport-cc 5): every server still opens it.
+#[cfg(test)]
+pub const CLIENT_GETCONF_AUDIO_FIXTURE_2_5: &str = "b06f77881122334410203040bede0002325566775199aa005c468ea9f0329817714cb0d49b032855ae1b18c3ee81bf342bdd58cd166bdf23a16575b0ca29cb53618501b45b3ae4bb1fda630bb39ce45dbf5dde3073f99f87f2da0010b786331f3d88ba24fe8cf3be";
 
 /// The largest TCP payload a segment through the tunnel may carry (card p3-size-cap). Its IPv4 packet is at most
-/// 1 156 bytes, which the wrap (the RTP header 24, its padding 1–4, the SRTP tag 10) and the ChannelData 4 make a
+/// 1 156 bytes, which the wrap (the RTP header 24 or 28, no padding: card p3-rtp-header-like-vk; the SRTP tag 10) and the ChannelData 4 make a
 /// datagram of at most 1 198 bytes on the leg to VK's relay: no larger than a VK call's (their app 1 209 / 1 211, the
 /// browser through a relay 1 236 / 1 244, both measured on the wire), and none over 1 200 bytes, where the VK app's call
 /// has about one datagram in a thousand. The client lowers both SYNs' MSS to it (`mss_clamp.rs`).
