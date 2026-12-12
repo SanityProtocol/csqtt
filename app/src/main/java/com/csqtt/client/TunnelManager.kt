@@ -191,8 +191,9 @@ internal fun coreBaseCommand(
     // card p3-teams-guests: who enters, the guest or the account (the core refuses a value it does not know)
     add("-vk-identity")
     add(VkIdentity.of(params.vkIdentity).stored)
-    // card p3-dion: «По ссылкам»'s main call provider; the other is the reserve (the core reads it under «По ссылкам» alone)
-    if (effectiveAuthMode == CsqttConstants.VkAuth.MODE_ACCOUNT && params.provider == Provider.DION) {
+    // card p3-dion: «По ссылкам»'s main call provider; the other is the reserve (the core reads it under «По ссылкам», and
+    // card p3-dion-account under «Свой звонок» with the phone's own room)
+    if ((effectiveAuthMode == CsqttConstants.VkAuth.MODE_ACCOUNT || coreOwnRoom(params)) && params.provider == Provider.DION) {
         add("-provider")
         add(Provider.DION)
     }
@@ -240,8 +241,17 @@ internal fun coreTeamsRun(params: TunnelParams): Boolean =
 internal fun coreStartsWithoutToken(params: TunnelParams): Boolean {
     val linksWay = params.vkHashMode != CsqttConstants.VkAutoHash.MODE_AUTO_JS && params.vkHashMode != CsqttConstants.VkAutoHash.MODE_SERVER &&
         coreAuthMode(params) == CsqttConstants.VkAuth.MODE_ACCOUNT
-    return VkIdentity.of(params.vkIdentity) != VkIdentity.Account || (linksWay && coreHashes(params).any(CallLinks::isDion))
+    return VkIdentity.of(params.vkIdentity) != VkIdentity.Account || (linksWay && coreHashes(params).any(CallLinks::isDion)) ||
+        coreOwnRoom(params)
 }
+
+/**
+ * «Свой звонок» on the phone's own Dion room (card p3-dion-account, plan CALL-PROVIDERS §20.5): the run's links env holds
+ * the room the account made — the core's `own_room` (rust-client main.rs `own_room_of`: never under «Без входа»).
+ */
+internal fun coreOwnRoom(params: TunnelParams): Boolean =
+    params.vkHashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS && VkIdentity.of(params.vkIdentity) != VkIdentity.Guest &&
+        coreHashes(params).any(CallLinks::isDion)
 
 /** What a run's VK account path ending means for its provider (card p3-dion, the review's F4): [dionAfterVk]. */
 internal enum class DionAfterVk {
@@ -256,6 +266,8 @@ internal enum class DionAfterVk {
 }
 
 internal fun dionAfterVk(params: TunnelParams): DionAfterVk = when {
+    // card p3-dion-account (§20.5 K5): an own call that holds the phone's room moves as a «По ссылкам» run does
+    coreOwnRoom(params) -> if (params.provider == Provider.DION) DionAfterVk.Both else DionAfterVk.Move
     coreAuthMode(params) != CsqttConstants.VkAuth.MODE_ACCOUNT || coreHashes(params).none(CallLinks::isDion) -> DionAfterVk.None
     params.provider == Provider.DION -> DionAfterVk.Both
     else -> DionAfterVk.Move
@@ -266,8 +278,10 @@ internal fun dionAfterVk(params: TunnelParams): DionAfterVk = when {
  * started on VK and moved to Dion (a `PROVIDER` event, [switched]).
  */
 internal fun coreOnDion(params: TunnelParams, switched: Boolean): Boolean {
-    val started = coreAuthMode(params) == CsqttConstants.VkAuth.MODE_ACCOUNT &&
-        Held.of(coreHashes(params), params.provider).dionMain(VkIdentity.of(params.vkIdentity))
+    val started = (coreAuthMode(params) == CsqttConstants.VkAuth.MODE_ACCOUNT &&
+        Held.of(coreHashes(params), params.provider).dionMain(VkIdentity.of(params.vkIdentity))) ||
+        // card p3-dion-account: an own call on the phone's room starts on Dion where the app made Dion the main
+        (coreOwnRoom(params) && params.provider == Provider.DION)
     return started != switched
 }
 
@@ -1413,6 +1427,22 @@ object TunnelManager {
         val reason = if (event.code == TunnelEventParser.CALL_NOT_FOUND_CODE) "звонок не найден" else "код ${event.code}"
         if (shouldReplaceUnavailableVkHash(params.vkHashMode)) {
             synchronized(identity.unavailableHashes) { identity.unavailableHashes.add(event.hash) }
+            // card p3-dion-account (§20.4, P2): the phone's own room — never named (it lets anyone make guests on the
+            // account); made again once a run, then VK alone
+            if (CallLinks.isDion(event.hash)) {
+                updateLog(
+                    key = "dion_own_room_dead",
+                    message = if (params.roomRemade) {
+                        "[Dion] Своя комната Dion снова не работает · ${event.code} — дальше через VK"
+                    } else {
+                        "[Dion] Своя комната Dion не работает · ${event.code} — создаём новую"
+                    },
+                    priority = 36,
+                    level = LogLevel.OK,
+                )
+                recoverUnavailableVkCall(event.hash)
+                return
+            }
             updateLog(
                 key = "vk_hash_auto_replace_$displayHash",
                 message = "[VK] Ссылка \"$displayHash\" устарела · ошибка ${event.code} — $reason · создаём новую ✓",
@@ -3551,6 +3581,8 @@ data class TunnelParams(
     val provider: String = Provider.VK,
     /** Card p3-dion (the verify's V4): the app moved this run to Dion after VK's account path gave nothing (K5). */
     val providerMoved: Boolean = false,
+    /** Card p3-dion-account (§20.4): the run's own Dion room died once and was made again — a second death runs VK alone. */
+    val roomRemade: Boolean = false,
     // «Потоки на хеш» of «По хешам»: the core opens this many streams on every hash it is given
     val streamsPerHash: Int = CsqttConstants.Tunnel.STREAMS_PER_HASH_DEFAULT,
     // «Динамически»'s top (card p3-dynamic-streams, review F8): 20, or the profile's subscription power below it

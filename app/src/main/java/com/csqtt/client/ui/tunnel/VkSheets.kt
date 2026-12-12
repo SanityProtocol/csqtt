@@ -34,6 +34,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -94,6 +95,7 @@ import com.csqtt.client.ui.shell.LocalRun
 import com.csqtt.client.ui.shell.Routes
 import com.csqtt.client.ui.shell.SecretDrafts
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import com.csqtt.client.ui.profiles.restoreRemoved
 import kotlinx.coroutines.launch
 
@@ -162,7 +164,7 @@ private fun TokenField(profile: Int, store: SettingsStore, label: String, taken:
 
 /** A sheet's last line: «Готово», which only closes — what is done in the sheet is done at once. */
 @Composable
-private fun DoneRow(leave: () -> Unit) {
+internal fun DoneRow(leave: () -> Unit) {
     Hairline()
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
         Btn(stringResource(R.string.action_done), leave, kind = BtnKind.Primary, modifier = Modifier.widthIn(min = 140.dp))
@@ -256,6 +258,10 @@ internal fun VkAccountsSheet(profileArg: String, close: () -> Unit) {
     val runAccount = LocalRun.current?.takeIf { RunKey.ACCOUNT in it.keys }?.uses
     // the account asked to be deleted, until the question is answered: its key in the list
     var deleting by rememberSaveable { mutableStateOf<String?>(null) }
+    // card p3-dion-account (§20.13 O4, D46): an own server's account is the list's second section, named for its scope
+    val hasPanel by produceState<Boolean?>(null, profile) { value = store.serverPanelWithCert(profile) != null }
+    val serverName by produceState("", profile) { value = store.profileEntries.first().firstOrNull { it.index == profile }?.name.orEmpty() }
+    val own = hasPanel == true
     // a token being typed is dropped when the sheet is left, not when the screen is made again under it
     val leave = {
         SecretDrafts.clear(tokenDraftKey(profile))
@@ -271,11 +277,17 @@ internal fun VkAccountsSheet(profileArg: String, close: () -> Unit) {
     val accountsNow = storedAccounts
     val selectedNow = storedSelected
     Sheet(
-        onDismiss = leave, title = stringResource(R.string.vk_accounts_title), subtitle = stringResource(R.string.vk_accounts_sub),
-        messages = messages,
+        onDismiss = leave, title = stringResource(R.string.vk_accounts_title),
+        subtitle = if (own) null else stringResource(R.string.vk_accounts_sub), messages = messages,
     ) {
         val accounts = accountsNow ?: return@Sheet
         val selectedKey = selectedNow ?: return@Sheet
+        if (own) {
+            Text(
+                stringResource(R.string.accounts_phone_section), style = Type.section, color = colors.muted,
+                modifier = Modifier.padding(start = 4.dp, top = 2.dp).semantics { heading() },
+            )
+        }
         if (accounts.isEmpty()) {
             Text(stringResource(R.string.vk_accounts_none), style = Type.fact, color = colors.muted)
         } else {
@@ -337,6 +349,14 @@ internal fun VkAccountsSheet(profileArg: String, close: () -> Unit) {
             kind = if (selectedKey.isEmpty()) BtnKind.Primary else BtnKind.Plain,
         )
         TokenField(profile, store, stringResource(R.string.vk_token_field))
+        if (own) {
+            Text(
+                stringResource(R.string.accounts_server_section, serverName), style = Type.section, color = colors.muted,
+                modifier = Modifier.padding(start = 4.dp, top = 2.dp).semantics { heading() },
+            )
+            Card { ServerVkBlock(profile) }
+            Text(stringResource(R.string.accounts_vk_one_place), style = Type.sub, color = colors.muted)
+        }
         DoneRow(leave)
     }
 

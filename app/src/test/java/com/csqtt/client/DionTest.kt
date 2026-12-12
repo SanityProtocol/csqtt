@@ -171,11 +171,15 @@ class DionTest {
         assertFalse(coreStartsWithoutToken(params(Provider.VK, listOf(vk), identity = "account")))
         assertTrue(coreStartsWithoutToken(params(Provider.VK, listOf(vk), identity = "auto")))
         assertTrue(coreStartsWithoutToken(params(Provider.VK, listOf(teams), identity = "guest")))
-        // «Свой звонок» under «Аккаунт VK» takes no room into account: its token at the start (and V2: its blocker stays)
-        val ownCall = params(Provider.VK, listOf(vk, room), identity = "account")
+        // card p3-dion-account (§20.6 P2, reversing card C's rule): «Свой звонок» under «Свой аккаунт» with the phone's own
+        // room starts with no token too — the core defers it (rust-client own_room_of → deferred_first_token); with no room
+        // it needs its token at the start, as before
+        val ownCall = params(Provider.VK, listOf(room), identity = "account")
             .copy(vkHashMode = CsqttConstants.VkAutoHash.MODE_AUTO_JS, vkAuthMode = CsqttConstants.VkAuth.MODE_AUTO_JS)
-        assertFalse(coreStartsWithoutToken(ownCall))
-        assertTrue(VkAccess.Around.needsAccount(VkIdentity.Account, Held(dion = true)))
+        assertTrue(coreStartsWithoutToken(ownCall))
+        assertFalse(coreStartsWithoutToken(ownCall.copy(vkHashes = "")))
+        assertFalse(VkAccess.Around.needsAccount(VkIdentity.Account, Held(dion = true)))
+        assertTrue(VkAccess.Around.needsAccount(VkIdentity.Account, Held(dion = false)))
     }
 
     @Test

@@ -234,6 +234,12 @@ internal fun runStartLine(params: TunnelParams, streams: Int): String {
         val dion = held.dionMain(identity)
         val reserve = if (dion) held.vkHas(identity) else held.dion
         if (dion || reserve) parts += "провайдер: " + (if (dion) "Dion" else "VK") + if (reserve) ", запасной " + (if (dion) "VK" else "Dion") else ""
+    } else if (coreOwnRoom(params)) {
+        // card p3-dion-account (§20.6 P5): an own call with the phone's room — the main the app chose, the other its reserve
+        // (VK under «Свой аккаунт» only with the phone's VK account)
+        val dion = params.provider == Provider.DION
+        val reserve = !dion || identity != VkIdentity.Account || params.vkAccount.isNotEmpty()
+        parts += "провайдер: " + (if (dion) "Dion" else "VK") + if (reserve) ", запасной " + (if (dion) "VK" else "Dion") else ""
     }
     // card p3-teams-guests (D17): the «Авторизация» the run starts with; which identity it is on, the core says. A run with
     // nothing but Dion's rooms is a guest whatever is stored (card p3-dion, D4; the review's F9)
@@ -252,7 +258,7 @@ private fun accessLogName(access: VkAccess): String = when (access) {
 private fun identityLogName(identity: VkIdentity): String = when (identity) {
     VkIdentity.Auto -> "авто"
     VkIdentity.Guest -> "без входа"
-    VkIdentity.Account -> "аккаунт VK"
+    VkIdentity.Account -> "свой аккаунт"
 }
 
 /**

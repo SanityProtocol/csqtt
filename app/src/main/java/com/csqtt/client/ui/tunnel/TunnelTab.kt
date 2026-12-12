@@ -74,7 +74,12 @@ import com.csqtt.client.SourceCalls
 import com.csqtt.client.AccountNeed
 import com.csqtt.client.ServerWay
 import com.csqtt.client.Provider
+import com.csqtt.client.DionAccounts
 import com.csqtt.client.Held
+import com.csqtt.client.OwnProviders
+import com.csqtt.client.Whose
+import com.csqtt.client.accountRows
+import com.csqtt.client.ownCall
 import com.csqtt.client.VkAccess
 import com.csqtt.client.CallLinks
 import com.csqtt.client.VkIdentity
@@ -216,9 +221,23 @@ internal class TunnelView(
     val provPicked: Boolean = false,
     /** Card p3-dion: the profile holds a Dion room (SourceCalls.dionHeld): Dion can be the reserve. */
     val dionHeld: Boolean = false,
+    /** Card p3-dion-account: the phone's Dion accounts, the selected one's key ("" for none), and whether it can serve an own call. */
+    val dionAccounts: List<DionAccounts.Entry> = emptyList(),
+    val dionSelected: String = "",
+    val dionUsable: Boolean = false,
 ) {
-    /** What the profile holds for a run (card p3-dion, [Held]): the one input of the way's rules on this screen. */
-    val held: Held get() = Held(teams = teamsHeld, vk = startHashes > 0, dion = dionHeld, dionFirst = provider == Provider.DION)
+    /**
+     * What the profile holds for a run (card p3-dion, [Held]): the one input of the way's rules on this screen. Under «Свой
+     * звонок» the phone's own two accounts ([ownCall], card p3-dion-account).
+     */
+    val held: Held get() = if (access == VkAccess.Around) {
+        own.held(vkTokenActive, identity)
+    } else {
+        Held(teams = teamsHeld, vk = startHashes > 0, dion = dionHeld, dionFirst = provider == Provider.DION)
+    }
+
+    /** «Свой звонок»'s providers for the profile's «Провайдер» as the run would take them. */
+    val own: OwnProviders get() = ownCall(provider, identity, vkTokenActive, dionUsable)
 
     val ownerInUse: Int get() = ownerHashes.count { it !in removedOwner }
 
@@ -283,6 +302,10 @@ internal fun TunnelTab(
     val emptyMode by store.emptyProfileMode.collectAsStateWithLifecycle(initialValue = null)
     // the accounts the phone holds: what the account's place is drawn from, so null until the store has answered
     val storedAccounts by store.vkAccounts.collectAsStateWithLifecycle(initialValue = null)
+    // card p3-dion-account: the phone's Dion accounts and the selected one — every connection's own call on Dion
+    val dionAccounts by store.dionAccounts.collectAsStateWithLifecycle(initialValue = emptyList())
+    val dionSelected by store.dionSelected.collectAsStateWithLifecycle(initialValue = "")
+    val dionUsable by store.dionUsable.collectAsStateWithLifecycle(initialValue = false)
     val running by TunnelManager.running.collectAsStateWithLifecycle()
     // the run, when it is this profile's: read from the shell's one state of it, so the form follows the run's profile
     // whenever that changes
@@ -346,7 +369,7 @@ internal fun TunnelTab(
             SourceCalls.ofOwn(hashesRaw, results)
         }
     }
-    val hashesReady = calls.ready(savedAccess, storedToken = vkTokenActive, identity = identity, provider = provider)
+    val hashesReady = calls.ready(savedAccess, storedToken = vkTokenActive, identity = identity, provider = provider, dionUsable = dionUsable)
     val issues = tunnelIssues(
         linkMode = linkMode, address = address, port = portText, password = password, link = linkText,
         linkValid = shownLink != null, hashesReady = hashesReady, required = required || pickHeld,
@@ -367,6 +390,9 @@ internal fun TunnelTab(
         serverProv = serverProv.first,
         provPicked = serverProv.second,
         dionHeld = calls.dionHeld,
+        dionAccounts = dionAccounts,
+        dionSelected = dionSelected,
+        dionUsable = dionUsable,
     )
 
     // the password is typed inside the kit's field: the value it was typed over is noted once it has a draft
@@ -896,7 +922,8 @@ private fun AccessControls(view: TunnelView) {
     }
     // the way the run is on, where the profile's is another by now
     view.now(RunKey.ACCESS) { it.access }?.takeIf { it != view.access }?.let { NowLine(accessName(it), end = true) }
-    if (view.access == VkAccess.Hashes) ProviderControls(view)
+    // card p3-dion-account (D43): under «Свой звонок» too
+    if (view.access != VkAccess.Server) ProviderControls(view)
     // card p3-dion: a room and no VK link of any kind — the server's or one's own (the review's F10) — the phone is Dion's
     // guest whatever «Авторизация» says (D4)
     val dionOnly = view.access == VkAccess.Hashes && view.held.dionOnly
@@ -912,8 +939,11 @@ private fun AccessControls(view: TunnelView) {
     }
     if (dionOnly) Text(stringResource(R.string.identity_dion_off), style = Type.sub, color = Csq.colors.muted)
     view.now(RunKey.IDENTITY) { it.identity }?.takeIf { it != view.identity }?.let { NowLine(identityName(it), end = true) }
+    // card p3-dion-account (§20.13 O4, O5): an own server's panel is read here whatever the way — the rows that name the
+    // server's accounts, the lists' server sections and «С сервера»'s offer read it
+    val ownServer = if (view.linkMode) false else rememberServerPanel(view)
     if (view.access == VkAccess.Server) {
-        // no account row: the server's account makes the calls (D7); D6's run on the phone's own account says so
+        // the server's account makes the calls (D7); D6's run on the phone's own account says so
         Text(stringResource(R.string.tunnel_server_calls_line), style = Type.sub, color = Csq.colors.muted)
         val fallback by TunnelManager.serverFallbackOn.collectAsStateWithLifecycle()
         val why by TunnelManager.serverFallbackCode.collectAsStateWithLifecycle()
@@ -923,25 +953,34 @@ private fun AccessControls(view: TunnelView) {
                 style = Type.sub, color = Csq.colors.warn,
             )
         }
-    } else {
-        AccountControls(view)
     }
+    // the two account rows (§20.13 O2, D47): each names the account that does its provider's part of the run
+    val rows = accountRows(view.access, ownServer, dionRowShown(view))
+    if (rows.vk == Whose.Phone) AccountControls(view)
+    if (rows.vk == Whose.Server) ServerVkRow(view)
+    if (rows.dion == Whose.Phone) DionRow(view)
+    if (rows.dion == Whose.Server) ServerDionRow(view)
     if (view.access == VkAccess.Hashes) HashesControls(view)
     // T6b (D14, card p3-teams-links): «По ссылкам» as a guest with no VK Teams link — said before any start
     if (view.access.guestCannotJoin(view.identity, view.held)) {
         Text(stringResource(R.string.tunnel_guest_no_links), style = Type.sub, color = Csq.colors.danger)
     }
-    if (!view.linkMode) {
-        ServerAccountControls(view)
-        // card p3-dion (D35, owner.png): the server's Dion account, below its VK one
-        ServerDionControls(view)
-    }
 }
 
 /**
- * «Провайдер» of «По ссылкам» (card p3-dion; the operator's D33, D36, D37 — `variants/dion/out/one-tunnel.png`): VK or
- * Dion, «Как на сервере» first with the server's under it in grey; the other provider is the reserve, said under the field
- * while the profile holds its links.
+ * Card p3-dion-account (§20.6 P3): the phone's «Аккаунт Dion» row stands under «Свой звонок» where Dion can serve it — the
+ * profile's «Провайдер» is Dion, or the phone holds a Dion account — and never under «Без входа», which uses no account.
+ */
+private fun dionRowShown(view: TunnelView): Boolean =
+    view.access == VkAccess.Around && view.identity != VkIdentity.Guest && (view.provider == Provider.DION || view.dionAccounts.isNotEmpty())
+
+/**
+ * «Провайдер» (card p3-dion; the operator's D33, D36, D37 — `variants/dion/out/one-tunnel.png`): VK or Dion, «Как на
+ * сервере» first with the server's under it in grey; the other provider is the reserve, said in the field's own second
+ * line (D48) while the profile holds its links. Card p3-dion-account (D43, D48 — `variants/dion2/out/provider-d48.png`):
+ * under «Свой звонок» too, its reserve [ownCall]'s; a pick that cannot serve the own call (Dion with no usable Dion
+ * account, or under «Без входа»; VK under «Свой аккаунт» with no VK account) reads the provider that does serve it,
+ * «Запасной: …», in orange.
  */
 @Composable
 private fun ProviderControls(view: TunnelView) {
@@ -949,17 +988,25 @@ private fun ProviderControls(view: TunnelView) {
     val name = stringResource(R.string.tunnel_provider)
     val vk = stringResource(R.string.provider_vk)
     val dion = stringResource(R.string.provider_dion)
+    fun nameOf(provider: String) = if (provider == Provider.DION) dion else vk
     val reserveVk = stringResource(R.string.provider_reserve, vk)
     val reserveDion = stringResource(R.string.provider_reserve, dion)
+    val ownWay = view.access == VkAccess.Around
+    // under «Свой звонок»: the run [main] would take — its own reserve, or, where it cannot serve, the one that does
+    fun ownOf(main: String): OwnProviders = ownCall(main, view.identity, view.vkTokenActive, view.dionUsable)
+    fun skipped(main: String): Boolean = ownWay && ownOf(main).main != main
     // the reserve a main provider has: its links held — for VK a link its «Авторизация» joins (the core's: the review's
     // F10), a room for Dion
     fun reserveOf(main: String): String? = when {
+        ownWay && skipped(main) -> if (ownOf(main).main == Provider.DION) reserveDion else reserveVk
+        ownWay -> ownOf(main).reserve?.let { if (it == Provider.DION) reserveDion else reserveVk }
         main == Provider.DION && view.held.vkHas(view.identity) -> reserveVk
         main == Provider.VK && view.dionHeld -> reserveDion
         else -> null
     }
-    val serverName = if (view.serverProv == Provider.DION) dion else vk
-    val serverLine = reserveOf(view.serverProv)?.let { "$serverName · ${it.replaceFirstChar(Char::lowercaseChar)}" } ?: serverName
+    val serverName = nameOf(view.serverProv)
+    val serverLine = reserveOf(view.serverProv)?.let { stringResource(R.string.provider_reserve_as_server, serverName, it.substringAfter(": ")) }
+        ?: serverName
     SettingRow(name, onInfo = { nav.open(Routes.info(InfoTopic.PROVIDER)) }) {
         Select<String?>(
             selected = if (view.provPicked) view.provider else null,
@@ -974,6 +1021,11 @@ private fun ProviderControls(view: TunnelView) {
                 put(null, serverLine)
                 reserveOf(Provider.VK)?.let { put(Provider.VK, it) }
                 reserveOf(Provider.DION)?.let { put(Provider.DION, it) }
+            },
+            warnSubs = buildSet {
+                if (skipped(view.serverProv)) add(null)
+                if (skipped(Provider.VK)) add(Provider.VK)
+                if (skipped(Provider.DION)) add(Provider.DION)
             },
         )
     }
@@ -1046,8 +1098,9 @@ private fun AccountControls(view: TunnelView) {
     val need = view.access.accountNeed(view.identity, view.held)
     if (need == AccountNeed.None) return
     val reserve = need == AccountNeed.Reserve
-    // card p3-dion: Dion first — the account is the reserve of Dion's guest, not of VK's
-    val afterDion = view.access == VkAccess.Hashes && view.held.dionMain(view.identity)
+    // card p3-dion: Dion first — the account is the reserve of Dion's guest, not of VK's (card p3-dion-account: of the
+    // phone's own room's guests under «Свой звонок»)
+    val afterDion = view.access != VkAccess.Server && view.held.dionMain(view.identity)
     if (!view.accountsListed) {
         // the other way to an account, a token of one: «Токен» beside the sign-in, on the same line (the operator,
         // 2026-12-01, after the rendered variants: «Paste icon + Токен»), opens its field alone (the operator, the

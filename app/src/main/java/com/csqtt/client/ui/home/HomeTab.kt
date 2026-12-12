@@ -210,6 +210,7 @@ internal fun HomeTab(
                 }
             },
             vkHas = connectionHeld.vkHas(connectionIdentity ?: VkIdentity.Auto),
+            ownCall = connectionAccess == VkAccess.Around,
             serverOffers = serverCallsOffered(
                 connectionAccess ?: VkAccess.Around, connectionLinkMode,
                 connectionLinkCalls,
@@ -428,6 +429,9 @@ private fun rememberHomeStart(auth: TunnelAuthSnapshot, onInvalidConfiguration: 
     val linkHashesRemoved by store.linkHashesRemoved.collectAsStateWithLifecycle(initialValue = emptySet())
     // the set the server sent is the one a link's run counts (SourceCalls): read with the two above
     val received by store.receivedHashes.collectAsStateWithLifecycle(initialValue = ConnectionStartCache.received)
+    // card p3-dion-account: «Свой звонок» with the phone's Dion in the run starts without the VK account
+    val provider by store.provider.collectAsStateWithLifecycle(initialValue = Provider.VK)
+    val dionUsable by store.dionUsable.collectAsStateWithLifecycle(initialValue = false)
 
     val link = remember(auth.csqttLink) { parseCsqttLink(auth.csqttLink) }
     val hashSettingsLoaded = access != null && vkToken != null && received != null
@@ -435,7 +439,7 @@ private fun rememberHomeStart(auth: TunnelAuthSnapshot, onInvalidConfiguration: 
     // the hash settings are read the hashes are not ready
     val blocker = remember(
         auth.csqttLinkMode, auth.csqttLink, auth.connectionPassword, auth.connectionPasswordState, storedPeer, manualPorts,
-        peerPort, vkHashes, checkResults, access, vkToken, linkHashesRemoved, received, identity,
+        peerPort, vkHashes, checkResults, access, vkToken, linkHashesRemoved, received, identity, provider, dionUsable,
     ) {
         val way = access
         if (!hashSettingsLoaded || way == null) {
@@ -457,6 +461,8 @@ private fun rememberHomeStart(auth: TunnelAuthSnapshot, onInvalidConfiguration: 
                     removedOwner = linkHashesRemoved,
                     received = received.orEmpty(),
                     identity = identity,
+                    provider = provider,
+                    dionUsable = dionUsable,
                 ),
             )
         }

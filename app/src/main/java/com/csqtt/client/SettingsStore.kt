@@ -458,6 +458,10 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         private val VK_ACCOUNTS = stringPreferencesKey("vk_accounts_v1")
         private val VK_ACCOUNT_SELECTED = stringPreferencesKey("vk_account_selected")
         private val VK_ACCOUNT_REFUSED = stringPreferencesKey("vk_account_refused")
+        // The phone's Dion accounts (card p3-dion-account, plan CALL-PROVIDERS §20.13 O1; DionAccounts), each session's two
+        // tokens encrypted, and the one selected — every connection's own call on Dion. Never in a backup
+        private val DION_ACCOUNTS = stringPreferencesKey("dion_accounts_v1")
+        private val DION_ACCOUNT_SELECTED = stringPreferencesKey("dion_account_selected")
         // «С сервера» (card p3-vk-server-calls, D5b): the TURN logins a server last gave this phone, each set encrypted, by
         // the server and its password (ServerLoginsCache) — never a profile's index, which a deleted profile leaves to the
         // next; temporary relay credentials of the server's own account, never in a backup
@@ -1196,7 +1200,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 UPDATE_POSTPONE_UNTIL, UPDATE_POSTPONE_VERSION, UPDATE_OFFER,
                 CLIENT_ID_CHECK_RESULTS, CONNECTION_GENERATION, TUNNEL_LAST_DIAGNOSTIC, TUNNEL_LAST_DIAGNOSTIC_AT,
                 TUNNEL_WAS_RUNNING, TUNNEL_WAS_RUNNING_BOOT, TUNNEL_WAS_RUNNING_UPDATE, PROFILE_EPOCH, VK_ACCOUNTS,
-                VK_ACCOUNT_SELECTED, VK_ACCOUNT_REFUSED, SERVER_LOGINS, SERVER_VK_IDS, BOUND_SERVERS,
+                VK_ACCOUNT_SELECTED, VK_ACCOUNT_REFUSED, DION_ACCOUNTS, DION_ACCOUNT_SELECTED, SERVER_LOGINS, SERVER_VK_IDS, BOUND_SERVERS,
                 UI_OWNER_MODE, LAST_STOP_CAUSE, RUN_PROFILE, DEVICE_KEY,
                 // B5f2 (F7): the networks' names and what any other network gets stay on this phone; card B6a-3's file
                 // carries them only when asked
@@ -1742,6 +1746,10 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         /** «Потоки на хеш» of [profile]: 1–10, 3 until it is set. */
         internal fun streamsPerHashOf(prefs: Preferences, profile: Int): Int =
             PerHashStreams.held(prefs[getProfileKey(STREAMS_PER_HASH, profile)] ?: CsqttConstants.Tunnel.STREAMS_PER_HASH_DEFAULT)
+
+        /** The phone's selected Dion account (card p3-dion-account): its key; null when none is, or the list no longer holds it. */
+        internal fun selectedDionAccount(prefs: Preferences): String? =
+            prefs[DION_ACCOUNT_SELECTED]?.takeIf { it in DionAccounts.ids(prefs[DION_ACCOUNTS].orEmpty()) }
 
         /** The phone's selected VK account: its key in the list; null when none is selected, or the list no longer holds it. */
         internal fun selectedVkAccount(prefs: Preferences): String? =
@@ -3550,6 +3558,122 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
     /** When the server last sent the selected profile its hashes (wall clock, ms); 0 when it never did. */
     val receivedHashesAt: Flow<Long> = dataStore.data.map { prefs ->
         prefs[getProfileKey(RECEIVED_HASHES_AT, selectedProfile(prefs))] ?: 0L
+    }
+
+    /** The Dion accounts of this phone (card p3-dion-account, §20.13 O1), in the list's one order; their tokens stay encrypted. */
+    internal val dionAccounts: Flow<List<DionAccounts.Entry>> =
+        dataStore.data.map { prefs -> DionAccounts.entries(prefs[DION_ACCOUNTS].orEmpty()) }.distinctUntilChanged()
+
+    /** The phone's selected Dion account: its key; "" when none is selected or the list no longer holds it. */
+    internal val dionSelected: Flow<String> = dataStore.data.map { prefs -> selectedDionAccount(prefs).orEmpty() }.distinctUntilChanged()
+
+    internal suspend fun dionSelectedAccount(): String? = selectedDionAccount(dataStore.data.first())
+
+    internal suspend fun dionEntry(key: String): DionAccounts.Entry? =
+        DionAccounts.entries(dataStore.data.first()[DION_ACCOUNTS].orEmpty()).firstOrNull { it.key == key }
+
+    /**
+     * The selected Dion account can serve «Свой звонок» ([DionAccounts.Entry.usable]): a room, or a sign-in to make one. A
+     * sign-in that lapses with time is read at the next write (the start reads it again: [dionUsableNow]).
+     */
+    internal val dionUsable: Flow<Boolean> = dataStore.data.map { prefs ->
+        val key = selectedDionAccount(prefs)
+        key != null && DionAccounts.entries(prefs[DION_ACCOUNTS].orEmpty()).firstOrNull { it.key == key }?.usable(System.currentTimeMillis() / 1000) == true
+    }.distinctUntilChanged()
+
+    internal suspend fun dionTokens(key: String): DionTokens? = withContext(Dispatchers.IO) {
+        val sealed = DionAccounts.sealed(dataStore.data.first()[DION_ACCOUNTS].orEmpty(), key) ?: return@withContext null
+        val access = runCatching { secureStore.decrypt(sealed.access) }.getOrNull().orEmpty()
+        val refresh = runCatching { secureStore.decrypt(sealed.refresh) }.getOrNull().orEmpty()
+        if (access.isEmpty() || refresh.isEmpty()) null else DionTokens(access, refresh, sealed.refresh)
+    }
+
+    /** A sign-in (A1): the account [key] with its session, the phone's selected Dion account from now. */
+    internal suspend fun saveDionAccount(key: String, access: String, refresh: String, refreshEnds: Long, email: String) {
+        val a = secureStore.encrypt(access)
+        val r = secureStore.encrypt(refresh)
+        dataStore.edit { prefs ->
+            prefs[DION_ACCOUNTS] = DionAccounts.put(prefs[DION_ACCOUNTS].orEmpty(), key, a, r, refreshEnds, email)
+            prefs[DION_ACCOUNT_SELECTED] = key
+        }
+    }
+
+    /** A refresh's rotated pair (A4), written only while [sealedRefresh] is still stored. False when it was not written. */
+    internal suspend fun dionRotated(key: String, sealedRefresh: String, access: String, refresh: String, refreshEnds: Long): Boolean {
+        val a = secureStore.encrypt(access)
+        val r = secureStore.encrypt(refresh)
+        var written = false
+        dataStore.edit { prefs ->
+            DionAccounts.rotated(prefs[DION_ACCOUNTS].orEmpty(), key, sealedRefresh, a, r, refreshEnds)?.let {
+                prefs[DION_ACCOUNTS] = it
+                written = true
+            }
+        }
+        return written
+    }
+
+    /** Dion refused the session of [key]: its tokens go, its room stays (A2). */
+    internal suspend fun dionStrike(key: String, sealedRefresh: String) {
+        dataStore.edit { prefs -> settle(prefs, DionAccounts.struck(prefs[DION_ACCOUNTS].orEmpty(), key, sealedRefresh)) }
+    }
+
+    internal suspend fun dionRoomMade(key: String, slug: String) {
+        dataStore.edit { prefs -> prefs[DION_ACCOUNTS] = DionAccounts.roomMade(prefs[DION_ACCOUNTS].orEmpty(), key, slug) }
+    }
+
+    /** The room [slug] died: struck from the account that held it, whose key is returned (null: none did). */
+    internal suspend fun dionRoomGone(slug: String): String? {
+        var key: String? = null
+        dataStore.edit { prefs ->
+            val list = prefs[DION_ACCOUNTS].orEmpty()
+            key = DionAccounts.holding(list, slug)
+            settle(prefs, DionAccounts.roomGone(list, slug))
+        }
+        return key
+    }
+
+    /** «Аккаунты Dion»: [key] becomes the selected one. False when the list does not hold it. */
+    internal suspend fun selectDionAccount(key: String): Boolean {
+        var done = false
+        dataStore.edit { prefs ->
+            if (key in DionAccounts.ids(prefs[DION_ACCOUNTS].orEmpty())) {
+                prefs[DION_ACCOUNT_SELECTED] = key
+                done = true
+            }
+        }
+        return done
+    }
+
+    /** «Удалить» in «Аккаунты Dion» (O3): the entry goes; the selected one going leaves none selected. Its room stays on Dion. */
+    internal suspend fun removeDionAccount(key: String) {
+        dataStore.edit { prefs ->
+            prefs[DION_ACCOUNTS] = DionAccounts.remove(prefs[DION_ACCOUNTS].orEmpty(), key)
+            if (prefs[DION_ACCOUNT_SELECTED] == key) prefs.remove(DION_ACCOUNT_SELECTED)
+        }
+    }
+
+    /** A device test's stash of the phone's Dion accounts as stored (sealed, never read), put back by [dionAccountsRestore]. */
+    internal suspend fun dionAccountsStash(): Pair<String?, String?> {
+        val prefs = dataStore.data.first()
+        return prefs[DION_ACCOUNTS] to prefs[DION_ACCOUNT_SELECTED]
+    }
+
+    internal suspend fun dionAccountsRestore(stash: Pair<String?, String?>) {
+        dataStore.edit { prefs ->
+            stash.first?.let { prefs[DION_ACCOUNTS] = it } ?: prefs.remove(DION_ACCOUNTS)
+            stash.second?.let { prefs[DION_ACCOUNT_SELECTED] = it } ?: prefs.remove(DION_ACCOUNT_SELECTED)
+        }
+    }
+
+    /**
+     * [list] written; an account it holds with neither a room nor a session is no longer selected (O3, VK's refused rule):
+     * it stays in the list, red, for the user to sign in again or delete.
+     */
+    private fun settle(prefs: MutablePreferences, list: String) {
+        prefs[DION_ACCOUNTS] = list
+        val selected = prefs[DION_ACCOUNT_SELECTED] ?: return
+        val entry = DionAccounts.entries(list).firstOrNull { it.key == selected }
+        if (entry == null || !entry.usable(System.currentTimeMillis() / 1000)) prefs.remove(DION_ACCOUNT_SELECTED)
     }
 
     /** The VK accounts of this phone (M-79), in the list's one order, each with when VK refused it; their tokens stay encrypted in the store. */

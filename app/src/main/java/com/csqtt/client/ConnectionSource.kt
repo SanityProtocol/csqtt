@@ -69,20 +69,40 @@ internal class SourceCalls(
     /** The profile holds a Dion room (card p3-dion): «Провайдер» names Dion's reserve under it, and the run takes it. */
     val dionHeld: Boolean get() = hashes.any(CallLinks::isDion)
 
-    /** What the profile holds for a run with [provider] the main ([Held]): what the way's rules read ([VkAccess]). */
-    fun held(provider: String): Held = Held.of(hashes, provider)
+    /**
+     * What the profile holds for a run with [provider] the main ([Held]): what the way's rules read ([VkAccess]). Under
+     * «Свой звонок» (card p3-dion-account) the phone's own accounts: its VK account selected ([vkSelected]) and its Dion
+     * account usable ([dionUsable]) — [ownCall]'s reading; the links are «По ссылкам»'s.
+     */
+    fun held(
+        provider: String,
+        access: VkAccess = VkAccess.Hashes,
+        identity: VkIdentity = VkIdentity.Auto,
+        vkSelected: Boolean = true,
+        dionUsable: Boolean = false,
+    ): Held = if (access == VkAccess.Around) {
+        ownCall(provider, identity, vkSelected, dionUsable).held(vkSelected, identity)
+    } else {
+        Held.of(hashes, provider)
+    }
 
     /**
      * Whether a run can enter VK's calls (card p3-vk-account-entry): both ways need the phone's VK account
      * ([storedToken]) — VK lets no guest in since 2026-12-02 — and «По хешам» a hash a start uses: a link's owner's set
      * with the participant's own, as the list stands, or an own server's. «Свой звонок» needs no hash (§4a.4).
      */
-    fun ready(stored: VkAccess, storedToken: Boolean, identity: VkIdentity = VkIdentity.Account, provider: String = Provider.VK): Boolean = when {
+    fun ready(
+        stored: VkAccess,
+        storedToken: Boolean,
+        identity: VkIdentity = VkIdentity.Account,
+        provider: String = Provider.VK,
+        dionUsable: Boolean = false,
+    ): Boolean = when {
         // card p3-teams-guests: a way the «Авторизация» lets run without the account needs none; «По ссылкам» as a guest
         // with no VK Teams link cannot run (its own note says so)
         stored.guestCannotJoin(identity, held(provider)) -> false
         stored == VkAccess.Server -> true
-        stored.needsAccount(identity, held(provider)) && !storedToken -> false
+        stored.needsAccount(identity, held(provider, stored, identity, storedToken, dionUsable)) && !storedToken -> false
         // card p3-teams-links: the links this «Авторизация» uses — «Аккаунт VK» with Teams links only has none
         else -> stored != VkAccess.Hashes || CallLinks.forIdentity(hashes, identity).isNotEmpty()
     }
@@ -117,8 +137,11 @@ internal suspend fun SettingsStore.held(): Held {
     } else {
         SourceCalls.ofLink(parseCsqttLink(csqttLink.first())?.serverSet.orEmpty(), receivedHashes.first(), linkHashesRemoved.first(), own, emptyMap())
     }
-    return calls.held(provider.first())
+    return calls.held(provider.first(), vkAccess.first(), vkIdentity.first(), vkAccessToken.first().isNotBlank(), dionUsableNow())
 }
+
+/** The phone's selected Dion account can serve an own call now (card p3-dion-account): a room, or a sign-in to make one. */
+internal suspend fun SettingsStore.dionUsableNow(): Boolean = dionUsable.first()
 
 suspend fun resolveConnectionSource(store: SettingsStore): ConnectionSource? {
     val invalidHashes = VkHashValidationCodec.decode(store.vkHashCheckResults.first())

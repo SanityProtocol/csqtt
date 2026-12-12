@@ -38,7 +38,8 @@ internal enum class VkAccess(val hashMode: String, val authMode: String) {
      */
     fun accountNeed(identity: VkIdentity, held: Held): AccountNeed = when (this) {
         Around -> when (identity) {
-            VkIdentity.Account -> AccountNeed.Required
+            // card p3-dion-account (§20.6 P1): with the phone's Dion as the main, VK's account is its reserve
+            VkIdentity.Account -> if (held.dionMain(identity)) AccountNeed.Reserve else AccountNeed.Required
             VkIdentity.Auto -> AccountNeed.Reserve
             VkIdentity.Guest -> AccountNeed.None
         }
@@ -63,10 +64,11 @@ internal enum class VkAccess(val hashMode: String, val authMode: String) {
     /**
      * Whether a run needs the account before it starts: a token minted at the start, «Войдите в VK» where there is none.
      * Card p3-dion (the review's F3, F4): never with a Dion room — the core asks the token when it takes VK's account path,
-     * and goes on with Dion when there is none or VK refuses it.
+     * and goes on with Dion when there is none or VK refuses it; nor, card p3-dion-account (§20.6 P2), under «Свой звонок»
+     * with the phone's Dion in the run.
      */
     fun needsAccount(identity: VkIdentity, held: Held): Boolean =
-        accountNeed(identity, held) == AccountNeed.Required && !(this == Hashes && held.dion)
+        accountNeed(identity, held) == AccountNeed.Required && !held.dion
 
     fun needsAccount(identity: VkIdentity, teamsHeld: Boolean): Boolean = needsAccount(identity, Held(teams = teamsHeld))
 
@@ -177,6 +179,54 @@ internal data class Held(val teams: Boolean = false, val vk: Boolean = true, val
         )
 
         fun of(links: String, provider: String): Held = of(CallLinks.split(links), provider)
+    }
+}
+
+/**
+ * «Свой звонок»'s providers (card p3-dion-account, plan CALL-PROVIDERS §20.2, §20.6 P1) — the one rule every reader of an
+ * own call takes them from: the start, «Туннель», the run, «Логи», the stops. VK can make an own call always — a VK Teams
+ * guest — but «Свой аккаунт» needs the phone's VK account ([vkSelected]); Dion only with the phone's Dion account (a room,
+ * or a sign-in to make one: [dionUsable]) and never under «Без входа» (a guest cannot create, M-T6). The picked [provider]
+ * is the main when it can; one that cannot is skipped and the other runs alone, no switch said; the other is the reserve
+ * when it can.
+ */
+internal data class OwnProviders(val main: String, val reserve: String?) {
+    /** Dion is in the run: the start needs the account's room. */
+    val dion: Boolean get() = main == Provider.DION || reserve == Provider.DION
+
+    /** What the profile holds for VkAccess's rules under «Свой звонок». */
+    fun held(vkSelected: Boolean, identity: VkIdentity): Held =
+        Held(vk = identity != VkIdentity.Account || vkSelected, dion = dion, dionFirst = main == Provider.DION)
+}
+
+internal fun ownCall(provider: String, identity: VkIdentity, vkSelected: Boolean, dionUsable: Boolean): OwnProviders {
+    val vk = identity != VkIdentity.Account || vkSelected
+    val dion = dionUsable && identity != VkIdentity.Guest
+    return when {
+        Provider.of(provider) == Provider.DION && dion -> OwnProviders(Provider.DION, Provider.VK.takeIf { vk })
+        vk || !dion -> OwnProviders(Provider.VK, Provider.DION.takeIf { dion })
+        else -> OwnProviders(Provider.DION, null)
+    }
+}
+
+/** Whose account a «Туннель» row names (card p3-dion-account, plan CALL-PROVIDERS §20.13 O5, D47). */
+internal enum class Whose { Phone, Server, None }
+
+/** The two account rows of «Туннель»: VK's and Dion's. */
+internal data class AccountRows(val vk: Whose, val dion: Whose)
+
+/**
+ * D47: a row names the account that does its provider's part of the run — «Свой звонок» the phone's two; «С сервера» the
+ * server's two; «По ссылкам» VK the phone's (it joins the VK links), Dion the server's (its account makes the room the phone
+ * joins as a guest). Where a row would be the server's and the profile has no server of its own (a link's), there is none.
+ * [dionShown]: «Свой звонок»'s Dion row stands only where Dion can serve the run (§20.6 P3). Every list shows everything.
+ */
+internal fun accountRows(access: VkAccess, ownServer: Boolean, dionShown: Boolean): AccountRows {
+    val server = if (ownServer) Whose.Server else Whose.None
+    return when (access) {
+        VkAccess.Around -> AccountRows(Whose.Phone, if (dionShown) Whose.Phone else Whose.None)
+        VkAccess.Hashes -> AccountRows(Whose.Phone, server)
+        VkAccess.Server -> AccountRows(server, server)
     }
 }
 

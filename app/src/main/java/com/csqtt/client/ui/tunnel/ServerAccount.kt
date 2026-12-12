@@ -12,7 +12,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -172,24 +171,21 @@ internal suspend fun phoneAccountRefusal(store: SettingsStore, userId: String, c
 }
 
 /**
- * «Аккаунт VK сервера» under the phone's account (the canvas, out/server.png S4/S5, out/owner.png): an own server's
- * profile whose panel this phone holds. With none on the server — or VK refused it — three buttons: «Войти в VK» (a sign-in
- * whose session goes to the server only), paste, and «Перенести» from the phone; with one, its state and «Убрать».
+ * The server's VK account, in «Аккаунты VK»'s section «Сервер «…»» (card p3-dion-account, §20.13 O4, D46 — accounts.png;
+ * before it under the phone's account on «Туннель»: the canvas, out/server.png S4/S5, out/owner.png): an own server's
+ * profile whose panel this phone holds, as «Туннель» last read it ([rememberServerPanel]). With none on the server — or VK
+ * refused it — three buttons: «Войти в VK» (a sign-in whose session goes to the server only), paste, and «Перенести» from
+ * the phone; with one, its state and «Убрать».
  */
 @Composable
-internal fun ServerAccountControls(view: TunnelView) {
+internal fun ServerVkBlock(profile: Int) {
     val colors = Csq.colors
     val nav = LocalNav.current
-    val context = LocalContext.current.applicationContext
-    val hasPanel by produceState<Boolean?>(null, view.profile) { value = view.store.serverPanelWithCert(view.profile) != null }
-    if (hasPanel != true) return
-    LaunchedEffect(view.profile) { ServerAccounts.refresh(view.store, view.profile, context) }
-    val ui = ServerAccounts.states[view.profile] ?: ServerAccountUi()
+    val ui = ServerAccounts.states[profile] ?: ServerAccountUi()
     val status = ui.status
-    Hairline()
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Column(Modifier.weight(1f)) {
-            Text(stringResource(R.string.server_account_title), style = Type.body, color = colors.text)
+            Text(stringResource(R.string.accounts_server_account), style = Type.body, color = colors.text)
             when {
                 status == null && ui.unreachable -> Text(stringResource(R.string.server_account_unreachable), style = Type.sub, color = colors.muted)
                 status == null -> Unit
@@ -208,7 +204,7 @@ internal fun ServerAccountControls(view: TunnelView) {
             }
         }
         if (status?.held == true) {
-            IconBtn(Icons.trash, stringResource(R.string.server_account_remove), { nav.open(Routes.serverVkRemove(view.profile)) }, small = true)
+            IconBtn(Icons.trash, stringResource(R.string.server_account_remove), { nav.open(Routes.serverVkRemove(profile)) }, small = true)
         }
     }
     if (status != null && !status.works) {
@@ -216,11 +212,11 @@ internal fun ServerAccountControls(view: TunnelView) {
         val move = stringResource(R.string.server_account_move)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             Btn(
-                stringResource(R.string.tunnel_note_sign_in), { openVkSignInForServer(nav, view.profile) },
+                stringResource(R.string.tunnel_note_sign_in), { openVkSignInForServer(nav, profile) },
                 modifier = Modifier.weight(1f), icon = Icons.user, kind = BtnKind.Primary,
             )
-            Btn("", { nav.open(Routes.serverVkPaste(view.profile)) }, modifier = Modifier.semantics { contentDescription = paste }, icon = Icons.clipboard, kind = BtnKind.Tonal)
-            Btn("", { nav.open(Routes.serverVkMove(view.profile)) }, modifier = Modifier.semantics { contentDescription = move }, icon = Icons.phoneMove, kind = BtnKind.Tonal)
+            Btn("", { nav.open(Routes.serverVkPaste(profile)) }, modifier = Modifier.semantics { contentDescription = paste }, icon = Icons.clipboard, kind = BtnKind.Tonal)
+            Btn("", { nav.open(Routes.serverVkMove(profile)) }, modifier = Modifier.semantics { contentDescription = move }, icon = Icons.phoneMove, kind = BtnKind.Tonal)
         }
         Text(
             ui.line ?: stringResource(R.string.server_account_under), style = Type.sub,

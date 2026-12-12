@@ -35,6 +35,8 @@ internal sealed interface HomeNotice {
         val toServer: Boolean = false,
         /** Card p3-dion (D35): Dion's stops — «Выбрать VK». */
         val toVk: Boolean = false,
+        /** Card p3-dion-account: the stopped run was «Свой звонок» — its provider stops speak of the own call. */
+        val own: Boolean = false,
     ) : HomeNotice
 
     /** VK asks for a check before the run can go on. */
@@ -116,6 +118,8 @@ internal fun homeNotices(
     vkHas: Boolean = true,
     /** Card p3-dion (D42): the connection's server hands out calls ([serverCallsOffered]) — only then «Включить «С сервера»». */
     serverOffers: Boolean = false,
+    /** Card p3-dion-account: the connection is on «Свой звонок» — a provider stop never offers the way it is on. */
+    ownCall: Boolean = false,
 ): List<HomeNotice> = buildList {
     if (!notificationsEnabled) add(HomeNotice.NotificationsOff)
     for (question in questions) {
@@ -138,9 +142,10 @@ internal fun homeNotices(
                 // card p3-dion (D42): a provider stop offers «Выбрать VK» where the profile has VK to go to, else «С сервера»
                 // where the server hands out calls, else «Свой звонок»
                 toOwnCall = StopCause.toOwnCallHelps(state.reason) ||
-                    (StopCause.providerStop(state.reason) && !(StopCause.toVkHelps(state.reason) && vkHas) && !serverOffers),
+                    (StopCause.providerStop(state.reason) && !(StopCause.toVkHelps(state.reason) && vkHas) && !serverOffers && !ownCall),
                 toServer = StopCause.providerStop(state.reason) && !(StopCause.toVkHelps(state.reason) && vkHas) && serverOffers,
                 toVk = StopCause.toVkHelps(state.reason) && vkHas,
+                own = ownCall && StopCause.providerStop(state.reason),
             ),
         )
     }
@@ -260,6 +265,23 @@ internal object TunnelStart {
 internal fun providerStopText(notice: HomeNotice.Stopped): Int? {
     val vk = notice.toVk
     val server = notice.toServer
+    // card p3-dion-account (home.png): «Свой звонок»'s own words — the room is the phone's, no link is the server's
+    if (notice.own) {
+        return when (notice.cause) {
+            StopCause.PROVIDERS_BOTH -> if (server) R.string.home_own_providers_both_text_server else R.string.home_own_providers_both_text
+            StopCause.DION_UNREACHABLE -> when {
+                vk -> R.string.home_dion_unreachable_text
+                server -> R.string.home_own_dion_unreachable_text_server
+                else -> R.string.home_own_dion_unreachable_text
+            }
+            StopCause.DION_ROOMS_DEAD, StopCause.DION_CLOSED -> when {
+                vk -> R.string.home_own_dion_room_text
+                server -> R.string.home_own_dion_room_text_server
+                else -> R.string.home_own_dion_room_text_none
+            }
+            else -> null
+        }
+    }
     return when (notice.cause) {
         StopCause.PROVIDERS_BOTH -> if (server) R.string.home_providers_both_text else R.string.home_providers_both_text_own
         StopCause.DION_UNREACHABLE -> when {

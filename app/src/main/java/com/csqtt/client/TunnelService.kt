@@ -266,7 +266,9 @@ class TunnelService : Service() {
                             launch(Dispatchers.Main) { if (isCurrentStart(requestGeneration)) stopTunnel(finishVkCalls = true) }
                             return@launch
                         }
-                        val resolution = resolveFor(store, access, identity, intentHashes, held)
+                        // card p3-dion-account (§20.6 P2): «Свой звонок» with the phone's Dion in the run brings its room
+                        val own = if (access == VkAccess.Around) ownStart(store, read.settings.provider, identity) else null
+                        val resolution = resolveFor(store, access, identity, intentHashes, own?.held ?: held)
                         if (resolution is AccountResolution.Failed) {
                             TunnelManager.starting.value = false
                             TunnelManager.updateLog(
@@ -288,7 +290,9 @@ class TunnelService : Service() {
 
                         val params = TunnelParams(
                             peer = intent.getStringExtra("peer") ?: "",
-                            vkHashes = account.hashes,
+                            // an own call is given the phone's room alone, never a profile's links (a server's room among
+                            // them would read as the phone's own)
+                            vkHashes = own?.room ?: account.hashes,
                             secondaryVkHash = intent.getStringExtra("secondary_vk_hash") ?: "",
                             workersPerHash = workersPerHash,
                             dynamicTop = store.dynamicTopOf(read.profile),
@@ -317,7 +321,7 @@ class TunnelService : Service() {
                             vkAccessToken = account.token,
                             vkAccount = account.key,
                             vkIdentity = access.coreIdentity(identity, held),
-                            provider = read.settings.provider,
+                            provider = own?.providers?.main ?: read.settings.provider,
                             streamsPerHash = read.settings.streamsPerHash,
                             serverLogins = if (access == VkAccess.Server) {
                                 store.serverLogins(
@@ -341,6 +345,7 @@ class TunnelService : Service() {
                         launch(Dispatchers.Main) {
                             if (isCurrentStart(requestGeneration)) startTunnel(params, read = taken)
                         }
+                        keepDionAlive(store)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -558,17 +563,19 @@ class TunnelService : Service() {
                 if (!isCurrentStart(requestGeneration)) return@launch
                 // who enters is the connection's «Авторизация» (card p3-teams-guests), as a START reads it
                 val identity = read.identity
+                // card p3-dion-account (§20.6 P2): as a START, the phone's room where its Dion is in an own call
+                val own = if (access == VkAccess.Around) ownStart(store, settings.provider, identity) else null
                 val resolution = if (access.guestCannotJoin(identity, held)) {
                     AccountResolution.Failed(null, StopCause.GUEST_NO_LINKS)
                 } else {
-                    resolveFor(store, access, identity, source.hashes, held)
+                    resolveFor(store, access, identity, source.hashes, own?.held ?: held)
                 }
                 val restored = resolution as? AccountResolution.Ok
                 val routing = store.routingSnapshot.first()   // M-57: one read, the same rule as every push
 
                 val params = TunnelParams(
                     peer = source.peer,
-                    vkHashes = restored?.hashes.orEmpty(),
+                    vkHashes = own?.room ?: restored?.hashes.orEmpty(),
                     secondaryVkHash = settings.secondaryVkHash,
                     workersPerHash = workersPerHash,
                     dynamicTop = store.dynamicTopOf(read.profile),
@@ -592,7 +599,7 @@ class TunnelService : Service() {
                     vkAccessToken = restored?.token.orEmpty(),
                     vkAccount = restored?.key.orEmpty(),
                     vkIdentity = access.coreIdentity(identity, held),
-                    provider = settings.provider,
+                    provider = own?.providers?.main ?: settings.provider,
                     streamsPerHash = settings.streamsPerHash,
                     serverLogins = if (access == VkAccess.Server) store.serverLogins(source.peer, source.password) else "",
                     serverBinds = store.serverBinds(source.peer, source.password),
@@ -615,6 +622,7 @@ class TunnelService : Service() {
                     launch(Dispatchers.Main) {
                         if (isCurrentStart(requestGeneration)) startTunnel(params, if (switching) pickedIdentity else null, read)
                     }
+                    keepDionAlive(store)
                 } else {
                     TunnelManager.updateLog(
                         "connection_credentials_error",
@@ -676,7 +684,8 @@ class TunnelService : Service() {
         return when (access.accountNeed(identity, held)) {
             // card p3-dion: with a Dion room the start mints nothing — the core asks the first token when it takes VK's
             // account path, and a refusal moves the run to Dion instead of stopping it (the review's F4)
-            AccountNeed.Required -> if (access.needsAccount(identity, held) || access != VkAccess.Hashes) {
+            // card p3-dion-account: nor under «Свой звонок» with the phone's Dion in the run (VkAccess.needsAccount)
+            AccountNeed.Required -> if (access.needsAccount(identity, held)) {
                 resolveAccount(store, access, if (access == VkAccess.Hashes) links else hashes)
             } else {
                 AccountResolution.Ok(links, store.vkSelectedAccount.first(), "")
@@ -684,6 +693,38 @@ class TunnelService : Service() {
             AccountNeed.Reserve -> AccountResolution.Ok(links, store.vkSelectedAccount.first(), "")
             AccountNeed.None -> AccountResolution.Ok(links, "", "")
         }
+    }
+
+    /** «Свой звонок»'s start (card p3-dion-account): its providers, the phone's room ("" for none) and what it holds. */
+    private class OwnStart(val providers: OwnProviders, val room: String, val held: Held)
+
+    /**
+     * «Свой звонок»'s providers for a start (card p3-dion-account, plan CALL-PROVIDERS §20.4, §20.6 P1 P2): [ownCall] over
+     * the profile's «Провайдер», its «Авторизация» and the phone's two accounts; with Dion in the run (the main or the
+     * reserve) the selected account's room — kept, or made now within 15 s. A room that cannot be made leaves VK alone,
+     * «Логи» says so; nothing stops.
+     */
+    private suspend fun ownStart(store: SettingsStore, provider: String, identity: VkIdentity): OwnStart {
+        val vkSelected = store.vkAccessToken.first().isNotBlank()
+        var providers = ownCall(provider, identity, vkSelected, store.dionUsableNow())
+        var room = ""
+        if (providers.dion) {
+            room = DionSession.roomForStart(store.dionKeep())
+            if (room.isEmpty()) {
+                TunnelManager.updateLog("dion_no_room", "[Dion] Комнату Dion не создать — звонок через VK", 30, false)
+                providers = ownCall(provider, identity, vkSelected, dionUsable = false)
+            }
+        }
+        return OwnStart(providers, room, providers.held(vkSelected, identity))
+    }
+
+    /**
+     * The keep-alive (card p3-dion-account, §20.3 A4 b): at every tunnel start, once the run is on its way and never before
+     * it, the selected Dion account's sign-in with under 7 days left is renewed — so one kept only as VK's reserve does not
+     * lapse unseen.
+     */
+    private fun keepDionAlive(store: SettingsStore) {
+        serviceScope.launch { runCatching { DionSession.keepAlive(store.dionKeep()) } }
     }
 
     /**
@@ -725,7 +766,18 @@ class TunnelService : Service() {
                 val nextGeneration = store.reserveConnectionGeneration(
                     proposed = if (previous.generationId == Long.MAX_VALUE) Long.MAX_VALUE else previous.generationId + 1,
                 )
-                val next = previous.copy(vkHashes = "", generationId = nextGeneration, sessionSalt = newTunnelSessionId())
+                val next = previous.copy(
+                    vkHashes = recoveredRoom(store, previous, hash),
+                    generationId = nextGeneration,
+                    sessionSalt = newTunnelSessionId(),
+                ).let { remade ->
+                    // card p3-dion-account (§20.4): a dead own room is made again once a run; with no room the run is VK's
+                    when {
+                        !CallLinks.isDion(hash) || !coreOwnRoom(previous) -> remade
+                        coreOwnRoom(remade) -> remade.copy(roomRemade = true)
+                        else -> remade.copy(provider = Provider.VK)
+                    }
+                }
                 launch(Dispatchers.Main) {
                     if (startGeneration != generation) return@launch
                     TunnelManager.start(applicationContext, next, isSwitching = true)
@@ -735,6 +787,20 @@ class TunnelService : Service() {
                 // a recovery whose run was replaced leaves the new run's own recovery flag alone (review H7)
                 if (!restartScheduled && startGeneration == generation) TunnelManager.completeVkCallRecovery()
             }
+        }
+    }
+
+    /**
+     * The links an own call's recovery starts on (card p3-dion-account, §20.4): a dead VK call keeps the run's own room (the
+     * core makes the new call); the run's own room dead is made again — once a run, within 30 s — and with none the
+     * restart carries no room: VK alone, «Логи» says why. A run with no room carries none, as before.
+     */
+    private suspend fun recoveredRoom(store: SettingsStore, previous: TunnelParams, hash: String): String = when {
+        !coreOwnRoom(previous) -> ""
+        !CallLinks.isDion(hash) -> previous.vkHashes
+        previous.roomRemade -> ""
+        else -> DionSession.remake(store.dionKeep(), hash).also { room ->
+            if (room.isEmpty()) TunnelManager.updateLog("dion_no_room", "[Dion] Новую комнату Dion не создать — дальше через VK", 36, false)
         }
     }
 

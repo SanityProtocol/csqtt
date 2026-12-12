@@ -315,6 +315,8 @@ internal fun <T> Select(
      * «Как на сервере» with the server's way under it).
      */
     subs: Map<T, String> = emptyMap(),
+    /** The choices whose line is a warning, in orange (card p3-dion-account, D48: a «Провайдер» that cannot serve the run). */
+    warnSubs: Set<T> = emptySet(),
 ) {
     val colors = Csq.colors
     var open by rememberSaveable { mutableStateOf(false) }
@@ -339,7 +341,7 @@ internal fun <T> Select(
             } else {
                 Column(Modifier.weight(1f, fill = false).padding(vertical = 4.dp)) {
                     Text(shown, style = Type.fact, color = colors.text, maxLines = 1)
-                    Text(shownSub, style = Type.sub, color = colors.muted, maxLines = 1)
+                    Text(shownSub, style = Type.sub, color = if (selected in warnSubs) colors.warn else colors.muted, maxLines = 1)
                 }
             }
             Icon(Icons.chevronDown, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.muted)
@@ -356,7 +358,7 @@ internal fun <T> Select(
                         if (reason == null && sub != null) {
                             Column {
                                 Text(label, style = Type.body)
-                                Text(sub, style = Type.sub, color = colors.muted)
+                                Text(sub, style = Type.sub, color = if (value in warnSubs) colors.warn else colors.muted)
                             }
                         } else if (reason == null) {
                             Text(label, style = Type.body)

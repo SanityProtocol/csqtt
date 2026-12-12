@@ -75,6 +75,7 @@ class VkAccessTest {
     private var answeredBefore = false
     private var accountsBefore = emptyList<Removed>()
     private var vps = -1
+    private var dionBefore: Pair<String?, String?> = null to null
 
     private fun linkOf(hashes: List<String> = listOf(OWNER), token: String = "") = formatCsqttLink("home.example.net", 56000, "pw", hashes, token)
     private fun token(tail: Char) = "vk1.a." + tail.toString().repeat(40)
@@ -84,6 +85,9 @@ class VkAccessTest {
         answeredBefore = store.autoJsRiskAcknowledged.first()
         // the phone holds no signed-in account: what a test needs of them it signs in itself
         accountsBefore = store.vkAccounts.first().map { store.removeVkAccount(it.key) }
+        // card p3-dion-account: nor a Dion account (the bench's own sign-in is put back after)
+        dionBefore = store.dionAccountsStash()
+        store.dionAccountsRestore(null to null)
         store.clearProfile(OWN)
         store.clearProfile(LINK)
         store.saveProfileConnectionSettings(OWN, peer = "203.0.113.25", serverPeerPort = 46000, connectionPassword = "pw-twenty-five", workersPerHash = 20)
@@ -104,6 +108,7 @@ class VkAccessTest {
         store.deleteProfile(LINK)
         if (vps >= 0) store.deleteVps(vps, withProfiles = false)
         store.vkAccounts.first().forEach { store.removeVkAccount(it.key) }
+        store.dionAccountsRestore(dionBefore)
         // the last one taken comes back first: each comes back onto what its own deletion left
         accountsBefore.asReversed().forEach { store.restoreRemoved(it) }
         store.saveAutoJsRiskAcknowledged(answeredBefore)
@@ -470,9 +475,12 @@ class VkAccessTest {
             compose.onAllNodes(hasText("VK")).onLast().performClick()
             compose.waitUntil(5_000) { shown("Запасной: Dion") }
             assertEquals("vk", runBlocking { link.provider.first() })
-            // «Свой звонок»: no provider at all (VK's alone)
+            // card p3-dion-account (D43, D48): «Свой звонок» keeps the field — with no Dion account on the phone the user's VK has
+            // no reserve, and the server's Dion, which cannot serve the own call, reads «запасной: VK» (orange)
             runBlocking { link.saveVkAccess(VkAccess.Around) }
-            compose.waitUntil(5_000) { !shown("Провайдер") }
+            compose.waitUntil(5_000) { shown("Провайдер") && !shown("Запасной: Dion") }
+            runBlocking { link.followServerProvider() }
+            compose.waitUntil(5_000) { shown("Dion · запасной: VK") }
             // Dion with no VK link: «Только гостем»
             runBlocking {
                 link.saveCsqttParticipantLink("csqtt://connect?v=2&host=home.example.net&peer=56000&password=pw&calls=hashes&dion=$room&prov=dion")
@@ -514,7 +522,8 @@ class VkAccessTest {
             openTunnel()
             compose.onNode(hasContentDescription("Подробнее: Авторизация")).performScrollTo().performClick()
             compose.waitUntil(5_000) { shown("Понятно") }
-            val tops = listOf("Как телефон входит в звонки:", "Авто. ", "Без входа. ", "Аккаунт VK. ", "Вход через аккаунт неофициальный")
+            // card p3-dion-account (variants/dion2/out/info.png): «Свой аккаунт», for both providers
+            val tops = listOf("Как телефон входит в звонки:", "Авто. ", "Без входа. ", "Свой аккаунт. ", "Вход через аккаунт неофициальный")
                 .map { top(compose.onAllNodes(hasText(it, substring = true)).fetchSemanticsNodes().single().config[SemanticsProperties.Text].first().text) }
             assertEquals("the list's order, the risk last", tops.sorted(), tops)
         }

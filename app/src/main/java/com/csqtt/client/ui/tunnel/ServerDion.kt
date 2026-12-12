@@ -19,7 +19,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -30,6 +29,8 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.csqtt.client.DionSession
+import com.csqtt.client.dionKeep
 import com.csqtt.client.R
 import com.csqtt.client.ServerDionAccount
 import com.csqtt.client.SettingsStore
@@ -114,21 +115,20 @@ internal object ServerDionAccounts {
     }
 }
 
-/** «Аккаунт Dion сервера» under «Аккаунт VK сервера» on an own server's «Туннель» (D35, owner.png). */
+/**
+ * The server's Dion account, in «Аккаунты Dion»'s section «Сервер «…»» (card p3-dion-account, §20.13 O4, D46 —
+ * accounts.png; before it under «Аккаунт VK сервера» on «Туннель»: D35, owner.png), as «Туннель» last read it.
+ */
 @Composable
-internal fun ServerDionControls(view: TunnelView) {
+internal fun ServerDionBlock(profile: Int) {
     val colors = Csq.colors
     val nav = LocalNav.current
-    val context = LocalContext.current.applicationContext
-    val hasPanel by produceState<Boolean?>(null, view.profile) { value = view.store.serverPanelWithCert(view.profile) != null }
-    if (hasPanel != true) return
-    LaunchedEffect(view.profile) { ServerDionAccounts.refresh(view.store, view.profile, context) }
-    val ui = ServerDionAccounts.states[view.profile] ?: ServerDionUi()
+    val ui = ServerDionAccounts.states[profile] ?: ServerDionUi()
     // a server older than card p3-dion has no Dion account to take (the review's F8): no block, no sign-in that cannot land
     val status = ui.status?.takeIf { it.known } ?: return
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Column(Modifier.weight(1f)) {
-            Text(stringResource(R.string.server_dion_title), style = Type.body, color = colors.text)
+            Text(stringResource(R.string.accounts_server_account), style = Type.body, color = colors.text)
             val (line, tone) = when {
                 status.held && !status.works -> stringResource(R.string.server_dion_broken) to colors.danger
                 status.works && status.guests == com.csqtt.client.ServerVkAccount.GUESTS_CLOSED -> stringResource(R.string.server_dion_closed) to colors.warn
@@ -138,20 +138,20 @@ internal fun ServerDionControls(view: TunnelView) {
             }
             Text(line, style = Type.sub, color = tone)
         }
-        if (status.held) IconBtn(Icons.trash, stringResource(R.string.server_dion_remove), { nav.open(Routes.serverDionRemove(view.profile)) }, small = true)
+        if (status.held) IconBtn(Icons.trash, stringResource(R.string.server_dion_remove), { nav.open(Routes.serverDionRemove(profile)) }, small = true)
     }
     if (!status.works) {
         val paste = stringResource(R.string.server_dion_paste)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Btn(stringResource(R.string.server_dion_sign_in), { nav.open(Routes.dionSignIn(view.profile)) }, modifier = Modifier.weight(1f), icon = Icons.user, kind = BtnKind.Tonal)
-            Btn("", { nav.open(Routes.serverDionPaste(view.profile)) }, modifier = Modifier.semantics { contentDescription = paste }, icon = Icons.clipboard, kind = BtnKind.Tonal)
+            Btn(stringResource(R.string.server_dion_sign_in), { nav.open(Routes.dionSignIn(profile)) }, modifier = Modifier.weight(1f), icon = Icons.user, kind = BtnKind.Tonal)
+            Btn("", { nav.open(Routes.serverDionPaste(profile)) }, modifier = Modifier.semantics { contentDescription = paste }, icon = Icons.clipboard, kind = BtnKind.Tonal)
         }
     }
     ui.line?.let { Text(it, style = Type.sub, color = colors.danger) }
 }
 
 @Composable
-private fun checkedAgo(at: Long): String {
+internal fun checkedAgo(at: Long): String {
     if (at <= 0L) return stringResource(R.string.server_dion_not_checked)
     val minutes = ((System.currentTimeMillis() / 1000 - at) / 60).coerceAtLeast(0)
     return when {
@@ -177,12 +177,16 @@ private val DION_ORIGINS = listOf("https://dion.vc", "https://api.dion.vc", "htt
 /**
  * «Войти в Dion» FOR the owner's server (card p3-dion, A8; owner.png): Dion's own sign-in page in a web view; once its two
  * cookies are there they go to the server, and the page's Dion cookies are wiped whatever became of the send — on the
- * phone no Dion session stays (plan §2.3). VBridge 3.29 signs in the same way (its DionLogin): a page, its two cookies.
+ * phone no Dion session stays in the page (plan §2.3). VBridge 3.29 signs in the same way (its DionLogin): a page, its two
+ * cookies. Card p3-dion-account (A1): FOR the phone ([Routes.dionSignInIsForPhone]) the same page, the two cookies kept in
+ * the phone's own Dion accounts (DionSession.signIn: the account, its room) instead of sent — and wiped from the page just
+ * the same, so a later sign-in for a server starts from nothing and the phone's session never reaches a server (A5).
  */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 internal fun DionSignInDialog(profileArg: String, close: () -> Unit) {
-    val profile = profileArg.toIntOrNull()
+    val forPhone = Routes.dionSignInIsForPhone(profileArg)
+    val profile = profileArg.substringBefore('|').toIntOrNull()
     if (profile == null) {
         LaunchedEffect(Unit) { close() }
         return
@@ -216,8 +220,21 @@ internal fun DionSignInDialog(profileArg: String, close: () -> Unit) {
             clearDionCookies()
             close()
             TunnelManager.scope.launch(Dispatchers.Main) {
-                val ok = ServerDionAccounts.give(store, profile, cookies, app)
-                messages.show(app.getString(if (ok) R.string.dion_sign_in_sent else R.string.dion_sign_in_not_sent))
+                if (forPhone && access != null && refresh != null) {
+                    val done = DionSession.signIn(store.dionKeep(), access.trim(), refresh.trim())
+                    messages.show(
+                        app.getString(
+                            when {
+                                done !is DionSession.SignIn.Done -> R.string.dion_phone_sign_in_refused
+                                done.room.isNotEmpty() -> R.string.dion_phone_signed_in
+                                else -> R.string.dion_phone_signed_in_no_room
+                            },
+                        ),
+                    )
+                } else {
+                    val ok = ServerDionAccounts.give(store, profile, cookies, app)
+                    messages.show(app.getString(if (ok) R.string.dion_sign_in_sent else R.string.dion_sign_in_not_sent))
+                }
             }
         }
     }
@@ -229,10 +246,10 @@ internal fun DionSignInDialog(profileArg: String, close: () -> Unit) {
         }
     }
     DialogFrame(
-        title = stringResource(R.string.dion_sign_in_title), onDismiss = close,
+        title = stringResource(if (forPhone) R.string.dion_phone_sign_in_title else R.string.dion_sign_in_title), onDismiss = close,
         actions = { TextBtn(stringResource(R.string.action_cancel), close) },
     ) {
-        Text(stringResource(R.string.dion_sign_in_note), style = Type.sub, color = Csq.colors.muted)
+        Text(stringResource(if (forPhone) R.string.dion_phone_sign_in_note else R.string.dion_sign_in_note), style = Type.sub, color = Csq.colors.muted)
         AndroidView(factory = { webView }, modifier = Modifier.fillMaxWidth().height(460.dp))
     }
 }

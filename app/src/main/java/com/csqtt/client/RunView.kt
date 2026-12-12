@@ -181,6 +181,8 @@ internal data class StartCheck(
     val identity: VkIdentity = VkIdentity.Account,
     /** «Провайдер» as stored (card p3-dion): with a Dion room the run starts without the account ([Held]). */
     val provider: String = Provider.VK,
+    /** Card p3-dion-account: the phone's selected Dion account can serve «Свой звонок» (a room, or a sign-in to make one). */
+    val dionUsable: Boolean = false,
 )
 
 /** Why a start of a profile that holds [check] would be refused; null when it would not. */
@@ -211,10 +213,10 @@ internal fun startBlocker(check: StartCheck): ConnectionStartBlocker? {
     if (check.access == VkAccess.Server) return null
     // card p3-teams-guests: «По ссылкам» as a guest never starts (T6); the account only where the way and its
     // «Авторизация» need it (VkAccess.needsAccount) — a guest, and «Авто»'s reserve, start with none
-    val held = calls.held(check.provider)
+    val held = calls.held(check.provider, check.access, check.identity, check.tokenPresent, check.dionUsable)
     if (check.access.guestCannotJoin(check.identity, held)) return ConnectionStartBlocker.GuestLinks
     if (check.access.needsAccount(check.identity, held) && !check.tokenPresent) return ConnectionStartBlocker.Account
-    return policy(calls.ready(check.access, storedToken = true, identity = check.identity, provider = check.provider))
+    return policy(calls.ready(check.access, storedToken = true, identity = check.identity, provider = check.provider, dionUsable = check.dionUsable))
 }
 
 /** [startBlocker] of the store's profile, read now. */
@@ -237,6 +239,7 @@ internal suspend fun SettingsStore.startBlocker(): ConnectionStartBlocker? {
             received = receivedHashes.first(),
             identity = vkIdentity.first(),
             provider = provider.first(),
+            dionUsable = dionUsableNow(),
         ),
     )
 }
