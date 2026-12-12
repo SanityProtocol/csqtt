@@ -47,7 +47,8 @@ class LogFilterTest {
         assertFalse(LogFilter.heartbeat(line("stream_probe_restart", "[ПОТОКИ] Перезапуск", isError = true)))
         assertFalse(LogFilter.heartbeat(line("captcha_wv_err", "[КАПЧА WBV] Таймаут WebView", isError = true)))
         assertFalse(LogFilter.heartbeat(line("turn_error_77", "[TURN] allocation failed", isError = true)))
-        for (key in listOf("run_start", "probe", "network_pause", "vk_identity", "deploy_1_00001", "circuit_breaker")) {
+        for (key in listOf("run_start", "probe", "network_pause", "vk_identity", "deploy_1_00001", "circuit_breaker",
+            "server_call", "server_ice")) {
             assertFalse(key, LogFilter.heartbeat(line(key, "x")))
         }
         assertFalse(LogFilter.heartbeat(heading("Подключение #1")))

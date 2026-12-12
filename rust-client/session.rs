@@ -977,6 +977,11 @@ async fn run_dtls_handshake(
     }
     let mut retransmits = 0u32;
     let mut inbound_datagrams = 0u32;
+    // card p3-ice-in-channel (plan §3.3): an opening check still unanswered goes again through the channel while the
+    // handshake runs — a locked server answers the hello only from an address a check opened, so a lost first check
+    // costs the next one, not the stream
+    let ice_shared = reader.shared.clone();
+    let mut ice_resend = Some(started + ice_resend_wait());
     while !handshake.is_connected() {
         let now = tokio::time::Instant::now();
         if inbound_datagrams == 0 && now >= started + DTLS_SILENT_SERVER {
@@ -1059,6 +1064,13 @@ async fn run_dtls_handshake(
                     }
                 }
             }
+            _ = tokio::time::sleep_until(ice_resend.unwrap_or(give_up)), if ice_resend.is_some() => {
+                ice_resend = None;
+                if let Some(ice) = ice_shared.allocation.ice().filter(|ice| ice.resends()) {
+                    send_ice(&ice_shared, &ice.check(false)).await;
+                    ice_resend = Some(tokio::time::Instant::now() + ice_resend_wait());
+                }
+            }
             _ = tokio::time::sleep_until(timer.due.min(give_up)) => {
                 let now = tokio::time::Instant::now();
                 if now < timer.due || now >= give_up {
@@ -1120,17 +1132,19 @@ enum InboundDrop {
     Replay,
 }
 
-/// C2 (card p3-rtcp-idle-like-call): a connect line's words — a TUNCONF with `workers=`: on call packets (`call-v1`) and,
-/// card p3-rtp-header-like-vk, on numbering voice and video apart (`rtp-v1`); the hot DNS line (no `workers=`) says
-/// nothing.
-fn connect_line_words(config: &str) -> Option<(bool, bool)> {
-    parse_workers_from_tunconf(config).map(|_| (config.contains(":call-v1"), config.contains(":rtp-v1")))
+/// C2 (card p3-rtcp-idle-like-call): a connect line's words — a TUNCONF with `workers=`: on call packets (`call-v1`),
+/// card p3-rtp-header-like-vk, on numbering voice and video apart (`rtp-v1`) and, card p3-ice-in-channel, on answering
+/// ICE checks (`ice-v1`); the hot DNS line (no `workers=`) says nothing.
+fn connect_line_words(config: &str) -> Option<(bool, bool, bool)> {
+    parse_workers_from_tunconf(config)
+        .map(|_| (config.contains(":call-v1"), config.contains(":rtp-v1"), config.contains(":ice-v1")))
 }
 
 fn hear_connect_line(config: &str) {
-    if let Some((call, rtp)) = connect_line_words(config) {
+    if let Some((call, rtp, ice)) = connect_line_words(config) {
         crate::call_traffic::server_says(call);
         crate::call_traffic::server_numbers_apart(rtp);
+        crate::call_traffic::server_checks(ice);
     }
 }
 
@@ -1291,6 +1305,15 @@ impl TransportReader {
                 .recv()
                 .await
                 .context("TURN allocation receive")?;
+            // card p3-ice-in-channel (plan §3.5): STUN in the channel is ICE's — an answer to the stream's check, or the
+            // server's check, answered at once — never data and never the handshake's (whose silent-server rule counts
+            // only the server's DTLS)
+            if crate::ice::is_stun(packet.as_slice()) {
+                if let Some(answer) = self.shared.allocation.ice().and_then(|ice| ice.input(packet.as_slice())) {
+                    send_ice(&self.shared, &answer).await;
+                }
+                continue;
+            }
             // card p3-rtcp-idle-like-call (C3): the server's RTCP is expected, answered by nothing, no fault
             if crate::call_shape::is_rtcp(packet.as_slice()) {
                 continue;
@@ -1315,6 +1338,27 @@ impl TransportReader {
             }
         }
     }
+}
+
+/// Card p3-ice-in-channel: a check or an answer goes on the stream's allocation as it is — past the wrap, in the
+/// channel; an error is no fault of the stream's (a lost check is sent again, a lost answer asked again).
+async fn send_ice(shared: &TransportShared, message: &[u8]) {
+    let Some(mut packet) = shared.pool.try_acquire() else {
+        return;
+    };
+    if message.len() > packet.read_area().len() {
+        return;
+    }
+    packet.read_area()[..message.len()].copy_from_slice(message);
+    if packet.set_read_len(message.len()).is_ok() {
+        let _ = shared.allocation.send(packet).await;
+    }
+}
+
+/// The wait before an unanswered check goes again: 0.9–1.1 s (VK's app on a pair it has not heard from, M0).
+fn ice_resend_wait() -> Duration {
+    use rand::RngExt;
+    Duration::from_millis(rand::rng().random_range(900..=1_100))
 }
 
 pub async fn run_session(
@@ -1390,6 +1434,9 @@ async fn run_session_inner(
         let _ = ready.send(());
     }
     crate::log_error!("[СЕССИЯ #{}] Relay: {}", config.id, allocation.local_addr());
+    // card p3-ice-in-channel: the stream opens with a check and keeps them going (plan §3.3–§3.5), whatever follows —
+    // DTLS or WRAP, over UDP or a TURN stream
+    allocation.set_ice(Arc::new(crate::ice_stream::StreamIce::new(session_wrap_key(&config), config.peer)));
     if let Some(attempt) = &attempt {
         attempt.stage("channel");
     }
@@ -1918,6 +1965,9 @@ async fn writer_loop(
     let mut sleeps = crate::clock::sleeps();
     let mut rng = crate::obfs::seeded_rng();
     let mut silence = crate::call_traffic::Silence::default();
+    // card p3-ice-in-channel (plan §3.5): consent while the run's server answers checks and the screen is on
+    let ice = transport.shared.allocation.ice().cloned();
+    let mut consent = crate::call_traffic::Consent::default();
     loop {
         // R4 (card p3-rtcp-idle-like-call): silent audio while the rest traffic is on and the run's server takes it, on
         // streams 1–3 (`Words::ticks`, `Silence`). Each pass of this loop starts the 10-s lease's wait again — a command,
@@ -1926,6 +1976,8 @@ async fn writer_loop(
         // hours and a device's newest stream counts, review F2/F4); with the rest traffic off the ticks stop
         let ticking = words.ticks(id);
         let tick = silence.deadline(ticking, tokio::time::Instant::now(), &mut rng);
+        let consents = ice.is_some() && words.consents();
+        let check_due = consent.deadline(consents, tokio::time::Instant::now(), &mut rng);
         let command = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(()),
@@ -1947,8 +1999,16 @@ async fn writer_loop(
                 silence.sent(transport.write_state.sent());
                 continue;
             }
+            _ = tokio::time::sleep_until(check_due.unwrap_or_else(tokio::time::Instant::now)), if check_due.is_some() => {
+                if let Some(ice) = &ice {
+                    send_ice(&transport.shared, &ice.check(false)).await;
+                }
+                consent.fire(tokio::time::Instant::now(), &mut rng);
+                continue;
+            }
             Ok(()) = words.rest.changed() => continue,
             Ok(()) = words.server.changed() => continue,
+            Ok(()) = words.ice.changed() => continue,
         };
         match command {
             // a decoy is no activity of the stream's
@@ -2349,7 +2409,7 @@ mod tests {
         };
         assert_eq!(
             build_registration_payload(&config).as_ref(),
-            b"GETCONF:9000|pass1234|7|generation-id|1|18|caps=h1,c1,r1"
+            b"GETCONF:9000|pass1234|7|generation-id|1|18|caps=h1,c1,r1,i1"
         );
         // B6: a run with a device id puts it on every GETCONF the session sends
         let config = SessionConfig {
@@ -2358,7 +2418,7 @@ mod tests {
         };
         assert_eq!(
             build_registration_payload(&config).as_ref(),
-            b"GETCONF:9000|pass1234|7|generation-id|1|18|caps=h1,c1,r1|dev=3491150b7870d83656cfb30a122e662e"
+            b"GETCONF:9000|pass1234|7|generation-id|1|18|caps=h1,c1,r1,i1|dev=3491150b7870d83656cfb30a122e662e"
         );
     }
 
@@ -2427,11 +2487,18 @@ mod tests {
     #[test]
     fn a_connect_line_says_whether_its_server_takes_call_packets_and_the_dns_line_nothing() {
         assert_eq!(
-            connect_line_words("10.66.67.2:1.1.1.1:9000:stream-v1:workers=20:keep-v1:call-v1:rtp-v1"),
-            Some((true, true))
+            connect_line_words("10.66.67.2:1.1.1.1:9000:stream-v1:workers=20:keep-v1:call-v1:rtp-v1:ice-v1"),
+            Some((true, true, true))
         );
-        assert_eq!(connect_line_words("10.66.67.2:1.1.1.1:9000:stream-v1:workers=20:keep-v1:call-v1"), Some((true, false)));
-        assert_eq!(connect_line_words("10.66.67.2:1.1.1.1:9000:stream-v1:workers=20:keep-v1"), Some((false, false)));
+        assert_eq!(
+            connect_line_words("10.66.67.2:1.1.1.1:9000:stream-v1:workers=20:keep-v1:call-v1:rtp-v1"),
+            Some((true, true, false))
+        );
+        assert_eq!(
+            connect_line_words("10.66.67.2:1.1.1.1:9000:stream-v1:workers=20:keep-v1:call-v1"),
+            Some((true, false, false))
+        );
+        assert_eq!(connect_line_words("10.66.67.2:1.1.1.1:9000:stream-v1:workers=20:keep-v1"), Some((false, false, false)));
         assert_eq!(connect_line_words("10.66.67.2:1.1.1.1:0:stream-v1"), None, "the hot DNS line");
     }
 
@@ -3320,7 +3387,7 @@ mod tests {
         let request = crate::protocol::config_request("9000", "pw", 7, "salt", 1, None, None);
         let fields: Vec<&str> = request.strip_prefix("GETCONF:").unwrap().split('|').collect();
         assert_eq!(fields.len(), 7);
-        assert_eq!(fields[6], "caps=h1,c1,r1");
+        assert_eq!(fields[6], "caps=h1,c1,r1,i1");
     }
 
     #[test]

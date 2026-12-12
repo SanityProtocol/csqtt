@@ -320,10 +320,45 @@ async fn recv_datagram(socket: &UdpSocket) -> (Vec<u8>, SocketAddr) {
 async fn recv_datagram_within(socket: &UdpSocket, wait: Duration) -> (Vec<u8>, SocketAddr) {
     loop {
         let (wire, source) = recv_any_datagram_within(socket, wait).await;
-        if !is_keepalive_binding(&wire) {
-            return (wire, source);
+        if is_keepalive_binding(&wire) || relayed_as_indication(socket, &wire, source).await {
+            continue;
         }
+        return (wire, source);
     }
+}
+
+/// Card p3-ice-in-channel: what VK's relay does before a channel is bound — a client's Send indication goes to its peer as
+/// the data alone, and what the peer sends back to the client in a Data indication (`DATA XOR-PEER-ADDRESS
+/// FINGERPRINT`). Each relay socket's last (peer, client) is kept, so the peer's answer is told from the client's next
+/// TURN request; after the ChannelBind the relays' own loops send the peer's datagrams as ChannelData.
+fn indication_routes() -> &'static std::sync::Mutex<std::collections::HashMap<SocketAddr, (SocketAddr, SocketAddr)>> {
+    static ROUTES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<SocketAddr, (SocketAddr, SocketAddr)>>,
+    > = std::sync::OnceLock::new();
+    ROUTES.get_or_init(Default::default)
+}
+
+async fn relayed_as_indication(socket: &UdpSocket, wire: &[u8], source: SocketAddr) -> bool {
+    let Ok(relay) = socket.local_addr() else {
+        return false;
+    };
+    if let Some(message) = crate::ice::Message::parse(wire)
+        && message.kind == crate::ice::SEND_INDICATION
+        && let (Some(peer), Some(data)) = (message.xor_peer_address(), message.data())
+    {
+        indication_routes().lock().unwrap().insert(relay, (peer, source));
+        let _ = socket.send_to(data, peer).await;
+        return true;
+    }
+    let route = indication_routes().lock().unwrap().get(&relay).copied();
+    if let Some((peer, client)) = route
+        && source == peer
+    {
+        let indication = crate::ice::data_indication(&crate::ice::drawn_transaction(&[7; 12]), peer, wire);
+        let _ = socket.send_to(&indication, client).await;
+        return true;
+    }
+    false
 }
 
 async fn recv_any_datagram(socket: &UdpSocket) -> (Vec<u8>, SocketAddr) {
@@ -1288,6 +1323,7 @@ async fn a_stream_dropped_after_its_binding_ends_at_once() {
         control_sent: AtomicBool::new(false),
         channel: AtomicU16::new(0),
         drops: Arc::default(),
+        ice: std::sync::OnceLock::new(),
         native_pumps: AtomicU64::new(0),
     });
     let (incoming, _receiver) = crate::spsc_ring::channel(1);
@@ -1337,6 +1373,7 @@ async fn cancelled_before_first_control_send_never_creates_allocation() {
         control_sent: AtomicBool::new(false),
         channel: AtomicU16::new(0),
         drops: Arc::default(),
+        ice: std::sync::OnceLock::new(),
         native_pumps: AtomicU64::new(0),
     });
     let (incoming, _receiver) = crate::spsc_ring::channel(1);

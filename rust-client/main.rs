@@ -3,6 +3,8 @@
 mod auth;
 #[path = "../shared/call_shape.rs"]
 mod call_shape;
+#[path = "../shared/ice.rs"]
+mod ice;
 mod call_traffic;
 mod captcha;
 mod captcha_slider;
@@ -18,6 +20,7 @@ mod dion;
 #[path = "../shared/dtls.rs"]
 pub mod dtls;
 mod events;
+mod ice_stream;
 #[path = "../shared/ip_fragments.rs"]
 mod ip_fragments;
 mod logging;

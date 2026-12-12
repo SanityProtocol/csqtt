@@ -2265,6 +2265,14 @@ object TunnelManager {
                         return@forEachLine
                     }
 
+                    // the run's server, in the core's words: whether it takes call packets (card p3-rtcp-idle-like-call) and
+                    // ICE checks (card p3-ice-in-channel) — said once a run, again when the server is updated or rolled back
+                    if (lineTrim.startsWith("[ЗВОНОК]") || lineTrim.startsWith("[ICE]")) {
+                        val key = if (lineTrim.startsWith("[ICE]")) "server_ice" else "server_call"
+                        updateProcessLog(identity, key, lineTrim, 27, false, LogLevel.NET)
+                        return@forEachLine
+                    }
+
                     val isCritical = lineTrim.startsWith("CAPTCHA_SOLVE|") ||
                         lineTrim.contains("FATAL_") ||
                         lineTrim.contains("[ФАТАЛ]", true) ||

@@ -177,6 +177,8 @@ struct DriverShared {
     control_sent: AtomicBool,
     channel: AtomicU16,
     drops: Arc<TurnDrops>,
+    /// Card p3-ice-in-channel: the stream's checks, set before its channel is prepared
+    ice: OnceLock<Arc<crate::ice_stream::StreamIce>>,
     #[cfg(test)]
     native_pumps: AtomicU64,
 }
@@ -417,6 +419,7 @@ impl TurnAllocation {
             control_sent: AtomicBool::new(false),
             channel: AtomicU16::new(0),
             drops: Arc::default(),
+            ice: OnceLock::new(),
             #[cfg(test)]
             native_pumps: AtomicU64::new(0),
         });
@@ -523,6 +526,15 @@ impl TurnAllocation {
         })
     }
 
+    /// Card p3-ice-in-channel: the stream's checks; its channel then opens with one (plan §3.3).
+    pub fn set_ice(&self, ice: Arc<crate::ice_stream::StreamIce>) {
+        let _ = self.shared.ice.set(ice);
+    }
+
+    pub fn ice(&self) -> Option<&Arc<crate::ice_stream::StreamIce>> {
+        self.shared.ice.get()
+    }
+
     pub async fn prepare_channel(&self) -> Result<()> {
         let _guard = self.prepare_lock.lock().await;
         self.ensure_open()?;
@@ -547,6 +559,9 @@ impl TurnAllocation {
             .await;
         if permission.is_err() && self.shared.terminal().is_some() {
             return permission;
+        }
+        if let Some(ice) = self.shared.ice.get().cloned() {
+            self.open_with_checks(&ice).await;
         }
         let channel_baseline = self.completion_sequence(METHOD_CHANNEL_BIND);
         if let Err(error) = self.core.start_channel() {
@@ -581,6 +596,45 @@ impl TurnAllocation {
             crate::log_error!("[TURN] Сессия готова к передаче данных ✓");
         }
         Ok(())
+    }
+
+    /// Card p3-ice-in-channel (plan §3.3, M0): the stream's first check goes to the server in a Send indication, and the
+    /// ChannelBind waits for its answer — up to 1 s, not at all when the run knows its server takes no checks (the check
+    /// still goes: a server can be updated between two streams). Unanswered, it goes again after 0.15–0.45 s, then every
+    /// 0.9–1.1 s, as VK's app checks a pair it has not heard from. Answered, one nominating check follows, as the app
+    /// nominates a pair 40 ms after its first answer; then the ChannelBind, whose round trip keeps the hello behind them.
+    async fn open_with_checks(&self, ice: &crate::ice_stream::StreamIce) {
+        use rand::RngExt;
+        let started = tokio::time::Instant::now();
+        let deadline = started + ice.opening_wait();
+        if self.core.send_indication(&ice.check(false)).is_err() {
+            return;
+        }
+        self.shared.wake.notify_one();
+        let mut resend = started + Duration::from_millis(rand::rng().random_range(150..=450));
+        while !ice.answered() && self.shared.terminal().is_none() {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = ice.answer_came() => {}
+                _ = tokio::time::sleep_until(resend.min(deadline)) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    if self.core.send_indication(&ice.check(false)).is_err() {
+                        return;
+                    }
+                    self.shared.wake.notify_one();
+                    resend = tokio::time::Instant::now() + Duration::from_millis(rand::rng().random_range(900..=1_100));
+                }
+            }
+        }
+        if ice.answered() && self.core.send_indication(&ice.check(true)).is_ok() {
+            self.shared.wake.notify_one();
+        }
     }
 
     pub fn is_alive(&self) -> bool {
@@ -1573,6 +1627,10 @@ fn process_packet(
             }
         }
     } else {
+        if is_data_indication(wire) {
+            take_data_indication(shared, wire);
+            return PacketAction::Wait;
+        }
         if is_stun(wire) {
             let _ = core.input_stun(wire);
             return PacketAction::Pump;
@@ -1581,11 +1639,27 @@ fn process_packet(
     }
 }
 
+/// Card p3-ice-in-channel: before the channel is bound, the server's answer to a stream's check comes in a Data
+/// indication — the stream's ICE reads it (only from the server: `StreamIce::input_indication`); the TURN core takes
+/// answers alone and dropped indications.
+fn is_data_indication(wire: &[u8]) -> bool {
+    is_stun(wire) && wire[..2] == crate::ice::DATA_INDICATION.to_be_bytes()
+}
+
+fn take_data_indication(shared: &DriverShared, wire: &[u8]) {
+    if let Some(ice) = shared.ice.get() {
+        ice.input_indication(wire);
+    }
+}
+
 fn process_deficit_packet(core: &NativeCore, shared: &DriverShared, wire: &[u8]) -> PacketAction {
     if let Some((channel, _)) = channel_data_header(wire) {
         if channel == shared.channel.load(Ordering::Acquire) {
             shared.drops.pool_deficit.fetch_add(1, Ordering::Relaxed);
         }
+        PacketAction::Wait
+    } else if is_data_indication(wire) {
+        take_data_indication(shared, wire);
         PacketAction::Wait
     } else if is_stun(wire) {
         let _ = core.input_stun(wire);

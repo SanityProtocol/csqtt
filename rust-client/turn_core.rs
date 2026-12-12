@@ -419,6 +419,16 @@ impl NativeCore {
         Ok(())
     }
 
+    /// Card p3-ice-in-channel (plan §3.3): `data` (a stream's check) to the peer in a Send indication, as VK's app sends
+    /// its first checks before a channel is bound: `XOR-PEER-ADDRESS DATA`, unsigned, a drawn id.
+    pub(crate) fn send_indication(&self, data: &[u8]) -> Result<()> {
+        let mut inner = self.lock();
+        inner.require_ready("TURN Send indication")?;
+        let packet = crate::ice::send_indication(&transaction_id(), inner.peer, data);
+        inner.queue_packet(packet);
+        Ok(())
+    }
+
     pub(crate) fn input_stun(&self, packet: &[u8]) -> i32 {
         let message = match Message::decode(packet) {
             Ok(message) => message,

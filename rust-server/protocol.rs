@@ -203,9 +203,10 @@ fn keeps_worker(mask: u128, worker_id: u64) -> bool {
 /// read as a rule; the hot DNS line, which has no `workers=`, carries no flag. `call-v1` (card p3-rtcp-idle-like-call):
 /// this server answers a client that sent `c1` with call packets, so the client may send them. `rtp-v1` (card
 /// p3-rtp-header-like-vk): this server keeps a replay window a kind for a client that sent `r1`, so the client may number
-/// its voice and video apart.
+/// its voice and video apart. `ice-v1` (card p3-ice-in-channel): this server answers ICE checks and checks a client that
+/// checks, so the client waits for its checks' answers and keeps consent going.
 fn connect_tunconf(ip: &str, dns: &str, port: impl std::fmt::Display, workers: u16) -> String {
-    pad_tunconf(&format!("TUNCONF:{ip}:{dns}:{port}:stream-v1:workers={workers}:keep-v1:call-v1:rtp-v1"))
+    pad_tunconf(&format!("TUNCONF:{ip}:{dns}:{port}:stream-v1:workers={workers}:keep-v1:call-v1:rtp-v1:ice-v1"))
 }
 
 #[inline(always)]
@@ -897,6 +898,8 @@ struct Credential {
     binding: crate::dtls::PasswordBinding,
     /// «С сервера»: the key this password's direct requests are sealed with, tried on a datagram that may be one (F22)
     turn: crate::turn_logins::RequestKey,
+    /// Card p3-ice-in-channel: the password's ICE key — its checks' ufrags and pwds (`crate::ice`)
+    ice: crate::ice::IceKey,
 }
 
 #[derive(Default)]
@@ -1163,6 +1166,26 @@ struct HotSessionCold {
     out_key: Option<[u8; 32]>,
 }
 
+/// Card p3-ice-in-channel (plan §3.5–§3.6): what the server keeps of a session whose client checks — the run's pair, when
+/// its last valid check came, when the server's own is due.
+struct SessionIce {
+    pair: crate::ice::Pair,
+    client_ms: u64,
+    own_due_ms: u64,
+}
+
+/// The server checks a session only while its client checked within this long (its checks stop at screen off; the
+/// server's stop with them, within 6 s).
+const CONSENT_HEARD_MS: u64 = 6_000;
+/// The server's own consent: every 2.3–2.7 s (VK's controlled side: 2.506 s, M0).
+const CONSENT_GAP_MS: std::ops::RangeInclusive<u64> = 2_300..=2_700;
+
+/// Card p3-ice-in-channel: a check or an answer to `peer`, as it is (the relay puts it in the client's channel).
+fn send_stun(sink: &mut impl PacketOutput, peer: SocketAddr, local_ip: Option<IpAddr>, message: &[u8]) {
+    sink.send_udp_prioritized(peer, local_ip, false, true, |output| output.copy_from(message));
+    sink.request_udp_flush();
+}
+
 pub(crate) struct HotSession {
     id: u64,
     peer: SocketAddr,
@@ -1194,6 +1217,8 @@ pub(crate) struct HotSession {
     call: Option<crate::call_shape::CallState>,
     /// Card p3-rtp-header-like-vk: the client said `r1` — it numbers voice and video apart, and takes them so.
     apart: bool,
+    /// Card p3-ice-in-channel: set by the session's first valid check; `None` for a client that never checked.
+    ice: Option<Box<SessionIce>>,
     cold: Box<HotSessionCold>,
     #[cfg(feature = "diagnostics")]
     debug: HotDebug,
@@ -1267,6 +1292,7 @@ impl HotSession {
             pending_tunnel: false,
             call: None,
             apart: false,
+            ice: None,
             cold: Box::new(HotSessionCold {
                 password,
                 generation_id,
@@ -1955,6 +1981,7 @@ async fn build_credentials(app: &Arc<App>) -> Result<Arc<CredentialSet>> {
             dtls_server_cipher_key: dtls_keys.server_cipher_key,
             binding: crate::dtls::PasswordBinding::new(&key),
             turn,
+            ice: crate::ice::IceKey::of(&key),
         });
     }
     Ok(Arc::new(CredentialSet { entries }))
@@ -2008,6 +2035,9 @@ struct ProtocolEngine {
     dtls_negotiated: HashMap<EndpointKey, (NegotiatedHandshake, Vec<u8>, u64)>,
     reassembler: crate::wire_protocol::Reassembler,
     next_frag_packet_id: u16,
+    /// Card p3-ice-in-channel: the server's own checks' tie-breaker and network id, drawn once a start
+    ice_tie_breaker: [u8; 8],
+    ice_network_id: u16,
 }
 
 struct StreamControlAction {
@@ -2039,6 +2069,9 @@ impl ProtocolEngine {
         shared: EngineShared,
     ) -> Self {
         let wall_now = wall_clock();
+        let mut rng = SmallRng::from_entropy();
+        let ice_tie_breaker = rng.r#gen::<[u8; 8]>();
+        let ice_network_id = rng.gen_range(1..=5);
         let engine = Self {
             credentials,
             epochs,
@@ -2050,7 +2083,7 @@ impl ProtocolEngine {
             stream_debug_active,
             global_up: shared.global_up,
             global_down: shared.global_down,
-            rng: SmallRng::from_entropy(),
+            rng,
             setup_scratch: PacketBuffer::new(),
             stale_slots: Vec::with_capacity(256),
             started: Instant::now(),
@@ -2087,6 +2120,8 @@ impl ProtocolEngine {
             dtls_negotiated: HashMap::new(),
             reassembler: crate::wire_protocol::Reassembler::new(),
             next_frag_packet_id: 1,
+            ice_tie_breaker,
+            ice_network_id,
         };
         engine.publish_session_gauges();
         engine.publish_memory_gauges();
@@ -2609,6 +2644,103 @@ impl ProtocolEngine {
         );
     }
 
+    /// Card p3-ice-in-channel (plan §3.6): a client's check. From an address with a session, the session's password is
+    /// known: its pair (made at the first valid check, again when the run's ufrag changes) verifies it, it is answered
+    /// and counts as the session's inbound, and the server's own check may follow. From a new address — the stream's
+    /// opening — one of the tick's setup slots, as any stranger's datagram, then each password whose ufrag for the
+    /// check's `C` is the check's `S` (one HMAC a password), and its pwd. Anything that does not verify gets nothing: a
+    /// scanner learns nothing, and a spoofed source draws less than it sends (an answer is 64 bytes, a check 104).
+    /// The client's answer to the server's own check needs nothing.
+    fn handle_stun(
+        &mut self,
+        peer: SocketAddr,
+        local_ip: Option<IpAddr>,
+        packet: &[u8],
+        sink: &mut impl PacketOutput,
+    ) {
+        let Some(message) = crate::ice::Message::parse(packet) else {
+            return;
+        };
+        if message.kind != crate::ice::BINDING_REQUEST || !message.is_controlling() {
+            return;
+        }
+        let Some((s, c)) = message.ufrags() else {
+            return;
+        };
+        let slot = self
+            .by_peer
+            .get(&EndpointKey::new(peer, local_ip))
+            .copied()
+            .or_else(|| local_ip.and_then(|_| self.by_peer.get(&EndpointKey::new(peer, None)).copied()))
+            .filter(|slot| self.sessions.contains(*slot));
+        if let Some(slot) = slot {
+            let pair = match self.sessions[slot].ice.as_deref() {
+                Some(state) if state.pair.c == c => Some(state.pair),
+                _ => {
+                    let password = &self.sessions[slot].cold.password;
+                    self.credentials
+                        .entries
+                        .iter()
+                        .find(|credential| credential.password == *password)
+                        .map(|credential| credential.ice.pair(c))
+                }
+            };
+            let Some(pair) = pair.filter(|pair| pair.s == s && message.verify(&pair.ps)) else {
+                return;
+            };
+            let now = self.monotonic_ms;
+            let session = &mut self.sessions[slot];
+            session.last_inbound_ms = now;
+            match session.ice.as_deref_mut() {
+                Some(state) if state.pair.c == c => state.client_ms = now,
+                _ => {
+                    session.ice = Some(Box::new(SessionIce { pair, client_ms: now, own_due_ms: now }));
+                }
+            }
+            send_stun(sink, peer, local_ip, &crate::ice::answer(&message.transaction, peer, &pair.ps));
+            self.own_check(slot, sink);
+            return;
+        }
+        if self.setup_budget == 0 {
+            return;
+        }
+        self.setup_budget -= 1;
+        let Some(pair) = self
+            .credentials
+            .entries
+            .iter()
+            .filter(|credential| credential.ice.server_ufrag(&c) == s)
+            .map(|credential| credential.ice.pair(c))
+            .find(|pair| message.verify(&pair.ps))
+        else {
+            return;
+        };
+        send_stun(sink, peer, local_ip, &crate::ice::answer(&message.transaction, peer, &pair.ps));
+    }
+
+    /// Card p3-ice-in-channel (plan §3.5): the server's own consent check to a session whose client checked within the
+    /// last 6 s, 2.3–2.7 s after the server's last — sent on the session's first inbound packet past that time (a valid
+    /// check of the client's included), so no timer a session is kept. Its first goes right behind the answer to the
+    /// session's first check, as the controlled side's triggered check.
+    #[inline]
+    fn own_check(&mut self, slot: usize, sink: &mut impl PacketOutput) {
+        let now = self.monotonic_ms;
+        let Some(session) = self.sessions.get_mut(slot) else {
+            return;
+        };
+        let Some(state) = session.ice.as_deref_mut() else {
+            return;
+        };
+        if now < state.own_due_ms || now.saturating_sub(state.client_ms) > CONSENT_HEARD_MS {
+            return;
+        }
+        state.own_due_ms = now + self.rng.gen_range(CONSENT_GAP_MS);
+        let id = crate::ice::drawn_transaction(&self.rng.r#gen::<[u8; 12]>());
+        let check = crate::ice::server_check(&state.pair, &id, &self.ice_tie_breaker, self.ice_network_id);
+        let (peer, local_ip) = (session.peer, session.local_ip);
+        send_stun(sink, peer, local_ip, &check);
+    }
+
     fn handle_dtls(
         &mut self,
         peer: SocketAddr,
@@ -2963,6 +3095,10 @@ impl ProtocolEngine {
             self.by_peer.remove(&EndpointKey::new(peer, old_local_ip));
             self.by_peer
                 .insert(EndpointKey::new(peer, new_local_ip), slot);
+        }
+        // card p3-ice-in-channel: one compare a packet of a session whose client checks
+        if self.sessions[slot].ice.is_some() {
+            self.own_check(slot, sink);
         }
         if plain == SESSION_LEASE {
             return true;
@@ -3593,6 +3729,13 @@ impl DataplaneLogic for ProtocolEngine {
         // S1 (card p3-rtcp-idle-like-call): RTCP is answered by nothing and opens no session; before the lookup it costs
         // two byte tests, where it went on to the setup path (a setup slot and a key trial per password)
         if crate::call_shape::is_rtcp(packet) {
+            return;
+        }
+        // card p3-ice-in-channel (plan §3.6): a STUN message is ICE's and goes nowhere else — one more byte test for a
+        // packet that is neither DTLS nor RTCP; data (first byte ≥ 0x80) fails it at once, a «С сервера» request
+        // (1 000–1 200 bytes) by its length
+        if crate::ice::is_stun(packet) {
+            self.handle_stun(peer, local_ip, packet, sink);
             return;
         }
         let key = EndpointKey::new(peer, local_ip);
@@ -6743,6 +6886,7 @@ mod tests {
             dtls_server_cipher_key: dtls_keys.server_cipher_key,
             binding: crate::dtls::PasswordBinding::new(&key),
             turn: crate::turn_logins::RequestKey::of(password),
+            ice: crate::ice::IceKey::of(&key),
         }
     }
 
@@ -7046,8 +7190,8 @@ mod tests {
     fn the_connect_line_offers_the_keep_where_no_app_reads_a_rule() {
         let line = connect_tunconf("10.66.67.2", "1.1.1.1", 9000, 20);
         // card p3-rtcp-idle-like-call (S3): `call-v1` after `keep-v1`, the fifth field still starting `workers=`
-        // card p3-rtp-header-like-vk: `rtp-v1` after `call-v1`
-        assert_eq!(line, "TUNCONF:10.66.67.2:1.1.1.1:9000:stream-v1:workers=20:keep-v1:call-v1:rtp-v1");
+        // card p3-rtp-header-like-vk: `rtp-v1` after `call-v1`; card p3-ice-in-channel: `ice-v1` after `rtp-v1`
+        assert_eq!(line, "TUNCONF:10.66.67.2:1.1.1.1:9000:stream-v1:workers=20:keep-v1:call-v1:rtp-v1:ice-v1");
         // the app: `removePrefix("TUNCONF:").split(":", limit = 5)`, its fifth field a rule unless pad= or workers=
         let fifth = line.trim_start_matches("TUNCONF:").splitn(5, ':').nth(4).unwrap();
         assert!(fifth.starts_with("workers="), "{fifth}");
@@ -8613,5 +8757,120 @@ mod tests {
     #[tokio::test]
     async fn dns_fallback_identifies_yandex_immediately_without_network() {
         assert_eq!(FALLBACK_DNS, "77.88.8.8,77.88.8.1");
+    }
+
+    // ---- card p3-ice-in-channel ----
+
+    /// A run's pair under [password], and a client check of it (the opening one when [nominate]).
+    fn ice_check(password: &str, c: &[u8; 4], nominate: bool) -> (crate::ice::Pair, Vec<u8>) {
+        let key = crate::ice::IceKey::of(&derive_wrap_key(password).unwrap());
+        let pair = key.pair(*c);
+        let slot = u32::try_from(wall_clock() / 60).unwrap();
+        let id = crate::ice::client_transaction(&key, &rand::random::<[u8; 8]>(), slot);
+        (pair, crate::ice::client_check(&pair, &id, &[1; 8], 3, nominate))
+    }
+
+    fn verified_answer(datagram: &[u8], pwd: &[u8; 24], peer: SocketAddr) -> bool {
+        crate::ice::Message::parse(datagram).is_some_and(|message| {
+            message.kind == crate::ice::BINDING_SUCCESS && message.verify(pwd) && message.xor_mapped_address() == Some(peer)
+        })
+    }
+
+    /// §3.6: an opening check from a new address is answered under its password's pwd — found among several by its ufrag —
+    /// and nothing is kept; one under no password of the server's, or tampered with, gets nothing.
+    #[test]
+    fn an_opening_check_is_answered_under_its_password_and_nothing_else_is() {
+        let (mut engine, _events) = fixture_engine_of(&["first-password", "second-password"]);
+        let peer = SocketAddr::from(([198, 51, 100, 30], 47000));
+        let (pair, check) = ice_check("second-password", b"Ab1/", true);
+        let sent = answers(&mut engine, peer, &check);
+        assert_eq!(sent.len(), 1);
+        assert!(verified_answer(&sent[0], &pair.ps, peer));
+        assert_eq!(sent[0].len(), 64);
+        assert!(engine.sessions.is_empty() && engine.dtls_handshakes.is_empty());
+        let (_, stranger) = ice_check("not-a-password", b"Ab1/", false);
+        assert!(answers(&mut engine, peer, &stranger).is_empty());
+        let mut tampered = check.clone();
+        tampered[40] ^= 1;
+        assert!(answers(&mut engine, peer, &tampered).is_empty());
+        // the controlled side's check (a server's, reflected) and an answer open nothing
+        let reflected = crate::ice::server_check(&pair, &crate::ice::drawn_transaction(&[2; 12]), &[3; 8], 1);
+        assert!(answers(&mut engine, peer, &reflected).is_empty());
+        assert!(answers(&mut engine, peer, &sent[0]).is_empty());
+    }
+
+    /// The review's Round 4: hundreds of phones' allocations share one VK relay address, so 300 opening checks from one
+    /// address in a tick are all answered — the tick's setup budget is the only bound, as for any stranger's datagram.
+    #[test]
+    fn opening_checks_from_one_relay_address_are_not_queued_behind_each_other() {
+        let (mut engine, _events) = fixture_engine("relay-password");
+        let peer = SocketAddr::from(([198, 51, 100, 31], 3478));
+        engine.setup_budget = SETUP_BUDGET_PER_TICK;
+        let mut answered = 0;
+        for index in 0..300u32 {
+            let c = crate::ice::drawn_transaction(&[index as u8; 12])[..4].try_into().unwrap();
+            let (pair, check) = ice_check("relay-password", &c, false);
+            answered += answers(&mut engine, peer, &check).iter().filter(|a| verified_answer(a, &pair.ps, peer)).count();
+        }
+        assert_eq!(answered, 300);
+        assert_eq!(engine.setup_budget, SETUP_BUDGET_PER_TICK - 300);
+        engine.setup_budget = 0;
+        let (_, check) = ice_check("relay-password", b"zzzz", false);
+        assert!(answers(&mut engine, peer, &check).is_empty(), "a spent budget");
+    }
+
+    /// §3.5: a session's checks are answered and count as its inbound, spending no setup slot; the server checks back —
+    /// at once after the session's first, then 2.3–2.7 s after its last, on any inbound packet, while the client checked
+    /// within 6 s — and its check verifies under the client's pwd.
+    #[test]
+    fn a_session_that_checks_is_answered_and_checked_back_while_it_checks() {
+        let (mut engine, _events) = fixture_engine("call-password");
+        let (peer, key, slot) = call_session(&mut engine, 32, false);
+        engine.setup_budget = 0;
+        engine.monotonic_ms = 10_000;
+        let (pair, check) = ice_check("call-password", b"Run1", false);
+        let sent = answers(&mut engine, peer, &check);
+        assert_eq!(sent.len(), 2, "the answer, then the server's own check");
+        assert!(verified_answer(&sent[0], &pair.ps, peer));
+        let own = crate::ice::Message::parse(&sent[1]).unwrap();
+        assert_eq!(own.kind, crate::ice::BINDING_REQUEST);
+        assert!(own.verify(&pair.pc) && !own.is_controlling());
+        assert_eq!(own.ufrags(), Some((pair.c, pair.s)));
+        assert_eq!(engine.sessions[slot].last_inbound_ms, 10_000);
+        // within 2.3 s: data and checks bring no check of the server's
+        engine.monotonic_ms = 12_299;
+        assert_eq!(answers(&mut engine, peer, &client_srtp_seq(&key, 2, b"data")).len(), 0);
+        assert_eq!(answers(&mut engine, peer, &ice_check("call-password", b"Run1", false).1).len(), 1);
+        // past 2.7 s: the next inbound packet brings it
+        engine.monotonic_ms = 12_701;
+        let after_data = answers(&mut engine, peer, &client_srtp_seq(&key, 3, b"data"));
+        assert_eq!(after_data.len(), 1);
+        assert!(crate::ice::Message::parse(&after_data[0]).unwrap().verify(&pair.pc));
+        // the client stopped checking (its screen went off): 6 s after its last, the server stops too
+        engine.monotonic_ms = 18_400;
+        assert_eq!(answers(&mut engine, peer, &client_srtp_seq(&key, 4, b"data")).len(), 0);
+        // a run's new ufrag (the app restarted on the same relay address) makes the session's pair again
+        let (second, check) = ice_check("call-password", b"Run2", false);
+        let sent = answers(&mut engine, peer, &check);
+        assert!(verified_answer(&sent[0], &second.ps, peer));
+        assert_eq!(engine.sessions[slot].ice.as_ref().unwrap().pair, second);
+        // another password's check from the session's address is not this session's
+        let (_, foreign) = ice_check("not-a-password", b"Run2", false);
+        assert!(answers(&mut engine, peer, &foreign).is_empty());
+    }
+
+    /// The classifier takes STUN only: a session's data never reaches it, and a client that never checks never gets the
+    /// server's checks.
+    #[test]
+    fn a_client_that_never_checks_gets_no_check() {
+        let (mut engine, _events) = fixture_engine("call-password");
+        let (peer, key, slot) = call_session(&mut engine, 33, false);
+        for (seq, ms) in [(2u16, 1_000u64), (3, 5_000), (4, 20_000)] {
+            engine.monotonic_ms = ms;
+            assert!(answers(&mut engine, peer, &client_srtp_seq(&key, seq, b"data")).is_empty());
+        }
+        assert!(engine.sessions[slot].ice.is_none());
+        assert!(crate::ice::is_stun(&ice_check("call-password", b"abcd", false).1));
+        assert!(!crate::ice::is_stun(&client_srtp_seq(&key, 5, b"data")));
     }
 }

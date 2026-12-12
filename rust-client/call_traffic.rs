@@ -10,6 +10,11 @@
 //! - **The server numbers voice and video apart (card p3-rtp-header-like-vk):** `rtp-v1` in every connect line, as
 //!   `call-v1`; read by every wrap of the run ([`server_splits`]): video goes on its own SSRC with its own sequence only
 //!   toward a server that said it, since an older one keeps one replay window a stream.
+//! - **The server answers ICE checks (card p3-ice-in-channel, plan CARD6-ICE §3.4):** `ice-v1` in every connect line, the
+//!   run's one word on checks, unknown until the first line: it sets the wait before a stream's ChannelBind (up to 1 s
+//!   unless the run knows the server is old) and consent (on while the server answers and the screen is on). Every stream
+//!   opens with a check whatever the word says — a server can be updated or rolled back between two streams. The run's
+//!   ICE identity (its ufrag, tie-breaker and network id) is drawn once, as one real call has one.
 
 use crate::call_shape::{CallState, Draw, Due};
 use crate::packet::{PacketBuf, PacketPool};
@@ -27,17 +32,74 @@ struct Run {
     said: AtomicU8,
     /// `rtp-v1`: read on every packet's wrap.
     splits: AtomicBool,
+    /// `ice-v1`
+    ice: watch::Sender<IceWord>,
+    /// What the log said last of the checks, as `said`.
+    ice_said: AtomicU8,
+    identity: RunIce,
 }
 
 impl Run {
     fn new() -> Self {
+        let random = rand::random::<[u8; 15]>();
+        let mut c = [0u8; crate::ice::UFRAG_LEN];
+        crate::ice::draw(&random[..4], &mut c);
         Self {
             server: watch::channel(false).0,
             rest: watch::channel(false).0,
             said: AtomicU8::new(0),
             splits: AtomicBool::new(false),
+            ice: watch::channel(IceWord::Unknown).0,
+            ice_said: AtomicU8::new(0),
+            identity: RunIce {
+                c,
+                tie_breaker: random[4..12].try_into().unwrap_or_default(),
+                // a small number, as VK's app sends (3 on Wi-Fi, 4 on mobile data, measured)
+                network_id: 1 + u16::from(random[12] % 5),
+            },
         }
     }
+}
+
+/// What the run knows of its server and the checks: nothing before its first connect line, then that line's word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IceWord {
+    Unknown,
+    Answers,
+    Old,
+}
+
+/// The run's ICE identity: one ufrag, one tie-breaker, one network id for all its streams, as one call has.
+#[derive(Clone, Copy, Debug)]
+pub struct RunIce {
+    pub c: [u8; crate::ice::UFRAG_LEN],
+    pub tie_breaker: [u8; 8],
+    pub network_id: u16,
+}
+
+/// A connect line's word on checks (`ice-v1` in it or not); «Логи» says it once, and again when it changes.
+pub fn server_checks(answers: bool) {
+    let word = if answers { 2 } else { 1 };
+    let changed = with_run(|run| {
+        run.ice.send_replace(if answers { IceWord::Answers } else { IceWord::Old });
+        run.ice_said.swap(word, Ordering::AcqRel) != word
+    });
+    if changed {
+        if answers {
+            crate::log_error!("[ICE] Сервер отвечает на проверки: потоки открываются и держатся проверками, как звонок");
+        } else {
+            crate::log_error!("[ICE] Сервер без проверок (старая версия): потоки открываются без ожидания ответа");
+        }
+    }
+}
+
+/// The run's word on checks now: a stream start reads it once.
+pub fn ice_word() -> IceWord {
+    with_run(|run| *run.ice.borrow())
+}
+
+pub fn run_ice() -> RunIce {
+    with_run(|run| run.identity)
 }
 
 #[cfg(not(test))]
@@ -93,6 +155,7 @@ pub fn words() -> Words {
     with_run(|run| Words {
         server: run.server.subscribe(),
         rest: run.rest.subscribe(),
+        ice: run.ice.subscribe(),
     })
 }
 
@@ -104,6 +167,7 @@ pub const SILENT_AUDIO_STREAMS: usize = 3;
 pub struct Words {
     pub server: watch::Receiver<bool>,
     pub rest: watch::Receiver<bool>,
+    pub ice: watch::Receiver<IceWord>,
 }
 
 impl Words {
@@ -113,6 +177,39 @@ impl Words {
         let rest = *self.rest.borrow_and_update();
         let server = *self.server.borrow_and_update();
         id <= SILENT_AUDIO_STREAMS && rest && server
+    }
+
+    /// Consent's gate (plan §3.5): every stream checks while the run's server answers checks and the screen is on —
+    /// card 5's battery rule: at screen off the phone already wakes for the 10-s keepalives, and a check every 2.5 s a
+    /// stream would wake it four times as often.
+    pub fn consents(&mut self) -> bool {
+        let rest = *self.rest.borrow_and_update();
+        rest && *self.ice.borrow_and_update() == IceWord::Answers
+    }
+}
+
+/// Consent's pacing: a check every 2.3–2.7 s from the stream's own start (VK's app: 2.51 s; each stream's timer its
+/// own, as two agents' are), kept across the writer loop's passes as [`Silence`]'s.
+#[derive(Default)]
+pub struct Consent {
+    next: Option<Instant>,
+}
+
+pub const CONSENT_GAP_MS: (u32, u32) = (2_300, 2_700);
+
+impl Consent {
+    /// When the next check is due; none while the stream does not check, and the pacing starts over.
+    pub fn deadline(&mut self, on: bool, now: Instant, draw: &mut impl Draw) -> Option<Instant> {
+        if !on {
+            self.next = None;
+            return None;
+        }
+        Some(*self.next.get_or_insert_with(|| now + gap(CONSENT_GAP_MS, draw)))
+    }
+
+    /// The deadline came: the next one.
+    pub fn fire(&mut self, now: Instant, draw: &mut impl Draw) {
+        self.next = Some(now + gap(CONSENT_GAP_MS, draw));
     }
 }
 
@@ -269,6 +366,44 @@ mod tests {
         assert_eq!(silence.deadline(false, ms(1150), &mut Low), None);
         assert_eq!(silence.deadline(true, ms(2000), &mut Low), Some(ms(2380)));
         assert_eq!(silence.fire(ms(2380), 10, &mut Low), Some(crate::call_shape::COMFORT_NOISE_LEN.0 as usize));
+    }
+
+    /// Card p3-ice-in-channel: the run's word on checks is unknown until a connect line, then that line's; consent only
+    /// while it says «answers» and the screen is on.
+    #[test]
+    fn the_checks_word_follows_connect_lines_and_consent_the_screen() {
+        let mut words = words();
+        assert_eq!(ice_word(), IceWord::Unknown);
+        rest(true);
+        assert!(!words.consents(), "before the server said");
+        server_checks(true);
+        assert_eq!(ice_word(), IceWord::Answers);
+        assert!(words.consents());
+        rest(false);
+        assert!(!words.consents(), "after DIM");
+        rest(true);
+        server_checks(false);
+        assert_eq!(ice_word(), IceWord::Old, "a server rolled back mid-run is heard");
+        assert!(!words.consents());
+        server_checks(true);
+        assert!(words.consents(), "and one updated mid-run");
+        let identity = run_ice();
+        assert_eq!(identity.c, run_ice().c, "one ufrag a run");
+        assert!((1..=5).contains(&identity.network_id));
+    }
+
+    #[test]
+    fn consent_goes_every_2_3_to_2_7_s_only_while_on() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut consent = Consent::default();
+        assert_eq!(consent.deadline(false, t0, &mut Low), None);
+        assert_eq!(consent.deadline(true, t0, &mut Low), Some(ms(2_300)));
+        assert_eq!(consent.deadline(true, ms(1_000), &mut Low), Some(ms(2_300)), "a pass does not push it back");
+        consent.fire(ms(2_300), &mut Low);
+        assert_eq!(consent.deadline(true, ms(2_300), &mut Low), Some(ms(4_600)));
+        assert_eq!(consent.deadline(false, ms(3_000), &mut Low), None);
+        assert_eq!(consent.deadline(true, ms(9_000), &mut Low), Some(ms(11_300)), "on again: a full gap later");
     }
 
     /// C3: the decoys go in free packets only.
