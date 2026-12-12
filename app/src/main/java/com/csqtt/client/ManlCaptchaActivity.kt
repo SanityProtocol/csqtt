@@ -228,17 +228,24 @@ class ManlCaptchaActivity : ComponentActivity() {
         view.loadUrl(target)
     }
 
-    // an opaque screen stops the activity under it: counted as the app in front, as its translucent self let the activity
-    // under it be, so a notice meant for the background does not pop up over it (the review's F4)
+    /** Counted in [MainActivity.activeActivities] from this start to its stop: over the app's own task only. */
+    private var countedInFront = false
+
+    // an opaque screen stops the activity under it: over the app it is counted as the app in front, as its translucent
+    // self let the activity under it be, so a notice meant for the background does not pop up over it (the review's F4);
+    // alone in its task (opened from the notice with the app gone) it is not, so a stop's cause is still posted — the
+    // screen closes onto the launcher, where no app tells it (the verify's V1)
     override fun onStart() {
         super.onStart()
         ManlCaptchaWebViewManager.screenStarted = true
-        MainActivity.activeActivities++
+        countedInFront = !isTaskRoot
+        if (countedInFront) MainActivity.activeActivities++
     }
 
     override fun onStop() {
+        if (countedInFront) MainActivity.activeActivities = (MainActivity.activeActivities - 1).coerceAtLeast(0)
+        countedInFront = false
         ManlCaptchaWebViewManager.screenStarted = false
-        MainActivity.activeActivities = (MainActivity.activeActivities - 1).coerceAtLeast(0)
         super.onStop()
     }
 

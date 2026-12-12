@@ -26,7 +26,8 @@ import java.util.concurrent.atomic.AtomicInteger
 /**
  * The captcha screen (P3 B6b-4, F-Captcha): its header and line, the wait between asks in the page's place, ✕ that hides
  * the screen and leaves the need, and «Отменить и выключить VPN», which stops the run and closes it (B1's carry: «to be
- * closed before any release»); the screen counts as the app in front, and «Оформление» reaches VK's page and the bars.
+ * closed before any release»); over the app the screen counts as the app in front, alone it does not, and «Оформление»
+ * reaches VK's page and the bars.
  */
 @RunWith(AndroidJUnit4::class)
 class CaptchaScreenTest {
@@ -69,8 +70,8 @@ class CaptchaScreenTest {
         val activeBefore = MainActivity.activeActivities
         ActivityScenario.launch<ManlCaptchaActivity>(ManlCaptchaWebViewManager.promptIntent(context)).use { scenario ->
             compose.waitUntil(10_000) { shown("Проверка VK") }
-            // the opaque screen stops the activity under it: it counts as the app in front (the review's F4)
-            assertTrue("the screen counts as the app in front", MainActivity.isForeground)
+            // alone in its task, as opened from the notice with the app gone, it is not the app in front (the verify's V1)
+            assertEquals("alone, the screen is not counted as the app in front", activeBefore, MainActivity.activeActivities)
             assertTrue(shown("VK просит подтвердить, что вы не робот. После ответа подключение продолжится само."))
             assertTrue("the wait in the page's place", shown("ВК пришлёт новую капчу в течение пары минут — экран обновится сам."))
             assertTrue(shown("Отменить и выключить VPN"))
@@ -91,8 +92,31 @@ class CaptchaScreenTest {
     }
 
     /**
+     * Over the app the opaque screen stops MainActivity and counts in its place as the app in front (the review's F4), so
+     * a notice meant for the background is not posted over it; it gives the count back when it closes onto the app.
+     */
+    @Test
+    fun overTheAppTheScreenCountsAsTheAppInFront() {
+        ActivityScenario.launch(MainActivity::class.java).use { main ->
+            compose.waitUntil(10_000) { main.state == Lifecycle.State.RESUMED }
+            val countOfTheApp = MainActivity.activeActivities
+            main.onActivity { it.startActivity(ManlCaptchaWebViewManager.promptIntent(it)) }
+            compose.waitUntil(10_000) { shown("Проверка VK") }
+            compose.waitUntil(5_000) { main.state == Lifecycle.State.CREATED }
+            assertEquals("over the app, the screen counts in the stopped app's place", countOfTheApp, MainActivity.activeActivities)
+            // the need ends: the screen closes onto the app
+            ManlCaptchaWebViewManager.cancelCaptcha()
+            compose.waitUntil(5_000) { main.state == Lifecycle.State.RESUMED }
+            // the screen stops after the app under it resumes: its count is given back then
+            compose.waitUntil(5_000) { MainActivity.activeActivities == countOfTheApp }
+            assertEquals("the screen's count given back", countOfTheApp, MainActivity.activeActivities)
+        }
+    }
+
+    /**
      * «Оформление» reaches VK's page and the system bars (the review's F1 F2): with «Тёмная» the page is told dark
-     * (`prefers-color-scheme`) and the status bar's icons are light, with «Светлая» the other way, whatever the phone's mode.
+     * (`prefers-color-scheme`) and the status bar's icons are light, with «Светлая» the other way — run on the bench's
+     * phone, which is light.
      */
     @Test
     fun thePageAndTheBarsFollowTheAppsTheme() {
