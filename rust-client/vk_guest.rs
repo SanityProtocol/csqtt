@@ -49,6 +49,7 @@ pub const EVENT_PROVIDERS_REFUSED: &str = "PROVIDERS_REFUSED";
 pub const EVENT_DION_UNREACHABLE: &str = "DION_UNREACHABLE";
 const DION_UNREACHABLE_TEXT: &str = "Из этой сети Dion не отвечает";
 const DION_ROOMS_DEAD_TEXT: &str = "Комната Dion не работает";
+pub const DION_OWN_ROOM_DEAD_TEXT: &str = "Своя комната Dion не работает";
 const GUEST_CLOSED_TEXT: &str = "VK закрыл вход гостям";
 const GUEST_UNREACHABLE_TEXT: &str = "Из этой сети нет входа гостем";
 const LINKS_DEAD_TEXT: &str = "Нет рабочих ссылок VK Teams";
@@ -244,6 +245,20 @@ impl std::fmt::Display for GuestError {
 }
 
 impl std::error::Error for GuestError {}
+
+/// Card p3-dion-account (plan CALL-PROVIDERS §20.5 K4): VK refused «Свой звонок» at its start by every identity the run
+/// allows — its guest refused and the phone has no account, or the account refused — in a run that holds the phone's own
+/// Dion room: nothing is said here, rule 2 says the switch or the stop. No answer is never one (its own stop stands).
+#[derive(Debug)]
+pub struct OwnRefused(pub String);
+
+impl std::fmt::Display for OwnRefused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.0)
+    }
+}
+
+impl std::error::Error for OwnRefused {}
 
 /// The guests of a run: the gate, and each pair of credential sets' guest split by relay host. A guest makes its own call
 /// («Свой звонок»), or joins one of the run's VK Teams links («По ссылкам», [`Links`]).
@@ -585,6 +600,8 @@ pub struct OwnCall {
     no_account: AtomicBool,
     /// The credential sets the account's call served: only their readies let its creator leave (the review's F3)
     account_ids: Arc<StdMutex<std::collections::HashSet<usize>>>,
+    /// Card p3-dion-account: the run holds the phone's own Dion room — a refusal at the start comes back as [OwnRefused]
+    reserve: bool,
 }
 
 struct CreatorLeave {
@@ -635,7 +652,15 @@ impl OwnCall {
             closed_said: AtomicBool::new(false),
             no_account: AtomicBool::new(false),
             account_ids: Arc::new(StdMutex::new(std::collections::HashSet::new())),
+            reserve: false,
         }
+    }
+
+    /// Card p3-dion-account (§20.5 K4): the run holds the phone's own Dion room, so VK's refusal at the start is rule 2's
+    /// to say ([OwnRefused]), whether VK is the main or the reserve. In the middle of a run VK's refusals stay as built.
+    pub fn with_reserve(mut self, reserve: bool) -> Self {
+        self.reserve = reserve;
+        self
     }
 
     /// The run's start: under «Аккаунт VK» the account's call; else the first guest — and under «Авто», when the guest
@@ -701,6 +726,13 @@ impl OwnCall {
                 if error.downcast_ref::<crate::vk_account::NoAccountGiven>().is_some() {
                     // «Авто» with no account on the phone: a guest only from here
                     self.no_account.store(true, Ordering::Release);
+                    // card p3-dion-account: in a run with the phone's own Dion room, no account after a REFUSED guest (or
+                    // under «Свой аккаунт», with no guest) is VK refusing — rule 2's to say; a guest with no answer keeps
+                    // its own stop below
+                    if self.reserve && at_start && because.is_none_or(GuestError::refuses) {
+                        let why = because.map_or_else(|| error.to_string(), |guest| format!("{guest}; {error}"));
+                        return Err(OwnRefused(why).into());
+                    }
                     if let Some(guest) = because
                         && (at_start || !matches!(guest, GuestError::NoAnswer(_)))
                     {
@@ -710,6 +742,9 @@ impl OwnCall {
                         crate::log_error!("[VK TEAMS] Аккаунта VK на телефоне нет: дальше только гостем");
                     }
                 } else if at_start && let Some(unusable) = crate::vk_account::unusable_of(&error) {
+                    if self.reserve {
+                        return Err(OwnRefused(unusable.user_message()).into());
+                    }
                     self.events.error(&unusable.event_code(), &unusable.user_message(), true);
                 }
                 Err(error)
@@ -811,11 +846,20 @@ pub struct LinkRun {
     /// card p3-dion: the other provider has links of the run to go on with (rule 2, plan §17.3 K4–K5): a refusal goes
     /// there, at the start through main and in the middle through a restart
     reserve: bool,
+    /// card p3-dion-account (§20.5 K3): the one room is the phone's own («Свой звонок» on Dion) — its death is said by its
+    /// `CALL_UNAVAILABLE` alone, and the app makes a new room and starts the run again on it
+    own_room: bool,
 }
 
 impl LinkRun {
     pub fn new(guests: Guests, auto: bool, events: Events, cancel: CancellationToken) -> Self {
-        Self { guests, auto, events, cancel, ended: AtomicBool::new(false), reserve: false }
+        Self { guests, auto, events, cancel, ended: AtomicBool::new(false), reserve: false, own_room: false }
+    }
+
+    /// Card p3-dion-account: the run's room is the phone's own.
+    pub fn own_room(mut self) -> Self {
+        self.own_room = true;
+        self
     }
 
     /// Card p3-dion: the run has a reserve provider (its links are in the run).
@@ -835,7 +879,10 @@ impl LinkRun {
         match self.guests.first().await {
             Ok(()) => {
                 self.events.identity("guest", "");
-                if self.dion() {
+                if self.own_room {
+                    // never the room's link: it lets anyone make guests on the phone's account (§20.5 K6)
+                    crate::log_error!("[DION] Вход: гость, своя комната");
+                } else if self.dion() {
                     crate::log_error!("[DION] Вход: гость, комната Dion");
                 } else {
                     crate::log_error!("[VK TEAMS] Вход: гость, ссылки VK Teams");
@@ -863,6 +910,9 @@ impl LinkRun {
     pub async fn credentials(&self, credential_id: usize) -> Result<TurnCredentials> {
         match self.guests.credentials(credential_id).await {
             Ok(credentials) => Ok(credentials),
+            // the phone's own room died: its CALL_UNAVAILABLE was said, the app makes a new room and replaces this process
+            // (an end of the run now would race it); the streams up stay up
+            Err(GuestError::LinksDead) if self.own_room => bail!("{DION_OWN_ROOM_DEAD_TEXT}"),
             Err(error @ (GuestError::Refused(Refusal::Closed(_)) | GuestError::LinksDead | GuestError::DionRefused(_))) => {
                 if !self.ended.swap(true, Ordering::AcqRel) {
                     let dion = self.dion();
@@ -1426,6 +1476,102 @@ pub(crate) mod tests {
         assert!(teams.steps().is_empty());
         assert_eq!(identities(&events), vec![r#"{"identity":"account","reason":""}"#]);
     }
+    // ------------------------------------------------------------ card p3-dion-account: beside the phone's own room
+
+    fn refused_own<T>(result: Result<T>) -> Option<String> {
+        match result {
+            Ok(_) => panic!("expected the start to refuse"),
+            Err(error) => error.downcast::<OwnRefused>().ok().map(|refused| refused.0),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn beside_the_own_room_a_refused_guest_with_no_account_is_vk_refusing_unsaid() {
+        // «Авто»: the guest refused, the app gives no first token — rule 2's refusal, no stop said
+        let teams = Teams::healthy();
+        teams.answer("rapi/auth/guest", 200, json!({"status": {"code": 40300}}));
+        let script = Arc::new(Script::default());
+        let (account, asked) = crate::vk_account::tests::deferred_account_with(&script);
+        let events = Events::new(true);
+        let call = own_call(Identity::Auto, &teams, Some(account.clone()), &events).with_reserve(true);
+        let answer = answer_when_asked(&account, &asked, "");
+        let why = refused_own(call.start().await).expect("OwnRefused");
+        answer.await.unwrap();
+        assert!(why.contains(GUEST_CLOSED_TEXT), "{why}");
+        assert!(errors(&events).is_empty(), "rule 2 says the switch or the stop: {:?}", errors(&events));
+        // the guest with NO ANSWER and no account: the network's — the guest path's own stop, never the reserve's turn
+        let teams = Teams::healthy();
+        for _ in 0..3 {
+            teams.fail("rapi/auth/guest");
+        }
+        let (account, asked) = crate::vk_account::tests::deferred_account_with(&Arc::new(Script::default()));
+        let events = Events::new(true);
+        let call = own_call(Identity::Auto, &teams, Some(account.clone()), &events).with_reserve(true);
+        let answer = answer_when_asked(&account, &asked, "");
+        assert!(refused_own(call.start().await).is_none());
+        answer.await.unwrap();
+        let said = errors(&events);
+        assert!(said.len() == 1 && said[0].contains(EVENT_GUEST_UNREACHABLE) && said[0].contains(r#""fatal":true"#), "{said:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn beside_the_own_room_the_account_refused_or_missing_at_the_start_is_vk_refusing_unsaid() {
+        // «Свой аккаунт» with the account refused by VK (API 18): unsaid — and as built without the room
+        for reserve in [true, false] {
+            let script = Arc::new(Script::default());
+            script.answer("messages.getCallToken", json!({"error": {"error_code": 18, "error_msg": "deleted"}}));
+            let (account, _) = crate::vk_account::tests::account_with(&script, "install-id", None);
+            let events = Events::new(true);
+            let call = own_call(Identity::Account, &Teams::healthy(), Some(account), &events).with_reserve(reserve);
+            let refused = refused_own(call.start().await);
+            let said = errors(&events);
+            if reserve {
+                assert!(refused.is_some_and(|why| why.contains("Аккаунт VK недоступен")) && said.is_empty(), "{said:?}");
+            } else {
+                assert!(refused.is_none() && said.len() == 1 && said[0].contains("VK_ACCOUNT_18"), "{said:?}");
+            }
+        }
+        // «Свой аккаунт» with no account on the phone (no token at the start, none given when asked): unsaid
+        let (account, asked) = crate::vk_account::tests::deferred_account_with(&Arc::new(Script::default()));
+        let events = Events::new(true);
+        let call = own_call(Identity::Account, &Teams::healthy(), Some(account.clone()), &events).with_reserve(true);
+        let answer = answer_when_asked(&account, &asked, "");
+        assert!(refused_own(call.start().await).is_some());
+        answer.await.unwrap();
+        assert!(errors(&events).is_empty(), "{:?}", errors(&events));
+        // a guest that gets in, or an account that works, runs VK as built
+        let teams = Teams::healthy();
+        let events = Events::new(true);
+        let (hash, _) = own_call(Identity::Auto, &teams, None, &events).with_reserve(true).start().await.unwrap();
+        assert_eq!(hash, GUEST_HASH);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_own_rooms_death_in_the_middle_is_said_by_its_call_unavailable_alone() {
+        let dion = Arc::new(DionFake::default());
+        let (events, cancel) = (Events::new(true), CancellationToken::new());
+        let run = dion_run(&dion, true, &events, &cancel).own_room();
+        run.start().await.unwrap();
+        dion.answer("/conference/v1/events/slug/room-one", 404, Value::Null);
+        let error = run.credentials(3).await.err().expect("the dead room gives nothing");
+        assert!(error.to_string().contains(DION_OWN_ROOM_DEAD_TEXT), "{error:#}");
+        // asked again: nothing more sent, nothing more said
+        let sent = dion.sent.lock().unwrap().len();
+        assert!(run.credentials(5).await.is_err());
+        assert_eq!(dion.sent.lock().unwrap().len(), sent);
+        assert!(errors(&events).is_empty(), "no stop, no restart word: the app replaces the run ({:?})", errors(&events));
+        assert!(!cancel.is_cancelled(), "the process stays up for the app's replacement (K3)");
+        assert_eq!(unavailable(&events).len(), 1, "the room's CALL_UNAVAILABLE, once");
+        // a refusal of the room's guests stays card C's rule 2: a restart toward VK
+        let dion = Arc::new(DionFake::default());
+        let (events, cancel) = (Events::new(true), CancellationToken::new());
+        let run = dion_run(&dion, true, &events, &cancel).own_room();
+        run.start().await.unwrap();
+        dion.answer("/platform/v1/users/register/guest", 403, json!({}));
+        assert!(run.credentials(3).await.is_err());
+        assert!(cancel.is_cancelled() && errors(&events)[0].contains(EVENT_LINK_RUN_RESTARTS));
+    }
+
     // ------------------------------------------------------------ «По ссылкам» as a guest (card p3-teams-links)
 
     const CODE1: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1";

@@ -293,7 +293,7 @@ async fn run(arguments: Arguments) -> Result<i32> {
     // «По ссылкам» (`-vk-auth-mode account`): VK hashes joined by the account, VK Teams links joined by guests — which
     // the run takes is decided at its start (card p3-teams-links, plan CALL-PROVIDERS §13 C2)
     let links_way = !js_hash_mode && !server_mode && vk_auth_mode.eq_ignore_ascii_case("account");
-    let js_auth_mode = if vk_auth_mode == "auto_js" && !js_hash_mode {
+    let mut js_auth_mode = if vk_auth_mode == "auto_js" && !js_hash_mode {
         crate::log_error!(
             "[КЛИЕНТ] Предупреждение: режим «Свой звонок» неприменим без своего звонка, переключаем на vkcalls"
         );
@@ -311,8 +311,10 @@ async fn run(arguments: Arguments) -> Result<i32> {
         "dion" => true,
         other => bail!("[КЛИЕНТ] Неизвестный провайдер: «{other}» (vk или dion)"),
     };
-    // a VK Teams guest cannot join a VK call (M-T4, 1114), nor an account a Teams one: each kind its own identity
-    let call_links = if links_way { parse_links(&arguments.vk) } else { worker::CallLinks::default() };
+    // a VK Teams guest cannot join a VK call (M-T4, 1114), nor an account a Teams one: each kind its own identity.
+    // «Свой звонок» reads them too (card p3-dion-account, §20.5 K1): the phone's own Dion room, when the app gives one
+    let call_links = if links_way || js_hash_mode { parse_links(&arguments.vk) } else { worker::CallLinks::default() };
+    let own_room = own_room_of(js_hash_mode, identity, &call_links.dion);
     let teams_first = links_way && identity != vk_guest::Identity::Account && !call_links.teams.is_empty();
     let own_identity = if js_hash_mode || links_way { identity } else { vk_guest::Identity::Account };
     let password = std::env::var("CSQTT_PASSWORD").unwrap_or_default();
@@ -340,7 +342,7 @@ async fn run(arguments: Arguments) -> Result<i32> {
     let bootstrap = if js_hash_mode || links_way { Some(read_vk_js_bootstrap(&mut stdin).await?) } else { None };
     // card p3-dion (§17.3 K4): which provider's links the run holds — VK: Teams links a guest joins, VK hashes the account
     // joins; Dion: rooms a guest joins. The reserve is the other provider, taken only on a refusal and only with its links.
-    let dion_rooms = links_way && !call_links.dion.is_empty();
+    let dion_rooms = (links_way && !call_links.dion.is_empty()) || own_room;
     let vk_links = links_way
         && ((identity != vk_guest::Identity::Account && !call_links.teams.is_empty())
             || (identity != vk_guest::Identity::Guest && !call_links.vk.is_empty()));
@@ -392,7 +394,9 @@ async fn run(arguments: Arguments) -> Result<i32> {
         } else {
             Some(vk_guest::Guests::new(Box::new(vk_account::HttpTransport::new(&session_profile)?)))
         };
-        Some(Arc::new(vk_guest::OwnCall::new(own_identity, guests, account.clone(), js_auth_mode, events.clone())))
+        Some(Arc::new(
+            vk_guest::OwnCall::new(own_identity, guests, account.clone(), js_auth_mode, events.clone()).with_reserve(own_room),
+        ))
     } else {
         None
     };
@@ -443,12 +447,13 @@ async fn run(arguments: Arguments) -> Result<i32> {
         let device_id = device_id.as_deref();
         async move {
             let rooms = vk_guest::Links::rooms(call_links.dion.clone(), link_turn(device_id), events.clone());
-            let run = Arc::new(
-                vk_guest::LinkRun::new(vk_guest::Guests::joining_dion(transport()?, rooms), false, events.clone(), cancel.clone())
-                    .with_reserve(others),
-            );
+            let run = vk_guest::LinkRun::new(vk_guest::Guests::joining_dion(transport()?, rooms), false, events.clone(), cancel.clone())
+                .with_reserve(others);
+            let run = Arc::new(if own_room { run.own_room() } else { run });
             match run.start().await {
                 Ok(()) => Ok(Took::Runs(Some(run))),
+                // the phone's own room is dead (its CALL_UNAVAILABLE said): the app's to replace, never rule 2's (K3)
+                Err(vk_guest::GuestError::LinksDead) if own_room => Err(own_room_dead_at_start(cancel, events, OWN_ROOM_GUARD).await),
                 Err(error) if others && error.refuses() => {
                     let reason = if matches!(error, vk_guest::GuestError::LinksDead) { "rooms" } else { "closed" };
                     Ok(Took::Refused { reason, why: error.to_string() })
@@ -461,17 +466,33 @@ async fn run(arguments: Arguments) -> Result<i32> {
             }
         }
     };
+    // card p3-dion-account (§20.5 K2): «Свой звонок» with the phone's own room — rule 2 between VK's own call as built and
+    // the room's guests; the own call VK's path starts is kept for the run (K7)
+    let own_started = std::sync::Mutex::new(None);
+    let own_vk_path = |_others: bool| {
+        let (own_call, own_started) = (own_call.as_ref(), &own_started);
+        async move { own_vk_path(own_call.context("свой звонок не создан")?, own_started).await }
+    };
     let link_run = if links_way {
         rule_two(dion_first, vk_links, dion_rooms, &events, vk_path, dion_path).await?
+    } else if own_room {
+        rule_two(dion_first, true, true, &events, own_vk_path, dion_path).await?
     } else {
         None
     };
     let account_entry = links_way && link_run.is_none();
+    let mut own_call = own_call;
     if link_run.is_some() {
         vk_auth_mode = "links".to_owned();
+        // an own call on Dion (K7): no VK creator exists to hold or leave — no ready channel, no own call for VkAuth
+        js_auth_mode = false;
+        own_call = None;
     }
     let hash_source = if let Some(own_call) = own_call.as_ref() {
-        let (hash, active) = own_call.start().await?;
+        let (hash, active) = match own_started.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            Some(started) => started,
+            None => own_call.start().await?,
+        };
         js_calls = active;
         hash
     } else if let Some(run) = link_run.as_ref() {
@@ -831,6 +852,50 @@ async fn run(arguments: Arguments) -> Result<i32> {
         None => Ok(EXIT_NORMAL),
         Some(Termination::TunLost) => Ok(EXIT_TUN_LOST),
         Some(Termination::Fatal) => bail!("аварийное завершение TUN или UDP задачи"),
+    }
+}
+
+/// How long a start whose own Dion room is dead waits for the app's new room before it stops (card p3-dion-account, §20.5
+/// K3): the app's remake is bounded to 30 s, under it (§20.4).
+const OWN_ROOM_GUARD: Duration = Duration::from_secs(60);
+
+/// What VK's own call started at a «Свой звонок» start: the run's hash and the account's call when one was made.
+type OwnStart = (String, Option<vk_js_calls::ActiveCalls>);
+
+/// «Свой звонок» on the phone's own Dion room (card p3-dion-account, §20.5 K1, K7): a room given under «Авто» or «Свой
+/// аккаунт» — «Без входа» uses no account, and the room is an account's. No room: today's own call exactly.
+fn own_room_of(js_hash_mode: bool, identity: vk_guest::Identity, rooms: &[String]) -> bool {
+    js_hash_mode && identity != vk_guest::Identity::Guest && !rooms.is_empty()
+}
+
+/// VK's path of «Свой звонок» beside the phone's own room (card p3-dion-account, §20.5 K2, K4): the own call's start as
+/// built, kept in `started` for the run; VK refusing by every identity the run allows comes back unsaid (`OwnRefused`) as
+/// rule 2's refusal. Any other end is the own call's stop, said inside it.
+async fn own_vk_path(own_call: &vk_guest::OwnCall, started: &std::sync::Mutex<Option<OwnStart>>) -> Result<Took> {
+    match own_call.start().await {
+        Ok(start) => {
+            *started.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(start);
+            Ok(Took::Runs(None))
+        }
+        Err(error) => match error.downcast::<vk_guest::OwnRefused>() {
+            Ok(refused) => Ok(Took::Refused { reason: "closed", why: refused.0 }),
+            Err(error) => Err(error),
+        },
+    }
+}
+
+/// The phone's own Dion room is dead at the start (card p3-dion-account, §20.5 K3): its `CALL_UNAVAILABLE` was said, and
+/// the app makes a new room and replaces this process — so the start waits for that and never ends by itself (the app
+/// starts a run that ended with no fatal word again on the SAME parameters, which would race its remake). The run's cancel
+/// ends the wait quietly; the guard, with no replacement, ends it with the own room's stop.
+async fn own_room_dead_at_start(cancel: &CancellationToken, events: &Events, guard: Duration) -> anyhow::Error {
+    crate::log_error!("[DION] {}: ждём новую комнату от приложения", vk_guest::DION_OWN_ROOM_DEAD_TEXT);
+    tokio::select! {
+        _ = cancel.cancelled() => anyhow::anyhow!("[DION] {}", vk_guest::DION_OWN_ROOM_DEAD_TEXT),
+        _ = tokio::time::sleep(guard) => {
+            events.error(vk_guest::EVENT_PROVIDERS_REFUSED, "rooms", true);
+            anyhow::anyhow!("[DION] {}: новой комнаты нет за {} с", vk_guest::DION_OWN_ROOM_DEAD_TEXT, guard.as_secs())
+        }
     }
 }
 
@@ -1836,6 +1901,87 @@ mod worker_count_tests {
         assert_eq!(start(true, true, false, RUNS, RUNS), (vec![("vk", false)], none(), true));
         let (calls, said, ok) = start(true, false, false, RUNS, RUNS);
         assert!(calls.is_empty() && !ok && said.len() == 1 && said[0].contains(r#""code":"PROVIDERS_REFUSED""#) && said[0].contains("rooms"), "{said:?}");
+    }
+
+    fn errors_said(events: &Events) -> Vec<String> {
+        events.captured().into_iter().filter(|(kind, _)| kind == "ERROR").map(|(_, json)| json).collect()
+    }
+
+    #[test]
+    fn an_own_call_holds_the_room_only_under_auto_or_its_own_account() {
+        // card p3-dion-account (§20.5 K1, K7): «Без входа» may use no account — the room is one; no room, today's own call
+        let room = vec!["https://dion.vc/event/abc-def-ghi".to_owned()];
+        assert!(own_room_of(true, vk_guest::Identity::Auto, &room));
+        assert!(own_room_of(true, vk_guest::Identity::Account, &room));
+        assert!(!own_room_of(true, vk_guest::Identity::Guest, &room));
+        assert!(!own_room_of(true, vk_guest::Identity::Auto, &[]));
+        assert!(!own_room_of(false, vk_guest::Identity::Auto, &room), "«По ссылкам»'s rooms are the server's");
+        // the room arrives in the run's links env, read by kind (a VK hash beside it stays a VK hash)
+        let links = parse_links("https://dion.vc/event/abc-def-ghi");
+        assert_eq!((links.dion, links.vk.len(), links.teams.len()), (room.clone(), 0, 0));
+        // its account's first VK token is asked only if VK's path is taken (deferred under «Свой аккаунт» too)
+        assert!(deferred_first_token(vk_guest::Identity::Account, "", own_room_of(true, vk_guest::Identity::Account, &room)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_own_calls_vk_path_keeps_its_start_and_hands_a_refusal_to_rule_two_unsaid() {
+        use vk_guest::tests::{Fake, Teams};
+        let events = Events::new(true);
+        // a guest that gets in: VK runs, the own call's start kept for the run's hash
+        let call = vk_guest::OwnCall::new(
+            vk_guest::Identity::Auto,
+            Some(vk_guest::Guests::new(Box::new(Fake(Teams::healthy())))),
+            None,
+            true,
+            events.clone(),
+        )
+        .with_reserve(true);
+        let started = std::sync::Mutex::new(None);
+        assert!(matches!(own_vk_path(&call, &started).await.unwrap(), Took::Runs(None)));
+        assert_eq!(started.lock().unwrap().as_ref().map(|(hash, _)| hash.as_str()), Some(vk_guest::GUEST_HASH));
+        // the guest refused and the phone has no account (the app answers the first token's ask with none): rule 2's
+        // refusal, nothing said by the path
+        let teams = Teams::healthy();
+        teams.answer("rapi/auth/guest", 200, serde_json::json!({"status": {"code": 40300}}));
+        let (account, asked) = crate::vk_account::tests::deferred_account_with(&Arc::new(crate::vk_account::tests::Script::default()));
+        let events = Events::new(true);
+        let guests = Some(vk_guest::Guests::new(Box::new(Fake(teams))));
+        let call = vk_guest::OwnCall::new(vk_guest::Identity::Auto, guests, Some(account.clone()), true, events.clone()).with_reserve(true);
+        let answer = tokio::spawn(async move {
+            while asked.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            account.submit_answer(&crate::vk_account::tests::answer_line(""));
+        });
+        let started = std::sync::Mutex::new(None);
+        match own_vk_path(&call, &started).await.unwrap() {
+            Took::Refused { reason, why } => assert!(reason == "closed" && why.contains("VK закрыл вход гостям"), "{why}"),
+            Took::Runs(_) => panic!("VK refused"),
+        }
+        answer.await.unwrap();
+        assert!(started.lock().unwrap().is_none() && errors_said(&events).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_on_a_dead_own_room_waits_for_the_apps_new_room_then_stops() {
+        // card p3-dion-account (§20.5 K3): no exit before the guard — the app replaces the process with a new room
+        let (events, cancel) = (Events::new(true), CancellationToken::new());
+        let started = tokio::time::Instant::now();
+        let error = own_room_dead_at_start(&cancel, &events, OWN_ROOM_GUARD).await;
+        assert_eq!(started.elapsed(), Duration::from_secs(60));
+        let fatal = errors_said(&events);
+        assert!(fatal.len() == 1 && fatal[0].contains(r#""code":"PROVIDERS_REFUSED""#) && fatal[0].contains("rooms"), "{fatal:?}");
+        assert!(error.to_string().contains("Своя комната Dion не работает"));
+        // the run's cancel ends the wait quietly
+        let (events, cancel) = (Events::new(true), CancellationToken::new());
+        let waiting = tokio::spawn({
+            let (events, cancel) = (events.clone(), cancel.clone());
+            async move { own_room_dead_at_start(&cancel, &events, OWN_ROOM_GUARD).await }
+        });
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        cancel.cancel();
+        waiting.await.unwrap();
+        assert!(errors_said(&events).is_empty());
     }
 
     #[test]

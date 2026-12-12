@@ -635,6 +635,38 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_phones_account_calls_are_these_literal_requests() {
+        // card p3-dion-account (plan CALL-PROVIDERS §20.3 A3): the app sends the phone's own account's four calls from
+        // Kotlin (DionAccount.kt) — its test DionAccountTest holds these same literals, so neither copy drifts alone
+        let shape = |call: Call| (call.get, call.url, call.body, call.bearer, call.cookie);
+        assert_eq!(
+            shape(refresh("A1", "R1")),
+            (false, "https://api.dion.vc/platform/v1/auth/refresh/web".to_owned(), None, None, Some("vc-access-token=A1; vc-refresh-token=R1".to_owned()))
+        );
+        assert_eq!(shape(whoami("A1")), (true, "https://api.dion.vc/platform/v1/whoami".to_owned(), None, Some("A1".to_owned()), None));
+        assert_eq!(
+            shape(slug_generate("A1")),
+            (true, "https://api.dion.vc/conference/v1/events/slug/generate".to_owned(), None, Some("A1".to_owned()), None)
+        );
+        assert_eq!(
+            shape(room_create("abc-def-ghi", "A1")),
+            (
+                false,
+                "https://api.dion.vc/conference/v1/events".to_owned(),
+                Some(r#"{"event_params":["guest_access"],"is_impersonal_slug":true,"is_on_cloud":true,"slug":"abc-def-ghi"}"#.to_owned()),
+                Some("A1".to_owned()),
+                None
+            )
+        );
+        let browser = Browser::of("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+        assert_eq!(
+            browser.headers().map(|(name, value)| format!("{name}: {value}")),
+            ["d-platform: web", "d-browser-type: Chrome", "d-browser-version: 131.0.0.0", "d-device-type: desktop", "d-os: Mac OS", "d-os-version: 10.15.7"]
+                .map(str::to_owned)
+        );
+    }
+
+    #[test]
     fn a_room_link_is_dions_own_shape_only() {
         assert_eq!(link_slug("https://dion.vc/event/kqz-mtr-wpa"), Some("kqz-mtr-wpa"));
         assert_eq!(link_slug(" HTTPS://DION.VC/event/Ab_9x "), Some("Ab_9x"));
