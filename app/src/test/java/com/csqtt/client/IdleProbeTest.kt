@@ -93,6 +93,18 @@ class IdleProbeTest {
     }
 
     @Test
+    fun aDeadOwnDionRoomEndsTheCheckAtOnce() = runBlocking {
+        val room = "https://dion.vc/event/kqz-mtr-wpa"
+        val own = params(mode = CsqttConstants.VkAutoHash.MODE_AUTO_JS, links = room, token = "")
+            .copy(vkAuthMode = CsqttConstants.VkAuth.MODE_AUTO_JS, provider = Provider.DION)
+        assertTrue(coreOwnRoom(own))
+        val dead = event("CALL_UNAVAILABLE", """{"hash":"$room","code":951}""")
+        assertEquals(CoreEnd.Cause(StopCause.DION_ROOMS_DEAD), check(own).read(dead))
+        // «По ссылкам» holding a server's room beside VK links goes on without it, as its run does
+        assertNull(check(params(links = "$room,https://vk.com/call/join/${"v".repeat(24)}")).read(dead))
+    }
+
+    @Test
     fun aFatalWordReadsAsTheStartsOwnCause() = runBlocking {
         val end = check().read(event("ERROR", """{"code":"PROVIDERS_REFUSED","message":"rooms","fatal":true}"""))
         assertEquals(CoreEnd.Cause(StopCause.DION_ROOMS_DEAD), end)

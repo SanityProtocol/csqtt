@@ -272,6 +272,10 @@ internal class CoreCheck(
             }
             is TunnelEventParser.Event.Probe -> CoreEnd.Answer(TunnelProbe(event.result, event.ms, event.target))
             is TunnelEventParser.Event.CaptchaRequest -> CoreEnd.Cause(causes.captcha)
+            // card p3-dion-account: «Свой звонок»'s own Dion room is dead — the core waits for the run to make a new one, which a
+            // check does not (it keeps nothing of the run): the row says so now, not after the cap (the rebase check's R2)
+            is TunnelEventParser.Event.CallUnavailable ->
+                if (coreOwnRoom(params) && CallLinks.isDion(event.hash)) CoreEnd.Cause(StopCause.DION_ROOMS_DEAD) else null
             is TunnelEventParser.Event.Provider -> {
                 providerSwitched = true
                 null
