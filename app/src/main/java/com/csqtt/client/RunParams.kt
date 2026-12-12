@@ -192,9 +192,7 @@ internal fun sanitizeSrtpMode(mode: String?): String {
 /** The answer to a core's `VK_TOKEN_NEEDED`: the account's [key], its [token] ("" says the account is refused) and the [line] for stdin. */
 internal class TokenAnswer(val key: String, val token: String) {
     val line: String
-        get() = "VK_TOKEN:" + android.util.Base64.encodeToString(
-            org.json.JSONObject().put("token", token).toString().toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP,
-        )
+        get() = "VK_TOKEN:" + base64(org.json.JSONObject().put("token", token).toString())
 }
 
 /**
@@ -238,13 +236,24 @@ internal fun coreAccountRun(params: TunnelParams): Boolean =
         (params.vkHashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS || coreAuthMode(params) == CsqttConstants.VkAuth.MODE_ACCOUNT)
 
 internal fun accountBootstrapLine(token: String, deviceId: String): String =
-    "VK_JS_BOOTSTRAP:" + android.util.Base64.encodeToString(
-        org.json.JSONObject().put("token", token).put("device_id", deviceId).toString().toByteArray(Charsets.UTF_8),
-        android.util.Base64.NO_WRAP,
-    )
+    "VK_JS_BOOTSTRAP:" + base64(org.json.JSONObject().put("token", token).put("device_id", deviceId).toString())
 
 /** «С сервера»: the logins the phone kept (none: an empty value), the core's first stdin line as the account's bootstrap is. */
 internal fun serverLoginsBootstrapLine(logins: String): String =
-    "TURN_LOGINS_BOOTSTRAP:" + logins.takeIf { it.isNotBlank() }
-        ?.let { android.util.Base64.encodeToString(it.toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP) }
-        .orEmpty()
+    "TURN_LOGINS_BOOTSTRAP:" + logins.takeIf { it.isNotBlank() }?.let(::base64).orEmpty()
+
+/**
+ * «С сервера» whose core got no logins (D6), going on as «Свой звонок» on [account] ([RunKeeps.serverCallsExit]): what the
+ * run restarts with — and card B9's ping of the profile. [token]: the account's where it enters at once, else "".
+ */
+internal fun serverFallbackParams(params: TunnelParams, account: String, token: String): TunnelParams = params.copy(
+    vkHashMode = CsqttConstants.VkAutoHash.MODE_AUTO_JS,
+    vkAuthMode = CsqttConstants.VkAuth.MODE_AUTO_JS,
+    vkHashes = "",
+    vkAccount = account,
+    vkAccessToken = token,
+    serverFallback = true,
+)
+
+/** Base64 of [text]'s UTF-8, on one line: what the core's stdin lines carry (android.util.Base64's NO_WRAP is the same). */
+private fun base64(text: String): String = java.util.Base64.getEncoder().encodeToString(text.toByteArray(Charsets.UTF_8))

@@ -4,7 +4,6 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.os.SystemClock
-import android.util.Base64
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -29,7 +28,6 @@ import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
-import org.json.JSONObject
 
 import androidx.compose.runtime.Immutable
 
@@ -721,13 +719,14 @@ object TunnelManager {
      * attempt (review F3).
      */
     internal fun beginStartRequest(context: Context) {
+        // card p3-b9-ping (design V47): no ping's core beside a run — killed before this run's first session can be made
+        PingOwner.tunnelStarting()
         // B5g: the log keeps the last connection; this one starts under its own heading, before its VK calls are made
         LogBook.app.beginConnection()
         // card p3-battery-locks: its first lines go into the tail. A run restored behind a dark screen writes the tail
         // at no other moment (no stop, no error line, the screen never on): ended there, it left no record of its own,
         // and the next start could not say its end under them
         LogTail.requestSave(LogTail.STOP_SETTLE_MS)
-        probeState.value = null
         runFatal.set(FirstFatal())
         failure.value = null
         // a new run needs no captcha yet: a need left by the last one ends here (review H1)
@@ -1086,38 +1085,30 @@ object TunnelManager {
         LogBook.app.markErrorsRead()
     }
 
-    /** M-86 (B5g): «Пинг» on «Подключение»: asked, then its answer, until the run ends (TunnelProbe). */
-    internal val probeState = MutableStateFlow<TunnelProbe?>(null)
     private val probeSlot = ProbeSlot()
 
     /**
-     * M-86 (B5g): the core times a TCP SYN from the tunnel address through its workers to the server's DNS on port 53
-     * (B4b's PROBE): the path through the server, whatever the routing sends past the tunnel. One at a time.
+     * M-86: the core times a TCP SYN from the tunnel address through its workers to the server's DNS on port 53 (B4b's
+     * PROBE): the path through the server, whatever the routing sends past the tunnel. One at a time. The answer, or null:
+     * no run, one already asked, or the core that was asked is not the run's any more (a switch, a restore, a stop) —
+     * card p3-b9-ping: the lists' «Пинг» of the connection.
      */
-    fun probe() {
-        val identity = processIdentity ?: return
-        val conf = config.value?.takeIf { it.startsWith("TUNCONF:") }?.removePrefix("TUNCONF:")?.split(":", limit = 3)
-            ?: return
-        val tunnelIp = conf.getOrNull(0)?.trim().orEmpty()
-        val target = conf.getOrNull(1)?.split(',')?.firstOrNull()?.trim().orEmpty()
-        if (tunnelIp.isEmpty() || target.isEmpty()) return
-        val slot = probeSlot.open() ?: return
-        probeState.value = TunnelProbe.Running
-        activeScope.launch {
+    internal suspend fun probe(): TunnelProbe? {
+        val identity = processIdentity ?: return null
+        val (tunnelIp, target) = probeTarget(config.value) ?: return null
+        val slot = probeSlot.open() ?: return null
+        try {
             val sent = writeProcessCommand(identity, "PROBE|$tunnelIp|$target|$PROBE_PORT", "probe_write_err")
-            val reply = if (sent) probeSlot.await(slot, PROBE_WAIT_MS) else null.also { probeSlot.free(slot) }
-            if (!isCurrent(identity)) {
-                // the core was replaced meanwhile: no answer will come, and the button is free again
-                probeState.compareAndSet(TunnelProbe.Running, null)
-                return@launch
-            }
-            val done = TunnelProbe.Done(reply?.result ?: "timeout", reply?.ms, target)
-            // only onto the probe it answers: a new connection (a switch, a restore) or a new core cleared it (review F1)
-            if (probeState.compareAndSet(TunnelProbe.Running, done)) {
-                updateProcessLog(identity, "probe", "[ПИНГ] ${probeLine(done)} · $target:$PROBE_PORT", 30, done.failed,
-                    if (done.failed) LogLevel.ERR else LogLevel.PING)
-            }
-        }.invokeOnCompletion { probeSlot.free(slot) }
+            val reply = if (sent) probeSlot.await(slot, PROBE_WAIT_MS) else null
+            // the core was replaced meanwhile: no answer will come, or it timed another connection
+            if (!isCurrent(identity)) return null
+            val done = TunnelProbe(reply?.result ?: "timeout", reply?.ms, target)
+            updateProcessLog(identity, "probe", "[ПИНГ] ${probeLine(done)} · $target:$PROBE_PORT", 30, done.failed,
+                if (done.failed) LogLevel.ERR else LogLevel.PING)
+            return done
+        } finally {
+            probeSlot.free(slot)
+        }
     }
 
     private fun handleTunnelEvent(
@@ -2047,8 +2038,6 @@ object TunnelManager {
     private var vkDeviceId: String = ""
 
     private fun startProcessLocked(context: Context, params: TunnelParams, epoch: Long) {
-        // M-86 (review F1): a ping timed the core being replaced (a switch's old server, the network before a swap)
-        probeState.value = null
         if (!lifecycleState.canStart(epoch)) {
             starting.value = false
             return
@@ -2582,19 +2571,11 @@ object TunnelManager {
                             when (val exit = RunKeeps.serverCallsExit(serverCalls, selected, runIdentity)) {
                                 is ServerCallsExit.OwnCall -> {
                                     updateLog("server_fallback", exit.said, 99, true)
-                                    currentParams = runParams.copy(
-                                        vkHashMode = CsqttConstants.VkAutoHash.MODE_AUTO_JS,
-                                        vkAuthMode = CsqttConstants.VkAuth.MODE_AUTO_JS,
-                                        vkHashes = "",
-                                        vkAccount = exit.account,
-                                        // «Свой звонок» under the connection's «Авторизация» (plan CALL-PROVIDERS §2.2.3):
-                                        // the account's token only where it enters at once
-                                        vkAccessToken = if (runIdentity == VkIdentity.Account) {
-                                            storedAccountToken(restartContext, exit.account)
-                                        } else {
-                                            ""
-                                        },
-                                        serverFallback = true,
+                                    // «Свой звонок» under the connection's «Авторизация» (plan CALL-PROVIDERS §2.2.3):
+                                    // the account's token only where it enters at once
+                                    currentParams = serverFallbackParams(
+                                        runParams, exit.account,
+                                        if (runIdentity == VkIdentity.Account) storedAccountToken(restartContext, exit.account) else "",
                                     )
                                     serverFallbackOn.value = true
                                     serverFallbackCode.value = serverCalls.code
@@ -3066,7 +3047,6 @@ object TunnelManager {
         installRun(null, null)
         activeSettingsStore = null
         lastAppliedDns = null
-        probeState.value = null
         ManlCaptchaWebViewManager.cancelCaptcha()
         // B5g: a stop's lines are kept across the process's death once its own last ones are in
         LogTail.requestSave(LogTail.STOP_SETTLE_MS)

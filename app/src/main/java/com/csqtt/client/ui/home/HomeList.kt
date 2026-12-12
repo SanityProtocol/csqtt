@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredHeight
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -77,6 +78,8 @@ import com.csqtt.client.HomeNotice
 import com.csqtt.client.PasswordFix
 import com.csqtt.client.ui.server.ServerQuestionCard
 import com.csqtt.client.HomeRooms
+import com.csqtt.client.PingOwner
+import com.csqtt.client.PingRun
 import com.csqtt.client.ProfileEntry
 import com.csqtt.client.ProfileKind
 import com.csqtt.client.ProfileOrder
@@ -99,9 +102,12 @@ import com.csqtt.client.ui.design.Icons
 import com.csqtt.client.ui.design.Shape
 import com.csqtt.client.ui.design.Type
 import com.csqtt.client.ui.settings.rememberWifiNameAccess
+import com.csqtt.client.ui.profiles.PingButton
 import com.csqtt.client.ui.profiles.ProfileGroup
 import com.csqtt.client.ui.profiles.SortMenu
 import com.csqtt.client.ui.profiles.profileActs
+import com.csqtt.client.ui.profiles.withPing
+import com.csqtt.client.ui.profiles.withPings
 import com.csqtt.client.ui.profiles.profileLine
 import com.csqtt.client.ui.shell.FirstFrame
 import com.csqtt.client.ui.shell.LocalNav
@@ -340,10 +346,13 @@ private fun StateLines(view: HomeView) {
         val stage = view.stage
         val traffic = rememberShowsTraffic(state)
         val stopping = view.visuals.tap == Tap.Nothing && (state is ConnectionState.Stopping || state is ConnectionState.Idle)
+        val pinging = PingOwner.state.collectAsStateWithLifecycle().value.run == PingRun.Idle
         val moment: Moment? = when {
             traffic -> Moment.Speeds
             stage != null -> Moment.Stage(stage)
             stopping -> Moment.Held
+            // F-HomePing: a check of the profiles with the VPN off says so where a tap's hint stands
+            pinging && view.visuals.hint == R.string.home_hint_start -> Moment.Hint(R.string.ping_running_hint)
             else -> view.visuals.hint?.let { Moment.Hint(it) }
         }
         HomeLine(moment, kind = { it.kind }, moves = view.moves) { now ->
@@ -689,7 +698,10 @@ private fun Profiles(entries: List<ProfileEntry>) {
     val active by store.connectionProfile.collectAsStateWithLifecycle(initialValue = -1)
     // every profile in the lists' order, and of them those on the main screen: a move here is made in the first, so the
     // rows that are off the main screen keep the order «Профили» shows them in (the review's F5)
-    val listed = remember(entries, sort, order) { ProfileOrder.listed(entries, sort, order) }
+    // card p3-b9-ping: the lists' one check, its figures in both lists; «По пингу» orders by them
+    val pings by PingOwner.state.collectAsStateWithLifecycle()
+    val pinged = remember(entries, pings) { entries.withPings(pings) }
+    val listed = remember(pinged, sort, order) { ProfileOrder.listed(pinged, sort, order) }
     val shown = remember(listed) { listed.filterNot { it.hidden } }
     if (shown.isEmpty()) return
     val acts = profileActs()
@@ -699,6 +711,8 @@ private fun Profiles(entries: List<ProfileEntry>) {
             Text(stringResource(R.string.home_profiles), style = Type.section, color = colors.muted)
             SortMenu(sort) { picked -> TunnelManager.scope.launch { store.saveProfileSort(picked) } }
             Spacer(Modifier.weight(1f))
+            PingButton(shown, listed.firstOrNull { it.index == active })
+            Spacer(Modifier.width(8.dp))
             // the one filled control of the section (the operator, 2026-11-25): it adds a profile
             val add = stringResource(R.string.profiles_add)
             Box(
@@ -734,6 +748,13 @@ private fun Profiles(entries: List<ProfileEntry>) {
             } else {
                 null
             },
-        ) { profileLine(it) }
+        ) { profileLine(it).withPing(it, pings) }
+        // F-HomePing: while the check with the VPN off runs, what it goes through
+        if (pings.run == PingRun.Idle) {
+            Text(
+                stringResource(R.string.ping_idle_note), style = Type.sub, color = colors.muted,
+                modifier = Modifier.padding(horizontal = 6.dp),
+            )
+        }
     }
 }

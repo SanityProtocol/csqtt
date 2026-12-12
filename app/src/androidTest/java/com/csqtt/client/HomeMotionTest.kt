@@ -162,8 +162,8 @@ class HomeMotionTest {
 
     /**
      * The main screen has no ping (plan §0 items 22 and 24; the operator, 2026-12-01: «I will live without ping until
-     * we build a proper one»): «Одно подключение», connected, has neither the «Пинг» action nor a line of its answer —
-     * also when the tunnel holds an answer, which «Логи» still write.
+     * we build a proper one»): «Одно подключение», connected, has neither the «Пинг» action nor a line of its answer — the
+     * ping is the lists' since card p3-b9-ping, and «Одно подключение» shows no list.
      */
     @Test
     fun oneConnectionHasNoPingOfItsOwn() {
@@ -174,12 +174,11 @@ class HomeMotionTest {
                 connecting(); connectedWithStreamsComing()
                 TunnelManager.activeWorkers.value = 10
                 compose.waitUntil(5_000) { shown("Подключено") && shown("всего", substring = true) }
-                TunnelManager.probeState.value = TunnelProbe.Done("synack", 84, "77.88.8.8")
                 compose.waitForIdle()
                 assertFalse("the «Пинг» action", shown("Пинг", substring = true))
                 assertFalse("the answer's line", shown("через туннель", substring = true))
             } finally {
-                TunnelManager.probeState.value = null
+                PingOwner.reset()
             }
         }
     }

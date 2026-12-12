@@ -5,20 +5,25 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * M-86 (B5g): the tunnel's own ping on «Подключение». The app's own traffic is kept out of its VPN, so the app cannot
- * time the tunnel from Kotlin: the core sends a TCP SYN from the tunnel address through its workers and times the answer
- * (B4b's PROBE). [Running] while asked; [Done] until the run ends.
+ * M-86: the tunnel's own ping. The app's own traffic is kept out of its VPN, so the app cannot time the tunnel from
+ * Kotlin: the core sends a TCP SYN from the tunnel address through its workers and times the answer (B4b's PROBE). Card
+ * p3-b9-ping: the lists' «Пинг» asks it of the connection while it is connected, and an idle check asks it of a core
+ * started for the check. [result] is the core's: `synack`, `rst` (the path works, the port is closed), `timeout`,
+ * `no_workers`, …
  */
-internal sealed interface TunnelProbe {
-    data object Running : TunnelProbe
-
-    /** [result] is the core's: `synack`, `rst` (the path works, the port is closed), `timeout`, `no_workers`, … */
-    data class Done(val result: String, val ms: Long?, val target: String) : TunnelProbe {
-        val failed: Boolean get() = result != "synack" && result != "rst"
-    }
+internal data class TunnelProbe(val result: String, val ms: Long?, val target: String) {
+    val failed: Boolean get() = result != "synack" && result != "rst"
 }
 
-internal fun probeLine(probe: TunnelProbe.Done): String = when (probe.result) {
+/** What PROBE is sent to from a run's TUNCONF: its tunnel address and the first DNS the server gave it; null with none. */
+internal fun probeTarget(config: String?): Pair<String, String>? {
+    val conf = config?.trim()?.takeIf { it.startsWith("TUNCONF:") }?.removePrefix("TUNCONF:")?.split(":", limit = 3) ?: return null
+    val tunnel = conf.getOrNull(0)?.trim().orEmpty()
+    val target = conf.getOrNull(1)?.split(',')?.firstOrNull()?.trim().orEmpty()
+    return if (tunnel.isEmpty() || target.isEmpty()) null else tunnel to target
+}
+
+internal fun probeLine(probe: TunnelProbe): String = when (probe.result) {
     "synack" -> "Пинг через туннель: ${probe.ms ?: "?"} мс"
     "rst" -> "Пинг через туннель: ${probe.ms ?: "?"} мс (порт закрыт, путь работает)"
     "timeout" -> "Пинг: нет ответа за 5 с"

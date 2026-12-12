@@ -79,7 +79,13 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.csqtt.client.DeleteRefusal
+import com.csqtt.client.PingAsk
+import com.csqtt.client.PingOwner
+import com.csqtt.client.PingStart
+import com.csqtt.client.PingState
+import com.csqtt.client.pingAsk
 import com.csqtt.client.ProfileAction
 import com.csqtt.client.ProfileEntry
 import com.csqtt.client.ProfileKind
@@ -91,7 +97,11 @@ import com.csqtt.client.WorkerCountPolicy
 import com.csqtt.client.RowSwipe
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.deleteRefusal
+import com.csqtt.client.ui.components.Btn
+import com.csqtt.client.ui.components.BtnKind
 import com.csqtt.client.ui.components.Card
+import com.csqtt.client.ui.components.Loader
+import com.csqtt.client.ui.components.MsPill
 import com.csqtt.client.ui.components.IconBtn
 import com.csqtt.client.ui.components.MENU_CHECK_TAG
 import com.csqtt.client.ui.components.Menu
@@ -272,8 +282,33 @@ internal val DotsFromEnd = 20.dp
 
 private val DotsGlyph = 18.dp
 
-/** A row's second line: the profile's type as an [icon], what TalkBack hears for it ([kind]), and where it connects. */
-internal class ProfileLine(val icon: ImageVector?, val kind: String?, val text: String)
+/**
+ * A row's second line: the profile's type as an [icon], what TalkBack hears for it ([kind]), and where it connects — or
+ * why its last ping could not be made. [ping]: the row's ping (card p3-b9-ping), before the ⋮.
+ */
+internal class ProfileLine(val icon: ImageVector?, val kind: String?, val text: String, val ping: PingCell? = null)
+
+/** A row's ping (card p3-b9-ping): the loader while its check runs, else its last figure — [Figure.ms] null reads «нет ответа». */
+internal sealed interface PingCell {
+    data object Checking : PingCell
+
+    data class Figure(val ms: Int?) : PingCell
+}
+
+/** This line with [entry]'s ping from [pings]: the loader or its figure, and a check's cause in the place of the text. */
+internal fun ProfileLine.withPing(entry: ProfileEntry, pings: PingState): ProfileLine {
+    val figure = pings.figure(entry)
+    val cell = when {
+        pings.checking == entry.index -> PingCell.Checking
+        figure != null -> PingCell.Figure(figure.ms)
+        else -> null
+    }
+    return ProfileLine(icon, kind, figure?.cause ?: text, cell)
+}
+
+/** The profiles with their last figures, for the lists' order («По пингу»): no answer and none taken sort last. */
+internal fun List<ProfileEntry>.withPings(pings: PingState): List<ProfileEntry> =
+    map { entry -> pings.figure(entry)?.ms?.let { entry.copy(pingMs = it) } ?: entry }
 
 /** The tag of a row's eye and of its ⋮'s dots, by the profile's index: a device test finds them where they are drawn. */
 internal fun eyeTag(profile: Int) = "profile-eye-$profile"
@@ -411,6 +446,15 @@ internal fun ProfileRow(
             }
             if (entry.pinned) {
                 Icon(Icons.pin, contentDescription = pinnedLabel, modifier = Modifier.padding(start = 12.dp).size(MarkSize), tint = colors.accentText)
+            }
+            // the ping ends where the ⋮'s room begins: [DotsFromEnd] before the dots (the operator, 2026-11-29)
+            when (val ping = line.ping) {
+                PingCell.Checking -> {
+                    val checking = stringResource(R.string.ping_checking)
+                    Loader(18.dp, colors.muted, Modifier.padding(start = 12.dp).semantics { contentDescription = checking })
+                }
+                is PingCell.Figure -> MsPill(ping.ms, Modifier.padding(start = 12.dp))
+                null -> Unit
             }
             if (menu) {
                 Box {
@@ -711,9 +755,9 @@ internal fun ProfileGroup(
     }
 }
 
-// «По пингу» comes with the profiles' own ping (B9): before it no profile has one to be ordered by
+// «По пингу» (card p3-b9-ping): those with no figure — never checked, or no answer — after the rest, in the own order
 private val SortChoices = listOf(
-    ProfileSort.Custom to R.string.home_sort_custom, ProfileSort.Name to R.string.home_sort_name,
+    ProfileSort.Custom to R.string.home_sort_custom, ProfileSort.Ping to R.string.home_sort_ping, ProfileSort.Name to R.string.home_sort_name,
     ProfileSort.Recent to R.string.home_sort_recent, ProfileSort.Added to R.string.home_sort_added,
 )
 
@@ -794,3 +838,32 @@ internal fun profileSheetLine(entry: ProfileEntry): ProfileLine = when (entry.ki
 
 @Composable
 private fun linkHost(entry: ProfileEntry): String = remember(entry.link) { parseCsqttLink(entry.link)?.host.orEmpty() }
+
+/**
+ * «Пинг» on a list's heading (card p3-b9-ping, §0 item 22): one check for «Список профилей» and the «Профили» sheet. With
+ * the VPN off each of [rows] — the profiles on the main screen, in the list's order — through VK and the server without
+ * the VPN; connected, the [connection] alone, through the tunnel; while the tunnel is not ready, greyed. «Отменить» while
+ * a check runs, wherever it was started.
+ */
+@Composable
+internal fun PingButton(rows: List<ProfileEntry>, connection: ProfileEntry?) {
+    val pings by PingOwner.state.collectAsStateWithLifecycle()
+    val state by TunnelManager.connectionState.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val messages = LocalOwners.current.messages
+    if (pings.run != null) {
+        Btn(stringResource(R.string.ping_cancel), { PingOwner.cancel() }, kind = BtnKind.Tonal, small = true, busy = true)
+        return
+    }
+    val ask = pingAsk(state)
+    val off = stringResource(R.string.ping_off)
+    val noNetwork = stringResource(R.string.ping_no_network)
+    Btn(
+        stringResource(R.string.ping_button),
+        {
+            if (PingOwner.start(context, ask, rows.filterNot { it.hidden }, connection) == PingStart.NoNetwork) messages.show(noNetwork)
+        },
+        modifier = if (ask == PingAsk.Off) Modifier.semantics { contentDescription = off } else Modifier,
+        kind = BtnKind.Tonal, small = true, enabled = ask != PingAsk.Off, icon = Icons.activity,
+    )
+}

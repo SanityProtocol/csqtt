@@ -36,6 +36,8 @@ import com.csqtt.client.HomeLayout
 import com.csqtt.client.ProfileEntry
 import com.csqtt.client.ProfileKind
 import com.csqtt.client.ProfileOrder
+import com.csqtt.client.PingOwner
+import com.csqtt.client.PingRun
 import com.csqtt.client.ProfileSort
 import com.csqtt.client.R
 import com.csqtt.client.SettingsStore
@@ -83,7 +85,16 @@ internal fun ProfilesSheet(close: () -> Unit, look: Boolean = false) {
     val onTunnel by store.activeProfile.collectAsStateWithLifecycle(initialValue = -1)
     val shown = if (look) onTunnel else -1
     val metas by store.subscriptionMeta.collectAsStateWithLifecycle(initialValue = emptyMap())
-    val listed = remember(entries, sort, order) { ProfileOrder.listed(entries, sort, order) }
+    // card p3-b9-ping: the lists' one check — started here or on «Главная», its figures and «Отменить» show in both
+    val pings by PingOwner.state.collectAsStateWithLifecycle()
+    val pinged = remember(entries, pings) { entries.withPings(pings) }
+    val listed = remember(pinged, sort, order) { ProfileOrder.listed(pinged, sort, order) }
+    val connection = listed.firstOrNull { it.index == active }
+    val ping: @Composable () -> Unit = { PingButton(listed, connection) }
+    // §0 item 22: from a check through the tunnel until the sheet closes, the line that says why only the connection was
+    // checked (not on «Главная»)
+    var tunnelNote by remember { mutableStateOf(false) }
+    LaunchedEffect(pings.run) { if (pings.run == PingRun.Tunnel) tunnelNote = true }
     val context = LocalContext.current.applicationContext
     val messages = LocalOwners.current.messages
     val layout by store.homeLayout.collectAsStateWithLifecycle(initialValue = SettingsStore.cachedHomeLayout ?: HomeLayout.One)
@@ -110,15 +121,15 @@ internal fun ProfilesSheet(close: () -> Unit, look: Boolean = false) {
         messages = LocalOwners.current.messages,
     ) {
         if (own.isNotEmpty()) {
-            Heading(stringResource(R.string.profiles_mine), sortControl)
-            ProfileGroup(own, listed, order, sort, active, acts, eye = true, shown = shown, fresh = fresh) { profileSheetLine(it) }
+            Heading(stringResource(R.string.profiles_mine), sortControl, actions = ping)
+            ProfileGroup(own, listed, order, sort, active, acts, eye = true, shown = shown, fresh = fresh) { profileSheetLine(it).withPing(it, pings) }
         }
         var first = own.isEmpty()
         for ((url, nodes) in subscriptions) {
-            SubscriptionHeading(url, nodes, metas[url], active, if (first) sortControl else null)
+            SubscriptionHeading(url, nodes, metas[url], active, if (first) sortControl else null, if (first) ping else null)
             first = false
             val rows = listed.filter { it.kind == ProfileKind.Subscription && it.subscriptionUrl == url }
-            if (rows.isNotEmpty()) ProfileGroup(rows, listed, order, sort, active, acts, eye = true, shown = shown, fresh = fresh) { profileSheetLine(it) }
+            if (rows.isNotEmpty()) ProfileGroup(rows, listed, order, sort, active, acts, eye = true, shown = shown, fresh = fresh) { profileSheetLine(it).withPing(it, pings) }
         }
         Btn(
             // this sheet stays open under «Добавить профиль»: after a link, a QR code or a subscription the user is back
@@ -126,6 +137,19 @@ internal fun ProfilesSheet(close: () -> Unit, look: Boolean = false) {
             stringResource(R.string.profiles_add), { nav.open(Routes.addProfile()) },
             icon = Icons.plus, modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
         )
+        // what a check goes through, under the list: the VPN off, VK and the server (F-HomePing); the VPN on, the
+        // connection alone (F-ProfilesPingOn)
+        val pingNote = when {
+            pings.run == PingRun.Idle -> R.string.ping_idle_note
+            tunnelNote -> R.string.ping_tunnel_note
+            else -> null
+        }
+        if (pingNote != null) {
+            Text(
+                stringResource(pingNote), style = Type.sub, color = Csq.colors.muted, textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
         // true where a tap picks (the operator, 2026-11-29: «it's still true - tapping on a connection does reconnect»)
         if (!look) {
             Text(
@@ -201,6 +225,7 @@ private fun SubscriptionHeading(
     meta: SubscriptionMeta?,
     connection: Int,
     sortControl: (@Composable () -> Unit)?,
+    ping: (@Composable () -> Unit)? = null,
 ) {
     val store = LocalStore.current
     val nav = LocalNav.current
@@ -238,6 +263,7 @@ private fun SubscriptionHeading(
                 }
             },
         ) {
+            ping?.invoke()
             IconBtn(
                 Icons.refresh,
                 stringResource(if (refreshing) R.string.sub_refreshing else R.string.sub_refresh),

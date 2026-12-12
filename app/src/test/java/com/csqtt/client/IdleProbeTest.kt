@@ -1,0 +1,182 @@
+package com.csqtt.client
+
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.io.OutputStream
+import java.io.PipedInputStream
+import java.io.PipedOutputStream
+import java.io.StringReader
+import java.util.concurrent.TimeUnit
+
+/**
+ * Card p3-b9-ping (P3 plan B9-3, B9-5): a check's core, read line by line — PROBE once the server gave the tunnel address
+ * and a stream is up, the run's token answered, a captcha never asked, the run's two hand-overs once, its fatal words as
+ * the start's own; the reader cut at its cap and at its time; and the core ended as a user's stop ends it.
+ */
+class IdleProbeTest {
+    private val causes = PingCauses("VK просит капчу", "Нет активных потоков", "Не удалось проверить")
+    private val sent = mutableListOf<String>()
+    private val tokens = mutableListOf<Pair<String, Boolean>>()
+
+    private fun params(
+        mode: String = CsqttConstants.VkAutoHash.MODE_MANUAL,
+        identity: String = "account",
+        account: String = "k1",
+        token: String = "t1",
+        links: String = "https://vk.com/call/join/abcdefghijklmnopqrstuvwxyz",
+    ) = TunnelParams(
+        peer = "203.0.113.7:56000", vkHashes = links, workersPerHash = 40, port = 0,
+        connectionPassword = "pw-1234567890", vkHashMode = mode, vkAuthMode = CsqttConstants.VkAuth.MODE_ACCOUNT,
+        vkIdentity = identity, vkAccount = account, vkAccessToken = token,
+    )
+
+    private fun check(p: TunnelParams = params(), handOver: Boolean = true) =
+        CoreCheck(p, causes, handOver, { line -> sent += line; true }) { account, first ->
+            tokens += account to first
+            TokenAnswer("k2", "fresh")
+        }
+
+    private fun event(type: String, json: String) = "${CsqttConstants.General.CSQTT_EVENT_PREFIX}$type|$json"
+
+    private val tunconf = event("CONFIG", """{"config":"TUNCONF:10.66.67.5:77.88.8.8,1.1.1.1:1280"}""")
+    private val ready = event("READY", """{"worker":1}""")
+
+    @Test
+    fun probeIsSentOnceTheAddressAndAStreamAreThereAndItsAnswerEndsTheCheck() = runBlocking {
+        val core = check()
+        assertNull(core.read(ready))
+        assertTrue("no address yet", sent.isEmpty())
+        assertNull(core.read(tunconf))
+        assertEquals(listOf("PROBE|10.66.67.5|77.88.8.8|53"), sent)
+        assertNull(core.read(event("READY", """{"worker":2}""")))
+        assertEquals("once", 1, sent.size)
+        val end = core.read("2026/12/12 15:00:00 " + event("PROBE", """{"target":"77.88.8.8","port":53,"ms":84,"result":"synack"}"""))
+        assertEquals(CoreEnd.Answer(TunnelProbe("synack", 84, "77.88.8.8")), end)
+        assertEquals(PingFigure.of(entry(), ms = 84), IdleProbe.figureOf(entry(), end!!, causes))
+    }
+
+    private fun entry() = ProfileEntry(index = 1, name = "p1", peer = "203.0.113.7", port = 56000, addedAt = 5)
+
+    @Test
+    fun theTokenIsAnsweredAsTheRunAnswersIt() = runBlocking {
+        // a run that started with no token asks its first: the answer's account is the check's from then on
+        val core = check(params(identity = "auto", token = ""))
+        assertNull(core.read("VK_TOKEN_NEEDED"))
+        assertEquals(listOf("k1" to true), tokens)
+        assertEquals(1, sent.size)
+        assertTrue(sent[0].startsWith("VK_TOKEN:"))
+        val json = String(java.util.Base64.getDecoder().decode(sent[0].removePrefix("VK_TOKEN:")))
+        assertEquals("fresh", org.json.JSONObject(json).getString("token"))
+        // a stale one later is the renewal of that account's token
+        assertNull(core.read("VK_TOKEN_NEEDED"))
+        assertEquals("k2" to false, tokens[1])
+    }
+
+    @Test
+    fun aCaptchaIsNeverAskedForACheck() = runBlocking {
+        assertEquals(CoreEnd.Cause("VK просит капчу"), check().read(event("CAPTCHA_REQUEST", """{"mode":"wv","redirect_uri":"https://id.vk.com/x","session_token":"s"}""")))
+        assertEquals(CoreEnd.Cause("VK просит капчу"), check().read("CAPTCHA_SOLVE|https://id.vk.com/x"))
+    }
+
+    @Test
+    fun aFatalWordReadsAsTheStartsOwnCause() = runBlocking {
+        val end = check().read(event("ERROR", """{"code":"PROVIDERS_REFUSED","message":"rooms","fatal":true}"""))
+        assertEquals(CoreEnd.Cause(StopCause.DION_ROOMS_DEAD), end)
+        // a word that is not fatal reads on
+        assertNull(check().read(event("ERROR", """{"code":"VK_TEAMS_RESTART","message":"x","fatal":false}""")))
+    }
+
+    @Test
+    fun autoMovingToTheAccountIsFollowedOnce() = runBlocking {
+        val auto = params(identity = "auto", token = "")
+        val core = check(auto)
+        assertNull(core.read(event("VK_IDENTITY", """{"identity":"account","reason":"guest closed"}""")))
+        assertEquals(CoreEnd.Next(onTheAccount(auto)), core.atEnd())
+        val second = check(auto, handOver = false)
+        second.read(event("VK_IDENTITY", """{"identity":"account","reason":"guest closed"}"""))
+        assertEquals(CoreEnd.Cause("Не удалось проверить"), second.atEnd())
+        // a core that ends with nothing said is a check that could not be made
+        assertEquals(CoreEnd.Cause("Не удалось проверить"), check().atEnd())
+    }
+
+    @Test
+    fun fromTheServerWithNoLoginsGoesOnAsTheOwnCallOrSaysWhy() = runBlocking {
+        val server = params(mode = CsqttConstants.VkAutoHash.MODE_SERVER, links = "")
+        val core = check(server)
+        assertNull(core.read(event("ERROR", """{"code":"${ServerCallsWord.UNREACHABLE}","message":"x","fatal":true}""")))
+        assertEquals(CoreEnd.Next(serverFallbackParams(server, "k1", "")), core.atEnd())
+        // no account on the phone: the run would stop, and so the row says why
+        val none = check(server.copy(vkAccount = ""))
+        none.read(event("ERROR", """{"code":"${ServerCallsWord.UNREACHABLE}","message":"x","fatal":true}"""))
+        assertEquals(CoreEnd.Cause(StopCause.SERVER_UNREACHABLE), none.atEnd())
+    }
+
+    @Test
+    fun theReaderEndsAtTheCoresEndOrAtItsTime() = runBlocking {
+        val ended = check().run(ByteArrayInputStream("$ready\n".toByteArray()), 5_000)
+        assertEquals(CoreEnd.Cause("Не удалось проверить"), ended)
+        val silent = PipedInputStream(PipedOutputStream())
+        val started = System.nanoTime()
+        assertEquals(CoreEnd.NoAnswer, check().run(silent, 200))
+        assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started) < 3_000)
+        silent.close()
+    }
+
+    @Test
+    fun aLineIsCutAtItsCap() {
+        val reader = StringReader("x".repeat(100) + "\nnext\nlast")
+        assertEquals("x".repeat(10), cappedLine(reader, 10))
+        assertEquals("next", cappedLine(reader, 10))
+        assertEquals("last", cappedLine(reader, 10))
+        assertNull(cappedLine(reader, 10))
+    }
+
+    @Test
+    fun theCheckOneStreamWhateverTheProfileHolds() {
+        val one = IdleProbe.checkParams(params().copy(workersPerHash = 0, streamsPerHash = 0))
+        assertEquals(1, one.workersPerHash)
+        assertEquals(1, one.streamsPerHash)
+        assertFalse(coreDynamic(one))
+    }
+
+    /** A core that ends when told, or never. */
+    private class FakeCore(private val endsOnStop: Boolean) : Process() {
+        val input = ByteArrayOutputStream()
+        var alive = true
+        var destroyed = false
+        override fun getOutputStream(): OutputStream = input
+        override fun getInputStream(): InputStream = ByteArrayInputStream(ByteArray(0))
+        override fun getErrorStream(): InputStream = ByteArrayInputStream(ByteArray(0))
+        override fun waitFor(): Int = 0
+        override fun waitFor(timeout: Long, unit: TimeUnit): Boolean {
+            if (endsOnStop && input.toString().contains("STOP")) alive = false
+            return !alive
+        }
+        override fun exitValue(): Int = 0
+        override fun isAlive(): Boolean = alive
+        override fun destroy() { destroyed = true; alive = false }
+        override fun destroyForcibly(): Process { destroy(); return this }
+    }
+
+    @Test
+    fun theCoreIsEndedAsAUsersStopEndsIt() = runBlocking {
+        val polite = FakeCore(endsOnStop = true)
+        IdleProbe.close(polite)
+        assertEquals("FINISH_VK_CALLS\nSTOP\n", polite.input.toString())
+        assertFalse(polite.destroyed)
+        // a tunnel start killed it: nothing more is said to it, so no DISCONNECT drops the new run's sessions
+        val killed = FakeCore(endsOnStop = true)
+        IdleProbe.current = killed
+        IdleProbe.kill()
+        IdleProbe.close(killed)
+        assertEquals("", killed.input.toString())
+        assertNull(IdleProbe.current)
+    }
+}
