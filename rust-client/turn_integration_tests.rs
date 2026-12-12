@@ -2291,6 +2291,12 @@ async fn windows_client_reaches_wsl_server_through_a_real_turn_channel_and_dispa
     assert!(reply_pkt.len() >= 28);
     assert_eq!(reply_pkt.as_slice()[20], 0);
 
+    // card p3-b9-ping: PROBE times the path through this dispatcher, which has no TUN — as the app's check of a profile
+    // with the VPN off runs its core. Port 1 of the server's tunnel address is closed: its RST is the answer, timed
+    let probe = crate::probe::run_line(&dispatcher, &format!("{client_ip}|10.66.67.1|1")).await;
+    assert!(matches!(probe["result"].as_str(), Some("synack" | "rst")), "{probe}");
+    assert!(probe["ms"].as_u64().is_some_and(|ms| ms < 5_000), "{probe}");
+
     cancel.cancel();
     assert!(
         tokio::time::timeout(Duration::from_secs(6), session)
