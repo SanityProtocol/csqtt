@@ -7649,15 +7649,18 @@ mod tests {
                 }
             }
             assert_eq!(answered, 30, "split: r1 {rtp}");
-            // one form on the first SSRC: 40 000 of one kind, then the other kind — all in one window
-            let session = &mut engine.sessions[slot];
-            let mut seq = 17u16;
-            for _ in 0..40_000 {
-                assert!(session.window(0xa0a0_a0a0).accept(seq), "{seq}");
-                seq = seq.wrapping_add(1);
-            }
-            assert!(session.window(0xa0a0_a0a0).accept(seq), "the other kind after the run");
+            let _ = slot;
         }
+        // one form (a core before it hears `rtp-v1`, every 2.5 core): voice and video on the first SSRC and one counter;
+        // a large packet, 40 000 small ones (an upload's ACKs), then a large one — 40 001 on — is still taken, where a
+        // window a payload type read that jump as a step back (the review's F1)
+        let (peer, key, _) = rtp_session(&mut engine, 95, GetconfWords { call: false, rtp: true });
+        assert_eq!(answers(&mut engine, peer, &client_srtp_kind(&key, 96, 0xa0a0_a0a0, 2, b"READY")).len(), 1);
+        for seq in 3..40_003u32 {
+            let lease = client_srtp_kind(&key, 111, 0xa0a0_a0a0, seq as u16, &[0xff; 4]);
+            assert!(answers(&mut engine, peer, &lease).is_empty());
+        }
+        assert_eq!(answers(&mut engine, peer, &client_srtp_kind(&key, 96, 0xa0a0_a0a0, 40_003u32 as u16, b"READY")).len(), 1);
     }
 
     /// Card p3-rtp-header-like-vk: toward an `r1` client the server's voice and video go on their own SSRCs, each

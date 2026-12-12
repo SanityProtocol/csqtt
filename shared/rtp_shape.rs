@@ -431,8 +431,10 @@ mod tests {
         assert_eq!(headers.iter().map(|h| h.seq).collect::<Vec<_>>(), [500, 501, 502, 503, 504, 505]);
     }
 
-    /// The form changing mid-stream never takes a counter backwards as the receiving window sees it: one → split starts
-    /// video ahead of the numbers the one counter gave it; split → one goes on from the further ahead of the two.
+    /// The form changing mid-stream never takes a counter backwards as a receiver's window sees it: one → split starts
+    /// video ahead of the numbers the one counter gave it (a new server's window for the video SSRC is fresh anyway);
+    /// split → one goes on from the further ahead of the two, for an older server's single window, which may have seen
+    /// the video counter's numbers before the word turned (a server rolled back mid-run).
     #[test]
     fn a_change_of_form_keeps_every_window_moving_forward() {
         let mut shape = RtpShape::fixed(65_530, 0, 0, 0, 0);
@@ -477,11 +479,12 @@ mod tests {
     }
 
     /// The review's F2: a frame a packet in a burst would bring audio's timestamp round with its sequence every 2^26
-    /// packets — two packets on one SSRC with one IV (SSRC ‖ sequence ‖ timestamp). Audio's frames run at most 1 s ahead
-    /// of the clock, so a timestamp repeats only within a 20-ms slot, never with the sequence: a burst of 4 000 packets a
-    /// second for 75 s gives no (sequence, timestamp) twice, and its frames stay within 50 of the clock.
+    /// packets — two packets on one SSRC with one IV (SSRC ‖ sequence ‖ timestamp). Held here by its mechanism (a test of
+    /// 2^26 packets would take minutes): audio's frames stay within 50 (1 s) of the 20-ms clock in a burst of 4 000
+    /// packets a second for 75 s, so the timestamp's period is the clock's (~15.5 days) and a timestamp repeats only within
+    /// one 20-ms slot; within the burst no (sequence, timestamp) comes twice.
     #[test]
-    fn audio_never_brings_its_iv_round_in_a_burst() {
+    fn audio_frames_stay_within_a_second_of_the_clock() {
         let mut shape = RtpShape::fixed(0, 0, 0, 0, 0);
         let mut seen = std::collections::HashSet::new();
         for i in 0..300_000u64 {

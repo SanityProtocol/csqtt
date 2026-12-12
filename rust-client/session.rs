@@ -1149,11 +1149,13 @@ fn authenticate_inbound(
     }
     let wire = packet.as_slice();
     let ssrc = u32::from_be_bytes([wire[8], wire[9], wire[10], wire[11]]);
-    let first = *replay.first_ssrc.get_or_insert(ssrc);
-    let window = &mut replay.rtp[usize::from(ssrc != first)];
     let Ok(sequence) = cipher.unwrap(packet, config.mode) else {
         return Err(InboundDrop::Auth);
     };
+    // the window only from an authenticated packet, as the server: an unauthenticated one (a replaced session's late
+    // answer, anything injected through the relay) must not name the stream's first SSRC (the verify's V1)
+    let first = *replay.first_ssrc.get_or_insert(ssrc);
+    let window = &mut replay.rtp[usize::from(ssrc != first)];
     let before = window.highest;
     if window.accept_rtp(sequence) {
         Ok(matches!((before, window.highest), (Some(before), Some(after)) if after > before + 1))
@@ -2862,7 +2864,7 @@ mod tests {
     /// Card p3-rtp-header-like-vk, old peers both ways. Toward a server that has not said `rtp-v1` the wrap numbers voice
     /// and video on one counter, and ONE window — the 2.5.0 / 2.5.3 receiver's, the code here unchanged — takes every
     /// packet of a long mixed stream, payload exact; once the server said it, voice and video go on their own SSRCs and
-    /// counters and a window a kind takes every packet; ONE window then would not (the card's T0: why the split waits for
+    /// counters and a window an SSRC takes every packet; ONE window then would not (the card's T0: why the split waits for
     /// the word).
     #[test]
     fn old_and_new_receivers_take_every_packet_of_their_form() {
@@ -2873,7 +2875,7 @@ mod tests {
             crate::call_traffic::server_numbers_apart(split);
             let state = ObfsState::new();
             let mut one = ReplayWindow::default();
-            let mut per_kind = ReplayProtection::default();
+            let mut per_ssrc = ReplayProtection::default();
             let (mut one_dropped, mut ssrcs) = (0, std::collections::BTreeSet::new());
             for i in 0..100_000usize {
                 let size = if i % 3 == 0 { 80 } else { 900 };
@@ -2885,7 +2887,7 @@ mod tests {
                 ssrcs.insert(u32::from_be_bytes(wire[8..12].try_into().unwrap()));
                 let sequence = u16::from_be_bytes([wire[2], wire[3]]);
                 one_dropped += usize::from(!one.accept_rtp(sequence));
-                assert_eq!(authenticate_inbound(&cipher, &config, &mut per_kind, &mut packet).map(|_| ()), Ok(()), "{split} {i}");
+                assert_eq!(authenticate_inbound(&cipher, &config, &mut per_ssrc, &mut packet).map(|_| ()), Ok(()), "{split} {i}");
                 assert_eq!(packet.as_slice(), vec![(i % 251) as u8; size]);
             }
             if split {
@@ -2895,6 +2897,36 @@ mod tests {
                 assert_eq!((ssrcs.len(), one_dropped), (1, 0), "one SSRC, one counter: a 2.5 window takes it all");
             }
         }
+    }
+
+    /// The verify's V1: a packet that does not authenticate — a replaced session's late answer, one injected through the
+    /// relay — names no window: the stream's first SSRC is the first authenticated one, so a split stream after it still
+    /// gets a window an SSRC and every packet of both is taken.
+    #[test]
+    fn an_unauthenticated_packet_names_no_window() {
+        let pool = PacketPool::new(4);
+        let cipher = SessionCipher::Obfs(Arc::new(ObfsCipher::new([0x54; 32]).unwrap()));
+        let stranger = SessionCipher::Obfs(Arc::new(ObfsCipher::new([0x55; 32]).unwrap()));
+        let config = ObfsConfig::new(ObfsMode::Unified);
+        let mut replay = ReplayProtection::default();
+        let mut forged = pool.acquire();
+        forged.read_area()[..900].fill(0x45);
+        forged.set_read_len(900).unwrap();
+        stranger.wrap(&mut forged, &ObfsConfig::new(ObfsMode::Unified), &ObfsState::new()).unwrap();
+        assert_eq!(authenticate_inbound(&cipher, &config, &mut replay, &mut forged), Err(InboundDrop::Auth));
+        drop(forged);
+        assert_eq!(replay.first_ssrc, None, "named by nothing yet");
+        crate::call_traffic::server_numbers_apart(true);
+        let state = ObfsState::new();
+        for i in 0..300usize {
+            let size = if i % 3 == 0 { 80 } else { 900 };
+            let mut packet = pool.acquire();
+            packet.read_area()[..size].fill(0x45);
+            packet.set_read_len(size).unwrap();
+            cipher.wrap(&mut packet, &config, &state).unwrap();
+            assert_eq!(authenticate_inbound(&cipher, &config, &mut replay, &mut packet).map(|_| ()), Ok(()), "{i}");
+        }
+        assert_eq!(replay.first_ssrc, Some(config.ssrc), "the first authenticated packet's: the audio SSRC");
     }
 
     /// The review's F1: an older server numbers voice and video on one counter; after a run of one kind long enough that
