@@ -91,6 +91,12 @@ impl ObfsState {
         }
     }
 
+    /// A fixed shape on a clock that reads zero for the test's length (a start a second ahead saturates).
+    #[cfg(test)]
+    pub(crate) fn fixed(shape: RtpShape) -> Self {
+        Self { started: Instant::now() + std::time::Duration::from_secs(1), ..Self::with_shape(shape) }
+    }
+
     /// The RTP packets sent with this state so far (R4: a stream that sent none since its last tick is at rest).
     pub fn sent(&self) -> u64 {
         self.count.load(Ordering::Relaxed)
@@ -308,14 +314,6 @@ mod tests {
         packet::{PACKET_HEADROOM, PacketPool},
         wrap::derive_wrap_key,
     };
-    use std::time::Duration;
-
-    impl ObfsState {
-        /// A fixed shape on a clock that reads zero for the test's length (a start a second ahead saturates).
-        fn fixed(shape: RtpShape) -> Self {
-            Self { started: Instant::now() + Duration::from_secs(1), ..Self::with_shape(shape) }
-        }
-    }
     use proptest::prelude::*;
 
     /// Card p3-rtcp-idle-like-call (C4), card p3-rtp-header-like-vk: silent audio goes at VK's sizes under VK's 28-byte

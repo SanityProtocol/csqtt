@@ -10,7 +10,10 @@
 //!   13 on a video frame's last packet. Audio's header is 28 bytes, as VK's; video's 24, or 28 with mid or orientation —
 //!   which go only where the datagram stays within 1 200 bytes. Video-timing (7, keyframes only) is left out: its 14 bytes
 //!   would take a full segment past 1 200 bytes.
-//! - **Audio on the 20-ms clock, one frame a packet:** +960 a packet in a burst, the wall clock's gap at rest; M never.
+//! - **Audio on the 20-ms clock, one frame a packet:** +960 a packet in a burst, at most 1 s ahead of the wall clock, then
+//!   with it (a 20-ms slot's packets on one timestamp) — so the timestamp never repeats with the sequence: the SRTP IV is
+//!   SSRC ‖ sequence ‖ timestamp, and a frame a packet without the bound would bring both round together every 2^26
+//!   packets; M never.
 //! - **Video in frames:** k packets on one timestamp, M on the k-th; a lone packet is a frame of its own.
 //! - **Audio and video on their own SSRCs, each numbered on its own** — only between ends that both said so (`r1` in
 //!   GETCONF, `rtp-v1` in the connect line): an older end keeps one replay window a stream, keyed on the sequence alone,
@@ -33,6 +36,8 @@ pub const HEADER_MAX: usize = 28;
 /// counts its extensions into its packet size). A full TCP segment at `TUNNEL_TCP_MSS` (1 156 bytes) takes them.
 pub const OPTIONAL_FITS: usize = 1_200 - 4 - 10 - HEADER_MAX;
 
+/// How far audio's frames may run ahead of the 20-ms clock in a burst: 1 s.
+const AUDIO_AHEAD: u64 = 50;
 /// A video packet this soon after the one before belongs to the same burst: it continues the open frame or opens one
 /// of [`FRAME_PACKETS`] (VK's app: M on 23 % of its video packets, ~4.3 a frame).
 const FRAME_GAP_MS: u64 = 10;
@@ -58,19 +63,6 @@ fn speech_level(payload_len: usize, transport: u16) -> u8 {
 pub enum Kind {
     Audio,
     Video,
-}
-
-impl Kind {
-    /// The kind a received packet's payload type says (a replay window a kind).
-    #[inline(always)]
-    pub fn of_pt(payload_type: u8) -> Self {
-        if payload_type == VIDEO_PT { Self::Video } else { Self::Audio }
-    }
-
-    #[inline(always)]
-    pub fn index(self) -> usize {
-        self as usize
-    }
 }
 
 /// One packet's header and what its IV is made from.
@@ -106,11 +98,11 @@ pub struct RtpShape {
     video_ts: u32,
     abs_send_time: u32,
     transport: u16,
-    /// The last audio packet's frame (its timestamp is `audio_ts + 960 × frame`) and 20-ms slot.
-    frame: u32,
-    slot: Option<u32>,
-    /// The open video frame: its timestamp, the packets it still takes, the last video packet's time.
-    video_frame_ts: u32,
+    /// The last audio packet's frame, in 20-ms slots since the stream began (its timestamp `audio_ts + 960 × frame`).
+    frame: Option<u64>,
+    /// The open video frame: its 90-kHz tick since the stream began (its timestamp `video_ts + tick`), the packets it
+    /// still takes, the last video packet's time.
+    video_frame: Option<u64>,
     video_left: u32,
     video_last_ms: Option<u64>,
 }
@@ -126,9 +118,8 @@ impl RtpShape {
             video_ts,
             abs_send_time: ((wall_ms.wrapping_mul(262_144) / 1_000) as u32) & 0x00ff_ffff,
             transport: draw.draw(0, u32::from(u16::MAX)) as u16,
-            frame: 0,
-            slot: None,
-            video_frame_ts: video_ts.wrapping_sub(1),
+            frame: None,
+            video_frame: None,
             video_left: 0,
             video_last_ms: None,
         }
@@ -144,9 +135,8 @@ impl RtpShape {
             video_ts,
             abs_send_time,
             transport,
-            frame: 0,
-            slot: None,
-            video_frame_ts: video_ts.wrapping_sub(1),
+            frame: None,
+            video_frame: None,
             video_left: 0,
             video_last_ms: None,
         }
@@ -201,30 +191,27 @@ impl RtpShape {
             };
         let (payload_type, ts, marker) = match kind {
             Kind::Audio => {
-                let slot = (elapsed.as_millis() / 20) as u32;
-                self.frame = match self.slot {
+                let slot = now_ms / 20;
+                let frame = match self.frame {
                     None => slot,
-                    Some(last) => self.frame.wrapping_add(slot.wrapping_sub(last).max(1)),
+                    Some(last) => (last + 1).max(slot).min(slot + AUDIO_AHEAD),
                 };
-                self.slot = Some(slot);
-                (AUDIO_PT, self.audio_ts.wrapping_add(self.frame.wrapping_mul(960)), false)
+                self.frame = Some(frame);
+                (AUDIO_PT, self.audio_ts.wrapping_add((frame as u32).wrapping_mul(960)), false)
             }
             Kind::Video => {
                 let quick = self.video_last_ms.is_some_and(|last| now_ms.saturating_sub(last) <= FRAME_GAP_MS);
                 self.video_last_ms = Some(now_ms);
                 if !quick || self.video_left == 0 {
                     // a frame opens: a burst's of 2–6 packets, a lone packet's of its own; its timestamp the 90-kHz clock,
-                    // above the frame before
+                    // above the frame before (in 64 bits: however long video was quiet, the clock is never read as behind)
                     self.video_left = if quick { draw.draw(FRAME_PACKETS.0, FRAME_PACKETS.1) } else { 1 };
-                    let clock = self.video_ts.wrapping_add(duration_ticks(elapsed, 90_000));
-                    self.video_frame_ts = if (clock.wrapping_sub(self.video_frame_ts) as i32) > 0 {
-                        clock
-                    } else {
-                        self.video_frame_ts.wrapping_add(1)
-                    };
+                    let clock = elapsed.as_secs() * 90_000 + u64::from(elapsed.subsec_nanos()) * 90_000 / 1_000_000_000;
+                    self.video_frame = Some(self.video_frame.map_or(clock, |prev| clock.max(prev + 1)));
                 }
                 self.video_left -= 1;
-                (VIDEO_PT, self.video_frame_ts, self.video_left == 0)
+                let tick = self.video_frame.unwrap_or_default() as u32;
+                (VIDEO_PT, self.video_ts.wrapping_add(tick), self.video_left == 0)
             }
         };
         let transport = self.transport;
@@ -376,7 +363,7 @@ mod tests {
         assert!(!ids(&shape.next(Kind::Video, ms(9_500), true, false, 100, SSRCS, &mut lowest)).contains(&4));
     }
 
-    /// Audio: +960 a packet in a burst (never one timestamp twice), the wall clock's gap at rest; M never.
+    /// Audio: +960 a packet in a burst, the wall clock's gap at rest (once a burst's lead is spent); M never.
     #[test]
     fn audio_moves_960_a_packet_and_the_clock_at_rest() {
         let mut shape = RtpShape::fixed(100, 5_000, 0, 0, 0);
@@ -389,9 +376,10 @@ mod tests {
         assert_eq!(ts(&mut shape, 40), 5_000 + 2 * 960, "the first on the clock");
         assert_eq!(ts(&mut shape, 41), 5_000 + 3 * 960, "a burst: +960");
         assert_eq!(ts(&mut shape, 42), 5_000 + 4 * 960);
-        // 400 ms later (a DTX pair's gap): the clock's 20 slots on
-        assert_eq!(ts(&mut shape, 442), 5_000 + (4 + 20) * 960);
-        assert_eq!(ts(&mut shape, 462), 5_000 + 25 * 960, "+960 20 ms on");
+        // 400 ms later (a DTX pair's gap): the clock's slot 22 — the burst ran 2 frames ahead of it, spent at rest
+        assert_eq!(ts(&mut shape, 442), 5_000 + 22 * 960);
+        assert_eq!(ts(&mut shape, 462), 5_000 + 23 * 960, "+960 20 ms on");
+        assert_eq!(ts(&mut shape, 862), 5_000 + 43 * 960, "+19 200 400 ms on");
     }
 
     /// Video: a burst in frames of 2–6 on one timestamp, M on the last; a lone packet its own frame with M; a frame cut by
@@ -412,6 +400,9 @@ mod tests {
         // the burst stopped mid-frame (packet 7 had no M); the next, 50 ms on, opens a lone frame
         let after = packet(&mut shape, 57);
         assert!(after.1 && after.0 == 1_000 + 57 * 90, "{after:?}");
+        // after 7 hours without video (past 2^31 ticks): its next frame on the clock, never one tick on (the review's F3)
+        let late = packet(&mut shape, 7 * 3_600_000);
+        assert_eq!(late, (1_000u32.wrapping_add((7 * 3_600_000u64 * 90) as u32), true));
         // two frames inside one 90-kHz tick still rise
         let mut fast = RtpShape::fixed(0, 0, 0, 0, 0);
         let a = fast.next(Kind::Video, Duration::ZERO, true, false, 100, SSRCS, &mut Fixed(0));
@@ -483,6 +474,22 @@ mod tests {
         // audio-level is no option: VK's audio carries it on every packet
         let audio = shape.next(Kind::Audio, ms(0), true, false, 1_500, SSRCS, &mut Fixed(0));
         assert_eq!((ids(&audio), audio.len), (vec![2, 3, 1], 28));
+    }
+
+    /// The review's F2: a frame a packet in a burst would bring audio's timestamp round with its sequence every 2^26
+    /// packets — two packets on one SSRC with one IV (SSRC ‖ sequence ‖ timestamp). Audio's frames run at most 1 s ahead
+    /// of the clock, so a timestamp repeats only within a 20-ms slot, never with the sequence: a burst of 4 000 packets a
+    /// second for 75 s gives no (sequence, timestamp) twice, and its frames stay within 50 of the clock.
+    #[test]
+    fn audio_never_brings_its_iv_round_in_a_burst() {
+        let mut shape = RtpShape::fixed(0, 0, 0, 0, 0);
+        let mut seen = std::collections::HashSet::new();
+        for i in 0..300_000u64 {
+            let at = Duration::from_micros(i * 250);
+            let header = shape.next(Kind::Audio, at, true, false, 40, SSRCS, &mut Fixed(0));
+            assert!(seen.insert((header.seq, header.ts)), "packet {i}: {} {}", header.seq, header.ts);
+            assert!(shape.frame.unwrap() <= at.as_millis() as u64 / 20 + AUDIO_AHEAD);
+        }
     }
 
     #[test]

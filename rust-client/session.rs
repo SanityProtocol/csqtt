@@ -698,11 +698,15 @@ struct ReplayWindow {
 const REPLAY_WINDOW_BITS: usize = 16_384;
 const REPLAY_WORD_BITS: usize = 64;
 
-/// A window a kind (card p3-rtp-header-like-vk): a new server numbers voice and video each on its own SSRC; a window a
-/// kind takes an older server's one counter too (its kind switches are forward jumps in each).
+/// A window an SSRC (card p3-rtp-header-like-vk): the first for the stream's first SSRC, the second for any other. A
+/// server that numbers voice and video on one counter (every 2.5 server, a new one toward an older client) sends on one
+/// SSRC, checked in one window as before; a new server numbers them apart, each on its own SSRC, a window each. (A
+/// window a payload type would read an older server's switch of kind after a long run of the other — a jump past 32 768
+/// — as a step back: the review's F1.)
 #[derive(Default)]
 struct ReplayProtection {
     rtp: [ReplayWindow; 2],
+    first_ssrc: Option<u32>,
 }
 
 impl Default for ReplayWindow {
@@ -1143,7 +1147,10 @@ fn authenticate_inbound(
     if !is_rtp_packet(packet.as_slice()) {
         return Err(InboundDrop::NonRtp);
     }
-    let window = &mut replay.rtp[crate::rtp_shape::Kind::of_pt(packet.as_slice()[1] & 0x7f).index()];
+    let wire = packet.as_slice();
+    let ssrc = u32::from_be_bytes([wire[8], wire[9], wire[10], wire[11]]);
+    let first = *replay.first_ssrc.get_or_insert(ssrc);
+    let window = &mut replay.rtp[usize::from(ssrc != first)];
     let Ok(sequence) = cipher.unwrap(packet, config.mode) else {
         return Err(InboundDrop::Auth);
     };
@@ -2888,6 +2895,32 @@ mod tests {
                 assert_eq!((ssrcs.len(), one_dropped), (1, 0), "one SSRC, one counter: a 2.5 window takes it all");
             }
         }
+    }
+
+    /// The review's F1: an older server numbers voice and video on one counter; after a run of one kind long enough that
+    /// the other's next number is 32 768 or more on — an upload's 40 000 small ACKs, then the download's first large
+    /// packet — the core still takes it: its windows follow SSRCs (one here), where a window a payload type read the jump
+    /// as a step back and dropped the other kind.
+    #[test]
+    fn a_one_counter_server_after_a_long_run_of_one_kind() {
+        let pool = PacketPool::new(4);
+        let cipher = SessionCipher::Obfs(Arc::new(ObfsCipher::new([0x53; 32]).unwrap()));
+        let config = ObfsConfig::new(ObfsMode::Unified);
+        crate::call_traffic::server_numbers_apart(false);
+        let state = ObfsState::fixed(crate::rtp_shape::RtpShape::fixed(65_000, 0, 0, 0, 0));
+        let mut replay = ReplayProtection::default();
+        let mut send = |size: usize| {
+            let mut packet = pool.acquire();
+            packet.read_area()[..size].fill(0x45);
+            packet.set_read_len(size).unwrap();
+            cipher.wrap(&mut packet, &config, &state).unwrap();
+            authenticate_inbound(&cipher, &config, &mut replay, &mut packet).map(|_| packet.as_slice().len())
+        };
+        assert_eq!(send(900), Ok(900), "a large one");
+        for _ in 0..40_000 {
+            assert_eq!(send(52), Ok(52));
+        }
+        assert_eq!(send(900), Ok(900), "the large one after the run");
     }
 
     #[test]

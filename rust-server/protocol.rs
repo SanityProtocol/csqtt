@@ -1172,9 +1172,12 @@ pub(crate) struct HotSession {
     out_aes: aes::Aes128,
     out_hmac: Hmac<Sha1>,
     output: OutState,
-    /// One window, or (card p3-rtp-header-like-vk) a window a kind for a client that said `r1` ([`HotSession::apart`]): an
-    /// older client's sessions use the first alone; the second allocates its bitmap only when used.
+    /// Card p3-rtp-header-like-vk: a window an SSRC — the first for the session's first SSRC, the second for any other.
+    /// A sender that numbers voice and video on one counter (every 2.5 client, a new one before it hears `rtp-v1`) sends
+    /// on one SSRC and so is checked in one window, as before; one that numbers them apart on their own SSRCs gets a
+    /// window each. The second allocates its bitmap only when used.
     replay: [ReplayState; 2],
+    first_ssrc: Option<u32>,
     tunnel_ip: Option<[u8; 4]>,
     registration_id: Option<u64>,
     worker_id: u16,
@@ -1197,10 +1200,11 @@ pub(crate) struct HotSession {
 }
 
 impl HotSession {
-    /// The replay window a received packet of payload type `pt` is checked in.
+    /// The replay window a received packet from `ssrc` is checked in.
     #[inline(always)]
-    fn window(&mut self, pt: u8) -> &mut ReplayState {
-        &mut self.replay[if self.apart { crate::rtp_shape::Kind::of_pt(pt).index() } else { 0 }]
+    fn window(&mut self, ssrc: u32) -> &mut ReplayState {
+        let first = *self.first_ssrc.get_or_insert(ssrc);
+        &mut self.replay[usize::from(ssrc != first)]
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1249,6 +1253,7 @@ impl HotSession {
                 .unwrap_or_else(|| make_hmac_key(&key)),
             output: OutState::new(payload_type),
             replay: [ReplayState::new(), ReplayState::new()],
+            first_ssrc: None,
             tunnel_ip: None,
             registration_id: None,
             worker_id: 0,
@@ -1359,6 +1364,7 @@ impl HotSession {
 #[derive(Clone, Copy)]
 struct DecodedPacket {
     range: RangePair,
+    ssrc: u32,
     seq: u16,
     payload_type: u8,
     is_srtp: bool,
@@ -2204,7 +2210,7 @@ impl ProtocolEngine {
         is_srtp: bool,
         generation_id: u64,
         session_salt: &str,
-        replay_seq: Option<u16>,
+        replay_first: Option<(u32, u16)>,
         out_key: Option<[u8; 32]>,
         words: GetconfWords,
     ) -> usize {
@@ -2230,8 +2236,8 @@ impl ProtocolEngine {
             out_key,
         );
         session.apart = words.rtp;
-        if let Some(seq) = replay_seq {
-            let _ = session.window(payload_type).accept(seq);
+        if let Some((ssrc, seq)) = replay_first {
+            let _ = session.window(ssrc).accept(seq);
         }
         session.call = words.call.then(crate::call_shape::CallState::new);
         let slot = self.sessions.insert(session);
@@ -2533,7 +2539,7 @@ impl ProtocolEngine {
             decoded.is_srtp,
             generation_id,
             &session_salt,
-            Some(decoded.seq),
+            Some((decoded.ssrc, decoded.seq)),
             out_key,
             getconf_words(&plain),
         );
@@ -2925,7 +2931,7 @@ impl ProtocolEngine {
                         is_srtp,
                         incoming_generation,
                         &session_salt,
-                        Some(decoded.seq),
+                        Some((decoded.ssrc, decoded.seq)),
                         out_key,
                         words,
                     );
@@ -2937,7 +2943,7 @@ impl ProtocolEngine {
         }
         let (accepted, gap) = {
             let session = &mut self.sessions[slot];
-            let window = session.window(decoded.payload_type);
+            let window = session.window(decoded.ssrc);
             let gap = window.jumps(decoded.seq);
             (window.accept(decoded.seq), gap)
         };
@@ -4079,6 +4085,7 @@ fn unwrap_legacy_in_place(
             start: header_len,
             end,
         },
+        ssrc,
         seq,
         payload_type,
         is_srtp: true,
@@ -7465,7 +7472,7 @@ mod tests {
             true,
             7,
             "call-salt",
-            Some(1),
+            Some((0x1234_5678, 1)),
             None,
             GetconfWords { call, rtp: false },
         );
@@ -7620,26 +7627,36 @@ mod tests {
         let peer = SocketAddr::from(([198, 51, 100, host], 46000));
         let key = [host; 32];
         let slot = engine.create_legacy_session(
-            peer, None, Arc::from("call-password"), DeviceKey::Legacy, key, 111, true, 7, "call-salt", Some(1), None, words,
+            peer, None, Arc::from("call-password"), DeviceKey::Legacy, key, 111, true, 7, "call-salt", Some((0xa0a0_a0a0, 1)), None,
+            words,
         );
         (peer, key, slot)
     }
 
-    /// Card p3-rtp-header-like-vk: a client that said `r1` numbers its voice and its video each on its own counter, and
-    /// a window a kind takes every packet of both; any other session keeps the one window an older server keeps — which
-    /// drops the far counter's packets as replays (the card's T0, why the split waits for `r1`).
+    /// Card p3-rtp-header-like-vk: a session checks a window an SSRC. A client that numbers its voice and video apart, on
+    /// their own SSRCs, has every packet of both taken; so has one that numbers them on one counter and one SSRC (every
+    /// 2.5 client), even after a long run of one kind — where a window a payload type would read the other kind's jump
+    /// past 32 768 as a step back (the review's F1). An r1 client or not, the same: the window follows the sender's form.
     #[test]
-    fn an_r1_session_takes_voice_and_video_numbered_apart() {
+    fn a_session_takes_every_packet_of_either_form() {
         let (mut engine, _events) = fixture_engine("call-password");
-        for (host, rtp, expected) in [(90u8, true, 30usize), (91, false, 15)] {
-            let (peer, key, _) = rtp_session(&mut engine, host, GetconfWords { call: false, rtp });
+        for (host, rtp) in [(90u8, true), (91, false)] {
+            let (peer, key, slot) = rtp_session(&mut engine, host, GetconfWords { call: false, rtp });
             let mut answered = 0;
             for i in 0..15u16 {
                 for (pt, ssrc, seq) in [(111u8, 0xa0a0_a0a0u32, 2 + i), (96, 0xb0b0_b0b0, 40_000 + i)] {
                     answered += answers(&mut engine, peer, &client_srtp_kind(&key, pt, ssrc, seq, b"READY")).len();
                 }
             }
-            assert_eq!(answered, expected, "r1 {rtp}");
+            assert_eq!(answered, 30, "split: r1 {rtp}");
+            // one form on the first SSRC: 40 000 of one kind, then the other kind — all in one window
+            let session = &mut engine.sessions[slot];
+            let mut seq = 17u16;
+            for _ in 0..40_000 {
+                assert!(session.window(0xa0a0_a0a0).accept(seq), "{seq}");
+                seq = seq.wrapping_add(1);
+            }
+            assert!(session.window(0xa0a0_a0a0).accept(seq), "the other kind after the run");
         }
     }
 
