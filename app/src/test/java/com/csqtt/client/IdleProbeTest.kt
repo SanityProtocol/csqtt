@@ -60,6 +60,13 @@ class IdleProbeTest {
         val end = core.read("2026/12/12 15:00:00 " + event("PROBE", """{"target":"77.88.8.8","port":53,"ms":84,"result":"synack"}"""))
         assertEquals(CoreEnd.Answer(TunnelProbe("synack", 84, "77.88.8.8")), end)
         assertEquals(PingFigure.of(entry(), ms = 84), IdleProbe.figureOf(entry(), end!!, causes))
+        // the address before any stream: no PROBE until a stream is up (the core would answer «no_workers» at once)
+        sent.clear()
+        val early = check()
+        assertNull(early.read(tunconf))
+        assertTrue("no stream yet", sent.isEmpty())
+        assertNull(early.read(ready))
+        assertEquals(listOf("PROBE|10.66.67.5|77.88.8.8|53"), sent)
     }
 
     private fun entry() = ProfileEntry(index = 1, name = "p1", peer = "203.0.113.7", port = 56000, addedAt = 5)
