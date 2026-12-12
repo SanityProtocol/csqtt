@@ -1911,6 +1911,37 @@ async fn a_run_that_knows_its_server_is_old_still_checks_once_and_binds_at_once(
 /// all — not at the 8-s deadline a datagram from the server would have moved it to.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_answer_after_the_channelbind_is_the_checks_and_never_the_handshakes() {
+    let (sent, answered, hello, ended) = a_handshake_the_server_never_answers(true).await;
+    let answered = answered.expect("the late answer never went");
+    // the hello, its resends — and no check again after the answer: the answer was the checks'
+    assert!(sent.iter().filter(|(_, check)| !check).count() >= 3, "{sent:?}");
+    assert!(sent.iter().all(|(at, check)| !check || *at < answered), "a check went again after its answer: {sent:?}");
+    assert!(ended >= hello + Duration::from_millis(3_900), "ended {ended:?}, the hello at {hello:?}");
+    assert!(ended < hello + Duration::from_millis(5_500), "ended {ended:?}, the hello at {hello:?}");
+}
+
+/// Plan §3.3: an opening check nobody answers goes again through the channel while the handshake runs, every 0.9–1.1 s
+/// (a locked server answers the hello only where a check opened the way, so a lost first check costs the next one, not
+/// the stream) — and the handshake still ends 4 s after its hello: a check is no answer from the server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unanswered_check_goes_again_through_the_channel_during_the_handshake() {
+    let (sent, _, hello, ended) = a_handshake_the_server_never_answers(false).await;
+    let checks: Vec<Instant> = sent.iter().filter(|(_, check)| *check).map(|(at, _)| *at).collect();
+    assert!((3..=4).contains(&checks.len()), "checks in the channel at {checks:?}");
+    for pair in checks.windows(2) {
+        let gap = pair[1].duration_since(pair[0]);
+        assert!((Duration::from_millis(850)..Duration::from_millis(1_250)).contains(&gap), "a check {gap:?} after the last");
+    }
+    assert!(ended >= hello + Duration::from_millis(3_900), "ended {ended:?}, the hello at {hello:?}");
+    assert!(ended < hello + Duration::from_millis(5_500), "ended {ended:?}, the hello at {hello:?}");
+}
+
+/// A stream whose server never answers its hello, through a relay recording what the client sends in the channel (when,
+/// a check or not); with `late_answer` the relay sends the server's answer to the opening check as ChannelData right
+/// behind the hello. What was sent, when that answer went, when the hello went and the session ended (from its start).
+async fn a_handshake_the_server_never_answers(
+    late_answer: bool,
+) -> (Vec<(Instant, bool)>, Option<Instant>, Duration, Duration) {
     let peer = SocketAddr::from(([127, 0, 0, 1], 9));
     let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let stop = CancellationToken::new();
@@ -1942,7 +1973,7 @@ async fn an_answer_after_the_channelbind_is_the_checks_and_never_the_handshakes(
                     let late = {
                         let mut sent = sent.lock().unwrap();
                         sent.0.push((Instant::now(), check));
-                        !check && sent.1.is_none()
+                        late_answer && !check && sent.1.is_none()
                     };
                     if late {
                         // the server's answer to the first check, under the session's password, come late
@@ -1988,14 +2019,9 @@ async fn an_answer_after_the_channelbind_is_the_checks_and_never_the_handshakes(
     assert!(configuration.is_none());
     let error = format!("{:#}", result.expect_err("a handshake with no answer fails the session"));
     assert!(error.contains("no answer from the server"), "not the silent server's end: {error}");
-    let (sent, answered) = &*sent.lock().unwrap();
-    let answered = answered.expect("the late answer never went");
-    // the hello, its resends — and no check again after the answer: the answer was the checks'
-    assert!(sent.iter().filter(|(_, check)| !check).count() >= 3, "{sent:?}");
-    assert!(sent.iter().all(|(at, check)| !check || *at < answered), "a check went again after its answer: {sent:?}");
-    let hello = sent[0].0.duration_since(started);
-    assert!(ended >= hello + Duration::from_millis(3_900), "ended {ended:?}, the hello at {hello:?}");
-    assert!(ended < hello + Duration::from_millis(5_500), "ended {ended:?}, the hello at {hello:?}");
+    let (sent, answered) = std::mem::take(&mut *sent.lock().unwrap());
+    let hello = sent.iter().find(|(_, check)| !check).expect("no hello").0.duration_since(started);
+    (sent, answered, hello, ended)
 }
 
 /// Card p3-ice-in-channel, end to end: one stream through a relay that passes the opening as VK's does, to the server at
