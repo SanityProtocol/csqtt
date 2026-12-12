@@ -314,11 +314,9 @@ class DionAccountTest {
             answer.complete(Unit)
         }
         kotlinx.coroutines.withTimeout(5_000) { while (keep.dionTokens("u1")!!.refresh == spent) kotlinx.coroutines.delay(10) }
-        assertEquals("the room was made too, for the next start", "new-room-1", kotlinx.coroutines.withTimeout(5_000) {
-            var room = ""
-            while (room.isEmpty()) { room = keep.dionRoomOf("u1"); kotlinx.coroutines.delay(10) }
-            room
-        })
+        // the job's last act is its «Логи» line, after the room: waited for, so no line of it lands in the next test (the verify)
+        kotlinx.coroutines.withTimeout(5_000) { while ("[Dion] Комната Dion создана" !in lines) kotlinx.coroutines.delay(10) }
+        assertEquals("the room was made too, for the next start", "new-room-1", keep.dionRoomOf("u1"))
         // the next start takes the kept room: nothing more is sent, the spent token never
         dion.sent.clear()
         assertEquals("https://dion.vc/event/new-room-1", DionSession.roomForStart(keep))
