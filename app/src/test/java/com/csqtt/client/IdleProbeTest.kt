@@ -157,6 +157,9 @@ class IdleProbeTest {
             params(links = (1..3).joinToString(",") { "https://vk.com/call/join/${"abcdefghijklmnopqrstuvw"}$it" }).copy(streamsPerHash = 5),
             // «Динамически» on both sliders, and a routing rule
             params().copy(workersPerHash = 0, streamsPerHash = 0, domainRoutingEnabled = true, directDomains = "example.org"),
+            // VK Teams links under «Авто», and a Dion room first: a run of either takes 3 a VK link once on the account
+            params(identity = "auto", token = "", links = "https://calls.myteam.mail.ru/join/${"t".repeat(20)},https://vk.com/call/join/${"v".repeat(24)}"),
+            params(links = "https://dion.vc/event/kqz-mtr-wpa,https://vk.com/call/join/${"v".repeat(24)}").copy(provider = Provider.DION),
         )
         for (way in ways) {
             val line = IdleProbe.checkCommand("/bin/core", way)
@@ -166,7 +169,13 @@ class IdleProbeTest {
             assertFalse(line.toString(), line.any { it.startsWith("--domain") || it.startsWith("--ip") })
             val perLink = line.indexOf("-streams-per-hash")
             if (perLink >= 0) assertEquals(line.toString(), "1", line[perLink + 1])
+            // the run's own command for the same profile, to be sure the way is the one meant
+            assertTrue(way.toString(), perLink >= 0 || coreAuthMode(way) != CsqttConstants.VkAuth.MODE_ACCOUNT)
         }
+        // the two ways whose run's command fixes 3 a link itself (coreBaseCommand): the check's says 1 there too (the verify's V1)
+        assertTrue("a VK Teams run", coreTeamsRun(ways[5]))
+        assertTrue("a Dion-first run", coreTeamsRun(ways[6]))
+        assertEquals("3", coreBaseCommand("/bin/core", ways[5], 1, coreAuthMode(ways[5])).let { it[it.indexOf("-streams-per-hash") + 1] })
     }
 
     @Test

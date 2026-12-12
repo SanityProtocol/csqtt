@@ -83,13 +83,15 @@ internal object IdleProbe {
     }
 
     /**
-     * The check's core command (the review's F2): the profile's run with one stream (the core makes it its floor, 3, where
-     * it counts by itself) and one a link where the account joins links, never «Динамически»; no -tun-uds and no routing
-     * flags — the core relays to its local socket, and nothing of the phone's traffic is its.
+     * The check's core command (the review's F2, the verify's V1): the profile's run with one stream (the core makes it its
+     * floor, 3, where it counts by itself) and one a link where the account joins links — whatever the run's command says
+     * of either, a VK Teams or Dion-first run's own 3 a link included — never «Динамически»; no -tun-uds and no routing
+     * flags: the core relays to its local socket, and nothing of the phone's traffic is its.
      */
     internal fun checkCommand(binary: String, params: TunnelParams): List<String> {
         val one = params.copy(workersPerHash = 1, streamsPerHash = 1)
-        val line = coreBaseCommand(binary, one, 1, coreAuthMode(one))
+        val line = coreBaseCommand(binary, one, 1, coreAuthMode(one)).toMutableList()
+        line.indexOf("-streams-per-hash").takeIf { it >= 0 }?.let { at -> line[at + 1] = "1" }
         val at = line.indexOf("-tun-uds")
         return if (at < 0) line else line.filterIndexed { i, _ -> i != at && i != at + 1 }
     }
@@ -197,7 +199,7 @@ internal sealed interface CoreEnd {
  * [handOver]: this core may hand over to another; [selected]: the phone's selected VK account, the one «С сервера» with no
  * logins goes on with. «Авто» moving to the account needs no hand-over: at a start the core goes on in its own process
  * (rust-client main.rs, `Took::Runs(None)`), asking its first token here; only a refetch mid-run ends the core
- * (`VK_TEAMS_RESTART`), which a check of 60 s does not reach (the review's F3).
+ * (`VK_TEAMS_RESTART`), which a check of 60 s rarely reaches — it reads «Не удалось проверить» then (the review's F3).
  */
 internal class CoreCheck(
     private val params: TunnelParams,
