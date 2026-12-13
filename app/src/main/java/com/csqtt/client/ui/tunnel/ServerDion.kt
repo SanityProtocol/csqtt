@@ -14,13 +14,14 @@ import android.webkit.WebViewClient
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.widthIn
@@ -203,6 +204,7 @@ private val DION_ORIGINS = listOf("https://dion.vc", "https://api.dion.vc", "htt
  * the same, so a later sign-in for a server starts from nothing and the phone's session never reaches a server (A5).
  */
 @SuppressLint("SetJavaScriptEnabled")
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun DionSignInScreen(profileArg: String, close: () -> Unit) {
     val forPhone = Routes.dionSignInIsForPhone(profileArg)
@@ -316,11 +318,15 @@ internal fun DionSignInScreen(profileArg: String, close: () -> Unit) {
         Box(Modifier.defaultMinSize(minHeight = 48.dp), contentAlignment = Alignment.CenterStart) {
             IconBtn(Icons.arrowLeft, stringResource(R.string.action_back), close)
         }
-        Text(
-            stringResource(if (forPhone) R.string.dion_phone_sign_in_title else R.string.dion_sign_in_title), style = Type.title,
-            color = colors.text, modifier = Modifier.padding(horizontal = 4.dp).semantics { heading() },
-        )
-        Text(stringResource(if (forPhone) R.string.dion_phone_sign_in_note else R.string.dion_sign_in_note), style = Type.sub, color = colors.muted)
+        // while the keyboard is up the page takes the room (the review's N3: in landscape the title and the note left the
+        // page next to nothing above the keyboard)
+        if (!WindowInsets.isImeVisible) {
+            Text(
+                stringResource(if (forPhone) R.string.dion_phone_sign_in_title else R.string.dion_sign_in_title), style = Type.title,
+                color = colors.text, modifier = Modifier.padding(horizontal = 4.dp).semantics { heading() },
+            )
+            Text(stringResource(if (forPhone) R.string.dion_phone_sign_in_note else R.string.dion_sign_in_note), style = Type.sub, color = colors.muted)
+        }
         // a page not loaded, an HTTP error, its renderer gone: the web view goes (nothing on it to use); an empty page: it
         // stays under the words, so a page that comes late is used
         val cause = failed ?: causes.empty.takeIf { empty }
