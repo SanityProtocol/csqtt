@@ -29,6 +29,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringArrayResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -82,7 +83,10 @@ internal fun WhatsNewSheet(close: () -> Unit) {
         HorizontalDivider(color = colors.lineSoft)
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Btn(stringResource(R.string.whats_new_issues), { openOutside(context, Links.ISSUES, messages) }, Modifier.weight(1f), icon = Icons.search)
-            Btn(stringResource(R.string.whats_new_report), { openOutside(context, Links.NEW_ISSUE, messages) }, Modifier.weight(1f),
+            // one short word on the button; TalkBack says what it does (the review's F5)
+            val reportSaid = stringResource(R.string.whats_new_report_said)
+            Btn(stringResource(R.string.whats_new_report), { openOutside(context, Links.NEW_ISSUE, messages) },
+                Modifier.weight(1f).semantics { contentDescription = reportSaid },
                 kind = BtnKind.Primary, icon = Icons.warning)
         }
     }

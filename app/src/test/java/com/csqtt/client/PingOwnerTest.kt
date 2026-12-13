@@ -160,11 +160,15 @@ class PingOwnerTest {
             .first(File::isFile).readText()
         val service = read("TunnelService.kt")
         val manager = read("TunnelManager.kt")
-        val resume = service.substringAfter("private fun resumeFromWifiAutoPause() {").substringBefore("\n    }\n")
+        // a marker not found reads as nothing, never as the whole file (the review's F2)
+        fun body(source: String, start: String, end: String) = source.substringAfter(start, "").substringBefore(end, "").also {
+            assertTrue("not found: $start", it.isNotBlank())
+        }
+        val resume = body(service, "private fun resumeFromWifiAutoPause() {", "\n    }\n")
         assertTrue(resume, resume.contains("if (!restoreTunnel()) stopTunnel()"))
-        val restore = service.substringAfter("private fun restoreTunnel(switching: Boolean = false): Boolean {").substringBefore("startJob = serviceScope.launch")
+        val restore = body(service, "private fun restoreTunnel(switching: Boolean = false): Boolean {", "startJob = serviceScope.launch")
         assertTrue(restore, restore.contains("TunnelManager.beginStartRequest(applicationContext)"))
-        val begin = manager.substringAfter("internal fun beginStartRequest(context: Context) {").substringBefore("\n    }\n")
+        val begin = body(manager, "internal fun beginStartRequest(context: Context) {", "\n    }\n")
         assertTrue(begin, begin.lineSequence().map { it.trim() }.first { it.isNotEmpty() && !it.startsWith("//") } == "PingOwner.tunnelStarting()")
     }
 

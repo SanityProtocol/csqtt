@@ -10,8 +10,10 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -25,6 +27,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
@@ -506,14 +511,18 @@ internal fun PanelAccessRows(access: PanelAccess) {
     ) {
         Text(stringResource(R.string.server_panel_password), style = Type.fact, color = Csq.colors.muted)
         val passwordCopied = stringResource(R.string.server_panel_password_copied)
+        val hiddenSaid = stringResource(R.string.server_panel_password_hidden)
         // a tap copies it, shown or hidden (a hidden one is the one most worth copying), marked sensitive as the link is
         Text(
             if (shown) access.password else "••••••••", style = Type.mono, color = Csq.colors.text, textAlign = TextAlign.End,
             modifier = Modifier.weight(1f)
-                .clickable(onClickLabel = stringResource(R.string.server_panel_copy_password)) {
+                .heightIn(min = 48.dp)
+                .clickable(onClickLabel = stringResource(R.string.server_panel_copy_password), role = Role.Button) {
                     if (context.copySensitive("password", access.password)) messages.show(passwordCopied)
                 }
-                .padding(vertical = 10.dp),
+                // hidden, TalkBack says so, never eight bullets (the review's F6)
+                .then(if (shown) Modifier else Modifier.semantics { contentDescription = hiddenSaid })
+                .wrapContentHeight(),
         )
         TextBtn(stringResource(if (shown) R.string.server_panel_hide else R.string.server_panel_show), { shown = !shown })
     }

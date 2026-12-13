@@ -309,6 +309,7 @@
     <string name="whats_new_issues">Задачи</string>
     <!-- one line beside «Задачи» at 360 dp and 1.3× font (the operator, 2026-12-13: «"Ошибка?" looks good») -->
     <string name="whats_new_report">Ошибка?</string>
+    <string name="whats_new_report_said">Сообщить об ошибке</string>
     <string name="about_title">О приложении</string>
     <string name="about_app">CSQTT %1$s</string>
     <string name="about_build">сборка SanityProtocol</string>
@@ -832,7 +833,7 @@
     <string name="tunnel_turn_ips">%1$s · IP: %2$s</string>
 
     <string name="hashes_title">Ссылки на звонки</string>
-    <string name="hashes_sub_owner">Ссылка на звонок VK, VK Teams или комната Dion. Нужна хотя бы одна.</string>
+    <string name="hashes_sub_owner">Ссылка на звонок VK, VK Teams или на комнату Dion. Нужна хотя бы одна.</string>
     <string name="hashes_sub_participant">Ссылки сервера скрыты, но их можно проверить и убрать</string>
     <string name="hashes_field">Ссылка %1$d</string>
     <string name="hashes_field_main">Ссылка %1$d (основная) *</string>
@@ -938,7 +939,7 @@
 
     <string name="info_access">Как телефон входит в звонки VK, VK Teams или Dion. Гостем или через аккаунт — решает «Авторизация».</string>
     <string name="info_access_server">С сервера. Звонки раздаёт сервер — вам входить в VK или Dion не нужно. Нужна связь с сервером раз в несколько часов.</string>
-    <string name="info_access_hashes">По ссылкам. Телефон входит в звонки по ссылкам VK и VK Teams и в комнаты Dion — с сервера или вашим. Нужны рабочие ссылки.</string>
+    <string name="info_access_hashes">По ссылкам. Телефон входит в звонки по ссылкам VK и VK Teams и в комнаты Dion; ссылки — с сервера или ваши. Нужны рабочие ссылки.</string>
     <string name="info_access_around">Свой звонок. Телефон сам создаёт звонок и сам входит в него. Ссылки не нужны. Подходит большинству.</string>
     <string name="info_streams_per_hash_dynamic">Динамически — по умолчанию. Пока телефон в простое, туннель держит 3 потока на всех ссылках вместе. Как только что-то начинает грузиться, открывается до 3 потоков на каждой ссылке; когда загрузка кончилась, лишние закрываются. Сервер старше 2.6.0 так не умеет: с ним туннель держит все потоки всё время.</string>
     <string name="info_streams_per_hash">Сколько потоков ваш аккаунт VK открывает на каждой ссылке. В одном звонке VK даёт аккаунту не больше 10. Больше 5: после смены сети (Wi-Fi ↔ мобильная) часть потоков вернётся только через несколько минут.</string>
@@ -1335,6 +1336,7 @@
     <string name="server_panel_password">Пароль</string>
     <string name="server_panel_password_copied">Пароль скопирован</string>
     <string name="server_panel_copy_password">Скопировать пароль</string>
+    <string name="server_panel_password_hidden">Пароль скрыт</string>
     <string name="server_panel_show">Показать</string>
     <string name="server_panel_hide">Скрыть</string>
 </resources>

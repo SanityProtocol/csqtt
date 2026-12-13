@@ -489,6 +489,11 @@ internal object DionPageLog {
     fun failed(cause: String, webView: String) =
         TunnelManager.updateLog("dion_page", "[Dion] Страница входа не открылась: $cause · WebView $webView", 30, true)
 
+    // a sign-in page's script error could carry the e-mail typed or a token: neither reaches «Логи» (the review's F4)
     fun script(n: Int, message: String) =
-        TunnelManager.updateLog("dion_page_js_$n", "[Dion] Страница входа: ${message.take(160)}", 30, false)
+        TunnelManager.updateLog("dion_page_js_$n", "[Dion] Страница входа: ${scrubbed(message).take(160)}", 30, false)
+
+    internal fun scrubbed(message: String): String = message
+        .replace(Regex("""[\w.+-]+@[\w-]+(\.[\w-]+)+"""), "<e-mail>")
+        .replace(Regex("""eyJ[\w-]+\.[\w-]+(\.[\w-]+)?"""), "<token>")
 }
