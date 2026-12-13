@@ -599,7 +599,6 @@
     <string name="dion_page_network">нет связи (%1$s)</string>
     <string name="dion_page_http">сервер Dion ответил %1$d</string>
     <string name="dion_page_closed">страница закрылась</string>
-    <string name="dion_page_empty">страница пустая</string>
     <string name="dion_phone_sign_in_note">Вход останется только в приложении — на сервер он не уйдёт. В вашем Dion появится одна встреча: не удаляйте её.</string>
     <string name="dion_phone_signed_in">Вход в Dion выполнен, комната создана</string>
     <string name="dion_phone_signed_in_no_room">Вход в Dion выполнен. Комната создастся при подключении.</string>

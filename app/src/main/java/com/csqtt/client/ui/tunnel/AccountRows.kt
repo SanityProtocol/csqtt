@@ -141,7 +141,7 @@ internal fun dionLine(entry: DionAccounts.Entry, name: String): String {
 
 /** «Войти в Dion» for the PHONE (card p3-dion-account, A1): the same page as the server's sign-in, its cookies kept here. */
 internal fun openDionSignInForPhone(nav: NavModel, profile: Int) {
-    openDionSignIn(nav, Routes.dionSignInForPhone(profile))
+    nav.open(Routes.dionSignInForPhone(profile))
 }
 
 @Composable
