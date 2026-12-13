@@ -1318,8 +1318,10 @@ class TunnelService : Service() {
     /** A pause is wanted now: the Wi-Fi's ([shouldPauseOnWifi]), or a server's work (P3 B4b-2) — startTunnel's and enterWifiAutoPause's guard. */
     private fun pauseWanted(): Boolean = TunnelManager.workPause.value != null || shouldPauseOnWifi()
 
-    /** The pause stays, and says what it is for now: a server's [work], or with null the Wi-Fi. Under autoPauseMutex. */
-    /** Whether the notice was posted again. */
+    /**
+     * The pause stays, and says what it is for now: a server's [work], or with null the Wi-Fi. Under autoPauseMutex.
+     * Whether the notice was posted again.
+     */
     private fun showPauseCause(work: WorkPause?): Boolean {
         if (TunnelManager.pausedForWork.value == work) return false
         TunnelManager.pausedForWork.value = work

@@ -219,6 +219,8 @@ class DeployOwnerTest {
         }
         owner(check = check).check(3)
         assertEquals("SSH-ключ сервера изменился", question()?.title)
+        // the notice's rows leave the address to the header, where a VPS with no name shows it (card p3-notices-look, V2)
+        assertFalse(question()?.notice.toString(), question()?.notice?.toList().orEmpty().any { "203.0.113.5" in it })
         assertEquals("the question alone pins nothing", "SHA256:old", pins.kept["203.0.113.5:22"])
 
         questions.settle("deploy:3")

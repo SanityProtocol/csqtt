@@ -695,6 +695,8 @@ internal class DeployOwner(
                     Question(
                         questionId(index), QuestionPlace.Server, "SSH-ключ сервера изменился",
                         "${state.host}:${state.port} предъявил другой ключ, чем при первом подключении.", "Ответить", Tone.Warn,
+                        // the VPS — its name, else this address — is the notice's header (the verify's V2)
+                        notice = "SSH-ключ сервера изменился" to "Сервер предъявил другой ключ, чем при первом подключении.",
                     ),
                 )
                 else -> questions.settle(questionId(index))
