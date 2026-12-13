@@ -13,7 +13,6 @@ import android.webkit.WebViewClient
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.widthIn
@@ -204,8 +203,8 @@ internal fun DionSignInDialog(profileArg: String, close: () -> Unit) {
     val app = context.applicationContext
     val messages = LocalOwners.current.messages
     var sent by remember { mutableStateOf(false) }
-    // a page that cannot be shown says why, with «Повторить» (the operator's phone, 2026-12-12: an empty black box — the
-    // dark ground of Dion's page with nothing drawn on it, and no way on but «Отмена»); «Повторить» makes a new web view
+    // a page that cannot be shown — not loaded, Dion's HTTP error, its renderer gone — says why, with «Повторить», which
+    // makes a new web view
     var attempt by remember { mutableIntStateOf(0) }
     var failed by remember { mutableStateOf<String?>(null) }
     val webView = remember(attempt) {
@@ -320,7 +319,6 @@ private fun dionPageFailed(cause: String): String {
     DionPageLog.failed(cause, webView)
     return cause
 }
-
 
 private const val DION_SIGN_IN = "https://dion.vc/auth/?referrer=https%3A%2F%2Fdion.vc%2F"
 
