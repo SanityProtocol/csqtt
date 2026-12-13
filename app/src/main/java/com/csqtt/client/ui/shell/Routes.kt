@@ -52,7 +52,7 @@ import com.csqtt.client.ui.tunnel.VkSignInDialog
 import com.csqtt.client.ui.tunnel.ServerVkMoveSheet
 import com.csqtt.client.ui.tunnel.ServerVkPasteSheet
 import com.csqtt.client.ui.tunnel.DionAccountsSheet
-import com.csqtt.client.ui.tunnel.DionSignInDialog
+import com.csqtt.client.ui.tunnel.DionSignInScreen
 import com.csqtt.client.ui.tunnel.ServerDionPasteSheet
 import com.csqtt.client.ui.tunnel.ServerDionRemoveDialog
 import com.csqtt.client.ui.tunnel.ServerVkRemoveDialog
@@ -177,10 +177,11 @@ internal object Routes {
     fun serverVkPaste(profile: Int) = Dest(SERVER_VK_PASTE, Layer.Sheet, profile.toString())
     fun serverVkMove(profile: Int) = Dest(SERVER_VK_MOVE, Layer.Sheet, profile.toString())
     fun serverVkRemove(profile: Int) = Dest(SERVER_VK_REMOVE, Layer.Dialog, profile.toString())
-    fun dionSignIn(profile: Int) = Dest(DION_SIGN_IN, Layer.Dialog, profile.toString())
+    // a screen, not a dialog: the page fills it (card p3-dion-page)
+    fun dionSignIn(profile: Int) = Dest(DION_SIGN_IN, Layer.Screen, profile.toString())
 
     /** «Войти в Dion» for the PHONE (card p3-dion-account, A1): the same page, its session kept on the phone. */
-    fun dionSignInForPhone(profile: Int) = Dest(DION_SIGN_IN, Layer.Dialog, "$profile|phone")
+    fun dionSignInForPhone(profile: Int) = Dest(DION_SIGN_IN, Layer.Screen, "$profile|phone")
 
     /** Whether a Dion sign-in's argument is the phone's own. */
     fun dionSignInIsForPhone(arg: String): Boolean = arg.substringAfter('|', "") == "phone"
@@ -280,7 +281,7 @@ internal object Routes {
         SERVER_VK_PASTE to { dest, close -> ServerVkPasteSheet(dest.arg, close) },
         SERVER_VK_MOVE to { dest, close -> ServerVkMoveSheet(dest.arg, close) },
         SERVER_VK_REMOVE to { dest, close -> ServerVkRemoveDialog(dest.arg, close) },
-        DION_SIGN_IN to { dest, close -> DionSignInDialog(dest.arg, close) },
+        DION_SIGN_IN to { dest, close -> DionSignInScreen(dest.arg, close) },
         DION_ACCOUNTS to { dest, close -> DionAccountsSheet(dest.arg, close) },
         SERVER_DION_PASTE to { dest, close -> ServerDionPasteSheet(dest.arg, close) },
         SERVER_DION_REMOVE to { dest, close -> ServerDionRemoveDialog(dest.arg, close) },

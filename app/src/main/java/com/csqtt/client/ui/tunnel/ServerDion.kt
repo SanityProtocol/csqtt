@@ -11,13 +11,20 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -34,6 +41,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -57,8 +65,11 @@ import com.csqtt.client.ui.design.Csq
 import com.csqtt.client.ui.design.Icons
 import com.csqtt.client.ui.design.Type
 import com.csqtt.client.ui.profiles.copiedText
+import com.csqtt.client.ui.shell.Dest
+import com.csqtt.client.ui.shell.Layer
 import com.csqtt.client.ui.shell.LocalNav
 import com.csqtt.client.ui.shell.LocalOwners
+import com.csqtt.client.ui.shell.NavModel
 import com.csqtt.client.ui.shell.Routes
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -152,7 +163,7 @@ internal fun ServerDionBlock(profile: Int) {
     if (!status.works) {
         val paste = stringResource(R.string.server_dion_paste)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Btn(stringResource(R.string.server_dion_sign_in), { nav.open(Routes.dionSignIn(profile)) }, modifier = Modifier.weight(1f), icon = Icons.user, kind = BtnKind.Tonal)
+            Btn(stringResource(R.string.server_dion_sign_in), { openDionSignIn(nav, Routes.dionSignIn(profile)) }, modifier = Modifier.weight(1f), icon = Icons.user, kind = BtnKind.Tonal)
             Btn("", { nav.open(Routes.serverDionPaste(profile)) }, modifier = Modifier.semantics { contentDescription = paste }, icon = Icons.clipboard, kind = BtnKind.Tonal)
         }
     }
@@ -193,7 +204,7 @@ private val DION_ORIGINS = listOf("https://dion.vc", "https://api.dion.vc", "htt
  */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-internal fun DionSignInDialog(profileArg: String, close: () -> Unit) {
+internal fun DionSignInScreen(profileArg: String, close: () -> Unit) {
     val forPhone = Routes.dionSignInIsForPhone(profileArg)
     val profile = profileArg.substringBefore('|').toIntOrNull()
     if (profile == null) {
@@ -243,6 +254,9 @@ internal fun DionSignInDialog(profileArg: String, close: () -> Unit) {
             delay(2_000)
             if (failed == null && pageText(webView) > 0) {
                 empty = false
+                // what the page drew and the room it has, once: a page drawn but not seen on a phone is told apart from one
+                // that drew nothing (card p3-dion-page; the operator's OnePlus on Android 17 showed a black box)
+                pageFacts(webView)?.let { DionPageLog.shown(it) }
                 return@LaunchedEffect
             }
             if (!empty && System.currentTimeMillis() >= until) {
@@ -291,11 +305,22 @@ internal fun DionSignInDialog(profileArg: String, close: () -> Unit) {
             clearDionCookies()
         }
     }
-    DialogFrame(
-        title = stringResource(if (forPhone) R.string.dion_phone_sign_in_title else R.string.dion_sign_in_title), onDismiss = close,
-        actions = { TextBtn(stringResource(R.string.action_cancel), close) },
+    // a screen of its own, the page filling it (card p3-dion-page; the operator, 2026-12-13: «Full screen, no dialog»): in the
+    // dialog's rounded clip the web view drew a black box on their OnePlus (Android 17) while the page itself was there;
+    // a screen has no clip, no window of its own, and room above the keyboard (safeDrawing holds the keyboard's inset)
+    val colors = Csq.colors
+    Column(
+        Modifier.fillMaxSize().background(colors.bg).windowInsetsPadding(WindowInsets.safeDrawing).padding(horizontal = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Text(stringResource(if (forPhone) R.string.dion_phone_sign_in_note else R.string.dion_sign_in_note), style = Type.sub, color = Csq.colors.muted)
+        Box(Modifier.defaultMinSize(minHeight = 48.dp), contentAlignment = Alignment.CenterStart) {
+            IconBtn(Icons.arrowLeft, stringResource(R.string.action_back), close)
+        }
+        Text(
+            stringResource(if (forPhone) R.string.dion_phone_sign_in_title else R.string.dion_sign_in_title), style = Type.title,
+            color = colors.text, modifier = Modifier.padding(horizontal = 4.dp).semantics { heading() },
+        )
+        Text(stringResource(if (forPhone) R.string.dion_phone_sign_in_note else R.string.dion_sign_in_note), style = Type.sub, color = colors.muted)
         // a page not loaded, an HTTP error, its renderer gone: the web view goes (nothing on it to use); an empty page: it
         // stays under the words, so a page that comes late is used
         val cause = failed ?: causes.empty.takeIf { empty }
@@ -304,7 +329,7 @@ internal fun DionSignInDialog(profileArg: String, close: () -> Unit) {
             Btn(stringResource(R.string.server_retry), { attempt++ }, kind = BtnKind.Tonal)
         }
         if (failed == null) {
-            key(webView) { AndroidView(factory = { webView }, modifier = Modifier.fillMaxWidth().height(460.dp)) }
+            key(webView) { AndroidView(factory = { webView }, modifier = Modifier.fillMaxWidth().weight(1f).padding(bottom = 8.dp)) }
         }
     }
 }
@@ -376,6 +401,27 @@ private suspend fun pageTextNow(webView: WebView): Int = kotlinx.coroutines.susp
         }
     }.onFailure { if (done.isActive) done.resumeWith(Result.success(0)) }
 }
+
+/**
+ * «Войти в Dion» opened as a screen (card p3-dion-page): over the sheet it was asked from — a screen is drawn under the
+ * sheets — so the sheets close first; the sign-in's message says the result on «Туннель».
+ */
+internal fun openDionSignIn(nav: NavModel, dest: Dest) {
+    nav.stack.filter { it.layer == Layer.Sheet }.forEach(nav::close)
+    nav.open(dest)
+}
+
+/** The page's text length, its window and its document size in CSS px, and the view's in device px; null if not read. */
+private suspend fun pageFacts(webView: WebView): String? = kotlinx.coroutines.withTimeoutOrNull(3_000) {
+    kotlinx.coroutines.suspendCancellableCoroutine<String?> { done ->
+        runCatching {
+            webView.evaluateJavascript(
+                "[(document.body && document.body.innerText || '').trim().length, innerWidth, innerHeight, " +
+                    "document.documentElement.scrollHeight, devicePixelRatio].join(' ')",
+            ) { value -> if (done.isActive) done.resumeWith(Result.success(value?.trim('"'))) }
+        }.onFailure { if (done.isActive) done.resumeWith(Result.success(null)) }
+    }
+}?.let { js -> DionPageLog.facts(js, webView.width, webView.height, webView.isHardwareAccelerated) }
 
 private const val DION_PAGE_WAIT_MS = 20_000L
 private const val DION_PAGE_LOAD_MS = 40_000L
