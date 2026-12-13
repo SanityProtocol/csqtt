@@ -234,7 +234,10 @@ internal fun DionSignInDialog(profileArg: String, close: () -> Unit) {
     // a page that finished loading and drew nothing (its script failed or never ran): no text DION_PAGE_WAIT_MS after its
     // main frame finished — said above the page, which stays and is looked at again, so a late page clears it (F1)
     LaunchedEffect(webView) {
-        while (!finished && failed == null) delay(500)
+        // or a page whose load never ends (a script held by the network): its count starts DION_PAGE_LOAD_MS after the load
+        // began all the same (the verify's V1)
+        val loadCap = System.currentTimeMillis() + DION_PAGE_LOAD_MS
+        while (!finished && failed == null && System.currentTimeMillis() < loadCap) delay(500)
         val until = System.currentTimeMillis() + DION_PAGE_WAIT_MS
         while (failed == null) {
             delay(2_000)
@@ -375,6 +378,7 @@ private suspend fun pageTextNow(webView: WebView): Int = kotlinx.coroutines.susp
 }
 
 private const val DION_PAGE_WAIT_MS = 20_000L
+private const val DION_PAGE_LOAD_MS = 40_000L
 
 private const val DION_SIGN_IN = "https://dion.vc/auth/?referrer=https%3A%2F%2Fdion.vc%2F"
 
