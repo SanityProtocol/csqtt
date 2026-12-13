@@ -326,7 +326,8 @@ internal fun <T> Select(
         Row(
             Modifier
                 .alpha(if (enabled) 1f else 0.5f)
-                .defaultMinSize(minWidth = 118.dp, minHeight = 40.dp)
+                // as wide as its value and the chevron, no floor (the operator, 2026-12-13: «VK» stood in a 118-dp box)
+                .defaultMinSize(minHeight = 40.dp)
                 .clip(Shape.field)
                 .background(colors.raised)
                 .border(1.dp, colors.line, Shape.field)
@@ -337,11 +338,11 @@ internal fun <T> Select(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (shownSub == null) {
-                Text(shown, style = Type.fact, color = colors.text, maxLines = 1, modifier = Modifier.weight(1f, fill = false))
+                Text(shown, style = Type.fact, color = colors.text, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
             } else {
                 Column(Modifier.weight(1f, fill = false).padding(vertical = 4.dp)) {
-                    Text(shown, style = Type.fact, color = colors.text, maxLines = 1)
-                    Text(shownSub, style = Type.sub, color = if (selected in warnSubs) colors.warn else colors.muted, maxLines = 1)
+                    Text(shown, style = Type.fact, color = colors.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(shownSub, style = Type.sub, color = if (selected in warnSubs) colors.warn else colors.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
             Icon(Icons.chevronDown, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.muted)

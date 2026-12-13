@@ -60,7 +60,7 @@ import kotlinx.coroutines.withContext
 /** The running build's version as a user reads it («2.6.0»): every screen here takes it from the build, none writes it. */
 internal val shownVersion: String get() = BuildConfig.VERSION_NAME.removePrefix("v")
 
-/** «Что нового в 2.6.0» (P3 B6b-1, F-WhatsNew): a sheet of «Настройки». Its lines are one array; their final words are P6's. */
+/** «Что нового в 2.6.0» (P3 B6b-1, F-WhatsNew): a sheet of «Настройки». A lead and one array of lines, this release's words. */
 @Composable
 internal fun WhatsNewSheet(close: () -> Unit) {
     val context = LocalContext.current
@@ -69,6 +69,8 @@ internal fun WhatsNewSheet(close: () -> Unit) {
     Sheet(close, stringResource(R.string.whats_new_title, shownVersion), stringResource(R.string.whats_new_installed)) {
         Text(stringResource(R.string.whats_new_heading), style = Type.section, color = colors.muted,
             modifier = Modifier.padding(horizontal = 2.dp).semantics { heading() })
+        // the lead without a bullet, then the release's lines; both change with every release
+        Text(stringResource(R.string.whats_new_lead), style = Type.body, color = colors.text)
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             stringArrayResource(R.array.whats_new_lines).forEach { line ->
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {

@@ -3,6 +3,7 @@ package com.csqtt.client.ui.server
 import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -504,9 +505,15 @@ internal fun PanelAccessRows(access: PanelAccess) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(stringResource(R.string.server_panel_password), style = Type.fact, color = Csq.colors.muted)
+        val passwordCopied = stringResource(R.string.server_panel_password_copied)
+        // a tap copies it, shown or hidden (a hidden one is the one most worth copying), marked sensitive as the link is
         Text(
             if (shown) access.password else "••••••••", style = Type.mono, color = Csq.colors.text, textAlign = TextAlign.End,
-            modifier = Modifier.weight(1f),
+            modifier = Modifier.weight(1f)
+                .clickable(onClickLabel = stringResource(R.string.server_panel_copy_password)) {
+                    if (context.copySensitive("password", access.password)) messages.show(passwordCopied)
+                }
+                .padding(vertical = 10.dp),
         )
         TextBtn(stringResource(if (shown) R.string.server_panel_hide else R.string.server_panel_show), { shown = !shown })
     }

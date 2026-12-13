@@ -164,7 +164,7 @@ class CaptchaMoreTest {
             assertTrue(compose.onAllNodes(hasContentDescription("Подробнее: $PATH")).fetchSemanticsNodes().isEmpty())
             compose.onNode(hasContentDescription("Подробнее: $CAPTCHA")).performScrollTo().performClick()
             compose.waitUntil(5_000) { shown("Понятно") }
-            assertTrue(shown("Если VK попросит капчу, приложение решает её так, как выбрано здесь."))
+            assertTrue(shown("Только VK: если VK попросит капчу, приложение решает её так, как выбрано здесь."))
             val paragraphs = listOf(
                 "Авто. Приложение пробует само, несколькими способами по очереди, и только если ни один не сработал, покажет капчу вам. Подходит большинству.",
                 "RJS. Приложение решает капчу само, без браузера. Если не вышло — ещё одна попытка во встроенном браузере.",
@@ -172,7 +172,7 @@ class CaptchaMoreTest {
             )
             val starts = paragraphs.map(::top)
             assertEquals("one order in the list and under «?»", starts.sorted(), starts)
-            assertTrue(top("Если VK попросит капчу, приложение решает её так, как выбрано здесь.") < starts.first())
+            assertTrue(top("Только VK: если VK попросит капчу, приложение решает её так, как выбрано здесь.") < starts.first())
             compose.onNodeWithText("Понятно").performClick()
             compose.waitUntil(5_000) { !shown("Понятно") }
         }

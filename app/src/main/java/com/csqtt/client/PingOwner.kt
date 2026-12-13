@@ -48,8 +48,12 @@ internal enum class PingAsk { Idle, Tunnel, Off }
 
 internal fun pingAsk(state: ConnectionState): PingAsk = when (state) {
     is ConnectionState.Idle, is ConnectionState.Failed -> PingAsk.Idle
+    // a pause (the Wi-Fi's, a server's work) has stopped the run's core: nothing of the run is on the wire, so the check is
+    // the VPN-off one (the operator, 2026-12-13: «On pause users still need to be able to ping»); the resume is a tunnel
+    // start, which kills the check's core first (beginStartRequest → tunnelStarting)
+    ConnectionState.PausedOnWifi, ConnectionState.PausedForWork -> PingAsk.Idle
     is ConnectionState.Connected -> PingAsk.Tunnel
-    // a start, a reconnect, «Ожидание сети», a pause, a captcha, a silent server, a stop: the tunnel is not ready
+    // a start, a reconnect, «Ожидание сети», a captcha, a silent server, a stop: the tunnel is not ready
     else -> PingAsk.Off
 }
 

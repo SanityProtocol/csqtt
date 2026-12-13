@@ -107,7 +107,7 @@
     <string name="ping_off">Пинг недоступен, пока подключение не готово</string>
     <string name="ping_checking">Идёт проверка</string>
     <string name="ping_running_hint">Идёт пинг профилей: до 60 с на каждый</string>
-    <string name="ping_idle_note">Пинг идёт через VK и сервер, без VPN.</string>
+    <string name="ping_idle_note">Пинг идёт через звонок и сервер, без VPN.</string>
     <string name="ping_tunnel_note">Пока VPN включён, пинг — только у подключения.</string>
     <string name="ping_no_network">Нет сети: пинг не начат</string>
     <string name="ping_cause_captcha">VK просит капчу</string>
@@ -154,7 +154,7 @@
     <string name="profile_off_main_done">Убрано с главной</string>
     <string name="profile_on_main">На главной</string>
     <string name="profile_connection_on_main">Подключение всегда на главной</string>
-    <string name="sub_on_main">Узлы подписки на главной</string>
+    <string name="sub_on_main">Подключения подписки на главной</string>
     <string name="profile_open_tunnel_sub">настройки этого профиля</string>
     <string name="profile_move_up">Переместить вверх</string>
     <string name="profile_move_down">Переместить вниз</string>
@@ -184,7 +184,7 @@
     <string name="add_manual">Вручную</string>
     <string name="add_manual_sub">Свой сервер: адрес, порт, пароль, ссылки</string>
     <string name="add_subscription">По подписке</string>
-    <string name="add_subscription_sub">Загрузить список узлов по ссылке</string>
+    <string name="add_subscription_sub">Загрузить список подключений по ссылке</string>
     <string name="add_server">Установить свой сервер</string>
     <string name="add_server_sub">На вашем VPS, профиль появится сам</string>
     <string name="link_import_title">Импорт ссылки csqtt://</string>
@@ -221,12 +221,12 @@
     <string name="sub_load">Загрузить</string>
     <string name="sub_loading">Загрузка…</string>
     <string name="sub_loaded">загружено</string>
-    <string name="sub_found">«%1$s» · найдено узлов: %2$d</string>
+    <string name="sub_found">«%1$s» · найдено подключений: %2$d</string>
     <plurals name="sub_skipped">
-        <item quantity="one">Пропущен %1$d узел: неверная ссылка</item>
-        <item quantity="few">Пропущено %1$d узла: неверные ссылки</item>
-        <item quantity="many">Пропущено %1$d узлов: неверные ссылки</item>
-        <item quantity="other">Пропущено %1$d узлов: неверные ссылки</item>
+        <item quantity="one">Пропущено %1$d подключение: неверная ссылка</item>
+        <item quantity="few">Пропущено %1$d подключения: неверные ссылки</item>
+        <item quantity="many">Пропущено %1$d подключений: неверные ссылки</item>
+        <item quantity="other">Пропущено %1$d подключений: неверные ссылки</item>
     </plurals>
     <string name="sub_cert_will_be_kept">Сертификат сервера будет запомнен</string>
     <string name="sub_cert_sha">SHA-256 %1$s</string>
@@ -234,10 +234,10 @@
     <string name="sub_error_url">Укажите ссылку подписки</string>
     <string name="sub_edit_title">Подписка</string>
     <plurals name="sub_nodes">
-        <item quantity="one">%1$d узел</item>
-        <item quantity="few">%1$d узла</item>
-        <item quantity="many">%1$d узлов</item>
-        <item quantity="other">%1$d узлов</item>
+        <item quantity="one">%1$d подключение</item>
+        <item quantity="few">%1$d подключения</item>
+        <item quantity="many">%1$d подключений</item>
+        <item quantity="other">%1$d подключений</item>
     </plurals>
     <string name="sub_name">Название подписки</string>
     <string name="sub_link">Ссылка</string>
@@ -262,7 +262,7 @@
     <string name="sub_never_updated_value">ещё нет</string>
     <string name="sub_outcome">Итог</string>
     <string name="sub_outcome_ok">без ошибок</string>
-    <string name="sub_nodes_count">узлов: %1$d</string>
+    <string name="sub_nodes_count">подключений: %1$d</string>
     <string name="sub_not_refreshed">Не обновилась: %1$s</string>
     <string name="sub_cert_changed_line">Не обновилась: сертификат сервера изменился</string>
     <string name="sub_refresh">Обновить подписку</string>
@@ -271,7 +271,7 @@
     <string name="sub_settings">Настройки подписки</string>
     <string name="sub_delete_title">Удалить подписку «%1$s»?</string>
     <string name="sub_delete_text">Подписка и её профили (%1$s) будут удалены с этого устройства. Серверы не затрагиваются.</string>
-    <string name="sub_delete_running">Отключите VPN: туннель работает на узле этой подписки</string>
+    <string name="sub_delete_running">Отключите VPN: туннель работает через подключение этой подписки</string>
     <string name="sub_deleted">Подписка «%1$s» удалена</string>
     <string name="sub_cert_review">Проверить сертификат</string>
     <string name="sub_cert_changed_title">Сертификат подписки изменился</string>
@@ -297,17 +297,18 @@
     <string name="whats_new_title">CSQTT %1$s</string>
     <string name="whats_new_installed">у вас установлена</string>
     <string name="whats_new_heading">Что нового</string>
-    <!-- the list's final words come with the changelog at P6 (P3 plan, «B6b — DESIGN»); each line true of this build -->
+    <!-- this release's words; they change with every release (the operator, 2026-12-13: a lead, then five lines) -->
+    <string name="whats_new_lead">Практически всё — от интерфейса до самого подключения. Обратите внимание:</string>
     <string-array name="whats_new_lines">
-        <item>Одно оформление вместо двух дизайнов; светлая и тёмная темы.</item>
-        <item>«Сервер» стал менеджером установок: проверка, список найденного, обновление или новый сервер рядом.</item>
-        <item>Несколько устройств на одной ссылке — сколько, задаёт владелец в панели.</item>
-        <item>Доступ к VK тремя способами: «Свой звонок», «По ссылкам» и «С сервера».</item>
-        <item>Правила автопаузы Wi-Fi, логи с фильтрами, причина каждой остановки.</item>
-        <item>MTU и обход DPI в настройках профиля; лимит потоков задаёт сервер.</item>
+        <item>Главная в двух видах: одно подключение или список всех.</item>
+        <item>Свой сервер ставится из приложения на ваш VPS — профиль появится сам.</item>
+        <item>В настройках туннеля: звонки VK, VK Teams или Dion, потоки, MTU и обход DPI.</item>
+        <item>Меньше расход батареи: туннель засыпает вместе с телефоном.</item>
+        <item>«Защита от сканеров» в панели сервера: чужим сервер не отвечает.</item>
     </string-array>
     <string name="whats_new_issues">Задачи</string>
-    <string name="whats_new_report">Сообщить об ошибке</string>
+    <!-- one line beside «Задачи» at 360 dp and 1.3× font (the operator, 2026-12-13: «"Ошибка?" looks good») -->
+    <string name="whats_new_report">Ошибка?</string>
     <string name="about_title">О приложении</string>
     <string name="about_app">CSQTT %1$s</string>
     <string name="about_build">сборка SanityProtocol</string>
@@ -593,6 +594,11 @@
     <string name="dion_delete_kept">Встреча в вашем Dion — удалите её там, если не нужна</string>
     <string name="dion_account_removed">Аккаунт Dion удалён с этого телефона</string>
     <string name="dion_phone_sign_in_title">Вход в Dion</string>
+    <string name="dion_page_failed">Страница Dion не открылась: %1$s. Проверьте интернет и попробуйте ещё раз.</string>
+    <string name="dion_page_network">нет связи (%1$s)</string>
+    <string name="dion_page_http">сервер Dion ответил %1$d</string>
+    <string name="dion_page_closed">страница закрылась</string>
+    <string name="dion_page_empty">страница пустая</string>
     <string name="dion_phone_sign_in_note">Вход останется только в приложении — на сервер он не уйдёт. В вашем Dion появится одна встреча: не удаляйте её.</string>
     <string name="dion_phone_signed_in">Вход в Dion выполнен, комната создана</string>
     <string name="dion_phone_signed_in_no_room">Вход в Dion выполнен. Комната создастся при подключении.</string>
@@ -606,7 +612,7 @@
     <string name="info_provider">Чьи серверы несут трафик: VK или Dion. Для «Свой звонок» и «По ссылкам».</string>
     <string name="info_provider_reserve">Запасной включается сам, когда основной не пускает в звонки.</string>
     <string name="info_provider_blocked">Если основной недоступен из вашей сети (сеть его блокирует), запасной сам не включится — выберите его здесь.</string>
-    <string name="info_provider_dion">Свой звонок в Dion создаёт ваш аккаунт Dion. В комнату сервера («По ссылкам») телефон входит гостем, без аккаунта.</string>
+    <string name="info_provider_dion">Свой звонок в Dion создаёт ваш аккаунт Dion. В комнаты Dion по ссылкам телефон входит гостем, без аккаунта.</string>
     <string name="identity_auto">Авто</string>
     <string name="identity_guest">Без входа</string>
     <string name="identity_account">Свой аккаунт</string>
@@ -618,10 +624,10 @@
     <string name="tunnel_account_reserve_on_dion">id %1$s · запасной, если Dion не пустит гостя</string>
     <string name="tunnel_account_reserve_on_plain_dion">Подключён · запасной, если Dion не пустит гостя</string>
     <string name="tunnel_guest_no_links">Нет ссылок VK Teams — добавьте свою, выберите «Авто» или «Свой звонок».</string>
-    <string name="info_identity">Как телефон входит в звонки: гостем или через свой аккаунт — в VK аккаунт VK, в Dion аккаунт Dion. Только для этого подключения и только для «Свой звонок» и «По ссылкам» — при «С сервера» входит сервер.</string>
-    <string name="info_identity_auto">Авто. Сначала гостем, без аккаунта. Если провайдер не пустит гостя — через ваш аккаунт, если вы вошли. В Dion гость не создаёт звонок, поэтому свой звонок Dion сразу создаёт ваш аккаунт Dion, а потоки входят в него гостями. Подходит большинству.</string>
-    <string name="info_identity_guest">Без входа. Только гостем, аккаунт не используется никогда. Свой звонок в Dion так не создать — он пойдёт через VK. Если VK закроет вход гостям, подключение остановится.</string>
-    <string name="info_identity_account">Свой аккаунт. Сразу через ваш аккаунт, без попытки гостем — подключение начнётся быстрее, если сеть не пускает гостей. Нужен вход в VK или в Dion.</string>
+    <string name="info_identity">Как телефон входит в звонки: гостем или через свой аккаунт — в VK аккаунт VK, в Dion аккаунт Dion; в комнаты Dion по ссылкам — всегда гостем. При «С сервера» входит сервер, а этот выбор — на случай, если сервер не даст звонки.</string>
+    <string name="info_identity_auto">Авто. Сначала гостем, без аккаунта. Если гостя не пустят или нет ответа — через ваш аккаунт, если вы вошли; в ссылки VK — сразу через аккаунт. В Dion гость не создаёт звонок, поэтому свой звонок Dion создаёт ваш аккаунт Dion, а потоки входят в него гостями. Подходит большинству.</string>
+    <string name="info_identity_guest">Без входа. Только гостем, аккаунт не используется никогда. Свой звонок в Dion так не создать — он пойдёт через VK. По ссылкам — только ссылки VK Teams и комнаты Dion. Если гостя не пустят и запасного нет, подключение остановится.</string>
+    <string name="info_identity_account">Свой аккаунт. Сразу через ваш аккаунт, без попытки гостем — подключение начнётся быстрее, если сеть не пускает гостей. Нужен вход в VK или в Dion. В комнаты Dion по ссылкам — гостем.</string>
     <string name="info_identity_risk">Вход через аккаунт неофициальный: VK или Dion могут ограничить аккаунт, поэтому лучше создать отдельный аккаунт для этих целей.</string>
     <!-- «Главная»'s «Без входа» stops (D15, D16) -->
     <string name="home_guest_closed_text">Подключение «Без входа» не может войти в звонки. «Авто» войдёт через аккаунт VK.</string>
@@ -670,8 +676,8 @@
     <string name="home_dion_unreachable_text_own">Сеть не пускает к Dion, а ссылок VK у подключения нет. «Свой звонок» войдёт в VK гостем или аккаунтом.</string>
     <string name="home_providers_both_text_own">Ни VK, ни Dion не дали войти в звонки по ссылкам. «Свой звонок» войдёт в VK гостем или аккаунтом.</string>
     <string name="access_server_off_link">Ссылка этого сервера не раздаёт звонки</string>
-    <string name="access_server_off_own">Сервер не раздаёт звонки VK</string>
-    <string name="tunnel_server_calls_line">Звонки раздаёт сервер — вход в VK не нужен.</string>
+    <string name="access_server_off_own">Сервер не раздаёт звонки</string>
+    <string name="tunnel_server_calls_line">Звонки раздаёт сервер — вход в VK или Dion не нужен.</string>
     <string name="home_server_unreachable_title">Сервер недоступен</string>
     <string name="tunnel_server_fallback">Сейчас: свой звонок — сервер недоступен из этой сети</string>
     <string name="tunnel_server_fallback_refused">Сейчас: свой звонок — сервер не дал звонки VK</string>
@@ -806,7 +812,7 @@
     <string name="tunnel_streams_held">Всегда %1$d — сервер не обновлён</string>
     <!-- «6 ссылок × 3 = 18 потоков»: the links a start uses, the streams on each, the total -->
     <string name="tunnel_streams_total">%1$s × %2$d = %3$s</string>
-    <string name="tunnel_srtp_wrap_says">Без DTLS туннель меньше похож на звонок VK. Выбирайте, только если с DTLS-SRTP он не подключается.</string>
+    <string name="tunnel_srtp_wrap_says">Без DTLS туннель меньше похож на звонок. Выбирайте, только если с DTLS-SRTP он не подключается.</string>
     <string name="tunnel_streams_per_hash_over">Больше 5: после смены сети (Wi-Fi ↔ мобильная) часть потоков вернётся только через несколько минут, до 10.</string>
     <string name="tunnel_streams_limit">Лимит сервера — %1$d (отметка).</string>
     <string name="tunnel_streams_recommended_plain">Рекомендуем не больше %1$d</string>
@@ -826,11 +832,11 @@
     <string name="tunnel_turn_ips">%1$s · IP: %2$s</string>
 
     <string name="hashes_title">Ссылки на звонки</string>
-    <string name="hashes_sub_owner">Ссылка на звонок VK. Нужна хотя бы одна.</string>
+    <string name="hashes_sub_owner">Ссылка на звонок VK, VK Teams или комната Dion. Нужна хотя бы одна.</string>
     <string name="hashes_sub_participant">Ссылки сервера скрыты, но их можно проверить и убрать</string>
     <string name="hashes_field">Ссылка %1$d</string>
     <string name="hashes_field_main">Ссылка %1$d (основная) *</string>
-    <string name="hashes_placeholder">Ссылка на звонок VK или VK Teams</string>
+    <string name="hashes_placeholder">Ссылка VK, VK Teams или Dion</string>
     <string name="hashes_not_teams">Это не ссылка на звонок VK Teams: нужна calls.myteam.mail.ru/join/…</string>
     <string name="hashes_teams_guest">VK Teams · гостем</string>
     <!-- card p3-dion: a Dion room in the sheet (D35, sheet.png) -->
@@ -927,26 +933,26 @@
     <string name="risk_sign_in_title">Вход в VK</string>
     <string name="risk_sign_in">Приложение повторяет шаги сайта VK и входит в звонки от имени вашего аккаунта. VK может принять это за автоматические действия и ограничить аккаунт. Если не хотите рисковать основным аккаунтом, создайте отдельный аккаунт VK для этих целей.</string>
     <string name="risk_streams_over_plain">Это больше рекомендуемого: %1$d потоков на один звонок VK при рекомендуемых до %2$d. Каждые десять потоков — ещё одно подключение к звонку с вашего телефона: чем их больше на одном звонке, тем вероятнее капча и отказы VK.</string>
-    <string name="risk_srtp_wrap">Без DTLS туннель меньше похож на звонок VK: сеть, которая проверяет звонки, может его заметить. И ключи берутся из пароля и не меняются — кто узнает пароль, прочтёт и записанный раньше трафик. Выбирайте, только если с DTLS-SRTP туннель не подключается.</string>
+    <string name="risk_srtp_wrap">Без DTLS туннель меньше похож на звонок: сеть, которая проверяет звонки, может его заметить. И ключи берутся из пароля и не меняются — кто узнает пароль, прочтёт и записанный раньше трафик. Выбирайте, только если с DTLS-SRTP туннель не подключается.</string>
     <string name="risk_streams_danger_plain">Опасная нагрузка: %1$d потоков на один звонок VK — больше %2$d. VK может отказывать в подключении и часто просить капчу. Уменьшите число потоков.</string>
 
-    <string name="info_access">Как телефон входит в звонки VK. Гостем или через аккаунт — решает «Авторизация».</string>
-    <string name="info_access_server">С сервера. Звонки раздаёт сервер — вам входить в VK не нужно. Нужна связь с сервером раз в несколько часов.</string>
-    <string name="info_access_hashes">По ссылкам. Телефон входит в звонки по ссылкам — с сервера или вашим, во все сразу. Нужны рабочие ссылки.</string>
+    <string name="info_access">Как телефон входит в звонки VK, VK Teams или Dion. Гостем или через аккаунт — решает «Авторизация».</string>
+    <string name="info_access_server">С сервера. Звонки раздаёт сервер — вам входить в VK или Dion не нужно. Нужна связь с сервером раз в несколько часов.</string>
+    <string name="info_access_hashes">По ссылкам. Телефон входит в звонки по ссылкам VK и VK Teams и в комнаты Dion — с сервера или вашим. Нужны рабочие ссылки.</string>
     <string name="info_access_around">Свой звонок. Телефон сам создаёт звонок и сам входит в него. Ссылки не нужны. Подходит большинству.</string>
     <string name="info_streams_per_hash_dynamic">Динамически — по умолчанию. Пока телефон в простое, туннель держит 3 потока на всех ссылках вместе. Как только что-то начинает грузиться, открывается до 3 потоков на каждой ссылке; когда загрузка кончилась, лишние закрываются. Сервер старше 2.6.0 так не умеет: с ним туннель держит все потоки всё время.</string>
     <string name="info_streams_per_hash">Сколько потоков ваш аккаунт VK открывает на каждой ссылке. В одном звонке VK даёт аккаунту не больше 10. Больше 5: после смены сети (Wi-Fi ↔ мобильная) часть потоков вернётся только через несколько минут.</string>
-    <string name="info_captcha">Если VK попросит капчу, приложение решает её так, как выбрано здесь.</string>
+    <string name="info_captcha">Только VK: если VK попросит капчу, приложение решает её так, как выбрано здесь.</string>
     <string name="info_captcha_auto">Авто. Приложение пробует само, несколькими способами по очереди, и только если ни один не сработал, покажет капчу вам. Подходит большинству.</string>
     <string name="info_captcha_rjs">RJS. Приложение решает капчу само, без браузера. Если не вышло — ещё одна попытка во встроенном браузере.</string>
     <string name="info_captcha_wbv">WBV. Капча открывается во встроенном браузере. «Путь обхода»: «Авто» — браузер проходит её сам, «Ручной» — капчу решаете вы, на это есть две минуты.</string>
 
     <string name="info_transport_title">Транспорт</string>
-    <string name="info_transport_udp">UDP — обычный и рекомендуемый путь от телефона до серверов VK: наименьшая задержка, лучше для игр, звонков и коротких пакетов.</string>
-    <string name="info_transport_tcp">TCP нужен только там, где провайдер режет или блокирует UDP. Он действует между телефоном и сервером VK; дальше, до вашего сервера, трафик всегда идёт по UDP. Задержка и просадки под нагрузкой могут вырасти; сам на UDP этот режим не переключается.</string>
+    <string name="info_transport_udp">UDP — обычный и рекомендуемый путь от телефона до серверов звонков: наименьшая задержка, лучше для игр, звонков и коротких пакетов.</string>
+    <string name="info_transport_tcp">TCP нужен только там, где провайдер режет или блокирует UDP. Он действует между телефоном и сервером звонков; дальше, до вашего сервера, трафик всегда идёт по UDP. Задержка и просадки под нагрузкой могут вырасти; сам на UDP этот режим не переключается.</string>
     <string name="info_transport_when">Изменение применится при следующем подключении.</string>
     <string name="info_streams_title">Потоки</string>
-    <string name="info_streams_dynamic">Динамически — по умолчанию. Пока телефон в простое, туннель держит 3 потока: для VK это почти обычный звонок. Как только что-то начинает грузиться, за 2–3 секунды открываются до 20 потоков; когда загрузка кончилась, лишние закрываются. Сервер старше 2.6.0 так не умеет: с ним туннель держит 20 потоков всё время.</string>
+    <string name="info_streams_dynamic">Динамически — по умолчанию. Пока телефон в простое, туннель держит 3 потока: для провайдера это почти обычный звонок. Как только что-то начинает грузиться, за 2–3 секунды открываются до 20 потоков; когда загрузка кончилась, лишние закрываются. Сервер старше 2.6.0 так не умеет: с ним туннель держит 20 потоков всё время.</string>
     <string name="info_streams">Число держит столько потоков всё время. Один поток даёт около 2 Мбит/с: выбирайте по реальной скорости вашего интернета, не больше её — 10 потоков для 20 Мбит/с, 20 для 40 Мбит/с.</string>
     <string name="info_streams_server">Сервер может разрешить меньше, чем выбрано: тогда работает его лимит.</string>
     <string name="info_srtp_title">Режим SRTP</string>
@@ -1327,6 +1333,8 @@
     <string name="server_panel_copied">Ссылка скопирована</string>
     <string name="server_panel_login">Логин</string>
     <string name="server_panel_password">Пароль</string>
+    <string name="server_panel_password_copied">Пароль скопирован</string>
+    <string name="server_panel_copy_password">Скопировать пароль</string>
     <string name="server_panel_show">Показать</string>
     <string name="server_panel_hide">Скрыть</string>
 </resources>

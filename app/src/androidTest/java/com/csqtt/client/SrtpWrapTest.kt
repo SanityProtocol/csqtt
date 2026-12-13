@@ -41,7 +41,7 @@ class SrtpWrapTest {
         private const val SLOT = 30
         private const val SRTP = "Режим SRTP"
         private val CHOICES = listOf("DTLS-SRTP", "WRAP-SRTP")
-        private const val LINE = "Без DTLS туннель меньше похож на звонок VK. Выбирайте, только если с DTLS-SRTP он не подключается."
+        private const val LINE = "Без DTLS туннель меньше похож на звонок. Выбирайте, только если с DTLS-SRTP он не подключается."
         private const val ASKED = "кто узнает пароль, прочтёт и записанный раньше трафик"
     }
 

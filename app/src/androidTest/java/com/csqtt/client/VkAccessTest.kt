@@ -444,7 +444,7 @@ class VkAccessTest {
             openTunnel()
             compose.onNode(hasContentDescription("Подробнее: $FIELD")).performScrollTo().performClick()
             compose.waitUntil(5_000) { shown("Понятно") }
-            val intro = top("Как телефон входит в звонки VK. Гостем или через аккаунт — решает «Авторизация».")
+            val intro = top("Как телефон входит в звонки VK, VK Teams или Dion. Гостем или через аккаунт — решает «Авторизация».")
             val starts = INFO_WAYS.map { way -> top(compose.onAllNodes(hasText("$way. ", substring = true)).fetchSemanticsNodes().single().config[SemanticsProperties.Text].first().text) }
             assertEquals("one order in the list and under «?»", starts.sorted(), starts)
             assertTrue(intro < starts.first())

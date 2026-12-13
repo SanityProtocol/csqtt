@@ -14,6 +14,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.io.File
 import java.util.Collections
 
 /**
@@ -95,9 +96,12 @@ class PingOwnerTest {
     fun whileTheTunnelIsNotReadyNothingIsAsked() {
         for (state in listOf(
             ConnectionState.Preparing, ConnectionState.Connecting, ConnectionState.Reconnecting, ConnectionState.WaitingForNetwork,
-            ConnectionState.PausedOnWifi, ConnectionState.CaptchaNeeded, ConnectionState.Stopping, ConnectionState.ServerNotResponding,
+            ConnectionState.CaptchaNeeded, ConnectionState.Stopping, ConnectionState.ServerNotResponding,
         )) assertEquals(state.toString(), PingAsk.Off, pingAsk(state))
         assertEquals(PingAsk.Idle, pingAsk(ConnectionState.Idle))
+        // a pause stopped the run's core: the VPN-off check (the operator, 2026-12-13)
+        assertEquals(PingAsk.Idle, pingAsk(ConnectionState.PausedOnWifi))
+        assertEquals(PingAsk.Idle, pingAsk(ConnectionState.PausedForWork))
         assertEquals(PingAsk.Idle, pingAsk(ConnectionState.Failed("x")))
         assertEquals(PingAsk.Tunnel, pingAsk(ConnectionState.Connected(10)))
         assertEquals(PingStart.Nothing, PingOwner.start(PingAsk.Off, listOf(entry(1)), entry(1), work()))
@@ -143,6 +147,25 @@ class PingOwnerTest {
         Thread.sleep(100)
         assertNull(PingOwner.state.value.figure(rows[0]))
         assertEquals(listOf(1), asked.toList())
+    }
+
+    /**
+     * A pause's check runs beside a paused run (the operator, 2026-12-13); its end — «Возобновить», a server's work done, the
+     * Wi-Fi left — is a tunnel start: resumeFromWifiAutoPause → restoreTunnel → beginStartRequest, which kills an idle check's
+     * core before the run's first session (V47). Read from the source, as TunnelNoticeCallSitesTest reads.
+     */
+    @Test
+    fun aPausesEndIsATunnelStartThatKillsTheCheckFirst() {
+        fun read(name: String) = listOf(File("app/src/main/java/com/csqtt/client/$name"), File("src/main/java/com/csqtt/client/$name"))
+            .first(File::isFile).readText()
+        val service = read("TunnelService.kt")
+        val manager = read("TunnelManager.kt")
+        val resume = service.substringAfter("private fun resumeFromWifiAutoPause() {").substringBefore("\n    }\n")
+        assertTrue(resume, resume.contains("if (!restoreTunnel()) stopTunnel()"))
+        val restore = service.substringAfter("private fun restoreTunnel(switching: Boolean = false): Boolean {").substringBefore("startJob = serviceScope.launch")
+        assertTrue(restore, restore.contains("TunnelManager.beginStartRequest(applicationContext)"))
+        val begin = manager.substringAfter("internal fun beginStartRequest(context: Context) {").substringBefore("\n    }\n")
+        assertTrue(begin, begin.lineSequence().map { it.trim() }.first { it.isNotEmpty() && !it.startsWith("//") } == "PingOwner.tunnelStarting()")
     }
 
     @Test

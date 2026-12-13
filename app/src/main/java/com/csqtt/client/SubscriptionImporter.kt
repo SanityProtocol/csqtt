@@ -650,7 +650,7 @@ internal object SubscriptionImporter {
             ?: json.optJSONArray("clients")
             ?: json.optJSONArray("items")
         if (items != null) return parseNodeArray(items, title)
-        if (group != null) return ParseResult.Invalid("В подписке нет узлов")
+        if (group != null) return ParseResult.Invalid("В подписке нет подключений")
         return parseSingle(json)
     }
 
@@ -659,7 +659,7 @@ internal object SubscriptionImporter {
         var skipped = 0
         for (index in 0 until items.length()) {
             val item = items.optJSONObject(index)
-            val node = item?.let { nodeFrom(it, "Узел ${index + 1}") }
+            val node = item?.let { nodeFrom(it, "Подключение ${index + 1}") }
             if (node == null) {
                 skipped++
             } else {
@@ -668,7 +668,7 @@ internal object SubscriptionImporter {
         }
         if (nodes.isEmpty()) {
             return ParseResult.Invalid(
-                if (skipped > 0) "Не удалось расшифровать узлы подписки" else "В подписке нет узлов",
+                if (skipped > 0) "Не удалось расшифровать подключения подписки" else "В подписке нет подключений",
             )
         }
         return ParseResult.Success(SubscriptionPreview(title, nodes, skipped, isSingle = false))

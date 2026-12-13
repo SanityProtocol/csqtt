@@ -2,7 +2,13 @@ package com.csqtt.client.ui.tunnel
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.layout.Arrangement
@@ -17,6 +23,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -30,11 +38,11 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.csqtt.client.DionSession
-import com.csqtt.client.dionKeep
 import com.csqtt.client.R
 import com.csqtt.client.ServerDionAccount
 import com.csqtt.client.SettingsStore
 import com.csqtt.client.TunnelManager
+import com.csqtt.client.dionKeep
 import com.csqtt.client.ui.components.Btn
 import com.csqtt.client.ui.components.BtnKind
 import com.csqtt.client.ui.components.DialogFrame
@@ -196,16 +204,32 @@ internal fun DionSignInDialog(profileArg: String, close: () -> Unit) {
     val app = context.applicationContext
     val messages = LocalOwners.current.messages
     var sent by remember { mutableStateOf(false) }
-    val webView = remember {
+    // a page that cannot be shown says why, with «Повторить» (the operator's phone, 2026-12-12: an empty black box — the
+    // dark ground of Dion's page with nothing drawn on it, and no way on but «Отмена»); «Повторить» makes a new web view
+    var attempt by remember { mutableIntStateOf(0) }
+    var failed by remember { mutableStateOf<String?>(null) }
+    val causes = DionPageCauses.of(app)
+    val webView = remember(attempt) {
         clearDionCookies()
+        failed = null
         WebView(context).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
-            webViewClient = WebViewClient()
+            webViewClient = DionPageClient { cause -> if (failed == null) failed = dionPageFailed(cause) }
+            webChromeClient = DionPageConsole()
             CookieManager.getInstance().setAcceptCookie(true)
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
             loadUrl(DION_SIGN_IN)
         }
+    }
+    // a page that loaded but drew nothing (its script failed or never ran): no text on it after DION_PAGE_WAIT_MS
+    LaunchedEffect(webView) {
+        val until = System.currentTimeMillis() + DION_PAGE_WAIT_MS
+        while (failed == null && System.currentTimeMillis() < until) {
+            delay(2_000)
+            if (failed == null && pageText(webView) > 0) return@LaunchedEffect
+        }
+        if (failed == null) failed = dionPageFailed(causes.empty)
     }
     // the page's cookies, looked at every second: both there — the sign-in is done
     LaunchedEffect(webView) {
@@ -252,9 +276,79 @@ internal fun DionSignInDialog(profileArg: String, close: () -> Unit) {
         actions = { TextBtn(stringResource(R.string.action_cancel), close) },
     ) {
         Text(stringResource(if (forPhone) R.string.dion_phone_sign_in_note else R.string.dion_sign_in_note), style = Type.sub, color = Csq.colors.muted)
-        AndroidView(factory = { webView }, modifier = Modifier.fillMaxWidth().height(460.dp))
+        val cause = failed
+        if (cause == null) {
+            key(webView) { AndroidView(factory = { webView }, modifier = Modifier.fillMaxWidth().height(460.dp)) }
+        } else {
+            Text(stringResource(R.string.dion_page_failed, cause), style = Type.body, color = Csq.colors.text)
+            Btn(stringResource(R.string.server_retry), { attempt++ }, kind = BtnKind.Tonal)
+        }
     }
 }
+
+/** The words of a sign-in page that could not be shown, from resources. */
+private class DionPageCauses(val network: String, val http: String, val closed: String, val empty: String) {
+    fun network(what: CharSequence?) = String.format(network, what?.toString().orEmpty())
+    fun http(code: Int) = String.format(http, code)
+
+    companion object {
+        fun of(context: Context) = DionPageCauses(
+            context.getString(R.string.dion_page_network), context.getString(R.string.dion_page_http),
+            context.getString(R.string.dion_page_closed), context.getString(R.string.dion_page_empty),
+        )
+    }
+}
+
+/** The page's own failures: the main frame not loaded, an HTTP error of it, its renderer gone (kept from ending the app). */
+private class DionPageClient(private val fail: (String) -> Unit) : WebViewClient() {
+    private var causes: DionPageCauses? = null
+    private fun causes(view: WebView) = causes ?: DionPageCauses.of(view.context).also { causes = it }
+
+    override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+        if (request.isForMainFrame) fail(causes(view).network(error.description))
+    }
+
+    override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) {
+        if (request.isForMainFrame && response.statusCode >= 400) fail(causes(view).http(response.statusCode))
+    }
+
+    // true: the app lives on; this web view is not used again — «Повторить» makes a new one
+    override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+        fail(causes(view).closed)
+        return true
+    }
+}
+
+/** The page's script errors, a few, into «Логи»: what a phone that shows nothing can tell us. */
+private class DionPageConsole : WebChromeClient() {
+    private var said = 0
+
+    override fun onConsoleMessage(message: ConsoleMessage): Boolean {
+        if (message.messageLevel() == ConsoleMessage.MessageLevel.ERROR && said < 3) {
+            said++
+            TunnelManager.updateLog("dion_page_js_$said", "[Dion] Страница входа: ${message.message().take(160)}", 30, false)
+        }
+        return false
+    }
+}
+
+/** The cause, said in «Логи» with the phone's web view (its version is what differs between two phones). */
+private fun dionPageFailed(cause: String): String {
+    val webView = runCatching { WebView.getCurrentWebViewPackage()?.versionName }.getOrNull() ?: "?"
+    TunnelManager.updateLog("dion_page", "[Dion] Страница входа не открылась: $cause · WebView $webView", 30, true)
+    return cause
+}
+
+/** The length of the text the page drew; 0 while it drew none (or the page cannot be read). */
+private suspend fun pageText(webView: WebView): Int = kotlinx.coroutines.suspendCancellableCoroutine { done ->
+    runCatching {
+        webView.evaluateJavascript("(document.body && document.body.innerText || '').trim().length") { value ->
+            if (done.isActive) done.resumeWith(Result.success(value?.trim('"')?.toIntOrNull() ?: 0))
+        }
+    }.onFailure { if (done.isActive) done.resumeWith(Result.success(0)) }
+}
+
+private const val DION_PAGE_WAIT_MS = 20_000L
 
 private const val DION_SIGN_IN = "https://dion.vc/auth/?referrer=https%3A%2F%2Fdion.vc%2F"
 
