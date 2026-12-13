@@ -110,6 +110,13 @@ internal fun tunnelNoticeFor(
     }
 }
 
+/**
+ * A check while a pause stands (card p3-notices-look, the review's F1): the network the notice names from now on — the one
+ * this check [read] —, and whether that differs from the one it [named] (the notice is posted again). A name read later
+ * than the pause, another listed network, a rule that no longer reads names (null) alike.
+ */
+internal fun pausedNetworkAfter(named: String?, read: String?): Pair<String?, Boolean> = read to (read != named)
+
 internal const val WIFI_PAUSE_LINE = "VPN вернётся, когда телефон уйдёт из этой сети"
 internal const val CAPTCHA_LINE = "VK просит проверку: без неё подключение не продолжится"
 

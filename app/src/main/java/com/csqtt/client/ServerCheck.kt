@@ -721,6 +721,9 @@ internal object InstanceViews {
  * The question a checked VPS asks (K0; the operator, 2026-12-01: «итог и вопрос»): its title names the VPS — by its own
  * name in quotes, else by its address — and its line says what was found.
  */
+/** The check's notice under its VPS's name in the header (card p3-notices-look). */
+internal const val SERVER_CHECK_READY = "Проверка готова"
+
 internal fun serverQuestionTitle(name: String, host: String): String =
     if (name.isBlank()) "Проверка $host готова" else "Проверка «${name.trim()}» готова"
 

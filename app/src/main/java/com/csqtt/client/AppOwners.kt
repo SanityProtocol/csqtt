@@ -101,6 +101,8 @@ internal enum class QuestionPlace { Home, Tunnel, Server }
  */
 internal data class Question(
     val id: String, val place: QuestionPlace, val title: String, val text: String = "", val action: String = "", val tone: Tone? = null,
+    /** The notification's two rows where the VPS is its header and named once (card p3-notices-look); null: [title], [text]. */
+    val notice: Pair<String, String>? = null,
 )
 
 /**

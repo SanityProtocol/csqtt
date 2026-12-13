@@ -157,6 +157,14 @@ class TunnelService : Service() {
     /** The run is paused — for the Wi-Fi, or for a server's work (P3 B4b-2): the service's one paused flag. */
     @Volatile
     private var autoPausedForWifi = false
+
+    /**
+     * The Wi-Fi network the pause is on, as the pause's own check read it (card p3-notices-look, the review's F1): the
+     * notice's «Пауза Wi-Fi · <сеть>». Never the published status, which a check publishes after its decision; null where
+     * no list rule makes the app read names.
+     */
+    @Volatile
+    private var pausedOnWifi: String? = null
     // P3 B4b-2: the Wi-Fi networks «Возобновить» was tapped on: no Wi-Fi pause there until the phone leaves them (under
     // wifiNetworkLock); the next visit to the network pauses again
     private val wifiResumedOn = mutableSetOf<Network>()
@@ -1242,11 +1250,19 @@ class TunnelService : Service() {
             val wifi = wifiPauseAction(wifiRules, onWifi, name, desiredRunning = true, paused = false) == WifiAutoPauseAction.PAUSE && !resumedHere()
             val work = TunnelManager.workPause.value
             when (pauseAction(wifi, work != null, desiredRunning = autoPauseRequested, paused = autoPausedForWifi)) {
-                WifiAutoPauseAction.PAUSE -> enterWifiAutoPause()
+                WifiAutoPauseAction.PAUSE -> {
+                    pausedOnWifi = name
+                    enterWifiAutoPause()
+                }
                 // on Main, beside a stop: the restore it starts must not undo a stop made meanwhile (B5f1's backlog B2)
                 WifiAutoPauseAction.RESUME -> withContext(Dispatchers.Main) { resumeFromWifiAutoPause() }
                 // paused, and paused still: for what may have changed (the work ended, the Wi-Fi holds; or the other way)
-                WifiAutoPauseAction.NONE -> if (autoPausedForWifi) showPauseCause(work)
+                // a name read later, or another listed network: the notice names the one the phone is on
+                WifiAutoPauseAction.NONE -> if (autoPausedForWifi) {
+                    val (named, renamed) = pausedNetworkAfter(pausedOnWifi, name)
+                    pausedOnWifi = named
+                    if (!showPauseCause(work) && renamed) updateNotification(pausedNotification())
+                }
             }
             publishWifiStatus(decision, onWifi, name)
             autoPausedForWifi
@@ -1303,10 +1319,12 @@ class TunnelService : Service() {
     private fun pauseWanted(): Boolean = TunnelManager.workPause.value != null || shouldPauseOnWifi()
 
     /** The pause stays, and says what it is for now: a server's [work], or with null the Wi-Fi. Under autoPauseMutex. */
-    private fun showPauseCause(work: WorkPause?) {
-        if (TunnelManager.pausedForWork.value == work) return
+    /** Whether the notice was posted again. */
+    private fun showPauseCause(work: WorkPause?): Boolean {
+        if (TunnelManager.pausedForWork.value == work) return false
         TunnelManager.pausedForWork.value = work
         updateNotification(pausedNotification())
+        return true
     }
 
     private fun currentWifiName(): String? = synchronized(wifiNetworkLock) { wifiNames.current(physicalWifiNetworks) }
@@ -1613,8 +1631,8 @@ class TunnelService : Service() {
             tunnelNoticeFor(
                 state, line, TunnelManager.shownWorkers.value, TunnelManager.runningWorkers.value,
                 work?.let { WorkPause.NOTICE_TITLE to it.notice },
-                // known only where a list rule decides (WifiStatus.name): under «В любой» the app does not read it
-                wifi = TunnelManager.wifiStatus.value?.name,
+                // the network the pause is on, read where a list rule decides: under «В любой» the app reads none
+                wifi = pausedOnWifi,
             ),
             profileName = TunnelManager.runName(),
             // the run's time, ticked by the system itself (no repost), while the connection carries traffic
@@ -1775,7 +1793,7 @@ class TunnelService : Service() {
 /**
  * The tunnel's one notification (TunnelService's), built out of the service so a test reads what it carries: [notice]'s
  * words, its tone's colour (P3 B6b-3; the pause's since §0 item 25), «Решить капчу» while a captcha waits, «Возобновить»
- * before «Отключить» while paused (the operator, 2026-12-03). [profileName], the board's «Хельсинки», is in the body;
+ * before «Отключить» while paused (the operator, 2026-12-03). [profileName], the board's «Хельсинки», is the header's sub text;
  * [startedAtWallMs], when given, is the run's start the system's chronometer counts from.
  */
 internal fun tunnelNotification(

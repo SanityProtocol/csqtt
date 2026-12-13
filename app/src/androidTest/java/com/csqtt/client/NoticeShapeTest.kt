@@ -9,6 +9,7 @@ import android.widget.TextView
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.After
+import org.junit.Before
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -25,6 +26,7 @@ class NoticeShapeTest {
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
     private val manager get() = context.getSystemService(NotificationManager::class.java)
 
+    @Before
     @After
     fun clear() {
         manager.cancel(CsqttConstants.Notifications.STOP_NOTIFICATION_ID)
@@ -49,6 +51,11 @@ class NoticeShapeTest {
 
     @Suppress("DEPRECATION")
     private fun shapeOf(n: Notification, header: String?, title: String, line: String) {
+        // the system's header over our body on every Android (the review's N2): without the decorated template Android 8–11
+        // would draw our rows alone
+        assertEquals(Notification.DecoratedCustomViewStyle::class.java.name, n.extras.getString(Notification.EXTRA_TEMPLATE))
+        assertEquals("the closed body is the two-row one", R.layout.notice_small, n.contentView.layoutId)
+        assertEquals("the opened body is the whole one", R.layout.notice_big, n.bigContentView.layoutId)
         assertEquals(header, n.extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString())
         assertEquals(title, n.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString())
         val rows = listOf(title) + listOfNotNull(line.ifEmpty { null })
@@ -56,10 +63,13 @@ class NoticeShapeTest {
         assertEquals("opened: the same, whole", rows, body(n.bigContentView))
     }
 
-    private fun posted(id: Int, tag: String? = null): Notification {
+    /** The notice of [id] once it carries [title]: the post is queued, an older one of the id may stand a moment (N3). */
+    private fun posted(id: Int, tag: String? = null, title: String): Notification {
         val deadline = System.currentTimeMillis() + 5_000
         while (System.currentTimeMillis() < deadline) {
-            manager.activeNotifications.firstOrNull { it.id == id && it.tag == tag }?.let { return it.notification }
+            manager.activeNotifications.firstOrNull {
+                it.id == id && it.tag == tag && it.notification.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() == title
+            }?.let { return it.notification }
             Thread.sleep(100)
         }
         throw AssertionError("not posted: $id")
@@ -92,12 +102,12 @@ class NoticeShapeTest {
     @Test
     fun theOtherNoticesTakeTheSameShape() {
         StopNotice.post(context, "Сервер не отвечает", connection = "Albania X")
-        shapeOf(posted(CsqttConstants.Notifications.STOP_NOTIFICATION_ID), "Albania X", "CSQTT отключён", "Сервер не отвечает")
+        shapeOf(posted(CsqttConstants.Notifications.STOP_NOTIFICATION_ID, title = "CSQTT отключён"), "Albania X", "CSQTT отключён", "Сервер не отвечает")
         BackgroundNotice.post(context, CsqttConstants.Notifications.SUBSCRIPTION_NOTIFICATION_ID, "Подписка не обновилась", "x", "shape-test", header = "Мой VPN")
-        shapeOf(posted(CsqttConstants.Notifications.SUBSCRIPTION_NOTIFICATION_ID, "shape-test"), "Мой VPN", "Подписка не обновилась", "x")
+        shapeOf(posted(CsqttConstants.Notifications.SUBSCRIPTION_NOTIFICATION_ID, "shape-test", "Подписка не обновилась"), "Мой VPN", "Подписка не обновилась", "x")
         // a question about the network: «CSQTT» alone on top; the lock screen's copy names no network
         WifiOfferNotice.post(context, "home wifi")
-        val offer = posted(CsqttConstants.Notifications.WIFI_OFFER_NOTIFICATION_ID)
+        val offer = posted(CsqttConstants.Notifications.WIFI_OFFER_NOTIFICATION_ID, title = WifiCopy.offer("home wifi"))
         shapeOf(offer, null, WifiCopy.offer("home wifi"), WifiCopy.OFFER_NOTICE)
         shapeOf(offer.publicVersion!!, null, "Новая сеть Wi-Fi", WifiCopy.OFFER_NOTICE)
     }

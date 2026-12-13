@@ -1397,7 +1397,11 @@ class DeployOwnerRunTest {
         server.result = { RunResult("failed-rolled-back", "packages", "apt: another process holds the dpkg lock", "") }
         assertTrue(owner.run(3, RunRequest(Work.Update, ours)))
         assertEquals(
-            Question("deploy:3", QuestionPlace.Server, "Не удалось обновить сервер", "Хельсинки · шаг «Установка пакетов»", "Открыть", Tone.Danger),
+            Question(
+                "deploy:3", QuestionPlace.Server, "Не удалось обновить сервер", "Хельсинки · шаг «Установка пакетов»", "Открыть", Tone.Danger,
+                // the notice's rows name no VPS: it is the header (card p3-notices-look, the review's F2)
+                notice = "Не удалось обновить сервер" to "шаг «Установка пакетов»",
+            ),
             question(),
         )
         owner.onScreen.value = 3

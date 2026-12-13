@@ -89,6 +89,11 @@ class TileWidgetStateTest {
         assertEquals(TunnelNotice("Пауза Wi-Fi · home wifi", WIFI_PAUSE_LINE, Tone.NeedsYou, false, true, publicTitle = "Пауза Wi-Fi"), named)
         assertEquals(null, tunnelNoticeFor(ConnectionState.PausedOnWifi, "", 0, 20, wifi = " ").publicTitle)
         // only the Wi-Fi's pause names it: a connected run, a server's pause or a captcha on the same network do not
+        // a check while paused: a name read later, another listed network or none any more posts the notice again
+        assertEquals("home wifi" to true, pausedNetworkAfter(null, "home wifi"))
+        assertEquals("office" to true, pausedNetworkAfter("home wifi", "office"))
+        assertEquals(null to true, pausedNetworkAfter("home wifi", null))
+        assertEquals("home wifi" to false, pausedNetworkAfter("home wifi", "home wifi"))
         for (state in listOf(ConnectionState.Connected(20), ConnectionState.PausedForWork, ConnectionState.CaptchaNeeded, ConnectionState.Preparing)) {
             val notice = tunnelNoticeFor(state, "", 20, 20, wifi = "home wifi")
             assertFalse("$state", notice.title.contains("home wifi"))

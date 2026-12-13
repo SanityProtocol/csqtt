@@ -678,10 +678,18 @@ internal class DeployOwner(
             }
             when (state) {
                 is VpsState.Checked -> if (!state.asked) questions.settle(questionId(index)) else questions.ask(
-                    Question(questionId(index), QuestionPlace.Server, serverQuestionTitle(entry.name, entry.host), serverQuestionText(state.box), "Выбрать"),
+                    Question(
+                        questionId(index), QuestionPlace.Server, serverQuestionTitle(entry.name, entry.host), serverQuestionText(state.box), "Выбрать",
+                        notice = SERVER_CHECK_READY to serverQuestionText(state.box),
+                    ),
                 )
                 is VpsState.Ended -> RunTexts.question(state.end, entry.title).let { (title, text) ->
-                    questions.ask(Question(questionId(index), QuestionPlace.Server, title, text, "Открыть", RunTexts.questionTone(state.end)))
+                    questions.ask(
+                        Question(
+                            questionId(index), QuestionPlace.Server, title, text, "Открыть", RunTexts.questionTone(state.end),
+                            notice = RunTexts.question(state.end, ""),
+                        ),
+                    )
                 }
                 is VpsState.KeyChanged -> questions.ask(
                     Question(

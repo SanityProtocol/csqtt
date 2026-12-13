@@ -187,7 +187,9 @@ internal object ServerAttention {
         )
         for (question in questions) {
             val vps = DeployOwner.vpsOf(question) ?: continue
-            val line = listOf(question.title, question.text).filter { it.isNotEmpty() }.joinToString(" · ")
+            // the VPS is the header's (card p3-notices-look, the review's F2): the question's own rows without it
+            val (title, text) = question.notice ?: (question.title to question.text)
+            val line = listOf(title, text).filter { it.isNotEmpty() }.joinToString(" · ")
             val notification = NotificationCompat.Builder(context, ServerNotices.ATTENTION_CHANNEL)
                 .setSmallIcon(R.drawable.ic_stat_c)
                 // a question orange, a failure red, by the question's own tone (P3 B6b-3)
