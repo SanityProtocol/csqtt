@@ -392,6 +392,13 @@ object TunnelManager {
 
     internal fun runTargetProfile(): Int = switchTarget ?: sourceProfile
 
+    /** The profiles' names, as the service reads them (never at a post): the notices' header names the run's connection. */
+    @Volatile
+    internal var profileNames: Map<Int, String> = emptyMap()
+
+    /** The run's connection by name, for a notice's header («CSQTT · Albania X»); null while the names are not read yet. */
+    internal fun runName(): String? = profileNames[runTargetProfile()]?.takeIf { it.isNotBlank() }
+
     internal fun applyRunIdentity(identity: RunIdentity) {
         sourceProfile = identity.profile
         sourceLink = identity.link
@@ -836,7 +843,7 @@ object TunnelManager {
         failure.value = recorded
         val appContext = context?.applicationContext ?: return
         scope.launch(stopCauseWriter) { runCatching { SettingsStore(appContext).saveLastStopCause(recorded) } }
-        if (StopCause.announces(MainActivity.isForeground)) StopNotice.post(appContext, recorded, silent)
+        if (StopCause.announces(MainActivity.isForeground)) StopNotice.post(appContext, recorded, silent, runName())
     }
 
     val cooldownActive = MutableStateFlow(false)

@@ -750,15 +750,10 @@ internal object RunTexts {
     }
 
     /**
-     * The background notice's title (the canvas, F-Notifications): the result itself, on its VPS [vps] — «Сервер на
-     * «Albania» установлен», «Профиль «Albania» создан».
+     * The background notice's title (the canvas, F-Notifications): the result itself — «Сервер установлен», «Профиль
+     * «Albania» создан». The VPS is the notice's header, named once (card p3-notices-look; the operator, 2026-12-13).
      */
-    fun newsTitle(end: RunEnd, vps: String): String = when {
-        end.cancelled -> "Отменено на «$vps»: сервер не изменён"
-        end.request.work == Work.Connect -> brief(end).replaceFirstChar { it.uppercase() }
-        end.request.work == Work.FixBox -> "На «$vps» исправлено"
-        else -> "Сервер на «$vps» " + brief(end).removePrefix("сервер ")
-    }
+    fun newsTitle(end: RunEnd): String = brief(end).replaceFirstChar { it.uppercase() }
 
     /** The background notice's line under [done]: a profile the run made, to be connected; else the build and the time. */
     fun newsLine(end: RunEnd): String =

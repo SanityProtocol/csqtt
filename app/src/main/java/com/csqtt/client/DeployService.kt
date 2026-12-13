@@ -49,9 +49,8 @@ internal object ServerNotices {
     fun allowed(context: Context): Boolean = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
         ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
 
-    /** A run's line: «Хельсинки · Переключение · 62 %»; before the run's first phase, the VPS alone. */
-    fun progressLine(vps: String, run: RunProgress): String = listOfNotNull(
-        vps.takeIf { it.isNotEmpty() },
+    /** A run's line under its work: «Переключение · 62 %»; the VPS is the notice's header (card p3-notices-look). */
+    fun progressLine(run: RunProgress): String = listOfNotNull(
         run.steps.lastOrNull { it.state == RowState.Active }?.title,
         run.percent.takeIf { it > 0 }?.let { "$it %" },
     ).joinToString(" · ")
@@ -120,8 +119,13 @@ class DeployService : Service() {
             .setSmallIcon(R.drawable.ic_stat_c)
             // at work: blue (P3 B6b-3)
             .setColor(toneColor(this, Tone.Working))
-            .setContentTitle(run?.let { RunTexts.named(it.request.work, it.name) } ?: getString(R.string.server_run_notice))
-            .setContentText(run?.let { ServerNotices.progressLine(deploy.vpsTitle(vps), it) }.orEmpty())
+            // card p3-notices-look: the VPS on top, the work in bold, its step and percent under it
+            .noticeShape(
+                this,
+                run?.let { RunTexts.named(it.request.work, it.name) } ?: getString(R.string.server_run_notice),
+                run?.let { ServerNotices.progressLine(it) }.orEmpty(),
+                deploy.vpsTitle(vps),
+            )
             .setProgress(100, run?.percent ?: 0, (run?.percent ?: 0) == 0)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -163,11 +167,11 @@ internal object ServerAttention {
         val app = context.applicationContext
         scope.launch {
             combine(owners.questions.pending, owners.deploy.onScreen) { questions, onScreen -> attentionFor(questions, onScreen) }
-                .distinctUntilChanged().collect { post(app, it) }
+                .distinctUntilChanged().collect { post(app, it, owners.deploy::vpsTitle) }
         }
     }
 
-    private fun post(context: Context, questions: List<Question>) {
+    private fun post(context: Context, questions: List<Question>, vpsTitle: (Int?) -> String) {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
         val wanted = questions.associateBy { it.id }
         // what an earlier moment (or an earlier process) left for a question that no longer waits
@@ -188,9 +192,8 @@ internal object ServerAttention {
                 .setSmallIcon(R.drawable.ic_stat_c)
                 // a question orange, a failure red, by the question's own tone (P3 B6b-3)
                 .setColor(toneColor(context, if (question.tone == com.csqtt.client.Tone.Danger) Tone.Failed else Tone.NeedsYou))
-                .setContentTitle(context.getString(R.string.server_attention_title))
-                .setContentText(line)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(line))
+                // card p3-notices-look: the VPS on top
+                .noticeShape(context, context.getString(R.string.server_attention_title), line, vpsTitle(vps).ifBlank { null })
                 .setContentIntent(ServerNotices.open(context, vps))
                 .setOnlyAlertOnce(true)
                 .setAutoCancel(true)
@@ -223,13 +226,13 @@ internal object ServerNews {
                 when (where(said.vps, owners.deploy.onScreen.value, MainActivity.isForeground)) {
                     Where.Line -> {}
                     Where.Message -> owners.messages.show("${said.title}: ${RunTexts.brief(said.end)}")
-                    Where.Notice -> post(app, said.vps, RunTexts.newsTitle(said.end, said.title), RunTexts.newsLine(said.end))
+                    Where.Notice -> post(app, said.vps, said.title, RunTexts.newsTitle(said.end), RunTexts.newsLine(said.end))
                 }
             }
         }
     }
 
-    private fun post(context: Context, vps: Int, title: String, text: String) {
+    private fun post(context: Context, vps: Int, header: String, title: String, text: String) {
         if (!ServerNotices.allowed(context)) return
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
         manager.createNotificationChannel(
@@ -241,8 +244,8 @@ internal object ServerNews {
             .setSmallIcon(R.drawable.ic_stat_c)
             // a good end: green (P3 B6b-3)
             .setColor(toneColor(context, Tone.Done))
-            .setContentTitle(title)
-            .setContentText(text)
+            // card p3-notices-look: the VPS on top, once
+            .noticeShape(context, title, text, header.ifBlank { null })
             .setContentIntent(ServerNotices.open(context, vps))
             .setAutoCancel(true)
             .build()

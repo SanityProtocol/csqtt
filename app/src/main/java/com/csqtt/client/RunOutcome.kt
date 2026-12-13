@@ -439,8 +439,8 @@ internal object StopNotice {
     private const val CHANNEL_ID = CsqttConstants.Notifications.STOP_CHANNEL_ID
     private const val NOTIFICATION_ID = CsqttConstants.Notifications.STOP_NOTIFICATION_ID
 
-    /** [silent]: no sound, for a stop the user may have made themselves (a VPN revoke, review F3). */
-    fun post(context: Context, cause: String, silent: Boolean = false) {
+    /** [silent]: no sound, for a stop the user may have made themselves (a VPN revoke, review F3). [connection]: the header's name. */
+    fun post(context: Context, cause: String, silent: Boolean = false, connection: String? = null) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -462,9 +462,8 @@ internal object StopNotice {
             .setSmallIcon(R.drawable.ic_stat_c)
             // stopped by itself: red (P3 B6b-3, F-Notifications' legend)
             .setColor(toneColor(context, Tone.Failed))
-            .setContentTitle("CSQTT отключён")
-            .setContentText(cause)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(cause))
+            // card p3-notices-look: «CSQTT · <connection>» on top, the state in bold, the cause under it
+            .noticeShape(context, "CSQTT отключён", cause, connection)
             .setContentIntent(open)
             .setAutoCancel(true)
             .setSilent(silent)

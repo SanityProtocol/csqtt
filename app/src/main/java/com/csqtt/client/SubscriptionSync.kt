@@ -208,7 +208,8 @@ internal object SubscriptionSync {
         // one notice per subscription; its URL may carry an access token, so the tag is a hash of it
         val tag = "subscription:${url.hashCode()}"
         if (store.recordSubscriptionOutcome(url, error, skipped, outcome.refused)) {
-            BackgroundNotice.post(context, id, "Подписка «${title.ifBlank { "Подписка" }}» не обновилась", error, tag)
+            // card p3-notices-look: the subscription's name on top, once
+            BackgroundNotice.post(context, id, "Подписка не обновилась", error, tag, header = title.ifBlank { null })
         } else if (outcome.success) {
             BackgroundNotice.cancel(context, id, tag)
         }

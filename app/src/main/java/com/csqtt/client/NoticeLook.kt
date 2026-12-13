@@ -2,6 +2,9 @@ package com.csqtt.client
 
 import android.content.Context
 import android.content.res.Configuration
+import android.view.View
+import android.widget.RemoteViews
+import androidx.core.app.NotificationCompat
 import androidx.compose.ui.graphics.toArgb
 import com.csqtt.client.ui.design.DarkPalette
 import com.csqtt.client.ui.design.LightPalette
@@ -40,14 +43,48 @@ internal fun toneColor(context: Context, tone: Tone): Int {
     }.toArgb()
 }
 
-/** What the tunnel's one notification says ([tunnelNoticeFor]). [captcha]: «Решить капчу»; [paused]: «Возобновить». */
-internal data class TunnelNotice(val title: String, val text: String, val tone: Tone, val captcha: Boolean, val paused: Boolean)
+/**
+ * One shape for every notice (card p3-notices-look; the operator, 2026-12-13: «Move connection name to top … Universal,
+ * across all the notifications … Second line — bold, third line (if any) — smaller than the second»; «Display only 2 rows
+ * when collapsed and all when expanded»): the header is the system's — the app, [header] (the connection, a VPS, a
+ * subscription; none: «CSQTT» alone; a name too long is cut by the system) and the time —, under it [title] in bold at the
+ * template's size and [line] a step smaller. Closed: those two rows (Android 12+ draws no header over a closed custom body);
+ * opened: all of it. Android strips a plain text's bold and size, so the body is our own two-row layout.
+ */
+internal fun NotificationCompat.Builder.noticeShape(context: Context, title: String, line: String, header: String?): NotificationCompat.Builder {
+    fun body(layout: Int) = RemoteViews(context.packageName, layout).apply {
+        setTextViewText(R.id.notice_title, title)
+        if (line.isEmpty()) setViewVisibility(R.id.notice_line, View.GONE) else setTextViewText(R.id.notice_line, line)
+    }
+    return setContentTitle(title)
+        .setContentText(line.ifEmpty { null })
+        .setSubText(header?.takeIf { it.isNotBlank() })
+        .setStyle(NotificationCompat.DecoratedCustomViewStyle())
+        .setCustomContentView(body(R.layout.notice_small))
+        .setCustomBigContentView(body(R.layout.notice_big))
+}
+
+/**
+ * What the tunnel's one notification says ([tunnelNoticeFor]). [captcha]: «Решить капчу»; [paused]: «Возобновить».
+ * [publicTitle]: the title the lock screen shows when the phone hides sensitive content — set where [title] names the
+ * Wi-Fi network.
+ */
+internal data class TunnelNotice(
+    val title: String,
+    val text: String,
+    val tone: Tone,
+    val captcha: Boolean,
+    val paused: Boolean,
+    val publicTitle: String? = null,
+)
 
 /**
  * The tunnel's notification for [state] (F-Notifications): the state's word, and with it — the streams while connected
  * (the operator, 2026-12-11, Q2: «always», as the board: «Подключено · потоки 20 / 20»), the pause's or the captcha's own
  * line, else [line] (the traffic, a transition's own words, why the Wi-Fi pause does not act). A server's work pause says
- * its [work] title and line. The Wi-Fi network is never named: the lock screen shows this notice (B5f2, F6).
+ * its [work] title and line. «Пауза Wi-Fi · <сеть>» names the network [wifi] where the app knows it (a list rule; the
+ * operator, 2026-12-13), with a title without it for a lock screen that hides sensitive content (the operator: «Name it,
+ * Android decides» — under Android's default the lock screen shows the name, as «Новая сеть Wi-Fi» does).
  */
 internal fun tunnelNoticeFor(
     state: ConnectionState,
@@ -55,6 +92,7 @@ internal fun tunnelNoticeFor(
     shown: Int,
     running: Int,
     work: Pair<String, String>? = null,
+    wifi: String? = null,
 ): TunnelNotice {
     val tone = noticeTone(state)
     return when (state) {
@@ -63,7 +101,9 @@ internal fun tunnelNoticeFor(
             if (state.workers > 0 && running > 0) "${state.label} · потоки ${minOf(shown, running)} / $running" else state.label,
             line, tone, false, false,
         )
-        ConnectionState.PausedOnWifi -> TunnelNotice(state.label, WIFI_PAUSE_LINE, tone, false, true)
+        ConnectionState.PausedOnWifi -> wifi?.takeIf { it.isNotBlank() }
+            ?.let { TunnelNotice("${state.label} · $it", WIFI_PAUSE_LINE, tone, false, true, publicTitle = state.label) }
+            ?: TunnelNotice(state.label, WIFI_PAUSE_LINE, tone, false, true)
         ConnectionState.PausedForWork -> TunnelNotice(work?.first ?: state.label, work?.second.orEmpty(), tone, false, true)
         ConnectionState.CaptchaNeeded -> TunnelNotice(state.label, CAPTCHA_LINE, tone, true, false)
         else -> TunnelNotice(state.label, line, tone, false, false)

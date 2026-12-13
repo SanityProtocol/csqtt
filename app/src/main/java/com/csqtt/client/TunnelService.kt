@@ -100,8 +100,6 @@ internal sealed class AccountResolution {
 class TunnelService : Service() {
     private val serviceJob = SupervisorJob()
     private val serviceScope = CoroutineScope(serviceJob + Dispatchers.Default)
-    @Volatile
-    private var profileNames: Map<Int, String> = emptyMap()
 
     // P3 §1.9: the CPU and the Wi-Fi radio are held only while that buys something (TunnelLockPolicy)
     private val locks by lazy { TunnelLocks(this) }
@@ -174,7 +172,7 @@ class TunnelService : Service() {
         TunnelManager.activeScope = serviceScope
         createNotificationChannel()
         // the profiles' names, for the notice's header (F-Notifications' «Хельсинки»): read here, never at a post
-        serviceScope.launch { SettingsStore(applicationContext).profileList.collect { list -> profileNames = list.toMap() } }
+        serviceScope.launch { SettingsStore(applicationContext).profileList.collect { list -> TunnelManager.profileNames = list.toMap() } }
 
         connectivityManager = getSystemService(ConnectivityManager::class.java)
         registerAirplaneModeReceiver()
@@ -1615,8 +1613,10 @@ class TunnelService : Service() {
             tunnelNoticeFor(
                 state, line, TunnelManager.shownWorkers.value, TunnelManager.runningWorkers.value,
                 work?.let { WorkPause.NOTICE_TITLE to it.notice },
+                // known only where a list rule decides (WifiStatus.name): under «В любой» the app does not read it
+                wifi = TunnelManager.wifiStatus.value?.name,
             ),
-            profileName = profileNames[TunnelManager.runTargetProfile()],
+            profileName = TunnelManager.runName(),
             // the run's time, ticked by the system itself (no repost), while the connection carries traffic
             startedAtMs = uptime.startedAtMs.takeIf { it > 0 && showsTraffic(state) },
         )
@@ -1802,16 +1802,11 @@ internal fun tunnelNotification(
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
     )
 
-    // the profile's name in the body, never in the title's row, where Android puts a sub text and the time and would cut
-    // the title short («Подключено · пото…» on a 1080 px phone): the only line where there is no other, under the
-    // traffic once the notice is opened
-    val name = profileName?.takeIf { it.isNotBlank() }
-    val text = notice.text.ifEmpty { name.orEmpty() }
-    val opened = listOfNotNull(notice.text.ifEmpty { null }, name).joinToString("\n")
+    // the connection's name in the header (card p3-notices-look: «CSQTT · Albania X · 05:25»), the state in bold under it,
+    // its line a step smaller (noticeShape); B6b-3 kept the header clear because the template put a sub text in the title's
+    // row of a closed notice and cut the title — our own body has no such row
     return NotificationCompat.Builder(context, TUNNEL_NOTIFICATION_CHANNEL_ID)
-        .setContentTitle(notice.title)
-        .setContentText(text.ifEmpty { null })
-        .apply { if (opened.isNotEmpty() && opened != text) setStyle(NotificationCompat.BigTextStyle().bigText(opened)) }
+        .noticeShape(context, notice.title, notice.text, profileName)
         .setSmallIcon(R.drawable.ic_stat_c)
         .setColor(toneColor(context, notice.tone))
         .setOngoing(true)
@@ -1838,7 +1833,13 @@ internal fun tunnelNotification(
         }
         .addAction(R.drawable.ic_stop, "Отключить", stopIntent)
         .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
-        .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+        .apply {
+            // a title that names the Wi-Fi network: a lock screen that hides sensitive content shows the one without it
+            val public = notice.publicTitle
+            if (public == null) setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            else setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setPublicVersion(tunnelNotification(context, notice.copy(title = public, publicTitle = null), profileName, startedAtWallMs))
+        }
         .setCategory(NotificationCompat.CATEGORY_SERVICE)
         .setOnlyAlertOnce(true)
         .setSilent(true)

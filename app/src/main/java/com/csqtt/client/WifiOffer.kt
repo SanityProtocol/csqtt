@@ -61,14 +61,15 @@ internal object WifiOfferNotice {
         // the lock screen shows that there is a question, never the network's name (F6)
         val public = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_c)
-            .setContentTitle(TITLE)
+            .setColor(toneColor(context, Tone.NeedsYou))
+            .noticeShape(context, TITLE, WifiCopy.OFFER_NOTICE, null)
             .build()
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_c)
             // a question: orange (P3 B6b-3)
             .setColor(toneColor(context, Tone.NeedsYou))
-            .setContentTitle(WifiCopy.offer(name))
-            .setContentText(WifiCopy.OFFER_NOTICE)
+            // card p3-notices-look: «CSQTT» alone on top — a question about the network, not the connection
+            .noticeShape(context, WifiCopy.offer(name), WifiCopy.OFFER_NOTICE, null)
             .setContentIntent(open)
             .setDeleteIntent(dismiss)
             // the board's two (F-Notifications): a swipe is «Не сейчас»

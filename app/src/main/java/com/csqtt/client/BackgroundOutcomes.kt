@@ -64,8 +64,8 @@ internal fun noticeTime(atMs: Long, nowMs: Long = System.currentTimeMillis(), zo
 internal object BackgroundNotice {
     private const val CHANNEL_ID = CsqttConstants.Notifications.BACKGROUND_CHANNEL_ID
 
-    /** [tag] tells one subscription's notice from another's under the same [id]. */
-    fun post(context: Context, id: Int, title: String, text: String, tag: String? = null) {
+    /** [tag] tells one subscription's notice from another's under the same [id]; [header] names it on top (card p3-notices-look). */
+    fun post(context: Context, id: Int, title: String, text: String, tag: String? = null, header: String? = null) {
         if (MainActivity.isForeground) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -88,9 +88,7 @@ internal object BackgroundNotice {
             .setSmallIcon(R.drawable.ic_stat_c)
             // what did not work: red (P3 B6b-3)
             .setColor(toneColor(context, Tone.Failed))
-            .setContentTitle(title)
-            .setContentText(text)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .noticeShape(context, title, text, header)
             .setContentIntent(open)
             .setAutoCancel(true)
             .build()

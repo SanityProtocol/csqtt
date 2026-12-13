@@ -583,8 +583,9 @@ class DeployRunsTest {
         )
         // the background notice's title is the result itself (the canvas, F-Notifications)
         val created = RunEnd(RunRequest(Work.Create), "sqc-abc123", "ok", profileName = "Сервер 2", profileMade = true)
-        assertEquals("Сервер на «Сервер 2» установлен", RunTexts.newsTitle(created, "Сервер 2"))
-        assertEquals("Профиль «Albania» создан", RunTexts.newsTitle(created.copy(request = RunRequest(Work.Connect, ours), profileName = "Albania"), "Albania"))
+        // the VPS is the header's (card p3-notices-look): named once, not in the title
+        assertEquals("Сервер установлен", RunTexts.newsTitle(created))
+        assertEquals("Профиль «Albania» создан", RunTexts.newsTitle(created.copy(request = RunRequest(Work.Connect, ours), profileName = "Albania")))
     }
 
     /** Change 3 and Q5: what waits on «Сервер», «!» with it; the seen mark is kept with the result. */

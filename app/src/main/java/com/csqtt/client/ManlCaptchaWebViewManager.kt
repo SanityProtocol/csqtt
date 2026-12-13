@@ -180,8 +180,8 @@ object ManlCaptchaWebViewManager {
             // one icon for every notice, the C; a question: orange (P3 B6b-3, F-Notifications)
             .setSmallIcon(R.drawable.ic_stat_c)
             .setColor(toneColor(context, Tone.NeedsYou))
-            .setContentTitle("Требуется подтверждение капчи")
-            .setContentText("ВК запросил проверку безопасности. Нажмите для решения.")
+            // card p3-notices-look: the run's connection on top
+            .noticeShape(context, "Требуется подтверждение капчи", "ВК запросил проверку безопасности. Нажмите для решения.", TunnelManager.runName())
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setContentIntent(openPendingIntent)
             // a tap opens the screen and leaves the notice up: later asks of the episode post nothing new (review F1)

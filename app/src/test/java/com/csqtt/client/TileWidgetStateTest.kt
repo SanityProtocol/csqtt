@@ -77,8 +77,23 @@ class TileWidgetStateTest {
         val start = tunnelNoticeFor(ConnectionState.Preparing, "", 0, 20)
         assertEquals("a start says the state it enters", "Подключение…", start.title)
         assertFalse(start.captcha || start.paused)
-        // the lock screen shows the notice: the Wi-Fi pause names no network (B5f2, F6), the board's «· Дом» left out
+        // with no network known (no list rule: the app reads no name), the pause names none and needs no lock-screen copy
         assertEquals("Пауза Wi-Fi", wifi.title)
+        assertEquals(null, wifi.publicTitle)
+    }
+
+    @Test
+    fun `a Wi-Fi pause names its network, and the lock screen's copy does not`() {
+        // card p3-notices-look (the operator, 2026-12-13: «Пауза Wi-Fi · home wifi»; «Name it, Android decides»)
+        val named = tunnelNoticeFor(ConnectionState.PausedOnWifi, "", 0, 20, wifi = "home wifi")
+        assertEquals(TunnelNotice("Пауза Wi-Fi · home wifi", WIFI_PAUSE_LINE, Tone.NeedsYou, false, true, publicTitle = "Пауза Wi-Fi"), named)
+        assertEquals(null, tunnelNoticeFor(ConnectionState.PausedOnWifi, "", 0, 20, wifi = " ").publicTitle)
+        // only the Wi-Fi's pause names it: a connected run, a server's pause or a captcha on the same network do not
+        for (state in listOf(ConnectionState.Connected(20), ConnectionState.PausedForWork, ConnectionState.CaptchaNeeded, ConnectionState.Preparing)) {
+            val notice = tunnelNoticeFor(state, "", 20, 20, wifi = "home wifi")
+            assertFalse("$state", notice.title.contains("home wifi"))
+            assertEquals("$state", null, notice.publicTitle)
+        }
     }
 
     @Test
