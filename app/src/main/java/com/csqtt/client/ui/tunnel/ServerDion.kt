@@ -37,6 +37,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.csqtt.client.DionPageLog
 import com.csqtt.client.DionSession
 import com.csqtt.client.R
 import com.csqtt.client.ServerDionAccount
@@ -326,7 +327,7 @@ private class DionPageConsole : WebChromeClient() {
     override fun onConsoleMessage(message: ConsoleMessage): Boolean {
         if (message.messageLevel() == ConsoleMessage.MessageLevel.ERROR && said < 3) {
             said++
-            TunnelManager.updateLog("dion_page_js_$said", "[Dion] Страница входа: ${message.message().take(160)}", 30, false)
+            DionPageLog.script(said, message.message())
         }
         return false
     }
@@ -335,7 +336,7 @@ private class DionPageConsole : WebChromeClient() {
 /** The cause, said in «Логи» with the phone's web view (its version is what differs between two phones). */
 private fun dionPageFailed(cause: String): String {
     val webView = runCatching { WebView.getCurrentWebViewPackage()?.versionName }.getOrNull() ?: "?"
-    TunnelManager.updateLog("dion_page", "[Dion] Страница входа не открылась: $cause · WebView $webView", 30, true)
+    DionPageLog.failed(cause, webView)
     return cause
 }
 

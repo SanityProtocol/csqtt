@@ -483,3 +483,12 @@ internal object DionSession {
         log("dion_lost", "[Dion] Вход Dion закончился — войдите в Dion снова", true)
     }
 }
+
+/** The Dion sign-in page's lines in «Логи» (card p3-phone-fixes): a page that could not be shown, and its first script errors. */
+internal object DionPageLog {
+    fun failed(cause: String, webView: String) =
+        TunnelManager.updateLog("dion_page", "[Dion] Страница входа не открылась: $cause · WebView $webView", 30, true)
+
+    fun script(n: Int, message: String) =
+        TunnelManager.updateLog("dion_page_js_$n", "[Dion] Страница входа: ${message.take(160)}", 30, false)
+}
