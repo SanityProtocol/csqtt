@@ -1550,7 +1550,7 @@ async fn settings_post(
         // D8 (card p3-teams-guests): «С сервера» while VK Teams guests or a working VK account give logins
         Some(model::VK_CALLS_SERVER) if state.app.vk.works() => Some(model::VK_CALLS_SERVER.to_owned()),
         Some(model::VK_CALLS_SERVER) => {
-            return (StatusCode::CONFLICT, "«С сервера» недоступен: VK не пускает гостей, а аккаунтов VK и Dion у сервера нет")
+            return (StatusCode::CONFLICT, "«С сервера» недоступен: VK не пускает гостей, а рабочих аккаунтов VK и Dion у сервера нет")
                 .into_response();
         }
         Some(_) => return (StatusCode::BAD_REQUEST, "vk_calls must be own, hashes or server").into_response(),
@@ -6016,7 +6016,7 @@ macro_rules! icon_sprite {
             "<!-- The icons are Lucide's, https://lucide.dev. Their licence:\n\n",
             include_str!("../app/src/main/assets/licenses/Lucide-LICENSE.txt"),
             "-->",
-            r##"<svg width="0" height="0" style="position: absolute" aria-hidden="true"><symbol id="i-activity" viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"></path></symbol><symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M22 21v-2a4 4 0 0 0-3-3.87"></path><path d="M16 3.13a4 4 0 0 1 0 7.75"></path></symbol><symbol id="i-user" viewBox="0 0 24 24"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"></path><circle cx="12" cy="7" r="4"></circle></symbol><symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-6-6-6"></path><path d="M12 19h8"></path></symbol><symbol id="i-settings" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"></path><circle cx="12" cy="12" r="3"></circle></symbol><symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"></circle><path d="m21 21-4.3-4.3"></path></symbol><symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"></path><path d="m6 6 12 12"></path></symbol><symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14"></path><path d="M12 5v14"></path></symbol><symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></symbol><symbol id="i-list" viewBox="0 0 24 24"><path d="M3 6h18"></path><path d="M7 12h10"></path><path d="M10 18h4"></path></symbol><symbol id="i-qr" viewBox="0 0 24 24"><rect width="5" height="5" x="3" y="3" rx="1"></rect><rect width="5" height="5" x="16" y="3" rx="1"></rect><rect width="5" height="5" x="3" y="16" rx="1"></rect><path d="M21 16h-3a2 2 0 0 0-2 2v3"></path><path d="M21 21v.01"></path><path d="M12 7v3a2 2 0 0 1-2 2H7"></path><path d="M3 12h.01"></path><path d="M12 3h.01"></path><path d="M12 16v.01"></path><path d="M16 12h1"></path><path d="M21 12v.01"></path><path d="M12 21v-1"></path></symbol><symbol id="i-copy" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2"></rect><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path></symbol><symbol id="i-pencil" viewBox="0 0 24 24"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"></path></symbol><symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18"></path><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"></path><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"></path></symbol><symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"></path></symbol><symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M12 8v4"></path><path d="M12 16h.01"></path></symbol><symbol id="i-refresh" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"></path><path d="M21 3v5h-5"></path><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"></path><path d="M8 16H3v5"></path></symbol><symbol id="i-power" viewBox="0 0 24 24"><path d="M12 2v10"></path><path d="M18.4 6.6a9 9 0 1 1-12.77.04"></path></symbol><symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path><path d="M12 17h.01"></path></symbol><symbol id="i-external" viewBox="0 0 24 24"><path d="M15 3h6v6"></path><path d="M10 14 21 3"></path><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path></symbol><symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><path d="m7 10 5 5 5-5"></path><path d="M12 15V3"></path></symbol><symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"></path></symbol><symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M12 16v-4"></path><path d="M12 8h.01"></path></symbol><symbol id="i-server" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2"></rect><rect width="20" height="8" x="2" y="14" rx="2"></rect><path d="M6 6h.01"></path><path d="M6 18h.01"></path></symbol><symbol id="i-cpu" viewBox="0 0 24 24"><rect width="16" height="16" x="4" y="4" rx="2"></rect><rect width="6" height="6" x="9" y="9"></rect><path d="M15 2v2"></path><path d="M15 20v2"></path><path d="M2 15h2"></path><path d="M2 9h2"></path><path d="M20 15h2"></path><path d="M20 9h2"></path><path d="M9 2v2"></path><path d="M9 20v2"></path></symbol><symbol id="i-drive" viewBox="0 0 24 24"><path d="M22 12H2"></path><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"></path><path d="M6 16h.01"></path><path d="M10 16h.01"></path></symbol><symbol id="i-updown" viewBox="0 0 24 24"><path d="m21 16-4 4-4-4"></path><path d="M17 20V4"></path><path d="m3 8 4-4 4 4"></path><path d="M7 4v16"></path></symbol><symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M12 6v6l4 2"></path></symbol><symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"></path><circle cx="12" cy="12" r="3"></circle></symbol><symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"></path><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"></path><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"></path><path d="m2 2 20 20"></path></symbol><symbol id="i-play" viewBox="0 0 24 24"><path d="m6 3 14 9-14 9V3Z"></path></symbol><symbol id="i-stop" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"></rect></symbol><symbol id="i-moon" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path></symbol><symbol id="i-code" viewBox="0 0 24 24"><path d="m16 18 6-6-6-6"></path><path d="m8 6-6 6 6 6"></path></symbol><symbol id="i-send" viewBox="0 0 24 24"><path d="m22 2-7 20-4-9-9-4Z"></path><path d="M22 2 11 13"></path></symbol></svg>"##
+            r##"<svg width="0" height="0" style="position: absolute" aria-hidden="true"><symbol id="i-activity" viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"></path></symbol><symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M22 21v-2a4 4 0 0 0-3-3.87"></path><path d="M16 3.13a4 4 0 0 1 0 7.75"></path></symbol><symbol id="i-user" viewBox="0 0 24 24"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"></path><circle cx="12" cy="7" r="4"></circle></symbol><symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-6-6-6"></path><path d="M12 19h8"></path></symbol><symbol id="i-settings" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"></path><circle cx="12" cy="12" r="3"></circle></symbol><symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"></circle><path d="m21 21-4.3-4.3"></path></symbol><symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"></path><path d="m6 6 12 12"></path></symbol><symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14"></path><path d="M12 5v14"></path></symbol><symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></symbol><symbol id="i-list" viewBox="0 0 24 24"><path d="M3 6h18"></path><path d="M7 12h10"></path><path d="M10 18h4"></path></symbol><symbol id="i-qr" viewBox="0 0 24 24"><rect width="5" height="5" x="3" y="3" rx="1"></rect><rect width="5" height="5" x="16" y="3" rx="1"></rect><rect width="5" height="5" x="3" y="16" rx="1"></rect><path d="M21 16h-3a2 2 0 0 0-2 2v3"></path><path d="M21 21v.01"></path><path d="M12 7v3a2 2 0 0 1-2 2H7"></path><path d="M3 12h.01"></path><path d="M12 3h.01"></path><path d="M12 16v.01"></path><path d="M16 12h1"></path><path d="M21 12v.01"></path><path d="M12 21v-1"></path></symbol><symbol id="i-copy" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2"></rect><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path></symbol><symbol id="i-pencil" viewBox="0 0 24 24"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"></path></symbol><symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18"></path><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"></path><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"></path></symbol><symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"></path></symbol><symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M12 8v4"></path><path d="M12 16h.01"></path></symbol><symbol id="i-refresh" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"></path><path d="M21 3v5h-5"></path><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"></path><path d="M8 16H3v5"></path></symbol><symbol id="i-power" viewBox="0 0 24 24"><path d="M12 2v10"></path><path d="M18.4 6.6a9 9 0 1 1-12.77.04"></path></symbol><symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path><path d="M12 17h.01"></path></symbol><symbol id="i-external" viewBox="0 0 24 24"><path d="M15 3h6v6"></path><path d="M10 14 21 3"></path><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path></symbol><symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><path d="m7 10 5 5 5-5"></path><path d="M12 15V3"></path></symbol><symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"></path></symbol><symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M12 16v-4"></path><path d="M12 8h.01"></path></symbol><symbol id="i-server" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2"></rect><rect width="20" height="8" x="2" y="14" rx="2"></rect><path d="M6 6h.01"></path><path d="M6 18h.01"></path></symbol><symbol id="i-cpu" viewBox="0 0 24 24"><rect width="16" height="16" x="4" y="4" rx="2"></rect><rect width="6" height="6" x="9" y="9"></rect><path d="M15 2v2"></path><path d="M15 20v2"></path><path d="M2 15h2"></path><path d="M2 9h2"></path><path d="M20 15h2"></path><path d="M20 9h2"></path><path d="M9 2v2"></path><path d="M9 20v2"></path></symbol><symbol id="i-drive" viewBox="0 0 24 24"><path d="M22 12H2"></path><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"></path><path d="M6 16h.01"></path><path d="M10 16h.01"></path></symbol><symbol id="i-updown" viewBox="0 0 24 24"><path d="m21 16-4 4-4-4"></path><path d="M17 20V4"></path><path d="m3 8 4-4 4 4"></path><path d="M7 4v16"></path></symbol><symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M12 6v6l4 2"></path></symbol><symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"></path><circle cx="12" cy="12" r="3"></circle></symbol><symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"></path><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"></path><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"></path><path d="m2 2 20 20"></path></symbol><symbol id="i-play" viewBox="0 0 24 24"><path d="m6 3 14 9-14 9V3Z"></path></symbol><symbol id="i-stop" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"></rect></symbol><symbol id="i-moon" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path></symbol><symbol id="i-code" viewBox="0 0 24 24"><path d="m16 18 6-6-6-6"></path><path d="m8 6-6 6 6 6"></path></symbol><symbol id="i-send" viewBox="0 0 24 24"><path d="m22 2-7 20-4-9-9-4Z"></path><path d="M22 2 11 13"></path></symbol><symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"></path><path d="m9 12 2 2 4-4"></path></symbol></svg>"##
         )
     };
 }
@@ -6865,10 +6865,10 @@ const GROUP_ADMIN_HTML: &str = concat!(
         <div class="settings-grid">
             <div class="card">
                 <h3>Ссылки VK группы</h3>
-                <span class="s">Токен VK на сервере не хранится: клиенты в режиме «токен» получают ссылки сервера.</span>
+                <span class="s">Ссылки на звонки VK для «По ссылкам»: в них телефон входит через аккаунт VK. «Ссылки группы» выдаёт их выбранным.</span>
                 <div class="btns">
-                    <button class="btn btn-sm" onclick="applyHubVkTokenDirect()">Ссылки сервера</button>
-                    <button class="btn btn-sm" onclick="promptBatchAction('clear-token')">Выключить «токен»</button>
+                    <button class="btn btn-sm" onclick="applyHubVkTokenDirect()">Ссылки группы</button>
+                    <button class="btn btn-sm" onclick="promptBatchAction('clear-token')">Без ссылок группы</button>
                 </div>
                 <div class="input-group">
                     <label for="hubVkHashesInput">Ссылки VK группы (через запятую)</label>
@@ -6883,7 +6883,7 @@ const GROUP_ADMIN_HTML: &str = concat!(
                 <h3>Потоки для выбранных</h3>
                 <div class="input-group">
                     <label for="hubWorkersInput">Потоки</label>
-                    <select id="hubWorkersInput" class="workers-select"></select>
+                    <input type="number" id="hubWorkersInput" class="workers-input" min="3" max="100" step="1" inputmode="numeric" placeholder="как у группы" oninput="workersValue(this.id)">
                     <span class="hint">клиент может взять меньше · 3–100</span>
                 </div>
                 <div class="btns">
@@ -6942,11 +6942,31 @@ const GROUP_ADMIN_HTML: &str = concat!(
         }
 
         const ic = name => `<svg class="ic" aria-hidden="true"><use href="#i-${name}"></use></svg>`;
-        // «Потоки»: no limit first, then 3–100; the value 0 is what the server reads as no limit
-        document.querySelectorAll('select.workers-select').forEach(select => {
-            select.innerHTML = '<option value="0">Без ограничения</option>'
-                + Array.from({ length: 98 }, (_, i) => `<option value="${i + 3}">${i + 3}</option>`).join('');
-        });
+        // «Потоки» (card p3-server-panel-fixes; the operator, 2026-12-13: «Those must be numeric field, not dropdown. 0 or
+        // empty means unlimited»): empty or 0 is 0 — no limit, or the group's for a key in one — as the server reads it;
+        // 1, 2, over 100, a fraction or no number is refused at the field, its hint red, and nothing is sent (null)
+        function workersValue(id) {
+            const input = document.getElementById(id);
+            if (!input) return 0;
+            const text = input.value.trim();
+            const n = text === '' ? 0 : Number(text);
+            const ok = !input.validity.badInput && Number.isInteger(n) && (n === 0 || (n >= 3 && n <= 100));
+            input.classList.toggle('bad', !ok);
+            const hint = input.parentElement.querySelector('.hint');
+            if (hint) {
+                hint.dataset.said ??= hint.innerHTML;
+                hint.innerHTML = ok ? hint.dataset.said : '3–100, пусто — без ограничения';
+                hint.classList.toggle('bad', !ok);
+            }
+            return ok ? n : null;
+        }
+        // a stored 0 shows as the empty field
+        function setWorkers(id, value) {
+            const input = document.getElementById(id);
+            if (!input) return;
+            input.value = value ? String(value) : '';
+            workersValue(id);
+        }
         const shortDate = seconds => new Date(seconds * 1000)
             .toLocaleDateString('ru-RU', { day: 'numeric', month: 'short', year: 'numeric' }).replace(/\.| г\./g, '');
         function termText(x) {
@@ -7287,8 +7307,7 @@ const GROUP_ADMIN_HTML: &str = concat!(
 
             const hashesInput = document.getElementById('hubVkHashesInput');
             if (hashesInput) hashesInput.value = groupVkHashes;
-            const workersInput = document.getElementById('hubWorkersInput');
-            if (workersInput) workersInput.value = currentData?.group?.workers || '0';
+            setWorkers('hubWorkersInput', currentData?.group?.workers);
             const selectAll = document.getElementById('hubSelectAll');
             if (selectAll) selectAll.checked = false;
 
@@ -7338,12 +7357,7 @@ const GROUP_ADMIN_HTML: &str = concat!(
         }
 
         async function applyHubWorkersDirect() {
-            const input = document.getElementById('hubWorkersInput');
-            const w = parseInt(input ? input.value : '0', 10);
-            if (isNaN(w) || w < 0 || (w > 0 && w < 3) || w > 100) {
-                showToast("Число потоков должно быть 0 или от 3 до 100", true);
-                return;
-            }
+            if (workersValue('hubWorkersInput') === null) return;
             promptBatchAction('workers');
         }
 
@@ -7469,7 +7483,7 @@ const GROUP_ADMIN_HTML: &str = concat!(
                 const c = item.client;
                 const link = c.link || '';
                 const hashes = String(c.vk_hashes || '').trim();
-                let chips = `<span class="chip sm">${c.vk_token ? 'ссылки сервера' : hashes ? 'свои ссылки' : 'без ссылок'}</span>`;
+                let chips = `<span class="chip sm">${c.vk_token ? 'ссылки группы' : hashes ? 'свои ссылки' : 'без ссылок'}</span>`;
                 if (c.workers && c.workers >= 3) {
                     chips += `<span class="chip sm">потоки ${c.workers}</span>`;
                 }
@@ -7573,16 +7587,16 @@ const GROUP_ADMIN_HTML: &str = concat!(
             if (action === 'token') {
                 const ownerHashes = (document.getElementById('hubVkHashesInput')?.value || groupVkHashes || '').trim();
                 if (!ownerHashes) {
-                    showToast("Сначала укажите ссылки VK сервера", true);
+                    showToast("Сначала укажите ссылки VK группы", true);
                     return;
                 }
-                titleEl.textContent = "Выдать ссылки сервера";
-                msgEl.textContent = `Выбранные клиенты (${count} шт.) получат ссылки VK сервера? Их собственные ссылки VK будут очищены.`;
+                titleEl.textContent = "Выдать ссылки группы";
+                msgEl.textContent = `Выбранные клиенты (${count} шт.) получат ссылки VK группы? Их собственные ссылки VK будут очищены.`;
                 submitBtn.textContent = "Выдать";
                 submitBtn.className = "btn btn-primary";
             } else if (action === 'clear-token') {
-                titleEl.textContent = "Выключить режим «токен»";
-                msgEl.textContent = `Выключить режим «токен» у выбранных клиентов (${count} шт.)?`;
+                titleEl.textContent = "Не выдавать ссылки группы";
+                msgEl.textContent = `Выбранные клиенты (${count} шт.) перестанут получать ссылки VK группы?`;
                 submitBtn.textContent = "Выключить";
                 submitBtn.className = "btn btn-danger";
             } else if (action === 'hashes') {
@@ -7593,7 +7607,7 @@ const GROUP_ADMIN_HTML: &str = concat!(
                     return;
                 }
                 titleEl.textContent = "Применить ссылки VK";
-                msgEl.textContent = `Установить указанные ссылки VK для выбранных клиентов (${count} шт.)? Режим «токен» будет выключен.`;
+                msgEl.textContent = `Установить указанные ссылки VK для выбранных клиентов (${count} шт.)? Ссылки группы им выдаваться не будут.`;
                 submitBtn.textContent = "Применить ссылки";
                 submitBtn.className = "btn btn-primary";
             } else if (action === 'clear-hashes') {
@@ -7602,11 +7616,8 @@ const GROUP_ADMIN_HTML: &str = concat!(
                 submitBtn.textContent = "Очистить ссылки";
                 submitBtn.className = "btn btn-danger";
             } else if (action === 'workers') {
-                const w = parseInt(document.getElementById('hubWorkersInput')?.value || '0', 10);
-                if (isNaN(w) || w < 0 || (w > 0 && w < 3) || w > 100) {
-                    showToast("Число потоков должно быть 0 или от 3 до 100", true);
-                    return;
-                }
+                const w = workersValue('hubWorkersInput');
+                if (w === null) return;
                 titleEl.textContent = "Установить число потоков";
                 msgEl.textContent = w === 0
                     ? `Убрать собственное ограничение потоков у выбранных клиентов (${count} шт.)? Останется ограничение группы.`
@@ -7617,11 +7628,6 @@ const GROUP_ADMIN_HTML: &str = concat!(
                 titleEl.textContent = "Сбросить число потоков";
                 msgEl.textContent = `Убрать собственное ограничение потоков у выбранных клиентов (${count} шт.)? Останется ограничение группы.`;
                 submitBtn.textContent = "Сбросить число потоков";
-                submitBtn.className = "btn btn-danger";
-            } else if (action === 'clear') {
-                titleEl.textContent = "Очистить параметры VK";
-                msgEl.textContent = `Очистить VK токен и ссылки VK у выбранных клиентов (${count} шт.)? Они перейдут в обычный режим прямого подключения.`;
-                submitBtn.textContent = "Очистить";
                 submitBtn.className = "btn btn-danger";
             }
             currentBatchAction = action;
@@ -7655,14 +7661,10 @@ const GROUP_ADMIN_HTML: &str = concat!(
             } else if (action === 'clear-hashes') {
                 hashesVal = '';
             } else if (action === 'workers') {
-                workersVal = parseInt(document.getElementById('hubWorkersInput')?.value || '0', 10) || 0;
+                workersVal = workersValue('hubWorkersInput') ?? 0;
             } else if (action === 'clear-workers') {
                 workersVal = 0;
-                const winp = document.getElementById('hubWorkersInput');
-                if (winp) winp.value = '0';
-            } else if (action === 'clear') {
-                tokenVal = false;
-                hashesVal = '';
+                setWorkers('hubWorkersInput', 0);
             }
 
             try {
@@ -7954,18 +7956,30 @@ const PANEL_HTML: &str = concat!(
                             <button id="saveAutoRestartIntervalBtn" class="btn btn-tonal btn-wide" onclick="saveAutoRestartInterval()" disabled>Сохранить</button>
                         </div>
                     </div>
-                    <div class="card setting-card" id="iceLockCard">
+                    <div class="card setting-card ice-card" id="iceLockCard">
                         <h3>Защита от сканеров</h3>
-                        <span class="s">Сервер ответит только новым приложениям csqtt. Сканеры и старые приложения не получат никакого ответа.</span>
                         <div class="toggle-row">
-                            <label for="iceLockToggle">Включить защиту</label>
+                            <label for="iceLockToggle">Проверка по DTLS</label>
                             <label class="switch">
-                                <input type="checkbox" id="iceLockToggle" onchange="toggleIceLock()">
+                                <input type="checkbox" id="iceLockToggle" onchange="toggleIceSwitch('dtls')">
                                 <span class="slider"></span>
                             </label>
                         </div>
+                        <span class="s">По DTLS сервер ответит только новым приложениям csqtt. Сканеры и старые приложения не получат ответа.</span>
                         <div class="cells">
-                            <div class="cell dense"><svg class="ic" aria-hidden="true"><use id="iceLockIcon" href="#i-alert"></use></svg><span class="grow"><span class="t" id="iceLockLine"></span></span><button class="ib sm" type="button" title="Подробнее" aria-label="Подробнее" onclick="openIceLockDlg()"><svg class="ic" aria-hidden="true"><use href="#i-help"></use></svg></button></div>
+                            <div class="cell dense"><svg class="ic" aria-hidden="true"><use id="iceLockIcon" href="#i-alert"></use></svg><span class="grow"><span class="t" id="iceLockLine"></span></span><button class="ib sm" type="button" title="Подробнее" aria-label="Подробнее" onclick="openIceLockDlg('dtls')"><svg class="ic" aria-hidden="true"><use href="#i-help"></use></svg></button></div>
+                        </div>
+                        <div class="hr"></div>
+                        <div class="toggle-row">
+                            <label for="dtlsOnlyToggle">Только DTLS</label>
+                            <label class="switch">
+                                <input type="checkbox" id="dtlsOnlyToggle" onchange="toggleIceSwitch('wrap')">
+                                <span class="slider"></span>
+                            </label>
+                        </div>
+                        <span class="s">Подключения без DTLS (WRAP-SRTP) сервер не примет. По WRAP подключаются старые приложения и профили, где он выбран.</span>
+                        <div class="cells">
+                            <div class="cell dense"><svg class="ic" aria-hidden="true"><use id="dtlsOnlyIcon" href="#i-alert"></use></svg><span class="grow"><span class="t" id="dtlsOnlyLine"></span></span><button class="ib sm" type="button" title="Подробнее" aria-label="Подробнее" onclick="openIceLockDlg('wrap')"><svg class="ic" aria-hidden="true"><use href="#i-help"></use></svg></button></div>
                         </div>
                         <span class="hint" id="iceLockSince" hidden></span>
                     </div>
@@ -7980,19 +7994,46 @@ const PANEL_HTML: &str = concat!(
                         <span class="s">Трафик клиентов уходит через SOCKS5 на этом сервере, например в 3x-ui.</span>
                         <div id="proxyProfilesList" class="cells proxy-profiles"></div>
                     </div>
+                    <!-- card p3-server-panel-fixes (the operator, 2026-12-13: «Make the panel's О панели same as app's О приложении (but
+                         in panels look and feel of course)»): the app's sections and words (AboutScreens.kt, strings about_*,
+                         Constants.Links); the version is this server's; «Собрать отчёт» is the phone's and stays there -->
                     <div class="card about-card">
                         <h3>О панели</h3>
-                        <span class="s">Веб-панель сервера csqtt, сборка SanityProtocol. На основе csqtt от amurcanov.</span>
+                        <div class="about-head">
+                            <span class="about-mark" aria-hidden="true"><svg viewBox="12 6 154 166"><path fill="currentColor" fill-rule="evenodd" d="M79,11 L66,15 L48,25 L40,32 L27,49 L21,62 L17,78 L17,98 L19,108 L22,117 L33,136 L40,144 L56,156 L66,161 L84,166 L108,166 L118,164 L127,161 L143,152 L157,139 L160,135 L160,133 L137,116 L135,116 L123,128 L113,133 L106,135 L100,135 L99,136 L87,135 L73,130 L67,126 L57,116 L51,105 L48,93 L48,83 L51,71 L58,59 L67,50 L83,42 L105,41 L115,44 L129,53 L136,61 L160,44 L160,42 L155,35 L144,25 L135,19 L124,14 L108,10 Z M219,13 L208,18 L201,23 L191,35 L186,49 L186,66 L188,73 L193,82 L200,89 L208,94 L219,98 L248,103 L264,108 L270,113 L272,117 L272,125 L267,132 L260,136 L255,137 L234,137 L220,133 L212,129 L199,119 L181,141 L199,155 L212,161 L222,164 L232,165 L233,166 L257,166 L276,161 L285,156 L292,150 L298,142 L302,132 L303,112 L297,97 L287,87 L276,81 L258,76 L234,72 L224,68 L218,63 L216,58 L217,50 L222,44 L228,41 L237,39 L248,39 L258,41 L268,45 L279,53 L281,53 L299,32 L285,21 L270,14 L259,11 L233,10 Z M354,25 L344,34 L333,49 L328,60 L324,74 L324,79 L323,80 L324,103 L329,119 L336,132 L349,147 L360,155 L372,161 L391,166 L414,166 L430,162 L442,156 L460,174 L478,156 L462,140 L469,131 L474,122 L479,109 L481,99 L481,77 L479,68 L474,54 L466,41 L453,27 L441,19 L430,14 L414,10 L385,11 L372,15 Z M389,42 L411,41 L427,47 L442,61 L449,76 L450,96 L447,106 L444,112 L439,118 L421,100 L404,116 L405,119 L418,132 L416,134 L399,136 L385,133 L377,129 L363,116 L355,99 L354,83 L357,71 L361,63 L373,50 L379,46 Z M496,13 L496,44 L536,44 L537,45 L537,163 L568,163 L568,45 L569,44 L609,44 L610,43 L610,13 Z M628,13 L627,14 L627,37 L628,38 L627,43 L628,44 L666,44 L667,45 L667,163 L698,163 L699,162 L699,45 L700,44 L738,44 L738,13 Z"></path></svg></span>
+                            <span class="grow"><span class="t">CSQTT "##,
+    env!("CARGO_PKG_VERSION"),
+    r##"</span><span class="s">сборка SanityProtocol</span><span class="s">на основе csqtt от amurcanov</span></span>
+                        </div>
+                        <span class="sec">Над проектом работали</span>
                         <div class="cells">
                             <a class="cell" href="https://github.com/amurcanov" target="_blank" rel="noopener noreferrer">
-                                <svg class="ic" aria-hidden="true"><use href="#i-user"></use></svg><span class="grow"><span class="t">amurcanov</span><span class="s">создатель csqtt: протокол, сервер, приложение</span></span><svg class="ic" aria-hidden="true"><use href="#i-external"></use></svg>
+                                <span class="about-ini" aria-hidden="true">A</span><span class="grow"><span class="t">amurcanov</span><span class="s">создатель оригинала CSQTT</span></span><svg class="ic" aria-hidden="true"><use href="#i-external"></use></svg>
                             </a>
+                            <a class="cell" href="https://github.com/SanityProtocol" target="_blank" rel="noopener noreferrer">
+                                <span class="about-ini" aria-hidden="true">SP</span><span class="grow"><span class="t">SanityProtocol</span><span class="s">эта сборка: приложение, сервер, установка</span></span><svg class="ic" aria-hidden="true"><use href="#i-external"></use></svg>
+                            </a>
+                        </div>
+                        <span class="sec">Ссылки</span>
+                        <div class="cells">
                             <a class="cell" href="https://github.com/SanityProtocol/csqtt" target="_blank" rel="noopener noreferrer">
-                                <svg class="ic" aria-hidden="true"><use href="#i-code"></use></svg><span class="grow"><span class="t">Исходный код на GitHub</span><span class="s">SanityProtocol/csqtt · эта сборка</span></span><svg class="ic" aria-hidden="true"><use href="#i-external"></use></svg>
+                                <svg class="ic" aria-hidden="true"><use href="#i-code"></use></svg><span class="grow"><span class="t">Исходный код на GitHub</span></span><svg class="ic" aria-hidden="true"><use href="#i-external"></use></svg>
                             </a>
                             <a class="cell" href="https://t.me/swgPanel" target="_blank" rel="noopener noreferrer">
                                 <svg class="ic" aria-hidden="true"><use href="#i-send"></use></svg><span class="grow"><span class="t">Telegram-канал</span><span class="s">t.me/swgPanel</span></span><svg class="ic" aria-hidden="true"><use href="#i-external"></use></svg>
                             </a>
+                            <a class="cell" href="https://github.com/SanityProtocol/csqtt/issues" target="_blank" rel="noopener noreferrer">
+                                <svg class="ic" aria-hidden="true"><use href="#i-search"></use></svg><span class="grow"><span class="t">Открыть существующие задачи</span></span><svg class="ic" aria-hidden="true"><use href="#i-external"></use></svg>
+                            </a>
+                            <a class="cell" href="https://github.com/SanityProtocol/csqtt/issues/new" target="_blank" rel="noopener noreferrer">
+                                <svg class="ic" aria-hidden="true"><use href="#i-alert"></use></svg><span class="grow"><span class="t">Сообщить об ошибке или сбое</span></span><svg class="ic" aria-hidden="true"><use href="#i-external"></use></svg>
+                            </a>
+                        </div>
+                        <span class="sec">Лицензия</span>
+                        <div class="cells">
+                            <button class="cell" type="button" onclick="openLicenceDlg()">
+                                <svg class="ic" aria-hidden="true"><use href="#i-shield"></use></svg><span class="grow"><span class="t">PolyForm Noncommercial 1.0.0</span><span class="s">© amurcanov · уведомления об использованных компонентах</span></span><svg class="ic" aria-hidden="true"><use href="#i-chevron-right"></use></svg>
+                            </button>
                         </div>
                     </div>
                 </div>
@@ -8010,7 +8051,7 @@ const PANEL_HTML: &str = concat!(
     </dialog>
 
     <dialog id="iceLockDlg" class="w440">
-        <h2 id="iceLockDlgTitle">Кто не подключится с защитой</h2>
+        <h2 id="iceLockDlgTitle">Кто не подключается по DTLS</h2>
         <div id="iceLockDlgBody"></div>
         <div class="dlg-actions">
             <button class="btn btn-ghost" onclick="document.getElementById('iceLockDlg').close()">Закрыть</button>
@@ -8018,12 +8059,12 @@ const PANEL_HTML: &str = concat!(
     </dialog>
 
     <dialog id="iceLockConfirmDlg" class="w440">
-        <h2>Включить защиту?</h2>
+        <h2 id="iceLockConfirmTitle">Включить проверку по DTLS?</h2>
         <p id="iceLockConfirmText"></p>
         <div class="cells scroll" id="iceLockConfirmKeys"></div>
         <div class="dlg-actions">
             <button class="btn btn-ghost" onclick="document.getElementById('iceLockConfirmDlg').close()">Отмена</button>
-            <button class="btn btn-primary" onclick="confirmIceLock()">Включить</button>
+            <button class="btn btn-primary" id="iceLockConfirmBtn" onclick="confirmIceLock()">Включить</button>
         </div>
     </dialog>
 
@@ -8031,27 +8072,11 @@ const PANEL_HTML: &str = concat!(
         <h2>SOCKS5 UDP</h2>
         <ul class="proxy-info-list">
             <li><strong>Зачем нужно?</strong> Маршрутизировать трафик из CSQTT в Xray, 3x-ui и другие панели. Это нужно, чтобы маршрутизировать трафик через geoip/geodat и работать с любыми возможностями ваших панелей.</li>
-            <li><strong>Как работает?</strong> CSQTT передаёт TCP и UDP в локальный SOCKS5. Если прокси недоступен, используется прямой выход через основной VPS.</li>
-            <li><strong>Как настроить?</strong> В соответствующем ядре или веб-панели заранее создайте инбаунд SOCKS5-прокси (в некоторых панелях он может называться mixed) с предпочитаемым портом и включите UDP в настройках прокси. Затем укажите в панели CSQTT тот же самый порт.</li>
+            <li><strong>Как работает?</strong> CSQTT передаёт TCP и UDP клиентов в SOCKS5 по адресу и порту профиля. Если прокси недоступен — как выбрано в профиле: трафик клиентов блокируется (так по умолчанию) или идёт напрямую с сервера.</li>
+            <li><strong>Как настроить?</strong> В соответствующем ядре или веб-панели заранее создайте инбаунд SOCKS5-прокси (в некоторых панелях он может называться mixed) с предпочитаемым портом и включите UDP в настройках прокси. Затем добавьте здесь профиль с тем же адресом и портом (и логином с паролем, если они заданы).</li>
         </ul>
         <div class="dlg-actions">
             <button class="btn btn-wide" onclick="document.getElementById('localProxyInfoDlg').close()">Понятно</button>
-        </div>
-    </dialog>
-
-    <dialog id="vkHashesInfoDlg">
-        <h2>Ссылки VK в ссылке подключения</h2>
-        <p>Укажите от 1 до 6 ссылок VK через запятую без пробелов. Вставляйте только код звонка — то, что в ссылке VK после /call/join/. Они будут добавлены в ссылку CSQTT v2, и пользователю не придётся вводить их вручную.</p>
-        <div class="dlg-actions">
-            <button class="btn btn-wide" onclick="document.getElementById('vkHashesInfoDlg').close()">Понятно</button>
-        </div>
-    </dialog>
-
-    <dialog id="vkTokenSettingsDlg">
-        <h2>VK токен</h2>
-        <p>Сервер больше не хранит VK токен: ссылка расшифровывается любым участником, и токен владельца в ней был бы виден. Клиенты в режиме «токен» получают ссылки VK сервера — ссылки группы, иначе ссылки сервера по умолчанию.</p>
-        <div class="dlg-actions">
-            <button class="btn btn-wide" onclick="document.getElementById('vkTokenSettingsDlg').close()">Понятно</button>
         </div>
     </dialog>
 
@@ -8098,7 +8123,7 @@ const PANEL_HTML: &str = concat!(
         <div class="grid2">
             <div class="input-group">
                 <label for="new_workers">Потоки</label>
-                <select id="new_workers" class="workers-select"></select>
+                <input type="number" id="new_workers" class="workers-input" min="3" max="100" step="1" inputmode="numeric" placeholder="без ограничения" oninput="workersValue(this.id)">
                 <span class="hint">клиент может взять меньше</span>
             </div>
             <div class="input-group">
@@ -8146,7 +8171,7 @@ const PANEL_HTML: &str = concat!(
         <div class="grid2" id="edit_limits">
             <div class="input-group">
                 <label for="edit_workers">Потоки</label>
-                <select id="edit_workers" class="workers-select"></select>
+                <input type="number" id="edit_workers" class="workers-input" min="3" max="100" step="1" inputmode="numeric" placeholder="без ограничения" oninput="workersValue(this.id)">
                 <span class="hint">клиент может взять меньше</span>
             </div>
             <div class="input-group" id="edit_device_limit_group">
@@ -8206,7 +8231,7 @@ const PANEL_HTML: &str = concat!(
         <span class="sec">Для всех ключей группы</span>
         <div class="input-group">
             <label for="group_workers">Потоки</label>
-            <select id="group_workers" class="workers-select"></select>
+            <input type="number" id="group_workers" class="workers-input" min="3" max="100" step="1" inputmode="numeric" placeholder="без ограничения" oninput="workersValue(this.id)">
             <span class="hint">клиент может взять меньше · ключ со своим значением сохраняет его</span>
         </div>
         <span class="sec" id="groupMembersTitle">Участники</span>
@@ -8228,7 +8253,7 @@ const PANEL_HTML: &str = concat!(
             <h2>Маршруты для клиентов</h2>
             <button class="close-btn" onclick="document.getElementById('routingRulesDlg').close()" aria-label="Закрыть"><svg class="ic" aria-hidden="true"><use href="#i-x"></use></svg></button>
         </div>
-        <p>Правило приходит клиенту с сервера и заменяет его собственные списки, пока действует.</p>
+        <p>Правило приходит на телефон с сервера и действует вместо его своих списков, пока в приложении выбрано «Правила сервера».</p>
         <div id="routingRulesList" class="cells"></div>
         <div class="dlg-actions">
             <button class="btn btn-primary" onclick="openEditRoutingRuleDlg(null)"><svg class="ic" aria-hidden="true"><use href="#i-plus"></use></svg>Создать правило</button>
@@ -8316,7 +8341,7 @@ const PANEL_HTML: &str = concat!(
             <h2>Список RU доменов</h2>
             <button class="close-btn" onclick="document.getElementById('templateDomainsDlg').close()" aria-label="Закрыть"><svg class="ic" aria-hidden="true"><use href="#i-x"></use></svg></button>
         </div>
-        <p><span id="templateDomainsCount">503 домена идут</span> напрямую, когда список включён в правиле.</p>
+        <p><span id="templateDomainsCount">Домены списка идут</span> напрямую, когда список включён в правиле.</p>
         <div class="search">
             <svg class="ic" aria-hidden="true"><use href="#i-search"></use></svg>
             <input id="templateDomainsFilter" placeholder="Быстрый поиск по доменам" aria-label="Быстрый поиск по доменам" oninput="filterTemplateDomains(this.value)">
@@ -8335,7 +8360,7 @@ const PANEL_HTML: &str = concat!(
         <div class="settings-grid">
             <div class="card">
                 <h3>Звонки</h3>
-                <span class="s">Как приложение по ссылкам этого сервера входит в звонки. «Свой звонок»: каждый телефон создаёт свой звонок, ссылки не нужны. «По ссылкам»: входит в ссылки сервера. «С сервера»: звонки раздаёт сервер — клиентам входить в VK не нужно.</span>
+                <span class="s">Как приложение по ссылкам этого сервера входит в звонки. «Свой звонок»: каждый телефон создаёт свой звонок, ссылки не нужны. «По ссылкам»: входит в звонки по ссылкам VK и VK Teams и в комнату Dion — их даёт сервер. «С сервера»: звонки раздаёт сервер — клиентам входить в VK или Dion не нужно.</span>
                 <div class="input-group">
                     <label for="vkCallsSelect">Звонки</label>
                     <select id="vkCallsSelect" onchange="saveVkCalls()">
@@ -8343,7 +8368,7 @@ const PANEL_HTML: &str = concat!(
                         <option value="hashes">По ссылкам</option>
                         <option value="server" id="vkCallsServerOption">С сервера</option>
                     </select>
-                    <span class="hint" id="vkCallsServerNote" style="display: none; color: var(--warn);">«С сервера» недоступен: VK не пускает гостей, а аккаунтов VK и Dion у сервера нет.</span>
+                    <span class="hint" id="vkCallsServerNote" style="display: none; color: var(--warn);">«С сервера» недоступен: VK не пускает гостей, а рабочих аккаунтов VK и Dion у сервера нет.</span>
                 </div>
                 <div class="input-group" id="provGroup" style="display: none;">
                     <label for="provSelect">Провайдер</label>
@@ -8352,7 +8377,7 @@ const PANEL_HTML: &str = concat!(
                         <option value="dion">Dion</option>
                     </select>
                     <span class="hint" id="provReserve">Запасной: Dion — нужен аккаунт Dion сервера</span>
-                    <span class="hint">Чьи серверы несут трафик. Запасной сервер берёт сам, когда основной не даёт логинов.</span>
+                    <span class="hint">Чьи серверы несут трафик: VK или Dion. Когда основной не пускает, берётся запасной.</span>
                     <span class="hint" id="provNow" style="display: none;"></span>
                 </div>
             </div>
@@ -8371,7 +8396,7 @@ const PANEL_HTML: &str = concat!(
             </div>
             <div class="card">
                 <h3>Ссылки VK Teams и комната Dion — создаются сервером</h3>
-                <div id="teamsLinksBody"><span class="s">Создаются, только пока «Звонки» — «По ссылкам».</span></div>
+                <div id="teamsLinksBody"><span class="s">Идут на телефоны, только пока «Звонки» — «По ссылкам».</span></div>
             </div>
             <div class="card">
                 <h3>Аккаунт VK сервера</h3>
@@ -8384,14 +8409,14 @@ const PANEL_HTML: &str = concat!(
                     <button class="btn btn-tonal btn-sm" id="vkAccountSaveBtn" onclick="saveVkAccount()">Сохранить</button>
                     <button class="btn btn-sm" id="vkAccountRemoveBtn" style="display: none;" onclick="removeVkAccount()">Убрать</button>
                 </div>
-                <span class="s" id="vkAccountNote">Запасной путь: сервер войдёт через этот аккаунт, если VK закроет вход гостям. Хранится на сервере зашифрованным, в экспорт не попадает.</span>
+                <span class="s" id="vkAccountNote">Запасной путь для «С сервера»: сервер войдёт через этот аккаунт, если VK закроет вход гостям. Хранится на сервере зашифрованным, в экспорт не попадает.</span>
             </div>
             <div class="card">
                 <h3>Ссылки VK</h3>
                 <span class="s">Ссылки на звонки VK для «По ссылкам»: в них телефон входит через аккаунт VK — запасной путь, если VK не пустит гостя.</span>
                 <div class="btns">
                     <button class="btn btn-sm" onclick="applyHubVkTokenDirect()">Ссылки сервера</button>
-                    <button class="btn btn-sm" onclick="promptBatchAction('clear-token')">Выключить «токен»</button>
+                    <button class="btn btn-sm" onclick="promptBatchAction('clear-token')">Без ссылок сервера</button>
                 </div>
                 <div class="input-group">
                     <label for="hubVkHashesInput">Ссылки VK сервера (через запятую)</label>
@@ -8406,7 +8431,7 @@ const PANEL_HTML: &str = concat!(
                 <h3>Потоки для выбранных</h3>
                 <div class="input-group">
                     <label for="hubWorkersInput">Потоки</label>
-                    <select id="hubWorkersInput" class="workers-select"></select>
+                    <input type="number" id="hubWorkersInput" class="workers-input" min="3" max="100" step="1" inputmode="numeric" placeholder="без ограничения" oninput="workersValue(this.id)">
                     <span class="hint">клиент может взять меньше · 3–100</span>
                 </div>
                 <div class="btns">
@@ -8576,10 +8601,10 @@ const PANEL_HTML: &str = concat!(
                     <pre class="api-code-block"><code>{
   "name": "Пользователь @username",
   "days": 30,                     // 0 = бессрочно, 1..3650 = дней
-  "password": "custom_pass",       // опционально (мин. 4 символа)
+  "password": "custom_pass",       // опционально (1–128 символов)
   "peer_port": 46000,             // опционально (UDP порт)
   "group_id": "group_id_here",     // опционально (привязка к группе)
-  "vk_token": false,               // опционально (общий VK токен)
+  "vk_token": false,               // опционально: true — ключ получает ссылки VK сервера
   "hash": "hash1,hash2"            // опционально (ссылки VK)
 }</code></pre>
                     <div class="api-code-label" style="margin-top: 8px;">Пример curl:</div>
@@ -8705,7 +8730,7 @@ const PANEL_HTML: &str = concat!(
                 <div class="api-card-header">
                     <span class="api-method put">PUT</span>
                     <span class="api-path">/api/clients/{password}/vk</span>
-                    <span class="api-desc">Персональная настройка VK токена и ссылок VK</span>
+                    <span class="api-desc">Ссылки VK ключа и выдача ссылок сервера</span>
                 </div>
                 <div class="api-card-body">
                     <pre class="api-code-block"><code>{ "vk_token": true, "vk_hashes": "hash1,hash2" }</code></pre>
@@ -8742,10 +8767,10 @@ const PANEL_HTML: &str = concat!(
                 <div class="api-card-header">
                     <span class="api-method post">POST</span>
                     <span class="api-path">/api/links/batch-vk</span>
-                    <span class="api-desc">Пакетная настройка VK токенов и ссылок VK</span>
+                    <span class="api-desc">Пакетная настройка ссылок VK</span>
                 </div>
                 <div class="api-card-body">
-                    <pre class="api-code-block"><code>{ "vk_token": "vk1.a...", "vk_hashes": "hash1,hash2", "apply_to_all_clients": true }</code></pre>
+                    <pre class="api-code-block"><code>{ "vk_token": "", "vk_hashes": "hash1,hash2", "apply_to_all_clients": true }  // vk_token: только пустая строка — выключает выдачу ссылок сервера</code></pre>
                 </div>
             </div>
 
@@ -8811,11 +8836,11 @@ const PANEL_HTML: &str = concat!(
                 <div class="api-card-header">
                     <span class="api-method get">GET</span>
                     <span class="api-path">/api/groups</span>
-                    <span class="api-desc">Список групп и лимитов скорости</span>
+                    <span class="api-desc">Список групп</span>
                 </div>
                 <div class="api-card-body">
                     <p style="font-size: 12px; color: var(--text-muted);">
-                        Возвращает все группы: <code>id</code>, <code>name</code>, ограничение скорости <code>rate_limit_mbps</code>, привязанное правило <code>routing_rule_id</code>, потоки для ключей группы <code>workers</code> (<code>null</code> — без ограничения), постоянный <code>sub_uuid</code> групповой подписки, статус админ-панели и <code>admin_uuid</code>.
+                        Возвращает все группы: <code>id</code>, <code>name</code>, привязанное правило <code>routing_rule_id</code>, потоки для ключей группы <code>workers</code> (<code>null</code> — без ограничения), постоянный <code>sub_uuid</code> групповой подписки, статус админ-панели и <code>admin_uuid</code>.
                     </p>
                 </div>
             </div>
@@ -8827,7 +8852,7 @@ const PANEL_HTML: &str = concat!(
                     <span class="api-desc">Создание группы</span>
                 </div>
                 <div class="api-card-body">
-                    <pre class="api-code-block"><code>{ "name": "VIP Клиенты", "rate_limit_mbps": 100, "routing_rule_id": "" }</code></pre>
+                    <pre class="api-code-block"><code>{ "name": "VIP Клиенты", "routing_rule_id": "" }</code></pre>
                 </div>
             </div>
 
@@ -9052,7 +9077,7 @@ const PANEL_HTML: &str = concat!(
                     <span class="api-method get">GET</span>
                     <span class="api-method post" style="margin-left: -4px;">POST</span>
                     <span class="api-path">/api/local-proxy</span>
-                    <span class="api-desc">Outbound прокси (SOCKS5 / HTTP)</span>
+                    <span class="api-desc">SOCKS5-прокси</span>
                 </div>
                 <div class="api-card-body">
                     <p style="font-size: 12px; color: var(--text-muted); margin-bottom: 8px;">
@@ -9060,11 +9085,11 @@ const PANEL_HTML: &str = concat!(
                     </p>
                     <pre class="api-code-block"><code>{
   "name": "Германия SOCKS5",
-  "protocol": "socks5", // "socks5" или "http"
   "host": "198.51.100.1",
   "port": 1080,
   "username": "user",
-  "password": "pass"
+  "password": "pass",
+  "fail_closed": true   // false — пускать напрямую, когда прокси недоступен
 }</code></pre>
                 </div>
             </div>
@@ -9147,7 +9172,7 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <div class="api-card-body">
                     <p style="font-size: 12px; color: var(--text-muted);">
-                        Получение и сохранение настроек: DNS, MTU, stealth-домены маскировки, интервал автоперезапуска, лимиты, защита от сканеров (<code>ice_lock</code>).
+                        Получение и сохранение настроек: главный пароль, DNS, интервал автоперезапуска, ссылки VK сервера (<code>vk_hashes</code>), звонки (<code>vk_calls</code>: own, hashes, server), провайдер (<code>prov</code>: vk, dion), защита от сканеров (<code>ice_lock</code> — проверка по DTLS, <code>dtls_only</code> — только DTLS). GET также отдаёт ссылки VK Teams и комнату Dion сервера.
                     </p>
                 </div>
             </div>
@@ -9241,6 +9266,22 @@ const PANEL_HTML: &str = concat!(
         </div>
     </dialog>
 
+    <!-- card p3-server-panel-fixes: «Лицензия» — this build's own LICENSE and NOTICE (fork main has no NOTICE, and a link to
+         a branch would not be this build's); as script text, never parsed as HTML (LICENSE holds «<https://…>») -->
+    <dialog id="licenceDlg" class="w440">
+        <h2>Лицензия</h2>
+        <div id="licenceBody" class="licence"></div>
+        <div class="dlg-actions">
+            <button class="btn btn-ghost" onclick="document.getElementById('licenceDlg').close()">Закрыть</button>
+        </div>
+    </dialog>
+    <script type="text/plain" id="licenceNotice">"##,
+    include_str!("../NOTICE"),
+    r##"</script>
+    <script type="text/plain" id="licenceLicense">"##,
+    include_str!("../LICENSE"),
+    r##"</script>
+
     <div class="toast-container" id="toastContainer"></div>
 
     <script>
@@ -9310,14 +9351,34 @@ const PANEL_HTML: &str = concat!(
             const d = n % 10, h = n % 100;
             return n + ' ' + (d === 1 && h !== 11 ? one : d >= 2 && d <= 4 && (h < 12 || h > 14) ? few : many);
         }
-        // «Потоки»: no limit first, then 3–100; the value 0 is what the server reads as no limit
-        document.querySelectorAll('select.workers-select').forEach(select => {
-            select.innerHTML = '<option value="0">Без ограничения</option>'
-                + Array.from({ length: 98 }, (_, i) => `<option value="${i + 3}">${i + 3}</option>`).join('');
-        });
-        // a key of a group with no limit of its own takes the group's: the select's first choice says which it is
-        function nameNoLimit(selectId, inGroup) {
-            document.getElementById(selectId).options[0].textContent = inGroup ? 'Как у группы' : 'Без ограничения';
+        // «Потоки» (card p3-server-panel-fixes; the operator, 2026-12-13: «Those must be numeric field, not dropdown. 0 or
+        // empty means unlimited»): empty or 0 is 0 — no limit, or the group's for a key in one — as the server reads it;
+        // 1, 2, over 100, a fraction or no number is refused at the field, its hint red, and nothing is sent (null)
+        function workersValue(id) {
+            const input = document.getElementById(id);
+            if (!input) return 0;
+            const text = input.value.trim();
+            const n = text === '' ? 0 : Number(text);
+            const ok = !input.validity.badInput && Number.isInteger(n) && (n === 0 || (n >= 3 && n <= 100));
+            input.classList.toggle('bad', !ok);
+            const hint = input.parentElement.querySelector('.hint');
+            if (hint) {
+                hint.dataset.said ??= hint.innerHTML;
+                hint.innerHTML = ok ? hint.dataset.said : '3–100, пусто — без ограничения';
+                hint.classList.toggle('bad', !ok);
+            }
+            return ok ? n : null;
+        }
+        // a stored 0 shows as the empty field
+        function setWorkers(id, value) {
+            const input = document.getElementById(id);
+            if (!input) return;
+            input.value = value ? String(value) : '';
+            workersValue(id);
+        }
+        // a key of a group with no limit of its own takes the group's: the empty field says which it is
+        function nameNoLimit(inputId, inGroup) {
+            document.getElementById(inputId).placeholder = inGroup ? 'как у группы' : 'без ограничения';
         }
         function togglePasswordReveal(id, btn) {
             const input = document.getElementById(id);
@@ -9571,10 +9632,6 @@ const PANEL_HTML: &str = concat!(
             loadLocalProxy();
         }
 
-        function openVkTokenSettingsDlg() {
-            document.getElementById('vkTokenSettingsDlg').showModal();
-        }
-
         let localProxyData = { active_profile_id: '', profiles: [], route_active: false, port_listening: true, health_error: null, tcp_sessions: 0, udp_flows: 0 };
         let profileDlgEditId = null;
         let profileDlgSaving = false;
@@ -9596,7 +9653,7 @@ const PANEL_HTML: &str = concat!(
                     } else if (port_listening === false) {
                         badge = `<span class="proxy-state" style="color: var(--danger);">Порт не слушается</span>`;
                     } else if (health_error) {
-                        badge = `<span class="proxy-state" style="color: var(--danger);" title="${esc(health_error)}">Проба не прошла (Direct)</span>`;
+                        badge = `<span class="proxy-state" style="color: var(--danger);" title="${esc(health_error)}">Не отвечает</span>`;
                     } else {
                         badge = `<span class="proxy-state" style="color: var(--warn);">Подключение...</span>`;
                     }
@@ -10181,7 +10238,7 @@ const PANEL_HTML: &str = concat!(
             if (gClear) gClear.style.display = 'none';
             refreshCurrentGroupDlgView();
             const openedGroup = (window.groupsData || []).find(g => g.id === groupId);
-            document.getElementById('group_workers').value = (openedGroup && openedGroup.workers) || 0;
+            setWorkers('group_workers', openedGroup && openedGroup.workers);
             const inputEl = document.getElementById('groupDlgTitleInput');
             if (inputEl) {
                 inputEl.onkeydown = (e) => {
@@ -10195,7 +10252,9 @@ const PANEL_HTML: &str = concat!(
         async function saveGroupSettings() {
             const groupId = window.currentViewingGroupId;
             if (!groupId) return;
-            const body = { workers: parseInt(document.getElementById('group_workers').value, 10) || 0 };
+            const workers = workersValue('group_workers');
+            if (workers === null) return;
+            const body = { workers };
             // a name being typed in the title is saved with the rest, not dropped
             if (isGroupInlineEditing) {
                 body.name = document.getElementById('groupDlgTitleInput').value.trim();
@@ -10950,8 +11009,7 @@ const PANEL_HTML: &str = concat!(
             const scopeClients = (window.clientsData || []).filter(c => (c.group_id || '') === targetGid);
             document.getElementById('cname').value = generateUniqueClientName(scopeClients.map(c => c.name));
             document.getElementById('days').value = '30';
-            const workersInput = document.getElementById('new_workers');
-            if (workersInput) workersInput.value = '0';
+            setWorkers('new_workers', 0);
             nameNoLimit('new_workers', Boolean(groupId));
             document.getElementById('new_device_limit').value = '3';
             const groupNotice = document.getElementById('newDlgGroupNotice');
@@ -10980,7 +11038,8 @@ const PANEL_HTML: &str = concat!(
                     const scopeClients = (window.clientsData || []).filter(c => (c.group_id || '') === targetGid);
                     name = generateUniqueClientName(scopeClients.map(c => c.name));
                 }
-                const workersVal = parseInt(document.getElementById('new_workers')?.value || '0', 10) || 0;
+                const workersVal = workersValue('new_workers');
+                if (workersVal === null) return;
                 const deviceLimit = parseInt(document.getElementById('new_device_limit').value, 10);
                 let r = await api("/api/clients", {
                     method: "POST",
@@ -11036,10 +11095,7 @@ const PANEL_HTML: &str = concat!(
             document.getElementById('edit_days').value = c.expires ? remainingDays : 0;
             document.getElementById('edit_days_hint').textContent = (c.expires ? termText(c) + ' · ' : '') + '0 — бессрочно · до 365';
 
-            const editWorkers = document.getElementById('edit_workers');
-            if (editWorkers) {
-                editWorkers.value = c.workers || 0;
-            }
+            setWorkers('edit_workers', c.workers);
             nameNoLimit('edit_workers', Boolean(c.group_id));
             // the owner's main key has no device limit: the list sends it none
             document.getElementById('edit_device_limit').value = c.device_limit || 3;
@@ -11100,6 +11156,8 @@ const PANEL_HTML: &str = concat!(
             btn.textContent = 'Сохранение...'; btn.disabled = true;
 
             try {
+                const workers = workersValue('edit_workers');
+                if (workers === null) return;
                 const targetGid = document.getElementById('edit_group') ? document.getElementById('edit_group').value : "";
                 const deviceLimit = activeClient.device_limit == null
                     ? NaN : parseInt(document.getElementById('edit_device_limit').value, 10);
@@ -11118,7 +11176,7 @@ const PANEL_HTML: &str = concat!(
                         vk_token: Boolean(activeClient.vk_token),
                         peer_port: activeClient.peer_port || window.serverDefaultPeerPort || 46000,
                         local_port: activeClient.local_port || 0,
-                        workers: parseInt(document.getElementById('edit_workers')?.value || '0', 10) || 0,
+                        workers,
                         ...(Number.isInteger(deviceLimit) ? { device_limit: deviceLimit } : {})
                     })
                 });
@@ -11160,8 +11218,7 @@ const PANEL_HTML: &str = concat!(
 
             const hashesInput = document.getElementById('hubVkHashesInput');
             if (hashesInput) hashesInput.value = sharedVkHashes || '';
-            const workersInput = document.getElementById('hubWorkersInput');
-            if (workersInput) workersInput.value = '0';
+            setWorkers('hubWorkersInput', 0);
             const selectAll = document.getElementById('hubSelectAll');
             if (selectAll) selectAll.checked = false;
             renderHubClientsList();
@@ -11204,7 +11261,7 @@ const PANEL_HTML: &str = concat!(
             // card p3-dion: the server's Dion room goes to phones beside its Teams links, under «По ссылкам» alone
             const list = (Array.isArray(links) ? links : []).concat(dionRoom && dionRoom.url ? [dionRoom] : []);
             if (savedVkCalls !== 'hashes') {
-                body.innerHTML = '<span class="s">Создаются, только пока «Звонки» — «По ссылкам».</span>';
+                body.innerHTML = '<span class="s">Идут на телефоны, только пока «Звонки» — «По ссылкам».</span>';
                 return;
             }
             if (!list.length) {
@@ -11272,7 +11329,7 @@ const PANEL_HTML: &str = concat!(
                         : 'Запасной: Dion — у тех, кто вошёл в Dion в приложении';
                     reserve.style.color = '';
                 } else if (savedProv === 'dion') {
-                    reserve.textContent = dionWorksNow ? 'Запасной: VK' : 'Dion — нет аккаунта Dion сервера: логины даст запасной VK';
+                    reserve.textContent = dionWorksNow ? 'Запасной: VK' : 'Нет аккаунта Dion сервера — работает запасной VK';
                     reserve.style.color = dionWorksNow ? '' : 'var(--warn)';
                 } else {
                     reserve.textContent = dionWorksNow ? 'Запасной: Dion' : 'Запасной: Dion — нужен аккаунт Dion сервера';
@@ -11319,7 +11376,8 @@ const PANEL_HTML: &str = concat!(
             dionWorksNow = state === 'ok';
             const line = document.getElementById('dionAccountState');
             if (line) {
-                let text = 'Нет. Dion сервер не использует.';
+                // «Убрать» leaves the room (dion_server.rs `remove`): it still serves until it is gone
+                let text = room ? 'Нет. Комната Dion сервера пока работает, новую сервер не создаст.' : 'Нет. Dion сервер не использует.';
                 let color = '';
                 if (state === 'broken') {
                     text = 'Вход Dion закончился — войдите заново. Один вход — один сервер: тот же вход на другом сервере или в браузере обрывает этот.';
@@ -11419,10 +11477,10 @@ const PANEL_HTML: &str = concat!(
             if (remove) remove.style.display = state === 'none' ? 'none' : '';
             const note = document.getElementById('vkAccountNote');
             if (note) note.textContent = state !== 'ok'
-                ? 'Запасной путь: сервер войдёт через этот аккаунт, если VK закроет вход гостям. Хранится на сервере зашифрованным, в экспорт не попадает.'
+                ? 'Запасной путь для «С сервера»: сервер войдёт через этот аккаунт, если VK закроет вход гостям. Хранится на сервере зашифрованным, в экспорт не попадает.'
                 : used
                     ? 'Сервер вернётся к гостям сам, как только VK снова их пустит.'
-                    : 'Сервер войдёт через этот аккаунт, только если VK закроет вход гостям.';
+                    : 'Для «С сервера»: сервер войдёт через этот аккаунт, только если VK закроет вход гостям.';
             // card p3-dion: either provider is the other's reserve, so a working Dion account offers it too
             const offered = guests === 'ok' || state === 'ok' || dionWorksNow;
             const option = document.getElementById('vkCallsServerOption');
@@ -11457,7 +11515,7 @@ const PANEL_HTML: &str = concat!(
         }
 
         async function removeVkAccount() {
-            if (!confirm('Убрать аккаунт VK с сервера? Запасного пути не будет: если VK закроет вход гостям, сервер перестанет раздавать звонки. Выданные логины работают до своего срока.')) return;
+            if (!confirm('Убрать аккаунт VK с сервера? Если VK закроет вход гостям, звонки «С сервера» раздаст только Dion — без него сервер перестанет их раздавать. Выданные логины работают до своего срока.')) return;
             const r = await api('/api/vk-account', { method: 'DELETE' });
             if (r.ok) {
                 renderVkAccount(await r.json());
@@ -11502,12 +11560,7 @@ const PANEL_HTML: &str = concat!(
         }
 
         async function applyHubWorkersDirect() {
-            const input = document.getElementById('hubWorkersInput');
-            const w = parseInt(input ? input.value : '0', 10);
-            if (isNaN(w) || w < 0 || (w > 0 && w < 3) || w > 100) {
-                showToast("Число потоков должно быть 0 (клиентские) или от 3 до 100", "error");
-                return;
-            }
+            if (workersValue('hubWorkersInput') === null) return;
             promptBatchAction('workers');
         }
 
@@ -11723,8 +11776,8 @@ const PANEL_HTML: &str = concat!(
                 submitBtn.textContent = "Выдать";
                 submitBtn.className = "btn btn-primary";
             } else if (action === 'clear-token') {
-                titleEl.textContent = "Выключить режим «токен»";
-                msgEl.textContent = `Выключить режим «токен» у выбранных клиентов (${count} шт.)?`;
+                titleEl.textContent = "Не выдавать ссылки сервера";
+                msgEl.textContent = `Выбранные клиенты (${count} шт.) перестанут получать ссылки VK сервера?`;
                 submitBtn.textContent = "Выключить";
                 submitBtn.className = "btn btn-danger";
             } else if (action === 'hashes') {
@@ -11735,7 +11788,7 @@ const PANEL_HTML: &str = concat!(
                     return;
                 }
                 titleEl.textContent = "Применить ссылки VK";
-                msgEl.textContent = `Установить указанные ссылки VK для выбранных клиентов (${count} шт.)? Режим «токен» будет выключен.`;
+                msgEl.textContent = `Установить указанные ссылки VK для выбранных клиентов (${count} шт.)? Ссылки сервера им выдаваться не будут.`;
                 submitBtn.textContent = "Применить ссылки";
                 submitBtn.className = "btn btn-primary";
             } else if (action === 'clear-hashes') {
@@ -11744,11 +11797,8 @@ const PANEL_HTML: &str = concat!(
                 submitBtn.textContent = "Очистить ссылки";
                 submitBtn.className = "btn btn-danger";
             } else if (action === 'workers') {
-                const w = parseInt(document.getElementById('hubWorkersInput')?.value || '0', 10);
-                if (isNaN(w) || w < 0 || (w > 0 && w < 3) || w > 100) {
-                    showToast("Число потоков должно быть 0 или от 3 до 100", "error");
-                    return;
-                }
+                const w = workersValue('hubWorkersInput');
+                if (w === null) return;
                 titleEl.textContent = "Установить число потоков";
                 msgEl.textContent = w === 0
                     ? `Убрать собственное ограничение потоков у выбранных клиентов (${count} шт.)? У ключей в группе действует ограничение группы.`
@@ -11759,11 +11809,6 @@ const PANEL_HTML: &str = concat!(
                 titleEl.textContent = "Сбросить число потоков";
                 msgEl.textContent = `Убрать собственное ограничение потоков у выбранных клиентов (${count} шт.)? У ключей в группе действует ограничение группы.`;
                 submitBtn.textContent = "Сбросить число потоков";
-                submitBtn.className = "btn btn-danger";
-            } else if (action === 'clear') {
-                titleEl.textContent = "Очистить параметры VK";
-                msgEl.textContent = `Очистить VK токен и ссылки VK у выбранных клиентов (${count} шт.)? Они перейдут в обычный режим прямого подключения.`;
-                submitBtn.textContent = "Очистить";
                 submitBtn.className = "btn btn-danger";
             }
             currentBatchAction = action;
@@ -11797,14 +11842,10 @@ const PANEL_HTML: &str = concat!(
             } else if (action === 'clear-hashes') {
                 hashesVal = '';
             } else if (action === 'workers') {
-                workersVal = parseInt(document.getElementById('hubWorkersInput')?.value || '0', 10) || 0;
+                workersVal = workersValue('hubWorkersInput') ?? 0;
             } else if (action === 'clear-workers') {
                 workersVal = 0;
-                const winp = document.getElementById('hubWorkersInput');
-                if (winp) winp.value = '0';
-            } else if (action === 'clear') {
-                tokenVal = false;
-                hashesVal = '';
+                setWorkers('hubWorkersInput', 0);
             }
 
             try {
@@ -11890,9 +11931,29 @@ const PANEL_HTML: &str = concat!(
             }
         }
 
-        // card p3-ice-in-channel (plan §3b.3, the operator's «Variant 2» and confirm «B»): «Защита от сканеров» — one line in
-        // the card, the keys and the unknown addresses behind its (?), the keys again in the confirm at switch-on
-        let iceLock = { on: false, keys: [], unknown: 0, since: 0 };
+        // card p3-server-panel-fixes: «Лицензия» — the texts as the app's «Лицензии» shows its files (reflowLicence in
+        // AboutScreens.kt): a paragraph's 80-column breaks joined, an item, a label line, a copyright or an address kept
+        // on a line of its own
+        function reflowLicence(text) {
+            const item = /^(\(?[0-9a-zA-Z]{1,3}[.)]\s|[-*\u2022]\s|-{3,}$|[A-Z][A-Za-z ]{0,24}:\s|Copyright|https?:\/\/)/;
+            return text.replace(/\r\n/g, '\n').split(/\n\s*\n/).map((paragraph) => paragraph.split('\n').map((line) => line.trim())
+                .filter(Boolean).reduce((out, line) => (out ? out + (item.test(line) ? '\n' : ' ') : '') + line.replace(/ {2,}/g, ' '), ''))
+                .filter(Boolean).join('\n\n');
+        }
+        function openLicenceDlg() {
+            const part = (title, id) => `<span class="sec">${title}</span><pre>${esc(reflowLicence(document.getElementById(id).textContent))}</pre>`;
+            document.getElementById('licenceBody').innerHTML = part('CSQTT', 'licenceNotice') + part('PolyForm Noncommercial 1.0.0', 'licenceLicense');
+            const dlg = document.getElementById('licenceDlg');
+            dlg.showModal();
+            dlg.scrollTop = 0; // its first focusable is «Закрыть», at the end
+        }
+
+        // card p3-ice-in-channel (plan §3b.3) and p3-server-panel-fixes (the operator, 2026-12-15: «A, card 6's row words»):
+        // «Защита от сканеров» — two switches, «Проверка по DTLS» (the lock) and «Только DTLS» (WRAP refused), each with its
+        // line and its (?) — the keys it cuts (or would), and the unknown addresses under the lock's; the keys again in the
+        // question before either is switched on
+        let iceLock = { on: true, dtls_only: true, keys: [], unknown: 0, since: 0 };
+        let iceConfirmWhich = 'dtls';
         function plural(n, one, few, many) {
             const tens = n % 100, ones = n % 10;
             return tens >= 11 && tens <= 14 ? many : ones === 1 ? one : ones >= 2 && ones <= 4 ? few : many;
@@ -11901,11 +11962,21 @@ const PANEL_HTML: &str = concat!(
             const days = Math.floor((Date.now() / 1000 - at) / 86400);
             return days <= 0 ? 'сегодня' : days === 1 ? 'вчера' : `${days} ${plural(days, 'день', 'дня', 'дней')} назад`;
         }
+        // the keys a switch cuts: 'dtls' — an app without checks, a phone's clock off; 'wrap' — a WRAP start
+        function iceKeys(which) {
+            return (iceLock.keys || []).filter((key) => which === 'dtls' ? key.old_app || key.clock_off : key.wrap);
+        }
         // one row a key and reason, most recent first
-        function iceLockRows() {
+        function iceLockRows(which) {
             const rows = [];
-            for (const key of iceLock.keys) {
+            for (const key of iceKeys(which)) {
                 const name = key.name || 'Клиент';
+                if (which === 'wrap') {
+                    rows.push(key.old_app
+                        ? { name, at: key.wrap, icon: 'user', reason: 'Старое приложение', fix: 'Старое приложение подключается по WRAP. Нужно обновить.' }
+                        : { name, at: key.wrap, icon: 'link', reason: 'Выбран WRAP-SRTP', fix: 'В профиле выбран WRAP-SRTP. Нужно выбрать DTLS-SRTP.' });
+                    continue;
+                }
                 if (key.old_app) rows.push({ name, at: key.old_app, icon: 'user', reason: 'Старое приложение', fix: 'Старое приложение. Нужно обновить.' });
                 if (key.clock_off) rows.push({ name, at: key.clock_off, icon: 'clock', reason: 'Часы на телефоне сбиты', fix: 'Часы на телефоне сбиты. Нужно включить автоматическое время.' });
             }
@@ -11921,78 +11992,111 @@ const PANEL_HTML: &str = concat!(
             const day = new Date(iceLock.since * 1000).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' });
             return `Счёт идёт с ${day}, меньше 7 дней.`;
         }
+        function iceLine(iconId, lineId, icon, text) {
+            document.getElementById(iconId)?.setAttribute('href', `#i-${icon}`);
+            const line = document.getElementById(lineId);
+            if (line) line.textContent = text;
+        }
         function renderIceLock(view) {
             if (!view) return;
             iceLock = view;
-            const toggle = document.getElementById('iceLockToggle');
-            if (toggle) toggle.checked = !!view.on;
-            const count = (view.keys || []).length;
-            let icon = 'alert', line;
+            const lock = document.getElementById('iceLockToggle');
+            if (lock) lock.checked = !!view.on;
+            const dtlsOnly = document.getElementById('dtlsOnlyToggle');
+            if (dtlsOnly) dtlsOnly.checked = !!view.dtls_only;
+            const n = iceKeys('dtls').length, w = iceKeys('wrap').length;
             if (view.on) {
-                line = `Неизвестных отклонено: ${view.unknown}`;
-            } else if (count) {
-                line = `${count} ${plural(count, 'ключ не подключится', 'ключа не подключатся', 'ключей не подключатся')} с защитой`;
+                iceLine('iceLockIcon', 'iceLockLine', 'alert', n
+                    ? `${n} ${plural(n, 'ключ не подключается', 'ключа не подключаются', 'ключей не подключаются')} по DTLS`
+                    : `Неизвестных отклонено: ${view.unknown}`);
             } else {
-                icon = 'check';
-                line = 'Старых приложений нет';
+                iceLine('iceLockIcon', 'iceLockLine', n ? 'alert' : 'check', n
+                    ? `${n} ${plural(n, 'ключ не сможет', 'ключа не смогут', 'ключей не смогут')} подключиться по DTLS`
+                    : 'Старых приложений нет');
             }
-            document.getElementById('iceLockIcon')?.setAttribute('href', `#i-${icon}`);
-            const lineEl = document.getElementById('iceLockLine');
-            if (lineEl) lineEl.textContent = line;
+            if (view.dtls_only) {
+                iceLine('dtlsOnlyIcon', 'dtlsOnlyLine', w ? 'alert' : 'check', w
+                    ? `${w} ${plural(w, 'ключ не подключается', 'ключа не подключаются', 'ключей не подключаются')} по WRAP`
+                    : 'По WRAP никто не подключался');
+            } else {
+                iceLine('dtlsOnlyIcon', 'dtlsOnlyLine', w ? 'info' : 'check', w
+                    ? `WRAP работает: по нему ${plural(w, 'подключается', 'подключаются', 'подключаются')} ${w} ${plural(w, 'ключ', 'ключа', 'ключей')}`
+                    : 'WRAP работает, по нему никто не подключался');
+            }
             const since = document.getElementById('iceLockSince');
             if (since) {
                 since.textContent = iceSinceText();
                 since.hidden = !since.textContent;
             }
         }
-        function openIceLockDlg() {
-            const rows = iceLockRows();
-            document.getElementById('iceLockDlgTitle').textContent = iceLock.on ? 'Кого не пускает защита' : 'Кто не подключится с защитой';
+        function openIceLockDlg(which) {
+            const dtls = which === 'dtls';
+            const on = dtls ? iceLock.on : iceLock.dtls_only;
+            const rows = iceLockRows(which);
+            document.getElementById('iceLockDlgTitle').textContent = dtls
+                ? (on ? 'Кто не подключается по DTLS' : 'Кто не сможет подключиться по DTLS')
+                : (on ? 'Кто не подключается по WRAP' : 'Кто подключается по WRAP');
+            const none = dtls
+                ? ['Старых приложений нет', 'За последние 7 дней все ключи подключались новым приложением с верными часами.']
+                : ['По WRAP никто не подключался', 'За последние 7 дней ни один ключ не подключался по WRAP.'];
             const keys = rows.length
                 ? '<div class="cell-title">Ключи за последние 7 дней</div>' + rows.map((row) => iceRowCell(row, true)).join('')
-                : `<div class="cell dense"><svg class="ic" aria-hidden="true"><use href="#i-check"></use></svg><span class="grow"><span class="t">Старых приложений нет</span><span class="s">За последние 7 дней все ключи подключались новым приложением с верными часами.</span></span></div>`;
-            const unknown = `<div class="cell dense"><svg class="ic" aria-hidden="true"><use href="#i-alert"></use></svg><span class="grow">`
-                + `<span class="t">Неизвестные адреса: ${iceLock.unknown}</span><span class="s">`
-                + (iceLock.on ? 'С запуска сервера. Защита им не ответила: это сканеры или старые приложения.'
-                    : 'С запуска сервера. Не назвали ни одного ключа — скорее всего, сканеры.')
-                + '</span></span></div>';
+                : `<div class="cell dense"><svg class="ic" aria-hidden="true"><use href="#i-check"></use></svg><span class="grow"><span class="t">${none[0]}</span><span class="s">${none[1]}</span></span></div>`;
+            let more = '';
+            if (dtls) {
+                more = `<div class="cells" style="margin-top: 12px;"><div class="cell dense"><svg class="ic" aria-hidden="true"><use href="#i-alert"></use></svg><span class="grow">`
+                    + `<span class="t">Неизвестные адреса: ${iceLock.unknown}</span><span class="s">`
+                    + (on ? 'С запуска сервера. Защита им не ответила: это сканеры или старые приложения.'
+                        : 'С запуска сервера. Не назвали ни одного ключа — скорее всего, сканеры.')
+                    + '</span></span></div></div>';
+            } else if (!on && rows.length) {
+                more = '<span class="hint">Пока WRAP работает, эти ключи подключаются. С «Только DTLS» — нет.</span>';
+            }
             const since = iceSinceText();
-            document.getElementById('iceLockDlgBody').innerHTML = `<div class="cells">${keys}</div><div class="cells" style="margin-top: 12px;">${unknown}</div>`
+            document.getElementById('iceLockDlgBody').innerHTML = `<div class="cells">${keys}</div>${more}`
                 + (since ? `<span class="hint">${since}</span>` : '');
             document.getElementById('iceLockDlg').showModal();
         }
-        async function toggleIceLock() {
-            const toggle = document.getElementById('iceLockToggle');
+        async function toggleIceSwitch(which) {
+            const dtls = which === 'dtls';
+            const toggle = document.getElementById(dtls ? 'iceLockToggle' : 'dtlsOnlyToggle');
             const on = toggle.checked;
-            const rows = iceLockRows();
+            const rows = iceLockRows(which);
             if (on && rows.length) {
-                // the switch stays off until the owner says «Включить»
+                // the switch stays off until the owner says so in the question
                 toggle.checked = false;
-                const count = iceLock.keys.length;
-                document.getElementById('iceLockConfirmText').textContent =
-                    `${count} ${plural(count, 'ключ подключался', 'ключа подключались', 'ключей подключались')} за последние 7 дней `
-                    + `старым приложением или со сбитыми часами. С защитой ${count === 1 ? 'он не подключится' : 'они не подключатся'}, пока это не исправят.`;
+                const count = iceKeys(which).length;
+                const they = count === 1 ? 'он не подключится' : 'они не подключатся';
+                const came = plural(count, 'ключ подключался', 'ключа подключались', 'ключей подключались');
+                document.getElementById('iceLockConfirmTitle').textContent = dtls ? 'Включить проверку по DTLS?' : 'Выключить WRAP?';
+                document.getElementById('iceLockConfirmText').textContent = (dtls
+                    ? `${count} ${came} за последние 7 дней старым приложением или со сбитыми часами. С проверкой ${they} по DTLS, пока это не исправят.`
+                    : `${count} ${came} за последние 7 дней по WRAP. Без WRAP ${they}, пока в профиле не выберут DTLS-SRTP или не обновят приложение.`)
+                    + ' Уже подключённые останутся до переподключения.';
+                document.getElementById('iceLockConfirmBtn').textContent = dtls ? 'Включить' : 'Выключить WRAP';
                 document.getElementById('iceLockConfirmKeys').innerHTML = rows.map((row) => iceRowCell(row, false)).join('');
+                iceConfirmWhich = which;
                 document.getElementById('iceLockConfirmDlg').showModal();
                 return;
             }
-            await saveIceLock(on);
+            await saveIceSwitch(which, on);
         }
         async function confirmIceLock() {
             document.getElementById('iceLockConfirmDlg').close();
-            await saveIceLock(true);
+            await saveIceSwitch(iceConfirmWhich, true);
         }
-        async function saveIceLock(on) {
-            const toggle = document.getElementById('iceLockToggle');
+        async function saveIceSwitch(which, on) {
+            const dtls = which === 'dtls';
+            const toggle = document.getElementById(dtls ? 'iceLockToggle' : 'dtlsOnlyToggle');
             toggle.disabled = true;
-            const r = await api('/api/settings', { method: 'POST', body: JSON.stringify({ ice_lock: on }) });
+            const r = await api('/api/settings', { method: 'POST', body: JSON.stringify(dtls ? { ice_lock: on } : { dtls_only: on }) });
             toggle.disabled = false;
             if (!r.ok) {
-                toggle.checked = !!iceLock.on;
+                toggle.checked = !!(dtls ? iceLock.on : iceLock.dtls_only);
                 showToast('Не удалось сохранить', 'error');
                 return;
             }
-            showToast(on ? 'Защита включена' : 'Защита выключена');
+            showToast(dtls ? (on ? 'Проверка по DTLS включена' : 'Проверка по DTLS выключена') : (on ? 'WRAP выключен' : 'WRAP включён'));
             await loadSettings();
         }
 
@@ -13150,10 +13254,26 @@ mod tests {
         }
     }
 
+    /// Card p3-server-panel-fixes: «О панели» says this server's own version, and «Лицензия» shows this build's LICENSE and
+    /// NOTICE, carried as script text — neither may hold the tag's end, or the rest would be read as the page. The group
+    /// admin's page has no «О панели».
+    #[test]
+    fn about_says_this_builds_version_and_carries_its_own_licence() {
+        assert!(PANEL_HTML.contains(&format!("<span class=\"t\">CSQTT {}</span>", env!("CARGO_PKG_VERSION"))));
+        for (id, text) in [("licenceNotice", include_str!("../NOTICE")), ("licenceLicense", include_str!("../LICENSE"))] {
+            assert!(!text.to_ascii_lowercase().contains("</script"), "{id}");
+            assert!(PANEL_HTML.contains(&format!("<script type=\"text/plain\" id=\"{id}\">{text}</script>")), "{id}");
+        }
+        assert!(include_str!("../NOTICE").contains("amurcanov") && include_str!("../LICENSE").contains("PolyForm Noncommercial"));
+        assert!(!GROUP_ADMIN_HTML.contains("about-card") && !GROUP_ADMIN_HTML.contains("licenceDlg"));
+    }
+
     #[test]
     fn the_panel_asks_for_no_support() {
         // The operator, 2026-11-26: no donations, no support. «О панели» credits the author and links this build's
-        // source and channel; nothing else leads out of the pages, and nothing of the old block is left as text.
+        // source and channel; nothing else leads out of the pages, and nothing of the old block is left as text. Card
+        // p3-server-panel-fixes (the operator, 2026-12-13: «Make the panel's О панели same as app's О приложении»): the
+        // app's links — both makers, the source, the channel, its issues and a new one.
         let outside = |page: &'static str| {
             attribute_values(page, "href")
                 .into_iter()
@@ -13162,7 +13282,14 @@ mod tests {
         };
         assert_eq!(
             outside(PANEL_HTML),
-            ["https://github.com/amurcanov", "https://github.com/SanityProtocol/csqtt", "https://t.me/swgPanel"]
+            [
+                "https://github.com/amurcanov",
+                "https://github.com/SanityProtocol",
+                "https://github.com/SanityProtocol/csqtt",
+                "https://t.me/swgPanel",
+                "https://github.com/SanityProtocol/csqtt/issues",
+                "https://github.com/SanityProtocol/csqtt/issues/new",
+            ]
         );
         assert!(outside(GROUP_ADMIN_HTML).is_empty() && outside(LOGIN_HTML).is_empty());
         for page in [PANEL_HTML, GROUP_ADMIN_HTML, LOGIN_HTML] {
@@ -13293,6 +13420,7 @@ mod tests {
                 "openEditRoutingRuleDlg",
                 "openGroupDlg",
                 "openIceLockDlg",
+                "openLicenceDlg",
                 "openImportExportDlg",
                 "openLinksAndTokensDlg",
                 "openNewClientDlg",
@@ -13321,12 +13449,13 @@ mod tests {
                 "switchImportExportTab",
                 "switchTab",
                 "toggleGroupInlineEdit",
-                "toggleIceLock",
+                "toggleIceSwitch",
                 "toggleLoggingActive",
                 "togglePasswordReveal",
                 "toggleRuleTargetItem",
                 "toggleSelectAllHubClients",
                 "toggleTheme",
+                "workersValue",
             ])
         );
         assert_eq!(
@@ -13358,6 +13487,7 @@ mod tests {
                 "submitNewClient",
                 "toggleSelectAllHubClients",
                 "toggleTheme",
+                "workersValue",
             ])
         );
         // a key's own subscription link is copied from its dialog, in a group or not (a group's keys are rows)
@@ -13380,6 +13510,8 @@ mod tests {
             ".tab-btn.active {",
             ".seg > button.on,",
             ".switch input:checked + .slider {",
+            "input.bad, input.bad:focus {",
+            ".hint.bad {",
             "dialog[open] {",
             "    dialog.sheet {",
         ] {
@@ -13436,8 +13568,8 @@ mod tests {
     }
 
     #[test]
-    fn workers_select_accepts_blank_and_3_to_100() {
-        // what the select can send: 0 for «Без ограничения» (and nothing at all, from an older page), or 3–100
+    fn workers_field_takes_empty_or_0_for_no_limit_and_3_to_100() {
+        // what the field can send: 0 for empty or 0 (and nothing at all, from an older page), or 3–100
         assert_eq!(validate_workers(None), Ok(None));
         assert_eq!(validate_workers(Some(0)), Ok(None));
         for workers in 3..=100 {
@@ -13446,21 +13578,31 @@ mod tests {
         for refused in [1, 2, 101] {
             assert!(validate_workers(Some(refused)).is_err(), "{refused}");
         }
-        // every place that sets streams is that select, in both pages, filled the same way by the same line
-        let is_workers_select = |page: &str, id: &str| {
-            page.find(&format!("<select id=\"{id}\""))
-                .is_some_and(|at| page[at..page[at..].find('>').unwrap() + at].contains("class=\"workers-select\""))
+        // card p3-server-panel-fixes (the operator, 2026-12-13: «Those must be numeric field, not dropdown. 0 or empty means
+        // unlimited»): every place that sets streams is a number field, in both pages, read and checked by one function
+        let field = |page: &str, id: &str| {
+            let at = page.find(&format!("<input type=\"number\" id=\"{id}\" class=\"workers-input\" min=\"3\" max=\"100\""));
+            at.map(|at| page[at..at + page[at..].find('>').unwrap()].to_owned())
         };
         for id in ["new_workers", "edit_workers", "group_workers", "hubWorkersInput"] {
-            assert!(is_workers_select(PANEL_HTML, id), "{id}");
+            let tag = field(PANEL_HTML, id).unwrap_or_else(|| panic!("{id}"));
+            assert!(tag.contains("oninput=\"workersValue(this.id)\""), "{id}");
+            assert!(tag.contains("placeholder=\"без ограничения\""), "{id}");
         }
-        assert!(is_workers_select(GROUP_ADMIN_HTML, "hubWorkersInput"));
+        assert!(field(GROUP_ADMIN_HTML, "hubWorkersInput").unwrap().contains("placeholder=\"как у группы\""));
         for page in [PANEL_HTML, GROUP_ADMIN_HTML] {
-            assert!(page.contains("document.querySelectorAll('select.workers-select').forEach(select => {"));
-            assert!(page.contains("'<option value=\"0\">Без ограничения</option>'"));
-            assert!(page.contains("Array.from({ length: 98 }, (_, i) => `<option value=\"${i + 3}\">${i + 3}</option>`)"));
-            assert!(!page.contains("3-99") && !page.contains("w > 99"), "the group admin's page said 3–99");
+            assert!(!page.contains("workers-select"), "no select is left");
+            assert!(page.contains("function workersValue(id) {"));
+            assert!(page.contains("(n === 0 || (n >= 3 && n <= 100))"));
+            assert!(page.contains("'3–100, пусто — без ограничения'"));
+            for id in ["new_workers", "edit_workers", "group_workers", "hubWorkersInput"] {
+                for read in [format!("getElementById('{id}')?.value"), format!("getElementById('{id}').value")] {
+                    assert!(!page.contains(&read), "{id} is read past the check");
+                }
+            }
         }
+        // a key of a group says the group's limit in its empty field
+        assert!(PANEL_HTML.contains("placeholder = inGroup ? 'как у группы' : 'без ограничения'"));
     }
 
     #[test]

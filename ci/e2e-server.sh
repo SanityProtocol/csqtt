@@ -30,8 +30,10 @@ up() {
   ip netns exec $NS sh -c "ip link set lo up; ip addr add $NS_IP/30 dev ${NS}n; ip link set ${NS}n up; ip route add default via $HOST_IP"
   # a laptop with src_valid_mark=1 hands it to every new namespace; a server in the namespace does not need it
   ip netns exec $NS sysctl -qw net.ipv4.conf.all.src_valid_mark=0 || true
+  # «Только DTLS» off here (card p3-server-panel-fixes: on unless switched off): the client's own cases run a WRAP session
+  # too; the lock stays at its default, on — the client sends its checks
   cat > "$st/cfg/desired.json" <<'EOF'
-{"passwords": [
+{"dtls_only": false, "passwords": [
   {"password": "e2e-expired-password-2026", "name": "e2e expired", "expires_at": 1},
   {"password": "e2e-deactivated-password-2026", "name": "e2e deactivated", "is_deactivated": true}
 ]}
