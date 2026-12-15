@@ -12,6 +12,9 @@ REG=${CSQTT_CARGO_REGISTRY:-$W/registry}                     # a kept registry c
 mkdir -p "$W/src" "$REG"
 cp -a "$SRC/rust-server" "$SRC/shared" "$SRC/app" "$W/src/"   # what 2.5.3's build took; the server embeds app/src/main/assets/domains.txt
 mkdir -p "$W/src/rust-client" && cp -a "$SRC/rust-client/vendor" "$W/src/rust-client/"   # the core's vendored primp, the server's too since card p3-request-shape-like-web
+# the server panel's «Лицензия» embeds the repository's LICENSE and NOTICE (card p3-server-panel-fixes); a source from before
+# it may lack NOTICE (2.5.3 has LICENSE alone), and a file it has but does not embed changes nothing
+for f in LICENSE NOTICE; do [ ! -f "$SRC/$f" ] || cp -a "$SRC/$f" "$W/src/"; done
 rm -rf "$W/src/rust-server/target"
 docker run --rm -v "$W:/w" -v "$REG:/tmp/ch/registry" -e CARGO_HOME=/tmp/ch -e ARCH="$ARCH" \
   -u "$(id -u):$(id -g)" -e HOME=/tmp "$IMAGE" bash -c '

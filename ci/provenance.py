@@ -34,6 +34,8 @@ def inputs(src):
         dirs.sort()
         out += [os.path.join(d, f) for f in files]
     out.append(os.path.join(src, "app/src/main/assets/domains.txt"))   # include_str! in rust-server/web_panel.rs
+    # «Лицензия» in rust-server/web_panel.rs embeds both (card p3-server-panel-fixes); a source without one leaves it out
+    out += [p for p in (os.path.join(src, "LICENSE"), os.path.join(src, "NOTICE")) if os.path.exists(p)]
     rows = sorted((os.path.relpath(p, src).replace(os.sep, "/"), p) for p in out)
     rows += [("ci/" + n, os.path.join(CI, n)) for n in ("Dockerfile.server", "build-server.sh")]
     return rows
