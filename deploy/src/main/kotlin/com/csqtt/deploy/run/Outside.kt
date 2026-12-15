@@ -68,7 +68,7 @@ object Outside {
             }
         }
         return OutsideCheck(
-            udp = (unresolved != connection.host) && udp(connection.host, connection.udpPort, all = all),
+            udp = (unresolved != connection.host) && udp(connection.host, connection.udpPort, password = connection.mainPassword, all = all),
             panel = when {
                 connection.panelLocalOnly -> null
                 unresolved == connection.panelHost -> PanelAnswer.NoAnswer("$unresolved does not resolve")
@@ -87,12 +87,18 @@ object Outside {
         all(host).let { found -> found.firstOrNull { it is Inet4Address } ?: found.first() }
 
     /**
-     * Whether the server answers a ClientHello on its UDP port: any DTLS handshake record back (ServerHello, or a
-     * HelloVerifyRequest) is an answer. Sent three times, 2 s apart, each from a socket of its own; an ICMP port-unreachable
-     * ends it at once.
+     * Whether the server answers on its UDP port: any DTLS handshake record back (ServerHello, or a HelloVerifyRequest) to a
+     * ClientHello is an answer, and so (card p3-server-panel-fixes) is a Binding success to the opening ICE check sent before
+     * it with [password] — a server under «Защита от сканеров», on by default, answers that and is silent to a bare hello;
+     * an older server answers the hello. Sent three times, 2 s apart, each from a socket of its own; an ICMP
+     * port-unreachable ends it at once.
      */
-    fun udp(host: String, port: Int, tries: Int = 3, waitMs: Int = 2_000, all: (String) -> Array<InetAddress> = InetAddress::getAllByName): Boolean {
-        val hello = clientHello(ByteArray(32).also { SecureRandom().nextBytes(it) })
+    fun udp(
+        host: String, port: Int, tries: Int = 3, waitMs: Int = 2_000, password: String = "",
+        all: (String) -> Array<InetAddress> = InetAddress::getAllByName,
+    ): Boolean {
+        val random = SecureRandom()
+        val hello = clientHello(ByteArray(32).also { random.nextBytes(it) })
         val buffer = ByteArray(4_096)
         repeat(tries) {
             // a socket of its own each try (B8 review F2): the server answers one ClientHello per source endpoint and holds that
@@ -101,6 +107,8 @@ object Outside {
                 try {
                     socket.connect(InetSocketAddress(addressOf(host, all), port))
                     socket.soTimeout = waitMs
+                    val check = password.takeIf { it.isNotEmpty() }?.let { IceProbe.check(it, random) }
+                    check?.let { socket.send(DatagramPacket(it.bytes, it.bytes.size)) }
                     socket.send(DatagramPacket(hello, hello.size))
                     val deadline = System.nanoTime() + waitMs * 1_000_000L
                     while (System.nanoTime() < deadline) {
@@ -111,6 +119,7 @@ object Outside {
                             break
                         }
                         if (isHandshakeAnswer(buffer, packet.length)) return true
+                        if (check != null && IceProbe.answers(buffer, packet.length, check.transaction)) return true
                     }
                 } catch (_: PortUnreachableException) {
                     return false

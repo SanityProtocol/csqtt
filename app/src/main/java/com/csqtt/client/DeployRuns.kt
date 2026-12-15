@@ -873,7 +873,30 @@ internal class Confirmation(
     val button: String,
     val danger: Boolean,
     val onServer: List<ServerProfile> = emptyList(),
+    /** «Будет»'s first lines, in the warning colour: what the run turns on that cuts someone off ([ProtectionLines]). */
+    val warn: List<String> = emptyList(),
 )
+
+/**
+ * Card p3-server-panel-fixes (the operator, 2026-12-13: «Upon update in "what will change" — mention both in orange»;
+ * 2026-12-15: no product named — «things are changing»): the two protections a server of this build keeps on unless its
+ * owner switches them off, said where a run puts this build on a server that did not keep them — an update's «Будет»
+ * (orange) and a new server's (plain).
+ */
+internal object ProtectionLines {
+    const val LOCK_ON = "Защита от сканеров включится: старые приложения не подключатся по DTLS."
+    const val WRAP_OFF = "WRAP выключится: подключиться можно будет только по DTLS."
+    val create = listOf(
+        "Защита от сканеров будет включена: старые приложения не подключатся по DTLS.",
+        "WRAP будет выключен: подключиться можно только по DTLS.",
+    )
+
+    /** An update's, a repair's or a restore's: what the build it replaces (or the store it brings back) did not keep. */
+    fun of(build: com.csqtt.deploy.inspect.Build?): List<String> = listOfNotNull(
+        LOCK_ON.takeUnless { build?.scannerLock == true },
+        WRAP_OFF.takeUnless { build?.dtlsOnly == true },
+    )
+}
 
 internal object Confirmations {
     /** «Исправить» a problem of the box, with what the repair does. Null where the engine has no repair for it. */
@@ -908,10 +931,12 @@ internal object Confirmations {
         val docker = dockerLines(box, work, install)
         val host = (if (move) plan.proposal?.let { CreateRun.hostChanges(box.preflight, it.copy(docker = docker.isNotEmpty())) }.orEmpty() else emptyList()) + docker
         if (!work.removes) {
+            // the runs that put this build on the server: what it turns on that the old one did not keep
+            val puts = work == Work.Update || work == Work.UpdateFrom21 || work == Work.Repair || work == Work.Restore
             return Confirmation(
                 request, "${shown.text} ${install.name}", if (move || work == Work.Update) installed?.let { "$it → ${box.carried}" } else null,
                 plan.will + host, unchanged(plan.unchanged), offer.warning, null, emptyList(), null, emptyList(), false, shown.text, danger = false,
-                onServer = view.profiles,
+                onServer = view.profiles, warn = if (puts) ProtectionLines.of(install.build) else emptyList(),
             )
         }
         // a removal says what goes and what stays as a list; the engine's own listing for someone else's install

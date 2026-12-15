@@ -365,6 +365,7 @@ private fun WillBox(confirmation: Confirmation) {
     ValueBox {
         Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(stringResource(R.string.server_confirm_will), style = Type.bodyStrong, color = Csq.colors.text)
+            for (line in confirmation.warn) Text(line, style = Type.sub, color = Csq.colors.warn)
             for (line in confirmation.will) Text(line, style = Type.sub, color = Csq.colors.text)
             if (confirmation.unchanged.isNotEmpty()) {
                 Text(stringResource(R.string.server_confirm_unchanged), style = Type.bodyStrong, color = Csq.colors.text, modifier = Modifier.padding(top = 6.dp))

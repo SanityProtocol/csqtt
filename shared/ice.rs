@@ -650,6 +650,27 @@ mod tests {
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
     }
 
+    /// Card p3-server-panel-fixes: the app's check from outside (deploy `Outside.kt`, `IceProbe`) builds a browser-look
+    /// opening check in Kotlin, from the connection's password to the bytes; this one vector, held by both sides' tests,
+    /// keeps the two from drifting apart unseen. The password's wrap key as the server derives it (`derive_wrap_key`).
+    #[test]
+    fn the_outside_checks_vector() {
+        let mut wrap = [0u8; 32];
+        Hkdf::<Sha256>::new(Some(b"CSQTT-WRAP-v1"), b"outside-check-password")
+            .expand(b"rtp-obfs/chacha20poly1305", &mut wrap)
+            .unwrap();
+        let key = IceKey::of(&wrap);
+        let pair = key.pair(*b"Out1", Look::Teams);
+        let transaction = client_transaction(&key, &[1, 2, 3, 4, 5, 6, 7, 8], 29_500_000);
+        let check = client_check(&pair, &transaction, &[9; 8], 7, false, Look::Teams);
+        let hex: String = check.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(hex, "000100502112a44242434445464748494c51776f000600094c4d72763a4f757431000000c05700040007000a802a0008090909090909090900250000002400046e7f21ff000800147fb3c550fff9810a566300c837314e3d6bfe2eb6802800046d9381c2");
+        // and the server takes it as a fresh opening check of that password, in the browser look
+        let message = Message::parse(&check).unwrap();
+        assert_eq!(Look::of_check(&message), Look::Teams);
+        assert_eq!(key.slot_of(&transaction, 29_500_003), Some(29_500_000));
+    }
+
     /// Review A's F5: an attribute added after MESSAGE-INTEGRITY (FINGERPRINT made again) is not read — the check still
     /// verifies (MESSAGE-INTEGRITY covers what precedes it) and keeps its look.
     #[test]

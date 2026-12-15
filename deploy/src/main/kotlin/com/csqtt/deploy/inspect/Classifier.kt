@@ -17,8 +17,15 @@ enum class Runtime { SYSTEMD, DOCKER, PROCESS, NONE }
 
 enum class InstallState { RUNNING, CRASH_LOOPING, STOPPED, FAILED, DORMANT, LEFTOVER }
 
-/** A build, from the strings in its binary (never by running it), or failing that from its image tag or its store. */
-data class Build(val version: String, val line: ProtocolLine, val sanityBuild: Boolean, val swgFlags: Boolean, val source: String)
+/**
+ * A build, from the strings in its binary (never by running it), or failing that from its image tag or its store.
+ * [scannerLock] / [dtlsOnly] (card p3-server-panel-fixes): its server keeps «Защита от сканеров»'s lock / «Только DTLS» as
+ * the owner set them — from the binary's panel, or from a store this card's server opened (its `wrap_at` column: such a
+ * store holds both switches as the owner left them, whatever binary runs it now). An update from one without them turns
+ * them on.
+ */
+data class Build(val version: String, val line: ProtocolLine, val sanityBuild: Boolean, val swgFlags: Boolean, val source: String,
+    val scannerLock: Boolean = false, val dtlsOnly: Boolean = false)
 
 /** What an installation holds, running or not: a stopped stock install still kills a port's holder at its next start. */
 data class Claims(
@@ -180,7 +187,12 @@ object Classifier {
             else -> Owner.UNKNOWN
         }
         val build = buildOf(exe, containers, schema, owner == Owner.MRTT || owner == Owner.MRTT_BETA,
-            stores.firstNotNullOfOrNull { it.keptRelease.ifEmpty { null } }.orEmpty())
+            stores.firstNotNullOfOrNull { it.keptRelease.ifEmpty { null } }.orEmpty())?.let { found ->
+            // card p3-server-panel-fixes: the switches the server keeps, from its binary's panel or a store this card's server
+            // opened (a store that has them keeps them, whatever binary runs it)
+            val dtlsOnly = exe?.dtlsOnly == true || "wrap_at" in schema
+            found.copy(scannerLock = dtlsOnly || exe?.lock == true, dtlsOnly = dtlsOnly)
+        }
         val runtime = when {
             units.isNotEmpty() -> Runtime.SYSTEMD
             containers.isNotEmpty() -> Runtime.DOCKER

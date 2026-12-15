@@ -415,7 +415,8 @@ inv_bin() {  # inv_bin <host path> [its sha256, when known]
 }
 
 # One exe line per distinct binary (by sha256), with the strings that name a csqtt build (server-footprints.md §2), read in
-# one pass: the panel's version label, our caption, the startup line, swg-panel's flag help, MRTT's wire revision. Leaves the
+# one pass: the panel's version label, our caption, the startup line, swg-panel's flag help, MRTT's wire revision, and the
+# panel's two protection switches (card p3-server-panel-fixes: the lock since card 6, «Только DTLS» since this). Leaves the
 # sha in inv_sha for the caller. Its path is the first one seen (a container's, inside its image, is marked ctr=1).
 inv_seen=''
 inv_exe() {  # inv_exe <file to read> <path to report> [ctr]
@@ -423,21 +424,24 @@ inv_exe() {  # inv_exe <file to read> <path to report> [ctr]
 	[ -n "$inv_sha" ] || return 0
 	case " $inv_seen " in *" $inv_sha "*) return 0 ;; esac
 	inv_seen="$inv_seen $inv_sha"
-	ie_label='' ie_startup='' ie_caption=0 ie_swg=0 ie_mrtt=0
-	ie_sig=$(grep -a -o -E 'aria-label="v[0-9][^"]{0,30} by amurcanov"|CSQTT Server [0-9][0-9A-Za-z.+-]{0,30}( \([^)]{0,60}\))?|swg-panel: TUN interface name|MRTT-WIRE-3|сборка SanityProtocol' "$1" 2>/dev/null | sort -u)
+	ie_label='' ie_startup='' ie_caption=0 ie_swg=0 ie_mrtt=0 ie_lock=0 ie_dtls=0
+	ie_sig=$(grep -a -o -E 'aria-label="v[0-9][^"]{0,30} by amurcanov"|CSQTT Server [0-9][0-9A-Za-z.+-]{0,30}( \([^)]{0,60}\))?|swg-panel: TUN interface name|MRTT-WIRE-3|сборка SanityProtocol|iceLockToggle|dtlsOnlyToggle' "$1" 2>/dev/null | sort -u)
 	while IFS= read -r ie_s; do
 		case $ie_s in
 		aria-label=*) ie_label=${ie_s#aria-label=\"}; ie_label=${ie_label% by amurcanov\"} ;;
 		"CSQTT Server "*) ie_startup=${ie_s#CSQTT Server } ;;
 		"swg-panel: TUN interface name") ie_swg=1 ;;
 		MRTT-WIRE-3) ie_mrtt=1 ;;
+		iceLockToggle) ie_lock=1 ;;
+		dtlsOnlyToggle) ie_dtls=1 ;;
 		*SanityProtocol) ie_caption=1 ;;
 		esac
 	done <<EOF
 $ie_sig
 EOF
 	csqtt_emit INV exe "sha=$inv_sha" "path=$2" "size=$(wc -c <"$1" 2>/dev/null | tr -d ' ')" "label=$ie_label" \
-		"caption=$ie_caption" "startup=$ie_startup" "swg=$ie_swg" "mrtt=$ie_mrtt" "ctr=${3:-0}"
+		"caption=$ie_caption" "startup=$ie_startup" "swg=$ie_swg" "mrtt=$ie_mrtt" "ctr=${3:-0}" \
+		"lock=$ie_lock" "dtls=$ie_dtls"
 }
 
 # View 1, processes: a csqtt or mrtt binary by name, and every TUN holder (a foreign one still claims its interface).
@@ -636,7 +640,7 @@ inv_stores() {
 		is_schema=''
 		for is_db in "$is_d/csqtt.db" "$is_d/csqtt.db-wal" "$is_d/mrtt.db" "$is_d/mrtt.db-wal"; do
 			[ -f "$is_db" ] || continue
-			is_schema="$is_schema $(grep -a -o -E 'CREATE TABLE "?[a-z_]+"?|device_id|devices_json|device_limit|max_devices' "$is_db" 2>/dev/null |
+			is_schema="$is_schema $(grep -a -o -E 'CREATE TABLE "?[a-z_]+"?|device_id|devices_json|device_limit|max_devices|wrap_at' "$is_db" 2>/dev/null |
 				sed -E 's/CREATE TABLE "?([a-z_]+)"?/table:\1/' | tr '\n' ' ')"
 		done
 		is_schema=$(printf '%s\n' $is_schema | sort -u | tr '\n' ',')

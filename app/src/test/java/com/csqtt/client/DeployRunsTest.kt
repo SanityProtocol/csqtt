@@ -195,6 +195,28 @@ class DeployRunsTest {
         assertTrue(refused(RunRequest(Work.Restart, "sanity-csqtt-ffffff.service"), oursNow).contains("на нём больше нет"))
     }
 
+    /**
+     * Card p3-server-panel-fixes (the operator, 2026-12-13: «Upon update in "what will change" — mention both in orange»;
+     * 2026-12-15: no product named): an update says first, in orange, each protection the server it replaces did not keep —
+     * by the binary's panel or a store this card's server opened — and a run that puts no build says none.
+     */
+    @Test
+    fun `an update says first the protections it turns on that the old server did not keep`() {
+        fun warn(box: ServerBox, action: Action = Action.UPDATE): List<String> =
+            Confirmations.of(box, InstanceViews.of(box, 3, host, emptyList()).single(), action, 0, host)!!.warn
+        fun old(exe: String = "", schema: String = "table:client_groups") = Reports.box(Reports.report(more = Reports.ours("0a1b2c", 1, version = "2.5.9")
+            .map { line -> if (line.startsWith("CSQTT_INV|exe|")) line + exe else line.replace("schema=table:client_groups", "schema=$schema") }))
+        val both = listOf(ProtectionLines.LOCK_ON, ProtectionLines.WRAP_OFF)
+        assertEquals(both, warn(old()))
+        assertEquals("a stock 2.5.3 moved into our layout", both, warn(stock))
+        assertEquals("card 6's lock is kept as its owner left it", listOf(ProtectionLines.WRAP_OFF), warn(old("|lock=1|dtls=0")))
+        assertEquals(emptyList<String>(), warn(old("|lock=1|dtls=1")))
+        assertEquals("a store this card's server opened keeps both", emptyList<String>(), warn(old(schema = "table:client_groups,wrap_at")))
+        assertEquals(emptyList<String>(), warn(oursNow, Action.RESTART))
+        // and every line is said without naming a product
+        for (line in both + ProtectionLines.create) assertFalse(line, listOf("iPhone", "csq-socks", "MRTT", "Rawline").any { it in line })
+    }
+
     @Test
     fun `a stock server's update is its move into our layout, as the instance the question named`() {
         val view = InstanceViews.of(stock, 3, host, emptyList()).single()

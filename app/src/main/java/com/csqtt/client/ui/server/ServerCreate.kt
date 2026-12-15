@@ -39,6 +39,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.csqtt.client.CreateSpec
 import com.csqtt.client.CreateSummary
+import com.csqtt.client.ProtectionLines
 import com.csqtt.client.CreateTexts
 import com.csqtt.client.CreateWait
 import com.csqtt.client.R
@@ -354,6 +355,7 @@ internal fun CreateForm(arg: String, close: () -> Unit) {
                 Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(stringResource(R.string.server_confirm_will), style = Type.bodyStrong, color = Csq.colors.text)
                     Text(CreateSummary.will(spec, draft.id, shownConnect, shownPanel, profileName), style = Type.sub, color = Csq.colors.text)
+                    for (line in ProtectionLines.create) Text(line, style = Type.sub, color = Csq.colors.text)
                     Text(stringResource(R.string.server_confirm_unchanged), style = Type.bodyStrong, color = Csq.colors.text, modifier = Modifier.padding(top = 6.dp))
                     for (line in CreateSummary.unchanged(box)) Text(line, style = Type.sub, color = Csq.colors.text)
                     val changes = CreateSummary.changes(box, spec, shownPanel)

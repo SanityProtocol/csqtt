@@ -41,6 +41,26 @@ class InventoryTest {
 
     private fun inventory(): Inventory = Inventory.from((LineCodec.parse(report) as Report.Complete).lines)
 
+    /**
+     * Card p3-server-panel-fixes: the protection switches a server keeps — its binary's panel (inspect.sh `lock=` for card
+     * 6's lock, `dtls=` for «Только DTLS»), or a store this card's server opened (its `wrap_at` column), whatever binary runs it.
+     */
+    @Test
+    fun theSwitchesAServerKeepsAreReadFromItsBinaryAndItsStore() {
+        fun build(edit: (String) -> String): Build? {
+            val lines = (LineCodec.parse(edit(report)) as Report.Complete).lines
+            return Classifier.classify(Inventory.from(lines)).installations.firstNotNullOfOrNull { it.build }
+        }
+        val exeLine = report.lines().first { it.startsWith("CSQTT_INV|exe|") }
+        val withExe = { extra: String -> { text: String -> text.replace(exeLine, exeLine + extra) } }
+        assertEquals(false to false, build { it }!!.let { it.scannerLock to it.dtlsOnly })
+        assertEquals(true to false, build(withExe("|lock=1|dtls=0"))!!.let { it.scannerLock to it.dtlsOnly })
+        assertEquals(true to true, build(withExe("|lock=1|dtls=1"))!!.let { it.scannerLock to it.dtlsOnly })
+        // card 6's binary over a store this card's server opened (a rollback): the store keeps both as the owner left them
+        val kept = build { withExe("|lock=1|dtls=0")(it).replace("schema=device_limit,", "schema=device_limit,wrap_at,") }!!
+        assertEquals(true to true, kept.scannerLock to kept.dtlsOnly)
+    }
+
     @Test
     fun everyViewIsReadWithItsJoinKeys() {
         val inv = inventory()
@@ -54,6 +74,8 @@ class InventoryTest {
         val exe = inv.exes.getValue(proc.sha)
         assertEquals("v2.6.0", exe.label)
         assertTrue(exe.caption && exe.swgFlags && !exe.mrtt)
+        // a report from before card p3-server-panel-fixes says neither switch: neither is taken as kept
+        assertFalse(exe.lock || exe.dtlsOnly)
 
         val unit = inv.units.first()
         assertEquals(listOf("/usr/local/lib/csqtt/network-up.sh", "/usr/local/lib/csqtt/tun-recover.sh"), unit.pre)

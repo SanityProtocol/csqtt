@@ -50,7 +50,9 @@ data class Proc(val pid: Int, val exe: String, val deleted: Boolean, val comm: S
  * place it was seen ([inContainer]: inside a container's image); [Inventory.bins] has every host path.
  */
 data class Exe(val sha: String, val path: String, val size: Long?, val label: String, val caption: Boolean, val startup: String,
-    val swgFlags: Boolean, val mrtt: Boolean, val inContainer: Boolean = false)
+    val swgFlags: Boolean, val mrtt: Boolean, val inContainer: Boolean = false,
+    /** Card p3-server-panel-fixes: its panel has card 6's lock switch ([lock]) and «Только DTLS» ([dtlsOnly]). */
+    val lock: Boolean = false, val dtlsOnly: Boolean = false)
 
 data class UnitView(val id: String, val load: String, val active: String, val sub: String, val result: String, val mainStatus: Int?,
     val restarts: Int?, val mainPid: Int?, val fileState: String, val fragment: String, val exec: String, val execPresent: Boolean?,
@@ -151,7 +153,7 @@ class Inventory(
                         list(f["tun"]), f["sha"], ServerFlags.parse(f["flags"]), f.long("up")?.takeIf { it >= 0 })
                     "exe" -> f["sha"].takeIf { it.isNotEmpty() }?.let { sha ->
                         exes[sha] = Exe(sha, f["path"], f.long("size"), f["label"], f["caption"] == "1", f["startup"], f["swg"] == "1",
-                            f["mrtt"] == "1", f["ctr"] == "1")
+                            f["mrtt"] == "1", f["ctr"] == "1", lock = f["lock"] == "1", dtlsOnly = f["dtls"] == "1")
                     }
                     "bin" -> if (f["path"].isNotEmpty() && f["sha"].isNotEmpty()) bins[f["path"]] = f["sha"]
                     "unit" -> units += UnitView(f["id"], f["load"], f["active"], f["sub"], f["result"], int("status"), int("restarts"),

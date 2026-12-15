@@ -812,7 +812,7 @@
     <string name="tunnel_streams_held">Всегда %1$d — сервер не обновлён</string>
     <!-- «6 ссылок × 3 = 18 потоков»: the links a start uses, the streams on each, the total -->
     <string name="tunnel_streams_total">%1$s × %2$d = %3$s</string>
-    <string name="tunnel_srtp_wrap_says">Без DTLS туннель меньше похож на звонок. Выбирайте, только если с DTLS-SRTP он не подключается.</string>
+    <string name="tunnel_srtp_wrap_says">Без DTLS туннель меньше похож на звонок, а сервер с «Только DTLS» (так по умолчанию) его не примет. Выбирайте, только если с DTLS-SRTP он не подключается.</string>
     <string name="tunnel_streams_per_hash_over">Больше 5: после смены сети (Wi-Fi ↔ мобильная) часть потоков вернётся только через несколько минут, до 10.</string>
     <string name="tunnel_streams_limit">Лимит сервера — %1$d (отметка).</string>
     <string name="tunnel_streams_recommended_plain">Рекомендуем не больше %1$d</string>
@@ -957,7 +957,7 @@
     <string name="info_streams_server">Сервер может разрешить меньше, чем выбрано: тогда работает его лимит.</string>
     <string name="info_srtp_title">Режим SRTP</string>
     <string name="info_srtp_dtls">DTLS-SRTP. Ключи шифрования согласуются по DTLS, как в обычном звонке, и новые при каждом подключении. Если сеть не пропускает DTLS, туннель не подключится.</string>
-    <string name="info_srtp_wrap">WRAP-SRTP. Без согласования: ключи получаются из пароля подключения и не меняются, пока не сменится пароль. Туннель меньше похож на звонок. Выбирайте, только если с DTLS-SRTP туннель не подключается.</string>
+    <string name="info_srtp_wrap">WRAP-SRTP. Без согласования: ключи получаются из пароля подключения и не меняются, пока не сменится пароль. Туннель меньше похож на звонок. Сервер с «Только DTLS» в его панели — так по умолчанию — WRAP не примет, и туннель не подключится. Выбирайте, только если с DTLS-SRTP туннель не подключается.</string>
 
     <!-- «Маршруты» (P3 B5a, the canvas F-Routes…F-RulesTransfer; plan §0 item 21) -->
     <string name="routes_lead">Что идёт через туннель, а что — напрямую</string>
