@@ -6955,7 +6955,8 @@ const GROUP_ADMIN_HTML: &str = concat!(
             const hint = input.parentElement.querySelector('.hint');
             if (hint) {
                 hint.dataset.said ??= hint.innerHTML;
-                hint.innerHTML = ok ? hint.dataset.said : '3–100, пусто — без ограничения';
+                // what an empty field means here: no limit, or the group's (its placeholder says which; the review's B-F1)
+                hint.innerHTML = ok ? hint.dataset.said : `3–100, пусто — ${esc(input.placeholder)}`;
                 hint.classList.toggle('bad', !ok);
             }
             return ok ? n : null;
@@ -8601,7 +8602,7 @@ const PANEL_HTML: &str = concat!(
                     <pre class="api-code-block"><code>{
   "name": "Пользователь @username",
   "days": 30,                     // 0 = бессрочно, 1..3650 = дней
-  "password": "custom_pass",       // опционально (1–128 символов)
+  "password": "custom_pass",       // опционально (1–128 байт)
   "peer_port": 46000,             // опционально (UDP порт)
   "group_id": "group_id_here",     // опционально (привязка к группе)
   "vk_token": false,               // опционально: true — ключ получает ссылки VK сервера
@@ -9364,7 +9365,8 @@ const PANEL_HTML: &str = concat!(
             const hint = input.parentElement.querySelector('.hint');
             if (hint) {
                 hint.dataset.said ??= hint.innerHTML;
-                hint.innerHTML = ok ? hint.dataset.said : '3–100, пусто — без ограничения';
+                // what an empty field means here: no limit, or the group's (its placeholder says which; the review's B-F1)
+                hint.innerHTML = ok ? hint.dataset.said : `3–100, пусто — ${esc(input.placeholder)}`;
                 hint.classList.toggle('bad', !ok);
             }
             return ok ? n : null;
@@ -13614,7 +13616,7 @@ mod tests {
             assert!(!page.contains("workers-select"), "no select is left");
             assert!(page.contains("function workersValue(id) {"));
             assert!(page.contains("(n === 0 || (n >= 3 && n <= 100))"));
-            assert!(page.contains("'3–100, пусто — без ограничения'"));
+            assert!(page.contains("`3–100, пусто — ${esc(input.placeholder)}`"));
             for id in ["new_workers", "edit_workers", "group_workers", "hubWorkersInput"] {
                 for read in [format!("getElementById('{id}')?.value"), format!("getElementById('{id}').value")] {
                     assert!(!page.contains(&read), "{id} is read past the check");

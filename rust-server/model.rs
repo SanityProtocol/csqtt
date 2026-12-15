@@ -1356,6 +1356,14 @@ fn ensure_password_columns(connection: &Connection) -> Result<()> {
                 .with_context(|| format!("add {column} column"))?;
         }
     }
+    // card p3-server-panel-fixes (the max review B's F2): the WRAP names start with the first start of a build that keeps
+    // them, so the count's date starts again there — a store card 6 counted in for a week would otherwise say «no WRAP» for
+    // days nobody counted (the panel says from when it counts while that is under 7 days old)
+    if !columns.iter().any(|existing| existing == "wrap_at") {
+        connection
+            .execute("DELETE FROM meta WHERE key = 'ice_count_since'", [])
+            .context("start the count again")?;
+    }
     Ok(())
 }
 
@@ -3115,6 +3123,29 @@ mod tests {
         assert!(restored.ice_lock_off && restored.dtls_only_off);
         let value = |key: &str| store().query_row("SELECT value FROM meta WHERE key = ?1", [key], |row| row.get::<_, String>(0)).unwrap();
         assert_eq!((value("ice_lock"), value("dtls_only")), ("0".to_owned(), "0".to_owned()));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    /// Card p3-server-panel-fixes (the max review B's F2): a store a build before this one counted in (card 6's: no `wrap_at`
+    /// column) starts its count again at its first open here, so the panel's «Счёт идёт с …» covers the WRAP names too; a
+    /// store this build opened keeps its date.
+    #[tokio::test]
+    async fn a_store_counted_in_before_the_wrap_names_starts_its_count_again() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("csqtt-count-again-test-{unique}"));
+        let persistence = DatabasePersistence::new(directory.clone()).unwrap();
+        let revision = persistence.submit(Database { ice_count_since: 1_800_000_000, ..Database::default() });
+        persistence.wait(revision).await.unwrap();
+        assert_eq!(load_database(&directory).unwrap().ice_count_since, 1_800_000_000, "this build's store keeps its date");
+        // card 6's store: the same, without the column
+        rusqlite::Connection::open(directory.join(super::DATABASE_FILE))
+            .unwrap()
+            .execute("ALTER TABLE passwords DROP COLUMN wrap_at", [])
+            .unwrap();
+        assert_eq!(load_database(&directory).unwrap().ice_count_since, 0, "counted again from this start (main.rs)");
         let _ = std::fs::remove_dir_all(directory);
     }
 
