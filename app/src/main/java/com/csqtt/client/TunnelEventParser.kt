@@ -73,8 +73,6 @@ object TunnelEventParser {
         /** Card p3-dion: the run went on with the reserve [provider] (`vk` | `dion`) — the main one refused, [reason] its words. */
         data class Provider(val provider: String, val reason: String) : Event()
         data object TunLost : Event()
-        /** M-86: the answer to a PROBE command; [ms] only for `synack` and `rst`. */
-        data class Probe(val target: String, val port: Int, val ms: Long?, val result: String) : Event()
     }
 
     fun parse(line: String): Event? {
@@ -133,12 +131,6 @@ object TunnelEventParser {
             "VK_IDENTITY" -> payload.optString("identity", "")
                 .takeIf { it == "guest" || it == "account" }
                 ?.let { Event.Identity(it, payload.optString("reason", "")) }
-            "PROBE" -> Event.Probe(
-                target = payload.optString("target", ""),
-                port = payload.optInt("port", 0),
-                ms = payload.optLong("ms", -1L).takeIf { it >= 0L && !payload.isNull("ms") },
-                result = payload.optString("result", "").ifEmpty { "invalid" },
-            )
             "WORKERS" -> payload.optInt("workers", -1)
                 .takeIf { it == 0 || it in MIN_SERVER_WORKERS..CsqttConstants.Tunnel.MAX_WORKERS }
                 ?.let { Event.Workers(it) }

@@ -37,7 +37,6 @@ import com.csqtt.client.ProfileEntry
 import com.csqtt.client.ProfileKind
 import com.csqtt.client.ProfileOrder
 import com.csqtt.client.PingOwner
-import com.csqtt.client.PingRun
 import com.csqtt.client.ProfileSort
 import com.csqtt.client.R
 import com.csqtt.client.SettingsStore
@@ -89,12 +88,8 @@ internal fun ProfilesSheet(close: () -> Unit, look: Boolean = false) {
     val pings by PingOwner.state.collectAsStateWithLifecycle()
     val pinged = remember(entries, pings) { entries.withPings(pings) }
     val listed = remember(pinged, sort, order) { ProfileOrder.listed(pinged, sort, order) }
-    val connection = listed.firstOrNull { it.index == active }
-    val ping: @Composable () -> Unit = { PingButton(listed, connection) }
-    // §0 item 22: from a check through the tunnel until the sheet closes, the line that says why only the connection was
-    // checked (not on «Главная»)
-    var tunnelNote by remember { mutableStateOf(false) }
-    LaunchedEffect(pings.run) { if (pings.run == PingRun.Tunnel) tunnelNote = true }
+    // card p3-ping-light (Q3): the sheet's «Пинг» goes through every profile in it
+    val ping: @Composable () -> Unit = { PingButton(listed) }
     val context = LocalContext.current.applicationContext
     val messages = LocalOwners.current.messages
     val layout by store.homeLayout.collectAsStateWithLifecycle(initialValue = SettingsStore.cachedHomeLayout ?: HomeLayout.One)
@@ -137,13 +132,8 @@ internal fun ProfilesSheet(close: () -> Unit, look: Boolean = false) {
             stringResource(R.string.profiles_add), { nav.open(Routes.addProfile()) },
             icon = Icons.plus, modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
         )
-        // what a check goes through, under the list: the VPN off, VK and the server (F-HomePing); the VPN on, the
-        // connection alone (F-ProfilesPingOn)
-        val pingNote = when {
-            pings.run == PingRun.Idle -> R.string.ping_idle_note
-            tunnelNote -> R.string.ping_tunnel_note
-            else -> null
-        }
+        // what a press goes through, under the list while it runs (F-HomePing)
+        val pingNote = if (pings.running) R.string.ping_idle_note else null
         if (pingNote != null) {
             Text(
                 stringResource(pingNote), style = Type.sub, color = Csq.colors.muted, textAlign = TextAlign.Center,

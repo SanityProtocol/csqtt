@@ -464,9 +464,6 @@ object TunnelManager {
     // the core's line asking for a fresh VK token (rust-client vk_account.rs TOKEN_NEEDED_LINE)
     private const val VK_TOKEN_NEEDED = "VK_TOKEN_NEEDED"
     private const val VPN_START_RETRY_MS = 10_000L
-    // M-86: the server's DNS answers on 53 (or its kernel resets: the path works either way); the core gives up after 5 s
-    private const val PROBE_PORT = 53
-    private const val PROBE_WAIT_MS = 7_000L
     private const val TUN_LOSS_REBUILD_WINDOW_MS = 60_000L
     // a stream is ready but GETCONF got no answer for this long: the server hangs (M-2, amurcanov #42)
     private const val SERVER_SILENT_MS = 20_000L
@@ -770,8 +767,6 @@ object TunnelManager {
      * attempt (review F3).
      */
     internal fun beginStartRequest(context: Context) {
-        // card p3-b9-ping (design V47): no ping's core beside a run — killed before this run's first session can be made
-        PingOwner.tunnelStarting()
         // B5g: the log keeps the last connection; this one starts under its own heading, before its VK calls are made
         LogBook.app.beginConnection()
         // card p3-battery-locks: its first lines go into the tail. A run restored behind a dark screen writes the tail
@@ -1136,32 +1131,6 @@ object TunnelManager {
         LogBook.app.markErrorsRead()
     }
 
-    private val probeSlot = ProbeSlot()
-
-    /**
-     * M-86: the core times a TCP SYN from the tunnel address through its workers to the server's DNS on port 53 (B4b's
-     * PROBE): the path through the server, whatever the routing sends past the tunnel. One at a time. The answer, or null:
-     * no run, one already asked, or the core that was asked is not the run's any more (a switch, a restore, a stop) —
-     * card p3-b9-ping: the lists' «Пинг» of the connection.
-     */
-    internal suspend fun probe(): TunnelProbe? {
-        val identity = processIdentity ?: return null
-        val (tunnelIp, target) = probeTarget(config.value) ?: return null
-        val slot = probeSlot.open() ?: return null
-        try {
-            val sent = writeProcessCommand(identity, "PROBE|$tunnelIp|$target|$PROBE_PORT", "probe_write_err")
-            val reply = if (sent) probeSlot.await(slot, PROBE_WAIT_MS) else null
-            // the core was replaced meanwhile: no answer will come, or it timed another connection
-            if (!isCurrent(identity)) return null
-            val done = TunnelProbe(reply?.result ?: "timeout", reply?.ms, target)
-            updateProcessLog(identity, "probe", "[ПИНГ] ${probeLine(done)} · $target:$PROBE_PORT", 30, done.failed,
-                if (done.failed) LogLevel.ERR else LogLevel.PING)
-            return done
-        } finally {
-            probeSlot.free(slot)
-        }
-    }
-
     private fun handleTunnelEvent(
         event: TunnelEventParser.Event,
         identity: ProcessIdentity,
@@ -1410,7 +1379,6 @@ object TunnelManager {
                     ManlCaptchaWebViewManager.onRunProgress()
                 }
             }
-            is TunnelEventParser.Event.Probe -> probeSlot.answer(event)
             is TunnelEventParser.Event.TunLost -> {
                 if (isCurrent(identity)) {
                     val now = SystemClock.elapsedRealtime()

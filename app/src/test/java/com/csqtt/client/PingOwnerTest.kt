@@ -10,6 +10,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -18,14 +19,13 @@ import java.io.File
 import java.util.Collections
 
 /**
- * Card p3-b9-ping (P3 plan B9-2, B9-5): the lists' «Пинг» — one owner, one check at a time; with the VPN off every
- * profile on the main screen in turn, connected the connection alone through the tunnel, nothing while the tunnel is not
- * ready; «Отменить» and a tunnel start end it, and a figure is shown only for the profile it was taken of.
+ * Card p3-b9-ping (P3 plan B9-2, B9-5), card p3-ping-light (PL-3, PL-5): the lists' «Пинг» — one owner, one press at a
+ * time, every row of the press at once, the VPN on or off; «Отменить» keeps the rows said; a tunnel start ends nothing; a
+ * figure is shown only for the profile it was taken of.
  */
 class PingOwnerTest {
-    private val causes = PingCauses("VK просит капчу", "Нет активных потоков", "Не удалось проверить")
-    private val asked = Collections.synchronizedList(mutableListOf<Int>())
-    private var probes = 0
+    private val causes = PingCauses("Нет доступа к VK для пинга", "Нет доступа к Dion для пинга", "Не удалось проверить")
+    private val pressed = Collections.synchronizedList(mutableListOf<List<Int>>())
     private val logged = Collections.synchronizedList(mutableListOf<String>())
 
     private fun entry(index: Int, peer: String = "203.0.113.$index", added: Long = 1000L + index, hidden: Boolean = false) =
@@ -33,17 +33,13 @@ class PingOwnerTest {
 
     private fun work(
         online: Boolean = true,
-        tunnel: TunnelProbe? = TunnelProbe("synack", 42, "10.0.0.1"),
-        idle: suspend (ProfileEntry) -> PingFigure = { e -> PingFigure.of(e, ms = 10 * e.index) },
-    ) = PingWork(
-        causes, { online },
-        { e -> asked += e.index; idle(e) },
-        { probes++; tunnel },
-        { line -> logged += line },
-    )
+        press: suspend (List<ProfileEntry>, (ProfileEntry, PingFigure, String) -> Unit) -> Unit = { rows, said ->
+            rows.forEach { e -> said(e, PingFigure.of(e, ms = 10 * e.index), "") }
+        },
+    ) = PingWork(causes, { online }, { rows, said -> pressed += rows.map { it.index }; press(rows, said) }, { line -> logged += line })
 
     private fun settled() = runBlocking {
-        withTimeout(5_000) { while (PingOwner.state.value.run != null) yield() }
+        withTimeout(5_000) { while (PingOwner.state.value.running) yield() }
     }
 
     @Before
@@ -51,125 +47,76 @@ class PingOwnerTest {
     fun clean() = PingOwner.reset()
 
     @Test
-    fun withTheVpnOffEveryProfileIsCheckedInTurnAndLogged() {
+    fun onePressGoesThroughEveryRowOfItsListAtOnceAndLogsEach() {
         val rows = listOf(entry(3), entry(1), entry(2))
-        assertEquals(PingStart.Started, PingOwner.start(PingAsk.Idle, rows, null, work()))
+        assertEquals(PingStart.Started, PingOwner.start(rows, work()))
         settled()
-        assertEquals(listOf(3, 1, 2), asked.toList())
-        assertEquals(0, probes)
+        // one press for all the rows, never one a row
+        assertEquals(listOf(listOf(3, 1, 2)), pressed.toList())
         val state = PingOwner.state.value
         assertEquals(30, state.figure(rows[0])?.ms)
         assertEquals(10, state.figure(rows[1])?.ms)
-        assertEquals(20, state.figure(rows[2])?.ms)
-        assertNull(state.checking)
-        assertEquals(listOf("[ПИНГ] p3: 30 мс", "[ПИНГ] p1: 10 мс", "[ПИНГ] p2: 20 мс"), logged.toList())
+        assertTrue(state.checking.isEmpty())
+        assertFalse(state.running)
+        assertEquals(setOf("[ПИНГ] p3: 30 мс", "[ПИНГ] p1: 10 мс", "[ПИНГ] p2: 20 мс"), logged.toSet())
     }
 
     @Test
-    fun connectedOneProbeForTheConnectionAloneTheOtherRowsKeepTheirs() {
+    fun everyRowLoadsUntilItsOwnAnswerAndTheCoresReasonGoesToLogs() {
+        val hold = CompletableDeferred<Unit>()
         val rows = listOf(entry(1), entry(2))
-        PingOwner.start(PingAsk.Idle, rows, null, work())
+        PingOwner.start(rows, work(press = { all, said ->
+            said(all[0], PingFigure.of(all[0], cause = causes.noAccessVk), "VK Teams: 403")
+            hold.await()
+            said(all[1], PingFigure.of(all[1]), "")
+        }))
+        runBlocking { withTimeout(5_000) { while (PingOwner.state.value.figure(rows[0]) == null) yield() } }
+        assertEquals(setOf(2), PingOwner.state.value.checking)
+        hold.complete(Unit)
         settled()
-        asked.clear()
-        assertEquals(PingStart.Started, PingOwner.start(PingAsk.Tunnel, rows, rows[1], work()))
-        settled()
-        assertEquals(1, probes)
-        assertTrue("no idle check while connected", asked.isEmpty())
-        assertEquals(10, PingOwner.state.value.figure(rows[0])?.ms)
-        assertEquals(42, PingOwner.state.value.figure(rows[1])?.ms)
+        assertEquals(listOf("[ПИНГ] p1: Нет доступа к VK для пинга (VK Teams: 403)", "[ПИНГ] p2: нет ответа"), logged.toList())
     }
 
     @Test
-    fun theTunnelsAnswerReadsAsTheRowsFigure() {
-        val e = entry(1)
-        assertEquals(PingFigure.of(e, ms = 41), tunnelFigure(TunnelProbe("rst", 41, "x"), e, causes))
-        assertEquals(PingFigure.of(e), tunnelFigure(TunnelProbe("timeout", null, "x"), e, causes))
-        assertEquals(PingFigure.of(e, cause = "Нет активных потоков"), tunnelFigure(TunnelProbe("no_workers", null, "x"), e, causes))
-        assertEquals(PingFigure.of(e, cause = "Не удалось проверить"), tunnelFigure(TunnelProbe("busy", null, "x"), e, causes))
-        // a probe that was not made (another core, no run) writes nothing
-        PingOwner.start(PingAsk.Tunnel, listOf(e), e, work(tunnel = null))
-        settled()
-        assertNull(PingOwner.state.value.figure(e))
+    fun withNoNetworkThePressDoesNotStart() {
+        assertEquals(PingStart.NoNetwork, PingOwner.start(listOf(entry(1)), work(online = false)))
+        assertTrue(pressed.isEmpty())
+        assertFalse(PingOwner.state.value.running)
+        assertEquals(PingStart.Nothing, PingOwner.start(emptyList(), work()))
     }
 
     @Test
-    fun whileTheTunnelIsNotReadyNothingIsAsked() {
-        for (state in listOf(
-            ConnectionState.Preparing, ConnectionState.Connecting, ConnectionState.Reconnecting, ConnectionState.WaitingForNetwork,
-            ConnectionState.CaptchaNeeded, ConnectionState.Stopping, ConnectionState.ServerNotResponding,
-        )) assertEquals(state.toString(), PingAsk.Off, pingAsk(state))
-        assertEquals(PingAsk.Idle, pingAsk(ConnectionState.Idle))
-        // a pause stopped the run's core: the VPN-off check (the operator, 2026-12-13)
-        assertEquals(PingAsk.Idle, pingAsk(ConnectionState.PausedOnWifi))
-        assertEquals(PingAsk.Idle, pingAsk(ConnectionState.PausedForWork))
-        assertEquals(PingAsk.Idle, pingAsk(ConnectionState.Failed("x")))
-        assertEquals(PingAsk.Tunnel, pingAsk(ConnectionState.Connected(10)))
-        assertEquals(PingStart.Nothing, PingOwner.start(PingAsk.Off, listOf(entry(1)), entry(1), work()))
-        assertTrue(asked.isEmpty())
-        assertEquals(0, probes)
-        assertNull(PingOwner.state.value.run)
-    }
-
-    @Test
-    fun withNoNetworkTheCheckDoesNotStart() {
-        assertEquals(PingStart.NoNetwork, PingOwner.start(PingAsk.Idle, listOf(entry(1)), null, work(online = false)))
-        assertTrue(asked.isEmpty())
-        assertNull(PingOwner.state.value.run)
-    }
-
-    @Test
-    fun oneCheckAtATimeAndCancelKeepsTheRowsDone() {
-        val hold = CompletableDeferred<PingFigure>()
+    fun onePressAtATimeAndCancelKeepsTheRowsSaid() {
+        val hold = CompletableDeferred<Unit>()
         val rows = listOf(entry(1), entry(2), entry(3))
-        PingOwner.start(PingAsk.Idle, rows, null, work(idle = { e -> if (e.index == 2) hold.await() else PingFigure.of(e, ms = 5) }))
-        runBlocking { withTimeout(5_000) { while (PingOwner.state.value.checking != 2) yield() } }
-        // started on the other list meanwhile: the same check, so the second press does nothing
-        assertEquals(PingStart.Busy, PingOwner.start(PingAsk.Idle, rows, null, work()))
+        PingOwner.start(rows, work(press = { all, said ->
+            said(all[0], PingFigure.of(all[0], ms = 5), "")
+            hold.await()
+            all.drop(1).forEach { said(it, PingFigure.of(it, ms = 9), "") }
+        }))
+        runBlocking { withTimeout(5_000) { while (PingOwner.state.value.figure(rows[0]) == null) yield() } }
+        // started on the other list meanwhile: the same press, so the second does nothing
+        assertEquals(PingStart.Busy, PingOwner.start(rows, work()))
         PingOwner.cancel()
         settled()
-        assertEquals(listOf(1, 2), asked.toList())
         assertEquals(5, PingOwner.state.value.figure(rows[0])?.ms)
         assertNull(PingOwner.state.value.figure(rows[1]))
         assertNull(PingOwner.state.value.figure(rows[2]))
-    }
-
-    @Test
-    fun aTunnelStartEndsTheIdleCheckAndItWritesNoRow() {
-        val hold = CompletableDeferred<PingFigure>()
-        val rows = listOf(entry(1), entry(2))
-        PingOwner.start(PingAsk.Idle, rows, null, work(idle = { e -> if (e.index == 1) hold.await() else PingFigure.of(e, ms = 5) }))
-        runBlocking { withTimeout(5_000) { while (asked.isEmpty()) yield() } }
-        PingOwner.tunnelStarting()
-        // at once, not when the check's core has ended
-        assertNull(PingOwner.state.value.run)
-        hold.complete(PingFigure.of(rows[0], ms = 77))
-        runBlocking { repeat(50) { yield() } }
-        Thread.sleep(100)
-        assertNull(PingOwner.state.value.figure(rows[0]))
-        assertEquals(listOf(1), asked.toList())
+        assertTrue(PingOwner.state.value.checking.isEmpty())
     }
 
     /**
-     * A pause's check runs beside a paused run (the operator, 2026-12-13); its end — «Возобновить», a server's work done, the
-     * Wi-Fi left — is a tunnel start: resumeFromWifiAutoPause → restoreTunnel → beginStartRequest, which kills an idle check's
-     * core before the run's first session (V47). Read from the source, as TunnelNoticeCallSitesTest reads.
+     * V47's three reasons are gone (no session, no call of the profile's): a tunnel start ends no press, and nothing in its
+     * path reaches for one any more. Read from the source, as TunnelNoticeCallSitesTest reads.
      */
     @Test
-    fun aPausesEndIsATunnelStartThatKillsTheCheckFirst() {
+    fun aTunnelStartLeavesAPressAlone() {
         fun read(name: String) = listOf(File("app/src/main/java/com/csqtt/client/$name"), File("src/main/java/com/csqtt/client/$name"))
             .first(File::isFile).readText()
-        val service = read("TunnelService.kt")
         val manager = read("TunnelManager.kt")
-        // a marker not found reads as nothing, never as the whole file (the review's F2)
-        fun body(source: String, start: String, end: String) = source.substringAfter(start, "").substringBefore(end, "").also {
-            assertTrue("not found: $start", it.isNotBlank())
-        }
-        val resume = body(service, "private fun resumeFromWifiAutoPause() {", "\n    }\n")
-        assertTrue(resume, resume.contains("if (!restoreTunnel()) stopTunnel()"))
-        val restore = body(service, "private fun restoreTunnel(switching: Boolean = false): Boolean {", "startJob = serviceScope.launch")
-        assertTrue(restore, restore.contains("TunnelManager.beginStartRequest(applicationContext)"))
-        val begin = body(manager, "internal fun beginStartRequest(context: Context) {", "\n    }\n")
-        assertTrue(begin, begin.lineSequence().map { it.trim() }.first { it.isNotEmpty() && !it.startsWith("//") } == "PingOwner.tunnelStarting()")
+        val begin = manager.substringAfter("internal fun beginStartRequest(context: Context) {", "").substringBefore("\n    }\n", "")
+        assertTrue("not found: beginStartRequest", begin.isNotBlank())
+        assertFalse(begin, begin.contains("PingOwner"))
     }
 
     @Test
@@ -188,14 +135,14 @@ class PingOwnerTest {
         val b = entry(2)
         val c = entry(3)
         val state = PingState(
-            figures = mapOf(1 to PingFigure.of(a, ms = 38), 2 to PingFigure.of(b, cause = "VK просит капчу"), 3 to PingFigure.of(c)),
-            checking = 1,
+            figures = mapOf(1 to PingFigure.of(a, ms = 38), 2 to PingFigure.of(b, cause = "Нет доступа к VK для пинга"), 3 to PingFigure.of(c)),
+            checking = setOf(1),
         )
         val line = ProfileLine(null, null, "host")
         assertEquals(PingCell.Checking, line.withPing(a, state).ping)
         assertEquals("host", line.withPing(a, state).text)
         assertEquals(PingCell.Figure(null, failed = true), line.withPing(b, state).ping)
-        assertEquals("VK просит капчу", line.withPing(b, state).text)
+        assertEquals("Нет доступа к VK для пинга", line.withPing(b, state).text)
         assertEquals(PingCell.Figure(null), line.withPing(c, state).ping)
         assertEquals("host", line.withPing(c, state).text)
         assertNull(line.withPing(entry(5), state).ping)

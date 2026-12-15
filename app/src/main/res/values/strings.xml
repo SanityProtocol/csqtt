@@ -106,14 +106,13 @@
     <!-- card p3-b9-ping (P3 plan §0 item 22, B9): the lists' «Пинг», one check for «Список профилей» and «Профили» -->
     <string name="ping_button">Пинг</string>
     <string name="ping_cancel">Отменить</string>
-    <string name="ping_off">Пинг недоступен, пока подключение не готово</string>
     <string name="ping_checking">Идёт проверка</string>
-    <string name="ping_running_hint">Идёт пинг профилей: до 60 с на каждый</string>
+    <string name="ping_running_hint">Идёт пинг профилей…</string>
     <string name="ping_idle_note">Пинг идёт через звонок и сервер, без VPN.</string>
-    <string name="ping_tunnel_note">Пока VPN включён, пинг — только у подключения.</string>
     <string name="ping_no_network">Нет сети: пинг не начат</string>
-    <string name="ping_cause_captcha">VK просит капчу</string>
-    <string name="ping_cause_no_streams">Нет активных потоков</string>
+    <!-- card p3-ping-light (PL-5): no login could be made for the row's relays (a VK Teams guest, a Dion guest) -->
+    <string name="ping_cause_no_access_vk">Нет доступа к VK для пинга</string>
+    <string name="ping_cause_no_access_dion">Нет доступа к Dion для пинга</string>
     <string name="ping_cause_failed">Не удалось проверить</string>
     <string name="profile_own_server">Свой сервер</string>
     <string name="profile_link_missing">ссылка не задана</string>

@@ -81,11 +81,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.csqtt.client.DeleteRefusal
-import com.csqtt.client.PingAsk
 import com.csqtt.client.PingOwner
 import com.csqtt.client.PingStart
 import com.csqtt.client.PingState
-import com.csqtt.client.pingAsk
 import com.csqtt.client.ProfileAction
 import com.csqtt.client.ProfileEntry
 import com.csqtt.client.ProfileKind
@@ -302,7 +300,7 @@ internal sealed interface PingCell {
 internal fun ProfileLine.withPing(entry: ProfileEntry, pings: PingState): ProfileLine {
     val figure = pings.figure(entry)
     val cell = when {
-        pings.checking == entry.index -> PingCell.Checking
+        entry.index in pings.checking -> PingCell.Checking
         figure != null -> PingCell.Figure(figure.ms, failed = figure.cause != null)
         else -> null
     }
@@ -843,30 +841,23 @@ internal fun profileSheetLine(entry: ProfileEntry): ProfileLine = when (entry.ki
 private fun linkHost(entry: ProfileEntry): String = remember(entry.link) { parseCsqttLink(entry.link)?.host.orEmpty() }
 
 /**
- * «Пинг» on a list's heading (card p3-b9-ping, §0 item 22): one check for «Список профилей» and the «Профили» sheet. With
- * the VPN off each of [rows] — the profiles on the main screen, in the list's order — through VK and the server without
- * the VPN; connected, the [connection] alone, through the tunnel; while the tunnel is not ready, greyed. «Отменить» while
- * a check runs, wherever it was started.
+ * «Пинг» on a list's heading (card p3-b9-ping, §0 item 22; card p3-ping-light): one press for «Список профилей» and the
+ * «Профили» sheet — through [rows], the list's own (Home's shown profiles, or every profile of the sheet: PL-3, Q3), all at
+ * once, the VPN on or off. «Отменить» while a press runs, wherever it was started.
  */
 @Composable
-internal fun PingButton(rows: List<ProfileEntry>, connection: ProfileEntry?) {
+internal fun PingButton(rows: List<ProfileEntry>) {
     val pings by PingOwner.state.collectAsStateWithLifecycle()
-    val state by TunnelManager.connectionState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val messages = LocalOwners.current.messages
-    if (pings.run != null) {
+    if (pings.running) {
         Btn(stringResource(R.string.ping_cancel), { PingOwner.cancel() }, kind = BtnKind.Tonal, small = true, busy = true)
         return
     }
-    val ask = pingAsk(state)
-    val off = stringResource(R.string.ping_off)
     val noNetwork = stringResource(R.string.ping_no_network)
     Btn(
         stringResource(R.string.ping_button),
-        {
-            if (PingOwner.start(context, ask, rows.filterNot { it.hidden }, connection) == PingStart.NoNetwork) messages.show(noNetwork)
-        },
-        modifier = if (ask == PingAsk.Off) Modifier.semantics { contentDescription = off } else Modifier,
-        kind = BtnKind.Tonal, small = true, enabled = ask != PingAsk.Off, icon = Icons.activity,
+        { if (PingOwner.start(context, rows) == PingStart.NoNetwork) messages.show(noNetwork) },
+        kind = BtnKind.Tonal, small = true, icon = Icons.activity,
     )
 }

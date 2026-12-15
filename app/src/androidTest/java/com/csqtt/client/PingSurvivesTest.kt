@@ -21,8 +21,8 @@ import org.junit.runner.RunWith
 /**
  * A ping run (P3 plan §2, rule 11; card p3-b9-ping): the figures of the lists' check are kept through a tab switch and a
  * recreate, and the sheet shows the check «Главная» made — one owner above the screens. A kill of the process loses them
- * by the plan's B9-2 trade-off (no figure of another day is shown as today's). The check's core is faked: what is followed
- * here is where its figures live, not a VK call.
+ * by the plan's B9-2 trade-off (no figure of another day is shown as today's). The press's core is faked: what is followed
+ * here is where its figures live, not a relay.
  */
 @RunWith(AndroidJUnit4::class)
 class PingSurvivesTest {
@@ -71,10 +71,10 @@ class PingSurvivesTest {
             compose.waitUntil(10_000) { shown("Альфа") && shown("Бета") }
             val rows = runBlocking { store.profileEntries.first() }.filter { it.index == SLOT || it.index == beta }
             val work = PingWork(
-                PingCauses("VK просит капчу", "Нет активных потоков", "Не удалось проверить"), { true },
-                { e -> PingFigure.of(e, ms = if (e.index == SLOT) 38 else 162) }, { null }, {},
+                PingCauses("Нет доступа к VK для пинга", "Нет доступа к Dion для пинга", "Не удалось проверить"), { true },
+                { all, said -> all.forEach { e -> said(e, PingFigure.of(e, ms = if (e.index == SLOT) 38 else 162), "") } }, {},
             )
-            PingOwner.start(PingAsk.Idle, rows, null, work)
+            PingOwner.start(rows, work)
             compose.waitUntil(10_000) { figure("38 миллисекунд") && figure("162 миллисекунд") }
 
             compose.onNodeWithText("Туннель").performClick()

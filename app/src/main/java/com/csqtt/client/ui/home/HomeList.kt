@@ -79,7 +79,6 @@ import com.csqtt.client.PasswordFix
 import com.csqtt.client.ui.server.ServerQuestionCard
 import com.csqtt.client.HomeRooms
 import com.csqtt.client.PingOwner
-import com.csqtt.client.PingRun
 import com.csqtt.client.ProfileEntry
 import com.csqtt.client.ProfileKind
 import com.csqtt.client.ProfileOrder
@@ -346,7 +345,7 @@ private fun StateLines(view: HomeView) {
         val stage = view.stage
         val traffic = rememberShowsTraffic(state)
         val stopping = view.visuals.tap == Tap.Nothing && (state is ConnectionState.Stopping || state is ConnectionState.Idle)
-        val pinging = PingOwner.state.collectAsStateWithLifecycle().value.run == PingRun.Idle
+        val pinging = PingOwner.state.collectAsStateWithLifecycle().value.running
         val moment: Moment? = when {
             traffic -> Moment.Speeds
             stage != null -> Moment.Stage(stage)
@@ -711,7 +710,7 @@ private fun Profiles(entries: List<ProfileEntry>) {
             Text(stringResource(R.string.home_profiles), style = Type.section, color = colors.muted)
             SortMenu(sort) { picked -> TunnelManager.scope.launch { store.saveProfileSort(picked) } }
             Spacer(Modifier.weight(1f))
-            PingButton(shown, listed.firstOrNull { it.index == active })
+            PingButton(shown)
             Spacer(Modifier.width(8.dp))
             // the one filled control of the section (the operator, 2026-11-25): it adds a profile
             val add = stringResource(R.string.profiles_add)
@@ -750,7 +749,7 @@ private fun Profiles(entries: List<ProfileEntry>) {
             },
         ) { profileLine(it).withPing(it, pings) }
         // F-HomePing: while the check with the VPN off runs, what it goes through
-        if (pings.run == PingRun.Idle) {
+        if (pings.running) {
             Text(
                 stringResource(R.string.ping_idle_note), style = Type.sub, color = colors.muted,
                 modifier = Modifier.padding(horizontal = 6.dp),
