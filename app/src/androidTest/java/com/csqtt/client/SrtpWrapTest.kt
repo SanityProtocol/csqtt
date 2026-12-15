@@ -41,7 +41,7 @@ class SrtpWrapTest {
         private const val SLOT = 30
         private const val SRTP = "Режим SRTP"
         private val CHOICES = listOf("DTLS-SRTP", "WRAP-SRTP")
-        private const val LINE = "Без DTLS туннель меньше похож на звонок. Выбирайте, только если с DTLS-SRTP он не подключается."
+        private const val LINE = "Без DTLS туннель меньше похож на звонок, а сервер с «Только DTLS» (так по умолчанию) его не примет. Выбирайте, только если с DTLS-SRTP он не подключается."
         private const val ASKED = "кто узнает пароль, прочтёт и записанный раньше трафик"
     }
 
@@ -143,7 +143,7 @@ class SrtpWrapTest {
             compose.onNode(hasContentDescription("Подробнее: $SRTP")).performScrollTo().performClick()
             compose.waitUntil(5_000) { shown("Понятно") }
             val dtls = "DTLS-SRTP. Ключи шифрования согласуются по DTLS, как в обычном звонке, и новые при каждом подключении. Если сеть не пропускает DTLS, туннель не подключится."
-            val wrap = "WRAP-SRTP. Без согласования: ключи получаются из пароля подключения и не меняются, пока не сменится пароль. Туннель меньше похож на звонок. Выбирайте, только если с DTLS-SRTP туннель не подключается."
+            val wrap = "WRAP-SRTP. Без согласования: ключи получаются из пароля подключения и не меняются, пока не сменится пароль. Туннель меньше похож на звонок. Сервер с «Только DTLS» в его панели — так по умолчанию — WRAP не примет, и туннель не подключится. Выбирайте, только если с DTLS-SRTP туннель не подключается."
             assertTrue(shown(dtls) && shown(wrap))
             assertTrue("one order in the list and under «?»", top(dtls) < top(wrap))
             assertFalse(shown("Авто.", substring = true))
