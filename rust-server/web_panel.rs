@@ -13317,6 +13317,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_desired_server_takes_its_way_of_calls_from_the_panel_and_a_missing_or_unknown_one_is_own_call() {
+        let app = router_app("");
+        let path = app.config_dir.join("desired.json");
+        for (file, stored, way) in [
+            (r#"{"passwords": [], "vk_calls": "hashes"}"#, "hashes", "hashes"),
+            (r#"{"passwords": [], "vk_calls": "server"}"#, "server", "server"),
+            (r#"{"passwords": [], "vk_calls": "own"}"#, "", "own"),
+            (r#"{"passwords": [], "vk_calls": "hashes"}"#, "hashes", "hashes"),
+            (r#"{"passwords": [], "vk_calls": "teams"}"#, "", "own"),
+            (r#"{"passwords": [], "vk_calls": "server"}"#, "server", "server"),
+            (r#"{"passwords": []}"#, "", "own"),
+        ] {
+            std::fs::write(&path, file).unwrap();
+            crate::swgpanel_reconcile_desired(&app, &path).await;
+            let db = app.db.read().await;
+            assert_eq!((db.vk_calls.as_str(), db.vk_calls()), (stored, way), "{file}");
+        }
+        let _ = std::fs::remove_dir_all(&app.config_dir);
+    }
+
+    #[tokio::test]
     async fn the_provider_is_vk_or_dion_and_the_dion_accounts_removal_keeps_a_way_that_still_works() {
         use axum::extract::{Json, State};
         let app = router_app("");
