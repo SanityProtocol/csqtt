@@ -27,7 +27,7 @@ import java.util.concurrent.TimeUnit
  * whether the profile's own way in works, which a start says.
  */
 internal object PingCore {
-    /** The press ends here whatever it still waits for (the core ends its own at 25 s). */
+    /** The press ends here whatever it still waits for (the core ends its own at 30 s). */
     const val CAP_MS = 35_000L
 
     /** «Отменить»: the core releases its allocations on STOP; what has not ended by then is killed. */
