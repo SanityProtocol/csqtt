@@ -150,6 +150,7 @@ internal fun streamsShown(active: Int, readySince: Int, running: Int): Int =
 /** What a start is doing, as Home says it under «Подключение…» (the operator, 2026-11-26). */
 internal enum class StartStage(@StringRes val text: Int) {
     VkAccess(R.string.home_stage_vk),
+    DionAccess(R.string.home_stage_dion),
     Server(R.string.home_stage_server),
     Vpn(R.string.home_stage_vpn),
 }
@@ -157,11 +158,13 @@ internal enum class StartStage(@StringRes val text: Int) {
 /**
  * The stage of the start [state] is in, null when it is not a start. [progress] is the running process's
  * ([TunnelManager.startProgress]; none yet while the service prepares), [tunconf] whether it sent its TUNCONF: with a
- * stream ready or the TUNCONF here, only the VPN interface is left.
+ * stream ready or the TUNCONF here, only the VPN interface is left. [dion]: the start is on Dion
+ * ([TunnelManager.startOnDion]) — its access is Dion's, not VK's (card p3-ping-light, the operator 2026-12-15).
  */
-internal fun startStage(state: ConnectionState, progress: TunnelStartupStage?, tunconf: Boolean): StartStage? = when {
+internal fun startStage(state: ConnectionState, progress: TunnelStartupStage?, tunconf: Boolean, dion: Boolean = false): StartStage? = when {
     state != ConnectionState.Preparing && state != ConnectionState.Connecting -> null
     progress == TunnelStartupStage.READY || tunconf -> StartStage.Vpn
     progress == TunnelStartupStage.WAITING_FOR_TURN_OR_PEER -> StartStage.Server
+    dion -> StartStage.DionAccess
     else -> StartStage.VkAccess
 }

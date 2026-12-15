@@ -150,6 +150,7 @@ internal fun HomeTab(
     val cooldown = rememberWaitAfterStop(state)
     val progress by TunnelManager.startProgress.collectAsStateWithLifecycle()
     val tunconf by TunnelManager.tunconfHere.collectAsStateWithLifecycle()
+    val onDion by TunnelManager.startOnDion.collectAsStateWithLifecycle()
     val wifi by TunnelManager.wifiStatus.collectAsStateWithLifecycle()
     // what «Главная» says of a profile is said of the connection (card p3-list-notes): its subscription's last refresh,
     // its server's hand-over — whichever profile «Туннель» is showing
@@ -194,7 +195,7 @@ internal fun HomeTab(
     val view = HomeView(
         state = state,
         visuals = connectionVisuals(state, cooldown, configurationValid = start.blocker == null),
-        stage = startStage(state, progress, tunconf),
+        stage = startStage(state, progress, tunconf, onDion),
         notices = homeNotices(
             state, notifications, wifi, start.linkMissing, subscription, vkAccounts, start.accountSelected, vkRefused, questions,
             pausedFor, fix,

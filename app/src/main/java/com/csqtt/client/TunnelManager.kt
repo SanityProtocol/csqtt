@@ -299,6 +299,24 @@ internal fun coreOnDion(params: TunnelParams, switched: Boolean): Boolean {
 }
 
 /**
+ * Card p3-ping-light (PL-9): the run gets its access from Dion — «С сервера» by the server's logins' kind, every other way as
+ * the core decides it ([coreOnDion]).
+ */
+internal fun runStartsOnDion(params: TunnelParams, switched: Boolean): Boolean =
+    if (params.vkHashMode == CsqttConstants.VkAutoHash.MODE_SERVER) loginsOnDion(params.serverLogins) else coreOnDion(params, switched)
+
+/**
+ * The server's logins (shared/turn_logins.rs `Logins`) are Dion's: the first group's first login says `k: "d"`. None, or
+ * unreadable: not Dion — VK is the server's own calls' default.
+ */
+internal fun loginsOnDion(json: String): Boolean = runCatching {
+    org.json.JSONObject(json).optJSONArray("groups")?.optJSONArray(0)?.optJSONObject(0)?.optString("k") == LOGIN_KIND_DION
+}.getOrDefault(false)
+
+/** shared/turn_logins.rs `KIND_DION`. */
+private const val LOGIN_KIND_DION = "d"
+
+/**
  * The streams a run's core is asked for (`-n`): what its command line carries and what «Логи» say the run started with.
  * «По хешам» by account: «Потоки на хеш» on every hash the core takes (it makes the total itself, rust-client run_streams).
  */
@@ -505,7 +523,19 @@ object TunnelManager {
         set(value) {
             field = value
             publishTaken()
+            publishStartOnDion()
         }
+
+    /**
+     * The running process moved to the other provider (its `PROVIDER`): false again with each new run and each new process,
+     * which start from the parameters — a restart after a move to Dion has it in them (`provider`, `providerMoved`).
+     */
+    @Volatile
+    private var startSwitched = false
+
+    private fun publishStartOnDion() {
+        startOnDion.value = currentParams?.let { runStartsOnDion(it, startSwitched) } ?: false
+    }
 
     // Card p3-apply-bar: what the run's start read of its profile (RunRead), beside the parameters made from it. Set
     // where a run's parameters are first set (a start, a switch), kept by every restart the run makes itself, moved by
@@ -536,6 +566,7 @@ object TunnelManager {
      */
     private fun installRun(read: RunRead?, params: TunnelParams?) {
         currentRead = read
+        startSwitched = false
         currentParams = params
         reconnecting.value = false
         serverFallbackOn.value = params?.serverFallback == true
@@ -633,6 +664,12 @@ object TunnelManager {
      * follows that process's [TunnelStartupProgress], which only moves forward.
      */
     internal val startProgress = MutableStateFlow<TunnelStartupStage?>(null)
+    /**
+     * Card p3-ping-light (PL-9, the operator 2026-12-15): the run's access is Dion's, so the line under «Подключение…» names
+     * Dion. Set from the run's parameters ([runStartsOnDion]) as they are set, at each new process, and at the core's move
+     * to the other provider (`PROVIDER`).
+     */
+    internal val startOnDion = MutableStateFlow(false)
     /** This process sent its TUNCONF: of a start, only the VPN interface is left. */
     internal val tunconfHere: StateFlow<Boolean> = tunconfThisProcess
     /** P3 §1.9: at rest, where a stream count is no news. */
@@ -1322,6 +1359,10 @@ object TunnelManager {
             is TunnelEventParser.Event.Identity -> noteVkIdentity(event, identity)
             is TunnelEventParser.Event.Provider -> {
                 identity.providerSwitched = true
+                if (processIdentity === identity) {
+                    startSwitched = true
+                    publishStartOnDion()
+                }
                 updateProcessLog(identity, "provider_${event.provider}", providerLine(event), 30, false, LogLevel.LOG)
             }
             is TunnelEventParser.Event.Error -> {
@@ -2188,6 +2229,8 @@ object TunnelManager {
         nativeProcessPid = processIdOf(startedProcess)
         processIdentity = identity
         startProgress.value = identity.startupProgress.stage()
+        startSwitched = false
+        publishStartOnDion()
         running.value = true
         startUptimeTimer()
         wrapAuthTimeoutCount = 0
