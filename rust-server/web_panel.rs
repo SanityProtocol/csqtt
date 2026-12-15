@@ -8432,7 +8432,7 @@ const PANEL_HTML: &str = concat!(
                 <h3>Потоки для выбранных</h3>
                 <div class="input-group">
                     <label for="hubWorkersInput">Потоки</label>
-                    <input type="number" id="hubWorkersInput" class="workers-input" min="3" max="100" step="1" inputmode="numeric" placeholder="без ограничения" oninput="workersValue(this.id)">
+                    <input type="number" id="hubWorkersInput" class="workers-input" min="3" max="100" step="1" inputmode="numeric" placeholder="без своего ограничения" oninput="workersValue(this.id)">
                     <span class="hint">клиент может взять меньше · 3–100</span>
                 </div>
                 <div class="btns">
@@ -9381,6 +9381,7 @@ const PANEL_HTML: &str = concat!(
         // a key of a group with no limit of its own takes the group's: the empty field says which it is
         function nameNoLimit(inputId, inGroup) {
             document.getElementById(inputId).placeholder = inGroup ? 'как у группы' : 'без ограничения';
+            workersValue(inputId); // a red hint says the new meaning at once (the verify's V2)
         }
         function togglePasswordReveal(id, btn) {
             const input = document.getElementById(id);
@@ -13606,10 +13607,16 @@ mod tests {
             let at = page.find(&format!("<input type=\"number\" id=\"{id}\" class=\"workers-input\" min=\"3\" max=\"100\""));
             at.map(|at| page[at..at + page[at..].find('>').unwrap()].to_owned())
         };
-        for id in ["new_workers", "edit_workers", "group_workers", "hubWorkersInput"] {
+        for (id, empty) in [
+            ("new_workers", "без ограничения"),
+            ("edit_workers", "без ограничения"),
+            ("group_workers", "без ограничения"),
+            // the batch sets keys in groups too, where an empty field takes the group's (the verify's V1)
+            ("hubWorkersInput", "без своего ограничения"),
+        ] {
             let tag = field(PANEL_HTML, id).unwrap_or_else(|| panic!("{id}"));
             assert!(tag.contains("oninput=\"workersValue(this.id)\""), "{id}");
-            assert!(tag.contains("placeholder=\"без ограничения\""), "{id}");
+            assert!(tag.contains(&format!("placeholder=\"{empty}\"")), "{id}");
         }
         assert!(field(GROUP_ADMIN_HTML, "hubWorkersInput").unwrap().contains("placeholder=\"как у группы\""));
         for page in [PANEL_HTML, GROUP_ADMIN_HTML] {
