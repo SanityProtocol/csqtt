@@ -419,6 +419,12 @@ pub struct Database {
     /// never exported, never set by hand
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub dion_room: String,
+    /// «Название подключения» (card p3-link-titles, S11): the template every link's title is made from, each time a link,
+    /// QR or feed is made — `{client}`, `{group}`, `{server}` and the owner's own words. None = «Имя клиента»
+    /// (`LINK_TITLE_DEFAULT`), the default; an empty one = no titles (links as before the card). Meta row `link_title`,
+    /// only while it is not the default
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_title: Option<String>,
     /// Card p3-ice-in-channel (plan §3b): «Проверка по DTLS» of «Защита от сканеров» — a DTLS hello is answered only from
     /// an address a fresh ICE check opened. Card p3-server-panel-fixes: ON unless switched off (the operator, 2026-12-13:
     /// «Everywhere, swg too») — so the field says «off», and a store, a legacy JSON or a `Database::default()` with nothing
@@ -488,6 +494,45 @@ impl TrafficSnapshot {
     }
 }
 
+/// «Имя клиента», the title setting's default (card p3-link-titles): the password's name
+pub const LINK_TITLE_DEFAULT: &str = "{client}";
+/// A title is cut to this many characters (code points) — the app cuts a link's `name` the same way (S11, agreed with
+/// swg-panel's titles)
+pub const LINK_TITLE_MAX: usize = 40;
+/// The longest template the panel takes, in characters (its field's `maxlength`)
+pub const LINK_TITLE_TEMPLATE_MAX: usize = 200;
+
+/// A connection's title from the template (card p3-link-titles, S11): each `{client}`, `{group}`, `{server}` replaced in
+/// one pass (a name that holds a token's text stays as it is), any other text kept; then cleaned as `clean_link_title`.
+/// Empty = no title.
+pub fn make_link_title(template: &str, client: &str, group: &str, server: &str) -> String {
+    let mut made = String::with_capacity(template.len() + client.len() + group.len() + server.len());
+    let mut rest = template;
+    while let Some(at) = rest.find('{') {
+        made.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        let (value, taken) = [("{client}", client), ("{group}", group), ("{server}", server)]
+            .iter()
+            .find(|(token, _)| tail.starts_with(token))
+            .map_or(("{", 1), |(token, value)| (*value, token.len()));
+        made.push_str(value);
+        rest = &tail[taken..];
+    }
+    made.push_str(rest);
+    clean_link_title(&made)
+}
+
+/// The one clean-up of a title, swg-panel's and the app's too: whitespace runs (line breaks included) become one space
+/// first, then the control characters left go; spaces and the separators `· - – — | / , :` come off both ends; the rest is
+/// cut to `LINK_TITLE_MAX` characters and its end trimmed again.
+pub fn clean_link_title(raw: &str) -> String {
+    const ENDS: &[char] = &[' ', '·', '-', '–', '—', '|', '/', ',', ':'];
+    let squeezed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let kept: String = squeezed.chars().filter(|c| !c.is_control()).collect();
+    let cut: String = kept.trim_matches(ENDS).chars().take(LINK_TITLE_MAX).collect();
+    cut.trim_matches(ENDS).to_owned()
+}
+
 /// The hashes a participant's link carries, and S8 sends over its connection: its own, else, in token mode, the owner's
 /// (`owner`: its group's, else the server's default). Never a token (M-169). One function for both, so they never differ.
 pub fn link_hashes(own: &str, token_mode: bool, owner: &str) -> Vec<String> {
@@ -525,6 +570,16 @@ impl Database {
     /// The order «С сервера»'s logins are made in (card p3-dion): the main provider and the room.
     pub fn call_order(&self) -> crate::vk_server::Order {
         crate::vk_server::Order { dion_first: self.prov() == PROV_DION, room: self.dion_room.clone() }
+    }
+
+    /// The template of «Название подключения» in force (card p3-link-titles): the stored one, else «Имя клиента».
+    pub fn link_title_template(&self) -> &str {
+        self.link_title.as_deref().unwrap_or(LINK_TITLE_DEFAULT)
+    }
+
+    /// Stores `template` as «Название подключения»: the default is stored as nothing (no meta row).
+    pub fn set_link_title(&mut self, template: String) {
+        self.link_title = (template != LINK_TITLE_DEFAULT).then_some(template);
     }
 
     /// `link_hashes`'s inputs for the main password: its own hashes, else the server's default.
@@ -1455,6 +1510,8 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
         ("main_old_app_at", optional_time(db.main_old_app_at)),
         ("main_clock_off_at", optional_time(db.main_clock_off_at)),
         ("main_wrap_at", optional_time(db.main_wrap_at)),
+        // card p3-link-titles: only while not the default; an empty template is a row of its own (no titles)
+        ("link_title", db.link_title.clone()),
     ] {
         match value {
             Some(value) => transaction
@@ -1743,6 +1800,7 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                 "main_old_app_at" => db.main_old_app_at = value.parse().ok(),
                 "main_clock_off_at" => db.main_clock_off_at = value.parse().ok(),
                 "main_wrap_at" => db.main_wrap_at = value.parse().ok(),
+                "link_title" => db.set_link_title(value),
                 _ => {}
             }
         }
@@ -2446,6 +2504,56 @@ mod tests {
         database.teams_links = "https://calls.myteam.mail.ru/join/abcdefghijklmnop1,https://calls.myteam.mail.ru/join/abcdefghijklmnop2".to_owned();
         save_database(&directory, &database).expect("save database");
         assert_eq!(load_database(&directory).expect("load database").teams_links, database.teams_links);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// Card p3-link-titles (S11, D2): the one rule of a title — tokens in one pass, whitespace squeezed before the control
+    /// characters go, the separators off both ends, 40 characters, the end trimmed again; empty = none.
+    #[test]
+    fn a_title_is_made_by_one_rule() {
+        use super::{clean_link_title, make_link_title};
+        let make = |template: &str| make_link_title(template, "Маша", "Друзья", "vpn.example.net");
+        assert_eq!(make("{client}"), "Маша");
+        assert_eq!(make("{client} · {group}"), "Маша · Друзья");
+        assert_eq!(make("{group}/{client} — {server}"), "Друзья/Маша — vpn.example.net");
+        assert_eq!(make("Дом {client}"), "Дом Маша", "the owner's own words stay");
+        assert_eq!(make("{Client} {nope} {client"), "{Client} {nope} {client", "only the three tokens, exactly");
+        assert_eq!(make(""), "", "an empty template: no title");
+        assert_eq!(make_link_title("{client} · {group}", "{group}", "x", "h"), "{group} · x", "a name holding a token stays as it is");
+        // an empty token: its separator goes at an end, stays in the middle (the stated trade-off)
+        let groupless = |template: &str| make_link_title(template, "Ноутбук", "", "1.2.3.4");
+        assert_eq!(groupless("{client} · {group}"), "Ноутбук");
+        assert_eq!(groupless("{group} / {client}"), "Ноутбук");
+        assert_eq!(groupless("{client} · {group} · {server}"), "Ноутбук · · 1.2.3.4");
+        assert_eq!(make_link_title("{client}", "", "", "h"), "", "a client with no name gives no title by default");
+        assert_eq!(make_link_title("{group} · ", "Маша", "", "h"), "", "only separators left: no title");
+        // whitespace (line breaks too) squeezed first, then the control characters go: «a\nb» stays two words
+        assert_eq!(clean_link_title("  Маша\n\tи\r\nДаша  "), "Маша и Даша");
+        assert_eq!(clean_link_title("Ма\u{0}ша\u{7f}"), "Маша");
+        assert_eq!(clean_link_title("— Маша | ,:"), "Маша");
+        // 40 characters (code points), never a pair split; a cut that ends on a separator is trimmed again
+        let long = "Ж".repeat(45);
+        assert_eq!(clean_link_title(&long).chars().count(), 40);
+        let emoji = "😀".repeat(41);
+        assert_eq!(clean_link_title(&emoji), "😀".repeat(40));
+        assert_eq!(clean_link_title(&format!("{} · хвост", "а".repeat(38))), "а".repeat(38), "the cut ends on « ·», which comes off");
+    }
+
+    /// Card p3-link-titles (D3): «Имя клиента» is stored as nothing, any other template (an empty one too) as a row of its
+    /// own, read back as it was written.
+    #[test]
+    fn the_link_title_round_trips_through_the_store() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let directory = std::env::temp_dir().join(format!("csqtt-link-title-test-{unique}"));
+        let mut database = Database::default();
+        assert_eq!(database.link_title_template(), super::LINK_TITLE_DEFAULT);
+        for template in ["{client} · {group}", "", "{client}"] {
+            database.set_link_title(template.to_owned());
+            assert_eq!(database.link_title.is_none(), template == super::LINK_TITLE_DEFAULT, "{template:?}");
+            save_database(&directory, &database).expect("save database");
+            let loaded = load_database(&directory).expect("load database");
+            assert_eq!((loaded.link_title.as_deref(), loaded.link_title_template()), (database.link_title.as_deref(), template));
+        }
         let _ = std::fs::remove_dir_all(&directory);
     }
 

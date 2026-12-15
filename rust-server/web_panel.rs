@@ -112,6 +112,16 @@ struct SettingsRequest {
     /// «Только DTLS» (card p3-server-panel-fixes)
     #[serde(default)]
     dtls_only: Option<bool>,
+    /// «Название подключения» (card p3-link-titles): the template, `{client}` = «Имя клиента»
+    #[serde(default)]
+    link_title: Option<String>,
+}
+
+/// The preview of «Название подключения» (card p3-link-titles): a template not stored
+#[derive(Deserialize)]
+struct LinkTitlePreviewRequest {
+    #[serde(default)]
+    link_title: String,
 }
 
 #[derive(Clone, Copy)]
@@ -469,6 +479,7 @@ fn make_client_link(
     owner_hashes: &str,
     vk_calls: &str,
     calls: &crate::teams_links::LinkCalls,
+    title: &str,
 ) -> String {
     let mut payload = format!(
         "connect?v=2&host={}&peer={}",
@@ -516,13 +527,38 @@ fn make_client_link(
         payload.push_str("&prov=");
         payload.push_str(calls.prov);
     }
+    // card p3-link-titles (S11): the connection's title, last; none written when it is empty, so the link is the one a
+    // server before the card made — an app before the card ignores the key, as any it does not know
+    if !title.is_empty() {
+        payload.push_str("&name=");
+        payload.push_str(&url_encode(title));
+    }
     encrypt_csqtt_link(&payload)
+}
+
+/// The name `{client}` stands for (card p3-link-titles): the password's own, «Владелец» for the main one — the names the
+/// clients list and the feeds give them; a client with none gives none.
+const OWNER_NAME: &str = "Владелец";
+
+/// The title of a link (card p3-link-titles, S11): «Название подключения»'s template made from the entry's names — the main
+/// password's with `entry` None — and `host`, the address the link dials. Empty = no title.
+fn link_title(db: &model::Database, entry: Option<&model::PasswordEntry>, host: &str) -> String {
+    let (client, group) = title_names(db, entry);
+    model::make_link_title(db.link_title_template(), client, group, host)
+}
+
+/// What `{client}` and `{group}` stand for in an entry's title — the main password's with `entry` None.
+fn title_names<'a>(db: &'a model::Database, entry: Option<&'a model::PasswordEntry>) -> (&'a str, &'a str) {
+    match entry {
+        Some(entry) => (entry.name.as_str(), db.groups.get(&entry.group_id).map_or("", |g| g.name.as_str())),
+        None => (OWNER_NAME, ""),
+    }
 }
 
 #[inline]
 fn make_main_link(host: &str, port: u16, db: &model::Database) -> String {
     let (own, token_mode, owner) = db.main_link_inputs();
-    make_client_link(host, port, &db.main_password, own, token_mode, owner, db.vk_calls(), &crate::teams_links::link_calls(db))
+    make_client_link(host, port, &db.main_password, own, token_mode, owner, db.vk_calls(), &crate::teams_links::link_calls(db), &link_title(db, None, host))
 }
 
 /// The owner's hashes a token-mode participant of `group_id` gets: the group's own, else the server's default.
@@ -539,7 +575,7 @@ fn make_entry_link(
     db: &model::Database,
 ) -> String {
     let (own, token_mode, owner) = db.entry_link_inputs(entry);
-    make_client_link(host, port, password, own, token_mode, owner, db.vk_calls(), &crate::teams_links::link_calls(db))
+    make_client_link(host, port, password, own, token_mode, owner, db.vk_calls(), &crate::teams_links::link_calls(db), &link_title(db, Some(entry), host))
 }
 
 const CAESAR_SHIFT: u8 = 47;
@@ -1337,6 +1373,8 @@ async fn settings_get(State(state): State<WebState>) -> impl IntoResponse {
         "auto_restart_interval_hours": db.auto_restart_interval_hours(),
         "vk_hashes": vk_hashes,
         "vk_calls": db.vk_calls(),
+        // card p3-link-titles: «Название подключения», the template in force (`{client}` = «Имя клиента»)
+        "link_title": db.link_title_template(),
         // card p3-teams-links: the server's own VK Teams links, read only — each with when it was last joined (made or
         // checked) since the server started, null before its first check
         "teams_links": crate::teams_links::stored(&db.teams_links).iter().map(|link| serde_json::json!({
@@ -1487,6 +1525,42 @@ async fn dion_account_delete(State(state): State<WebState>) -> Response {
     Json(status).into_response()
 }
 
+/// A template «Название подключения» takes (card p3-link-titles): at most `LINK_TITLE_TEMPLATE_MAX` characters, the panel
+/// field's own limit.
+fn link_title_template_ok(template: &str) -> Result<(), &'static str> {
+    if template.chars().count() > model::LINK_TITLE_TEMPLATE_MAX {
+        return Err("Название подключения: не длиннее 200 знаков");
+    }
+    Ok(())
+}
+
+/// The row «Название подключения»'s example is made for (card p3-link-titles): the first by name of the named clients in a
+/// group, else of the named clients, else the main password — so the example fills every token it can.
+fn link_title_example_entry(db: &model::Database) -> Option<&model::PasswordEntry> {
+    fn first<'a>(entries: impl Iterator<Item = &'a model::PasswordEntry>) -> Option<&'a model::PasswordEntry> {
+        entries.min_by(|a, b| a.name.cmp(&b.name))
+    }
+    let named = || db.passwords.values().filter(|entry| !entry.name.trim().is_empty());
+    first(named().filter(|entry| db.groups.contains_key(&entry.group_id))).or_else(|| first(named()))
+}
+
+/// `POST /api/settings/link-title-preview` (card p3-link-titles): the title a template not yet stored gives the example
+/// row — made by the links' own rule, so the panel repeats none of it.
+async fn link_title_preview(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Json(request): Json<LinkTitlePreviewRequest>,
+) -> Response {
+    if let Err(message) = link_title_template_ok(&request.link_title) {
+        return (StatusCode::BAD_REQUEST, message).into_response();
+    }
+    let host = resolve_client_host(&headers, &state).await;
+    let db = state.app.db.read().await;
+    let (client, group) = title_names(&db, link_title_example_entry(&db));
+    let title = model::make_link_title(&request.link_title, client, group, &host);
+    Json(serde_json::json!({ "title": title })).into_response()
+}
+
 async fn settings_post(
     State(state): State<WebState>,
     Json(request): Json<SettingsRequest>,
@@ -1561,6 +1635,11 @@ async fn settings_post(
         Some(model::PROV_DION) => Some(model::PROV_DION.to_owned()),
         Some(_) => return (StatusCode::BAD_REQUEST, "prov must be vk or dion").into_response(),
     };
+    if let Some(template) = request.link_title.as_deref()
+        && let Err(message) = link_title_template_ok(template)
+    {
+        return (StatusCode::BAD_REQUEST, message).into_response();
+    }
     let requested_auto_restart_interval = request.auto_restart_interval_hours;
     let (revision, retired_main_password, applied_dns) = {
         let mut db = state.app.db.write().await;
@@ -1601,6 +1680,9 @@ async fn settings_post(
         }
         if let Some(on) = request.dtls_only {
             db.dtls_only_off = !on;
+        }
+        if let Some(template) = request.link_title {
+            db.set_link_title(template);
         }
         (
             state.app.db_persistence.submit(db.clone()),
@@ -2133,16 +2215,8 @@ async fn clients_create(
                 wrap_at: None,
             },
         );
-        let link = make_client_link(
-            &host,
-            peer_port,
-            &password,
-            &vk_hashes,
-            request.vk_token,
-            owner_hashes(&db, &group_id),
-            db.vk_calls(),
-            &crate::teams_links::link_calls(&db),
-        );
+        // the entry just stored, through the one maker of a client's link (its hashes, group and title)
+        let link = make_entry_link(&host, peer_port, &password, &db.passwords[&password], &db);
         let revision = state.app.db_persistence.submit(db.clone());
         (password, expires, revision, link, sub_uuid)
     };
@@ -2775,6 +2849,9 @@ struct ServerExportData {
     /// and its room are never in the file
     #[serde(default)]
     prov: String,
+    /// «Название подключения» (card p3-link-titles): the template; none in an older file, which keeps the server's own
+    #[serde(default)]
+    link_title: Option<String>,
     groups: std::collections::BTreeMap<String, ClientGroup>,
     routing_rules: std::collections::BTreeMap<String, RoutingRule>,
     clients: Vec<ExportClientEntry>,
@@ -2852,6 +2929,7 @@ async fn api_export_get(State(state): State<WebState>) -> impl IntoResponse {
         vk_hashes: db.vk_hashes.clone(),
         vk_calls: db.vk_calls().to_owned(),
         prov: db.prov().to_owned(),
+        link_title: Some(db.link_title_template().to_owned()),
         groups: db.groups.clone(),
         routing_rules: db.routing_rules.clone(),
         clients,
@@ -2984,6 +3062,11 @@ async fn api_import_post(
                 model::PROV_VK => db.prov = String::new(),
                 model::PROV_DION => db.prov = model::PROV_DION.to_owned(),
                 _ => {}
+            }
+            if let Some(template) = export.link_title
+                && link_title_template_ok(&template).is_ok()
+            {
+                db.set_link_title(template);
             }
         }
         state.app.db_persistence.submit(db.clone())
@@ -3386,11 +3469,13 @@ async fn client_sub_json(
     {
         let main_peer_port = state.app.listen.port();
         let link = make_main_link(&host, main_peer_port, &db);
+        // card p3-link-titles: the feed names its item by the link's title, else as before
+        let title = link_title(&db, None, &host);
         return (
             StatusCode::OK,
             Json(serde_json::json!({
                 "ok": true,
-                "name": "Владелец",
+                "name": if title.is_empty() { OWNER_NAME } else { title.as_str() },
                 "link": link,
                 "sub_uuid": db.main_sub_uuid,
             })),
@@ -3414,7 +3499,11 @@ async fn client_sub_json(
         entry.dtls_port
     };
     let link = make_entry_link(&host, client_peer_port, password, entry, &db);
-    let client_name = if entry.name.is_empty() {
+    // card p3-link-titles: the feed names its item by the link's title, else as before
+    let title = link_title(&db, Some(entry), &host);
+    let client_name = if !title.is_empty() {
+        title
+    } else if entry.name.is_empty() {
         "Клиент".to_string()
     } else {
         entry.name.clone()
@@ -3528,7 +3617,11 @@ async fn group_sub_json(
             };
             let link =
                 make_entry_link(&host, client_peer_port, password, entry, &db);
-            let name = if entry.name.is_empty() {
+            // card p3-link-titles: the feed names its item by the link's title, else as before
+            let title = link_title(&db, Some(entry), &host);
+            let name = if !title.is_empty() {
+                title
+            } else if entry.name.is_empty() {
                 "Клиент".to_string()
             } else {
                 entry.name.clone()
@@ -5735,6 +5828,7 @@ fn web_router(app: &Arc<App>) -> Router {
         .route("/api/stats", get(stats))
         .route("/api/memory/trim", post(memory_trim))
         .route("/api/settings", get(settings_get).post(settings_post))
+        .route("/api/settings/link-title-preview", post(link_title_preview))
         .route("/api/vk-account", get(vk_account_get).post(vk_account_post).delete(vk_account_delete))
         .route("/api/dion-account", get(dion_account_get).post(dion_account_post).delete(dion_account_delete))
         .route("/api/clients", get(clients_get).post(clients_create))
@@ -8383,6 +8477,32 @@ const PANEL_HTML: &str = concat!(
                 </div>
             </div>
             <div class="card">
+                <h3>Название подключения</h3>
+                <span class="s">Так приложение назовёт подключение, добавленное по ссылке, QR-коду или подписке.</span>
+                <div class="input-group">
+                    <label for="linkTitleSelect">Название</label>
+                    <select id="linkTitleSelect" onchange="linkTitleChanged()">
+                        <option value="client">Имя клиента</option>
+                        <option value="own">Своё…</option>
+                    </select>
+                    <span class="hint">Приложения, которые не умеют читать название, называют подключение сами.</span>
+                </div>
+                <div class="input-group" id="linkTitleOwn" style="display: none;">
+                    <label for="linkTitleInput">Своё название</label>
+                    <input id="linkTitleInput" maxlength="200" placeholder="Пусто — без названия" autocomplete="off" spellcheck="false" oninput="linkTitleChanged()">
+                    <div class="btns link-title-tokens">
+                        <button type="button" class="btn btn-sm" onclick="insertLinkTitleToken('{client}')"><svg class="ic" aria-hidden="true"><use href="#i-plus"></use></svg>Клиент <span class="mono tok">{client}</span></button>
+                        <button type="button" class="btn btn-sm" onclick="insertLinkTitleToken('{group}')"><svg class="ic" aria-hidden="true"><use href="#i-plus"></use></svg>Группа <span class="mono tok">{group}</span></button>
+                        <button type="button" class="btn btn-sm" onclick="insertLinkTitleToken('{server}')"><svg class="ic" aria-hidden="true"><use href="#i-plus"></use></svg>Сервер <span class="mono tok">{server}</span></button>
+                    </div>
+                    <span class="hint">Длиннее 40 символов обрезается.</span>
+                </div>
+                <span class="hint" id="linkTitlePreview"></span>
+                <div class="btns">
+                    <button class="btn btn-tonal btn-sm" id="linkTitleSaveBtn" onclick="saveLinkTitle()" disabled>Сохранить</button>
+                </div>
+            </div>
+            <div class="card">
                 <h3>Аккаунт Dion сервера</h3>
                 <span class="s" id="dionAccountState">Нет. Dion сервер не использует.</span>
                 <div class="input-group" id="dionAccountGive">
@@ -9173,7 +9293,7 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <div class="api-card-body">
                     <p style="font-size: 12px; color: var(--text-muted);">
-                        Получение и сохранение настроек: главный пароль, DNS, интервал автоперезапуска, ссылки VK сервера (<code>vk_hashes</code>), звонки (<code>vk_calls</code>: own, hashes, server), провайдер (<code>prov</code>: vk, dion), защита от сканеров (<code>ice_lock</code> — проверка по DTLS, <code>dtls_only</code> — только DTLS). GET также отдаёт ссылки VK Teams и комнату Dion сервера.
+                        Получение и сохранение настроек: главный пароль, DNS, интервал автоперезапуска, ссылки VK сервера (<code>vk_hashes</code>), звонки (<code>vk_calls</code>: own, hashes, server), провайдер (<code>prov</code>: vk, dion), защита от сканеров (<code>ice_lock</code> — проверка по DTLS, <code>dtls_only</code> — только DTLS), название подключения (<code>link_title</code>: шаблон с <code>{client}</code>, <code>{group}</code>, <code>{server}</code>; <code>{client}</code> — имя клиента, по умолчанию; пустой — без названия). GET также отдаёт ссылки VK Teams и комнату Dion сервера. <code>POST /api/settings/link-title-preview</code> с <code>{"link_title": …}</code> возвращает пример названия, не сохраняя шаблон.
                     </p>
                 </div>
             </div>
@@ -9623,6 +9743,7 @@ const PANEL_HTML: &str = concat!(
             savedVkCalls = ['hashes', 'server'].includes(x.vk_calls) ? x.vk_calls : 'own';
             renderCalls(x);
             renderIceLock(x.ice_lock);
+            renderLinkTitle(x);
             const vkCallsSelect = document.getElementById('vkCallsSelect');
             if (vkCallsSelect) vkCallsSelect.value = savedVkCalls;
             document.getElementById('mainpass').value = savedMainPassword;
@@ -10831,6 +10952,7 @@ const PANEL_HTML: &str = concat!(
                 filtered.vk_hashes = data.vk_hashes;
                 filtered.vk_calls = data.vk_calls;
                 filtered.prov = data.prov;
+                filtered.link_title = data.link_title;
             }
             return filtered;
         }
@@ -11226,7 +11348,77 @@ const PANEL_HTML: &str = concat!(
             if (selectAll) selectAll.checked = false;
             renderHubClientsList();
             updateHubSelectedCount();
+            // an edit not saved is dropped as the other fields' are; the example is read again — names may have changed
+            renderLinkTitle(null);
             document.getElementById('linksAndTokensDlg').showModal();
+        }
+
+        // «Название подключения» (card p3-link-titles, S11): the template — `{client}` is «Имя клиента», any other the owner's
+        // own words with {client}, {group}, {server}; the server makes every title (and the example) by one rule, so nothing
+        // of it is repeated here
+        let savedLinkTitle = '{client}';
+        let linkTitlePreviewTimer = null;
+        let linkTitlePreviewSeq = 0;
+        function wantedLinkTitle() {
+            return document.getElementById('linkTitleSelect')?.value === 'own' ? document.getElementById('linkTitleInput').value : '{client}';
+        }
+        function renderLinkTitle(x) {
+            if (x) savedLinkTitle = typeof x.link_title === 'string' ? x.link_title : '{client}';
+            const select = document.getElementById('linkTitleSelect');
+            const input = document.getElementById('linkTitleInput');
+            if (!select || !input) return;
+            select.value = savedLinkTitle === '{client}' ? 'client' : 'own';
+            input.value = savedLinkTitle;
+            linkTitleChanged();
+        }
+        function linkTitleChanged() {
+            const own = document.getElementById('linkTitleSelect')?.value === 'own';
+            document.getElementById('linkTitleOwn').style.display = own ? '' : 'none';
+            const button = document.getElementById('linkTitleSaveBtn');
+            if (button) button.disabled = wantedLinkTitle() === savedLinkTitle;
+            clearTimeout(linkTitlePreviewTimer);
+            linkTitlePreviewTimer = setTimeout(previewLinkTitle, 250);
+        }
+        async function previewLinkTitle() {
+            const seq = ++linkTitlePreviewSeq;
+            const r = await api('/api/settings/link-title-preview', { method: 'POST', body: JSON.stringify({ link_title: wantedLinkTitle() }) }).catch(() => null);
+            if (seq !== linkTitlePreviewSeq) return;
+            const line = document.getElementById('linkTitlePreview');
+            if (!line) return;
+            if (!r || !r.ok) {
+                line.textContent = (r && r.status === 400 && await r.text()) || 'Пример не получен';
+                line.classList.add('bad');
+                return;
+            }
+            const title = (await r.json()).title || '';
+            line.classList.remove('bad');
+            line.textContent = title ? `Пример: «${title}»` : 'Пример: без названия — приложение назовёт подключение как раньше';
+        }
+        function insertLinkTitleToken(token) {
+            const input = document.getElementById('linkTitleInput');
+            const start = input.selectionStart ?? input.value.length;
+            const end = input.selectionEnd ?? start;
+            input.value = input.value.slice(0, start) + token + input.value.slice(end);
+            input.focus();
+            input.setSelectionRange(start + token.length, start + token.length);
+            linkTitleChanged();
+        }
+        async function saveLinkTitle() {
+            const wanted = wantedLinkTitle();
+            const button = document.getElementById('linkTitleSaveBtn');
+            if (button) button.disabled = true;
+            // a network error or a timeout is a failed save too: «Сохранить» comes back, the owner is told
+            const r = await api('/api/settings', { method: 'POST', body: JSON.stringify({ link_title: wanted }) }).catch(() => null);
+            if (r && r.ok) {
+                savedLinkTitle = wanted;
+                renderLinkTitle(null);
+                showToast('Название подключения сохранено');
+                // the links on the cards and in their QR codes carry the title from now on
+                await loadClients();
+            } else {
+                if (button) button.disabled = false;
+                showToast((r && r.status === 400 && await r.text()) || 'Не удалось сохранить название подключения', 'error');
+            }
         }
 
         let savedVkCalls = 'own';
@@ -12680,16 +12872,16 @@ mod tests {
     #[test]
     fn a_link_carries_the_servers_teams_links_under_a_key_of_their_own() {
         let teams = vec![crate::vk_teams::link_of("abcdefghijklmnopqrstuvwxyz012345")];
-        let link = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "vkhash0123456789", false, "", "hashes", &crate::teams_links::LinkCalls { teams: teams.clone(), ..Default::default() })).unwrap();
+        let link = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "vkhash0123456789", false, "", "hashes", &crate::teams_links::LinkCalls { teams: teams.clone(), ..Default::default() }, "")).unwrap();
         assert!(link.contains("&hashes=vkhash0123456789&"), "{link}");
         assert!(link.ends_with("&teams=https%3A%2F%2Fcalls.myteam.mail.ru%2Fjoin%2Fabcdefghijklmnopqrstuvwxyz012345"), "{link}");
         let hashes = link.split('&').find_map(|pair| pair.strip_prefix("hashes=")).unwrap();
         assert!(!hashes.contains("myteam"), "an app before card B takes `hashes=` for VK hashes");
-        let none = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "vkhash0123456789", false, "", "hashes", &crate::teams_links::LinkCalls::default())).unwrap();
+        let none = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "vkhash0123456789", false, "", "hashes", &crate::teams_links::LinkCalls::default(), "")).unwrap();
         assert!(!none.contains("teams="), "{none}");
         // card p3-dion: the room whole under `dion=`, Dion first as `prov=dion`, after the Teams links
         let calls = crate::teams_links::LinkCalls { teams: teams.clone(), dion: vec![crate::dion::link_of("kqz-mtr-wpa")], prov: "dion" };
-        let dion = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "vkhash0123456789", false, "", "hashes", &calls)).unwrap();
+        let dion = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "vkhash0123456789", false, "", "hashes", &calls, "")).unwrap();
         assert!(dion.ends_with("&dion=https%3A%2F%2Fdion.vc%2Fevent%2Fkqz-mtr-wpa&prov=dion"), "{dion}");
         assert!(!none.contains("dion=") && !none.contains("prov="), "VK first with no room says nothing: {none}");
         // the owner's VK-links field refuses a Teams link, which would ride in `hashes=`
@@ -12700,14 +12892,14 @@ mod tests {
 
     #[test]
     fn a_link_says_calls_only_for_a_way_that_is_not_the_default() {
-        let own = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", false, "h1", "own", &crate::teams_links::LinkCalls::default())).unwrap();
+        let own = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", false, "h1", "own", &crate::teams_links::LinkCalls::default(), "")).unwrap();
         assert!(!own.contains("calls="), "{own}");
         let hashes =
-            decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", false, "h1", "hashes", &crate::teams_links::LinkCalls::default())).unwrap();
+            decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", false, "h1", "hashes", &crate::teams_links::LinkCalls::default(), "")).unwrap();
         assert!(hashes.ends_with("&calls=hashes"), "{hashes}");
         // «С сервера» (D7): `calls=server`, and no port of the panel — a first login comes from the tunnel's port (Q30)
         let server =
-            decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", false, "", "server", &crate::teams_links::LinkCalls::default())).unwrap();
+            decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", false, "", "server", &crate::teams_links::LinkCalls::default(), "")).unwrap();
         assert!(server.ends_with("&calls=server") && !server.contains("api="), "{server}");
         let mut db = crate::model::Database::default();
         assert_eq!(db.vk_calls(), "own");
@@ -12723,7 +12915,7 @@ mod tests {
 
     #[test]
     fn make_client_link_contains_password_and_aes_roundtrip() {
-        let link = make_client_link("1.2.3.4", 46000, "abc1234567890123", "", false, "", "own", &crate::teams_links::LinkCalls::default());
+        let link = make_client_link("1.2.3.4", 46000, "abc1234567890123", "", false, "", "own", &crate::teams_links::LinkCalls::default(), "");
         assert!(link.starts_with("csqtt://"));
         let decrypted = decrypt_csqtt_link(&link).expect("must decrypt");
         assert!(decrypted.contains("password=abc1234567890123"));
@@ -12734,16 +12926,16 @@ mod tests {
     #[test]
     fn no_link_carries_a_token() {
         // M-169: token mode hands out the owner's hashes, never a token; own hashes win; no owner hashes → no credential
-        let token_mode = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", true, "h1,h2", "own", &crate::teams_links::LinkCalls::default()))
+        let token_mode = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", true, "h1,h2", "own", &crate::teams_links::LinkCalls::default(), ""))
             .expect("must decrypt");
         assert!(token_mode.contains("&hashes=h1+h2"), "{token_mode}");
-        let own = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "own1", true, "h1,h2", "own", &crate::teams_links::LinkCalls::default()))
+        let own = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "own1", true, "h1,h2", "own", &crate::teams_links::LinkCalls::default(), ""))
             .expect("must decrypt");
         assert!(own.contains("&hashes=own1") && !own.contains("h1"), "{own}");
-        let bare = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", true, "", "own", &crate::teams_links::LinkCalls::default()))
+        let bare = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", true, "", "own", &crate::teams_links::LinkCalls::default(), ""))
             .expect("must decrypt");
         assert!(!bare.contains("hashes=") && !bare.contains("token="), "{bare}");
-        let not_token_mode = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", false, "h1", "own", &crate::teams_links::LinkCalls::default()))
+        let not_token_mode = decrypt_csqtt_link(&make_client_link("1.2.3.4", 46000, "client-pass-0001", "", false, "h1", "own", &crate::teams_links::LinkCalls::default(), ""))
             .expect("must decrypt");
         assert!(!not_token_mode.contains("hashes="), "{not_token_mode}");
         for link in [token_mode, own, bare, not_token_mode] {
@@ -12791,7 +12983,7 @@ mod tests {
 
     #[test]
     fn owner_link_contains_owner_password_without_workers() {
-        let link = make_client_link("1.2.3.4", 46000, "ownerpass1234567", "", false, "", "own", &crate::teams_links::LinkCalls::default());
+        let link = make_client_link("1.2.3.4", 46000, "ownerpass1234567", "", false, "", "own", &crate::teams_links::LinkCalls::default(), "");
         let decrypted = decrypt_csqtt_link(&link).expect("must decrypt");
         assert!(decrypted.contains("password=ownerpass1234567"));
         assert!(!decrypted.contains("client="));
@@ -13162,6 +13354,7 @@ mod tests {
         assert_eq!(parsed.prov, "", "an older file names no provider: the server keeps its own");
         assert!(PANEL_HTML.contains("filtered.vk_calls = data.vk_calls;"), "the download keeps it with the settings");
         assert!(PANEL_HTML.contains("filtered.prov = data.prov;"));
+        assert!(PANEL_HTML.contains("filtered.link_title = data.link_title;"), "the title setting goes with the settings too");
     }
 
     #[test]
@@ -13197,6 +13390,7 @@ mod tests {
                 "/api/routing-rules",
                 "/api/routing-rules/{}",
                 "/api/settings",
+                "/api/settings/link-title-preview",
                 "/api/stats",
                 "/api/template-domains",
                 "/api/vk-account",
@@ -13434,6 +13628,8 @@ mod tests {
                 "handleHubSearch",
                 "handleImportFile",
                 "handleMainSearch",
+                "insertLinkTitleToken",
+                "linkTitleChanged",
                 "logout",
                 "nameNoLimit",
                 "onRuleDomainsModeChange",
@@ -13461,6 +13657,7 @@ mod tests {
                 "saveDionAccount",
                 "saveDnsSettings",
                 "saveGroupSettings",
+                "saveLinkTitle",
                 "saveMainPassword",
                 "saveProfileDlg",
                 "saveProv",
@@ -13692,6 +13889,116 @@ mod tests {
             assert_eq!(page.contains("<symbol id=\"i-"), page.contains(licence));
         }
         assert!(PANEL_HTML.contains(licence) && GROUP_ADMIN_HTML.contains(licence));
+    }
+
+    /// Card p3-link-titles (S11, D1–D5): every link the server makes carries its title last — the client's name by
+    /// default — and a link with none is byte for byte the one made before the card; the feeds name their items by it; the
+    /// setting is stored (the default as nothing), refused past 200 characters, previewed on a real row without being
+    /// stored, and carried by export and import.
+    #[tokio::test]
+    async fn a_link_carries_its_connections_title() {
+        use axum::extract::{Json, Path, State};
+        use axum::response::IntoResponse;
+        let app = router_app("");
+        {
+            let mut db = app.db.write().await;
+            let entry = |name: &str, group: &str, sub: &str| crate::model::PasswordEntry {
+                name: name.into(),
+                group_id: group.into(),
+                sub_uuid: sub.into(),
+                ..crate::model::PasswordEntry::default()
+            };
+            db.passwords.insert("masha-password-01".into(), entry("Маша", "g1", "masha-sub"));
+            db.passwords.insert("oleg-password-001".into(), entry("Олег", "", "oleg-sub"));
+            db.passwords.insert("noname-password-1".into(), entry("", "", "noname-sub"));
+        }
+        let state = || super::WebState { app: app.clone() };
+        let host = "203.0.113.7"; // router_app's configured address: every link and the preview dial it
+        async fn made(app: &crate::App, host: &str) -> Vec<String> {
+            let db = app.db.read().await;
+            let entry = |password: &str| decrypt_csqtt_link(&make_entry_link(host, 46000, password, &db.passwords[password], &db)).unwrap();
+            vec![
+                decrypt_csqtt_link(&super::make_main_link(host, 46000, &db)).unwrap(),
+                entry("masha-password-01"),
+                entry("oleg-password-001"),
+                entry("noname-password-1"),
+            ]
+        }
+        let names = |payloads: &[String]| -> Vec<Option<String>> {
+            payloads
+                .iter()
+                .map(|payload| {
+                    let last = payload.rsplit('&').next().unwrap();
+                    assert_eq!(payload.matches("name=").count(), usize::from(last.starts_with("name=")), "the title is last: {payload}");
+                    last.strip_prefix("name=").map(str::to_owned)
+                })
+                .collect()
+        };
+        let encoded = |title: &str| Some(super::url_encode(title));
+        // the default: the password's name, «Владелец» for the main one, none for a client with no name
+        assert_eq!(names(&made(&app, host).await), [encoded("Владелец"), encoded("Маша"), encoded("Олег"), None]);
+        assert!(super::url_encode("Ма ша").contains("%20"), "a space is %20, never + (MCRF reads + as +)");
+        {
+            let db = app.db.read().await;
+            let (own, token_mode, owner) = db.entry_link_inputs(&db.passwords["noname-password-1"]);
+            let before = make_client_link(host, 46000, "noname-password-1", own, token_mode, owner, db.vk_calls(), &crate::teams_links::link_calls(&db), "");
+            assert_eq!(made(&app, host).await[3], decrypt_csqtt_link(&before).unwrap(), "no title: the link as before");
+        }
+        let post = |value: serde_json::Value| Json(serde_json::from_value::<super::SettingsRequest>(value).unwrap());
+        let stored = || crate::model::load_database(&app.config_dir).unwrap().link_title;
+        let ok = axum::http::StatusCode::OK;
+        // «Своё…»: stored, and every link follows at once
+        let response = super::settings_post(State(state()), post(serde_json::json!({"link_title": "{client} · {group}"}))).await;
+        assert_eq!(response.status(), ok);
+        assert_eq!(stored().as_deref(), Some("{client} · {group}"));
+        assert_eq!(names(&made(&app, host).await), [encoded("Владелец"), encoded("Маша · Группа"), encoded("Олег"), None]);
+        // the feeds: an item is named by the title, else as before
+        let body = |response: axum::response::Response| async move {
+            serde_json::from_slice::<serde_json::Value>(&axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap()
+        };
+        let single = |sub: &str| super::client_sub_json(State(state()), Path(sub.to_owned()), axum::http::HeaderMap::new(), None);
+        let group = || super::group_sub_json(State(state()), Path("group-sub".to_owned()), axum::http::HeaderMap::new(), None);
+        assert_eq!(body(single("masha-sub").await).await["name"], "Маша · Группа");
+        assert_eq!(body(single("noname-sub").await).await["name"], "Клиент");
+        assert_eq!(body(group().await).await["clients"][0]["name"], "Маша · Группа");
+        // the preview: the template on a real row (a named client in a group), nothing stored
+        let preview = |template: &str| {
+            super::link_title_preview(State(state()), axum::http::HeaderMap::new(), Json(super::LinkTitlePreviewRequest { link_title: template.to_owned() }))
+        };
+        assert_eq!(body(preview("{server} — {client} · {group}").await).await["title"], "203.0.113.7 — Маша · Группа");
+        assert_eq!(body(preview("").await).await["title"], "");
+        assert_eq!(preview(&"Ж".repeat(201)).await.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(stored().as_deref(), Some("{client} · {group}"), "a preview stores nothing");
+        // past 200 characters: refused, nothing changed; 200 Cyrillic letters (400 bytes) taken
+        let response = super::settings_post(State(state()), post(serde_json::json!({"link_title": "Ж".repeat(201)}))).await;
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(stored().as_deref(), Some("{client} · {group}"));
+        assert_eq!(super::settings_post(State(state()), post(serde_json::json!({"link_title": "Ж".repeat(200)}))).await.status(), ok);
+        // an empty template: no titles anywhere, the feeds as before
+        assert_eq!(super::settings_post(State(state()), post(serde_json::json!({"link_title": ""}))).await.status(), ok);
+        assert_eq!(stored().as_deref(), Some(""));
+        assert_eq!(names(&made(&app, host).await), [None, None, None, None]);
+        assert_eq!(body(single("masha-sub").await).await["name"], "Маша");
+        assert_eq!(body(single("owner-sub").await).await["name"], "Владелец");
+        // export carries it; an import takes it when the file names it, keeps the server's own when not
+        let exported = body(super::api_export_get(State(state())).await.into_response()).await;
+        assert_eq!(exported["link_title"], "");
+        let import = |config: serde_json::Value| {
+            super::api_import_post(State(state()), Json(serde_json::from_value(serde_json::json!({"import_clients": false, "config": config})).unwrap()))
+        };
+        let mut file = exported.clone();
+        file["link_title"] = serde_json::json!("{server}");
+        assert_eq!(import(file).await.status(), ok);
+        assert_eq!(stored().as_deref(), Some("{server}"));
+        let mut older = exported.clone();
+        older.as_object_mut().unwrap().remove("link_title");
+        assert_eq!(import(older).await.status(), ok);
+        assert_eq!(stored().as_deref(), Some("{server}"), "a file without it keeps the server's own");
+        // «Имя клиента» again: stored as nothing, GET says the template in force
+        assert_eq!(super::settings_post(State(state()), post(serde_json::json!({"link_title": "{client}"}))).await.status(), ok);
+        assert_eq!(stored(), None);
+        assert_eq!(body(super::settings_get(State(state())).await.into_response()).await["link_title"], "{client}");
+        let _ = std::fs::remove_dir_all(&app.config_dir);
     }
 
     /// An App as `main` makes one, its store in a fresh directory: the panel's path `secret`, the owner's link page at
