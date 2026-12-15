@@ -4,12 +4,14 @@ import android.content.Context
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.InputStream
@@ -42,14 +44,7 @@ internal object PingCore {
     suspend fun press(context: Context, rows: List<ProfileEntry>, causes: PingCauses, said: (ProfileEntry, PingFigure, String) -> Unit) =
         withContext(Dispatchers.IO) {
             val app = context.applicationContext
-            val targets = mutableListOf<PingTarget>()
-            for (entry in rows) {
-                when (val read = runCatching { pingTarget(SettingsStore(app, ProfileScope.Fixed(entry.index)), entry.index) }.getOrNull()) {
-                    is PingRead.Target -> targets += read.target
-                    is PingRead.Refused -> said(entry, PingFigure.of(entry, cause = read.cause), "")
-                    null -> said(entry, PingFigure.of(entry, cause = causes.failed), "")
-                }
-            }
+            val targets = readTargets(rows, causes, said) { entry -> pingTarget(SettingsStore(app, ProfileScope.Fixed(entry.index)), entry.index) }
             if (targets.isEmpty()) return@withContext
             val byRow = rows.associateBy { it.index }
             val process = start(app, targets)
@@ -63,6 +58,35 @@ internal object PingCore {
                 close(process)
             }
         }
+
+    /**
+     * Each of [rows] read by [read] for the press: a row with no server to ping says why at once, a row whose reading
+     * throws (a store, a key store) «Не удалось проверить». A cancel («Отменить») is no failure: it ends the reading, the
+     * rows not read left as they were (the review's F1 — B9's check rethrew it too).
+     */
+    internal suspend fun readTargets(
+        rows: List<ProfileEntry>,
+        causes: PingCauses,
+        said: (ProfileEntry, PingFigure, String) -> Unit,
+        read: suspend (ProfileEntry) -> PingRead,
+    ): List<PingTarget> {
+        val targets = mutableListOf<PingTarget>()
+        for (entry in rows) {
+            val got = try {
+                read(entry)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            }
+            when (got) {
+                is PingRead.Target -> targets += got.target
+                is PingRead.Refused -> said(entry, PingFigure.of(entry, cause = got.cause), "")
+                null -> said(entry, PingFigure.of(entry, cause = causes.failed), "")
+            }
+        }
+        return targets
+    }
 
     /**
      * The press's answers from the core's [output], each row's once, as they come; when the core has ended or [waitMs] ran
@@ -160,16 +184,17 @@ internal data class PingTarget(
     val row: Int,
     val peer: String,
     val password: String,
-    /** the row starts on Dion: Dion's relays, a Dion guest of [room] when the row holds no logins of its own */
+    /** the row starts on Dion: Dion's relays, a Dion guest of one of [rooms] when the row holds no logins of its own */
     val dion: Boolean,
     /** «С сервера»: the server's logins the profile holds (shared/turn_logins.rs), "" for none */
     val logins: String = "",
-    val room: String = "",
+    /** the Dion rooms the row's guest may join, in order: its links' rooms, then the phone's own kept room */
+    val rooms: List<String> = emptyList(),
 ) {
     fun line(): String {
         val json = JSONObject().put("row", row.toString()).put("peer", peer).put("password", password)
         if (dion) json.put("dion", true)
-        if (room.isNotEmpty()) json.put("room", room)
+        if (rooms.isNotEmpty()) json.put("rooms", JSONArray(rooms))
         if (logins.isNotBlank()) runCatching { json.put("logins", JSONObject(logins)) }
         return "PING_TARGET:$json"
     }
@@ -194,9 +219,11 @@ internal suspend fun pingTarget(store: SettingsStore, row: Int): PingRead {
     val read = store.runRead()
     val access = VkAccess.of(read.hashMode, sanitizeVkAuthMode(read.settings.vkAuthMode))
     val logins = if (access == VkAccess.Server) store.serverLogins(source.peer, source.password) else ""
-    val ownRoom = if (access == VkAccess.Around) keptOwnRoom(store) else ""
-    val (dion, room) = pingFamily(access, read.settings.provider, read.identity, CallLinks.split(source.hashes), logins, ownRoom)
-    return PingRead.Target(PingTarget(row, source.peer, source.password, dion, logins, room))
+    // as ownStart reads them: the selected VK account, and the phone's room — the kept one only (a press makes none)
+    val vkSelected = store.vkAccessToken.first().isNotBlank()
+    val ownRoom = keptOwnRoom(store)
+    val (dion, rooms) = pingFamily(access, read.settings.provider, read.identity, CallLinks.split(source.hashes), logins, ownRoom, vkSelected)
+    return PingRead.Target(PingTarget(row, source.peer, source.password, dion, logins, rooms))
 }
 
 /** The phone's own Dion room as kept (card p3-dion-account), its link; "" for none — never made here. */
@@ -206,10 +233,10 @@ private suspend fun keptOwnRoom(store: SettingsStore): String {
 }
 
 /**
- * A row's family as its run would start (PL-3): Dion — «С сервера» whose logins are Dion's; «Свой звонок» on «Провайдер:
- * Dion» with the phone's own room, under an «Авторизация» that may enter it ([coreOwnRoom]'s rule); «По ссылкам» whose
- * main is Dion (rule 2, [Held.dionMain]) — else VK's relays (VK Teams' are VK's). And the Dion room the row's guest may
- * join: its own room, or its first Dion link.
+ * A row's family as its run would start (PL-3): Dion — «С сервера» whose logins are Dion's; «Свой звонок» whose own call
+ * goes on Dion ([ownCall] as a start decides it, with the phone's KEPT room as its Dion — a press makes none; the
+ * review's F6); «По ссылкам» whose main is Dion (rule 2, [Held.dionMain]) — else VK's relays (VK Teams' are VK's). And
+ * the Dion rooms a Dion row's guest may join, in order: its links' rooms, then the phone's own kept room (the review's F4).
  */
 internal fun pingFamily(
     access: VkAccess,
@@ -218,13 +245,16 @@ internal fun pingFamily(
     links: List<String>,
     serverLogins: String,
     ownRoom: String,
-): Pair<Boolean, String> = when (access) {
-    VkAccess.Server -> loginsOnDion(serverLogins) to ""
-    VkAccess.Around -> {
-        val dion = provider == Provider.DION && identity != VkIdentity.Guest && ownRoom.isNotEmpty()
-        dion to (if (dion) ownRoom else "")
+    vkSelected: Boolean,
+): Pair<Boolean, List<String>> {
+    val dion = when (access) {
+        VkAccess.Server -> loginsOnDion(serverLogins)
+        VkAccess.Around -> ownCall(provider, identity, vkSelected, dionUsable = ownRoom.isNotEmpty()).main == Provider.DION
+        VkAccess.Hashes -> Held.of(links, provider).dionMain(identity)
     }
-    VkAccess.Hashes -> Held.of(links, provider).dionMain(identity) to links.firstOrNull(CallLinks::isDion).orEmpty()
+    if (!dion) return false to emptyList()
+    val rooms = (if (access == VkAccess.Hashes) links.filter(CallLinks::isDion) else emptyList()) + listOfNotNull(ownRoom.ifEmpty { null })
+    return true to rooms.distinct()
 }
 
 /** One `PING` event of the core's (ping.rs `Outcome`). */

@@ -65,6 +65,25 @@ class StartStagesTest {
         assertTrue("VK first, moved to Dion", runStartsOnDion(dionFirst.copy(provider = Provider.VK), switched = true))
     }
 
+    /** The review's F9: what the run's parameters say reaches the line — set with them, gone with the run. */
+    @Test
+    fun theRunsParametersSetTheLinesProvider() {
+        val dionFirst = TunnelParams(
+            peer = "203.0.113.7:56000", vkHashes = "vkhashAAAAAAAAAAAAAA1,https://dion.vc/event/kqz-mtr-wpa", workersPerHash = 40,
+            port = 9000, connectionPassword = "pw-1234567890", vkHashMode = CsqttConstants.VkAutoHash.MODE_MANUAL,
+            vkAuthMode = CsqttConstants.VkAuth.MODE_ACCOUNT, vkIdentity = "auto", provider = Provider.DION,
+        )
+        try {
+            TunnelManager.fakeRun(null, dionFirst)
+            assertTrue(TunnelManager.startOnDion.value)
+            TunnelManager.fakeRun(null, dionFirst.copy(provider = Provider.VK))
+            assertFalse(TunnelManager.startOnDion.value)
+        } finally {
+            TunnelManager.fakeRun(null, null)
+        }
+        assertFalse("no run, no Dion", TunnelManager.startOnDion.value)
+    }
+
     @Test
     fun theTunconfAloneLeavesOnlyTheVpn() {
         assertEquals(StartStage.Vpn, startStage(connecting, TunnelStartupStage.WAITING_FOR_CREDENTIALS, tunconf = true))

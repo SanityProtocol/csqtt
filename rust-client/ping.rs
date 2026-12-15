@@ -36,9 +36,9 @@ pub const TARGET_PREFIX: &str = "PING_TARGET:";
 pub const GO: &str = "PING_GO";
 /// The rows one press checks at most: one stdin line a row, each ≤ 64 KiB (a «С сервера» row's logins).
 pub const MAX_TARGETS: usize = 64;
-/// The whole press, from `PING_GO`: a guest's login (≤ 10 s, vk_teams / dion `NO_ANSWER_WITHIN`), an allocation (≤ 1.5 s
-/// over UDP, then TCP), the checks and the hellos (≤ 3 s).
-const PRESS_CAP: Duration = Duration::from_secs(25);
+/// The whole press, from `PING_GO`: a guest's login (≤ 20 s, vk_teams / dion `NO_ANSWER_WITHIN`), an allocation (≤ 1.5 s
+/// over UDP, then TCP), the checks and the hellos (≤ 3 s) — a slow guest and the TCP way after it included.
+const PRESS_CAP: Duration = Duration::from_secs(30);
 /// An Allocate unanswered this long over UDP goes again over TCP/TLS, where the login names a relay for it — a network
 /// that drops UDP to the relays (PL-3, review Round 9). Sent again within it at 0.5 s and 1 s, as a stream's first.
 const UDP_ALLOCATE_WAIT: Duration = Duration::from_millis(1_500);
@@ -65,9 +65,9 @@ pub struct Target {
     /// «С сервера»: the logins the profile holds (shared/turn_logins.rs), its own way to the relays
     #[serde(default)]
     pub logins: Option<Logins>,
-    /// a Dion room of the row's, for the press's Dion guest
+    /// the Dion rooms of the row's — its links' rooms, the phone's own kept room — for the press's Dion guest
     #[serde(default)]
-    pub room: String,
+    pub rooms: Vec<String>,
 }
 
 /// What a row's ping came to, as its `PING` event says it.
@@ -150,22 +150,32 @@ pub async fn run(profile: crate::profiles::Profile, events: Events, cancel: Canc
     Ok(crate::EXIT_NORMAL)
 }
 
-/// The press: the rows grouped by their login's source, each group on its own allocation, all at once; each group's rows
-/// said (`PING`) as the group ends.
+/// Each row's outcome, said once (`PING`) as soon as it is known.
+type Said<'a> = dyn Fn(&str, &Outcome) + Sync + 'a;
+
+/// The press: the rows grouped by their login's source, each group on its own allocation, all at once; each row said
+/// (`PING`) when its answer comes, not at its group's end (the review's F7).
 async fn press(
     targets: Vec<Target>,
     transport: &(dyn Fn() -> Result<Box<dyn crate::vk_guest::GuestTransport>> + Sync),
     events: &Events,
     cancel: &CancellationToken,
 ) {
+    let said = |row: &str, outcome: &Outcome| events.ping(outcome.event(row));
     let mut groups: HashMap<Source, Vec<Row>> = HashMap::new();
     let mut own: HashMap<String, TurnCredentials> = HashMap::new();
-    let room = targets.iter().find(|target| target.dion && !target.room.is_empty()).map(|target| target.room.clone());
+    // every Dion room of the press, in the rows' order: the guest moves past a dead one to the next (the review's F4)
+    let mut rooms: Vec<String> = Vec::new();
+    for room in targets.iter().filter(|target| target.dion).flat_map(|target| target.rooms.iter()) {
+        if !room.is_empty() && !rooms.contains(room) {
+            rooms.push(room.clone());
+        }
+    }
     for target in targets {
         let row = match Row::of(&target).await {
             Ok(row) => row,
             Err(error) => {
-                events.ping(Outcome::Failed { why: format!("{error:#}") }.event(&target.row));
+                said(&target.row, &Outcome::Failed { why: format!("{error:#}") });
                 continue;
             }
         };
@@ -180,31 +190,50 @@ async fn press(
         };
         groups.entry(source).or_default().push(row);
     }
+    let rooms = &rooms;
+    let said = &said;
     let runs = groups.into_iter().map(|(source, rows)| {
         let own = own.get(match &source { Source::Own(key) => key.as_str(), _ => "" }).cloned();
-        let room = room.clone();
         async move {
+            let family = |dion: bool| async move {
+                match (dion, rooms.is_empty()) {
+                    (false, _) => guest_login(transport, None, events).await,
+                    (true, false) => guest_login(transport, Some(rooms.clone()), events).await,
+                    (true, true) => Err(anyhow::anyhow!("нет комнаты Dion на телефоне")),
+                }
+            };
             let login = async {
                 match &source {
-                    Source::Own(_) => own.context("пинг: логин сервера пропал"),
-                    Source::VkGuest => guest_login(transport, None, events).await,
-                    Source::DionGuest => match room {
-                        Some(room) => guest_login(transport, Some(room), events).await,
-                        None => Err(anyhow::anyhow!("нет комнаты Dion на телефоне")),
-                    },
+                    Source::Own(_) => own.clone().context("пинг: логин сервера пропал"),
+                    Source::VkGuest => family(false).await,
+                    Source::DionGuest => family(true).await,
                 }
             };
             let login = tokio::select! { _ = cancel.cancelled() => return, login = login => login };
-            let outcomes = match login {
-                Ok(login) => ping_group(&login, rows, cancel).await,
-                Err(error) => {
-                    let why = format!("{error:#}");
-                    crate::log_error!("[ПИНГ] Нет входа {}: {why}", if source == Source::DionGuest { "Dion" } else { "VK" });
-                    rows.into_iter().map(|row| (row.id, Outcome::NoAccess { why: why.clone() })).collect()
-                }
+            let refused = match login {
+                Ok(login) => match ping_group(&login, rows, cancel, said).await {
+                    Ok(()) => return,
+                    // PL-8: a «С сервера» row's own login refused (its relay's quota, a login near its end) goes once
+                    // through its family's guest, as any row without logins of its own (the review's F5)
+                    Err((rows, why)) if matches!(source, Source::Own(_)) => {
+                        crate::log_error!("[ПИНГ] Логин сервера не принят ({why}): через гостя");
+                        let guest = tokio::select! { _ = cancel.cancelled() => return, guest = family(login.look == ice::Look::Dion) => guest };
+                        match guest {
+                            Ok(guest) => match ping_group(&guest, rows, cancel, said).await {
+                                Ok(()) => return,
+                                Err(refused) => refused,
+                            },
+                            Err(error) => (rows, format!("{error:#}")),
+                        }
+                    }
+                    Err(refused) => refused,
+                },
+                Err(error) => (rows, format!("{error:#}")),
             };
-            for (row, outcome) in outcomes {
-                events.ping(outcome.event(&row));
+            let (rows, why) = refused;
+            crate::log_error!("[ПИНГ] Нет входа: {why}");
+            for row in rows {
+                said(&row.id, &Outcome::NoAccess { why: why.clone() });
             }
         }
     });
@@ -217,15 +246,16 @@ fn own_login(logins: Option<&Logins>) -> Option<TurnCredentials> {
     logins?.groups.iter().flatten().find(|login| login.until > now).and_then(|login| crate::server_logins::credentials_of(login).ok())
 }
 
-/// The family's guest (PL-3): a VK Teams guest's own call (hung up at once), or a Dion guest of `room`.
+/// The family's guest (PL-3): a VK Teams guest's own call (hung up at once), or a Dion guest of the first of `rooms` that
+/// takes one (a dead room moves the guest to the next, as a run's backup list).
 async fn guest_login(
     transport: &(dyn Fn() -> Result<Box<dyn crate::vk_guest::GuestTransport>> + Sync),
-    room: Option<String>,
+    rooms: Option<Vec<String>>,
     events: &Events,
 ) -> Result<TurnCredentials> {
-    let guests = match room {
+    let guests = match rooms {
         None => crate::vk_guest::Guests::new(transport()?),
-        Some(room) => crate::vk_guest::Guests::joining_dion(transport()?, crate::vk_guest::Links::rooms(vec![room], 0, events.clone())),
+        Some(rooms) => crate::vk_guest::Guests::joining_dion(transport()?, crate::vk_guest::Links::rooms(rooms, 0, events.clone())),
     };
     Ok(guests.credentials(1).await?)
 }
@@ -385,9 +415,9 @@ async fn allocate(relay: &mut Relay, credentials: &TurnCredentials, wait: Durati
 }
 
 /// A group's press: its allocation (UDP, then TCP/TLS), each server's permission, each row's check and, unanswered, its
-/// hello; the allocation released. Cancelled (STOP): released all the same, the rows left unsaid.
-async fn ping_group(credentials: &TurnCredentials, rows: Vec<Row>, cancel: &CancellationToken) -> Vec<(String, Outcome)> {
-    let refused = |why: String| rows.iter().map(|row| (row.id.clone(), Outcome::NoAccess { why: why.clone() })).collect::<Vec<_>>();
+/// hello, each row [`Said`] as its answer comes; the allocation released. Cancelled (STOP): released all the same, the
+/// rows not yet said left unsaid. Err: no allocation could be made — the rows back, unsaid, with why.
+async fn ping_group(credentials: &TurnCredentials, rows: Vec<Row>, cancel: &CancellationToken, said: &Said<'_>) -> Result<(), (Vec<Row>, String)> {
     // UDP first; TCP/TLS only where UDP found no relay or no answer — a relay that answered and refused is the answer
     let mut opened = None;
     let mut why = String::new();
@@ -397,7 +427,7 @@ async fn ping_group(credentials: &TurnCredentials, rows: Vec<Row>, cancel: &Canc
             let auth = allocate(&mut relay, credentials, wait).await?;
             anyhow::Ok((relay, auth))
         };
-        match tokio::select! { _ = cancel.cancelled() => return Vec::new(), attempt = attempt => attempt } {
+        match tokio::select! { _ = cancel.cancelled() => return Ok(()), attempt = attempt => attempt } {
             Ok(done) => {
                 opened = Some(done);
                 break;
@@ -415,19 +445,19 @@ async fn ping_group(credentials: &TurnCredentials, rows: Vec<Row>, cancel: &Canc
     }
     let Some((mut relay, mut auth)) = opened else {
         crate::log_error!("[ПИНГ] Аллокация не удалась: {why}");
-        return refused(why);
+        return Err((rows, why));
     };
-    let outcomes = tokio::select! {
-        _ = cancel.cancelled() => None,
-        outcomes = check_rows(&mut relay, &mut auth, credentials.look, &rows) => Some(outcomes),
-    };
+    tokio::select! {
+        _ = cancel.cancelled() => {}
+        _ = check_rows(&mut relay, &mut auth, credentials.look, &rows, said) => {}
+    }
     let release = auth.clone();
     let _ = tokio::time::timeout(
         RELEASE_WAIT,
         request(&mut relay, &|transaction| ping_wire::release(transaction, &release), Some(&auth), RELEASE_WAIT),
     )
     .await;
-    outcomes.unwrap_or_default()
+    Ok(())
 }
 
 /// What a row waits for: its check's answer (its transactions, sent at), or its hello's first flight.
@@ -437,7 +467,7 @@ struct Waiting {
     done: Option<Outcome>,
 }
 
-async fn check_rows(relay: &mut Relay, auth: &mut Auth, look: ice::Look, rows: &[Row]) -> Vec<(String, Outcome)> {
+async fn check_rows(relay: &mut Relay, auth: &mut Auth, look: ice::Look, rows: &[Row], said: &Said<'_>) {
     // the permissions, one a server address, all at once; a server the relay refuses is not reached (no answer)
     let mut permitted = HashMap::new();
     for row in rows {
@@ -463,14 +493,13 @@ async fn check_rows(relay: &mut Relay, auth: &mut Auth, look: ice::Look, rows: &
     }
     let run = crate::call_traffic::run_ice();
     let pairs: Vec<ice::Pair> = rows.iter().map(|row| row.key.pair(run.c, look)).collect();
-    let mut waiting: Vec<Waiting> = rows
-        .iter()
-        .map(|row| Waiting {
-            checks: Vec::new(),
-            hello: None,
-            done: (!permitted.get(&row.peer.ip()).copied().unwrap_or(false)).then_some(Outcome::NoAnswer),
-        })
-        .collect();
+    let mut waiting: Vec<Waiting> = rows.iter().map(|_| Waiting { checks: Vec::new(), hello: None, done: None }).collect();
+    // a server the relay refuses is not reached: no answer, said at once
+    for (index, row) in rows.iter().enumerate() {
+        if !permitted.get(&row.peer.ip()).copied().unwrap_or(false) {
+            settle(&mut waiting[index], &row.id, Outcome::NoAnswer, said);
+        }
+    }
     let slot = (crate::server_logins::now_secs() / 60) as u32;
     let started = Instant::now();
     let send_check = |index: usize, waiting: &mut Vec<Waiting>| {
@@ -509,10 +538,19 @@ async fn check_rows(relay: &mut Relay, auth: &mut Auth, look: ice::Look, rows: &
                     }
                 }
             } else if !hellos_sent {
-                // the servers that answered no check take none (before card 6): their first flight to a hello, timed (Q2)
+                // the servers that answered no check take none (before card 6): their first flight to a hello, timed (Q2).
+                // A server that answered another row's check takes checks: a row of it left unanswered has a password it
+                // does not hold, and its hello — through an address that other row opened under the lock — is not sent
+                // (the review's F3)
                 hellos_sent = true;
+                let answering: Vec<SocketAddr> = rows
+                    .iter()
+                    .zip(&waiting)
+                    .filter(|(_, row)| matches!(row.done, Some(Outcome::Answer { hello: false, .. })))
+                    .map(|(row, _)| row.peer)
+                    .collect();
                 for index in 0..rows.len() {
-                    if waiting[index].done.is_some() {
+                    if waiting[index].done.is_some() || answering.contains(&rows[index].peer) {
                         continue;
                     }
                     let Ok(hello) = crate::dtls::DtlsClientHandshake::new().and_then(|mut handshake| handshake.start()) else {
@@ -541,21 +579,29 @@ async fn check_rows(relay: &mut Relay, auth: &mut Auth, look: ice::Look, rows: &
                 if let Some((_, sent)) = row.checks.iter().find(|(transaction, _)| *transaction == answer.transaction)
                     && answer.verify(&pairs[index].ps)
                 {
-                    row.done = Some(Outcome::Answer { ms: millis(at - *sent), hello: false });
+                    let ms = millis(at - *sent);
+                    settle(row, &rows[index].id, Outcome::Answer { ms, hello: false }, said);
                 }
             }
         } else if crate::dtls::is_dtls_packet(data) {
             for (index, row) in waiting.iter_mut().enumerate() {
                 if row.done.is_none() && rows[index].peer == from && let Some(sent) = row.hello {
-                    row.done = Some(Outcome::Answer { ms: millis(at - sent), hello: true });
+                    settle(row, &rows[index].id, Outcome::Answer { ms: millis(at - sent), hello: true }, said);
                 }
             }
         }
     }
-    rows.iter()
-        .zip(waiting)
-        .map(|(row, waiting)| (row.id.clone(), waiting.done.unwrap_or(Outcome::NoAnswer)))
-        .collect()
+    for (row, waiting) in rows.iter().zip(&mut waiting) {
+        if waiting.done.is_none() {
+            settle(waiting, &row.id, Outcome::NoAnswer, said);
+        }
+    }
+}
+
+/// A row's outcome, known now: kept, and said once.
+fn settle(waiting: &mut Waiting, row: &str, outcome: Outcome, said: &Said<'_>) {
+    said(row, &outcome);
+    waiting.done = Some(outcome);
 }
 
 fn millis(elapsed: Duration) -> u64 {

@@ -1,6 +1,11 @@
 package com.csqtt.client
 
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -28,20 +33,54 @@ class PingCoreTest {
 
     @Test
     fun aRowsRelaysAreItsRunsProviders() {
-        // «С сервера»: the logins' own kind, no room (its logins are its way)
-        assertEquals(true to "", pingFamily(VkAccess.Server, Provider.VK, VkIdentity.Auto, emptyList(), logins("d"), ""))
-        assertEquals(false to "", pingFamily(VkAccess.Server, Provider.DION, VkIdentity.Auto, emptyList(), logins("t"), ""))
-        assertEquals(false to "", pingFamily(VkAccess.Server, Provider.VK, VkIdentity.Auto, emptyList(), "", ""))
-        // «Свой звонок»: Dion only with the phone's own room, under an «Авторизация» that may enter it
-        assertEquals(true to own, pingFamily(VkAccess.Around, Provider.DION, VkIdentity.Account, emptyList(), "", own))
-        assertEquals(false to "", pingFamily(VkAccess.Around, Provider.DION, VkIdentity.Guest, emptyList(), "", own))
-        assertEquals(false to "", pingFamily(VkAccess.Around, Provider.DION, VkIdentity.Auto, emptyList(), "", ""))
-        assertEquals(false to "", pingFamily(VkAccess.Around, Provider.VK, VkIdentity.Auto, emptyList(), "", own))
-        // «По ссылкам»: rule 2's main, and the first room for a Dion guest
-        assertEquals(true to room, pingFamily(VkAccess.Hashes, Provider.DION, VkIdentity.Auto, listOf(vk, room), "", ""))
-        assertEquals(false to room, pingFamily(VkAccess.Hashes, Provider.VK, VkIdentity.Auto, listOf(vk, room), "", ""))
-        assertEquals("rooms alone are Dion's whatever is stored", true to room, pingFamily(VkAccess.Hashes, Provider.VK, VkIdentity.Account, listOf(room), "", ""))
-        assertEquals(false to "", pingFamily(VkAccess.Hashes, Provider.VK, VkIdentity.Guest, listOf(teams), "", ""))
+        fun family(access: VkAccess, provider: String, identity: VkIdentity, links: List<String> = emptyList(), logins: String = "",
+                   ownRoom: String = "", vkSelected: Boolean = false) =
+            pingFamily(access, provider, identity, links, logins, ownRoom, vkSelected)
+        val none = false to emptyList<String>()
+        // «С сервера»: the logins' own kind; a Dion one's guest may join the phone's kept room once its logins are spent
+        assertEquals(true to emptyList<String>(), family(VkAccess.Server, Provider.VK, VkIdentity.Auto, logins = logins("d")))
+        assertEquals(true to listOf(own), family(VkAccess.Server, Provider.VK, VkIdentity.Auto, logins = logins("d"), ownRoom = own))
+        assertEquals(none, family(VkAccess.Server, Provider.DION, VkIdentity.Auto, logins = logins("t"), ownRoom = own))
+        assertEquals(none, family(VkAccess.Server, Provider.VK, VkIdentity.Auto))
+        // «Свой звонок»: as ownCall decides a start, the kept room its Dion (a press makes none)
+        assertEquals(true to listOf(own), family(VkAccess.Around, Provider.DION, VkIdentity.Account, ownRoom = own))
+        assertEquals(none, family(VkAccess.Around, Provider.DION, VkIdentity.Guest, ownRoom = own))
+        assertEquals(none, family(VkAccess.Around, Provider.DION, VkIdentity.Auto))
+        assertEquals(none, family(VkAccess.Around, Provider.VK, VkIdentity.Auto, ownRoom = own))
+        // the review's F6: «Провайдер: VK», «Свой аккаунт», no VK account selected, a Dion room: the run goes on Dion alone
+        assertEquals(true to listOf(own), family(VkAccess.Around, Provider.VK, VkIdentity.Account, ownRoom = own))
+        assertEquals(none, family(VkAccess.Around, Provider.VK, VkIdentity.Account, ownRoom = own, vkSelected = true))
+        // «По ссылкам»: rule 2's main; every room of its links, then the kept one
+        assertEquals(true to listOf(room), family(VkAccess.Hashes, Provider.DION, VkIdentity.Auto, listOf(vk, room)))
+        assertEquals(true to listOf(room, own), family(VkAccess.Hashes, Provider.DION, VkIdentity.Auto, listOf(vk, room), ownRoom = own))
+        assertEquals(none, family(VkAccess.Hashes, Provider.VK, VkIdentity.Auto, listOf(vk, room), ownRoom = own))
+        assertEquals("rooms alone are Dion's whatever is stored", true to listOf(room), family(VkAccess.Hashes, Provider.VK, VkIdentity.Account, listOf(room)))
+        assertEquals(none, family(VkAccess.Hashes, Provider.VK, VkIdentity.Guest, listOf(teams)))
+    }
+
+    /** The review's F1: «Отменить» while the rows are read ends the reading — the rows not read are left as they were. */
+    @Test
+    fun aCancelWhileTheRowsAreReadSaysNothingOfTheRest() = runBlocking {
+        val rows = (1..3).map { ProfileEntry(index = it, name = "p$it", peer = "203.0.113.$it", port = 46400, addedAt = 1L) }
+        val said = mutableListOf<Pair<Int, String?>>()
+        val reading = launch {
+            PingCore.readTargets(rows, causes, { e, f, _ -> said += e.index to f.cause }) { entry ->
+                when (entry.index) {
+                    1 -> PingRead.Refused("Нет подключения")
+                    else -> awaitCancellation()
+                }
+            }
+        }
+        withTimeout(5_000) { while (said.isEmpty()) yield() }
+        reading.cancelAndJoin()
+        assertEquals(listOf(1 to "Нет подключения"), said.toList())
+        // a reading that fails (a store, a key store) is that row's «Не удалось проверить», and the next rows go on
+        val failed = mutableListOf<Pair<Int, String?>>()
+        val targets = PingCore.readTargets(rows, causes, { e, f, _ -> failed += e.index to f.cause }) { entry ->
+            if (entry.index == 2) error("key store") else PingRead.Target(PingTarget(entry.index, "h:1", "p", dion = false))
+        }
+        assertEquals(listOf(1, 3), targets.map { it.row })
+        assertEquals(listOf(2 to causes.failed), failed.toList())
     }
 
     @Test
@@ -51,10 +90,10 @@ class PingCoreTest {
         val json = JSONObject(plain.removePrefix("PING_TARGET:"))
         assertEquals("4", json.getString("row"))
         assertEquals("pw\"1\n", json.getString("password"))
-        assertFalse(json.has("dion") || json.has("room") || json.has("logins"))
-        val server = JSONObject(PingTarget(5, "h:1", "p", dion = true, logins = logins("d"), room = room).line().removePrefix("PING_TARGET:"))
+        assertFalse(json.has("dion") || json.has("rooms") || json.has("logins"))
+        val server = JSONObject(PingTarget(5, "h:1", "p", dion = true, logins = logins("d"), rooms = listOf(room, own)).line().removePrefix("PING_TARGET:"))
         assertTrue(server.getBoolean("dion"))
-        assertEquals(room, server.getString("room"))
+        assertEquals(listOf(room, own), server.getJSONArray("rooms").let { a -> (0 until a.length()).map(a::getString) })
         assertEquals("d", server.getJSONObject("logins").getJSONArray("groups").getJSONArray(0).getJSONObject(0).getString("k"))
         // logins that are no JSON are left out: the row goes through its family's guest
         assertFalse(JSONObject(PingTarget(6, "h:1", "p", dion = false, logins = "{broken").line().removePrefix("PING_TARGET:")).has("logins"))
