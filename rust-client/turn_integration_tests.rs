@@ -4615,6 +4615,18 @@ async fn assert_fatal_auth_case(wrap_pwd: &str, session_pwd: &str, expected_need
         .expect("CSQTT_E2E_PEER is required")
         .parse()
         .expect("CSQTT_E2E_PEER must be an IP:port socket address");
+    assert_session_refused(peer, SrtpMode::Dtls, wrap_pwd, session_pwd, expected_needle).await;
+}
+
+/// A session to `peer` in `srtp_mode` that the server must refuse: with `expected_needle` its FATAL_AUTH, without one the
+/// GETCONF timeout of a start nothing answers.
+async fn assert_session_refused(
+    peer: SocketAddr,
+    srtp_mode: SrtpMode,
+    wrap_pwd: &str,
+    session_pwd: &str,
+    expected_needle: Option<&str>,
+) {
     let relay = Arc::new(UdpSocket::bind("0.0.0.0:0").await.unwrap());
     let endpoint = format!(
         "turn:127.0.0.1:{}?transport=udp",
@@ -4654,7 +4666,7 @@ async fn assert_fatal_auth_case(wrap_pwd: &str, session_pwd: &str, expected_need
             turn_port: None,
             turn_transport: TurnTransportMode::Udp,
             dpi_split: crate::dpi_split::DpiSplit::OFF,
-            srtp_mode: SrtpMode::Dtls,
+            srtp_mode,
             local_port: Arc::from(local_port),
             password: Arc::from(session_pwd),
             device_id: None,
@@ -4729,6 +4741,16 @@ async fn wrong_password_is_never_answered_and_does_not_crash_the_server() {
     // its GETCONF and stays silent: the session times out (the original test wrapped with the right password and expected
     // FATAL_AUTH, a combination no real client sends)
     assert_fatal_auth_case("wrong-password-for-getconf", "wrong-password-for-getconf", None).await;
+}
+
+/// Card p3-server-panel-fixes: a server left at its defaults — ci/e2e-server.sh's standalone one, nothing stored, no
+/// desired.json — has «Только DTLS» on: a WRAP start with the right password makes no session and gets no answer, the
+/// session ending in its GETCONF's timeout, never a FATAL (the operator, 2026-12-15: «Stay silent»). The same client's
+/// WRAP session on the main server, which switches it off, is getconf_timeout_recovers_without_terminating_the_tunnel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires ci/e2e-server.sh's standalone server and CSQTT_E2E_DEV_PEER"]
+async fn a_server_at_its_defaults_answers_no_wrap_start() {
+    assert_session_refused(e2e_dev_peer(), SrtpMode::Wrap, E2E_DEV_PASSWORD, E2E_DEV_PASSWORD, None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
