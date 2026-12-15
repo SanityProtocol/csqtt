@@ -1380,6 +1380,216 @@ fn decode_xor_address(value: &[u8], transaction: &[u8; 12]) -> Result<SocketAddr
     Ok(SocketAddr::new(ip, port))
 }
 
+/// Card p3-ping-light (P3 plan PL-4): a ping's one allocation reaches many servers, so it does not use [`NativeCore`] (one
+/// peer an allocation, its timers and its channel); its few requests are built here, in a stream's own form (libwebrtc's,
+/// card 1: the method's attributes, then USERNAME REALM NONCE and MESSAGE-INTEGRITY, no FINGERPRINT).
+pub(crate) mod ping_wire {
+    use super::*;
+
+    /// A login's long-term credentials once its relay named the realm and the nonce (RFC 8489 §9.2: MD5 of
+    /// `username:realm:password`).
+    #[derive(Clone)]
+    pub(crate) struct Auth {
+        username: Arc<str>,
+        password: Arc<str>,
+        realm: Vec<u8>,
+        nonce: Vec<u8>,
+        key: [u8; 16],
+    }
+
+    impl Auth {
+        pub(crate) fn new(username: &str, password: &str, realm: &[u8], nonce: &[u8]) -> Self {
+            let mut digest = Md5::new();
+            digest.update(username.as_bytes());
+            digest.update(b":");
+            digest.update(realm);
+            digest.update(b":");
+            digest.update(password.as_bytes());
+            Self {
+                username: Arc::from(username),
+                password: Arc::from(password),
+                realm: realm.to_vec(),
+                nonce: nonce.to_vec(),
+                key: digest.finalize().into(),
+            }
+        }
+
+        /// The same login under a new nonce (a 438 Stale Nonce).
+        pub(crate) fn renewed(&self, realm: &[u8], nonce: &[u8]) -> Self {
+            Self::new(&self.username, &self.password, realm, nonce)
+        }
+
+        fn sign(&self, builder: MessageBuilder) -> Result<Vec<u8>> {
+            builder
+                .attribute(ATTR_USERNAME, self.username.as_bytes())
+                .attribute(ATTR_REALM, &self.realm)
+                .attribute(ATTR_NONCE, &self.nonce)
+                .finish_authenticated_request(&self.key)
+        }
+    }
+
+    pub(crate) fn transaction() -> [u8; 12] {
+        transaction_id()
+    }
+
+    /// An Allocate: unsigned the first time (the relay answers 401 with its realm and nonce), signed after.
+    pub(crate) fn allocate(transaction: [u8; 12], ipv6: bool, auth: Option<&Auth>) -> Result<Vec<u8>> {
+        let mut builder = MessageBuilder::with_transaction(METHOD_ALLOCATE as u16, transaction)
+            .attribute(ATTR_REQUESTED_TRANSPORT, &[17, 0, 0, 0]);
+        if ipv6 {
+            builder = builder.attribute(ATTR_REQUESTED_ADDRESS_FAMILY, &[2, 0, 0, 0]);
+        }
+        match auth {
+            Some(auth) => auth.sign(builder),
+            None => builder.finish_request(),
+        }
+    }
+
+    pub(crate) fn permission(transaction: [u8; 12], peer: SocketAddr, auth: &Auth) -> Result<Vec<u8>> {
+        auth.sign(MessageBuilder::with_transaction(METHOD_CREATE_PERMISSION as u16, transaction).xor_address(ATTR_XOR_PEER_ADDRESS, peer))
+    }
+
+    /// The release: a Refresh with LIFETIME 0, as a stream's at its end.
+    pub(crate) fn release(transaction: [u8; 12], auth: &Auth) -> Result<Vec<u8>> {
+        auth.sign(MessageBuilder::with_transaction(METHOD_REFRESH as u16, transaction).attribute(ATTR_LIFETIME, &0u32.to_be_bytes()))
+    }
+
+    /// What a relay's answer to one of these requests says.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(crate) enum Reply {
+        /// a success; an Allocate's carries the relayed address
+        Done(Option<SocketAddr>),
+        /// 401 or 438: sign again with this realm and nonce
+        Challenge(Vec<u8>, Vec<u8>),
+        Refused(u16),
+    }
+
+    /// The answer `packet` is, if it is one: its transaction, its method and what it says. A success to a signed request
+    /// counts only with its MESSAGE-INTEGRITY good under `auth` (as [`NativeCore`] reads one).
+    pub(crate) fn reply(packet: &[u8], auth: Option<&Auth>) -> Option<([u8; 12], u32, Reply)> {
+        let message = Message::decode(packet).ok()?;
+        let method = u32::from(message.method());
+        let transaction = message.transaction();
+        let reply = match message.class() {
+            Class::Success => {
+                if auth.is_some() && !verify_integrity(packet, &message, auth.map(|auth| &auth.key)) {
+                    return None;
+                }
+                let relayed = message
+                    .attribute(ATTR_XOR_RELAYED_ADDRESS)
+                    .and_then(|attribute| decode_xor_address(attribute.value, &transaction).ok());
+                Reply::Done(relayed)
+            }
+            Class::Error => {
+                let code = error_code(&message)?;
+                match (code, message.attribute(ATTR_REALM), message.attribute(ATTR_NONCE)) {
+                    (401 | 438, Some(realm), Some(nonce)) => Reply::Challenge(realm.value.to_vec(), nonce.value.to_vec()),
+                    _ => Reply::Refused(code),
+                }
+            }
+            _ => return None,
+        };
+        Some((transaction, method, reply))
+    }
+
+    /// A relay's answers, as VK's sign them, for the tests' relays (ping_tests.rs).
+    #[cfg(test)]
+    pub(crate) mod relay {
+        use super::*;
+
+        /// The request's method and transaction, and whether it is signed; None for anything but a request.
+        pub(crate) fn request_of(packet: &[u8]) -> Option<(u32, [u8; 12], bool)> {
+            let message = Message::decode(packet).ok()?;
+            (message.class() == Class::Request)
+                .then(|| (u32::from(message.method()), message.transaction(), message.attribute(ATTR_MESSAGE_INTEGRITY).is_some()))
+        }
+
+        pub(crate) fn peer_of(packet: &[u8]) -> Option<SocketAddr> {
+            let message = Message::decode(packet).ok()?;
+            decode_xor_address(message.attribute(ATTR_XOR_PEER_ADDRESS)?.value, &message.transaction()).ok()
+        }
+
+        pub(crate) fn challenge(method: u32, transaction: [u8; 12], realm: &[u8], nonce: &[u8]) -> Vec<u8> {
+            MessageBuilder::with_transaction(method as u16 | 0x0110, transaction)
+                .attribute(ATTR_ERROR_CODE, &[0, 0, 4, 1])
+                .attribute(ATTR_REALM, realm)
+                .attribute(ATTR_NONCE, nonce)
+                .finish()
+                .unwrap()
+        }
+
+        pub(crate) fn refused(method: u32, transaction: [u8; 12], code: u16) -> Vec<u8> {
+            MessageBuilder::with_transaction(method as u16 | 0x0110, transaction)
+                .attribute(ATTR_ERROR_CODE, &[0, 0, (code / 100) as u8, (code % 100) as u8])
+                .finish()
+                .unwrap()
+        }
+
+        pub(crate) fn success(method: u32, transaction: [u8; 12], relayed: Option<SocketAddr>, auth: &Auth) -> Vec<u8> {
+            let mut builder = MessageBuilder::with_transaction(method as u16 | 0x0100, transaction);
+            if let Some(relayed) = relayed {
+                builder = builder.xor_address(ATTR_XOR_RELAYED_ADDRESS, relayed);
+            }
+            builder.finish_authenticated(&auth.key).unwrap()
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn kinds_of(wire: &[u8], method: u32) -> Vec<u16> {
+            let message = Message::decode(wire).unwrap();
+            assert_eq!((message.class(), u32::from(message.method())), (Class::Request, method));
+            message.attributes().map(|attribute| attribute.kind).collect()
+        }
+
+        fn relay_answer(request: &[u8], class_bits: u16, attributes: &[(u16, Vec<u8>)], key: Option<&[u8; 16]>) -> Vec<u8> {
+            let request = Message::decode(request).unwrap();
+            let kind = request.method() | class_bits;
+            let mut builder = MessageBuilder::with_transaction(kind, request.transaction());
+            for (kind, value) in attributes {
+                builder = builder.attribute(*kind, value);
+            }
+            match key {
+                Some(key) => builder.finish_authenticated(key).unwrap(),
+                None => builder.finish().unwrap(),
+            }
+        }
+
+        #[test]
+        fn an_allocation_is_challenged_signed_answered_and_released_in_a_streams_form() {
+            let first = allocate(transaction(), false, None).unwrap();
+            assert_eq!(kinds_of(&first, METHOD_ALLOCATE), vec![ATTR_REQUESTED_TRANSPORT]);
+            let challenge = relay_answer(&first, 0x0110, &[(ATTR_ERROR_CODE, vec![0, 0, 4, 1]), (ATTR_REALM, b"okcdn.ru".to_vec()), (ATTR_NONCE, b"n1".to_vec())], None);
+            let (_, method, said) = reply(&challenge, None).unwrap();
+            assert_eq!((method, &said), (METHOD_ALLOCATE, &Reply::Challenge(b"okcdn.ru".to_vec(), b"n1".to_vec())));
+            let auth = Auth::new("1700000000:guest", "secret", b"okcdn.ru", b"n1");
+            let signed = allocate(transaction(), false, Some(&auth)).unwrap();
+            assert_eq!(
+                kinds_of(&signed, METHOD_ALLOCATE),
+                vec![ATTR_REQUESTED_TRANSPORT, ATTR_USERNAME, ATTR_REALM, ATTR_NONCE, ATTR_MESSAGE_INTEGRITY]
+            );
+            let relayed = SocketAddr::from(([198, 51, 100, 7], 50_000));
+            let transaction_of = Message::decode(&signed).unwrap().transaction();
+            let done = relay_answer(&signed, 0x0100, &[(ATTR_XOR_RELAYED_ADDRESS, encode_xor_address(relayed, &transaction_of))], Some(&auth.key));
+            assert_eq!(reply(&done, Some(&auth)).unwrap().2, Reply::Done(Some(relayed)));
+            // a success not signed with the login's key is no answer
+            let forged = relay_answer(&signed, 0x0100, &[], Some(&[7u8; 16]));
+            assert!(reply(&forged, Some(&auth)).is_none());
+            let peer = SocketAddr::from(([203, 0, 113, 9], 46_400));
+            let permission = permission(transaction(), peer, &auth).unwrap();
+            assert_eq!(kinds_of(&permission, METHOD_CREATE_PERMISSION)[0], ATTR_XOR_PEER_ADDRESS);
+            let release = release(transaction(), &auth).unwrap();
+            let message = Message::decode(&release).unwrap();
+            assert_eq!(u32::from(message.method()), METHOD_REFRESH);
+            assert_eq!(message.attribute(ATTR_LIFETIME).unwrap().value, &[0, 0, 0, 0]);
+            let refused = relay_answer(&permission, 0x0110, &[(ATTR_ERROR_CODE, vec![0, 0, 4, 3])], None);
+            assert_eq!(reply(&refused, Some(&auth)).unwrap().2, Reply::Refused(403));
+        }
+    }
+}
+
 pub(crate) fn native_status_text(status: i32) -> String {
     let text = match status {
         0 => "success",

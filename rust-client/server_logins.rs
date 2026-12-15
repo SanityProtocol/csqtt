@@ -215,7 +215,7 @@ impl ServerLogins {
     }
 }
 
-fn credentials_of(login: &Login) -> Result<TurnCredentials> {
+pub(crate) fn credentials_of(login: &Login) -> Result<TurnCredentials> {
     let addresses: Vec<Arc<str>> = login
         .urls
         .iter()

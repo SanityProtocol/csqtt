@@ -29,6 +29,7 @@ mod mss_clamp;
 mod namegen;
 mod obfs;
 mod packet;
+mod ping;
 mod probe;
 mod profiles;
 mod protocol;
@@ -176,6 +177,9 @@ struct Arguments {
     tun_uds: String,
     #[arg(long, default_value_t = false)]
     validate_vk_hashes: bool,
+    /// Card p3-ping-light: one press of «Пинг» (ping.rs) — the rows on stdin, a `PING` event each, no session
+    #[arg(long, default_value_t = false)]
+    ping: bool,
     #[arg(long = "domain-routing", default_value_t = false)]
     domain_routing: bool,
     #[arg(long = "template-domains", default_value_t = false)]
@@ -288,6 +292,14 @@ async fn run(arguments: Arguments) -> Result<i32> {
     if arguments.validate_vk_hashes {
         run_vk_hash_validation(&arguments).await?;
         return Ok(EXIT_NORMAL);
+    }
+    if arguments.ping {
+        let device_key = std::env::var(crate::protocol::DEVICE_KEY_ENV).unwrap_or_default();
+        let cancel = CancellationToken::new();
+        let parent = start_parent_monitor(cancel.clone());
+        let ended = ping::run(profiles::profile(&arguments.fingerprint, &device_key), Events::from_env(), cancel).await;
+        parent.abort();
+        return ended;
     }
     let js_hash_mode = arguments.vk_hash_mode == "auto_js";
     // «С сервера» (card p3-vk-server-calls): the server's logins, no VK account and no VK request of the core's own
@@ -1165,6 +1177,7 @@ fn normalize_cli_argument(argument: String) -> String {
         "salt",
         "tun-uds",
         "validate-vk-hashes",
+        "ping",
         "domain-routing",
         "template-domains",
         "domain-whitelist",
@@ -1642,6 +1655,8 @@ mod worker_count_tests {
     #[test]
     fn android_single_dash_flags_do_not_rewrite_hyphenated_hash_values() {
         assert_eq!(normalize_cli_argument("-vk".to_owned()), "--vk");
+        // card p3-ping-light: the app's `-ping` is the mode, never -p -i -n -g
+        assert_eq!(normalize_cli_argument("-ping".to_owned()), "--ping");
         assert_eq!(
             normalize_cli_argument("-client-ids".to_owned()),
             "--client-ids"

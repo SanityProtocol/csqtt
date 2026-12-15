@@ -166,6 +166,11 @@ impl Events {
         self.emit("PROBE", || payload);
     }
 
+    /// Card p3-ping-light: one row's ping (ping.rs `Outcome`)
+    pub fn ping(&self, payload: serde_json::Value) {
+        self.emit("PING", || payload);
+    }
+
     pub fn active_zero(&self) {
         self.emit("ACTIVE_ZERO", || serde_json::json!({}));
     }

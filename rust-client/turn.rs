@@ -240,7 +240,7 @@ pub struct TurnConnectTarget<'a> {
 }
 
 #[derive(Clone)]
-enum TurnOutbound {
+pub(crate) enum TurnOutbound {
     Udp(Arc<UdpSocket>),
     Stream(Arc<TurnStreamWriter>),
 }
@@ -337,7 +337,7 @@ async fn outbound_writer_loop(queue: Arc<OutboundQueue>) {
     }
 }
 
-enum TurnInbound {
+pub(crate) enum TurnInbound {
     Udp(Arc<UdpSocket>),
     Stream(TurnStreamReader, TurnStreamWriteFailure),
 }
@@ -906,7 +906,7 @@ impl Drop for TurnAllocation {
     }
 }
 
-async fn connect_transport(
+pub(crate) async fn connect_transport(
     endpoints: &[TurnEndpoint],
     dpi_split: crate::dpi_split::DpiSplit,
 ) -> Result<(TurnOutbound, TurnInbound, SocketAddr, TurnWireTransport)> {
