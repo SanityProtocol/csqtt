@@ -279,11 +279,25 @@ async fn a_server_the_relay_refuses_is_not_reached_and_the_others_are() {
 }
 
 #[tokio::test]
-async fn a_refused_allocation_is_no_access_for_every_row() {
+async fn a_refused_allocation_is_no_access_for_every_row_and_no_tcp_is_tried() {
     let new = server(17, 46_400);
     let relay = test_relay(vec![(new, "pw-n-12345678901", Server::Checks)], vec![], Some(486)).await;
-    let outcomes = group(&login(&relay), vec![row("5", new, "pw-n-12345678901")], &CancellationToken::new()).await;
+    // the login names a TCP relay too: a relay that answered and refused is the answer, never a reason to try TCP
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp = listener.local_addr().unwrap();
+    let tried = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = tried.clone();
+    tokio::spawn(async move {
+        if listener.accept().await.is_ok() {
+            seen.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let mut login = login(&relay);
+    login.server_addresses = vec![login.server_addresses[0].clone(), Arc::<str>::from(format!("turn:{tcp}?transport=tcp"))].into();
+    let outcomes = group(&login, vec![row("5", new, "pw-n-12345678901")], &CancellationToken::new()).await;
     assert!(matches!(&outcomes[..], [(_, Outcome::NoAccess { why })] if why.contains("486")), "{outcomes:?}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!tried.load(std::sync::atomic::Ordering::SeqCst), "a refusal over UDP tried TCP");
 }
 
 #[tokio::test]
