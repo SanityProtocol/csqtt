@@ -13275,6 +13275,19 @@ mod tests {
         assert!(!GROUP_ADMIN_HTML.contains("about-card") && !GROUP_ADMIN_HTML.contains("licenceDlg"));
     }
 
+    /// Card p3-server-panel-fixes: the app tells a server that keeps «Защита от сканеров»'s two switches by these two ids
+    /// in its binary (deploy-bundle/inspect.sh's one grep): renamed here, every update would say in orange that they turn on.
+    #[test]
+    fn the_switches_ids_are_the_ones_the_apps_inspection_reads() {
+        let inspect = include_str!("../deploy-bundle/inspect.sh");
+        for id in ["iceLockToggle", "dtlsOnlyToggle"] {
+            assert!(PANEL_HTML.contains(&format!("<input type=\"checkbox\" id=\"{id}\"")), "{id}");
+            assert!(inspect.contains(&format!("|{id}")) && inspect.contains(&format!("\t\t{id}) ie_")), "{id}");
+        }
+        // and the store's column it reads beside them
+        assert!(inspect.contains("|wrap_at' \"$is_db\""));
+    }
+
     #[test]
     fn the_panel_asks_for_no_support() {
         // The operator, 2026-11-26: no donations, no support. «О панели» credits the author and links this build's
