@@ -106,9 +106,12 @@ struct SettingsRequest {
     /// «Провайдер» (card p3-dion, D37): `vk` | `dion` — the other is the reserve
     #[serde(default)]
     prov: Option<String>,
-    /// «Защита от сканеров» (card p3-ice-in-channel, plan §3b)
+    /// «Защита от сканеров»: «Проверка по DTLS» (card p3-ice-in-channel, plan §3b)
     #[serde(default)]
     ice_lock: Option<bool>,
+    /// «Только DTLS» (card p3-server-panel-fixes)
+    #[serde(default)]
+    dtls_only: Option<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -1364,24 +1367,26 @@ const ICE_LIST_SECS: i64 = 7 * 86_400;
 /// server counts (the panel says so while that is under 7 days).
 fn ice_lock_view(db: &model::Database, app: &App, now: i64) -> serde_json::Value {
     let recent = |at: Option<i64>| at.filter(|at| now.saturating_sub(*at) < ICE_LIST_SECS);
-    let owner = ("Владелец", db.main_old_app_at, db.main_clock_off_at);
-    let mut keys: Vec<(&str, Option<i64>, Option<i64>)> = std::iter::once(owner)
+    let owner = ("Владелец", [db.main_old_app_at, db.main_clock_off_at, db.main_wrap_at]);
+    let mut keys: Vec<(&str, [Option<i64>; 3])> = std::iter::once(owner)
         .chain(
             db.passwords
                 .iter()
                 .filter(|(password, _)| **password != db.main_password)
-                .map(|(_, entry)| (entry.name.as_str(), entry.old_app_at, entry.clock_off_at)),
+                .map(|(_, entry)| (entry.name.as_str(), [entry.old_app_at, entry.clock_off_at, entry.wrap_at])),
         )
-        .map(|(name, old_app, clock_off)| (name, recent(old_app), recent(clock_off)))
-        .filter(|(_, old_app, clock_off)| old_app.is_some() || clock_off.is_some())
+        .map(|(name, times)| (name, times.map(recent)))
+        .filter(|(_, times)| times.iter().any(Option::is_some))
         .collect();
-    keys.sort_by_key(|(name, old_app, clock_off)| (std::cmp::Reverse(old_app.max(clock_off).unwrap_or(0)), *name));
+    keys.sort_by_key(|(name, times)| (std::cmp::Reverse(times.iter().flatten().max().copied().unwrap_or(0)), *name));
     serde_json::json!({
-        "on": db.ice_lock,
-        "keys": keys.iter().map(|(name, old_app, clock_off)| serde_json::json!({
+        "on": !db.ice_lock_off,
+        "dtls_only": !db.dtls_only_off,
+        "keys": keys.iter().map(|(name, [old_app, clock_off, wrap])| serde_json::json!({
             "name": name,
             "old_app": old_app,
             "clock_off": clock_off,
+            "wrap": wrap,
         })).collect::<Vec<_>>(),
         "unknown": app.ice_unknown.load(Ordering::Relaxed),
         "since": db.ice_count_since,
@@ -1592,7 +1597,10 @@ async fn settings_post(
             db.prov = prov;
         }
         if let Some(on) = request.ice_lock {
-            db.ice_lock = on;
+            db.ice_lock_off = !on;
+        }
+        if let Some(on) = request.dtls_only {
+            db.dtls_only_off = !on;
         }
         (
             state.app.db_persistence.submit(db.clone()),
@@ -1618,8 +1626,13 @@ async fn settings_post(
     // panel never says «on» over a server that would come back up open — and takes the store's value, not this request's:
     // two posts that overlap end on what the store holds (the review's F4)
     if let Some(on) = request.ice_lock {
-        state.app.ice_lock.store(state.app.db.read().await.ice_lock, Ordering::Relaxed);
-        log_event(&state.app, "INFO", "ICE", if on { "Защита от сканеров включена" } else { "Защита от сканеров выключена" });
+        state.app.ice_lock.store(!state.app.db.read().await.ice_lock_off, Ordering::Relaxed);
+        log_event(&state.app, "INFO", "ICE", if on { "Проверка по DTLS включена" } else { "Проверка по DTLS выключена" });
+    }
+    // card p3-server-panel-fixes: «Только DTLS» the same way
+    if let Some(on) = request.dtls_only {
+        state.app.dtls_only.store(!state.app.db.read().await.dtls_only_off, Ordering::Relaxed);
+        log_event(&state.app, "INFO", "ICE", if on { "WRAP выключен: только DTLS" } else { "WRAP включён" });
     }
     // the way or the provider changed: the keeper looks at once — the server's VK Teams links (only under «По ссылкам»,
     // D21) and its Dion room (card p3-dion)
@@ -2117,6 +2130,7 @@ async fn clients_create(
                 device_limit,
                 old_app_at: None,
                 clock_off_at: None,
+                wrap_at: None,
             },
         );
         let link = make_client_link(
@@ -2930,6 +2944,7 @@ async fn api_import_post(
                             device_limit: c.device_limit.filter(|limit| model::DEVICE_LIMIT_RANGE.contains(limit)),
                             old_app_at: None,
                             clock_off_at: None,
+                            wrap_at: None,
                         },
                     );
                     added_clients += 1;
@@ -4065,6 +4080,7 @@ async fn group_admin_client_create(
         device_limit: None,
         old_app_at: None,
         clock_off_at: None,
+        wrap_at: None,
     };
     db.passwords.insert(pass.clone(), entry);
     let snapshot = db.clone();
@@ -12872,16 +12888,20 @@ mod tests {
         let now = 1_800_000_000;
         {
             let mut db = app.db.write().await;
-            let entry = |name: &str, old_app_at, clock_off_at| crate::model::PasswordEntry {
+            let entry = |name: &str, old_app_at, clock_off_at, wrap_at| crate::model::PasswordEntry {
                 name: name.into(),
                 old_app_at,
                 clock_off_at,
+                wrap_at,
                 ..crate::model::PasswordEntry::default()
             };
-            db.passwords.insert("alice-password-01".into(), entry("Алиса", Some(now - 86_400), None));
-            db.passwords.insert("bob-password-0001".into(), entry("Боб", None, Some(now - 3 * 86_400)));
-            db.passwords.insert("vera-password-001".into(), entry("Вера", Some(now - 8 * 86_400), None));
-            db.passwords.insert("gleb-password-001".into(), entry("Глеб", None, None));
+            db.passwords.insert("alice-password-01".into(), entry("Алиса", Some(now - 86_400), None, None));
+            db.passwords.insert("bob-password-0001".into(), entry("Боб", None, Some(now - 3 * 86_400), None));
+            db.passwords.insert("vera-password-001".into(), entry("Вера", Some(now - 8 * 86_400), None, Some(now - 9 * 86_400)));
+            db.passwords.insert("gleb-password-001".into(), entry("Глеб", None, None, None));
+            // card p3-server-panel-fixes: a 2.5 app on WRAP (both), a 2.6 app with WRAP chosen (WRAP alone)
+            db.passwords.insert("dina-password-001".into(), entry("Дина", Some(now - 2 * 86_400), None, Some(now - 7_200)));
+            db.passwords.insert("egor-password-001".into(), entry("Егор", None, None, Some(now - 5 * 86_400)));
             db.main_clock_off_at = Some(now - 60);
             db.ice_count_since = now - 2 * 86_400;
         }
@@ -12890,11 +12910,14 @@ mod tests {
         assert_eq!(
             view,
             serde_json::json!({
-                "on": false,
+                "on": true,
+                "dtls_only": true,
                 "keys": [
-                    {"name": "Владелец", "old_app": null, "clock_off": now - 60},
-                    {"name": "Алиса", "old_app": now - 86_400, "clock_off": null},
-                    {"name": "Боб", "old_app": null, "clock_off": now - 3 * 86_400},
+                    {"name": "Владелец", "old_app": null, "clock_off": now - 60, "wrap": null},
+                    {"name": "Дина", "old_app": now - 2 * 86_400, "clock_off": null, "wrap": now - 7_200},
+                    {"name": "Алиса", "old_app": now - 86_400, "clock_off": null, "wrap": null},
+                    {"name": "Боб", "old_app": null, "clock_off": now - 3 * 86_400, "wrap": null},
+                    {"name": "Егор", "old_app": null, "clock_off": null, "wrap": now - 5 * 86_400},
                 ],
                 "unknown": 37,
                 "since": now - 2 * 86_400,
@@ -12902,20 +12925,30 @@ mod tests {
         );
         let post = |value: serde_json::Value| serde_json::from_value::<super::SettingsRequest>(value).unwrap();
         let state = || super::WebState { app: app.clone() };
-        let response = super::settings_post(State(state()), Json(post(serde_json::json!({"ice_lock": true})))).await;
-        assert_eq!(response.status(), axum::http::StatusCode::OK);
-        assert!(app.ice_lock.load(std::sync::atomic::Ordering::Relaxed));
-        assert!(crate::model::load_database(&app.config_dir).unwrap().ice_lock, "the store had it first");
-        let response = super::settings_post(State(state()), Json(post(serde_json::json!({"ice_lock": false})))).await;
-        assert_eq!(response.status(), axum::http::StatusCode::OK);
-        assert!(!app.ice_lock.load(std::sync::atomic::Ordering::Relaxed));
-        assert!(!crate::model::load_database(&app.config_dir).unwrap().ice_lock);
-        // a settings change that does not name it leaves it alone
-        app.ice_lock.store(true, std::sync::atomic::Ordering::Relaxed);
-        app.db.write().await.ice_lock = true;
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        let stored = || crate::model::load_database(&app.config_dir).unwrap();
+        // as a start sets them from the store (router_app's are off)
+        app.ice_lock.store(true, relaxed);
+        app.dtls_only.store(true, relaxed);
+        for (body, lock, dtls_only) in [
+            (serde_json::json!({"ice_lock": false}), false, true),
+            (serde_json::json!({"dtls_only": false}), false, false),
+            (serde_json::json!({"ice_lock": true}), true, false),
+            (serde_json::json!({"dtls_only": true}), true, true),
+        ] {
+            let response = super::settings_post(State(state()), Json(post(body.clone()))).await;
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            assert_eq!((app.ice_lock.load(relaxed), app.dtls_only.load(relaxed)), (lock, dtls_only), "{body}");
+            let db = stored();
+            assert_eq!((!db.ice_lock_off, !db.dtls_only_off), (lock, dtls_only), "the store had it first: {body}");
+        }
+        // a settings change that names neither leaves them alone
+        app.db.write().await.ice_lock_off = true;
+        app.ice_lock.store(false, relaxed);
         let response = super::settings_post(State(state()), Json(post(serde_json::json!({"prov": "vk"})))).await;
         assert_eq!(response.status(), axum::http::StatusCode::OK);
-        assert!(app.ice_lock.load(std::sync::atomic::Ordering::Relaxed) && app.db.read().await.ice_lock);
+        assert!(!app.ice_lock.load(relaxed) && app.db.read().await.ice_lock_off);
+        assert!(app.dtls_only.load(relaxed) && !app.db.read().await.dtls_only_off);
         let _ = std::fs::remove_dir_all(&app.config_dir);
     }
 
@@ -12932,39 +12965,52 @@ mod tests {
         assert_eq!(app.db.read().await.passwords["alice-password-01"].old_app_at, Some(t));
         note_ice_key(&app, "alice-password-01", IceSeen::OldApp, t + 3_600).await;
         note_ice_key(&app, "alice-password-01", IceSeen::ClockOff, t + 10).await;
+        note_ice_key(&app, "alice-password-01", IceSeen::Wrap, t + 20).await;
+        note_ice_key(&app, "alice-password-01", IceSeen::Wrap, t + 3_000).await;
         let db = app.db.read().await.clone();
         assert_eq!(db.passwords["alice-password-01"].old_app_at, Some(t + 3_600));
         assert_eq!(db.passwords["alice-password-01"].clock_off_at, Some(t + 10));
+        assert_eq!(db.passwords["alice-password-01"].wrap_at, Some(t + 20));
         note_ice_key(&app, "owner-main-password", IceSeen::OldApp, t).await;
+        note_ice_key(&app, "owner-main-password", IceSeen::Wrap, t + 5).await;
         note_ice_key(&app, "gone-password-001", IceSeen::OldApp, t).await;
         let db = app.db.read().await.clone();
-        assert_eq!((db.main_old_app_at, db.main_clock_off_at), (Some(t), None));
+        assert_eq!((db.main_old_app_at, db.main_clock_off_at, db.main_wrap_at), (Some(t), None, Some(t + 5)));
         assert!(!db.passwords.contains_key("gone-password-001"));
         let revision = app.db_persistence.submit(db);
         app.db_persistence.wait(revision).await.unwrap();
         let stored = crate::model::load_database(&app.config_dir).unwrap();
         assert_eq!(stored.passwords["alice-password-01"].clock_off_at, Some(t + 10));
         assert_eq!(stored.main_old_app_at, Some(t));
+        assert_eq!((stored.passwords["alice-password-01"].wrap_at, stored.main_wrap_at), (Some(t + 20), Some(t + 5)));
         let _ = std::fs::remove_dir_all(&app.config_dir);
     }
 
-    /// Card p3-ice-in-channel (plan §3b.4): a server run by the swg panel takes the lock from desired.json — on with
-    /// `"ice_lock": true`, off once it goes — kept in its store as standalone.
+    /// Card p3-ice-in-channel (plan §3b.4): a server run by the swg panel takes the switches from desired.json, kept in its
+    /// store as standalone. Card p3-server-panel-fixes (the operator, 2026-12-13: «Everywhere, swg too»): a key the file
+    /// leaves out reads ON; `false` switches each off.
     #[tokio::test]
-    async fn a_desired_server_locks_on_the_panels_word_and_unlocks_when_it_goes() {
+    async fn a_desired_server_takes_both_switches_from_the_panel_and_a_missing_one_reads_on() {
         let app = router_app("");
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
         let path = app.config_dir.join("desired.json");
-        std::fs::write(&path, r#"{"passwords": [], "ice_lock": true}"#).unwrap();
-        crate::swgpanel_reconcile_desired(&app, &path).await;
-        assert!(app.ice_lock.load(std::sync::atomic::Ordering::Relaxed) && app.db.read().await.ice_lock);
-        std::fs::write(&path, r#"{"passwords": []}"#).unwrap();
-        crate::swgpanel_reconcile_desired(&app, &path).await;
-        assert!(!app.ice_lock.load(std::sync::atomic::Ordering::Relaxed) && !app.db.read().await.ice_lock);
+        let switches = |app: &crate::App| (app.ice_lock.load(relaxed), app.dtls_only.load(relaxed));
+        for (file, expected) in [
+            (r#"{"passwords": [], "ice_lock": false, "dtls_only": false}"#, (false, false)),
+            (r#"{"passwords": [], "ice_lock": false}"#, (false, true)),
+            (r#"{"passwords": []}"#, (true, true)),
+            (r#"{"passwords": [], "dtls_only": false, "ice_lock": true}"#, (true, false)),
+        ] {
+            std::fs::write(&path, file).unwrap();
+            crate::swgpanel_reconcile_desired(&app, &path).await;
+            assert_eq!(switches(&app), expected, "{file}");
+            let db = app.db.read().await;
+            assert_eq!((!db.ice_lock_off, !db.dtls_only_off), expected, "{file}");
+        }
         // an unreadable file changes nothing
-        app.ice_lock.store(true, std::sync::atomic::Ordering::Relaxed);
         std::fs::write(&path, "{").unwrap();
         crate::swgpanel_reconcile_desired(&app, &path).await;
-        assert!(app.ice_lock.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(switches(&app), (true, false));
         let _ = std::fs::remove_dir_all(&app.config_dir);
     }
 
@@ -13535,6 +13581,7 @@ mod tests {
             logging_active: AtomicBool::new(false),
             stream_debug_active: std::sync::Arc::new(AtomicBool::new(false)),
             ice_lock: std::sync::Arc::new(AtomicBool::new(false)),
+            dtls_only: std::sync::Arc::new(AtomicBool::new(false)),
             ice_unknown: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             log_file_path: dir.join("csqtt.log"),
             proxy_route: tokio::sync::RwLock::new(None),

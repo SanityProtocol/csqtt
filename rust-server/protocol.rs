@@ -86,9 +86,10 @@ const ICE_ID_SECS: u64 = 1_200;
 const ICE_ID_LIMIT: usize = 1 << 17;
 /// How often the unknown count goes to the store while it moves
 const ICE_UNKNOWN_PUBLISH_MS: u64 = 60_000;
-/// The most «clock off» keys a tick sends the control thread (the review's F3): a flood of stale checks must not crowd the
-/// channel the sessions' events share; the control thread writes a key once an hour anyway (F22's 8 a tick)
-const ICE_CLOCK_EVENTS_PER_TICK: usize = 8;
+/// The most «clock off» and WRAP keys a tick sends the control thread (card 6 review's F3; card p3-server-panel-fixes): a
+/// flood of stale checks or of refused WRAP starts must not crowd the channel the sessions' events share; the control
+/// thread writes a key once an hour anyway (F22's 8 a tick)
+const ICE_KEY_EVENTS_PER_TICK: usize = 8;
 const UNAUTHENTICATED_SETUP_LOG_INTERVAL_MS: u64 = 10_000;
 pub(crate) static SESSION_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 static ROUTE_REGISTRATION_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -1681,10 +1682,13 @@ pub(crate) enum ProtocolCommand {
 /// Card p3-ice-in-channel: why a key goes into the lock's list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IceSeen {
-    /// a DTLS session made by a GETCONF without `i1`: an app that sends no checks
+    /// a session made by a GETCONF without `i1` — DTLS (card 6), or WRAP made or refused (card p3-server-panel-fixes): an
+    /// app that sends no checks
     OldApp,
     /// a valid opening check whose minute is more than 10 from the server's
     ClockOff,
+    /// card p3-server-panel-fixes: a WRAP-SRTP GETCONF (no handshake behind it), refused or not
+    Wrap,
 }
 
 enum ControlEvent {
@@ -1796,6 +1800,7 @@ pub async fn start(app: Arc<App>) -> Result<ProtocolRuntime> {
             global_up: app.bytes_from_client.clone(),
             global_down: app.bytes_to_client.clone(),
             ice_lock: app.ice_lock.clone(),
+            dtls_only: app.dtls_only.clone(),
             ice_unknown: app.ice_unknown.clone(),
         };
         move || {
@@ -2071,6 +2076,9 @@ struct ProtocolEngine {
     /// Card p3-ice-in-channel (plan §3b.2): the lock's switch, and its value as the last tick read it
     ice_lock: Arc<AtomicBool>,
     ice_locked: bool,
+    /// Card p3-server-panel-fixes: «Только DTLS», and its value as the last tick read it
+    dtls_only: Arc<AtomicBool>,
+    wrap_refused: bool,
     /// addresses a valid opening check opened, and when (ms) — kept with the lock on or off
     ice_opened: HashMap<SocketAddr, u64>,
     /// the ids of the checks that opened, with when (wall s), oldest first, and the same as a set
@@ -2083,8 +2091,8 @@ struct ProtocolEngine {
     ice_unknown_published: u64,
     last_ice_unknown_publish_ms: u64,
     ice_ended: Vec<EndpointKey>,
-    /// «clock off» events this tick may still send (ICE_CLOCK_EVENTS_PER_TICK)
-    ice_clock_budget: usize,
+    /// «clock off» and WRAP events this tick may still send (ICE_KEY_EVENTS_PER_TICK)
+    ice_key_budget: usize,
 }
 
 struct StreamControlAction {
@@ -2105,8 +2113,9 @@ struct StreamRepairLog {
 struct EngineShared {
     global_up: Arc<AtomicU64>,
     global_down: Arc<AtomicU64>,
-    /// Card p3-ice-in-channel: the lock's switch and the unknown count (App's)
+    /// Card p3-ice-in-channel: the lock's switch and the unknown count (App's); card p3-server-panel-fixes: «Только DTLS»
     ice_lock: Arc<AtomicBool>,
+    dtls_only: Arc<AtomicBool>,
     ice_unknown: Arc<AtomicU64>,
 }
 
@@ -2174,6 +2183,8 @@ impl ProtocolEngine {
             ice_network_id,
             ice_locked: shared.ice_lock.load(Ordering::Relaxed),
             ice_lock: shared.ice_lock,
+            wrap_refused: shared.dtls_only.load(Ordering::Relaxed),
+            dtls_only: shared.dtls_only,
             ice_opened: HashMap::new(),
             ice_ids: VecDeque::new(),
             ice_id_set: HashSet::new(),
@@ -2182,7 +2193,7 @@ impl ProtocolEngine {
             ice_unknown_published: 0,
             last_ice_unknown_publish_ms: 0,
             ice_ended: Vec::new(),
-            ice_clock_budget: ICE_CLOCK_EVENTS_PER_TICK,
+            ice_key_budget: ICE_KEY_EVENTS_PER_TICK,
         };
         engine.publish_session_gauges();
         engine.publish_memory_gauges();
@@ -2625,7 +2636,18 @@ impl ProtocolEngine {
             self.report_unauthenticated_setup(peer, wire.len());
             return;
         };
-        // card p3-ice-in-channel: a session on a handshake's keys is DTLS's, the one the lock gates; a WRAP one is not
+        // card p3-server-panel-fixes: a WRAP session — no handshake behind its keys — names its key for «Только DTLS»'s
+        // list, and for the lock's too when its app sends no checks (it could not pass the lock on DTLS either); while the
+        // switch is on it is not made and nothing answers (the operator, 2026-12-15: «Stay silent»: a recorded WRAP start
+        // sent again must not show what this server is)
+        let wrap = bound.is_none().then(|| (password.clone(), !getconf_ice(&plain)));
+        if let Some((password, old_app)) = &wrap
+            && self.wrap_refused
+        {
+            self.note_wrap(password.clone(), *old_app);
+            return;
+        }
+        // card p3-ice-in-channel: a session on a handshake's keys is DTLS's, the one the lock gates
         let old_app = (bound.is_some() && !getconf_ice(&plain)).then(|| password.clone());
         let slot = self.create_legacy_session(
             peer,
@@ -2671,6 +2693,10 @@ impl ProtocolEngine {
         self.place_new_session(slot, plain);
         if let Some(password) = old_app {
             self.note_old_app(password);
+        }
+        // after the session's own events, as an old app's DTLS session
+        if let Some((password, old_app)) = wrap {
+            self.note_wrap(password, old_app);
         }
     }
 
@@ -2816,8 +2842,8 @@ impl ProtocolEngine {
         let reused = self.ice_id_set.contains(&message.transaction);
         // a stale minute names the key «clock off» — not an id that opened before (a capture replayed later, the review's
         // F3), and a few a tick
-        if !fresh && !reused && self.ice_clock_budget > 0 {
-            self.ice_clock_budget -= 1;
+        if !fresh && !reused && self.ice_key_budget > 0 {
+            self.ice_key_budget -= 1;
             let _ = self.control_tx.try_send(ControlEvent::IceKey { password, seen: IceSeen::ClockOff });
         }
         if self.ice_locked && (!fresh || reused) {
@@ -2895,6 +2921,18 @@ impl ProtocolEngine {
     /// which the lock would cut — goes to the control thread for the panel's list (it writes a key once an hour).
     fn note_old_app(&self, password: Arc<str>) {
         let _ = self.control_tx.try_send(ControlEvent::IceKey { password, seen: IceSeen::OldApp });
+    }
+
+    /// Card p3-server-panel-fixes: a WRAP GETCONF's key (and, from an app without checks, its «old app»), within the tick's
+    /// event budget — a refused start comes again at every try of every stream, and makes no session to stop it.
+    fn note_wrap(&mut self, password: Arc<str>, old_app: bool) {
+        for seen in [Some(IceSeen::Wrap), old_app.then_some(IceSeen::OldApp)].into_iter().flatten() {
+            if self.ice_key_budget == 0 {
+                return;
+            }
+            self.ice_key_budget -= 1;
+            let _ = self.control_tx.try_send(ControlEvent::IceKey { password: password.clone(), seen });
+        }
     }
 
     /// Card p3-ice-in-channel (plan §3.5): the server's own consent check to a session whose client checked within the
@@ -4233,7 +4271,8 @@ impl DataplaneLogic for ProtocolEngine {
         self.setup_budget = SETUP_BUDGET_PER_TICK;
         self.turn_budget = TURN_REQUESTS_PER_TICK;
         self.ice_locked = self.ice_lock.load(Ordering::Relaxed);
-        self.ice_clock_budget = ICE_CLOCK_EVENTS_PER_TICK;
+        self.wrap_refused = self.dtls_only.load(Ordering::Relaxed);
+        self.ice_key_budget = ICE_KEY_EVENTS_PER_TICK;
         self.turn_sources.clear();
         if self
             .monotonic_ms
@@ -4903,8 +4942,10 @@ pub(crate) async fn note_ice_key(app: &App, password: &str, seen: IceSeen, now: 
     let at = match (main, db.passwords.get_mut(password), seen) {
         (true, _, IceSeen::OldApp) => &mut db.main_old_app_at,
         (true, _, IceSeen::ClockOff) => &mut db.main_clock_off_at,
+        (true, _, IceSeen::Wrap) => &mut db.main_wrap_at,
         (false, Some(entry), IceSeen::OldApp) => &mut entry.old_app_at,
         (false, Some(entry), IceSeen::ClockOff) => &mut entry.clock_off_at,
+        (false, Some(entry), IceSeen::Wrap) => &mut entry.wrap_at,
         (false, None, _) => return,
     };
     if !due(*at) {
@@ -7163,6 +7204,7 @@ mod tests {
                 global_up: Arc::new(AtomicU64::new(0)),
                 global_down: Arc::new(AtomicU64::new(0)),
                 ice_lock: Arc::new(AtomicBool::new(false)),
+                dtls_only: Arc::new(AtomicBool::new(false)),
                 ice_unknown: Arc::new(AtomicU64::new(0)),
             },
         );
@@ -8308,6 +8350,8 @@ mod tests {
                     assert_eq!(session_id, first_id);
                     closed += 1;
                 }
+                // card p3-server-panel-fixes: the fixture is a WRAP start without `i1`, which names its key
+                ControlEvent::IceKey { .. } => {}
                 _ => panic!("unexpected control event during duplicate handshake"),
             }
         }
@@ -8328,10 +8372,9 @@ mod tests {
         assert_eq!(engine.sessions.len(), 10);
         assert_eq!(engine.by_peer.len(), 10);
         assert_eq!(engine.by_id.len(), 10);
-        for _ in 0..20 {
-            assert!(events.try_recv().is_ok());
-        }
-        assert!(events.try_recv().is_err());
+        // each session's two events; the names of the fixture's WRAP key (card p3-server-panel-fixes) aside
+        let sessions = std::iter::from_fn(|| events.try_recv().ok()).filter(|event| !matches!(event, ControlEvent::IceKey { .. })).count();
+        assert_eq!(sessions, 20);
     }
 
     #[test]
@@ -9259,7 +9302,7 @@ mod tests {
     }
 
     /// The review's F3: a check that opened, replayed once its minute is stale (a capture sent again later), names no key
-    /// «clock off»; stale checks of different ids do, at most ICE_CLOCK_EVENTS_PER_TICK a tick, so a flood never crowds
+    /// «clock off»; stale checks of different ids do, at most ICE_KEY_EVENTS_PER_TICK a tick, so a flood never crowds
     /// the control channel the sessions' events share.
     #[test]
     fn a_replay_names_no_clock_and_stale_checks_send_a_few_events_a_tick() {
@@ -9276,7 +9319,7 @@ mod tests {
             let (_, stale) = opening_check(&engine, "lock-password", &c, -11);
             assert_eq!(answers(&mut engine, at(10 + index), &stale).len(), 1);
         }
-        assert_eq!(ice_events(&mut events).len(), ICE_CLOCK_EVENTS_PER_TICK);
+        assert_eq!(ice_events(&mut events).len(), ICE_KEY_EVENTS_PER_TICK);
         engine.on_tick(&mut NoSink);
         let (_, stale) = opening_check(&engine, "lock-password", b"St99", -11);
         assert_eq!(answers(&mut engine, at(40), &stale).len(), 1);
@@ -9361,7 +9404,8 @@ mod tests {
 
     /// §3b.2: the key of a DTLS session whose GETCONF says no `i1` — an app that sends no checks, which the lock would cut —
     /// goes to the control thread after the session's own events, on either way a DTLS session is made; one with `i1`
-    /// does not, nor a WRAP session (the lock does not cut it).
+    /// does not. A WRAP session names its key for «Только DTLS» (card p3-server-panel-fixes), and as an old app too when it
+    /// says no `i1` (`a_wrap_start_names_its_key_and_only_dtls_refuses_it_in_silence`).
     #[test]
     fn a_dtls_session_without_i1_names_its_key_and_no_other_does() {
         let (mut engine, mut events) = fixture_engine_of(&["call-password", "wire-password"]);
@@ -9398,10 +9442,80 @@ mod tests {
             let expected = if named { vec![("call-password".to_owned(), IceSeen::OldApp)] } else { vec![] };
             assert_eq!(ice_events(&mut events), expected, "{getconf}");
         }
-        // WRAP: no handshake, no name
+        // WRAP: no handshake — named for «Только DTLS» (the fixture's GETCONF says no `i1`: an old app too)
         engine.handle_unknown_legacy(SocketAddr::from(([198, 51, 100, 94], 46000)), None, &fixture_wire());
         assert_eq!(engine.sessions.len(), 5);
-        assert!(ice_events(&mut events).is_empty());
+        let named: Vec<IceSeen> = ice_events(&mut events).into_iter().map(|(_, seen)| seen).collect();
+        assert_eq!(named, [IceSeen::Wrap, IceSeen::OldApp]);
+    }
+
+    /// Card p3-server-panel-fixes: a WRAP start — a GETCONF under the password's own keys (an older WRAP client) or under
+    /// the keys derived from it (today's WRAP mode), no handshake behind either — names its key for «Только DTLS»'s list,
+    /// and as an old app when it says no `i1`. With the switch on it makes no session and nothing answers it (the
+    /// operator's «Stay silent»), sessions already running stay (their «Keep them until they reconnect»), a DTLS session is
+    /// made as before, and a flood of refused starts sends at most ICE_KEY_EVENTS_PER_TICK names a tick.
+    #[test]
+    fn a_wrap_start_names_its_key_and_only_dtls_refuses_it_in_silence() {
+        let (mut engine, mut events) = fixture_engine_of(&["call-password", "wire-password"]);
+        let key = derive_wrap_key("call-password").unwrap();
+        let derived = crate::dtls::derive_dtls_srtp_deterministic(&key).client_cipher_key;
+        let old = b"GETCONF:9000|call-password|7|salt|1|20|caps=h1,c1,r1";
+        let new = b"GETCONF:9000|call-password|7|salt|1|20|caps=h1,c1,r1,i1";
+        let at = |host: u8| SocketAddr::from(([198, 51, 100, host], 46100));
+        let made = |engine: &ProtocolEngine, host: u8| engine.session_at(EndpointKey::new(at(host), None)).is_some();
+        let drain = |events: &mut mpsc::Receiver<ControlEvent>| -> (usize, Vec<IceSeen>) {
+            let mut created = 0;
+            let mut named = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                match event {
+                    ControlEvent::SessionCreated(_) | ControlEvent::Payload { .. } => created += 1,
+                    ControlEvent::IceKey { seen, .. } => named.push(seen),
+                    _ => {}
+                }
+            }
+            (created, named)
+        };
+        // the switch off: both WRAP ways make their session, and each names its key
+        engine.handle_unknown_legacy(at(1), None, &client_srtp(&key, old));
+        engine.handle_unknown_legacy(at(2), None, &client_srtp(&derived, new));
+        assert!(made(&engine, 1) && made(&engine, 2));
+        let (created, named) = drain(&mut events);
+        assert!(created >= 2, "{created}");
+        assert_eq!(named, [IceSeen::Wrap, IceSeen::OldApp, IceSeen::Wrap]);
+        // on: the running WRAP sessions stay
+        engine.dtls_only.store(true, Ordering::Relaxed);
+        engine.on_tick(&mut NoSink);
+        assert!(engine.wrap_refused);
+        assert_eq!(engine.sessions.len(), 2);
+        // a new WRAP start, either way: no session, nothing sent, nothing for the control task but the key's name
+        for (host, wire, expected) in [
+            (3u8, client_srtp(&key, old), vec![IceSeen::Wrap, IceSeen::OldApp]),
+            (4, client_srtp(&derived, new), vec![IceSeen::Wrap]),
+        ] {
+            assert!(answers(&mut engine, at(host), &wire).is_empty());
+            assert!(!made(&engine, host));
+            assert_eq!(drain(&mut events), (0, expected), "{host}");
+        }
+        // a DTLS session (bound keys) is made as before
+        let handshake = negotiated(&mut engine, at(5), 5);
+        engine.handle_unknown_legacy(at(5), None, &client_srtp(&bound_key("call-password", &handshake).client_cipher_key, new));
+        assert!(made(&engine, 5));
+        // a flood of refused starts in one tick: at most the budget's names, and the next tick names again
+        engine.on_tick(&mut NoSink);
+        drain(&mut events);
+        for host in 10..40u8 {
+            engine.handle_unknown_legacy(at(host), None, &client_srtp(&derived, new));
+        }
+        assert_eq!(drain(&mut events).1.len(), ICE_KEY_EVENTS_PER_TICK);
+        engine.on_tick(&mut NoSink);
+        engine.handle_unknown_legacy(at(40), None, &client_srtp(&derived, new));
+        assert_eq!(drain(&mut events).1, [IceSeen::Wrap]);
+        assert!(!made(&engine, 40));
+        // off again: a WRAP start makes its session
+        engine.dtls_only.store(false, Ordering::Relaxed);
+        engine.on_tick(&mut NoSink);
+        engine.handle_unknown_legacy(at(41), None, &client_srtp(&derived, new));
+        assert!(made(&engine, 41));
     }
 
     /// §3b.2: opening ids are kept 20 minutes and at most 2^17, oldest out first; the unknown count goes to the store once
