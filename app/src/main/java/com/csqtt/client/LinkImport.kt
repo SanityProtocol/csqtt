@@ -11,6 +11,11 @@ internal data class LinkImportState(
     /** The profile the tunnel is on while it runs, starts, stops or is paused for Wi-Fi; null when it is off. */
     val runProfile: Int?,
     val runName: String,
+    /**
+     * The title «Обновить» gives [same] in sight (card p3-link-titles, the operator's Q1 «Б»): the link's, while the name
+     * the profile shows is still the one its link gave it; null when its name stays, the new title included.
+     */
+    val sameTakes: String? = null,
 )
 
 /**
@@ -34,6 +39,9 @@ internal object LinkImport {
         TunnelManager.stopping.value || TunnelManager.autoPausedForWifi.value
 
     fun endpoint(host: String, port: Int): String = "${host.trim().trim('[', ']').lowercase()}:$port"
+
+    /** The name a new profile from [link] starts with in the import dialog (card p3-link-titles): its title, else its host. */
+    fun startName(link: com.csqtt.client.ui.legacy.utils.CsqttLink): String = link.name ?: link.host
 
     fun plan(state: LinkImportState): LinkImportPlan = LinkImportPlan(
         same = state.same,

@@ -28,9 +28,44 @@ data class CsqttLink(
      * The other is the reserve. Only a «По ссылкам» server's link says it.
      */
     val prov: String? = null,
+    /**
+     * The connection's title (card p3-link-titles, S11, `name=`), cleaned as [cleanLinkTitle]; null when the link has none
+     * or nothing is left of it. A malformed escape in it refuses the link, as in any key (java.net.URI, as before the card).
+     * It names a profile an import makes.
+     */
+    val name: String? = null,
 ) {
     /** The server's set a link gives (card p3-teams-links): its VK hashes, its VK Teams links, its Dion room — the one reading. */
     val serverSet: List<String> get() = hashes + teams + dion
+}
+
+/** A connection's title is at most this many characters (code points): the panels cut theirs the same way (S11). */
+const val LINK_TITLE_MAX = 40
+
+private const val LINK_TITLE_ENDS = " ·-–—|/,:"
+
+/**
+ * The one clean-up of a connection's title (card p3-link-titles, S11), csqttPanel's and swg-panel's too: whitespace runs
+ * (line breaks included) become one space first, then the control characters left go; spaces and `· - – — | / , :` come
+ * off both ends; the rest is cut to [LINK_TITLE_MAX] characters, never inside a pair, and its end trimmed again. Null when
+ * nothing is left.
+ */
+fun cleanLinkTitle(raw: String): String? {
+    val squeezed = buildString {
+        var gap = false
+        for (c in raw) {
+            if (c.isWhitespace()) {
+                gap = true
+                continue
+            }
+            if (gap && isNotEmpty()) append(' ')
+            gap = false
+            append(c)
+        }
+    }
+    val kept = squeezed.filterNot(Char::isISOControl).trim { it in LINK_TITLE_ENDS }
+    val cut = if (kept.codePointCount(0, kept.length) > LINK_TITLE_MAX) kept.substring(0, kept.offsetByCodePoints(0, LINK_TITLE_MAX)) else kept
+    return cut.trim { it in LINK_TITLE_ENDS }.ifEmpty { null }
 }
 
 /** Power/thread limit from an untrusted link or subscription. */
@@ -208,7 +243,9 @@ private fun parseCsqttV2(uri: java.net.URI): CsqttLink? {
     val dion = parameters["dion"].orEmpty().split('+').mapNotNull(::decodeQueryComponent).map(String::trim)
         .filter(com.csqtt.client.CallLinks::isDion).distinct().take(com.csqtt.client.CallLinks.PER_KIND)
     val prov = parameters["prov"]?.let(::decodeQueryComponent)?.takeIf { it == "dion" }
-    return CsqttLink(host, port, password, hashes, power, calls, teams, dion, prov)
+    // card p3-link-titles: the connection's title, by the panels' one clean-up; a title of nothing but separators is none
+    val name = parameters["name"]?.let(::decodeQueryComponent)?.let(::cleanLinkTitle)
+    return CsqttLink(host, port, password, hashes, power, calls, teams, dion, prov, name)
 }
 
 private fun parseRawQuery(rawQuery: String): Map<String, String>? {

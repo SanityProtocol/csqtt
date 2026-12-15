@@ -94,11 +94,12 @@ internal fun LinkImportDialog(id: String, close: () -> Unit) {
     val paused by TunnelManager.autoPausedForWifi.collectAsStateWithLifecycle()
     val busy = running || starting || stopping || paused
     val state by produceState<LinkImportState?>(null, raw, busy) {
-        value = store.linkImportState(LinkImport.endpoint(link.host, link.port), TunnelManager.runTargetProfile().takeIf { busy })
+        value = store.linkImportState(LinkImport.endpoint(link.host, link.port), TunnelManager.runTargetProfile().takeIf { busy }, link.name)
     }
     val known = state
     val plan = known?.let(LinkImport::plan)
-    var name by rememberSaveable { mutableStateOf(link.host) }
+    // card p3-link-titles: the link's title, else its address
+    var name by rememberSaveable { mutableStateOf(LinkImport.startName(link)) }
     // «Обновить» is the first choice where it can be taken; null until the user picks
     var picked by rememberSaveable { mutableStateOf<Boolean?>(null) }
     val update = plan != null && plan.same != null && (picked ?: plan.update) && plan.update
@@ -176,7 +177,12 @@ internal fun LinkImportDialog(id: String, close: () -> Unit) {
             Column(Modifier.fillMaxWidth().clip(Shape.context).border(1.dp, colors.line, Shape.context).selectableGroup()) {
                 Choice(
                     stringResource(R.string.link_update, known.sameName),
-                    stringResource(if (plan.update) R.string.link_update_sub else R.string.link_update_running),
+                    when {
+                        !plan.update -> stringResource(R.string.link_update_running)
+                        // card p3-link-titles (Q1 «Б»): the profile takes the link's title — said before it is taken
+                        known.sameTakes != null -> stringResource(R.string.link_update_sub_title, known.sameTakes)
+                        else -> stringResource(R.string.link_update_sub)
+                    },
                     selected = update, enabled = plan.update, divided = false,
                 ) { picked = true }
                 Choice(

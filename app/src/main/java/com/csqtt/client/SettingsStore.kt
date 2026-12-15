@@ -2085,7 +2085,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
          * the link when it holds nothing — no address, link or subscription, and no server record waiting for its
          * install.
          */
-        internal fun linkImportState(prefs: Preferences, linkEndpoint: String, runProfile: Int?): LinkImportState {
+        internal fun linkImportState(prefs: Preferences, linkEndpoint: String, runProfile: Int?, linkTitle: String? = null): LinkImportState {
             val open = prefs[ACTIVE_PROFILE] ?: CsqttConstants.Profiles.MIN_INDEX
             val same = (listOf(open) + profileIndices.filter { it != open && profileInUse(prefs, it) }).firstOrNull { profile ->
                 prefs[getProfileKey(CSQTT_LINK_MODE, profile)] == true &&
@@ -2095,14 +2095,31 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             }
             val openIsEmpty = linkedVps(prefs, open) == null &&
                 listOf(PEER, CSQTT_LINK, SUBSCRIPTION_URL).all { key -> prefs[getProfileKey(key, open)].isNullOrBlank() }
+            val sameName = same?.let { profileDisplayName(prefs, it) }.orEmpty()
             return LinkImportState(
                 same = same,
-                sameName = same?.let { profileDisplayName(prefs, it) }.orEmpty(),
+                sameName = sameName,
                 emptyOpen = open.takeIf { openIsEmpty },
                 freeProfile = profileIndices.any { it != open && !profileInUse(prefs, it) },
                 runProfile = runProfile,
                 runName = runProfile?.let { profileDisplayName(prefs, it) }.orEmpty(),
+                // what «Обновить» will show: the title it writes, unless a rename stands over it or the name is that already
+                sameTakes = same?.takeIf { prefs[getProfileKey(PROFILE_NAME_OVERRIDE, it)].isNullOrBlank() }
+                    ?.let { linkTitleTaken(prefs, it, linkTitle) }?.takeIf { it != sameName },
             )
+        }
+
+        /**
+         * Card p3-link-titles, the operator's Q1 «Б» (2026-12-15): the title an import that gives no name («Обновить», a
+         * link typed into a profile's own field) writes into [profile] — [title], while the name the profile has without a
+         * rename is still one its link gave it (that link's title, else its address) or «Профиль N»; null when it has
+         * another, which stays, or the link has no title. A rename made in the app is never touched: it stands over this.
+         */
+        internal fun linkTitleTaken(prefs: Preferences, profile: Int, title: String?): String? {
+            if (title == null) return null
+            val previous = parseCsqttLink(prefs[getProfileKey(CSQTT_LINK, profile)].orEmpty())
+            val shown = storedProfileName(prefs, profile)
+            return title.takeIf { shown == defaultProfileName(profile) || shown == previous?.name || shown == previous?.host }
         }
 
         /**
@@ -2111,7 +2128,8 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
          * path for the deep link, the QR scan and the clipboard: a former owner profile's own fields go, the link starts
          * with all its hashes in use, the profile leaves any subscription it came from (whose next refresh would
          * otherwise put its own node back), and one that was hidden is shown again. [name], when given, is the name the
-         * profile takes: for a new one; a profile that is updated keeps its own. The profile written, or null with none free.
+         * profile takes; with none, the link's title is taken while the profile's name is still its old link's or «Профиль N»
+         * ([linkTitleTaken], card p3-link-titles), else the name stays. The profile written, or null with none free.
          */
         internal fun importLinkKeys(
             prefs: MutablePreferences,
@@ -2122,6 +2140,9 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         ): Int? {
             val open = prefs[ACTIVE_PROFILE] ?: CsqttConstants.Profiles.MIN_INDEX
             val profile = target ?: (addProfileKeys(prefs, linkMode = true, now) ?: return null).also { prefs[ACTIVE_PROFILE] = open }
+            val given = name.trim()
+            // read before the link is written over: whether the profile's name is still its old link's (card p3-link-titles)
+            val taken = if (given.isEmpty()) linkTitleTaken(prefs, profile, parseCsqttLink(link)?.name) else null
             // the link's `calls` is the server's way: a profile MADE from it takes it, one it is written over follows it
             // unless the user picked (D10; was «keeps the stored way», plan VK-ACCOUNT-ENTRY §4a.4)
             val made = holdsNoConnection(prefs, profile)
@@ -2142,8 +2163,8 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             }
             prefs.remove(getProfileKey(SUBSCRIPTION_POWER, profile))
             prefs.remove(getProfileKey(PROFILE_HIDDEN, profile))
-            val given = name.trim()
             if (given.isNotEmpty() && given != defaultProfileName(profile)) prefs[getProfileKey(PROFILE_NAME, profile)] = given
+            taken?.let { prefs[getProfileKey(PROFILE_NAME, profile)] = it }
             return profile
         }
 
@@ -4086,8 +4107,8 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         dataStore.edit { prefs -> importLinkKeys(prefs, link, target = selectedProfile(prefs)) }
     }
 
-    internal suspend fun linkImportState(linkEndpoint: String, runProfile: Int?): LinkImportState =
-        linkImportState(dataStore.data.first(), linkEndpoint, runProfile)
+    internal suspend fun linkImportState(linkEndpoint: String, runProfile: Int?, linkTitle: String? = null): LinkImportState =
+        linkImportState(dataStore.data.first(), linkEndpoint, runProfile, linkTitle)
 
     /** M-70 (importLinkKeys): the profile [link] was written to and its name, or null when no profile was free. */
     internal suspend fun importLink(link: String, target: Int?, name: String = ""): Pair<Int, String>? {

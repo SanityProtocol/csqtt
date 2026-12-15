@@ -60,10 +60,12 @@ internal fun ProfileRenameDialog(profile: Int?, close: () -> Unit) {
     // null until something is typed: the field shows the name as it stands
     var typed by rememberSaveable { mutableStateOf<String?>(null) }
     val name = typed ?: entry.name
-    val linkHost = remember(entry.link) { parseCsqttLink(entry.link)?.host }
+    val link = remember(entry.link) { parseCsqttLink(entry.link) }
     val original = when {
         entry.kind == ProfileKind.Subscription -> stringResource(R.string.profile_rename_original_sub, entry.originalName)
-        entry.kind == ProfileKind.Link && entry.originalName == linkHost -> stringResource(R.string.profile_rename_original_link, entry.originalName)
+        // the name its link gave it: the link's title (card p3-link-titles), else its address
+        entry.kind == ProfileKind.Link && link != null && entry.originalName in listOfNotNull(link.name, link.host) ->
+            stringResource(R.string.profile_rename_original_link, entry.originalName)
         else -> stringResource(R.string.profile_rename_original, entry.originalName)
     }
     DialogFrame(

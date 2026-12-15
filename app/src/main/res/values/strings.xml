@@ -198,6 +198,7 @@
     <string name="link_same_server">Этот сервер уже есть в профиле «%1$s»</string>
     <string name="link_update">Обновить «%1$s»</string>
     <string name="link_update_sub">Пароль и ссылки заменятся, название останется</string>
+    <string name="link_update_sub_title">Пароль и ссылки заменятся, название станет «%1$s»</string>
     <string name="link_update_running">Туннель работает на этом профиле: отключите VPN, чтобы обновить его</string>
     <string name="link_add_separately">Добавить отдельным профилем</string>
     <string name="link_add_separately_sub">Старый «%1$s» останется как есть</string>
