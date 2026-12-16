@@ -657,7 +657,7 @@ class TunnelService : Service() {
         // a second death in the run: no third room, and the dead one leaves its account (the review's F6)
         previous.roomRemade -> "".also { DionSession.roomDied(store.dionKeep(), hash) }
         else -> DionSession.remake(store.dionKeep(), hash).also { room ->
-            if (room.isEmpty()) TunnelManager.updateLog("dion_no_room", "[Dion] Новую комнату Dion не создать — дальше через VK", 36, false)
+            if (room.isEmpty()) TunnelManager.updateLog("dion_no_room", "[DION] Новую комнату Dion не создать — дальше через VK", 36, false)
         }
     }
 

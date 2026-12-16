@@ -3,8 +3,8 @@ package com.csqtt.client
 /** Which records of «Логи» are shown (APP-PLAN K6; P3 plan «B6a-1 — DESIGN»). */
 internal enum class LogLevelFilter { Errors, Normal, Detailed }
 
-/** Where a record of «Логи» comes from: the tunnel and the app, a deploy, VK. */
-internal enum class LogSource { Tunnel, Deploy, Vk }
+/** Where a record of «Логи» comes from: the tunnel and the app, a deploy, VK, Dion (card p3-phone-2, D7). */
+internal enum class LogSource { Tunnel, Deploy, Vk, Dion }
 
 /**
  * «Логи»'s filters, pure: a record's source and whether it is a heartbeat, and what a level and a source leave of the log.
@@ -32,6 +32,9 @@ internal object LogFilter {
     fun source(entry: LogEntry): LogSource = when {
         entry.separator -> if (entry.message == LogBook.DEPLOY_LABEL) LogSource.Deploy else LogSource.Tunnel
         entry.key.startsWith("deploy_") -> LogSource.Deploy
+        // card p3-phone-2 (D7; the operator, 2026-12-15 point 8, 2026-12-16 «A»): a Dion line is Dion's, before VK's keys — the
+        // run's identity line is written under `vk_identity` whichever provider it names
+        entry.key.startsWith("dion_") || entry.message.startsWith("[DION") -> LogSource.Dion
         entry.key.startsWith("vk_") || entry.key.startsWith("captcha") || entry.key in vkKeys ||
             entry.message.startsWith("[VK") || entry.message.startsWith("[КАПЧА") -> LogSource.Vk
         else -> LogSource.Tunnel

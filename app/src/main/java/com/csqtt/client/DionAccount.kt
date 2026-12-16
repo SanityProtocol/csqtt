@@ -455,7 +455,7 @@ internal object DionSession {
         }
         if (!DionApi.created(made, slug)) return ""
         store.dionRoomMade(key, slug)
-        log("dion_room_made", "[Dion] Комната Dion создана", false)
+        log("dion_room_made", "[DION] Комната Dion создана", false)
         return slug
     }
 
@@ -467,7 +467,7 @@ internal object DionSession {
             is DionApi.Refreshed.Ok -> {
                 val refresh = refreshed.refresh ?: tokens.refresh
                 if (!store.dionRotated(key, tokens.sealedRefresh, refreshed.access, refresh, DionApi.expiry(refresh) ?: 0L)) return null
-                log("dion_refreshed", "[Dion] Вход Dion обновлён", false)
+                log("dion_refreshed", "[DION] Вход Dion обновлён", false)
                 refreshed.access
             }
             is DionApi.Refreshed.Lost -> {
@@ -480,12 +480,12 @@ internal object DionSession {
 
     private suspend fun strike(store: DionKeep, key: String, sealedRefresh: String) {
         store.dionStrike(key, sealedRefresh)
-        log("dion_lost", "[Dion] Вход Dion закончился — войдите в Dion снова", true)
+        log("dion_lost", "[DION] Вход Dion закончился — войдите в Dion снова", true)
     }
 }
 
 /** The Dion sign-in page's line in «Логи» (card p3-phone-fixes): a page that could not be shown, and why. */
 internal object DionPageLog {
     fun failed(cause: String, webView: String) =
-        TunnelManager.updateLog("dion_page", "[Dion] Страница входа не открылась: $cause · WebView $webView", 30, true)
+        TunnelManager.updateLog("dion_page", "[DION] Страница входа не открылась: $cause · WebView $webView", 30, true)
 }

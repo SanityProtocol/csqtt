@@ -213,7 +213,7 @@ class DionAccountTest {
         val entry = keep.dionEntry("u1")!!
         assertEquals("anna@example.ru" to "new-room-1", entry.email to entry.room)
         assertEquals("u1", keep.dionSelectedAccount())
-        assertEquals(listOf("[Dion] Комната Dion создана"), lines)
+        assertEquals(listOf("[DION] Комната Dion создана"), lines)
         // the same account again: its room kept, none made
         dion.sent.clear()
         assertEquals(DionSession.SignIn.Done("u1", "https://dion.vc/event/new-room-1"), DionSession.signIn(keep, access(60), refresh(30)))
@@ -240,7 +240,7 @@ class DionAccountTest {
         assertEquals(listOf("/platform/v1/auth/refresh/web", "/conference/v1/events/slug/generate", "/conference/v1/events"), dion.paths())
         val rotated = fresh.dionTokens("u1")!!
         assertEquals("the slug is asked with the refreshed token", rotated.access, dion.sent[1].bearer)
-        assertTrue("[Dion] Вход Dion обновлён" in lines)
+        assertTrue("[DION] Вход Dion обновлён" in lines)
     }
 
     @Test
@@ -257,7 +257,7 @@ class DionAccountTest {
         dion.answer("/platform/v1/auth/refresh/web", DionApi.Answer(401, ""))
         assertEquals("", DionSession.roomForStart(lost))
         assertNull(lost.dionTokens("u1"))
-        assertTrue("[Dion] Вход Dion закончился — войдите в Dion снова" in lines)
+        assertTrue("[DION] Вход Dion закончился — войдите в Dion снова" in lines)
         // 401 on the slug: struck too
         val slugLost = FakeKeep()
         slugLost.saveDionAccount("u1", access(60), refresh(30), NOW + 30 * 86400, "")
@@ -324,7 +324,7 @@ class DionAccountTest {
         }
         kotlinx.coroutines.withTimeout(5_000) { while (keep.dionTokens("u1")!!.refresh == spent) kotlinx.coroutines.delay(10) }
         // the job's last act is its «Логи» line, after the room: waited for, so no line of it lands in the next test (the verify)
-        kotlinx.coroutines.withTimeout(5_000) { while ("[Dion] Комната Dion создана" !in lines) kotlinx.coroutines.delay(10) }
+        kotlinx.coroutines.withTimeout(5_000) { while ("[DION] Комната Dion создана" !in lines) kotlinx.coroutines.delay(10) }
         assertEquals("the room was made too, for the next start", "new-room-1", keep.dionRoomOf("u1"))
         // the next start takes the kept room: nothing more is sent, the spent token never
         dion.sent.clear()

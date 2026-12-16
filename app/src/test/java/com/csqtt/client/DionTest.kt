@@ -236,8 +236,8 @@ class DionTest {
             TunnelEventParser.Event.Provider("dion", "VK закрыл вход гостям"),
             TunnelEventParser.parse(CsqttConstants.General.CSQTT_EVENT_PREFIX + """PROVIDER|{"provider":"dion","reason":"VK закрыл вход гостям"}"""),
         )
-        assertEquals("[Dion] Провайдер: Dion — VK не пустил (VK закрыл вход гостям)", providerLine(TunnelEventParser.Event.Provider("dion", "VK закрыл вход гостям")))
-        assertEquals("[Dion] Комната Dion «с сервера 1» не работает · 404 — комнаты нет", dionDeadLine(room, listOf(vk, room), 404))
+        assertEquals("[DION] Провайдер: Dion — VK не пустил (VK закрыл вход гостям)", providerLine(TunnelEventParser.Event.Provider("dion", "VK закрыл вход гостям")))
+        assertEquals("[DION] Комната Dion «с сервера 1» не работает · 404 — комнаты нет", dionDeadLine(room, listOf(vk, room), 404))
     }
 
     @Test

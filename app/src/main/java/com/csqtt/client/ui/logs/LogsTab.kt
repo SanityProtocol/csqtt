@@ -154,6 +154,7 @@ private fun Filters(level: LogLevelFilter, source: LogSource?, onLevel: (LogLeve
         LogSource.Tunnel to R.string.logs_source_tunnel,
         LogSource.Deploy to R.string.logs_source_deploy,
         LogSource.Vk to R.string.logs_source_vk,
+        LogSource.Dion to R.string.logs_source_dion,
     )
     // the level and the source, a row each: side by side they wrap on every phone, the rule between them left at a row's end
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -241,6 +242,7 @@ private fun Record(entry: LogEntry) {
             LogSource.Tunnel -> R.string.logs_tag_tunnel
             LogSource.Deploy -> R.string.logs_tag_deploy
             LogSource.Vk -> R.string.logs_tag_vk
+            LogSource.Dion -> R.string.logs_tag_dion
         },
     )
     // one paragraph: the time and the source's tag inline before the text, which flows under them — beside them as a

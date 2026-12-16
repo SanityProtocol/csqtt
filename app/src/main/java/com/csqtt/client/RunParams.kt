@@ -143,7 +143,7 @@ internal suspend fun ownStart(store: SettingsStore, provider: String, identity: 
     if (providers.dion) {
         room = DionSession.roomForStart(store.dionKeep())
         if (room.isEmpty()) {
-            TunnelManager.updateLog("dion_no_room", "[Dion] Комнату Dion не создать — звонок через VK", 30, false)
+            TunnelManager.updateLog("dion_no_room", "[DION] Комнату Dion не создать — звонок через VK", 30, false)
             providers = ownCall(provider, identity, vkSelected, dionUsable = false)
         }
     }

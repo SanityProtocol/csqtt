@@ -28,6 +28,21 @@ class LogFilterTest {
         assertEquals(LogSource.Tunnel, LogFilter.source(line("run_start", "[ЗАПУСК] UDP · потоки: 20")))
         assertEquals(LogSource.Tunnel, LogFilter.source(line("turn_refresh_status", "[TURN] Refresh")))
         assertEquals(LogSource.Tunnel, LogFilter.source(heading("Подключение #3")))
+    }
+
+    @Test
+    fun `every Dion line is Dion's, the identity line under VK's key too, and a VK line stays VK's`() {
+        // card p3-phone-2 (D7; the operator, 2026-12-15 point 8: «[VK] [DION] Вход: гость Dion»)
+        assertEquals(LogSource.Dion, LogFilter.source(line("vk_identity", vkIdentityLine(TunnelEventParser.Event.Identity("guest", ""), "", dion = true))))
+        assertEquals(LogSource.Vk, LogFilter.source(line("vk_identity", vkIdentityLine(TunnelEventParser.Event.Identity("guest", ""), "", dion = false))))
+        for (key in listOf("dion_room_made", "dion_refreshed", "dion_lost", "dion_page", "dion_no_room", "dion_own_room_dead")) {
+            assertEquals(key, LogSource.Dion, LogFilter.source(line(key, "[DION] …")))
+        }
+        // the core's lines and the app's move, written under keys of their own
+        assertEquals(LogSource.Dion, LogFilter.source(line("event_error_VK_TEAMS_RESTART", "[DION] Dion не пустил гостя — переподключение через VK", isError = true)))
+        assertEquals(LogSource.Dion, LogFilter.source(line("process_restart", "[DION] Переподключение через Dion")))
+        assertEquals(LogSource.Dion, LogFilter.source(line("provider_dion", providerLine(TunnelEventParser.Event.Provider("dion", "")))))
+        assertEquals(LogSource.Vk, LogFilter.source(line("provider_vk", providerLine(TunnelEventParser.Event.Provider("vk", "")))))
         assertEquals(LogSource.Tunnel, LogFilter.source(heading(LogBook.RESTART_LABEL)))
     }
 

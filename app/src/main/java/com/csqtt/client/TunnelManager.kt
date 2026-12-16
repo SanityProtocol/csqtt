@@ -111,7 +111,7 @@ internal fun teamsDeadLine(link: String, ownerSet: List<String>, code: Int, reas
 internal fun providerLine(event: TunnelEventParser.Event.Provider): String {
     val (name, main) = if (event.provider == Provider.DION) "Dion" to "VK" else "VK" to "Dion"
     val why = event.reason.trim().takeIf { it.isNotEmpty() }?.let { " ($it)" }.orEmpty()
-    return "[${if (event.provider == Provider.DION) "Dion" else "VK"}] Провайдер: $name — $main не пустил$why"
+    return "[${if (event.provider == Provider.DION) "DION" else "VK"}] Провайдер: $name — $main не пустил$why"
 }
 
 /**
@@ -122,7 +122,7 @@ internal fun dionDeadLine(link: String, ownerSet: List<String>, code: Int): Stri
     val place = ownerSet.filter(CallLinks::isDion).indexOfFirst { CallLinks.dionSlug(it) == CallLinks.dionSlug(link) }
     val name = if (place >= 0) "с сервера ${place + 1}" else displayVkHash(CallLinks.dionSlug(link) ?: link)
     val why = if (code == 404) "404 — комнаты нет" else "ошибка $code"
-    return "[Dion] Комната Dion «$name» не работает · $why"
+    return "[DION] Комната Dion «$name» не работает · $why"
 }
 
 /** «Логи»'s key of the core's line on its run's server — call packets ([ЗВОНОК]) or ICE checks ([ICE]) — or null. */
@@ -1461,9 +1461,9 @@ object TunnelManager {
                 updateLog(
                     key = "dion_own_room_dead",
                     message = if (params.roomRemade) {
-                        "[Dion] Своя комната Dion снова не работает · ${event.code} — дальше через VK"
+                        "[DION] Своя комната Dion снова не работает · ${event.code} — дальше через VK"
                     } else {
-                        "[Dion] Своя комната Dion не работает · ${event.code} — создаём новую"
+                        "[DION] Своя комната Dion не работает · ${event.code} — создаём новую"
                     },
                     priority = 36,
                     level = LogLevel.OK,
