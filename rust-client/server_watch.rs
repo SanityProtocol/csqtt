@@ -1,0 +1,639 @@
+//! Card p3-server-gone (docs: CSQTT-SERVER-GONE-PLAN.md): whether the run's server still answers, and the run's wait for
+//! it when it does not.
+//!
+//! - **The question** is the one every server since card p3-rtcp-idle-like-call already answers: one silent-audio packet
+//!   (DTX, one `0xff`) on a stream's session gets one back (R5), under the session's keys — so an answer says that the
+//!   session lives, where an ICE check is answered by password, a restarted server's too. Asked only of a server whose
+//!   connect line says `call-v1` (every 2.6 core asks for call packets); an older one takes it for a keepalive.
+//! - **When:** only while the tunnel is wanted ([`DemandGate`]) and the run not paused, and only when an answer is
+//!   expected — the screen is on and one of streams 1–3 sends its silent audio (each answered), or the phone sent data since
+//!   the run last heard the server — and none came for [`QUIET`]. Then a roll call: every stream asks three times in 3 s;
+//!   still unanswered, every stream's relay is asked to renew the server's permission. No stream heard and a relay
+//!   answered: the server is gone. No relay answered either: VK's side or the network, left to the TURN layer.
+//! - **The wait:** every stream ends its session and keeps its allocation; one stream at a time tries the handshake again
+//!   on its own ([`turn`]): [`FIRST_TRY`] after the verdict ([`FIRST_TRY_AFTER_NOTICE`] after the server's notice), then
+//!   [`TRY_GAP`] after each failed try for [`QUICK`], then [`TRY_GAP_LATER`]; a try at once when the tunnel becomes
+//!   wanted again; none while it is not. Every [`RENEW_EVERY`]th failed try in a row, the stream that made it takes a new
+//!   allocation (the run's logins). Any stream that gets a TUNCONF ends the wait ([`heard`]).
+//! - **The run's word** `waiting` goes to the app in every STATS line.
+//!
+//! One core, one run: the words are the process's, as `call_traffic`'s.
+
+use crate::dispatcher::{Dispatcher, WorkerEntry};
+use crate::stats::Stats;
+use crate::worker::{DemandGate, PauseGate};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, OnceLock};
+use tokio::sync::{Notify, watch};
+use tokio::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
+
+/// An answer expected and missing this long, in awake time, starts a roll call.
+pub const QUIET: Duration = Duration::from_secs(5);
+/// How often the watcher looks, while it looks at all.
+const TICK: Duration = Duration::from_secs(1);
+/// A roll call's questions, from its start; the relays are asked at the last of them if no stream heard by then.
+const PROBES: [Duration; 3] = [Duration::ZERO, Duration::from_millis(1_500), Duration::from_millis(3_000)];
+/// A roll call's verdict, from its start.
+const VERDICT: Duration = Duration::from_millis(4_500);
+pub const FIRST_TRY: Duration = Duration::from_secs(1);
+/// A restart takes the server's own stop and start (a managed one waits 750 ms before its SIGTERM).
+pub const FIRST_TRY_AFTER_NOTICE: Duration = Duration::from_secs(2);
+pub const TRY_GAP: Duration = Duration::from_secs(4);
+pub const TRY_GAP_LATER: Duration = Duration::from_secs(30);
+/// How long the tries come at [`TRY_GAP`]: a restart, an update and a reboot are back well within it.
+pub const QUICK: Duration = Duration::from_secs(120);
+/// Every this many failed tries in a row, the next is made on a new allocation: a dead way back cannot hold the wait.
+pub const RENEW_EVERY: u32 = 3;
+
+/// Why the run waits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cause {
+    /// A roll call: no stream heard the server, VK's relays answered.
+    Silent,
+    /// The server said it stops or restarts.
+    Notice,
+    /// A start's handshake got no answer, and no stream of the run has a session.
+    StartSilent,
+}
+
+/// The renewal of a stream's allocation while the run waits: the error its session ends with (the worker makes the new
+/// allocation at once and counts it as no failure).
+#[derive(Debug)]
+pub struct Renewal;
+
+impl std::fmt::Display for Renewal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ожидание сервера: поток берёт новую аллокацию")
+    }
+}
+
+impl std::error::Error for Renewal {}
+
+pub fn is_renewal(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<Renewal>().is_some()
+}
+
+#[derive(Default)]
+struct Wait {
+    since: Option<Instant>,
+    /// none while a try runs
+    next_try: Option<Instant>,
+    failed: u32,
+    trying: bool,
+}
+
+struct Run {
+    waiting: watch::Sender<bool>,
+    wait: Mutex<Wait>,
+    /// a try ended, or the wait began or ended
+    changed: Arc<Notify>,
+    /// the run's pause, given by the watcher's start (tests have none: never paused)
+    paused: OnceLock<Arc<PauseGate>>,
+    /// tests: the roll calls the watcher started (M1's count)
+    #[cfg(test)]
+    roll_calls: std::sync::atomic::AtomicU64,
+}
+
+impl Run {
+    fn new() -> Self {
+        Self {
+            waiting: watch::channel(false).0,
+            wait: Mutex::new(Wait::default()),
+            changed: Arc::new(Notify::new()),
+            paused: OnceLock::new(),
+            #[cfg(test)]
+            roll_calls: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Wait> {
+        self.wait.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+#[cfg(not(test))]
+fn with_run<T>(f: impl FnOnce(&Run) -> T) -> T {
+    static RUN: std::sync::LazyLock<Run> = std::sync::LazyLock::new(Run::new);
+    f(&RUN)
+}
+
+/// In a test the run is the test's own thread, as `call_traffic`'s.
+#[cfg(test)]
+fn with_run<T>(f: impl FnOnce(&Run) -> T) -> T {
+    thread_local! {
+        static RUN: Run = Run::new();
+    }
+    RUN.with(f)
+}
+
+/// Whether the run waits for its server now.
+pub fn waiting() -> bool {
+    with_run(|run| *run.waiting.borrow())
+}
+
+pub fn subscribe() -> watch::Receiver<bool> {
+    with_run(|run| run.waiting.subscribe())
+}
+
+fn gap(since: Option<Instant>, now: Instant) -> Duration {
+    let waited = since.map_or(Duration::ZERO, |since| now.saturating_duration_since(since));
+    let gap = if waited < QUICK { TRY_GAP } else { TRY_GAP_LATER };
+    // a little each time, so two phones of one server do not try in step
+    gap + Duration::from_millis(rand::random::<u64>() % 500)
+}
+
+/// The run's server is gone (or going): every stream ends its session and waits. Said once a wait.
+pub fn gone(cause: Cause) {
+    let began = with_run(|run| {
+        if *run.waiting.borrow() {
+            return false;
+        }
+        let now = Instant::now();
+        let first = if cause == Cause::Notice { FIRST_TRY_AFTER_NOTICE } else { FIRST_TRY };
+        *run.lock() = Wait { since: Some(now), next_try: Some(now + first), failed: 0, trying: false };
+        run.waiting.send_replace(true);
+        run.changed.notify_waiters();
+        true
+    });
+    if began {
+        match cause {
+            Cause::Silent => crate::log_error!("[СЕРВЕР] Сервер не отвечает ни на одном потоке — ожидание сервера"),
+            Cause::Notice => crate::log_error!("[СЕРВЕР] Сервер сообщил об остановке — ожидание сервера"),
+            Cause::StartSilent => crate::log_error!("[СЕРВЕР] Сервер не ответил на подключение — ожидание сервера"),
+        }
+    }
+}
+
+/// A stream got its TUNCONF: a run that waited has its server back.
+pub fn heard() {
+    let waited = with_run(|run| {
+        if !*run.waiting.borrow() {
+            return None;
+        }
+        let since = std::mem::take(&mut *run.lock()).since;
+        run.waiting.send_replace(false);
+        run.changed.notify_waiters();
+        Some(since.map_or(Duration::ZERO, |since| since.elapsed()))
+    });
+    if let Some(waited) = waited {
+        crate::log_error!("[СЕРВЕР] Сервер снова отвечает (ожидание {} с) — потоки подключаются", waited.as_secs());
+    }
+}
+
+/// Tests: a run's words as at its start — the cases of one test thread share them.
+#[cfg(test)]
+pub fn reset() {
+    with_run(|run| {
+        *run.lock() = Wait::default();
+        run.waiting.send_replace(false);
+        run.roll_calls.store(0, Ordering::Relaxed);
+    });
+}
+
+/// Tests: the roll calls this run's watcher started.
+#[cfg(test)]
+pub fn roll_calls() -> u64 {
+    with_run(|run| run.roll_calls.load(Ordering::Relaxed))
+}
+
+/// Resolves when the run begins to wait.
+pub async fn gone_now() {
+    let mut waiting = subscribe();
+    loop {
+        if *waiting.borrow_and_update() {
+            return;
+        }
+        if waiting.changed().await.is_err() {
+            return std::future::pending().await;
+        }
+    }
+}
+
+/// What a stream of a waiting run does next.
+pub enum Turn {
+    /// The server is back: the stream's handshake, now.
+    Back,
+    /// The run's one try is this stream's.
+    Try(TryTicket),
+    Stop,
+}
+
+/// The run's one try, held by the stream that makes it. Dropped without [`TryTicket::failed`] (the try got its TUNCONF,
+/// or the stream ended), it frees the turn as it is.
+pub struct TryTicket {
+    settled: bool,
+}
+
+impl TryTicket {
+    /// The try got no TUNCONF: the next one after the gap. True when this stream takes a new allocation before it waits
+    /// again (every [`RENEW_EVERY`]th failed try in a row).
+    pub fn failed(mut self) -> bool {
+        self.settled = true;
+        let (failed, renew, next) = with_run(|run| {
+            let mut wait = run.lock();
+            wait.trying = false;
+            wait.failed = wait.failed.saturating_add(1);
+            let now = Instant::now();
+            let next = gap(wait.since, now);
+            wait.next_try = Some(now + next);
+            let failed = wait.failed;
+            drop(wait);
+            run.changed.notify_waiters();
+            (failed, failed.is_multiple_of(RENEW_EVERY), next)
+        });
+        // «Логи» keeps 500 records: the first tries and then every tenth
+        if failed <= 3 || failed.is_multiple_of(10) {
+            crate::log_error!(
+                "[СЕРВЕР] Сервер пока не отвечает (попытка {failed}), следующая через {} с{}",
+                next.as_secs(),
+                if renew { "; поток берёт новую аллокацию" } else { "" }
+            );
+        }
+        renew
+    }
+}
+
+impl Drop for TryTicket {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        with_run(|run| {
+            let mut wait = run.lock();
+            if wait.trying {
+                wait.trying = false;
+                wait.next_try = Some(Instant::now());
+            }
+            drop(wait);
+            run.changed.notify_waiters();
+        });
+    }
+}
+
+enum Claim {
+    Back,
+    Mine,
+    /// the next try's time; none while another stream tries
+    Later(Option<Instant>),
+}
+
+fn claim(now: Instant) -> Claim {
+    with_run(|run| {
+        if !*run.waiting.borrow() {
+            return Claim::Back;
+        }
+        let mut wait = run.lock();
+        if wait.trying {
+            return Claim::Later(None);
+        }
+        match wait.next_try {
+            Some(at) if at <= now => {
+                wait.trying = true;
+                wait.next_try = None;
+                Claim::Mine
+            }
+            at => Claim::Later(at),
+        }
+    })
+}
+
+/// The tunnel was not wanted (or the run paused) and now is: the next try at once.
+fn try_now() {
+    with_run(|run| {
+        let mut wait = run.lock();
+        let now = Instant::now();
+        if !wait.trying && wait.next_try.is_some_and(|at| at > now) {
+            wait.next_try = Some(now);
+        }
+    });
+}
+
+/// A waiting stream's next step: back when another stream heard the server, its try when the run's one try is due and
+/// free, nothing while the tunnel is not wanted or the run is paused (then a try at once when it is).
+pub async fn turn(demand: &DemandGate, cancel: &CancellationToken) -> Turn {
+    let mut waiting = subscribe();
+    let changed = with_run(|run| run.changed.clone());
+    loop {
+        if !*waiting.borrow_and_update() {
+            return Turn::Back;
+        }
+        // each wait returns at once when its word changed meanwhile, so neither can stall the stream nor spin
+        if let Some(gate) = with_run(|run| run.paused.get().cloned()).filter(|gate| gate.is_paused()) {
+            tokio::select! {
+                _ = cancel.cancelled() => return Turn::Stop,
+                _ = waiting.changed() => {}
+                _ = gate.wait_until_resumed(cancel) => {}
+            }
+            try_now();
+            continue;
+        }
+        if !demand.is_wanted() {
+            tokio::select! {
+                _ = cancel.cancelled() => return Turn::Stop,
+                _ = waiting.changed() => {}
+                _ = demand.wait(cancel) => {}
+            }
+            try_now();
+            continue;
+        }
+        let notified = changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        match claim(Instant::now()) {
+            Claim::Back => return Turn::Back,
+            Claim::Mine => return Turn::Try(TryTicket { settled: false }),
+            Claim::Later(at) => {
+                tokio::select! {
+                    _ = cancel.cancelled() => return Turn::Stop,
+                    _ = waiting.changed() => {}
+                    _ = &mut notified => {}
+                    _ = tokio::time::sleep_until(at.unwrap_or_else(Instant::now)), if at.is_some() => {}
+                    // the wish may go while it waits
+                    _ = demand.changed() => {}
+                }
+            }
+        }
+    }
+}
+
+/// What the watcher saw of each stream's count of packets heard.
+#[derive(Default)]
+struct Seen {
+    counts: Vec<(usize, u64, u64)>,
+}
+
+fn counts(streams: &[WorkerEntry]) -> impl Iterator<Item = (usize, u64, u64)> + '_ {
+    streams
+        .iter()
+        .map(|stream| (stream.channels.id, stream.channels.incarnation_id, stream.channels.heard.load(Ordering::Relaxed)))
+}
+
+impl Seen {
+    fn of(streams: &[WorkerEntry]) -> Self {
+        Self::of_counts(counts(streams))
+    }
+
+    fn of_counts(counts: impl Iterator<Item = (usize, u64, u64)>) -> Self {
+        Self { counts: counts.collect() }
+    }
+
+    /// Whether any stream heard the server since: its count moved, or it is a session made since (a stream that finished
+    /// a handshake heard it).
+    fn moved(&self, streams: &[WorkerEntry]) -> bool {
+        self.moved_counts(counts(streams))
+    }
+
+    fn moved_counts(&self, mut counts: impl Iterator<Item = (usize, u64, u64)>) -> bool {
+        counts.any(|now| !self.counts.contains(&now))
+    }
+}
+
+/// A roll call's end.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    Alive,
+    Gone,
+    /// no stream heard, and no relay answered either
+    NoRelay,
+    /// the tunnel stopped being wanted, the run paused, the server's word changed or no stream is left: no verdict
+    Dropped,
+}
+
+/// Card p3-server-gone: the run's watcher. Parks on its words while it has nothing to watch — the server takes no call
+/// packets, the tunnel is not wanted, the run waits — so a phone at rest pays no timer.
+pub async fn watch(dispatcher: Arc<Dispatcher>, stats: Arc<Stats>, paused: Arc<PauseGate>, cancel: CancellationToken) {
+    with_run(|run| {
+        let _ = run.paused.set(paused.clone());
+    });
+    let demand = dispatcher.demand.clone();
+    let mut words = crate::call_traffic::words();
+    let mut waiting = subscribe();
+    let mut seen = Seen::default();
+    let mut up = 0i64;
+    // since when an answer has been expected and none came; whether data went since the run last heard
+    let mut expected: Option<Instant> = None;
+    let mut data_unanswered = false;
+    loop {
+        let server = *words.server.borrow_and_update();
+        let wanted = demand.is_wanted();
+        let is_waiting = *waiting.borrow_and_update();
+        if !server || !wanted || is_waiting {
+            expected = None;
+            data_unanswered = false;
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = words.server.changed(), if !server => {}
+                _ = demand.changed(), if !wanted => {}
+                _ = waiting.changed(), if is_waiting => {}
+            }
+            seen = Seen::of(&dispatcher.streams());
+            up = stats.total_bytes_up.load(Ordering::Relaxed);
+            continue;
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = tokio::time::sleep(TICK) => {}
+            // the wish going, the server's word and the wait are looked at once
+            _ = demand.changed() => continue,
+            _ = words.server.changed() => continue,
+            _ = waiting.changed() => continue,
+        }
+        let streams = dispatcher.streams();
+        let now_up = stats.total_bytes_up.load(Ordering::Relaxed);
+        let up_moved = std::mem::replace(&mut up, now_up) != now_up;
+        let moved = seen.moved(&streams);
+        seen = Seen::of(&streams);
+        if moved || streams.is_empty() || paused.is_paused() {
+            expected = None;
+            data_unanswered = false;
+            continue;
+        }
+        data_unanswered |= up_moved;
+        let rest = *words.rest.borrow_and_update()
+            && streams.iter().any(|stream| stream.channels.id <= crate::call_traffic::SILENT_AUDIO_STREAMS);
+        if !rest && !data_unanswered {
+            expected = None;
+            continue;
+        }
+        let now = Instant::now();
+        let since = *expected.get_or_insert(now);
+        if now.saturating_duration_since(since) < QUIET {
+            continue;
+        }
+        expected = None;
+        data_unanswered = false;
+        crate::log_error!("[СЕРВЕР] Ответа сервера нет {} с — проверка потоков", QUIET.as_secs());
+        #[cfg(test)]
+        with_run(|run| run.roll_calls.fetch_add(1, Ordering::Relaxed));
+        match roll_call(&dispatcher, &paused, &mut words, &cancel).await {
+            Verdict::Gone => gone(Cause::Silent),
+            Verdict::Alive => crate::log_error!("[СЕРВЕР] Сервер ответил на проверку"),
+            Verdict::NoRelay => crate::log_error!("[СЕРВЕР] Не отвечают ни сервер, ни VK — проверка сети"),
+            Verdict::Dropped => {}
+        }
+        seen = Seen::of(&dispatcher.streams());
+        up = stats.total_bytes_up.load(Ordering::Relaxed);
+    }
+}
+
+/// Every stream asks the server three times in 3 s; at 3 s, unanswered, every relay is asked to renew the server's
+/// permission (the request libwebrtc repeats every 240 s); the verdict at 4.5 s.
+pub(crate) async fn roll_call(
+    dispatcher: &Dispatcher,
+    paused: &PauseGate,
+    words: &mut crate::call_traffic::Words,
+    cancel: &CancellationToken,
+) -> Verdict {
+    let started = Instant::now();
+    let base = Seen::of(&dispatcher.streams());
+    let mut asked = Vec::new();
+    for (index, at) in PROBES.iter().enumerate() {
+        tokio::select! {
+            _ = cancel.cancelled() => return Verdict::Dropped,
+            _ = tokio::time::sleep_until(started + *at) => {}
+        }
+        let streams = dispatcher.streams();
+        if !dispatcher.demand.is_wanted() || paused.is_paused() || !*words.server.borrow() || streams.is_empty() {
+            return Verdict::Dropped;
+        }
+        if base.moved(&streams) {
+            return Verdict::Alive;
+        }
+        for stream in streams.iter() {
+            dispatcher.probe(stream).await;
+        }
+        if index + 1 == PROBES.len() {
+            asked = streams
+                .iter()
+                .filter_map(|stream| {
+                    let allocation = stream.channels.allocation.clone();
+                    allocation.renew_permission().map(|baseline| (allocation, baseline))
+                })
+                .collect();
+        }
+    }
+    tokio::select! {
+        _ = cancel.cancelled() => return Verdict::Dropped,
+        _ = tokio::time::sleep_until(started + VERDICT) => {}
+    }
+    if base.moved(&dispatcher.streams()) {
+        return Verdict::Alive;
+    }
+    if asked.iter().any(|(allocation, baseline)| allocation.permission_answered_since(*baseline)) {
+        Verdict::Gone
+    } else {
+        Verdict::NoRelay
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn next_try() -> Option<Instant> {
+        with_run(|run| run.lock().next_try)
+    }
+
+    /// The wait begins once whatever said it; its first try 1 s on (2 s after the server's notice); a TUNCONF ends it.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_begins_once_and_ends_at_the_first_tunconf() {
+        reset();
+        assert!(!waiting());
+        heard();
+        assert!(!waiting(), "a TUNCONF of a run that does not wait changes nothing");
+        let start = Instant::now();
+        gone(Cause::Notice);
+        assert!(waiting());
+        assert_eq!(next_try(), Some(start + FIRST_TRY_AFTER_NOTICE));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        gone(Cause::Silent);
+        assert_eq!(next_try(), Some(start + FIRST_TRY_AFTER_NOTICE), "a second word begins no second wait");
+        heard();
+        assert!(!waiting());
+        assert_eq!(next_try(), None);
+        let again = Instant::now();
+        gone(Cause::StartSilent);
+        assert_eq!(next_try(), Some(again + FIRST_TRY));
+        heard();
+    }
+
+    /// One try at a time; a failed one sets the next 4 s on (and a little), 30 s once the wait is 2 minutes old; every
+    /// third failed try in a row renews the trying stream's allocation; a try dropped unsettled frees the turn at once.
+    #[tokio::test(start_paused = true)]
+    async fn the_runs_one_try_and_its_schedule() {
+        reset();
+        gone(Cause::Silent);
+        assert!(matches!(claim(Instant::now()), Claim::Later(Some(_))), "not due yet");
+        tokio::time::advance(FIRST_TRY).await;
+        assert!(matches!(claim(Instant::now()), Claim::Mine));
+        assert!(matches!(claim(Instant::now()), Claim::Later(None)), "the other streams wait while one tries");
+        let mut renewals = Vec::new();
+        for _ in 0..6 {
+            let ticket = TryTicket { settled: false };
+            let failed_at = Instant::now();
+            renewals.push(ticket.failed());
+            let next = next_try().unwrap() - failed_at;
+            assert!(next >= TRY_GAP && next < TRY_GAP + Duration::from_millis(500), "{next:?}");
+            tokio::time::advance(next).await;
+            assert!(matches!(claim(Instant::now()), Claim::Mine));
+        }
+        assert_eq!(renewals, [false, false, true, false, false, true]);
+        tokio::time::advance(QUICK).await;
+        let failed_at = Instant::now();
+        assert!(!TryTicket { settled: false }.failed());
+        let next = next_try().unwrap() - failed_at;
+        assert!(next >= TRY_GAP_LATER && next < TRY_GAP_LATER + Duration::from_millis(500), "{next:?}");
+        tokio::time::advance(next).await;
+        assert!(matches!(claim(Instant::now()), Claim::Mine));
+        drop(TryTicket { settled: false });
+        assert!(matches!(claim(Instant::now()), Claim::Mine), "a dropped try frees the turn at once");
+        heard();
+        assert!(matches!(claim(Instant::now()), Claim::Back));
+    }
+
+    /// A waiting stream's turn: none while the tunnel is not wanted; the try at once when it is wanted again, whatever the
+    /// schedule said; back when another stream heard the server; stopped by the run's end.
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_waits_for_the_wish_and_ends_back_or_stopped() {
+        reset();
+        let demand = DemandGate::new();
+        let cancel = CancellationToken::new();
+        gone(Cause::Silent);
+        let ticket = TryTicket { settled: false };
+        with_run(|run| run.lock().trying = true);
+        assert!(!ticket.failed());
+        // the next try is 4 s off; the phone sleeps (nothing wants the tunnel), then a packet wants it again
+        demand.slept(Duration::from_secs(600));
+        assert!(!demand.is_wanted());
+        let waiter = turn(&demand, &cancel);
+        tokio::pin!(waiter);
+        assert!(tokio::time::timeout(Duration::from_secs(60), &mut waiter).await.is_err(), "no try while unwanted");
+        demand.want("трафик");
+        let started = Instant::now();
+        match waiter.await {
+            Turn::Try(ticket) => drop(ticket),
+            _ => panic!("the try at once when wanted again"),
+        }
+        assert!(started.elapsed() < TRY_GAP, "at once, not at the schedule's time");
+        // another stream got its TUNCONF: this one's turn is back
+        heard();
+        assert!(matches!(turn(&demand, &cancel).await, Turn::Back));
+        gone(Cause::Silent);
+        cancel.cancel();
+        assert!(matches!(turn(&demand, &cancel).await, Turn::Stop));
+        heard();
+    }
+
+    /// The watcher's eye: a stream heard the server when its count moved or it is a session made since; one gone, or
+    /// unchanged, is no news.
+    #[test]
+    fn a_stream_heard_the_server_when_its_count_moved_or_it_is_new() {
+        let seen = Seen::of_counts([(1, 10, 5), (2, 11, 0)].into_iter());
+        assert!(!seen.moved_counts([(1, 10, 5), (2, 11, 0)].into_iter()));
+        assert!(!seen.moved_counts([(1, 10, 5)].into_iter()), "a stream that ended heard nothing");
+        assert!(seen.moved_counts([(1, 10, 6), (2, 11, 0)].into_iter()));
+        assert!(seen.moved_counts([(1, 10, 5), (2, 12, 0)].into_iter()), "a session made since");
+        assert!(seen.moved_counts([(1, 10, 5), (2, 11, 0), (3, 13, 0)].into_iter()));
+    }
+}

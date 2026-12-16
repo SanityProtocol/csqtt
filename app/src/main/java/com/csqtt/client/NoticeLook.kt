@@ -106,6 +106,7 @@ internal fun tunnelNoticeFor(
             ?: TunnelNotice(state.label, WIFI_PAUSE_LINE, tone, false, true)
         ConnectionState.PausedForWork -> TunnelNotice(work?.first ?: state.label, work?.second.orEmpty(), tone, false, true)
         ConnectionState.CaptchaNeeded -> TunnelNotice(state.label, CAPTCHA_LINE, tone, true, false)
+        ConnectionState.WaitingForServer -> TunnelNotice(state.label, SERVER_WAIT_LINE, tone, false, false)
         else -> TunnelNotice(state.label, line, tone, false, false)
     }
 }
@@ -119,6 +120,8 @@ internal fun pausedNetworkAfter(named: String?, read: String?): Pair<String?, Bo
 
 internal const val WIFI_PAUSE_LINE = "VPN вернётся, когда телефон уйдёт из этой сети"
 internal const val CAPTCHA_LINE = "VK просит проверку: без неё подключение не продолжится"
+/** Card p3-server-gone (Q2 «A», the operator 2026-12-16): the notice's line, as Home's ([R.string.home_hint_server_waiting]). */
+internal const val SERVER_WAIT_LINE = "VPN вернётся, когда сервер ответит"
 
 /** The widget's face for a state: its word, its button's word, whether the button is the primary one, and the C's tone. */
 internal data class WidgetLook(val word: String, val button: String, val primary: Boolean, val tone: Tone)

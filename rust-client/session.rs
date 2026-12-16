@@ -161,6 +161,20 @@ impl std::fmt::Display for ServerRefusedHandshake {
 
 impl std::error::Error for ServerRefusedHandshake {}
 
+/// Card p3-server-gone: a handshake the server did not answer at all — DTLS with no datagram from it in
+/// [`DTLS_SILENT_SERVER`], or WRAP's GETCONF with no answer — through a relay that works. A start whose run has no session
+/// then waits for its server instead of taking a new allocation every few seconds.
+#[derive(Debug)]
+pub struct ServerSilent(pub String);
+
+impl std::fmt::Display for ServerSilent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ServerSilent {}
+
 pub struct SessionConfig {
     pub id: usize,
     pub peer: SocketAddr,
@@ -273,6 +287,10 @@ struct TransportReader {
     replay: ReplayProtection,
     /// M-32, only with diagnostics on; this task is its `down` half's one writer
     counters: Option<Arc<crate::diag::WorkerCounters>>,
+    /// card p3-server-gone: the authenticated packets taken on this allocation (the stream's `WorkerChannels::heard`), and
+    /// this reader's own count of them — one store a packet, no clock read
+    heard: Arc<AtomicU64>,
+    heard_count: u64,
 }
 
 enum WriterCommand {
@@ -1013,7 +1031,7 @@ async fn run_dtls_handshake(
                 DTLS_SILENT_SERVER.as_millis(),
                 retransmits
             );
-            bail!("DTLS handshake got no answer from the server");
+            return Err(ServerSilent("DTLS handshake got no answer from the server".to_owned()).into());
         }
         if now >= deadline {
             crate::log_error!(
@@ -1311,13 +1329,24 @@ impl TransportWriter {
 }
 
 impl TransportReader {
-    fn new(shared: Arc<TransportShared>, receiver: TurnReceiver) -> Self {
+    fn new(shared: Arc<TransportShared>, receiver: TurnReceiver, heard: Arc<AtomicU64>) -> Self {
+        let heard_count = heard.load(Ordering::Relaxed);
         Self {
             shared,
             receiver,
             replay: ReplayProtection::default(),
             counters: None,
+            heard,
+            heard_count,
         }
+    }
+
+    /// Card p3-server-gone: the same receiver for the allocation's next session — a new replay window, the count going on.
+    fn next_session(self) -> Self {
+        let counters = self.counters.clone();
+        let mut reader = Self::new(self.shared, self.receiver, self.heard);
+        reader.counters = counters;
+        reader
     }
 
     /// The next authenticated packet, and whether it came after a gap (R3).
@@ -1348,7 +1377,11 @@ impl TransportReader {
                 &mut self.replay,
                 &mut packet,
             ) {
-                Ok(gap) => return Ok((packet, gap)),
+                Ok(gap) => {
+                    self.heard_count = self.heard_count.wrapping_add(1);
+                    self.heard.store(self.heard_count, Ordering::Relaxed);
+                    return Ok((packet, gap));
+                }
                 Err(drop) => {
                     if let Some(counters) = &self.counters {
                         match drop {
@@ -1538,16 +1571,15 @@ async fn await_session_task(
 }
 
 async fn run_allocated_session(
-    config: SessionConfig,
+    mut config: SessionConfig,
     mut runtime: SessionRuntime,
     allocation: Arc<TurnAllocation>,
     _turn_path: Arc<str>,
-    attempt: Option<Arc<crate::diag::Attempt>>,
+    mut attempt: Option<Arc<crate::diag::Attempt>>,
 ) -> Result<bool> {
     if let Some(attempt) = &attempt {
         attempt.stage("srtp");
     }
-    let session_cancel = CancellationToken::new();
     let turn_receiver = allocation.take_receiver()?;
     crate::log_error!(
         "[СЕССИЯ #{}] [DIRECT] Прямой режим обфускации ({:?})",
@@ -1561,109 +1593,152 @@ async fn run_allocated_session(
         config: ObfsConfig::new(config.mode),
         pool: runtime.pool.clone(),
     });
-    let mut writer_transport = TransportWriter::new(shared.clone());
-    let mut reader_transport = TransportReader::new(shared.clone(), turn_receiver);
     // M-32: this session's counters, only with diagnostics on
     let counters = runtime
         .stats
         .diag
         .as_ref()
         .map(|diag| diag.register(allocation.drops()));
+    let heard = Arc::new(AtomicU64::new(0));
+    let mut reader_transport = TransportReader::new(shared.clone(), turn_receiver, heard.clone());
     reader_transport.counters = counters.clone();
-    let handshake = install_session_ciphers(
-        &shared,
-        &mut writer_transport,
-        &mut reader_transport,
-        &config,
-        &runtime.events,
-        &runtime.stats.dtls_round_trip_ms,
-    )
-    .await
-    .context("инициализация SRTP")?;
-    if let Some(attempt) = &attempt {
-        attempt.stage("getconf");
-    }
-    let incarnation_id = NEXT_INCARNATION_ID.fetch_add(1, Ordering::Relaxed).max(1);
-    let config_tx = config.get_config.then(|| runtime.config_tx.clone());
-    let mut routing_reassembler = ControlReassembler::new();
-    let config_delivered = match request_configuration(
-        &mut writer_transport,
-        &mut reader_transport,
-        &config,
-        handshake,
-        &runtime.events,
-        config_tx.clone(),
-        &mut routing_reassembler,
-        WorkerScale {
-            notify: runtime.scale_notify.as_ref(),
-            target: runtime.target_workers.as_ref(),
-            configured: runtime.configured_workers,
-        },
-    )
-    .await
-    {
-        Ok(delivered) => {
-            let delivered = config.get_config && delivered;
-            if let Some(state) = &runtime.config_delivery {
-                state.complete(delivered);
+    // card p3-server-gone (plan §2.4): the sessions this allocation carries — one, unless the run waits for its server;
+    // then the stream keeps its allocation, waits, and makes its next session on it. `opened`: the channel's opening
+    // check is fresh (the first session, right after prepare_channel)
+    let mut opened = true;
+    loop {
+        let mut ticket = None;
+        if crate::server_watch::waiting() {
+            opened = false;
+            let turn = tokio::select! {
+                turn = crate::server_watch::turn(&runtime.dispatcher.demand, &runtime.cancel) => turn,
+                _ = scaled_out(&config, &runtime) => return Ok(false),
+            };
+            match turn {
+                crate::server_watch::Turn::Stop => return Ok(false),
+                crate::server_watch::Turn::Back => {}
+                // the try asks for the configuration: the app hears the server's TUNCONF and its rule again
+                crate::server_watch::Turn::Try(held) => {
+                    config.get_config = true;
+                    ticket = Some(held);
+                }
             }
-            delivered
-        }
-        Err(error) => {
-            if let Some(state) = &runtime.config_delivery {
-                state.complete(false);
+            if !allocation.is_alive() {
+                bail!("TURN-аллокация закрылась, пока поток ждал сервер");
             }
-            return Err(error);
         }
-    };
-    if let Some(target) = &runtime.target_workers
-        && config.id > target.load(Ordering::Acquire)
-        && config.id > crate::stream_demand::kept(runtime.configured_workers)
-    {
-        return Ok(false);
-    }
-    let worker_channels = WorkerChannels {
-        id: config.id,
-        incarnation_id,
-        allocation: allocation.clone(),
-        cipher: shared.cipher.load_full(),
-        config: shared.config,
-        write_state: writer_transport.write_state.clone(),
-        counters,
-    };
-    let (writer_command_tx, writer_command_rx) = mpsc::channel(WRITER_COMMAND_CAPACITY);
-    let shutdown_registration = runtime
-        .shutdown
-        .register(incarnation_id, writer_command_tx.clone());
-    let writer_activity = shutdown_registration.activity.clone();
-    runtime.dispatcher.register(worker_channels.clone());
-    let _registration =
-        WorkerRegistration::new(runtime.dispatcher.clone(), config.id, incarnation_id);
-    if let Some(ready_tx) = runtime.ready_tx.take() {
-        let _ = ready_tx.send(());
-    }
-    crate::log_error!("[ВОРКЕР #{}] [READY] Поток готов ✓", config.id);
-    runtime.events.ready(config.id);
-    if let Some(attempt) = &attempt {
-        attempt.ready();
-    }
-    config.repair.mark_ready(config.id);
-    crate::stream_demand::registered(config.id);
-    let _active = ActiveConnection::new(runtime.stats.clone(), runtime.events.clone());
-    let mut writer = tokio::spawn(writer_loop(
-        writer_transport,
-        WriterRuntime {
-            commands: writer_command_rx,
-            shutdown: runtime.shutdown.clone(),
-            activity: writer_activity,
+        // a restarted server knows this address no more: under its lock a fresh check opens it for the hello
+        if !opened
+            && let Some(check) = allocation.ice().and_then(|ice| ice.reopen())
+        {
+            send_ice(&shared, &check).await;
+        }
+        opened = false;
+        let mut writer_transport = TransportWriter::new(shared.clone());
+        let handshake = match install_session_ciphers(
+            &shared,
+            &mut writer_transport,
+            &mut reader_transport,
+            &config,
+            &runtime.events,
+            &runtime.stats.dtls_round_trip_ms,
+        )
+        .await
+        {
+            Ok(handshake) => handshake,
+            Err(error) => {
+                waits_for_server(error.context("инициализация SRTP"), ticket, &runtime.stats)?;
+                continue;
+            }
+        };
+        if let Some(attempt) = &attempt {
+            attempt.stage("getconf");
+        }
+        let incarnation_id = NEXT_INCARNATION_ID.fetch_add(1, Ordering::Relaxed).max(1);
+        let config_tx = config.get_config.then(|| runtime.config_tx.clone());
+        let mut routing_reassembler = ControlReassembler::new();
+        let config_delivered = match request_configuration(
+            &mut writer_transport,
+            &mut reader_transport,
+            &config,
+            handshake,
+            &runtime.events,
+            config_tx.clone(),
+            &mut routing_reassembler,
+            WorkerScale {
+                notify: runtime.scale_notify.as_ref(),
+                target: runtime.target_workers.as_ref(),
+                configured: runtime.configured_workers,
+            },
+        )
+        .await
+        {
+            Ok(delivered) => {
+                let delivered = config.get_config && delivered;
+                if let Some(state) = runtime.config_delivery.take() {
+                    state.complete(delivered);
+                }
+                delivered
+            }
+            Err(error) => {
+                if let Some(state) = runtime.config_delivery.take() {
+                    state.complete(false);
+                }
+                waits_for_server(error, ticket, &runtime.stats)?;
+                continue;
+            }
+        };
+        // card p3-server-gone: the server answered — a run that waited has it back
+        crate::server_watch::heard();
+        drop(ticket);
+        if let Some(target) = &runtime.target_workers
+            && config.id > target.load(Ordering::Acquire)
+            && config.id > crate::stream_demand::kept(runtime.configured_workers)
+        {
+            return Ok(false);
+        }
+        let session_cancel = CancellationToken::new();
+        let worker_channels = WorkerChannels {
             id: config.id,
-            words: crate::call_traffic::words(),
-        },
-        session_cancel.clone(),
-    ));
-    let mut reader = tokio::spawn(reader_loop(
-        reader_transport,
-        ReaderRuntime {
+            incarnation_id,
+            allocation: allocation.clone(),
+            cipher: shared.cipher.load_full(),
+            config: shared.config,
+            write_state: writer_transport.write_state.clone(),
+            counters: counters.clone(),
+            heard: heard.clone(),
+        };
+        let (writer_command_tx, writer_command_rx) = mpsc::channel(WRITER_COMMAND_CAPACITY);
+        let shutdown_registration = runtime
+            .shutdown
+            .register(incarnation_id, writer_command_tx.clone());
+        let writer_activity = shutdown_registration.activity.clone();
+        runtime.dispatcher.register(worker_channels.clone());
+        let _registration =
+            WorkerRegistration::new(runtime.dispatcher.clone(), config.id, incarnation_id);
+        if let Some(ready_tx) = runtime.ready_tx.take() {
+            let _ = ready_tx.send(());
+        }
+        crate::log_error!("[ВОРКЕР #{}] [READY] Поток готов ✓", config.id);
+        runtime.events.ready(config.id);
+        if let Some(attempt) = attempt.take() {
+            attempt.ready();
+        }
+        config.repair.mark_ready(config.id);
+        crate::stream_demand::registered(config.id);
+        let _active = ActiveConnection::new(runtime.stats.clone(), runtime.events.clone());
+        let mut writer = tokio::spawn(writer_loop(
+            writer_transport,
+            WriterRuntime {
+                commands: writer_command_rx,
+                shutdown: runtime.shutdown.clone(),
+                activity: writer_activity,
+                id: config.id,
+                words: crate::call_traffic::words(),
+            },
+            session_cancel.clone(),
+        ));
+        let reader_runtime = ReaderRuntime {
             dispatcher: runtime.dispatcher.clone(),
             events: runtime.events.clone(),
             repair: config.repair.clone(),
@@ -1675,46 +1750,90 @@ async fn run_allocated_session(
             configured_workers: runtime.configured_workers,
             writer: writer_command_tx.clone(),
             server_call: crate::call_traffic::words().server,
-        },
-        session_cancel.clone(),
-    ));
-    let repair_generation = config.repair.restart_generation(config.id);
-    let (session_result, completed): (Result<()>, u8) = tokio::select! {
-        biased;
-        _ = runtime.cancel.cancelled() => {
-            runtime
-                .shutdown
-                .request_disconnect(&config.password, &config.salt)
-                .await;
-            (Ok(()), 0)
+        };
+        // the reader hands its transport back: the allocation's receiver goes on to its next session
+        let reader_cancel = session_cancel.clone();
+        let mut reader = tokio::spawn(async move {
+            let result = reader_loop(&mut reader_transport, reader_runtime, reader_cancel).await;
+            (result, reader_transport)
+        });
+        let repair_generation = config.repair.restart_generation(config.id);
+        let (session_result, completed): (Result<()>, u8) = tokio::select! {
+            biased;
+            _ = runtime.cancel.cancelled() => {
+                runtime
+                    .shutdown
+                    .request_disconnect(&config.password, &config.salt)
+                    .await;
+                (Ok(()), 0)
+            }
+            _ = scaled_out(&config, &runtime) => {
+                (Ok(()), 0)
+            }
+            _ = keep_sender(config.id, &writer_command_tx) => {
+                (Ok(()), 0)
+            }
+            _ = config.repair.changed(config.id, repair_generation) => {
+                (Err(anyhow!("TARGET_REPAIR")), 0)
+            }
+            // card p3-server-gone: the run waits for its server
+            _ = crate::server_watch::gone_now() => {
+                (Ok(()), 3)
+            }
+            result = &mut writer => {
+                (result.map_err(anyhow::Error::from).and_then(|value| value), 1)
+            }
+            result = &mut reader => {
+                (result.map_err(anyhow::Error::from).and_then(|(value, _)| value), 2)
+            }
+        };
+        session_cancel.cancel();
+        if completed == 3 {
+            writer.abort();
+            let _ = writer.await;
+            // the reader ends at the cancel, first in its select
+            reader_transport = match reader.await {
+                Ok((_, transport)) => transport.next_session(),
+                Err(error) => bail!("поток чтения не вернул аллокацию: {error}"),
+            };
+            crate::log_error!("[СЕССИЯ #{}] Ждёт сервер", config.id);
+            continue;
         }
-        _ = scaled_out(&config, &runtime) => {
-            (Ok(()), 0)
-        }
-        _ = keep_sender(config.id, &writer_command_tx) => {
-            (Ok(()), 0)
-        }
-        _ = config.repair.changed(config.id, repair_generation) => {
-            (Err(anyhow!("TARGET_REPAIR")), 0)
-        }
-        result = &mut writer => {
-            (result.map_err(anyhow::Error::from).and_then(|value| value), 1)
-        }
-        result = &mut reader => {
-            (result.map_err(anyhow::Error::from).and_then(|value| value), 2)
-        }
-    };
-    session_cancel.cancel();
-    stop_session_tasks(completed, writer, reader).await;
-    crate::log_error!("[СЕССИЯ #{}] Завершена", config.id);
-    session_result?;
-    Ok(config_delivered)
+        stop_session_tasks(completed, writer, reader).await;
+        crate::log_error!("[СЕССИЯ #{}] Завершена", config.id);
+        session_result?;
+        return Ok(config_delivered);
+    }
 }
 
-async fn stop_session_tasks(
+/// Card p3-server-gone: a handshake (or its GETCONF) that failed — the session's end, or the stream's wait for its server on
+/// its allocation (`Ok`). The run's try counts; a stream of a waiting run waits with the rest; a server that answered
+/// nothing while no stream of the run has a session is waited for (plan §2.4b). Anything else ends the session as before.
+fn waits_for_server(
+    error: anyhow::Error,
+    ticket: Option<crate::server_watch::TryTicket>,
+    stats: &Stats,
+) -> Result<()> {
+    if let Some(ticket) = ticket {
+        if ticket.failed() {
+            return Err(anyhow::Error::new(crate::server_watch::Renewal));
+        }
+        return Ok(());
+    }
+    if crate::server_watch::waiting() {
+        return Ok(());
+    }
+    if error.downcast_ref::<ServerSilent>().is_some() && stats.active_connections.load(Ordering::Acquire) == 0 {
+        crate::server_watch::gone(crate::server_watch::Cause::StartSilent);
+        return Ok(());
+    }
+    Err(error)
+}
+
+async fn stop_session_tasks<R>(
     completed: u8,
     writer: JoinHandle<Result<()>>,
-    reader: JoinHandle<Result<()>>,
+    reader: JoinHandle<R>,
 ) {
     match completed {
         0 => {
@@ -1878,7 +1997,7 @@ async fn request_configuration(
                         config.bind.answered_unbound(events, config.id);
                     }
                     if is_panel_restart_notice(packet.as_slice()) {
-                        events.panel_restart();
+                        crate::server_watch::gone(crate::server_watch::Cause::Notice);
                         continue;
                     }
                     if ControlReassembler::is_chunked(packet.as_slice()) {
@@ -1969,6 +2088,11 @@ async fn request_configuration(
                 Err(_) => {
                     if bound {
                         config.bind.refused(events, config.id);
+                    }
+                    // card p3-server-gone: with WRAP the GETCONF is the handshake — no answer to it is a silent server; after
+                    // a DTLS handshake the server answered, and a GETCONF it leaves unanswered is not silence
+                    if handshake.is_none() {
+                        return Err(ServerSilent(configuration_timeout_message(schedule.len())).into());
                     }
                     bail!(configuration_timeout_message(schedule.len()))
                 }
@@ -2090,7 +2214,7 @@ async fn send_writer_bytes(sender: &mpsc::Sender<WriterCommand>, data: &[u8]) ->
 }
 
 async fn reader_loop(
-    mut transport: TransportReader,
+    transport: &mut TransportReader,
     runtime: ReaderRuntime,
     cancel: CancellationToken,
 ) -> Result<()> {
@@ -2137,7 +2261,7 @@ async fn reader_loop(
             continue;
         }
         if is_panel_restart_notice(packet.as_slice()) {
-            events.panel_restart();
+            crate::server_watch::gone(crate::server_watch::Cause::Notice);
             continue;
         }
         if let Some(command) = parse_stream_repair(packet.as_slice()) {
@@ -2895,7 +3019,7 @@ mod tests {
     #[tokio::test]
     async fn completed_writer_is_not_polled_twice() {
         let mut writer = tokio::spawn(async { Ok(()) });
-        let reader = tokio::spawn(async {
+        let reader: tokio::task::JoinHandle<Result<()>> = tokio::spawn(async {
             pending::<()>().await;
             Ok(())
         });
@@ -2924,7 +3048,7 @@ mod tests {
             pending::<()>().await;
             Ok(())
         });
-        let reader = tokio::spawn(async {
+        let reader: tokio::task::JoinHandle<Result<()>> = tokio::spawn(async {
             pending::<()>().await;
             Ok(())
         });
@@ -2940,7 +3064,7 @@ mod tests {
     #[tokio::test]
     async fn panicked_writer_handle_is_consumed_only_once() {
         let mut writer = tokio::spawn(async { panic!("injected writer failure") });
-        let reader = tokio::spawn(async {
+        let reader: tokio::task::JoinHandle<Result<()>> = tokio::spawn(async {
             pending::<()>().await;
             Ok(())
         });

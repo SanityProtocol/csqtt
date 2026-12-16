@@ -1,6 +1,7 @@
 package com.csqtt.client
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -102,19 +103,23 @@ class TunnelEventParserTest {
         )
     }
 
+    /**
+     * Card p3-server-gone: the core takes the server's notice itself (it waits for the server on its allocations), so the
+     * app has no event for it any more — an older core's SERVER_RESTART is an unknown line; and STATS says `waiting` only
+     * while the run waits.
+     */
     @Test
-    fun serverRestartRequiresPanelSource() {
-        assertTrue(
-            TunnelEventParser.parse(
-                "__CSQTT_EVENT__|SERVER_RESTART|{\"source\":\"panel\"}",
-            ) is TunnelEventParser.Event.ServerRestart,
-        )
-        assertNull(
-            TunnelEventParser.parse(
-                "__CSQTT_EVENT__|SERVER_RESTART|{\"source\":\"network\"}",
-            ),
-        )
-        assertNull(TunnelEventParser.parse("__CSQTT_EVENT__|SERVER_RESTART|{}"))
+    fun theServersNoticeIsTheCoresAndStatsSayTheWait() {
+        assertNull(TunnelEventParser.parse("__CSQTT_EVENT__|SERVER_RESTART|{\"source\":\"panel\"}"))
+        val waiting = TunnelEventParser.parse(
+            "__CSQTT_EVENT__|STATS|{\"active\":0,\"bytes_up\":5,\"bytes_down\":7,\"dormant\":false,\"waiting\":true}",
+        ) as TunnelEventParser.Event.Stats
+        assertTrue(waiting.waiting)
+        assertEquals(0, waiting.active)
+        val plain = TunnelEventParser.parse(
+            "__CSQTT_EVENT__|STATS|{\"active\":3,\"bytes_up\":5,\"bytes_down\":7,\"dormant\":false}",
+        ) as TunnelEventParser.Event.Stats
+        assertFalse(plain.waiting)
     }
 
     @Test

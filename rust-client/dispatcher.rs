@@ -514,6 +514,8 @@ pub struct WorkerChannels {
     pub write_state: Arc<ObfsState>,
     /// M-32, only with diagnostics on; the uplink task is its `up` half's one writer
     pub counters: Option<Arc<crate::diag::WorkerCounters>>,
+    /// Card p3-server-gone: the authenticated packets the stream's reader took (its one writer), for the server watcher
+    pub heard: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -897,6 +899,32 @@ impl Dispatcher {
     #[cfg(test)]
     pub fn active_count(&self) -> usize {
         self.workers.load().len()
+    }
+
+    /// Card p3-server-gone: the streams that hold a session now, for the server watcher.
+    pub(crate) fn streams(&self) -> Arc<Vec<WorkerEntry>> {
+        self.workers.load_full()
+    }
+
+    /// Card p3-server-gone: one silent-audio packet (DTX, one `0xff`) on `stream`'s session — the question a server that
+    /// takes call packets answers with one of its own (R5). It goes as the stream's data goes: the session's cipher and
+    /// numbering, its allocation; dropped when the packet budget is spent.
+    pub(crate) async fn probe(&self, stream: &WorkerEntry) {
+        let Some(mut packet) = self.pool.try_acquire() else {
+            return;
+        };
+        let dtx = [0xff; crate::call_shape::DTX_LEN];
+        packet.read_area()[..dtx.len()].copy_from_slice(&dtx);
+        if packet.set_read_len(dtx.len()).is_err() {
+            return;
+        }
+        let channels = &stream.channels;
+        if channels.cipher.wrap(&mut packet, &channels.config, &channels.write_state).is_err() {
+            return;
+        }
+        if let Some(packet) = channels.allocation.try_send_fast(packet) {
+            let _ = channels.allocation.send(packet).await;
+        }
     }
 
     #[inline(always)]

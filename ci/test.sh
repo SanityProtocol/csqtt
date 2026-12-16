@@ -12,7 +12,8 @@
 #           under BusyBox ash against its expected output
 #   e2e:    rust-client's #[ignore] end-to-end tests against a running server (ci/e2e-server.sh up); CSQTT_E2E_PEER (and
 #           CSQTT_E2E_WEB, the other CSQTT_E2E_* knobs) are passed through, and the container shares the host network;
-#           CSQTT_E2E_SERVER_LOG (ci/e2e-server.sh's LOG) is mounted read-only
+#           CSQTT_E2E_SERVER_LOG (ci/e2e-server.sh's LOG) is mounted read-only; E2E_NOCAPTURE=1 shows the cases'
+#           output (a measurement's figures: card p3-server-gone's M1)
 # A failing or non-compiling test exits non-zero. Outside e2e, tests marked #[ignore] (a TUN, a running server) stay out.
 # Laptop knobs, as in ci/build-apk.sh: CSQTT_DOCKER_ARGS (e.g. "--network host"), CSQTT_GRADLE_HOME (a gradle.properties with
 # the proxy), CSQTT_CARGO_REGISTRY (a kept registry cache), CSQTT_SHELLCHECK_IMAGE (the bundle suite's image).
@@ -30,7 +31,7 @@ tar -C "$SRC" --exclude=./.git --exclude=./.build --exclude=./.campaign --exclud
 read -r -a XARGS <<< "${CSQTT_DOCKER_ARGS:-}"
 if [ "$SUITE" = e2e ]; then
   [ -n "${CSQTT_E2E_PEER:-}" ] || { echo "e2e needs CSQTT_E2E_PEER (ci/e2e-server.sh up prints it)" >&2; exit 2; }
-  XARGS=(--network host -e "E2E_FILTER=$FILTER"); for v in $(compgen -e | grep '^CSQTT_E2E_' || true); do XARGS+=(-e "$v"); done
+  XARGS=(--network host -e "E2E_FILTER=$FILTER" -e "E2E_NOCAPTURE=${E2E_NOCAPTURE:-}"); for v in $(compgen -e | grep '^CSQTT_E2E_' || true); do XARGS+=(-e "$v"); done
   # the server's log, read-only at the same path, for the cases that check the server's own lines (M-26)
   [ -z "${CSQTT_E2E_SERVER_LOG:-}" ] || XARGS+=(-v "$CSQTT_E2E_SERVER_LOG:$CSQTT_E2E_SERVER_LOG:ro")
 fi
@@ -58,7 +59,7 @@ client)
 e2e)
   # one at a time: the cases share the server, and the throughput case measures it
   run "${CSQTT_SERVER_IMAGE:-csqtt-ci-server}" 'set -euo pipefail; unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
-cd /w/src/rust-client && cargo +1.97.1 test --locked --release -- --ignored --test-threads=1 ${E2E_FILTER:+"$E2E_FILTER"}'
+cd /w/src/rust-client && cargo +1.97.1 test --locked --release -- --ignored --test-threads=1 ${E2E_NOCAPTURE:+--nocapture} ${E2E_FILTER:+"$E2E_FILTER"}'
   ;;
 app|deploy)
   P="$W/src/gradle/wrapper/gradle-wrapper.properties"

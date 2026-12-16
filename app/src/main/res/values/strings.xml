@@ -49,6 +49,8 @@
     <!-- what TalkBack says for home_hint_resume: a lone letter does not say it is the logo (the operator, 2026-12-09) -->
     <string name="home_hint_resume_spoken">Нажмите на логотип, чтобы возобновить</string>
     <string name="home_hint_captcha">VK просит проверку. Без неё подключение не продолжится.</string>
+    <!-- card p3-server-gone: under «Ожидание сервера» — nothing to do, the tunnel comes back by itself (the notice says the same) -->
+    <string name="home_hint_server_waiting">VPN вернётся, когда сервер ответит</string>
     <string name="home_stage_vk">Получение доступа VK…</string>
     <!-- card p3-ping-light (the operator, 2026-12-15): a start on Dion names it -->
     <string name="home_stage_dion">Получение доступа Dion…</string>

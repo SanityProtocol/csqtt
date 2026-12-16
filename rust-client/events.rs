@@ -14,7 +14,6 @@ const NETWORK_TIMEOUT_BURST_WINDOW: Duration = Duration::from_secs(15);
 #[derive(Clone)]
 pub struct Events {
     enabled: bool,
-    panel_restart_emitted: Arc<AtomicBool>,
     network_suspect_emitted: Arc<AtomicBool>,
     network_timeouts: Arc<AtomicUsize>,
     network_timeout_window_started: Arc<Mutex<Option<Instant>>>,
@@ -32,7 +31,6 @@ impl Events {
     pub(crate) fn new(enabled: bool) -> Self {
         Self {
             enabled,
-            panel_restart_emitted: Arc::new(AtomicBool::new(false)),
             network_suspect_emitted: Arc::new(AtomicBool::new(false)),
             network_timeouts: Arc::new(AtomicUsize::new(0)),
             network_timeout_window_started: Arc::new(Mutex::new(None)),
@@ -138,8 +136,20 @@ impl Events {
     /// of zero for a tunnel at rest, which repairs itself when it is needed, and restarts nothing.
     /// `busy` (card p3-dynamic-streams), under «Динамически» only: whether the run holds its top (something loads) or
     /// its quiet 3; a fixed count's line carries no such field. `held` (card p3-dynamic-old-server-line): the streams a
-    /// «Динамически» run holds for good because its server is older than 2.6.0 (it then says no `busy`).
-    pub fn stats(&self, active: i32, bytes_up: i64, bytes_down: i64, dormant: bool, busy: Option<bool>, held: Option<usize>) {
+    /// «Динамически» run holds for good because its server is older than 2.6.0 (it then says no `busy`). `waiting` (card
+    /// p3-server-gone), said only while true: the run waits for its server, its streams on their allocations — a stream
+    /// count of zero the app then restarts nothing for.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stats(
+        &self,
+        active: i32,
+        bytes_up: i64,
+        bytes_down: i64,
+        dormant: bool,
+        busy: Option<bool>,
+        held: Option<usize>,
+        waiting: bool,
+    ) {
         self.emit("STATS", || {
             let mut line = serde_json::json!({
                 "active": active,
@@ -152,6 +162,9 @@ impl Events {
             }
             if let Some(held) = held {
                 line["held"] = serde_json::Value::from(held);
+            }
+            if waiting {
+                line["waiting"] = serde_json::Value::Bool(true);
             }
             line
         });
@@ -196,12 +209,6 @@ impl Events {
     /// for this server and password), `unbound` (an old server), `refused` (a server that bound before did not answer).
     pub fn bind(&self, state: &str) {
         self.emit("BIND", || serde_json::json!({"state": state}));
-    }
-
-    pub fn panel_restart(&self) {
-        if !self.panel_restart_emitted.swap(true, Ordering::AcqRel) {
-            self.emit("SERVER_RESTART", || serde_json::json!({"source": "panel"}));
-        }
     }
 
     pub fn progress(&self, kind: &str) {
@@ -314,14 +321,27 @@ mod tests {
     #[test]
     fn stats_say_held_only_for_a_held_run() {
         let events = Events::new(true);
-        events.stats(19, 1, 2, false, None, Some(20));
-        events.stats(3, 1, 2, false, Some(false), None);
-        events.stats(10, 1, 2, false, None, None);
+        events.stats(19, 1, 2, false, None, Some(20), false);
+        events.stats(3, 1, 2, false, Some(false), None, false);
+        events.stats(10, 1, 2, false, None, None, false);
         let lines: Vec<serde_json::Value> =
             events.captured().iter().map(|(_, json)| serde_json::from_str(json).unwrap()).collect();
         assert_eq!((lines[0]["held"].as_u64(), lines[0].get("busy")), (Some(20), None));
         assert_eq!((lines[1].get("held"), lines[1]["busy"].as_bool()), (None, Some(false)));
         assert_eq!((lines[2].get("held"), lines[2].get("busy")), (None, None));
+    }
+
+    /// Card p3-server-gone: the STATS line says `waiting` only while the run waits for its server, so a line from a
+    /// run that does not wait reads as it did before the card.
+    #[test]
+    fn stats_say_waiting_only_while_the_run_waits() {
+        let events = Events::new(true);
+        events.stats(0, 0, 2, false, None, None, true);
+        events.stats(2, 2, 2, false, None, None, false);
+        let lines: Vec<serde_json::Value> =
+            events.captured().iter().map(|(_, json)| serde_json::from_str(json).unwrap()).collect();
+        assert_eq!(lines[0]["waiting"].as_bool(), Some(true));
+        assert_eq!(lines[1].get("waiting"), None);
     }
 
     #[test]
@@ -333,17 +353,6 @@ mod tests {
             serde_json::json!({})
         });
         assert!(!built.load(Ordering::Acquire));
-    }
-
-    #[test]
-    fn panel_restart_is_deduplicated_across_workers() {
-        let first = Events::new(false);
-        let second = first.clone();
-        assert!(!first.panel_restart_emitted.load(Ordering::Acquire));
-        first.panel_restart();
-        assert!(second.panel_restart_emitted.load(Ordering::Acquire));
-        second.panel_restart();
-        assert!(first.panel_restart_emitted.load(Ordering::Acquire));
     }
 
     #[test]

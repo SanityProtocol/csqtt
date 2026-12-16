@@ -36,6 +36,7 @@ mod protocol;
 mod repair;
 #[path = "../shared/rtp_shape.rs"]
 mod rtp_shape;
+mod server_watch;
 mod session;
 mod sni;
 #[path = "../shared/spsc_ring.rs"]
@@ -734,6 +735,8 @@ async fn run(arguments: Arguments) -> Result<i32> {
     );
     let repair = RepairState::new(MAX_WORKERS);
     let stats_task = tokio::spawn(stats.clone().run(events.clone(), demand.clone(), cancel.clone()));
+    // card p3-server-gone: whether the run's server still answers, while the tunnel is wanted
+    let watch_task = tokio::spawn(server_watch::watch(dispatcher.clone(), stats.clone(), paused.clone(), cancel.clone()));
     let (config_tx, mut config_rx) = tokio::sync::mpsc::channel::<String>(32);
     let config_events = events.clone();
     let config_task = tokio::spawn(async move {
@@ -833,11 +836,13 @@ async fn run(arguments: Arguments) -> Result<i32> {
     }
     dispatcher.shutdown().await;
     stats_task.abort();
+    watch_task.abort();
     config_task.abort();
     control_task.abort();
     parent_task.abort();
     sleep_task.abort();
     let _ = stats_task.await;
+    let _ = watch_task.await;
     let _ = config_task.await;
     let _ = control_task.await;
     let _ = parent_task.await;

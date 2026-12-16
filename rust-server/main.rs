@@ -1599,7 +1599,8 @@ async fn async_main() -> Result<()> {
     let mut web_completed = false;
     let mut terminal_error = None;
     tokio::select! {
-        _ = shutdown_signal() => {}
+        // card p3-server-gone: a stop by a signal says so to every session while the dataplane still runs
+        _ = shutdown_signal() => protocol::notify_stop(&app).await,
         result = &mut web_task => {
             web_completed = true;
             terminal_error = Some(match result {

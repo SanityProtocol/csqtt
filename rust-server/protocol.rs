@@ -1624,6 +1624,8 @@ pub(crate) enum ProtocolCommand {
     },
     BroadcastPlain {
         payload: Vec<u8>,
+        /// card p3-server-gone: told once every session's copy is queued (a stop waits for it before the dataplane ends)
+        sent: Option<oneshot::Sender<()>>,
     },
     ActivateTunnel {
         session_id: u64,
@@ -1949,9 +1951,28 @@ pub fn notify_panel_restart(app: &Arc<App>) -> Result<()> {
         app,
         ProtocolCommand::BroadcastPlain {
             payload: PANEL_RESTART_NOTICE.to_vec(),
+            sent: None,
         },
     )
 }
+
+/// Card p3-server-gone: the server stops (SIGTERM or Ctrl-C: the app's «Перезапустить», an update, `systemctl stop` or
+/// `restart`, a clean reboot) — every session hears the restart notice before the dataplane ends, as a restart from the
+/// panel says it, so a phone waits for the server at once instead of finding it silent seconds later. Waited for at most
+/// [`STOP_NOTICE_WAIT`]; the notice is a priority send, flushed right after its command.
+pub async fn notify_stop(app: &Arc<App>) {
+    let (sent, queued) = oneshot::channel();
+    let payload = PANEL_RESTART_NOTICE.to_vec();
+    if command(app, ProtocolCommand::BroadcastPlain { payload, sent: Some(sent) }).is_err() {
+        return;
+    }
+    if tokio::time::timeout(STOP_NOTICE_WAIT, queued).await.is_ok() {
+        // the command's flush is a sendmmsg right after the queueing: a moment for it before the dataplane is stopped
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+const STOP_NOTICE_WAIT: Duration = Duration::from_millis(500);
 
 pub async fn compact_memory(app: &Arc<App>) -> Result<bool> {
     let (completed, confirmation) = oneshot::channel();
@@ -4056,7 +4077,7 @@ impl DataplaneLogic for ProtocolEngine {
                     );
                 }
             }
-            ProtocolCommand::BroadcastPlain { payload } => {
+            ProtocolCommand::BroadcastPlain { payload, sent } => {
                 let record_dpi = should_record_dpi(
                     self.dpi_enabled,
                     self.monotonic_ms,
@@ -4079,6 +4100,9 @@ impl DataplaneLogic for ProtocolEngine {
                             count_crypto,
                         },
                     );
+                }
+                if let Some(sent) = sent {
+                    let _ = sent.send(());
                 }
             }
             ProtocolCommand::ActivateTunnel {
@@ -8205,6 +8229,34 @@ mod tests {
         let (peer, key, _) = call_session(&mut engine, 81, false);
         assert_eq!(call_answers(&mut engine, peer, &key, 2, &[0xff; 30]), (vec![], vec![]));
         assert_eq!(call_answers(&mut engine, peer, &key, 3, &[0xff; crate::call_shape::DTX_LEN]), (vec![], vec![]));
+    }
+
+    /// Card p3-server-gone: a stop's notice reaches every session as the panel's restart notice does — call session or
+    /// plain — and says when it is queued, which the stop waits for before the dataplane ends.
+    #[test]
+    fn a_stop_tells_every_session_and_says_when_it_is_queued() {
+        let (mut engine, _events) = fixture_engine("call-password");
+        let (call_peer, call_key, _) = call_session(&mut engine, 90, true);
+        let (plain_peer, plain_key, _) = call_session(&mut engine, 91, false);
+        let (sent, mut queued) = oneshot::channel();
+        let mut sink = SentSink::default();
+        engine.on_command(ProtocolCommand::BroadcastPlain { payload: PANEL_RESTART_NOTICE.to_vec(), sent: Some(sent) }, &mut sink);
+        assert!(queued.try_recv().is_ok(), "the stop hears that the notice is queued");
+        let mut heard = Vec::new();
+        for (to, mut datagram) in sink.0 {
+            let key = if to == call_peer { call_key } else { plain_key };
+            let decoded = unwrap_legacy_in_place(&make_aes_key(&key), &make_hmac_key(&key), &mut datagram, None, false).unwrap();
+            heard.push((to, decoded.range.get(&datagram).to_vec()));
+        }
+        heard.sort();
+        let mut want = vec![(call_peer, PANEL_RESTART_NOTICE.to_vec()), (plain_peer, PANEL_RESTART_NOTICE.to_vec())];
+        want.sort();
+        assert_eq!(heard, want);
+        // a restart from the panel waits for nothing
+        let mut sink = SentSink::default();
+        engine.on_command(ProtocolCommand::BroadcastPlain { payload: PANEL_RESTART_NOTICE.to_vec(), sent: None }, &mut sink);
+        assert_eq!(sink.0.len(), 2);
+        assert!(should_flush_udp_immediately(PANEL_RESTART_NOTICE), "the notice goes even with the send queue full");
     }
 
     /// The server's silent audio goes as VK's DTX pair does: 39 bytes and 58–80, no padding (card p3-rtp-header-like-vk: a

@@ -10,7 +10,7 @@ class ConnectionVisualsTest {
         ConnectionState.Idle, ConnectionState.Preparing, ConnectionState.Connecting, ConnectionState.Connected(10),
         ConnectionState.Reconnecting, ConnectionState.WaitingForNetwork, ConnectionState.PausedOnWifi, ConnectionState.PausedForWork,
         ConnectionState.Stopping, ConnectionState.CaptchaNeeded, ConnectionState.ServerNotResponding,
-        ConnectionState.Failed("VK не принял токен"),
+        ConnectionState.WaitingForServer, ConnectionState.Failed("VK не принял токен"),
     )
 
     @Test
@@ -34,7 +34,7 @@ class ConnectionVisualsTest {
             mapOf(
                 "Idle" to Disc.Off, "Failed" to Disc.Off, "Preparing" to Disc.Busy, "Connecting" to Disc.Busy,
                 "Reconnecting" to Disc.Busy, "ServerNotResponding" to Disc.Busy, "Connected" to Disc.On,
-                "WaitingForNetwork" to Disc.Dim, "Stopping" to Disc.Dim, "PausedOnWifi" to Disc.Paused,
+                "WaitingForNetwork" to Disc.Dim, "WaitingForServer" to Disc.Dim, "Stopping" to Disc.Dim, "PausedOnWifi" to Disc.Paused,
                 "PausedForWork" to Disc.Paused, "CaptchaNeeded" to Disc.Warn,
             ),
             disc,
@@ -49,7 +49,8 @@ class ConnectionVisualsTest {
                 "Idle" to StatusTone.Muted, "Preparing" to StatusTone.Accent, "Connecting" to StatusTone.Accent,
                 "Connected" to StatusTone.Accent, "Failed" to StatusTone.Danger, "ServerNotResponding" to StatusTone.Danger,
                 "CaptchaNeeded" to StatusTone.Danger, "Reconnecting" to StatusTone.Warn,
-                "WaitingForNetwork" to StatusTone.Warn, "PausedOnWifi" to StatusTone.Warn, "PausedForWork" to StatusTone.Warn,
+                "WaitingForNetwork" to StatusTone.Warn, "WaitingForServer" to StatusTone.Warn, "PausedOnWifi" to StatusTone.Warn,
+                "PausedForWork" to StatusTone.Warn,
                 "Stopping" to StatusTone.Warn,
             ),
             tone,
@@ -103,6 +104,8 @@ class ConnectionVisualsTest {
         assertEquals(R.string.home_hint_resume, connectionVisuals(ConnectionState.PausedOnWifi).hint)
         assertEquals(R.string.home_hint_resume, connectionVisuals(ConnectionState.PausedForWork).hint)
         assertEquals(R.string.home_hint_captcha, connectionVisuals(ConnectionState.CaptchaNeeded).hint)
+        // card p3-server-gone (Q2 «A»): nothing to do — the line says the tunnel comes back by itself
+        assertEquals(R.string.home_hint_server_waiting, connectionVisuals(ConnectionState.WaitingForServer).hint)
         for (state in listOf(ConnectionState.Connecting, ConnectionState.Connected(3), ConnectionState.Reconnecting, ConnectionState.Stopping)) {
             assertNull("$state", connectionVisuals(state).hint)
         }

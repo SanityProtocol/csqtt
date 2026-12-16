@@ -74,6 +74,15 @@ class TileWidgetStateTest {
         assertEquals(TunnelNotice("Пауза · работа на сервере", "VPN вернётся…", Tone.NeedsYou, captcha = false, paused = true), work)
         val captcha = tunnelNoticeFor(ConnectionState.CaptchaNeeded, "", 0, 20)
         assertTrue(captcha.captcha && !captcha.paused && captcha.text == CAPTCHA_LINE)
+        // card p3-server-gone (Q2 «A»): the word, Home's line, the working tone (nothing needs the user), «Отключить»
+        assertEquals(
+            TunnelNotice("Ожидание сервера", SERVER_WAIT_LINE, Tone.Working, captcha = false, paused = false),
+            tunnelNoticeFor(ConnectionState.WaitingForServer, "anything", 0, 20),
+        )
+        // the operator chose one line for both (Q2 «A»): the notice's is Home's string, word for word
+        val home = Regex("""<string name="home_hint_server_waiting">([^<]*)</string>""")
+            .find(java.io.File("src/main/res/values/strings.xml").readText())?.groupValues?.get(1)
+        assertEquals(SERVER_WAIT_LINE, home)
         val start = tunnelNoticeFor(ConnectionState.Preparing, "", 0, 20)
         assertEquals("a start says the state it enters", "Подключение…", start.title)
         assertFalse(start.captcha || start.paused)

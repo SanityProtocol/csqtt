@@ -49,6 +49,29 @@ class ConnectionStateModelTest {
         assertEquals(ConnectionState.Connecting, state(restarting.copy(everConnected = false)))
     }
 
+    /**
+     * Card p3-server-gone: the core's `waiting` is «Ожидание сервера» over a connected-looking count, a resting tunnel and a
+     * start alike; a missing network, a pause and a stop say theirs first; without a run nothing waits. Power on, not work
+     * (no wake lock: the core tries only while the tunnel is wanted), no traffic line, no stream count.
+     */
+    @Test
+    fun aServerTheCoreWaitsForIsSaidOverEveryRunningState() {
+        val waits = live.copy(waitingForServer = true)
+        assertEquals(ConnectionState.WaitingForServer, state(waits))
+        assertEquals(ConnectionState.WaitingForServer, state(waits.copy(dormant = true, everConnected = true, activeWorkers = 0)))
+        assertEquals(ConnectionState.WaitingForServer, state(ConnectionInputs(running = true, waitingForServer = true)))
+        assertEquals(ConnectionState.WaitingForServer, state(waits.copy(captchaNeeded = true)))
+        assertEquals(ConnectionState.WaitingForNetwork, state(waits.copy(waitingForNetwork = true)))
+        assertEquals(ConnectionState.PausedOnWifi, state(waits.copy(pausedOnWifi = true)))
+        assertEquals(ConnectionState.Stopping, state(waits.copy(stopping = true)))
+        assertEquals(ConnectionState.Idle, state(ConnectionInputs(waitingForServer = true)))
+        assertEquals("Ожидание сервера", ConnectionState.WaitingForServer.label)
+        assertTrue(ConnectionState.WaitingForServer.powerIsOn)
+        assertFalse(ConnectionState.WaitingForServer.isWork)
+        assertFalse(showsTraffic(ConnectionState.WaitingForServer))
+        assertFalse(StreamsLine.applies(ConnectionState.WaitingForServer))
+    }
+
     @Test
     fun aFailureShowsOnlyWithoutARun() {
         assertEquals(ConnectionState.Connecting, state(ConnectionInputs(running = true, failure = "x")))

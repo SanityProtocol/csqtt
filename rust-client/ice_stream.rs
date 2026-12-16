@@ -105,6 +105,14 @@ impl StreamIce {
         self.answered.load(Ordering::Acquire)
     }
 
+    /// Card p3-server-gone: a new handshake on this allocation after the run waited for its server — a restarted server
+    /// knows the address no more, and under its lock takes a hello only from one a fresh check opened: the stream checks
+    /// as at its opening, again until answered. Returns the check that goes first, unless the run knows the server is old.
+    pub fn reopen(&self) -> Option<Vec<u8>> {
+        self.answered.store(false, Ordering::Release);
+        self.expects.then(|| self.check(false))
+    }
+
     /// Completes when an answer comes (or came since the last wait: the permit is kept).
     pub async fn answer_came(&self) {
         self.notify.notified().await;

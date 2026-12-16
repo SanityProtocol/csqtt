@@ -176,11 +176,11 @@ impl PauseGate {
         }
     }
 
-    fn is_paused(&self) -> bool {
+    pub(crate) fn is_paused(&self) -> bool {
         self.paused.load(Ordering::Acquire)
     }
 
-    async fn wait_until_resumed(&self, cancel: &CancellationToken) -> bool {
+    pub(crate) async fn wait_until_resumed(&self, cancel: &CancellationToken) -> bool {
         while self.is_paused() {
             let notified = self.changed.notified();
             tokio::pin!(notified);
@@ -354,7 +354,7 @@ impl DemandGate {
     }
 
     /// Resolves once the wish is there; false if `cancel` came first.
-    async fn wait(&self, cancel: &CancellationToken) -> bool {
+    pub(crate) async fn wait(&self, cancel: &CancellationToken) -> bool {
         if self.is_wanted() {
             return true;
         }
@@ -1208,6 +1208,17 @@ async fn worker_loop(
             return;
         }
         if context.paused.is_paused() {
+            continue;
+        }
+        // card p3-server-gone: a stream of a run that waits for its server takes a new allocation with the run's logins,
+        // which is no failure of its own and no fault of the TURN host's
+        if result.as_ref().err().is_some_and(crate::server_watch::is_renewal) {
+            attempt = 0;
+            tokio::select! {
+                _ = context.cancel.cancelled() => return,
+                _ = worker_cancel.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_millis(100 + rand::random::<u64>() % 201)) => {}
+            }
             continue;
         }
         let mut delay = worker_retry_delay(attempt.max(1));

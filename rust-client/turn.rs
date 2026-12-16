@@ -787,6 +787,25 @@ impl TurnAllocation {
         }
     }
 
+    /// Card p3-server-gone: the relay is asked again for the server's permission now — the request libwebrtc repeats every
+    /// 240 s — and the completion count it is answered against is returned; none when the allocation cannot ask. A request
+    /// already under way is the one asked.
+    pub fn renew_permission(&self) -> Option<u64> {
+        self.ensure_open().ok()?;
+        let baseline = self.completion_sequence(METHOD_CREATE_PERMISSION);
+        self.core.start_permission().ok()?;
+        self.shared.wake.notify_one();
+        Some(baseline)
+    }
+
+    /// Card p3-server-gone: whether the relay answered a CreatePermission, accepted, since [`Self::renew_permission`]'s
+    /// `baseline`: VK's side works.
+    pub fn permission_answered_since(&self, baseline: u64) -> bool {
+        let snapshot = self.shared.snapshot.borrow();
+        let completion = snapshot.completion(METHOD_CREATE_PERMISSION);
+        completion.sequence > baseline && completion.status == 0 && completion.stun_code == 0
+    }
+
     fn ensure_open(&self) -> Result<()> {
         if self.shared.closing.load(Ordering::Acquire) {
             bail!("TURN allocation closing");

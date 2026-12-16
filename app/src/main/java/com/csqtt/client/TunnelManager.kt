@@ -444,17 +444,13 @@ object TunnelManager {
     @Volatile
     private var restartJob: Job? = null
     @Volatile
-    private var panelRestartJob: Job? = null
-    @Volatile
     private var workerRecoveryJob: Job? = null
     private val transportRestartPending = AtomicBoolean(false)
-    private val panelRestartPending = AtomicBoolean(false)
     private val callRecoveryPending = AtomicBoolean(false)
     private val workerRecoveryPolicy = WorkerRecoveryPolicy()
     @Volatile
     private var crashRestartStreak = 0
     private const val WORKER_ZERO_CONFIRMATION_MS = 4_000L
-    private const val PANEL_SERVER_RESTART_DELAY_MS = 4_000L
     private const val STARTUP_DIAGNOSTIC_MS = 30_000L
     private const val CRASH_RESTART_STABLE_MS = 30_000L
     private const val CRASH_RESTART_MAX_DELAY_MS = 60_000L
@@ -636,6 +632,11 @@ object TunnelManager {
     /** The service waits for a network VK answers on, before the process starts. */
     internal val awaitingNetwork = MutableStateFlow(false)
     private val serverSilent = MutableStateFlow(false)
+    /**
+     * Card p3-server-gone: the core waits for its server (STATS `waiting`): «Ожидание сервера», and a stream count of zero
+     * is no fault — the core brings its streams back itself, with no new VK logins, so the app restarts nothing.
+     */
+    private val serverWaiting = MutableStateFlow(false)
     /** P3 §1.9: what the core's STATS say of its rest; [dormant] is the part of it the connection state reads. */
     private val rest = TunnelRest()
     private val dormant = MutableStateFlow(false)
@@ -682,7 +683,7 @@ object TunnelManager {
         listOf<kotlinx.coroutines.flow.Flow<Any?>>(
             running, starting, stopping, autoPausedForWifi, networkPaused, awaitingNetwork,
             ManlCaptchaWebViewManager.needed, tunconfThisProcess, vpnReady, activeWorkers, everConnected, serverSilent,
-            failure, dormant, pausedForWork,
+            failure, dormant, pausedForWork, serverWaiting,
         ),
     ) { values: Array<Any?> ->
         deriveConnectionState(
@@ -701,6 +702,7 @@ object TunnelManager {
                 failure = values[12] as String?,
                 dormant = values[13] as Boolean,
                 pausedForWork = values[14] != null,
+                waitingForServer = values[15] as Boolean,
             ),
         )
     }.stateIn(scope, SharingStarted.Eagerly, ConnectionState.Idle)
@@ -759,6 +761,7 @@ object TunnelManager {
             serverSilent = serverSilent.value,
             failure = failure.value,
             dormant = dormant.value,
+            waitingForServer = serverWaiting.value,
         ),
     )
 
@@ -1154,6 +1157,7 @@ object TunnelManager {
                 // the demand first: the line counts the new count against the state it came in
                 dynamicBusy.value = event.busy
                 dynamicHeld.value = event.held
+                serverWaiting.value = event.waiting
                 activeWorkers.value = event.active
                 readyAhead.value = 0
                 dormant.value = rest.connected
@@ -1188,7 +1192,6 @@ object TunnelManager {
             }
             is TunnelEventParser.Event.CallUnavailable -> handleUnavailableVkCall(event, identity)
             is TunnelEventParser.Event.NetworkSuspect -> verifyVkReachability(identity)
-            is TunnelEventParser.Event.ServerRestart -> schedulePanelServerRestart(identity)
             is TunnelEventParser.Event.Ready -> {
                 identity.startupProgress.streamReady()
                 if (isCurrent(identity)) {
@@ -1684,6 +1687,8 @@ object TunnelManager {
     }
 
     private fun scheduleWorkerZeroRecovery(identity: ProcessIdentity) {
+        // card p3-server-gone: a core that waits for its server brings its streams back itself
+        if (serverWaiting.value) return
         // the run's own count: what was asked for, or the server's limit below it; under «Динамически» what the run holds
         // now — the quiet 3, or the most streams up in this loading (card p3-dynamic-streams, review F4)
         val dynamic = dynamicBusy.value != null
@@ -1693,7 +1698,9 @@ object TunnelManager {
         workerRecoveryJob = activeScope.launch {
             try {
                 delay(WORKER_ZERO_CONFIRMATION_MS)
-                if (!isCurrent(identity) || !running.value || !rest.recovers) return@launch
+                // card p3-server-gone: the core's ACTIVE_ZERO comes as the last session ends, up to a STATS before the one
+                // that says the core waits for its server — read here, when the wait is over
+                if (!isCurrent(identity) || !running.value || !rest.recovers || serverWaiting.value) return@launch
                 val holds = if (dynamicBusy.value != null) runningWorkers.value else target
                 if (!workerRecoveryPolicy.shouldRecover(activeWorkers.value, target, holds)) return@launch
                 val context = activeContext() ?: return@launch
@@ -1706,28 +1713,6 @@ object TunnelManager {
                 if (workerRecoveryJob === coroutineContext[Job]) {
                     workerRecoveryJob = null
                 }
-            }
-        }
-    }
-
-    private fun schedulePanelServerRestart(identity: ProcessIdentity) {
-        if (!isCurrent(identity) || !running.value) return
-        if (!panelRestartPending.compareAndSet(false, true)) return
-        resetWorkerRecoveryState()
-        panelRestartJob?.cancel()
-        panelRestartJob = activeScope.launch {
-            try {
-                delay(PANEL_SERVER_RESTART_DELAY_MS)
-                if (!isCurrent(identity) || !running.value) return@launch
-                val context = activeContext() ?: return@launch
-                requestTransportRestart(
-                    context.applicationContext,
-                    "panel_server_restart",
-                    "[SERVER] Перезагрузка · переподключение",
-                )
-            } finally {
-                panelRestartPending.set(false)
-                if (panelRestartJob === coroutineContext[Job]) panelRestartJob = null
             }
         }
     }
@@ -2034,6 +2019,7 @@ object TunnelManager {
                 everConnected.value = false
                 tunconfThisProcess.value = false
                 serverSilent.value = false
+                serverWaiting.value = false
                 targetWorkers.value = 0
                 dynamicBusy.value = null
                 dynamicHeld.value = null
@@ -2212,6 +2198,7 @@ object TunnelManager {
         process = startedProcess
         tunconfThisProcess.value = false
         serverSilent.value = false
+        serverWaiting.value = false
         endRest()
         targetWorkers.value = totalWorkers
         callRecoveryPending.set(false)
@@ -3059,6 +3046,7 @@ object TunnelManager {
         tunconfThisProcess.value = false
         everConnected.value = false
         serverSilent.value = false
+        serverWaiting.value = false
         targetWorkers.value = 0
         dynamicBusy.value = null
         dynamicHeld.value = null
@@ -3070,9 +3058,6 @@ object TunnelManager {
         serverAssignedWorkers.value = null
         restartJob?.cancel()
         restartJob = null
-        panelRestartJob?.cancel()
-        panelRestartJob = null
-        panelRestartPending.set(false)
         transportRestartPending.set(false)
         activeContext()?.let { ctx ->
             dispatchTunnelStop(

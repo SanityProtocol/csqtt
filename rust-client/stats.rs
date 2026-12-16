@@ -13,8 +13,9 @@ const TICK: std::time::Duration = std::time::Duration::from_millis(500);
 const HEARTBEAT_TICKS: u32 = 6;
 
 /// active, up, down, dormant, and under «Динамически» whether the run holds its top (card p3-dynamic-streams) and the
-/// streams it holds for good on an older server (card p3-dynamic-old-server-line)
-type Snapshot = (i32, i64, i64, bool, Option<bool>, Option<usize>);
+/// streams it holds for good on an older server (card p3-dynamic-old-server-line); whether the run waits for its server
+/// (card p3-server-gone)
+type Snapshot = (i32, i64, i64, bool, Option<bool>, Option<usize>, bool);
 
 fn should_emit(last: Option<Snapshot>, now: Snapshot, ticks_since_emit: u32) -> bool {
     last != Some(now) || ticks_since_emit >= HEARTBEAT_TICKS
@@ -47,6 +48,7 @@ impl Stats {
         let mut ticks_since_emit = 0u32;
         let mut traffic = crate::diag::Reporter::default();
         let mut traffic_ticks = 0u32;
+        let mut waiting = crate::server_watch::subscribe();
         loop {
             let ticked = tokio::select! {
                 _ = cancel.cancelled() => return,
@@ -54,6 +56,9 @@ impl Stats {
                 // §1.9: the app hears at once that the tunnel is at rest, before the streams that did not survive the
                 // sleep are counted out, and at once that it is wanted again
                 _ = demand.changed() => false,
+                // card p3-server-gone: the wait for the server and its end are said at once — before the app's recovery
+                // reads a stream count of zero
+                Ok(()) = waiting.changed() => false,
             };
             let active = self.active_connections.load(Ordering::Relaxed);
             let up = self.total_bytes_up.load(Ordering::Relaxed);
@@ -61,7 +66,15 @@ impl Stats {
             if ticked && let Some(streams) = crate::stream_demand::active() {
                 streams.tick(up + down);
             }
-            let now = (active, up, down, !demand.is_wanted(), crate::stream_demand::busy(), crate::stream_demand::held());
+            let now = (
+                active,
+                up,
+                down,
+                !demand.is_wanted(),
+                crate::stream_demand::busy(),
+                crate::stream_demand::held(),
+                *waiting.borrow_and_update(),
+            );
             if ticked {
                 log_counter += 1;
                 ticks_since_emit += 1;
@@ -76,7 +89,7 @@ impl Stats {
                 }
             }
             if should_emit(last_emitted, now, ticks_since_emit) {
-                events.stats(active, up, down, now.3, now.4, now.5);
+                events.stats(active, up, down, now.3, now.4, now.5, now.6);
                 last_emitted = Some(now);
                 ticks_since_emit = 0;
                 // the log line (stderr) rides on a STATS tick: on an idle tunnel both go out together every
@@ -134,23 +147,26 @@ mod tests {
     #[test]
     fn stats_sent_on_change_and_every_3s_otherwise() {
         // The first tick always goes out.
-        assert!(should_emit(None, (0, 0, 0, false, None, None), 1));
+        assert!(should_emit(None, (0, 0, 0, false, None, None, false), 1));
         // Unchanged: held until the 6th tick (3 s), then sent.
         for ticks in 1..HEARTBEAT_TICKS {
-            assert!(!should_emit(Some((10, 5, 7, false, None, None)), (10, 5, 7, false, None, None), ticks));
+            assert!(!should_emit(Some((10, 5, 7, false, None, None, false)), (10, 5, 7, false, None, None, false), ticks));
         }
-        assert!(should_emit(Some((10, 5, 7, false, None, None)), (10, 5, 7, false, None, None), HEARTBEAT_TICKS));
+        assert!(should_emit(Some((10, 5, 7, false, None, None, false)), (10, 5, 7, false, None, None, false), HEARTBEAT_TICKS));
         // Any change goes out on the next tick: the worker count, either byte counter.
-        assert!(should_emit(Some((10, 5, 7, false, None, None)), (9, 5, 7, false, None, None), 1));
-        assert!(should_emit(Some((10, 5, 7, false, None, None)), (10, 6, 7, false, None, None), 1));
-        assert!(should_emit(Some((10, 5, 7, false, None, None)), (10, 5, 8, false, None, None), 1));
+        assert!(should_emit(Some((10, 5, 7, false, None, None, false)), (9, 5, 7, false, None, None, false), 1));
+        assert!(should_emit(Some((10, 5, 7, false, None, None, false)), (10, 6, 7, false, None, None, false), 1));
+        assert!(should_emit(Some((10, 5, 7, false, None, None, false)), (10, 5, 8, false, None, None, false), 1));
         // §1.9: the tunnel going to rest, or being wanted again, goes out without waiting for a tick.
-        assert!(should_emit(Some((10, 5, 7, false, None, None)), (10, 5, 7, true, None, None), 0));
-        assert!(should_emit(Some((0, 5, 7, true, None, None)), (0, 5, 7, false, None, None), 0));
+        assert!(should_emit(Some((10, 5, 7, false, None, None, false)), (10, 5, 7, true, None, None, false), 0));
+        assert!(should_emit(Some((0, 5, 7, true, None, None, false)), (0, 5, 7, false, None, None, false), 0));
         // «Динамически»: a grow or a shrink is said at once (card p3-dynamic-streams)
-        assert!(should_emit(Some((3, 5, 7, false, Some(false), None)), (3, 5, 7, false, Some(true), None), 0));
+        assert!(should_emit(Some((3, 5, 7, false, Some(false), None, false)), (3, 5, 7, false, Some(true), None, false), 0));
         // card p3-dynamic-old-server-line: what a held run holds moving (a dead link's handover) is news too
-        assert!(should_emit(Some((15, 5, 7, false, None, Some(20))), (15, 5, 7, false, None, Some(15)), 0));
+        assert!(should_emit(Some((15, 5, 7, false, None, Some(20), false)), (15, 5, 7, false, None, Some(15), false), 0));
+        // card p3-server-gone: the run beginning to wait for its server, and ending it, is news too
+        assert!(should_emit(Some((0, 5, 7, false, None, None, false)), (0, 5, 7, false, None, None, true), 0));
+        assert!(should_emit(Some((0, 5, 7, false, None, None, true)), (0, 5, 7, false, None, None, false), 0));
         assert_eq!(TICK.as_millis() * HEARTBEAT_TICKS as u128, 3_000);
     }
 }

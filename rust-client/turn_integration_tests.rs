@@ -3170,6 +3170,9 @@ async fn e2e_session(
     let cancel = CancellationToken::new();
     let pool = PacketPool::new(96);
     let stats = Arc::new(Stats::default());
+    // card p3-server-gone: the stream is one of a run whose other stream holds a session — a handshake its server never
+    // answers then ends the session, as before; a start with none waits (`a_start_whose_server_is_never_heard_from_…`)
+    stats.active_connections.store(1, Ordering::Relaxed);
     let password: Arc<str> = Arc::from("e2e-local-password-20260830");
     let wrap_key = derive_wrap_key(&password).unwrap();
     let (dispatcher, local_port) =
@@ -5103,6 +5106,7 @@ async fn test_artificial_turn_36_streams_coturn_limits_and_jitter() {
             config: ObfsConfig::new(ObfsMode::Audio),
             write_state: Arc::new(ObfsState::new()),
             counters: None,
+            heard: Default::default(),
         };
         dispatcher.register(channels);
     }
@@ -5372,6 +5376,7 @@ async fn start_fifty_stream_rig() -> FiftyStreamRig {
             config: ObfsConfig::new(ObfsMode::Audio),
             write_state: Arc::new(ObfsState::new()),
             counters: None,
+            heard: Default::default(),
         });
     }
 
@@ -6523,4 +6528,330 @@ async fn a_message_the_owner_writes_reaches_a_connected_phone_at_once() {
     let (_, after) = wait_notice_set(&events, seen, |set| !has(set)).await;
     println!("CSQTT_E2E_NOTICES pushed={set} after_delete={after}");
     phone.vanish().await;
+// ---- card p3-server-gone: a server that stops answering, the wait on the kept allocation, and its end ----
+
+/// A relay whose way to the server can be cut both ways while it keeps answering its client's TURN requests (`data`) — the
+/// server down, or unreachable from VK's side, with VK's side well — or that stops answering anything (`all`): VK's side
+/// or the network gone. It counts the Allocate requests it sees, from its client and from any new one.
+#[derive(Default)]
+struct RelayCut {
+    data: AtomicBool,
+    all: AtomicBool,
+    allocates: AtomicU64,
+}
+
+async fn relay_turn_channel_that_can_be_cut(relay: Arc<UdpSocket>, peer: SocketAddr, stop: CancellationToken, cut: Arc<RelayCut>) {
+    let relay_address = SocketAddr::from(([127, 0, 0, 1], relay.local_addr().unwrap().port()));
+    let client = receive_challenged_allocate(&relay, relay_address).await;
+    cut.allocates.fetch_add(1, Ordering::AcqRel);
+    receive_create_permission(&relay, client, peer).await;
+    let (channel_wire, channel_client) = recv_datagram(&relay).await;
+    assert_eq!(channel_client, client);
+    let channel_request = assert_authenticated_request(&channel_wire, CHANNEL_BIND_REQUEST);
+    let channel = channel_number(&channel_request);
+    relay
+        .send_to(&empty_authenticated_success(CHANNEL_BIND_SUCCESS, channel_request.transaction()), client)
+        .await
+        .unwrap();
+    let mut buffer = [0u8; 65_535];
+    loop {
+        tokio::select! {
+            _ = stop.cancelled() => return,
+            received = relay.recv_from(&mut buffer) => {
+                let (length, source) = received.unwrap();
+                let wire = &buffer[..length];
+                if cut.all.load(Ordering::Acquire) {
+                    continue;
+                }
+                if source == peer {
+                    if !cut.data.load(Ordering::Acquire) {
+                        relay.send_to(&channel_data(channel, wire), client).await.unwrap();
+                    }
+                    continue;
+                }
+                if let Some(payload) = parse_channel_payload(wire, channel).filter(|_| source == client) {
+                    if !cut.data.load(Ordering::Acquire) {
+                        relay.send_to(payload, peer).await.unwrap();
+                    }
+                    continue;
+                }
+                if is_keepalive_binding(wire) {
+                    continue;
+                }
+                let Ok(message) = StunMessage::decode(wire) else {
+                    continue;
+                };
+                if message.method() == 3 {
+                    // a new allocation (another client, or this one's again): counted, never answered
+                    cut.allocates.fetch_add(1, Ordering::AcqRel);
+                    continue;
+                }
+                if source != client {
+                    continue;
+                }
+                let control = assert_authenticated_request(wire, message.method());
+                let reply = match message.method() {
+                    REFRESH_REQUEST => {
+                        let mut response = MessageBuilder::new(REFRESH_SUCCESS, control.transaction());
+                        response.attribute(ATTR_LIFETIME, &600u32.to_be_bytes());
+                        response.finish_authenticated(&long_term_key())
+                    }
+                    CREATE_PERMISSION_REQUEST => empty_authenticated_success(CREATE_PERMISSION_SUCCESS, control.transaction()),
+                    CHANNEL_BIND_REQUEST => empty_authenticated_success(CHANNEL_BIND_SUCCESS, control.transaction()),
+                    other => panic!("unexpected TURN request {other:#06x} from the client"),
+                };
+                relay.send_to(&reply, client).await.unwrap();
+            }
+        }
+    }
+}
+
+/// One stream of a run against the server at `peer` (the rig's, or none) through a [`RelayCut`] relay, with the run's
+/// watcher and the screen on (the rest traffic: stream 1 sends silent audio, the server answers each). Everything on this
+/// thread: the run's words are the thread's in a test.
+struct GoneRun {
+    cut: Arc<RelayCut>,
+    config_rx: tokio::sync::mpsc::Receiver<String>,
+    dispatcher: Arc<Dispatcher>,
+    cancel: CancellationToken,
+    relay_stop: CancellationToken,
+    session: tokio::task::JoinHandle<anyhow::Result<bool>>,
+}
+
+async fn a_gone_run(peer: SocketAddr, generation: u64, cut_from_start: bool) -> GoneRun {
+    let relay = Arc::new(UdpSocket::bind("0.0.0.0:0").await.unwrap());
+    let endpoint = format!("turn:127.0.0.1:{}?transport=udp", relay.local_addr().unwrap().port());
+    let cut = Arc::new(RelayCut::default());
+    cut.data.store(cut_from_start, Ordering::Release);
+    let relay_stop = CancellationToken::new();
+    tokio::spawn(relay_turn_channel_that_can_be_cut(relay, peer, relay_stop.clone(), cut.clone()));
+    crate::server_watch::reset();
+    crate::call_traffic::rest(true);
+    let cancel = CancellationToken::new();
+    let pool = PacketPool::new(96);
+    let stats = Arc::new(Stats::default());
+    let password: Arc<str> = Arc::from("e2e-local-password-20260830");
+    let wrap_key = derive_wrap_key(&password).unwrap();
+    let (dispatcher, local_port) =
+        Dispatcher::start("127.0.0.1:0", None, pool.clone(), stats.clone(), wrap_key, ObfsMode::Audio, cancel.clone())
+            .await
+            .unwrap();
+    tokio::spawn(crate::server_watch::watch(
+        dispatcher.clone(),
+        stats.clone(),
+        Arc::new(crate::worker::PauseGate::new()),
+        cancel.clone(),
+    ));
+    let (config_tx, config_rx) = tokio::sync::mpsc::channel(8);
+    let session = tokio::spawn(run_session(
+        SessionConfig {
+            id: 1,
+            peer,
+            turn_host: None,
+            turn_port: None,
+            turn_transport: TurnTransportMode::Udp,
+            dpi_split: crate::dpi_split::DpiSplit::OFF,
+            srtp_mode: SrtpMode::Dtls,
+            local_port: Arc::from(local_port),
+            password: password.clone(),
+            device_id: None,
+            generation,
+            turn_endpoint_cursor: 0,
+            salt: Arc::from("e2e-server-gone"),
+            mode: ObfsMode::Audio,
+            wrap_key,
+            client_wrap_key: wrap_key,
+            bind: Default::default(),
+            get_config: true,
+            server_stream_repair: Arc::new(AtomicBool::new(false)),
+            repair: RepairState::new(9),
+            configured_workers: 1,
+        },
+        TurnCredentials {
+            look: crate::ice::Look::Vk,
+            username: Arc::from(USERNAME),
+            password: Arc::from(PASSWORD),
+            server_addresses: vec![Arc::from(endpoint)].into(),
+        },
+        SessionRuntime {
+            dispatcher: dispatcher.clone(),
+            pool,
+            stats,
+            events: Events::new(false),
+            config_tx,
+            config_delivery: None,
+            cancel: cancel.clone(),
+            shutdown: Arc::new(ShutdownCoordinator::new()),
+            ready_tx: None,
+            allocation_started: None,
+            allocation_ready: None,
+            scale_notify: None,
+            target_workers: None,
+            configured_workers: 0,
+        },
+    ));
+    GoneRun { cut, config_rx, dispatcher, cancel, relay_stop, session }
+}
+
+impl GoneRun {
+    async fn tunconf_within(&mut self, wait: Duration) -> String {
+        tokio::time::timeout(wait, self.config_rx.recv())
+            .await
+            .expect("no TUNCONF in time")
+            .expect("the configuration channel closed")
+    }
+
+    async fn until(&self, wait: Duration, what: &str, done: impl Fn() -> bool) -> Duration {
+        let started = tokio::time::Instant::now();
+        while !done() {
+            assert!(started.elapsed() < wait, "{what}: not within {wait:?}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        started.elapsed()
+    }
+
+    async fn end(self) {
+        self.cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.session).await;
+        self.relay_stop.cancel();
+    }
+}
+
+/// Card p3-server-gone (plan §2.2–§2.4, e2e E1): the way to the server cut mid-run while VK's relay answers — the run waits
+/// for its server within the quiet time and a roll call, its stream's session ends and its allocation stays; the tries
+/// meanwhile take no new allocation; the way back, and the next try makes a session on the same allocation and gets the
+/// server's TUNCONF again.
+#[tokio::test]
+#[ignore = "requires ci/e2e-server.sh up and CSQTT_E2E_PEER"]
+async fn a_server_cut_off_mid_run_is_waited_for_on_the_kept_allocation() {
+    let Some(peer) = e2e_peer("CSQTT_E2E_PEER") else { return };
+    let mut run = a_gone_run(peer, 20_261_216, false).await;
+    assert!(run.tunconf_within(Duration::from_secs(12)).await.starts_with("TUNCONF:"));
+    run.until(Duration::from_secs(5), "the stream registers", || run.dispatcher.active_count() == 1).await;
+    // the screen-on silent audio runs and is answered: no wait
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert!(!crate::server_watch::waiting(), "a live server read as gone");
+    run.cut.data.store(true, Ordering::Release);
+    let noticed = run
+        .until(Duration::from_secs(16), "the run waits for its server", crate::server_watch::waiting)
+        .await;
+    assert!(noticed >= crate::server_watch::QUIET, "noticed after {noticed:?}");
+    run.until(Duration::from_secs(3), "the session ends", || run.dispatcher.active_count() == 0).await;
+    // tries go on the kept allocation: the first two (each a silent DTLS handshake, 4 s) ask for no new one
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    assert!(crate::server_watch::waiting());
+    assert_eq!(run.cut.allocates.load(Ordering::Acquire), 1, "a try took a new allocation");
+    run.cut.data.store(false, Ordering::Release);
+    run.until(Duration::from_secs(15), "back after the next try", || !crate::server_watch::waiting()).await;
+    assert!(run.tunconf_within(Duration::from_secs(5)).await.starts_with("TUNCONF:"), "the try asks for the configuration");
+    run.until(Duration::from_secs(5), "the stream registers again", || run.dispatcher.active_count() == 1).await;
+    assert_eq!(run.cut.allocates.load(Ordering::Acquire), 1, "back on the same allocation");
+    run.end().await;
+}
+
+/// Card p3-server-gone (plan §2.4b, the operator's Q1 «Same wait»): a start whose server never answers waits on its
+/// allocation instead of taking a new one every few seconds, and is back when the server answers.
+#[tokio::test]
+#[ignore = "requires ci/e2e-server.sh up and CSQTT_E2E_PEER"]
+async fn a_start_to_a_silent_server_waits_on_its_allocation() {
+    let Some(peer) = e2e_peer("CSQTT_E2E_PEER") else { return };
+    let mut run = a_gone_run(peer, 20_261_217, true).await;
+    run.until(Duration::from_secs(10), "the start waits for its server", crate::server_watch::waiting).await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(run.cut.allocates.load(Ordering::Acquire), 1, "the start took a new allocation while it waited");
+    run.cut.data.store(false, Ordering::Release);
+    assert!(run.tunconf_within(Duration::from_secs(15)).await.starts_with("TUNCONF:"));
+    assert!(!crate::server_watch::waiting());
+    run.until(Duration::from_secs(5), "the stream registers", || run.dispatcher.active_count() == 1).await;
+    run.end().await;
+}
+
+/// Card p3-server-gone (plan §2.4b), with no server at all: a start whose server never answers, while no stream of the run
+/// has a session, waits on its allocation instead of ending for a new one — its tries go through the same allocation — and
+/// the third failed try in a row ends the session for a new allocation (the worker's, with the run's logins): a dead way
+/// back cannot hold the wait. The run still waits then: the new allocation's stream tries next.
+#[tokio::test]
+async fn a_start_whose_server_is_never_heard_from_waits_on_its_allocation() {
+    let mut run = a_gone_run(SocketAddr::from(([127, 0, 0, 1], 9)), 20_261_220, true).await;
+    let began = run.until(Duration::from_secs(10), "the start waits for its server", crate::server_watch::waiting).await;
+    assert!(began >= Duration::from_secs(4), "waited after {began:?}, before the handshake's silent 4 s");
+    let result = tokio::time::timeout(Duration::from_secs(30), &mut run.session)
+        .await
+        .expect("the tries did not end")
+        .expect("the session panicked");
+    let error = result.expect_err("a wait for no server ends only for a new allocation");
+    assert!(crate::server_watch::is_renewal(&error), "{error:#}");
+    assert_eq!(run.cut.allocates.load(Ordering::Acquire), 1, "a try took a new allocation");
+    assert!(crate::server_watch::waiting(), "the run still waits");
+    run.cancel.cancel();
+    run.relay_stop.cancel();
+}
+
+/// Card p3-server-gone (plan §2.2 verdict c): the relay itself silent — no answer from the server and none from VK's side
+/// — is no server gone: the run does not wait (the TURN layer's own failures act).
+#[tokio::test]
+#[ignore = "requires ci/e2e-server.sh up and CSQTT_E2E_PEER"]
+async fn a_silent_relay_is_no_server_gone() {
+    let Some(peer) = e2e_peer("CSQTT_E2E_PEER") else { return };
+    let mut run = a_gone_run(peer, 20_261_218, false).await;
+    assert!(run.tunconf_within(Duration::from_secs(12)).await.starts_with("TUNCONF:"));
+    run.until(Duration::from_secs(5), "the stream registers", || run.dispatcher.active_count() == 1).await;
+    run.cut.all.store(true, Ordering::Release);
+    tokio::time::sleep(Duration::from_secs(14)).await;
+    assert!(!crate::server_watch::waiting(), "a silent relay read as a gone server");
+    run.end().await;
+}
+
+/// Card p3-server-gone (plan §2.1): a roll call to a live server is answered by its own questions — with the screen off no
+/// silent audio goes, so only the roll call's DTX can be answered (R5) — and finds it alive; the relay's renewal is not
+/// what decides.
+#[tokio::test]
+#[ignore = "requires ci/e2e-server.sh up and CSQTT_E2E_PEER"]
+async fn a_roll_call_to_a_live_server_is_answered_by_its_questions() {
+    let Some(peer) = e2e_peer("CSQTT_E2E_PEER") else { return };
+    let mut run = a_gone_run(peer, 20_261_221, false).await;
+    assert!(run.tunconf_within(Duration::from_secs(12)).await.starts_with("TUNCONF:"));
+    run.until(Duration::from_secs(5), "the stream registers", || run.dispatcher.active_count() == 1).await;
+    crate::call_traffic::rest(false);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut words = crate::call_traffic::words();
+    let verdict = crate::server_watch::roll_call(
+        &run.dispatcher,
+        &crate::worker::PauseGate::new(),
+        &mut words,
+        &run.cancel,
+    )
+    .await;
+    assert_eq!(verdict, crate::server_watch::Verdict::Alive);
+    run.end().await;
+}
+
+/// Card p3-server-gone, measurement M1 (plan §4): a run at rest with the screen on — stream 1's silent audio, each answered
+/// — against a live server for CSQTT_E2E_SOAK_SECS, with loss set outside on the rig's veth (netem): how many roll calls
+/// and how many waits a live server cost. Says them; with CSQTT_E2E_SOAK_NO_WAIT=1 a wait fails the case.
+#[tokio::test]
+#[ignore = "M1: requires ci/e2e-server.sh up, CSQTT_E2E_PEER and CSQTT_E2E_SOAK_SECS"]
+async fn m1_a_lossy_way_to_a_live_server() {
+    let Some(secs) = std::env::var("CSQTT_E2E_SOAK_SECS").ok().and_then(|secs| secs.parse::<u64>().ok()) else {
+        return;
+    };
+    let Some(peer) = e2e_peer("CSQTT_E2E_PEER") else { return };
+    let mut run = a_gone_run(peer, 20_261_219, false).await;
+    assert!(run.tunconf_within(Duration::from_secs(30)).await.starts_with("TUNCONF:"));
+    run.until(Duration::from_secs(10), "the stream registers", || run.dispatcher.active_count() == 1).await;
+    let started = tokio::time::Instant::now();
+    let (mut waits, mut was) = (0u32, false);
+    while started.elapsed() < Duration::from_secs(secs) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let now = crate::server_watch::waiting();
+        waits += u32::from(now && !was);
+        was = now;
+    }
+    let roll_calls = crate::server_watch::roll_calls();
+    let allocates = run.cut.allocates.load(Ordering::Acquire);
+    println!("M1: {secs} s at rest, screen on, 1 stream: roll calls {roll_calls}, waits {waits}, allocations {allocates}");
+    if std::env::var("CSQTT_E2E_SOAK_NO_WAIT").as_deref() == Ok("1") {
+        assert_eq!(waits, 0, "a live server was taken for gone ({roll_calls} roll calls)");
+    }
+    run.end().await;
 }

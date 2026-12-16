@@ -15,7 +15,6 @@ object TunnelEventParser {
         data class ActiveZero(val message: String = "") : Event()
         data class CallUnavailable(val hash: String, val code: Int) : Event()
         data object NetworkSuspect : Event()
-        data object ServerRestart : Event()
         data class Config(val config: String) : Event()
         data class Stats(
             val active: Int,
@@ -33,6 +32,11 @@ object TunnelEventParser {
              * older than 2.6.0 (it then says no [busy]); null otherwise, and from a core that predates it.
              */
             val held: Int? = null,
+            /**
+             * Card p3-server-gone: the run waits for its server — no stream hears it, VK's side works, or it said it stops —
+             * its streams on their allocations, one trying now and then. A stream count of zero is then no fault to repair.
+             */
+            val waiting: Boolean = false,
         ) : Event()
 
         data class Error(
@@ -114,11 +118,6 @@ object TunnelEventParser {
                 )
             }
             "NETWORK_SUSPECT" -> Event.NetworkSuspect
-            "SERVER_RESTART" -> if (payload.optString("source", "") == "panel") {
-                Event.ServerRestart
-            } else {
-                null
-            }
             "CONFIG" -> Event.Config(payload.optString("config", ""))
             "ROUTING" -> Event.Routing(payload.optString("routing", ""))
             "HASHES" -> payload.optString("hashes", "").let { json -> ReceivedHashes.parse(json)?.let { Event.Hashes(it, ReceivedHashes.provOf(json)) } }
@@ -144,6 +143,7 @@ object TunnelEventParser {
                 dormant = payload.optBoolean("dormant", false),
                 busy = if (payload.has("busy")) payload.optBoolean("busy", false) else null,
                 held = payload.optInt("held", 0).takeIf { it > 0 },
+                waiting = payload.optBoolean("waiting", false),
             )
             "ERROR" -> Event.Error(
                 code = payload.optString("code", ""),
