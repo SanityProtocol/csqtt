@@ -437,8 +437,9 @@ pub async fn watch(dispatcher: Arc<Dispatcher>, stats: Arc<Stats>, paused: Arc<P
             tokio::select! {
                 _ = cancel.cancelled() => return,
                 _ = words.server.changed(), if !server => {}
-                // `wait`, not `changed`: a wish between the look above and this select is seen (review A's F7)
-                _ = demand.wait(&cancel), if !wanted => {}
+                // `wanted`, not `changed`: a wish between the look above and this select is seen (review A's F7); and not
+                // `wait`, which counts a parked stream and says so in «Логи» (the verify's V1)
+                _ = demand.wanted(), if !wanted => {}
                 _ = waiting.changed(), if is_waiting => {}
             }
             seen = Seen::of(&dispatcher.streams());

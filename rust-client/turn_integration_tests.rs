@@ -6638,6 +6638,7 @@ async fn relay_turn_channel_that_can_be_cut(relay: Arc<UdpSocket>, peer: SocketA
 struct GoneRun {
     cut: Arc<RelayCut>,
     relay: Arc<UdpSocket>,
+    stats: Arc<Stats>,
     config_rx: tokio::sync::mpsc::Receiver<String>,
     dispatcher: Arc<Dispatcher>,
     cancel: CancellationToken,
@@ -6667,6 +6668,7 @@ async fn a_gone_run_in(peer: SocketAddr, generation: u64, cut_from_start: bool, 
         Dispatcher::start("127.0.0.1:0", None, pool.clone(), stats.clone(), wrap_key, ObfsMode::Audio, cancel.clone())
             .await
             .unwrap();
+    let watched = stats.clone();
     tokio::spawn(crate::server_watch::watch(
         dispatcher.clone(),
         stats.clone(),
@@ -6721,7 +6723,7 @@ async fn a_gone_run_in(peer: SocketAddr, generation: u64, cut_from_start: bool, 
             configured_workers: 0,
         },
     ));
-    GoneRun { cut, relay, config_rx, dispatcher, cancel, relay_stop, session }
+    GoneRun { cut, relay, stats: watched, config_rx, dispatcher, cancel, relay_stop, session }
 }
 
 impl GoneRun {
@@ -6816,6 +6818,53 @@ async fn a_start_whose_server_is_never_heard_from_waits_on_its_allocation() {
     assert!(crate::server_watch::waiting(), "the run still waits");
     run.cancel.cancel();
     run.relay_stop.cancel();
+}
+
+/// Card p3-server-gone (the verify's V1): the watcher parks for the wish as no stream — a phone at rest whose streams are
+/// all alive says no «[СОН] Потоки ждут, пока туннель понадобится», nor «…потоки восстанавливаются» at its next packet.
+#[tokio::test]
+async fn the_watcher_is_no_parked_stream() {
+    let cancel = CancellationToken::new();
+    let stats = Arc::new(Stats::default());
+    let wrap_key = derive_wrap_key("e2e-local-password-20260830").unwrap();
+    let (dispatcher, _) =
+        Dispatcher::start("127.0.0.1:0", None, PacketPool::new(16), stats.clone(), wrap_key, ObfsMode::Audio, cancel.clone())
+            .await
+            .unwrap();
+    crate::server_watch::reset();
+    dispatcher.demand.slept(Duration::from_secs(600));
+    assert!(!dispatcher.demand.is_wanted());
+    tokio::spawn(crate::server_watch::watch(
+        dispatcher.clone(),
+        stats,
+        Arc::new(crate::worker::PauseGate::new()),
+        cancel.clone(),
+    ));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(dispatcher.demand.parked_now(), 0, "the watcher counted as a stream waiting for the wish");
+    cancel.cancel();
+    dispatcher.shutdown().await;
+}
+
+/// Card p3-server-gone (the verify's A-F6): with the screen off no silent audio goes, so only data the phone sends and the
+/// server leaves unanswered tells the watcher an answer is due — the way cut while data goes is waited for all the same.
+#[tokio::test]
+#[ignore = "requires ci/e2e-server.sh up and CSQTT_E2E_PEER"]
+async fn a_server_cut_off_while_data_goes_with_the_screen_off_is_waited_for() {
+    let Some(peer) = e2e_peer("CSQTT_E2E_PEER") else { return };
+    let mut run = a_gone_run(peer, 20_261_224, false).await;
+    assert!(run.tunconf_within(Duration::from_secs(12)).await.starts_with("TUNCONF:"));
+    run.until(Duration::from_secs(5), "the stream registers", || run.dispatcher.active_count() == 1).await;
+    crate::call_traffic::rest(false);
+    run.cut.data.store(true, Ordering::Release);
+    // the phone sends: its bytes up move, nothing comes back
+    let started = tokio::time::Instant::now();
+    while !crate::server_watch::waiting() {
+        assert!(started.elapsed() < Duration::from_secs(20), "data with no answer, the screen off: no wait in 20 s");
+        run.stats.total_bytes_up.fetch_add(1_200, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    run.end().await;
 }
 
 /// Card p3-server-gone (review A's F1): what reached a waiting stream's allocation while no session read it is dropped

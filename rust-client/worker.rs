@@ -386,6 +386,27 @@ impl DemandGate {
     pub async fn changed(&self) {
         self.changed.notified().await;
     }
+
+    /// Card p3-server-gone (the verify's V1): [`Self::wait`] for a watcher, which is no stream — resolves once the wish is
+    /// there (one between the caller's look and this call too), counted as no parked stream, so it says no «[СОН] Потоки
+    /// ждут…» and no «…потоки восстанавливаются» for streams that are all alive.
+    pub(crate) async fn wanted(&self) {
+        loop {
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_wanted() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Tests: the streams waiting for the wish.
+    #[cfg(test)]
+    pub(crate) fn parked_now(&self) -> usize {
+        self.parked.load(Ordering::Acquire)
+    }
 }
 
 pub struct WorkerStartPacer {
