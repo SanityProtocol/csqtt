@@ -1,0 +1,248 @@
+// SPDX-FileCopyrightText: 2026 SanityProtocol
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+package com.csqtt.deploy.run
+
+import com.csqtt.deploy.bundle.Bundle
+import com.csqtt.deploy.inspect.Inventory
+import com.csqtt.deploy.inspect.Preflight
+import com.csqtt.deploy.inspect.SwgHost
+import com.csqtt.deploy.wire.LineCodec
+import com.csqtt.deploy.wire.Report
+import java.io.File
+import java.util.Random
+import java.util.concurrent.TimeUnit
+
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+/** swgPanel installed and removed by the app (card p3-create-swg; CREATE-NEW-PLAN §1.5, §3.2, §3.3). */
+class SwgInstallTest {
+    private fun box(vararg lines: String): Pair<Preflight, Inventory> {
+        val text = lines.joinToString("") { "CSQTT_$it\n" } + "CSQTT_END|${lines.size}\n"
+        val l = (LineCodec.parse(text) as Report.Complete).lines
+        return Preflight.from(l) to Inventory.from(l)
+    }
+
+    private val ubuntu = arrayOf("PRE|os|id=ubuntu|version=24.04|like=debian|name=Ubuntu 24.04.1 LTS|kernel=6.8", "PRE|arch|machine=x86_64",
+        "PRE|init|systemd=1|version=255|pid1=systemd|systemd_run=1", "PRE|declarative|kind=|etc_ro=0", "PRE|port80|holder=",
+        "PRE|ipv4|dev=eth0|via=203.0.113.1|src=203.0.113.77|addrs=203.0.113.77/24")
+
+    @Test
+    fun aMastersPlanCarriesItsInputsAndItsPasswordApart() {
+        val m = SwgMaster("203.0.113.77", 443, true, "admin482", "Тестовый", "203.0.113.77", docker = false)
+        val plan = SwgInstall.masterPlan(m, "Wq3n-F8sL-x2Rk")
+        val v = plan.planText().lines().filter { '=' in it }.associate { it.substringBefore('=') to it.substringAfter('=') }
+        assertEquals("swg-install", v["action"])
+        assertEquals(listOf("master", "bare", "main", "letsencrypt-ip", "443"), listOf(v["role"], v["method"], v["ref"], v["tls"], v["ports"]))
+        assertEquals("Тестовый", v["node_name"])
+        // the password is the plan's secret, never in its readable file
+        assertFalse("Wq3n-F8sL-x2Rk" in plan.planText())
+        assertEquals("pass=Wq3n-F8sL-x2Rk\n", plan.secretsText())
+        // the certificate word as swgPanel's installers take it
+        assertEquals("letsencrypt", m.copy(address = "panel.example.net").tls)
+        assertEquals("selfsigned", m.copy(letsEncrypt = false).tls)
+        assertEquals("selfsigned", m.copy(address = "10.0.0.5").tls)
+        assertEquals("docker", SwgInstall.masterPlan(m.copy(docker = true), "p").planText().lines().first { it.startsWith("method=") }.substringAfter('='))
+    }
+
+    @Test
+    fun aNodeJoinsAtItsPanelsChannelTrustingItAsTheAppDoes() {
+        val ca = SwgInstall.nodePlan(SwgNode("https://panel.example.net", "Сервер_2", "198.51.100.20", true, ref = "dev"), "tok")
+        val v = ca.planText().lines().filter { '=' in it }.associate { it.substringBefore('=') to it.substringAfter('=') }
+        assertEquals(listOf("node", "docker", "dev", "yes", ""), listOf(v["role"], v["method"], v["ref"], v["verify"], v["fp"]))
+        assertEquals("token=tok\n", ca.secretsText())
+        val pinned = SwgInstall.nodePlan(SwgNode("https://203.0.113.5", "n", "198.51.100.20", false, ref = "", pin = "ab".repeat(32)), "tok")
+        val p = pinned.planText().lines().filter { '=' in it }.associate { it.substringBefore('=') to it.substringAfter('=') }
+        assertEquals(listOf("main", "no", "ab".repeat(32)), listOf(p["ref"], p["verify"], p["fp"]))
+        val auto = SwgInstall.nodePlan(SwgNode("https://203.0.113.5", "n", "x", false, ref = "", pin = null), "tok").planText()
+        assertTrue("\nverify=\n" in auto && "\nfp=\n" in auto, auto)
+        assertEquals("0", SwgInstall.uninstallPlan(false).planText().lines().first { it.startsWith("keep_data=") }.substringAfter('='))
+    }
+
+    @Test
+    fun aMastersProposalTakesWhatIsFree() {
+        val (pre, inv) = box(*ubuntu)
+        val m = SwgInstall.proposeMaster(pre, inv, "203.0.113.77", "Тестовый", random = Random(1))
+        assertEquals(Triple(443, true, "203.0.113.77"), Triple(m.port, m.letsEncrypt, m.endpoint))
+        assertTrue(Regex("admin[1-9][0-9]{2}").matches(m.user), m.user)
+        // 443 taken (nginx), 80 taken: 8443, and no Let's Encrypt
+        val (pre2, inv2) = box(*ubuntu.map { if (it.startsWith("PRE|port80")) "PRE|port80|holder=nginx" else it }.toTypedArray(),
+            "INV|listen|proto=tcp|addr=0.0.0.0|port=443|comm=nginx|pid=5")
+        val m2 = SwgInstall.proposeMaster(pre2, inv2, "203.0.113.77", "x")
+        assertEquals(8443 to false, m2.port to m2.letsEncrypt)
+        // behind NAT (a private source address): the node's clients dial the address the app reached the box by
+        val (pre3, inv3) = box(*ubuntu.map { if (it.startsWith("PRE|ipv4")) "PRE|ipv4|dev=eth0|via=10.0.0.1|src=10.0.0.5|addrs=10.0.0.5/24" else it }.toTypedArray())
+        assertEquals("203.0.113.77", SwgInstall.proposeMaster(pre3, inv3, "203.0.113.77", "x").endpoint)
+        assertTrue(Regex("[A-Za-z2-9]{4}-[A-Za-z2-9]{4}-[A-Za-z2-9]{4}").matches(SwgInstall.password(Random(2))))
+    }
+
+    @Test
+    fun aNodesNameIsInThePanelsAlphabet() {
+        assertEquals("Тестовый", SwgInstall.nodeName("Тестовый"))
+        assertEquals("Сервер_2", SwgInstall.nodeName("Сервер 2"))
+        assertEquals("msk-main", SwgInstall.nodeName("msk-main (old!)").removeSuffix("_old"))
+        assertEquals("203-0-113-77", SwgInstall.nodeName("  ", "203.0.113.77"))
+        assertEquals(40, SwgInstall.nodeName("x".repeat(60)).length)
+        assertEquals("node", SwgInstall.nodeName("!!!", "..."))
+    }
+
+    @Test
+    fun anInstallStopsBeforeItRunsWhereSwgPanelIsNotTested() {
+        val (pre, inv) = box(*ubuntu)
+        assertEquals(emptyList<Any>(), SwgInstall.stops(pre, SwgHost.from(pre, inv), docker = false))
+        fun stops(vararg replace: Pair<String, String>, docker: Boolean = false, extra: Array<String> = emptyArray()): List<SwgStop> {
+            val lines = ubuntu.map { l -> replace.firstOrNull { l.startsWith(it.first) }?.second ?: l }.toTypedArray() + extra
+            val (p, i) = box(*lines)
+            return SwgInstall.stops(p, SwgHost.from(p, i), docker).map { it.first }
+        }
+        assertEquals(listOf(SwgStop.OS), stops("PRE|os" to "PRE|os|id=debian|version=10|like=|name=Debian 10|kernel=4"))
+        assertEquals(listOf(SwgStop.OS), stops("PRE|os" to "PRE|os|id=ubuntu|version=18.04|like=debian|name=Ubuntu 18.04|kernel=4"))
+        assertEquals(listOf(SwgStop.OS), stops("PRE|os" to "PRE|os|id=almalinux|version=9.4|like=rhel|name=Alma 9|kernel=5"))
+        assertEquals(listOf(SwgStop.OS), stops("PRE|os" to "PRE|os|id=debian|version=|like=|name=Debian trixie/sid|kernel=6"))
+        assertEquals(emptyList<Any>(), stops("PRE|os" to "PRE|os|id=debian|version=12|like=|name=Debian 12|kernel=6"))
+        assertEquals(listOf(SwgStop.ARCH), stops("PRE|arch" to "PRE|arch|machine=armv7l"))
+        assertEquals(listOf(SwgStop.DECLARATIVE), stops("PRE|declarative" to "PRE|declarative|kind=nixos|etc_ro=1"))
+        assertEquals(listOf(SwgStop.NO_SYSTEMD), stops("PRE|init" to "PRE|init|systemd=0|version=|pid1=init|systemd_run=0"))
+        val swg = "PRE|swg|panel=|panel_state=|node=bare|node_state=failed|version=|domain=|port=|base=|panel_url=|node_key=|recovery="
+        assertEquals(listOf(SwgStop.SWG_PRESENT), stops(extra = arrayOf(swg + "0")))
+        assertEquals(listOf(SwgStop.SWG_PRESENT, SwgStop.RECOVERY), stops(extra = arrayOf(swg + "1")))
+        assertEquals(listOf(SwgStop.UNREACHABLE), stops(extra = arrayOf("PRE|reach|host=raw.githubusercontent.com|dns=1|https=failed",
+            "PRE|reach|host=acme-v02.api.letsencrypt.org|dns=0|https=skipped")))
+        val snap = "PRE|docker|bin=/snap/bin/docker|version=|flavour=snap|enabled=|active=|rootless=0"
+        assertEquals(listOf(SwgStop.DOCKER_FLAVOUR), stops(docker = true, extra = arrayOf(snap)))
+        assertEquals(emptyList<Any>(), stops(docker = false, extra = arrayOf(snap)))
+    }
+
+    // ---- run.sh's swgPanel parts, run on this machine's sh with the box's tools stubbed ---------------------------------------
+
+    private val script = Bundle.bytes("run.sh").toString(Charsets.UTF_8)
+
+    private fun fn(name: String) = "$name() {" + script.substringAfter("\n$name() {").substringBefore("\n}\n") + "\n}\n"
+
+    private fun sh(dir: File, body: String): Pair<Int, String> {
+        val f = File(dir, "t.sh")
+        f.writeText(Bundle.bytes("lib/marker.sh").toString(Charsets.UTF_8) + "RUN_DIR=${dir.path} RUN_LOG=${dir.path}/log RUN_STEP=\"swg install\"\n" +
+            fn("run_redact") + fn("run_emit") + body)
+        val proc = ProcessBuilder("sh", f.path).directory(dir).redirectErrorStream(true).start()
+        assertTrue(proc.waitFor(30, TimeUnit.SECONDS))
+        return proc.exitValue() to proc.inputStream.bufferedReader().readText()
+    }
+
+    @Test
+    fun theInstallersOutputStreamsRedactedAndItsStatusComesBack() {
+        val dir = kotlin.io.path.createTempDirectory("swg-stream").toFile()
+        try {
+            File(dir, "secrets").writeText("pass=S3CRET-pw\n")
+            val (rc, out) = sh(dir, fn("swg_stream") +
+                "swg_stream sh -c 'printf \"\\033[0;32m✓\\033[0m login admin482 / S3CRET-pw\\r\\nsecond\\n\"; exit 3'; echo \"rc=\$?\"\n")
+            assertEquals(out, 0, rc)
+            assertTrue("rc=3" in out, out)
+            val log = File(dir, "log").readText()
+            assertTrue("CSQTT_OUT|✓ login admin482 / ***\n" in log, log)
+            assertTrue("CSQTT_OUT|second\n" in log, log)
+            assertFalse("S3CRET" in log, log)
+            // no secrets file at all (an uninstall carries none): every line still passes, none taken for a secret
+            File(dir, "secrets").delete()
+            File(dir, "log").delete()
+            sh(dir, fn("swg_stream") + "swg_stream sh -c 'echo one; echo two'\n")
+            assertEquals(listOf("CSQTT_STEP|swg install|sh -c echo one; echo two", "CSQTT_OUT|one", "CSQTT_OUT|two"), File(dir, "log").readLines())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun theInstallerGetsItsInputsByEnvironmentAndNoneOnItsCommandLine() {
+        val dir = kotlin.io.path.createTempDirectory("swg-install").toFile()
+        try {
+            val plan = SwgInstall.masterPlan(SwgMaster("203.0.113.77", 8443, false, "admin482", "Тестовый", "203.0.113.77", false), "S3CRET-pw")
+            File(dir, "plan").writeText(plan.planText())
+            File(dir, "secrets").writeText(plan.secretsText())
+            val stubs = """
+                plan() { sed -n "s/^${'$'}1=//p" "${'$'}RUN_DIR/plan" | head -n 1; }
+                getent() { echo "root:x:0:0:root:/root:/bin/bash"; }
+                swg_python() { :; }; swg_fetch() { :; }; run_safe_point() { :; }; run_beat_start() { :; }; run_beat_stop() { :; }
+                run_phase() { RUN_STEP=${'$'}1; }
+                run_result() { echo "RESULT ${'$'}1 [${'$'}2]"; exit 0; }
+                bash() { echo "ARGS ${'$'}*"; env | grep -E '^(HOME|ROLE|PANEL_DOMAIN|PORT|TLS_MODE|BASIC_USER|BASIC_PASS|HOST_NODE_NAME|SWG_ON_CONFLICT|SWG_OTHER_PANEL|SWG_RESULT_FILE|SWG_REF)=' | sort; return 0; }
+            """.trimIndent() + "\n"
+            val (_, out) = sh(dir, fn("swg_stream") + fn("swg_home") + stubs + fn("action_swg_install") + "HOME=/nonexistent action_swg_install\n")
+            assertTrue("RESULT ok []" in out, out)
+            val log = File(dir, "log").readText()
+            assertTrue("CSQTT_OUT|ARGS ${dir.path}/bootstrap.sh bare-metal master -on-conflict abort" in log, log)
+            for (kv in listOf("HOME=/root", "ROLE=master", "PANEL_DOMAIN=203.0.113.77", "PORT=8443", "TLS_MODE=selfsigned", "BASIC_USER=admin482",
+                "HOST_NODE_NAME=Тестовый", "SWG_ON_CONFLICT=abort", "SWG_OTHER_PANEL=abort", "SWG_REF=main",
+                "SWG_RESULT_FILE=${dir.path}/swg-result.json")) assertTrue("CSQTT_OUT|$kv\n" in log, kv + "\n" + log)
+            // the password reached the installer's environment (redacted in the log) and no command line
+            assertTrue("CSQTT_OUT|BASIC_PASS=***\n" in log, log)
+            assertFalse("S3CRET" in log, log)
+            assertFalse(log.lines().any { it.startsWith("CSQTT_STEP|") && "PASS" in it }, log)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun thePanelsDoorIsReadPastTheCommentsSwgPanelsEnvCarries() {
+        val dir = kotlin.io.path.createTempDirectory("swg-door").toFile()
+        try {
+            val block = script.substringAfter("\nSWG_RAW=").substringBefore("\n# journal <instance id>").let { "SWG_RAW=$it" }
+                .replace("/etc/swg-panel/install.conf", "${dir.path}/install.conf").replace("/opt/swg-panel-docker", "${dir.path}/docker")
+            File(dir, "docker").mkdirs()
+            // a Docker panel: no install.conf, its .env as install-docker.sh writes it
+            File(dir, "docker/.env").writeText("PANEL_LOCAL_PORT=8089   # dedicated STABLE plain-HTTP loopback port\n")
+            assertEquals("8089", sh(dir, block + "swg_door\n").second.trim())
+            // a bare master's install.conf; none of either: no door
+            File(dir, "install.conf").writeText("LOCAL_PORT=\"8088\"\n")
+            assertEquals("8088", sh(dir, block + "swg_door\n").second.trim())
+            File(dir, "install.conf").delete(); File(dir, "docker/.env").delete()
+            assertEquals("", sh(dir, block + "swg_door\n").second.trim())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun aPortIsOpenedOnlyWhereClosedAndClosedOnlyWhereTheAppOpenedIt() {
+        val dir = kotlin.io.path.createTempDirectory("swg-fw").toFile()
+        try {
+            val block = script.substringAfter("\nSWG_RAW=").substringBefore("\n# journal <instance id>").let { "SWG_RAW=$it" }
+                .replace("/var/lib/sanityprotocol", dir.path)
+            val ufw = """
+                host_fw_mode() { echo ufw; }
+                ufw() { echo "ufw ${'$'}*" >>"${'$'}RUN_DIR/calls"; [ "${'$'}1" = status ] && cat "${'$'}RUN_DIR/open" 2>/dev/null; return 0; }
+            """.trimIndent() + "\n"
+            // closed: opened and recorded
+            var (_, out) = sh(dir, block + ufw + "cmd_fw_open csqtt0 56002\n")
+            assertTrue("CSQTT_SWG|fw|ufw" in out, out)
+            assertEquals("csqtt0 56002 ufw -\n", File(dir, "swg-ports").readText())
+            assertTrue("ufw allow 56002/udp comment csqtt-app csqtt0" in File(dir, "calls").readText())
+            // already open (someone else's rule): left, not recorded, so never closed by us
+            File(dir, "open").writeText("56004/udp                  ALLOW       Anywhere\n")
+            File(dir, "calls").delete()
+            sh(dir, block + ufw + "cmd_fw_open csqtt2 56004\n")
+            assertFalse("allow" in File(dir, "calls").readText())
+            assertEquals("csqtt0 56002 ufw -\n", File(dir, "swg-ports").readText())
+            // a server gone: its port closed and forgotten; another's stays
+            File(dir, "swg-ports").appendText("csqtt5 56010 ufw -\n")
+            sh(dir, block + ufw + "cmd_fw_close csqtt0 'bad name'\n")
+            assertTrue("ufw delete allow 56002/udp" in File(dir, "calls").readText())
+            assertEquals("csqtt5 56010 ufw -\n", File(dir, "swg-ports").readText())
+            // everything (an uninstall): the record goes too
+            sh(dir, block + ufw + "swg_ports_close ''\n")
+            assertFalse(File(dir, "swg-ports").exists())
+            // an iptables box: nothing of ours would outlive a reboot there — said, not done
+            out = sh(dir, block + "host_fw_mode() { echo iptables; }\ncmd_fw_open csqtt0 56002\n").second
+            assertTrue("CSQTT_SWG|fw|manual" in out, out)
+            // a bad name or port is refused before anything
+            out = sh(dir, block + ufw + "cmd_fw_open 'a;b' 56002\n").second
+            assertTrue("CSQTT_SWG|error|bad server or port" in out, out)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+}
+
+// kotlin.test's order (the condition first) over JUnit's
+private fun assertTrue(condition: Boolean, message: String = "") = org.junit.Assert.assertTrue(message, condition)
+private fun assertFalse(condition: Boolean, message: String = "") = org.junit.Assert.assertFalse(message, condition)

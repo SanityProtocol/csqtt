@@ -96,6 +96,15 @@ private const val USAGE = """usage: deploy-cli <command>
                           checked from here. resume=<run id>: «Продолжить» a move a reboot or a kill cut off, with its kept plan
   update <target> <id>    an instance of ours to the target's core (B10): stage, switch, verify, rolled back on a failure;
                           then its connection read back (the same passwords and pin) and checked from here
+  swg-install <target> master|node [docker=1] [port=… le=0|1 user=… name=… endpoint=… | panel_url=… ref=… pin=…|auto]
+                          «На swgPanel» (card p3-create-swg): swgPanel installed by its own bootstrap.sh, unattended. A
+                          master's password is <target>.swgpass (0600; made there when missing); a node's token is the
+                          target's swg_token=… (its record made in the panel by whoever runs this)
+  swg-uninstall <target> [keep]   swgPanel's own uninstaller, every swg component; keep = the panel's data stays
+  swg-code <target>       a one-time code from the panel on this box (its swg-app-code)
+  swg-api <target> <METHOD> <path> [body]   one app-API call at the panel's local door; the token is the target's swg_app_token=…
+  fw-open <target> <iface> <port> | fw-close <target> <iface>   a node's csqtt server's UDP port, as the app opens and closes it
+  outside-udp <host> <port> [password]   the app's check from outside of a UDP port alone (a swgPanel server has no panel of its own)
   le <target> <id>        «Сертификат» (B14): the panel's certificate from Let's Encrypt (renewed by our timer) for the
                           address the instance's panel is opened at (the read-back's: an IPv4 address, or a domain), then the
                           connection read back; run by itself after a create, a move or a restore unless the target says le=0.
@@ -145,6 +154,30 @@ private fun dispatch(args: Array<String>): Int {
         args.size == 3 && args[0] == "le" -> withSession(File(args[1])) { session, p ->
             val root = rootOf(session, p)
             runLe(root, Runner(session.asRemote(), root), File(args[1]), args[2], p).let { if (it != 0) it else readBack(root, args[2], p.prop("host").orEmpty(), null) }
+        }
+        args.size >= 3 && args[0] == "swg-install" && args[2] in setOf("master", "node") ->
+            withSession(File(args[1])) { session, p -> swgInstall(session, p, File(args[1]), args[2], args.drop(3)) }
+        args.size in 2..3 && args[0] == "swg-uninstall" && (args.size == 2 || args[2] == "keep") ->
+            withSession(File(args[1])) { session, p -> swgRun(session, p, File(args[1]), com.csqtt.deploy.run.SwgInstall.uninstallPlan(args.size == 3)) }
+        args.size == 2 && args[0] == "swg-code" -> withSession(File(args[1])) { session, p ->
+            com.csqtt.deploy.run.SwgBox.code(rootOf(session, p)).fold({ println("code: $it"); 0 }, { println("no code: ${it.message}"); 1 })
+        }
+        args.size in 4..5 && args[0] == "swg-api" -> withSession(File(args[1])) { session, p ->
+            when (val a = com.csqtt.deploy.run.SwgBox.api(rootOf(session, p), p.prop("swg_app_token").orEmpty(), args[2], args[3], args.getOrElse(4) { "" })) {
+                is com.csqtt.deploy.run.SwgRelayed.Answer -> { println("status: ${a.status}"); println(a.body); 0 }
+                is com.csqtt.deploy.run.SwgRelayed.Failed -> { println("relay failed: ${a.reason}"); 1 }
+            }
+        }
+        args.size == 4 && args[0] == "fw-open" -> withSession(File(args[1])) { session, p ->
+            com.csqtt.deploy.run.SwgBox.fwOpen(rootOf(session, p), args[2], args[3].toInt()).fold({ println("fw: $it"); 0 }, { println("fw failed: ${it.message}"); 1 })
+        }
+        args.size in 3..4 && args[0] == "outside-udp" -> {
+            val answered = com.csqtt.deploy.run.Outside.udp(args[1], args[2].toInt(), password = args.getOrElse(3) { "" })
+            println("outside udp=" + if (answered) "answers" else "silent")
+            if (answered) 0 else 10
+        }
+        args.size == 3 && args[0] == "fw-close" -> withSession(File(args[1])) { session, p ->
+            com.csqtt.deploy.run.SwgBox.fwClose(rootOf(session, p), listOf(args[2])).fold({ println("fw: $it"); 0 }, { println("fw failed: ${it.message}"); 1 })
         }
         args.size == 3 && args[0] == "readback" ->
             withSession(File(args[1])) { session, p -> readBack(rootOf(session, p), args[2], p.prop("host").orEmpty(), null) }
@@ -818,6 +851,70 @@ private fun repairBox(session: SshSession, p: Properties, target: File, code: St
     val plan = fix.run
     println("will: repair $code (${problem.subject}): ${problem.detail}")
     fix.will.forEach { println("will: $it") }
+    val runner = Runner(remote, root)
+    val coordinator = coordinator(target)
+    val runId = Runner.newRunId()
+    val before = coordinator.state
+    coordinator.move(DeployState.Running(runId))
+    when (val outcome = runner.start(runId, plan)) {
+        is StartOutcome.Started -> {}
+        is StartOutcome.Busy -> {
+            coordinator.move(if (outcome.activeRunId.isNotEmpty()) DeployState.Running(outcome.activeRunId) else before)
+            println("busy: run ${outcome.activeRunId} holds the box (attach follows it)")
+            return 8
+        }
+        is StartOutcome.Refused -> {
+            coordinator.move(before)
+            println("refused: ${outcome.reason}")
+            return 7
+        }
+    }
+    return follow(runner, coordinator, runId, before)
+}
+
+/**
+ * «На swgPanel»'s install (card p3-create-swg): inspected as root, the stops the app makes before anything runs, then the
+ * plan — a master's from the engine's proposal with the words' overrides and the target's password file, a node's from
+ * the words (its token the target's swg_token, its record made in the panel beforehand).
+ */
+private fun swgInstall(session: SshSession, p: Properties, target: File, role: String, words: List<String>): Int {
+    val w = words.filter { '=' in it }.associate { it.substringBefore('=') to it.substringAfter('=') }
+    val remote = session.asRemote()
+    val root = RootRunner(remote, Privilege.detect(remote, p.getProperty("sudo_password")))
+    val result = root.runScript(Bundle.bytes("lib/marker.sh") + Bundle.bytes("inspect.sh"), com.csqtt.deploy.run.SwgInstall.REACH, deadlineMs = 60_000)
+    val report = LineCodec.parse(result.stdoutText) as? Report.Complete ?: return 4.also { println("inspection: report broken") }
+    val pre = com.csqtt.deploy.inspect.Preflight.from(report.lines)
+    val inventory = Inventory.from(report.lines)
+    val docker = w["docker"] == "1"
+    com.csqtt.deploy.run.SwgInstall.stops(pre, com.csqtt.deploy.inspect.SwgHost.from(pre, inventory), docker).let { stops ->
+        if (stops.isNotEmpty()) return 2.also { stops.forEach { (stop, detail) -> println("stop: $stop $detail") } }
+    }
+    val host = p.prop("host").orEmpty()
+    val plan = if (role == "master") {
+        val proposed = com.csqtt.deploy.run.SwgInstall.proposeMaster(pre, inventory, host, w["name"] ?: host, docker)
+        val master = proposed.copy(port = w["port"]?.toIntOrNull() ?: proposed.port, letsEncrypt = w["le"]?.let { it == "1" } ?: proposed.letsEncrypt,
+            user = w["user"] ?: proposed.user, endpoint = w["endpoint"] ?: proposed.endpoint)
+        val passFile = File(target.path + ".swgpass")
+        if (!passFile.exists()) {
+            passFile.writeText(com.csqtt.deploy.run.SwgInstall.password())
+            passFile.setReadable(false, false); passFile.setReadable(true, true)
+        }
+        println("will: master ${master.user}@https://${master.address}:${master.port} tls=${master.tls} docker=$docker node=${master.nodeName}")
+        com.csqtt.deploy.run.SwgInstall.masterPlan(master, passFile.readText().trim())
+    } else {
+        val token = p.prop("swg_token") ?: return 2.also { println("a node needs the target's swg_token=…") }
+        val node = com.csqtt.deploy.run.SwgNode(w["panel_url"] ?: return 2.also { println("a node needs panel_url=…") },
+            w["name"] ?: com.csqtt.deploy.run.SwgInstall.nodeName(host), w["endpoint"] ?: host, docker, w["ref"].orEmpty(),
+            w["pin"].let { if (it == "auto") null else it.orEmpty() })
+        println("will: node ${node.nodeName} of ${node.panelUrl} docker=$docker")
+        com.csqtt.deploy.run.SwgInstall.nodePlan(node, token)
+    }
+    return swgRun(session, p, target, plan, root)
+}
+
+private fun swgRun(session: SshSession, p: Properties, target: File, plan: RunPlan, given: RootRunner? = null): Int {
+    val remote = session.asRemote()
+    val root = given ?: RootRunner(remote, Privilege.detect(remote, p.getProperty("sudo_password")))
     val runner = Runner(remote, root)
     val coordinator = coordinator(target)
     val runId = Runner.newRunId()

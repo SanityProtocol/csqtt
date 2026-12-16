@@ -64,7 +64,9 @@ class ServerWordsRuTest {
     fun `what a running card waits for is Russian for every beat run sh sends`() {
         val script = Bundle.bytes("run.sh").toString(Charsets.UTF_8)
         val beats = Regex("""run_beat_start\s+"([^"]*)"""").findAll(script).map { it.groupValues[1] }.toSet()
-        assertEquals(setOf("step \$st_i of \${st_n:-3}", "the package lock", "the package manager"), beats)
+        assertEquals(setOf("step \$st_i of \${st_n:-3}", "the package lock", "the package manager",
+            // card p3-create-swg: swgPanel's download, install and removal
+            "github.com", "the swgPanel installer", "the swgPanel uninstaller"), beats)
         // run_beat_start adds the lock's holder after the lock's name: «the package lock: unattended-upgr (812)» (the review's F3:
         // the form read from the script, so a changed separator fails here)
         assertTrue("run_beat_start's holder form", "rb_what=\"\$1: \$rb_who\"" in script)

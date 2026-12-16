@@ -605,6 +605,7 @@ internal object RunTexts {
      */
     fun phase(name: String, certificate: Boolean = false): String? = when {
         name == "done" -> null
+        name in SWG_PHASES -> SWG_PHASES[name]
         certificate -> when (name) {
             "prepare" -> "Сертификат: подготовка"
             "issue" -> "Сертификат: получение"
@@ -615,6 +616,26 @@ internal object RunTexts {
         name.startsWith("step ") -> "Шаг ${name.removePrefix("step ")}"
         else -> PHASES[name] ?: name
     }
+
+    // card p3-create-swg: swg-install's and swg-uninstall's phases (run.sh), and the server a panel makes (DeployOwner's own)
+    private val SWG_PHASES = mapOf(
+        "fetch" to "Загрузка swgPanel",
+        "swg install" to "Установка swgPanel",
+        "uninstall" to "Удаление swgPanel",
+        "ports" to "Порты в файрволе",
+        "result" to "Проверка результата",
+        SWG_NODE to SWG_NODE_STEP,
+        SWG_SERVER to "Сервер в панели",
+        SWG_PORT to "Порт в файрволе",
+        SWG_DEVICE to "Устройство для этого телефона",
+        SWG_WAIT to "Нода запускает сервер",
+    )
+    const val SWG_NODE = "swg node"
+    const val SWG_NODE_STEP = "Нода в панели"
+    const val SWG_SERVER = "swg server"
+    const val SWG_PORT = "swg port"
+    const val SWG_DEVICE = "swg device"
+    const val SWG_WAIT = "swg wait"
 
     private val PHASES = mapOf(
         "start" to "Запуск на сервере",
@@ -646,6 +667,9 @@ internal object RunTexts {
         what == "the package lock" -> "другая установка пакетов на сервере"
         what.startsWith("the package lock: ") -> "другая установка пакетов на сервере — ${what.removePrefix("the package lock: ")}"
         what == "the package manager" -> "установка пакетов"
+        what == "github.com" -> "github.com"
+        what == "the swgPanel installer" -> "установщик swgPanel · несколько минут"
+        what == "the swgPanel uninstaller" -> "удаление swgPanel"
         else -> Regex("""step (\d+) of (\d+)""").matchEntire(what)?.let { "шаг ${it.groupValues[1]} из ${it.groupValues[2]}" }
     }
 

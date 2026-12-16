@@ -107,6 +107,15 @@ internal object RunCauses {
             "Пакеты на сервере сейчас ставит другая программа" + it[1].takeIf { holder -> holder.isNotEmpty() }?.let { holder -> ": $holder" }.orEmpty()
         },
         row("""iptables could not be installed""", "Проверьте источники пакетов на сервере и повторите") { "Не удалось установить iptables" },
+        // ── swgPanel's install and removal (card p3-create-swg) ──
+        row("""python3 could not be installed""", "Проверьте источники пакетов на сервере и повторите") { "Не удалось установить python3" },
+        row("""this system's python3 is older than 3\.8, which swgPanel needs""", "Нужна Ubuntu 20.04 или Debian 11 и новее") { "python3 на сервере старше 3.8, а swgPanel нужен 3.8" },
+        row("""bad channel '(.*)'""", UPDATE) { "Приложение попросило неизвестную ветку swgPanel «${it[1]}»" },
+        row("""swgPanel could not be downloaded from github\.com""", "Проверьте, что сервер открывает github.com, и повторите") { "swgPanel не скачалась с github.com" },
+        row("""swgPanel's bootstrap\.sh came empty""", "Повторите") { "swgPanel скачалась пустой" },
+        row("""bad plan: (\S+) on (\S+)""", UPDATE) { "Приложение попросило неизвестную установку swgPanel" },
+        row("""swgPanel's installer stopped \(status (\d+)\)""", "Повторите: установщик доделает начатое, или удалите установленное") { "Установщик swgPanel остановился с кодом ${it[1]}" },
+        row("""still on the box:(.*) \(the uninstaller's status (\d+)\)""", "Повторите удаление") { "На сервере осталось:${it[1]}" },
         row("""iptables is not installed \(the server's NAT needs it\)""", "Установите iptables и повторите") { "На сервере нет iptables, а без него сервер не настроит NAT" },
         row("""this box refuses forwarding \(net\.ipv4\.ip_forward\)""", "Попросите хостера её разрешить") { "Сервер не разрешает пересылку пакетов (net.ipv4.ip_forward)" },
         row("""ufw would not open (\S+)""", AGAIN) { "ufw не открыл ${it[1]}" },

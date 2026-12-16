@@ -38,6 +38,9 @@ class RunCausesTest {
             "iv_holders" to "4242 ", "fr_live" to " 4242", "2" to "https://example.com/rootfs.tar.gz",
             "rbm_cur" to "/opt/sanityprotocol/csqtt/vkcard/current", "rbm_to" to "/opt/sanityprotocol/csqtt/vkcard/releases/2.6.0-0a1b2c3d",
             "rbm_unit" to "/etc/systemd/system/sanity-csqtt-vkcard.service",
+            // card p3-create-swg
+            "sf_ref" to "main", "si_role" to "master", "si_method" to "bare", "si_rc" to "1", "su_left" to " swg-panel-server.service swg-node",
+            "su_rc" to "0",
         )
 
         /** A program's own words a cause carries: never on the card (they go to the report). */
@@ -61,7 +64,7 @@ class RunCausesTest {
         /** Words a card may hold in Latin letters: the names of programs and protocols. */
         val VOCABULARY = listOf("Let's Encrypt", "net.ipv4.ip_forward", "iptable_nat", "xt_TCPMSS", "python3-venv", "python3", "Python",
             "certbot", "firewalld", "iptables", "systemd", "Docker", "sysctl", "venv", "ufw", "CSQTT", "ACME", "IPv4", "TUN/TAP", "TUN",
-            "NAT", "UDP", "TCP", "VPN", "VPS", "IP", "sqc")
+            "NAT", "UDP", "TCP", "VPN", "VPS", "IP", "sqc", "swgPanel", "Ubuntu", "Debian")
 
         fun script(name: String) = Bundle.bytes(name).toString(Charsets.UTF_8).replace(Regex("\\\\\n\\s*"), " ")
 

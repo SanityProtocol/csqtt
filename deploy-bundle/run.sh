@@ -14,8 +14,9 @@
 #                                           (a log with no result and no live unit) is found
 # The run (`exec`, in the unit) writes its log as marker lines: CSQTT_PHASE, CSQTT_PCT (never goes back), CSQTT_BEAT every
 # 5 s while it waits (naming the wait), CSQTT_STEP, then CSQTT_RESULT|<kind>|<step>|<cause>|<next> and the end line.
-# Results: ok, ok-unreachable-from-outside, failed-cleaned, failed-rolled-back, failed-not-rolled-back. Secrets never reach
-# the log: every line a command prints goes through run_redact, and the secrets file is deleted when the run ends.
+# Results: ok, ok-unreachable-from-outside, failed-cleaned, failed-rolled-back, failed-not-rolled-back, and swg-install's
+# installed-not-working (swgPanel is on the box and does not work yet). Secrets never reach the log: every line a command
+# prints goes through run_redact, and the secrets file is deleted when the run ends.
 
 PATH=/usr/sbin:/usr/bin:/sbin:/bin:$PATH
 export LC_ALL=C
@@ -2706,6 +2707,306 @@ rbm_undo() {
 	return 0
 }
 
+# ── swgPanel on the box (card p3-create-swg; CREATE-NEW-PLAN §3.2) ─────────────────────────────────────────────────────────
+# Two runs — swg-install (a master or a node, bare-metal or Docker) and swg-uninstall (swgPanel's own uninstaller) — through
+# swgPanel's bootstrap.sh, fetched at the plan's channel: panel releases carry no tags, `main` is the release channel and a
+# node joins at its panel's (the app API's `ref`). Unattended: no terminal, so every question takes its default
+# (bootstrap.sh SWG_TTY); the five that would still stop it are answered here (the method and role as words, -on-conflict
+# abort, SWG_OTHER_PANEL=abort) or refused by the app before the run (another swg, a recovery left, NixOS). The password and
+# the node token come from the run's secrets into the installer's environment, never a command line (swgPanel's own rule).
+# And four quick verbs, no run: swg-code, swg-api (the relay to a panel's local door), fw-open, fw-close.
+SWG_RAW=https://raw.githubusercontent.com/SanityProtocol/swg-panel
+SWG_PORTS=/var/lib/sanityprotocol/swg-ports
+SWG_DOCKER_DIR=/opt/swg-panel-docker
+
+swg_ref_ok() { case $1 in '' | -* | *[!A-Za-z0-9._/-]* | *..*) return 1 ;; esac; }
+swg_iface_ok() { case $1 in '' | -* | *[!A-Za-z0-9_-]*) return 1 ;; esac; [ ${#1} -le 15 ]; }
+swg_port_ok() { case $1 in '' | *[!0-9]*) return 1 ;; esac; [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
+
+# python3 3.8 or newer, which install-host.sh needs and installs nowhere (3.7 for a node; one bar for both): installed when
+# missing or older, as host_iptables installs iptables. Never removed.
+swg_python() {
+	python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' 2>/dev/null && return 0
+	run_safe_point
+	run_phase packages 10
+	sp_fail() { run_result failed-cleaned "python3 could not be installed" "check the box's package sources, then try again"; }
+	if command -v apt-get >/dev/null 2>&1; then
+		host_lock_wait || run_result failed-cleaned "the package lock is held by $(apt_lock_holder)" "wait for it to finish, then try again"
+		run_beat_start "the package manager"
+		run_cmd env DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends python3 </dev/null ||
+			{ run_cmd env DEBIAN_FRONTEND=noninteractive apt-get update -q </dev/null &&
+				run_cmd env DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends python3 </dev/null; } || sp_fail
+	elif command -v dnf >/dev/null 2>&1; then
+		run_beat_start "the package manager"
+		run_cmd dnf install -y -q python3 </dev/null || sp_fail
+	else
+		sp_fail
+	fi
+	run_beat_stop
+	python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' 2>/dev/null ||
+		run_result failed-cleaned "this system's python3 is older than 3.8, which swgPanel needs" "use Ubuntu 20.04 or Debian 11 or newer"
+}
+
+# bootstrap.sh at the plan's ref, into the run's directory
+swg_fetch() {
+	run_phase fetch 20
+	sf_ref=$(plan ref)
+	swg_ref_ok "$sf_ref" || run_result failed-cleaned "bad channel '$sf_ref'" "update the app"
+	run_beat_start "github.com"
+	if command -v curl >/dev/null 2>&1; then
+		run_cmd curl -fsSL --retry 2 --max-time 60 -o "$RUN_DIR/bootstrap.sh" "$SWG_RAW/$sf_ref/bootstrap.sh"
+	else
+		run_cmd wget -q -t 3 -T 60 -O "$RUN_DIR/bootstrap.sh" "$SWG_RAW/$sf_ref/bootstrap.sh"
+	fi || run_result failed-cleaned "swgPanel could not be downloaded from github.com" "check that the server reaches github.com, then try again"
+	run_beat_stop
+	[ -s "$RUN_DIR/bootstrap.sh" ] || run_result failed-cleaned "swgPanel's bootstrap.sh came empty" "try again"
+}
+
+# swgPanel's installer, its output streamed into the log as it comes (a run_cmd keeps it until the end; an install takes
+# minutes), colours off, every secret redacted (the secrets read in BEGIN: with an empty first file, `NR == FNR` would take
+# every line of the output for a secret); its exit status in $RUN_DIR/rc
+swg_stream() {
+	run_emit STEP "$RUN_STEP" "$(printf '%s\n' "$*" | run_redact)"
+	(umask 077 && : >"$RUN_DIR/rc")
+	{ "$@" </dev/null 2>&1; echo $? >"$RUN_DIR/rc"; } |
+		awk -v f="$RUN_DIR/secrets" 'BEGIN {while ((getline l < f) > 0) {i = index(l, "="); if (i && length(l) > i) s[++n] = substr(l, i + 1)}}
+			{gsub(/\033\[[0-9;]*[A-Za-z]/, ""); gsub(/\r/, "")
+			 for (k = 1; k <= n; k++) {while ((p = index($0, s[k])) > 0) $0 = substr($0, 1, p - 1) "***" substr($0, p + length(s[k]))}
+			 print; fflush()}' |
+		while IFS= read -r ss_l || [ -n "$ss_l" ]; do csqtt_emit OUT "$ss_l" >>"$RUN_LOG"; done
+	ss_rc=$(cat "$RUN_DIR/rc" 2>/dev/null)
+	rm -f "$RUN_DIR/rc"
+	return "${ss_rc:-1}"
+}
+
+# root's own home for swgPanel's scripts: the run's transient unit has no HOME, and acme.sh, which a master's installer sets
+# up for Let's Encrypt, then lands in /.acme.sh and is not found there (alb-onyx, 2026-12-16: «acme.sh not found after install»)
+swg_home() {
+	HOME=$(getent passwd root 2>/dev/null | cut -d: -f6)
+	[ -n "$HOME" ] || HOME=/root
+	export HOME
+}
+
+# swg-install: role=master|node, method=bare|docker, ref; a master's domain, port, user, tls, node_name, endpoint and its
+# secret `pass`; a node's panel_url, node_name, endpoint, verify, fp and its secret `token`. The result is the installer's own
+# (SWG_RESULT_FILE, written after exit 0 or 3): 3 = installed and not working. Nothing is removed on a failure: the installers
+# re-install in place, so «Повторить» finishes the job (CREATE-NEW-PLAN §3.2).
+action_swg_install() {
+	si_role=$(plan role) si_method=$(plan method)
+	case $si_role:$si_method in master:bare | master:docker | node:bare | node:docker) ;;
+	*) run_result failed-cleaned "bad plan: $si_role on $si_method" "update the app" ;;
+	esac
+	swg_python
+	run_safe_point
+	swg_fetch
+	# the last point a cancel is taken at: the installers are not stopped half-way (a package manager cut off is §6.8's case)
+	run_safe_point
+	run_phase "swg install" 30
+	si_res=$RUN_DIR/swg-result.json
+	rm -f "$si_res"
+	si_word=$si_method
+	[ "$si_method" = docker ] || si_word=bare-metal
+	si_sec() { sed -n "s/^$1=//p" "$RUN_DIR/secrets" | head -n 1; }
+	swg_home
+	# exported into this run's own shell, which only the installer inherits: no value on any command line
+	SWG_RESULT_FILE=$si_res SWG_REF=$(plan ref) SWG_ON_CONFLICT=abort SWG_OTHER_PANEL=abort
+	export SWG_RESULT_FILE SWG_REF SWG_ON_CONFLICT SWG_OTHER_PANEL
+	if [ "$si_role" = master ]; then
+		if [ "$si_method" = docker ]; then
+			ROLE=master PANEL_DOMAIN=$(plan domain) PANEL_PORT=$(plan port) TLS=$(plan tls) PANEL_USER=$(plan user) \
+				PANEL_PASSWORD=$(si_sec pass) NODE_NAME=$(plan node_name) NODE_ENDPOINT=$(plan endpoint)
+			export ROLE PANEL_DOMAIN PANEL_PORT TLS PANEL_USER PANEL_PASSWORD NODE_NAME NODE_ENDPOINT
+		else
+			ROLE=master PANEL_DOMAIN=$(plan domain) PORT=$(plan port) TLS_MODE=$(plan tls) BASIC_USER=$(plan user) \
+				BASIC_PASS=$(si_sec pass) HOST_NODE_NAME=$(plan node_name) HOST_ENDPOINT_IP=$(plan endpoint)
+			export ROLE PANEL_DOMAIN PORT TLS_MODE BASIC_USER BASIC_PASS HOST_NODE_NAME HOST_ENDPOINT_IP
+		fi
+	else
+		PANEL_URL=$(plan panel_url) NODE_TOKEN=$(si_sec token) NODE_NAME=$(plan node_name) \
+			ENDPOINT_IP=$(plan endpoint) NODE_ENDPOINT=$(plan endpoint) TLS_VERIFY=$(plan verify) TLS_FINGERPRINT=$(plan fp)
+		export PANEL_URL NODE_TOKEN NODE_NAME ENDPOINT_IP NODE_ENDPOINT TLS_VERIFY TLS_FINGERPRINT
+	fi
+	run_beat_start "the swgPanel installer"
+	si_rc=0
+	swg_stream bash "$RUN_DIR/bootstrap.sh" "$si_word" "$si_role" -on-conflict abort || si_rc=$?
+	run_beat_stop
+	rm -f "$RUN_DIR/bootstrap.sh"
+	# the status says it all (swgPanel's W1): 0 = the panel answers and the node's first sync went through, 3 = installed and
+	# not working (its reason from the result file); the file holds no more the app needs (it set the login itself). A failure
+	# is said at the step it happened in.
+	case $si_rc in
+	0 | 3) ;;
+	*) run_result failed-not-rolled-back "swgPanel's installer stopped (status $si_rc)" "try again: the installer finishes what it began" ;;
+	esac
+	run_phase result 95
+	[ "$si_rc" = 0 ] && run_result ok "" ""
+	run_result installed-not-working "$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("why") or "")' "$si_res" 2>/dev/null)" \
+		"check again in a minute"
+}
+
+# swg-uninstall: swgPanel's own uninstaller, every swg component (`--yes`; one swg never made — another's WireGuard
+# interface — is kept: never decided unattended). keep_data=1 keeps the panel's data (its users, peers and nodes) and the
+# Docker data for a later install; csqtt and WDTT servers' stores go with them. Then the UDP ports the app opened for
+# servers on this node. The run says ok only when no swg unit and no swg container is left.
+action_swg_uninstall() {
+	su_keep=$(plan keep_data)
+	su_del=yes
+	[ "$su_keep" = 1 ] && su_del=no
+	# its ref is the release channel: the uninstaller of a release removes what any release installed
+	swg_fetch
+	run_safe_point
+	run_phase uninstall 40
+	run_beat_start "the swgPanel uninstaller"
+	su_rc=0
+	swg_home
+	export PANEL_DATA_DEL=$su_del DOCKER_DATA_DEL=$su_del DOCKER_KEEP_CONFS=no CSQTT_DATA_DEL=yes WDTT_DATA_DEL=yes \
+		ARCHIVES_DEL=$su_del RESTORE_CTRS=yes REMOVE_DOCKER_IMAGES=yes
+	swg_stream bash "$RUN_DIR/bootstrap.sh" uninstall --yes || su_rc=$?
+	run_beat_stop
+	rm -f "$RUN_DIR/bootstrap.sh"
+	run_phase ports 90
+	swg_ports_close ''
+	run_phase result 95
+	su_left=''
+	for su_u in swg-panel-server swg-noded; do
+		[ -f "/etc/systemd/system/$su_u.service" ] && su_left="$su_left $su_u.service"
+	done
+	if command -v docker >/dev/null 2>&1; then
+		for su_c in swg-panel swg-node swg-sub; do
+			docker inspect "$su_c" >/dev/null 2>&1 && su_left="$su_left $su_c"
+		done
+	fi
+	[ -z "$su_left" ] || run_result failed-not-rolled-back "still on the box:$su_left (the uninstaller's status $su_rc)" "try again"
+	run_result ok "" ""
+}
+
+# the local door of a panel on this box: a bare master's LOCAL_PORT, a Docker panel's PANEL_LOCAL_PORT (8088 unset)
+swg_door() {  # (a .env's line may carry a trailing comment: swgPanel's bootstrap reads it the same way)
+	sd_p=$(sed -n 's/^LOCAL_PORT=//p' /etc/swg-panel/install.conf 2>/dev/null | head -n 1 | sed 's/[[:space:]]\{1,\}#.*$//' | tr -d '"'\'' ')
+	if [ -z "$sd_p" ] || [ "$sd_p" = 0 ]; then
+		sd_p=''
+		[ -f "$SWG_DOCKER_DIR/.env" ] && sd_p=$(sed -n 's/^PANEL_LOCAL_PORT=//p' "$SWG_DOCKER_DIR/.env" | head -n 1 | sed 's/[[:space:]]\{1,\}#.*$//' | tr -d '"'\'' ')
+		[ -f "$SWG_DOCKER_DIR/.env" ] && [ -z "$sd_p" ] && sd_p=8088
+	fi
+	swg_port_ok "$sd_p" && echo "$sd_p"
+}
+
+# swg-code: a one-time code from the panel on this box (its own swg-app-code), for the app's pairing
+cmd_swg_code() {
+	sc_rc=0
+	if [ -x /usr/local/bin/swg-app-code ]; then
+		sc_out=$(/usr/local/bin/swg-app-code 2>&1) || sc_rc=$?
+	elif command -v docker >/dev/null 2>&1 && docker inspect swg-panel >/dev/null 2>&1; then
+		sc_out=$(docker exec swg-panel swg-app-code 2>&1) || sc_rc=$?
+	else
+		csqtt_emit SWG error "no swgPanel on this box"
+		csqtt_end
+		exit 1
+	fi
+	sc_code=$(printf '%s\n' "$sc_out" | grep -o 'swga1_[A-Za-z0-9_=-]*' | head -n 1)
+	if [ $sc_rc = 0 ] && [ -n "$sc_code" ]; then
+		csqtt_emit SWG code "$sc_code"
+	else
+		csqtt_emit SWG error "$(printf '%s\n' "$sc_out" | tail -n 3 | tr '\n' ' ')"
+	fi
+	csqtt_end
+}
+
+# swg-api: one call of the app API at the panel's local door (plain HTTP on this box's loopback, which the phone does not
+# speak), for the engine alone. Its input is $SWG_API_IN, base64 of: the token, the method, the path under /api/app/v1/, then
+# the body — set by the engine in the script's own text, which reaches the box as the script does (stdin, or a private file
+# behind a sudo password), so the token is on no command line. Out: the status and the body (base64), never a log.
+cmd_swg_api() {
+	sa_port=$(swg_door)
+	[ -n "$sa_port" ] || { csqtt_emit SWG error "no panel door on this box"; csqtt_end; exit 1; }
+	if command -v python3 >/dev/null 2>&1; then
+		printf '%s' "${SWG_API_IN:-}" | base64 -d 2>/dev/null | python3 -c 'import base64, sys, urllib.error, urllib.request
+tok = sys.stdin.readline().strip(); meth = sys.stdin.readline().strip(); path = sys.stdin.readline().strip(); body = sys.stdin.read()
+ok = meth in ("GET", "POST") and path and all(c.isalnum() or c in "/._-?=&" for c in path) and ".." not in path
+if not ok:
+    print("CSQTT_SWG|error|bad request"); print("CSQTT_END|1"); sys.exit(2)
+req = urllib.request.Request("http://127.0.0.1:%s/api/app/v1/%s" % (sys.argv[1], path), method=meth,
+                             data=body.encode() if meth == "POST" else None,
+                             headers={"Content-Type": "application/json", "User-Agent": "csqtt-app"})
+if tok: req.add_header("Authorization", "Bearer " + tok)
+try:
+    r = urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=20); code, data = r.status, r.read()
+except urllib.error.HTTPError as e:
+    code, data = e.code, e.read()
+except Exception as e:
+    print("CSQTT_SWG|error|" + str(e).replace("|", "/").replace("\n", " ")[:200]); print("CSQTT_END|1"); sys.exit(1)
+print("CSQTT_SWG|http|%d" % code); print("CSQTT_SWG|body|" + base64.b64encode(data[:262144]).decode()); print("CSQTT_END|2")' "$sa_port"
+		exit $?
+	fi
+	csqtt_emit SWG error "python3 is not installed"
+	csqtt_end
+	exit 1
+}
+
+# fw-open <iface> <port>: the UDP port of a csqtt server on this node, opened where a firewall would drop it (W4 moved to the
+# app): ufw or firewalld; an iptables box answers `manual` (no rule of ours would outlive a reboot there). A port already open
+# is left as it is and not recorded, so fw-close never closes what the app did not open.
+cmd_fw_open() {
+	swg_iface_ok "$1" && swg_port_ok "$2" || { csqtt_emit SWG error "bad server or port"; csqtt_end; exit 2; }
+	fo_fw=$(host_fw_mode) fo_zone=-
+	case $fo_fw in
+	ufw)
+		if ! ufw status 2>/dev/null | grep -qE "^$2/udp[[:space:]]+ALLOW"; then
+			ufw allow "$2/udp" comment "csqtt-app $1" >/dev/null 2>&1 || { csqtt_emit SWG error "ufw would not open $2/udp"; csqtt_end; exit 1; }
+			swg_ports_add "$1" "$2" ufw -
+		fi
+		;;
+	firewalld)
+		fo_zone=$(firewall-cmd --get-default-zone 2>/dev/null)
+		if ! firewall-cmd -q --permanent --zone="$fo_zone" --query-port="$2/udp" 2>/dev/null; then
+			# permanent and live, with no reload: a reload drops firewalld's runtime-only rules (fail2ban's bans)
+			firewall-cmd -q --permanent --zone="$fo_zone" --add-port="$2/udp" 2>/dev/null &&
+				firewall-cmd -q --zone="$fo_zone" --add-port="$2/udp" 2>/dev/null ||
+				{ csqtt_emit SWG error "firewalld would not open $2/udp"; csqtt_end; exit 1; }
+			swg_ports_add "$1" "$2" firewalld "$fo_zone"
+		fi
+		;;
+	iptables) fo_fw=manual ;;
+	esac
+	csqtt_emit SWG fw "$fo_fw"
+	csqtt_end
+}
+
+swg_ports_add() {  # swg_ports_add <iface> <port> <fw> <zone>
+	mkdir -p /var/lib/sanityprotocol && (umask 077 && touch "$SWG_PORTS")
+	grep -q "^$1 $2 " "$SWG_PORTS" 2>/dev/null || printf '%s %s %s %s\n' "$1" "$2" "$3" "$4" >>"$SWG_PORTS"
+}
+
+# closes the ports the app opened for <iface> ('' = every one), and forgets them
+swg_ports_close() {
+	[ -f "$SWG_PORTS" ] || return 0
+	(umask 077 && : >"$SWG_PORTS.new")
+	while read -r spc_if spc_port spc_fw spc_zone; do
+		[ -n "$spc_port" ] || continue
+		if [ -n "$1" ] && [ "$spc_if" != "$1" ]; then
+			printf '%s %s %s %s\n' "$spc_if" "$spc_port" "$spc_fw" "$spc_zone" >>"$SWG_PORTS.new"
+			continue
+		fi
+		case $spc_fw in
+		ufw) ufw delete allow "$spc_port/udp" >/dev/null 2>&1 ;;
+		firewalld)
+			firewall-cmd -q --permanent --zone="$spc_zone" --remove-port="$spc_port/udp" 2>/dev/null
+			firewall-cmd -q --zone="$spc_zone" --remove-port="$spc_port/udp" 2>/dev/null
+			;;
+		esac
+	done <"$SWG_PORTS"
+	if [ -s "$SWG_PORTS.new" ]; then mv -f "$SWG_PORTS.new" "$SWG_PORTS"; else rm -f "$SWG_PORTS.new" "$SWG_PORTS"; fi
+}
+
+# fw-close <iface>…: the ports the app opened for those servers, closed and forgotten (a check found them gone from the node)
+cmd_fw_close() {
+	for fc_if in "$@"; do
+		swg_iface_ok "$fc_if" && swg_ports_close "$fc_if"
+	done
+	csqtt_emit SWG fw closed
+	csqtt_end
+}
+
 # journal <instance id> [lines]: «Журнал», the unit's last lines, for the engine alone (root, stdout), each redacted against
 # nothing secret it could print (ours print no password: it never generates one)
 cmd_journal() {
@@ -2824,6 +3125,8 @@ cmd_exec() {
 	repair-box) action_repair_box ;;
 	le) action_le ;;
 	rebuild-manifest) action_rebuild_manifest ;;
+	swg-install) action_swg_install ;;
+	swg-uninstall) action_swg_uninstall ;;
 	*) run_result failed-cleaned "unknown action $(plan action)" "update the app" ;;
 	esac
 }
@@ -2837,5 +3140,9 @@ exec) cmd_exec "${2:?run id}" ;;
 readback) cmd_readback "${2:?instance id}" ;;
 journal) cmd_journal "${2:?instance id}" "${3:-200}" ;;
 names) shift; cmd_names "$@" ;;
+swg-code) cmd_swg_code ;;
+swg-api) cmd_swg_api ;;
+fw-open) cmd_fw_open "${2:-}" "${3:-}" ;;
+fw-close) shift; cmd_fw_close "$@" ;;
 *) csqtt_emit RUN error "unknown verb: ${1:-}"; csqtt_end; exit 2 ;;
 esac

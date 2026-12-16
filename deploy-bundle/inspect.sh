@@ -806,6 +806,88 @@ inv_all() {
 	return 0
 }
 
+# swgPanel on this box (card p3-create-swg; CREATE-NEW-PLAN §3.1), read-only: a bare panel (install.conf, its unit), a bare
+# node (the agent's config, its unit), a Docker deployment (the compose directory's .env, the containers swg-panel and
+# swg-node); the release; the panel's address by key (never CF_TOKEN or CF_ORIGIN_TOKEN, which sit in the same file); the
+# panel a node syncs to; and the node's key for the panel's app API, sha256("swg-app-node\0" + sha256hex(node token)),
+# made here so neither the token nor its own sha256 (the key the node signs with) leaves the box — a lookup key that opens
+# nothing without an app token. /var/lib/swg-recovery: a conversion cut off, which an install must not meet.
+swg_conf() {  # swg_conf <file> <key>: the first value of KEY=, a trailing comment and quotes off (a .env's lines carry comments)
+	sed -n "s/^$2=//p" "$1" 2>/dev/null | head -n 1 | sed 's/[[:space:]]\{1,\}#.*$//; s/^["'\'']//; s/["'\'']$//'
+}
+swg_key() {  # swg_key <token>: the app's node key, or nothing for no token
+	case $1 in '' | set-in-nodes-screen) return 0 ;; esac
+	have sha256sum || return 0
+	sk_sha=$(printf '%s' "$1" | sha256sum | cut -c1-64)
+	printf 'swg-app-node\000%s' "$sk_sha" | sha256sum | cut -c1-64
+}
+swg_ctr() {  # swg_ctr <name>: its state (running, exited, …) or nothing
+	docker_live || return 0
+	tmo docker inspect -f '{{.State.Status}}' "$1" 2>/dev/null | head -n 1
+}
+pre_swg() {
+	ps_panel='' ps_pstate='' ps_node='' ps_nstate='' ps_ver='' ps_domain='' ps_port='' ps_base='' ps_purl='' ps_key='' ps_rec=0
+	ps_conf=/etc/swg-panel/install.conf ps_agent=/etc/swg-agent/config.json ps_dd=/opt/swg-panel-docker
+	if [ -f "$ps_conf" ] || [ -f /etc/systemd/system/swg-panel-server.service ]; then
+		ps_panel=bare
+		have systemctl && ps_pstate=$(systemctl is-active swg-panel-server 2>/dev/null)
+		ps_domain=$(swg_conf "$ps_conf" PANEL_DOMAIN) ps_port=$(swg_conf "$ps_conf" PORT) ps_base=$(swg_conf "$ps_conf" PANEL_BASE)
+		ps_ver=$(readf /opt/swg-panel/VERSION)
+	fi
+	if [ -f "$ps_agent" ] || [ -f /etc/systemd/system/swg-noded.service ]; then
+		ps_node=bare
+		have systemctl && ps_nstate=$(systemctl is-active swg-noded 2>/dev/null)
+		[ -n "$ps_ver" ] || ps_ver=$(readf /opt/swg-noded/VERSION)
+		if [ -r "$ps_agent" ] && have python3; then
+			# the url and the key only: the token stays inside this one process
+			ps_out=$(tmo python3 -c 'import hashlib, json, sys
+p = json.load(open(sys.argv[1])).get("panel") or {}
+t = str(p.get("token") or "")
+k = hashlib.sha256(("swg-app-node\0" + hashlib.sha256(t.encode()).hexdigest()).encode()).hexdigest() if t else ""
+print(str(p.get("url") or "").replace("\n", "")); print(k)' "$ps_agent" 2>/dev/null)
+			ps_purl=$(printf '%s\n' "$ps_out" | sed -n 1p) ps_key=$(printf '%s\n' "$ps_out" | sed -n 2p)
+		fi
+	fi
+	if [ -z "$ps_panel$ps_node" ] && [ -f "$ps_dd/.env" ]; then
+		ps_env=$ps_dd/.env
+		ps_pc=$(swg_ctr swg-panel) ps_nc=$(swg_ctr swg-node)
+		# no daemon to ask: the compose file's choice is read from the .env (a panel-only one carries the placeholder token)
+		if [ -n "$ps_pc" ] || { [ -z "$ps_nc" ] && [ -n "$(swg_conf "$ps_env" PANEL_PASSWORD)" ]; }; then
+			ps_panel=docker ps_pstate=${ps_pc:-unknown}
+			ps_domain=$(swg_conf "$ps_env" PANEL_DOMAIN) ps_port=$(swg_conf "$ps_env" PANEL_PORT) ps_base=$(swg_conf "$ps_env" PANEL_BASE)
+		fi
+		ps_tok=$(head -n 1 "$ps_dd/data/node/panel-token" 2>/dev/null | tr -d '[:space:]')
+		[ -n "$ps_tok" ] || ps_tok=$(swg_conf "$ps_env" NODE_TOKEN)
+		if [ -n "$ps_nc" ] || { [ -n "$ps_tok" ] && [ "$ps_tok" != set-in-nodes-screen ]; }; then
+			ps_node=docker ps_nstate=${ps_nc:-unknown}
+			ps_purl=$(head -n 1 "$ps_dd/data/node/panel-url" 2>/dev/null | tr -d '[:space:]')
+			[ -n "$ps_purl" ] || ps_purl=$(swg_conf "$ps_env" PANEL_URL)
+			ps_key=$(swg_key "$ps_tok")
+		fi
+		ps_tok=''
+		# the release, from a running container's own files (no exec in it)
+		for ps_c in swg-panel swg-node; do
+			[ -z "$ps_ver" ] || break
+			ps_pid=$(docker_live && tmo docker inspect -f '{{.State.Pid}}' "$ps_c" 2>/dev/null | head -n 1)
+			case $ps_pid in '' | 0 | *[!0-9]*) continue ;; esac
+			ps_ver=$(readf "/proc/$ps_pid/root/opt/swg-panel/VERSION")
+			[ -n "$ps_ver" ] || ps_ver=$(readf "/proc/$ps_pid/root/opt/swg-noded/VERSION")
+		done
+	fi
+	[ -d /var/lib/swg-recovery ] && ps_rec=1
+	csqtt_emit PRE swg "panel=$ps_panel" "panel_state=$ps_pstate" "node=$ps_node" "node_state=$ps_nstate" "version=$ps_ver" \
+		"domain=$ps_domain" "port=$ps_port" "base=$ps_base" "panel_url=$ps_purl" "node_key=$ps_key" "recovery=$ps_rec"
+}
+# the UDP ports the app opened for csqtt servers on a node (run.sh fw-open): each with its server, so a check can find one whose
+# server the node no longer runs
+inv_swgports() {
+	[ -r /var/lib/sanityprotocol/swg-ports ] || return 0
+	while read -r isp_if isp_port isp_fw _; do
+		[ -n "$isp_port" ] || continue
+		csqtt_emit INV swgport "iface=$isp_if" "port=$isp_port" "fw=$isp_fw"
+	done </var/lib/sanityprotocol/swg-ports
+}
+
 pre_priv
 pre_running
 pre_os
@@ -827,5 +909,7 @@ pre_reach "$@"
 pre_rundir
 pre_docker
 pre_le
+pre_swg
 inv_all
+inv_swgports
 csqtt_end

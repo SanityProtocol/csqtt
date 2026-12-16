@@ -97,6 +97,9 @@ data class FwLine(val ipVersion: Int, val table: String, val isChain: Boolean, v
 
 data class FileView(val path: String, val type: String, val facts: Facts)
 
+/** A UDP port the app opened for a csqtt server on a swgPanel node (run.sh fw-open; card p3-create-swg): ufw or firewalld. */
+data class SwgPort(val iface: String, val port: Int, val fw: String)
+
 class Inventory(
     val procs: List<Proc>,
     val exes: Map<String, Exe>,
@@ -118,6 +121,7 @@ class Inventory(
     val files: List<FileView>,
     /** Docker is installed and stopped: it was not asked (its socket would start it), so its containers are unknown. */
     val dockerStopped: Boolean,
+    val swgPorts: List<SwgPort> = emptyList(),
 ) {
     /** The binary at a host path: by its bin line, or (a report from before bin lines) the exe line first seen there. */
     fun exeAt(path: String): Exe? = bins[path]?.let { exes[it] } ?: exes.values.find { it.path == path && !it.inContainer }
@@ -144,6 +148,7 @@ class Inventory(
             var nft = emptyList<String>()
             val files = mutableListOf<FileView>()
             var dockerStopped = false
+            val swgPorts = mutableListOf<SwgPort>()
             for (line in lines) {
                 if (line.kind != "INV" || line.fields.isEmpty()) continue
                 val f = Facts.of(line.fields.drop(1))
@@ -181,10 +186,11 @@ class Inventory(
                     "nft" -> nft = list(f["tables"])
                     "file" -> files += FileView(f["path"], f["type"], f)
                     "docker" -> dockerStopped = f["daemon"] == "inactive"
+                    "swgport" -> int("port")?.let { swgPorts += SwgPort(f["iface"], it, f["fw"]) }
                 }
             }
             return Inventory(procs, exes, bins, units, requires, wants, containers, images, stores, tuns, addrs, routes, ipRules, listens,
-                firewall, nft, files, dockerStopped)
+                firewall, nft, files, dockerStopped, swgPorts)
         }
     }
 }
