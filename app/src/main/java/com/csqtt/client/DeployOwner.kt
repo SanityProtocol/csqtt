@@ -104,11 +104,7 @@ internal object EngineChecker : Checker {
         opened(session)
         try {
             val box = EngineOpener.rooted(session, access, stage)
-            val report = box.inspect(emptyList())
-            // the ports the app opened for swgPanel servers its node no longer has, closed (the operator's Q3 «Also close
-            // later»): only those the app itself recorded — a check of a box the app never touched changes nothing
-            SwgPorts.stale(report).takeIf { it.isNotEmpty() }?.let { runCatching { box.fwClose(it) } }
-            return report
+            return box.inspect(emptyList())
         } finally {
             opened(null)
             runCatching { session.close() }
@@ -326,6 +322,10 @@ internal object SwgWords {
         "failover_read_only" -> "Резервная нода: серверы на ней создаёт панель"
         "needs_26" -> "Серверу нужна сборка CSQTT 2.6 или новее"
         "invalid" -> "Панель не приняла ${field(r.field)}: ${r.error}"
+        // a call a panel before 1.8.13 does not have (the server's account: swg card 2), and card 2's own (the review's U11)
+        "not_found" -> if (r.error == "no such route") "Нужна swgPanel 1.8.13 или новее: обновите панель" else "В панели этого больше нет"
+        "not_reported" -> "Нода ещё не сообщила о сервере: повторите, когда она выйдет на связь"
+        "node_update" -> "Обновите ноду в панели: её сборка этого не умеет"
         else -> r.error.ifEmpty { "Панель ответила кодом ${r.status}" }
     }
 
@@ -917,13 +917,20 @@ internal class DeployOwner(
                     progress.copy(stage = CheckStage.Ended, box = box),
                     "Проверка: " + box.stops.joinToString("; ") { ServerTexts.stop(it).fact },
                 )
-                else -> synchronized(lock) {
-                    if (runs[index] === run) {
-                        coordinator(index).move(DeployState.Choosing(report, box.draft, at))
-                        log.ok("Найдено серверов CSQTT: ${box.servers} · проблем сервера: ${box.issues.size}")
-                        log.info("Ждём ваш выбор на вкладке «Сервер»")
-                        end(index, run, VpsState.Checked(box, at))
+                else -> {
+                    val mine = synchronized(lock) {
+                        (runs[index] === run).also { mine ->
+                            if (mine) {
+                                coordinator(index).move(DeployState.Choosing(report, box.draft, at))
+                                log.ok("Найдено серверов CSQTT: ${box.servers} · проблем сервера: ${box.issues.size}")
+                                log.info("Ждём ваш выбор на вкладке «Сервер»")
+                                end(index, run, VpsState.Checked(box, at))
+                            }
+                        }
                     }
+                    // a new list: «На swgPanel»'s read of the box before it is read again (the review's O6)
+                    if (mine) swgReads.update { it - index }
+                    if (mine) box.swg?.let { host -> scope.launch { swgAfterCheck(index, host) } }
                 }
             }
         } catch (change: HostKeyChanged) {
@@ -1576,6 +1583,7 @@ internal class DeployOwner(
             gone.forEach { run.note("Профиль «$it» удалён из приложения", heed = false) }
             if (gone.size < request.dropProfiles.size) run.note("Профиль, на котором сейчас работает туннель, оставлен")
         }
+        if (request.work == Work.SwgInstall || request.work == Work.SwgUninstall || request.work == Work.SwgCreate) swgReads.update { it - index }
         if (request.work == Work.SwgInstall || request.work == Work.SwgUninstall) {
             swgSettle(run, index, record, end, box)?.let { end = end.copy(outside = it) }
             // swgPanel installed: «Шаг 2 из 2» stands as the result's question, never a line said once (§1.6)
@@ -1679,7 +1687,12 @@ internal class DeployOwner(
             try {
                 // the panel's server has no run on the box: its calls are asked again from the first, each answers the same twice
                 if (record.request.work == Work.SwgCreate) {
-                    val box = open(run, access) ?: return@launch
+                    val box = try {
+                        open(run, access)
+                    } catch (error: Exception) {
+                        lost(run, record, words(error, access, RunCauses.IN_LOGS))
+                        null
+                    } ?: return@launch
                     swgCreate(run, box, access, record)
                     return@launch
                 }
@@ -1780,7 +1793,7 @@ internal class DeployOwner(
     fun recheckOutside(index: Int) {
         val state = synchronized(lock) {
             val state = shown.value[index] as? VpsState.Ended ?: return
-            if (state.rechecking || state.end.instance.isEmpty() || index in runs) return
+            if (state.rechecking || (state.end.instance.isEmpty() && state.end.request.work != Work.SwgInstall) || index in runs) return
             set(index, state.copy(rechecking = true))
             state
         }
@@ -1788,7 +1801,13 @@ internal class DeployOwner(
             var access: VpsAccess? = null
             val cause = try {
                 access = access(index) ?: error("доступ к этому VPS не найден")
-                opener.open(access, pins) { _, _ -> }.use { box -> box.readBack(state.end.instance, access.host.trim()).let { outside(it).cause(it) } }
+                when (state.end.request.work) {
+                    // a new master: its panel's port from the phone; a server made through the panel: this phone's device
+                    // on it, asked again (it answers the same), checked as at the end (the review's O8)
+                    Work.SwgInstall -> state.end.request.swg?.master?.let { m -> if (outsideTcp(m.address, m.port)) null else "${m.address}, TCP ${m.port}" }
+                    Work.SwgCreate -> swgOutsideAgain(index, access, state.end)
+                    else -> opener.open(access, pins) { _, _ -> }.use { box -> box.readBack(state.end.instance, access.host.trim()).let { outside(it).cause(it) } }
+                }
             } catch (error: Exception) {
                 "проверить не удалось: ${RunCauses.low(logged(words(error, access, RunCauses.IN_LOGS), "Проверка снаружи"))}"
             }
@@ -2003,7 +2022,9 @@ internal class DeployOwner(
         val read = SwgCode.read(code) ?: return@withContext null to SWG_NOT_A_CODE
         if (read.url.isEmpty()) return@withContext null to SWG_BOX_CODE
         when (val a = SwgApi.pair(SwgWay.Https(read.url, read.pin), read.text, writes.swgInstallId(), SwgPanels.label())) {
-            is SwgAnswer.Ok -> SwgPanel.remote(read.url, read.pin, a.data.optString("token")).also { writes.saveSwgPanel(it) } to ""
+            is SwgAnswer.Ok -> swgKeep(read.url, if (a.byPin) read.pin else "", a.data.optString("token")).also {
+                swgReads.update { m -> m.filterValues { v -> v !is SwgRead.NeedCode } }
+            } to ""
             is SwgAnswer.Refused -> null to SwgWords.code(a.code, a.error)
             else -> null to SwgWords.answer(a, read.url)
         }
@@ -2013,16 +2034,17 @@ internal class DeployOwner(
      * «Подключиться» on a server of the panel card (§1.8): the node read in its panel, then this phone's device on server
      * [iface] and its profile — nothing made on the server. Null when it started; else why not, in the screens' words.
      */
-    suspend fun swgConnect(index: Int, iface: String): String? {
-        val read = runCatching { readSwg(index, null) }.getOrElse { return words(it, null).text }
+    suspend fun swgConnect(index: Int, iface: String): String? = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        // (the read opens SSH and calls the panel: never on the caller's main thread — the review's U1)
+        val read = runCatching { readSwg(index, null) }.getOrElse { return@withContext words(it, null).text }
         val ready = when (read) {
             is SwgRead.Ready -> read
-            is SwgRead.Failed -> return read.reason
-            is SwgRead.NeedCode -> return read.said.ifEmpty { "Нужен код из панели: «Подключить панель»" }
-            SwgRead.Reading -> return null
+            is SwgRead.Failed -> return@withContext read.reason
+            is SwgRead.NeedCode -> return@withContext read.said.ifEmpty { "Нужен код из панели: «Подключить панель»" }
+            SwgRead.Reading -> return@withContext null
         }
         val ask = SwgServerAsk(ready.panel.id, ready.node.id, iface, "", 0, "", deviceOnly = true)
-        return if (run(index, RunRequest(Work.SwgCreate, swg = SwgSpec(server = ask)))) null else SWG_BUSY
+        if (run(index, RunRequest(Work.SwgCreate, swg = SwgSpec(server = ask)))) null else SWG_BUSY
     }
 
     /**
@@ -2035,12 +2057,15 @@ internal class DeployOwner(
             val ref = writes.swgRefs()[profile] ?: return@withContext SwgAnswer.Unreachable("no swgPanel server")
             val panel = writes.swgPanels().firstOrNull { it.id == ref.panel } ?: return@withContext SwgAnswer.Refused(401, "unauthorized", "")
             val vps = panel.vps ?: return@withContext SwgApi.account(SwgWay.Https(panel.url, panel.pin), panel.token, ref.node, ref.iface, kind, cookies, token, remove)
-            val box = opener.open(access(vps) ?: return@withContext SwgAnswer.Unreachable("no SSH access"), pins) { _, _ -> }
-            try {
-                SwgApi.account(SwgWay.OnBox(vps, box::swgApi), panel.token, ref.node, ref.iface, kind, cookies, token, remove)
-            } finally {
-                runCatching { box.close() }
-            }
+            // the panel's VPS not answering SSH is no answer, never a crash of the caller's scope (the review's O2)
+            runCatching {
+                val box = opener.open(access(vps) ?: return@withContext SwgAnswer.Unreachable("no SSH access"), pins) { _, _ -> }
+                try {
+                    SwgApi.account(SwgWay.OnBox(vps, box::swgApi), panel.token, ref.node, ref.iface, kind, cookies, token, remove)
+                } finally {
+                    runCatching { box.close() }
+                }
+            }.getOrElse { if (it is kotlinx.coroutines.CancellationException) throw it else SwgAnswer.Unreachable(words(it, null).text) }
         }
 
     private suspend fun readSwg(index: Int, code: String?): SwgRead {
@@ -2066,9 +2091,8 @@ internal class DeployOwner(
             val way = SwgWay.Https(read.url, read.pin)
             when (val paired = SwgApi.pair(way, read.text, writes.swgInstallId(), SwgPanels.label())) {
                 is SwgAnswer.Ok -> {
-                    val panel = SwgPanel.remote(read.url, read.pin, paired.data.optString("token"))
-                    writes.saveSwgPanel(panel)
-                    return swgNodeRead(panel, way, host)
+                    val panel = swgKeep(read.url, if (paired.byPin) read.pin else "", paired.data.optString("token"))
+                    return swgNodeRead(panel, SwgWay.Https(read.url, panel.pin), host)
                 }
                 is SwgAnswer.Refused -> return SwgRead.NeedCode(SwgWords.code(paired.code, paired.error))
                 else -> return SwgRead.NeedCode(SwgWords.answer(paired, read.url))
@@ -2097,7 +2121,22 @@ internal class DeployOwner(
             log.error("swgPanel: приложение не подключено к панели — $paired")
             return null
         }
-        return SwgPanel.onVps(index, paired.data.optString("token"), paired.url).also { writes.saveSwgPanel(it) }
+        return SwgPanel.onVps(index, paired.data.optString("token"), paired.url).also { new ->
+            writes.saveSwgPanel(new, writes.swgPanels().filter { it.vps == null && sameUrl(it.url, new.url) }.map { it.id }.toSet())
+        }
+    }
+
+    /**
+     * A panel paired by its code, kept: the pin only when the pin let the phone in — a CA's certificate is renewed, and a node
+     * pinned to it stops syncing at the renewal (the review's EK2; swg-panel-server `_app_cert_sha`); and one record a panel:
+     * the token goes into a record the app already holds for that address (a master on one of its VPSes: `vps:<i>`), as a
+     * second pairing of this install revokes the first's token (the review's U15).
+     */
+    private suspend fun swgKeep(url: String, pin: String, token: String): SwgPanel {
+        val held = writes.swgPanels().firstOrNull { sameUrl(it.url, url) }
+        val panel = held?.copy(token = token, pin = if (held.vps != null) held.pin else pin) ?: SwgPanel.remote(url, pin, token)
+        writes.saveSwgPanel(panel)
+        return panel
     }
 
     /** The node of [host] in [panel] (by its key), and the panel's proposal for a server on it. */
@@ -2191,7 +2230,11 @@ internal class DeployOwner(
             val into = writes.swgRefs().entries.firstOrNull { it.value == ref }?.key
             val name = records[index]?.title?.ifEmpty { null } ?: access.host.trim()
             val written = writes.swgProfile(index, into, device.link(name), name, ref)
-            if (written == null) run.note("Профиль не записан: свободных мест для профилей нет") else update(run) { it.copy(written = written) }
+            if (written == null) {
+                // «Подключиться» makes nothing but the profile: none written is nothing done (as Work.Connect; the review's O18)
+                if (ask.deviceOnly) return finish(run, box, access, record, ended(RunEnd.NOT_STARTED, "", SWG_NO_SLOT))
+                run.note(SWG_NO_SLOT)
+            } else update(run) { it.copy(written = written) }
             update(run) { it.step(RunTexts.phase(RunTexts.SWG_WAIT)!!) }
             var state = ""
             var reason = ""
@@ -2213,12 +2256,68 @@ internal class DeployOwner(
                     val answered = runCatching { outsideUdp(device.host, device.port, device.password) }.getOrDefault(false)
                     if (!answered) outside = "${device.host}, UDP ${device.port}"
                 }
-                "failed" -> run.note("Нода не запустила сервер: $reason", detail = reason)
+                // the node's own words: an end of its own, never «Установлено» (the review's O18)
+                "failed" -> return finish(run, box, access, record, ended("failed-not-rolled-back", RunTexts.SWG_WAIT,
+                    "Нода не запустила сервер" + reason.takeIf { it.isNotBlank() }?.let { ": $it" }.orEmpty()))
                 else -> run.note("Создано в панели. Нода применит, когда вернётся на связь: «Проверить снова» покажет")
             }
             // (finish takes the end's version from the record: the build the node runs, as a create's is the core it installed)
             finish(run, box, access, record.copy(version = build.substringBefore('-')), RunEnd(request, record.name, "ok", outside = outside,
                 profile = written?.profile, profileName = written?.name.orEmpty(), profileMade = written?.made == true, instance = ask.iface))
+        } catch (error: Exception) {
+            if (error is kotlinx.coroutines.CancellationException) throw error
+            // a link that dropped, a relay past its deadline, another VPS's access gone: the panel may have made the server and
+            // the profile may be written, so never «Не начато»; kept as a run «Подключиться снова» follows from its first call,
+            // each answering the same twice (the review's O1)
+            lost(run, record, words(error, access, RunCauses.IN_LOGS))
+        } finally {
+            opened.forEach { runCatching { it.close() } }
+        }
+    }
+
+    /**
+     * A check's afterwards for swgPanel (card p3-create-swg). A master's install whose end the app never saw (lost, cut off)
+     * has its login settled once a check finds the master (the review's O5). And the ports the app opened for servers this
+     * node no longer has are closed (the operator's Q3): a candidate — a port of ours whose server the box neither runs nor
+     * keeps — only when the node's panel lists no such server for the node, as a server the panel made and the node has not
+     * yet is not on the box either (the review's R1). With no node on the box, every candidate; with no access to the panel
+     * held, or no answer from it, none — the next check tries again.
+     */
+    private suspend fun swgAfterCheck(index: Int, host: SwgHost) = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        if (host.role == SwgHost.Role.MASTER && writes.swgPendingPassword(index).isNotEmpty()) writes.settleSwg(index, true)
+        val stale = host.stalePorts.map { it.iface }.distinct()
+        if (stale.isEmpty()) return@withContext
+        val access = access(index) ?: return@withContext
+        val panel = if (host.node == null) null else writes.swgPanels().firstOrNull {
+            if (host.role == SwgHost.Role.MASTER) it.vps == index else sameUrl(it.url, host.nodePanelUrl)
+        } ?: return@withContext
+        if (host.node != null && host.nodeKey.isEmpty()) return@withContext
+        val opened = mutableListOf<Box>()
+        try {
+            val box = opener.open(access, pins) { _, _ -> }.also { opened += it }
+            val close = if (panel == null) stale else {
+                val way = swgWayFor(panel, index, box, opened)
+                val node = (SwgApi.nodeByKey(way, panel.token, host.nodeKey) as? SwgAnswer.Ok)?.let { SwgNodeView.of(it.data) } ?: return@withContext
+                stale.filter { iface -> node.servers.none { it.iface == iface } }
+            }
+            if (close.isNotEmpty()) box.fwClose(close).onSuccess { log.info("swgPanel: закрыты порты серверов, которых на ноде больше нет: ${close.joinToString()}") }
+        } catch (error: Exception) {
+            if (error is kotlinx.coroutines.CancellationException) throw error
+        } finally {
+            opened.forEach { runCatching { it.close() } }
+        }
+    }
+
+    /** «Проверить снова» of a server made through a panel: this phone's device on it asked again, and checked from outside. */
+    private suspend fun swgOutsideAgain(index: Int, access: VpsAccess, end: RunEnd): String? {
+        val ask = end.request.swg?.server ?: return null
+        val panel = writes.swgPanels().firstOrNull { it.id == ask.panel } ?: error("доступа к панели больше нет")
+        val opened = mutableListOf<Box>()
+        try {
+            val box = opener.open(access, pins) { _, _ -> }.also { opened += it }
+            val dev = SwgApi.device(swgWayFor(panel, index, box, opened), panel.token, ask.node, ask.iface, SwgPanels.label(), emptyList())
+            val device = (dev as? SwgAnswer.Ok)?.let { SwgDevice.of(it.data) } ?: error(SwgWords.answer(dev, panel.url))
+            return if (outsideUdp(device.host, device.port, device.password)) null else "${device.host}, UDP ${device.port}"
         } finally {
             opened.forEach { runCatching { it.close() } }
         }
@@ -2259,7 +2358,7 @@ internal class DeployOwner(
         const val SWG_CREATE_ACTION = "swg-create"
         const val SWG_NOT_WORKING = "installed-not-working"
         const val SWG_WAIT_MS = 180_000L
-        const val SWG_LOOK_MS = 3_000L
+        const val SWG_LOOK_MS = 10_000L
         const val SWG_CHECK_AGAIN = "Проверьте сервер снова"
         const val SWG_HOST_ONLY = "На этом сервере панель swgPanel без ноды: добавьте ноду в самой панели"
         const val SWG_NO_CODE = "Приложение не подключилось к панели на этом сервере: она ни разу не запускалась или не отвечает"
@@ -2269,6 +2368,7 @@ internal class DeployOwner(
         const val SWG_NODE_UNKNOWN = "Панель не знает эту ноду: её запись удалена в панели"
         const val SWG_NO_ACCESS = "Доступа к панели больше нет: откройте «Создать новый» снова"
         const val SWG_BUSY = "Сейчас идёт другая работа на сервере: дождитесь её конца"
+        const val SWG_NO_SLOT = "Профиль не записан: свободных мест для профилей нет"
 
         /** «Обновить с сервера» of «Главная» where the box has no server the profile connects to (or two). */
         const val CONNECT_NO_SERVER = "На этом VPS не нашлось сервера, к которому подключается профиль. Проверьте сервер: список покажет, что на нём есть"

@@ -29,12 +29,12 @@ class SwgInstallTest {
 
     @Test
     fun aMastersPlanCarriesItsInputsAndItsPasswordApart() {
-        val m = SwgMaster("203.0.113.77", 443, true, "admin482", "Тестовый", "203.0.113.77", docker = false)
+        val m = SwgMaster("203.0.113.77", 443, true, "admin482", "testovyy", "203.0.113.77", docker = false)
         val plan = SwgInstall.masterPlan(m, "Wq3n-F8sL-x2Rk")
         val v = plan.planText().lines().filter { '=' in it }.associate { it.substringBefore('=') to it.substringAfter('=') }
         assertEquals("swg-install", v["action"])
         assertEquals(listOf("master", "bare", "main", "letsencrypt-ip", "443"), listOf(v["role"], v["method"], v["ref"], v["tls"], v["ports"]))
-        assertEquals("Тестовый", v["node_name"])
+        assertEquals("testovyy", v["node_name"])
         // the password is the plan's secret, never in its readable file
         assertFalse("Wq3n-F8sL-x2Rk" in plan.planText())
         assertEquals("pass=Wq3n-F8sL-x2Rk\n", plan.secretsText())
@@ -70,6 +70,11 @@ class SwgInstallTest {
             "INV|listen|proto=tcp|addr=0.0.0.0|port=443|comm=nginx|pid=5")
         val m2 = SwgInstall.proposeMaster(pre2, inv2, "203.0.113.77", "x")
         assertEquals(8443 to false, m2.port to m2.letsEncrypt)
+        // a WireGuard on UDP 443 is refused by run_recheck too (EK7); with 8443 taken as well, never swgPanel's own 8444/8445 (EK8)
+        val (pre4, inv4) = box(*ubuntu, "INV|listen|proto=udp|addr=0.0.0.0|port=443|comm=|pid=",
+            "INV|listen|proto=tcp|addr=0.0.0.0|port=8443|comm=caddy|pid=6")
+        assertEquals(8446, SwgInstall.proposeMaster(pre4, inv4, "203.0.113.77", "x").port)
+        assertEquals("testovyy", m.nodeName)
         // behind NAT (a private source address): the node's clients dial the address the app reached the box by
         val (pre3, inv3) = box(*ubuntu.map { if (it.startsWith("PRE|ipv4")) "PRE|ipv4|dev=eth0|via=10.0.0.1|src=10.0.0.5|addrs=10.0.0.5/24" else it }.toTypedArray())
         assertEquals("203.0.113.77", SwgInstall.proposeMaster(pre3, inv3, "203.0.113.77", "x").endpoint)
@@ -78,8 +83,13 @@ class SwgInstallTest {
 
     @Test
     fun aNodesNameIsInThePanelsAlphabet() {
-        assertEquals("Тестовый", SwgInstall.nodeName("Тестовый"))
-        assertEquals("Сервер_2", SwgInstall.nodeName("Сервер 2"))
+        // the installers' v_name takes ASCII only and names the node after the hostname otherwise (EK5): Russian transliterated
+        assertEquals("khelsinki", SwgInstall.nodeName("Хельсинки"))
+        assertEquals("server_2", SwgInstall.nodeName("Сервер 2"))
+        assertEquals("shchelkovo", SwgInstall.nodeName("Щёлково"))
+        assertTrue(SwgInstall.nodeNameOk(SwgInstall.nodeName("Объект №5")))
+        assertFalse(SwgInstall.nodeNameOk("Хельсинки"))
+        assertFalse(SwgInstall.nodeNameOk(""))
         assertEquals("msk-main", SwgInstall.nodeName("msk-main (old!)").removeSuffix("_old"))
         assertEquals("203-0-113-77", SwgInstall.nodeName("  ", "203.0.113.77"))
         assertEquals(40, SwgInstall.nodeName("x".repeat(60)).length)
@@ -105,9 +115,19 @@ class SwgInstallTest {
         assertEquals(listOf(SwgStop.NO_SYSTEMD), stops("PRE|init" to "PRE|init|systemd=0|version=|pid1=init|systemd_run=0"))
         val swg = "PRE|swg|panel=|panel_state=|node=bare|node_state=failed|version=|domain=|port=|base=|panel_url=|node_key=|recovery="
         assertEquals(listOf(SwgStop.SWG_PRESENT), stops(extra = arrayOf(swg + "0")))
+        // «Повторить» of the app's own install that did not finish goes over what it left (EK3); a recovery still stops it
+        val (pa, ia) = box(*ubuntu, swg + "0")
+        assertEquals(emptyList<Any>(), SwgInstall.stops(pa, SwgHost.from(pa, ia), docker = false, again = true))
+        // a kept login is no swgPanel: an install is offered (R7)
+        val (pk, ik) = box(*ubuntu, "PRE|swg|panel=|panel_state=|node=|node_state=|version=|domain=|port=|base=|panel_url=|node_key=|recovery=0|kept=1|acme=0")
+        assertEquals(emptyList<Any>(), SwgInstall.stops(pk, SwgHost.from(pk, ik), docker = false))
         assertEquals(listOf(SwgStop.SWG_PRESENT, SwgStop.RECOVERY), stops(extra = arrayOf(swg + "1")))
         assertEquals(listOf(SwgStop.UNREACHABLE), stops(extra = arrayOf("PRE|reach|host=raw.githubusercontent.com|dns=1|https=failed",
             "PRE|reach|host=acme-v02.api.letsencrypt.org|dns=0|https=skipped")))
+        // a Docker install pulls its images from ghcr.io (EK13); bare-metal does not need it
+        val ghcr = arrayOf("PRE|reach|host=ghcr.io|dns=1|https=failed")
+        assertEquals(listOf(SwgStop.UNREACHABLE), stops(docker = true, extra = ghcr))
+        assertEquals(emptyList<Any>(), stops(docker = false, extra = ghcr))
         val snap = "PRE|docker|bin=/snap/bin/docker|version=|flavour=snap|enabled=|active=|rootless=0"
         assertEquals(listOf(SwgStop.DOCKER_FLAVOUR), stops(docker = true, extra = arrayOf(snap)))
         assertEquals(emptyList<Any>(), stops(docker = false, extra = arrayOf(snap)))
@@ -155,7 +175,7 @@ class SwgInstallTest {
     fun theInstallerGetsItsInputsByEnvironmentAndNoneOnItsCommandLine() {
         val dir = kotlin.io.path.createTempDirectory("swg-install").toFile()
         try {
-            val plan = SwgInstall.masterPlan(SwgMaster("203.0.113.77", 8443, false, "admin482", "Тестовый", "203.0.113.77", false), "S3CRET-pw")
+            val plan = SwgInstall.masterPlan(SwgMaster("203.0.113.77", 8443, false, "admin482", "testovyy", "203.0.113.77", false), "S3CRET-pw")
             File(dir, "plan").writeText(plan.planText())
             File(dir, "secrets").writeText(plan.secretsText())
             val stubs = """
@@ -164,19 +184,33 @@ class SwgInstallTest {
                 swg_python() { :; }; swg_fetch() { :; }; run_safe_point() { :; }; run_beat_start() { :; }; run_beat_stop() { :; }
                 run_phase() { RUN_STEP=${'$'}1; }
                 run_result() { echo "RESULT ${'$'}1 [${'$'}2]"; exit 0; }
-                bash() { echo "ARGS ${'$'}*"; env | grep -E '^(HOME|ROLE|PANEL_DOMAIN|PORT|TLS_MODE|BASIC_USER|BASIC_PASS|HOST_NODE_NAME|SWG_ON_CONFLICT|SWG_OTHER_PANEL|SWG_RESULT_FILE|SWG_REF)=' | sort; return 0; }
+                run_cmd() { "${'$'}@"; }
+                docker() { echo "DOCKER ${'$'}* PW=${'$'}{PANEL_PASSWORD-unset}"; }
+                bash() { echo "ARGS ${'$'}*"; env | grep -E '^(HOME|ROLE|PANEL_DOMAIN|PORT|TLS_MODE|BASIC_USER|BASIC_PASS|HOST_NODE_NAME|SWG_ON_CONFLICT|SWG_OTHER_PANEL|SWG_RESULT_FILE|SWG_REF)=' | sort
+                    [ -n "${'$'}NO_VERDICT" ] || echo '{"v": 1, "ok": true}' >"${'$'}SWG_RESULT_FILE"; return 0; }
             """.trimIndent() + "\n"
             val (_, out) = sh(dir, fn("swg_stream") + fn("swg_home") + stubs + fn("action_swg_install") + "HOME=/nonexistent action_swg_install\n")
             assertTrue("RESULT ok []" in out, out)
+            // a 0 with no verdict is an installer that stopped before installing (swgPanel's lib/common.sh; the review's ES6)
+            val (_, none) = sh(dir, fn("swg_stream") + fn("swg_home") + stubs + fn("action_swg_install") + "NO_VERDICT=1 action_swg_install\n")
+            assertTrue("RESULT failed-not-rolled-back [swgPanel's installer ended with no verdict (status 0)]" in none, none)
             val log = File(dir, "log").readText()
             assertTrue("CSQTT_OUT|ARGS ${dir.path}/bootstrap.sh bare-metal master -on-conflict abort" in log, log)
             for (kv in listOf("HOME=/root", "ROLE=master", "PANEL_DOMAIN=203.0.113.77", "PORT=8443", "TLS_MODE=selfsigned", "BASIC_USER=admin482",
-                "HOST_NODE_NAME=Тестовый", "SWG_ON_CONFLICT=abort", "SWG_OTHER_PANEL=abort", "SWG_REF=main",
+                "HOST_NODE_NAME=testovyy", "SWG_ON_CONFLICT=abort", "SWG_OTHER_PANEL=abort", "SWG_REF=main",
                 "SWG_RESULT_FILE=${dir.path}/swg-result.json")) assertTrue("CSQTT_OUT|$kv\n" in log, kv + "\n" + log)
             // the password reached the installer's environment (redacted in the log) and no command line
             assertTrue("CSQTT_OUT|BASIC_PASS=***\n" in log, log)
             assertFalse("S3CRET" in log, log)
             assertFalse(log.lines().any { it.startsWith("CSQTT_STEP|") && "PASS" in it }, log)
+            // a Docker master: the panel is made once more with the password out of compose's environment, so the container
+            // keeps the .env's placeholder and not the password (the review's ES1)
+            val docker = SwgInstall.masterPlan(SwgMaster("203.0.113.77", 8443, false, "admin482", "testovyy", "203.0.113.77", true), "S3CRET-pw")
+            File(dir, "plan").writeText(docker.planText())
+            val (_, d) = sh(dir, fn("swg_stream") + fn("swg_home") + stubs + fn("action_swg_install") +
+                "SWG_DOCKER_DIR=${dir.path}; action_swg_install\n")
+            assertTrue("RESULT ok []" in d, d)
+            assertTrue("DOCKER compose --profile master up -d swg-panel PW=unset" in d, d)
         } finally {
             dir.deleteRecursively()
         }

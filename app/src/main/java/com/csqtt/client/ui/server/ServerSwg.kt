@@ -96,7 +96,8 @@ internal fun HowChoice(how: String, onHow: (String) -> Unit, host: SwgHost?, alo
         )
         val line = when (host?.role) {
             SwgHost.Role.MASTER -> stringResource(R.string.swg_on_master, host.version.ifEmpty { "?" })
-            SwgHost.Role.NODE, SwgHost.Role.HOST -> stringResource(R.string.swg_on_node, host.version.ifEmpty { "?" })
+            SwgHost.Role.NODE -> stringResource(R.string.swg_on_node, host.version.ifEmpty { "?" })
+            SwgHost.Role.HOST -> stringResource(R.string.swg_on_host, host.version.ifEmpty { "?" })
             null -> stringResource(R.string.swg_on_none)
         }
         Cell(stringResource(R.string.swg_on), sub = line, selected = how == HOW_SWG, onClick = { onHow(HOW_SWG) }, leading = { RadioMark(how == HOW_SWG) })
@@ -121,6 +122,7 @@ private fun HostFacts(host: SwgHost, box: ServerBox, nodeName: String?) {
             val role = when {
                 host.role == SwgHost.Role.MASTER && nodeName != null -> stringResource(R.string.swg_role_master_named, nodeName)
                 host.role == SwgHost.Role.MASTER -> stringResource(R.string.swg_role_master)
+                host.role == SwgHost.Role.HOST -> stringResource(R.string.swg_role_host)
                 nodeName != null -> stringResource(R.string.swg_role_node_named, nodeName)
                 else -> stringResource(R.string.swg_role_node)
             }
@@ -199,6 +201,8 @@ private fun SwgInstallBody(vps: Int, entry: VpsEntry, box: ServerBox, close: () 
     var asked by rememberSaveable(vps) { mutableStateOf(false) }
     var all by remember { mutableStateOf(known) }
     val stop = SwgInstall.stops(box.preflight, box.swg, docker).firstOrNull()?.let { (s, d) -> SwgTexts.stop(s, d) }
+    // a login a removal kept: the installer keeps it, whatever password it is given (install-host.sh KEEP_AUTH; the review's R7)
+    val kept = box.swg?.kept == true
 
     SectionLabel(stringResource(R.string.swg_step1))
     Card(flush = true) {
@@ -208,7 +212,13 @@ private fun SwgInstallBody(vps: Int, entry: VpsEntry, box: ServerBox, close: () 
             leading = { RadioMark(role == "node") })
     }
     val portN = port.toIntOrNull()?.takeIf { it in 1..65_535 }
-    val nameOk = nodeName.isNotEmpty() && nodeName.length <= 40 && nodeName.all { it.isLetterOrDigit() || it == '-' || it == '_' }
+    // the installers take ASCII only (v_name), and name the node after the hostname otherwise (the review's EK5)
+    val nameOk = SwgInstall.nodeNameOk(nodeName)
+    // run_recheck refuses a port any socket holds, UDP too (EK7)
+    val portBusy = portN == null || box.inventory.listens.any { it.port == portN }
+    // a bare `admin` is rewritten to adminNNN by both installers (the review's U4)
+    val userOk = user.isNotBlank() && user != "admin"
+    val passwordOk = password.length >= 8
     val panel = all.firstOrNull { it.id == panelId }
     if (role == "master") {
         SectionLabel(stringResource(R.string.swg_sec_panel))
@@ -217,18 +227,25 @@ private fun SwgInstallBody(vps: Int, entry: VpsEntry, box: ServerBox, close: () 
                 error = stringResource(R.string.swg_address_bad).takeIf { asked && address.isBlank() },
                 hint = stringResource(R.string.server_create_address_hint), keyboard = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false))
             Field(stringResource(R.string.swg_port), port, { port = it.filter(Char::isDigit).take(5) }, Modifier.weight(1f),
-                error = stringResource(R.string.swg_port_busy).takeIf { asked && (portN == null || box.inventory.listens.any { l -> l.proto.startsWith("tcp") && l.port == portN }) },
+                error = stringResource(R.string.swg_port_busy).takeIf { asked && portBusy },
                 keyboard = KeyboardOptions(keyboardType = KeyboardType.Number))
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Field(stringResource(R.string.swg_login), user, { user = it.filter { c -> c.isLetterOrDigit() || c == '_' || c == '-' }.take(32) }, Modifier.weight(1f),
+        if (kept) {
+            Text(stringResource(R.string.swg_kept_login), style = Type.sub, color = Csq.colors.muted)
+        } else Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Field(stringResource(R.string.swg_login), user, { user = it.filter { c -> c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' || c == '_' || c == '-' }.take(32) },
+                Modifier.weight(1f), error = stringResource(R.string.swg_login_bad).takeIf { asked && !userOk },
                 keyboard = KeyboardOptions(keyboardType = KeyboardType.Ascii, autoCorrectEnabled = false))
-            Field(stringResource(R.string.swg_password), password, { password = it.filterNot(Char::isWhitespace).take(64); SecretDrafts.type(SwgDrafts.key(vps), password) },
-                Modifier.weight(1f), mono = true,
+            // letters, digits, `.`, `_`, `-`: a Docker .env takes the password unquoted, where compose reads `$` as a variable (U17)
+            Field(stringResource(R.string.swg_password), password, {
+                password = it.filter { c -> c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' || c in "._-" }.take(64); SecretDrafts.type(SwgDrafts.key(vps), password)
+            },
+                Modifier.weight(1f), mono = true, error = stringResource(R.string.swg_password_short).takeIf { asked && !passwordOk },
                 trailing = { IconBtn(Icons.refresh, stringResource(R.string.swg_password_new), { password = SwgInstall.password(); SecretDrafts.type(SwgDrafts.key(vps), password) }, small = true) })
         }
     } else {
         SectionLabel(stringResource(R.string.swg_sec_yours))
+        if (asked && panel == null) Text(stringResource(R.string.swg_panel_none), style = Type.sub, color = Csq.colors.danger)
         if (all.isNotEmpty()) {
             Card(flush = true) {
                 all.forEachIndexed { i, p ->
@@ -286,7 +303,8 @@ private fun SwgInstallBody(vps: Int, entry: VpsEntry, box: ServerBox, close: () 
             }
         }
     }
-    val master = SwgMaster(address, portN ?: 0, le, user, nodeName, endpoint, docker)
+    // over a kept login the installer reads its user from it: given a bare `admin`, as by hand
+    val master = SwgMaster(address, portN ?: 0, le, if (kept) "admin" else user, nodeName, endpoint, docker)
     ValueBox {
         Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(stringResource(R.string.swg_will), style = Type.bodyStrong, color = Csq.colors.text)
@@ -295,6 +313,12 @@ private fun SwgInstallBody(vps: Int, entry: VpsEntry, box: ServerBox, close: () 
                 else stringResource(R.string.swg_will_node, nodeName, panel?.url?.ifEmpty { null } ?: panel?.id.orEmpty()),
                 style = Type.sub, color = Csq.colors.text,
             )
+            Text(stringResource(R.string.swg_changes), style = Type.bodyStrong, color = Csq.colors.text, modifier = Modifier.padding(top = 6.dp))
+            Text(stringResource(if (role == "master") R.string.swg_changes_master else R.string.swg_changes_node), style = Type.sub, color = Csq.colors.text)
+            if (role == "master") {
+                portN?.let { Text(stringResource(R.string.swg_changes_port, it.toString()), style = Type.sub, color = Csq.colors.text) }
+                if (le) Text(stringResource(R.string.swg_changes_80), style = Type.sub, color = Csq.colors.text)
+            }
             Text(stringResource(R.string.server_confirm_unchanged), style = Type.bodyStrong, color = Csq.colors.text, modifier = Modifier.padding(top = 6.dp))
             for (line in com.csqtt.client.CreateSummary.unchanged(box)) Text(line, style = Type.sub, color = Csq.colors.text)
             Text(stringResource(R.string.swg_next), style = Type.sub, color = Csq.colors.muted, modifier = Modifier.padding(top = 4.dp))
@@ -307,11 +331,11 @@ private fun SwgInstallBody(vps: Int, entry: VpsEntry, box: ServerBox, close: () 
             stringResource(R.string.swg_install),
             {
                 asked = true
-                val ready = stop == null && if (role == "master") address.isNotBlank() && portN != null && user.isNotBlank() && password.length >= 8 &&
-                    box.inventory.listens.none { it.proto.startsWith("tcp") && it.port == portN } else nameOk && panel != null
+                // every field that keeps it back says so under it (the review's U5); a master's node name is checked too (U20)
+                val ready = stop == null && nameOk && if (role == "master") address.isNotBlank() && !portBusy && (kept || (userOk && passwordOk)) else panel != null
                 if (ready) {
                     val spec = if (role == "master") SwgSpec(master = master) else SwgSpec(node = SwgNodeAsk(panelId, nodeName, docker, endpoint))
-                    if (deploy.run(vps, RunRequest(Work.SwgInstall, swg = spec), swgPassword = password.takeIf { role == "master" })) {
+                    if (deploy.run(vps, RunRequest(Work.SwgInstall, swg = spec), swgPassword = password.takeIf { role == "master" && !kept })) {
                         SecretDrafts.clear(SwgDrafts.key(vps))
                         close()
                     } else {
@@ -526,7 +550,8 @@ internal fun SwgPanelCard(vps: Int, box: ServerBox, host: SwgHost, onAdd: () -> 
             Icon(if (access) Icons.plus else Icons.link, null, Modifier.size(18.dp), tint = Csq.colors.accentText)
             Column {
                 Text(stringResource(if (access) R.string.swg_add_server else R.string.swg_connect_panel), style = Type.bodyStrong, color = Csq.colors.accentText)
-                if (!access) Text(stringResource(R.string.swg_connect_panel_sub), style = Type.sub, color = Csq.colors.muted)
+                // a master on this box is reached through it: no code (the review's U19)
+                if (!access && host.role != SwgHost.Role.MASTER) Text(stringResource(R.string.swg_connect_panel_sub), style = Type.sub, color = Csq.colors.muted)
             }
         }
     }
@@ -590,19 +615,20 @@ internal object SwgHandOver {
 // ---- «Удалить с сервера» (plan K6; the operator's Q1 «In 2.6.0») -------------------------------------------------------
 
 @Composable
-internal fun SwgRemoveBody(vps: Int, close: () -> Unit) {
+internal fun SwgRemoveBody(vps: Int, host: SwgHost?, node: SwgNodeAsk? = null, close: () -> Unit) {
     val owners = LocalOwners.current
     val context = LocalContext.current
     var keep by rememberSaveable(vps) { mutableStateOf(false) }
     Text(stringResource(R.string.swg_remove_goes), style = Type.sub, color = Csq.colors.text)
     Text(stringResource(R.string.swg_remove_profiles), style = Type.sub, color = Csq.colors.muted)
-    // what swgPanel's own uninstaller leaves (the operator, 2026-12-16 «Leave it, say so»)
-    Text(stringResource(R.string.swg_remove_acme), style = Type.sub, color = Csq.colors.muted)
-    SwitchRow(stringResource(R.string.swg_remove_keep), keep, { keep = it }, sub = stringResource(R.string.swg_remove_keep_sub))
+    // what swgPanel's own uninstaller leaves (the operator, 2026-12-16 «Leave it, say so»), where it is (the review's U9)
+    if (host?.acme == true) Text(stringResource(R.string.swg_remove_acme), style = Type.sub, color = Csq.colors.muted)
+    if (host?.panel != null) SwitchRow(stringResource(R.string.swg_remove_keep), keep, { keep = it }, sub = stringResource(R.string.swg_remove_keep_sub))
     EndRow {
         TextBtn(stringResource(R.string.action_cancel), close)
         Btn(stringResource(R.string.swg_remove_action), {
-            if (owners.deploy.run(vps, RunRequest(Work.SwgUninstall, swg = SwgSpec(keepData = keep)))) close()
+            // a failed node install's removal also deletes its record the panel never heard from (§1.9)
+            if (owners.deploy.run(vps, RunRequest(Work.SwgUninstall, swg = SwgSpec(node = node, keepData = keep && host?.panel != null)))) close()
             else owners.messages.show(context.getString(R.string.server_run_wait))
         }, kind = BtnKind.Danger)
     }

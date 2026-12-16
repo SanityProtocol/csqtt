@@ -2764,12 +2764,16 @@ swg_fetch() {
 
 # swgPanel's installer, its output streamed into the log as it comes (a run_cmd keeps it until the end; an install takes
 # minutes), colours off, every secret redacted (the secrets read in BEGIN: with an empty first file, `NR == FNR` would take
-# every line of the output for a secret); its exit status in $RUN_DIR/rc
+# every line of the output for a secret); its exit status in $RUN_DIR/rc. Debian's and Ubuntu's awk is mawk, which reads a pipe
+# in blocks until its end unless told `-W interactive` (the review's ES2: a whole install's log came at its end, or never)
 swg_stream() {
 	run_emit STEP "$RUN_STEP" "$(printf '%s\n' "$*" | run_redact)"
 	(umask 077 && : >"$RUN_DIR/rc")
+	ss_awk='awk'
+	awk -W version 2>/dev/null | grep -q mawk && ss_awk='awk -W interactive'
+	# shellcheck disable=SC2086 # $ss_awk is the command and its option, split on purpose
 	{ "$@" </dev/null 2>&1; echo $? >"$RUN_DIR/rc"; } |
-		awk -v f="$RUN_DIR/secrets" 'BEGIN {while ((getline l < f) > 0) {i = index(l, "="); if (i && length(l) > i) s[++n] = substr(l, i + 1)}}
+		$ss_awk -v f="$RUN_DIR/secrets" 'BEGIN {while ((getline l < f) > 0) {i = index(l, "="); if (i && length(l) > i) s[++n] = substr(l, i + 1)}}
 			{gsub(/\033\[[0-9;]*[A-Za-z]/, ""); gsub(/\r/, "")
 			 for (k = 1; k <= n; k++) {while ((p = index($0, s[k])) > 0) $0 = substr($0, 1, p - 1) "***" substr($0, p + length(s[k]))}
 			 print; fflush()}' |
@@ -2799,8 +2803,10 @@ action_swg_install() {
 	swg_python
 	run_safe_point
 	swg_fetch
-	# the last point a cancel is taken at: the installers are not stopped half-way (a package manager cut off is §6.8's case)
+	# the last point a cancel is taken at: the installers are not stopped half-way (a package manager cut off is §6.8's case),
+	# so from here a cancel is refused, never taken and then ignored (the review's ES3)
 	run_safe_point
+	: >"$RUN_DIR/switching"
 	run_phase "swg install" 30
 	si_res=$RUN_DIR/swg-result.json
 	rm -f "$si_res"
@@ -2838,6 +2844,20 @@ action_swg_install() {
 	0 | 3) ;;
 	*) run_result failed-not-rolled-back "swgPanel's installer stopped (status $si_rc)" "try again: the installer finishes what it began" ;;
 	esac
+	# a real install that reached its end leaves its verdict (swgPanel's lib/common.sh: «no file means no verdict»): a 0 with
+	# none is an installer that stopped before installing, such as one that met another method's swgPanel (the review's ES6)
+	[ -s "$si_res" ] || run_result failed-not-rolled-back "swgPanel's installer ended with no verdict (status $si_rc)" "try again"
+	# a Docker master's password: install-docker.sh puts a placeholder in the .env and re-creates the panel without it, but
+	# compose prefers this run's exported value to the .env's, so the container would keep it (the review's ES1); once more
+	# without it, which is nothing when the .env still holds it
+	if [ "$si_role:$si_method" = master:docker ]; then
+		unset PANEL_PASSWORD
+		if docker compose version >/dev/null 2>&1; then
+			(cd "$SWG_DOCKER_DIR" && run_cmd docker compose --profile master up -d swg-panel) || true
+		elif command -v docker-compose >/dev/null 2>&1; then
+			(cd "$SWG_DOCKER_DIR" && run_cmd docker-compose --profile master up -d swg-panel) || true
+		fi
+	fi
 	run_phase result 95
 	[ "$si_rc" = 0 ] && run_result ok "" ""
 	run_result installed-not-working "$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("why") or "")' "$si_res" 2>/dev/null)" \
@@ -2855,6 +2875,7 @@ action_swg_uninstall() {
 	# its ref is the release channel: the uninstaller of a release removes what any release installed
 	swg_fetch
 	run_safe_point
+	: >"$RUN_DIR/switching"
 	run_phase uninstall 40
 	run_beat_start "the swgPanel uninstaller"
 	su_rc=0
@@ -2864,8 +2885,6 @@ action_swg_uninstall() {
 	swg_stream bash "$RUN_DIR/bootstrap.sh" uninstall --yes || su_rc=$?
 	run_beat_stop
 	rm -f "$RUN_DIR/bootstrap.sh"
-	run_phase ports 90
-	swg_ports_close ''
 	run_phase result 95
 	su_left=''
 	for su_u in swg-panel-server swg-noded; do
@@ -2877,6 +2896,9 @@ action_swg_uninstall() {
 		done
 	fi
 	[ -z "$su_left" ] || run_result failed-not-rolled-back "still on the box:$su_left (the uninstaller's status $su_rc)" "try again"
+	# the ports only after every server went: a failed removal leaves running servers reachable (the review's ES10)
+	run_phase ports 98
+	swg_ports_close ''
 	run_result ok "" ""
 }
 

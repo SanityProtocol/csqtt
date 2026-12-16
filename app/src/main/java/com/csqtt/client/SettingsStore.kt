@@ -3420,7 +3420,8 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
     internal suspend fun saveSwgProfile(link: String, target: Int?, name: String, vps: Int, ref: SwgRef): Pair<Int, String>? {
         var written: Pair<Int, String>? = null
         dataStore.edit { prefs ->
-            val profile = importLinkKeys(prefs, link, target, name) ?: return@edit
+            // a new profile's name made free among the profiles, as a read-back's is: a second server of one VPS (the review's O19)
+            val profile = importLinkKeys(prefs, link, target, if (target == null) freeProfileName(prefs, name, -1) else name) ?: return@edit
             prefs[getProfileKey(SWG_REF, profile)] = ref.encode()
             prefs[getProfileKey(VPS_REF, profile)] = vps
             written = profile to profileDisplayName(prefs, profile)

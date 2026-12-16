@@ -73,6 +73,7 @@ internal object RunCauses {
 
     private const val AGAIN = "Проверьте сервер снова"
     private const val UPDATE = "Обновите приложение"
+    private const val WAIT_A_MINUTE = "Проверьте сервер через минуту"
     private const val RETRY = "Повторите"
     private const val DISK = "Проверьте, есть ли место на диске сервера"
     private const val DETAILS = "Подробности в отчёте"
@@ -115,6 +116,14 @@ internal object RunCauses {
         row("""swgPanel's bootstrap\.sh came empty""", "Повторите") { "swgPanel скачалась пустой" },
         row("""bad plan: (\S+) on (\S+)""", UPDATE) { "Приложение попросило неизвестную установку swgPanel" },
         row("""swgPanel's installer stopped \(status (\d+)\)""", "Повторите: установщик доделает начатое, или удалите установленное") { "Установщик swgPanel остановился с кодом ${it[1]}" },
+        row("""swgPanel's installer ended with no verdict \(status (\d+)\)""", "Посмотрите «Журнал» и повторите") { "Установщик swgPanel закончил, ничего не установив" },
+        // installed-not-working: the `why` swgPanel's installers write in their result file (lib/common.sh; the review's O12)
+        row("""the panel is installed but did not start""", WAIT_A_MINUTE) { "Панель установлена, но не запустилась" },
+        row("""the (local )?node did not sync with (the|its) panel within (\d+) s""", WAIT_A_MINUTE) { "Нода не связалась с панелью за ${it[3]} с" },
+        row("""the panel runs but did not answer within the wait""", WAIT_A_MINUTE) { "Панель запущена, но пока не отвечает" },
+        row("""the panel did not answer within the wait \(it may still be issuing its certificate\)""", WAIT_A_MINUTE) {
+            "Панель пока не отвечает: возможно, ещё получает сертификат"
+        },
         row("""still on the box:(.*) \(the uninstaller's status (\d+)\)""", "Повторите удаление") { "На сервере осталось:${it[1]}" },
         row("""iptables is not installed \(the server's NAT needs it\)""", "Установите iptables и повторите") { "На сервере нет iptables, а без него сервер не настроит NAT" },
         row("""this box refuses forwarding \(net\.ipv4\.ip_forward\)""", "Попросите хостера её разрешить") { "Сервер не разрешает пересылку пакетов (net.ipv4.ip_forward)" },

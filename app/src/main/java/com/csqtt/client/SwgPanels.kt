@@ -78,7 +78,8 @@ internal sealed interface SwgWay {
 
 /** A panel's answer: its data, a refusal by code, a panel too old for the app, no answer, or a certificate that changed. */
 internal sealed interface SwgAnswer {
-    data class Ok(val version: String, val url: String, val data: JSONObject) : SwgAnswer
+    /** [byPin]: the phone let the panel in by its pinned leaf, no CA vouching for it (HTTPS only). */
+    data class Ok(val version: String, val url: String, val data: JSONObject, val byPin: Boolean = false) : SwgAnswer
     data class Refused(val status: Int, val code: String, val error: String, val field: String = "", val why: String = "",
         val synced: Boolean = false) : SwgAnswer
     /** 401 or 404 with no `panel` in it: a panel before 1.8.12 (API.md), or not a panel at all. */
@@ -98,7 +99,7 @@ internal object SwgApi {
                 is SwgRelayed.Failed -> return SwgAnswer.Unreachable(r.reason)
             }
             is SwgWay.Https -> when (val r = https(way, token, method, path, text)) {
-                is Raw.Got -> r.status to r.text
+                is Raw.Got -> return read(r.status, r.text).let { if (it is SwgAnswer.Ok) it.copy(byPin = r.byPin) else it }
                 is Raw.Failed -> return r.answer
             }
         }
@@ -121,7 +122,7 @@ internal object SwgApi {
     }
 
     private sealed interface Raw {
-        data class Got(val status: Int, val text: String) : Raw
+        data class Got(val status: Int, val text: String, val byPin: Boolean = false) : Raw
         data class Failed(val answer: SwgAnswer) : Raw
     }
 
@@ -150,7 +151,7 @@ internal object SwgApi {
             if (method == "POST") c.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
             val code = c.responseCode
             val stream = if (code in 200..299) c.inputStream else c.errorStream
-            Raw.Got(code, stream?.bufferedReader()?.use { it.readText() }.orEmpty())
+            Raw.Got(code, stream?.bufferedReader()?.use { it.readText() }.orEmpty(), trust.byPin)
         } catch (e: Exception) {
             Raw.Failed(if (trust.refused) SwgAnswer.CertificateChanged else SwgAnswer.Unreachable(e.message ?: e.javaClass.simpleName))
         } finally {
@@ -293,15 +294,6 @@ internal data class SwgCode(val text: String, val url: String, val pin: String) 
             val pin = json.optString("k").lowercase().takeIf { it.length == 64 && it.all { c -> c in '0'..'9' || c in 'a'..'f' } }.orEmpty()
             return SwgCode(text, json.optString("u").trim().trimEnd('/'), pin)
         }
-    }
-}
-
-/** The ports the app opened for swgPanel servers the node no longer has, in a check's [report] (the operator's Q3). */
-internal object SwgPorts {
-    fun stale(report: String): List<String> {
-        val lines = (com.csqtt.deploy.wire.LineCodec.parse(report) as? com.csqtt.deploy.wire.Report.Complete)?.lines ?: return emptyList()
-        val host = com.csqtt.deploy.inspect.SwgHost.from(com.csqtt.deploy.inspect.Preflight.from(lines), com.csqtt.deploy.inspect.Inventory.from(lines))
-        return host?.stalePorts?.map { it.iface }?.distinct().orEmpty()
     }
 }
 

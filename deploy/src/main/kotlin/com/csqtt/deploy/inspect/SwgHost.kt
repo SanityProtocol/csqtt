@@ -31,6 +31,10 @@ data class SwgHost(
     val servers: List<SwgServer>,
     /** The UDP ports the app opened for csqtt servers on this node. */
     val openedPorts: List<SwgPort>,
+    /** No panel here, but the login a removal kept: a new install keeps it, whatever password it is given (KEEP_AUTH). */
+    val kept: Boolean = false,
+    /** acme.sh is on the box (a master's Let's Encrypt brings it; swgPanel's uninstaller leaves it). */
+    val acme: Boolean = false,
 ) {
     enum class Method { BARE, DOCKER }
 
@@ -57,7 +61,10 @@ data class SwgHost(
         return "https://$host$at${base.trimEnd('/')}/"
     }
 
-    /** A port the app opened for a server this node no longer has (neither runs nor keeps): the check closes it (Q3). */
+    /**
+     * A port the app opened for a server the box neither runs nor keeps: a CANDIDATE only. The node may not have made a new
+     * server yet (the review's R1), so a check closes one only when the panel says the node has no such server (Q3).
+     */
     val stalePorts: List<SwgPort> get() = openedPorts.filter { p -> servers.none { it.iface == p.iface } }
 
     companion object {
@@ -74,25 +81,29 @@ data class SwgHost(
                 version = f["version"].trim(), domain = f["domain"].trim(), port = f["port"].toIntOrNull()?.takeIf { it in 1..65_535 },
                 base = f["base"].trim(), nodePanelUrl = f["panel_url"].trim(),
                 nodeKey = f["node_key"].takeIf { it.length == 64 && it.all { c -> c in '0'..'9' || c in 'a'..'f' } }.orEmpty(),
-                recovery = f["recovery"] == "1", servers = servers(inv), openedPorts = inv.swgPorts,
+                recovery = f["recovery"] == "1", servers = servers(inv), openedPorts = inv.swgPorts, kept = f["kept"] == "1",
+                acme = f["acme"] == "1",
             )
-            return host.takeIf { it.role != null || it.recovery || it.openedPorts.isNotEmpty() }
+            return host.takeIf { it.role != null || it.recovery || it.kept || it.openedPorts.isNotEmpty() }
         }
 
         /**
-         * The node's csqtt servers, one per interface: bare-metal units `swg-csqtt-<iface>`; a Docker node's processes in its
-         * container (the classifier folds them into one installation, its first's claims: ManagerTest's N5), each by its TUN;
-         * and the stores a stopped one keeps.
+         * The node's csqtt servers, one per interface: bare-metal units `swg-csqtt-<iface>` (the port from the running process:
+         * the unit's own line keeps `--listen ${SWG_LISTEN}` unexpanded, the review's EK6); a Docker node's csqtt processes in
+         * its container (the classifier folds them into one installation, its first's claims: ManagerTest's N5), each by its
+         * own `--iface` — the container's other TUN holders are its WireGuard and MASQUE exits (the review's EK1); and the
+         * stores a stopped one keeps.
          */
         internal fun servers(inv: Inventory): List<SwgServer> {
             val found = linkedMapOf<String, SwgServer>()
             inv.units.filter { it.id.startsWith("swg-csqtt-") && it.id.endsWith(".service") }.forEach { u ->
                 val iface = u.id.removePrefix("swg-csqtt-").removeSuffix(".service")
-                found[iface] = SwgServer(iface, u.flags.udpPort, u.active == "active")
+                val port = inv.procs.firstOrNull { it.unit == u.id }?.flags?.udpPort ?: u.flags.udpPort
+                found[iface] = SwgServer(iface, port, u.active == "active")
             }
             val node = inv.containers.filter { it.name == "swg-node" }
             inv.procs.filter { p -> p.container.isNotEmpty() && node.any { it.id.startsWith(p.container) } }.forEach { p ->
-                val iface = p.flags["--iface"] ?: p.tuns.firstOrNull() ?: return@forEach
+                val iface = p.flags["--iface"] ?: return@forEach
                 found[iface] = SwgServer(iface, p.flags.udpPort, true)
             }
             inv.stores.forEach { s ->

@@ -1428,16 +1428,13 @@
     <string name="swg_endpoint_auto">%1$s · авто</string>
     <string name="swg_node_name">Название ноды</string>
     <string name="swg_node_name_hint">Так этот сервер будет называться в панели</string>
-    <string name="swg_node_name_bad">Буквы, цифры, - и _; до 40 знаков</string>
+    <string name="swg_node_name_bad">Латинские буквы, цифры, - и _; до 40 знаков</string>
     <string name="swg_endpoint">Адрес подключения</string>
     <string name="swg_code">Код из панели</string>
     <string name="swg_code_hint">В панели: Ноды → Добавить ноду → Код для приложения</string>
     <string name="swg_code_paste">Вставить</string>
     <string name="swg_code_take">Подключить</string>
     <string name="swg_code_need">Чтобы добавить сервер, подключите приложение к панели.</string>
-    <string name="swg_code_ok">Панель подключена</string>
-    <string name="swg_found">%1$s · swgPanel %2$s</string>
-    <string name="swg_other_panel">Другая панель — код из панели</string>
     <string name="swg_reading">Читаю панель…</string>
     <string name="swg_read_again">Проверить снова</string>
     <string name="swg_will">Будет</string>
@@ -1486,9 +1483,7 @@
     <string name="swg_later">Позже</string>
     <string name="swg_go_on">Дальше</string>
     <string name="swg_copy">Копировать</string>
-    <string name="swg_show">Показать</string>
     <string name="swg_password_copied">Пароль скопирован</string>
-    <string name="swg_link_copied">Адрес панели скопирован</string>
     <string name="swg_account_given">id %1$s · передан через панель</string>
     <string name="swg_account_given_noid">Передан через панель</string>
     <string name="swg_account_in_panel">Что сервер ответил, видно в панели.</string>
@@ -1497,4 +1492,11 @@
     <string name="swg_remove_installed">Удалить установленное</string>
     <string name="swg_dion_given">Передан через панель</string>
     <string name="swg_remove_acme">Останется acme.sh — клиент Let\'s Encrypt, его ставила swgPanel</string>
+    <string name="swg_on_host">Установлена: панель без ноды, версия %1$s</string>
+    <string name="swg_role_host">Панель без ноды</string>
+    <string name="swg_kept_login">Вход в панель останется прежним: его сохранило удаление swgPanel</string>
+    <string name="swg_login_bad">Не просто admin: установщик заменит его на admin с цифрами</string>
+    <string name="swg_password_short">Не короче 8 знаков</string>
+    <string name="swg_panel_none">Выберите панель или введите код из неё</string>
+    <string name="swg_changes">Что изменится</string>
 </resources>

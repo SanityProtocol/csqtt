@@ -55,20 +55,29 @@ class CreateSwgTest {
         private val KEY = "c".repeat(64)
 
         /** The noble fixture, and swgPanel on it as [swg] says (a `PRE swg` line; empty: none). */
-        fun report(swg: String): String {
+        fun report(swg: String, more: List<String> = emptyList()): String {
             val lines = DeployChoiceSurvivesTest.report("noble").lines().filter { it.startsWith("CSQTT_") && !it.startsWith("CSQTT_END") } +
-                listOfNotNull(swg.takeIf { it.isNotEmpty() })
+                listOfNotNull(swg.takeIf { it.isNotEmpty() }) + more
             return lines.joinToString("\n", postfix = "\nCSQTT_END|${lines.size}\n")
         }
 
         private val MASTER = "CSQTT_PRE|swg|panel=bare|panel_state=active|node=bare|node_state=active|version=1.8.12|domain=$HOST|port=443|base=|" +
             "panel_url=http://127.0.0.1:8088|node_key=$KEY|recovery=0"
+
+        /** No swgPanel, but the login a removal with «Оставить данные панели» kept. */
+        private const val KEPT = "CSQTT_PRE|swg|panel=|panel_state=|node=|node_state=|version=|domain=|port=|base=|panel_url=|node_key=|recovery=0|kept=1|acme=0"
     }
 
     /** The box and the panel on it: what the app asked of them is kept. */
     private class Server(@Volatile var swg: String) : Opener {
         val calls = CopyOnWriteArrayList<String>()
         @Volatile var started: RunPlan? = null
+        /** The ports the app recorded on the box (`INV swgport`), by interface. */
+        @Volatile var ports: List<String> = emptyList()
+        /** The panel lists csqtt0 for the node, made or not. */
+        @Volatile var listed = false
+        /** The link drops at the first look at the node (the wait for the node to start the server). */
+        @Volatile var dropAtWait = false
 
         private fun ok(data: JSONObject) = SwgRelayed.Answer(200, JSONObject().put("ok", true)
             .put("panel", JSONObject().put("version", "1.8.12").put("url", "https://$HOST")).put("data", data).toString())
@@ -84,6 +93,7 @@ class CreateSwgTest {
                 path == "nodes/n1/csqtt" -> ok(JSONObject(body).put("state", "starting"))
                 path == "nodes/n1/csqtt/csqtt0/device" -> ok(JSONObject().put("host", HOST).put("port", 56002).put("password", "DevPass16chars000")
                     .put("hashes", JSONArray()))
+                path == "nodes/n1" && dropAtWait -> throw com.csqtt.deploy.ssh.SshError(com.csqtt.deploy.ssh.SshFailure.CLOSED, "the link dropped")
                 path == "nodes/n1" -> ok(node())
                 else -> SwgRelayed.Answer(404, "{}")
             }
@@ -92,12 +102,13 @@ class CreateSwgTest {
         private fun node() = JSONObject().put("id", "n1").put("name", "Тестовый").put("kind", "awg").put("online", true).put("synced", true)
             .put("endpoint_host", HOST).put("csqtt", JSONObject().put("lines", JSONArray().put("2.5")))
             .put("servers", JSONArray().apply {
-                if (calls.any { it == "POST nodes/n1/csqtt" }) put(JSONObject().put("iface", "csqtt0").put("port", 56002).put("line", "2.5")
+                if (listed || calls.any { it == "POST nodes/n1/csqtt" }) put(JSONObject().put("iface", "csqtt0").put("port", 56002).put("line", "2.5")
                     .put("build", "2.6.0-1").put("state", "running"))
             })
 
         override fun open(access: VpsAccess, pins: HostKeyPins, stage: (CheckStage, RootWay?) -> Unit): Box = object : Box {
-            override fun inspect(reach: List<String>): String = report(swg)
+            override fun inspect(reach: List<String>): String =
+                report(swg, ports.map { "CSQTT_INV|swgport|iface=$it|port=5600${it.last()}|fw=ufw" })
             override fun start(runId: String, plan: RunPlan): StartOutcome = StartOutcome.Started(runId).also { started = plan }
             override fun attach(runId: String, onEvent: (RunEvent) -> Unit): Attached {
                 val result = RunResult("ok", "result", "", "")
@@ -116,7 +127,7 @@ class CreateSwgTest {
                 .encodeToString("""{"u":"","k":"","t":"n.s"}""".toByteArray())).also { calls += "code" }
             override fun swgApi(token: String, method: String, path: String, body: String): SwgRelayed = panel(method, path, body)
             override fun fwOpen(iface: String, port: Int): Result<String> = Result.success("ufw").also { calls += "fw-open $iface $port" }
-            override fun fwClose(ifaces: List<String>): Result<String> = Result.success("closed")
+            override fun fwClose(ifaces: List<String>): Result<String> = Result.success("closed").also { calls += "fw-close " + ifaces.joinToString(",") }
             override fun close() {}
         }
     }
@@ -224,6 +235,66 @@ class CreateSwgTest {
             compose.onNodeWithText("Дальше").performScrollTo().performClick()
             compose.waitUntil(15_000) { shown("csqtt0") && shown("10.66.66.0/24") }
             Unit
+        }
+    }
+
+    private fun checked() {
+        deploy.check(vps)
+        val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
+        while (deploy.states.value[vps] !is VpsState.Checked && System.nanoTime() < until) Thread.sleep(20)
+        assertTrue(deploy.states.value[vps].toString(), deploy.states.value[vps] is VpsState.Checked)
+    }
+
+    /**
+     * The review's R1 and O5: a check closes the port of a server the panel no longer lists for the node, never of one the panel
+     * lists and the node has not made yet; and a master's install whose end the app never saw has its login settled.
+     */
+    @Test
+    fun aCheckClosesOnlyThePortsOfServersThePanelNoLongerHasAndSettlesALostInstallsLogin() = runBlocking {
+        store.saveSwgPanel(SwgPanel.onVps(vps, "swgat_test", "https://$HOST"))
+        assertTrue(store.saveSwgPending(vps, "admin123", "pending-pw-1234"))
+        server.ports = listOf("csqtt0", "csqtt7")
+        server.listed = true
+        checked()
+        val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
+        while (server.calls.none { it.startsWith("fw-close") } && System.nanoTime() < until) Thread.sleep(20)
+        assertEquals(server.calls.toString(), listOf("fw-close csqtt7"), server.calls.filter { it.startsWith("fw-close") })
+        assertEquals("admin123" to "pending-pw-1234", store.swgPanelLogin(vps))
+        Unit
+    }
+
+    /** The review's O1: a server creation whose link drops after the panel made the server is a lost run, never «Не начато». */
+    @Test
+    fun aCreateWhoseLinkDropsMidWayIsLostNeverNotStarted() = runBlocking {
+        store.saveSwgPanel(SwgPanel.onVps(vps, "swgat_test", "https://$HOST"))
+        checked()
+        server.dropAtWait = true
+        val ask = SwgServerAsk("vps:$vps", "n1", "csqtt0", HOST, 56002, "10.66.66.0/24")
+        assertTrue(deploy.run(vps, RunRequest(Work.SwgCreate, swg = SwgSpec(server = ask))))
+        val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
+        while (deploy.states.value[vps] !is VpsState.Ended && System.nanoTime() < until) Thread.sleep(20)
+        val end = (deploy.states.value[vps] as VpsState.Ended).end
+        assertEquals(RunEnd.LOST, end.kind)
+        assertTrue(server.calls.toString(), server.calls.containsAll(listOf("POST nodes/n1/csqtt", "POST nodes/n1/csqtt/csqtt0/device")))
+        Unit
+    }
+
+    /** The review's R7: over a login a removal kept, the install carries no password of the app's and keeps none. */
+    @Test
+    fun anInstallOverAKeptLoginKeepsThatLogin() {
+        server.swg = KEPT
+        ActivityScenario.launch(MainActivity::class.java).use {
+            openCreate()
+            compose.waitUntil(10_000) { shown("На swgPanel") }
+            compose.onNodeWithText("На swgPanel").performClick()
+            compose.waitUntil(10_000) { shown("Вход в панель останется прежним", substring = true) }
+            compose.onNodeWithText("Установить swgPanel").performScrollTo().performClick()
+            compose.waitUntil(20_000) { server.started != null }
+            val plan = checkNotNull(server.started)
+            assertEquals("", plan.secrets["pass"])
+            assertEquals("admin", plan.values["user"])
+            compose.waitUntil(20_000) { shown("Шаг 2 из 2 · Сервер CSQTT") }
+            assertEquals("" to "", runBlocking { store.swgPanelLogin(vps) })
         }
     }
 }

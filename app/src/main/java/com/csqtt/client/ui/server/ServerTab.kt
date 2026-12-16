@@ -659,7 +659,7 @@ private fun Found(entry: VpsEntry, box: ServerBox, profiles: List<ServerProfile>
         SwgPanelCard(entry.index, box, swgHost, onAdd = { nav.open(Routes.runConfirm(entry.index, Routes.CONFIRM_CREATE)) }, onRemove = { removingSwg = true })
         if (removingSwg) {
             Sheet(onDismiss = { removingSwg = false }, title = stringResource(R.string.swg_remove_title)) {
-                SwgRemoveBody(entry.index) { removingSwg = false }
+                SwgRemoveBody(entry.index, swgHost) { removingSwg = false }
             }
         }
     }

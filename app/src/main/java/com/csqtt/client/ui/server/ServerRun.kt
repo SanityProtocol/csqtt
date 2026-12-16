@@ -253,6 +253,13 @@ internal fun ResultCard(entry: VpsEntry, state: VpsState.Ended) {
     val context = LocalContext.current.applicationContext
     val end = state.end
     val close = { deploy.closeResult(entry.index) }
+    // «Удалить установленное» of a swgPanel install that did not finish: the removal sheet over the result (the review's U8)
+    var removing by rememberSaveable(entry.index) { mutableStateOf(false) }
+    if (removing) {
+        Sheet(onDismiss = { removing = false }, title = stringResource(R.string.swg_remove_title)) {
+            SwgRemoveBody(entry.index, state.box?.swg, node = end.request.swg?.node) { removing = false }
+        }
+    }
     if (end.kind == RunEnd.INTERRUPTED || end.kind == RunEnd.LOST) {
         NoteCard(
             Icons.warning, colors.warn, RunTexts.title(end),
@@ -336,11 +343,10 @@ internal fun ResultCard(entry: VpsEntry, state: VpsState.Ended) {
                 // a create is asked again: its new server is proposed anew, and the question names it (the review's F9);
                 // where the list under the result can put none, the way on is a check of the server (the verify's N4)
                 val createsAgain = end.request.work == Work.Create
-                // a swgPanel install that did not finish (§1.9): finished by «Повторить», or removed whole — with its node's record
-                if (end.request.work == Work.SwgInstall) {
-                    Btn(stringResource(R.string.swg_remove_installed), {
-                        startRun(context, owners, entry.index, RunRequest(Work.SwgUninstall, swg = com.csqtt.client.SwgSpec(node = end.request.swg?.node)))
-                    }, small = true)
+                // a swgPanel install that did not finish (§1.9): finished by «Повторить», or removed whole — with its node's record —
+                // through the removal sheet (what goes, what stays); never after «Не начато», which installed nothing (the review's U8)
+                if (end.request.work == Work.SwgInstall && end.kind != RunEnd.NOT_STARTED) {
+                    Btn(stringResource(R.string.swg_remove_installed), { removing = true }, small = true)
                 }
                 if (createsAgain && state.box?.canCreate != true) {
                     Btn(stringResource(R.string.server_check), { deploy.check(entry.index) }, kind = BtnKind.Primary, small = true)
@@ -349,6 +355,10 @@ internal fun ResultCard(entry: VpsEntry, state: VpsState.Ended) {
                         stringResource(R.string.server_retry),
                         {
                             if (createsAgain) nav.open(Routes.runConfirm(entry.index, Routes.CONFIRM_CREATE))
+                            // a swgPanel install goes over what it left (the review's EK3)
+                            else if (end.request.work == Work.SwgInstall) {
+                                startRun(context, owners, entry.index, end.request.copy(swg = end.request.swg?.copy(again = true)))
+                            }
                             // the tap's own end, asked again: a «Подключиться» starts the VPN again (§0 item 26, the review's F1)
                             else startRun(context, owners, entry.index, end.request, connects = end.connects)
                         },

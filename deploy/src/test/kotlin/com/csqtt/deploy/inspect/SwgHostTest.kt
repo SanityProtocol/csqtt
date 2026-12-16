@@ -23,9 +23,9 @@ class SwgHostTest {
     private fun host(vararg lines: String): SwgHost? = report(*lines).let { SwgHost.from(Preflight.from(it), Inventory.from(it)) }
 
     private fun swg(panel: String = "", pstate: String = "", node: String = "", nstate: String = "", domain: String = "", port: String = "",
-        base: String = "", url: String = "", key: String = "", rec: String = "0") =
+        base: String = "", url: String = "", key: String = "", rec: String = "0", kept: String = "0", acme: String = "0") =
         "PRE|swg|panel=$panel|panel_state=$pstate|node=$node|node_state=$nstate|version=1.8.12|domain=$domain|port=$port|base=$base|" +
-            "panel_url=$url|node_key=$key|recovery=$rec"
+            "panel_url=$url|node_key=$key|recovery=$rec|kept=$kept|acme=$acme"
 
     private val key = "a".repeat(64)
 
@@ -49,6 +49,12 @@ class SwgHostTest {
         assertEquals(true, host(swg(rec = "1"))?.recovery)
         // a key that is not a sha256 is no key
         assertEquals("", host(swg(node = "bare", key = "zz"))!!.nodeKey)
+        // a removal that kept the panel's login: no swgPanel here, but a later install keeps that login (the review's R7)
+        val kept = host(swg(kept = "1"))!!
+        assertNull(kept.role)
+        assertTrue(kept.kept)
+        assertTrue(host(swg("bare", "active", "bare", "active", acme = "1"))!!.acme)
+        assertFalse(master.acme || master.kept)
     }
 
     @Test
@@ -56,17 +62,22 @@ class SwgHostTest {
         val bare = host(swg("bare", "active", "bare", "active"),
             "INV|unit|id=swg-csqtt-csqtt0.service|load=loaded|active=active|sub=running|result=success|status=0|restarts=0|pid=9|" +
                 "file_state=enabled|fragment=/etc/systemd/system/swg-csqtt-csqtt0.service|exec=/opt/swg-csqtt/csqtt0/csqtt|exec_ok=1|" +
-                "flags=--listen 0.0.0.0:56002 --config-dir /opt/swg-csqtt/csqtt0 --iface csqtt0|pre=|pre_status=|env=",
+                // systemd keeps the unit's line as written; the running process has it expanded (the review's EK6)
+                "flags=--listen \${SWG_LISTEN} --config-dir /opt/swg-csqtt/csqtt0 --iface csqtt0|pre=|pre_status=|env=",
+            "INV|proc|pid=9|exe=/opt/swg-csqtt/csqtt0/csqtt|deleted=0|comm=csqtt|unit=swg-csqtt-csqtt0.service|ctr=|tun=csqtt0|sha=|" +
+                "flags=--listen 0.0.0.0:56002 --config-dir /opt/swg-csqtt/csqtt0 --iface csqtt0",
             "INV|store|dir=/opt/swg-csqtt/csqtt0|files=csqtt.db|lock=held|schema=|env_keys=|public_ip=|domain=",
             // a server stopped in the panel keeps its store; the shared binaries' directory is no server
             "INV|store|dir=/opt/swg-csqtt/csqtt4|files=csqtt.db|lock=none|schema=|env_keys=|public_ip=|domain=",
             "INV|store|dir=/opt/swg-csqtt/.bin|files=csqtt.db|lock=none|schema=|env_keys=|public_ip=|domain=")!!
         assertEquals(listOf(SwgServer("csqtt0", 56002, true), SwgServer("csqtt4", null, false)), bare.servers)
-        // a Docker node: the classifier folds its servers into one installation; here each process is one, by its TUN
+        // a Docker node: the classifier folds its servers into one installation; here each csqtt process is one, by its own
+        // --iface (swg-noded's _csqtt_argv); the container's AmneziaWG (amneziawg-go awg0) holds a TUN and is none (EK1)
         val docker = host(swg(node = "docker", nstate = "running"),
             "INV|ctr|id=0123456789ab|name=swg-node|image=swg-node:1.8|state=running|pid=80|restarts=0|exit=0|policy=always|net=host|labels=|flags=|mounts=|runtime=docker",
-            "INV|proc|pid=81|exe=/usr/local/bin/csqtt-swg|deleted=0|comm=csqtt-swg|unit=|ctr=0123456789ab|tun=csqtt3|sha=|flags=--listen 0.0.0.0:56012 --desired /a",
-            "INV|proc|pid=82|exe=/usr/local/bin/csqtt-swg|deleted=0|comm=csqtt-swg|unit=|ctr=0123456789ab|tun=csqtt1|sha=|flags=--listen 0.0.0.0:46000 --desired /b",
+            "INV|proc|pid=81|exe=/usr/local/bin/csqtt-swg|deleted=0|comm=csqtt-swg|unit=|ctr=0123456789ab|tun=csqtt3|sha=|flags=--listen 0.0.0.0:56012 --desired /a --iface csqtt3",
+            "INV|proc|pid=82|exe=/usr/local/bin/csqtt-swg|deleted=0|comm=csqtt-swg|unit=|ctr=0123456789ab|tun=csqtt1|sha=|flags=--listen 0.0.0.0:46000 --desired /b --iface csqtt1",
+            "INV|proc|pid=83|exe=/usr/local/bin/amneziawg-go|deleted=0|comm=amneziawg-go|unit=|ctr=0123456789ab|tun=awg0|sha=|flags=",
             "INV|store|dir=/opt/swg-panel-docker/data/node/csqtt/csqtt3|files=csqtt.db|lock=held|schema=|env_keys=|public_ip=|domain=")!!
         assertEquals(listOf(SwgServer("csqtt3", 56012, true), SwgServer("csqtt1", 46000, true)), docker.servers)
     }
@@ -91,7 +102,7 @@ class SwgHostTest {
         val inspect = Bundle.bytes("inspect.sh").toString(Charsets.UTF_8)
         var body = "swg_conf() {" + inspect.substringAfter("\nswg_conf() {").substringBefore("\npre_priv\n")
         for (p in listOf("/etc/swg-panel", "/etc/swg-agent", "/opt/swg-panel-docker", "/etc/systemd/system", "/opt/swg-panel/",
-            "/opt/swg-noded/", "/var/lib/swg-recovery", "/var/lib/sanityprotocol")) body = body.replace(p, root.path + p)
+            "/opt/swg-noded/", "/var/lib/swg-recovery", "/var/lib/sanityprotocol", "/root/.acme.sh")) body = body.replace(p, root.path + p)
         val sh = File(root, "t.sh")
         sh.writeText(Bundle.bytes("lib/marker.sh").toString(Charsets.UTF_8) +
             "have() { command -v \"\$1\" >/dev/null 2>&1; }\nreadf() { [ -r \"\$1\" ] && head -n 1 \"\$1\" 2>/dev/null || true; }\n" +
@@ -126,6 +137,15 @@ class SwgHostTest {
             assertTrue("CSQTT_INV|swgport|iface=csqtt0|port=56002|fw=ufw" in out, out)
             // never the token, its own sha256 (the node's signing key) or the Cloudflare token beside the address
             for (secret in listOf("tok-abc", sha("tok-abc"), "cf-secret-1")) assertFalse(secret in out, out)
+            assertEquals("0" to "0", f["kept"] to f["acme"])
+            // removed with «Оставить данные панели»: the units go, install.conf and the login stay — no swgPanel, a kept
+            // login (the review's ES4); acme.sh, which the uninstaller leaves, is said
+            File(root, "etc/systemd/system").deleteRecursively()
+            put("etc/swg-panel/auth", "admin373:pbkdf2_sha256\$x\n")
+            put("root/.acme.sh/acme.sh", "#!/bin/sh\n")
+            val kept = facts(runPreSwg(root))
+            assertEquals("" to "", kept["panel"] to kept["node"])
+            assertEquals("1" to "1", kept["kept"] to kept["acme"])
         } finally {
             root.deleteRecursively()
         }
@@ -148,11 +168,16 @@ class SwgHostTest {
             File(root, "opt/swg-panel-docker/data").deleteRecursively()
             // install-docker.sh writes its .env lines with a comment after the value
             put("opt/swg-panel-docker/.env", "PANEL_PASSWORD=x\nPANEL_DOMAIN=panel.example.net   # the panel's address\nPANEL_PORT=8443   # host-published\nNODE_TOKEN=set-in-nodes-screen\n")
-            put("var/lib/swg-recovery/x", "")
+            // convert.sh's marker is a file (the review's ES7)
+            put("var/lib/swg-recovery", "STEP=convert\n")
             f = facts(runPreSwg(root))
             assertEquals("docker" to "", f["panel"] to f["node"])
             assertEquals("panel.example.net" to "8443", f["domain"] to f["port"])
             assertEquals("" to "1", f["node_key"] to f["recovery"])
+            // a node-only deployment with Docker stopped: its .env's placeholder password is no panel (the review's ES8)
+            put("opt/swg-panel-docker/.env", "PANEL_PASSWORD=unused-on-node-only\nNODE_TOKEN=tok-env\nPANEL_URL=https://panel.example.net\n")
+            f = facts(runPreSwg(root))
+            assertEquals("" to "docker", f["panel"] to f["node"])
         } finally {
             root.deleteRecursively()
         }

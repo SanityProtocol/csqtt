@@ -114,6 +114,8 @@ internal data class SwgSpec(
     val node: SwgNodeAsk? = null,
     val server: SwgServerAsk? = null,
     val keepData: Boolean = false,
+    /** «Повторить» of an install of the app's that did not finish: it goes over what that one left (the review's EK3). */
+    val again: Boolean = false,
 )
 
 /** A node's install: the panel it joins ([SwgPanel.id]), its name there, Docker or not, the address its clients dial. */
@@ -229,7 +231,8 @@ internal object DeployPlans {
     fun reach(request: RunRequest): List<String> = when {
         request.work == Work.Create && request.create?.docker == true -> listOf(Rootfs.HOST)
         // swgPanel comes from GitHub, by its bootstrap (card p3-create-swg)
-        request.work == Work.SwgInstall || request.work == Work.SwgUninstall -> SwgInstall.REACH
+        request.work == Work.SwgInstall -> SwgInstall.reach(request.swg?.master?.docker ?: request.swg?.node?.docker ?: false)
+        request.work == Work.SwgUninstall -> SwgInstall.REACH
         else -> reach(request.work)
     }
 
@@ -308,14 +311,14 @@ internal object DeployPlans {
             Work.SwgInstall -> {
                 val spec = request.swg ?: refuse("Нечего устанавливать")
                 val master = spec.master
-                SwgInstall.stops(box.preflight, box.swg, master?.docker ?: spec.node?.docker ?: false).firstOrNull()
+                SwgInstall.stops(box.preflight, box.swg, master?.docker ?: spec.node?.docker ?: false, again = spec.again).firstOrNull()
                     ?.let { (stop, detail) -> refuse(SwgTexts.stop(stop, detail)) }
                 if (master != null) {
-                    // the panel's port, free on the box as it is now (run.sh's recheck asks again at the start)
-                    if (box.inventory.listens.any { it.proto.startsWith("tcp") && it.port == master.port }) {
-                        throw FieldsRefused(mapOf("swgPort" to "порт ${master.port} занят на сервере"))
-                    }
-                    val password = swgPassword().ifEmpty { refuse("Пароль панели не сохранился: откройте «Создать новый» снова") }
+                    // the panel's port, free on the box as it is now (run.sh's recheck asks again at the start, of any socket);
+                    // a retry's own panel may hold it already
+                    if (!spec.again && box.inventory.listens.any { it.port == master.port }) refuse("Порт ${master.port} занят на сервере: выберите другой")
+                    // a login a removal kept stays the panel's: no password of the app's (the review's R7)
+                    val password = if (box.swg?.kept == true) "" else swgPassword().ifEmpty { refuse("Пароль панели не сохранился: откройте «Создать новый» снова") }
                     return Planned(SwgInstall.masterPlan(master, password), null, certificate = false, fresh = false, name = "swgPanel")
                 }
                 val node = spec.node ?: refuse("Нечего устанавливать")
@@ -426,6 +429,9 @@ internal data class RunStep(val title: String, val state: RowState, val fact: St
  * [log] its last lines; [cancelling] once «Отменить» was asked; [lost] while the link to the server is being made again
  * (the run goes on there all the same).
  */
+/** The phases a run is not stopped in: its switch, and swgPanel's own installer and uninstaller (the review's ES3). */
+private val UNSTOPPABLE = setOf("switch", "swg install", "uninstall")
+
 internal data class RunProgress(
     val request: RunRequest,
     val name: String,
@@ -448,7 +454,7 @@ internal data class RunProgress(
     val written: RecordWritten? = null,
 ) {
     /** The engine cannot stop a run inside its switch (run.sh: «the run finishes or undoes itself»), nor one that ended. */
-    val cancellable: Boolean get() = !cancelling && !over && phase != "switch"
+    val cancellable: Boolean get() = !cancelling && !over && phase !in UNSTOPPABLE && request.work != Work.SwgCreate
 
     /** The step that turns is done, and [title] turns after it. */
     fun step(title: String, fact: String? = null): RunProgress =
@@ -570,7 +576,7 @@ internal data class RunRecord(
             o.optJSONArray("tunnel").ints(), o.optBoolean("pause"), o.optJSONObject("swg")?.let(::swg),
         )
 
-        private fun SwgSpec.json() = JSONObject().put("keep_data", keepData)
+        private fun SwgSpec.json() = JSONObject().put("keep_data", keepData).put("again", again)
             .apply {
                 master?.let { m ->
                     put("master", JSONObject().put("address", m.address).put("port", m.port).put("le", m.letsEncrypt).put("user", m.user)
@@ -594,6 +600,7 @@ internal data class RunRecord(
                     v.optBoolean("device_only"))
             },
             o.optBoolean("keep_data"),
+            o.optBoolean("again"),
         )
 
         private fun CreateSpec.json() = JSONObject().put("udp", udpPort).put("web", webPort).put("iface", iface).put("subnet", subnet)
@@ -930,6 +937,9 @@ internal object RunTexts {
     /** What the server is left as after a run that did not end well: the engine's kinds, in words. */
     fun left(end: RunEnd): String? = when {
         end.cancelled -> "Сервер остался таким, каким был до начала."
+        // a server made through a panel runs nothing on the box by itself: the panel holds what was made (the review's O1, O7)
+        end.request.work == Work.SwgCreate && end.kind == RunEnd.LOST -> "Сервер создаётся через панель. Подключитесь снова: приложение доведёт дело до конца."
+        end.request.work == Work.SwgCreate && end.kind.startsWith("failed") -> "Сервер остался в панели: «Повторить» доведёт дело до конца, или удалите его в панели."
         end.kind == RunEnd.NOT_STARTED -> "На сервере ничего не изменено."
         end.kind == "failed-cleaned" -> "Всё, что успело появиться на сервере, убрано: он такой же, как до начала."
         // (run.sh's `create` rolls back only a move cut off before whose new server does not serve — mv_settle: the stock
@@ -967,6 +977,8 @@ internal object RunTexts {
     fun shownCause(end: RunEnd): String = when {
         end.cause.isBlank() || end.cancelled -> ""
         end.kind == RunEnd.NOT_STARTED || end.kind == RunEnd.INTERRUPTED || end.kind == RunEnd.LOST -> end.cause
+        // the app's own words (a server made through a panel: DeployOwner.swgCreate), as they are (the review's O7)
+        RunCauses.russian(end.cause) -> end.cause
         else -> RunCauses.say(end.cause) ?: RunCauses.SERVER_FAILED
     }
 

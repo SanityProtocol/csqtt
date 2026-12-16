@@ -74,16 +74,33 @@ class SwgPanelsTest {
         assertNull(SwgRef.parse("vps:2||csqtt0"))
     }
 
+    /** The review's fix round (card p3-create-swg): what the cards and the runs say and keep, function by function. */
     @Test
-    fun aCheckFindsThePortsOfServersTheNodeNoLongerHas() {
-        val report = listOf(
-            "CSQTT_PRE|swg|panel=bare|panel_state=active|node=bare|node_state=active|version=1.8.12|domain=|port=|base=|panel_url=|node_key=|recovery=0",
-            "CSQTT_INV|unit|id=swg-csqtt-csqtt0.service|load=loaded|active=active|sub=running|result=success|status=0|restarts=0|pid=9|" +
-                "file_state=enabled|fragment=x|exec=x|exec_ok=1|flags=--listen 0.0.0.0:56002|pre=|pre_status=|env=",
-            "CSQTT_INV|swgport|iface=csqtt0|port=56002|fw=ufw",
-            "CSQTT_INV|swgport|iface=csqtt2|port=56004|fw=ufw",
-        ).let { it.joinToString("\n", postfix = "\nCSQTT_END|${it.size}\n") }
-        assertEquals(listOf("csqtt2"), SwgPorts.stale(report))
-        assertEquals(emptyList<String>(), SwgPorts.stale("CSQTT_END|0\n"))
+    fun theFixRoundsWordsAndFlagsHold() {
+        // «Повторить» of an install goes over what it left: the flag is kept with the run (EK3)
+        val again = RunRecord(RunRequest(Work.SwgInstall, "swgPanel", swg = SwgSpec(node = SwgNodeAsk("p", "n", false, "e"), again = true)), "swgPanel", 5)
+        assertEquals(true, RunRecord.decode(again.encode())!!.request.swg?.again)
+        assertEquals(false, RunRecord.decode(RunRecord(RunRequest(Work.SwgInstall, "x", swg = SwgSpec()), "x", 5).encode())!!.request.swg?.again)
+        // no «Отменить» once swgPanel's installer or uninstaller runs, nor for a server made through a panel (ES3, O10)
+        val install = RunProgress(RunRequest(Work.SwgInstall, "x"), "x", 0)
+        assertTrue(install.cancellable)
+        assertFalse(install.copy(phase = "swg install").cancellable)
+        assertFalse(install.copy(phase = "uninstall").cancellable)
+        assertFalse(RunProgress(RunRequest(Work.SwgCreate, "x"), "x", 0).cancellable)
+        // the app's own Russian cause shows as it is; a server made through a panel says what the panel holds (O7, O1)
+        val failed = RunEnd(RunRequest(Work.SwgCreate, "x"), "x", "failed-not-rolled-back", cause = "Нода не запустила сервер: порт занят")
+        assertEquals("Нода не запустила сервер: порт занят", RunTexts.shownCause(failed))
+        assertTrue(RunTexts.left(failed)!!.startsWith("Сервер остался в панели"))
+        assertTrue(RunTexts.left(failed.copy(kind = RunEnd.LOST))!!.startsWith("Сервер создаётся через панель"))
+        // a panel before card 2 and card 2's own refusals in words (U11)
+        assertEquals("Нужна swgPanel 1.8.13 или новее: обновите панель", SwgWords.refusal(SwgAnswer.Refused(404, "not_found", "no such route")))
+        assertTrue(SwgWords.refusal(SwgAnswer.Refused(409, "not_reported", "the node has not reported it")).startsWith("Нода ещё не сообщила"))
+        // installed-not-working's reasons, from swgPanel's result file, in words with what to do (O12)
+        for (why in listOf("the panel is installed but did not start", "the local node did not sync with the panel within 40 s",
+            "the panel runs but did not answer within the wait", "the node did not sync with its panel within 40 s",
+            "the panel did not answer within the wait (it may still be issuing its certificate)")) {
+            assertEquals(why, "Проверьте сервер через минуту", RunCauses.said(why)?.advice)
+        }
+        assertEquals("Нода не связалась с панелью за 40 с", RunCauses.said("the node did not sync with its panel within 40 s")?.fact)
     }
 }
