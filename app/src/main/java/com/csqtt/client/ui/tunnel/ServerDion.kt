@@ -355,7 +355,7 @@ internal fun ServerDionPasteSheet(profileArg: String, close: () -> Unit) {
     Sheet(onDismiss = close, title = stringResource(R.string.server_dion_paste_title), subtitle = stringResource(R.string.server_dion_paste_sub), messages = messages) {
         Field(
             stringResource(R.string.server_dion_paste_field), typed, { typed = it; error = null },
-            placeholder = "vc-access-token=…; vc-refresh-token=…", mono = true, error = error,
+            placeholder = stringResource(R.string.server_dion_paste_placeholder), mono = true, error = error,
             hint = stringResource(R.string.server_dion_paste_hint).takeIf { error == null },
             trailing = {
                 IconBtn(Icons.clipboard, stringResource(R.string.action_paste), { copiedText(context).let { typed = it.trim(); send(it) } }, small = true, tint = Csq.colors.muted)

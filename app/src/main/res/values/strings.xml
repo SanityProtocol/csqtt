@@ -669,7 +669,8 @@
     <string name="server_dion_paste_title">Аккаунт Dion для сервера</string>
     <string name="server_dion_paste_sub">Уйдёт на ваш сервер, на телефоне не останется</string>
     <string name="server_dion_paste_field">Cookie входа в Dion</string>
-    <string name="server_dion_paste_hint">vc-access-token и vc-refresh-token одного входа. Один вход — один сервер.</string>
+    <string name="server_dion_paste_hint">vc-authentication-token и vc-refresh-token одного входа. Один вход — один сервер.</string>
+    <string name="server_dion_paste_placeholder">vc-authentication-token=…; vc-refresh-token=…</string>
     <string name="dion_sign_in_title">Вход в Dion для сервера</string>
     <string name="dion_sign_in_note">Вход уйдёт на ваш сервер и сразу сотрётся с телефона.</string>
     <string name="dion_sign_in_sent">Аккаунт Dion отправлен на сервер</string>
@@ -707,7 +708,7 @@
     <string name="server_paste_title">Аккаунт VK для сервера</string>
     <string name="server_paste_sub">Вставьте токен или cookie аккаунта</string>
     <string name="server_paste_field">Токен или cookie</string>
-    <string name="server_paste_placeholder">vk1.a.… или remixsid=…; p=…</string>
+    <string name="server_paste_placeholder">cookie с login.vk.ru или vk1.a.…</string>
     <string name="server_paste_hint">Аккаунт уйдёт на сервер, на телефоне не сохранится</string>
     <string name="server_paste_send">Передать</string>
     <string name="server_move_title">Аккаунт с телефона</string>

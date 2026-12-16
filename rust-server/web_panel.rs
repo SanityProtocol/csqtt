@@ -8268,6 +8268,33 @@ const PANEL_HTML: &str = concat!(
         </div>
     </dialog>
 
+    <!-- card p3-swg-server (the operator, 2026-12-16: users must know how to get the server's sign-ins): the paths the app and a
+         browser give — the app's own buttons by name; a browser's cookies as the app's sign-in reads them (VK: what the
+         browser sends to login.vk.ru, VkWebToken.COOKIE_ORIGIN; Dion: the two cookies dion_server's give takes) -->
+    <dialog id="vkAccountInfoDlg">
+        <h2>Аккаунт VK для сервера</h2>
+        <ul class="proxy-info-list">
+            <li><strong>С телефона — проще всего.</strong> В приложении CSQTT войдите в VK, затем на вкладке «Сервер» у этого сервера: «Аккаунт VK сервера» → «Перенести аккаунт с телефона».</li>
+            <li><strong>Из браузера на компьютере.</strong> Откройте vk.com в приватном окне и войдите. Откройте инструменты разработчика (F12) → «Сеть», в фильтре наберите login.vk.ru и обновите страницу. Выберите любой запрос к login.vk.ru и скопируйте из заголовков запроса значение Cookie — его и вставьте сюда. Закройте окно, не нажимая «Выйти»: выход обрывает этот вход.</li>
+            <li><strong>Какой аккаунт?</strong> Лучше отдельный, не ваш личный: сервер входит им в звонки, когда VK закрывает вход гостям. Подойдёт и токен vk1.a.…, если он у вас уже есть.</li>
+        </ul>
+        <div class="dlg-actions">
+            <button class="btn btn-wide" onclick="document.getElementById('vkAccountInfoDlg').close()">Понятно</button>
+        </div>
+    </dialog>
+
+    <dialog id="dionAccountInfoDlg">
+        <h2>Вход в Dion для сервера</h2>
+        <ul class="proxy-info-list">
+            <li><strong>С телефона — проще всего.</strong> В приложении CSQTT на вкладке «Сервер» у этого сервера: «Аккаунт Dion сервера» → «Войти в Dion». Вход уходит на сервер и на телефоне не остаётся.</li>
+            <li><strong>Из браузера на компьютере.</strong> Откройте dion.vc в приватном окне и войдите. Откройте инструменты разработчика (F12) → «Приложение» → Cookies, скопируйте vc-authentication-token (у старых входов — vc-access-token) и vc-refresh-token и вставьте их одной строкой: «vc-authentication-token=…; vc-refresh-token=…». Закройте окно, не нажимая «Выйти».</li>
+            <li><strong>Один вход — один сервер.</strong> Тот же вход в браузере или на другом сервере обрывает этот. Комнату Dion сервер создаёт сам.</li>
+        </ul>
+        <div class="dlg-actions">
+            <button class="btn btn-wide" onclick="document.getElementById('dionAccountInfoDlg').close()">Понятно</button>
+        </div>
+    </dialog>
+
     <dialog id="profileDlg" class="sheet">
         <div class="dlg-header">
             <h2 id="profileDlgTitle">Новый профиль</h2>
@@ -8596,11 +8623,14 @@ const PANEL_HTML: &str = concat!(
                 </div>
             </div>
             <div class="card">
-                <h3>Аккаунт Dion сервера</h3>
+                <div class="ch">
+                    <h3>Аккаунт Dion сервера</h3>
+                    <span class="btns"><button class="ib sm" type="button" aria-label="Как получить вход в Dion" title="Как получить вход в Dion" onclick="document.getElementById('dionAccountInfoDlg').showModal()"><svg class="ic" aria-hidden="true"><use href="#i-help"></use></svg></button></span>
+                </div>
                 <span class="s" id="dionAccountState">Нет. Dion сервер не использует.</span>
                 <div class="input-group" id="dionAccountGive">
                     <label for="dionAccountInput">Cookie входа в Dion</label>
-                    <input id="dionAccountInput" placeholder="vc-access-token=…; vc-refresh-token=…" autocomplete="off" spellcheck="false">
+                    <input id="dionAccountInput" placeholder="vc-authentication-token=…; vc-refresh-token=…" autocomplete="off" spellcheck="false">
                 </div>
                 <div class="btns">
                     <button class="btn btn-tonal btn-sm" id="dionAccountSaveBtn" onclick="saveDionAccount()">Сохранить</button>
@@ -8613,11 +8643,14 @@ const PANEL_HTML: &str = concat!(
                 <div id="teamsLinksBody"><span class="s">Идут на телефоны, только пока «Звонки» — «По ссылкам».</span></div>
             </div>
             <div class="card">
-                <h3>Аккаунт VK сервера</h3>
+                <div class="ch">
+                    <h3>Аккаунт VK сервера</h3>
+                    <span class="btns"><button class="ib sm" type="button" aria-label="Как получить аккаунт VK" title="Как получить аккаунт VK" onclick="document.getElementById('vkAccountInfoDlg').showModal()"><svg class="ic" aria-hidden="true"><use href="#i-help"></use></svg></button></span>
+                </div>
                 <span class="s" id="vkAccountState">Нет. Сервер входит в звонки гостем — аккаунт не нужен.</span>
                 <div class="input-group" id="vkAccountGive">
-                    <label for="vkAccountInput">Токен или cookie аккаунта</label>
-                    <input id="vkAccountInput" placeholder="vk1.a.… или remixsid=…; p=…" autocomplete="off" spellcheck="false">
+                    <label for="vkAccountInput">Cookie или токен входа в VK</label>
+                    <input id="vkAccountInput" placeholder="cookie с login.vk.ru или vk1.a.…" autocomplete="off" spellcheck="false">
                 </div>
                 <div class="btns">
                     <button class="btn btn-tonal btn-sm" id="vkAccountSaveBtn" onclick="saveVkAccount()">Сохранить</button>
@@ -11706,7 +11739,9 @@ const PANEL_HTML: &str = concat!(
             const note = document.getElementById('dionAccountNote');
             if (note) note.textContent = state === 'ok'
                 ? 'Комната на сервере Dion — одна, постоянная: в неё входят гости сервера. Сервер проверяет её раз в час. Хранится на сервере зашифрованным, в экспорт не попадает.'
-                : 'Как взять: откройте dion.vc в окне инкогнито, войдите, скопируйте cookie vc-access-token и vc-refresh-token (инструменты разработчика → Application → Cookies) и закройте окно, не нажимая «Выйти». Один вход — один сервер.';
+                // card p3-swg-server (the operator, 2026-12-16: the two account cards one shape): how to get a sign-in is the
+                // (?)'s; the card says what it is for, where it is kept, and the one-sign-in rule
+                : 'Нужен, чтобы сервер создал свою комнату Dion и раздавал звонки Dion. Хранится на сервере зашифрованным, в экспорт не попадает. Один вход — один сервер.';
         }
 
         async function saveDionAccount() {
@@ -13076,6 +13111,30 @@ pub(crate) mod tests {
             assert!(page.contains(call) && page.contains(r#"id="qrDlgPlainGroup""#) && page.contains("'Ссылка для CSQTT'"));
         }
         assert!(super::GROUP_SUB_HTML.contains("${c.link_plain ? `<div class=\"row-label\">Для других приложений</div>"));
+    }
+
+    /// Card p3-swg-server (the operator, 2026-12-16): «Аккаунт VK сервера» and «Аккаунт Dion сервера» each have a (?) with how
+    /// to get the sign-in — from the app or a browser — and the two cards read one way: the steps only in the (?), the cookie
+    /// names that work (Dion's access cookie renamed vc-authentication-token on 2026-12-12; VK's the Cookie header the browser
+    /// sends to login.vk.ru, what the app's own sign-in takes).
+    #[test]
+    fn both_server_accounts_say_how_to_get_one_and_read_one_way() {
+        for (dialog, what) in [("vkAccountInfoDlg", "Как получить аккаунт VK"), ("dionAccountInfoDlg", "Как получить вход в Dion")] {
+            assert!(PANEL_HTML.contains(&format!(r#"<dialog id="{dialog}">"#)), "{dialog}");
+            assert!(PANEL_HTML.contains(&format!(r#"aria-label="{what}" title="{what}" onclick="document.getElementById('{dialog}').showModal()""#)), "{dialog}");
+        }
+        assert!(PANEL_HTML.contains("«Аккаунт VK сервера» → «Перенести аккаунт с телефона»") && PANEL_HTML.contains("«Аккаунт Dion сервера» → «Войти в Dion»"));
+        assert!(PANEL_HTML.contains("в фильтре наберите login.vk.ru") && PANEL_HTML.contains("vc-authentication-token (у старых входов — vc-access-token)"));
+        assert!(PANEL_HTML.contains(r#"placeholder="vc-authentication-token=…; vc-refresh-token=…""#));
+        assert!(PANEL_HTML.contains(r#"placeholder="cookie с login.vk.ru или vk1.a.…""#) && !PANEL_HTML.contains("remixsid=…; p=…"));
+        assert!(!PANEL_HTML.contains("Как взять: откройте dion.vc"), "the steps only in the (?)");
+        // each card says where it is kept, in every state: VK in its markup and its script, Dion with and without an account
+        assert_eq!(PANEL_HTML.matches("Хранится на сервере зашифрованным, в экспорт не попадает.").count(), 4);
+        // what the dialog promises, the server takes: both names of Dion's access cookie, and a whole Cookie header for VK
+        let (access, refresh) = crate::dion_server::tests::tokens(3600, 7200);
+        for name in ["vc-authentication-token", "vc-access-token"] {
+            assert!(crate::dion::cookies_of(&format!("other=1; {name}={access}; vc-refresh-token={refresh}; x=y")).is_some(), "{name}");
+        }
     }
 
     #[test]
