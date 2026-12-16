@@ -13115,6 +13115,11 @@ pub(crate) mod tests {
         assert_eq!(PANEL_HTML.matches("showPlainLink(").count(), 2);
         assert_eq!(GROUP_ADMIN_HTML.matches("showPlainLink(").count(), 3, "the list's opener and the hub's");
         assert_eq!(GROUP_ADMIN_HTML.matches("document.getElementById('qrDlgLink').value = link;").count(), 2);
+        // the verify: each dialog's second row says the second link (none: empty), and the hub's opener passes its own client's
+        for page in [PANEL_HTML, GROUP_ADMIN_HTML] {
+            assert!(page.contains("document.getElementById('qrDlgLinkPlain').value = plain || '';"));
+        }
+        assert!(GROUP_ADMIN_HTML.contains("showPlainLink(client.link_plain);"), "the hub's opener");
         // the row «Для других приложений» copies its own link
         for page in [super::CLIENT_SUB_HTML, PANEL_HTML] {
             assert!(page.contains("copyQrDlgLink(this, 'qrDlgLinkPlain')") && page.contains("document.getElementById(field || 'qrDlgLink')"));
