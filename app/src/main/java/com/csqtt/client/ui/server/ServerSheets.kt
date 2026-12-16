@@ -461,26 +461,36 @@ internal fun InstanceDetailsSheet(arg: String, close: () -> Unit) {
     val panel by produceState<PanelAccess?>(null, holder) { value = holder?.let { store.panelAccess(it) } }
     Sheet(onDismiss = close, title = view.title, subtitle = view.name, messages = messages) {
         ValueBox {
-            instanceDetails(view.entry.installation).forEachIndexed { at, (label, value) -> DetailRow(label, value, divided = at > 0) }
+            instanceDetails(view.entry.installation, box?.checkedAt ?: 0L, ::clockText).forEachIndexed { at, (label, value) -> DetailRow(label, value, divided = at > 0) }
         }
-        panel?.let { access -> ValueBox { PanelAccessRows(access) } }
+        panel?.let { access -> ValueBox { PanelAccessRows(access, local = view.entry.installation.claims.panelLocal) } }
         EndRow { Btn(stringResource(R.string.action_close), close, modifier = Modifier.widthIn(min = 140.dp)) }
     }
 }
 
 /**
  * How a server's panel is opened, as a profile holds it: the link — whole —, «Открыть» and «Копировать», the login and
- * the password behind «Показать». In «Подробнее», and under a result that wrote the profile.
+ * the password behind «Показать». In «Подробнее», and under a result that wrote the profile. [local] (card p3-phone-2, D11;
+ * the operator, 2026-12-15 point 6): the panel listens on the server alone (`--web-bind 127.0.0.1`, «Панель только для своего
+ * прокси»), so no outside link opens it — said, with the address on the server to copy for the user's proxy or SSH tunnel.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun PanelAccessRows(access: PanelAccess) {
+internal fun PanelAccessRows(access: PanelAccess, local: Boolean = false) {
     val context = LocalContext.current
     val messages = LocalOwners.current.messages
     // shown until the screen is made again, and no longer: as a password's field does
     var shown by remember { mutableStateOf(false) }
     Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(stringResource(R.string.server_panel_title), style = Type.cardTitle, color = Csq.colors.text)
+        if (local) {
+            Text(stringResource(R.string.server_panel_local), style = Type.sub, color = Csq.colors.text)
+            val address = access.localUrl()
+            Text(address, style = Type.mono, color = Csq.colors.muted)
+            val copied = stringResource(R.string.server_panel_copied)
+            // the address carries the panel's secret path: copied as a password is
+            Btn(stringResource(R.string.server_panel_copy_local), { if (context.copySensitive("panel", address)) messages.show(copied) }, small = true, icon = Icons.copy)
+        } else {
         // whole: it is the address the user types or checks against the browser's
         Text(access.url, style = Type.mono, color = Csq.colors.accentText)
         // side by side where they fit, one under the other on a narrow screen: a word is never cut
@@ -503,6 +513,7 @@ internal fun PanelAccessRows(access: PanelAccess) {
                 small = true, icon = Icons.copy,
             )
         }
+        }
     }
     ValueRow(stringResource(R.string.server_panel_login), access.login, mono = true)
     Row(
@@ -524,6 +535,10 @@ internal fun PanelAccessRows(access: PanelAccess) {
                 .then(if (shown) Modifier else Modifier.semantics { contentDescription = hiddenSaid })
                 .wrapContentHeight(),
         )
+        // card p3-phone-2 (D10; the operator, 2026-12-15 point 10): the icon says that a tap copies — the same copy
+        IconBtn(Icons.copy, stringResource(R.string.server_panel_copy_password), {
+            if (context.copySensitive("password", access.password)) messages.show(passwordCopied)
+        }, small = true, tint = Csq.colors.muted)
         TextBtn(stringResource(if (shown) R.string.server_panel_hide else R.string.server_panel_show), { shown = !shown })
     }
 }

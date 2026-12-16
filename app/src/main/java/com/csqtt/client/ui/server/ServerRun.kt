@@ -355,7 +355,10 @@ internal fun ResultCard(entry: VpsEntry, state: VpsState.Ended) {
     }
     end.profile?.takeIf { end.ok }?.let { profile ->
         val panel by produceState<PanelAccess?>(null, profile, end) { value = store.panelAccess(profile) }
-        panel?.let { ValueBox { PanelAccessRows(it) } }
+        // card p3-phone-2 (D11): the run's own server, as the inspection right after the run read it
+        val local = state.box?.entries?.firstOrNull { com.csqtt.deploy.inspect.InstanceId.of(it.installation) == end.instance }
+            ?.installation?.claims?.panelLocal == true
+        panel?.let { ValueBox { PanelAccessRows(it, local) } }
     }
 }
 

@@ -164,6 +164,13 @@ internal class ServerRecord(
 internal data class RecordWritten(val profile: Int, val name: String, val made: Boolean)
 /** The panel of a profile's server as the profile holds it, for «Подробнее»: its address, sign-in and password. */
 internal data class PanelAccess(val url: String, val login: String, val password: String) {
+    /**
+     * The panel's address on its server itself (card p3-phone-2, D11): [url]'s port and path at 127.0.0.1 — where a panel
+     * behind the user's own proxy listens, and what an SSH tunnel to it opens.
+     */
+    fun localUrl(): String = runCatching { java.net.URI(url) }.getOrNull()?.takeIf { it.port > 0 }
+        ?.let { "https://127.0.0.1:${it.port}${it.rawPath.orEmpty()}" } ?: url
+
     override fun toString(): String = "PanelAccess(url=…)"
 }
 

@@ -1345,6 +1345,9 @@
     <string name="server_keys_cert">SSH-сертификат OpenSSH (необязательно)</string>
     <string name="server_keys_cert_placeholder">если сервер требует сертификат</string>
     <string name="server_keys_remove">Входить по паролю</string>
+    <!-- card p3-phone-2 (D11, D10; the operator, 2026-12-16 «Build as drawn») -->
+    <string name="server_panel_local">Панель открыта только на самом сервере — для вашего прокси или SSH-туннеля.</string>
+    <string name="server_panel_copy_local">Копировать адрес</string>
     <string name="server_panel_title">Доступ к панели</string>
     <string name="server_panel_open">Открыть панель</string>
     <string name="server_panel_copied">Ссылка скопирована</string>

@@ -50,7 +50,10 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import com.csqtt.client.CheckProgress
 import com.csqtt.client.ConnectSlot
 import com.csqtt.client.DeployOwner
@@ -615,7 +618,18 @@ private fun Found(entry: VpsEntry, box: ServerBox, profiles: List<ServerProfile>
     val store = LocalStore.current
     val vpn = LocalVpnStart.current
     val context = LocalContext.current.applicationContext
-    val views = remember(box, entry, profiles) { InstanceViews.of(box, entry.index, entry.host, profiles) }
+    // the clock the cards' «работает …» is read on (card p3-phone-2, D9; the card review's F6): a minute's step while the app
+    // is on the screen, and anew when it comes back — the tab may have stayed composed for days meanwhile
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val nowSeconds by produceState(System.currentTimeMillis() / 1000, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                value = System.currentTimeMillis() / 1000
+                delay(60_000)
+            }
+        }
+    }
+    val views = remember(box, entry, profiles, nowSeconds) { InstanceViews.of(box, entry.index, entry.host, profiles, nowSeconds) }
     // the tunnel as the cards say it: its state's word, and the connection it runs on — never its speeds, and outside the
     // views above, so a change of the state draws the cards' rows again and nothing else (the plan review's round 5)
     val tunnel = TunnelManager.connectionState.collectAsStateWithLifecycle()

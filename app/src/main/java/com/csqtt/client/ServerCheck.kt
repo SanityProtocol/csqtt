@@ -247,6 +247,17 @@ internal object ServerTexts {
         }
     }
 
+    /**
+     * How long an installation runs by [nowSeconds] (card p3-phone-2, D9; the operator, 2026-12-15 point 7, 2026-12-16 «A»):
+     * its age at the check ([uptime], read on the box) and the time since the check ([checkedAt]) — not the age frozen at
+     * the check. A server restarted since reads wrong until the next check, as before. Null with no age read.
+     */
+    fun ageNow(uptime: Long?, checkedAt: Long, nowSeconds: Long): Long? =
+        uptime?.let { if (checkedAt <= 0L) it else it + (nowSeconds - checkedAt).coerceAtLeast(0L) }
+
+    /** When an installation started (epoch seconds): the check's time less its age then; null with no age or no check time. */
+    fun startedAt(uptime: Long?, checkedAt: Long): Long? = uptime?.takeIf { checkedAt > 0L }?.let { checkedAt - it }
+
     /** «3 дня», «4 ч», «12 мин»: one unit, the largest that fits. */
     fun uptime(seconds: Long): String = when {
         seconds >= 86_400 -> (seconds / 86_400).toInt().let { "$it ${plural(it, "день", "дня", "дней")}" }
@@ -292,6 +303,11 @@ internal class ServerBox private constructor(
     val draft: Proposal?,
     /** Why the engine proposes no new server here, in its own words (a seventh instance of ours, no free subnet); null where it does. */
     val noDraft: String? = null,
+    /**
+     * When the report was read (epoch seconds; card p3-phone-2, D9): what an installation's age was measured against. Every
+     * rebuild of a kept box passes its first check's time, never the moment it is made again (DeployOwner).
+     */
+    val checkedAt: Long = 0L,
 ) {
     /** What stops a new install on this VPS. */
     val stops: List<Verdict> = PreflightRules.stops(verdicts)
@@ -338,6 +354,7 @@ internal class ServerBox private constructor(
             return ServerBox(
                 report, preflight, PreflightRules.verdicts(preflight, nowEpochSeconds), inventory, classification,
                 Manager.entries(classification, carried, inventory), Manager.boxIssues(classification), carried, draft, noDraft,
+                nowEpochSeconds,
             )
         }
 
@@ -520,11 +537,11 @@ internal data class TunnelLook(val label: String, val tone: Tone, val busy: Bool
 
 internal object InstanceViews {
     /** The cards of [box] on VPS [vps] at [vpsHost], with the phone's [profiles] put on the servers they connect to. */
-    fun of(box: ServerBox, vps: Int, vpsHost: String, profiles: List<ServerProfile>): List<InstanceView> {
+    fun of(box: ServerBox, vps: Int, vpsHost: String, profiles: List<ServerProfile>, nowSeconds: Long = System.currentTimeMillis() / 1000): List<InstanceView> {
         val on = profilesOn(box, vps, vpsHost, profiles)
         val drift = drift(box, vps, profiles, on)
         return box.entries.map { entry ->
-            view(entry, box, on[entry.installation.name].orEmpty(), drift?.takeIf { it.first === entry }?.second, panelHolder(entry, vps, vpsHost, profiles))
+            view(entry, box, on[entry.installation.name].orEmpty(), drift?.takeIf { it.first === entry }?.second, panelHolder(entry, vps, vpsHost, profiles), nowSeconds)
         }
     }
 
@@ -573,7 +590,7 @@ internal object InstanceViews {
         return if (stale.size == 1 && readable != null) readable to stale.single() else null
     }
 
-    private fun view(entry: Entry, box: ServerBox, profiles: List<ServerProfile>, stale: ServerProfile?, panelHolder: ServerProfile?): InstanceView {
+    private fun view(entry: Entry, box: ServerBox, profiles: List<ServerProfile>, stale: ServerProfile?, panelHolder: ServerProfile?, nowSeconds: Long): InstanceView {
         val install = entry.installation
         val shown = entry.offers.filterNot { it.folded }
         // the removal of a server is never one tap from the list: behind ⋮, with its question. Leftovers' own removal
@@ -593,7 +610,7 @@ internal object InstanceViews {
         return InstanceView(
             key = install.name,
             title = title(install),
-            sub = sub(install),
+            sub = sub(install, ServerTexts.ageNow(install.uptimeSeconds, box.checkedAt, nowSeconds)),
             name = install.name,
             state = state(install.state),
             live = install.state == InstallState.RUNNING,
@@ -626,7 +643,8 @@ internal object InstanceViews {
         return "$product · $whose"
     }
 
-    private fun sub(install: Installation): String {
+    /** [age]: how long the installation runs by now ([ServerTexts.ageNow]); null where the inspection read no age. */
+    private fun sub(install: Installation, age: Long?): String {
         if (install.state == InstallState.LEFTOVER) {
             return if (Manager.hasDatabase(install)) "служба удалена · база клиентов сохранена"
             else "файлы в ${install.stores.firstOrNull()?.dir ?: install.name} · службы нет"
@@ -641,7 +659,7 @@ internal object InstanceViews {
         // server whose start just failed reads «перезапускается» alone (card p3-server-envpass)
         val restarts = Regex("(\\d+) restarts").find(install.detail)?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it > 0 }
         val how = when (install.state) {
-            InstallState.RUNNING -> "работает" + (install.uptimeSeconds?.let { " " + ServerTexts.uptime(it) } ?: "")
+            InstallState.RUNNING -> "работает" + (age?.let { " " + ServerTexts.uptime(it) } ?: "")
             InstallState.CRASH_LOOPING ->
                 restarts?.let { "$it ${ServerTexts.plural(it, "перезапуск", "перезапуска", "перезапусков")}" } ?: ServerTexts.stateNote(install.detail)
             else -> ServerTexts.stateNote(install.detail)
@@ -775,7 +793,7 @@ internal fun vpsLine(entry: VpsEntry, state: VpsState, time: (Long) -> String): 
 }
 
 /** «Подробнее»: what the inspection read of one installation, a label and a value each; what it did not read is left out. */
-internal fun instanceDetails(install: Installation): List<Pair<String, String>> {
+internal fun instanceDetails(install: Installation, checkedAt: Long = 0L, time: (Long) -> String = { "" }): List<Pair<String, String>> {
     val unit = install.units.firstOrNull()
     val proc = install.procs.firstOrNull()
     val store = install.stores.firstOrNull()
@@ -797,8 +815,10 @@ internal fun instanceDetails(install: Installation): List<Pair<String, String>> 
         listOfNotNull(install.claims.udpPort?.let { "UDP $it" }, install.claims.webPort?.let { "панель $it" })
             .takeIf { it.isNotEmpty() }?.let { "Порты" to it.joinToString(" · ") },
         install.uptimeSeconds?.let { up ->
+            // card p3-phone-2 (D9): the moment it started, which never goes stale; the age where the check time is unknown
+            val started = ServerTexts.startedAt(up, checkedAt)?.let { time(it * 1000) }?.takeIf { it.isNotEmpty() }
             "Запущен" to listOfNotNull(
-                ServerTexts.uptime(up), restarts?.let { "$it ${ServerTexts.plural(it, "перезапуск", "перезапуска", "перезапусков")}" },
+                started ?: ServerTexts.uptime(up), restarts?.let { "$it ${ServerTexts.plural(it, "перезапуск", "перезапуска", "перезапусков")}" },
             ).joinToString(" · ")
         },
     )

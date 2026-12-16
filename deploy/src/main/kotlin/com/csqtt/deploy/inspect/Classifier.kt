@@ -35,7 +35,12 @@ data class Claims(
     val subnet: String?,
     val configDir: String?,
     val names: Set<String>,
-)
+    /** The panel's `--web-bind` (card p3-phone-2, D11): `127.0.0.1` for a panel behind the user's own proxy; null for all addresses. */
+    val webBind: String? = null,
+) {
+    /** The panel listens on the server alone: no link from outside opens it. */
+    val panelLocal: Boolean get() = webBind == "127.0.0.1"
+}
 
 data class Installation(
     val owner: Owner,
@@ -368,6 +373,7 @@ object Classifier {
             subnet = subnet,
             configDir = stores.firstOrNull()?.dir,
             names = (units.map { it.id } + containers.map { it.name } + containers.map { it.image }).toSet(),
+            webBind = flags["--web-bind"]?.takeIf { it.isNotEmpty() },
         )
     }
 
