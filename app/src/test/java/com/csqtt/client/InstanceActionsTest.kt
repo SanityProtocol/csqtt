@@ -57,6 +57,12 @@ class InstanceActionsTest {
         assertTrue(view.sub, view.sub.startsWith("systemd · 7 перезапусков"))
         assertEquals(listOf("Починить", "Журнал"), view.row())
         assertEquals("«Починить» ставит тот же выпуск заново, база клиентов остаётся", view.note)
+        // ours on an older build: the repair puts on the build the app carries (Proposer's REPAIR of ours), and says what that
+        // build turns on, as a stock server's move does (card p3-swg-connect; p3-prepublish's finding)
+        val older = views(Reports.report(more = Reports.ours("0a1b2c", 1, state = "activating", version = "2.5.9"))).single()
+        assertEquals(listOf("Починить", "Журнал"), older.row())
+        assertEquals("«Починить» поставит сборку 2.6.0 вместо 2.5.9, база клиентов остаётся; старые приложения перестанут подключаться, " +
+            "пока в панели сервера включена «Защита от сканеров»", older.note)
     }
 
     @Test

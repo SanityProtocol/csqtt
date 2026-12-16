@@ -1500,4 +1500,6 @@
     <string name="swg_panel_none">Выберите панель или введите код из неё</string>
     <string name="swg_changes">Что изменится</string>
     <string name="swg_will_master_kept">Панель swgPanel по адресу %1$s на этом сервере, с прежним входом.</string>
+    <string name="swg_profile_stale">профиль устарел</string>
+    <string name="swg_server_start_in_panel">Сервер остановлен: запустите его в панели</string>
 </resources>

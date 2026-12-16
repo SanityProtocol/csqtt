@@ -68,12 +68,19 @@ internal enum class Work(val action: Action?) {
     SwgUninstall(null),
 
     /** A csqtt server made by the panel on its node, and this phone's device on it: no run.sh unit, the panel's calls. */
-    SwgCreate(null);
+    SwgCreate(null),
+
+    /**
+     * «Подключиться» on a server of a swgPanel node with no profile for it on the phone (card p3-swg-connect; the operator
+     * 2026-12-16, «A: like a standalone card»): this phone's device on [RunRequest.target], the profile from it — a
+     * read-back, as [Connect] is; nothing is made on the server.
+     */
+    SwgConnect(null);
 
     val removes: Boolean get() = this == Remove || this == RemoveWithStore || this == RemoveLeftovers
 
     /** Nothing runs on the server: its connection is read, no more. */
-    val readsOnly: Boolean get() = this == Connect
+    val readsOnly: Boolean get() = this == Connect || this == SwgConnect
 
     companion object {
         fun of(action: Action): Work? = entries.firstOrNull { it.action == action }
@@ -122,9 +129,7 @@ internal data class SwgSpec(
 internal data class SwgNodeAsk(val panel: String, val name: String, val docker: Boolean, val endpoint: String)
 
 /** A server asked of panel [panel] on its node [node]: the four values of the panel's own create sheet. */
-internal data class SwgServerAsk(val panel: String, val node: String, val iface: String, val host: String, val port: Int, val subnet: String,
-    /** «Подключиться» on a server the node has: this phone's device and its profile only, nothing made on the server (§1.8). */
-    val deviceOnly: Boolean = false)
+internal data class SwgServerAsk(val panel: String, val node: String, val iface: String, val host: String, val port: Int, val subnet: String)
 
 /**
  * «Создать новый»'s form (F-CreateNewP3; P3 B4b-2): the ports, the interface and the subnet as the form holds them (the
@@ -337,6 +342,8 @@ internal object DeployPlans {
             }
             // the panel makes it: nothing runs here, the owner drives the panel's calls (DeployOwner.swgCreate)
             Work.SwgCreate -> return Planned(null, null, certificate = false, fresh = false, name = request.swg?.server?.iface.orEmpty())
+            // this phone's device on a server the node has (card p3-swg-connect): the owner asks the panel, nothing runs here
+            Work.SwgConnect -> return Planned(null, null, certificate = false, fresh = false, name = request.target)
             Work.FixBox -> {
                 val problem = box.classification.problems.firstOrNull { it.code == request.target } ?: refuse("$CHANGED: этой проблемы на нём больше нет")
                 val fix = BoxRepair.plan(problem, box.inventory.dockerStopped) ?: refuse("Для этой проблемы исправления нет")
@@ -412,7 +419,7 @@ internal object DeployPlans {
                 Planned(Maintenance.restore(install, using, choice), id(), certificate = true, fresh = true, name = install.name, version = using.version)
             }
             // (answered above, before an installation is looked for)
-            Work.Create, Work.FixBox, Work.Resume, Work.SwgInstall, Work.SwgUninstall, Work.SwgCreate -> refuse("Это действие здесь не запускается")
+            Work.Create, Work.FixBox, Work.Resume, Work.SwgInstall, Work.SwgUninstall, Work.SwgCreate, Work.SwgConnect -> refuse("Это действие здесь не запускается")
         }
     }
 
@@ -459,7 +466,7 @@ internal data class RunProgress(
     val written: RecordWritten? = null,
 ) {
     /** The engine cannot stop a run inside its switch (run.sh: «the run finishes or undoes itself»), nor one that ended. */
-    val cancellable: Boolean get() = !cancelling && !over && phase !in UNSTOPPABLE && request.work != Work.SwgCreate
+    val cancellable: Boolean get() = !cancelling && !over && phase !in UNSTOPPABLE && request.work != Work.SwgCreate && request.work != Work.SwgConnect
 
     /** The step that turns is done, and [title] turns after it. */
     fun step(title: String, fact: String? = null): RunProgress =
@@ -590,7 +597,7 @@ internal data class RunRecord(
                 node?.let { n -> put("node", JSONObject().put("panel", n.panel).put("name", n.name).put("docker", n.docker).put("endpoint", n.endpoint)) }
                 server?.let { v ->
                     put("server", JSONObject().put("panel", v.panel).put("node", v.node).put("iface", v.iface).put("host", v.host)
-                        .put("port", v.port).put("subnet", v.subnet).put("device_only", v.deviceOnly))
+                        .put("port", v.port).put("subnet", v.subnet))
                 }
             }
 
@@ -601,8 +608,7 @@ internal data class RunRecord(
             },
             o.optJSONObject("node")?.let { n -> SwgNodeAsk(n.getString("panel"), n.getString("name"), n.optBoolean("docker"), n.optString("endpoint")) },
             o.optJSONObject("server")?.let { v ->
-                SwgServerAsk(v.getString("panel"), v.getString("node"), v.getString("iface"), v.getString("host"), v.getInt("port"), v.getString("subnet"),
-                    v.optBoolean("device_only"))
+                SwgServerAsk(v.getString("panel"), v.getString("node"), v.getString("iface"), v.getString("host"), v.getInt("port"), v.getString("subnet"))
             },
             o.optBoolean("keep_data"),
             o.optBoolean("again"),
@@ -809,6 +815,7 @@ internal object RunTexts {
         Work.SwgInstall -> "Идёт установка swgPanel"
         Work.SwgUninstall -> "Идёт удаление swgPanel"
         Work.SwgCreate -> "Идёт создание сервера"
+        Work.SwgConnect -> "Получаем устройство в панели"
     }
 
     /** The work as a line of the notification and of the log: «Установка sqc-3f2a1c». */
@@ -825,6 +832,7 @@ internal object RunTexts {
         Work.SwgInstall -> "Установка swgPanel"
         Work.SwgUninstall -> "Удаление swgPanel"
         Work.SwgCreate -> "Сервер CSQTT на swgPanel"
+        Work.SwgConnect -> "Подключение к"
     }.let { if (name.isEmpty()) it else "$it $name" }
 
     /** The result's heading. */
@@ -857,9 +865,8 @@ internal object RunTexts {
             Work.FixBox -> "Исправлено"
             Work.SwgInstall -> "Установлено: swgPanel" + end.version.takeIf { it.isNotEmpty() }?.let { " $it" }.orEmpty()
             Work.SwgUninstall -> "swgPanel удалена"
-            Work.SwgCreate -> if (end.request.swg?.server?.deviceOnly == true) {
-                if (end.profileMade) "Профиль «${end.profileName}» создан" else "Профиль «${end.profileName}» обновлён"
-            } else "Установлено:$version".removeSuffix(":") + end.instance.takeIf { it.isNotEmpty() }?.let { " · $it" }.orEmpty()
+            Work.SwgCreate -> "Установлено:$version".removeSuffix(":") + end.instance.takeIf { it.isNotEmpty() }?.let { " · $it" }.orEmpty()
+            Work.SwgConnect -> if (end.profileMade) "Профиль «${end.profileName}» создан" else "Профиль «${end.profileName}» обновлён"
         }
     }
 
@@ -898,6 +905,7 @@ internal object RunTexts {
         Work.SwgInstall -> "установить swgPanel"
         Work.SwgUninstall -> "удалить swgPanel"
         Work.SwgCreate -> "создать сервер на swgPanel"
+        Work.SwgConnect -> "получить устройство в панели"
     }
 
     /** A good end in a few words, after its VPS's name (§0 item 26, change 2): «Albania: сервер обновлён». */
@@ -914,6 +922,7 @@ internal object RunTexts {
         Work.SwgInstall -> "swgPanel установлена"
         Work.SwgUninstall -> "swgPanel удалена"
         Work.SwgCreate -> "сервер на swgPanel создан"
+        Work.SwgConnect -> "профиль «${end.profileName}» " + if (end.profileMade) "создан" else "обновлён"
     }
 
     /**
@@ -932,8 +941,8 @@ internal object RunTexts {
      * profile [written], and — for a run that [connects] — the VPN, [vpn] as it stands: waiting while the read-back goes on,
      * at work once the start was asked, done once the tunnel is on.
      */
-    fun connectRows(written: RecordWritten?, connects: Boolean, vpn: RowState = RowState.Pending): List<RunStep> = listOfNotNull(
-        RunStep(running(Work.Connect), if (written != null) RowState.Done else RowState.Active),
+    fun connectRows(written: RecordWritten?, connects: Boolean, vpn: RowState = RowState.Pending, work: Work = Work.Connect): List<RunStep> = listOfNotNull(
+        RunStep(running(work), if (written != null) RowState.Done else RowState.Active),
         if (written == null) RunStep("Профиль на телефоне", RowState.Pending)
         else RunStep("Профиль «${written.name}» " + if (written.made) "создан" else "обновлён", RowState.Done),
         RunStep("Включаем VPN", vpn).takeIf { connects },
@@ -944,9 +953,8 @@ internal object RunTexts {
         end.cancelled -> "Сервер остался таким, каким был до начала."
         // a server made through a panel runs nothing on the box by itself: the panel holds what was made (the review's O1, O7)
         // («Подключиться» makes nothing: it asks this phone's device of a server that exists — the verify's V-owner-6)
-        end.request.work == Work.SwgCreate && end.request.swg?.server?.deviceOnly == true && end.kind == RunEnd.LOST ->
-            "Подключитесь снова: приложение доведёт дело до конца."
-        end.request.work == Work.SwgCreate && end.request.swg?.server?.deviceOnly == true && end.kind.startsWith("failed") -> null
+        end.request.work == Work.SwgConnect && end.kind == RunEnd.LOST -> "Подключитесь снова: приложение доведёт дело до конца."
+        end.request.work == Work.SwgConnect && end.kind.startsWith("failed") -> null
         end.request.work == Work.SwgCreate && end.kind == RunEnd.LOST -> "Сервер создаётся через панель. Подключитесь снова: приложение доведёт дело до конца."
         end.request.work == Work.SwgCreate && end.kind.startsWith("failed") -> "Сервер остался в панели: «Повторить» доведёт дело до конца, или удалите его в панели."
         end.kind == RunEnd.NOT_STARTED -> "На сервере ничего не изменено."
@@ -973,7 +981,7 @@ internal object RunTexts {
 
     /** The profile's line of a result that wrote one. */
     fun profile(end: RunEnd): String? = when {
-        end.profileName.isEmpty() || end.request.work == Work.Connect -> null
+        end.profileName.isEmpty() || end.request.work == Work.Connect || end.request.work == Work.SwgConnect -> null
         end.profileMade -> "Профиль «${end.profileName}» создан: адрес, порт и пароль подключения прочитаны с сервера"
         else -> "Профиль «${end.profileName}» обновлён с сервера"
     }

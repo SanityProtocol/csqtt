@@ -206,8 +206,11 @@ private fun VpsBody(entry: VpsEntry, state: VpsState, profiles: List<ServerProfi
             // other run, and one followed again after the process died (no list), is the run's card
             val box = state.box
             val target = state.run.request.target
-            if (state.run.request.work == Work.Connect && box != null && box.entries.any { it.installation.name == target }) {
-                Found(entry, box, profiles, reading = state.run)
+            // (a swgPanel server's read-back the same, in its row of the panel card: card p3-swg-connect)
+            if (state.run.request.work == Work.Connect && box != null && box.entries.any { it.installation.name == target } ||
+                state.run.request.work == Work.SwgConnect && box?.swg?.servers?.any { it.iface == target } == true
+            ) {
+                Found(entry, box!!, profiles, reading = state.run)
             } else {
                 RunCard(entry.index, state.run)
             }
@@ -656,7 +659,10 @@ private fun Found(entry: VpsEntry, box: ServerBox, profiles: List<ServerProfile>
     val swgHost = box.swg?.takeIf { it.role != null }
     var removingSwg by rememberSaveable(entry.index) { mutableStateOf(false) }
     if (swgHost != null) {
-        SwgPanelCard(entry.index, box, swgHost, onAdd = { nav.open(Routes.runConfirm(entry.index, Routes.CONFIRM_CREATE)) }, onRemove = { removingSwg = true })
+        SwgPanelCard(
+            entry.index, box, swgHost, onAdd = { nav.open(Routes.runConfirm(entry.index, Routes.CONFIRM_CREATE)) }, onRemove = { removingSwg = true },
+            runsOn = runsOn, look = look, reading = reading, said = said,
+        )
         if (removingSwg) {
             Sheet(onDismiss = { removingSwg = false }, title = stringResource(R.string.swg_remove_title)) {
                 SwgRemoveBody(entry.index, swgHost) { removingSwg = false }
@@ -667,8 +673,8 @@ private fun Found(entry: VpsEntry, box: ServerBox, profiles: List<ServerProfile>
         if (swgHost != null && box.swgOwned(view.entry)) continue
         val slot = view.connectSlot(runsOn)
         Instance(
-            view, slot, look, reading?.takeIf { it.request.target == view.key },
-            said?.takeIf { it.connects && it.end.request.target == view.key },
+            view, slot, look, reading?.takeIf { it.request.work == Work.Connect && it.request.target == view.key },
+            said?.takeIf { it.connects && it.end.request.work == Work.Connect && it.end.request.target == view.key },
             onAction = { shown ->
                 when (shown.action) {
                     // what changes nothing on the server asks nothing first: the journal is read, the connection is read back

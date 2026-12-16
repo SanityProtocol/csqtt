@@ -297,4 +297,30 @@ internal data class SwgCode(val text: String, val url: String, val pin: String) 
     }
 }
 
+/**
+ * A swgPanel server's row on «Сервер» as a standalone card (card p3-swg-connect; the operator 2026-12-16, «A: like a
+ * standalone card»): the phone's profiles for it — those the app wrote for this VPS's server [iface] (`VPS_REF` +
+ * `SWG_REF`; one node a box), by slot — and its [ConnectSlot] by the same rules as a standalone card's.
+ */
+internal object SwgRows {
+    fun profiles(vps: Int, iface: String, profiles: List<ServerProfile>, refs: Map<Int, SwgRef>): List<ServerProfile> =
+        profiles.filter { it.vps == vps && refs[it.index]?.iface == iface }.sortedBy { it.index }
+
+    /** The profile whose port is not the one the box shows for the server (the panel moved it); never for a port unshown. */
+    fun stale(mine: List<ServerProfile>, port: Int?): ServerProfile? = mine.firstOrNull { port != null && it.port != port }
+
+    /** [runsOn]: the profile the tunnel is on, null while it is off. */
+    fun slot(mine: List<ServerProfile>, port: Int?, runsOn: Int?): ConnectSlot = when {
+        stale(mine, port) != null -> ConnectSlot.Refresh
+        runsOn != null && mine.any { it.index == runsOn } -> ConnectSlot.On
+        mine.isEmpty() -> ConnectSlot.ReadAndConnect
+        else -> ConnectSlot.Connect
+    }
+
+    /** The row's line: the standalone card's words for the phone's profiles; a moved port's, as a standalone card says it. */
+    fun note(mine: List<ServerProfile>, port: Int?): String? = stale(mine, port)?.let {
+        "На сервере UDP $port, в профиле «${it.name}» — ${it.port}. «Обновить с сервера» прочитает данные из панели"
+    } ?: InstanceViews.phoneProfiles(mine, connectable = true)
+}
+
 private fun sha256Hex(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }

@@ -3405,6 +3405,19 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         }
     }
 
+    /**
+     * The profiles the app wrote for swgPanel servers, each with its ref (card p3-swg-connect): written as imported links,
+     * they are no own server's profiles ([serverProfiles]); a server row on «Сервер» finds its own among them.
+     */
+    internal val swgServerProfiles: Flow<List<Pair<ServerProfile, SwgRef>>> = dataStore.data.map { prefs ->
+        profileEntries(prefs).mapNotNull { e ->
+            val ref = prefs[getProfileKey(SWG_REF, e.index)]?.let(SwgRef::parse) ?: return@mapNotNull null
+            // a link keeps its server's address in the link itself, not in the profile's own address keys
+            val link = parseCsqttLink(e.link)
+            ServerProfile(e.index, e.name, link?.host ?: e.peer, link?.port ?: e.port, linkedVps(prefs, e.index)) to ref
+        }
+    }.distinctUntilChanged()
+
     /** The swgPanel server each profile was made from (SwgRef), by profile. */
     internal suspend fun swgRefs(): Map<Int, SwgRef> {
         val prefs = dataStore.data.first()

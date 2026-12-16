@@ -3,12 +3,15 @@ package com.csqtt.client
 import android.content.Context
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
+import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.csqtt.client.ui.shell.vpnConsent
 import com.csqtt.deploy.plan.Version
 import com.csqtt.deploy.run.Attached
 import com.csqtt.deploy.run.CancelOutcome
@@ -71,6 +74,7 @@ class CreateSwgTest {
     /** The box and the panel on it: what the app asked of them is kept. */
     private class Server(@Volatile var swg: String) : Opener {
         val calls = CopyOnWriteArrayList<String>()
+        val opens = java.util.concurrent.atomic.AtomicInteger()
         @Volatile var started: RunPlan? = null
         /** The ports the app recorded on the box (`INV swgport`), by interface. */
         @Volatile var ports: List<String> = emptyList()
@@ -80,6 +84,10 @@ class CreateSwgTest {
         @Volatile var dropAtWait = false
         /** The link drops whenever a run is followed (a 1-vCPU box busy with a module build). */
         @Volatile var attachDrops = false
+        /** The port the panel's device answer names (card p3-swg-connect: a server it moved). */
+        @Volatile var devicePort = 56002
+        /** The node's own servers on the box (`INV unit` + `proc`), as its inspection shows them (card p3-swg-connect). */
+        @Volatile var node: List<String> = emptyList()
         /** How the next runs end, in turn; then ok. */
         val ends = java.util.concurrent.ConcurrentLinkedQueue<String>()
 
@@ -95,8 +103,8 @@ class CreateSwgTest {
                 path == "nodes/n1/csqtt/defaults" -> ok(JSONObject().put("iface", "csqtt0").put("host", HOST).put("port", 56002)
                     .put("subnet", "10.66.66.0/24").put("line", "2.5").put("build", "2.6.0"))
                 path == "nodes/n1/csqtt" -> ok(JSONObject(body).put("state", "starting"))
-                path == "nodes/n1/csqtt/csqtt0/device" -> ok(JSONObject().put("host", HOST).put("port", 56002).put("password", "DevPass16chars000")
-                    .put("hashes", JSONArray()))
+                path == "nodes/n1/csqtt/csqtt0/device" -> ok(JSONObject().put("host", HOST).put("port", devicePort).put("password", "DevPass16chars000")
+                    .put("hashes", JSONArray().put("E".repeat(20))))
                 path == "nodes/n1" && dropAtWait -> throw com.csqtt.deploy.ssh.SshError(com.csqtt.deploy.ssh.SshFailure.CLOSED, "the link dropped")
                 path == "nodes/n1" -> ok(node())
                 else -> SwgRelayed.Answer(404, "{}")
@@ -110,9 +118,9 @@ class CreateSwgTest {
                     .put("build", "2.6.0-1").put("state", "running"))
             })
 
-        override fun open(access: VpsAccess, pins: HostKeyPins, stage: (CheckStage, RootWay?) -> Unit): Box = object : Box {
+        override fun open(access: VpsAccess, pins: HostKeyPins, stage: (CheckStage, RootWay?) -> Unit): Box = opens.incrementAndGet().let { object : Box {
             override fun inspect(reach: List<String>): String =
-                report(swg, ports.map { "CSQTT_INV|swgport|iface=$it|port=5600${it.last()}|fw=ufw" })
+                report(swg, ports.map { "CSQTT_INV|swgport|iface=$it|port=5600${it.last()}|fw=ufw" } + node)
             override fun start(runId: String, plan: RunPlan): StartOutcome = StartOutcome.Started(runId).also { started = plan }
             override fun attach(runId: String, onEvent: (RunEvent) -> Unit): Attached {
                 if (attachDrops) throw com.csqtt.deploy.ssh.SshError(com.csqtt.deploy.ssh.SshFailure.CLOSED, "the link dropped")
@@ -134,7 +142,7 @@ class CreateSwgTest {
             override fun fwOpen(iface: String, port: Int): Result<String> = Result.success("ufw").also { calls += "fw-open $iface $port" }
             override fun fwClose(ifaces: List<String>): Result<String> = Result.success("closed").also { calls += "fw-close " + ifaces.joinToString(",") }
             override fun close() {}
-        }
+        } }
     }
 
     @get:Rule
@@ -392,5 +400,103 @@ class CreateSwgTest {
         assertEquals("first-pass-1234", plan.secrets["pass"])
         assertEquals("", plan.values["ports"])
         Unit
+    }
+
+    // ---- card p3-swg-connect: the server row's «Подключиться» as a standalone card's --------------------------------------
+
+    /** csqtt0 running on this box's node, on UDP [port] (the unit keeps `${SWG_LISTEN}`; the process has it expanded). */
+    private fun csqtt0(port: Int) = listOf(
+        "CSQTT_INV|unit|id=swg-csqtt-csqtt0.service|load=loaded|active=active|sub=running|result=success|status=0|restarts=0|pid=9|" +
+            "file_state=enabled|fragment=/etc/systemd/system/swg-csqtt-csqtt0.service|exec=/opt/swg-csqtt/csqtt0/csqtt|exec_ok=1|" +
+            "flags=--listen \${SWG_LISTEN} --iface csqtt0|pre=|pre_status=|env=",
+        "CSQTT_INV|proc|pid=9|exe=/opt/swg-csqtt/csqtt0/csqtt|deleted=0|comm=csqtt|unit=swg-csqtt-csqtt0.service|ctr=|tun=csqtt0|sha=|" +
+            "flags=--listen 0.0.0.0:$port --iface csqtt0",
+    )
+
+    private val vpnStarts = CopyOnWriteArrayList<android.content.Intent>()
+
+    /** A test of the row's tap: the VPN's start recorded, Android's question answered beforehand (ServerPlainTest's way). */
+    private fun <T> startsRecorded(block: () -> T): T {
+        val send = startSend
+        val consent = vpnConsent
+        startSend = { _, intent -> vpnStarts += intent }
+        vpnConsent = { null }
+        ShellTestKit.aVkAccountOnThePhone()
+        try {
+            return block()
+        } finally {
+            startSend = send
+            vpnConsent = consent
+            ShellTestKit.noTestAccount()
+        }
+    }
+
+    private fun swgRow() {
+        compose.waitUntil(15_000) { shown("Сервер") }
+        compose.onAllNodes(hasText("Сервер")).onLast().performClick()
+        compose.waitUntil(10_000) { shown("Проверить сервер") }
+        compose.onNodeWithText("Проверить сервер").performScrollTo().performClick()
+        compose.waitUntil(15_000) { shown("CSQTT · csqtt0") }
+    }
+
+    /** No profile for it: the line says so; the tap's run is drawn in the row, makes no server, and starts the VPN at its end. */
+    @Test
+    fun aRowWithNoProfileGetsTheDeviceInsideItAndStartsTheVpn() = startsRecorded {
+        server.node = csqtt0(56002)
+        server.listed = true
+        ActivityScenario.launch(MainActivity::class.java).use {
+            swgRow()
+            assertTrue(shown("Профиля на телефоне нет: «Подключиться» создаст его и включит VPN"))
+            compose.onAllNodes(hasText("Подключиться")).onFirst().performScrollTo().performClick()
+            compose.waitUntil(20_000) { vpnStarts.isNotEmpty() }
+            assertTrue("never the creation's card", !shown("Идёт создание сервера") && !shown("Отменить"))
+            assertTrue(server.calls.toString(), "POST nodes/n1/csqtt/csqtt0/device" in server.calls && "POST nodes/n1/csqtt" !in server.calls)
+            val profile = runBlocking { store.swgRefs() }.entries.single { it.value.iface == "csqtt0" }.key
+            assertEquals(profile, vpnStarts.single().getIntExtra(CsqttConstants.General.EXTRA_RUN_PROFILE, -1))
+            Unit
+        }
+    }
+
+    /** Its profile on the phone: the line names it; the tap starts the VPN on it at once, with no SSH and no run. */
+    @Test
+    fun aRowWithItsProfileConnectsAtOnceWithoutTheServer() = startsRecorded {
+        server.node = csqtt0(56002)
+        val link = SwgDevice("$HOST", 56002, "DevPass16chars000", listOf("E".repeat(20)), emptyList(), emptyList(), "", "", false).link("Тестовый csqtt0")
+        val (profile, _) = checkNotNull(runBlocking { store.saveSwgProfile(link, null, "Тестовый csqtt0", vps, SwgRef("vps:$vps", "n1", "csqtt0")) })
+        ActivityScenario.launch(MainActivity::class.java).use {
+            swgRow()
+            // (the row's profiles come by their own flow, a moment after the list)
+            compose.waitUntil(10_000) { shown("Профиль на телефоне: «Тестовый csqtt0»") }
+            val calls = server.calls.size
+            val opened = server.opens.get()
+            compose.onAllNodes(hasText("Подключиться")).onFirst().performScrollTo().performClick()
+            compose.waitUntil(10_000) { vpnStarts.isNotEmpty() }
+            assertEquals(profile, vpnStarts.single().getIntExtra(CsqttConstants.General.EXTRA_RUN_PROFILE, -1))
+            assertEquals("no panel call", calls, server.calls.size)
+            assertEquals("no SSH", opened, server.opens.get())
+            assertEquals(null, deploy.active.value)
+            Unit
+        }
+    }
+
+    /** The panel moved the server's port: «профиль устарел» and «Обновить с сервера», which rewrites it and starts no VPN. */
+    @Test
+    fun aRowWhosePortMovedRefreshesItsProfileWithoutTheVpn() = startsRecorded {
+        server.node = csqtt0(56004)
+        server.listed = true
+        server.devicePort = 56004
+        val link = SwgDevice("$HOST", 56002, "DevPass16chars000", listOf("E".repeat(20)), emptyList(), emptyList(), "", "", false).link("Тестовый csqtt0")
+        val (profile, _) = checkNotNull(runBlocking { store.saveSwgProfile(link, null, "Тестовый csqtt0", vps, SwgRef("vps:$vps", "n1", "csqtt0")) })
+        ActivityScenario.launch(MainActivity::class.java).use {
+            swgRow()
+            compose.waitUntil(10_000) { shown("профиль устарел") && shown("На сервере UDP 56004, в профиле «Тестовый csqtt0» — 56002", substring = true) }
+            compose.onAllNodes(hasText("Обновить с сервера")).onFirst().performScrollTo().performClick()
+            compose.waitUntil(20_000) { "POST nodes/n1/csqtt/csqtt0/device" in server.calls && deploy.active.value == null }
+            assertTrue(vpnStarts.isEmpty())
+            // rewritten in place: the same profile, the panel's port now (the review's T1: a refresh that wrote nothing stays red)
+            val (written, _) = runBlocking { store.swgServerProfiles.first() }.single { it.second.iface == "csqtt0" }
+            assertEquals(profile to 56004, written.index to written.port)
+            Unit
+        }
     }
 }

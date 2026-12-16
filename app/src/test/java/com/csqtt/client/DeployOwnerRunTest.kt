@@ -99,6 +99,14 @@ class DeployOwnerRunTest {
         override suspend fun dropKey(vps: Int, password: String?) {
             keys += "drop $vps ${password ?: "kept"}"; order?.add("drop")
         }
+
+        /** swgPanel's profiles (card p3-swg-connect): the ones written, by the ref they carry. */
+        val swgWritten = java.util.concurrent.CopyOnWriteArrayList<SwgRef>()
+
+        override suspend fun swgProfile(vps: Int, into: Int?, link: String, name: String, ref: SwgRef): RecordWritten? {
+            swgWritten += ref
+            return RecordWritten(9, "Хельсинки 2", made = into == null)
+        }
     }
 
     private val writes = Writes()
@@ -129,6 +137,9 @@ class DeployOwnerRunTest {
         val signIns = java.util.concurrent.CopyOnWriteArrayList<String>()
         var refuse: (VpsAccess) -> SshError? = { null }
         var installFails: SshError? = null
+        /** The panel at this box's local door, through the relay: what it answers each app-API call (card p3-swg-connect). */
+        var panel: (String, String) -> com.csqtt.deploy.run.SwgRelayed = { _, _ -> com.csqtt.deploy.run.SwgRelayed.Failed("no panel") }
+        val panelCalls = java.util.concurrent.CopyOnWriteArrayList<String>()
         var removeFails: SshError? = null
         val keyLines = java.util.concurrent.CopyOnWriteArrayList<String>()
 
@@ -177,6 +188,10 @@ class DeployOwnerRunTest {
                 override fun keptPlan(runId: String): String? = keptPlan
                 override fun readBack(id: String, fallbackHost: String): Connection = connection().also { readBacks += id }
                 override fun journal(id: String): List<String> = journal
+                override fun swgCode(): Result<String> = Result.success("swga1_" + java.util.Base64.getUrlEncoder().withoutPadding()
+                    .encodeToString("""{"u":"","k":"","t":"n.s"}""".toByteArray()))
+                override fun swgApi(token: String, method: String, path: String, body: String): com.csqtt.deploy.run.SwgRelayed =
+                    this@Server.panel(method, path).also { panelCalls += "$method $path" }
                 override fun close() {
                     closes.incrementAndGet()
                 }
@@ -1674,5 +1689,69 @@ class DeployOwnerRunTest {
         server.connection = { throw ReadBackFailed("the read-back has no udp_port") }
         assertTrue(owner.run(3, RunRequest(Work.Connect, ours, profile = 6)))
         assertFalse(ended(owner).end.connects)
+    }
+
+    // ---- card p3-swg-connect: «Подключиться» on a swgPanel server with no profile on the phone ----------------------------
+
+    private fun panelOk(data: org.json.JSONObject) = com.csqtt.deploy.run.SwgRelayed.Answer(200, org.json.JSONObject().put("ok", true)
+        .put("panel", org.json.JSONObject().put("version", "1.8.12").put("url", "https://203.0.113.5")).put("data", data).toString())
+
+    private fun aMaster(): String {
+        val key = "c".repeat(64)
+        server.panel = { _, path ->
+            when {
+                path == "pair" -> panelOk(org.json.JSONObject().put("token", "swgat_test"))
+                path == "nodes?key=$key" || path == "nodes/n1" -> panelOk(org.json.JSONObject().put("id", "n1").put("name", "Хельсинки")
+                    .put("servers", org.json.JSONArray().put(org.json.JSONObject().put("iface", "csqtt1").put("port", 56002).put("build", "2.6.0-1").put("state", "running"))))
+                path == "nodes/n1/csqtt/csqtt1/device" -> panelOk(org.json.JSONObject().put("host", "203.0.113.5").put("port", 56002)
+                    .put("password", "DevPass16chars000").put("hashes", org.json.JSONArray()))
+                else -> com.csqtt.deploy.run.SwgRelayed.Answer(404, "{}")
+            }
+        }
+        return "CSQTT_PRE|swg|panel=bare|panel_state=active|node=bare|node_state=active|version=1.8.12|domain=203.0.113.5|port=443|" +
+            "base=|panel_url=http://127.0.0.1:8088|node_key=$key|recovery=0|kept=|acme=0"
+    }
+
+    @Test
+    fun `a swgPanel server's connect gets this phone's device in the run and hands its profile to the VPN start`() {
+        val owner = checked(Reports.report(more = listOf(aMaster())))
+        owner.outsideUdp = { _, _, _ -> true }
+        assertTrue(owner.run(3, RunRequest(Work.SwgConnect, "csqtt1"), connects = true))
+        // the panel and the node found in the run, from the box: nothing asked before it (the plan review's round 3)
+        await("its end") { owner.connects.value != null || owner.states.value[3] is VpsState.Ended }
+        assertEquals(owner.states.value[3].toString(), 3 to 9, owner.connects.value!!.let { it.vps to it.profile })
+        assertEquals(listOf(SwgRef("vps:3", "n1", "csqtt1")), writes.swgWritten.toList())
+        // nothing made on the server: no create, no port
+        assertFalse(server.panelCalls.toString(), server.panelCalls.any { it == "POST nodes/n1/csqtt" })
+        assertTrue(server.panelCalls.contains("POST nodes/n1/csqtt/csqtt1/device"))
+    }
+
+    @Test
+    fun `a swgPanel server's refresh rewrites its profile and starts no VPN`() {
+        val owner = checked(Reports.report(more = listOf(aMaster())))
+        owner.outsideUdp = { _, _, _ -> true }
+        assertTrue(owner.run(3, RunRequest(Work.SwgConnect, "csqtt1"), connects = false))
+        await("its end") { writes.swgWritten.isNotEmpty() && owner.busy.value.not() }
+        assertNull(owner.connects.value)
+        assertEquals("csqtt1", writes.swgWritten.single().iface)
+    }
+
+    /** The review's F1: a node that does not run the server (stopped in the panel) keeps the profile and starts no VPN. */
+    @Test
+    fun `a swgPanel server the panel holds stopped is no VPN start`() {
+        val owner = checked(Reports.report(more = listOf(aMaster())))
+        owner.outsideUdp = { _, _, _ -> true }
+        val running = server.panel
+        server.panel = { method, path ->
+            if (path == "nodes/n1") panelOk(org.json.JSONObject().put("id", "n1").put("servers", org.json.JSONArray()
+                .put(org.json.JSONObject().put("iface", "csqtt1").put("port", 56002).put("state", "stopped"))))
+            else running(method, path)
+        }
+        assertTrue(owner.run(3, RunRequest(Work.SwgConnect, "csqtt1"), connects = true))
+        await("its end") { writes.swgWritten.isNotEmpty() && !owner.busy.value }
+        assertNull("no VPN start", owner.connects.value)
+        assertEquals("the profile kept", "csqtt1", writes.swgWritten.single().iface)
+        // one look at the node, never the 3-minute wait of a server made now
+        assertEquals(1, server.panelCalls.count { it == "GET nodes/n1" })
     }
 }

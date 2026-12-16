@@ -36,19 +36,30 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.csqtt.client.ConnectSlot
+import com.csqtt.client.GoodEnd
 import com.csqtt.client.R
+import com.csqtt.client.RecordWritten
+import com.csqtt.client.RowState
+import com.csqtt.client.RunProgress
 import com.csqtt.client.RunRequest
+import com.csqtt.client.RunTexts
 import com.csqtt.client.ServerBox
+import com.csqtt.client.ServerProfile
+import com.csqtt.client.ServerTexts
 import com.csqtt.client.SwgNodeAsk
 import com.csqtt.client.SwgPanel
 import com.csqtt.client.SwgRead
+import com.csqtt.client.SwgRows
 import com.csqtt.client.SwgServerAsk
 import com.csqtt.client.SwgSpec
 import com.csqtt.client.SwgTexts
+import com.csqtt.client.Tone
+import com.csqtt.client.TunnelLook
+import com.csqtt.client.TunnelManager
 import com.csqtt.client.VpsEntry
 import com.csqtt.client.Work
 import com.csqtt.client.copySensitive
-import com.csqtt.client.ServerTexts
 import com.csqtt.client.ui.components.Btn
 import com.csqtt.client.ui.components.BtnKind
 import com.csqtt.client.ui.components.Card
@@ -59,6 +70,8 @@ import com.csqtt.client.ui.components.Field
 import com.csqtt.client.ui.components.IconBtn
 import com.csqtt.client.ui.components.Loader
 import com.csqtt.client.ui.components.RadioMark
+import com.csqtt.client.ui.components.StatusPill
+import com.csqtt.client.ui.components.Steps
 import com.csqtt.client.ui.components.SwitchRow
 import com.csqtt.client.ui.components.TextBtn
 import com.csqtt.client.ui.components.ValueBox
@@ -66,12 +79,16 @@ import com.csqtt.client.ui.design.Csq
 import com.csqtt.client.ui.design.Icons
 import com.csqtt.client.ui.design.Type
 import com.csqtt.client.ui.profiles.copiedText
+import com.csqtt.client.ui.shell.LocalNav
 import com.csqtt.client.ui.shell.LocalOwners
 import com.csqtt.client.ui.shell.LocalStore
+import com.csqtt.client.ui.shell.LocalVpnStart
 import com.csqtt.client.ui.shell.SecretDrafts
+import com.csqtt.client.ui.shell.connectTo
 import com.csqtt.deploy.inspect.SwgHost
 import com.csqtt.deploy.run.SwgInstall
 import com.csqtt.deploy.run.SwgMaster
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
@@ -471,10 +488,19 @@ private fun SwgServerForm(vps: Int, entry: VpsEntry, box: ServerBox, read: SwgRe
  * с сервера».
  */
 @Composable
-internal fun SwgPanelCard(vps: Int, box: ServerBox, host: SwgHost, onAdd: () -> Unit, onRemove: () -> Unit) {
+internal fun SwgPanelCard(
+    vps: Int, box: ServerBox, host: SwgHost, onAdd: () -> Unit, onRemove: () -> Unit,
+    runsOn: Int? = null, look: TunnelLook? = null, reading: RunProgress? = null, said: GoodEnd? = null,
+) {
     val context = LocalContext.current
     val owners = LocalOwners.current
     val store = LocalStore.current
+    val nav = LocalNav.current
+    val vpn = LocalVpnStart.current
+    // the profiles the app wrote for swgPanel servers, with their refs (card p3-swg-connect)
+    val swgProfiles by store.swgServerProfiles.collectAsStateWithLifecycle(initialValue = emptyList())
+    val profiles = swgProfiles.map { it.first }
+    val refs = swgProfiles.associate { it.first.index to it.second }
     val panels by produceState<List<SwgPanel>>(emptyList(), vps) { value = store.swgPanels() }
     val access = panels.any { it.vps == vps || (it.url.isNotEmpty() && it.url.trimEnd('/').equals(host.nodePanelUrl.trimEnd('/'), ignoreCase = true)) }
     // read again when a check settles a lost install's login (the verify's V-owner-5)
@@ -521,8 +547,17 @@ internal fun SwgPanelCard(vps: Int, box: ServerBox, host: SwgHost, onAdd: () -> 
                 }
             }
         }
-        val scope = rememberCoroutineScope()
+        val connecting = stringResource(R.string.server_card_connecting)
+        val refreshing = stringResource(R.string.server_card_refreshing)
         host.servers.forEach { server ->
+            // a standalone card's «Подключиться», by the phone's state for this server (card p3-swg-connect)
+            val mine = SwgRows.profiles(vps, server.iface, profiles, refs)
+            val slot = SwgRows.slot(mine, server.port, runsOn)
+            val running = reading?.takeIf { it.request.work == Work.SwgConnect && it.request.target == server.iface }
+            val started = said?.takeIf { it.connects && it.end.request.work == Work.SwgConnect && it.end.request.target == server.iface }
+            fun start(connects: Boolean) {
+                if (!owners.deploy.swgConnect(vps, server.iface, connects)) owners.messages.show(context.getString(R.string.server_run_wait))
+            }
             Column(
                 Modifier.fillMaxWidth().background(Csq.colors.surface).padding(horizontal = 14.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -534,12 +569,35 @@ internal fun SwgPanelCard(vps: Int, box: ServerBox, host: SwgHost, onAdd: () -> 
                             stringResource(if (server.running) R.string.swg_state_running else R.string.swg_server_stopped)), style = Type.sub, color = Csq.colors.muted)
                     }
                     if (server.running) Chip(stringResource(R.string.swg_state_running), kind = ChipKind.Ok, dot = true, small = true)
+                    if (slot == ConnectSlot.Refresh) Chip(stringResource(R.string.swg_profile_stale), kind = ChipKind.Warn, small = true)
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    // this phone's device on it, and its profile (the panel's; nothing changes on the server)
-                    Btn(stringResource(R.string.swg_connect), {
-                        scope.launch { owners.deploy.swgConnect(vps, server.iface)?.let { owners.messages.show(it) } }
-                    }, Modifier.weight(1f), kind = BtnKind.Primary, small = true)
+                SwgRows.note(mine, server.port)?.let { Text(it, style = Type.sub, color = Csq.colors.text) }
+                when {
+                    running != null -> Steps(RunTexts.connectRows(running.written, running.connects, work = Work.SwgConnect).map { it.step() })
+                    started != null -> {
+                        val end = started.end
+                        val on = if (slot == ConnectSlot.On && look?.tone == Tone.Ok) RowState.Done else RowState.Active
+                        Steps(RunTexts.connectRows(RecordWritten(end.profile ?: -1, end.profileName, end.profileMade), true, on, Work.SwgConnect).map { it.step() })
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    val wide = Modifier.weight(1f)
+                    when {
+                        running != null -> Btn(if (running.connects) connecting else refreshing, {}, wide, kind = BtnKind.Primary, small = true, busy = true)
+                        // read back, the VPN being started: still the one tap's, busy, until the tunnel runs on it (as a card's F4)
+                        started != null && slot != ConnectSlot.On -> Btn(connecting, {}, wide, kind = BtnKind.Primary, small = true, busy = true)
+                        slot == ConnectSlot.On && look != null -> StatusPill(look.label, look.tone.chip(), look.busy, wide.defaultMinSize(minHeight = 40.dp))
+                        // the panel moved the server's port: the profile read again, the VPN left as it is
+                        slot == ConnectSlot.Refresh -> Btn(stringResource(R.string.home_refresh_server), { start(connects = false) }, wide, kind = BtnKind.Primary, small = true)
+                        // its profile on the phone: the pick and the start, no SSH
+                        slot == ConnectSlot.Connect && server.running -> Btn(stringResource(R.string.swg_connect), {
+                            mine.firstOrNull()?.let { profile -> TunnelManager.scope.launch(Dispatchers.Main) { connectTo(context, nav, owners, store, profile.index, vpn) } }
+                        }, wide, kind = BtnKind.Primary, small = true)
+                        // a stopped server: nothing to connect to — it is started in the panel (the review's F1)
+                        !server.running -> Text(stringResource(R.string.swg_server_start_in_panel), wide, style = Type.sub, color = Csq.colors.muted)
+                        // none: this phone's device in the panel, the profile, the VPN — in this row
+                        else -> Btn(stringResource(R.string.swg_connect), { start(connects = true) }, wide, kind = BtnKind.Primary, small = true)
+                    }
                     Btn(stringResource(R.string.swg_in_panel), {
                         (host.pagesUrl ?: host.nodePanelUrl.takeIf { it.startsWith("https://") })?.let { url ->
                             runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, url.toUri()).apply { addCategory(Intent.CATEGORY_BROWSABLE) }) }

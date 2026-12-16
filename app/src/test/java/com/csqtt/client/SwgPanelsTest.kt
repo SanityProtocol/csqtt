@@ -87,6 +87,9 @@ class SwgPanelsTest {
         assertFalse(install.copy(phase = "swg install").cancellable)
         assertFalse(install.copy(phase = "uninstall").cancellable)
         assertFalse(RunProgress(RunRequest(Work.SwgCreate, "x"), "x", 0).cancellable)
+        // card p3-swg-connect: a server's device asked of a panel is no run to stop either, and reads like a read-back
+        assertFalse(RunProgress(RunRequest(Work.SwgConnect, "csqtt1"), "csqtt1", 0).cancellable)
+        assertTrue(Work.SwgConnect.readsOnly)
         // the app's own Russian cause shows as it is; a server made through a panel says what the panel holds (O7, O1)
         val failed = RunEnd(RunRequest(Work.SwgCreate, "x"), "x", "failed-not-rolled-back", cause = "Нода не запустила сервер: порт занят")
         assertEquals("Нода не запустила сервер: порт занят", RunTexts.shownCause(failed))
@@ -102,5 +105,35 @@ class SwgPanelsTest {
             assertEquals(why, "Проверьте сервер через минуту", RunCauses.said(why)?.advice)
         }
         assertEquals("Нода не связалась с панелью за 40 с", RunCauses.said("the node did not sync with its panel within 40 s")?.fact)
+    }
+
+    /**
+     * Card p3-swg-connect (the operator, «A: like a standalone card»): a swgPanel server's row takes its profile, its slot and
+     * its line by a standalone card's rules.
+     */
+    @Test
+    fun aSwgServersRowConnectsAsAStandaloneCardDoes() {
+        val p1 = ServerProfile(4, "Albania 2", "157.228.66.67", 56002, vps = 1)
+        val p2 = ServerProfile(6, "Albania 3", "157.228.66.67", 56002, vps = 1)
+        val other = ServerProfile(5, "Другой VPS", "198.51.100.1", 56002, vps = 2)
+        val standalone = ServerProfile(2, "Albania", "157.228.66.67", 57605, vps = 1)
+        val refs = mapOf(4 to SwgRef("vps:1", "n1", "csqtt1"), 6 to SwgRef("vps:1", "n1", "csqtt1"), 5 to SwgRef("vps:2", "n9", "csqtt1"))
+        // its own: this VPS's, for this server; never another VPS's of the same name, never a standalone server's
+        val mine = SwgRows.profiles(1, "csqtt1", listOf(p2, other, standalone, p1), refs)
+        assertEquals(listOf(4, 6), mine.map { it.index })
+        assertEquals(emptyList<ServerProfile>(), SwgRows.profiles(1, "csqtt2", listOf(p1, p2), refs))
+        // the slot: none → read and connect; one, the VPN off → connect; on it → its word; the panel moved its port → refresh
+        assertEquals(ConnectSlot.ReadAndConnect, SwgRows.slot(emptyList(), 56002, null))
+        assertEquals(ConnectSlot.Connect, SwgRows.slot(mine, 56002, null))
+        assertEquals(ConnectSlot.Connect, SwgRows.slot(mine, 56002, standalone.index))
+        assertEquals(ConnectSlot.On, SwgRows.slot(mine, 56002, 6))
+        assertEquals(ConnectSlot.Refresh, SwgRows.slot(mine, 56004, 4))
+        // a port the box does not show (a stopped server) is never a moved one
+        assertEquals(ConnectSlot.Connect, SwgRows.slot(mine, null, null))
+        // the line: a standalone card's words
+        assertEquals("Профиля на телефоне нет: «Подключиться» создаст его и включит VPN", SwgRows.note(emptyList(), 56002))
+        assertEquals("Профиль на телефоне: «Albania 2»", SwgRows.note(listOf(p1), 56002))
+        assertEquals("Профили на телефоне: «Albania 2», «Albania 3»", SwgRows.note(mine, 56002))
+        assertEquals("На сервере UDP 56004, в профиле «Albania 2» — 56002. «Обновить с сервера» прочитает данные из панели", SwgRows.note(mine, 56004))
     }
 }

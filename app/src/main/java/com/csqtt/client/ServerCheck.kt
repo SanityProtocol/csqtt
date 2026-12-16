@@ -720,16 +720,27 @@ internal object InstanceViews {
         val moved = if (ProtectionLines.of(entry.installation.build).isEmpty()) "клиенты подключатся как раньше" else CUT_BY_MOVE
         return when {
             first == Action.UPDATE_FROM_21 -> "После обновления клиенты 2.1 перестанут подключаться: им нужна новая ссылка"
-            first == Action.REPAIR && entry.installation.owner == Owner.OURS -> "«Починить» ставит тот же выпуск заново, база клиентов остаётся"
+            // ours on an older build: the repair puts on the build the app carries, as the plan does (Proposer's UPDATE/REPAIR of
+            // ours), and with it what that build keeps on (the planning session's p3-prepublish finding, its A1 words)
+            first == Action.REPAIR && entry.installation.owner == Owner.OURS -> Version.parse(entry.installation.build?.version.orEmpty())
+                ?.takeIf { carried > it }?.let { installed -> "«Починить» поставит сборку $carried вместо $installed, база клиентов остаётся; $moved" }
+                ?: "«Починить» ставит тот же выпуск заново, база клиентов остаётся"
             first == Action.REPAIR -> "«Починить» перенесёт сервер на $carried с клиентами и паролями; $moved"
             first == Action.RESTORE -> "«Восстановить» вернёт сервер под тем же именем, с паролями клиентов"
             first == Action.UPDATE && entry.installation.owner != Owner.OURS -> "Переедет на $carried с клиентами и паролями; $moved"
-            // what the phone holds for it, never «подключён»: that word is the VPN's alone (§0 item 26, R1)
-            profiles.size == 1 -> "Профиль на телефоне: «${profiles.single().name}»"
-            profiles.size > 1 -> "Профили на телефоне: " + profiles.joinToString(", ") { "«${it.name}»" }
-            connectable -> "Профиля на телефоне нет: «Подключиться» создаст его и включит VPN"
-            else -> null
+            else -> phoneProfiles(profiles, connectable)
         }
+    }
+
+    /**
+     * What the phone holds for a server, never «подключён»: that word is the VPN's alone (§0 item 26, R1); a swgPanel server's
+     * row says it in the same words (card p3-swg-connect).
+     */
+    internal fun phoneProfiles(profiles: List<ServerProfile>, connectable: Boolean): String? = when {
+        profiles.size == 1 -> "Профиль на телефоне: «${profiles.single().name}»"
+        profiles.size > 1 -> "Профили на телефоне: " + profiles.joinToString(", ") { "«${it.name}»" }
+        connectable -> "Профиля на телефоне нет: «Подключиться» создаст его и включит VPN"
+        else -> null
     }
 
     internal fun shownAction(offer: Offer, carried: Version, ours: Boolean = true, base: Boolean = true): ShownAction {

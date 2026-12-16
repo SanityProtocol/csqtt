@@ -104,7 +104,7 @@ internal fun InstanceCard(
  * when it changes.
  */
 @Composable
-private fun StatusPill(text: String, kind: ChipKind, busy: Boolean, modifier: Modifier = Modifier) {
+internal fun StatusPill(text: String, kind: ChipKind, busy: Boolean, modifier: Modifier = Modifier) {
     val colors = Csq.colors
     val (ground, ink) = when (kind) {
         ChipKind.Ok -> colors.okSoft to colors.ok
