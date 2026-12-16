@@ -617,7 +617,9 @@ impl VkServer {
     /// The account the owner gives (D2): checked with VK first (a web token minted from the cookies, or the token's
     /// call token), its user id learned, then kept sealed in place of any other. The old one's call and token go.
     pub async fn give(&self, given: Given) -> Result<Status> {
-        let cookies = given.cookies.trim().trim_start_matches("Cookie:").trim().to_owned();
+        // a pasted line may carry the header's name, in either case: DevTools shows an HTTP/2 request's as «cookie»
+        let cookies = given.cookies.trim();
+        let cookies = cookies.get(..7).filter(|name| name.eq_ignore_ascii_case("cookie:")).map_or(cookies, |_| &cookies[7..]).trim().to_owned();
         let token = given.token.trim().to_owned();
         let via = match given.via.as_str() {
             "sign-in" | "move" => given.via.clone(),
@@ -1746,6 +1748,23 @@ pub(crate) mod tests {
     fn given_cookies(script: &Script) -> Given {
         script.answer_with_cookies("web_token", minted(777), &["remixir=new; path=/", "httoken=; Max-Age=0"]);
         Given { cookies: "remixsid=s; remixir=old; httoken=h".into(), token: String::new(), via: "sign-in".into() }
+    }
+
+    /// Card p3-swg-server (the review): csqttPanel's (?) sends the owner to DevTools for the Cookie header of a request to
+    /// login.vk.ru, and DevTools names an HTTP/2 request's header in lower case: a pasted line may begin «cookie:» as well as
+    /// «Cookie:», and VK gets the cookies alone either way.
+    #[tokio::test]
+    async fn a_pasted_cookie_line_may_begin_with_its_header_name_in_either_case() {
+        for (n, line) in ["Cookie: remixsid=s; remixir=old", "cookie: remixsid=s; remixir=old", "COOKIE:remixsid=s; remixir=old", " remixsid=s; remixir=old "].into_iter().enumerate() {
+            let dir = dir(&format!("cookie-case-{n}"));
+            let script = Arc::new(Script::default());
+            let vk = server(&dir, &script);
+            script.answer("web_token", minted(777));
+            vk.give(Given { cookies: line.into(), token: String::new(), via: String::new() }).await.unwrap();
+            let sent = script.sent.lock().unwrap().iter().find(|(method, _, _)| method == "web_token").and_then(|(_, _, cookie)| cookie.clone());
+            assert_eq!(sent.as_deref(), Some("remixsid=s; remixir=old"), "{line}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[tokio::test]

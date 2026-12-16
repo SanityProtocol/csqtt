@@ -388,7 +388,7 @@ mod tests {
         assert_eq!(row, r#"{"given":"d1","guests":"ok","state":"ok"}"#);
         assert!(!row.contains(&access) && !row.contains(&refresh));
         let refused = take(&vk, Kind::Dion, &give("d2", "nothing-dion-takes")).await;
-        assert!(refused.given_err.contains("vc-access-token"), "{}", refused.given_err);
+        assert!(refused.given_err.contains("vc-authentication-token (или vc-access-token)"), "{}", refused.given_err);
         assert_eq!(vk.dion.status().state, "ok", "the account before it stays");
         assert_eq!(take(&vk, Kind::Dion, &removal("d3")).await.given_err, "");
         assert_eq!(super::row(&vk, Kind::Dion, &Taken { given: "d3".into(), given_err: String::new() }), r#"{"given":"d3","guests":"ok","state":"none"}"#);
@@ -464,6 +464,8 @@ mod tests {
         assert!(!due(Some(&last), &one, at + Duration::from_secs(55)));
         assert!(due(Some(&last), &one, at + HEARTBEAT), "the heartbeat");
         assert!(due(Some(&last), &two, at + Duration::from_secs(5)), "a count moved");
+        // the node believes streams.json for 90 s from its mtime: an idle server's next write lands before that
+        assert!(HEARTBEAT + EVERY < Duration::from_secs(90));
     }
 
     #[test]

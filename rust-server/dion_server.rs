@@ -162,7 +162,7 @@ impl Dion {
     /// The account the owner pastes (D29: its two cookies): checked with Dion — refreshed first when its access token has
     /// under an hour left, then `whoami` must be an account — and kept sealed in place of any other.
     pub async fn give(&self, given: &str) -> Result<Status> {
-        let (access, refresh) = dion::cookies_of(given).context("Нужны cookie vc-access-token и vc-refresh-token входа в Dion")?;
+        let (access, refresh) = dion::cookies_of(given).context("Нужны cookie vc-authentication-token (или vc-access-token) и vc-refresh-token входа в Dion")?;
         let _one = self.refreshing.lock().await;
         let mut account = Account { access, refresh, refused: String::new() };
         if left(&account.refresh) == 0 {

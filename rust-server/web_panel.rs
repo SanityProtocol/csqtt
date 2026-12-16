@@ -8275,7 +8275,7 @@ const PANEL_HTML: &str = concat!(
         <h2>Аккаунт VK для сервера</h2>
         <ul class="proxy-info-list">
             <li><strong>С телефона — проще всего.</strong> В приложении CSQTT войдите в VK, затем на вкладке «Сервер» у этого сервера: «Аккаунт VK сервера» → «Перенести аккаунт с телефона».</li>
-            <li><strong>Из браузера на компьютере.</strong> Откройте vk.com в приватном окне и войдите. Откройте инструменты разработчика (F12) → «Сеть», в фильтре наберите login.vk.ru и обновите страницу. Выберите любой запрос к login.vk.ru и скопируйте из заголовков запроса значение Cookie — его и вставьте сюда. Закройте окно, не нажимая «Выйти»: выход обрывает этот вход.</li>
+            <li><strong>Из браузера на компьютере.</strong> Откройте vk.com в обычном окне браузера и войдите. Откройте инструменты разработчика (F12) → «Сеть», в фильтре наберите login.vk.ru и обновите страницу. Выберите любой запрос к login.vk.ru и скопируйте из заголовков запроса значение Cookie — его и вставьте сюда. Не выходите из VK в этом браузере: выход обрывает и вход сервера.</li>
             <li><strong>Какой аккаунт?</strong> Лучше отдельный, не ваш личный: сервер входит им в звонки, когда VK закрывает вход гостям. Подойдёт и токен vk1.a.…, если он у вас уже есть.</li>
         </ul>
         <div class="dlg-actions">
@@ -11810,8 +11810,8 @@ const PANEL_HTML: &str = concat!(
             if (note) note.textContent = state !== 'ok'
                 ? 'Запасной путь для «С сервера»: сервер войдёт через этот аккаунт, если VK закроет вход гостям. Хранится на сервере зашифрованным, в экспорт не попадает.'
                 : used
-                    ? 'Сервер вернётся к гостям сам, как только VK снова их пустит.'
-                    : 'Для «С сервера»: сервер войдёт через этот аккаунт, только если VK закроет вход гостям.';
+                    ? 'Сервер вернётся к гостям сам, как только VK снова их пустит. Хранится на сервере зашифрованным, в экспорт не попадает.'
+                    : 'Для «С сервера»: сервер войдёт через этот аккаунт, только если VK закроет вход гостям. Хранится на сервере зашифрованным, в экспорт не попадает.';
             // card p3-dion: either provider is the other's reserve, so a working Dion account offers it too
             const offered = guests === 'ok' || state === 'ok' || dionWorksNow;
             const option = document.getElementById('vkCallsServerOption');
@@ -13101,7 +13101,8 @@ pub(crate) mod tests {
         }
         // the pages: the second link and «Ссылка для CSQTT» only while there is one
         let page = super::render_client_sub_html("Маша", "csqtt://full", Some("csqtt://plain"));
-        assert!(page.contains(r#"value="csqtt://plain""#) && page.contains(r#"<div class="row-label">Ссылка для CSQTT</div>"#));
+        assert!(page.contains(r#"<input id="qrDlgLink" readonly="" value="csqtt://full""#) && page.contains(r#"<input id="qrDlgLinkPlain" readonly="" value="csqtt://plain""#));
+        assert!(page.contains(r#"<div class="row-label">Ссылка для CSQTT</div>"#));
         assert!(!page.contains("__PLAIN_HIDDEN__") && !page.contains("__CSQTT_LINK_PLAIN__"));
         let page = super::render_client_sub_html("Маша", "csqtt://full", None);
         assert!(page.contains(r#"<div class="row-label" hidden>Ссылка для CSQTT</div>"#) && page.contains(r#"<div class="link-block" hidden>"#));
@@ -13110,7 +13111,58 @@ pub(crate) mod tests {
         for (page, call) in [(PANEL_HTML, "showPlainLink(client.link_plain);"), (GROUP_ADMIN_HTML, "showPlainLink(activeClient.link_plain);")] {
             assert!(page.contains(call) && page.contains(r#"id="qrDlgPlainGroup""#) && page.contains("'Ссылка для CSQTT'"));
         }
+        // each opener of a QR dialog says the second link (or none): the definition and one call an opener
+        assert_eq!(PANEL_HTML.matches("showPlainLink(").count(), 2);
+        assert_eq!(GROUP_ADMIN_HTML.matches("showPlainLink(").count(), 3, "the list's opener and the hub's");
+        assert_eq!(GROUP_ADMIN_HTML.matches("document.getElementById('qrDlgLink').value = link;").count(), 2);
+        // the row «Для других приложений» copies its own link
+        for page in [super::CLIENT_SUB_HTML, PANEL_HTML] {
+            assert!(page.contains("copyQrDlgLink(this, 'qrDlgLinkPlain')") && page.contains("document.getElementById(field || 'qrDlgLink')"));
+        }
+        assert!(GROUP_ADMIN_HTML.contains("copyQrLink('qrDlgLinkPlain')") && GROUP_ADMIN_HTML.contains("document.getElementById(field || 'qrDlgLink')"));
+        assert!(super::GROUP_SUB_HTML.contains(r#"<input class="link-input" readonly value="${esc(c.link_plain)}""#));
+        assert!(super::GROUP_SUB_HTML.contains("copyCardLink(this, '${esc(c.link_plain)}')"));
         assert!(super::GROUP_SUB_HTML.contains("${c.link_plain ? `<div class=\"row-label\">Для других приложений</div>"));
+    }
+
+    /// Card p3-swg-server §4 (the review): the second link through the real handlers — a client's page and the owner's, the
+    /// group's page and the group admin's data give it while the links carry our app's keys; the feeds, read by our app,
+    /// give the one link, the full one.
+    #[tokio::test]
+    async fn the_second_link_reaches_each_page_that_gives_one_and_no_feed() {
+        use axum::extract::{Path, State};
+        async fn text(response: axum::response::Response) -> String {
+            String::from_utf8(axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap()
+        }
+        let app = router_app("");
+        let host = "203.0.113.7"; // router_app's configured address: every link dials it
+        let (full, plain, owner_plain) = {
+            let mut db = app.db.write().await;
+            db.vk_calls = crate::model::VK_CALLS_HASHES.into();
+            let entry = crate::model::PasswordEntry { name: "Маша".into(), group_id: "g1".into(), sub_uuid: "masha-sub".into(), ..Default::default() };
+            db.passwords.insert("masha-password-01".into(), entry.clone());
+            let plain = super::make_entry_link_plain(host, 46000, "masha-password-01", &entry, &db).expect("«По ссылкам»: a second link");
+            (make_entry_link(host, 46000, "masha-password-01", &entry, &db), plain, super::make_main_link_plain(host, 46000, &db).unwrap())
+        };
+        assert_ne!(full, plain);
+        let state = || super::WebState { app: app.clone() };
+        let headers = axum::http::HeaderMap::new;
+        let page = text(super::client_sub_page(State(state()), Path("masha-sub".to_owned()), headers(), None).await).await;
+        let row = |id: &str, link: &str| format!(r#"<input id="{id}" readonly="" value="{}""#, super::html_escape(link));
+        assert!(page.contains(&row("qrDlgLink", &full)) && page.contains(&row("qrDlgLinkPlain", &plain)), "a client's page");
+        let page = text(super::client_sub_page(State(state()), Path("owner-sub".to_owned()), headers(), None).await).await;
+        assert!(page.contains(&row("qrDlgLinkPlain", &owner_plain)), "the owner's page");
+        let page = text(super::group_sub_page(State(state()), Path("group-sub".to_owned()), headers(), None).await).await;
+        assert!(page.contains(&format!(r#""link":"{full}","link_plain":"{plain}""#)), "the group's page");
+        let admin: serde_json::Value = serde_json::from_str(&text(super::group_admin_data_get(State(state()), Path("group-admin".to_owned())).await).await).unwrap();
+        assert_eq!((admin["clients"][0]["link"].as_str(), admin["clients"][0]["link_plain"].as_str()), (Some(full.as_str()), Some(plain.as_str())), "the group admin's");
+        // the feeds: one link, the full one
+        let feed: serde_json::Value = serde_json::from_str(&text(super::group_sub_json(State(state()), Path("group-sub".to_owned()), headers(), None).await).await).unwrap();
+        assert_eq!(feed["clients"][0]["link"], full.as_str());
+        assert!(feed["clients"][0].get("link_plain").is_none(), "the group's feed");
+        let single = text(super::client_sub_json(State(state()), Path("masha-sub".to_owned()), headers(), None).await).await;
+        assert!(single.contains(&full) && !single.contains(&plain), "the client's feed");
+        let _ = std::fs::remove_dir_all(&app.config_dir);
     }
 
     /// Card p3-swg-server (the operator, 2026-12-16): «Аккаунт VK сервера» and «Аккаунт Dion сервера» each have a (?) with how
@@ -13125,11 +13177,19 @@ pub(crate) mod tests {
         }
         assert!(PANEL_HTML.contains("«Аккаунт VK сервера» → «Перенести аккаунт с телефона»") && PANEL_HTML.contains("«Аккаунт Dion сервера» → «Войти в Dion»"));
         assert!(PANEL_HTML.contains("в фильтре наберите login.vk.ru") && PANEL_HTML.contains("vc-authentication-token (у старых входов — vc-access-token)"));
+        // VK's browser path in an ordinary window (the operator, 2026-12-16 «Ordinary window»): a private one blocks another
+        // site's cookies, and login.vk.ru is another site than vk.com
+        assert!(PANEL_HTML.contains("Откройте vk.com в обычном окне браузера и войдите.") && !PANEL_HTML.contains("vk.com в приватном окне"));
+        assert!(PANEL_HTML.contains("Не выходите из VK в этом браузере: выход обрывает и вход сервера."));
         assert!(PANEL_HTML.contains(r#"placeholder="vc-authentication-token=…; vc-refresh-token=…""#));
         assert!(PANEL_HTML.contains(r#"placeholder="cookie с login.vk.ru или vk1.a.…""#) && !PANEL_HTML.contains("remixsid=…; p=…"));
         assert!(!PANEL_HTML.contains("Как взять: откройте dion.vc"), "the steps only in the (?)");
-        // each card says where it is kept, in every state: VK in its markup and its script, Dion with and without an account
-        assert_eq!(PANEL_HTML.matches("Хранится на сервере зашифрованным, в экспорт не попадает.").count(), 4);
+        // each card says where it is kept, in every state: VK in its markup and its script's three notes, Dion with and
+        // without an account
+        assert_eq!(PANEL_HTML.matches("Хранится на сервере зашифрованным, в экспорт не попадает.").count(), 6);
+        for state in ["'Сервер вернётся к гостям сам, как только VK снова их пустит.", "'Для «С сервера»: сервер войдёт через этот аккаунт, только если VK закроет вход гостям."] {
+            assert!(PANEL_HTML.contains(&format!("{state} Хранится на сервере зашифрованным, в экспорт не попадает.'")), "{state}");
+        }
         // what the dialog promises, the server takes: both names of Dion's access cookie, and a whole Cookie header for VK
         let (access, refresh) = crate::dion_server::tests::tokens(3600, 7200);
         for name in ["vc-authentication-token", "vc-access-token"] {
