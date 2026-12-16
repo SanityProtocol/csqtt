@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A closed notice's body (card p3-notices-look; the operator, 2026-12-13: «Display only 2 rows when collapsed and all when
+     expanded», on all notifications): the state in bold at the template's size, its line a step smaller. The header — the
+     app, the connection or the VPS, the time — is the system's; Android 12+ draws none over a closed custom body. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="wrap_content"
+    android:gravity="center_vertical" android:orientation="vertical">
+    <TextView android:id="@+id/notice_title" android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:textAppearance="@style/TextAppearance.Compat.Notification.Title"
+        android:textSize="14sp" android:textStyle="bold" android:singleLine="true" android:ellipsize="end" />
+    <TextView android:id="@+id/notice_line" android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:textAppearance="@style/TextAppearance.Compat.Notification.Line2"
+        android:textSize="12.5sp" android:singleLine="true" android:ellipsize="end" />
+</LinearLayout>

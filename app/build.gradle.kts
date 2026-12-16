@@ -42,6 +42,14 @@ val releaseSigningProblems = mutableListOf<String>().apply {
 }
 val releaseSigningReady = releaseSigningProblems.isEmpty()
 
+val supportedAbis = listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+val selectedAbis = providers.gradleProperty("csqtt.abis").orNull
+    ?.split(',')?.map(String::trim)?.filter(String::isNotEmpty)?.distinct()
+    ?: supportedAbis
+require(selectedAbis.isNotEmpty() && selectedAbis.all { it in supportedAbis }) {
+    "csqtt.abis must contain supported ABIs: ${supportedAbis.joinToString()}"
+}
+
 val verifyReleaseSigning = tasks.register("verifyReleaseSigning") {
     group = "verification"
     description = "Verifies that a release build has an explicit, readable signing configuration."
@@ -61,28 +69,25 @@ android {
     compileSdk = 37
 
     defaultConfig {
-        applicationId = "csqtt.quic.amurcanov"
+        applicationId = "net.sanityprotocol.csqtt"   // our own ID (operator, 2026-10-20): installs beside amurcanov's app, whose key we do not have
         minSdk = 26
         targetSdk = 37
-        versionCode = 230
-        versionName = "2.5.0"
+        versionCode = 239
+        versionName = "2.6.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
             useSupportLibrary = true
         }
 
-        ndk {
-            abiFilters.addAll(listOf("arm64-v8a", "armeabi-v7a", "x86_64"))
-        }
     }
 
     splits {
         abi {
             isEnable = true
             reset()
-            include("arm64-v8a", "armeabi-v7a", "x86_64")
-            isUniversalApk = true
+            include(*selectedAbis.toTypedArray())
+            isUniversalApk = selectedAbis.size > 1
         }
     }
 
@@ -101,6 +106,10 @@ android {
     }
 
     buildTypes {
+        getByName("debug") {
+            applicationIdSuffix = ".forktest"
+            versionNameSuffix = "-fork-test.3"
+        }
         getByName("release") {
             isMinifyEnabled = true
             isShrinkResources = true
@@ -143,11 +152,16 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+        encoding = "UTF-8"
     }
 
     sourceSets {
         getByName("main") {
             jniLibs.directories.add("src/main/jniLibs")
+        }
+        // the inspection's reports the zoo recorded (the engine's own test data): what a device test's check answers with
+        getByName("androidTest") {
+            assets.directories.add("../deploy/src/test/resources/com/csqtt/deploy/inspect")
         }
     }
 }
@@ -168,6 +182,14 @@ tasks.configureEach {
     }
 }
 
+// VkRefusalTest reads the core's list of VK account codes from the core's own source, so the unit tests depend on that
+// file. Declared, a change of it alone runs them again; undeclared, their result came from the build cache unrun
+tasks.withType<Test>().configureEach {
+    inputs.file(rootProject.file("rust-client/vk_js_calls.rs"))
+        .withPropertyName("vkAccountCodesOfTheCore")
+        .withPathSensitivity(PathSensitivity.RELATIVE)
+}
+
 dependencies {
     implementation("androidx.core:core-ktx:1.19.0")
     implementation(platform("androidx.compose:compose-bom:2026.08.00"))
@@ -175,17 +197,18 @@ dependencies {
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.foundation:foundation")
-    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material3:material3:1.5.0-alpha28")
+    implementation("androidx.graphics:graphics-shapes:1.0.1")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.activity:activity-compose:1.13.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.11.0")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.11.0")
+    // NavModel (P3 B0): the ViewModel with a SavedStateHandle; androidx.activity brings it already, named here as it is used
+    implementation("androidx.lifecycle:lifecycle-viewmodel-savedstate:2.11.0")
     implementation("androidx.datastore:datastore-preferences:1.2.1")
-    implementation("com.hierynomus:sshj:0.38.0") {
-        exclude(group = "org.bouncycastle", module = "bcprov-jdk18on")
-        exclude(group = "org.bouncycastle", module = "bcpkix-jdk18on")
-        exclude(group = "org.bouncycastle", module = "bcutil-jdk18on")
-    }
+    // deploy v3's engine (P3 B4a): SSH, the inspection and its reading, the same code deploy-cli runs. It brings sshj;
+    // Bouncy Castle is named here too, as the app puts its provider first (Android's own lacks what sshj asks for)
+    implementation(project(":deploy"))
     implementation("org.bouncycastle:bcprov-jdk18on:1.85")
     implementation("org.bouncycastle:bcpkix-jdk18on:1.85")
     implementation("org.bouncycastle:bcutil-jdk18on:1.85")

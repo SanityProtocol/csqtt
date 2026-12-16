@@ -15,10 +15,9 @@ class VpnWidgetToggleReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != ACTION) return
         val pendingResult = goAsync()
-        val running = TunnelManager.running.value
         CoroutineScope(SupervisorJob() + Dispatchers.Main).launch {
             try {
-                toggleTunnelFromQuickAction(context, running) { openMainActivity(context) }
+                toggleTunnelFromQuickAction(context) { target -> openActivity(context, target) }
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to toggle tunnel from widget", e)
                 context.showRaisedToast("Ошибка запуска: ${e.localizedMessage}", Toast.LENGTH_SHORT)
@@ -29,10 +28,7 @@ class VpnWidgetToggleReceiver : BroadcastReceiver() {
         }
     }
 
-    private fun openMainActivity(context: Context) {
-        val intent = Intent(context, MainActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
+    private fun openActivity(context: Context, intent: Intent) {
         runCatching {
             PendingIntent.getActivity(
                 context,

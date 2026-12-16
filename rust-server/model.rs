@@ -6,7 +6,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Condvar, LazyLock, Mutex},
@@ -32,7 +32,8 @@ pub struct ClientGroup {
     pub sub_uuid: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workers: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Read from older stores and exports only, and dropped at load (M-169); never written out again.
+    #[serde(default, skip_serializing)]
     pub vk_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vk_hashes: Option<String>,
@@ -50,6 +51,101 @@ pub struct RoutingRule {
     pub domains_is_whitelist: bool,
     pub ip_is_whitelist: bool,
     pub ips: Vec<String>,
+}
+
+/// The most entries one list of a rule may carry: the client refuses a longer one, and with it the whole rule
+/// (ServerRoutingRule.kt `parseServerRoutingRule`).
+pub const ROUTING_LIST_MAX: usize = 4096;
+
+/// The client's test of an app package name, ported (ServerRoutingRule.kt `isRoutingPackageName`): one bad name makes
+/// it refuse the whole rule and stop the tunnel (M-56).
+pub fn is_routing_package_name(value: &str) -> bool {
+    (1..=255).contains(&value.len())
+        && value.split('.').all(|part| {
+            part.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+}
+
+/// Trims every entry and drops blanks and repeats, keeping the order, as the client reads a list.
+fn tidy_routing_list(list: &mut Vec<String>) {
+    let mut seen = std::collections::HashSet::new();
+    list.retain_mut(|entry| {
+        let trimmed = entry.trim();
+        if trimmed.len() != entry.len() {
+            *entry = trimmed.to_owned();
+        }
+        !entry.is_empty() && seen.insert(entry.clone())
+    });
+}
+
+/// What `cleaned_for_client` did to a stored rule.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RuleCleaning {
+    /// sent as stored (blanks and repeats aside, which the client drops itself)
+    None,
+    /// this many entries the client would refuse were left out
+    Dropped(usize),
+    /// an apps whitelist with no valid name: sent as stored, so the client refuses it rather than widen it to every app
+    WhitelistAllInvalid,
+}
+
+impl RoutingRule {
+    fn tidy(&mut self) {
+        tidy_routing_list(&mut self.packages);
+        tidy_routing_list(&mut self.direct_domains);
+        tidy_routing_list(&mut self.ips);
+    }
+
+    fn entries(&self) -> usize {
+        self.packages.len() + self.direct_domains.len() + self.ips.len()
+    }
+
+    /// M-56 / D23 at save: the lists tidied as the client tidies them, then refused, naming the entry, where the
+    /// client would refuse the rule.
+    pub fn check_for_save(&mut self) -> Result<(), String> {
+        self.tidy();
+        if let Some(bad) = self.packages.iter().find(|name| !is_routing_package_name(name)) {
+            return Err(format!("Недопустимое имя пакета приложения: «{bad}»"));
+        }
+        for (list, what) in [(&self.packages, "приложений"), (&self.direct_domains, "доменов"), (&self.ips, "адресов")] {
+            if list.len() > ROUTING_LIST_MAX {
+                return Err(format!("В списке {what} {} записей; не больше {ROUTING_LIST_MAX}", list.len()));
+            }
+        }
+        Ok(())
+    }
+
+    /// M-56 at send: a rule stored before 2.6.0, imported, or set by swg-panel's --desired may still hold what the
+    /// client refuses. It goes out without those entries, so a 2.5 client does not stop on it. Returns the rule to
+    /// send and what was done to it.
+    ///
+    /// One exception: an apps whitelist whose every name is invalid is sent as stored. The client reads an EMPTY
+    /// whitelist as "the rule covers every app" (TunVpnService), so dropping the names would send every app through the
+    /// VPN where the owner meant a few; the client refuses the rule instead and stops, as 2.5.3 did.
+    pub fn cleaned_for_client(&self) -> (RoutingRule, RuleCleaning) {
+        let mut rule = self.clone();
+        rule.tidy();
+        let tidy = rule.entries();
+        let named_apps = !rule.packages.is_empty();
+        let mut packages = std::mem::take(&mut rule.packages);
+        let stored_packages = packages.clone();
+        packages.retain(|name| is_routing_package_name(name));
+        let kept_invalid = rule.is_whitelist && named_apps && packages.is_empty();
+        rule.packages = if kept_invalid { stored_packages } else { packages };
+        for list in [&mut rule.packages, &mut rule.direct_domains, &mut rule.ips] {
+            list.truncate(ROUTING_LIST_MAX);
+        }
+        let dropped = tidy - rule.entries();
+        let cleaning = if kept_invalid {
+            RuleCleaning::WhitelistAllInvalid
+        } else if dropped > 0 {
+            RuleCleaning::Dropped(dropped)
+        } else {
+            RuleCleaning::None
+        };
+        (rule, cleaning)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -83,22 +179,81 @@ pub struct PasswordEntry {
     pub sub_uuid: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workers: Option<u32>,
+    /// B6b: how many of the password's devices may be connected at once (1–100); none stored = DEFAULT_DEVICE_LIMIT, so
+    /// every password a server had before B6 gets 3. A server run by swg-panel (`--desired`) counts no devices (P4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_limit: Option<u32>,
+    /// Card p3-ice-in-channel (plan §3b.2): the last time (Unix s) a DTLS session of the key was made by a client that
+    /// sends no ICE checks (no `i1` in its GETCONF) — a key the lock would cut; written at most once an hour
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_app_at: Option<i64>,
+    /// Card p3-ice-in-channel: the last time (Unix s) a valid opening check of the key came with a stale minute — a phone
+    /// whose clock is more than 10 minutes off, which the lock refuses; written at most once an hour
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_off_at: Option<i64>,
+    /// Card p3-server-panel-fixes: the last time (Unix s) a WRAP-SRTP GETCONF of the key came — a session made, or refused
+    /// by «Только DTLS» — the key that switch cuts; written at most once an hour
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrap_at: Option<i64>,
+}
+
+/// B6b: a password's device limit when none is stored (the operator, 2026-11-23: a new peer starts at 3).
+pub const DEFAULT_DEVICE_LIMIT: u32 = 3;
+/// B6b: the range an owner may set.
+pub const DEVICE_LIMIT_RANGE: std::ops::RangeInclusive<u32> = 1..=100;
+
+impl PasswordEntry {
+    /// B6b: the password's device limit, the default when none (or none in range) is stored.
+    pub fn device_limit(&self) -> u32 {
+        self.device_limit
+            .filter(|limit| DEVICE_LIMIT_RANGE.contains(limit))
+            .unwrap_or(DEFAULT_DEVICE_LIMIT)
+    }
 }
 
 pub const DEFAULT_LOCAL_PROXY_PORT: u16 = 45000;
+
+fn is_zero(value: &i64) -> bool {
+    *value == 0
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalProxyProfile {
     pub id: String,
     pub name: String,
     pub port: u16,
+    /// M-19: the SOCKS5 server's IPv4 address (amurcanov #23: Docker on ipvlan next to 3x-ui). Older profiles and
+    /// stores have none and mean the loopback, as before.
+    #[serde(default = "default_proxy_host")]
+    pub host: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub username: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub password: String,
+    /// D7 / M-179: while this exit is configured but not up, the clients' traffic is blocked (true, the default) instead
+    /// of leaving from the VPS's own address.
+    #[serde(default = "default_fail_closed")]
+    pub fail_closed: bool,
+}
+
+fn default_fail_closed() -> bool {
+    true
+}
+
+pub const DEFAULT_PROXY_HOST: &str = "127.0.0.1";
+
+fn default_proxy_host() -> String {
+    DEFAULT_PROXY_HOST.to_owned()
 }
 
 impl LocalProxyProfile {
+    /// The SOCKS5 server's address. `host` is checked at save (proxy_route::validate_config) and at load; anything
+    /// unreadable means the loopback, the only address before M-19.
+    pub fn socks_addr(&self) -> std::net::SocketAddr {
+        let ip = self.host.trim().parse::<std::net::Ipv4Addr>().unwrap_or(std::net::Ipv4Addr::LOCALHOST);
+        std::net::SocketAddr::from((ip, self.port))
+    }
+
     pub fn new_id() -> String {
         use rand::RngCore;
         let mut bytes = [0u8; 6];
@@ -197,8 +352,10 @@ impl<'de> serde::Deserialize<'de> for LocalProxyState {
                 } else {
                     port
                 },
+                host: default_proxy_host(),
                 username,
                 password,
+                fail_closed: true,
             };
             Ok(Self {
                 active_profile_id: if enabled { id } else { String::new() },
@@ -209,6 +366,15 @@ impl<'de> serde::Deserialize<'de> for LocalProxyState {
         }
     }
 }
+
+pub const VK_CALLS_OWN: &str = "own";
+pub const VK_CALLS_HASHES: &str = "hashes";
+/// «С сервера» (card p3-vk-server-calls): the server hands out TURN logins under its own VK account
+pub const VK_CALLS_SERVER: &str = "server";
+/// The server's main call provider (card p3-dion, D37): `vk` (the default, stored empty) or `dion`; the other is the
+/// reserve whenever it can make a login
+pub const PROV_VK: &str = "vk";
+pub const PROV_DION: &str = "dion";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -237,6 +403,68 @@ pub struct Database {
     pub main_routing_rule_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main_workers: Option<u32>,
+    /// «Звонки VK» of the server (plan VK-ACCOUNT-ENTRY §4a, §4c): "hashes" = «По хешам», "server" = «С сервера», anything
+    /// else (empty) = «Свой звонок», the default; written into its links only when it is not the default (`calls=…`)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub vk_calls: String,
+    /// The server's own VK Teams links, whole, comma-separated (card p3-teams-links, teams_links.rs): made and checked by
+    /// the server while its way is «По ссылкам»; never exported, never set by hand
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub teams_links: String,
+    /// The main call provider (card p3-dion, D37): `dion`, or empty for VK — the other is the reserve; in the links only
+    /// under «По ссылкам» (`prov=dion`), the one way whose phone reads it
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub prov: String,
+    /// The slug of the server's Dion room (card p3-dion, dion_server.rs): made and checked by the keeper, its only writer;
+    /// never exported, never set by hand
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dion_room: String,
+    /// «Название подключения» (card p3-link-titles, S11): the template every link's title is made from, each time a link,
+    /// QR or feed is made — `{client}`, `{group}`, `{server}` and the owner's own words. None = «Имя клиента»
+    /// (`LINK_TITLE_DEFAULT`), the default; an empty one = no titles (links as before the card). Meta row `link_title`,
+    /// only while it is not the default
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_title: Option<String>,
+    /// Card p3-swg-server: the server's VK account as the swg panel reads it — meta row `vk_account`, a JSON object (`state`,
+    /// `guests`, `user_id`, and `given` / `given_err`: the last give of desired.json taken and its refusal), never a secret.
+    /// Written only under `--desired`, by swgpanel_desired.rs, when it changes; empty = no row
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub swg_vk_account: String,
+    /// Card p3-swg-server: the same for the Dion account — meta row `dion_account`
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub swg_dion_account: String,
+    /// Card p3-ice-in-channel (plan §3b): «Проверка по DTLS» of «Защита от сканеров» — a DTLS hello is answered only from
+    /// an address a fresh ICE check opened. Card p3-server-panel-fixes: ON unless switched off (the operator, 2026-12-13:
+    /// «Everywhere, swg too») — so the field says «off», and a store, a legacy JSON or a `Database::default()` with nothing
+    /// in it reads ON. Standalone the panel writes it (meta row `ice_lock`, "1" / "0", missing = on), under `--desired`
+    /// desired.json's `ice_lock` (missing = on)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ice_lock_off: bool,
+    /// Card p3-server-panel-fixes: «Только DTLS» — a WRAP-SRTP GETCONF (no handshake behind it) makes no session and gets
+    /// no answer. ON unless switched off, as `ice_lock_off`: meta row `dtls_only`, desired.json's `dtls_only`
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dtls_only_off: bool,
+    /// Card p3-ice-in-channel: when (Unix s) this server started counting the keys the lock would cut — at the first
+    /// start of a build with the card, and again at a start after no such build ran for over a day (`ice_count_seen`, the
+    /// review's F2: an older build counts nothing); the panel says counting started then while it is under 7 days old
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub ice_count_since: i64,
+    /// Card p3-ice-in-channel: the last time (Unix s) a build that counts was running — written at each start and once
+    /// an hour
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub ice_count_seen: i64,
+    /// Card p3-ice-in-channel: `<count> <server start, Unix s>` — the addresses no key could be tied to since that start,
+    /// for a reader of the store alone (the swg panel)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ice_unknown: String,
+    /// Card p3-ice-in-channel: the owner's key's `old_app_at` / `clock_off_at` (it has no `passwords` row)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_old_app_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_clock_off_at: Option<i64>,
+    /// Card p3-server-panel-fixes: the owner's key's `wrap_at`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_wrap_at: Option<i64>,
     #[serde(default, alias = "slots")]
     pub passwords: BTreeMap<String, PasswordEntry>,
     pub web_sessions: BTreeMap<String, i64>,
@@ -247,6 +475,10 @@ pub struct Database {
     pub groups: BTreeMap<String, ClientGroup>,
     #[serde(default)]
     pub routing_rules: BTreeMap<String, RoutingRule>,
+    /// S9 (card p3-b8-notices): the messages to the clients, by id — the owner's (csqttPanel's «Сообщения») or, under
+    /// `--desired`, swg-panel's (desired.json `notices`); tables `notices` and `notice_acks`
+    #[serde(default)]
+    pub notices: BTreeMap<String, Notice>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -274,7 +506,105 @@ impl TrafficSnapshot {
     }
 }
 
+/// «Имя клиента», the title setting's default (card p3-link-titles): the password's name
+pub const LINK_TITLE_DEFAULT: &str = "{client}";
+/// A title is cut to this many characters (code points) — the app cuts a link's `name` the same way (S11, agreed with
+/// swg-panel's titles)
+pub const LINK_TITLE_MAX: usize = 40;
+/// The longest template the panel takes, in characters (its field's `maxlength`)
+pub const LINK_TITLE_TEMPLATE_MAX: usize = 200;
+
+/// A connection's title from the template (card p3-link-titles, S11): each `{client}`, `{group}`, `{server}` replaced in
+/// one pass (a name that holds a token's text stays as it is), any other text kept; then cleaned as `clean_link_title`.
+/// Empty = no title.
+pub fn make_link_title(template: &str, client: &str, group: &str, server: &str) -> String {
+    let mut made = String::with_capacity(template.len() + client.len() + group.len() + server.len());
+    let mut rest = template;
+    while let Some(at) = rest.find('{') {
+        made.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        let (value, taken) = [("{client}", client), ("{group}", group), ("{server}", server)]
+            .iter()
+            .find(|(token, _)| tail.starts_with(token))
+            .map_or(("{", 1), |(token, value)| (*value, token.len()));
+        made.push_str(value);
+        rest = &tail[taken..];
+    }
+    made.push_str(rest);
+    clean_link_title(&made)
+}
+
+/// The one clean-up of a title, swg-panel's and the app's too: whitespace runs (line breaks included) become one space
+/// first, then the control characters left go; spaces and the separators `· - – — | / , :` come off both ends; the rest is
+/// cut to `LINK_TITLE_MAX` characters and its end trimmed again.
+pub fn clean_link_title(raw: &str) -> String {
+    const ENDS: &[char] = &[' ', '·', '-', '–', '—', '|', '/', ',', ':'];
+    let squeezed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let kept: String = squeezed.chars().filter(|c| !c.is_control()).collect();
+    let cut: String = kept.trim_matches(ENDS).chars().take(LINK_TITLE_MAX).collect();
+    cut.trim_matches(ENDS).to_owned()
+}
+
+/// The hashes a participant's link carries, and S8 sends over its connection: its own, else, in token mode, the owner's
+/// (`owner`: its group's, else the server's default). Never a token (M-169). One function for both, so they never differ.
+pub fn link_hashes(own: &str, token_mode: bool, owner: &str) -> Vec<String> {
+    let split = |list: &str| -> Vec<String> {
+        list.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect()
+    };
+    let hashes = split(own);
+    if hashes.is_empty() && token_mode { split(owner) } else { hashes }
+}
+
 impl Database {
+    /// The owner's hashes a token-mode participant of `group_id` gets: the group's own, else the server's default.
+    pub fn owner_hashes(&self, group_id: &str) -> &str {
+        self.groups
+            .get(group_id)
+            .and_then(|g| g.vk_hashes.as_deref())
+            .filter(|h| !h.trim().is_empty())
+            .unwrap_or(&self.vk_hashes)
+    }
+
+    /// «Звонки VK» as the links and the read-back say it: `hashes`, `server` or `own`.
+    pub fn vk_calls(&self) -> &'static str {
+        match self.vk_calls.as_str() {
+            VK_CALLS_HASHES => VK_CALLS_HASHES,
+            VK_CALLS_SERVER => VK_CALLS_SERVER,
+            _ => VK_CALLS_OWN,
+        }
+    }
+
+    /// The main call provider: `dion` or `vk` (card p3-dion).
+    pub fn prov(&self) -> &'static str {
+        if self.prov == PROV_DION { PROV_DION } else { PROV_VK }
+    }
+
+    /// The order «С сервера»'s logins are made in (card p3-dion): the main provider and the room.
+    pub fn call_order(&self) -> crate::vk_server::Order {
+        crate::vk_server::Order { dion_first: self.prov() == PROV_DION, room: self.dion_room.clone() }
+    }
+
+    /// The template of «Название подключения» in force (card p3-link-titles): the stored one, else «Имя клиента».
+    pub fn link_title_template(&self) -> &str {
+        self.link_title.as_deref().unwrap_or(LINK_TITLE_DEFAULT)
+    }
+
+    /// Stores `template` as «Название подключения»: the default is stored as nothing (no meta row).
+    pub fn set_link_title(&mut self, template: String) {
+        self.link_title = (template != LINK_TITLE_DEFAULT).then_some(template);
+    }
+
+    /// `link_hashes`'s inputs for the main password: its own hashes, else the server's default.
+    pub fn main_link_inputs(&self) -> (&str, bool, &str) {
+        let own = if self.main_vk_hashes.is_empty() { &self.vk_hashes } else { &self.main_vk_hashes };
+        (own, self.main_vk_token_enabled, &self.vk_hashes)
+    }
+
+    /// `link_hashes`'s inputs for a participant's entry.
+    pub fn entry_link_inputs<'a>(&'a self, entry: &'a PasswordEntry) -> (&'a str, bool, &'a str) {
+        (&entry.vk_hashes, entry.vk_token_enabled, self.owner_hashes(&entry.group_id))
+    }
+
     pub fn auto_restart_interval_hours(&self) -> u8 {
         self.auto_restart_interval_hours
             .unwrap_or(DEFAULT_AUTO_RESTART_INTERVAL_HOURS)
@@ -312,11 +642,18 @@ impl Database {
             } else {
                 key.clone()
             };
-            if entry.ip.is_empty()
-                && let Some(next_ip) = get_next_ip(self)
-            {
-                entry.ip = next_ip;
-                repairs.push(format!("password tag={tag} ip assigned"));
+            if !ip_in_pool(&entry.ip) {
+                let foreign = !entry.ip.is_empty();
+                entry.ip.clear();
+                // at load: no session is live yet
+                if let Some(next_ip) = get_next_ip(self, &std::collections::HashSet::new()) {
+                    entry.ip = next_ip;
+                    repairs.push(if foreign {
+                        format!("password tag={tag} ip outside this server's subnet reassigned")
+                    } else {
+                        format!("password tag={tag} ip assigned")
+                    });
+                }
             }
             if entry.sub_uuid.trim().is_empty() {
                 entry.sub_uuid = random_uuid_v4();
@@ -395,6 +732,8 @@ struct DatabasePersistenceState {
 enum PersistenceUpdate {
     Snapshot(Box<Database>),
     Traffic(TrafficSnapshot),
+    /// S9: acks to write; a snapshot never writes ack rows, so these are never dropped for one (`submit_snapshot`)
+    NoticeAcks(Vec<NoticeAckRow>),
 }
 
 #[derive(Default)]
@@ -414,7 +753,9 @@ impl PersistenceQueue {
 
     fn submit_snapshot(&mut self, snapshot: Database) -> (u64, bool) {
         let revision = self.next_revision();
-        self.pending.clear();
+        // a snapshot holds every row but the acks (S9): pending acks stay, ahead of it, so its delete of the acks of a
+        // changed or removed message runs after them
+        self.pending.retain(|(_, update)| matches!(update, PersistenceUpdate::NoticeAcks(_)));
         self.pending
             .push_back((revision, PersistenceUpdate::Snapshot(Box::new(snapshot))));
         let start_worker = !self.worker_running;
@@ -438,8 +779,33 @@ impl PersistenceQueue {
         (revision, start_worker)
     }
 
+    fn submit_notice_acks(&mut self, mut acks: Vec<NoticeAckRow>) -> (u64, bool) {
+        let revision = self.next_revision();
+        if let Some((pending_revision, PersistenceUpdate::NoticeAcks(pending))) = self.pending.back_mut() {
+            pending.append(&mut acks);
+            *pending_revision = revision;
+        } else {
+            self.pending.push_back((revision, PersistenceUpdate::NoticeAcks(acks)));
+        }
+        let start_worker = !self.worker_running;
+        self.worker_running = true;
+        (revision, start_worker)
+    }
+
     fn take_pending(&mut self) -> Option<(u64, PersistenceUpdate)> {
         self.pending.pop_front()
+    }
+
+    /// An update written (or failed). A waiter is told by a snapshot or traffic only: an ack delta (S9) may stand ahead of a
+    /// snapshot that dropped earlier updates with lower revisions than its own, and its completion would tell their
+    /// waiters that a change is on disk which the snapshot behind it has not written yet (B8's review, F1). False for an
+    /// ack: its error is the worker's to log, never a waiter's.
+    fn finish(&mut self, revision: u64, acks: bool, successful: bool) -> bool {
+        if acks {
+            return false;
+        }
+        self.complete(revision, successful);
+        true
     }
 
     fn complete(&mut self, revision: u64, successful: bool) {
@@ -497,6 +863,23 @@ impl DatabasePersistence {
         revision
     }
 
+    /// S9: acks are written as they come, never through a snapshot (it would clone the whole store for each)
+    pub fn submit_notice_acks(&self, acks: Vec<NoticeAckRow>) -> u64 {
+        if acks.is_empty() {
+            return 0;
+        }
+        let (revision, _) = {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.queue.submit_notice_acks(acks)
+        };
+        self.inner.queue_ready.notify_one();
+        revision
+    }
+
     pub async fn wait(&self, revision: u64) -> Result<()> {
         loop {
             let notified = self.inner.notify.notified();
@@ -544,6 +927,7 @@ fn database_persistence_worker(inner: Arc<DatabasePersistenceInner>) {
             }
             state.queue.take_pending().expect("pending database update")
         };
+        let acks = matches!(update, PersistenceUpdate::NoticeAcks(_));
         let result = persist_database_update(&inner.config_dir, &mut connection, update);
         let error = result.err().map(|error| format!("{error:#}"));
         if error.is_some() {
@@ -554,8 +938,12 @@ fn database_persistence_worker(inner: Arc<DatabasePersistenceInner>) {
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.queue.complete(revision, error.is_none());
-            if let Some(error) = error {
+            if !state.queue.finish(revision, acks, error.is_none()) {
+                // S9: a lost ack comes again with the phone's next connection
+                if let Some(error) = error {
+                    eprintln!("[DB] message acks not written: {error}");
+                }
+            } else if let Some(error) = error {
                 state.last_error = Some(error);
             } else if state.queue.successful_revision >= revision {
                 state.last_error = None;
@@ -719,14 +1107,210 @@ pub fn is_expired(entry: &PasswordEntry) -> bool {
     entry.expires_at != 0 && now() > entry.expires_at
 }
 
-pub const OWNER_TUNNEL_IP: &str = "10.66.67.2";
+/// S9 (card p3-b8-notices): a message's text, at most this many characters (code points)
+pub const NOTICE_TEXT_MAX: usize = 1000;
+/// S9: at most this many live messages a server; a password gets at most these
+pub const NOTICES_LIVE_MAX: usize = 20;
+/// S9: a message is shown at most this many days (7 by default, the panel's first choice)
+pub const NOTICE_DAYS_MAX: i64 = 90;
+/// S9: an id swg-panel gives, `[A-Za-z0-9_-]`, at most this long (a standalone server's are 16 hex)
+pub const NOTICE_ID_MAX: usize = 32;
 
-pub fn get_next_ip(db: &Database) -> Option<String> {
+/// S9 (card p3-b8-notices): one message to the clients. `rev` rises when the text changes, only then; `acks` are the
+/// passwords that confirmed this rev (`NOTICEACK:<id>:<rev>`) — never in a snapshot: written to `notice_acks` as deltas
+/// ([`DatabasePersistence::submit_notice_acks`]) and read back at load.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Notice {
+    pub id: String,
+    pub rev: u32,
+    pub text: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub to: NoticeTo,
+    #[serde(skip)]
+    pub acks: BTreeSet<String>,
+}
+
+/// S9: whom a message is for. `All`: every password row, and standalone the owner's key too (under `--desired` the owner's
+/// key is the instance's, no user's).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "lowercase")]
+pub enum NoticeTo {
+    #[default]
+    All,
+    Group(String),
+    Passwords(Vec<String>),
+}
+
+/// S9: an `NOTICEACK` to write — the password confirmed the message's rev
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoticeAckRow {
+    pub notice_id: String,
+    pub password: String,
+    pub rev: u32,
+}
+
+/// S9: a message's text as the server keeps and sends it: line ends made `\n`, the end's whitespace trimmed; refused
+/// when empty, over [`NOTICE_TEXT_MAX`] characters, or holding a control character other than a line break (the app
+/// shows plain text, so nothing in it may steer a terminal or hide a line).
+pub fn clean_notice_text(raw: &str) -> std::result::Result<String, &'static str> {
+    let text = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let text = text.trim_end();
+    if text.trim().is_empty() {
+        return Err("Текст пуст");
+    }
+    if text.chars().count() > NOTICE_TEXT_MAX {
+        return Err("Текст длиннее 1000 символов");
+    }
+    if text.chars().any(|c| c.is_control() && c != '\n') {
+        return Err("В тексте есть управляющие символы");
+    }
+    Ok(text.to_owned())
+}
+
+/// S9: an id swg-panel may give a message
+pub fn valid_notice_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= NOTICE_ID_MAX && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// S9: a new standalone message's id, 16 hex
+pub fn new_notice_id() -> String {
+    let mut bytes = [0u8; 8];
+    OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+impl Database {
+    /// S9: whether `notice` is aimed at `password` (the owner's key or a row). Standalone the owner's key is a client as any:
+    /// in «Всем», and «Выбранным» when chosen; under `--desired` it is the instance's, no user's, and nothing reaches it.
+    pub fn notice_aims_at(&self, notice: &Notice, password: &str, standalone: bool) -> bool {
+        if password.is_empty() {
+            return false;
+        }
+        if password == self.main_password {
+            return standalone
+                && match &notice.to {
+                    NoticeTo::All => true,
+                    NoticeTo::Group(_) => false,
+                    NoticeTo::Passwords(list) => list.iter().any(|p| p == password),
+                };
+        }
+        let Some(entry) = self.passwords.get(password) else {
+            return false;
+        };
+        match &notice.to {
+            NoticeTo::All => true,
+            NoticeTo::Group(group) => !group.is_empty() && entry.group_id == *group,
+            NoticeTo::Passwords(list) => list.iter().any(|p| p == password),
+        }
+    }
+
+    /// S9: the live messages aimed at `password`, newest first, at most [`NOTICES_LIVE_MAX`]
+    pub fn notices_for(&self, password: &str, now: i64, standalone: bool) -> Vec<&Notice> {
+        let mut out: Vec<&Notice> = self
+            .notices
+            .values()
+            .filter(|n| n.expires_at > now && self.notice_aims_at(n, password, standalone))
+            .collect();
+        out.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
+        out.truncate(NOTICES_LIVE_MAX);
+        out
+    }
+
+    /// S9: «доставлено N из M» — M the live keys the message is aimed at (not switched off, not expired; the owner's
+    /// standalone), N those of them whose ack holds the current rev
+    pub fn notice_counts(&self, notice: &Notice, now: i64, standalone: bool) -> (usize, usize) {
+        let live = |pw: &str| {
+            pw == self.main_password
+                || self.passwords.get(pw).is_some_and(|e| !e.is_deactivated && (e.expires_at == 0 || e.expires_at >= now))
+        };
+        let mut targeted = 0;
+        let mut delivered = 0;
+        let owner = std::iter::once(self.main_password.as_str()).filter(|pw| !pw.is_empty());
+        for pw in owner.chain(self.passwords.keys().map(String::as_str)) {
+            if self.notice_aims_at(notice, pw, standalone) && live(pw) {
+                targeted += 1;
+                if notice.acks.contains(pw) {
+                    delivered += 1;
+                }
+            }
+        }
+        (delivered, targeted)
+    }
+
+    /// S9: whether an `NOTICEACK:<id>:<rev>` from a session of `password` would add an ack: the message exists, is live,
+    /// is aimed at that password and holds that rev, and the ack is not held yet (read under the read lock first, so an
+    /// ack every connection repeats costs no write).
+    pub fn notice_ack_is_new(&self, id: &str, rev: u32, password: &str, now: i64, standalone: bool) -> bool {
+        self.notices.get(id).is_some_and(|n| {
+            n.rev == rev && n.expires_at > now && !n.acks.contains(password) && self.notice_aims_at(n, password, standalone)
+        })
+    }
+
+    /// S9: records the ack ([`Self::notice_ack_is_new`] checked again under the write lock); the row to write, if any
+    pub fn record_notice_ack(&mut self, id: &str, rev: u32, password: &str, now: i64, standalone: bool) -> Option<NoticeAckRow> {
+        if !self.notice_ack_is_new(id, rev, password, now, standalone) {
+            return None;
+        }
+        self.notices.get_mut(id)?.acks.insert(password.to_owned());
+        Some(NoticeAckRow { notice_id: id.to_owned(), password: password.to_owned(), rev })
+    }
+
+    /// S9: a standalone server's expired messages go (at start, and before the panel lists or writes); true if any went
+    pub fn drop_expired_notices(&mut self, now: i64) -> bool {
+        let before = self.notices.len();
+        self.notices.retain(|_, n| n.expires_at > now);
+        self.notices.len() != before
+    }
+
+    /// S9: the live messages of the server (the limit counts these)
+    pub fn live_notice_count(&self, now: i64) -> usize {
+        self.notices.values().filter(|n| n.expires_at > now).count()
+    }
+}
+
+// swg-panel: .2 of the instance's --tun-addr /24 (stock: 10.66.67.2).
+pub fn owner_tunnel_ip() -> String {
+    crate::swgpanel::subnet_addr(2)
+}
+
+// Is `ip` an address of THIS server's client pool (.3–.250 of its --tun-addr /24)? An address from elsewhere — a 2.1.9
+// export imported into a second server on 10.66.68, a store copied between servers — was handed out as is: the client
+// got TUNCONF 10.66.67.x, the downlink index refused it and the return path led to the other server's TUN.
+pub fn ip_in_pool(ip: &str) -> bool {
+    let Some(o) = crate::tun_device::parse_ipv4(ip) else {
+        return false;
+    };
+    [o[0], o[1], o[2]] == crate::swgpanel::subnet_prefix() && (3..=250).contains(&o[3])
+}
+
+// The address an IMPORTED client gets: its own only when it is in this server's pool and no client already has it —
+// an export merged into a server with clients (or two clients of one export on one address) gave two clients one
+// tunnel address, and each broke the other's traffic. Clients are inserted one by one, so earlier ones in the same
+// import count as taken. `held`: the addresses live sessions hold (B6: a password's other devices hold pool addresses no
+// row records).
+pub fn import_ip(db: &Database, ip: &str, held: &std::collections::HashSet<[u8; 4]>) -> String {
+    if ip_in_pool(ip)
+        && !db.passwords.values().any(|entry| entry.ip == ip)
+        && crate::tun_device::parse_ipv4(ip).is_none_or(|addr| !held.contains(&addr))
+    {
+        return ip.to_owned();
+    }
+    get_next_ip(db, held).unwrap_or_default()
+}
+
+/// The lowest pool address no row has and none of `held` (the live sessions' addresses, B6).
+pub fn get_next_ip(db: &Database, held: &std::collections::HashSet<[u8; 4]>) -> Option<String> {
     let mut buf = String::with_capacity(16);
     for i in 3..=250u8 {
         buf.clear();
         use std::fmt::Write;
-        let _ = write!(buf, "10.66.67.{i}");
+        // swg-panel: pool base follows the instance's --tun-addr /24 (stock: 10.66.67).
+        let p = crate::swgpanel::subnet_prefix();
+        if held.contains(&[p[0], p[1], p[2], i]) {
+            continue;
+        }
+        let _ = write!(buf, "{}.{}.{}.{i}", p[0], p[1], p[2]);
         let is_used = db.passwords.values().any(|d| d.ip == buf);
         if !is_used {
             return Some(buf);
@@ -737,7 +1321,7 @@ pub fn get_next_ip(db: &Database) -> Option<String> {
 
 pub fn resolve_session_ip(db: &Database, session_password: &str) -> Option<String> {
     if secret_eq(session_password, &db.main_password) {
-        return Some(OWNER_TUNNEL_IP.to_owned());
+        return Some(owner_tunnel_ip());
     }
     db.passwords.get(session_password).and_then(|entry| {
         if !entry.ip.is_empty() {
@@ -749,6 +1333,10 @@ pub fn resolve_session_ip(db: &Database, session_password: &str) -> Option<Strin
 }
 
 const DATABASE_FILE: &str = "csqtt.db";
+/// The count of clients the store holds, beside it: one line, a number (card p3-inspect-facts). The app's inspection of
+/// a VPS reads it (deploy-bundle/inspect.sh, the store's `clients`) to say how many clients a server has — it cannot
+/// read the database on a box with no sqlite3, and it installs nothing. A count and no more: no name, no password.
+const CLIENT_COUNT_FILE: &str = "clients.count";
 const LEGACY_DATABASE_FILE: &str = "passwords.json";
 const LEGACY_DATABASE_IMPORTED_FILE: &str = "passwords.json.imported";
 const LEGACY_DATABASE_FILES: [&str; 2] = [LEGACY_DATABASE_FILE, LEGACY_DATABASE_IMPORTED_FILE];
@@ -781,7 +1369,11 @@ CREATE TABLE IF NOT EXISTS passwords (
     group_id       TEXT    NOT NULL DEFAULT '',
     routing_rule_id TEXT   NOT NULL DEFAULT '',
     sub_uuid       TEXT    NOT NULL DEFAULT '',
-    workers        INTEGER
+    workers        INTEGER,
+    device_limit   INTEGER,
+    old_app_at     INTEGER,
+    clock_off_at   INTEGER,
+    wrap_at        INTEGER
 );
 CREATE TABLE IF NOT EXISTS local_proxy_profiles (
     id         TEXT PRIMARY KEY,
@@ -789,7 +1381,9 @@ CREATE TABLE IF NOT EXISTS local_proxy_profiles (
     name       TEXT    NOT NULL,
     port       INTEGER NOT NULL,
     username   TEXT    NOT NULL DEFAULT '',
-    password   TEXT    NOT NULL DEFAULT ''
+    password   TEXT    NOT NULL DEFAULT '',
+    fail_closed INTEGER NOT NULL DEFAULT 1,
+    host       TEXT    NOT NULL DEFAULT '127.0.0.1'
 );
 CREATE TABLE IF NOT EXISTS local_proxy_state (
     id                INTEGER PRIMARY KEY CHECK (id = 1),
@@ -816,7 +1410,39 @@ CREATE TABLE IF NOT EXISTS routing_rules (
     ip_is_whitelist      INTEGER NOT NULL DEFAULT 0,
     ips_json             TEXT NOT NULL DEFAULT '[]'
 );
+CREATE TABLE IF NOT EXISTS notices (
+    id         TEXT PRIMARY KEY,
+    rev        INTEGER NOT NULL,
+    text       TEXT    NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    to_kind    TEXT    NOT NULL DEFAULT 'all',
+    to_value   TEXT    NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS notice_acks (
+    notice_id TEXT    NOT NULL,
+    password  TEXT    NOT NULL,
+    rev       INTEGER NOT NULL,
+    PRIMARY KEY (notice_id, password)
+);
 ";
+
+/// M-176: the database and its WAL files hold every client password; they are the owner's alone (0600), also when an
+/// older version created them with the default mode. The process umask (main) covers files created later.
+fn restrict_database_files(config_dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for suffix in ["", "-wal", "-shm"] {
+            let file = config_dir.join(format!("{DATABASE_FILE}{suffix}"));
+            if file.exists() {
+                let _ = fs::set_permissions(&file, fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = config_dir;
+}
 
 fn open_database_connection(config_dir: &Path) -> Result<Connection> {
     fs::create_dir_all(config_dir)?;
@@ -830,6 +1456,7 @@ fn open_database_connection(config_dir: &Path) -> Result<Connection> {
     connection
         .pragma_update(None, "journal_mode", "WAL")
         .context("enable WAL journal mode")?;
+    restrict_database_files(config_dir);
     connection
         .pragma_update(None, "synchronous", "FULL")
         .context("set synchronous FULL")?;
@@ -837,6 +1464,7 @@ fn open_database_connection(config_dir: &Path) -> Result<Connection> {
         .execute_batch(DATABASE_SCHEMA)
         .with_context(|| format!("schema {}", path.display()))?;
     ensure_password_columns(&connection)?;
+    ensure_local_proxy_columns(&connection)?;
     ensure_routing_rule_columns(&connection)?;
     ensure_client_group_columns(&connection)?;
     Ok(connection)
@@ -924,6 +1552,35 @@ fn ensure_routing_rule_columns(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// 2.6.0: `fail_closed` (D7), on for every existing profile; `host` (M-19), the loopback for every existing profile.
+fn ensure_local_proxy_columns(connection: &Connection) -> Result<()> {
+    let mut statement = connection
+        .prepare("PRAGMA table_info(local_proxy_profiles)")
+        .context("prepare local proxy schema check")?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .context("read local proxy schema")?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .context("collect local proxy schema")?;
+    if !columns.iter().any(|column| column == "fail_closed") {
+        connection
+            .execute(
+                "ALTER TABLE local_proxy_profiles ADD COLUMN fail_closed INTEGER NOT NULL DEFAULT 1",
+                [],
+            )
+            .context("add fail_closed column")?;
+    }
+    if !columns.iter().any(|column| column == "host") {
+        connection
+            .execute(
+                "ALTER TABLE local_proxy_profiles ADD COLUMN host TEXT NOT NULL DEFAULT '127.0.0.1'",
+                [],
+            )
+            .context("add host column")?;
+    }
+    Ok(())
+}
+
 fn ensure_password_columns(connection: &Connection) -> Result<()> {
     let mut statement = connection
         .prepare("PRAGMA table_info(passwords)")
@@ -978,6 +1635,30 @@ fn ensure_password_columns(connection: &Connection) -> Result<()> {
             .execute("ALTER TABLE passwords ADD COLUMN workers INTEGER", [])
             .context("add workers column")?;
     }
+    // B6b: NULL = the default limit, so a store from before B6 gives its passwords 3 (never named device_id: swg-noded
+    // takes a store with that column for 2.1's)
+    if !columns.iter().any(|column| column == "device_limit") {
+        connection
+            .execute("ALTER TABLE passwords ADD COLUMN device_limit INTEGER", [])
+            .context("add device_limit column")?;
+    }
+    // card p3-ice-in-channel (and p3-server-panel-fixes' wrap_at): NULL = never seen; swg-noded reads the store by named
+    // columns, so new ones are invisible to it
+    for column in ["old_app_at", "clock_off_at", "wrap_at"] {
+        if !columns.iter().any(|existing| existing == column) {
+            connection
+                .execute(&format!("ALTER TABLE passwords ADD COLUMN {column} INTEGER"), [])
+                .with_context(|| format!("add {column} column"))?;
+        }
+    }
+    // card p3-server-panel-fixes (the max review B's F2): the WRAP names start with the first start of a build that keeps
+    // them, so the count's date starts again there — a store card 6 counted in for a week would otherwise say «no WRAP» for
+    // days nobody counted (the panel says from when it counts while that is under 7 days old)
+    if !columns.iter().any(|existing| existing == "wrap_at") {
+        connection
+            .execute("DELETE FROM meta WHERE key = 'ice_count_since'", [])
+            .context("start the count again")?;
+    }
     Ok(())
 }
 
@@ -1016,6 +1697,10 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
         ("vk_access_token", db.vk_access_token.as_str()),
         ("vk_hashes", db.vk_hashes.as_str()),
         ("main_routing_rule_id", db.main_routing_rule_id.as_str()),
+        ("vk_calls", db.vk_calls.as_str()),
+        ("teams_links", db.teams_links.as_str()),
+        ("prov", db.prov.as_str()),
+        ("dion_room", db.dion_room.as_str()),
     ] {
         transaction
             .execute(
@@ -1050,6 +1735,39 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
         transaction
             .execute("DELETE FROM meta WHERE key = 'logging_active'", [])
             .context("clear logging_active")?;
+    }
+    // card p3-ice-in-channel: each row only while it says something (absent = never). The two switches always (card
+    // p3-server-panel-fixes): "1" / "0", a missing row read as on — and "1" written, not left out, so a rollback to card
+    // 6's build (which reads a missing `ice_lock` as off) still reads what the owner chose
+    let optional_time = |time: Option<i64>| time.map(|at| at.to_string());
+    let switch = |off: bool| Some(if off { "0" } else { "1" }.to_owned());
+    for (key, value) in [
+        ("ice_lock", switch(db.ice_lock_off)),
+        ("dtls_only", switch(db.dtls_only_off)),
+        ("ice_count_since", (db.ice_count_since != 0).then(|| db.ice_count_since.to_string())),
+        ("ice_count_seen", (db.ice_count_seen != 0).then(|| db.ice_count_seen.to_string())),
+        ("ice_unknown", (!db.ice_unknown.is_empty()).then(|| db.ice_unknown.clone())),
+        ("main_old_app_at", optional_time(db.main_old_app_at)),
+        ("main_clock_off_at", optional_time(db.main_clock_off_at)),
+        ("main_wrap_at", optional_time(db.main_wrap_at)),
+        // card p3-link-titles: only while not the default; an empty template is a row of its own (no titles)
+        ("link_title", db.link_title.clone()),
+        // card p3-swg-server: the accounts' state for the swg panel, only under --desired (empty otherwise: no row)
+        ("vk_account", (!db.swg_vk_account.is_empty()).then(|| db.swg_vk_account.clone())),
+        ("dion_account", (!db.swg_dion_account.is_empty()).then(|| db.swg_dion_account.clone())),
+    ] {
+        match value {
+            Some(value) => transaction
+                .execute(
+                    "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    rusqlite::params![key, value],
+                )
+                .with_context(|| format!("write {key}"))?,
+            None => transaction
+                .execute("DELETE FROM meta WHERE key = ?1", rusqlite::params![key])
+                .with_context(|| format!("clear {key}"))?,
+        };
     }
     transaction
         .execute(
@@ -1110,6 +1828,54 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
                 .with_context(|| format!("write group {}", group.id))?;
         }
     }
+    for notice_id in existing_row_keys(&transaction, "SELECT id FROM notices")? {
+        if !db.notices.contains_key(&notice_id) {
+            transaction
+                .execute("DELETE FROM notices WHERE id = ?1", rusqlite::params![notice_id])
+                .with_context(|| format!("remove message {notice_id}"))?;
+        }
+    }
+    {
+        let mut insert = transaction
+            .prepare(
+                "INSERT INTO notices (id, rev, text, created_at, expires_at, to_kind, to_value)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(id) DO UPDATE SET
+                    rev = excluded.rev,
+                    text = excluded.text,
+                    created_at = excluded.created_at,
+                    expires_at = excluded.expires_at,
+                    to_kind = excluded.to_kind,
+                    to_value = excluded.to_value",
+            )
+            .context("prepare notices insert")?;
+        for notice in db.notices.values() {
+            let (kind, value) = match &notice.to {
+                NoticeTo::All => ("all", String::new()),
+                NoticeTo::Group(group) => ("group", group.clone()),
+                NoticeTo::Passwords(list) => ("passwords", serde_json::to_string(list).unwrap_or_else(|_| "[]".to_owned())),
+            };
+            insert
+                .execute(rusqlite::params![
+                    notice.id,
+                    i64::from(notice.rev),
+                    notice.text,
+                    notice.created_at,
+                    notice.expires_at,
+                    kind,
+                    value,
+                ])
+                .with_context(|| format!("write message {}", notice.id))?;
+        }
+    }
+    // S9: the acks themselves are written as they come (write_notice_acks); here only those of a message gone or edited go
+    transaction
+        .execute(
+            "DELETE FROM notice_acks WHERE NOT EXISTS
+                (SELECT 1 FROM notices n WHERE n.id = notice_acks.notice_id AND n.rev = notice_acks.rev)",
+            [],
+        )
+        .context("drop the acks of messages gone or edited")?;
     for rule_id in existing_row_keys(&transaction, "SELECT id FROM routing_rules")? {
         if !db.routing_rules.contains_key(&rule_id) {
             transaction
@@ -1164,8 +1930,9 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
                 "INSERT INTO passwords (
                     password, ip, expires_at, down_bytes, up_bytes,
                     vk_hash, ports, is_deactivated, name, vk_hashes, vk_token_enabled,
-                    dtls_port, wg_port, local_port, group_id, routing_rule_id, sub_uuid, workers
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                    dtls_port, wg_port, local_port, group_id, routing_rule_id, sub_uuid, workers, device_limit,
+                    old_app_at, clock_off_at, wrap_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
                 ON CONFLICT(password) DO UPDATE SET
                     ip = excluded.ip,
                     expires_at = excluded.expires_at,
@@ -1183,7 +1950,11 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
                     group_id = excluded.group_id,
                     routing_rule_id = excluded.routing_rule_id,
                     sub_uuid = excluded.sub_uuid,
-                    workers = excluded.workers",
+                    workers = excluded.workers,
+                    device_limit = excluded.device_limit,
+                    old_app_at = excluded.old_app_at,
+                    clock_off_at = excluded.clock_off_at,
+                    wrap_at = excluded.wrap_at",
             )
             .context("prepare passwords insert")?;
         for (password, entry) in &db.passwords {
@@ -1207,6 +1978,10 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
                     entry.routing_rule_id,
                     entry.sub_uuid,
                     entry.workers.map(|w| w as i64),
+                    entry.device_limit.map(i64::from),
+                    entry.old_app_at,
+                    entry.clock_off_at,
+                    entry.wrap_at,
                 ])
                 .with_context(|| format!("write password {}", secret_tag(password)))?;
         }
@@ -1229,14 +2004,16 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
     {
         let mut insert = transaction
             .prepare(
-                "INSERT INTO local_proxy_profiles (id, sort_order, name, port, username, password)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                "INSERT INTO local_proxy_profiles (id, sort_order, name, port, username, password, fail_closed, host)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(id) DO UPDATE SET
                     sort_order = excluded.sort_order,
                     name = excluded.name,
                     port = excluded.port,
                     username = excluded.username,
-                    password = excluded.password",
+                    password = excluded.password,
+                    fail_closed = excluded.fail_closed,
+                    host = excluded.host",
             )
             .context("prepare local proxy profiles insert")?;
         for (sort_order, profile) in db.local_proxy.profiles.iter().enumerate() {
@@ -1248,6 +2025,8 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
                     profile.port,
                     profile.username,
                     profile.password,
+                    i64::from(profile.fail_closed),
+                    profile.host,
                 ])
                 .context("write local proxy profile")?;
         }
@@ -1293,6 +2072,12 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                 "vk_access_token" => db.vk_access_token = value,
                 "vk_hashes" => db.vk_hashes = value,
                 "main_routing_rule_id" => db.main_routing_rule_id = value,
+                "vk_calls" => db.vk_calls = value,
+                "teams_links" => db.teams_links = value,
+                "prov" => db.prov = value,
+                "dion_room" => db.dion_room = value,
+                "vk_account" => db.swg_vk_account = value,
+                "dion_account" => db.swg_dion_account = value,
                 "main_workers" => {
                     db.main_workers = value
                         .parse::<u32>()
@@ -1300,6 +2085,15 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                         .and_then(|w| (3..=100).contains(&w).then_some(w));
                 }
                 "logging_active" => db.logging_active = Some(value == "1"),
+                "ice_lock" => db.ice_lock_off = value == "0",
+                "dtls_only" => db.dtls_only_off = value == "0",
+                "ice_count_since" => db.ice_count_since = value.parse().unwrap_or_default(),
+                "ice_count_seen" => db.ice_count_seen = value.parse().unwrap_or_default(),
+                "ice_unknown" => db.ice_unknown = value,
+                "main_old_app_at" => db.main_old_app_at = value.parse().ok(),
+                "main_clock_off_at" => db.main_clock_off_at = value.parse().ok(),
+                "main_wrap_at" => db.main_wrap_at = value.parse().ok(),
+                "link_title" => db.set_link_title(value),
                 _ => {}
             }
         }
@@ -1317,7 +2111,8 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
             .prepare(
                 "SELECT password, ip, expires_at, down_bytes, up_bytes,
                         vk_hash, ports, is_deactivated, name, vk_hashes, vk_token_enabled,
-                        dtls_port, wg_port, local_port, group_id, routing_rule_id, sub_uuid, workers
+                        dtls_port, wg_port, local_port, group_id, routing_rule_id, sub_uuid, workers, device_limit,
+                        old_app_at, clock_off_at, wrap_at
                  FROM passwords",
             )
             .context("prepare passwords select")?;
@@ -1331,6 +2126,12 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                 .ok()
                 .flatten()
                 .and_then(|w| (3..=100).contains(&w).then_some(w as u32));
+            let device_limit: Option<u32> = row
+                .get::<_, Option<i64>>(18)
+                .ok()
+                .flatten()
+                .and_then(|limit| u32::try_from(limit).ok())
+                .filter(|limit| DEVICE_LIMIT_RANGE.contains(limit));
             let entry = PasswordEntry {
                 ip,
                 expires_at: row.get(2).context("read password expires_at")?,
@@ -1355,6 +2156,10 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                 routing_rule_id: row.get(15).unwrap_or_default(),
                 sub_uuid,
                 workers,
+                device_limit,
+                old_app_at: row.get::<_, Option<i64>>(19).ok().flatten(),
+                clock_off_at: row.get::<_, Option<i64>>(20).ok().flatten(),
+                wrap_at: row.get::<_, Option<i64>>(21).ok().flatten(),
             };
             db.passwords.insert(password, entry);
         }
@@ -1459,8 +2264,49 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
     }
     {
         let mut select = connection
+            .prepare("SELECT id, rev, text, created_at, expires_at, to_kind, to_value FROM notices")
+            .context("prepare notices select")?;
+        let mut rows = select.query([]).context("read notices")?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0).context("read message id")?;
+            let kind: String = row.get(5).unwrap_or_default();
+            let value: String = row.get(6).unwrap_or_default();
+            let to = match kind.as_str() {
+                "group" => NoticeTo::Group(value),
+                "passwords" => NoticeTo::Passwords(serde_json::from_str(&value).unwrap_or_default()),
+                _ => NoticeTo::All,
+            };
+            let notice = Notice {
+                id: id.clone(),
+                rev: u32::try_from(row.get::<_, i64>(1).unwrap_or(1)).unwrap_or(1),
+                text: row.get(2).unwrap_or_default(),
+                created_at: row.get(3).unwrap_or_default(),
+                expires_at: row.get(4).unwrap_or_default(),
+                to,
+                acks: BTreeSet::new(),
+            };
+            db.notices.insert(id, notice);
+        }
+        // the acks of the rev each message holds; a row of another rev (one that slipped past an edit) is no ack
+        let mut acks = connection
             .prepare(
-                "SELECT id, name, port, username, password
+                "SELECT a.notice_id, a.password FROM notice_acks a
+                 JOIN notices n ON n.id = a.notice_id AND n.rev = a.rev",
+            )
+            .context("prepare notice_acks select")?;
+        let mut rows = acks.query([]).context("read notice_acks")?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0).context("read ack message")?;
+            let password: String = row.get(1).context("read ack password")?;
+            if let Some(notice) = db.notices.get_mut(&id) {
+                notice.acks.insert(password);
+            }
+        }
+    }
+    {
+        let mut select = connection
+            .prepare(
+                "SELECT id, name, port, username, password, fail_closed, host
                  FROM local_proxy_profiles ORDER BY sort_order",
             )
             .context("prepare local proxy profiles select")?;
@@ -1472,6 +2318,8 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                 port: row.get(2).context("read profile port")?,
                 username: row.get(3).context("read profile username")?,
                 password: row.get(4).context("read profile password")?,
+                fail_closed: row.get::<_, i64>(5).context("read profile fail_closed")? != 0,
+                host: row.get(6).context("read profile host")?,
             });
         }
     }
@@ -1486,6 +2334,12 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
     db.bot_token.clear();
     db.admin_id.clear();
     Ok(db)
+}
+
+/// Whether a server's store is in this directory: the SQLite file, or a 2.0.0 or 2.1 JSON one load_database imports. Without
+/// one, load_database starts an empty store, which `--read-store` must never report as a server's (P2 Bsrv).
+pub fn holds_store(config_dir: &Path) -> bool {
+    std::iter::once(DATABASE_FILE).chain(LEGACY_DATABASE_FILES).any(|name| config_dir.join(name).is_file())
 }
 
 pub fn load_database(config_dir: &Path) -> Result<Database> {
@@ -1551,13 +2405,41 @@ pub fn load_database(config_dir: &Path) -> Result<Database> {
     Ok(db)
 }
 
+impl Database {
+    /// M-169: a VK token stored by an older server (the server's own and any group's) is dropped. Links used to carry it
+    /// to participants; since 2.6.0 they carry the owner's hashes instead. Returns how many were dropped.
+    pub fn forget_vk_tokens(&mut self) -> usize {
+        let mut forgotten = 0;
+        if !self.vk_access_token.is_empty() {
+            self.vk_access_token.clear();
+            forgotten += 1;
+        }
+        for group in self.groups.values_mut() {
+            if group.vk_token.take().is_some_and(|token| !token.is_empty()) {
+                forgotten += 1;
+            }
+        }
+        forgotten
+    }
+}
+
 fn repair_loaded_database(config_dir: &Path, db: &mut Database) -> Result<()> {
     let repairs = db.repair_stale_password_bindings();
-    if repairs.is_empty() {
+    let forgotten = db.forget_vk_tokens();
+    if repairs.is_empty() && forgotten == 0 {
         return Ok(());
     }
     let mut connection = open_database_connection(config_dir)?;
     write_database_snapshot(&mut connection, db)?;
+    if forgotten > 0 {
+        eprintln!(
+            "[DB] removed {forgotten} stored VK token(s): since 2.6.0 the server never stores or hands out a VK token; \
+             token-mode participants get the owner's VK hashes"
+        );
+    }
+    if repairs.is_empty() {
+        return Ok(());
+    }
     const LOG_LIMIT: usize = 16;
     let shown = repairs
         .iter()
@@ -1727,6 +2609,21 @@ fn legacy_password_matches(sqlite: &PasswordEntry, legacy: &PasswordEntry) -> bo
         && sqlite.local_port == legacy.local_port
 }
 
+/// Writes [CLIENT_COUNT_FILE] when the count it holds is another: at every start (`save_database`) and with every
+/// snapshot of the store, under `DATABASE_SAVE_LOCK` as they are. A failure is said and nothing more: the store itself
+/// is written, and the inspection shows no count for a server whose file it cannot read.
+fn write_client_count(config_dir: &Path, clients: usize) {
+    let path = config_dir.join(CLIENT_COUNT_FILE);
+    let text = format!("{clients}\n");
+    if fs::read_to_string(&path).is_ok_and(|current| current == text) {
+        return;
+    }
+    let temporary = config_dir.join(format!("{CLIENT_COUNT_FILE}.tmp"));
+    if let Err(error) = fs::write(&temporary, &text).and_then(|()| fs::rename(&temporary, &path)) {
+        eprintln!("[DB] {CLIENT_COUNT_FILE}: {error}");
+    }
+}
+
 fn persist_database_update(
     config_dir: &Path,
     connection: &mut Option<Connection>,
@@ -1742,9 +2639,33 @@ fn persist_database_update(
         .as_mut()
         .expect("database connection initialized");
     match update {
-        PersistenceUpdate::Snapshot(snapshot) => write_database_snapshot(connection, &snapshot),
+        PersistenceUpdate::Snapshot(snapshot) => {
+            write_database_snapshot(connection, &snapshot)?;
+            write_client_count(config_dir, snapshot.passwords.len());
+            Ok(())
+        }
         PersistenceUpdate::Traffic(traffic) => write_traffic(connection, &traffic),
+        PersistenceUpdate::NoticeAcks(acks) => write_notice_acks(connection, &acks),
     }
+}
+
+/// S9: an ack row per password and message, its rev the one it confirmed
+fn write_notice_acks(connection: &mut Connection, acks: &[NoticeAckRow]) -> Result<()> {
+    let transaction = connection.transaction().context("begin notice ack transaction")?;
+    {
+        let mut insert = transaction
+            .prepare(
+                "INSERT INTO notice_acks (notice_id, password, rev) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(notice_id, password) DO UPDATE SET rev = excluded.rev",
+            )
+            .context("prepare notice_acks insert")?;
+        for ack in acks {
+            insert
+                .execute(rusqlite::params![ack.notice_id, ack.password, i64::from(ack.rev)])
+                .with_context(|| format!("write the ack of message {}", ack.notice_id))?;
+        }
+    }
+    transaction.commit().context("commit notice acks")
 }
 
 pub fn save_database(config_dir: &Path, db: &Database) -> Result<()> {
@@ -1752,7 +2673,9 @@ pub fn save_database(config_dir: &Path, db: &Database) -> Result<()> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut connection = open_database_connection(config_dir)?;
-    write_database_snapshot(&mut connection, db)
+    write_database_snapshot(&mut connection, db)?;
+    write_client_count(config_dir, db.passwords.len());
+    Ok(())
 }
 
 fn write_traffic(connection: &mut Connection, traffic: &TrafficSnapshot) -> Result<()> {
@@ -1790,10 +2713,42 @@ fn write_traffic(connection: &mut Connection, traffic: &TrafficSnapshot) -> Resu
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn import_never_hands_out_a_taken_address() {
+        let mut db = Database::default();
+        let entry = |ip: &str| PasswordEntry { ip: ip.to_owned(), ..Default::default() };
+        db.passwords.insert("existing".into(), entry("10.66.67.3"));
+        let none = std::collections::HashSet::new();
+        // a free in-pool address is kept
+        assert_eq!(super::import_ip(&db, "10.66.67.40", &none), "10.66.67.40");
+        // a taken one, or one from another subnet, gets the next free address
+        assert_eq!(super::import_ip(&db, "10.66.67.3", &none), "10.66.67.4");
+        assert_eq!(super::import_ip(&db, "10.66.68.9", &none), "10.66.67.4");
+        // an earlier client of the same import counts as taken
+        db.passwords.insert("imported-1".into(), entry("10.66.67.4"));
+        assert_eq!(super::import_ip(&db, "10.66.67.4", &none), "10.66.67.5");
+        // B6: so does an address a live session holds — a password's second device holds one no row records
+        let held = std::collections::HashSet::from([[10, 66, 67, 5], [10, 66, 67, 40]]);
+        assert_eq!(super::import_ip(&db, "10.66.67.40", &held), "10.66.67.6");
+        assert_eq!(super::get_next_ip(&db, &held).as_deref(), Some("10.66.67.6"));
+        assert_eq!(super::get_next_ip(&db, &none).as_deref(), Some("10.66.67.5"));
+    }
+
+    #[test]
+    fn ip_in_pool_is_this_servers_pool_only() {
+        // stock config (no --tun-addr): 10.66.67.3–.250
+        assert!(super::ip_in_pool("10.66.67.3") && super::ip_in_pool("10.66.67.250"));
+        for bad in ["", "10.66.67.1", "10.66.67.2", "10.66.67.251", "10.66.68.3", "fd66:67::3", "junk"] {
+            assert!(!super::ip_in_pool(bad), "{bad}");
+        }
+    }
+
     use super::{
-        Database, DatabasePersistence, PasswordEntry, PersistenceQueue, PersistenceUpdate,
-        TrafficCounters, TrafficSnapshot, load_database, save_database,
+        Database, DatabasePersistence, NOTICE_ID_MAX, NOTICE_TEXT_MAX, NOTICES_LIVE_MAX, Notice, NoticeAckRow, NoticeTo,
+        PasswordEntry, PersistenceQueue, PersistenceUpdate, TrafficCounters, TrafficSnapshot, clean_notice_text,
+        load_database, new_notice_id, now, save_database, valid_notice_id,
     };
+    use std::collections::{BTreeMap, BTreeSet};
 
     #[test]
     fn dns_survives_database_restart() {
@@ -1816,8 +2771,290 @@ mod tests {
         let _ = std::fs::remove_dir_all(directory);
     }
 
+    fn rule(packages: &[&str]) -> super::RoutingRule {
+        super::RoutingRule {
+            id: "rule_x".to_owned(),
+            name: "x".to_owned(),
+            packages: packages.iter().map(|p| (*p).to_owned()).collect(),
+            ..Default::default()
+        }
+    }
+
     #[test]
-    fn vk_token_settings_and_access_flag_survive_database_restart() {
+    fn routing_rule_save_rejects_bad_package() {
+        // the client's own cases (ServerRoutingRule.kt isRoutingPackageName)
+        for good in ["org.telegram.messenger", "com.example", "_x.y_1", "A.b"] {
+            assert!(super::is_routing_package_name(good), "{good}");
+        }
+        for bad in ["com.example.", ".com", "com..x", "1com.x", "com.ex-ample", "com.пример", "com x", ""] {
+            assert!(!super::is_routing_package_name(bad), "{bad}");
+        }
+        assert!(!super::is_routing_package_name(&"a".repeat(256)));
+        // at save: tidied as the client reads it, then the first bad name named
+        let mut tidy = rule(&["  org.telegram.messenger ", "", "org.telegram.messenger", "com.vk"]);
+        tidy.check_for_save().unwrap();
+        assert_eq!(tidy.packages, ["org.telegram.messenger", "com.vk"]);
+        let mut typo = rule(&["org.telegram.messenger", "com.example."]);
+        let message = typo.check_for_save().unwrap_err();
+        assert!(message.contains("«com.example.»"), "{message}");
+    }
+
+    #[test]
+    fn routing_rule_save_caps_count() {
+        let mut big = rule(&[]);
+        big.ips = (0..=super::ROUTING_LIST_MAX).map(|i| format!("10.{}.{}.0/24", i / 256, i % 256)).collect();
+        let message = big.check_for_save().unwrap_err();
+        assert!(message.contains("адресов") && message.contains("4097"), "{message}");
+        // 4096 after tidying is fine: repeats do not count
+        let mut repeats = rule(&[]);
+        repeats.direct_domains = (0..super::ROUTING_LIST_MAX).map(|i| format!("d{i}.ru")).collect();
+        repeats.direct_domains.extend(["d0.ru".to_owned(), " d1.ru".to_owned(), String::new()]);
+        repeats.check_for_save().unwrap();
+        assert_eq!(repeats.direct_domains.len(), super::ROUTING_LIST_MAX);
+    }
+
+    #[test]
+    fn stored_bad_rule_is_cleaned_on_send() {
+        // a rule stored before 2.6.0 (or from --desired, or an import) with a typo and an oversized list
+        let mut stored = rule(&["org.telegram.messenger", "com.example.", "com.vk", " com.vk "]);
+        stored.ips = (0..super::ROUTING_LIST_MAX + 10).map(|i| format!("10.{}.{}.1", i / 256, i % 256)).collect();
+        let (sent, cleaning) = stored.cleaned_for_client();
+        assert_eq!(sent.packages, ["org.telegram.messenger", "com.vk"]);
+        assert_eq!(sent.ips.len(), super::ROUTING_LIST_MAX);
+        assert_eq!(cleaning, super::RuleCleaning::Dropped(1 + 10), "the bad name and the ten over the cap; the repeat is the client's to drop");
+        // what is sent is what the client accepts
+        let mut check = sent.clone();
+        check.check_for_save().unwrap();
+        // a clean rule goes out as stored
+        let clean = rule(&["com.vk"]);
+        assert_eq!(clean.cleaned_for_client(), (clean.clone(), super::RuleCleaning::None));
+        // an apps whitelist with no valid name is never sent empty: the client would widen it to every app (review F1)
+        let mut only_bad = rule(&["https://play.google.com/store/apps/details?id=org.telegram.messenger"]);
+        only_bad.is_whitelist = true;
+        let (sent, cleaning) = only_bad.cleaned_for_client();
+        assert_eq!(cleaning, super::RuleCleaning::WhitelistAllInvalid);
+        assert_eq!(sent.packages, only_bad.packages, "sent as stored, so the client refuses it, as 2.5.3 did");
+        // a blacklist may lose all its names: an empty blacklist excludes nothing, as invalid names excluded nothing
+        let mut bad_blacklist = rule(&["com.ex-ample"]);
+        bad_blacklist.is_whitelist = false;
+        assert_eq!(bad_blacklist.cleaned_for_client().1, super::RuleCleaning::Dropped(1));
+        // an empty whitelist stays as the owner saved it (the client's device-wide rule)
+        let mut empty_white = rule(&[]);
+        empty_white.is_whitelist = true;
+        assert_eq!(empty_white.cleaned_for_client(), (empty_white.clone(), super::RuleCleaning::None));
+    }
+
+    #[test]
+    fn proxy_host_defaults_to_loopback() {
+        // a profile from before M-19 (its JSON, the TPROXY child's bootstrap, has no host) dials the loopback
+        let old: super::LocalProxyProfile = serde_json::from_str(r#"{"id":"x","name":"x","port":1080}"#).unwrap();
+        assert_eq!(old.host, "127.0.0.1");
+        assert_eq!(old.socks_addr(), "127.0.0.1:1080".parse().unwrap());
+    }
+
+    #[test]
+    fn the_servers_teams_links_round_trip_through_the_store() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let directory = std::env::temp_dir().join(format!("csqtt-teams-links-test-{unique}"));
+        let mut database = Database::default();
+        database.teams_links = "https://calls.myteam.mail.ru/join/abcdefghijklmnop1,https://calls.myteam.mail.ru/join/abcdefghijklmnop2".to_owned();
+        save_database(&directory, &database).expect("save database");
+        assert_eq!(load_database(&directory).expect("load database").teams_links, database.teams_links);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// Card p3-link-titles (S11, D2): the one rule of a title — tokens in one pass, whitespace squeezed before the control
+    /// characters go, the separators off both ends, 40 characters, the end trimmed again; empty = none.
+    #[test]
+    fn a_title_is_made_by_one_rule() {
+        use super::{clean_link_title, make_link_title};
+        let make = |template: &str| make_link_title(template, "Маша", "Друзья", "vpn.example.net");
+        assert_eq!(make("{client}"), "Маша");
+        assert_eq!(make("{client} · {group}"), "Маша · Друзья");
+        assert_eq!(make("{group}/{client} — {server}"), "Друзья/Маша — vpn.example.net");
+        assert_eq!(make("Дом {client}"), "Дом Маша", "the owner's own words stay");
+        assert_eq!(make("{Client} {nope} {client"), "{Client} {nope} {client", "only the three tokens, exactly");
+        assert_eq!(make(""), "", "an empty template: no title");
+        assert_eq!(make_link_title("{client} · {group}", "{group}", "x", "h"), "{group} · x", "a name holding a token stays as it is");
+        // an empty token: its separator goes at an end, stays in the middle (the stated trade-off)
+        let groupless = |template: &str| make_link_title(template, "Ноутбук", "", "1.2.3.4");
+        assert_eq!(groupless("{client} · {group}"), "Ноутбук");
+        assert_eq!(groupless("{group} / {client}"), "Ноутбук");
+        assert_eq!(groupless("{client} · {group} · {server}"), "Ноутбук · · 1.2.3.4");
+        assert_eq!(make_link_title("{client}", "", "", "h"), "", "a client with no name gives no title by default");
+        assert_eq!(make_link_title("{group} · ", "Маша", "", "h"), "", "only separators left: no title");
+        // whitespace (line breaks too) squeezed first, then the control characters go: «a\nb» stays two words
+        assert_eq!(clean_link_title("  Маша\n\tи\r\nДаша  "), "Маша и Даша");
+        assert_eq!(clean_link_title("Ма\u{0}ша\u{7f}"), "Маша");
+        assert_eq!(clean_link_title("— Маша | ,:"), "Маша");
+        // 40 characters (code points), never a pair split; a cut that ends on a separator is trimmed again
+        let long = "Ж".repeat(45);
+        assert_eq!(clean_link_title(&long).chars().count(), 40);
+        let emoji = "😀".repeat(41);
+        assert_eq!(clean_link_title(&emoji), "😀".repeat(40));
+        assert_eq!(clean_link_title(&format!("{} · хвост", "а".repeat(38))), "а".repeat(38), "the cut ends on « ·», which comes off");
+    }
+
+    /// Card p3-link-titles (D3): «Имя клиента» is stored as nothing, any other template (an empty one too) as a row of its
+    /// own, read back as it was written.
+    #[test]
+    fn the_link_title_round_trips_through_the_store() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let directory = std::env::temp_dir().join(format!("csqtt-link-title-test-{unique}"));
+        let mut database = Database::default();
+        assert_eq!(database.link_title_template(), super::LINK_TITLE_DEFAULT);
+        for template in ["{client} · {group}", "", "{client}"] {
+            database.set_link_title(template.to_owned());
+            assert_eq!(database.link_title.is_none(), template == super::LINK_TITLE_DEFAULT, "{template:?}");
+            save_database(&directory, &database).expect("save database");
+            let loaded = load_database(&directory).expect("load database");
+            assert_eq!((loaded.link_title.as_deref(), loaded.link_title_template()), (database.link_title.as_deref(), template));
+        }
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn the_provider_and_the_dion_room_round_trip_through_the_store() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let directory = std::env::temp_dir().join(format!("csqtt-dion-store-test-{unique}"));
+        let mut database = Database::default();
+        assert_eq!((database.prov(), database.call_order()), (super::PROV_VK, crate::vk_server::Order::default()));
+        database.prov = super::PROV_DION.to_owned();
+        database.dion_room = "kqz-mtr-wpa".to_owned();
+        save_database(&directory, &database).expect("save database");
+        let loaded = load_database(&directory).expect("load database");
+        assert_eq!((loaded.prov.as_str(), loaded.dion_room.as_str()), (super::PROV_DION, "kqz-mtr-wpa"));
+        assert_eq!(loaded.call_order(), crate::vk_server::Order { dion_first: true, room: "kqz-mtr-wpa".to_owned() });
+        database.prov = "anything".to_owned();
+        assert_eq!(database.prov(), super::PROV_VK, "an unknown value is VK");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// Card p3-swg-server: the accounts' rows for the swg panel round-trip under the names swg-noded reads, and a store
+    /// with none (every stand-alone server's) gains no row.
+    #[test]
+    fn the_swg_account_rows_round_trip_and_an_empty_one_is_no_row() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let directory = std::env::temp_dir().join(format!("csqtt-swg-rows-test-{unique}"));
+        let rows = |directory: &std::path::Path| -> Vec<(String, String)> {
+            rusqlite::Connection::open(directory.join(super::DATABASE_FILE))
+                .unwrap()
+                .prepare("SELECT key, value FROM meta WHERE key IN ('vk_account', 'dion_account') ORDER BY key")
+                .unwrap()
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<std::result::Result<_, _>>()
+                .unwrap()
+        };
+        let mut database = Database::default();
+        save_database(&directory, &database).expect("save database");
+        assert!(rows(&directory).is_empty(), "a stand-alone store gains no row");
+        database.swg_vk_account = r#"{"guests":"ok","state":"none"}"#.to_owned();
+        database.swg_dion_account = r#"{"given":"a1","guests":"ok","state":"ok"}"#.to_owned();
+        save_database(&directory, &database).expect("save database");
+        let loaded = load_database(&directory).expect("load database");
+        assert_eq!((loaded.swg_vk_account.as_str(), loaded.swg_dion_account.as_str()), (database.swg_vk_account.as_str(), database.swg_dion_account.as_str()));
+        assert_eq!(rows(&directory).iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>(), ["dion_account", "vk_account"]);
+        database.swg_vk_account.clear();
+        save_database(&directory, &database).expect("save database");
+        assert_eq!(rows(&directory).len(), 1, "an emptied row goes");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn proxy_host_round_trips() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("csqtt-proxyhost-test-{unique}"));
+        let mut database = Database::default();
+        database.local_proxy.profiles.push(super::LocalProxyProfile {
+            id: "ipvlan".to_owned(),
+            name: "3x-ui".to_owned(),
+            port: 10808,
+            host: "172.20.0.7".to_owned(),
+            username: String::new(),
+            password: String::new(),
+            fail_closed: true,
+        });
+        save_database(&directory, &database).expect("save database");
+        let restored = load_database(&directory).expect("load database");
+        let profile = &restored.local_proxy.profiles[0];
+        assert_eq!(profile.socks_addr(), "172.20.0.7:10808".parse().unwrap());
+        // the TPROXY child gets the profile as JSON on stdin
+        let child: super::LocalProxyProfile = serde_json::from_str(&serde_json::to_string(profile).unwrap()).unwrap();
+        assert_eq!(child, *profile);
+        // a store from before M-19 (no host column) is upgraded in place, and its profiles dial the loopback
+        {
+            let conn = rusqlite::Connection::open(directory.join("csqtt.db")).unwrap();
+            conn.execute("ALTER TABLE local_proxy_profiles DROP COLUMN host", []).unwrap();
+        }
+        let upgraded = load_database(&directory).expect("load an older store");
+        assert_eq!(upgraded.local_proxy.profiles[0].host, "127.0.0.1");
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn proxy_fail_closed_persists_and_defaults_on() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("csqtt-failclosed-test-{unique}"));
+        let mut database = Database::default();
+        for (id, fail_closed) in [("a", true), ("b", false)] {
+            database.local_proxy.profiles.push(super::LocalProxyProfile {
+                id: id.to_owned(),
+                name: id.to_owned(),
+                port: 45000,
+                username: String::new(),
+                password: String::new(),
+                fail_closed,
+                host: if id == "b" { "10.0.0.5".to_owned() } else { super::default_proxy_host() },
+            });
+        }
+        save_database(&directory, &database).expect("save database");
+        let restored = load_database(&directory).expect("load database");
+        let by_id = |id: &str| restored.local_proxy.profiles.iter().find(|p| p.id == id).unwrap().fail_closed;
+        assert!(by_id("a"));
+        assert!(!by_id("b"));
+        // an older profile (no field in its JSON) comes in fail-closed
+        let old: super::LocalProxyProfile = serde_json::from_str(r#"{"id":"x","name":"x","port":1}"#).unwrap();
+        assert!(old.fail_closed);
+        assert_eq!(old.host, "127.0.0.1");
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn state_files_are_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("csqtt-mode-test-{unique}"));
+        save_database(&directory, &Database::default()).expect("save database");
+        // as an older server left them: world-readable
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::set_permissions(
+                directory.join(format!("{}{suffix}", super::DATABASE_FILE)),
+                std::fs::Permissions::from_mode(0o644),
+            );
+        }
+        save_database(&directory, &Database::default()).expect("save database again");
+        for suffix in ["", "-wal", "-shm"] {
+            let file = directory.join(format!("{}{suffix}", super::DATABASE_FILE));
+            if let Ok(meta) = std::fs::metadata(&file) {
+                assert_eq!(meta.permissions().mode() & 0o777, 0o600, "{}", file.display());
+            }
+        }
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn stored_vk_tokens_are_forgotten_at_load_and_the_access_flag_survives() {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -1838,8 +3075,11 @@ mod tests {
         save_database(&directory, &database).expect("save database");
         let restored = load_database(&directory).expect("load database");
 
-        assert_eq!(restored.vk_access_token, "vk1.shared-token");
+        // M-169: the token is gone from memory and from the store, the client keeps its token-mode flag
+        assert_eq!(restored.vk_access_token, "");
         assert!(restored.passwords["client-password1"].vk_token_enabled);
+        let reloaded = load_database(&directory).expect("load database again");
+        assert_eq!(reloaded.vk_access_token, "");
         let _ = std::fs::remove_dir_all(directory);
     }
 
@@ -2274,6 +3514,163 @@ mod tests {
         let _ = std::fs::remove_dir_all(directory);
     }
 
+    /// Card p3-ice-in-channel: the lock's counts and a key's times survive a restart; a time's row is stored only while it
+    /// says something (absent = never). Card p3-server-panel-fixes: the two switches are stored always, "1" / "0", and
+    /// read ON where no row says otherwise.
+    #[tokio::test]
+    async fn the_lock_and_its_counts_survive_a_restart() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("csqtt-ice-lock-test-{unique}"));
+        let persistence = DatabasePersistence::new(directory.clone()).unwrap();
+        let mut db = Database {
+            ice_count_since: 1_800_000_000,
+            ice_count_seen: 1_800_000_050,
+            ice_unknown: "37 1800000100".into(),
+            main_old_app_at: Some(1_800_000_200),
+            main_wrap_at: Some(1_800_000_250),
+            ..Database::default()
+        };
+        db.passwords.insert(
+            "seen".into(),
+            PasswordEntry {
+                old_app_at: Some(1_800_000_300),
+                clock_off_at: Some(1_800_000_400),
+                wrap_at: Some(1_800_000_500),
+                ..PasswordEntry::default()
+            },
+        );
+        db.passwords.insert("never".into(), PasswordEntry::default());
+        let revision = persistence.submit(db.clone());
+        persistence.wait(revision).await.unwrap();
+        let restored = load_database(&directory).unwrap();
+        assert!(!restored.ice_lock_off && !restored.dtls_only_off);
+        assert_eq!((restored.ice_count_since, restored.ice_unknown.as_str()), (1_800_000_000, "37 1800000100"));
+        assert_eq!(restored.ice_count_seen, 1_800_000_050);
+        assert_eq!((restored.main_old_app_at, restored.main_clock_off_at), (Some(1_800_000_200), None));
+        assert_eq!(restored.main_wrap_at, Some(1_800_000_250));
+        assert_eq!(restored.passwords["seen"].old_app_at, Some(1_800_000_300));
+        assert_eq!(restored.passwords["seen"].clock_off_at, Some(1_800_000_400));
+        assert_eq!(restored.passwords["seen"].wrap_at, Some(1_800_000_500));
+        let never = &restored.passwords["never"];
+        assert_eq!((never.old_app_at, never.clock_off_at, never.wrap_at), (None, None, None));
+        // the times gone: their rows go; the switches' rows stay, and say what they say
+        db.main_old_app_at = None;
+        db.main_wrap_at = None;
+        let revision = persistence.submit(db);
+        persistence.wait(revision).await.unwrap();
+        let rows: Vec<(String, String)> = rusqlite::Connection::open(directory.join(super::DATABASE_FILE))
+            .unwrap()
+            .prepare(
+                "SELECT key, value FROM meta WHERE key IN ('ice_lock', 'dtls_only', 'main_old_app_at', 'main_wrap_at', 'ice_count_since')
+                 ORDER BY key",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        let rows: Vec<(&str, &str)> = rows.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
+        assert_eq!(rows, [("dtls_only", "1"), ("ice_count_since", "1800000000"), ("ice_lock", "1")]);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    /// Card p3-server-panel-fixes (the operator, 2026-12-13: «Make it ON by default upon installation or update»): both
+    /// switches read ON where nothing says otherwise — a new server (no store), a legacy JSON store, a store of 2.5.x or of
+    /// card 6 with the lock off (no row), card 6's «on» row; an owner's explicit off survives a restart and another save.
+    #[tokio::test]
+    async fn both_switches_read_on_unless_switched_off_and_an_off_survives() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("csqtt-switches-test-{unique}"));
+        let on = |db: &Database| !db.ice_lock_off && !db.dtls_only_off;
+        // a new server: no store at all
+        assert!(on(&load_database(&directory).unwrap()));
+        // a legacy JSON store (serde): the fields are not written while on, and missing reads on
+        let legacy: Database = serde_json::from_value(serde_json::to_value(Database::default()).unwrap()).unwrap();
+        assert!(on(&legacy));
+        // a store whose meta has neither row (2.5.x; card 6 with its lock off deleted the row), and card 6's "1"
+        let persistence = DatabasePersistence::new(directory.clone()).unwrap();
+        let revision = persistence.submit(Database { main_password: "owner-password-0001".into(), ..Database::default() });
+        persistence.wait(revision).await.unwrap();
+        let store = || rusqlite::Connection::open(directory.join(super::DATABASE_FILE)).unwrap();
+        store().execute("DELETE FROM meta WHERE key IN ('ice_lock', 'dtls_only')", []).unwrap();
+        let mut db = load_database(&directory).unwrap();
+        assert!(on(&db) && db.main_password == "owner-password-0001");
+        // (a load saves again, writing both rows: card 6's own «on» row put back over it)
+        store().execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('ice_lock', '1')", []).unwrap();
+        assert!(on(&load_database(&directory).unwrap()));
+        // the owner switches each off: "0" stored, read back after a restart, and kept by the next save of anything else
+        db.ice_lock_off = true;
+        let revision = persistence.submit(db.clone());
+        persistence.wait(revision).await.unwrap();
+        let restored = load_database(&directory).unwrap();
+        assert!(restored.ice_lock_off && !restored.dtls_only_off);
+        db.dtls_only_off = true;
+        db.dns = "1.1.1.1".into();
+        let revision = persistence.submit(db);
+        persistence.wait(revision).await.unwrap();
+        let restored = load_database(&directory).unwrap();
+        assert!(restored.ice_lock_off && restored.dtls_only_off);
+        let value = |key: &str| store().query_row("SELECT value FROM meta WHERE key = ?1", [key], |row| row.get::<_, String>(0)).unwrap();
+        assert_eq!((value("ice_lock"), value("dtls_only")), ("0".to_owned(), "0".to_owned()));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    /// Card p3-server-panel-fixes (the max review B's F2): a store a build before this one counted in (card 6's: no `wrap_at`
+    /// column) starts its count again at its first open here, so the panel's «Счёт идёт с …» covers the WRAP names too; a
+    /// store this build opened keeps its date.
+    #[tokio::test]
+    async fn a_store_counted_in_before_the_wrap_names_starts_its_count_again() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("csqtt-count-again-test-{unique}"));
+        let persistence = DatabasePersistence::new(directory.clone()).unwrap();
+        let revision = persistence.submit(Database { ice_count_since: 1_800_000_000, ..Database::default() });
+        persistence.wait(revision).await.unwrap();
+        assert_eq!(load_database(&directory).unwrap().ice_count_since, 1_800_000_000, "this build's store keeps its date");
+        // card 6's store: the same, without the column
+        rusqlite::Connection::open(directory.join(super::DATABASE_FILE))
+            .unwrap()
+            .execute("ALTER TABLE passwords DROP COLUMN wrap_at", [])
+            .unwrap();
+        assert_eq!(load_database(&directory).unwrap().ice_count_since, 0, "counted again from this start (main.rs)");
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[tokio::test]
+    async fn a_password_keeps_its_device_limit_and_one_without_gets_three() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("csqtt-device-limit-test-{unique}"));
+        let persistence = DatabasePersistence::new(directory.clone()).unwrap();
+        let mut db = Database::default();
+        let with = |limit| PasswordEntry { device_limit: limit, ..PasswordEntry::default() };
+        db.passwords.insert("limited".into(), with(Some(7)));
+        db.passwords.insert("default".into(), with(None));
+        let revision = persistence.submit(db);
+        persistence.wait(revision).await.unwrap();
+        let restored = load_database(&directory).unwrap();
+        assert_eq!(restored.passwords["limited"].device_limit, Some(7));
+        assert_eq!(restored.passwords["limited"].device_limit(), 7);
+        // none stored — every password a server had before B6 — is the default 3
+        assert_eq!(restored.passwords["default"].device_limit, None);
+        assert_eq!(restored.passwords["default"].device_limit(), super::DEFAULT_DEVICE_LIMIT);
+        // a value out of range never limits a password to 0 or 1000
+        assert_eq!(with(Some(0)).device_limit(), 3);
+        assert_eq!(with(Some(101)).device_limit(), 3);
+        assert_eq!(with(Some(100)).device_limit(), 100);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
     #[tokio::test]
     async fn client_group_vk_settings_persist_across_restarts() {
         let unique = std::time::SystemTime::now()
@@ -2305,10 +3702,8 @@ mod tests {
         assert_eq!(restored_group.name, "Test Group");
         assert_eq!(restored_group.admin_uuid, "admin-uuid-456");
         assert_eq!(restored_group.workers, Some(99));
-        assert_eq!(
-            restored_group.vk_token.as_deref(),
-            Some("vk1.a.group_custom_token")
-        );
+        // M-169: a group's stored token is dropped at load; its hashes stay
+        assert_eq!(restored_group.vk_token, None);
         assert_eq!(
             restored_group.vk_hashes.as_deref(),
             Some("group_hash_1,group_hash_2")
@@ -2491,6 +3886,217 @@ mod tests {
             .get("client1234567890")
             .expect("participant slot exists");
         assert_eq!(participant.ip, "10.66.67.3");
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    /// Card p3-inspect-facts: the count of clients stands beside the store, one line and a number, from the server's
+    /// start on, and follows the store wherever a snapshot of it is written.
+    #[cfg(unix)]
+    #[test]
+    fn the_count_of_clients_stands_beside_the_store_and_follows_it() {
+        use std::os::unix::fs::MetadataExt;
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("csqtt-clientcount-test-{unique}"));
+        let file = directory.join(super::CLIENT_COUNT_FILE);
+        let count = || std::fs::read_to_string(&file).expect("the count's file");
+        let mut database = Database::default();
+        // a start saves the store (main): a server with no client yet says so
+        save_database(&directory, &database).expect("save database");
+        assert_eq!(count(), "0\n");
+        for password in ["first-client-password", "second-client-password"] {
+            database.passwords.insert(password.to_owned(), PasswordEntry::default());
+        }
+        save_database(&directory, &database).expect("save database");
+        assert_eq!(count(), "2\n");
+        // the same count again is not written again: the file is the one it was
+        let written = std::fs::metadata(&file).unwrap().ino();
+        save_database(&directory, &database).expect("save database");
+        assert_eq!(std::fs::metadata(&file).unwrap().ino(), written);
+        // the panel's changes go through the persistence queue: a snapshot moves the count, traffic alone does not
+        database.passwords.remove("first-client-password");
+        let mut connection = None;
+        super::persist_database_update(
+            &directory,
+            &mut connection,
+            super::PersistenceUpdate::Snapshot(Box::new(database.clone())),
+        )
+        .expect("persist a snapshot");
+        assert_eq!(count(), "1\n");
+        super::persist_database_update(
+            &directory,
+            &mut connection,
+            super::PersistenceUpdate::Traffic(super::TrafficSnapshot::default()),
+        )
+        .expect("persist traffic");
+        assert_eq!(count(), "1\n");
+        // no name and no password of a client is in it, and nothing is left beside it
+        assert!(!directory.join(format!("{}.tmp", super::CLIENT_COUNT_FILE)).exists());
+        assert_eq!(load_database(&directory).expect("load database").passwords.len(), 1);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    // ── S9 (card p3-b8-notices) ──
+
+    fn notice(id: &str, rev: u32, created_at: i64, expires_at: i64, to: NoticeTo) -> Notice {
+        Notice { id: id.into(), rev, text: format!("text of {id}"), created_at, expires_at, to, ..Notice::default() }
+    }
+
+    fn notice_db() -> Database {
+        let mut db = Database { main_password: "owner".into(), ..Database::default() };
+        let entry = |group: &str| PasswordEntry { group_id: group.into(), ..PasswordEntry::default() };
+        db.passwords.insert("masha".into(), entry("friends"));
+        db.passwords.insert("oleg".into(), entry("friends"));
+        db.passwords.insert("laptop".into(), entry(""));
+        db.passwords.insert("off".into(), PasswordEntry { is_deactivated: true, ..entry("friends") });
+        db.passwords.insert("gone".into(), PasswordEntry { expires_at: 50, ..entry("") });
+        db
+    }
+
+    #[test]
+    fn a_message_reaches_its_targets_and_counts_who_confirmed_it() {
+        let now = 1_000;
+        let mut db = notice_db();
+        db.notices.insert("all".into(), notice("all", 1, 10, 2_000, NoticeTo::All));
+        db.notices.insert("grp".into(), notice("grp", 1, 20, 2_000, NoticeTo::Group("friends".into())));
+        db.notices.insert("two".into(), notice("two", 1, 30, 2_000, NoticeTo::Passwords(vec!["laptop".into(), "owner".into(), "stranger".into()])));
+        db.notices.insert("old".into(), notice("old", 1, 40, 900, NoticeTo::All));
+        let ids = |db: &Database, pw: &str, standalone: bool| -> Vec<String> {
+            db.notices_for(pw, now, standalone).iter().map(|n| n.id.clone()).collect()
+        };
+        // a password gets all + its group + itself, newest first; an expired message reaches nobody
+        assert_eq!(ids(&db, "masha", true), ["grp", "all"]);
+        assert_eq!(ids(&db, "laptop", true), ["two", "all"]);
+        // the owner standalone: «Всем», and a list that names it; under --desired nothing reaches the instance's key
+        assert_eq!(ids(&db, "owner", true), ["two", "all"]);
+        assert_eq!(ids(&db, "owner", false), Vec::<String>::new());
+        assert!(!db.notice_aims_at(&db.notices["grp"], "owner", true), "the owner is in no group");
+        assert!(ids(&db, "stranger", true).is_empty(), "a password the server has not is no target");
+        // a password that left the group loses its message
+        db.passwords.get_mut("masha").unwrap().group_id.clear();
+        assert_eq!(ids(&db, "masha", true), ["all"]);
+        db.passwords.get_mut("masha").unwrap().group_id = "friends".into();
+
+        // M: the live targets (the switched-off and the expired out; the owner in «Всем» standalone); N: those that confirmed
+        assert_eq!(db.notice_counts(&db.notices["all"], now, true), (0, 4), "owner, masha, oleg, laptop");
+        assert_eq!(db.notice_counts(&db.notices["all"], now, false), (0, 3));
+        assert_eq!(db.notice_counts(&db.notices["grp"], now, true), (0, 2), "masha, oleg — never the switched-off");
+        assert!(db.record_notice_ack("all", 1, "masha", now, true).is_some());
+        assert!(db.record_notice_ack("all", 1, "masha", now, true).is_none(), "a held ack adds nothing");
+        assert!(!db.notice_ack_is_new("all", 1, "masha", now, true));
+        assert!(db.record_notice_ack("all", 2, "oleg", now, true).is_none(), "another rev is no ack");
+        assert!(db.record_notice_ack("grp", 1, "laptop", now, true).is_none(), "a message not aimed at it");
+        assert!(db.record_notice_ack("nope", 1, "oleg", now, true).is_none());
+        assert!(db.record_notice_ack("old", 1, "oleg", now, true).is_none(), "an expired message");
+        let row = db.record_notice_ack("all", 1, "owner", now, true).unwrap();
+        assert_eq!(row, NoticeAckRow { notice_id: "all".into(), password: "owner".into(), rev: 1 });
+        assert_eq!(db.notice_counts(&db.notices["all"], now, true), (2, 4));
+        db.passwords.get_mut("masha").unwrap().is_deactivated = true;
+        assert_eq!(db.notice_counts(&db.notices["all"], now, true), (1, 3), "a switched-off target leaves N and M");
+
+        // at most 20 a password, the newest; the live count and the standalone clean-up
+        for i in 0..25 {
+            db.notices.insert(format!("n{i:02}"), notice(&format!("n{i:02}"), 1, 100 + i, 2_000, NoticeTo::All));
+        }
+        let got = ids(&db, "laptop", true);
+        assert_eq!(got.len(), NOTICES_LIVE_MAX);
+        assert_eq!(got[0], "n24");
+        assert_eq!(db.live_notice_count(now), 28);
+        assert!(db.drop_expired_notices(now) && !db.notices.contains_key("old"));
+        assert!(!db.drop_expired_notices(now));
+    }
+
+    #[test]
+    fn a_message_is_plain_text_of_at_most_1000_characters() {
+        assert_eq!(clean_notice_text("Работы в субботу\r\nс 3 до 4  \n "), Ok("Работы в субботу\nс 3 до 4".to_owned()));
+        assert_eq!(clean_notice_text("a\rb"), Ok("a\nb".to_owned()));
+        assert!(clean_notice_text("  \n ").is_err());
+        assert!(clean_notice_text("tab\there").is_err());
+        assert!(clean_notice_text("bell\u{7}").is_err());
+        assert!(clean_notice_text("rtl\u{202e}x").is_ok(), "a format character is not a control one");
+        let cyrillic = "ж".repeat(NOTICE_TEXT_MAX);
+        assert_eq!(clean_notice_text(&cyrillic).unwrap().chars().count(), 1000, "characters, not bytes");
+        assert!(clean_notice_text(&format!("{cyrillic}ж")).is_err());
+        assert!(valid_notice_id("m7f3a2c_-Z") && valid_notice_id(&"a".repeat(NOTICE_ID_MAX)));
+        assert!(!valid_notice_id("") && !valid_notice_id(&"a".repeat(NOTICE_ID_MAX + 1)) && !valid_notice_id("a:b") && !valid_notice_id("я"));
+        assert!(valid_notice_id(&new_notice_id()));
+    }
+
+    #[test]
+    fn a_snapshot_keeps_the_acks_queued_before_it() {
+        let mut queue = PersistenceQueue::default();
+        let ack = NoticeAckRow { notice_id: "a".into(), password: "p".into(), rev: 1 };
+        queue.submit_notice_acks(vec![ack.clone()]);
+        queue.submit_notice_acks(vec![NoticeAckRow { password: "q".into(), ..ack.clone() }]);
+        queue.submit_traffic(TrafficSnapshot::default());
+        queue.submit_snapshot(Database::default());
+        let Some((_, PersistenceUpdate::NoticeAcks(acks))) = queue.take_pending() else { panic!("the acks first") };
+        assert_eq!(acks.len(), 2, "coalesced");
+        assert!(matches!(queue.take_pending(), Some((_, PersistenceUpdate::Snapshot(_)))), "the traffic went, the snapshot after");
+        assert!(queue.take_pending().is_none());
+
+        // the review's F1: an ack kept ahead of a snapshot that dropped an earlier one tells that one's waiter nothing — the
+        // change is on disk only when the snapshot behind the ack is
+        let mut queue = PersistenceQueue::default();
+        let (s1, _) = queue.submit_snapshot(Database::default());
+        let (a2, _) = queue.submit_notice_acks(vec![ack]);
+        let (s3, _) = queue.submit_snapshot(Database::default());
+        assert!(s1 < a2 && a2 < s3);
+        let Some((revision, PersistenceUpdate::NoticeAcks(_))) = queue.take_pending() else { panic!("the ack kept, first") };
+        assert!(!queue.finish(revision, true, true));
+        assert!(queue.processed_revision < s1 && queue.successful_revision < s1, "S1's waiter is still waiting");
+        let Some((revision, PersistenceUpdate::Snapshot(_))) = queue.take_pending() else { panic!("then S3") };
+        assert!(queue.finish(revision, false, true));
+        assert!(queue.successful_revision >= s1, "S3 holds S1's change: its waiter is told now");
+    }
+
+    #[tokio::test]
+    async fn messages_and_their_acks_round_trip_through_the_store() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let directory = std::env::temp_dir().join(format!("csqtt-notices-test-{unique}"));
+        let persistence = DatabasePersistence::new(directory.clone()).unwrap();
+        let mut db = notice_db();
+        let far = now() + 86_400;
+        db.notices.insert("all".into(), notice("all", 1, 10, far, NoticeTo::All));
+        db.notices.insert("grp".into(), notice("grp", 2, 20, far, NoticeTo::Group("friends".into())));
+        db.notices.insert("two".into(), notice("two", 1, 30, far, NoticeTo::Passwords(vec!["laptop".into(), "masha".into()])));
+        persistence.wait(persistence.submit(db.clone())).await.unwrap();
+        // acks go as deltas; a snapshot right after them keeps them
+        let n = now();
+        let rows: Vec<NoticeAckRow> = [("all", "masha"), ("all", "oleg"), ("grp", "oleg"), ("two", "laptop")]
+            .iter()
+            .filter_map(|(id, pw)| db.record_notice_ack(id, db.notices[*id].rev, pw, n, true))
+            .collect();
+        assert_eq!(rows.len(), 4);
+        persistence.submit_notice_acks(rows);
+        db.dns = "1.1.1.1".into();
+        persistence.wait(persistence.submit(db.clone())).await.unwrap();
+        let loaded = load_database(&directory).unwrap();
+        let without_acks = |m: &BTreeMap<String, Notice>| m.values().map(|n| Notice { acks: BTreeSet::new(), ..n.clone() }).collect::<Vec<_>>();
+        assert_eq!(without_acks(&loaded.notices), without_acks(&db.notices));
+        let acks = |db: &Database, id: &str| db.notices[id].acks.iter().cloned().collect::<Vec<_>>();
+        assert_eq!(acks(&loaded, "all"), ["masha", "oleg"]);
+        assert_eq!(acks(&loaded, "grp"), ["oleg"]);
+        assert_eq!(loaded.notices["two"].to, NoticeTo::Passwords(vec!["laptop".into(), "masha".into()]));
+        assert_eq!(loaded.notices["grp"].to, NoticeTo::Group("friends".into()));
+        assert_eq!(loaded.notices["grp"].rev, 2);
+        // an edit (rev 3) and a removal: their acks leave the table with the snapshot; the rest stay
+        let mut edited = loaded.clone();
+        edited.notices.get_mut("grp").unwrap().rev = 3;
+        edited.notices.get_mut("grp").unwrap().acks.clear();
+        edited.notices.remove("two");
+        persistence.wait(persistence.submit(edited)).await.unwrap();
+        let store = rusqlite::Connection::open(directory.join(super::DATABASE_FILE)).unwrap();
+        let rows: i64 = store.query_row("SELECT COUNT(*) FROM notice_acks", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 2, "the two acks of «all»");
+        // a row of another rev that slipped past (a delta behind the edit) is no ack at load
+        store.execute("INSERT INTO notice_acks (notice_id, password, rev) VALUES ('grp', 'masha', 2)", []).unwrap();
+        let reloaded = load_database(&directory).unwrap();
+        assert!(reloaded.notices["grp"].acks.is_empty());
+        assert!(!reloaded.notices.contains_key("two"));
+        assert_eq!(acks(&reloaded, "all"), ["masha", "oleg"]);
         let _ = std::fs::remove_dir_all(directory);
     }
 }

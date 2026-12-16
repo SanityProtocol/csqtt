@@ -10,31 +10,31 @@
     "nativeCoreAbi":  1,
     "package":  "csqtt-client",
     "version":  "2.5.0",
-    "buildInputSha256":  "A635277FA5E8090F8B129E1AF2C7EC6A7AF31004AC68A670C92C2B8F0D195509",
-    "cargoTomlSha256":  "D101C07CD6A229736C2C62D1418CCA795340891204531844D23A9C891F7DAD1B",
-    "cargoLockSha256":  "A1D65C09B34FEEF467A2F42994135C15AAAF77AA1B72CD070CA4D94D782ABD0A",
-    "generatedAtUtc":  "2026-10-20T00:21:46.9088386Z",
+    "buildInputSha256":  "59E5BF3469952DD5BAABBBA87E48BE5D0C167C1A0E15FD1B3047DF0834C298E2",
+    "cargoTomlSha256":  "76E519E78865CE29C2F23BF235B0E10352A3D4AB9DBD3F2D1F0905C42966223F",
+    "cargoLockSha256":  "F0E7681AA151E62112C98541C0ADC264F8A043BE534430DFCC451D9AECF6400B",
+    "generatedAtUtc":  "2026-10-26T13:33:20.8840345Z",
     "artifacts":  [
                       {
                           "abi":  "arm64-v8a",
                           "target":  "aarch64-linux-android",
                           "path":  "app/src/main/jniLibs/arm64-v8a/libclient.so",
-                          "size":  9383712,
-                          "sha256":  "47D6C6891D9CF578DEEF4AFACB2B64C8E7FCD5414F329222F813BD4ECFD15541"
+                          "size":  9390304,
+                          "sha256":  "C56782D60CA8DCEEA77FC6BF025614ADDF54934C53365F5CB26D5163F272F138"
                       },
                       {
                           "abi":  "armeabi-v7a",
                           "target":  "armv7-linux-androideabi",
                           "path":  "app/src/main/jniLibs/armeabi-v7a/libclient.so",
-                          "size":  6842680,
-                          "sha256":  "516C7B2DF1D10ADCB7E75C0BBE7CC4F1C2E5FBCF9E0633949F21FA0B1142B4A6"
+                          "size":  6847496,
+                          "sha256":  "7BCC34D0F19C08A1EAB9EDD93567B68EBAB1A3524EB82F282664B64050813C01"
                       },
                       {
                           "abi":  "x86_64",
                           "target":  "x86_64-linux-android",
                           "path":  "app/src/main/jniLibs/x86_64/libclient.so",
-                          "size":  11039368,
-                          "sha256":  "FD6BC47DD7523679143C4982CDED3E9C9CE3B6AADAE807D96B26D82118DD9B77"
+                          "size":  11045000,
+                          "sha256":  "20ADEE34DB938B9C3272CD4578D32DBA4D5F61C67856EBDA2D1873B41C69296B"
                       }
                   ]
 }

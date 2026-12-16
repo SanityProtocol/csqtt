@@ -2,8 +2,13 @@ use crate::packet::extract_dst_ipv4;
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 
+// swg-panel: read at runtime via swgpanel::{iface, subnet_cidr, subnet_prefix} (--iface / --tun-addr); kept as the
+// stock values.
+#[allow(dead_code)]
 pub const TUN_IFACE: &str = "csqtt1";
+#[allow(dead_code)]
 pub const TUN_SUBNET: &str = "10.66.67.0/24";
+#[allow(dead_code)]
 const SUBNET_PREFIX: [u8; 3] = [10, 66, 67];
 
 pub type SessionId = u64;
@@ -30,6 +35,12 @@ const FLOW_EVICT_EVERY: u32 = 1024;
 const FLOW_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 const SMALL_UDP_MAX_LEN: usize = 300;
 const SMALL_UDP_STICKY: std::time::Duration = std::time::Duration::from_secs(1);
+// swg-panel: the small-UDP pin holds a flow on ONE stream, and VK caps each allocation at about one stream's
+// rate (~2 Mbit/s): a pinned QUIC download or nested tunnel fell from 20 to 2.1 Mbit/s. A flow keeps its pin
+// only while it fits in one stream (3/4 of TB_RATE); above that it is bulk for BULK_HOLD and rotates in bursts.
+const PIN_WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
+const PIN_WINDOW_MAX_BYTES: usize = (TB_RATE_BYTES_PER_SEC as usize) * 3 / 4 / 4;
+const BULK_HOLD: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum FlowKey {
@@ -55,6 +66,9 @@ struct FlowState {
     last_seen: std::time::Instant,
     burst_left: usize,
     sticky_until: Option<std::time::Instant>,
+    window_start: std::time::Instant,
+    window_bytes: usize,
+    bulk_until: Option<std::time::Instant>,
 }
 
 fn transport_ports(packet: &[u8], offset: usize, proto: u8) -> (u16, u16) {
@@ -82,8 +96,8 @@ fn flow_key(packet: &[u8]) -> Option<FlowKey> {
             let proto = packet[9];
             let src = [packet[12], packet[13], packet[14], packet[15]];
             let dst = [packet[16], packet[17], packet[18], packet[19]];
-            // Non-initial fragments carry no transport header; key them without
-            // ports so they still follow the same flow.
+            // Non-initial fragments carry no transport header, so they are keyed without ports; select_packet sends
+            // each after its datagram's first piece instead (P1 Bt part 2).
             let fragment_offset = u16::from_be_bytes([packet[6], packet[7]]) & 0x1fff;
             let (sport, dport) = if fragment_offset == 0 {
                 transport_ports(packet, ihl, proto)
@@ -134,6 +148,9 @@ struct ClientRoute {
     cursor: usize,
     flows: HashMap<FlowKey, FlowState>,
     flow_evict_counter: u32,
+    /// Allocated with the client's first fragmented datagram: most clients never get one, and the route table holds
+    /// 256 of these inline (verify note: 1 KB each inline was ~256 KB per process)
+    ip_fragment_routes: Option<Box<crate::ip_fragments::FragmentRoutes<Option<FlowKey>>>>,
 }
 
 impl ClientRoute {
@@ -170,6 +187,7 @@ impl ClientRoute {
         self.cursor = self.cursor.min(self.endpoints.len().saturating_sub(1));
         self.flows.clear();
         self.flow_evict_counter = 0;
+        self.ip_fragment_routes = None;
     }
 
     fn unregister(&mut self, registration_id: RegistrationId) -> bool {
@@ -190,6 +208,7 @@ impl ClientRoute {
         self.cursor = self.cursor.min(self.endpoints.len().saturating_sub(1));
         self.flows.clear();
         self.flow_evict_counter = 0;
+        self.ip_fragment_routes = None;
         self.endpoints.len() != previous_len
     }
 
@@ -200,11 +219,13 @@ impl ClientRoute {
         let elapsed = now
             .saturating_duration_since(self.last_update[idx])
             .as_secs_f64();
+        // The clock moves only with a credit, as the client's bucket does: moving it on every call lost every interval
+        // under 100 µs, so a stream fed faster than that never refilled.
         if elapsed >= 0.0001 {
             self.tokens[idx] =
                 (self.tokens[idx] + elapsed * TB_RATE_BYTES_PER_SEC).min(TB_CAPACITY_BYTES);
+            self.last_update[idx] = now;
         }
-        self.last_update[idx] = now;
     }
 
     fn evict_flows(&mut self, now: std::time::Instant) {
@@ -260,13 +281,41 @@ impl ClientRoute {
         }
 
         let len_f = packet.len() as f64;
+        // P1 Bt part 2: a later piece of a datagram the internet delivered in pieces follows its first piece's stream
+        let fragment = crate::ip_fragments::ipv4_fragment(packet);
+        if let Some(fragment) = fragment
+            && let Some((idx, head_flow)) = self
+                .ip_fragment_routes
+                .as_ref()
+                .and_then(|routes| routes.follow(fragment, |idx| idx < count))
+        {
+            self.refill(idx, now);
+            self.tokens[idx] = (self.tokens[idx] - len_f).max(MAX_DEFICIT);
+            // the piece counts in its head's flowlet, which so stays FLOW_BURST_BYTES on one stream (review F1)
+            if let Some(state) = head_flow.and_then(|key| self.flows.get_mut(&key)) {
+                state.burst_left = state.burst_left.saturating_sub(packet.len());
+                state.window_bytes += packet.len();
+            }
+            return self.endpoints.get(idx).copied();
+        }
+        let idx = self.select_index(now, packet, len_f);
+        if let Some(fragment) = fragment.filter(|fragment| fragment.first) {
+            self.ip_fragment_routes
+                .get_or_insert_with(Default::default)
+                .record(fragment, idx, flow_key(packet));
+        }
+        self.endpoints.get(idx).copied()
+    }
 
+    /// The stream for a packet by its flow: small UDP pinned, the rest in bursts.
+    fn select_index(&mut self, now: std::time::Instant, packet: &[u8], len_f: f64) -> usize {
+        let count = self.endpoints.len();
         let Some(key) = flow_key(packet) else {
             // Не IP-пакет (или тестовый dummy): сохраняем прежний курсорный
             // водопад, чтобы не менять поведение для служебных пакетов.
             let idx = self.choose_stream(now, len_f);
             self.tokens[idx] = (self.tokens[idx] - len_f).max(MAX_DEFICIT);
-            return self.endpoints.get(idx).copied();
+            return idx;
         };
 
         self.evict_flows(now);
@@ -274,7 +323,17 @@ impl ClientRoute {
 
         if let Some(mut state) = self.flows.get(&key).copied() {
             state.last_seen = now;
-            if small_udp {
+            if now.saturating_duration_since(state.window_start) >= PIN_WINDOW {
+                state.window_start = now;
+                state.window_bytes = 0;
+            }
+            state.window_bytes += packet.len();
+            if state.window_bytes > PIN_WINDOW_MAX_BYTES {
+                state.bulk_until = Some(now + BULK_HOLD);
+                state.sticky_until = None;
+            }
+            let bulk = state.bulk_until.is_some_and(|until| now < until);
+            if small_udp && !bulk {
                 state.sticky_until = Some(now + SMALL_UDP_STICKY);
             }
             let sticky = state.sticky_until.is_some_and(|until| now < until);
@@ -284,7 +343,7 @@ impl ClientRoute {
                 self.flows.insert(key, state);
                 self.refill(idx, now);
                 self.tokens[idx] = (self.tokens[idx] - len_f).max(MAX_DEFICIT);
-                return self.endpoints.get(idx).copied();
+                return idx;
             }
 
             // Берст закончился или поток исчез: переносим весь flowlet на
@@ -294,7 +353,7 @@ impl ClientRoute {
             state.burst_left = FLOW_BURST_BYTES.saturating_sub(packet.len());
             self.flows.insert(key, state);
             self.tokens[idx] = (self.tokens[idx] - len_f).max(MAX_DEFICIT);
-            return self.endpoints.get(idx).copied();
+            return idx;
         }
 
         let idx = self.choose_stream(now, len_f);
@@ -305,10 +364,13 @@ impl ClientRoute {
                 last_seen: now,
                 burst_left: FLOW_BURST_BYTES.saturating_sub(packet.len()),
                 sticky_until: small_udp.then(|| now + SMALL_UDP_STICKY),
+                window_start: now,
+                window_bytes: packet.len(),
+                bulk_until: None,
             },
         );
         self.tokens[idx] = (self.tokens[idx] - len_f).max(MAX_DEFICIT);
-        self.endpoints.get(idx).copied()
+        idx
     }
 
     fn is_empty(&self) -> bool {
@@ -460,7 +522,9 @@ impl Default for RouteTable {
 
 #[inline(always)]
 pub fn route_index(ip: [u8; 4]) -> Option<usize> {
-    (ip[..3] == SUBNET_PREFIX).then_some(ip[3] as usize)
+    // swg-panel: the /24 prefix follows the instance's --tun-addr (stock: 10.66.67). One process = one
+    // subnet, so this reads a process-global set once at boot.
+    (ip[..3] == crate::swgpanel::subnet_prefix()).then_some(ip[3] as usize)
 }
 
 pub fn parse_ipv4(value: &str) -> Option<[u8; 4]> {
@@ -473,6 +537,26 @@ mod tests {
 
     fn ip(last: u8) -> [u8; 4] {
         [10, 66, 67, last]
+    }
+
+    #[test]
+    fn refill_accumulates_intervals_under_100_microseconds() {
+        let t0 = std::time::Instant::now();
+        let mut route = ClientRoute {
+            tokens: vec![0.0],
+            last_update: vec![t0],
+            ..Default::default()
+        };
+        // a packet every 50 µs for 1 ms: each interval alone is under the 100 µs step
+        for i in 1..=20u64 {
+            route.refill(0, t0 + std::time::Duration::from_micros(50 * i));
+        }
+        let expected = 0.001 * TB_RATE_BYTES_PER_SEC; // 247 bytes
+        assert!(
+            (route.tokens[0] - expected).abs() < 1.0,
+            "1 ms of 50 µs steps credits {} bytes, expected {expected}",
+            route.tokens[0]
+        );
     }
 
     #[test]
@@ -626,6 +710,96 @@ mod tests {
                 None => pinned = Some(ep.worker_id),
             }
         }
+    }
+
+    #[test]
+    fn downlink_bulk_udp_with_small_packets_is_not_pinned() {
+        // swg-panel: a QUIC-like download (1300-byte packets at ~20 Mbit/s, a small one every 200 ms) must spread.
+        let mut table = RouteTable::new();
+        for w in 1..=10u16 {
+            assert!(table.register(ip(2), w as _, w as _, w as _, w as _));
+        }
+        let start = std::time::Instant::now();
+        let (big, small) = (udp_packet(1300, 443), udp_packet(100, 443));
+        let mut per = std::collections::HashMap::new();
+        for i in 0..4000u64 {
+            let now = start + std::time::Duration::from_micros(i * 520);
+            let pkt = if i % 385 == 0 { &small } else { &big };
+            *per.entry(table.select_packet(2, now, pkt).unwrap().worker_id).or_insert(0usize) += 1;
+        }
+        let top = per.values().copied().max().unwrap();
+        assert!(per.len() == 10 && top < 4000 / 5, "a bulk flow must use every stream: {per:?}");
+    }
+
+    /// A piece of a UDP datagram to the client 10.66.67.2 that the internet cut at 1500: `offset` in 8-byte units.
+    fn udp_piece(id: u16, offset: u16, more: bool, len: usize) -> Vec<u8> {
+        let mut pkt = udp_packet(len, 50000);
+        pkt[4..6].copy_from_slice(&id.to_be_bytes());
+        pkt[6..8].copy_from_slice(&((u16::from(more) << 13) | offset).to_be_bytes());
+        if offset != 0 {
+            pkt[20..24].fill(0x5a); // payload, not ports
+        }
+        pkt
+    }
+
+    #[test]
+    fn a_client_without_fragments_has_no_fragment_routes() {
+        // the routes cost a client nothing until its first fragmented datagram (round 2, the verify's note)
+        let mut table = RouteTable::new();
+        for w in 1..=3u16 {
+            assert!(table.register(ip(2), w as _, w as _, w as _, w as _));
+        }
+        let now = std::time::Instant::now();
+        for sport in 0..50u16 {
+            table.select_packet(2, now, &udp_packet(1200, 40000 + sport)).unwrap();
+        }
+        let routes = |table: &RouteTable| table.groups[2].as_ref().unwrap().ip_fragment_routes.is_some();
+        assert!(!routes(&table));
+        table.select_packet(2, now, &udp_piece(9, 0, true, 1500)).unwrap();
+        assert!(routes(&table));
+        assert!(std::mem::size_of::<ClientRoute>() < 256, "{}", std::mem::size_of::<ClientRoute>());
+    }
+
+    #[test]
+    fn downlink_pieces_of_a_datagram_take_one_stream() {
+        // P1 Bt part 2: a 3000-byte UDP answer reaches the client in three pieces on one stream; the port-less later
+        // pieces used to be a flow of their own (the short tail pinned as small UDP) on another stream than their head
+        let mut table = RouteTable::new();
+        for w in 1..=10u16 {
+            assert!(table.register(ip(2), w as _, w as _, w as _, w as _));
+        }
+        let start = std::time::Instant::now();
+        let mut heads = Vec::new();
+        for id in 0..300u16 {
+            let now = start + std::time::Duration::from_micros(u64::from(id) * 700);
+            let head = table.select_packet(2, now, &udp_piece(id, 0, true, 1500)).unwrap().worker_id;
+            let middle = table.select_packet(2, now, &udp_piece(id, 185, true, 1500)).unwrap().worker_id;
+            let tail = table.select_packet(2, now, &udp_piece(id, 370, false, 68)).unwrap().worker_id;
+            assert_eq!((middle, tail), (head, head), "datagram {id}");
+            heads.push(head);
+        }
+        // the later pieces count in their head's flowlet (review F1): the flow moves on after FLOW_BURST_BYTES of whole
+        // datagrams (3068 B each), not after that many bytes of first pieces alone
+        let runs: Vec<usize> = heads.chunk_by(|a, b| a == b).map(<[u16]>::len).collect();
+        assert!(runs.len() > 10, "the flow still moves between streams in bursts: {runs:?}");
+        assert!(runs.iter().all(|&run| run <= FLOW_BURST_BYTES / 3068 + 1), "a burst of whole datagrams: {runs:?}");
+    }
+
+    #[test]
+    fn downlink_game_flow_with_large_packets_stays_pinned() {
+        // swg-panel: the Steam fix stands for a flow that fits one stream (64 pkt/s, small and 1200-byte mixed).
+        let mut table = RouteTable::new();
+        for w in 1..=3u16 {
+            assert!(table.register(ip(2), w as _, w as _, w as _, w as _));
+        }
+        let start = std::time::Instant::now();
+        let (big, small) = (udp_packet(1200, 27015), udp_packet(120, 27015));
+        let mut ids = Vec::new();
+        for i in 0..320u64 {
+            let now = start + std::time::Duration::from_micros(i * 15_625);
+            ids.push(table.select_packet(2, now, if i % 2 == 0 { &small } else { &big }).unwrap().worker_id);
+        }
+        assert!(ids.iter().all(|&w| w == ids[0]), "a game flow must keep one stream: {ids:?}");
     }
 
     #[test]

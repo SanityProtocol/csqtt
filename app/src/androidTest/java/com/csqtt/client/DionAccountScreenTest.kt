@@ -1,0 +1,145 @@
+package com.csqtt.client
+
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.BeforeClass
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/**
+ * Card p3-dion-account (plan CALL-PROVIDERS §20.6, §20.13; boards variants/dion2/out/provider-d48.png, lists.png, accounts.png):
+ * «Свой звонок» on Dion on «Туннель» — «Провайдер» with its reserve in the field (D48), the phone's «Аккаунт Dion» row and
+ * its list «Аккаунты Dion» with the delete question, a lapsed sign-in with a working room said in grey (D45), and the start
+ * that runs on the phone's Dion with no VK account under «Свой аккаунт». The bench's own Dion sign-in is stashed and put back.
+ */
+@RunWith(AndroidJUnit4::class)
+class DionAccountScreenTest {
+    companion object {
+        @JvmStatic
+        @BeforeClass
+        fun noSystemPromptsOverTheApp() = ShellTestKit.noSystemPromptsOverTheApp()
+
+        private const val OWN = 27
+        private const val EMAIL = "anna@example.ru"
+
+        fun jwt(claims: JSONObject): String {
+            val encode = { bytes: ByteArray -> android.util.Base64.encodeToString(bytes, android.util.Base64.URL_SAFE or android.util.Base64.NO_PADDING or android.util.Base64.NO_WRAP) }
+            return encode("""{"alg":"HS256"}""".toByteArray()) + "." + encode(claims.toString().toByteArray()) + ".sig"
+        }
+    }
+
+    @get:Rule
+    val compose = createEmptyComposeRule()
+
+    private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
+    private val store by lazy { SettingsStore(context) }
+    private val own by lazy { SettingsStore(context, ProfileScope.Fixed(OWN)) }
+    private var vkBefore = emptyList<Removed>()
+    private var dionBefore: Pair<String?, String?> = null to null
+    private val now get() = System.currentTimeMillis() / 1000
+
+    @Before
+    fun anOwnServerOnTheOwnCallWithDionPicked() = runBlocking {
+        vkBefore = store.vkAccounts.first().map { store.removeVkAccount(it.key) }
+        dionBefore = store.dionAccountsStash()
+        store.dionAccountsRestore(null to null)
+        store.clearProfile(OWN)
+        store.saveProfileConnectionSettings(OWN, peer = "203.0.113.27", serverPeerPort = 46000, connectionPassword = "pw-twenty-seven", workersPerHash = 20)
+        own.saveVkAccess(VkAccess.Around)
+        own.saveVkIdentity(VkIdentity.Auto)
+        own.saveProvider(Provider.DION)
+        store.pickConnection(OWN)
+    }
+
+    @After
+    fun restore(): Unit = runBlocking {
+        ShellTestKit.tunnelOff()
+        store.pickConnection(0)
+        store.deleteProfile(OWN)
+        store.vkAccounts.first().forEach { store.removeVkAccount(it.key) }
+        vkBefore.asReversed().forEach { store.restoreRemoved(it) }
+        store.dionAccountsRestore(dionBefore)
+    }
+
+    private fun shown(text: String, substring: Boolean = false): Boolean =
+        compose.onAllNodes(hasText(text, substring = substring)).fetchSemanticsNodes().isNotEmpty()
+
+    private fun openTunnel() {
+        compose.waitUntil(10_000) { shown("Туннель") }
+        compose.onNodeWithText("Туннель").performClick()
+        compose.waitUntil(10_000) { shown("Провайдер") }
+    }
+
+    private suspend fun signedIn(room: String = "own-room", refreshEnds: Long = now + 30 * 86400) {
+        val access = jwt(JSONObject().put("exp", now + 60 * 3600).put("user_id", "u-27"))
+        val refresh = jwt(JSONObject().put("exp", refreshEnds).put("refresh_id", "r"))
+        store.saveDionAccount("u-27", access, refresh, refreshEnds, EMAIL)
+        if (room.isNotEmpty()) store.dionRoomMade("u-27", room)
+    }
+
+    @Test
+    fun withNoDionAccountTheFieldSaysVkCarriesItAndTheSignInIsOffered() {
+        ActivityScenario.launch(MainActivity::class.java).use {
+            openTunnel()
+            // D48: Dion picked, nothing to make its room with — «Запасной: VK» in the field itself, the sign-in under the rows
+            compose.waitUntil(5_000) { shown("Запасной: VK") && shown("Войти в Dion") }
+            assertTrue("no Dion account row without an account", !shown("Аккаунт Dion"))
+        }
+    }
+
+    @Test
+    fun theSignedInAccountIsTheRowAndItsListDeletesIt() {
+        runBlocking { signedIn() }
+        ActivityScenario.launch(MainActivity::class.java).use {
+            openTunnel()
+            compose.waitUntil(5_000) { shown("$EMAIL · комната готова") && shown("Запасной: VK") }
+            compose.onNodeWithText("Аккаунт Dion").performScrollTo().performClick()
+            compose.waitUntil(5_000) { shown("Аккаунты Dion") && shown("Аккаунт 1") }
+            assertTrue(shown("Войти в другой аккаунт Dion"))
+            compose.onNode(hasContentDescription("Удалить: Аккаунт 1")).performClick()
+            compose.waitUntil(5_000) { shown("Удалить аккаунт Dion?") }
+            assertTrue("what stays is said", shown("Встреча в вашем Dion — удалите её там, если не нужна"))
+            compose.onNodeWithText("Удалить").performClick()
+            compose.waitUntil(5_000) { shown("Аккаунт Dion удалён с этого телефона") }
+            assertEquals(emptyList<DionAccounts.Entry>(), runBlocking { store.dionAccounts.first() })
+        }
+    }
+
+    @Test
+    fun aLapsedSignInWithAWorkingRoomIsNothingRed() {
+        // D45: the room still serves guests — the row says the sign-in ended, grey, and the run is still Dion's
+        runBlocking { signedIn(refreshEnds = now - 60) }
+        ActivityScenario.launch(MainActivity::class.java).use {
+            openTunnel()
+            compose.waitUntil(5_000) { shown("$EMAIL · вход закончился · комната готова") && shown("Запасной: VK") }
+            assertTrue("usable: its room", runBlocking { store.dionUsable.first() })
+        }
+    }
+
+    @Test
+    fun ownAccountWithNoVkAccountStartsOnThePhonesDion() = runBlocking {
+        own.saveVkIdentity(VkIdentity.Account)
+        assertEquals("no Dion, no VK: «Войдите в VK»", ConnectionStartBlocker.Account, own.startBlocker())
+        signedIn()
+        assertNull("the phone's Dion carries the start (§20.6 P2)", own.startBlocker())
+        // «Без входа» uses no account: the phone's Dion cannot serve it, and no Dion row stands
+        own.saveVkIdentity(VkIdentity.Guest)
+        assertNull(own.startBlocker())
+    }
+}

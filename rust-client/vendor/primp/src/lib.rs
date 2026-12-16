@@ -49,6 +49,8 @@ pub struct ClientBuilder {
     os_type: Option<ImpersonateOS>,
     #[cfg(not(target_arch = "wasm32"))]
     root_certs: Vec<reqwest::Certificate>,
+    #[cfg(not(target_arch = "wasm32"))]
+    web_fetches: bool,
 }
 
 impl Default for ClientBuilder {
@@ -70,6 +72,8 @@ impl ClientBuilder {
             os_type: None,
             #[cfg(not(target_arch = "wasm32"))]
             root_certs: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            web_fetches: false,
         }
     }
 
@@ -81,8 +85,19 @@ impl ClientBuilder {
             _ => {
                 let imp = self.impersonate.unwrap_or(Impersonate::Random);
                 let os = self.os_type.unwrap_or(ImpersonateOS::Random);
-                let settings = imp::get_browser_settings(imp, Some(os));
-                apply_impersonation(self.inner, settings, &self.root_certs)?
+                let mut settings = imp::get_browser_settings(imp, Some(os));
+                let mut inner = self.inner;
+                if self.web_fetches {
+                    // csqtt: see `web_fetches`
+                    settings.http2.headers_order = None;
+                    if settings.browser_emulator.is_chrome_based() {
+                        settings.http2.headers_priority = Some((219, 0, true));
+                    } else if settings.browser_emulator.is_firefox() {
+                        settings.http2.headers_priority = Some((21, 0, false));
+                    }
+                    inner = inner.http1_title_case_headers();
+                }
+                apply_impersonation(inner, settings, &self.root_certs)?
             }
         };
 
@@ -90,6 +105,16 @@ impl ClientBuilder {
         let inner = self.inner.build()?;
 
         Ok(Client { inner })
+    }
+
+    /// csqtt (card p3-request-shape-like-web): the client's requests are a web page's fetches, each carrying its own
+    /// headers in the order it gives them: over HTTP/2 no profile header order, and the HEADERS weight a browser gives a
+    /// fetch (Chromium 220, Firefox 22, where the profiles give a page's document 256 and 42); over HTTP/1.1 a browser's
+    /// header case and `Host` first (the vendored primp-hyper's `title_case_headers`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn web_fetches(mut self) -> Self {
+        self.web_fetches = true;
+        self
     }
 
     /// Sets the browser to impersonate.

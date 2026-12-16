@@ -22,7 +22,6 @@ use tokio_util::sync::CancellationToken;
 pub const UDP_FLOW_IDLE: Duration = Duration::from_secs(60);
 #[cfg(target_os = "linux")]
 const SOCKS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-const TPROXY_BASE_PORT: u16 = 10666;
 const GLOBAL_TCP_SESSION_LIMIT: usize = 384;
 const GLOBAL_UDP_FLOW_LIMIT: usize = 784;
 const EXPANDED_TCP_SESSION_LIMIT: usize = 1_512;
@@ -977,7 +976,7 @@ impl TproxyStats {
 }
 
 pub fn tproxy_port(runtime_id: u64) -> u16 {
-    TPROXY_BASE_PORT + (runtime_id % 50_000) as u16
+    crate::swgpanel::tproxy_base_port() + (runtime_id % 50_000) as u16
 }
 
 #[cfg(target_os = "linux")]
@@ -1132,6 +1131,8 @@ mod linux {
                 port,
             ))))
             .with_context(|| format!("bind transparent TCP listener on 0.0.0.0:{port}"))?;
+        // the MSS of these flows, as of every flow of the tunnel, is lowered on the TUN (tokio_io.rs write_tun and
+        // read_tun_rx; card p3-server-mss-in-code): the listener asks for nothing of its own
         socket
             .listen(LISTEN_BACKLOG)
             .context("listen on transparent TCP listener")?;
@@ -1442,7 +1443,7 @@ mod linux {
         }
         static SUBNET: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
         let prefix = SUBNET.get_or_init(|| {
-            crate::tun_device::TUN_SUBNET
+            crate::swgpanel::subnet_cidr()
                 .split_once('/')
                 .and_then(|(base, bits)| {
                     let base: Ipv4Addr = base.parse().ok()?;

@@ -10,191 +10,190 @@ import java.net.URL
 
 const val UPDATE_CHECK_NEVER = CsqttConstants.Update.CHECK_NEVER
 const val DEFAULT_UPDATE_CHECK_INTERVAL_HOURS = CsqttConstants.Update.DEFAULT_CHECK_INTERVAL_HOURS
-const val UPDATE_DIALOG_ACTION_POSTPONED = CsqttConstants.Update.ACTION_POSTPONED
-const val UPDATE_DIALOG_ACTION_UPDATE = CsqttConstants.Update.ACTION_UPDATE
 
 private const val UPDATE_LOG_TAG = CsqttConstants.General.APP_NAME
 private const val GITHUB_RELEASES_URL = CsqttConstants.Update.GITHUB_RELEASES_URL
-private const val GITHUB_LATEST_RELEASE_URL = CsqttConstants.Update.GITHUB_LATEST_RELEASE_URL
-private const val GITHUB_LATEST_RELEASE_WEB_URL = CsqttConstants.Update.GITHUB_LATEST_RELEASE_WEB_URL
-private const val GITHUB_RELEASE_TAG_URL_PREFIX = CsqttConstants.Update.GITHUB_RELEASE_TAG_URL_PREFIX
-private const val GITHUB_TAGS_URL = CsqttConstants.Update.GITHUB_TAGS_URL
-private const val GITHUB_TAG_TREE_URL_PREFIX = CsqttConstants.Update.GITHUB_TAG_TREE_URL_PREFIX
 private const val GITHUB_API_RATE_LIMIT_FALLBACK_MS = CsqttConstants.Timeouts.UPDATE_RATE_LIMIT_COOLDOWN_MS
-private val VERSION_NUMBER_REGEX = CsqttConstants.Patterns.VERSION_NUMBER
 
 @Volatile
 private var githubApiCooldownUntilMs = 0L
+
+/** M-91: how long GitHub's API is still refusing this address (403/429), 0 when it is not. */
+fun updateCooldownRemainingMs(nowMs: Long = System.currentTimeMillis()): Long =
+    (githubApiCooldownUntilMs - nowMs).coerceAtLeast(0L)
 
 fun updateIntervalHoursToMillis(hours: Int): Long? = when {
     hours <= 0 -> null
     else -> hours * 60L * 60L * 1000L
 }
 
+/**
+ * How long to wait before the next automatic update check: 0 when one is due. Counted from the last check, so the UI
+ * (rebuilt on every return to the foreground) does not check each time it starts. A last check in the future (the clock
+ * was set back) counts as due, so a wrong clock cannot stop the checks for days.
+ */
+fun updateCheckDelayMs(nowMs: Long, lastCheckMs: Long, intervalMs: Long): Long = when {
+    lastCheckMs <= 0L || lastCheckMs > nowMs -> 0L
+    else -> (lastCheckMs + intervalMs - nowMs).coerceAtLeast(0L)
+}
+
+/**
+ * A release offered to the user (F-Update): its tag and page, the day it was published (GitHub's `published_at`, as
+ * given), whether it is a prerelease, and its notes' first line (P3 B6b-2). Kept in the store while it waits for an
+ * answer ([toJson] / [fromJson]), so a process death does not lose the question.
+ */
 data class AppReleaseInfo(
     val versionTag: String,
     val releaseUrl: String,
-    val source: RemoteVersionSource
-)
+    val publishedAt: String = "",
+    val prerelease: Boolean = false,
+    val notes: String = "",
+) {
+    fun toJson(): String = JSONObject()
+        .put("tag", versionTag).put("url", releaseUrl).put("published", publishedAt).put("prerelease", prerelease).put("notes", notes)
+        .toString()
 
-enum class RemoteVersionSource {
-    Release,
-    Tag
+    companion object {
+        /** A kept offer, or null for none or one this build cannot read. */
+        fun fromJson(text: String): AppReleaseInfo? = runCatching {
+            if (text.isBlank()) return null
+            val json = JSONObject(text)
+            AppReleaseInfo(
+                versionTag = json.getString("tag").takeIf { it.isNotBlank() } ?: return null,
+                releaseUrl = json.getString("url").takeIf { it.isNotBlank() } ?: return null,
+                publishedAt = json.optString("published"),
+                prerelease = json.optBoolean("prerelease"),
+                notes = json.optString("notes"),
+            )
+        }.getOrNull()
+    }
 }
 
-suspend fun fetchLatestReleaseInfo(localVersion: String? = null): AppReleaseInfo? = withContext(Dispatchers.IO) {
-    val latestRelease = fetchReleaseFromLatestWebRedirect()
-        ?: fetchReleaseFromLatestEndpoint()
-        ?: fetchLatestStableReleaseFromList()
-    val latestTag = fetchLatestTagFromList()
+/**
+ * The line under a release's version in the dialog: the first line of its notes that says something, its Markdown marks
+ * gone (a heading's «#», a list's «-», emphasis, a link's address), one line; empty for notes that have none. Our
+ * release notes open with their summary (P6 writes them so).
+ */
+internal fun releaseNotesLine(body: String): String = body.lineSequence()
+    .map { line ->
+        line.trim()
+            .replace(Regex("^(#+|[-*+>]|\\d+[.)])\\s+"), "")
+            .replace(Regex("\\[([^]]*)]\\([^)]*\\)"), "$1")
+            .replace(Regex("\\*{1,3}|`+|__"), "")
+            .trim()
+    }
+    .firstOrNull { it.isNotEmpty() }
+    .orEmpty()
 
-    when {
-        latestRelease == null -> latestTag
-        latestTag == null -> latestRelease
-        isNewerVersion(latestRelease.versionTag, latestTag.versionTag) -> latestTag
-        else -> latestRelease
+/** One release of our feed, as GitHub's releases list gives it (M-91). */
+internal data class FeedRelease(
+    val tag: String,
+    val url: String,
+    val prerelease: Boolean,
+    val draft: Boolean,
+    val assets: List<String>,
+    val publishedAt: String = "",
+    val body: String = "",
+)
+
+/**
+ * A version as our tags and builds write it: `2.6.0`, `v2.6.1-beta2`, `2.7.0-rc1`. A prerelease (alpha < beta < rc)
+ * sorts below its release; any other suffix (the fork test's `-fork-test.3`) is not read.
+ */
+internal data class AppVersion(val numbers: List<Int>, val stage: Int, val stageNumber: Int) : Comparable<AppVersion> {
+    val isPrerelease: Boolean get() = stage < RELEASE
+
+    override fun compareTo(other: AppVersion): Int {
+        for (index in 0 until maxOf(numbers.size, other.numbers.size)) {
+            val difference = numbers.getOrElse(index) { 0 }.compareTo(other.numbers.getOrElse(index) { 0 })
+            if (difference != 0) return difference
+        }
+        if (stage != other.stage) return stage.compareTo(other.stage)
+        return stageNumber.compareTo(other.stageNumber)
+    }
+
+    companion object {
+        private const val RELEASE = 3
+        private val STAGES = listOf("alpha", "beta", "rc")
+        private val PATTERN = Regex("^v?(\\d+(?:\\.\\d+)*)(?:-(alpha|beta|rc)[.-]?(\\d+)?)?", RegexOption.IGNORE_CASE)
+
+        fun parse(text: String): AppVersion? {
+            val match = PATTERN.find(text.trim()) ?: return null
+            val numbers = match.groupValues[1].split('.').map { it.toIntOrNull() ?: return null }
+            val stage = match.groupValues[2].lowercase().takeIf { it.isNotEmpty() }?.let(STAGES::indexOf) ?: RELEASE
+            return AppVersion(numbers, stage, match.groupValues[3].toIntOrNull() ?: 0)
+        }
     }
 }
 
 fun isNewerVersion(local: String, remote: String): Boolean {
-    val localParts = versionParts(local)
-    val remoteParts = versionParts(remote)
-    if (remoteParts.isEmpty()) return false
-
-    val maxLen = maxOf(localParts.size, remoteParts.size)
-    for (i in 0 until maxLen) {
-        val localPart = localParts.getOrElse(i) { 0 }
-        val remotePart = remoteParts.getOrElse(i) { 0 }
-        if (remotePart > localPart) return true
-        if (remotePart < localPart) return false
-    }
-    return false
+    val remoteVersion = AppVersion.parse(remote) ?: return false
+    val localVersion = AppVersion.parse(local) ?: return true
+    return remoteVersion > localVersion
 }
 
-private fun fetchLatestStableReleaseFromList(): AppReleaseInfo? {
-    val response = fetchGitHubApi(GITHUB_RELEASES_URL) ?: return null
-    val releases = try {
-        JSONArray(response)
-    } catch (e: Exception) {
-        Log.w(UPDATE_LOG_TAG, "[WARN] Update check: failed to parse releases list", e)
-        return null
-    }
+/** What the dialog offers of a release of the feed. */
+internal fun FeedRelease.offered(): AppReleaseInfo = AppReleaseInfo(tag, url, publishedAt, prerelease, releaseNotesLine(body))
 
-    var bestRelease: AppReleaseInfo? = null
-    for (i in 0 until releases.length()) {
-        val json = releases.optJSONObject(i) ?: continue
-        if (json.optBoolean("draft") || json.optBoolean("prerelease")) continue
-        val release = json.toAppReleaseInfo() ?: continue
-        if (bestRelease == null || isNewerVersion(bestRelease.versionTag, release.versionTag)) {
-            bestRelease = release
-        }
-    }
-    return bestRelease
-}
-
-private fun fetchLatestTagFromList(): AppReleaseInfo? {
-    val response = fetchGitHubApi(GITHUB_TAGS_URL) ?: return null
-    val tags = try {
-        JSONArray(response)
-    } catch (e: Exception) {
-        Log.w(UPDATE_LOG_TAG, "[WARN] Update check: failed to parse tags list", e)
-        return null
-    }
-
-    var bestTag: AppReleaseInfo? = null
-    for (i in 0 until tags.length()) {
-        val json = tags.optJSONObject(i) ?: continue
-        val tagName = normalizeVersionTag(json.optString("name"))
-        if (tagName.isBlank()) continue
-        val tag = AppReleaseInfo(
-            versionTag = tagName,
-            releaseUrl = "$GITHUB_TAG_TREE_URL_PREFIX$tagName",
-            source = RemoteVersionSource.Tag
+/** GitHub's releases list, newest first, or null when it could not be read. */
+internal fun parseReleaseFeed(json: String): List<FeedRelease>? {
+    val array = runCatching { JSONArray(json) }.getOrNull() ?: return null
+    return (0 until array.length()).mapNotNull { index ->
+        val release = array.optJSONObject(index) ?: return@mapNotNull null
+        val tag = release.optString("tag_name").trim()
+        val url = release.optString("html_url").trim()
+        if (tag.isEmpty() || url.isEmpty()) return@mapNotNull null
+        val assets = release.optJSONArray("assets")
+        FeedRelease(
+            tag = tag,
+            url = url,
+            prerelease = release.optBoolean("prerelease"),
+            draft = release.optBoolean("draft"),
+            assets = (0 until (assets?.length() ?: 0)).mapNotNull { assets?.optJSONObject(it)?.optString("name") },
+            publishedAt = release.optString("published_at").takeUnless { release.isNull("published_at") }.orEmpty(),
+            body = release.optString("body").takeUnless { release.isNull("body") }.orEmpty(),
         )
-        if (bestTag == null || isNewerVersion(bestTag.versionTag, tag.versionTag)) {
-            bestTag = tag
-        }
     }
-    return bestTag
 }
 
-private fun fetchReleaseFromLatestEndpoint(): AppReleaseInfo? {
-    val response = fetchGitHubApi(GITHUB_LATEST_RELEASE_URL) ?: return null
-    val json = try {
-        JSONObject(response)
-    } catch (e: Exception) {
-        Log.w(UPDATE_LOG_TAG, "[WARN] Update check: failed to parse latest release", e)
-        return null
-    }
-    return json.toAppReleaseInfo()
+/**
+ * M-91: the newest release this build could install, newer or not (the caller compares), or null. Only a published
+ * release carrying this app's own APK (an asset named `<application ID>-…apk`: our releases name them so at upload)
+ * counts, so a release with server assets only, another app's APK and the fork test's build (another ID) never do; a
+ * prerelease counts only for a prerelease build.
+ */
+internal fun pickLatest(feed: List<FeedRelease>, localVersion: String, applicationId: String): FeedRelease? {
+    val local = AppVersion.parse(localVersion)
+    return feed
+        .filter { !it.draft && (!it.prerelease || local?.isPrerelease == true) }
+        .filter { release -> release.assets.any { it.startsWith("$applicationId-") && it.endsWith(".apk") } }
+        .mapNotNull { release -> AppVersion.parse(release.tag)?.let { release to it } }
+        .maxByOrNull { (_, version) -> version }
+        ?.first
 }
 
-private fun fetchReleaseFromLatestWebRedirect(): AppReleaseInfo? {
-    var conn: HttpURLConnection? = null
-    return try {
-        conn = URL(GITHUB_LATEST_RELEASE_WEB_URL).openConnection() as HttpURLConnection
-        applyNoCacheHeaders(conn)
-        conn.instanceFollowRedirects = false
-        conn.requestMethod = "GET"
-        conn.setRequestProperty("Accept", "text/html,*/*")
-        conn.setRequestProperty("User-Agent", "CSQTTAndroid/${BuildConfig.VERSION_NAME}")
-        conn.connectTimeout = 8_000
-        conn.readTimeout = 8_000
-
-        val responseCode = conn.responseCode
-        val location = conn.getHeaderField("Location")
-        if (!location.isNullOrBlank()) {
-            val releaseUrl = URL(URL(GITHUB_LATEST_RELEASE_WEB_URL), location).toString()
-            val versionTag = extractTagFromReleaseUrl(releaseUrl)
-            if (!versionTag.isNullOrBlank()) {
-                return AppReleaseInfo(versionTag, releaseUrl, RemoteVersionSource.Release)
-            }
-        }
-
-        if (responseCode in 200..299) {
-            val response = conn.inputStream.bufferedReader().use { it.readText() }
-            val versionTag = Regex("/releases/tag/([^\"?#<]+)").find(response)?.groupValues?.getOrNull(1)
-            if (!versionTag.isNullOrBlank()) {
-                return AppReleaseInfo(versionTag, "$GITHUB_RELEASE_TAG_URL_PREFIX$versionTag", RemoteVersionSource.Release)
-            }
-        }
-
-        Log.w(UPDATE_LOG_TAG, "[WARN] Update check: GitHub web fallback returned $responseCode")
-        null
-    } catch (e: Exception) {
-        Log.w(UPDATE_LOG_TAG, "[WARN] Update check: GitHub web fallback failed", e)
-        null
-    } finally {
-        conn?.disconnect()
-    }
+/**
+ * One request a check (M-91; before, up to four): our releases list → the newest release this build could install,
+ * null when there is none, a failure when the list could not be read.
+ */
+suspend fun fetchLatestRelease(localVersion: String): Result<AppReleaseInfo?> = withContext(Dispatchers.IO) {
+    val feed = fetchGitHubApi(GITHUB_RELEASES_URL)?.let(::parseReleaseFeed)
+        ?: return@withContext Result.failure(IllegalStateException("the releases list could not be read"))
+    Result.success(pickLatest(feed, localVersion, BuildConfig.APPLICATION_ID)?.let(FeedRelease::offered))
 }
 
 private fun fetchGitHubApi(url: String): String? {
     val now = System.currentTimeMillis()
     if (now < githubApiCooldownUntilMs) return null
-    return fetchHttpText(
-        url = url,
-        sourceLabel = "GitHub API",
-        accept = "application/vnd.github+json",
-        isGitHubApi = true
-    )
-}
-
-private fun fetchHttpText(
-    url: String,
-    sourceLabel: String,
-    accept: String,
-    isGitHubApi: Boolean = false
-): String? {
     var conn: HttpURLConnection? = null
     return try {
         conn = URL(url).openConnection() as HttpURLConnection
-        applyNoCacheHeaders(conn)
+        conn.useCaches = false
+        conn.setRequestProperty("Cache-Control", "no-cache, no-store, max-age=0")
+        conn.setRequestProperty("Pragma", "no-cache")
         conn.requestMethod = "GET"
-        conn.setRequestProperty("Accept", accept)
-        if (isGitHubApi) {
-            conn.setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
-        }
+        conn.setRequestProperty("Accept", "application/vnd.github+json")
+        conn.setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
         conn.setRequestProperty("User-Agent", "CSQTTAndroid/${BuildConfig.VERSION_NAME}")
         conn.connectTimeout = 8_000
         conn.readTimeout = 8_000
@@ -202,31 +201,20 @@ private fun fetchHttpText(
         val responseCode = conn.responseCode
         val stream = if (responseCode in 200..299) conn.inputStream else conn.errorStream
         val response = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
-
         if (responseCode in 200..299) {
-            if (isGitHubApi) githubApiCooldownUntilMs = 0L
+            githubApiCooldownUntilMs = 0L
             response
         } else {
-            if (isGitHubApi) noteGitHubApiCooldown(conn, responseCode, response)
-            Log.w(
-                UPDATE_LOG_TAG,
-                "[WARN] Update check: $sourceLabel returned $responseCode ${response.take(300)}"
-            )
+            noteGitHubApiCooldown(conn, responseCode, response)
+            Log.w(UPDATE_LOG_TAG, "[WARN] Update check: GitHub API returned $responseCode ${response.take(300)}")
             null
         }
     } catch (e: Exception) {
-        Log.w(UPDATE_LOG_TAG, "[WARN] Update check: $sourceLabel request failed", e)
+        Log.w(UPDATE_LOG_TAG, "[WARN] Update check: GitHub API request failed", e)
         null
     } finally {
         conn?.disconnect()
     }
-}
-
-private fun applyNoCacheHeaders(conn: HttpURLConnection) {
-    conn.useCaches = false
-    conn.setRequestProperty("Cache-Control", "no-cache, no-store, max-age=0")
-    conn.setRequestProperty("Pragma", "no-cache")
-    conn.setRequestProperty("Expires", "0")
 }
 
 private fun noteGitHubApiCooldown(conn: HttpURLConnection, responseCode: Int, response: String) {
@@ -243,34 +231,4 @@ private fun noteGitHubApiCooldown(conn: HttpURLConnection, responseCode: Int, re
             "[WARN] Update check: GitHub API cooldown ${(cooldownUntil - now) / 1000}s after HTTP $responseCode"
         )
     }
-}
-
-private fun JSONObject.toAppReleaseInfo(): AppReleaseInfo? {
-    val versionTag = normalizeVersionTag(optString("tag_name"))
-    val releaseUrl = optString("html_url").trim()
-    if (versionTag.isBlank() || releaseUrl.isBlank()) return null
-    return AppReleaseInfo(versionTag, releaseUrl, RemoteVersionSource.Release)
-}
-
-private fun versionParts(version: String): List<Int> {
-    val normalized = VERSION_NUMBER_REGEX.find(version.trim())?.value ?: return emptyList()
-    return normalized.split(".").mapNotNull { it.toIntOrNull() }
-}
-
-internal fun normalizeVersionTag(version: String): String {
-    val trimmed = version.trim()
-    if (trimmed.isBlank()) return ""
-    return if (trimmed.startsWith("v", ignoreCase = true)) trimmed else "v$trimmed"
-}
-
-private fun extractTagFromReleaseUrl(releaseUrl: String): String? {
-    val marker = "/releases/tag/"
-    val index = releaseUrl.indexOf(marker)
-    if (index < 0) return null
-    return releaseUrl.substring(index + marker.length)
-        .substringBefore("?")
-        .substringBefore("#")
-        .substringBefore("/")
-        .takeIf { it.isNotBlank() }
-        ?.let(::normalizeVersionTag)
 }

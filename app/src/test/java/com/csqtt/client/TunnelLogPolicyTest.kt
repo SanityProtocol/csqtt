@@ -7,6 +7,32 @@ import org.junit.Test
 
 class TunnelLogPolicyTest {
     @Test
+    fun theCoresLinesOnItsServerReachTheLog() {
+        // card p3-ice-in-channel (the operator: «Show [ICE] and [ЗВОНОК]»), review A's F6: each under its own key, once a run
+        assertEquals("server_ice", serverWordKey("[ICE] Сервер отвечает на проверки: потоки открываются и держатся проверками"))
+        assertEquals("server_call", serverWordKey("[ЗВОНОК] Сервер принимает пакеты звонка: потоки шлют RTCP и тишину звонка"))
+        assertEquals(null, serverWordKey("[СЕССИЯ #1] Relay: 10.0.0.1:50000"))
+        assertEquals(null, serverWordKey("ошибка [ICE] в середине"))
+    }
+
+    /** Card p3-server-gone (plan §2.6): the core's lines on the run's wait for its server, as server_watch.rs says them. */
+    @Test
+    fun theWaitForTheServerReachesTheLog() {
+        val wait = "server_wait" to true
+        assertEquals(wait, serverWaitRecord("[СЕРВЕР] Сервер не отвечает ни на одном потоке — ожидание сервера"))
+        assertEquals(wait, serverWaitRecord("[СЕРВЕР] Сервер не ответил на подключение — ожидание сервера"))
+        // a stop the server announced — the user's own «Перезапустить», an update — is no fault (review B's F3)
+        assertEquals("server_wait" to false, serverWaitRecord("[СЕРВЕР] Сервер сообщил об остановке — ожидание сервера"))
+        assertEquals("server_back" to false, serverWaitRecord("[СЕРВЕР] Сервер снова отвечает (ожидание 12 с) — потоки подключаются"))
+        assertEquals("server_no_answer" to false, serverWaitRecord("[СЕРВЕР] Не отвечают ни сервер, ни VK — проверка сети"))
+        // the tries and the roll calls stay in the core's own log
+        assertEquals(null, serverWaitRecord("[СЕРВЕР] Сервер пока не отвечает (попытка 2), следующая через 4 с"))
+        assertEquals(null, serverWaitRecord("[СЕРВЕР] Ответа сервера нет 5 с — проверка потоков"))
+        assertEquals(null, serverWaitRecord("[СЕРВЕР] Сервер ответил на проверку"))
+        assertEquals(null, serverWaitRecord("[СЕССИЯ #1] Ждёт сервер"))
+    }
+
+    @Test
     fun removesStatusStickersFromVisibleLogs() {
         assertEquals(
             "VPN TUN: разрешение Android VPN было отозвано",
@@ -19,14 +45,18 @@ class TunnelLogPolicyTest {
     }
 
     @Test
-    fun inactiveLoggingKeepsOnlyReadyStatsAndErrors() {
-        assertTrue(TunnelLogPolicy.isAllowedWhenInactiveLogging("ready", false, LogLevel.OK))
-        assertTrue(TunnelLogPolicy.isAllowedWhenInactiveLogging("stats", false, LogLevel.NET))
-        assertTrue(TunnelLogPolicy.isAllowedWhenInactiveLogging("turn_error", true, LogLevel.ERR))
-        assertTrue(TunnelLogPolicy.isAllowedWhenInactiveLogging("general_error", true, null))
-        assertFalse(TunnelLogPolicy.isAllowedWhenInactiveLogging("turn_refresh_status", false, LogLevel.LOG))
-        assertFalse(TunnelLogPolicy.isAllowedWhenInactiveLogging("wrap_status", false, LogLevel.OK))
-        assertFalse(TunnelLogPolicy.isAllowedWhenInactiveLogging("vk_js_call_progress", false, LogLevel.OK))
+    fun hidesOnlyStunCodesNotTheDigitsElsewhere() {
+        // M-88: the codes as the core prints them are recovery
+        assertTrue(TunnelLogPolicy.isInternalRecovery("[ВОРКЕР #3] Ошибка: TURN Allocate failed: STUN error 486"))
+        assertTrue(TunnelLogPolicy.isInternalRecovery("turn refresh failed: stun error 437"))
+        // "486" / "437" in a port, a byte count, an address or a word is not
+        assertFalse(TunnelLogPolicy.isInternalRecovery("[СЕТЬ] Подключение к 203.0.113.7:48612"))
+        assertFalse(TunnelLogPolicy.isInternalRecovery("[ВОРКЕР #2] Ошибка: connection refused 10.4.37.1:4370"))
+        assertFalse(TunnelLogPolicy.isInternalRecovery("[СЕТЬ] Активных: 10 · трафик 486,37 МБ"))
+        assertFalse(TunnelLogPolicy.isInternalRecovery("STUN error 4861"))
+        // a stream that went down shows, whatever digits or words it carries
+        assertFalse(TunnelLogPolicy.isInternalRecovery("[TURN][DOWN] Allocation истекает на 10.0.4.37:4370, timeout"))
+        assertTrue(TunnelLogPolicy.isTurnStreamFailure("[TURN][DOWN] Allocation истекает на 10.0.4.37:4370, timeout"))
     }
 
     @Test

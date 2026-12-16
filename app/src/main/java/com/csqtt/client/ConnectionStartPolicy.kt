@@ -6,24 +6,15 @@ internal enum class ConnectionStartBlocker(val message: String) {
     Port("указан некорректный порт сервера"),
     Password("не указан пароль подключения"),
     StoredSecret("не удалось прочитать сохранённый пароль подключения; введите его заново"),
-    Hashes("нет действующих VK хешей или VK токена"),
+    Hashes("нет действующих ссылок VK"),
+    /** The way and its «Авторизация» need the phone's VK account (VkAccess.needsAccount): the phone holds none, or none is selected. */
+    Account("нет аккаунта VK"),
+
+    /** «По ссылкам» + «Без входа» (card p3-teams-guests, T6): a VK Teams guest cannot join a VK call. */
+    GuestLinks("нет ссылок VK Teams"),
 }
 
 internal object ConnectionStartPolicy {
-    fun hasReadyVkCredentials(
-        linkMode: Boolean,
-        linkHashCount: Int,
-        linkTokenPresent: Boolean,
-        autoHashMode: Boolean,
-        storedTokenPresent: Boolean,
-        manualHashCount: Int,
-    ): Boolean = when {
-        linkMode -> linkHashCount > 0 || linkTokenPresent || manualHashCount > 0 ||
-            (autoHashMode && storedTokenPresent)
-        autoHashMode -> storedTokenPresent
-        else -> manualHashCount > 0
-    }
-
     fun blocker(
         linkMode: Boolean,
         linkValid: Boolean,

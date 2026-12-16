@@ -6,51 +6,6 @@ import org.junit.Test
 
 class ConnectionStartPolicyTest {
     @Test
-    fun tokenFromParticipantLinkIsReadyWithoutStoredOwnerToken() {
-        assertEquals(
-            true,
-            ConnectionStartPolicy.hasReadyVkCredentials(
-                linkMode = true,
-                linkHashCount = 0,
-                linkTokenPresent = true,
-                autoHashMode = true,
-                storedTokenPresent = false,
-                manualHashCount = 0,
-            ),
-        )
-    }
-
-    @Test
-    fun participantLinkUsesExplicitlyEnteredHashesWhenLinkHasNoVkCredentials() {
-        assertEquals(
-            true,
-            ConnectionStartPolicy.hasReadyVkCredentials(
-                linkMode = true,
-                linkHashCount = 0,
-                linkTokenPresent = false,
-                autoHashMode = false,
-                storedTokenPresent = false,
-                manualHashCount = 1,
-            ),
-        )
-    }
-
-    @Test
-    fun participantLinkWithoutCredentialsIsBlockedUntilUserEntersThem() {
-        assertEquals(
-            false,
-            ConnectionStartPolicy.hasReadyVkCredentials(
-                linkMode = true,
-                linkHashCount = 0,
-                linkTokenPresent = false,
-                autoHashMode = false,
-                storedTokenPresent = false,
-                manualHashCount = 0,
-            ),
-        )
-    }
-
-    @Test
     fun `participant may connect through a valid link with manually saved hashes`() {
         assertNull(
             ConnectionStartPolicy.blocker(

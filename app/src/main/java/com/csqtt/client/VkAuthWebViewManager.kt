@@ -4,40 +4,104 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
-import android.view.KeyEvent
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.core.net.toUri
 import kotlinx.coroutines.launch
-import org.json.JSONObject
-import java.io.ByteArrayInputStream
+import java.net.URI
 import java.net.URLDecoder
+import java.util.concurrent.atomic.AtomicInteger
 
-internal data class VkAuthPayload(
-    val token: String,
-    val userId: String,
-    val expiresIn: Long,
-)
+/**
+ * A sign-in that is through (card p3-vk-account-entry, plan VK-ACCOUNT-ENTRY §3.2): the account's `login.vk.ru` cookie
+ * header and the web token minted with it at once, which proved the cookies and named the account. No OAuth grant is
+ * scraped any more: both ways of «Звонки VK» enter calls with VK's web token, minted from the cookies whenever needed.
+ */
+internal class VkSignedIn(val cookies: String, val minted: VkWebToken.Mint.Minted) {
+    override fun toString(): String = "VkSignedIn(userId=${minted.userId})"
+}
 
 internal enum class VkAuthPhase { LOGIN, TOKEN }
+
+/**
+ * The VK login WebView's navigation rules (M-80), pure so they are tested without a WebView.
+ *
+ * «Войти через приложение VK» on VK's login page (plan VK-ACCOUNT-ENTRY §3.2; the operator, 2026-12-04: «Stay in the
+ * page», FreeTurn's rule): the sign-in finishes in this page or not at all — the account is the cookies this page holds,
+ * and a session made inside VK's own app stays in that app. VK's app is never opened from here: a link asking Android for
+ * an app loads, in this page, the https page an `intent://` names for a browser without the app
+ * ([followAppLink], [fallbackFor], `S.browser_fallback_url`); any other is dropped, as every non-web link was. VK goes on with the
+ * sign-in in this page, as it chooses, and the session lands here.
+ */
+internal object VkLoginNavigation {
+    /** Only web pages load in the login WebView as they are; `vk://`, `intent://` and the like go to [followAppLink]. */
+    fun isWebScheme(scheme: String?): Boolean =
+        scheme.equals("https", ignoreCase = true) || scheme.equals("http", ignoreCase = true)
+
+    /**
+     * A link asking Android for an app ([isWebScheme] false): its https page for a browser without the app ([fallbackFor])
+     * is given to [load], this page's loader; nothing else is done with it — no app is opened. True: the WebView never
+     * loads the link itself (shouldOverrideUrlLoading's answer).
+     */
+    fun followAppLink(url: String, load: (String) -> Unit): Boolean {
+        fallbackFor(url)?.let(load)
+        return true
+    }
+
+    /** The https page an `intent://` [url] names for a browser without the app, or null (another link, or none named). */
+    fun fallbackFor(url: String): String? {
+        if (!url.startsWith("intent:", ignoreCase = true)) return null
+        val encoded = url.substringAfter("#Intent;", "").split(';')
+            .firstOrNull { it.startsWith("S.browser_fallback_url=") }?.substringAfter('=') ?: return null
+        val page = runCatching { URLDecoder.decode(encoded, "UTF-8") }.getOrNull() ?: return null
+        val uri = runCatching { URI(page) }.getOrNull() ?: return null
+        return page.takeIf { uri.scheme.equals("https", ignoreCase = true) && !uri.host.isNullOrBlank() }
+    }
+
+    /**
+     * After a main-frame error and its grace period, the login fails only if the view still shows the failed page. A
+     * redirect cut short by the next one also reports an error, but the view has moved on by then (L-59).
+     */
+    fun failsAfterGrace(currentUrl: String?, failedUrl: String): Boolean =
+        currentUrl.isNullOrBlank() || currentUrl == failedUrl
+}
 
 internal object VkAuthWebViewManager {
     private val mainHandler = Handler(Looper.getMainLooper())
 
     fun acquire(context: Context): WebView = createWebView(context)
 
-    fun clearVkSessionCookies() {
+    /**
+     * Expires VK's session cookies; [onCleared] runs on the main thread once every deletion has landed (or failed), so a
+     * sign-in opened from it can never see the old session and quietly bring its account back (B5e2 review F1).
+     */
+    fun clearVkSessionCookies(onCleared: () -> Unit = {}) {
         mainHandler.post {
+            val done = { mainHandler.post(onCleared) }
             runCatching {
                 val manager = CookieManager.getInstance()
-                manager.removeAllCookies(null)
-                manager.flush()
-            }
+                val deletions = VK_AUTH_COOKIE_ORIGINS.flatMap { origin ->
+                    vkCookieDeletionHeaders(origin, manager.getCookie(origin)).map { origin to it }
+                }
+                if (deletions.isEmpty()) {
+                    manager.flush()
+                    done()
+                } else {
+                    val remaining = AtomicInteger(deletions.size)
+                    deletions.forEach { (origin, header) ->
+                        manager.setCookie(origin, header) {
+                            if (remaining.decrementAndGet() == 0) {
+                                manager.flush()
+                                done()
+                            }
+                        }
+                    }
+                }
+            }.onFailure { done() }
         }
     }
 
@@ -67,95 +131,18 @@ internal object VkAuthWebViewManager {
             setSupportZoom(false)
             builtInZoomControls = false
         }
-        if (TvDevicePolicy.isTelevision(context)) {
-            configureTelevisionInput(view)
-        }
         runCatching {
             CookieManager.getInstance().setAcceptCookie(true)
             CookieManager.getInstance().setAcceptThirdPartyCookies(view, true)
         }
         return view
     }
-
-    private fun configureTelevisionInput(view: WebView) {
-        view.isFocusable = true
-        view.isFocusableInTouchMode = false
-        view.setOnFocusChangeListener { _, hasFocus ->
-            if (hasFocus) {
-                view.post { view.evaluateJavascript(TV_FOCUS_FIRST_ELEMENT_JS, null) }
-            }
-        }
-        view.setOnKeyListener { _, keyCode, event ->
-            if (event.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
-            val command = when (keyCode) {
-                KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_LEFT -> "previous"
-                KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT -> "next"
-                KeyEvent.KEYCODE_DPAD_CENTER,
-                KeyEvent.KEYCODE_ENTER,
-                KeyEvent.KEYCODE_NUMPAD_ENTER -> "activate"
-                else -> null
-            } ?: return@setOnKeyListener false
-
-            view.evaluateJavascript("window.__csqttTvInput && window.__csqttTvInput('$command');", null)
-            true
-        }
-        view.post { view.requestFocus() }
-    }
-
-    private const val TV_FOCUS_FIRST_ELEMENT_JS = """
-        (function() {
-          if (window.__csqttTvInput) {
-            window.__csqttTvInput('ensure-focus');
-            return;
-          }
-          var selector = 'a[href],button,input:not([type=hidden]),select,textarea,[role=button],[tabindex]:not([tabindex="-1"])';
-          function elements() {
-            return Array.prototype.filter.call(document.querySelectorAll(selector), function(node) {
-              var style = window.getComputedStyle(node);
-              return !node.disabled && style.display !== 'none' && style.visibility !== 'hidden' && node.getClientRects().length > 0;
-            });
-          }
-          function focus(node) {
-            if (!node) return false;
-            node.focus({preventScroll: true});
-            node.scrollIntoView({block: 'center', inline: 'nearest'});
-            return true;
-          }
-          window.__csqttTvInput = function(command) {
-            var items = elements();
-            var active = document.activeElement;
-            var index = items.indexOf(active);
-            if (command === 'ensure-focus') {
-              return index >= 0 || focus(items[0]);
-            }
-            if (command === 'next' || command === 'previous') {
-              if (!items.length) return false;
-              var direction = command === 'next' ? 1 : -1;
-              var next = index < 0 ? (direction > 0 ? 0 : items.length - 1) : (index + direction + items.length) % items.length;
-              return focus(items[next]);
-            }
-            if (command === 'activate') {
-              if (index < 0 && !focus(items[0])) return false;
-              active = document.activeElement;
-              if (!active) return false;
-              if (active.matches('button,a[href],input[type=button],input[type=submit],input[type=checkbox],input[type=radio],[role=button]')) {
-                active.click();
-                return true;
-              }
-              active.click();
-              return true;
-            }
-            return false;
-          };
-          window.__csqttTvInput('ensure-focus');
-        })();
-    """
 }
 
 @SuppressLint("SetJavaScriptEnabled")
 internal class VkAuthSession(
     private val onUiReady: () -> Unit,
-    private val onToken: (VkAuthPayload) -> Unit,
+    private val onToken: (VkSignedIn) -> Unit,
     private val onError: (String) -> Unit,
     private val onPhaseChange: (VkAuthPhase) -> Unit = {},
 ) {
@@ -163,22 +150,19 @@ internal class VkAuthSession(
 
     private var webView: WebView? = null
     private var finished = false
-    private var silentRetried = false
-    private var nonPermanentRetried = false
-    private var lastUrl: String? = null
+    private var mintRetried = false
     private var startedAt = 0L
     private var pausedAt = 0L
     private var uiReadyReported = false
     private var phase = VkAuthPhase.LOGIN
     private var paused = false
-    private var pendingAuthorizationRetry = false
+    private var pendingMint = false
 
     fun attach(view: WebView) {
         webView = view
         startedAt = System.currentTimeMillis()
         view.webViewClient = object : WebViewClient() {
             override fun onPageFinished(v: WebView, url: String) {
-                installTelevisionNavigation(v)
                 if (!uiReadyReported) {
                     uiReadyReported = true
                     onUiReady()
@@ -186,7 +170,6 @@ internal class VkAuthSession(
             }
 
             override fun onPageCommitVisible(v: WebView, url: String) {
-                installTelevisionNavigation(v)
                 if (!uiReadyReported) {
                     uiReadyReported = true
                     onUiReady()
@@ -194,6 +177,10 @@ internal class VkAuthSession(
             }
 
             override fun shouldOverrideUrlLoading(v: WebView, request: WebResourceRequest): Boolean {
+                if (!VkLoginNavigation.isWebScheme(request.url.scheme)) {
+                    // never VK's app: an intent://'s page for a browser without the app loads here, any other is dropped
+                    return VkLoginNavigation.followAppLink(request.url.toString()) { v.loadUrl(it) }
+                }
                 val path = request.url.path ?: ""
                 if (phase == VkAuthPhase.LOGIN && (path.startsWith("/feed") || isVkLoggedIn())) {
                     switchToTokenPhase(v)
@@ -201,25 +188,15 @@ internal class VkAuthSession(
                 }
                 return false
             }
-            override fun shouldInterceptRequest(v: WebView, request: WebResourceRequest): WebResourceResponse? {
-                val uri = request.url
-                if (uri.lastPathSegment == "blank.html") {
-                    return WebResourceResponse(
-                        "text/html",
-                        "utf-8",
-                        200,
-                        "OK",
-                        mapOf("Cache-Control" to "no-store"),
-                        ByteArrayInputStream(TOKEN_WAITING_HTML.toByteArray(Charsets.UTF_8)),
-                    )
-                }
-                return null
-            }
-
             override fun onReceivedError(v: WebView, request: WebResourceRequest, error: WebResourceError) {
                 if (!request.isForMainFrame) return
                 if (finished) return
-                finishWithError("Не удалось открыть страницу авторизации VK — проверьте интернет")
+                val failedUrl = request.url.toString()
+                mainHandler.postDelayed({
+                    if (!finished && VkLoginNavigation.failsAfterGrace(webView?.url, failedUrl)) {
+                        finishWithError("Не удалось открыть страницу авторизации VK — проверьте интернет")
+                    }
+                }, CsqttConstants.VkAutoHash.AUTH_ERROR_GRACE_MS)
             }
         }
 
@@ -263,9 +240,9 @@ internal class VkAuthSession(
         }
         paused = false
         webView?.onResume()
-        if (pendingAuthorizationRetry) {
-            pendingAuthorizationRetry = false
-            repeatAuthorization()
+        if (pendingMint) {
+            pendingMint = false
+            webView?.let(::switchToTokenPhase)
         }
         scheduleMonitor()
     }
@@ -277,57 +254,40 @@ internal class VkAuthSession(
         }
     }
 
-    private fun installTelevisionNavigation(view: WebView) {
-        if (TvDevicePolicy.isTelevision(view.context)) {
-            view.evaluateJavascript(TV_FOCUS_FIRST_ELEMENT_JS, null)
-            view.post { view.requestFocus() }
-        }
-    }
-
+    /**
+     * Signed in: the page's `login.vk.ru` cookies mint VK's web token at once (VkWebToken), which proves them and names the
+     * account. A mint that got no answer is tried once more; VK saying the cookies sign no one in ends the sign-in.
+     */
     private fun switchToTokenPhase(view: WebView) {
+        if (paused) {
+            pendingMint = true
+            return
+        }
         phase = VkAuthPhase.TOKEN
         onPhaseChange(phase)
-        lastUrl = null
         view.stopLoading()
         view.loadDataWithBaseURL(null, TOKEN_WAITING_HTML, "text/html", "UTF-8", null)
-
-        val context = view.context.applicationContext
-        val cookieManager = CookieManager.getInstance()
-        val cookies = StringBuilder()
-        val domains = listOf(
-            "https://vk.com/", "https://vk.ru/", "https://id.vk.ru/", "https://id.vk.com/",
-            "https://login.vk.com/", "https://login.vk.ru/", "https://m.vk.com/", "https://m.vk.ru/"
-        )
-        domains.forEach { domain ->
-            val domainCookies = runCatching { cookieManager.getCookie(domain) }.getOrNull()
-            if (!domainCookies.isNullOrBlank()) {
-                if (cookies.isNotEmpty()) cookies.append("; ")
-                cookies.append(domainCookies)
-            }
-        }
-        
-        val cookieString = cookies.toString()
-        val userAgent = view.settings.userAgentString ?: "Mozilla/5.0 (Linux; Android 13; Mobile)"
-
+        val cookies = runCatching { CookieManager.getInstance().getCookie(VkWebToken.COOKIE_ORIGIN) }.getOrNull().orEmpty()
         kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
             if (finished) return@launch
-            
-            val result = VkTokenScraper.scrape(cookieString, userAgent)
-            
+            val mint = VkWebToken.mint(cookies)
             mainHandler.post {
                 if (finished) return@post
-                
-                result.fold(
-                    onSuccess = { payload ->
+                when (mint) {
+                    is VkWebToken.Mint.Minted -> {
                         finished = true
                         mainHandler.removeCallbacksAndMessages(null)
                         runCatching { CookieManager.getInstance().flush() }
-                        onToken(payload)
-                    },
-                    onFailure = {
-                        repeatAuthorization()
+                        onToken(VkSignedIn(cookies, mint))
                     }
-                )
+                    is VkWebToken.Mint.Refused -> finishWithError(SIGN_IN_REFUSED)
+                    is VkWebToken.Mint.Failed -> if (!mintRetried) {
+                        mintRetried = true
+                        mainHandler.postDelayed({ if (!finished) webView?.let(::switchToTokenPhase) }, CsqttConstants.VkAutoHash.AUTH_SILENT_RETRY_DELAY_MS)
+                    } else {
+                        finishWithError("Не удалось получить токен VK: ${mint.reason}")
+                    }
+                }
             }
         }
     }
@@ -376,83 +336,11 @@ internal class VkAuthSession(
                         }
                     }
                 }
-                VkAuthPhase.TOKEN -> {
-                    val url = view.url.orEmpty()
-                    if (url != lastUrl && url.isNotBlank()) {
-                        lastUrl = url
-                        handleUrl(url)
-                    }
-                }
+                VkAuthPhase.TOKEN -> Unit
             }
 
             scheduleMonitor()
         }
-    }
-
-    private fun handleUrl(url: String) {
-        val uri = runCatching { url.toUri() }.getOrNull() ?: return
-        val fragment = uri.fragment ?: return
-        when {
-            fragment.contains("access_token=") -> handleAccessToken(fragment)
-            fragment.startsWith("payload=") -> {
-                val host = uri.host.orEmpty()
-                if (host == "oauth.vk.com" || host == "oauth.vk.ru" || host == "vkhost.github.io") {
-                    handleSilentPayload(fragment)
-                }
-            }
-            fragment.contains("error=") -> handleOAuthError(fragment)
-        }
-    }
-
-    private fun handleAccessToken(fragment: String) {
-        val params = parseFragmentParams(fragment)
-        val token = params["access_token"]
-        if (token.isNullOrBlank()) {
-            finishWithError("Не удалось извлечь access_token из URL")
-            return
-        }
-        val expiresIn = params["expires_in"]?.toLongOrNull() ?: 0L
-        if (expiresIn == 0L) {
-            finished = true
-            mainHandler.removeCallbacksAndMessages(null)
-            runCatching { CookieManager.getInstance().flush() }
-            onToken(VkAuthPayload(token = token, userId = params["user_id"].orEmpty(), expiresIn = 0L))
-        } else if (!nonPermanentRetried) {
-            nonPermanentRetried = true
-            repeatAuthorization()
-        } else {
-            finishWithError("VK выдал токен с ограниченным сроком действия. Попробуйте еще раз.")
-        }
-    }
-
-    private fun handleSilentPayload(fragment: String) {
-        if (silentRetried) return
-        val payload = runCatching {
-            JSONObject(URLDecoder.decode(fragment.removePrefix("payload="), "UTF-8"))
-        }.getOrNull() ?: return
-        if (payload.optString("type") != "silent_token") return
-        if (payload.optString("token").isBlank()) return
-
-        silentRetried = true
-        mainHandler.postDelayed({
-            if (!finished) repeatAuthorization()
-        }, CsqttConstants.VkAutoHash.AUTH_SILENT_RETRY_DELAY_MS)
-    }
-
-    private fun handleOAuthError(fragment: String) {
-        val params = parseFragmentParams(fragment)
-        val message = params["error_description"] ?: params["error"] ?: "Ошибка VK"
-        finishWithError(message)
-    }
-
-    private fun repeatAuthorization() {
-        if (paused) {
-            pendingAuthorizationRetry = true
-            return
-        }
-        val view = webView ?: return
-        lastUrl = null
-        view.loadUrl(CsqttConstants.VkAutoHash.VK_OAUTH_AUTH_URL)
     }
 
     private fun finishWithError(message: String) {
@@ -462,63 +350,8 @@ internal class VkAuthSession(
         onError(message)
     }
 
-    private fun parseFragmentParams(fragment: String): Map<String, String> {
-        val result = HashMap<String, String>()
-        fragment.split('&').forEach { part ->
-            val eq = part.indexOf('=')
-            if (eq <= 0) return@forEach
-            val key = part.substring(0, eq)
-            val value = runCatching { URLDecoder.decode(part.substring(eq + 1), "UTF-8") }.getOrDefault("")
-            result[key] = value
-        }
-        return result
-    }
-
     companion object {
-        private const val TV_FOCUS_FIRST_ELEMENT_JS = """
-            (function() {
-              if (window.__csqttTvInput) {
-                window.__csqttTvInput('ensure-focus');
-                return;
-              }
-              var selector = 'a[href],button,input:not([type=hidden]),select,textarea,[role=button],[tabindex]:not([tabindex="-1"])';
-              function elements() {
-                return Array.prototype.filter.call(document.querySelectorAll(selector), function(node) {
-                  var style = window.getComputedStyle(node);
-                  return !node.disabled && style.display !== 'none' && style.visibility !== 'hidden' && node.getClientRects().length > 0;
-                });
-              }
-              function focus(node) {
-                if (!node) return false;
-                node.focus({preventScroll: true});
-                node.scrollIntoView({block: 'center', inline: 'nearest'});
-                return true;
-              }
-              window.__csqttTvInput = function(command) {
-                var items = elements();
-                var active = document.activeElement;
-                var index = items.indexOf(active);
-                if (command === 'ensure-focus') {
-                  return index >= 0 || focus(items[0]);
-                }
-                if (command === 'next' || command === 'previous') {
-                  if (!items.length) return false;
-                  var direction = command === 'next' ? 1 : -1;
-                  var next = index < 0 ? (direction > 0 ? 0 : items.length - 1) : (index + direction + items.length) % items.length;
-                  return focus(items[next]);
-                }
-                if (command === 'activate') {
-                  if (index < 0 && !focus(items[0])) return false;
-                  active = document.activeElement;
-                  if (!active) return false;
-                  active.click();
-                  return true;
-                }
-                return false;
-              };
-              window.__csqttTvInput('ensure-focus');
-            })();
-        """
+        const val SIGN_IN_REFUSED = "VK не принял вход: войдите ещё раз"
 
         private val TOKEN_WAITING_HTML = """
             <!DOCTYPE html>

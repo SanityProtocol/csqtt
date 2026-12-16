@@ -1,11 +1,14 @@
-package com.csqtt.client.ui
+package com.csqtt.client.ui.legacy
 
-import com.csqtt.client.ui.utils.encryptCsqttPayload
-import com.csqtt.client.ui.utils.formatCsqttLink
-import com.csqtt.client.ui.utils.generate16CharPassword
-import com.csqtt.client.ui.utils.parseCsqttLink
-import com.csqtt.client.ui.utils.peerAddress
+import com.csqtt.client.ui.legacy.utils.decryptCsqttPayload
+import com.csqtt.client.ui.legacy.utils.encryptCsqttPayload
+import com.csqtt.client.ui.legacy.utils.formatCsqttLink
+import com.csqtt.client.ui.legacy.utils.generate16CharPassword
+import com.csqtt.client.ui.legacy.utils.isValidTunnelPassword
+import com.csqtt.client.ui.legacy.utils.parseCsqttLink
+import com.csqtt.client.ui.legacy.utils.peerAddress
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -44,13 +47,20 @@ class CsqttLinkTest {
     }
 
     @Test
-    fun parsesV2WithVkToken() {
+    fun aLinksOwnVkTokenIsIgnoredAndItsCallsRead() {
+        // VK closed guest entry: a link's token is no way into calls (plan VK-ACCOUNT-ENTRY §3.1); the link still reads
         val link = parseCsqttLink(
             enc("connect?v=2&host=vps.example&peer=46000&password=secret&token=vk1.aBc-_%2B9"),
         )
         requireNotNull(link)
-        assertEquals("vk1.aBc-_+9", link.vkAccessToken)
         assertEquals(emptyList<String>(), link.hashes)
+        assertNull(link.calls)
+        // «Звонки VK» of the server: «По хешам» and «С сервера» (card p3-vk-server-calls) are said, «Свой звонок» is not;
+        // anything else this app does not know reads as none
+        assertEquals("hashes", parseCsqttLink(enc("connect?v=2&host=vps.example&peer=46000&calls=hashes"))!!.calls)
+        assertEquals("server", parseCsqttLink(enc("connect?v=2&host=vps.example&peer=46000&calls=server"))!!.calls)
+        assertNull(parseCsqttLink(enc("connect?v=2&host=vps.example&peer=46000&calls=guest"))!!.calls)
+        assertEquals("hashes", parseCsqttLink(formatCsqttLink("vps.example", 46000, "secret", calls = "hashes"))!!.calls)
     }
 
     @Test
@@ -74,6 +84,35 @@ class CsqttLinkTest {
     }
 
     @Test
+    fun formatsAnyValidPasswordSoItParsesBack() {
+        for (pass in listOf("Пароль-туннеля", "p#ss&w=rd?x", "100%+plus;semi/slash:colon!", "a".repeat(128), "ж".repeat(64))) {
+            val link = parseCsqttLink(formatCsqttLink("203.0.113.7", 46000, pass))
+            requireNotNull(link) { pass }
+            assertEquals(pass, link.password)
+        }
+    }
+
+    @Test
+    fun aLettersAndDigitsPasswordIsWrittenAsBefore() {
+        val plain = decryptCsqttPayload(formatCsqttLink("203.0.113.7", 46000, "SecretPass123456").removePrefix("csqtt://"))
+        assertEquals("connect?v=2&host=203.0.113.7&peer=46000&password=SecretPass123456", plain)
+    }
+
+    @Test
+    fun tunnelPasswordRuleIsTheServers() {
+        assertTrue(isValidTunnelPassword("Пароль18символовЁё"))
+        assertTrue(isValidTunnelPassword("a".repeat(128)))
+        assertTrue(isValidTunnelPassword("ж".repeat(64)))
+        assertFalse(isValidTunnelPassword("a".repeat(129)))
+        assertFalse(isValidTunnelPassword("ж".repeat(65)))
+        assertFalse(isValidTunnelPassword(""))
+        assertFalse(isValidTunnelPassword("a|b"))
+        assertFalse(isValidTunnelPassword("a b"))
+        assertFalse(isValidTunnelPassword("a\tb"))
+        assertFalse(isValidTunnelPassword("a\u0000b"))
+    }
+
+    @Test
     fun generate16CharPasswordProducesValidPassword() {
         val pass = generate16CharPassword()
         assertEquals(16, pass.length)
@@ -81,12 +120,37 @@ class CsqttLinkTest {
     }
 
     @Test
-    fun rejectsLegacyUnencryptedLinks() {
-        assertNull(parseCsqttLink("csqtt://secret@203.0.113.7:46000"))
-        assertNull(parseCsqttLink("csqtt://connect?v=2&host=203.0.113.7&peer=46000&password=secret"))
+    fun parsesOpenLegacyAndV2Links() {
+        val legacy = parseCsqttLink("csqtt://secret@203.0.113.7:46000")
+        requireNotNull(legacy)
+        assertEquals("203.0.113.7", legacy.host)
+        assertEquals(46000, legacy.port)
+        assertEquals("secret", legacy.password)
+
+        val v2 = parseCsqttLink("csqtt://connect?v=2&host=203.0.113.7&peer=46000&password=secret")
+        requireNotNull(v2)
+        assertEquals("203.0.113.7", v2.host)
+        assertEquals(46000, v2.port)
+        assertEquals("secret", v2.password)
+
         val rawPayload = "connect?v=2&host=203.0.113.7&peer=46000&password=secret"
         val base64 = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(rawPayload.toByteArray(Charsets.UTF_8))
         assertNull(parseCsqttLink("csqtt://$base64"))
+    }
+
+    @Test
+    fun parsesAndNormalizesPower() {
+        val link = parseCsqttLink(
+            enc("connect?v=2&host=203.0.113.7&peer=46000&password=secret&power=4"),
+        )
+        requireNotNull(link)
+        assertEquals(10, link.power)
+
+        val workers = parseCsqttLink(
+            enc("connect?v=2&host=203.0.113.7&peer=46000&password=secret&workers=500"),
+        )
+        requireNotNull(workers)
+        assertEquals(100, workers.power)
     }
 
     @Test
@@ -102,12 +166,12 @@ class CsqttLinkTest {
         assertNull(parseCsqttLink(enc("connect?v=2&host=1.2.3.4&peer=0&password=secret")))
         assertNull(parseCsqttLink(enc("connect?v=2&host=1.2.3.4&peer=46000&password=secret&hashes=")))
         assertNull(parseCsqttLink(enc("connect?v=2&host=1.2.3.4&peer=46000&password=secret&hashes=short")))
-        assertNull(parseCsqttLink(enc("connect?v=2&host=1.2.3.4&peer=46000&password=secret&token=bad%20token")))
+        // a key given twice is no link, whichever key
         assertNull(parseCsqttLink(enc("connect?v=2&host=1.2.3.4&peer=46000&password=secret&token=one&token=two")))
-        assertNull(
-            parseCsqttLink(
-                enc("connect?v=2&host=1.2.3.4&peer=46000&password=secret&hashes=abcdefghijklmnop&token=token"),
-            ),
+        // a link's own token is ignored since VK closed guest entry (plan VK-ACCOUNT-ENTRY §3.1), however it reads
+        assertEquals(
+            listOf("abcdefghijklmnop"),
+            parseCsqttLink(enc("connect?v=2&host=1.2.3.4&peer=46000&password=secret&hashes=abcdefghijklmnop&token=bad%20token"))?.hashes,
         )
         assertNull(
             parseCsqttLink(

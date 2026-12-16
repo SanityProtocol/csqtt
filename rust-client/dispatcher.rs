@@ -1,4 +1,5 @@
 use crate::{
+    ip_fragments::{Fragment, FragmentRoutes, ipv4_fragment},
     obfs::{ObfsConfig, ObfsState, SessionCipher},
     packet::{PacketBuf, PacketPool},
     stats::Stats,
@@ -52,6 +53,12 @@ const FLOW_EVICT_EVERY: u32 = 1024;
 const FLOW_IDLE_TTL: Duration = Duration::from_secs(30);
 const SMALL_UDP_MAX_LEN: usize = 300;
 const SMALL_UDP_STICKY: Duration = Duration::from_secs(1);
+// SanityProtocol 2.5.1: the small-UDP pin holds a flow on ONE stream, and VK caps each allocation at about one
+// stream's rate: a pinned bulk flow (a QUIC upload, a nested tunnel) lost about half its speed. A flow keeps its pin
+// only while it fits in one stream (3/4 of the stream rate); above that it is bulk for BULK_HOLD and moves in bursts.
+const PIN_WINDOW: Duration = Duration::from_millis(250);
+const PIN_WINDOW_MAX_BYTES: usize = (TB_RATE_BYTES_PER_SEC as usize) * 3 / 4 / 4;
+const BULK_HOLD: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum FlowKey {
@@ -77,6 +84,42 @@ struct FlowState {
     last_seen: std::time::Instant,
     burst_left: usize,
     sticky_until: Option<std::time::Instant>,
+    window_start: std::time::Instant,
+    window_bytes: usize,
+    bulk_until: Option<std::time::Instant>,
+}
+
+impl FlowState {
+    fn new(idx: usize, now: std::time::Instant, len: usize, small_udp: bool) -> Self {
+        Self {
+            idx,
+            last_seen: now,
+            burst_left: FLOW_BURST_BYTES.saturating_sub(len),
+            sticky_until: small_udp.then(|| now + SMALL_UDP_STICKY),
+            window_start: now,
+            window_bytes: len,
+            bulk_until: None,
+        }
+    }
+
+    /// Counts the packet and says whether the flow may stay pinned: a small UDP packet renews the pin only while
+    /// the flow fits in one stream.
+    fn keeps_pin(&mut self, now: std::time::Instant, len: usize, small_udp: bool) -> bool {
+        if now.saturating_duration_since(self.window_start) >= PIN_WINDOW {
+            self.window_start = now;
+            self.window_bytes = 0;
+        }
+        self.window_bytes += len;
+        if self.window_bytes > PIN_WINDOW_MAX_BYTES {
+            self.bulk_until = Some(now + BULK_HOLD);
+            self.sticky_until = None;
+        }
+        let bulk = self.bulk_until.is_some_and(|until| now < until);
+        if small_udp && !bulk {
+            self.sticky_until = Some(now + SMALL_UDP_STICKY);
+        }
+        self.sticky_until.is_some_and(|until| now < until)
+    }
 }
 
 fn transport_ports(packet: &[u8], offset: usize, proto: u8) -> (u16, u16) {
@@ -212,6 +255,8 @@ pub struct UplinkState {
     pub cursor: usize,
     flows: HashMap<FlowKey, FlowState>,
     flow_evict_counter: u32,
+    /// The workers kernel IPv4 fragments follow (not the core's own wire pieces: send_fragments_to_workers)
+    ip_fragment_routes: FragmentRoutes<Option<FlowKey>>,
 }
 
 impl UplinkState {
@@ -232,6 +277,7 @@ impl UplinkState {
             // действительны.
             self.flows.clear();
             self.flow_evict_counter = 0;
+            self.ip_fragment_routes.clear();
         }
 
         for controller in self.rates.iter_mut() {
@@ -353,10 +399,7 @@ impl UplinkState {
 
         if let Some(mut state) = self.flows.get(&key).copied() {
             state.last_seen = now;
-            if small_udp {
-                state.sticky_until = Some(now + SMALL_UDP_STICKY);
-            }
-            let sticky = state.sticky_until.is_some_and(|until| now < until);
+            let sticky = state.keeps_pin(now, total_len, small_udp);
             let assigned_ok =
                 state.idx < count && workers[state.idx].channels.allocation.is_sendable();
             if assigned_ok && (sticky || state.burst_left >= total_len) {
@@ -380,16 +423,44 @@ impl UplinkState {
         let Some(idx) = self.choose_stream(workers) else {
             return 0;
         };
-        self.flows.insert(
-            key,
-            FlowState {
-                idx,
-                last_seen: now,
-                burst_left: FLOW_BURST_BYTES.saturating_sub(total_len),
-                sticky_until: small_udp.then(|| now + SMALL_UDP_STICKY),
-            },
-        );
+        self.flows
+            .insert(key, FlowState::new(idx, now, total_len, small_udp));
         self.tokens[idx] = (self.tokens[idx] - len_f).max(MAX_DEFICIT);
+        idx
+    }
+
+    /// The waterfall, except that a later IPv4 fragment goes where its datagram's first piece went (P1 Bt part 2).
+    fn select_for_packet(
+        &mut self,
+        workers: &[WorkerEntry],
+        total_len: usize,
+        packet_len: usize,
+        flow: Option<FlowKey>,
+        fragment: Option<Fragment>,
+        now: std::time::Instant,
+    ) -> usize {
+        let Some(fragment) = fragment else {
+            return self.select_deficit_waterfall(workers, total_len, packet_len, flow, now);
+        };
+        if !fragment.first && workers.len() > 1 {
+            // first: a changed worker count clears the routes along with the flows
+            self.update_tokens(workers.len(), now);
+            if let Some((idx, head_flow)) = self.ip_fragment_routes.follow(fragment, |idx| {
+                workers
+                    .get(idx)
+                    .is_some_and(|worker| worker.channels.allocation.is_sendable())
+            }) {
+                self.tokens[idx] = (self.tokens[idx] - total_len as f64).max(MAX_DEFICIT);
+                // the piece counts in its head's flowlet, which so stays FLOW_BURST_BYTES on one worker (review F1)
+                if let Some(state) = head_flow.and_then(|key| self.flows.get_mut(&key)) {
+                    state.burst_left = state.burst_left.saturating_sub(total_len);
+                    state.window_bytes += total_len;
+                }
+                return idx;
+            }
+        }
+        let idx = self.select_deficit_waterfall(workers, total_len, packet_len, flow, now);
+        self.ip_fragment_routes.record(fragment, idx, flow);
         idx
     }
 
@@ -441,14 +512,19 @@ pub struct WorkerChannels {
     pub cipher: Arc<SessionCipher>,
     pub config: ObfsConfig,
     pub write_state: Arc<ObfsState>,
+    /// M-32, only with diagnostics on; the uplink task is its `up` half's one writer
+    pub counters: Option<Arc<crate::diag::WorkerCounters>>,
+    /// Card p3-server-gone: the authenticated packets the stream's reader took (its one writer), for the server watcher
+    pub heard: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct DomainRoutingConfig {
     pub enabled: bool,
-    pub exclude_ru_zones: bool,
     pub template_domains: bool,
     pub direct_domains: Arc<Vec<String>>,
+    /// `!domain` entries without the `!` (M-31): always the tunnel.
+    pub forced_domains: Arc<Vec<String>>,
     pub is_whitelist: bool,
     pub ip_routing_enabled: bool,
     pub ip_is_whitelist: bool,
@@ -466,6 +542,11 @@ pub const INGRESS_CAPACITY_MAX_PKTS: usize = 1024;
 pub const INGRESS_PKTS_PER_WORKER: usize = 16;
 
 static INBOUND_DOWNLINK_EVICTED: AtomicU64 = AtomicU64::new(0);
+
+/// Downlink packets evicted from the full inbound queue, for the diagnostics (M-32)
+pub fn downlink_evicted() -> u64 {
+    INBOUND_DOWNLINK_EVICTED.load(Ordering::Relaxed)
+}
 
 impl QueueProfile {
     pub fn for_worker_count(workers: usize) -> Self {
@@ -501,9 +582,46 @@ pub struct Dispatcher {
     reassembler: crate::wire_protocol::ShardedReassembler,
     next_frag_id: std::sync::atomic::AtomicU16,
     termination: Arc<OnceLock<Termination>>,
+    pub(crate) probes: crate::probe::Probes,
+    /// §1.9: a packet from the phone is somebody wanting the tunnel
+    pub(crate) demand: Arc<crate::worker::DemandGate>,
 }
 
 impl Dispatcher {
+    /// tests: a dispatcher with no I/O tasks
+    #[cfg(test)]
+    pub(crate) fn for_test(pool: Arc<PacketPool>, inbound_capacity: usize) -> Self {
+        Self {
+            workers: ArcSwap::from_pointee(Vec::new()),
+            inbound: ArrayQueue::new(inbound_capacity),
+            outbound_capacity: 32,
+            tun_wake: Arc::new(Notify::new()),
+            tun_io_lost: Arc::new(Notify::new()),
+            cancel: CancellationToken::new(),
+            tasks: tokio::sync::Mutex::new(Vec::new()),
+            domain_routing: Arc::new(ArcSwap::from_pointee(DomainRoutingConfig::default())),
+            direct_ips: Arc::new(ArcSwap::from_pointee(HashSet::new())),
+            dns_domain_map: Arc::new(crate::sni::DnsDomainMap::default()),
+            direct_relay: None,
+            uplink_state: Mutex::new(UplinkState::new()),
+            pool,
+            reassembler: crate::wire_protocol::ShardedReassembler::new(),
+            next_frag_id: std::sync::atomic::AtomicU16::new(1),
+            termination: Arc::new(OnceLock::new()),
+            probes: crate::probe::Probes::default(),
+            demand: Arc::new(crate::worker::DemandGate::new()),
+        }
+    }
+
+    /// M-86: the workers right now, and the pool, for a probe's SYN and RST
+    pub(crate) fn workers_snapshot(&self) -> Arc<Vec<WorkerEntry>> {
+        self.workers.load_full()
+    }
+
+    pub(crate) fn pool(&self) -> &Arc<PacketPool> {
+        &self.pool
+    }
+
     #[cfg(all(test, unix))]
     pub async fn start_test_tun(
         file: File,
@@ -531,6 +649,8 @@ impl Dispatcher {
             reassembler: crate::wire_protocol::ShardedReassembler::new(),
             next_frag_id: std::sync::atomic::AtomicU16::new(1),
             termination: Arc::new(OnceLock::new()),
+            probes: crate::probe::Probes::default(),
+            demand: Arc::new(crate::worker::DemandGate::new()),
         });
         let io_dispatcher = dispatcher.clone();
         let task = spawn_critical(
@@ -608,6 +728,8 @@ impl Dispatcher {
             reassembler: crate::wire_protocol::ShardedReassembler::new(),
             next_frag_id: std::sync::atomic::AtomicU16::new(1),
             termination: Arc::new(OnceLock::new()),
+            probes: crate::probe::Probes::default(),
+            demand: Arc::new(crate::worker::DemandGate::new()),
         });
         crate::log_error!(
             "[КЛИЕНТ] Профиль очередей для {worker_count} потоков: буфер I/O: {} pkts, квант: {} байт",
@@ -779,13 +901,38 @@ impl Dispatcher {
         self.workers.load().len()
     }
 
+    /// Card p3-server-gone: the streams that hold a session now, for the server watcher.
+    pub(crate) fn streams(&self) -> Arc<Vec<WorkerEntry>> {
+        self.workers.load_full()
+    }
+
+    /// Card p3-server-gone: one silent-audio packet (DTX, one `0xff`) on `stream`'s session — the question a server that
+    /// takes call packets answers with one of its own (R5). It goes as the stream's data goes: the session's cipher and
+    /// numbering, its allocation; dropped when the packet budget is spent.
+    pub(crate) async fn probe(&self, stream: &WorkerEntry) {
+        let Some(mut packet) = self.pool.try_acquire() else {
+            return;
+        };
+        let dtx = [0xff; crate::call_shape::DTX_LEN];
+        packet.read_area()[..dtx.len()].copy_from_slice(&dtx);
+        if packet.set_read_len(dtx.len()).is_err() {
+            return;
+        }
+        let channels = &stream.channels;
+        if channels.cipher.wrap(&mut packet, &channels.config, &channels.write_state).is_err() {
+            return;
+        }
+        if let Some(packet) = channels.allocation.try_send_fast(packet) {
+            let _ = channels.allocation.send(packet).await;
+        }
+    }
+
     #[inline(always)]
     pub fn pop_inbound(&self) -> Option<PacketBuf> {
         self.inbound.pop()
     }
 
     pub fn push_inbound(&self, packet: PacketBuf) {
-        let wake = self.inbound.len() <= 2;
         let mut packet = packet;
         if let Err(returned) = self.inbound.push(packet) {
             packet = returned;
@@ -800,14 +947,22 @@ impl Dispatcher {
                 );
             }
         }
-        if wake {
-            self.tun_wake.notify_one();
-        }
+        // After the push, every time: deciding from the length BEFORE it lost a wakeup — the writers could drain the
+        // queue and park between that check and the push, and the packet then waited for the next downlink packet.
+        // Notify coalesces into one stored permit, so this costs nothing when nobody waits.
+        self.tun_wake.notify_one();
     }
 
     pub fn return_packet(&self, mut packet: PacketBuf) {
         strip_legacy_downlink_prefix(&mut packet);
+        // M-86: a probe's answer stops here, before the TUN (one relaxed load while no probe is pending)
+        if self.probes.intercept(packet.as_slice()) {
+            return;
+        }
         self.inspect_domain_routing(&packet);
+        // P1 Bt: a SYN-ACK out of the tunnel too, so the phone's own segments fit one wire packet (not in push_inbound,
+        // which the direct relay also feeds)
+        crate::mss_clamp::clamp_tcp_mss(packet.as_mut_slice(), crate::wire_protocol::TUNNEL_TCP_MSS);
         self.push_inbound(packet);
     }
 
@@ -1089,7 +1244,11 @@ impl Dispatcher {
                         if !Self::is_forwardable_packet(packet.as_slice()) {
                             continue;
                         }
+                        self.demand.want("трафик");
                         if self.workers.load().is_empty() {
+                            if let Some(diag) = &stats.diag {
+                                diag.no_worker_drops.fetch_add(1, Ordering::Relaxed);
+                            }
                             continue;
                         }
                         stats
@@ -1169,6 +1328,7 @@ impl Dispatcher {
                         if !Self::is_forwardable_packet(packet.as_slice()) {
                             continue;
                         }
+                        self.demand.want("трафик");
                         let previous = client.load();
                         if previous.as_deref() != Some(&address) {
                             client.store(Some(Arc::new(address)));
@@ -1189,7 +1349,6 @@ impl Dispatcher {
 
     pub fn update_domain_routing(&self, payload: &str) {
         let mut enabled = false;
-        let mut ru = false;
         let mut template = false;
         let mut is_whitelist = false;
         let mut ip_routing_enabled = false;
@@ -1200,7 +1359,6 @@ impl Dispatcher {
             if let Some((k, v)) = part.split_once('=') {
                 match k.trim() {
                     "enabled" => enabled = v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"),
-                    "ru" => ru = v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"),
                     "template" => {
                         template = v.trim() == "1" || v.trim().eq_ignore_ascii_case("true")
                     }
@@ -1225,21 +1383,24 @@ impl Dispatcher {
             }
         }
         domains.truncate(1024);
+        let (domains, forced) = crate::sni::split_forced_domains(domains);
         let new_config = DomainRoutingConfig {
             enabled,
-            exclude_ru_zones: ru,
             template_domains: template,
             direct_domains: Arc::new(domains.clone()),
+            forced_domains: Arc::new(forced),
             is_whitelist,
             ip_routing_enabled,
             ip_is_whitelist,
             ip_rules: Arc::new(ip_rules),
         };
-        self.domain_routing.store(Arc::new(new_config.clone()));
+        let previous = self.domain_routing.swap(Arc::new(new_config.clone()));
+        if previous.forced_domains != new_config.forced_domains {
+            self.dns_domain_map.clear_forced();
+        }
         crate::log_error!(
-            "[КЛИЕНТ] Горячее обновление доменов: вкл={}, RU={}, шаблоны={}, кастомных={}, ЧС/БС={}, IP вкл={}, IP ЧС/БС={}, IP правил={}",
+            "[КЛИЕНТ] Горячее обновление доменов: вкл={}, список RU={}, кастомных={}, ЧС/БС={}, IP вкл={}, IP ЧС/БС={}, IP правил={}",
             enabled,
-            ru,
             template,
             domains.len(),
             is_whitelist,
@@ -1262,15 +1423,17 @@ impl Dispatcher {
         if let Some((domain, _is_resp, ips)) = crate::sni::parse_ip_packet_dns(slice) {
             if !ips.is_empty() {
                 self.dns_domain_map.insert_multiple(&ips, &domain);
+                self.dns_domain_map
+                    .learn_forced(&domain, &ips, &config.forced_domains);
             }
             if config.enabled
                 && !ips.is_empty()
                 && crate::sni::is_direct_domain_mode(
                     &domain,
                     config.is_whitelist,
-                    config.exclude_ru_zones,
                     config.template_domains,
                     &config.direct_domains,
+                    &config.forced_domains,
                 )
             {
                 self.direct_ips.rcu(|current| {
@@ -1289,13 +1452,15 @@ impl Dispatcher {
         {
             let ip = dst.ip();
             self.dns_domain_map.insert(ip, sni.to_string());
+            self.dns_domain_map
+                .learn_forced(sni, &[ip], &config.forced_domains);
             if config.enabled
                 && crate::sni::is_direct_domain_mode(
                     sni,
                     config.is_whitelist,
-                    config.exclude_ru_zones,
                     config.template_domains,
                     &config.direct_domains,
+                    &config.forced_domains,
                 )
                 && !self.direct_ips.load().contains(&ip)
             {
@@ -1310,7 +1475,14 @@ impl Dispatcher {
         }
     }
 
-    async fn send_to_workers(&self, mut packet: PacketBuf, workers: &[WorkerEntry]) {
+    /// `counted`: the uplink task's packets (M-32); a probe's SYN and RST come from another task, so they are not counted
+    /// (the uplink task is each counter's one writer).
+    pub(crate) async fn send_to_workers(
+        &self,
+        mut packet: PacketBuf,
+        workers: &[WorkerEntry],
+        counted: bool,
+    ) {
         let count = workers.len();
         if count == 0 {
             return;
@@ -1318,17 +1490,19 @@ impl Dispatcher {
 
         let packet_len = packet.len();
         let flow = flow_key(packet.as_slice());
+        let fragment = ipv4_fragment(packet.as_slice());
         let effective_len = packet_len.saturating_add(66);
         let selected_idx = {
             let mut state = match self.uplink_state.lock() {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            state.select_deficit_waterfall(
+            state.select_for_packet(
                 workers,
                 effective_len,
                 packet_len,
                 flow,
+                fragment,
                 std::time::Instant::now(),
             )
         };
@@ -1339,6 +1513,7 @@ impl Dispatcher {
             &target.channels.config,
             &target.channels.write_state,
         );
+        let counters = target.channels.counters.as_ref().filter(|_| counted);
         if wrapped.is_ok() {
             let failed = match target.channels.allocation.try_send_fast(packet) {
                 None => false,
@@ -1346,7 +1521,12 @@ impl Dispatcher {
             };
             if failed {
                 self.mark_uplink_congested(selected_idx);
+            } else if let Some(counters) = counters {
+                counters.up.packets.bump(1);
+                counters.up.bytes.bump(packet_len as u64);
             }
+        } else if let Some(counters) = counters {
+            counters.up.wrap_drops.bump(1);
         }
     }
 
@@ -1360,11 +1540,13 @@ impl Dispatcher {
         }
     }
 
+    /// `ip_fragment`: the packet the core split is itself a kernel IPv4 fragment (a datagram over a 1500 MTU).
     async fn send_fragments_to_workers(
         &self,
         fragments: Vec<PacketBuf>,
         workers: &[WorkerEntry],
         flow: Option<FlowKey>,
+        ip_fragment: Option<Fragment>,
         packet_len: usize,
     ) {
         let count = workers.len();
@@ -1378,28 +1560,38 @@ impl Dispatcher {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            state.select_deficit_waterfall(
+            state.select_for_packet(
                 workers,
                 total_eff,
                 packet_len,
                 flow,
+                ip_fragment,
                 std::time::Instant::now(),
             )
         };
 
         let target = &workers[selected_idx];
+        let counters = target.channels.counters.as_ref();
         let mut failed = false;
         for mut frag in fragments {
+            let frag_len = frag.len() as u64;
             let wrapped = target.channels.cipher.wrap(
                 &mut frag,
                 &target.channels.config,
                 &target.channels.write_state,
             );
             if wrapped.is_ok() {
-                failed |= match target.channels.allocation.try_send_fast(frag) {
+                let lost = match target.channels.allocation.try_send_fast(frag) {
                     None => false,
                     Some(frag) => target.channels.allocation.send(frag).await.is_err(),
                 };
+                failed |= lost;
+                if let Some(counters) = counters.filter(|_| !lost) {
+                    counters.up.packets.bump(1);
+                    counters.up.bytes.bump(frag_len);
+                }
+            } else if let Some(counters) = counters {
+                counters.up.wrap_drops.bump(1);
             }
         }
         if failed {
@@ -1407,7 +1599,7 @@ impl Dispatcher {
         }
     }
 
-    pub async fn dispatch(&self, packet: PacketBuf) {
+    pub async fn dispatch(&self, mut packet: PacketBuf) {
         self.inspect_domain_routing(&packet);
         if let Some(relay) = &self.direct_relay
             && relay.try_handle(&packet).await
@@ -1418,12 +1610,15 @@ impl Dispatcher {
         if workers.is_empty() {
             return;
         }
+        // P1 Bt: a SYN into the tunnel asks for segments that fit one wire packet (a direct route keeps its MSS)
+        crate::mss_clamp::clamp_tcp_mss(packet.as_mut_slice(), crate::wire_protocol::TUNNEL_TCP_MSS);
 
         if packet.len() <= 1280 {
-            self.send_to_workers(packet, &workers).await;
+            self.send_to_workers(packet, &workers, true).await;
         } else {
             let packet_len = packet.len();
             let flow = flow_key(packet.as_slice());
+            let ip_fragment = ipv4_fragment(packet.as_slice());
             let expected_frags = packet
                 .len()
                 .div_ceil(crate::wire_protocol::MAX_FRAG_PAYLOAD);
@@ -1443,7 +1638,7 @@ impl Dispatcher {
                 }
             });
             if frags.len() == expected_frags {
-                self.send_fragments_to_workers(frags, &workers, flow, packet_len)
+                self.send_fragments_to_workers(frags, &workers, flow, ip_fragment, packet_len)
                     .await;
             } else {
                 crate::log_error!(
@@ -1501,6 +1696,9 @@ impl Dispatcher {
                 match write_res {
                     Ok(0) => {
                         log_dropped_packet(&mut dropped, "запись вернула 0 байт");
+                        if let Some(diag) = &stats.diag {
+                            diag.tun_write_drops.fetch_add(1, Ordering::Relaxed);
+                        }
                         pending = None;
                         state = TunWriteState::Dropped;
                         break;
@@ -1561,6 +1759,9 @@ impl Dispatcher {
                     }
                     Err(error) => {
                         log_dropped_packet(&mut dropped, &error.to_string());
+                        if let Some(diag) = &stats.diag {
+                            diag.tun_write_drops.fetch_add(1, Ordering::Relaxed);
+                        }
                         pending = None;
                         state = TunWriteState::Dropped;
                         break;
@@ -1717,9 +1918,15 @@ fn strip_legacy_downlink_prefix(packet: &mut PacketBuf) {
     }
 }
 
+/// The version nibble, and for IPv4 a header of at least 20 bytes (IHL ≥ 5). The IHL check matters: a
+/// CQF1 frame starts with 0x43, which reads as IPv4 with IHL 3 (#40, M-24).
 #[inline(always)]
 fn is_ip_packet(packet: &[u8]) -> bool {
-    matches!(packet.first().copied().map(|byte| byte >> 4), Some(4 | 6))
+    match packet.first().copied() {
+        Some(byte) if byte >> 4 == 4 => byte & 0x0f >= 5,
+        Some(byte) => byte >> 4 == 6,
+        None => false,
+    }
 }
 
 fn spawn_critical<F>(
@@ -1801,6 +2008,27 @@ async fn bind_udp(address: &str) -> Result<UdpSocket> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn framed_tcp_prefix_is_stripped_before_the_tun() {
+        // M-24: a TCP packet behind a 24-byte CQF1 frame (session.rs framed_tcp_survives_ip_filter lets it
+        // through) reaches the TUN writer as the bare IP packet.
+        let tcp = ipv4_packet(6, 443, 40000, 40);
+        let mut framed = b"CQF1".to_vec();
+        framed.extend_from_slice(&[0x11; 20]);
+        framed.extend_from_slice(&tcp);
+        let pool = PacketPool::new(1);
+        let mut packet = pool.acquire();
+        packet.extend_tail(framed.len()).unwrap().copy_from_slice(&framed);
+        strip_legacy_downlink_prefix(&mut packet);
+        assert_eq!(packet.as_slice(), tcp.as_slice());
+        // a plain packet is left as it is
+        drop(packet);
+        let mut plain = pool.acquire();
+        plain.extend_tail(tcp.len()).unwrap().copy_from_slice(&tcp);
+        strip_legacy_downlink_prefix(&mut plain);
+        assert_eq!(plain.as_slice(), tcp.as_slice());
+    }
+
     fn ipv4_packet(proto: u8, sport: u16, dport: u16, len: usize) -> Vec<u8> {
         let mut packet = vec![0u8; len];
         packet[0] = 0x45;
@@ -1811,6 +2039,74 @@ mod tests {
         packet[20..22].copy_from_slice(&sport.to_be_bytes());
         packet[22..24].copy_from_slice(&dport.to_be_bytes());
         packet
+    }
+
+    /// §1.9: a tunnel at rest is wanted again by the first packet the phone sends, and by nothing the phone only
+    /// announces (multicast).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_packet_from_the_phone_ends_the_tunnels_rest() {
+        let (phone, tun) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        tun.set_nonblocking(true).unwrap();
+        let cancel = CancellationToken::new();
+        let dispatcher = Dispatcher::start_test_tun(
+            File::from(std::os::fd::OwnedFd::from(tun)),
+            PacketPool::new(8),
+            Arc::new(Stats::default()),
+            [0; 32],
+            crate::obfs::ObfsMode::Unified,
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+        dispatcher.demand.slept(Duration::from_secs(120));
+        let mut announcement = ipv4_packet(17, 5353, 5353, 60);
+        announcement[16..20].copy_from_slice(&[224, 0, 0, 251]);
+        phone.send(&announcement).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!dispatcher.demand.is_wanted(), "multicast took the tunnel out of its rest");
+        phone.send(&ipv4_packet(6, 49152, 443, 60)).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !dispatcher.demand.is_wanted() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a packet from the phone left the tunnel at rest");
+        cancel.cancel();
+        dispatcher.shutdown().await;
+    }
+
+    /// §1.9: the same for a core that takes its packets from the UDP listener (no TUN).
+    #[tokio::test]
+    async fn a_packet_on_the_udp_listener_ends_the_tunnels_rest() {
+        let cancel = CancellationToken::new();
+        let (dispatcher, port) = Dispatcher::start(
+            "127.0.0.1:0",
+            None,
+            PacketPool::new(8),
+            Arc::new(Stats::default()),
+            [0; 32],
+            crate::obfs::ObfsMode::Unified,
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+        dispatcher.demand.slept(Duration::from_secs(120));
+        let phone = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        phone
+            .send_to(&ipv4_packet(6, 49152, 443, 60), format!("127.0.0.1:{port}"))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !dispatcher.demand.is_wanted() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a packet on the UDP listener left the tunnel at rest");
+        cancel.cancel();
+        dispatcher.shutdown().await;
     }
 
     #[test]
@@ -1851,6 +2147,34 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn bulk_udp_with_small_packets_loses_the_pin() {
+        // A QUIC-like upload: 1300-byte packets at ~20 Mbit/s and a small one every 200 ms.
+        let start = std::time::Instant::now();
+        let mut state = FlowState::new(0, start, 100, true);
+        let mut pinned_late = 0;
+        for i in 1..4000u64 {
+            let now = start + Duration::from_micros(i * 520);
+            let small = i % 385 == 0;
+            if state.keeps_pin(now, if small { 100 } else { 1300 }, small) && i > 200 {
+                pinned_late += 1;
+            }
+        }
+        assert_eq!(pinned_late, 0, "a bulk flow must not stay pinned");
+    }
+
+    #[test]
+    fn game_flow_keeps_the_pin() {
+        // 64 packets/s, small and 1200-byte alternating: fits in one stream, stays pinned throughout.
+        let start = std::time::Instant::now();
+        let mut state = FlowState::new(0, start, 120, true);
+        for i in 1..320u64 {
+            let now = start + Duration::from_micros(i * 15_625);
+            let small = i % 2 == 0;
+            assert!(state.keeps_pin(now, if small { 120 } else { 1200 }, small), "packet {i}");
+        }
     }
 
     #[test]
@@ -1930,6 +2254,8 @@ mod tests {
             reassembler: crate::wire_protocol::ShardedReassembler::new(),
             next_frag_id: std::sync::atomic::AtomicU16::new(1),
             termination: Arc::new(OnceLock::new()),
+            probes: crate::probe::Probes::default(),
+            demand: Arc::new(crate::worker::DemandGate::new()),
         };
 
         let mut p1 = pool.acquire();
@@ -2085,29 +2411,41 @@ mod tests {
     }
 
     #[test]
+    fn a_syn_ack_out_of_the_tunnel_is_clamped_and_the_direct_relays_is_not() {
+        // P1 Bt: return_packet (the tunnel's downlink) lowers the MSS; push_inbound, which the direct relay also feeds, does not
+        let pool = PacketPool::new(8);
+        let dispatcher = Dispatcher::for_test(pool.clone(), 8);
+        let syn_ack = |mss: u16| {
+            let mut p = pool.acquire();
+            p.set_read_len(44).unwrap();
+            let b = p.as_mut_slice();
+            b[0] = 0x45;
+            b[2..4].copy_from_slice(&44u16.to_be_bytes());
+            b[8] = 64;
+            b[9] = 6;
+            b[12..16].copy_from_slice(&[93, 184, 216, 34]);
+            b[16..20].copy_from_slice(&[10, 66, 67, 2]);
+            b[20..22].copy_from_slice(&443u16.to_be_bytes());
+            b[22..24].copy_from_slice(&40000u16.to_be_bytes());
+            b[32] = 6 << 4;
+            b[33] = 0x12;
+            b[40..44].copy_from_slice(&[2, 4, (mss >> 8) as u8, mss as u8]);
+            p
+        };
+        dispatcher.return_packet(syn_ack(1460));
+        let tunnelled = dispatcher.inbound.pop().expect("the SYN-ACK reaches the TUN queue");
+        assert_eq!(tunnelled.as_slice()[42..44], crate::wire_protocol::TUNNEL_TCP_MSS.to_be_bytes());
+        dispatcher.push_inbound(syn_ack(1460));
+        let direct = dispatcher.inbound.pop().expect("the direct relay's SYN-ACK reaches the TUN queue");
+        assert_eq!(direct.as_slice()[42..44], 1460u16.to_be_bytes());
+    }
+
+    #[test]
     fn test_dispatcher_inbound_capacity_and_overflow_replacement() {
         let profile = QueueProfile::for_worker_count(9);
         let inbound_capacity = profile.inbound_capacity;
         let pool = PacketPool::new(inbound_capacity + 16);
-        let cancel = CancellationToken::new();
-        let dispatcher = Dispatcher {
-            workers: ArcSwap::from_pointee(Vec::new()),
-            inbound: ArrayQueue::new(inbound_capacity),
-            outbound_capacity: profile.outbound_capacity,
-            tun_wake: Arc::new(Notify::new()),
-            tun_io_lost: Arc::new(Notify::new()),
-            cancel,
-            tasks: tokio::sync::Mutex::new(Vec::new()),
-            domain_routing: Arc::new(ArcSwap::from_pointee(DomainRoutingConfig::default())),
-            direct_ips: Arc::new(ArcSwap::from_pointee(HashSet::new())),
-            dns_domain_map: Arc::new(crate::sni::DnsDomainMap::default()),
-            direct_relay: None,
-            uplink_state: Mutex::new(UplinkState::new()),
-            pool: pool.clone(),
-            reassembler: crate::wire_protocol::ShardedReassembler::new(),
-            next_frag_id: std::sync::atomic::AtomicU16::new(1),
-            termination: Arc::new(OnceLock::new()),
-        };
+        let dispatcher = Dispatcher::for_test(pool.clone(), inbound_capacity);
 
         for i in 0..inbound_capacity {
             let mut p = pool.acquire();
@@ -2143,6 +2481,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_push_inbound_wakes_the_writer_whatever_the_queue_length() {
+        let profile = QueueProfile::for_worker_count(1);
+        let pool = PacketPool::new(profile.inbound_capacity + 8);
+        let dispatcher = Dispatcher {
+            workers: ArcSwap::from_pointee(Vec::new()),
+            inbound: ArrayQueue::new(profile.inbound_capacity),
+            outbound_capacity: profile.outbound_capacity,
+            tun_wake: Arc::new(Notify::new()),
+            tun_io_lost: Arc::new(Notify::new()),
+            cancel: CancellationToken::new(),
+            tasks: tokio::sync::Mutex::new(Vec::new()),
+            domain_routing: Arc::new(ArcSwap::from_pointee(DomainRoutingConfig::default())),
+            direct_ips: Arc::new(ArcSwap::from_pointee(HashSet::new())),
+            dns_domain_map: Arc::new(crate::sni::DnsDomainMap::default()),
+            direct_relay: None,
+            uplink_state: Mutex::new(UplinkState::new()),
+            pool: pool.clone(),
+            reassembler: crate::wire_protocol::ShardedReassembler::new(),
+            next_frag_id: std::sync::atomic::AtomicU16::new(1),
+            termination: Arc::new(OnceLock::new()),
+            probes: crate::probe::Probes::default(),
+            demand: Arc::new(crate::worker::DemandGate::new()),
+        };
+        let packet = || {
+            let mut p = pool.acquire();
+            p.set_read_len(60).unwrap();
+            p.as_mut_slice()[0] = 0x45;
+            p
+        };
+        // three already queued (more than the old "<= 2" threshold), the writer's permit consumed: it is parked
+        for _ in 0..3 {
+            dispatcher.push_inbound(packet());
+        }
+        let wait = std::time::Duration::from_millis(50);
+        assert!(tokio::time::timeout(wait, dispatcher.tun_wake.notified()).await.is_ok());
+        assert!(tokio::time::timeout(wait, dispatcher.tun_wake.notified()).await.is_err());
+        // the next packet must wake it — before the fix it waited for the next downlink packet
+        dispatcher.push_inbound(packet());
+        assert!(tokio::time::timeout(wait, dispatcher.tun_wake.notified()).await.is_ok());
+    }
+
+    #[tokio::test]
     async fn test_dispatch_malformed_packets_safety() {
         let pool = PacketPool::new(16);
         let cancel = CancellationToken::new();
@@ -2163,6 +2543,8 @@ mod tests {
             reassembler: crate::wire_protocol::ShardedReassembler::new(),
             next_frag_id: std::sync::atomic::AtomicU16::new(1),
             termination: Arc::new(OnceLock::new()),
+            probes: crate::probe::Probes::default(),
+            demand: Arc::new(crate::worker::DemandGate::new()),
         };
 
         let p_empty = pool.acquire();
@@ -2195,9 +2577,9 @@ mod tests {
             crate::dispatcher::DomainRoutingConfig {
                 enabled: true,
                 is_whitelist: false,
-                exclude_ru_zones: true,
                 template_domains: false,
                 direct_domains: vec!["example.com".to_string()].into(),
+                forced_domains: vec![].into(),
                 ip_routing_enabled: false,
                 ip_is_whitelist: false,
                 ip_rules: vec![].into(),
@@ -2234,6 +2616,8 @@ mod tests {
             reassembler: crate::wire_protocol::ShardedReassembler::new(),
             next_frag_id: std::sync::atomic::AtomicU16::new(1),
             termination: Arc::new(OnceLock::new()),
+            probes: crate::probe::Probes::default(),
+            demand: Arc::new(crate::worker::DemandGate::new()),
         };
 
         let src: SocketAddr = "10.66.67.2:54321".parse().unwrap();

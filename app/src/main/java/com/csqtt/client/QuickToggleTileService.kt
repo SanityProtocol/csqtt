@@ -26,8 +26,8 @@ class QuickToggleTileService : TileService() {
         stateJob?.cancel()
         stateJob = scope.launch {
             try {
-                TunnelManager.running.collect { running ->
-                    updateTile(running)
+                TunnelManager.connectionState.collect { state ->
+                    updateTile(state)
                 }
             } catch (e: Exception) {
                 Log.e("QuickToggleTile", "Error collecting running state", e)
@@ -42,10 +42,9 @@ class QuickToggleTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
-        val running = TunnelManager.running.value
         scope.launch {
             try {
-                toggleTunnelFromQuickAction(this@QuickToggleTileService, running) { openMainActivity() }
+                toggleTunnelFromQuickAction(this@QuickToggleTileService) { intent -> openActivity(intent) }
             } catch (e: Exception) {
                 Log.e("QuickToggleTile", "Failed to toggle tunnel via QS tile", e)
                 this@QuickToggleTileService.showRaisedToast("Ошибка запуска: ${e.localizedMessage}", Toast.LENGTH_SHORT)
@@ -58,14 +57,16 @@ class QuickToggleTileService : TileService() {
         super.onDestroy()
     }
 
-    private fun updateTile(running: Boolean) {
+    private fun updateTile(connection: ConnectionState) {
         runCatching {
             qsTile?.apply {
                 label = CsqttConstants.General.APP_NAME
-                icon = Icon.createWithResource(this@QuickToggleTileService, R.drawable.ic_c_logo)
-                state = if (running) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+                // the system tints a tile's icon: the one-colour C, a pause sign while paused (the operator, 2026-12-11:
+                // a tile takes no colour of its own, its icon says the pause)
+                icon = Icon.createWithResource(this@QuickToggleTileService, tileIconFor(connection))
+                state = tileStateFor(connection)
                 if (Build.VERSION.SDK_INT >= 29) {
-                    subtitle = if (running) "Подключено" else "Отключено"
+                    subtitle = connection.label
                 }
                 updateTile()
             }
@@ -75,11 +76,8 @@ class QuickToggleTileService : TileService() {
     }
 
     @SuppressLint("StartActivityAndCollapseDeprecated")
-    private fun openMainActivity() {
+    private fun openActivity(intent: Intent) {
         runCatching {
-            val intent = Intent(this, MainActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
             if (Build.VERSION.SDK_INT >= 34) {
                 val pendingIntent = PendingIntent.getActivity(
                     this,
@@ -93,7 +91,17 @@ class QuickToggleTileService : TileService() {
                 startActivityAndCollapse(intent)
             }
         }.onFailure { e ->
-            Log.e("QuickToggleTile", "Failed to open MainActivity", e)
+            Log.e("QuickToggleTile", "Failed to open ${intent.component?.shortClassName}", e)
         }
     }
+}
+
+/** The tile's icon (P3 B6b-3): the C, or a pause sign while the run is paused, the Wi-Fi's or a server's work. */
+internal fun tileIconFor(state: ConnectionState): Int = if (state.paused) R.drawable.ic_stat_pause else R.drawable.ic_stat_c
+
+/** The tile follows the connection state (M-44): on while a run is on, unavailable while it stops. */
+internal fun tileStateFor(state: ConnectionState): Int = when {
+    state is ConnectionState.Stopping -> Tile.STATE_UNAVAILABLE
+    state.powerIsOn -> Tile.STATE_ACTIVE
+    else -> Tile.STATE_INACTIVE
 }

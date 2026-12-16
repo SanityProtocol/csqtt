@@ -17,9 +17,7 @@ const MARK_COMMENT: &str = "CSQTT_LOCAL_SOCKS_MARK";
 const POLICY_MARK: &str = "0x422";
 const LEGACY_NAT_COMMENT: &str = "CSQTT_SOCKS";
 const LEGACY_QUIC_COMMENT: &str = "CSQTT_CASCADE_NO_QUIC";
-const TPROXY_TABLE: &str = "30001";
-const TPROXY_PRIORITY: &str = "30001";
-const TPROXY_RULE_MARK: &str = "0x7531/0x7531";
+// Table, priority and fwmark are the INSTANCE's (crate::swgpanel::tproxy_table/tproxy_mark): stock 30001 / 0x7531.
 const TPROXY_START_ATTEMPTS: u64 = 8;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 const SOCKS_COMMAND_TIMEOUT: Duration = Duration::from_secs(8);
@@ -57,8 +55,8 @@ impl ProxyRoute {
     pub async fn connect(config: &LocalProxyProfile, log: LogFn) -> Result<Arc<Self>> {
         validate_config(config)?;
         ensure_linux_platform()?;
-        if !port_is_listening(config.port).await {
-            bail!("SOCKS5 port {} is not listening", config.port);
+        if !port_is_listening(config.socks_addr()).await {
+            bail!("SOCKS5 {} is not listening", config.socks_addr());
         }
         verify_socks5_udp_associate(config).await?;
 
@@ -69,7 +67,11 @@ impl ProxyRoute {
             remove_tproxy_status_file(&status_path);
             let _guard = POLICY_LOCK.lock().await;
             cleanup_shared_policy().await;
-            cleanup_legacy_proxy_policy().await;
+            // stock's legacy rule/table (fwmark 0x422, table 1066) are the default instance's to clear, as at its other
+            // call sites — a second server's failed activation must not touch them
+            if crate::swgpanel::is_default_instance() {
+                cleanup_legacy_proxy_policy().await;
+            }
             return Err(error);
         }
 
@@ -84,8 +86,8 @@ impl ProxyRoute {
         });
         spawn_rule_watchdog(port, route.cancel.clone(), log.clone());
         println!(
-            "[LOCAL-PROXY] SOCKS5 route ready on 127.0.0.1:{} via TPROXY port {}",
-            route.config.port, route.port
+            "[LOCAL-PROXY] SOCKS5 route ready on {} via TPROXY port {}",
+            route.config.socks_addr(), route.port
         );
         Ok(route)
     }
@@ -141,8 +143,17 @@ impl ProxyRoute {
     pub async fn cleanup_orphaned_policy() -> Result<()> {
         let _guard = POLICY_LOCK.lock().await;
         ACTIVE_RUNTIME.store(0, Ordering::Release);
+        // first (before the iptables work, which can wait on a busy xtables lock past the caller's timeout at boot): a
+        // block a previous process left (it stopped, crashed or was killed while the exit was down). This process
+        // starts unblocked and installs its own when its profile calls for it
+        let _ = egress_block_locked(false).await;
+        EGRESS_BLOCKED.store(false, Ordering::Release);
         cleanup_shared_policy().await;
-        cleanup_legacy_proxy_policy().await;
+        // 1066 / 0x422 / CSQTT_LOCAL_SOCKS*: stock's own legacy, never installed by 2.1.9 or 2.5 — a side instance
+        // leaves it to stock (its ip rule / table deletes are not subnet-scoped)
+        if crate::swgpanel::is_default_instance() {
+            cleanup_legacy_proxy_policy().await;
+        }
         verify_proxy_policy_clean().await
     }
 }
@@ -187,6 +198,13 @@ fn spawn_tproxy_child(config: &LocalProxyProfile, port: u16, status_path: &Path)
         .arg(port.to_string())
         .arg("--tproxy-status")
         .arg(status_path)
+        // the child's own swgpanel config (it re-parses the CLI): same instance, iface and subnet as its parent
+        .arg("--instance")
+        .arg(crate::swgpanel::instance())
+        .arg("--iface")
+        .arg(crate::swgpanel::iface())
+        .arg("--tun-addr")
+        .arg(format!("{}/24", crate::swgpanel::gw_addr()))
         .stdin(Stdio::piped())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -233,7 +251,8 @@ async fn wait_for_tproxy_child(child: &mut Child, status_path: &Path) -> Result<
 }
 
 fn tproxy_status_path(runtime_id: u64) -> PathBuf {
-    std::env::temp_dir().join(format!("csqtt-tproxy-{runtime_id}.sock"))
+    // runtime ids restart at 1 in every process: two servers on one host would share csqtt-tproxy-1.sock
+    std::env::temp_dir().join(format!("{}-tproxy-{runtime_id}.sock", crate::swgpanel::instance()))
 }
 
 fn remove_tproxy_status_file(path: &Path) {
@@ -317,8 +336,8 @@ async fn stop_tproxy_child(mut child: Child) {
     }
 }
 
-pub(crate) async fn port_is_listening(port: u16) -> bool {
-    let target = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+/// Whether the SOCKS5 server answers a TCP connect at `target` (the profile's host and port, M-19).
+pub(crate) async fn port_is_listening(target: SocketAddr) -> bool {
     matches!(
         tokio::time::timeout(Duration::from_millis(1500), TcpStream::connect(target)).await,
         Ok(Ok(_))
@@ -339,6 +358,12 @@ async fn verify_socks5_udp_associate(config: &LocalProxyProfile) -> Result<()> {
 pub fn validate_config(config: &LocalProxyProfile) -> Result<()> {
     if config.port == 0 {
         bail!("SOCKS5 port must be in range 1-65535");
+    }
+    // M-19: an IPv4 address (the TPROXY path is IPv4-only and the forwarder has no resolver), one a SOCKS5 server can
+    // have: not 0.0.0.0, broadcast or multicast
+    match config.host.trim().parse::<Ipv4Addr>() {
+        Ok(ip) if !ip.is_unspecified() && !ip.is_broadcast() && !ip.is_multicast() => {}
+        _ => bail!("SOCKS5 host must be an IPv4 address, e.g. 127.0.0.1 (got {:?})", config.host),
     }
     if config.username.len() > u8::MAX as usize || config.password.len() > u8::MAX as usize {
         bail!("SOCKS5 username and password must not exceed 255 bytes");
@@ -369,7 +394,7 @@ pub(crate) async fn socks_command(
     command: u8,
     destination: SocketAddr,
 ) -> Result<(TcpStream, SocketAddr)> {
-    let proxy = SocketAddr::from((Ipv4Addr::LOCALHOST, config.port));
+    let proxy = config.socks_addr();
     let mut stream = tokio::time::timeout(SOCKS_COMMAND_TIMEOUT, TcpStream::connect(proxy))
         .await
         .context("local SOCKS5 connection timed out")??;
@@ -496,18 +521,104 @@ pub(crate) fn socks_udp_response(packet: &[u8]) -> Result<(SocketAddr, &[u8])> {
     Ok((SocketAddr::new(ip, port), &packet[header_end..]))
 }
 
+/// What an exit coming up writes. The host-wide three only when the server tunes the host (S5: `--host-tuning=auto`
+/// without `--no-nat`); the TUN's own reverse-path filter always (stock: csqtt1), which is the one the TPROXY path needs:
+/// the kernel takes the larger of `all` and the interface's value.
+pub(crate) fn tproxy_sysctls(
+    tuning: crate::swgpanel::HostTuning,
+    no_nat: bool,
+    iface: &str,
+) -> Vec<String> {
+    let mut settings = Vec::new();
+    if crate::swgpanel::tunes_host_for(tuning, no_nat) {
+        settings.extend(
+            ["net.ipv4.ip_forward=1", "net.ipv4.conf.all.rp_filter=2", "net.ipv4.conf.default.rp_filter=2"]
+                .map(str::to_owned),
+        );
+    }
+    settings.push(format!("net.ipv4.conf.{iface}.rp_filter=2"));
+    settings
+}
+
 async fn activate_tproxy(runtime_id: u64, port: u16) -> Result<()> {
     let _guard = POLICY_LOCK.lock().await;
-    cleanup_legacy_proxy_policy().await;
-    let _ = command_output("sysctl", &["-w", "net.ipv4.ip_forward=1"]).await;
-    let _ = command_output("sysctl", &["-w", "net.ipv4.conf.all.rp_filter=2"]).await;
-    let _ = command_output("sysctl", &["-w", "net.ipv4.conf.default.rp_filter=2"]).await;
-    let _ = command_output("sysctl", &["-w", "net.ipv4.conf.csqtt1.rp_filter=2"]).await;
+    if crate::swgpanel::is_default_instance() {
+        cleanup_legacy_proxy_policy().await; // stock's legacy 1066/0x422 — not a side instance's to touch (see startup)
+    }
+    for setting in tproxy_sysctls(
+        crate::swgpanel::host_tuning(),
+        crate::swgpanel::no_nat(),
+        crate::swgpanel::iface(),
+    ) {
+        let _ = command_output("sysctl", &["-w", &setting]).await;
+    }
     add_tproxy_shared_rules().await?;
     add_tproxy_rules(port).await?;
     let _ = command_output("ip", &["route", "flush", "cache"]).await;
     ACTIVE_RUNTIME.store(runtime_id, Ordering::Release);
     Ok(())
+}
+
+/// D7 / M-179: whether the clients' traffic must be blackholed. Only one state leaves from the VPS's own address: no exit
+/// configured, or an exit whose owner chose «напрямую». A configured fail-closed exit that is not up blocks.
+pub fn egress_blocked(profile: Option<&LocalProxyProfile>, route_up: bool) -> bool {
+    matches!(profile, Some(p) if p.fail_closed) && !route_up
+}
+
+/// Installs (or removes) the block: `iif <tun> → table T`, T holding only `blackhole default`, IPv4 and IPv6. Packets to
+/// the server's own addresses still match the local table first. Installing is idempotent and also repairs a missing
+/// blackhole route (a rule into an empty table would fall through to main, i.e. direct).
+async fn set_egress_block(on: bool) -> Result<()> {
+    let _guard = POLICY_LOCK.lock().await;
+    egress_block_locked(on).await
+}
+
+/// The caller holds POLICY_LOCK. While on, nothing is deleted: the blackhole route is replaced in place and the rule is
+/// added only when missing, so a re-assert never opens a moment in which client packets fall through to main.
+async fn egress_block_locked(on: bool) -> Result<()> {
+    let table = crate::swgpanel::egress_block_table();
+    let iface = crate::swgpanel::iface();
+    for family in ["-4", "-6"] {
+        if !on {
+            while command_success("ip", &[family, "rule", "del", "iif", iface, "priority", table, "table", table]).await {}
+            let _ = command_output("ip", &[family, "route", "flush", "table", table]).await;
+            continue;
+        }
+        let route = [family, "route", "replace", "blackhole", "default", "table", table];
+        let rule = [family, "rule", "add", "iif", iface, "priority", table, "table", table];
+        let present = command_output("ip", &[family, "rule", "list", "pref", table])
+            .await
+            .map(|rules| rules.contains(&format!("iif {iface} ")) && rules.contains(&format!("lookup {table}")))
+            .unwrap_or(false);
+        if family == "-4" {
+            command_required("ip", &route).await?;
+            if !present {
+                command_required("ip", &rule).await?;
+            }
+        } else {
+            // a host without IPv6 refuses these; its clients have no IPv6 to leak
+            let _ = command_output("ip", &route).await;
+            if !present {
+                let _ = command_output("ip", &rule).await;
+            }
+        }
+    }
+    let _ = command_output("ip", &["route", "flush", "cache"]).await;
+    Ok(())
+}
+
+static EGRESS_BLOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Brings the block to the state `profile` and `route_up` call for. While blocked it is re-asserted on every call (the
+/// proxy loop's pass), which repairs a route or rule someone removed. Returns the new state when it changed.
+pub async fn apply_egress(profile: Option<&LocalProxyProfile>, route_up: bool) -> Result<Option<bool>> {
+    let on = egress_blocked(profile, route_up);
+    let was = EGRESS_BLOCKED.load(Ordering::Acquire);
+    if on || was {
+        set_egress_block(on).await?;
+    }
+    EGRESS_BLOCKED.store(on, Ordering::Release);
+    Ok((on != was).then_some(on))
 }
 
 async fn add_tproxy_shared_rules() -> Result<()> {
@@ -517,11 +628,11 @@ async fn add_tproxy_shared_rules() -> Result<()> {
             "rule",
             "del",
             "fwmark",
-            TPROXY_RULE_MARK,
+            crate::swgpanel::tproxy_mark(),
             "priority",
-            TPROXY_PRIORITY,
+            crate::swgpanel::tproxy_table(),
             "table",
-            TPROXY_TABLE,
+            crate::swgpanel::tproxy_table(),
         ],
     )
     .await
@@ -532,11 +643,11 @@ async fn add_tproxy_shared_rules() -> Result<()> {
             "rule",
             "add",
             "fwmark",
-            TPROXY_RULE_MARK,
+            crate::swgpanel::tproxy_mark(),
             "priority",
-            TPROXY_PRIORITY,
+            crate::swgpanel::tproxy_table(),
             "table",
-            TPROXY_TABLE,
+            crate::swgpanel::tproxy_table(),
         ],
     )
     .await?;
@@ -550,7 +661,7 @@ async fn add_tproxy_shared_rules() -> Result<()> {
             "dev",
             "lo",
             "table",
-            TPROXY_TABLE,
+            crate::swgpanel::tproxy_table(),
         ],
     )
     .await?;
@@ -558,14 +669,14 @@ async fn add_tproxy_shared_rules() -> Result<()> {
 }
 
 fn tproxy_comment(port: u16) -> String {
-    format!("CSQTT_TPROXY:{port}")
+    format!("{}:{port}", crate::swgpanel::tproxy_tag())
 }
 
 async fn tproxy_interception_present(port: u16) -> bool {
     let port_arg = port.to_string();
     let comment = tproxy_comment(port);
-    let iface = crate::tun_device::TUN_IFACE;
-    let subnet = crate::tun_device::TUN_SUBNET;
+    let iface = crate::swgpanel::iface();
+    let subnet = crate::swgpanel::subnet_cidr();
     for protocol in ["tcp", "udp"] {
         if !command_success(
             "iptables",
@@ -587,7 +698,7 @@ async fn tproxy_interception_present(port: u16) -> bool {
                 "-j",
                 "TPROXY",
                 "--tproxy-mark",
-                TPROXY_RULE_MARK,
+                crate::swgpanel::tproxy_mark(),
                 "--on-port",
                 &port_arg,
             ],
@@ -599,13 +710,16 @@ async fn tproxy_interception_present(port: u16) -> bool {
     }
     match command_output("ip", &["rule", "show"]).await {
         Ok(rules) => {
-            let mark = TPROXY_RULE_MARK
+            let mark = crate::swgpanel::tproxy_mark()
                 .split('/')
                 .next()
-                .unwrap_or(TPROXY_RULE_MARK);
+                .unwrap_or_default();
             rules
                 .lines()
-                .any(|line| line.contains(&format!("fwmark {mark}")) && line.contains(TPROXY_TABLE))
+                .any(|line| {
+                    line.contains(&format!("fwmark {mark}"))
+                        && line.contains(crate::swgpanel::tproxy_table())
+                })
         }
         Err(_) => true,
     }
@@ -661,9 +775,9 @@ async fn add_tproxy_rules(port: u16) -> Result<()> {
                 "PREROUTING",
                 "1",
                 "-i",
-                crate::tun_device::TUN_IFACE,
+                crate::swgpanel::iface(),
                 "-s",
-                crate::tun_device::TUN_SUBNET,
+                crate::swgpanel::subnet_cidr(),
                 "-p",
                 protocol,
                 "-m",
@@ -673,7 +787,7 @@ async fn add_tproxy_rules(port: u16) -> Result<()> {
                 "-j",
                 "TPROXY",
                 "--tproxy-mark",
-                TPROXY_RULE_MARK,
+                crate::swgpanel::tproxy_mark(),
                 "--on-port",
                 &port_arg,
             ],
@@ -689,9 +803,9 @@ async fn add_tproxy_rules(port: u16) -> Result<()> {
             "INPUT",
             "1",
             "-i",
-            crate::tun_device::TUN_IFACE,
+            crate::swgpanel::iface(),
             "-s",
-            crate::tun_device::TUN_SUBNET,
+            crate::swgpanel::subnet_cidr(),
             "-m",
             "comment",
             "--comment",
@@ -713,7 +827,8 @@ async fn cleanup_stale_tproxy_rules() -> Result<()> {
         let mut cleared = false;
         for _ in 0..8 {
             let rules = command_output("iptables", &["-t", table, "-S", chain]).await?;
-            let specs = marked_rule_specs(&rules, chain, &["CSQTT_TPROXY"]);
+            // this instance's tag only: stock and a side instance both clean up at every start
+            let specs = marked_rule_specs(&rules, chain, &[crate::swgpanel::tproxy_tag()]);
             if specs.is_empty() {
                 cleared = true;
                 break;
@@ -784,7 +899,7 @@ async fn remove_from_subnet_rule() {
             "rule",
             "del",
             "from",
-            crate::tun_device::TUN_SUBNET,
+            crate::swgpanel::subnet_cidr(),
             "priority",
             LEGACY_POLICY_PRIORITY,
             "table",
@@ -804,7 +919,7 @@ async fn drop_new_flow_mark_rules() {
             "-D",
             "PREROUTING",
             "-s",
-            crate::tun_device::TUN_SUBNET,
+            crate::swgpanel::subnet_cidr(),
             "-m",
             "conntrack",
             "--ctstate",
@@ -833,7 +948,7 @@ async fn cleanup_mark_rules() {
             "-D",
             "PREROUTING",
             "-s",
-            crate::tun_device::TUN_SUBNET,
+            crate::swgpanel::subnet_cidr(),
             "-m",
             "comment",
             "--comment",
@@ -872,7 +987,7 @@ async fn cleanup_nat_exemption(tun_name: &str) {
                 "-D",
                 "POSTROUTING",
                 "-s",
-                crate::tun_device::TUN_SUBNET,
+                crate::swgpanel::subnet_cidr(),
                 "-o",
                 tun_name,
                 "-m",
@@ -913,7 +1028,7 @@ async fn cleanup_legacy_quic_rule() {
             "-D",
             "FORWARD",
             "-s",
-            crate::tun_device::TUN_SUBNET,
+            crate::swgpanel::subnet_cidr(),
             "-p",
             "udp",
             "--dport",
@@ -951,11 +1066,11 @@ async fn cleanup_shared_policy() {
                 "rule",
                 "del",
                 "fwmark",
-                TPROXY_RULE_MARK,
+                crate::swgpanel::tproxy_mark(),
                 "priority",
-                TPROXY_PRIORITY,
+                crate::swgpanel::tproxy_table(),
                 "table",
-                TPROXY_TABLE,
+                crate::swgpanel::tproxy_table(),
             ],
         )
         .await
@@ -965,7 +1080,7 @@ async fn cleanup_shared_policy() {
     if let Err(error) = stale_result {
         eprintln!("[LOCAL-PROXY] stale TPROXY rule cleanup failed: {error:#}");
     }
-    let _ = command_output("ip", &["route", "flush", "table", TPROXY_TABLE]).await;
+    let _ = command_output("ip", &["route", "flush", "table", crate::swgpanel::tproxy_table()]).await;
     let _ = command_output("ip", &["route", "flush", "cache"]).await;
 }
 
@@ -983,23 +1098,25 @@ async fn verify_proxy_policy_clean() -> Result<()> {
             rules.push_str(&chunk);
         }
     }
-    for marker in [
-        "CSQTT_TPROXY",
-        NAT_COMMENT,
-        MARK_COMMENT,
-        LEGACY_NAT_COMMENT,
-        LEGACY_QUIC_COMMENT,
-    ] {
+    let legacy: &[&str] = if crate::swgpanel::is_default_instance() {
+        &[NAT_COMMENT, MARK_COMMENT, LEGACY_NAT_COMMENT, LEGACY_QUIC_COMMENT]
+    } else {
+        &[]
+    };
+    for marker in std::iter::once(crate::swgpanel::tproxy_tag()).chain(legacy.iter().copied()) {
         if rules.contains(marker) {
             bail!("stale netfilter rule remains: {marker}");
         }
     }
     let rules = command_output("ip", &["-4", "rule", "show"]).await?;
     for line in rules.lines() {
-        let owned_tproxy = line.trim_start().starts_with("30001:")
-            && line.contains("fwmark 0x7531")
-            && line.contains("lookup 30001");
-        let owned_legacy = line.trim_start().starts_with("1066:")
+        let table = crate::swgpanel::tproxy_table();
+        let mark = crate::swgpanel::tproxy_mark().split('/').next().unwrap_or_default();
+        let owned_tproxy = line.trim_start().starts_with(&format!("{table}:"))
+            && line.contains(&format!("fwmark {mark}"))
+            && line.contains(&format!("lookup {table}"));
+        let owned_legacy = crate::swgpanel::is_default_instance()
+            && line.trim_start().starts_with("1066:")
             && (line.contains("lookup 1066") || line.contains("fwmark 0x422"));
         if owned_tproxy || owned_legacy {
             bail!("stale policy rule remains: {}", line.trim());
@@ -1053,7 +1170,37 @@ mod tests {
             port: 45000,
             username: String::new(),
             password: String::new(),
+            fail_closed: true,
+            host: "127.0.0.1".to_owned(),
         }
+    }
+
+    #[test]
+    fn proxy_host_must_be_ipv4() {
+        for ok in ["127.0.0.1", "172.20.0.7", " 10.0.0.1 "] {
+            let value = LocalProxyProfile { host: ok.to_owned(), ..config() };
+            assert!(validate_config(&value).is_ok(), "{ok}");
+        }
+        for bad in ["", "localhost", "::1", "0.0.0.0", "255.255.255.255", "224.0.0.1", "10.0.0.256", "10.0.0.1:1080"] {
+            let value = LocalProxyProfile { host: bad.to_owned(), ..config() };
+            assert!(validate_config(&value).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn egress_blocks_when_proxy_down() {
+        // D7 / M-179: a configured fail-closed exit that is not up blocks — whatever made it go down (no route yet,
+        // the port stopped answering, the forwarder failed to connect): all of them reach apply_egress with route_up false
+        let profile = config();
+        assert!(super::egress_blocked(Some(&profile), false));
+        assert!(!super::egress_blocked(Some(&profile), true), "unlocked only once the TPROXY route is up");
+    }
+
+    #[test]
+    fn egress_direct_only_when_chosen() {
+        let direct = LocalProxyProfile { fail_closed: false, ..config() };
+        assert!(!super::egress_blocked(Some(&direct), false), "the owner chose «напрямую»");
+        assert!(!super::egress_blocked(None, false), "no exit configured: the VPS's own route, as always");
     }
 
     #[test]

@@ -52,6 +52,10 @@ const UDP_TRANSIENT_ERROR_WINDOW: Duration = Duration::from_secs(5);
 const OUTBOUND_QUEUE_CAPACITY: usize = 8;
 const OUTBOUND_IDLE_POLL: Duration = Duration::from_millis(20);
 const OUTBOUND_FLUSH_WAIT: Duration = Duration::from_millis(250);
+/// A UDP stream opens with a Binding to the TURN server and its Allocate this many milliseconds later: Chrome 155 sends
+/// both from one shared socket ~45 ms apart; VK's Android app its Allocate ~80 ms after its Binding, from another socket
+/// (its Binding goes from the socket that carries its media, and a stream's media socket here is its allocation's).
+const ALLOCATE_AFTER_BINDING_MS: std::ops::RangeInclusive<u64> = 40..=90;
 
 #[inline]
 fn is_retryable_maintenance(method: u32) -> bool {
@@ -145,6 +149,26 @@ impl CoreSnapshot {
     }
 }
 
+/// An allocation's drop counters (drop paths only). Shared with the diagnostics (M-32), so they can be read after the
+/// allocation is gone.
+#[derive(Default)]
+pub struct TurnDrops {
+    queue_full: AtomicU64,
+    outbound: AtomicU64,
+    pool_deficit: AtomicU64,
+}
+
+impl TurnDrops {
+    /// (ingress queue full, ingress pool deficit, outbound send failed)
+    pub fn counts(&self) -> (u64, u64, u64) {
+        (
+            self.queue_full.load(Ordering::Relaxed),
+            self.pool_deficit.load(Ordering::Relaxed),
+            self.outbound.load(Ordering::Relaxed),
+        )
+    }
+}
+
 struct DriverShared {
     snapshot: watch::Sender<CoreSnapshot>,
     wake: Notify,
@@ -152,9 +176,9 @@ struct DriverShared {
     terminal_present: AtomicBool,
     control_sent: AtomicBool,
     channel: AtomicU16,
-    queue_full_drops: AtomicU64,
-    outbound_queue_full_drops: AtomicU64,
-    pool_deficit_drops: AtomicU64,
+    drops: Arc<TurnDrops>,
+    /// Card p3-ice-in-channel: the stream's checks, set before its channel is prepared
+    ice: OnceLock<Arc<crate::ice_stream::StreamIce>>,
     #[cfg(test)]
     native_pumps: AtomicU64,
 }
@@ -210,10 +234,13 @@ pub struct TurnConnectTarget<'a> {
     pub override_host: Option<&'a str>,
     pub override_port: Option<&'a str>,
     pub transport_mode: TurnTransportMode,
+    pub dpi_split: crate::dpi_split::DpiSplit,
+    /// Card p3-ice-in-channel: whose client the allocation's keepalive looks like (the login's)
+    pub look: crate::ice::Look,
 }
 
 #[derive(Clone)]
-enum TurnOutbound {
+pub(crate) enum TurnOutbound {
     Udp(Arc<UdpSocket>),
     Stream(Arc<TurnStreamWriter>),
 }
@@ -222,23 +249,42 @@ struct OutboundQueue {
     queue: ArrayQueue<PacketBuf>,
     waiter: Notify,
     space: Notify,
+    /// Set while the writer drains the queue: a popped packet is not yet sent, so an empty queue
+    /// alone does not mean flushed. `deallocate` waits for both before its Refresh(0).
+    busy: AtomicBool,
     shared: Arc<DriverShared>,
     socket: Arc<UdpSocket>,
+    #[cfg(test)]
+    send_delay_ms: AtomicU64,
+}
+
+impl OutboundQueue {
+    fn flushed(&self) -> bool {
+        self.queue.is_empty() && !self.busy.load(Ordering::SeqCst)
+    }
 }
 
 async fn outbound_writer_loop(queue: Arc<OutboundQueue>) {
     loop {
+        queue.busy.store(true, Ordering::SeqCst);
         while let Some(mut packet) = queue.queue.pop() {
             queue.space.notify_one();
+            #[cfg(test)]
+            {
+                let delay = queue.send_delay_ms.load(Ordering::Relaxed);
+                if delay > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
+            }
             if queue.shared.closing.load(Ordering::Acquire) {
                 drop(packet);
                 continue;
             }
             let channel = queue.shared.channel.load(Ordering::Acquire);
-            if channel == 0 || encode_channel_data(&mut packet, channel).is_err() {
+            if channel == 0 || encode_channel_data(&mut packet, channel, false).is_err() {
                 queue
                     .shared
-                    .outbound_queue_full_drops
+                    .drops.outbound
                     .fetch_add(1, Ordering::Relaxed);
                 drop(packet);
                 continue;
@@ -252,7 +298,7 @@ async fn outbound_writer_loop(queue: Arc<OutboundQueue>) {
                         if queue.socket.writable().await.is_err() {
                             queue
                                 .shared
-                                .outbound_queue_full_drops
+                                .drops.outbound
                                 .fetch_add(1, Ordering::Relaxed);
                             break;
                         }
@@ -264,7 +310,7 @@ async fn outbound_writer_loop(queue: Arc<OutboundQueue>) {
                             Err(_) => {
                                 queue
                                     .shared
-                                    .outbound_queue_full_drops
+                                    .drops.outbound
                                     .fetch_add(1, Ordering::Relaxed);
                                 break;
                             }
@@ -274,12 +320,14 @@ async fn outbound_writer_loop(queue: Arc<OutboundQueue>) {
                 Err(_) => {
                     queue
                         .shared
-                        .outbound_queue_full_drops
+                        .drops.outbound
                         .fetch_add(1, Ordering::Relaxed);
                 }
             }
             drop(packet);
         }
+        queue.busy.store(false, Ordering::SeqCst);
+        queue.space.notify_one();
         if queue.shared.closing.load(Ordering::Acquire) {
             return;
         }
@@ -289,7 +337,7 @@ async fn outbound_writer_loop(queue: Arc<OutboundQueue>) {
     }
 }
 
-enum TurnInbound {
+pub(crate) enum TurnInbound {
     Udp(Arc<UdpSocket>),
     Stream(TurnStreamReader, TurnStreamWriteFailure),
 }
@@ -301,6 +349,17 @@ pub struct TurnReceiver {
 }
 
 impl TurnReceiver {
+    /// Card p3-server-gone (review A's F1): what came in while no session read the allocation — a waiting stream's ring
+    /// holds the last session's datagrams, a WRAP server's stop notice among them under the same keys — dropped before the
+    /// next session's handshake. The count dropped.
+    pub fn drain(&mut self) -> usize {
+        let mut dropped = 0;
+        while self.incoming.try_recv().is_some() {
+            dropped += 1;
+        }
+        dropped
+    }
+
     pub async fn recv(&mut self) -> Result<PacketBuf> {
         loop {
             if let Some(reason) = self.shared.terminal() {
@@ -350,7 +409,7 @@ impl TurnAllocation {
             target.override_port,
             target.transport_mode,
         )?;
-        let (outbound, inbound, server, transport) = connect_transport(&endpoints).await?;
+        let (outbound, inbound, server, transport) = connect_transport(&endpoints, target.dpi_split).await?;
         crate::log_error!("[TURN] Транспорт: {}", transport.as_str());
         let control_transport = if transport == TurnWireTransport::Udp {
             TurnControlTransport::Datagram
@@ -372,9 +431,8 @@ impl TurnAllocation {
             terminal_present: AtomicBool::new(false),
             control_sent: AtomicBool::new(false),
             channel: AtomicU16::new(0),
-            queue_full_drops: AtomicU64::new(0),
-            outbound_queue_full_drops: AtomicU64::new(0),
-            pool_deficit_drops: AtomicU64::new(0),
+            drops: Arc::default(),
+            ice: OnceLock::new(),
             #[cfg(test)]
             native_pumps: AtomicU64::new(0),
         });
@@ -395,8 +453,11 @@ impl TurnAllocation {
                     queue: ArrayQueue::new(OUTBOUND_QUEUE_CAPACITY),
                     waiter: Notify::new(),
                     space: Notify::new(),
+                    busy: AtomicBool::new(false),
                     shared: shared.clone(),
                     socket: socket.clone(),
+                    #[cfg(test)]
+                    send_delay_ms: AtomicU64::new(0),
                 });
                 let writer_task = tokio::spawn(outbound_writer_loop(queue.clone()));
                 (Some(queue), Some(writer_task))
@@ -415,10 +476,25 @@ impl TurnAllocation {
             outbound_writer: Mutex::new(outbound_writer),
             deallocated: AtomicBool::new(false),
         });
+        allocation.core.set_look(target.look);
+        if control_transport == TurnControlTransport::Datagram {
+            if let Err(error) = allocation.core.start_keepalive() {
+                allocation.shared.fail(Arc::from(format!("{error:#}")));
+                return Err(error);
+            }
+            allocation.shared.wake.notify_one();
+            let after = {
+                use rand::RngExt;
+                rand::rng().random_range(ALLOCATE_AFTER_BINDING_MS)
+            };
+            tokio::time::sleep(Duration::from_millis(after)).await;
+        }
         let baseline = allocation.completion_sequence(METHOD_ALLOCATE);
         if let Err(error) = allocation.core.start_allocation() {
             allocation.shared.fail(Arc::from(format!("{error:#}")));
-            return Err(error);
+            // a driver that ended in the Binding's milliseconds (an ICMP error to it: no route, the network gone) said
+            // why first; that reason, not «closed», is what the worker reads to tell a network that is down
+            return Err(allocation.shared.terminal().map_or(error, |reason| anyhow!("{reason}")));
         }
         allocation.shared.wake.notify_one();
         let relay_address = match tokio::time::timeout(
@@ -464,6 +540,15 @@ impl TurnAllocation {
         })
     }
 
+    /// Card p3-ice-in-channel: the stream's checks; its channel then opens with one (plan §3.3).
+    pub fn set_ice(&self, ice: Arc<crate::ice_stream::StreamIce>) {
+        let _ = self.shared.ice.set(ice);
+    }
+
+    pub fn ice(&self) -> Option<&Arc<crate::ice_stream::StreamIce>> {
+        self.shared.ice.get()
+    }
+
     pub async fn prepare_channel(&self) -> Result<()> {
         let _guard = self.prepare_lock.lock().await;
         self.ensure_open()?;
@@ -474,12 +559,29 @@ impl TurnAllocation {
     }
 
     async fn bind_channel(&self, log_ready: bool) -> Result<()> {
-        let channel_baseline = self.completion_sequence(METHOD_CHANNEL_BIND);
+        let permission_baseline = self.completion_sequence(METHOD_CREATE_PERMISSION);
         if let Err(error) = self.core.start_permission() {
             self.shared.fail(Arc::from(format!("{error:#}")));
             return Err(error);
         }
+        self.shared.wake.notify_one();
+        // the ChannelBind goes after the relay's answer to the CreatePermission: libwebrtc never sends the two in one
+        // millisecond. A refused or lost permission still gets its ChannelBind (which installs the permission too), as
+        // before, and is asked again on its own timer
+        let permission = self
+            .wait_for_completion(METHOD_CREATE_PERMISSION, permission_baseline, CONTROL_TIMEOUT)
+            .await;
+        if permission.is_err() && self.shared.terminal().is_some() {
+            return permission;
+        }
+        if let Some(ice) = self.shared.ice.get().cloned() {
+            self.open_with_checks(&ice).await;
+        }
+        let channel_baseline = self.completion_sequence(METHOD_CHANNEL_BIND);
         if let Err(error) = self.core.start_channel() {
+            // an allocation the CreatePermission's answer ended (its 437), seen before the driver said so: that answer
+            // is the error, as when the driver is first
+            let error = permission.err().unwrap_or(error);
             self.shared.fail(Arc::from(format!("{error:#}")));
             return Err(error);
         }
@@ -508,6 +610,45 @@ impl TurnAllocation {
             crate::log_error!("[TURN] Сессия готова к передаче данных ✓");
         }
         Ok(())
+    }
+
+    /// Card p3-ice-in-channel (plan §3.3, M0): the stream's first check goes to the server in a Send indication, and the
+    /// ChannelBind waits for its answer — up to 1 s, not at all when the run knows its server takes no checks (the check
+    /// still goes: a server can be updated between two streams). Unanswered, it goes again after 0.15–0.45 s, then every
+    /// 0.9–1.1 s, as VK's app checks a pair it has not heard from. Answered, one nominating check follows, as the app
+    /// nominates a pair 40 ms after its first answer; then the ChannelBind, whose round trip keeps the hello behind them.
+    async fn open_with_checks(&self, ice: &crate::ice_stream::StreamIce) {
+        use rand::RngExt;
+        let started = tokio::time::Instant::now();
+        let deadline = started + ice.opening_wait();
+        if self.core.send_indication(&ice.check(false)).is_err() {
+            return;
+        }
+        self.shared.wake.notify_one();
+        let mut resend = started + Duration::from_millis(rand::rng().random_range(150..=450));
+        while !ice.answered() && self.shared.terminal().is_none() {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = ice.answer_came() => {}
+                _ = tokio::time::sleep_until(resend.min(deadline)) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    if self.core.send_indication(&ice.check(false)).is_err() {
+                        return;
+                    }
+                    self.shared.wake.notify_one();
+                    resend = tokio::time::Instant::now() + Duration::from_millis(rand::rng().random_range(900..=1_100));
+                }
+            }
+        }
+        if ice.answered() && ice.nominates() && self.core.send_indication(&ice.check(true)).is_ok() {
+            self.shared.wake.notify_one();
+        }
     }
 
     pub fn is_alive(&self) -> bool {
@@ -599,7 +740,8 @@ impl TurnAllocation {
                 }
             }
             TurnOutbound::Stream(writer) => {
-                encode_channel_data(&mut packet, channel)?;
+                // over TCP and TLS a ChannelData is padded to four bytes (RFC 8656 §12.5), as libwebrtc's
+                encode_channel_data(&mut packet, channel, true)?;
                 writer.write_data(packet)?;
                 Ok(())
             }
@@ -613,10 +755,10 @@ impl TurnAllocation {
         if let Some(queue) = &self.outbound_queue {
             queue.waiter.notify_one();
             let flush_deadline = Instant::now() + OUTBOUND_FLUSH_WAIT;
-            while !queue.queue.is_empty() && Instant::now() < flush_deadline {
+            while !queue.flushed() && Instant::now() < flush_deadline {
                 let remaining = flush_deadline.saturating_duration_since(Instant::now());
                 let space = queue.space.notified();
-                if queue.queue.is_empty() {
+                if queue.flushed() {
                     break;
                 }
                 let _ = tokio::time::timeout(remaining, space).await;
@@ -654,6 +796,25 @@ impl TurnAllocation {
             driver.abort();
             let _ = driver.await;
         }
+    }
+
+    /// Card p3-server-gone: the relay is asked again for the server's permission now — the request libwebrtc repeats every
+    /// 240 s — and the completion count it is answered against is returned; none when the allocation cannot ask. A request
+    /// already under way is the one asked.
+    pub fn renew_permission(&self) -> Option<u64> {
+        self.ensure_open().ok()?;
+        let baseline = self.completion_sequence(METHOD_CREATE_PERMISSION);
+        self.core.start_permission().ok()?;
+        self.shared.wake.notify_one();
+        Some(baseline)
+    }
+
+    /// Card p3-server-gone: whether the relay answered a CreatePermission, accepted, since [`Self::renew_permission`]'s
+    /// `baseline`: VK's side works.
+    pub fn permission_answered_since(&self, baseline: u64) -> bool {
+        let snapshot = self.shared.snapshot.borrow();
+        let completion = snapshot.completion(METHOD_CREATE_PERMISSION);
+        completion.sequence > baseline && completion.status == 0 && completion.stun_code == 0
     }
 
     fn ensure_open(&self) -> Result<()> {
@@ -725,19 +886,32 @@ impl TurnAllocation {
     }
 
     #[cfg(test)]
+    fn set_outbound_send_delay(&self, delay: Duration) {
+        if let Some(queue) = &self.outbound_queue {
+            queue
+                .send_delay_ms
+                .store(delay.as_millis() as u64, Ordering::Relaxed);
+        }
+    }
+
+    pub fn drops(&self) -> Arc<TurnDrops> {
+        self.shared.drops.clone()
+    }
+
+    #[cfg(test)]
     pub fn ingress_queue_full_drops(&self) -> u64 {
-        self.shared.queue_full_drops.load(Ordering::Relaxed)
+        self.shared.drops.queue_full.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
     pub fn ingress_pool_deficit_drops(&self) -> u64 {
-        self.shared.pool_deficit_drops.load(Ordering::Relaxed)
+        self.shared.drops.pool_deficit.load(Ordering::Relaxed)
     }
 
     #[cfg(all(test, unix))]
     pub fn outbound_queue_full_drops(&self) -> u64 {
         self.shared
-            .outbound_queue_full_drops
+            .drops.outbound
             .load(Ordering::Relaxed)
     }
 
@@ -762,8 +936,9 @@ impl Drop for TurnAllocation {
     }
 }
 
-async fn connect_transport(
+pub(crate) async fn connect_transport(
     endpoints: &[TurnEndpoint],
+    dpi_split: crate::dpi_split::DpiSplit,
 ) -> Result<(TurnOutbound, TurnInbound, SocketAddr, TurnWireTransport)> {
     let mut failures = Vec::with_capacity(endpoints.len());
     for endpoint in endpoints {
@@ -792,7 +967,7 @@ async fn connect_transport(
                 }
                 TurnWireTransport::Tcp | TurnWireTransport::Tls => {
                     let (writer, reader, write_failure) =
-                        turn_stream::connect(endpoint, server).await?;
+                        turn_stream::connect(endpoint, server, dpi_split).await?;
                     Ok((
                         TurnOutbound::Stream(writer),
                         TurnInbound::Stream(reader, write_failure),
@@ -806,7 +981,7 @@ async fn connect_transport(
         {
             Ok(result) => result,
             Err(_) => Err(anyhow!(
-                "TURN {} transport setup timed out after {} seconds",
+                "TURN {} transport setup to {authority} timed out after {} seconds",
                 endpoint.transport.as_str(),
                 TRANSPORT_CONNECT_TIMEOUT.as_secs()
             )),
@@ -915,7 +1090,9 @@ async fn driver_loop_udp(common: DriverCommon, socket: Arc<UdpSocket>) {
     let mut cleanup_deadline = None;
     let mut cleanup_permit: Option<OwnedSemaphorePermit> = None;
     let mut shutdown_requested = false;
-    let mut native_deadline = Instant::now();
+    // the core's deadlines are the relay's: on the boot clock, so a wake after a sleep finds them due (§1.9)
+    let mut native_deadline = crate::clock::Instant::now();
+    let mut sleeps = crate::clock::sleeps();
     let mut pump_needed = true;
     let mut receive_errors = UdpReceiveErrors::default();
     loop {
@@ -937,12 +1114,11 @@ async fn driver_loop_udp(common: DriverCommon, socket: Arc<UdpSocket>) {
                 break;
             }
         }
-        let now = Instant::now();
-        if pump_needed || now >= native_deadline {
+        if pump_needed || crate::clock::Instant::now() >= native_deadline {
             match pump_native(&outbound, &core, &shared, server, peer).await {
                 Ok(delay) => {
-                    native_deadline =
-                        Instant::now() + delay.unwrap_or(Duration::from_secs(24 * 60 * 60));
+                    native_deadline = crate::clock::Instant::now()
+                        + delay.unwrap_or(Duration::from_secs(24 * 60 * 60));
                     pump_needed = false;
                     continue;
                 }
@@ -964,9 +1140,10 @@ async fn driver_loop_udp(common: DriverCommon, socket: Arc<UdpSocket>) {
                 }
             }
         }
-        let wait_deadline =
-            cleanup_deadline.map_or(native_deadline, |deadline| deadline.min(native_deadline));
-        let mut wait = wait_deadline.saturating_duration_since(Instant::now());
+        let mut wait = native_deadline.saturating_duration_since(crate::clock::Instant::now());
+        if let Some(deadline) = cleanup_deadline {
+            wait = wait.min(deadline.saturating_duration_since(Instant::now()));
+        }
         if wait.is_zero() {
             wait = Duration::from_millis(1);
         }
@@ -1078,7 +1255,8 @@ async fn driver_loop_udp(common: DriverCommon, socket: Arc<UdpSocket>) {
             let event = tokio::select! {
                 biased;
                 _ = shared.wake.notified() => DriverEvent::Wake,
-                _ = tokio::time::sleep(wait) => DriverEvent::Timer,
+                // the wait ends early when the phone slept: the deadlines are due on the boot clock (§1.9)
+                _ = crate::clock::wait(wait, &mut sleeps) => DriverEvent::Timer,
                 result = socket.readable() => DriverEvent::Readable(result),
             };
             match event {
@@ -1115,7 +1293,9 @@ async fn driver_loop_stream(
     let mut cleanup_deadline = None;
     let mut cleanup_permit: Option<OwnedSemaphorePermit> = None;
     let mut shutdown_requested = false;
-    let mut native_deadline = Instant::now();
+    // the core's deadlines are the relay's: on the boot clock, so a wake after a sleep finds them due (§1.9)
+    let mut native_deadline = crate::clock::Instant::now();
+    let mut sleeps = crate::clock::sleeps();
     let mut pump_needed = true;
     loop {
         if shared.closing.load(Ordering::Acquire) {
@@ -1136,12 +1316,11 @@ async fn driver_loop_stream(
                 break;
             }
         }
-        let now = Instant::now();
-        if pump_needed || now >= native_deadline {
+        if pump_needed || crate::clock::Instant::now() >= native_deadline {
             match pump_native(&outbound, &core, &shared, server, peer).await {
                 Ok(delay) => {
-                    native_deadline =
-                        Instant::now() + delay.unwrap_or(Duration::from_secs(24 * 60 * 60));
+                    native_deadline = crate::clock::Instant::now()
+                        + delay.unwrap_or(Duration::from_secs(24 * 60 * 60));
                     pump_needed = false;
                     continue;
                 }
@@ -1163,16 +1342,17 @@ async fn driver_loop_stream(
                 }
             }
         }
-        let wait_deadline =
-            cleanup_deadline.map_or(native_deadline, |deadline| deadline.min(native_deadline));
-        let mut wait = wait_deadline.saturating_duration_since(Instant::now());
+        let mut wait = native_deadline.saturating_duration_since(crate::clock::Instant::now());
+        if let Some(deadline) = cleanup_deadline {
+            wait = wait.min(deadline.saturating_duration_since(Instant::now()));
+        }
         if wait.is_zero() {
             wait = Duration::from_millis(1);
         }
         let event = tokio::select! {
             biased;
             _ = shared.wake.notified() => StreamDriverEvent::Wake,
-            _ = tokio::time::sleep(wait) => StreamDriverEvent::Timer,
+            _ = crate::clock::wait(wait, &mut sleeps) => StreamDriverEvent::Timer,
             changed = write_failure.changed() => StreamDriverEvent::WriteFailure(changed),
             result = reader.read_frame(&pool) => StreamDriverEvent::Frame(result),
         };
@@ -1205,7 +1385,7 @@ async fn driver_loop_stream(
                 }
             }
             StreamDriverEvent::Frame(Ok(TurnStreamFrame::DataDropped)) => {
-                shared.pool_deficit_drops.fetch_add(1, Ordering::Relaxed);
+                shared.drops.pool_deficit.fetch_add(1, Ordering::Relaxed);
             }
             StreamDriverEvent::Frame(Err(error)) => {
                 if !shared.closing.load(Ordering::Acquire) {
@@ -1288,7 +1468,10 @@ async fn pump_native(
             }
             TurnOutbound::Stream(writer) => writer.write_control(&control[..length]).await?,
         }
-        shared.control_sent.store(true, Ordering::Release);
+        // a Binding makes nothing on the relay: a stream dropped before its Allocate went out has nothing to release
+        if !is_binding_request(&control[..length]) {
+            shared.control_sent.store(true, Ordering::Release);
+        }
     }
     let mut unexpected_destroy = false;
     let mut channel_rebind_exhausted = false;
@@ -1472,11 +1655,15 @@ fn process_packet(
         match incoming.try_send(packet) {
             Ok(()) => PacketAction::Wait,
             Err(TrySendError::Full(_)) => {
-                shared.queue_full_drops.fetch_add(1, Ordering::Relaxed);
+                shared.drops.queue_full.fetch_add(1, Ordering::Relaxed);
                 PacketAction::Wait
             }
         }
     } else {
+        if is_data_indication(wire) {
+            take_data_indication(shared, wire);
+            return PacketAction::Wait;
+        }
         if is_stun(wire) {
             let _ = core.input_stun(wire);
             return PacketAction::Pump;
@@ -1485,11 +1672,27 @@ fn process_packet(
     }
 }
 
+/// Card p3-ice-in-channel: before the channel is bound, the server's answer to a stream's check comes in a Data
+/// indication — the stream's ICE reads it (only from the server: `StreamIce::input_indication`); the TURN core takes
+/// answers alone and dropped indications.
+fn is_data_indication(wire: &[u8]) -> bool {
+    is_stun(wire) && wire[..2] == crate::ice::DATA_INDICATION.to_be_bytes()
+}
+
+fn take_data_indication(shared: &DriverShared, wire: &[u8]) {
+    if let Some(ice) = shared.ice.get() {
+        ice.input_indication(wire);
+    }
+}
+
 fn process_deficit_packet(core: &NativeCore, shared: &DriverShared, wire: &[u8]) -> PacketAction {
     if let Some((channel, _)) = channel_data_header(wire) {
         if channel == shared.channel.load(Ordering::Acquire) {
-            shared.pool_deficit_drops.fetch_add(1, Ordering::Relaxed);
+            shared.drops.pool_deficit.fetch_add(1, Ordering::Relaxed);
         }
+        PacketAction::Wait
+    } else if is_data_indication(wire) {
+        take_data_indication(shared, wire);
         PacketAction::Wait
     } else if is_stun(wire) {
         let _ = core.input_stun(wire);
@@ -1526,8 +1729,14 @@ fn is_stun(wire: &[u8]) -> bool {
     wire.len() >= 20 && wire[0] & 0xc0 == 0 && wire[4..8] == MAGIC_COOKIE
 }
 
-fn encode_channel_data(packet: &mut PacketBuf, channel: u16) -> Result<()> {
-    let padding = channel_data_padding(packet, channel)?;
+fn is_binding_request(wire: &[u8]) -> bool {
+    is_stun(wire) && wire[..2] == [0x00, 0x01]
+}
+
+/// `pad`: to four bytes, which TCP and TLS need (RFC 8656 §12.5). Over UDP libwebrtc pads nothing (none in a relayed
+/// Chrome call, either way), so a UDP datagram is the 4-byte header and the payload.
+fn encode_channel_data(packet: &mut PacketBuf, channel: u16, pad: bool) -> Result<()> {
+    let padding = channel_data_padding(packet, channel, pad)?;
     let payload_length = packet.len();
     packet.extend_tail(padding)?.fill(0);
     let header = packet.prepend(4)?;
@@ -1536,7 +1745,7 @@ fn encode_channel_data(packet: &mut PacketBuf, channel: u16) -> Result<()> {
     Ok(())
 }
 
-fn channel_data_padding(packet: &PacketBuf, channel: u16) -> Result<usize> {
+fn channel_data_padding(packet: &PacketBuf, channel: u16, pad: bool) -> Result<usize> {
     if !(0x4000..=0x7fff).contains(&channel) {
         bail!("TURN channel is invalid");
     }
@@ -1544,7 +1753,7 @@ fn channel_data_padding(packet: &PacketBuf, channel: u16) -> Result<usize> {
     if payload_length > u16::MAX as usize {
         bail!("TURN payload too large");
     }
-    let padding = (4 - payload_length % 4) % 4;
+    let padding = if pad { (4 - payload_length % 4) % 4 } else { 0 };
     let range = packet.range();
     if range.start < 4
         || range
@@ -1637,9 +1846,24 @@ mod tests {
         let storage = packet.storage_mut().as_ptr();
         packet.read_area()[..3].copy_from_slice(&[1, 2, 3]);
         packet.set_read_len(3).unwrap();
-        encode_channel_data(&mut packet, 0x4567).unwrap();
+        encode_channel_data(&mut packet, 0x4567, true).unwrap();
         assert_eq!(packet.storage_mut().as_ptr(), storage);
         assert_eq!(packet.as_slice(), &[0x45, 0x67, 0, 3, 1, 2, 3, 0]);
+    }
+
+    /// Over UDP a ChannelData is its header and its payload, no padding, as libwebrtc's (none in a relayed Chrome call).
+    #[test]
+    fn udp_channel_data_is_not_padded() {
+        let pool = PacketPool::new(1);
+        for length in 1..=8usize {
+            let mut packet = pool.acquire();
+            packet.read_area()[..length].fill(7);
+            packet.set_read_len(length).unwrap();
+            encode_channel_data(&mut packet, 0x4000, false).unwrap();
+            assert_eq!(packet.len(), 4 + length, "payload of {length}");
+            assert_eq!(&packet.as_slice()[..4], &[0x40, 0, 0, length as u8]);
+            assert_eq!(&packet.as_slice()[4..], vec![7; length].as_slice());
+        }
     }
 
     #[test]
@@ -1677,7 +1901,8 @@ mod tests {
         packet.read_area()[0] = 7;
         packet.set_read_len(1).unwrap();
         let before = packet.range();
-        assert!(encode_channel_data(&mut packet, 0x3fff).is_err());
+        assert!(encode_channel_data(&mut packet, 0x3fff, true).is_err());
+        assert!(encode_channel_data(&mut packet, 0x3fff, false).is_err());
         assert_eq!(packet.range(), before);
         assert_eq!(packet.as_slice(), &[7]);
     }

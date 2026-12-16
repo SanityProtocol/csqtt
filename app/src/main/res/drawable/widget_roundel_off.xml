@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The widget's C on its tone (P3 B6b-3): colours from values / values-night, so the launcher draws them in the mode it is in. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="oval">
+            <solid android:color="@color/widget_tone_off" />
+        </shape>
+    </item>
+    <item android:drawable="@drawable/ic_stat_c" android:left="6dp" android:top="6dp" android:right="6dp" android:bottom="6dp" />
+</layer-list>

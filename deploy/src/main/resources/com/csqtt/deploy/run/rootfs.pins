@@ -1,0 +1,6 @@
+# Docker mode's root filesystem per architecture (P2 B13a): ci/build-rootfs.sh's output, reproducible; CI builds the three
+# and fails on a line that does not match. <arch> <sha256 of csqtt-rootfs-<arch>.tar.gz> <bytes>
+alpine 3.24.4
+amd64 1abae5d294968c7fe38f2d309a3eba1da55e284659d11f6c58b62f5159253a4e 4839031
+arm64 e0e1e1f3c141275a0b1745e7d1cb4c1bd5661c37f4fad074e2df6fbffaf3f29c 5323687
+armv7 a65dfe9676a62edbeaa1c845b512d81fb140e579d6ca270439a423ab63e07a87 4210573

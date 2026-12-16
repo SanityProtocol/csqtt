@@ -543,9 +543,9 @@ impl DirectRelay {
                     let is_direct = crate::sni::is_direct_domain_mode(
                         &domain,
                         config.is_whitelist,
-                        config.exclude_ru_zones,
                         config.template_domains,
                         &config.direct_domains,
+                        &config.forced_domains,
                     );
                     if is_direct {
                         self.handle_dns_query(slice, &domain, true);
@@ -669,15 +669,25 @@ impl DirectRelay {
             domain.as_deref(),
             config.enabled,
             config.is_whitelist,
-            config.exclude_ru_zones,
             config.template_domains,
             &config.direct_domains,
+            &config.forced_domains,
             config.ip_routing_enabled,
             config.ip_is_whitelist,
             &config.ip_rules,
         );
 
-        let is_candidate_direct = if self.is_direct_ip(&dst_ip) {
+        // A `!domain` wins over an IP cached as direct earlier, and over a direct name seen later on the
+        // same IP (M-31).
+        let forced = config.enabled
+            && !config.forced_domains.is_empty()
+            && (self.dns_domain_map.is_forced(&dst_ip)
+                || domain
+                    .as_deref()
+                    .is_some_and(|d| crate::sni::is_domain_in_list(d, &config.forced_domains)));
+        let is_candidate_direct = if forced {
+            false
+        } else if self.is_direct_ip(&dst_ip) {
             if config.ip_routing_enabled && config.ip_is_whitelist && !config.ip_rules.is_empty() {
                 !config.ip_rules.iter().any(|r| r.matches(&dst_ip))
             } else {
@@ -1295,13 +1305,24 @@ mod tests {
 
     #[tokio::test]
     async fn test_smoltcp_direct_tcp_syn() {
+        smoltcp_syn_gets_syn_ack(Duration::ZERO).await;
+    }
+
+    // An idle stack with no socket waits only on its notify (no 5 ms re-poll): the first SYN after a quiet spell must
+    // still wake it.
+    #[tokio::test]
+    async fn test_smoltcp_direct_tcp_syn_after_idle() {
+        smoltcp_syn_gets_syn_ack(Duration::from_millis(300)).await;
+    }
+
+    async fn smoltcp_syn_gets_syn_ack(idle: Duration) {
         let domain_routing = Arc::new(ArcSwap::from_pointee(
             crate::dispatcher::DomainRoutingConfig {
                 enabled: true,
                 is_whitelist: false,
-                exclude_ru_zones: true,
                 template_domains: false,
                 direct_domains: vec!["example.com".to_string()].into(),
+                forced_domains: vec![].into(),
                 ip_routing_enabled: false,
                 ip_is_whitelist: false,
                 ip_rules: vec![].into(),
@@ -1327,6 +1348,7 @@ mod tests {
             .direct_ips
             .store(Arc::new(std::iter::once(dst.ip()).collect()));
 
+        tokio::time::sleep(idle).await;
         let syn_raw = build_tcp_packet(src, dst, 1000, 0, 0x02, &[]).unwrap();
         let mut pkt = pool.try_acquire().unwrap();
         pkt.extend_tail(syn_raw.len())
@@ -1385,9 +1407,9 @@ mod tests {
             crate::dispatcher::DomainRoutingConfig {
                 enabled: true,
                 is_whitelist: false,
-                exclude_ru_zones: true,
                 template_domains: false,
                 direct_domains: vec!["example.com".to_string()].into(),
+                forced_domains: vec![].into(),
                 ip_routing_enabled: false,
                 ip_is_whitelist: false,
                 ip_rules: vec![].into(),
@@ -1425,14 +1447,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn vpn_exception_overrides_cached_direct_ip() {
+        // The domain resolved direct once (its IP is cached), then the user `!`-listed it: its
+        // packets now go to the tunnel (M-31, as csqtt-win).
+        let domain_routing = Arc::new(ArcSwap::from_pointee(
+            crate::dispatcher::DomainRoutingConfig {
+                enabled: true,
+                is_whitelist: false,
+                template_domains: false,
+                direct_domains: vec![].into(),
+                forced_domains: vec!["panel.example.com".to_string()].into(),
+                ip_routing_enabled: false,
+                ip_is_whitelist: false,
+                ip_rules: vec![].into(),
+            },
+        ));
+        let target_ip: IpAddr = "192.0.2.10".parse().unwrap();
+        let direct_ips = Arc::new(ArcSwap::from_pointee(
+            std::iter::once(target_ip).collect::<std::collections::HashSet<IpAddr>>(),
+        ));
+        let dns_domain_map = Arc::new(crate::sni::DnsDomainMap::default());
+        dns_domain_map.insert(target_ip, "www.panel.example.com".to_string());
+        let pool = PacketPool::new(16);
+        let (inbound_tx, _inbound_rx) = mpsc::channel(64);
+        let relay = DirectRelay::new(
+            domain_routing,
+            direct_ips,
+            dns_domain_map,
+            pool.clone(),
+            inbound_tx,
+        )
+        .expect("smoltcp test stack must initialize");
+
+        let syn = build_tcp_packet(
+            "10.66.67.2:40000".parse().unwrap(),
+            SocketAddr::new(target_ip, 443),
+            1,
+            0,
+            0x02,
+            b"",
+        )
+        .unwrap();
+        let mut packet = pool.try_acquire().unwrap();
+        packet.extend_tail(syn.len()).unwrap().copy_from_slice(&syn);
+        assert!(!relay.try_handle(&packet).await);
+        assert!(relay.is_direct_ip(&target_ip));
+    }
+
+    #[tokio::test]
+    async fn forced_ip_holds_when_a_direct_name_shares_it() {
+        // `!lk.example.ru` and example.ru (an RU zone, so direct) on one IP: once lk was seen, the
+        // IP stays tunnelled even after example.ru became the last name seen for it (review F1).
+        let domain_routing = Arc::new(ArcSwap::from_pointee(
+            crate::dispatcher::DomainRoutingConfig {
+                enabled: true,
+                is_whitelist: false,
+                template_domains: false,
+                direct_domains: vec![].into(),
+                forced_domains: vec!["lk.example.ru".to_string()].into(),
+                ip_routing_enabled: false,
+                ip_is_whitelist: false,
+                ip_rules: vec![].into(),
+            },
+        ));
+        let shared_ip: IpAddr = "192.0.2.11".parse().unwrap();
+        let direct_ips = Arc::new(ArcSwap::from_pointee(
+            std::iter::once(shared_ip).collect::<std::collections::HashSet<IpAddr>>(),
+        ));
+        let dns_domain_map = Arc::new(crate::sni::DnsDomainMap::default());
+        dns_domain_map.learn_forced("lk.example.ru", &[shared_ip], &["lk.example.ru".to_string()]);
+        dns_domain_map.insert(shared_ip, "example.ru".to_string());
+        let pool = PacketPool::new(16);
+        let (inbound_tx, _inbound_rx) = mpsc::channel(64);
+        let relay = DirectRelay::new(
+            domain_routing,
+            direct_ips,
+            dns_domain_map,
+            pool.clone(),
+            inbound_tx,
+        )
+        .expect("smoltcp test stack must initialize");
+        let syn = build_tcp_packet(
+            "10.66.67.2:40001".parse().unwrap(),
+            SocketAddr::new(shared_ip, 443),
+            1,
+            0,
+            0x02,
+            b"",
+        )
+        .unwrap();
+        let mut packet = pool.try_acquire().unwrap();
+        packet.extend_tail(syn.len()).unwrap().copy_from_slice(&syn);
+        assert!(!relay.try_handle(&packet).await);
+    }
+
+    #[tokio::test]
     async fn test_direct_relay_bypasses_icmp_cleanly() {
         let domain_routing = Arc::new(ArcSwap::from_pointee(
             crate::dispatcher::DomainRoutingConfig {
                 enabled: true,
                 is_whitelist: false,
-                exclude_ru_zones: true,
                 template_domains: false,
                 direct_domains: vec!["example.com".to_string()].into(),
+                forced_domains: vec![].into(),
                 ip_routing_enabled: false,
                 ip_is_whitelist: false,
                 ip_rules: vec![].into(),
@@ -1478,9 +1595,9 @@ mod tests {
             crate::dispatcher::DomainRoutingConfig {
                 enabled: true,
                 is_whitelist: false,
-                exclude_ru_zones: true,
                 template_domains: false,
                 direct_domains: vec![].into(),
+                forced_domains: vec![].into(),
                 ip_routing_enabled: false,
                 ip_is_whitelist: false,
                 ip_rules: vec![].into(),

@@ -22,7 +22,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -38,11 +38,78 @@ const CONNECT_CANCEL_GRACE: Duration = Duration::from_secs(1);
 const SESSION_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const DISCONNECT_SEND_TIMEOUT: Duration = Duration::from_millis(300);
 
-fn configuration_timeout_message() -> String {
-    format!(
-        "GETCONF чтение ответа конфига: timeout после {} попыток",
-        CONFIG_RESPONSE_TIMEOUT_MS.len()
-    )
+/// D2: the GETCONF tries under keys bound to the password a server never seen to bind gets (0.4 + 0.8 s) before it is
+/// taken for an old one (the operator, 2026-12-05).
+const BOUND_TRIES: usize = 2;
+
+fn configuration_timeout_message(attempts: usize) -> String {
+    format!("GETCONF чтение ответа конфига: timeout после {attempts} попыток")
+}
+
+/// D2 (card p3-dtls-password-binding; the operator, 2026-12-05: «remember per profile»): whether this run's server binds
+/// a session's keys to the connection password. `required` starts as the app's memory (`-require-bind`: this server
+/// and password answered bound before) and turns on at the run's first bound answer; from then on no stream of the run
+/// sends its GETCONF (the password) under the handshake's own keys, which a man-in-the-middle could hold. Each of the
+/// three outcomes is said once a run: in the log and to the app (`BIND`), which keeps the memory.
+#[derive(Default)]
+pub struct ServerBinding {
+    required: AtomicBool,
+    bound_said: AtomicBool,
+    unbound_said: AtomicBool,
+    refused_said: AtomicBool,
+}
+
+impl ServerBinding {
+    pub fn new(required: bool) -> Self {
+        Self {
+            required: AtomicBool::new(required),
+            ..Self::default()
+        }
+    }
+
+    fn required(&self) -> bool {
+        self.required.load(Ordering::Acquire)
+    }
+
+    /// A packet opened under the bound keys: only a server that knows the password can have made it.
+    fn confirmed(&self, events: &Events, id: usize) {
+        self.required.store(true, Ordering::Release);
+        if !self.bound_said.swap(true, Ordering::AcqRel) {
+            crate::log_error!("[СЕССИЯ #{id}] SRTP: ключи привязаны к паролю ✓ (сервер подтвердил пароль)");
+            events.bind("bound");
+        }
+    }
+
+    /// A server never seen to bind left BOUND_TRIES unanswered and then answered the unbound GETCONF: an old one (2.5).
+    /// Said at the answer, never at the switch: a server that answers neither (most often a password it no longer holds)
+    /// is no old server (the review's F1).
+    fn answered_unbound(&self, events: &Events, id: usize) {
+        // a late unbound answer after another stream's bound one says nothing: the server binds (the verify's N1)
+        if self.required() {
+            return;
+        }
+        if !self.unbound_said.swap(true, Ordering::AcqRel) {
+            crate::log_error!(
+                "[СЕССИЯ #{id}] SRTP: сервер ответил без ключей, привязанных к паролю, — старый сервер; сессии без привязки"
+            );
+            events.bind("unbound");
+        }
+    }
+
+    /// Every bound try went unanswered by a server that answered bound before, and none of this run's streams has had
+    /// a bound answer: the session fails, the password is not sent unbound. A server is silent to a password it does not
+    /// hold, so the likeliest cause is said first (the review's F1): the password removed or expired on the server.
+    fn refused(&self, events: &Events, id: usize) {
+        if self.bound_said.load(Ordering::Acquire) {
+            return;
+        }
+        if !self.refused_said.swap(true, Ordering::AcqRel) {
+            crate::log_error!(
+                "[СЕССИЯ #{id}] SRTP: сервер не ответил на ключи, привязанные к паролю, хотя раньше отвечал: пароль удалён или истёк на сервере, сервер вернули на старую версию или подключение перехвачено; без привязки пароль не отправлен"
+            );
+            events.bind("refused");
+        }
+    }
 }
 const DISCONNECT_ACK_TIMEOUT: Duration = Duration::from_millis(600);
 const DISCONNECT_CONTROL_ATTEMPTS: usize = 3;
@@ -74,6 +141,40 @@ impl std::error::Error for TurnAllocateError {
     }
 }
 
+/// The server ended the stream's handshake with an alert: its word that it will not take a stream now (it is full) or
+/// this hello (it refuses it), where it sent nothing and the core gave up after 4 s and started over on a new allocation.
+/// The worker waits its long retry before the stream's next try (`worker::fatal_retry_delay`).
+#[derive(Debug)]
+pub struct ServerRefusedHandshake(pub u8);
+
+impl std::fmt::Display for ServerRefusedHandshake {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let reason = match self.0 {
+            crate::dtls::ALERT_INTERNAL_ERROR => "сервер заполнен",
+            crate::dtls::ALERT_HANDSHAKE_FAILURE => "сервер не принял ClientHello",
+            crate::dtls::ALERT_CLOSE_NOTIFY => "сервер закрыл рукопожатие",
+            _ => "сервер прервал рукопожатие",
+        };
+        write!(formatter, "DTLS: {reason} (alert {})", self.0)
+    }
+}
+
+impl std::error::Error for ServerRefusedHandshake {}
+
+/// Card p3-server-gone: a handshake the server did not answer at all — DTLS with no datagram from it in
+/// [`DTLS_SILENT_SERVER`], or WRAP's GETCONF with no answer — through a relay that works. A start whose run has no session
+/// then waits for its server instead of taking a new allocation every few seconds.
+#[derive(Debug)]
+pub struct ServerSilent(pub String);
+
+impl std::fmt::Display for ServerSilent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ServerSilent {}
+
 pub struct SessionConfig {
     pub id: usize,
     pub peer: SocketAddr,
@@ -81,8 +182,11 @@ pub struct SessionConfig {
     pub turn_port: Option<Arc<str>>,
     pub srtp_mode: SrtpMode,
     pub turn_transport: TurnTransportMode,
+    pub dpi_split: crate::dpi_split::DpiSplit,
     pub local_port: Arc<str>,
     pub password: Arc<str>,
+    /// B6: this install's id for the password on this server (`protocol::device_id`); `None` sends no `dev=`
+    pub device_id: Option<Arc<str>>,
     pub generation: u64,
     pub turn_endpoint_cursor: usize,
     pub salt: Arc<str>,
@@ -90,6 +194,8 @@ pub struct SessionConfig {
     #[allow(dead_code)]
     pub wrap_key: [u8; 32],
     pub client_wrap_key: [u8; 32],
+    /// D2: the run's one record of whether its server binds keys to the password
+    pub bind: Arc<ServerBinding>,
     pub get_config: bool,
     pub server_stream_repair: Arc<AtomicBool>,
     pub repair: Arc<RepairState>,
@@ -121,6 +227,7 @@ fn build_registration_payload(config: &SessionConfig) -> Bytes {
         &config.salt,
         config.id,
         Some(config.configured_workers.max(1)),
+        config.device_id.as_deref(),
     ))
 }
 
@@ -129,14 +236,9 @@ fn apply_workers_limit(
     target_workers: Option<&Arc<AtomicUsize>>,
     scale_notify: Option<&Arc<tokio::sync::Notify>>,
 ) {
-    let effective = agreed.max(1);
+    let effective = crate::server_logins::cap_agreed(agreed).max(1);
     if let Some(target) = target_workers {
-        let prev = target.swap(effective, Ordering::AcqRel);
-        if prev != effective
-            && let Some(notify) = scale_notify
-        {
-            notify.notify_waiters();
-        }
+        crate::stream_demand::set_target(effective, target, scale_notify);
     }
 }
 
@@ -183,6 +285,12 @@ struct TransportReader {
     shared: Arc<TransportShared>,
     receiver: TurnReceiver,
     replay: ReplayProtection,
+    /// M-32, only with diagnostics on; this task is its `down` half's one writer
+    counters: Option<Arc<crate::diag::WorkerCounters>>,
+    /// card p3-server-gone: the authenticated packets taken on this allocation (the stream's `WorkerChannels::heard`), and
+    /// this reader's own count of them — one store a packet, no clock read
+    heard: Arc<AtomicU64>,
+    heard_count: u64,
 }
 
 enum WriterCommand {
@@ -190,22 +298,47 @@ enum WriterCommand {
         data: Bytes,
         completion: oneshot::Sender<Result<()>>,
     },
+    /// Card p3-rtcp-idle-like-call (C3): an RTCP decoy the reader made, sent on the allocation as it is — past the wrap,
+    /// its error ignored, not the stream's activity; dropped when the allocation cannot take it now.
+    Raw(PacketBuf),
 }
 
 struct WriterRuntime {
     commands: mpsc::Receiver<WriterCommand>,
     shutdown: Arc<ShutdownCoordinator>,
     activity: Arc<AtomicU64>,
+    /// R4: the stream's number (silent audio on streams 1–3 only) and the run's words
+    id: usize,
+    words: crate::call_traffic::Words,
 }
+
+/// Card p3-dynamic-streams: when a stream the run keeps says which streams the run keeps (`KEEP:`, [`keep_sender`]): a
+/// moment after the word moved, so the marks of one shrink go as one, then again on these gaps until the server answers.
+const KEEP_FIRST: Duration = Duration::from_millis(100);
+const KEEP_AGAIN: [Duration; 6] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(16),
+    Duration::from_secs(30),
+];
 
 pub const MAX_ROUTING_CHUNKS: usize = 8192;
 
-#[derive(Default)]
+/// Reassembles one chunked control family (`<PREFIX>:START/<i>/FINISH`, base64 of gzip JSON): ROUTING, and S8's HASHES.
 pub struct RoutingReassembler {
+    prefix: &'static str,
     total_chunks: usize,
     chunks: Vec<Option<String>>,
     received_count: usize,
     finished: bool,
+}
+
+impl Default for RoutingReassembler {
+    fn default() -> Self {
+        Self::with_prefix("ROUTING:")
+    }
 }
 
 impl RoutingReassembler {
@@ -213,9 +346,13 @@ impl RoutingReassembler {
         Self::default()
     }
 
+    pub fn with_prefix(prefix: &'static str) -> Self {
+        Self { prefix, total_chunks: 0, chunks: Vec::new(), received_count: 0, finished: false }
+    }
+
     pub fn feed(&mut self, payload: &[u8]) -> Option<String> {
         let text = std::str::from_utf8(payload).ok()?;
-        let rest = text.strip_prefix("ROUTING:")?;
+        let rest = text.strip_prefix(self.prefix)?;
         if let Some(total_str) = rest.strip_prefix("START:") {
             let total: usize = total_str.trim().parse().ok()?;
             if total == 0 || total > MAX_ROUTING_CHUNKS {
@@ -297,22 +434,108 @@ impl RoutingReassembler {
     }
 }
 
+/// A chunked control message, reassembled.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ControlMessage {
+    Routing(String),
+    /// S8: the hashes the participant's link carries, sent only to a client that announced `caps=h1`
+    Hashes(String),
+    /// «С сервера»: fresh TURN logins, sent only to a client that announced `t1`
+    TurnLogins(String),
+    /// S9 (card p3-b8-notices): the password's whole set of server messages, sent only to a client that said `n1`
+    Notices(String),
+}
+
+impl ControlMessage {
+    /// S9: what this stream answers the server for it — `NOTICEACK:<id>:<rev>` for each message of a set, sent the moment
+    /// the set is whole (the app stores it from the same event); every connection's set is confirmed again, and the
+    /// server ignores an ack it holds
+    pub fn answers(&self) -> Vec<String> {
+        match self {
+            Self::Notices(json) => crate::protocol::notice_acks(json),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// The chunked control families a session reads: ROUTING, and HASHES (S8).
+#[derive(Default)]
+pub struct ControlReassembler {
+    routing: RoutingReassembler,
+    hashes: Option<RoutingReassembler>,
+    turn_logins: Option<RoutingReassembler>,
+    notices: Option<RoutingReassembler>,
+}
+
+impl ControlReassembler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Runs for every packet the reader gets: the first byte settles it for tunnel data (an IPv4 packet starts 0x45, an
+    /// IPv6 one 0x6_; 'R' never starts an IP packet), so ordinary traffic pays one compare, less than before S8.
+    #[inline]
+    pub fn is_chunked(payload: &[u8]) -> bool {
+        match payload.first() {
+            Some(b'R') => payload.starts_with(b"ROUTING:"),
+            Some(b'H') => payload.starts_with(b"HASHES:"),
+            Some(b'T') => payload.starts_with(b"TURNLOGINS:"),
+            // S9: an IPv4 header may start 0x4E, but "NOTICE:" would make its total length 0x5449 — past any tunnel MTU
+            Some(b'N') => payload.starts_with(b"NOTICE:"),
+            _ => false,
+        }
+    }
+
+    pub fn feed(&mut self, payload: &[u8]) -> Option<ControlMessage> {
+        if payload.starts_with(b"HASHES:") {
+            // built on the first HASHES: line, so a server without S8 costs nothing
+            let hashes = self.hashes.get_or_insert_with(|| RoutingReassembler::with_prefix("HASHES:"));
+            return hashes.feed(payload).map(ControlMessage::Hashes);
+        }
+        if payload.starts_with(b"TURNLOGINS:") {
+            let logins = self.turn_logins.get_or_insert_with(|| RoutingReassembler::with_prefix("TURNLOGINS:"));
+            return logins.feed(payload).map(ControlMessage::TurnLogins);
+        }
+        if payload.starts_with(b"NOTICE:") {
+            let notices = self.notices.get_or_insert_with(|| RoutingReassembler::with_prefix("NOTICE:"));
+            return notices.feed(payload).map(ControlMessage::Notices);
+        }
+        self.routing.feed(payload).map(ControlMessage::Routing)
+    }
+}
+
+impl Events {
+    fn control(&self, message: ControlMessage) {
+        match message {
+            ControlMessage::Routing(json) => self.routing(&json),
+            ControlMessage::Hashes(json) => self.hashes(&json),
+            ControlMessage::TurnLogins(json) => crate::server_logins::pushed(&json, self),
+            ControlMessage::Notices(json) => self.notices(&json),
+        }
+    }
+}
+
 struct ReaderRuntime {
     dispatcher: Arc<Dispatcher>,
     events: Events,
     repair: Arc<RepairState>,
     shutdown: Arc<ShutdownCoordinator>,
     config_tx: mpsc::Sender<String>,
-    routing_reassembler: RoutingReassembler,
+    routing_reassembler: ControlReassembler,
     scale_notify: Option<Arc<tokio::sync::Notify>>,
     target_workers: Option<Arc<AtomicUsize>>,
     configured_workers: usize,
+    /// C3: the stream's writer, for its RTCP decoys, and whether the run's server takes them
+    writer: mpsc::Sender<WriterCommand>,
+    server_call: tokio::sync::watch::Receiver<bool>,
 }
 
 pub struct ShutdownCoordinator {
     state: Mutex<ShutdownState>,
     changed: tokio::sync::Notify,
     next_activity: AtomicU64,
+    /// the run's own stop: a session cancelled while it stands (a dead link's, review B2) ends without DISCONNECT
+    run: Option<CancellationToken>,
 }
 
 struct ShutdownState {
@@ -343,6 +566,17 @@ impl ShutdownCoordinator {
             }),
             changed: tokio::sync::Notify::new(),
             next_activity: AtomicU64::new(1),
+            run: None,
+        }
+    }
+
+    /// A run's: only its own stop (`run` cancelled) says DISCONNECT, which drops every session of the device on the
+    /// server. A session cancelled for anything else — its link's call ended («По ссылкам») — ends alone (review B2: it
+    /// said DISCONNECT, and the other links' streams were cut on the server while the phone kept them).
+    pub fn for_run(run: CancellationToken) -> Self {
+        Self {
+            run: Some(run),
+            ..Self::new()
         }
     }
 
@@ -372,6 +606,9 @@ impl ShutdownCoordinator {
     }
 
     async fn request_disconnect(&self, password: &str, salt: &str) {
+        if self.run.as_ref().is_some_and(|run| !run.is_cancelled()) {
+            return;
+        }
         let leader = {
             let mut state = self.lock_state();
             if state.active {
@@ -501,9 +738,15 @@ struct ReplayWindow {
 const REPLAY_WINDOW_BITS: usize = 16_384;
 const REPLAY_WORD_BITS: usize = 64;
 
+/// A window an SSRC (card p3-rtp-header-like-vk): the first for the stream's first SSRC, the second for any other. A
+/// server that numbers voice and video on one counter (every 2.5 server, a new one toward an older client) sends on one
+/// SSRC, checked in one window as before; a new server numbers them apart, each on its own SSRC, a window each. (A
+/// window a payload type would read an older server's switch of kind after a long run of the other — a jump past 32 768
+/// — as a step back: the review's F1.)
 #[derive(Default)]
 struct ReplayProtection {
-    rtp: ReplayWindow,
+    rtp: [ReplayWindow; 2],
+    first_ssrc: Option<u32>,
 }
 
 impl Default for ReplayWindow {
@@ -587,15 +830,111 @@ impl ReplayWindow {
 }
 
 const DTLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(8000);
-const DTLS_RETRANSMIT_TIMEOUT: Duration = Duration::from_millis(500);
+// A handshake's resends, timed as VK's Android app times them: its libwebrtc (WebRTC source stamp 2025-05-26 in VK 8.186's
+// libjingle_peerconnection_so.so; p2p/dtls/dtls_transport.cc at that stamp) waits twice the path's round trip before the
+// first resend, within 50 ms and 3 s, and its BoringSSL (ssl/d1_both.cc dtls1_flush) doubles the wait after each resend,
+// up to 60 s.
+const DTLS_FIRST_RESEND_MIN: Duration = Duration::from_millis(50);
+const DTLS_FIRST_RESEND_MAX: Duration = Duration::from_millis(3000);
+const DTLS_RESEND_MAX: Duration = Duration::from_secs(60);
+// No handshake of the run has measured the path yet: the first resend waits 500 ms, as every resend did before (what
+// libwebrtc waits on a 250-ms path), not libwebrtc's own 50 ms with no estimate, which would resend before nearly every
+// answer through a relay comes.
+const DTLS_FIRST_RESEND_UNMEASURED: Duration = Duration::from_millis(500);
+// A handshake the server sends nothing to gives up in 4 s, where it waited its whole 8 s. Measured 2026-12-10 (card
+// p3-stream-start-resends, both ends captured): each start lost so was an allocation whose relay forwarded none of the
+// server's datagrams back (17 hellos, each answered, none of the answers arrived), while the relay answered the core's
+// TURN requests on it; only a new allocation helps, and the stream's retry makes one. 4 s hold 4–5 hellos while the
+// run's round trip is under ~285 ms (an answer lost once is back within a second), 3 up to ~665 ms and 2 above (a
+// round trip raised by an answer to a resend, until a flight sent once sets it), and a path whose first answer takes up
+// to 4 s, longer than the core's last GETCONF try waits (3 s). The cost: the core cannot tell a dead way back from a
+// server that does not answer (down, its port blocked, full, refusing the hello without an alert), so while a server is
+// unreachable each stream takes a new allocation every ~8 s (4 s here, the worker's retry up to 4 s), where it took one
+// every ~12 s.
+const DTLS_SILENT_SERVER: Duration = Duration::from_millis(4000);
 
-fn wrap_key_material(config: &SessionConfig) -> crate::dtls::DtlsSrtpKeys {
-    let key_to_use = if config.client_wrap_key != [0; 32] {
+fn first_resend_wait(round_trip_ms: u32) -> Duration {
+    if round_trip_ms == 0 {
+        return DTLS_FIRST_RESEND_UNMEASURED;
+    }
+    (Duration::from_millis(u64::from(round_trip_ms)) * 2).clamp(DTLS_FIRST_RESEND_MIN, DTLS_FIRST_RESEND_MAX)
+}
+
+/// What an answered flight says of the path's round trip: its time from its send, if it went once; if it went again,
+/// the time from its first send, which the round trip is at most — Karn's rule takes no sample from it, but a run
+/// whose kept round trip is under half the path's would resend every flight before its answer and never measure again,
+/// so it raises the kept one (the next flight sent once sets it back).
+#[derive(Debug, PartialEq, Eq)]
+enum RoundTrip {
+    Measured(u32),
+    AtMost(u32),
+}
+
+fn keep_round_trip(kept: &AtomicU32, round_trip: RoundTrip) {
+    match round_trip {
+        RoundTrip::Measured(ms) => kept.store(ms, Ordering::Relaxed),
+        RoundTrip::AtMost(ms) => {
+            kept.fetch_max(ms, Ordering::Relaxed);
+        }
+    }
+}
+
+/// A handshake's resend timer, as libwebrtc and BoringSSL run it: the first wait from the round trip the run last
+/// measured, each resend's wait twice the last, the first again once the server's answer moves the handshake on.
+struct ResendTimer {
+    first: Duration,
+    wait: Duration,
+    flight_sent: tokio::time::Instant,
+    resent: bool,
+    due: tokio::time::Instant,
+}
+
+impl ResendTimer {
+    fn new(round_trip_ms: u32, now: tokio::time::Instant) -> Self {
+        let first = first_resend_wait(round_trip_ms);
+        Self {
+            first,
+            wait: first,
+            flight_sent: now,
+            resent: false,
+            due: now + first,
+        }
+    }
+
+    /// The flight went again now: the next wait is twice this one.
+    fn resent(&mut self, now: tokio::time::Instant) {
+        self.resent = true;
+        self.wait = (self.wait * 2).min(DTLS_RESEND_MAX);
+        self.due = now + self.wait;
+    }
+
+    /// The server answered and the next flight went now: what the answered flight says of the round trip.
+    fn answered(&mut self, now: tokio::time::Instant) -> RoundTrip {
+        let since_sent = u32::try_from(now.duration_since(self.flight_sent).as_millis()).unwrap_or(u32::MAX).max(1);
+        let round_trip = if self.resent {
+            RoundTrip::AtMost(since_sent)
+        } else {
+            RoundTrip::Measured(since_sent)
+        };
+        self.flight_sent = now;
+        self.resent = false;
+        self.wait = self.first;
+        self.due = now + self.first;
+        round_trip
+    }
+}
+
+/// The password's wrap key this session's keys come from: WRAP's, and the one a handshake's keys are bound with (D2).
+fn session_wrap_key(config: &SessionConfig) -> &[u8; 32] {
+    if config.client_wrap_key != [0; 32] {
         &config.client_wrap_key
     } else {
         &config.wrap_key
-    };
-    crate::dtls::derive_dtls_srtp_deterministic(key_to_use)
+    }
+}
+
+fn wrap_key_material(config: &SessionConfig) -> crate::dtls::DtlsSrtpKeys {
+    crate::dtls::derive_dtls_srtp_deterministic(session_wrap_key(config))
 }
 
 fn cipher_pair(
@@ -616,13 +955,18 @@ fn install_cipher_pair(shared: &TransportShared, pair: (Arc<SessionCipher>, Arc<
     shared.recv_cipher.store(pair.1);
 }
 
+/// The session's keys before its GETCONF. WRAP: the password's own, and None. DTLS: the handshake's keys bound to the
+/// password are installed (D2), and the handshake's own are returned for an old server (`request_configuration`). A
+/// handshake that fails fails the session, which the worker makes again (D10, the operator, 2026-12-05: «Авто» became
+/// DTLS-SRTP — no session goes on with no handshake behind it).
 async fn install_session_ciphers(
     shared: &Arc<TransportShared>,
     writer: &mut TransportWriter,
     reader: &mut TransportReader,
     config: &SessionConfig,
     events: &crate::events::Events,
-) -> Result<()> {
+    round_trip: &AtomicU32,
+) -> Result<Option<crate::dtls::DtlsSrtpKeys>> {
     if !config.srtp_mode.uses_dtls() {
         install_cipher_pair(shared, cipher_pair(wrap_key_material(config))?);
         crate::log_error!(
@@ -630,31 +974,22 @@ async fn install_session_ciphers(
             config.id,
             config.srtp_mode.as_str()
         );
-        return Ok(());
+        return Ok(None);
     }
-    match run_dtls_handshake(writer, reader, config).await {
+    match run_dtls_handshake(writer, reader, config, round_trip).await {
         Ok(keys) => {
-            install_cipher_pair(shared, cipher_pair(keys)?);
+            let bound = crate::dtls::PasswordBinding::new(session_wrap_key(config)).bind(&keys);
+            install_cipher_pair(shared, cipher_pair(bound)?);
             if config.id == 1 {
                 crate::log_error!("[СЕССИЯ #{}] SRTP: DTLS-SRTP ✓", config.id);
             }
             events.dtls(config.id, "DTLS-хендшейк успешен (ECDSA P-256)");
-            Ok(())
+            Ok(Some(keys))
         }
         Err(error) => {
             events.dtls(config.id, &format!("рукопожатие не состоялось ({error:#})"));
             crate::log_error!("[СЕССИЯ #{}] DTLS-SRTP не состоялся ({error:#})", config.id);
-            if config.srtp_mode.falls_back_to_wrap() {
-                crate::log_error!(
-                    "[СЕССИЯ #{}] SRTP: AUTO fallback -> WRAP-SRTP (legacy ключи)",
-                    config.id
-                );
-                events.dtls(config.id, "AUTO fallback -> WRAP-SRTP");
-                install_cipher_pair(shared, cipher_pair(wrap_key_material(config))?);
-                Ok(())
-            } else {
-                Err(error)
-            }
+            Err(error)
         }
     }
 }
@@ -663,24 +998,42 @@ async fn run_dtls_handshake(
     writer: &mut TransportWriter,
     reader: &mut TransportReader,
     config: &SessionConfig,
+    round_trip: &AtomicU32,
 ) -> Result<crate::dtls::DtlsSrtpKeys> {
     let mut handshake = crate::dtls::DtlsClientHandshake::new()?;
-    let mut flight = handshake.start()?;
-    if config.id == 1 {
-        crate::log_error!(
-            "[СЕССИЯ #{}] DTLS: старт рукопожатия WebRTC (ClientHello {} байт)",
-            config.id,
-            flight.len()
-        );
-    }
-    writer.send_bytes(&flight).await?;
+    let hello = handshake.start()?;
+    let mut flight_len = hello.len();
+    writer.send_bytes(&hello).await?;
     let started = tokio::time::Instant::now();
     let deadline = started + DTLS_HANDSHAKE_TIMEOUT;
-    let mut retransmit_at = started + DTLS_RETRANSMIT_TIMEOUT;
+    let mut timer = ResendTimer::new(round_trip.load(Ordering::Relaxed), started);
+    if config.id == 1 {
+        crate::log_error!(
+            "[СЕССИЯ #{}] DTLS: старт рукопожатия WebRTC (ClientHello {} байт, повтор через {} мс)",
+            config.id,
+            flight_len,
+            timer.first.as_millis()
+        );
+    }
     let mut retransmits = 0u32;
     let mut inbound_datagrams = 0u32;
+    // card p3-ice-in-channel (plan §3.3): an opening check still unanswered goes again through the channel while the
+    // handshake runs — a locked server answers the hello only from an address a check opened, so a lost first check
+    // costs the next one, not the stream
+    let ice_shared = reader.shared.clone();
+    let mut ice_resend = Some(started + ice_resend_wait());
     while !handshake.is_connected() {
-        if tokio::time::Instant::now() >= deadline {
+        let now = tokio::time::Instant::now();
+        if inbound_datagrams == 0 && now >= started + DTLS_SILENT_SERVER {
+            crate::log_error!(
+                "[СЕССИЯ #{}] DTLS: сервер не ответил за {} мс (повторов {}), поток начнётся на новой аллокации",
+                config.id,
+                DTLS_SILENT_SERVER.as_millis(),
+                retransmits
+            );
+            return Err(ServerSilent("DTLS handshake got no answer from the server".to_owned()).into());
+        }
+        if now >= deadline {
             crate::log_error!(
                 "[СЕССИЯ #{}] DTLS: таймаут рукопожатия за {} мс (состояние {}, входящих {}, повторов {})",
                 config.id,
@@ -691,12 +1044,25 @@ async fn run_dtls_handshake(
             );
             bail!("DTLS handshake did not finish in time");
         }
+        let give_up = if inbound_datagrams == 0 {
+            started + DTLS_SILENT_SERVER
+        } else {
+            deadline
+        };
         tokio::select! {
             biased;
             result = reader.recv() => {
-                let packet = result?;
+                let (packet, _) = result?;
                 inbound_datagrams += 1;
-                let reply = match handshake.handle_datagram(packet.as_slice()) {
+                let outcome = handshake.handle_datagram(packet.as_slice());
+                // the server's alert (full, or a hello it will not take) ends the handshake now, where the alert was
+                // logged and the core waited out its 8 s, resending to a server that had said no
+                if let Some(alert) = handshake.peer_alert() {
+                    let refused = ServerRefusedHandshake(alert);
+                    crate::log_error!("[СЕССИЯ #{}] {refused}: рукопожатие окончено", config.id);
+                    return Err(refused.into());
+                }
+                let reply = match outcome {
                     Ok(reply) => reply,
                     Err(err) => {
                         if config.id == 1 {
@@ -721,9 +1087,9 @@ async fn run_dtls_handshake(
                             );
                         }
                         writer.send_bytes(&bytes).await?;
-                        flight = bytes;
+                        flight_len = bytes.len();
                         retransmits = 0;
-                        retransmit_at = tokio::time::Instant::now() + DTLS_RETRANSMIT_TIMEOUT;
+                        keep_round_trip(round_trip, timer.answered(tokio::time::Instant::now()));
                     }
                     None => {
                         if config.id == 1 && inbound_datagrams <= 2 {
@@ -738,19 +1104,37 @@ async fn run_dtls_handshake(
                     }
                 }
             }
-            _ = tokio::time::sleep_until(retransmit_at) => {
+            _ = tokio::time::sleep_until(ice_resend.unwrap_or(give_up)), if ice_resend.is_some() => {
+                ice_resend = None;
+                if let Some(ice) = ice_shared.allocation.ice().filter(|ice| ice.resends()) {
+                    send_ice(&ice_shared, &ice.check(false)).await;
+                    ice_resend = Some(tokio::time::Instant::now() + ice_resend_wait());
+                }
+            }
+            _ = tokio::time::sleep_until(timer.due.min(give_up)) => {
+                let now = tokio::time::Instant::now();
+                if now < timer.due || now >= give_up {
+                    continue;
+                }
+                let Some(again) = handshake.retransmit()? else {
+                    // nothing waits for an answer (a handshake the server closed): the deadline ends it
+                    timer.resent(now);
+                    continue;
+                };
                 retransmits += 1;
+                flight_len = again.len();
+                writer.send_bytes(&again).await?;
+                timer.resent(tokio::time::Instant::now());
                 if config.id == 1 || retransmits >= 3 {
                     crate::log_error!(
-                        "[СЕССИЯ #{}] DTLS: повтор последнего полёта #{} ({} байт, состояние {})",
+                        "[СЕССИЯ #{}] DTLS: повтор последнего полёта #{} ({} байт, состояние {}, следующий через {} мс)",
                         config.id,
                         retransmits,
-                        flight.len(),
-                        handshake_message_label(&handshake)
+                        flight_len,
+                        handshake_message_label(&handshake),
+                        timer.wait.as_millis()
                     );
                 }
-                writer.send_bytes(&flight).await?;
-                retransmit_at = tokio::time::Instant::now() + DTLS_RETRANSMIT_TIMEOUT;
             }
         }
     }
@@ -781,22 +1165,58 @@ fn handshake_message_label(handshake: &crate::dtls::DtlsClientHandshake) -> &'st
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum InboundDrop {
+    NonRtp,
+    Auth,
+    Replay,
+}
+
+/// C2 (card p3-rtcp-idle-like-call): a connect line's words — a TUNCONF with `workers=`: on call packets (`call-v1`),
+/// card p3-rtp-header-like-vk, on numbering voice and video apart (`rtp-v1`) and, card p3-ice-in-channel, on answering
+/// ICE checks (`ice-v1`); the hot DNS line (no `workers=`) says nothing. Every server this client can join says
+/// `workers=` (a server before 2.5.0 refuses its GETCONF: the verify's V3 of review A's F1).
+fn connect_line_words(config: &str) -> Option<(bool, bool, bool)> {
+    parse_workers_from_tunconf(config)
+        .map(|_| (config.contains(":call-v1"), config.contains(":rtp-v1"), config.contains(":ice-v1")))
+}
+
+fn hear_connect_line(config: &str) {
+    if let Some((call, rtp, ice)) = connect_line_words(config) {
+        crate::call_traffic::server_says(call);
+        crate::call_traffic::server_numbers_apart(rtp);
+        crate::call_traffic::server_checks(ice);
+    }
+}
+
+/// An authenticated packet; `Ok(true)` when its sequence jumped past the highest seen + 1 (R3's gap).
 fn authenticate_inbound(
     cipher: &SessionCipher,
     config: &ObfsConfig,
     replay: &mut ReplayProtection,
     packet: &mut PacketBuf,
-) -> bool {
+) -> Result<bool, InboundDrop> {
     if cipher.is_plain() {
-        return true;
+        return Ok(false);
     }
     if !is_rtp_packet(packet.as_slice()) {
-        return false;
+        return Err(InboundDrop::NonRtp);
     }
+    let wire = packet.as_slice();
+    let ssrc = u32::from_be_bytes([wire[8], wire[9], wire[10], wire[11]]);
     let Ok(sequence) = cipher.unwrap(packet, config.mode) else {
-        return false;
+        return Err(InboundDrop::Auth);
     };
-    replay.rtp.accept_rtp(sequence)
+    // the window only from an authenticated packet, as the server: an unauthenticated one (a replaced session's late
+    // answer, anything injected through the relay) must not name the stream's first SSRC (the verify's V1)
+    let first = *replay.first_ssrc.get_or_insert(ssrc);
+    let window = &mut replay.rtp[usize::from(ssrc != first)];
+    let before = window.highest;
+    if window.accept_rtp(sequence) {
+        Ok(matches!((before, window.highest), (Some(before), Some(after)) if after > before + 1))
+    } else {
+        Err(InboundDrop::Replay)
+    }
 }
 
 struct ActiveConnection {
@@ -909,38 +1329,117 @@ impl TransportWriter {
 }
 
 impl TransportReader {
-    fn new(shared: Arc<TransportShared>, receiver: TurnReceiver) -> Self {
+    fn new(shared: Arc<TransportShared>, receiver: TurnReceiver, heard: Arc<AtomicU64>) -> Self {
+        let heard_count = heard.load(Ordering::Relaxed);
         Self {
             shared,
             receiver,
             replay: ReplayProtection::default(),
+            counters: None,
+            heard,
+            heard_count,
         }
     }
 
-    async fn recv(&mut self) -> Result<PacketBuf> {
+    /// Card p3-server-gone: the same receiver for the allocation's next session — a new replay window, the count going on.
+    fn next_session(self) -> Self {
+        let counters = self.counters.clone();
+        let mut reader = Self::new(self.shared, self.receiver, self.heard);
+        reader.counters = counters;
+        reader
+    }
+
+    /// The next authenticated packet, and whether it came after a gap (R3).
+    async fn recv(&mut self) -> Result<(PacketBuf, bool)> {
         loop {
             let mut packet = self
                 .receiver
                 .recv()
                 .await
                 .context("TURN allocation receive")?;
+            // card p3-ice-in-channel (plan §3.5): STUN in the channel is ICE's — an answer to the stream's check, or the
+            // server's check, answered at once — never data and never the handshake's (whose silent-server rule counts
+            // only the server's DTLS)
+            if crate::ice::is_stun(packet.as_slice()) {
+                if let Some(answer) = self.shared.allocation.ice().and_then(|ice| ice.input(packet.as_slice())) {
+                    send_ice(&self.shared, &answer).await;
+                }
+                continue;
+            }
+            // card p3-rtcp-idle-like-call (C3): the server's RTCP is expected, answered by nothing, no fault
+            if crate::call_shape::is_rtcp(packet.as_slice()) {
+                continue;
+            }
             let recv_cipher = self.shared.recv_cipher.load();
-            if authenticate_inbound(
+            match authenticate_inbound(
                 &recv_cipher,
                 &self.shared.config,
                 &mut self.replay,
                 &mut packet,
             ) {
-                return Ok(packet);
+                Ok(gap) => {
+                    self.heard_count = self.heard_count.wrapping_add(1);
+                    self.heard.store(self.heard_count, Ordering::Relaxed);
+                    return Ok((packet, gap));
+                }
+                Err(drop) => {
+                    if let Some(counters) = &self.counters {
+                        match drop {
+                            InboundDrop::NonRtp => counters.down.non_rtp_drops.bump(1),
+                            InboundDrop::Auth => counters.down.auth_drops.bump(1),
+                            InboundDrop::Replay => counters.down.replay_drops.bump(1),
+                        }
+                    }
+                }
             }
         }
     }
 }
 
+/// Card p3-ice-in-channel: a check or an answer goes on the stream's allocation as it is — past the wrap, in the
+/// channel; an error is no fault of the stream's (a lost check is sent again, a lost answer asked again).
+async fn send_ice(shared: &TransportShared, message: &[u8]) {
+    let Some(mut packet) = shared.pool.try_acquire() else {
+        return;
+    };
+    if message.len() > packet.read_area().len() {
+        return;
+    }
+    packet.read_area()[..message.len()].copy_from_slice(message);
+    if packet.set_read_len(message.len()).is_ok() {
+        let _ = shared.allocation.send(packet).await;
+    }
+}
+
+/// The wait before an unanswered check goes again: 0.9–1.1 s (VK's app on a pair it has not heard from, M0).
+fn ice_resend_wait() -> Duration {
+    use rand::RngExt;
+    Duration::from_millis(rand::rng().random_range(900..=1_100))
+}
+
 pub async fn run_session(
     config: SessionConfig,
     credentials: TurnCredentials,
+    runtime: SessionRuntime,
+) -> Result<bool> {
+    // M-32: this worker session's stage record, only with diagnostics on
+    let attempt = runtime
+        .stats
+        .diag
+        .clone()
+        .map(|diag| crate::diag::Attempt::new(diag, runtime.events.clone(), config.id));
+    let result = run_session_inner(config, credentials, runtime, attempt.clone()).await;
+    if let Some(attempt) = attempt {
+        attempt.finish(result.as_ref().err().map(|error| format!("{error:#}")).as_deref());
+    }
+    result
+}
+
+async fn run_session_inner(
+    config: SessionConfig,
+    credentials: TurnCredentials,
     mut runtime: SessionRuntime,
+    attempt: Option<Arc<crate::diag::Attempt>>,
 ) -> Result<bool> {
     if credentials.server_addresses.is_empty() {
         bail!("нет TURN URL в учётных данных");
@@ -953,7 +1452,11 @@ pub async fn run_session(
         (None, _) => turn_address.to_string(),
     };
     crate::log_error!("[TURN] Подключение к {target_display}");
+    if let Some(attempt) = &attempt {
+        attempt.endpoint(&target_display, format!("{:?}", config.turn_transport));
+    }
     let cancel = runtime.cancel.clone();
+    let look = credentials.look;
     let turn_host = config.turn_host.clone();
     let turn_port = config.turn_port.clone();
     let turn_transport = config.turn_transport;
@@ -966,6 +1469,8 @@ pub async fn run_session(
             override_host: turn_host.as_deref(),
             override_port: turn_port.as_deref(),
             transport_mode: turn_transport,
+            dpi_split: config.dpi_split,
+            look: credentials.look,
         },
         credentials.username,
         credentials.password,
@@ -987,6 +1492,12 @@ pub async fn run_session(
         let _ = ready.send(());
     }
     crate::log_error!("[СЕССИЯ #{}] Relay: {}", config.id, allocation.local_addr());
+    // card p3-ice-in-channel: the stream opens with a check and keeps them going (plan §3.3–§3.5), whatever follows —
+    // DTLS or WRAP, over UDP or a TURN stream
+    allocation.set_ice(Arc::new(crate::ice_stream::StreamIce::new(session_wrap_key(&config), config.peer, look)));
+    if let Some(attempt) = &attempt {
+        attempt.stage("channel");
+    }
     let channel = tokio::select! {
         biased;
         result = allocation.prepare_channel() => result,
@@ -1004,6 +1515,7 @@ pub async fn run_session(
         runtime,
         allocation.clone(),
         turn_path,
+        attempt,
     ));
     let result = await_session_task(&cancel, session).await;
     let _ = tokio::time::timeout(DEALLOCATE_TIMEOUT, allocation.deallocate()).await;
@@ -1059,12 +1571,15 @@ async fn await_session_task(
 }
 
 async fn run_allocated_session(
-    config: SessionConfig,
+    mut config: SessionConfig,
     mut runtime: SessionRuntime,
     allocation: Arc<TurnAllocation>,
     _turn_path: Arc<str>,
+    mut attempt: Option<Arc<crate::diag::Attempt>>,
 ) -> Result<bool> {
-    let session_cancel = CancellationToken::new();
+    if let Some(attempt) = &attempt {
+        attempt.stage("srtp");
+    }
     let turn_receiver = allocation.take_receiver()?;
     crate::log_error!(
         "[СЕССИЯ #{}] [DIRECT] Прямой режим обфускации ({:?})",
@@ -1078,90 +1593,160 @@ async fn run_allocated_session(
         config: ObfsConfig::new(config.mode),
         pool: runtime.pool.clone(),
     });
-    let mut writer_transport = TransportWriter::new(shared.clone());
-    let mut reader_transport = TransportReader::new(shared.clone(), turn_receiver);
-    install_session_ciphers(
-        &shared,
-        &mut writer_transport,
-        &mut reader_transport,
-        &config,
-        &runtime.events,
-    )
-    .await
-    .context("инициализация SRTP")?;
-    let incarnation_id = NEXT_INCARNATION_ID.fetch_add(1, Ordering::Relaxed).max(1);
-    let config_tx = config.get_config.then(|| runtime.config_tx.clone());
-    let mut routing_reassembler = RoutingReassembler::new();
-    let config_delivered = match request_configuration(
-        &mut writer_transport,
-        &mut reader_transport,
-        &config,
-        &runtime.events,
-        config_tx.clone(),
-        &mut routing_reassembler,
-        WorkerScale {
-            notify: runtime.scale_notify.as_ref(),
-            target: runtime.target_workers.as_ref(),
-            configured: runtime.configured_workers,
-        },
-    )
-    .await
-    {
-        Ok(delivered) => {
-            let delivered = config.get_config && delivered;
-            if let Some(state) = &runtime.config_delivery {
-                state.complete(delivered);
+    // M-32: this session's counters, only with diagnostics on
+    let counters = runtime
+        .stats
+        .diag
+        .as_ref()
+        .map(|diag| diag.register(allocation.drops()));
+    let heard = Arc::new(AtomicU64::new(0));
+    let mut reader_transport = TransportReader::new(shared.clone(), turn_receiver, heard.clone());
+    reader_transport.counters = counters.clone();
+    // card p3-server-gone (plan §2.4): the sessions this allocation carries — one, unless the run waits for its server;
+    // then the stream keeps its allocation, waits, and makes its next session on it. `opened`: the channel's opening
+    // check is fresh (the first session, right after prepare_channel)
+    let mut opened = true;
+    loop {
+        let mut ticket = None;
+        if crate::server_watch::waiting() {
+            opened = false;
+            let turn = tokio::select! {
+                turn = crate::server_watch::turn(&runtime.dispatcher.demand, &runtime.cancel) => turn,
+                _ = scaled_out(&config, &runtime) => return Ok(false),
+            };
+            match turn {
+                crate::server_watch::Turn::Stop => return Ok(false),
+                crate::server_watch::Turn::Back => {}
+                // the try asks for the configuration: the app hears the server's TUNCONF and its rule again
+                crate::server_watch::Turn::Try(held) => {
+                    config.get_config = true;
+                    ticket = Some(held);
+                }
             }
-            delivered
-        }
-        Err(error) => {
-            if let Some(state) = &runtime.config_delivery {
-                state.complete(false);
+            if !allocation.is_alive() {
+                bail!("TURN-аллокация закрылась, пока поток ждал сервер");
             }
-            return Err(error);
         }
-    };
-    if let Some(target) = &runtime.target_workers
-        && config.id > target.load(Ordering::Acquire)
-        && config.id > runtime.configured_workers
-    {
-        return Ok(false);
-    }
-    let worker_channels = WorkerChannels {
-        id: config.id,
-        incarnation_id,
-        allocation: allocation.clone(),
-        cipher: shared.cipher.load_full(),
-        config: shared.config,
-        write_state: writer_transport.write_state.clone(),
-    };
-    let (writer_command_tx, writer_command_rx) = mpsc::channel(WRITER_COMMAND_CAPACITY);
-    let shutdown_registration = runtime
-        .shutdown
-        .register(incarnation_id, writer_command_tx.clone());
-    let writer_activity = shutdown_registration.activity.clone();
-    runtime.dispatcher.register(worker_channels.clone());
-    let _registration =
-        WorkerRegistration::new(runtime.dispatcher.clone(), config.id, incarnation_id);
-    if let Some(ready_tx) = runtime.ready_tx.take() {
-        let _ = ready_tx.send(());
-    }
-    crate::log_error!("[ВОРКЕР #{}] [READY] Поток готов ✓", config.id);
-    runtime.events.ready(config.id);
-    config.repair.mark_ready(config.id);
-    let _active = ActiveConnection::new(runtime.stats.clone(), runtime.events.clone());
-    let mut writer = tokio::spawn(writer_loop(
-        writer_transport,
-        WriterRuntime {
-            commands: writer_command_rx,
-            shutdown: runtime.shutdown.clone(),
-            activity: writer_activity,
-        },
-        session_cancel.clone(),
-    ));
-    let mut reader = tokio::spawn(reader_loop(
-        reader_transport,
-        ReaderRuntime {
+        if !opened {
+            // the allocation's last session left its keys installed: this handshake goes in the clear, as the first did —
+            // on an empty ring with a fresh replay window: what came while no session read it (a WRAP server's stop notice
+            // among it, under the same keys) is dropped (review A's F1)
+            install_cipher_pair(&shared, (Arc::new(SessionCipher::Plain), Arc::new(SessionCipher::Plain)));
+            reader_transport = reader_transport.next_session();
+            reader_transport.receiver.drain();
+            // a restarted server knows this address no more: under its lock a fresh check opens it for the hello
+            if let Some(check) = allocation.ice().and_then(|ice| ice.reopen()) {
+                send_ice(&shared, &check).await;
+            }
+        }
+        opened = false;
+        // when this session's handshake began: an answer to one begun before the run's wait says nothing of the server now
+        let handshake_started = tokio::time::Instant::now();
+        let mut writer_transport = TransportWriter::new(shared.clone());
+        let handshake = match install_session_ciphers(
+            &shared,
+            &mut writer_transport,
+            &mut reader_transport,
+            &config,
+            &runtime.events,
+            &runtime.stats.dtls_round_trip_ms,
+        )
+        .await
+        {
+            Ok(handshake) => handshake,
+            Err(error) => {
+                waits_for_server(error.context("инициализация SRTP"), ticket, &runtime.stats)?;
+                continue;
+            }
+        };
+        if let Some(attempt) = &attempt {
+            attempt.stage("getconf");
+        }
+        let incarnation_id = NEXT_INCARNATION_ID.fetch_add(1, Ordering::Relaxed).max(1);
+        let config_tx = config.get_config.then(|| runtime.config_tx.clone());
+        let mut routing_reassembler = ControlReassembler::new();
+        let config_delivered = match request_configuration(
+            &mut writer_transport,
+            &mut reader_transport,
+            &config,
+            handshake,
+            &runtime.events,
+            config_tx.clone(),
+            &mut routing_reassembler,
+            WorkerScale {
+                notify: runtime.scale_notify.as_ref(),
+                target: runtime.target_workers.as_ref(),
+                configured: runtime.configured_workers,
+            },
+        )
+        .await
+        {
+            Ok(delivered) => {
+                let delivered = config.get_config && delivered;
+                if let Some(state) = runtime.config_delivery.take() {
+                    state.complete(delivered);
+                }
+                delivered
+            }
+            Err(error) => {
+                if let Some(state) = runtime.config_delivery.take() {
+                    state.complete(false);
+                }
+                waits_for_server(error, ticket, &runtime.stats)?;
+                continue;
+            }
+        };
+        // card p3-server-gone: the server answered — a run that waited has it back
+        crate::server_watch::heard(handshake_started);
+        drop(ticket);
+        if let Some(target) = &runtime.target_workers
+            && config.id > target.load(Ordering::Acquire)
+            && config.id > crate::stream_demand::kept(runtime.configured_workers)
+        {
+            return Ok(false);
+        }
+        let session_cancel = CancellationToken::new();
+        let worker_channels = WorkerChannels {
+            id: config.id,
+            incarnation_id,
+            allocation: allocation.clone(),
+            cipher: shared.cipher.load_full(),
+            config: shared.config,
+            write_state: writer_transport.write_state.clone(),
+            counters: counters.clone(),
+            heard: heard.clone(),
+        };
+        let (writer_command_tx, writer_command_rx) = mpsc::channel(WRITER_COMMAND_CAPACITY);
+        let shutdown_registration = runtime
+            .shutdown
+            .register(incarnation_id, writer_command_tx.clone());
+        let writer_activity = shutdown_registration.activity.clone();
+        runtime.dispatcher.register(worker_channels.clone());
+        let _registration =
+            WorkerRegistration::new(runtime.dispatcher.clone(), config.id, incarnation_id);
+        if let Some(ready_tx) = runtime.ready_tx.take() {
+            let _ = ready_tx.send(());
+        }
+        crate::log_error!("[ВОРКЕР #{}] [READY] Поток готов ✓", config.id);
+        runtime.events.ready(config.id);
+        if let Some(attempt) = attempt.take() {
+            attempt.ready();
+        }
+        config.repair.mark_ready(config.id);
+        crate::stream_demand::registered(config.id);
+        let _active = ActiveConnection::new(runtime.stats.clone(), runtime.events.clone());
+        let mut writer = tokio::spawn(writer_loop(
+            writer_transport,
+            WriterRuntime {
+                commands: writer_command_rx,
+                shutdown: runtime.shutdown.clone(),
+                activity: writer_activity,
+                id: config.id,
+                words: crate::call_traffic::words(),
+            },
+            session_cancel.clone(),
+        ));
+        let reader_runtime = ReaderRuntime {
             dispatcher: runtime.dispatcher.clone(),
             events: runtime.events.clone(),
             repair: config.repair.clone(),
@@ -1171,58 +1756,92 @@ async fn run_allocated_session(
             scale_notify: runtime.scale_notify.clone(),
             target_workers: runtime.target_workers.clone(),
             configured_workers: runtime.configured_workers,
-        },
-        session_cancel.clone(),
-    ));
-    let repair_generation = config.repair.restart_generation(config.id);
-    let (session_result, completed): (Result<()>, u8) = tokio::select! {
-        biased;
-        _ = runtime.cancel.cancelled() => {
-            runtime
-                .shutdown
-                .request_disconnect(&config.password, &config.salt)
-                .await;
-            (Ok(()), 0)
-        }
-        _ = async {
-            if let (Some(notify), Some(target)) = (&runtime.scale_notify, &runtime.target_workers) {
-                loop {
-                    let notified = notify.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    let current_target = target.load(Ordering::Acquire);
-                    if config.id > current_target && config.id > runtime.configured_workers {
-                        break;
-                    }
-                    notified.await;
-                }
-            } else {
-                std::future::pending::<()>().await;
+            writer: writer_command_tx.clone(),
+            server_call: crate::call_traffic::words().server,
+        };
+        // the reader hands its transport back: the allocation's receiver goes on to its next session
+        let reader_cancel = session_cancel.clone();
+        let mut reader = tokio::spawn(async move {
+            let result = reader_loop(&mut reader_transport, reader_runtime, reader_cancel).await;
+            (result, reader_transport)
+        });
+        let repair_generation = config.repair.restart_generation(config.id);
+        let (session_result, completed): (Result<()>, u8) = tokio::select! {
+            biased;
+            _ = runtime.cancel.cancelled() => {
+                runtime
+                    .shutdown
+                    .request_disconnect(&config.password, &config.salt)
+                    .await;
+                (Ok(()), 0)
             }
-        } => {
-            (Ok(()), 0)
+            _ = scaled_out(&config, &runtime) => {
+                (Ok(()), 0)
+            }
+            _ = keep_sender(config.id, &writer_command_tx) => {
+                (Ok(()), 0)
+            }
+            _ = config.repair.changed(config.id, repair_generation) => {
+                (Err(anyhow!("TARGET_REPAIR")), 0)
+            }
+            // card p3-server-gone: the run waits for its server
+            _ = crate::server_watch::gone_now() => {
+                (Ok(()), 3)
+            }
+            result = &mut writer => {
+                (result.map_err(anyhow::Error::from).and_then(|value| value), 1)
+            }
+            result = &mut reader => {
+                (result.map_err(anyhow::Error::from).and_then(|(value, _)| value), 2)
+            }
+        };
+        session_cancel.cancel();
+        if completed == 3 {
+            writer.abort();
+            let _ = writer.await;
+            // the reader ends at the cancel, first in its select
+            reader_transport = match reader.await {
+                Ok((_, transport)) => transport.next_session(),
+                Err(error) => bail!("поток чтения не вернул аллокацию: {error}"),
+            };
+            crate::log_error!("[СЕССИЯ #{}] Ждёт сервер", config.id);
+            continue;
         }
-        _ = config.repair.changed(config.id, repair_generation) => {
-            (Err(anyhow!("TARGET_REPAIR")), 0)
-        }
-        result = &mut writer => {
-            (result.map_err(anyhow::Error::from).and_then(|value| value), 1)
-        }
-        result = &mut reader => {
-            (result.map_err(anyhow::Error::from).and_then(|value| value), 2)
-        }
-    };
-    session_cancel.cancel();
-    stop_session_tasks(completed, writer, reader).await;
-    crate::log_error!("[СЕССИЯ #{}] Завершена", config.id);
-    session_result?;
-    Ok(config_delivered)
+        stop_session_tasks(completed, writer, reader).await;
+        crate::log_error!("[СЕССИЯ #{}] Завершена", config.id);
+        session_result?;
+        return Ok(config_delivered);
+    }
 }
 
-async fn stop_session_tasks(
+/// Card p3-server-gone: a handshake (or its GETCONF) that failed — the session's end, or the stream's wait for its server on
+/// its allocation (`Ok`). The run's try counts; a stream of a waiting run waits with the rest; a server that answered
+/// nothing while no stream of the run has a session is waited for (plan §2.4b). Anything else ends the session as before.
+fn waits_for_server(
+    error: anyhow::Error,
+    ticket: Option<crate::server_watch::TryTicket>,
+    stats: &Stats,
+) -> Result<()> {
+    if let Some(ticket) = ticket {
+        if ticket.failed() {
+            return Err(anyhow::Error::new(crate::server_watch::Renewal));
+        }
+        return Ok(());
+    }
+    if crate::server_watch::waiting() {
+        return Ok(());
+    }
+    if error.downcast_ref::<ServerSilent>().is_some() && stats.active_connections.load(Ordering::Acquire) == 0 {
+        crate::server_watch::gone(crate::server_watch::Cause::StartSilent);
+        return Ok(());
+    }
+    Err(error)
+}
+
+async fn stop_session_tasks<R>(
     completed: u8,
     writer: JoinHandle<Result<()>>,
-    reader: JoinHandle<Result<()>>,
+    reader: JoinHandle<R>,
 ) {
     match completed {
         0 => {
@@ -1242,6 +1861,66 @@ async fn stop_session_tasks(
     }
 }
 
+/// Resolves when the run no longer wants this stream: its id above both the target and the streams kept. Under
+/// «Динамически» the server learns it from a stream the run keeps ([`keep_sender`]), not from this one, whose path may
+/// be dead (card p3-dynamic-streams, review F1).
+async fn scaled_out(config: &SessionConfig, runtime: &SessionRuntime) {
+    let (Some(notify), Some(target)) = (&runtime.scale_notify, &runtime.target_workers) else {
+        return std::future::pending().await;
+    };
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if config.id > target.load(Ordering::Acquire)
+            && config.id > crate::stream_demand::kept(runtime.configured_workers)
+        {
+            break;
+        }
+        notified.await;
+    }
+}
+
+/// Card p3-dynamic-streams (review F1, F2): while the run's word on the streams it keeps is unanswered and this stream
+/// is one of them, says it on this stream — [`KEEP_FIRST`] after it moved, then on [`KEEP_AGAIN`]'s gaps (the last
+/// one for good) on the boot clock, so a wake says it at once. Every stream kept says it: one live path is enough. Never
+/// resolves.
+async fn keep_sender(id: usize, writer: &mpsc::Sender<WriterCommand>) {
+    let Some(demand) = crate::stream_demand::active() else {
+        return std::future::pending().await;
+    };
+    let mut sleeps = crate::clock::sleeps();
+    let mut said: Option<(u32, usize)> = None;
+    loop {
+        let notified = demand.keep_notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let Some(generation) = demand.keep_due(id) else {
+            said = None;
+            notified.await;
+            continue;
+        };
+        let gap = match said {
+            Some((said_generation, sends)) if said_generation == generation => {
+                KEEP_AGAIN[(sends - 1).min(KEEP_AGAIN.len() - 1)]
+            }
+            _ => KEEP_FIRST,
+        };
+        tokio::select! {
+            _ = crate::clock::wait(gap, &mut sleeps) => {}
+            _ = &mut notified => continue,
+        }
+        let Some(generation) = demand.keep_due(id) else {
+            continue;
+        };
+        let _ = send_writer_bytes(writer, demand.keep_message().as_bytes()).await;
+        said = Some(match said {
+            Some((said_generation, sends)) if said_generation == generation => (generation, sends + 1),
+            _ => (generation, 1),
+        });
+    }
+}
+
 #[derive(Clone, Copy)]
 struct WorkerScale<'a> {
     notify: Option<&'a Arc<tokio::sync::Notify>>,
@@ -1253,13 +1932,45 @@ async fn request_configuration(
     writer: &mut TransportWriter,
     reader: &mut TransportReader,
     config: &SessionConfig,
+    handshake: Option<crate::dtls::DtlsSrtpKeys>,
     events: &Events,
     config_tx: Option<mpsc::Sender<String>>,
-    routing_reassembler: &mut RoutingReassembler,
+    routing_reassembler: &mut ControlReassembler,
     scale: WorkerScale<'_>,
 ) -> Result<bool> {
     let request = build_registration_payload(config);
-    'attempts: for (attempt, timeout_ms) in CONFIG_RESPONSE_TIMEOUT_MS.into_iter().enumerate() {
+    // D2: after a handshake the GETCONF goes under the keys bound to the password (install_session_ciphers). A server
+    // never seen to bind gets BOUND_TRIES of them; unanswered, it is taken for an old one (2.5) and the same GETCONF goes
+    // under the handshake's own keys, the wait starting over. Once this server and password answered bound (the app's
+    // memory, or any stream of this run), nothing goes unbound: a failure stays a failure.
+    let mut bound = handshake.is_some();
+    let mut unbound = false;
+    let schedule: Vec<u64> = if bound && !config.bind.required() {
+        CONFIG_RESPONSE_TIMEOUT_MS[..BOUND_TRIES]
+            .iter()
+            .chain(CONFIG_RESPONSE_TIMEOUT_MS.iter())
+            .copied()
+            .collect()
+    } else {
+        CONFIG_RESPONSE_TIMEOUT_MS.to_vec()
+    };
+    let unbound_at = (schedule.len() > CONFIG_RESPONSE_TIMEOUT_MS.len()).then_some(BOUND_TRIES);
+    'attempts: for (attempt, timeout_ms) in schedule.iter().copied().enumerate() {
+        if bound
+            && unbound_at == Some(attempt)
+            && !config.bind.required()
+            && let Some(keys) = handshake
+        {
+            install_cipher_pair(&writer.shared, cipher_pair(keys)?);
+            bound = false;
+            unbound = true;
+            // said whatever comes after: the password goes under the handshake's own keys from here (the verify's N2)
+            crate::log_error!(
+                "[СЕССИЯ #{}] SRTP: нет ответа на ключи, привязанные к паролю, за {} попытки — GETCONF без привязки",
+                config.id,
+                BOUND_TRIES
+            );
+        }
         if !config.srtp_mode.uses_dtls()
             && config.client_wrap_key != [0; 32]
             && config.client_wrap_key != config.wrap_key
@@ -1282,18 +1993,28 @@ async fn request_configuration(
             match tokio::time::timeout_at(deadline, reader.recv()).await {
                 Ok(result) => {
                     let packet = match result {
-                        Ok(p) => p,
+                        Ok((p, _)) => p,
                         Err(e) => {
                             return Err(e.context("ошибка чтения ответа GETCONF"));
                         }
                     };
+                    if bound {
+                        // it opened under the bound key: made by a server that knows the password, for this handshake
+                        config.bind.confirmed(events, config.id);
+                    } else if unbound {
+                        config.bind.answered_unbound(events, config.id);
+                    }
                     if is_panel_restart_notice(packet.as_slice()) {
-                        events.panel_restart();
+                        crate::server_watch::gone(crate::server_watch::Cause::Notice);
                         continue;
                     }
-                    if packet.as_slice().starts_with(b"ROUTING:") {
-                        if let Some(json) = routing_reassembler.feed(packet.as_slice()) {
-                            events.routing(&json);
+                    if ControlReassembler::is_chunked(packet.as_slice()) {
+                        if let Some(message) = routing_reassembler.feed(packet.as_slice()) {
+                            let answers = message.answers();
+                            events.control(message);
+                            for answer in answers {
+                                let _ = writer.send_bytes(answer.as_bytes()).await;
+                            }
                         }
                         continue;
                     }
@@ -1334,7 +2055,14 @@ async fn request_configuration(
                             if value.contains(":stream-v1") || value.contains(":stream-v2") {
                                 config.server_stream_repair.store(true, Ordering::Release);
                             }
+                            // card p3-rtcp-idle-like-call (C2): whether this server takes call packets, from every
+                            // connect line, here and in the reader loop
+                            hear_connect_line(&value);
                             if let Some(agreed) = parse_workers_from_tunconf(&value) {
+                                // card p3-dynamic-streams: whether this server drops the streams a run does not keep —
+                                // read from a connect line only: the hot DNS line (no `workers=`, every server since
+                                // 2.5.0) can land here first, and says nothing of it (the verify's B5)
+                                crate::stream_demand::server_keeps(value.contains(":keep-v1"));
                                 apply_workers_limit(agreed, scale.target, scale.notify);
                             }
                             if let Some(sender) = &config_tx {
@@ -1364,9 +2092,17 @@ async fn request_configuration(
                         }
                     }
                 }
-                Err(_) if attempt + 1 < CONFIG_RESPONSE_TIMEOUT_MS.len() => continue 'attempts,
+                Err(_) if attempt + 1 < schedule.len() => continue 'attempts,
                 Err(_) => {
-                    bail!(configuration_timeout_message())
+                    if bound {
+                        config.bind.refused(events, config.id);
+                    }
+                    // card p3-server-gone: with WRAP the GETCONF is the handshake — no answer to it is a silent server; after
+                    // a DTLS handshake the server answered, and a GETCONF it leaves unanswered is not silence
+                    if handshake.is_none() {
+                        return Err(ServerSilent(configuration_timeout_message(schedule.len())).into());
+                    }
+                    bail!(configuration_timeout_message(schedule.len()))
                 }
             }
         }
@@ -1383,9 +2119,27 @@ async fn writer_loop(
         mut commands,
         shutdown,
         activity,
+        id,
+        mut words,
     } = runtime;
     let keepalive_interval = Duration::from_secs(10);
+    let mut sleeps = crate::clock::sleeps();
+    let mut rng = crate::obfs::seeded_rng();
+    let mut silence = crate::call_traffic::Silence::default();
+    // card p3-ice-in-channel (plan §3.5): consent while the run's server answers checks and the screen is on
+    let ice = transport.shared.allocation.ice().cloned();
+    let mut consent = crate::call_traffic::Consent::default();
     loop {
+        // R4 (card p3-rtcp-idle-like-call): silent audio while the rest traffic is on and the run's server takes it, on
+        // streams 1–3 (`Words::ticks`, `Silence`). Each pass of this loop starts the 10-s lease's wait again — a command,
+        // a tick, an RTCP decoy the reader hands over, a word that changed — so the lease goes only after 10 s with none
+        // of them (with call packets on, a stream that receives RTP sends decoys instead; the server's idle limits are
+        // hours and a device's newest stream counts, review F2/F4); with the rest traffic off the ticks stop
+        let ticking = words.ticks(id);
+        let tick = silence.deadline(ticking, tokio::time::Instant::now(), &mut rng);
+        let consents = ice.is_some() && words.consents();
+        let gap = ice.as_ref().map_or((0, 0), |ice| ice.look().client_consent_ms());
+        let check_due = consent.deadline(consents, gap, tokio::time::Instant::now(), &mut rng);
         let command = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(()),
@@ -1395,11 +2149,32 @@ async fn writer_loop(
                 };
                 Some(command)
             }
-            _ = tokio::time::sleep(keepalive_interval) => {
+            // §1.9: or sooner, when the phone slept: the server hears from this stream as soon as it wakes
+            _ = crate::clock::wait(keepalive_interval, &mut sleeps) => {
                 None
             }
+            _ = tokio::time::sleep_until(tick.unwrap_or_else(tokio::time::Instant::now)), if tick.is_some() => {
+                let sent = transport.write_state.sent();
+                if let Some(len) = silence.fire(tokio::time::Instant::now(), sent, &mut rng) {
+                    let _ = transport.send_bytes(&[0xff; crate::call_shape::COMFORT_NOISE_LEN.1 as usize][..len]).await;
+                }
+                silence.sent(transport.write_state.sent());
+                continue;
+            }
+            _ = tokio::time::sleep_until(check_due.unwrap_or_else(tokio::time::Instant::now)), if check_due.is_some() => {
+                if let Some(ice) = &ice {
+                    send_ice(&transport.shared, &ice.check(false)).await;
+                }
+                consent.fire(gap, tokio::time::Instant::now(), &mut rng);
+                continue;
+            }
+            Ok(()) = words.rest.changed() => continue,
+            Ok(()) = words.server.changed() => continue,
+            Ok(()) = words.ice.changed() => continue,
         };
         match command {
+            // a decoy is no activity of the stream's
+            Some(WriterCommand::Raw(packet)) => send_raw(&transport, packet).await,
             Some(cmd) => {
                 handle_writer_command(&mut transport, cmd).await?;
                 shutdown.mark_activity(&activity);
@@ -1421,6 +2196,17 @@ async fn handle_writer_command(
             let _ = completion.send(result);
             Ok(())
         }
+        WriterCommand::Raw(packet) => {
+            send_raw(transport, packet).await;
+            Ok(())
+        }
+    }
+}
+
+/// C3: an RTCP decoy goes on the allocation as it is, only when it can take it now; an error is no fault of the stream's.
+async fn send_raw(transport: &TransportWriter, packet: PacketBuf) {
+    if transport.shared.allocation.is_sendable() {
+        let _ = transport.shared.allocation.send(packet).await;
     }
 }
 
@@ -1436,7 +2222,7 @@ async fn send_writer_bytes(sender: &mpsc::Sender<WriterCommand>, data: &[u8]) ->
 }
 
 async fn reader_loop(
-    mut transport: TransportReader,
+    transport: &mut TransportReader,
     runtime: ReaderRuntime,
     cancel: CancellationToken,
 ) -> Result<()> {
@@ -1450,16 +2236,40 @@ async fn reader_loop(
         scale_notify,
         target_workers,
         configured_workers,
+        writer,
+        mut server_call,
     } = runtime;
+    let counters = transport.counters.clone();
     let mut dropped_non_ip = 0u64;
+    // C3 (card p3-rtcp-idle-like-call): this stream's feedback for the RTP it receives, while the run's server takes it
+    let mut call = crate::call_shape::CallState::new();
+    let mut takes_call = *server_call.borrow_and_update();
+    let mut rng = crate::obfs::seeded_rng();
+    let started = tokio::time::Instant::now();
     loop {
-        let packet = tokio::select! {
+        let (packet, gap) = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(()),
             result = transport.recv() => result?,
         };
+        if server_call.has_changed().unwrap_or(false) {
+            takes_call = *server_call.borrow_and_update();
+        }
+        if takes_call {
+            let now_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let due = call.on_rtp(now_ms, gap, &mut rng);
+            let ssrcs = [transport.shared.config.ssrc, transport.shared.config.video_ssrc];
+            // the writer's queue only if it has room
+            crate::call_traffic::decoys(&mut call, due, ssrcs, &transport.shared.pool, &mut rng, |decoy| {
+                let _ = writer.try_send(WriterCommand::Raw(decoy));
+            });
+        }
+        // the server's silent audio: its answer to this stream's, no fault and no data
+        if crate::call_shape::is_silent_audio(packet.as_slice()) {
+            continue;
+        }
         if is_panel_restart_notice(packet.as_slice()) {
-            events.panel_restart();
+            crate::server_watch::gone(crate::server_watch::Cause::Notice);
             continue;
         }
         if let Some(command) = parse_stream_repair(packet.as_slice()) {
@@ -1478,6 +2288,10 @@ async fn reader_loop(
             }
             continue;
         }
+        if let Some(generation) = crate::protocol::parse_stream_kept(packet.as_slice()) {
+            crate::stream_demand::server_kept(generation);
+            continue;
+        }
         if let Some(command) = parse_stream_alive(packet.as_slice()) {
             let max_workers = target_workers
                 .as_ref()
@@ -1491,6 +2305,7 @@ async fn reader_loop(
         }
         if packet.as_slice().starts_with(b"TUNCONF:") {
             if let Ok(ConfigResponse::Config(config)) = parse_config_response(packet.as_slice()) {
+                hear_connect_line(&config);
                 if let Some(agreed) = parse_workers_from_tunconf(&config) {
                     apply_workers_limit(agreed, target_workers.as_ref(), scale_notify.as_ref());
                 }
@@ -1498,9 +2313,15 @@ async fn reader_loop(
             }
             continue;
         }
-        if packet.as_slice().starts_with(b"ROUTING:") {
-            if let Some(json) = routing_reassembler.feed(packet.as_slice()) {
-                events.routing(&json);
+        if ControlReassembler::is_chunked(packet.as_slice()) {
+            if let Some(message) = routing_reassembler.feed(packet.as_slice()) {
+                let answers = message.answers();
+                events.control(message);
+                // S9: the writer's queue, never waited on here — a full queue drops an ack, which the next connection repeats
+                for answer in answers {
+                    let (completion, _) = oneshot::channel();
+                    let _ = writer.try_send(WriterCommand::SendBytes { data: Bytes::from(answer.into_bytes()), completion });
+                }
             }
             continue;
         }
@@ -1523,11 +2344,18 @@ async fn reader_loop(
         if is_control_response(packet.as_slice()) {
             continue;
         }
+        if let Some(counters) = &counters {
+            counters.down.packets.bump(1);
+            counters.down.bytes.bump(packet.len() as u64);
+        }
         if packet.as_slice().first().copied() == Some(crate::wire_protocol::CSQTT_FRAG_MAGIC) {
             dispatcher.handle_incoming_fragment(packet.as_slice());
             continue;
         }
         if !is_ip_packet(packet.as_slice()) {
+            if let Some(counters) = &counters {
+                counters.down.non_ip_drops.bump(1);
+            }
             dropped_non_ip += 1;
             if dropped_non_ip <= 8 || dropped_non_ip.is_multiple_of(1000) {
                 crate::log_error!(
@@ -1609,6 +2437,84 @@ mod tests {
     use std::time::Instant;
 
     #[test]
+    fn the_first_resend_waits_twice_the_round_trip_within_libwebrtcs_bounds() {
+        // libwebrtc's ComputeRetransmissionTimeout: max(50, min(3000, 2 × RTT))
+        assert_eq!(first_resend_wait(130), Duration::from_millis(260));
+        assert_eq!(first_resend_wait(10), Duration::from_millis(50));
+        assert_eq!(first_resend_wait(25), Duration::from_millis(50));
+        assert_eq!(first_resend_wait(26), Duration::from_millis(52));
+        assert_eq!(first_resend_wait(1_500), Duration::from_millis(3_000));
+        assert_eq!(first_resend_wait(9_000), Duration::from_millis(3_000));
+        // nothing measured yet: the core's old 500 ms, not libwebrtc's 50 ms with no estimate
+        assert_eq!(first_resend_wait(0), Duration::from_millis(500));
+    }
+
+    #[test]
+    fn each_resend_waits_twice_the_last_and_an_answer_starts_over() {
+        let start = tokio::time::Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut timer = ResendTimer::new(130, start);
+        assert_eq!(timer.due, at(260));
+        // BoringSSL's dtls1_flush: the wait doubles after each resend
+        timer.resent(at(260));
+        assert_eq!(timer.due, at(260 + 520));
+        timer.resent(at(780));
+        assert_eq!(timer.due, at(780 + 1_040));
+        // an answer to a flight that went more than once measures nothing (Karn): it says the round trip is at most its
+        // time from the first send; the next flight waits the first wait again
+        assert_eq!(timer.answered(at(1_900)), RoundTrip::AtMost(1_900));
+        assert_eq!(timer.due, at(1_900 + 260));
+        // the next flight went once: its round trip
+        assert_eq!(timer.answered(at(1_900 + 140)), RoundTrip::Measured(140));
+        assert_eq!(timer.due, at(2_040 + 260));
+        // a flight answered at once still measures a round trip, never «none»
+        assert_eq!(ResendTimer::new(0, start).answered(start), RoundTrip::Measured(1));
+        // the doubling stops at BoringSSL's 60 s
+        let mut long = ResendTimer::new(1_500, start);
+        for _ in 0..4 {
+            long.resent(start);
+        }
+        assert_eq!(long.wait, Duration::from_secs(48));
+        long.resent(start);
+        assert_eq!(long.wait, Duration::from_secs(60));
+        long.resent(start);
+        assert_eq!(long.wait, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_kept_round_trip_too_small_for_the_path_is_raised_by_an_answer_to_a_resend() {
+        let kept = AtomicU32::new(20);
+        // Wi-Fi's 20 ms kept, the phone on LTE now: the hello went at 0 and 50 ms, the answer came at 90 ms
+        keep_round_trip(&kept, RoundTrip::AtMost(90));
+        assert_eq!(kept.load(Ordering::Relaxed), 90);
+        // never lowered by an ambiguous answer
+        keep_round_trip(&kept, RoundTrip::AtMost(60));
+        assert_eq!(kept.load(Ordering::Relaxed), 90);
+        // a flight sent once sets it, up or down
+        keep_round_trip(&kept, RoundTrip::Measured(75));
+        assert_eq!(kept.load(Ordering::Relaxed), 75);
+        // the next handshake's first wait is the path's again: no resend before a 75-ms answer
+        assert_eq!(first_resend_wait(kept.load(Ordering::Relaxed)), Duration::from_millis(150));
+    }
+
+    #[test]
+    fn the_resends_before_a_silent_server_ends_the_handshake_come_as_libwebrtc_sends_them() {
+        // the sends of a hello the server never answers, on a 130-ms path and on an unmeasured one, before the
+        // handshake gives up at 4 s: 5 and 4, where the core sent 17 in 8 s, one each 500 ms
+        for (round_trip, sends) in [(130, vec![0, 260, 780, 1_820, 3_900]), (0, vec![0, 500, 1_500, 3_500])] {
+            let start = tokio::time::Instant::now();
+            let mut timer = ResendTimer::new(round_trip, start);
+            let mut at = vec![0u64];
+            while timer.due < start + DTLS_SILENT_SERVER {
+                at.push(timer.due.duration_since(start).as_millis() as u64);
+                let due = timer.due;
+                timer.resent(due);
+            }
+            assert_eq!(at, sends);
+        }
+    }
+
+    #[test]
     fn transport_selection_skips_incompatible_turn_endpoints() {
         let addresses: Arc<[Arc<str>]> = [
             Arc::from("turn:relay.example:3478?transport=udp"),
@@ -1621,15 +2527,18 @@ mod tests {
             turn_host: None,
             turn_port: None,
             turn_transport: TurnTransportMode::TcpTls,
-            srtp_mode: SrtpMode::Auto,
+            dpi_split: crate::dpi_split::DpiSplit::OFF,
+            srtp_mode: SrtpMode::Dtls,
             local_port: Arc::from("9000"),
             password: Arc::from("pass1234"),
+            device_id: None,
             generation: 0,
             turn_endpoint_cursor: 0,
             salt: Arc::from(""),
             mode: ObfsMode::Audio,
             wrap_key: [0; 32],
             client_wrap_key: [0; 32],
+            bind: Default::default(),
             get_config: false,
             server_stream_repair: Arc::new(AtomicBool::new(false)),
             repair: RepairState::new(18),
@@ -1649,15 +2558,18 @@ mod tests {
             turn_host: None,
             turn_port: None,
             turn_transport: TurnTransportMode::Udp,
-            srtp_mode: SrtpMode::Auto,
+            dpi_split: crate::dpi_split::DpiSplit::OFF,
+            srtp_mode: SrtpMode::Dtls,
             local_port: Arc::from("9000"),
             password: Arc::from("pass1234"),
+            device_id: None,
             generation: 7,
             turn_endpoint_cursor: 0,
             salt: Arc::from("generation-id"),
             mode: ObfsMode::Audio,
             wrap_key: [0; 32],
             client_wrap_key: [0; 32],
+            bind: Default::default(),
             get_config: true,
             server_stream_repair: Arc::new(AtomicBool::new(false)),
             repair: RepairState::new(9),
@@ -1665,7 +2577,16 @@ mod tests {
         };
         assert_eq!(
             build_registration_payload(&config).as_ref(),
-            b"GETCONF:9000|pass1234|7|generation-id|1|18"
+            b"GETCONF:9000|pass1234|7|generation-id|1|18|caps=h1,c1,r1,i1"
+        );
+        // B6: a run with a device id puts it on every GETCONF the session sends
+        let config = SessionConfig {
+            device_id: Some(Arc::from("3491150b7870d83656cfb30a122e662e")),
+            ..config
+        };
+        assert_eq!(
+            build_registration_payload(&config).as_ref(),
+            b"GETCONF:9000|pass1234|7|generation-id|1|18|caps=h1,c1,r1,i1|dev=3491150b7870d83656cfb30a122e662e"
         );
     }
 
@@ -1690,7 +2611,7 @@ mod tests {
                 assert_eq!(data.as_ref(), b"DISCONNECT:device|salt");
                 completion
             }
-            None => panic!("shutdown did not select the active control stream"),
+            Some(WriterCommand::Raw(_)) | None => panic!("shutdown did not select the active control stream"),
         };
         assert!(completion.send(Ok(())).is_ok());
         assert!(shutdown.observe_control_response(b"OK:disconnected"));
@@ -1702,6 +2623,60 @@ mod tests {
         assert!(newer_rx.try_recv().is_err());
         drop(older);
         drop(newer);
+    }
+
+    /// Review B2 (card p3-dynamic-streams): a run's session cancelled while the run stands — its link's call ended —
+    /// says no DISCONNECT, which would drop every session of the device on the server; the run's own stop still does.
+    #[tokio::test]
+    async fn only_the_runs_own_stop_says_disconnect() {
+        let run = CancellationToken::new();
+        let shutdown = Arc::new(ShutdownCoordinator::for_run(run.clone()));
+        let (tx, mut rx) = mpsc::channel(1);
+        let stream = shutdown.register(1, tx);
+        tokio::time::timeout(Duration::from_secs(1), shutdown.request_disconnect("device", "salt"))
+            .await
+            .expect("a link's cancel waited on a DISCONNECT");
+        assert!(rx.try_recv().is_err(), "a link's cancel said DISCONNECT");
+        run.cancel();
+        let coordinator = shutdown.clone();
+        let task = tokio::spawn(async move { coordinator.request_disconnect("device", "salt").await });
+        match tokio::time::timeout(Duration::from_secs(1), rx.recv()).await {
+            Ok(Some(WriterCommand::SendBytes { data, completion })) => {
+                assert_eq!(data.as_ref(), b"DISCONNECT:device|salt");
+                let _ = completion.send(Ok(()));
+            }
+            _ => panic!("the run's stop said no DISCONNECT"),
+        }
+        assert!(shutdown.observe_control_response(b"OK:disconnected"));
+        assert!(tokio::time::timeout(Duration::from_secs(1), task).await.is_ok());
+        drop(stream);
+    }
+
+    #[test]
+    fn a_connect_line_says_whether_its_server_takes_call_packets_and_the_dns_line_nothing() {
+        assert_eq!(
+            connect_line_words("10.66.67.2:1.1.1.1:9000:stream-v1:workers=20:keep-v1:call-v1:rtp-v1:ice-v1"),
+            Some((true, true, true))
+        );
+        assert_eq!(
+            connect_line_words("10.66.67.2:1.1.1.1:9000:stream-v1:workers=20:keep-v1:call-v1:rtp-v1"),
+            Some((true, true, false))
+        );
+        assert_eq!(
+            connect_line_words("10.66.67.2:1.1.1.1:9000:stream-v1:workers=20:keep-v1:call-v1"),
+            Some((true, false, false))
+        );
+        assert_eq!(connect_line_words("10.66.67.2:1.1.1.1:9000:stream-v1:workers=20:keep-v1"), Some((false, false, false)));
+        assert_eq!(connect_line_words("10.66.67.2:1.1.1.1:0:stream-v1"), None, "the hot DNS line");
+        assert_eq!(connect_line_words("TUNCONF:10.66.67.2:2001:db8::1,1.1.1.1:0:stream-v1"), None, "its DNS may be IPv6");
+    }
+
+    #[test]
+    fn the_servers_kept_answer_is_read() {
+        assert_eq!(crate::protocol::parse_stream_kept(b"KEPT:7"), Some(7));
+        assert_eq!(crate::protocol::parse_stream_kept(b"KEPT:"), None);
+        assert_eq!(crate::protocol::parse_stream_kept(b"KEPT:x"), None);
+        assert_eq!(crate::protocol::parse_stream_kept(b"KEEP:7"), None);
     }
 
     #[tokio::test]
@@ -1722,7 +2697,7 @@ mod tests {
             .unwrap_or(None);
         let completion = match command {
             Some(WriterCommand::SendBytes { completion, .. }) => completion,
-            None => panic!("shutdown did not select a live control stream"),
+            Some(WriterCommand::Raw(_)) | None => panic!("shutdown did not select a live control stream"),
         };
         assert!(completion.send(Ok(())).is_ok());
         assert!(shutdown.observe_control_response(b"OK:disconnected"));
@@ -2052,7 +3027,7 @@ mod tests {
     #[tokio::test]
     async fn completed_writer_is_not_polled_twice() {
         let mut writer = tokio::spawn(async { Ok(()) });
-        let reader = tokio::spawn(async {
+        let reader: tokio::task::JoinHandle<Result<()>> = tokio::spawn(async {
             pending::<()>().await;
             Ok(())
         });
@@ -2081,7 +3056,7 @@ mod tests {
             pending::<()>().await;
             Ok(())
         });
-        let reader = tokio::spawn(async {
+        let reader: tokio::task::JoinHandle<Result<()>> = tokio::spawn(async {
             pending::<()>().await;
             Ok(())
         });
@@ -2097,7 +3072,7 @@ mod tests {
     #[tokio::test]
     async fn panicked_writer_handle_is_consumed_only_once() {
         let mut writer = tokio::spawn(async { panic!("injected writer failure") });
-        let reader = tokio::spawn(async {
+        let reader: tokio::task::JoinHandle<Result<()>> = tokio::spawn(async {
             pending::<()>().await;
             Ok(())
         });
@@ -2122,6 +3097,100 @@ mod tests {
         assert!(dropped.load(Ordering::Acquire));
     }
 
+    /// Card p3-rtp-header-like-vk, old peers both ways. Toward a server that has not said `rtp-v1` the wrap numbers voice
+    /// and video on one counter, and ONE window — the 2.5.0 / 2.5.3 receiver's, the code here unchanged — takes every
+    /// packet of a long mixed stream, payload exact; once the server said it, voice and video go on their own SSRCs and
+    /// counters and a window an SSRC takes every packet; ONE window then would not (the card's T0: why the split waits for
+    /// the word).
+    #[test]
+    fn old_and_new_receivers_take_every_packet_of_their_form() {
+        let pool = PacketPool::new(4);
+        let cipher = SessionCipher::Obfs(Arc::new(ObfsCipher::new([0x52; 32]).unwrap()));
+        let config = ObfsConfig::new(ObfsMode::Unified);
+        for split in [false, true] {
+            crate::call_traffic::server_numbers_apart(split);
+            let state = ObfsState::new();
+            let mut one = ReplayWindow::default();
+            let mut per_ssrc = ReplayProtection::default();
+            let (mut one_dropped, mut ssrcs) = (0, std::collections::BTreeSet::new());
+            for i in 0..100_000usize {
+                let size = if i % 3 == 0 { 80 } else { 900 };
+                let mut packet = pool.acquire();
+                packet.read_area()[..size].fill((i % 251) as u8);
+                packet.set_read_len(size).unwrap();
+                cipher.wrap(&mut packet, &config, &state).unwrap();
+                let wire = packet.as_slice().to_vec();
+                ssrcs.insert(u32::from_be_bytes(wire[8..12].try_into().unwrap()));
+                let sequence = u16::from_be_bytes([wire[2], wire[3]]);
+                one_dropped += usize::from(!one.accept_rtp(sequence));
+                assert_eq!(authenticate_inbound(&cipher, &config, &mut per_ssrc, &mut packet).map(|_| ()), Ok(()), "{split} {i}");
+                assert_eq!(packet.as_slice(), vec![(i % 251) as u8; size]);
+            }
+            if split {
+                assert_eq!(ssrcs.len(), 2, "voice and video on their own SSRCs");
+                assert!(one_dropped > 0, "one window takes two counters: T0's drops");
+            } else {
+                assert_eq!((ssrcs.len(), one_dropped), (1, 0), "one SSRC, one counter: a 2.5 window takes it all");
+            }
+        }
+    }
+
+    /// The verify's V1: a packet that does not authenticate — a replaced session's late answer, one injected through the
+    /// relay — names no window: the stream's first SSRC is the first authenticated one, so a split stream after it still
+    /// gets a window an SSRC and every packet of both is taken.
+    #[test]
+    fn an_unauthenticated_packet_names_no_window() {
+        let pool = PacketPool::new(4);
+        let cipher = SessionCipher::Obfs(Arc::new(ObfsCipher::new([0x54; 32]).unwrap()));
+        let stranger = SessionCipher::Obfs(Arc::new(ObfsCipher::new([0x55; 32]).unwrap()));
+        let config = ObfsConfig::new(ObfsMode::Unified);
+        let mut replay = ReplayProtection::default();
+        let mut forged = pool.acquire();
+        forged.read_area()[..900].fill(0x45);
+        forged.set_read_len(900).unwrap();
+        stranger.wrap(&mut forged, &ObfsConfig::new(ObfsMode::Unified), &ObfsState::new()).unwrap();
+        assert_eq!(authenticate_inbound(&cipher, &config, &mut replay, &mut forged), Err(InboundDrop::Auth));
+        drop(forged);
+        assert_eq!(replay.first_ssrc, None, "named by nothing yet");
+        crate::call_traffic::server_numbers_apart(true);
+        let state = ObfsState::new();
+        for i in 0..300usize {
+            let size = if i % 3 == 0 { 80 } else { 900 };
+            let mut packet = pool.acquire();
+            packet.read_area()[..size].fill(0x45);
+            packet.set_read_len(size).unwrap();
+            cipher.wrap(&mut packet, &config, &state).unwrap();
+            assert_eq!(authenticate_inbound(&cipher, &config, &mut replay, &mut packet).map(|_| ()), Ok(()), "{i}");
+        }
+        assert_eq!(replay.first_ssrc, Some(config.ssrc), "the first authenticated packet's: the audio SSRC");
+    }
+
+    /// The review's F1: an older server numbers voice and video on one counter; after a run of one kind long enough that
+    /// the other's next number is 32 768 or more on — an upload's 40 000 small ACKs, then the download's first large
+    /// packet — the core still takes it: its windows follow SSRCs (one here), where a window a payload type read the jump
+    /// as a step back and dropped the other kind.
+    #[test]
+    fn a_one_counter_server_after_a_long_run_of_one_kind() {
+        let pool = PacketPool::new(4);
+        let cipher = SessionCipher::Obfs(Arc::new(ObfsCipher::new([0x53; 32]).unwrap()));
+        let config = ObfsConfig::new(ObfsMode::Unified);
+        crate::call_traffic::server_numbers_apart(false);
+        let state = ObfsState::fixed(crate::rtp_shape::RtpShape::fixed(65_000, 0, 0, 0, 0));
+        let mut replay = ReplayProtection::default();
+        let mut send = |size: usize| {
+            let mut packet = pool.acquire();
+            packet.read_area()[..size].fill(0x45);
+            packet.set_read_len(size).unwrap();
+            cipher.wrap(&mut packet, &config, &state).unwrap();
+            authenticate_inbound(&cipher, &config, &mut replay, &mut packet).map(|_| packet.as_slice().len())
+        };
+        assert_eq!(send(900), Ok(900), "a large one");
+        for _ in 0..40_000 {
+            assert_eq!(send(52), Ok(52));
+        }
+        assert_eq!(send(900), Ok(900), "the large one after the run");
+    }
+
     #[test]
     fn plaintext_corruption_and_replay_never_authenticate() {
         let pool = PacketPool::new(5);
@@ -2140,12 +3209,10 @@ mod tests {
         let mut plaintext = pool.acquire();
         plaintext.read_area()[..6].copy_from_slice(b"DENIED");
         plaintext.set_read_len(6).unwrap();
-        assert!(!authenticate_inbound(
-            &cipher,
-            &config,
-            &mut replay,
-            &mut plaintext
-        ));
+        assert_eq!(
+            authenticate_inbound(&cipher, &config, &mut replay, &mut plaintext),
+            Err(InboundDrop::NonRtp)
+        );
 
         let mut corrupt_wire = wire.clone();
         let last = corrupt_wire.len() - 1;
@@ -2153,33 +3220,48 @@ mod tests {
         let mut corrupt = pool.acquire();
         corrupt.read_area()[..corrupt_wire.len()].copy_from_slice(&corrupt_wire);
         corrupt.set_read_len(corrupt_wire.len()).unwrap();
-        assert!(!authenticate_inbound(
-            &cipher,
-            &config,
-            &mut replay,
-            &mut corrupt
-        ));
+        assert_eq!(
+            authenticate_inbound(&cipher, &config, &mut replay, &mut corrupt),
+            Err(InboundDrop::Auth)
+        );
 
         let mut valid = pool.acquire();
         valid.read_area()[..wire.len()].copy_from_slice(&wire);
         valid.set_read_len(wire.len()).unwrap();
-        assert!(authenticate_inbound(
-            &cipher,
-            &config,
-            &mut replay,
-            &mut valid
-        ));
+        assert_eq!(
+            authenticate_inbound(&cipher, &config, &mut replay, &mut valid),
+            Ok(false)
+        );
         assert_eq!(valid.as_slice(), b"payload");
+        // card p3-rtcp-idle-like-call (R3): the next packet in order is no gap, one past a lost packet is
+        let state = ObfsState::new();
+        let mut sent = Vec::new();
+        for _ in 0..4 {
+            let mut packet = pool.acquire();
+            packet.read_area()[..7].copy_from_slice(b"payload");
+            packet.set_read_len(7).unwrap();
+            cipher.wrap(&mut packet, &config, &state).unwrap();
+            sent.push(packet.as_slice().to_vec());
+        }
+        let mut gaps = ReplayProtection::default();
+        let mut received = |wire: &[u8]| {
+            let mut packet = pool.acquire();
+            packet.read_area()[..wire.len()].copy_from_slice(wire);
+            packet.set_read_len(wire.len()).unwrap();
+            authenticate_inbound(&cipher, &config, &mut gaps, &mut packet)
+        };
+        assert_eq!(received(&sent[0]), Ok(false), "the first");
+        assert_eq!(received(&sent[1]), Ok(false), "the next");
+        assert_eq!(received(&sent[3]), Ok(true), "one lost before it");
+        assert_eq!(received(&sent[2]), Ok(false), "the late one");
 
         let mut replayed = pool.acquire();
         replayed.read_area()[..wire.len()].copy_from_slice(&wire);
         replayed.set_read_len(wire.len()).unwrap();
-        assert!(!authenticate_inbound(
-            &cipher,
-            &config,
-            &mut replay,
-            &mut replayed
-        ));
+        assert_eq!(
+            authenticate_inbound(&cipher, &config, &mut replay, &mut replayed),
+            Err(InboundDrop::Replay)
+        );
     }
 
     #[tokio::test]
@@ -2272,10 +3354,49 @@ mod tests {
 
     #[test]
     fn configuration_timeout_is_recoverable() {
-        let message = configuration_timeout_message();
+        let message = configuration_timeout_message(CONFIG_RESPONSE_TIMEOUT_MS.len());
         assert!(message.contains("GETCONF"));
         assert!(message.contains("timeout"));
         assert!(!message.contains("FATAL_"));
+    }
+
+    fn bind_said(events: &crate::events::Events) -> Vec<String> {
+        events
+            .captured()
+            .into_iter()
+            .filter(|(kind, _)| kind == "BIND")
+            .map(|(_, json)| {
+                serde_json::from_str::<serde_json::Value>(&json).unwrap()["state"].as_str().unwrap().to_owned()
+            })
+            .collect()
+    }
+
+    /// D2: each outcome is said once a run, and nothing against the run's bound answer comes after it: neither a late
+    /// unbound answer of a stream that switched before it (the verify's N1) nor a stream failing after it.
+    #[test]
+    fn a_run_says_each_binding_outcome_once_and_nothing_against_its_bound_answer() {
+        let events = crate::events::Events::new(true);
+        let bind = ServerBinding::new(false);
+        bind.confirmed(&events, 1);
+        bind.answered_unbound(&events, 2);
+        bind.refused(&events, 3);
+        bind.confirmed(&events, 4);
+        assert!(bind.required());
+        assert_eq!(bind_said(&events), ["bound"]);
+
+        let events = crate::events::Events::new(true);
+        let bind = ServerBinding::new(false);
+        bind.answered_unbound(&events, 1);
+        bind.answered_unbound(&events, 2);
+        assert!(!bind.required());
+        assert_eq!(bind_said(&events), ["unbound"]);
+
+        let events = crate::events::Events::new(true);
+        let bind = ServerBinding::new(true);
+        bind.refused(&events, 1);
+        bind.refused(&events, 2);
+        bind.answered_unbound(&events, 3);
+        assert_eq!(bind_said(&events), ["refused"]);
     }
 
     #[test]
@@ -2301,6 +3422,28 @@ mod tests {
                 "plain IPv4 with TCP seq byte 0x{seq_byte:02X} must not be dropped"
             );
         }
+    }
+
+    /// A TCP packet behind a 24-byte CQF1 frame (magic + sender + flow + sequence), as pre-2.5 servers sent
+    /// downlink TCP. 0x43 alone reads as IPv4 with IHL 3, which is how #39's filter dropped every framed TCP
+    /// packet (#40); the filter must look past the frame (M-24).
+    fn framed_tcp_packet() -> Vec<u8> {
+        let mut tcp = vec![0u8; 40];
+        tcp[0] = 0x45;
+        tcp[2..4].copy_from_slice(&40u16.to_be_bytes());
+        tcp[9] = 6;
+        tcp[33] = 0x12; // SYN-ACK
+        let mut framed = b"CQF1".to_vec();
+        framed.extend_from_slice(&[0x11; 20]);
+        framed.extend_from_slice(&tcp);
+        framed
+    }
+
+    #[test]
+    fn framed_tcp_survives_ip_filter() {
+        let framed = framed_tcp_packet();
+        assert!(!is_plain_ip_packet(&framed));
+        assert!(is_ip_packet(&framed));
     }
 
     #[test]
@@ -2356,6 +3499,81 @@ mod tests {
         );
         let res = reassembler.feed(format!("ROUTING:1:3:{}", part1).as_bytes());
         assert_eq!(res, Some(original.to_string()));
+    }
+
+    #[test]
+    fn hashes_reassembled() {
+        use base64::Engine;
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+        let gz_b64 = |text: &str| {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(text.as_bytes()).unwrap();
+            base64::engine::general_purpose::STANDARD.encode(enc.finish().unwrap())
+        };
+        let hashes = r#"{"hashes":["hash-a","hash-b"],"version":1}"#;
+        let routing = r#"{"mode":"blacklist","packages":["com.vk"]}"#;
+        let (h, r) = (gz_b64(hashes), gz_b64(routing));
+        let (h1, h2) = h.split_at(h.len() / 2);
+        let mut control = ControlReassembler::new();
+        // the server sends ROUTING, then HASHES; both are control, neither is tunnel data, and they never mix
+        for line in [
+            "ROUTING:START:1".to_owned(),
+            format!("ROUTING:1:1:{r}"),
+        ] {
+            assert!(ControlReassembler::is_chunked(line.as_bytes()));
+            assert_eq!(control.feed(line.as_bytes()), None);
+        }
+        assert_eq!(control.feed(b"HASHES:START:2"), None);
+        assert_eq!(control.feed(format!("HASHES:2:2:{h2}").as_bytes()), None);
+        assert_eq!(
+            control.feed(b"ROUTING:FINISH:1"),
+            Some(ControlMessage::Routing(routing.to_owned()))
+        );
+        assert_eq!(control.feed(format!("HASHES:1:2:{h1}").as_bytes()), None);
+        assert_eq!(control.feed(b"HASHES:FINISH:2"), Some(ControlMessage::Hashes(hashes.to_owned())));
+        // a client that never sees HASHES: (any stock server) builds nothing for it
+        let mut quiet = ControlReassembler::new();
+        assert_eq!(quiet.feed(b"ROUTING:START:1"), None);
+        assert!(quiet.hashes.is_none());
+        // «С сервера»: TURNLOGINS is control and chunked as HASHES; TUNCONF / TUNWORKERS, which start with T too, are not
+        let logins = r#"{"v":1,"groups":[[{"u":"u","p":"c","a":["turn:1.2.3.4:3478"],"e":9}]],"streams":10}"#;
+        let t = gz_b64(logins);
+        assert!(ControlReassembler::is_chunked(b"TURNLOGINS:START:1"));
+        assert!(!ControlReassembler::is_chunked(b"TUNCONF:10.8.0.2"));
+        assert!(crate::protocol::is_control_response(b"TURNLOGINS:START:1"));
+        assert_eq!(control.feed(b"TURNLOGINS:START:1"), None);
+        assert_eq!(control.feed(format!("TURNLOGINS:1:1:{t}").as_bytes()), None);
+        assert_eq!(control.feed(b"TURNLOGINS:FINISH:1"), Some(ControlMessage::TurnLogins(logins.to_owned())));
+        assert!(quiet.turn_logins.is_none());
+        assert!(crate::protocol::is_control_response(b"HASHES:START:1"));
+        // S9: NOTICE is control and chunked as HASHES; the whole set comes as one message, and its answers are one ack each
+        let set = r#"{"version":1,"notices":[{"id":"m1","rev":3,"text":"Работы\nв субботу","created_at":1,"expires_in":60}]}"#;
+        let n = gz_b64(set);
+        assert!(ControlReassembler::is_chunked(b"NOTICE:START:1"));
+        assert!(!ControlReassembler::is_chunked(&[0x4e, 0x00, 0x00, 0x54]), "an IPv4 header with options is tunnel data");
+        assert!(crate::protocol::is_control_response(b"NOTICE:START:1"));
+        assert_eq!(control.feed(b"NOTICE:START:1"), None);
+        assert_eq!(control.feed(format!("NOTICE:1:1:{n}").as_bytes()), None);
+        let message = control.feed(b"NOTICE:FINISH:1").unwrap();
+        assert_eq!(message, ControlMessage::Notices(set.to_owned()));
+        assert_eq!(message.answers(), ["NOTICEACK:m1:3"]);
+        assert!(ControlMessage::Hashes(hashes.to_owned()).answers().is_empty(), "only a set of messages is answered");
+        assert!(quiet.notices.is_none());
+        // the event the app reads carries the set as the server wrote it
+        let events = crate::events::Events::new(true);
+        events.control(message);
+        assert_eq!(events.captured(), [("NOTICES".to_owned(), serde_json::json!({"notices": set}).to_string())]);
+    }
+
+    #[test]
+    fn config_request_announces_h1() {
+        // the capability is field 6, after the six fields every 2.5 server reads (fields 0-5)
+        let request = crate::protocol::config_request("9000", "pw", 7, "salt", 1, None, None);
+        let fields: Vec<&str> = request.strip_prefix("GETCONF:").unwrap().split('|').collect();
+        assert_eq!(fields.len(), 7);
+        assert_eq!(fields[6], "caps=h1,c1,r1,i1");
     }
 
     #[test]

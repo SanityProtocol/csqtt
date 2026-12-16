@@ -20,23 +20,51 @@ pub(crate) fn collect_allocator_thread_heap() -> bool {
     false
 }
 
+#[path = "../shared/call_shape.rs"]
+mod call_shape;
+#[path = "../shared/ice.rs"]
+mod ice;
+#[path = "../shared/rtp_shape.rs"]
+mod rtp_shape;
 mod dataplane;
+#[path = "../shared/dion.rs"]
+mod dion;
+mod dion_server;
 #[path = "../shared/dtls.rs"]
 pub mod dtls;
+#[path = "../shared/ip_fragments.rs"]
+mod ip_fragments;
 mod model;
+#[path = "../shared/mss_clamp.rs"]
+mod mss_clamp;
 mod net_setup;
 mod packet;
 mod path_probe;
 mod protocol;
 mod proxy_route;
+mod swgpanel;
+mod swgpanel_desired;
+mod teams_links;
 mod tokio_io;
 mod tproxy;
 mod tun_device;
+#[path = "../shared/turn_logins.rs"]
+mod turn_logins;
+#[path = "../shared/vk_calls.rs"]
+mod vk_calls;
+mod vk_http;
+mod vk_server;
+#[path = "../shared/vk_teams.rs"]
+mod vk_teams;
+#[path = "../shared/vk_web.rs"]
+mod vk_web;
+mod watchdog;
 mod web_panel;
 #[path = "../shared/wire_protocol.rs"]
 mod wire_protocol;
 
 const WIRE_PROTOCOL_REVISION: &str = "CSQTT-WIRE-3";
+const VERSION_LINE: &str = concat!(env!("CARGO_PKG_VERSION"), " CSQTT-WIRE-3");
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
@@ -61,7 +89,8 @@ use tokio::{
 };
 
 #[derive(Parser, Debug)]
-#[command(name = "csqtt", version, about = "Сервер и консоль управления CSQTT")]
+// S6 / M-12: `csqtt --version` prints `csqtt <version> CSQTT-WIRE-3`, the staged binary's self-test (deploy v3)
+#[command(name = "csqtt", version = VERSION_LINE, about = "Сервер и консоль управления CSQTT")]
 struct Args {
     #[arg(long, hide = true)]
     protocol_revision: bool,
@@ -71,6 +100,10 @@ struct Args {
 
     #[arg(long, default_value_t = 46002, help = "HTTPS-порт веб-панели")]
     web_port: u16,
+
+    // D22 / M-17: 127.0.0.1 serves the panel only to a reverse proxy on the same host (amurcanov #32)
+    #[arg(long, default_value = "0.0.0.0", help = "Адрес веб-панели (127.0.0.1 — только для своего прокси на этом сервере; для HTTP-прокси, который пишет X-Forwarded-For, задайте CSQTT_TRUST_XFF=1)")]
+    web_bind: std::net::IpAddr,
 
     #[arg(long, default_value = "/etc/csqtt", help = "Каталог конфигурации")]
     config_dir: std::path::PathBuf,
@@ -103,7 +136,7 @@ struct Args {
         long,
         env = "CSQTT_PUBLIC_IP",
         default_value = "",
-        help = "Внешний IPv4-адрес сервера для клиентских ссылок"
+        help = "Внешний адрес сервера для клиентских ссылок: IP-адрес или домен"
     )]
     public_ip: String,
 
@@ -158,6 +191,74 @@ struct Args {
         help = "Число последних DPI-записей"
     )]
     samples: usize,
+
+    // ── swg-panel integration flags (all optional; absent → stock csqtt behaviour) ──
+    #[arg(long, help = "swg-panel: TUN interface name for multi-instance (stock: csqtt1)")]
+    iface: Option<String>,
+    #[arg(
+        long = "tun-addr",
+        help = "swg-panel: TUN gateway CIDR /24, e.g. 10.66.68.1/24 (stock: 10.66.67.1/24)"
+    )]
+    tun_addr: Option<String>,
+    #[arg(
+        long = "no-nat",
+        default_value_t = false,
+        help = "swg-panel: the node owns forwarding, NAT and the firewall — set no host sysctls and install no FORWARD/MASQUERADE rules"
+    )]
+    no_nat: bool,
+    #[arg(
+        long = "no-web",
+        default_value_t = false,
+        help = "swg-panel: run headless — no web admin panel (it binds 0.0.0.0), no TLS cert, and no DPI/syscalls monitor sockets; the panel owns all state via --desired"
+    )]
+    headless: bool,
+    #[arg(
+        long,
+        help = "swg-panel: declarative desired-passwords JSON, panel-owned (SIGHUP/mtime reload, no restart)"
+    )]
+    desired: Option<std::path::PathBuf>,
+    #[arg(
+        long = "max-passwords",
+        help = "swg-panel: accepted but inert since 2.5 (no password cap; the address pool bounds it); kept so installed units keep starting"
+    )]
+    max_passwords: Option<usize>,
+    #[arg(
+        long,
+        help = "this server's name on the host (stock: csqtt) — its systemd unit, netfilter tags, local-proxy table/mark and session cookie; a second server next to a stock one runs as e.g. csqtt25"
+    )]
+    instance: Option<String>,
+    #[arg(
+        long = "instance-slot",
+        help = "S4: the row of per-instance values (policy table, fwmark, TPROXY ports) a named instance takes, 1-7 (default 1, 2.5.3's side-instance values); the deployer picks a free one"
+    )]
+    instance_slot: Option<usize>,
+    #[arg(
+        long = "host-tuning",
+        value_enum,
+        default_value_t = swgpanel::HostTuning::Auto,
+        help = "S5: auto = forwarding, rp_filter, fq/bbr and the TCP knobs host-wide (2.5.3's set without IPv6 forwarding); off = only this server's own TUN. --no-nat implies off"
+    )]
+    host_tuning: swgpanel::HostTuning,
+
+    // P2 (deploy v3's read-back): print the main password of the store in this directory as one marker line, then exit. The
+    // deploy points it only at a private copy it took of a store, so loading may migrate or repair the copy, never a server's
+    // own; it reads a 2.5 store, a 2.1 one and 2.0.0's passwords.json alike, with no sqlite3 or python3 on the box.
+    #[arg(long = "read-store", hide = true)]
+    read_store: Option<std::path::PathBuf>,
+}
+
+/// `--read-store`'s report in deploy v3's line protocol (deploy-bundle/lib/marker.sh): the main password, escaped like every
+/// marker field, the server's «Звонки VK» (`own` | `hashes`), its main call provider (`vk` | `dion`, card p3-dion: the
+/// deploy's new profile takes it as the link's `prov`; a bundle before the card greps the lines it knows), then the end line. A directory with no store is an error (no end line, a non-zero exit), never an empty
+/// password that would read like a server's.
+fn read_store_report(dir: &std::path::Path) -> Result<String> {
+    if !model::holds_store(dir) {
+        bail!("no csqtt store in {}", dir.display());
+    }
+    let db = load_database(dir)?;
+    let password = db.main_password.replace('%', "%25").replace('|', "%7C").replace('\r', "%0D").replace('\n', "%0A");
+    // «Звонки VK» of the server (plan VK-ACCOUNT-ENTRY §4a.5): the deploy's profile takes the server's way from it
+    Ok(format!("CSQTT_RB|main_password|{password}\nCSQTT_RB|vk_calls|{}\nCSQTT_RB|prov|{}\nCSQTT_END|1\n", db.vk_calls(), db.prov()))
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -282,10 +383,15 @@ pub struct App {
     pub config_dir: std::path::PathBuf,
     pub listen: SocketAddr,
     pub web_port: u16,
+    pub web_bind: std::net::IpAddr,
     pub web_user: String,
     pub web_pass: String,
     pub web_secret_path: String,
     pub public_ip: Arc<RwLock<String>>,
+    /// `--public-ip` / CSQTT_PUBLIC_IP as the server was started with it (empty: none; `public_ip` then holds what was
+    /// detected). A configured address is what client links name, whatever address the panel was opened at
+    /// (web_panel::client_host).
+    pub configured_public_ip: String,
     pub secure_cookie: bool,
     pub sessions: DashMap<u64, Arc<Session>>,
     pub password_epochs: DashMap<String, Arc<protocol::PasswordEpochSlot>>,
@@ -302,6 +408,13 @@ pub struct App {
     pub logs: std::sync::Mutex<std::collections::VecDeque<String>>,
     pub logging_active: std::sync::atomic::AtomicBool,
     pub stream_debug_active: Arc<AtomicBool>,
+    /// Card p3-ice-in-channel (plan §3b.2): «Проверка по DTLS» as the dataplane reads it each tick — set from the store at
+    /// start and by its one writer after the store has it (the panel standalone, desired.json under `--desired`)
+    pub ice_lock: Arc<AtomicBool>,
+    /// Card p3-server-panel-fixes: «Только DTLS» (WRAP refused), the same way
+    pub dtls_only: Arc<AtomicBool>,
+    /// Card p3-ice-in-channel: addresses no key could be tied to since the server started (the dataplane counts them)
+    pub ice_unknown: Arc<AtomicU64>,
     pub log_file_path: std::path::PathBuf,
     pub proxy_route: RwLock<Option<Arc<proxy_route::ProxyRoute>>>,
     pub proxy_operation: tokio::sync::Mutex<()>,
@@ -315,6 +428,11 @@ pub struct App {
     pub restart_pending: AtomicBool,
     pub(crate) dataplane:
         std::sync::OnceLock<dataplane::DataplaneHandle<protocol::ProtocolCommand>>,
+    /// «С сервера»: the server's VK account and the TURN logins it hands out (vk_server.rs)
+    pub vk: vk_server::VkServer,
+    /// S9 (card p3-b8-notices): every NOTICE send, a connection's and a push's, one at a time — two sends to one session
+    /// would interleave their chunks, and a push between a GETCONF's read and its flag would miss that phone
+    pub notice_send: tokio::sync::Mutex<()>,
 }
 
 #[inline]
@@ -514,6 +632,7 @@ async fn cpu_loop(app: Arc<App>) {
         timer.tick().await;
         model::refresh_cached_now();
         protocol::refresh_monotonic_millis();
+        watchdog::beat_main();
         if let (Some(host_stat), Some(process_stat)) = (
             read_proc_text("/proc/stat", &mut host_stat_buffer),
             read_proc_text("/proc/self/stat", &mut process_stat_buffer),
@@ -533,6 +652,31 @@ async fn cpu_loop(app: Arc<App>) {
             app.cpu_cores.store(cores, Ordering::Relaxed);
             previous = Some(current);
         }
+    }
+}
+
+/// Card p3-ice-in-channel (the review's F2): a start more than this long after the last sign of a build that counts starts
+/// the count again — the panel then says from when, so an empty list after a rollback to an older build (which counts
+/// nothing) never reads as «no old apps»
+const ICE_COUNT_GAP_SECS: i64 = 86_400;
+
+fn ice_counting_starts(db: &mut model::Database, now: i64) {
+    if db.ice_count_since == 0 || now.saturating_sub(db.ice_count_seen) > ICE_COUNT_GAP_SECS {
+        db.ice_count_since = now;
+    }
+    db.ice_count_seen = now;
+}
+
+/// Once an hour the store says this build is counting (`ice_count_seen`; the start wrote it first).
+async fn ice_count_heartbeat(app: Arc<App>) {
+    let mut ticker = tokio::time::interval(Duration::from_secs(3_600));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await;
+    loop {
+        ticker.tick().await;
+        let mut db = app.db.write().await;
+        db.ice_count_seen = now();
+        app.db_persistence.submit(db.clone());
     }
 }
 
@@ -596,6 +740,85 @@ async fn shutdown_signal() {
     }
 }
 
+/// Days the panel's own certificate is valid for: ten years, as `openssl req -x509 -days 3650` (and run.sh's fallback)
+/// makes one. Not one year: once the leaf a phone pinned has expired, the app takes any new self-signed one, and nothing
+/// renews this one, so a short one would open every pinned phone's subscription refresh to an interceptor.
+const PANEL_CERT_DAYS: u64 = 3650;
+
+/// The address the panel's own certificate names: the panel's address as our runs write it («Адрес панели»,
+/// CSQTT_PANEL_HOST in the instance's env, the one run.sh's le_keep names too), else the one the box routes out from. Never
+/// `--public-ip` («Адрес подключения»): clients dial it, and it may be a forwarder in front of this box, whose address a
+/// certificate of this box must not carry (card p3-panel-no-fingerprint, the review's F1).
+fn panel_cert_address(panel_host: Option<String>, routed: impl FnOnce() -> Option<std::net::IpAddr>) -> String {
+    match panel_host.map(|host| host.trim().to_string()) {
+        Some(host) if !host.is_empty() => host,
+        _ => routed().map(|ip| ip.to_string()).unwrap_or_default(),
+    }
+}
+
+/// One DER element: `tag`, the length in its short or long form, `content`.
+fn der(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    match content.len() {
+        len @ 0..=0x7f => out.push(len as u8),
+        len @ 0x80..=0xff => out.extend([0x81, len as u8]),
+        len => out.extend([0x82, (len >> 8) as u8, len as u8]),
+    }
+    out.extend(content);
+    out
+}
+
+/// The web panel's self-signed certificate when it has none (card p3-panel-no-fingerprint, O2 of the DPI audit): what
+/// `openssl req -x509 -days 3650 -subj /CN=<address> -addext subjectAltName=<address>` makes, as run.sh's le_keep does —
+/// subject and issuer `CN=<address>`, ECDSA P-256, valid from now for [`PANEL_CERT_DAYS`], 20 random bytes of serial,
+/// and openssl's extensions in openssl's order: the key identifier (SHA-1 of the key), the authority's (the same), a
+/// critical CA:TRUE, then the address as the only name. rcgen writes none of its own: its order, and its serial (a hash of
+/// the key, which anyone recomputes), would say which tool made the certificate (the reviews' F2 and V1). Never rcgen's
+/// default (`CN=rcgen self signed cert`, 1975 to 4096) nor the box's hostname. No address known: `CN=localhost`, no name;
+/// an address that is no IP: a DNS name when it is printable ASCII of at most 253 bytes (as rcgen took one before), else
+/// the CN alone.
+fn panel_self_signed(address: &str) -> anyhow::Result<rcgen::CertifiedKey> {
+    let address = address.trim();
+    let mut params = rcgen::CertificateParams::new(Vec::<String>::new())?;
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    params.distinguished_name.push(
+        rcgen::DnType::CommonName,
+        if address.is_empty() { "localhost" } else { address },
+    );
+    let since_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    params.not_before = rcgen::date_time_ymd(1970, 1, 1) + Duration::from_secs(since_epoch.as_secs());
+    params.not_after = params.not_before + Duration::from_secs(PANEL_CERT_DAYS * 86_400);
+    let mut serial = [0u8; 20];
+    aws_lc_rs::rand::fill(&mut serial).map_err(|_| anyhow::anyhow!("no randomness for a certificate serial"))?;
+    serial[0] &= 0x7f;
+    params.serial_number = Some(rcgen::SerialNumber::from_slice(&serial));
+    let key_pair = rcgen::KeyPair::generate()?;
+    let key_id = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY, key_pair.public_key_raw());
+    let mut basic_constraints =
+        rcgen::CustomExtension::from_oid_content(&[2, 5, 29, 19], der(0x30, &der(0x01, &[0xff])));
+    basic_constraints.set_criticality(true);
+    params.custom_extensions = vec![
+        rcgen::CustomExtension::from_oid_content(&[2, 5, 29, 14], der(0x04, key_id.as_ref())),
+        rcgen::CustomExtension::from_oid_content(&[2, 5, 29, 35], der(0x30, &der(0x80, key_id.as_ref()))),
+        basic_constraints,
+    ];
+    let name = match address.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => Some(der(0x87, &ip.octets())),
+        Ok(std::net::IpAddr::V6(ip)) => Some(der(0x87, &ip.octets())),
+        Err(_) if !address.is_empty() && address.len() <= 253 && address.bytes().all(|b| b.is_ascii_graphic()) => {
+            Some(der(0x82, address.as_bytes()))
+        }
+        Err(_) => None,
+    };
+    if let Some(name) = name {
+        params.custom_extensions.push(rcgen::CustomExtension::from_oid_content(&[2, 5, 29, 17], der(0x30, &name)));
+    }
+    let cert = params.self_signed(&key_pair)?;
+    Ok(rcgen::CertifiedKey { cert, key_pair })
+}
+
 #[cfg(unix)]
 async fn web_tls_reload_loop(
     tls_config: axum_server::tls_rustls::RustlsConfig,
@@ -619,14 +842,15 @@ async fn web_tls_reload_loop(
 fn run_systemctl(action: &str) -> Result<()> {
     if std::env::var("CSQTT_SERVICE_MANAGER").is_ok_and(|value| value == "docker") {
         if action != "restart" {
-            bail!("для управления контейнером используйте docker start/stop csqtt");
+            bail!("для управления контейнером используйте docker start/stop {}", swgpanel::instance());
         }
         #[cfg(unix)]
         {
             let init_exe = std::fs::read_link("/proc/1/exe").ok();
             if init_exe.is_none() || init_exe != std::env::current_exe().ok() {
                 bail!(
-                    "PID 1 контейнера не является этим процессом; выполните docker restart csqtt"
+                    "PID 1 контейнера не является этим процессом; выполните docker restart {}",
+                    swgpanel::instance()
                 );
             }
             if unsafe { libc::kill(1, libc::SIGTERM) } == 0 {
@@ -641,15 +865,17 @@ fn run_systemctl(action: &str) -> Result<()> {
     #[cfg(unix)]
     {
         if unsafe { libc_geteuid() } != 0 {
-            bail!("для управления службой csqtt нужны права root");
+            bail!("для управления службой {} нужны права root", swgpanel::instance());
         }
     }
-    println!("[CLI] Выполняется systemctl {action} csqtt...");
+    // the unit THIS server runs as: a side instance's restart must never restart the stock server next to it
+    let unit = swgpanel::instance();
+    println!("[CLI] Выполняется systemctl {action} {unit}...");
     let mut command = std::process::Command::new("systemctl");
     if action == "restart" {
         command.arg("--no-block");
     }
-    let status = command.args([action, "csqtt"]).status();
+    let status = command.args([action, unit]).status();
     match status {
         Ok(s) if s.success() => {
             println!("[CLI] Готово");
@@ -670,7 +896,7 @@ static PANEL_RESTART_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 pub(crate) fn request_service_restart() -> Result<()> {
     if std::env::var("CSQTT_SERVICE_MANAGER").is_ok_and(|value| value == "systemd") {
         let sequence = PANEL_RESTART_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let unit = format!("csqtt-panel-restart-{}-{sequence}", std::process::id());
+        let unit = format!("{}-panel-restart-{}-{sequence}", swgpanel::instance(), std::process::id());
         let status = std::process::Command::new("systemd-run")
             .arg("--quiet")
             .arg(format!("--unit={unit}"))
@@ -678,7 +904,7 @@ pub(crate) fn request_service_restart() -> Result<()> {
             .arg("--timer-property=AccuracySec=100ms")
             .arg("--collect")
             .arg("/usr/bin/systemctl")
-            .args(["--no-block", "restart", "csqtt"])
+            .args(["--no-block", "restart", swgpanel::instance()])
             .status()
             .context("schedule delayed systemd restart with systemd-run")?;
         if status.success() {
@@ -942,6 +1168,11 @@ fn print_cli_help() {
 }
 
 fn main() -> Result<()> {
+    // M-176: whatever the server creates (database, logs, keys) is its owner's alone
+    #[cfg(unix)]
+    unsafe {
+        libc::umask(0o077);
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -968,6 +1199,16 @@ async fn async_main() -> Result<()> {
         let cmd = args_vec[1].as_str();
         match cmd {
             "start" | "stop" | "restart" => {
+                // The short form names no instance, so it is the stock server's: only a binary installed as `csqtt`
+                // takes it. A second server's binary (csqtt25) running `systemctl restart csqtt` would restart the
+                // stock server next to it.
+                let exe = std::path::Path::new(&args_vec[0])
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default();
+                if exe != swgpanel::DEFAULT_INSTANCE {
+                    bail!("укажите сервер: {exe} --instance <имя> --{cmd}");
+                }
                 return run_systemctl(cmd);
             }
             "dpi" => {
@@ -988,6 +1229,37 @@ async fn async_main() -> Result<()> {
         return Ok(());
     }
 
+    // before any instance config, lock, socket or TUN: the read-back touches nothing but the copy it is given
+    if let Some(dir) = &args.read_store {
+        print!("{}", read_store_report(dir)?);
+        return Ok(());
+    }
+
+    // swg-panel: lock in the per-instance config (instance/iface/subnet/desired) before anything reads it — the
+    // --start/--stop/--restart below act on this instance's unit, so it must be known before them.
+    let _ = args.max_passwords;
+    swgpanel::init(swgpanel::build(
+        args.iface.clone(),
+        args.tun_addr.clone(),
+        args.no_nat,
+        args.headless,
+        args.desired.clone(),
+        args.instance.clone(),
+        args.instance_slot,
+        args.host_tuning,
+    )?);
+
+    // As the short form above: without --instance the flag names the stock server's unit, which only a binary
+    // installed as `csqtt` may act on (`csqtt25 --restart` restarted the stock server next to it).
+    if (args.start || args.stop || args.restart) && args.instance.is_none() {
+        let exe = std::env::args()
+            .next()
+            .and_then(|a| std::path::Path::new(&a).file_name().and_then(|n| n.to_str()).map(str::to_owned))
+            .unwrap_or_default();
+        if exe != swgpanel::DEFAULT_INSTANCE {
+            bail!("укажите сервер: {exe} --instance <имя> --start|--stop|--restart");
+        }
+    }
     if args.start {
         return run_systemctl("start");
     }
@@ -1043,6 +1315,10 @@ async fn async_main() -> Result<()> {
     db.admin_id.clear();
     db.bot_token.clear();
     db.web_sessions.clear();
+    // S9: a standalone server's expired messages go at its start (under --desired they are swg-panel's: it removes them)
+    if swgpanel::desired_path().is_none() {
+        db.drop_expired_notices(model::now());
+    }
 
     let deploy_overrides_path = args.config_dir.join("deploy-overrides.json");
     let deploy_overrides_present = deploy_overrides_path.exists();
@@ -1092,11 +1368,21 @@ async fn async_main() -> Result<()> {
 
     let web_pass = if args.web_pass.is_empty() {
         let value = random_password() + &random_password();
-        println!("[INIT] generated web password: {value}");
+        // swg-panel: headless runs no web panel, so this password opens nothing — and a secret has no place in the journal.
+        if !swgpanel::headless() {
+            println!("[INIT] generated web password: {value}");
+        }
         value
     } else {
         args.web_pass
     };
+
+    // card p3-ice-in-channel (plan §3b.2): the lock's counts start with the first start of a build that keeps them (and
+    // again after a gap, the review's F2), the unknown count with each start
+    let started = now();
+    ice_counting_starts(&mut db, started);
+    db.ice_unknown = format!("0 {started}");
+    let (ice_lock, dtls_only) = (!db.ice_lock_off, !db.dtls_only_off);
 
     save_database(&args.config_dir, &db)?;
     if deploy_overrides_path.exists() {
@@ -1115,6 +1401,7 @@ async fn async_main() -> Result<()> {
         tokio::sync::watch::channel(db.auto_restart_interval_hours());
     let startup_main_password = db.main_password.clone();
     let initial_public_ip = args.public_ip.trim().to_string();
+    let configured_public_ip = initial_public_ip.clone();
     let public_ip_arc = Arc::new(RwLock::new(initial_public_ip));
     let app = Arc::new(App {
         db_persistence: DatabasePersistence::new(args.config_dir.clone())?,
@@ -1124,10 +1411,12 @@ async fn async_main() -> Result<()> {
         config_dir: args.config_dir.clone(),
         listen: args.listen,
         web_port: args.web_port,
+        web_bind: args.web_bind,
         web_user: args.web_user,
         web_pass,
         web_secret_path: args.web_secret_path.trim().trim_matches('/').to_string(),
         public_ip: public_ip_arc.clone(),
+        configured_public_ip,
         secure_cookie: args.secure_cookie,
         sessions: DashMap::new(),
         password_epochs: DashMap::new(),
@@ -1139,11 +1428,14 @@ async fn async_main() -> Result<()> {
         total_connections: AtomicU64::new(0),
         cpu_percent: AtomicU64::new(0),
         cpu_cores: AtomicU64::new(1),
-        started: now(),
+        started,
         derived_keys: DashMap::new(),
         logs: std::sync::Mutex::new(std::collections::VecDeque::with_capacity(LOG_RING_CAPACITY)),
         logging_active: std::sync::atomic::AtomicBool::new(logging_active_val),
         stream_debug_active: Arc::new(AtomicBool::new(false)),
+        ice_lock: Arc::new(AtomicBool::new(ice_lock)),
+        dtls_only: Arc::new(AtomicBool::new(dtls_only)),
+        ice_unknown: Arc::new(AtomicU64::new(0)),
         log_file_path: args.config_dir.join("csqtt.log"),
         proxy_route: RwLock::new(None),
         proxy_operation: tokio::sync::Mutex::new(()),
@@ -1156,6 +1448,8 @@ async fn async_main() -> Result<()> {
         auto_restart_interval_tx,
         restart_pending: AtomicBool::new(false),
         dataplane: std::sync::OnceLock::new(),
+        vk: vk_server::VkServer::new(args.config_dir.clone(), Box::new(vk_http::Https::new(&args.config_dir))),
+        notice_send: tokio::sync::Mutex::new(()),
     });
 
     {
@@ -1182,7 +1476,7 @@ async fn async_main() -> Result<()> {
         });
     }
 
-    log_event(&app, "INFO", "SYSTEM", " CSQTT Server 2.5.0");
+    log_event(&app, "INFO", "SYSTEM", " CSQTT Server 2.6.0 (SanityProtocol build of amurcanov 2.5.0)");
     log_event(
         &app,
         "INFO",
@@ -1190,86 +1484,112 @@ async fn async_main() -> Result<()> {
         &format!(" RTP AEAD: {}", app.listen),
     );
     log_event(&app, "INFO", "SYSTEM", " Tunnel: Userspace TUN (CSQTT)");
-    log_event(
-        &app,
-        "INFO",
-        "SYSTEM",
-        &format!(" Web: 0.0.0.0:{}", app.web_port),
-    );
+    // swg-panel: headless binds no web port — say so rather than name an address nothing listens on.
+    let web_line = if swgpanel::headless() {
+        " Web: off (--no-web)".to_owned()
+    } else {
+        format!(" Web: {}", SocketAddr::new(app.web_bind, app.web_port))
+    };
+    log_event(&app, "INFO", "SYSTEM", &web_line);
 
     let web_app = app.clone();
-    let diagnostic_app = app.clone();
 
-    tokio::spawn(async move {
-        if let Err(e) = protocol::run_dpi_server().await {
-            eprintln!("[DPI] Server listener error: {e}");
-        }
-    });
-
-    tokio::spawn(async move {
-        if let Err(e) = protocol::run_syscalls_server(diagnostic_app).await {
-            eprintln!("[SYSCALLS] Server listener error: {e}");
-        }
-    });
-
-    tokio::spawn(auto_restart_loop(app.clone(), auto_restart_interval_rx));
-
-    let cert_path = app.config_dir.join("web_cert.pem");
-    let key_path = app.config_dir.join("web_key.pem");
-    if !cert_path.exists() && !key_path.exists() {
-        let mut subject_alt_names = vec!["localhost".to_string(), "127.0.0.1".to_string()];
-        if let Ok(hostname) = std::fs::read_to_string("/etc/hostname") {
-            let hostname = hostname.trim().to_string();
-            if !hostname.is_empty() {
-                subject_alt_names.push(hostname);
+    // swg-panel: the DPI (46003) + syscalls (46004) sockets only serve csqtt's own `dpi`/`syscalls` monitor
+    // CLIs, which we never use; their fixed loopback ports also collide on a multi-instance node (S4: off for a named
+    // instance too).
+    if swgpanel::diag_sockets() {
+        let diagnostic_app = app.clone();
+        tokio::spawn(async move {
+            if let Err(e) = protocol::run_dpi_server().await {
+                eprintln!("[DPI] Server listener error: {e}");
             }
-        }
-        if let Ok(probe) = std::net::UdpSocket::bind("0.0.0.0:0") {
-            let _ = probe.set_nonblocking(true);
-            if probe.connect("8.8.8.8:53").is_ok()
-                && let Ok(addr) = probe.local_addr()
-                && !addr.ip().is_loopback()
-            {
-                subject_alt_names.push(addr.ip().to_string());
+        });
+
+        tokio::spawn(async move {
+            if let Err(e) = protocol::run_syscalls_server(diagnostic_app).await {
+                eprintln!("[SYSCALLS] Server listener error: {e}");
             }
-        }
-        if let Ok(cert) = rcgen::generate_simple_self_signed(subject_alt_names) {
-            let cert_pem = cert.cert.pem();
-            let key_pem = cert.key_pair.serialize_pem();
-            let _ = tokio::fs::write(&cert_path, cert_pem).await;
-            let _ = tokio::fs::write(&key_path, key_pem).await;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ =
-                    tokio::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))
-                        .await;
-            }
-        }
-    } else if !cert_path.exists() || !key_path.exists() {
-        anyhow::bail!(
-            "incomplete WEB TLS certificate pair in {}; restore both web_cert.pem and web_key.pem",
-            app.config_dir.display()
-        );
+        });
     }
 
-    let tls_config = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert_path, &key_path)
-        .await
-        .context("load web cert")?;
+    // swg-panel: headless has no web panel to set the interval, and its unit (swg-noded's) restarts only on failure —
+    // a scheduled self-restart (a clean exit 0) from a copied or adopted store would leave the server down for good
+    if !swgpanel::headless() {
+        tokio::spawn(auto_restart_loop(app.clone(), auto_restart_interval_rx));
+    }
 
-    #[cfg(unix)]
-    tokio::spawn(web_tls_reload_loop(
-        tls_config.clone(),
-        cert_path.clone(),
-        key_path.clone(),
-    ));
+    // swg-panel: headless (--no-web) runs no web admin panel, so skip its self-signed cert generation,
+    // the TLS config it loads and the reload loop that watches it — all three exist only to serve that
+    // panel, which binds 0.0.0.0 and is redundant where the swg-panel owns state via --desired.
+    let tls_config = if swgpanel::headless() {
+        None
+    } else {
+        let cert_path = app.config_dir.join("web_cert.pem");
+        let key_path = app.config_dir.join("web_key.pem");
+        if !cert_path.exists() && !key_path.exists() {
+            let address = panel_cert_address(std::env::var("CSQTT_PANEL_HOST").ok(), || {
+                let probe = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+                let _ = probe.set_nonblocking(true);
+                probe.connect("8.8.8.8:53").ok()?;
+                let ip = probe.local_addr().ok()?.ip();
+                (!ip.is_loopback()).then_some(ip)
+            });
+            if let Ok(cert) = panel_self_signed(&address) {
+                let cert_pem = cert.cert.pem();
+                let key_pem = cert.key_pair.serialize_pem();
+                let _ = tokio::fs::write(&cert_path, cert_pem).await;
+                let _ = tokio::fs::write(&key_path, key_pem).await;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        tokio::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))
+                            .await;
+                }
+            }
+        } else if !cert_path.exists() || !key_path.exists() {
+            anyhow::bail!(
+                "incomplete WEB TLS certificate pair in {}; restore both web_cert.pem and web_key.pem",
+                app.config_dir.display()
+            );
+        }
+
+        let tls_config = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert_path, &key_path)
+            .await
+            .context("load web cert")?;
+
+        #[cfg(unix)]
+        tokio::spawn(web_tls_reload_loop(
+            tls_config.clone(),
+            cert_path.clone(),
+            key_path.clone(),
+        ));
+
+        Some(tls_config)
+    };
 
     let protocol_runtime = protocol::start(app.clone()).await?;
+    // S2: from here on both loops tick, and a stall of either exits the process so its supervisor restarts it
+    watchdog::spawn();
     let mut protocol_status = protocol_runtime.status_receiver();
-    let mut web_task = tokio::spawn(async move { web_panel::run(web_app, tls_config).await });
+    let mut web_task = match tls_config {
+        // swg-panel: a never-completing task fills the web_task slot under --no-web so the select! below
+        // keeps its shape — its "web server stopped" arm simply never fires.
+        None => tokio::spawn(async { std::future::pending::<anyhow::Result<()>>().await }),
+        Some(tls_config) => tokio::spawn(async move { web_panel::run(web_app, tls_config).await }),
+    };
     tokio::spawn(protocol::session_janitor(app.clone()));
-    tokio::spawn(protocol::password_janitor(app.clone()));
+    tokio::spawn(protocol::turn_logins_sweep(app.clone()));
+    tokio::spawn(teams_links::keeper(app.clone()));
+    // swg-panel: under --desired the panel owns expiry (it rewrites desired.json), so csqtt's own expiry
+    // janitor is disabled to avoid two writers pruning the same set. Without --desired it runs as stock.
+    if let Some(desired) = swgpanel::desired_path().cloned() {
+        tokio::spawn(swgpanel_desired_loop(app.clone(), desired));
+    } else {
+        tokio::spawn(protocol::password_janitor(app.clone()));
+    }
     tokio::spawn(password_epoch_sweeper(app.clone()));
+    tokio::spawn(ice_count_heartbeat(app.clone()));
 
     tokio::spawn(cpu_loop(app.clone()));
 
@@ -1279,7 +1599,8 @@ async fn async_main() -> Result<()> {
     let mut web_completed = false;
     let mut terminal_error = None;
     tokio::select! {
-        _ = shutdown_signal() => {}
+        // card p3-server-gone: a stop by a signal says so to every session while the dataplane still runs
+        _ = shutdown_signal() => protocol::notify_stop(&app).await,
         result = &mut web_task => {
             web_completed = true;
             terminal_error = Some(match result {
@@ -1318,6 +1639,8 @@ async fn async_main() -> Result<()> {
         if let Some(route) = proxy_route {
             route.deactivate().await;
         }
+        // the TUN goes with the process; a rule keyed on its name must not outlive it (a downgrade, another server)
+        let _ = proxy_route::apply_egress(None, false).await;
     };
     if tokio::time::timeout(Duration::from_secs(6), proxy_cleanup)
         .await
@@ -1347,6 +1670,440 @@ async fn async_main() -> Result<()> {
         Some(error) => Err(error),
         None => Ok(()),
     }
+}
+
+// ── swg-panel: declarative desired-passwords reconcile (panel owns the set; csqtt owns address/traffic) ──
+#[derive(serde::Deserialize, Default)]
+struct SwgDesiredFile {
+    #[serde(default)]
+    passwords: Vec<SwgDesiredPw>,
+    // One routing rule for every password of this server (the panel's App routing). Absent → no rule.
+    #[serde(default)]
+    app_routing: Option<SwgAppRouting>,
+    // card p3-ice-in-channel (plan §3b.4): the panel's «Проверка по DTLS» for this instance; card p3-server-panel-fixes
+    // (the operator, 2026-12-13: «Everywhere, swg too»): absent → on, `false` → off
+    #[serde(default)]
+    ice_lock: Option<bool>,
+    // card p3-server-panel-fixes: «Только DTLS» (WRAP refused) the same way; absent → on
+    #[serde(default)]
+    dtls_only: Option<bool>,
+    // card p3-swg-vk-calls (swg card csqtt-26, CALL-PROVIDERS §6.2): «Звонки» — own | hashes | server. Under --desired there is
+    // no web panel, so the swg panel sets the way only here; absent or unknown → «Свой звонок», as the store reads it
+    #[serde(default)]
+    vk_calls: Option<String>,
+    // card p3-swg-server: «Провайдер» — "dion", else VK (absent: a panel before card calls writes none)
+    #[serde(default)]
+    prov: Option<String>,
+    // card p3-swg-server: the server's own VK / Dion account, given once per `id` (swgpanel_desired.rs). Each read on its own
+    // there, so a give of a wrong shape is ignored and never holds back the passwords, as a strict field would
+    #[serde(default)]
+    vk_account: Option<serde_json::Value>,
+    #[serde(default)]
+    dion_account: Option<serde_json::Value>,
+    // S9 (card p3-b8-notices): the messages to the clients — the file is the whole set (absent or empty: none). Read raw and
+    // parsed one by one (swgpanel_notices), so a malformed message, or a `notices` that is no list, never refuses the file
+    // and with it every password's reconcile
+    #[serde(default)]
+    notices: serde_json::Value,
+}
+
+// One message of desired.json's `notices` (docs/CSQTT-B8-NOTICES-PLAN.md §4): the panel's id and rev (it raises rev when
+// the text changes, only then — a failover copy gets the same ids and revs), `to` = "all" or a list of the file's passwords
+#[derive(serde::Deserialize)]
+struct SwgNotice {
+    id: String,
+    rev: u32,
+    text: String,
+    created_at: i64,
+    expires_at: i64,
+    to: serde_json::Value,
+}
+
+// The messages desired.json asks for at `now`: each valid one (an id of [A-Za-z0-9_-]{1,32}, the first of a repeated id, a
+// rev ≥ 1, a clean text, a `to` the server reads, shown at most 90 days), unexpired, the 20 newest by created_at. What is
+// skipped is said once a reconcile in the log; the rest of the file is read as always.
+fn swgpanel_notices(desired: &SwgDesiredFile, now: i64) -> std::collections::BTreeMap<String, model::Notice> {
+    let mut wanted: Vec<model::Notice> = Vec::new();
+    let mut skipped = 0usize;
+    let items = match &desired.notices {
+        serde_json::Value::Array(items) => items.as_slice(),
+        serde_json::Value::Null => &[],
+        _ => {
+            eprintln!("[DESIRED] notices: not a list, no messages");
+            &[]
+        }
+    };
+    for item in items {
+        let parsed = serde_json::from_value::<SwgNotice>(item.clone()).ok().and_then(|n| {
+            let to = match &n.to {
+                serde_json::Value::String(all) if all == "all" => model::NoticeTo::All,
+                serde_json::Value::Array(list) => model::NoticeTo::Passwords(
+                    list.iter().filter_map(|p| p.as_str().filter(|p| !p.is_empty()).map(str::to_owned)).collect(),
+                ),
+                _ => return None,
+            };
+            let text = model::clean_notice_text(&n.text).ok()?;
+            let ok = model::valid_notice_id(&n.id)
+                && n.rev > 0
+                && n.expires_at > n.created_at
+                && n.expires_at - n.created_at <= model::NOTICE_DAYS_MAX * 86_400
+                && !wanted.iter().any(|w| w.id == n.id);
+            ok.then(|| model::Notice { id: n.id, rev: n.rev, text, created_at: n.created_at, expires_at: n.expires_at, to, ..Default::default() })
+        });
+        match parsed {
+            Some(notice) if notice.expires_at > now => wanted.push(notice),
+            Some(_) => {}
+            None => skipped += 1,
+        }
+    }
+    if skipped > 0 {
+        eprintln!("[DESIRED] notices: {skipped} malformed message(s) skipped");
+    }
+    wanted.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
+    if wanted.len() > model::NOTICES_LIVE_MAX {
+        eprintln!("[DESIRED] notices: {} live, the {} newest kept", wanted.len(), model::NOTICES_LIVE_MAX);
+        wanted.truncate(model::NOTICES_LIVE_MAX);
+    }
+    wanted.into_iter().map(|n| (n.id.clone(), n)).collect()
+}
+
+// The store's messages made what desired.json asks: a new rev replaces its message and drops its acks; a change of anything
+// else keeps them; a message the file no longer holds goes. Returns whether the store changed.
+fn swgpanel_apply_notices(db: &mut model::Database, wanted: std::collections::BTreeMap<String, model::Notice>) -> bool {
+    let mut changed = false;
+    let before = db.notices.len();
+    db.notices.retain(|id, _| wanted.contains_key(id));
+    changed |= db.notices.len() != before;
+    for (id, notice) in wanted {
+        match db.notices.get_mut(&id) {
+            Some(held) if held.rev == notice.rev => {
+                if held.text != notice.text || held.created_at != notice.created_at || held.expires_at != notice.expires_at || held.to != notice.to {
+                    held.text = notice.text;
+                    held.created_at = notice.created_at;
+                    held.expires_at = notice.expires_at;
+                    held.to = notice.to;
+                    changed = true;
+                }
+            }
+            _ => {
+                db.notices.insert(id, notice);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+// The panel's App routing, in its own words; mapped onto csqtt's RoutingRule by swgpanel_app_rule. The panel validates it
+// (a "tunnel"/"only" mode always carries a list) — upstream validates nothing.
+#[derive(serde::Deserialize, Default, Clone)]
+struct SwgAppRouting {
+    #[serde(default)]
+    apps_mode: String, // "all" | "except" | "only"
+    #[serde(default)]
+    packages: Vec<String>,
+    #[serde(default)]
+    domains_mode: String, // "direct" (blacklist: the listed bypass the tunnel) | "tunnel" (whitelist: only the listed use it)
+    #[serde(default)]
+    domains: Vec<String>,
+    #[serde(default)]
+    template_domains: bool,
+    #[serde(default)]
+    ips_mode: String, // "direct" | "tunnel"
+    #[serde(default)]
+    ips: Vec<String>,
+}
+
+const SWG_RULE_ID: &str = "swg";
+
+// A per-password rule's id: "swg-" + 16 hex of SHA-256 over the rule's content, so passwords asking for the same rule share
+// one row, and an unchanged rule keeps its id across reconciles (no churn in the store).
+fn swgpanel_rule_id(rule: &model::RoutingRule) -> String {
+    use sha2::{Digest, Sha256};
+    let mut keyed = rule.clone();
+    keyed.id.clear();
+    let digest = Sha256::digest(serde_json::to_vec(&keyed).unwrap_or_default());
+    format!("swg-{}", hex::encode(&digest[..8]))
+}
+
+// The rule the panel's App routing asks for, or None when it asks for nothing (no rule is sent at all then).
+fn swgpanel_app_rule(r: &SwgAppRouting) -> Option<model::RoutingRule> {
+    let only_apps = r.apps_mode == "only";
+    let packages = if r.apps_mode == "except" || only_apps { r.packages.clone() } else { Vec::new() };
+    let domains_whitelist = r.domains_mode == "tunnel";
+    let template = r.template_domains && !domains_whitelist; // the built-in list is a direct list
+    let ips_whitelist = r.ips_mode == "tunnel";
+    if packages.is_empty() && !only_apps && r.domains.is_empty() && !template && !domains_whitelist
+        && r.ips.is_empty() && !ips_whitelist
+    {
+        return None;
+    }
+    Some(model::RoutingRule {
+        id: SWG_RULE_ID.to_owned(),
+        name: "swg-panel".to_owned(),
+        is_whitelist: only_apps,
+        packages,
+        template_domains: template,
+        direct_domains: r.domains.clone(),
+        domains_is_whitelist: domains_whitelist,
+        ip_is_whitelist: ips_whitelist,
+        ips: r.ips.clone(),
+    })
+}
+
+#[derive(serde::Deserialize)]
+struct SwgDesiredPw {
+    password: String,
+    #[serde(default)]
+    expires_at: i64,
+    #[serde(default)]
+    vk_hash: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    is_deactivated: bool,
+    // This password's own App routing, overriding the server's: absent → the server's rule; present → its own rule, and
+    // one with everything at its default means NO rule for it, whatever the server's says.
+    #[serde(default)]
+    app_routing: Option<SwgAppRouting>,
+}
+
+// Watch desired.json and reconcile on start, on SIGHUP, and on mtime change (3s poll). desired.json is the
+// panel's INPUT (sole writer); the csqtt.db store is csqtt's OUTPUT (sole writer) → no write race.
+async fn swgpanel_desired_loop(app: Arc<App>, path: std::path::PathBuf) {
+    // card p3-swg-server: the accounts' gives go to a task of their own (a VK or Dion check takes seconds), and the live
+    // streams are written for the panel
+    let (gives, wanted) = tokio::sync::watch::channel(swgpanel_desired::Gives::default());
+    tokio::spawn(swgpanel_desired::accounts_loop(app.clone(), wanted));
+    tokio::spawn(swgpanel_desired::streams_loop(app.clone()));
+    if let Some(given) = swgpanel_reconcile_desired(&app, &path).await {
+        gives.send_replace(given);
+    }
+    let mut last = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+    let mut ticker = tokio::time::interval(Duration::from_secs(3));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut ticks = 0u32;
+    loop {
+        let hup = async {
+            match sighup.as_mut() {
+                Some(s) => {
+                    s.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            _ = ticker.tick() => {
+                // once a minute: an expiry passes with no change to the file, and its live sessions must end
+                ticks = ticks.wrapping_add(1);
+                if ticks % 20 == 0 {
+                    protocol::cut_expired_password_sessions(&app).await;
+                }
+                let m = std::fs::metadata(&path).and_then(|md| md.modified()).ok();
+                if m != last {
+                    last = m;
+                    if let Some(given) = swgpanel_reconcile_desired(&app, &path).await {
+                        gives.send_replace(given);
+                    }
+                }
+            }
+            _ = hup => {
+                if let Some(given) = swgpanel_reconcile_desired(&app, &path).await {
+                    gives.send_replace(given);
+                }
+                last = std::fs::metadata(&path).and_then(|md| md.modified()).ok();
+            }
+        }
+    }
+}
+
+// App routing onto the store: the server's rule ("swg") for every password, unless a password carries its own (a rule shared by
+// content, "swg-<hash>"), or its own empty one (no rule). Every "swg*" rule no password uses any more is dropped. Returns
+// whether the store changed.
+fn swgpanel_apply_routing(db: &mut model::Database, desired: &SwgDesiredFile, main_pw: &str) -> bool {
+    let mut changed = false;
+    let server_rule = desired.app_routing.as_ref().and_then(swgpanel_app_rule);
+    let mut wanted: std::collections::BTreeMap<String, model::RoutingRule> = std::collections::BTreeMap::new();
+    for d in desired.passwords.iter().filter(|p| !p.password.is_empty() && p.password != main_pw) {
+        let rule = match &d.app_routing {
+            Some(own) => swgpanel_app_rule(own).map(|mut r| {
+                r.id = swgpanel_rule_id(&r);
+                r
+            }),
+            None => server_rule.clone(),
+        };
+        let id = rule.as_ref().map(|r| r.id.clone()).unwrap_or_default();
+        if let Some(r) = rule {
+            wanted.insert(r.id.clone(), r);
+        }
+        if let Some(entry) = db.passwords.get_mut(&d.password)
+            && entry.routing_rule_id != id
+        {
+            entry.routing_rule_id = id;
+            changed = true;
+        }
+    }
+    let stale: Vec<String> = db
+        .routing_rules
+        .keys()
+        .filter(|k| (k.as_str() == SWG_RULE_ID || k.starts_with("swg-")) && !wanted.contains_key(*k))
+        .cloned()
+        .collect();
+    for k in stale {
+        db.routing_rules.remove(&k);
+        changed = true;
+    }
+    for (id, rule) in wanted {
+        if db.routing_rules.get(&id) != Some(&rule) {
+            db.routing_rules.insert(id, rule);
+            changed = true;
+        }
+    }
+    changed
+}
+
+// Returns the accounts' gives the file holds (card p3-swg-server), None when it could not be read — the gives then stay
+// as they were.
+async fn swgpanel_reconcile_desired(app: &Arc<App>, path: &std::path::Path) -> Option<swgpanel_desired::Gives> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(_) => return None, // absent/unreadable → never wipe live passwords on a transient read error
+    };
+    let desired: SwgDesiredFile = match serde_json::from_str(&text) {
+        Ok(d) => d,
+        Err(error) => {
+            eprintln!("[DESIRED] parse {}: {error}", path.display());
+            return None;
+        }
+    };
+    let want: std::collections::HashMap<&str, &SwgDesiredPw> = desired
+        .passwords
+        .iter()
+        .filter(|p| !p.password.is_empty())
+        .map(|p| (p.password.as_str(), p))
+        .collect();
+    // Passwords whose live sessions must end: removed, or just deactivated — what the stock web panel's
+    // client_delete / client_toggle do. A session of a password that stays usable is never touched.
+    let mut cut: Vec<String> = Vec::new();
+    let mut removed: Vec<String> = Vec::new();
+    let mut changed = false;
+    let notices_changed;
+    {
+        let mut db = app.db.write().await;
+        let main_pw = db.main_password.clone();
+        removed.extend(
+            db.passwords
+                .keys()
+                .filter(|k| **k != main_pw && !want.contains_key(k.as_str()))
+                .cloned(),
+        );
+        for k in &removed {
+            db.passwords.remove(k);
+            changed = true;
+        }
+        // add new / update the panel-owned fields (never ip / up_bytes / down_bytes — csqtt owns those). In file
+        // order, so new passwords take addresses in the order the panel lists them.
+        for d in desired.passwords.iter().filter(|p| !p.password.is_empty()) {
+            let pw = &d.password.as_str();
+            if *pw == main_pw {
+                continue;
+            }
+            match db.passwords.get_mut(*pw) {
+                Some(entry) => {
+                    if entry.expires_at != d.expires_at
+                        || entry.vk_hash != d.vk_hash
+                        || entry.vk_hashes != d.vk_hash
+                        || entry.name != d.name
+                        || entry.is_deactivated != d.is_deactivated
+                    {
+                        if d.is_deactivated && !entry.is_deactivated {
+                            cut.push((*pw).to_owned());
+                        }
+                        entry.expires_at = d.expires_at;
+                        entry.vk_hash = d.vk_hash.clone();
+                        entry.vk_hashes = d.vk_hash.clone();
+                        entry.name = d.name.clone();
+                        entry.is_deactivated = d.is_deactivated;
+                        changed = true;
+                    }
+                }
+                None => {
+                    // as the stock web panel's client_create: the address and the subscription id are given here
+                    // --desired: one device per password, each session on its own row's address, so the rows alone
+                    // decide, as before B6 (a peer deleted and another added in one update: the freed address at once)
+                    let ip = model::get_next_ip(&db, &Default::default()).unwrap_or_default();
+                    db.passwords.insert(
+                        (*pw).to_owned(),
+                        model::PasswordEntry {
+                            ip,
+                            expires_at: d.expires_at,
+                            vk_hash: d.vk_hash.clone(),
+                            vk_hashes: d.vk_hash.clone(),
+                            name: d.name.clone(),
+                            is_deactivated: d.is_deactivated,
+                            sub_uuid: model::random_uuid_v4(),
+                            ..Default::default()
+                        },
+                    );
+                    changed = true;
+                }
+            }
+        }
+        changed |= swgpanel_apply_routing(&mut db, &desired, &main_pw);
+        notices_changed = swgpanel_apply_notices(&mut db, swgpanel_notices(&desired, model::now()));
+        // card p3-ice-in-channel: the switches are the panel's here — kept in the store as standalone, the dataplane told
+        // after; they change no credential. Absent = on (card p3-server-panel-fixes)
+        let (ice_lock, dtls_only) = (desired.ice_lock.unwrap_or(true), desired.dtls_only.unwrap_or(true));
+        let switches_changed = db.ice_lock_off != !ice_lock || db.dtls_only_off != !dtls_only;
+        db.ice_lock_off = !ice_lock;
+        db.dtls_only_off = !dtls_only;
+        // card p3-swg-vk-calls: the way is the panel's too — stored as the web panel stores it ("" = own); a change wakes the
+        // keeper at once (its Teams links exist only under «По ссылкам», D21; «С сервера» logins only under its way). No
+        // «С сервера only while logins work» check here (the web panel's D8): the panel decides, and a run that gets no
+        // login falls back to its own call (CALL-PROVIDERS §2.2 rule 3)
+        let vk_calls = match desired.vk_calls.as_deref() {
+            Some(model::VK_CALLS_HASHES) => model::VK_CALLS_HASHES,
+            Some(model::VK_CALLS_SERVER) => model::VK_CALLS_SERVER,
+            _ => "",
+        };
+        let calls_changed = db.vk_calls != vk_calls;
+        if calls_changed {
+            db.vk_calls = vk_calls.to_owned();
+        }
+        // card p3-swg-server: the provider the same way ("" = VK, as the web panel stores it); the mint reads it at once,
+        // and a change wakes the keeper as the web panel's settings do
+        let prov = if desired.prov.as_deref() == Some(model::PROV_DION) { model::PROV_DION } else { "" };
+        let prov_changed = db.prov != prov;
+        if prov_changed {
+            db.prov = prov.to_owned();
+        }
+        if changed || switches_changed || calls_changed || prov_changed || notices_changed {
+            app.db_persistence.submit(db.clone());
+        }
+        app.ice_lock.store(ice_lock, Ordering::Relaxed);
+        app.dtls_only.store(dtls_only, Ordering::Relaxed);
+        if calls_changed || prov_changed {
+            app.vk.teams_wake.notify_one();
+        }
+    }
+    for pw in &removed {
+        app.derived_keys.remove(pw);
+    }
+    for pw in removed.iter().chain(&cut) {
+        protocol::drop_password_sessions(app, pw);
+    }
+    if changed
+        && let Err(error) = protocol::refresh_credentials(app).await
+    {
+        eprintln!("[DESIRED] refresh credentials: {error:#}");
+    }
+    // S9: a change of the messages reaches the phones that are connected now (a removed or switched-off password's sessions
+    // are dropped above; a new one has none yet)
+    if notices_changed {
+        protocol::push_notices(app).await;
+    }
+    Some(swgpanel_desired::Gives::of(desired.vk_account.as_ref(), desired.dion_account.as_ref()))
 }
 
 async fn run_tproxy_child(
@@ -1518,6 +2275,7 @@ async fn local_proxy_monitor_loop(app: Arc<App>) {
         };
 
         let Some(profile) = profile else {
+            note_egress(&app, proxy_route::apply_egress(None, false).await);
             *write_unpoison(&app.proxy_health_error) = None;
             let old = app.proxy_route.write().await.take();
             if let Some(route) = old {
@@ -1542,11 +2300,13 @@ async fn local_proxy_monitor_loop(app: Arc<App>) {
         };
         if let Some(route) = current {
             if route.is_alive() && route.matches(&profile) {
-                if !proxy_route::port_is_listening(profile.port).await {
+                if !proxy_route::port_is_listening(profile.socks_addr()).await {
                     *write_unpoison(&app.proxy_health_error) =
-                        Some(format!("Порт {} не отвечает", profile.port));
+                        Some(format!("SOCKS5 {} не отвечает", profile.socks_addr()));
                     app.proxy_port_listening
                         .store(false, std::sync::atomic::Ordering::Release);
+                    // block first: deactivate removes the TPROXY rules, and a packet between the two would leave direct
+                    note_egress(&app, proxy_route::apply_egress(Some(&profile), false).await);
                     let failed = app.proxy_route.write().await.take();
                     if let Some(failed) = failed {
                         failed.deactivate().await;
@@ -1556,8 +2316,9 @@ async fn local_proxy_monitor_loop(app: Arc<App>) {
                         "WARNING",
                         "PROXY",
                         &format!(
-                            "SOCKS5 port {} is no longer listening; clients switched to the direct route",
-                            profile.port
+                            "SOCKS5 {} is no longer listening; {}",
+                            profile.socks_addr(),
+                            egress_words(&profile)
                         ),
                     );
                     schedule_proxy_shutdown_compaction(&app);
@@ -1575,6 +2336,8 @@ async fn local_proxy_monitor_loop(app: Arc<App>) {
                 continue;
             }
 
+            // a profile edit or a dead TPROXY child: block before the old route goes, until the new one is up
+            note_egress(&app, proxy_route::apply_egress(Some(&profile), false).await);
             let stale = app.proxy_route.write().await.take();
             if let Some(stale) = stale {
                 stale.deactivate().await;
@@ -1584,20 +2347,22 @@ async fn local_proxy_monitor_loop(app: Arc<App>) {
             continue;
         }
 
-        let listening = proxy_route::port_is_listening(profile.port).await;
+        let listening = proxy_route::port_is_listening(profile.socks_addr()).await;
         app.proxy_port_listening
             .store(listening, std::sync::atomic::Ordering::Release);
         if !listening {
             *write_unpoison(&app.proxy_health_error) =
-                Some(format!("Порт {} не отвечает", profile.port));
+                Some(format!("SOCKS5 {} не отвечает", profile.socks_addr()));
+            note_egress(&app, proxy_route::apply_egress(Some(&profile), false).await);
             if port_failures == 0 {
                 log_event(
                     &app,
                     "WARNING",
                     "PROXY",
                     &format!(
-                        "SOCKS5 port {} is not listening; traffic goes direct, port re-check every 3s",
-                        profile.port
+                        "SOCKS5 {} is not listening; {}, port re-check every 3s",
+                        profile.socks_addr(),
+                        egress_words(&profile)
                     ),
                 );
             }
@@ -1615,13 +2380,15 @@ async fn local_proxy_monitor_loop(app: Arc<App>) {
 
         port_failures = 0;
         pause_round = 0;
+        // also at start with the port up: nothing carries the clients until the route is ready
+        note_egress(&app, proxy_route::apply_egress(Some(&profile), false).await);
         log_event(
             &app,
             "INFO",
             "PROXY",
             &format!(
-                "Connecting SOCKS5 forwarder to local SOCKS5 127.0.0.1:{}...",
-                profile.port
+                "Connecting SOCKS5 forwarder to SOCKS5 {}...",
+                profile.socks_addr()
             ),
         );
         let proxy_log_app = app.clone();
@@ -1632,30 +2399,51 @@ async fn local_proxy_monitor_loop(app: Arc<App>) {
             Ok(route) => {
                 *write_unpoison(&app.proxy_health_error) = None;
                 app.proxy_route.write().await.replace(route);
+                note_egress(&app, proxy_route::apply_egress(Some(&profile), true).await);
                 log_event(
                     &app,
                     "INFO",
                     "PROXY",
                     &format!(
-                        "Local SOCKS5 route 127.0.0.1:{} is active (TCP and UDP)",
-                        profile.port
+                        "SOCKS5 route {} is active (TCP and UDP)",
+                        profile.socks_addr()
                     ),
                 );
                 wait = Some(PORT_CHECK);
             }
             Err(error) => {
                 *write_unpoison(&app.proxy_health_error) = Some(format!("{error:#}"));
+                note_egress(&app, proxy_route::apply_egress(Some(&profile), false).await);
                 log_event(
                     &app,
                     "ERROR",
                     "PROXY",
                     &format!(
-                        "Local SOCKS5 is not ready: {error:#}. Direct VPS route is active; retry in 3s"
+                        "Local SOCKS5 is not ready: {error:#}. {}; retry in 3s",
+                        egress_words(&profile)
                     ),
                 );
                 wait = Some(PORT_CHECK);
             }
         }
+    }
+}
+
+/// The log's words for what the clients' traffic does while `profile`'s exit is down (D7).
+fn egress_words(profile: &model::LocalProxyProfile) -> &'static str {
+    if profile.fail_closed {
+        "client traffic is blocked until it is up (fail-closed)"
+    } else {
+        "client traffic goes direct from the VPS (the profile allows it)"
+    }
+}
+
+fn note_egress(app: &Arc<App>, result: Result<Option<bool>>) {
+    match result {
+        Ok(Some(true)) => log_event(app, "WARNING", "PROXY", "Egress block ON: client traffic is dropped, not sent direct"),
+        Ok(Some(false)) => log_event(app, "INFO", "PROXY", "Egress block OFF"),
+        Ok(None) => {}
+        Err(error) => log_event(app, "ERROR", "PROXY", &format!("Egress block could not be applied: {error:#}")),
     }
 }
 
@@ -1744,5 +2532,414 @@ mod lock_tests {
             cores: 4,
         };
         assert_eq!(cpu_percentage(previous, current), Some(80));
+    }
+}
+
+#[cfg(test)]
+mod swg_app_routing_tests {
+    use super::*;
+
+    fn r(apps: &str, pk: &[&str], dm: &str, d: &[&str], tpl: bool, im: &str, ips: &[&str]) -> SwgAppRouting {
+        let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        SwgAppRouting { apps_mode: apps.into(), packages: v(pk), domains_mode: dm.into(), domains: v(d),
+                        template_domains: tpl, ips_mode: im.into(), ips: v(ips) }
+    }
+
+    #[test]
+    fn nothing_asked_is_no_rule() {
+        assert!(swgpanel_app_rule(&r("all", &["com.x"], "direct", &[], false, "direct", &[])).is_none());
+        assert!(swgpanel_app_rule(&SwgAppRouting::default()).is_none());
+    }
+
+    #[test]
+    fn each_mode_maps_onto_the_rule() {
+        let x = swgpanel_app_rule(&r("except", &["org.telegram.messenger"], "direct", &["ya.ru"], true, "direct", &["10.0.0.0/8"])).unwrap();
+        assert_eq!(x.id, SWG_RULE_ID);
+        assert!(!x.is_whitelist && x.packages == vec!["org.telegram.messenger"]);
+        assert!(!x.domains_is_whitelist && x.direct_domains == vec!["ya.ru"] && x.template_domains);
+        assert!(!x.ip_is_whitelist && x.ips == vec!["10.0.0.0/8"]);
+        let o = swgpanel_app_rule(&r("only", &["com.a"], "tunnel", &["b.com"], true, "tunnel", &["1.1.1.1"])).unwrap();
+        assert!(o.is_whitelist && o.domains_is_whitelist && o.ip_is_whitelist);
+        assert!(!o.template_domains, "the built-in list is a direct list: dropped in tunnel mode");
+        // "all" never carries packages, whatever the list says
+        let a = swgpanel_app_rule(&r("all", &["com.a"], "direct", &["c.com"], false, "direct", &[])).unwrap();
+        assert!(a.packages.is_empty() && !a.is_whitelist);
+        // the built-in list alone is a rule
+        assert!(swgpanel_app_rule(&r("all", &[], "direct", &[], true, "direct", &[])).unwrap().template_domains);
+    }
+
+    fn pw(p: &str, own: Option<SwgAppRouting>) -> SwgDesiredPw {
+        SwgDesiredPw { password: p.into(), expires_at: 0, vk_hash: String::new(), name: String::new(), is_deactivated: false, app_routing: own }
+    }
+
+    fn db_with(pws: &[&str]) -> model::Database {
+        let mut db = model::Database { main_password: "owner".into(), ..Default::default() };
+        for p in pws {
+            db.passwords.insert((*p).into(), model::PasswordEntry::default());
+        }
+        db
+    }
+
+    #[test]
+    fn per_password_overrides_the_server_rule() {
+        let mut db = db_with(&["a", "b", "c", "d"]);
+        let tg = r("except", &["org.telegram.messenger"], "direct", &[], false, "direct", &[]);
+        let desired = SwgDesiredFile {
+            app_routing: Some(r("all", &[], "direct", &["ya.ru"], false, "direct", &[])),
+            passwords: vec![pw("a", None), pw("b", Some(tg.clone())), pw("c", Some(tg)), pw("d", Some(SwgAppRouting::default()))],
+            ice_lock: None,
+            dtls_only: None,
+            vk_calls: None,
+            prov: None,
+            vk_account: None,
+            dion_account: None, notices: serde_json::Value::Null,
+        };
+        assert!(swgpanel_apply_routing(&mut db, &desired, "owner"));
+        let id = |p: &str| db.passwords[p].routing_rule_id.clone();
+        assert_eq!(id("a"), SWG_RULE_ID, "no override: the server's rule");
+        assert!(id("b").starts_with("swg-") && id("b") == id("c"), "the same override shares one rule");
+        assert_eq!(id("d"), "", "an empty override: no rule at all");
+        assert_eq!(db.routing_rules.len(), 2);
+        assert_eq!(db.routing_rules[&id("b")].packages, vec!["org.telegram.messenger"]);
+        // the same desired again changes nothing (stable ids, no churn)
+        assert!(!swgpanel_apply_routing(&mut db, &desired, "owner"));
+        // the server rule and the overrides gone: every swg rule dropped, every password cleared
+        let bare = SwgDesiredFile { app_routing: None, ice_lock: None, dtls_only: None, vk_calls: None, prov: None, vk_account: None, dion_account: None, notices: serde_json::Value::Null, passwords: vec![pw("a", None), pw("b", None), pw("c", None), pw("d", None)] };
+        assert!(swgpanel_apply_routing(&mut db, &bare, "owner"));
+        assert!(db.routing_rules.is_empty());
+        assert!(db.passwords.values().all(|e| e.routing_rule_id.is_empty()));
+    }
+
+    #[test]
+    fn a_desired_server_takes_its_messages_from_the_file_and_a_bad_one_never_costs_the_rest() {
+        let now = 1_765_800_000;
+        let day = 86_400;
+        let file = serde_json::json!({
+            "passwords": [{"password": "a"}, {"password": "b"}],
+            "notices": [
+                {"id": "m1", "rev": 1, "text": "Работы в субботу\r\n", "created_at": now - 10, "expires_at": now + 7 * day, "to": "all"},
+                {"id": "m2", "rev": 3, "text": "Только вам", "created_at": now - 5, "expires_at": now + day, "to": ["a", "", "nobody"]},
+                {"id": "m1", "rev": 9, "text": "a repeated id", "created_at": now, "expires_at": now + day, "to": "all"},
+                {"id": "bad id", "rev": 1, "text": "x", "created_at": now, "expires_at": now + day, "to": "all"},
+                {"id": "m3", "rev": 0, "text": "x", "created_at": now, "expires_at": now + day, "to": "all"},
+                {"id": "m4", "rev": 1, "text": "bell\u{7}", "created_at": now, "expires_at": now + day, "to": "all"},
+                {"id": "m5", "rev": 1, "text": "x", "created_at": now, "expires_at": now + day, "to": "everyone"},
+                {"id": "m6", "rev": 1, "text": "x", "created_at": now, "expires_at": now + 91 * day, "to": "all"},
+                {"id": "m7", "rev": 1, "text": "expired", "created_at": now - 2 * day, "expires_at": now - day, "to": "all"},
+                {"id": "m8", "rev": "1", "text": "x", "created_at": now, "expires_at": now + day, "to": "all"},
+                "not an object"
+            ]
+        });
+        let desired: SwgDesiredFile = serde_json::from_value(file).unwrap();
+        assert_eq!(desired.passwords.len(), 2, "the passwords read as always");
+        let wanted = swgpanel_notices(&desired, now);
+        assert_eq!(wanted.keys().collect::<Vec<_>>(), ["m1", "m2"]);
+        assert_eq!(wanted["m1"].text, "Работы в субботу");
+        assert_eq!(wanted["m1"].to, model::NoticeTo::All);
+        assert_eq!(wanted["m2"].to, model::NoticeTo::Passwords(vec!["a".into(), "nobody".into()]));
+        assert_eq!(wanted["m2"].rev, 3);
+
+        // a `notices` that is not a list, or none: no messages, and the file still read
+        for notices in [serde_json::json!({"id": "m1"}), serde_json::json!("all"), serde_json::Value::Null] {
+            let desired: SwgDesiredFile = serde_json::from_value(serde_json::json!({"passwords": [{"password": "a"}], "notices": notices})).unwrap();
+            assert!(swgpanel_notices(&desired, now).is_empty());
+            assert_eq!(desired.passwords.len(), 1);
+        }
+        let absent: SwgDesiredFile = serde_json::from_value(serde_json::json!({"passwords": []})).unwrap();
+        assert!(swgpanel_notices(&absent, now).is_empty());
+
+        // more than 20 live: the 20 newest
+        let many: Vec<serde_json::Value> = (0..23)
+            .map(|i| serde_json::json!({"id": format!("n{i:02}"), "rev": 1, "text": "x", "created_at": now - 100 + i, "expires_at": now + day, "to": "all"}))
+            .collect();
+        let desired: SwgDesiredFile = serde_json::from_value(serde_json::json!({"notices": many})).unwrap();
+        let wanted = swgpanel_notices(&desired, now);
+        assert_eq!(wanted.len(), model::NOTICES_LIVE_MAX);
+        assert!(!wanted.contains_key("n00") && !wanted.contains_key("n02") && wanted.contains_key("n03"));
+    }
+
+    #[test]
+    fn the_store_follows_the_files_messages_and_a_new_rev_drops_its_acks() {
+        let now = 1_765_800_000;
+        let mut db = db_with(&["a", "b"]);
+        let one = |rev: u32, text: &str, expires_at: i64| {
+            let notice = model::Notice { id: "m1".into(), rev, text: text.into(), created_at: now, expires_at, to: model::NoticeTo::All, ..Default::default() };
+            std::collections::BTreeMap::from([("m1".to_owned(), notice)])
+        };
+        assert!(swgpanel_apply_notices(&mut db, one(1, "x", now + 100)));
+        assert!(!swgpanel_apply_notices(&mut db, one(1, "x", now + 100)), "the same file again: no change");
+        assert!(db.record_notice_ack("m1", 1, "a", now, false).is_some());
+        // the expiry moves: the acks stay
+        assert!(swgpanel_apply_notices(&mut db, one(1, "x", now + 200)));
+        assert_eq!(db.notices["m1"].acks.len(), 1);
+        // a new rev: the new text, no acks
+        assert!(swgpanel_apply_notices(&mut db, one(2, "y", now + 200)));
+        assert_eq!((db.notices["m1"].rev, db.notices["m1"].text.as_str(), db.notices["m1"].acks.len()), (2, "y", 0));
+        // gone from the file: gone from the store
+        assert!(swgpanel_apply_notices(&mut db, Default::default()));
+        assert!(db.notices.is_empty());
+        // under --desired «all» is the users' alone
+        swgpanel_apply_notices(&mut db, one(1, "x", now + 100));
+        assert_eq!(db.notice_counts(&db.notices["m1"], now, false), (0, 2));
+    }
+
+    #[test]
+    fn a_rule_nobody_uses_any_more_is_dropped_and_others_are_kept() {
+        let mut db = db_with(&["a"]);
+        db.routing_rules.insert("user-made".into(), model::RoutingRule { id: "user-made".into(), ..Default::default() });
+        let one = SwgDesiredFile { app_routing: None, ice_lock: None, dtls_only: None, vk_calls: None, prov: None, vk_account: None, dion_account: None, notices: serde_json::Value::Null, passwords: vec![pw("a", Some(r("only", &["com.x"], "direct", &[], false, "direct", &[])))] };
+        swgpanel_apply_routing(&mut db, &one, "owner");
+        let first = db.passwords["a"].routing_rule_id.clone();
+        let two = SwgDesiredFile { app_routing: None, ice_lock: None, dtls_only: None, vk_calls: None, prov: None, vk_account: None, dion_account: None, notices: serde_json::Value::Null, passwords: vec![pw("a", Some(r("only", &["com.y"], "direct", &[], false, "direct", &[])))] };
+        swgpanel_apply_routing(&mut db, &two, "owner");
+        assert!(!db.routing_rules.contains_key(&first), "the old override's rule is gone");
+        assert!(db.routing_rules.contains_key("user-made"), "a rule the panel did not make is never touched");
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn version_flag_output() {
+        let line = Args::command().render_version();
+        assert_eq!(line.trim_end(), format!("csqtt {} {}", env!("CARGO_PKG_VERSION"), WIRE_PROTOCOL_REVISION));
+        // `--version` is clap's own exit path: it answers before any root check, config or socket
+        let err = Args::try_parse_from(["csqtt", "--version"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
+    }
+
+    #[test]
+    fn web_bind_default_unchanged() {
+        let args = Args::try_parse_from(["csqtt"]).unwrap();
+        assert_eq!(SocketAddr::new(args.web_bind, args.web_port), "0.0.0.0:46002".parse::<SocketAddr>().unwrap());
+    }
+
+    #[test]
+    fn web_bind_loopback() {
+        let args = Args::try_parse_from(["csqtt", "--web-bind", "127.0.0.1", "--web-port", "8443"]).unwrap();
+        assert_eq!(SocketAddr::new(args.web_bind, args.web_port), "127.0.0.1:8443".parse::<SocketAddr>().unwrap());
+        let v6 = Args::try_parse_from(["csqtt", "--web-bind", "::1"]).unwrap();
+        assert_eq!(SocketAddr::new(v6.web_bind, v6.web_port), "[::1]:46002".parse::<SocketAddr>().unwrap());
+        assert!(Args::try_parse_from(["csqtt", "--web-bind", "localhost"]).is_err());
+    }
+
+    #[test]
+    fn aria_label_once() {
+        // every detector (deploy.sh binary_version_label, swg-panel) reads this label out of the binary: it must carry
+        // the crate's version, so a bump cannot leave it stale (2.5.2 said 2.5.0), and appear exactly once
+        let label = format!("aria-label=\"v{} by amurcanov\"", env!("CARGO_PKG_VERSION"));
+        let source = include_str!("web_panel.rs");
+        assert_eq!(source.matches(&label).count(), 1, "{label}");
+        assert_eq!(source.matches("by amurcanov\"").count(), 1);
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let directory = std::env::temp_dir().join(format!("csqtt-read-store-{name}-{unique}"));
+        std::fs::create_dir_all(&directory).unwrap();
+        directory
+    }
+
+    #[test]
+    fn read_store_prints_the_main_password_as_one_marker_line() {
+        // P2: every character the line protocol escapes, so the deploy's parser gets the password back exactly
+        let directory = scratch("sqlite");
+        let db = model::Database { main_password: "p|a%ss\r\nwörd".into(), ..Default::default() };
+        save_database(&directory, &db).unwrap();
+        assert_eq!(read_store_report(&directory).unwrap(), "CSQTT_RB|main_password|p%7Ca%25ss%0D%0Awörd\nCSQTT_RB|vk_calls|own\nCSQTT_RB|prov|vk\nCSQTT_END|1\n");
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn read_store_says_the_servers_vk_calls() {
+        // plan VK-ACCOUNT-ENTRY §4a.5: the deploy's profile takes the server's way; stored and read back through the store
+        let directory = scratch("calls");
+        let db = model::Database { main_password: "main-pass-0001".into(), vk_calls: "hashes".into(), ..Default::default() };
+        save_database(&directory, &db).unwrap();
+        assert_eq!(
+            read_store_report(&directory).unwrap(),
+            "CSQTT_RB|main_password|main-pass-0001\nCSQTT_RB|vk_calls|hashes\nCSQTT_RB|prov|vk\nCSQTT_END|1\n"
+        );
+        // «С сервера»: the deploy's own profile is made on it too (its account stays on the box, never in the store)
+        let db = model::Database { main_password: "main-pass-0001".into(), vk_calls: "server".into(), ..Default::default() };
+        save_database(&directory, &db).unwrap();
+        assert!(read_store_report(&directory).unwrap().contains("CSQTT_RB|vk_calls|server\n"));
+        // card p3-dion: the main provider
+        let db = model::Database { main_password: "main-pass-0001".into(), prov: "dion".into(), ..Default::default() };
+        save_database(&directory, &db).unwrap();
+        assert!(read_store_report(&directory).unwrap().contains("CSQTT_RB|prov|dion\n"));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn read_store_reads_a_200_passwords_json_too() {
+        // a 2.0.0 server never had csqtt.db: its store is passwords.json, 2.0.0's own Database serialised
+        // (v2.0.0:csqtt-uring/model.rs: main_password, main_device_id, passwords with device_id, devices…), which loading
+        // imports into the copy
+        let directory = scratch("json");
+        let json = r#"{"main_password":"old-20-main","main_device_id":"d0","dns":"","main_up_bytes":1,"main_down_bytes":2,
+            "admin_id":"","bot_token":"","passwords":{"client-20":{"device_id":"d1","expires_at":0,"down_bytes":3,
+            "up_bytes":4,"dtls_port":0,"wg_port":0,"local_port":0}},"devices":{"d1":{"device_id":"d1","ip":"10.66.67.3",
+            "priv_key":"k","pub_key":"p","up_bytes":0,"down_bytes":0,"last_generation_id":0}},"web_sessions":{},
+            "logging_active":null}"#;
+        std::fs::write(directory.join("passwords.json"), json).unwrap();
+        assert_eq!(read_store_report(&directory).unwrap(), "CSQTT_RB|main_password|old-20-main\nCSQTT_RB|vk_calls|own\nCSQTT_RB|prov|vk\nCSQTT_END|1\n");
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn read_store_reads_a_219_store() {
+        // a 2.1.9 server's csqtt.db: its own schema (v2.1.9:rust-server/model.rs), the main password in meta, a client
+        // with a device id and no address; loading migrates the copy to today's schema first
+        let directory = scratch("sqlite21");
+        let conn = rusqlite::Connection::open(directory.join("csqtt.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE counters (id INTEGER PRIMARY KEY CHECK (id = 1), main_up_bytes INTEGER NOT NULL DEFAULT 0,
+                 main_down_bytes INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE passwords (password TEXT PRIMARY KEY, device_id TEXT NOT NULL DEFAULT '',
+                 expires_at INTEGER NOT NULL DEFAULT 0, down_bytes INTEGER NOT NULL DEFAULT 0, up_bytes INTEGER NOT NULL DEFAULT 0,
+                 vk_hash TEXT NOT NULL DEFAULT '', ports TEXT NOT NULL DEFAULT '', is_deactivated INTEGER NOT NULL DEFAULT 0,
+                 name TEXT NOT NULL DEFAULT '', vk_hashes TEXT NOT NULL DEFAULT '', dtls_port INTEGER NOT NULL DEFAULT 0,
+                 wg_port INTEGER NOT NULL DEFAULT 0, local_port INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE devices (device_id TEXT PRIMARY KEY, ip TEXT NOT NULL, priv_key TEXT NOT NULL, pub_key TEXT NOT NULL,
+                 up_bytes INTEGER NOT NULL DEFAULT 0, down_bytes INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE local_proxy_profiles (id TEXT PRIMARY KEY, sort_order INTEGER NOT NULL, name TEXT NOT NULL,
+                 port INTEGER NOT NULL, username TEXT NOT NULL DEFAULT '', password TEXT NOT NULL DEFAULT '');
+             CREATE TABLE local_proxy_state (id INTEGER PRIMARY KEY CHECK (id = 1), active_profile_id TEXT NOT NULL DEFAULT '');
+             INSERT INTO meta (key, value) VALUES ('main_password', 'old-21-main');
+             INSERT INTO counters (id, main_up_bytes, main_down_bytes) VALUES (1, 5, 6);
+             INSERT INTO passwords (password, device_id, name) VALUES ('client-21', 'd1', 'a client');
+             INSERT INTO devices (device_id, ip, priv_key, pub_key) VALUES ('d1', '10.66.67.3', 'k', 'p');",
+        )
+        .unwrap();
+        drop(conn);
+        assert_eq!(read_store_report(&directory).unwrap(), "CSQTT_RB|main_password|old-21-main\nCSQTT_RB|vk_calls|own\nCSQTT_RB|prov|vk\nCSQTT_END|1\n");
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn read_store_refuses_a_directory_without_a_store() {
+        // the deploy copied the wrong directory, or a server that never started: an error, not an empty password
+        let directory = scratch("empty");
+        assert!(read_store_report(&directory).is_err());
+        assert!(read_store_report(&directory.join("absent")).is_err());
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn read_store_is_hidden_and_takes_a_directory() {
+        let args = Args::try_parse_from(["csqtt", "--read-store", "/var/lib/sanityprotocol/csqtt-deploy/r1/store"]).unwrap();
+        assert_eq!(args.read_store.as_deref(), Some(std::path::Path::new("/var/lib/sanityprotocol/csqtt-deploy/r1/store")));
+        assert!(!Args::command().render_help().to_string().contains("read-store"));
+    }
+}
+
+#[cfg(test)]
+mod panel_cert_tests {
+    /// The certificate's DER holds `needle` somewhere.
+    fn holds(der: &[u8], needle: &[u8]) -> bool {
+        der.windows(needle.len()).any(|window| window == needle)
+    }
+
+    /// The certificate extensions' OIDs (2.5.29.x: the last number) in the order the DER writes them.
+    fn extension_order(der: &[u8]) -> Vec<u8> {
+        der.windows(5).filter(|w| w[..4] == [0x06, 3, 0x55, 0x1d]).map(|w| w[4]).collect()
+    }
+
+    #[test]
+    fn the_panels_own_certificate_names_its_address_alone_for_ten_years() {
+        // Card p3-panel-no-fingerprint, O2 of the DPI audit: rcgen's default named the library (subject and issuer
+        // `CN=rcgen self signed cert`), ran from 1975 to 4096 and listed localhost, 127.0.0.1 and the box's hostname.
+        let made = super::panel_self_signed("203.0.113.7").unwrap();
+        let params = made.cert.params();
+        let mut subject = rcgen::DistinguishedName::new();
+        subject.push(rcgen::DnType::CommonName, "203.0.113.7");
+        assert_eq!(params.distinguished_name, subject);
+        assert_eq!((params.not_after - params.not_before).whole_days(), 3650);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let from = (params.not_before - rcgen::date_time_ymd(1970, 1, 1)).whole_seconds();
+        assert!((now - 60..=now).contains(&from), "valid from now: {from} against {now}");
+        let der = made.cert.der();
+        assert!(!holds(der, b"rcgen") && !holds(der, b"localhost"));
+        // self-signed: the issuer is the subject, so the address is written twice (and the SAN holds its four bytes)
+        assert_eq!(der.windows(11).filter(|window| *window == b"203.0.113.7").count(), 2);
+        assert!(holds(der, &[0x87, 4, 203, 0, 113, 7]));
+        // its names are the address alone (the box's hostname is never read, nor localhost written)
+        assert_eq!(params.distinguished_name.iter().count(), 1);
+        // the review's F2: a random 20-byte serial, never rcgen's own (SHA-256 of the key, which anyone recomputes), and
+        // the extensions openssl req -x509 writes: a key identifier by SHA-1 of the key, the authority's the same, CA:TRUE
+        let serial = params.serial_number.as_ref().unwrap().to_bytes();
+        assert_eq!(serial.len(), 20);
+        assert!(serial[0] < 0x80);
+        let key = made.key_pair.public_key_raw();
+        assert_ne!(&serial[1..], &aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, key).as_ref()[1..20]);
+        assert!(holds(der, &serial[2..]), "the serial is the one written (its leading zeros may be dropped)");
+        let other = super::panel_self_signed("203.0.113.7").unwrap();
+        assert_ne!(other.cert.params().serial_number, params.serial_number);
+        let sha1 = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY, key).as_ref().to_vec();
+        // the subject key identifier, the authority's keyid (the same 20 bytes), a critical CA:TRUE, the address: in
+        // openssl's order, which a fingerprint of the certificate (JA4X) hashes (the verify's V1); nothing of rcgen's own
+        assert_eq!(extension_order(der), [0x0e, 0x23, 0x13, 0x11]);
+        assert!(holds(der, &[[0x04, 22, 0x04, 20].as_slice(), &sha1].concat()));
+        assert!(holds(der, &[[0x04, 24, 0x30, 22, 0x80, 20].as_slice(), &sha1].concat()));
+        assert!(holds(der, &[0x06, 3, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff, 0x04, 0x05, 0x30, 0x03, 0x01, 0x01, 0xff]));
+        assert!(holds(der, &[0x06, 3, 0x55, 0x1d, 0x11, 0x04, 8, 0x30, 6, 0x87, 4, 203, 0, 113, 7]));
+        // a domain is a DNS name, IPv6 an IP; no address at all, `CN=localhost` and no name; a name of more than 127
+        // bytes takes DER's long form
+        let domain = super::panel_self_signed("panel.example.net").unwrap();
+        assert!(holds(domain.cert.der(), &[[0x30, 19, 0x82, 17].as_slice(), b"panel.example.net"].concat()));
+        let six = super::panel_self_signed("2001:db8::7").unwrap();
+        assert!(holds(six.cert.der(), &[0x30, 18, 0x87, 16, 0x20, 0x01, 0x0d, 0xb8]));
+        let bare = super::panel_self_signed("").unwrap();
+        assert_eq!(extension_order(bare.cert.der()), [0x0e, 0x23, 0x13]);
+        assert!(holds(bare.cert.der(), b"localhost"));
+        let odd = super::panel_self_signed("bad name").unwrap();
+        assert_eq!(extension_order(odd.cert.der()), [0x0e, 0x23, 0x13]);
+        let long = format!("{}.example.net", ["a".repeat(60), "b".repeat(60), "c".repeat(60)].join("."));
+        let long_made = super::panel_self_signed(&long).unwrap();
+        assert!(holds(long_made.cert.der(), &[[0x30, 0x81, 197, 0x82, 0x81, 194].as_slice(), long.as_bytes()].concat()));
+        assert_eq!(super::der(0x04, &[0; 300])[..4], [0x04, 0x82, 1, 44]);
+        // and what the server writes loads as a TLS pair
+        assert!(made.cert.pem().starts_with("-----BEGIN CERTIFICATE-----"));
+        assert!(made.key_pair.serialize_pem().contains("PRIVATE KEY"));
+    }
+
+    #[test]
+    fn the_certificate_names_the_panels_address_never_the_connections() {
+        // the review's F1: «Адрес подключения» (--public-ip) may be a forwarder in front of the box; the panel's address is
+        // CSQTT_PANEL_HOST, which our runs write and le_keep names; without it, the address the box routes out from
+        let routed = || Some("10.0.0.5".parse().unwrap());
+        assert_eq!(super::panel_cert_address(Some("panel.example.net".into()), routed), "panel.example.net");
+        assert_eq!(super::panel_cert_address(Some(" 203.0.113.7\n".into()), routed), "203.0.113.7");
+        assert_eq!(super::panel_cert_address(Some("  ".into()), routed), "10.0.0.5");
+        assert_eq!(super::panel_cert_address(None, routed), "10.0.0.5");
+        assert_eq!(super::panel_cert_address(None, || None), "");
+        // a panel host given, the routed address is never asked
+        assert_eq!(super::panel_cert_address(Some("203.0.113.7".into()), || -> Option<std::net::IpAddr> { panic!("asked") }), "203.0.113.7");
+    }
+}
+
+#[cfg(test)]
+mod ice_count_tests {
+    /// Card p3-ice-in-channel, the review's F2: the count's date is set at the first start, kept over a restart within a
+    /// day of the last heartbeat, and set again after a longer gap — a rollback to an older build counted nothing, so an
+    /// empty list then must read «counting since today», not «no old apps».
+    #[test]
+    fn counting_starts_again_after_a_day_with_no_build_that_counts() {
+        let mut db = crate::model::Database::default();
+        super::ice_counting_starts(&mut db, 1_000_000);
+        assert_eq!((db.ice_count_since, db.ice_count_seen), (1_000_000, 1_000_000));
+        // five days of heartbeats, then a restart an hour after the last one: the date stays
+        db.ice_count_seen = 1_000_000 + 5 * 86_400;
+        super::ice_counting_starts(&mut db, 1_000_000 + 5 * 86_400 + 3_600);
+        assert_eq!(db.ice_count_since, 1_000_000);
+        // eight days on an older build (no heartbeat), then this one again: counting starts over
+        let back = 1_000_000 + 13 * 86_400 + 3_600;
+        super::ice_counting_starts(&mut db, back);
+        assert_eq!((db.ice_count_since, db.ice_count_seen), (back, back));
     }
 }

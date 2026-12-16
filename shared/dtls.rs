@@ -50,51 +50,13 @@ pub struct DtlsCertificate {
 }
 
 const CERTIFICATE_COMMON_NAME: &str = "WebRTC";
-const CERTIFICATE_VALIDITY_DAYS: i64 = 30;
+// the form of the certificates of VK's Android app, both ends of a call, and of Chrome's in a call to VK's SFU (measured
+// 2026-12-08): valid from a day before it was made, to the second, for 31 days
+const CERTIFICATE_BACKDATE_SECS: u64 = 86_400;
+const CERTIFICATE_LIFETIME_SECS: u64 = 30 * 86_400;
 
 fn dtls_rng() -> SystemRandom {
     SystemRandom::new()
-}
-
-fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year } as i64;
-    let era = if year >= 0 { year } else { year - 399 } / 400;
-    let year_of_era = year - era * 400;
-    let month_prime = ((month + 9) % 12) as i64;
-    let day_of_year = (153 * month_prime + 2) / 5 + day as i64 - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146097 + day_of_era - 719468
-}
-
-fn civil_from_days(days: i64) -> (i32, u32, u32) {
-    let shifted = days + 719468;
-    let era = if shifted >= 0 {
-        shifted
-    } else {
-        shifted - 146096
-    } / 146097;
-    let day_of_era = shifted - era * 146097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365;
-    let year = year_of_era + era * 400;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_prime = (5 * day_of_year + 2) / 153;
-    let day = (day_of_year - (153 * month_prime + 2) / 5 + 1) as u32;
-    let month = if month_prime < 10 {
-        month_prime + 3
-    } else {
-        month_prime - 9
-    } as u32;
-    let year = if month <= 2 { year + 1 } else { year };
-    (year as i32, month, day)
-}
-
-fn utc_today() -> (i32, u32, u32) {
-    let seconds = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs() as i64)
-        .unwrap_or_default();
-    civil_from_days(seconds.div_euclid(86_400))
 }
 
 fn random_u64() -> Result<u64> {
@@ -121,11 +83,14 @@ impl DtlsCertificate {
         params.key_usages = Vec::new();
         params.extended_key_usages = Vec::new();
         params.serial_number = Some(rcgen::SerialNumber::from(random_u64()?));
-        let (year, month, day) = utc_today();
-        params.not_before = rcgen::date_time_ymd(year, month as u8, day as u8);
-        let (year, month, day) =
-            civil_from_days(days_from_civil(year, month, day) + CERTIFICATE_VALIDITY_DAYS);
-        params.not_after = rcgen::date_time_ymd(year, month as u8, day as u8);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or_default();
+        let epoch = rcgen::date_time_ymd(1970, 1, 1);
+        params.not_before =
+            epoch + std::time::Duration::from_secs(now.saturating_sub(CERTIFICATE_BACKDATE_SECS));
+        params.not_after = epoch + std::time::Duration::from_secs(now + CERTIFICATE_LIFETIME_SECS);
         let certificate = params
             .self_signed(&key_pair)
             .map_err(|error| anyhow::anyhow!("cannot self-sign the certificate: {error}"))?;
@@ -338,6 +303,29 @@ pub fn is_client_hello(wire: &[u8]) -> bool {
     extract_client_hello_random(wire).is_some()
 }
 
+/// A server's fatal alert, its first and only record (epoch 0, record 0): its word to a hello it will not take, so the
+/// client ends its handshake at once where it waited out its timeout (15 bytes: less than any hello it answers).
+pub fn fatal_alert(description: u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(DTLS_RECORD_HEADER_LEN + 2);
+    write_dtls_record(CONTENT_TYPE_ALERT, 0, 0, &[ALERT_LEVEL_FATAL, description], &mut out);
+    out
+}
+
+/// `wire` carries `message` whole as an epoch-0 handshake record (a flight sent again carries each of its epoch-0
+/// messages so, under new record numbers or the old ones).
+pub fn carries_handshake_record(wire: &[u8], message: &[u8]) -> bool {
+    parse_dtls_records(wire).is_ok_and(|records| {
+        records
+            .iter()
+            .any(|record| record.epoch == 0 && record.content_type == CONTENT_TYPE_HANDSHAKE && record.fragment == message)
+    })
+}
+
+fn carries_client_hello(fragment: &[u8]) -> bool {
+    parse_handshake_messages(fragment)
+        .is_ok_and(|messages| messages.iter().any(|message| message.msg_type == HANDSHAKE_TYPE_CLIENT_HELLO))
+}
+
 fn hmac_sha256(key: &[u8]) -> HmacSha256 {
     match HmacSha256::new_from_slice(key) {
         Ok(mac) => mac,
@@ -457,6 +445,57 @@ pub fn derive_dtls_srtp_deterministic(wrap_key: &[u8; 32]) -> DtlsSrtpKeys {
 
     let master_secret = derive_master_secret(&premaster_secret, &client_random, &server_random);
     derive_dtls_srtp_keys(&master_secret, &client_random, &server_random)
+}
+
+const PASSWORD_BINDING_LABEL: &[u8] = b"csqtt-bind-v1";
+
+/// D2 (card p3-dtls-password-binding): a session's SRTP keys bound to the connection password. Neither end checks the
+/// other's DTLS certificate, so a man-in-the-middle on the relay path can run one handshake with the client and another
+/// with the server and hold both sides' handshake keys; the keys made here need the password's wrap key as well, so such
+/// a relay reads nothing (GETCONF carries the password) and the session fails instead. A bound answer is also the
+/// server's proof that it knows the password. The key is an HMAC keyed by the wrap key over both of the handshake's
+/// cipher keys: a server keeps one of these a password and clones it for each try of a session's first packet.
+#[derive(Clone)]
+pub struct PasswordBinding(HmacSha256);
+
+impl PasswordBinding {
+    pub fn new(wrap_key: &[u8; 32]) -> Self {
+        Self(hmac_sha256(wrap_key))
+    }
+
+    /// The key the client sends with and the server receives with: all a server needs to try a first packet.
+    pub fn client_key(&self, handshake: &DtlsSrtpKeys) -> [u8; 32] {
+        self.derive(b'c', handshake)
+    }
+
+    /// The key the server sends with and the client receives with.
+    pub fn server_key(&self, handshake: &DtlsSrtpKeys) -> [u8; 32] {
+        self.derive(b's', handshake)
+    }
+
+    /// The bound pair, in the place of the handshake's (the SRTP write keys and salts are left zero: only the cipher
+    /// keys are used outside the handshake).
+    pub fn bind(&self, handshake: &DtlsSrtpKeys) -> DtlsSrtpKeys {
+        DtlsSrtpKeys {
+            client_write_key: [0; 16],
+            server_write_key: [0; 16],
+            client_write_salt: [0; 14],
+            server_write_salt: [0; 14],
+            client_cipher_key: self.client_key(handshake),
+            server_cipher_key: self.server_key(handshake),
+        }
+    }
+
+    fn derive(&self, direction: u8, handshake: &DtlsSrtpKeys) -> [u8; 32] {
+        let mut mac = self.0.clone();
+        mac.update(PASSWORD_BINDING_LABEL);
+        mac.update(&[direction]);
+        mac.update(&handshake.client_cipher_key);
+        mac.update(&handshake.server_cipher_key);
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&mac.finalize().into_bytes());
+        key
+    }
 }
 
 pub fn compute_verify_data(
@@ -604,6 +643,7 @@ pub const ALERT_HANDSHAKE_FAILURE: u8 = 40;
 pub const ALERT_ILLEGAL_PARAMETER: u8 = 47;
 pub const ALERT_DECODE_ERROR: u8 = 50;
 pub const ALERT_DECRYPT_ERROR: u8 = 51;
+pub const ALERT_INTERNAL_ERROR: u8 = 80;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RecordKeys {
@@ -1463,6 +1503,33 @@ pub struct DtlsClientHandshake {
     peer_certificate: Option<Vec<u8>>,
     srtp_keys: Option<DtlsSrtpKeys>,
     incoming: Vec<Vec<u8>>,
+    extension_order: [usize; CLIENT_HELLO_EXTENSIONS],
+    // the last flight's records, in clear (content type, epoch, fragment): sealed for each send of it, so a flight sent
+    // again is new records, never a copy of the datagram that was lost
+    flight: Vec<(u8, u16, Vec<u8>)>,
+    // the alert that ended the handshake (a fatal one or a close_notify): the server's word that it will not go on
+    peer_alert: Option<u8>,
+}
+
+// the hello's extensions, as many as VK's Android app sends
+const CLIENT_HELLO_EXTENSIONS: usize = 6;
+
+// a handshake's order of its hello's extensions, drawn as BoringSSL's permute_extensions draws it (a Fisher-Yates shuffle
+// over 32-bit draws, once a handshake, kept for a hello sent again with a cookie): VK's Android app's libwebrtc is built on
+// BoringSSL, whose own order in that library is this hello's old one, and the app's hello came in another
+fn draw_extension_order() -> Result<[usize; CLIENT_HELLO_EXTENSIONS]> {
+    let draws = random_array::<{ 4 * (CLIENT_HELLO_EXTENSIONS - 1) }>()?;
+    let mut order = std::array::from_fn(|index| index);
+    for index in (1..CLIENT_HELLO_EXTENSIONS).rev() {
+        let draw = u32::from_be_bytes([
+            draws[4 * (index - 1)],
+            draws[4 * (index - 1) + 1],
+            draws[4 * (index - 1) + 2],
+            draws[4 * (index - 1) + 3],
+        ]);
+        order.swap(index, draw as usize % (index + 1));
+    }
+    Ok(order)
 }
 
 impl DtlsClientHandshake {
@@ -1489,6 +1556,9 @@ impl DtlsClientHandshake {
             peer_certificate: None,
             srtp_keys: None,
             incoming: Vec::new(),
+            extension_order: draw_extension_order()?,
+            flight: Vec::new(),
+            peer_alert: None,
         })
     }
 
@@ -1498,6 +1568,11 @@ impl DtlsClientHandshake {
 
     pub fn is_connected(&self) -> bool {
         self.state == DtlsHandshakeState::Connected
+    }
+
+    /// The alert that ended the handshake, if one did (its description: 0 a close_notify).
+    pub fn peer_alert(&self) -> Option<u8> {
+        self.peer_alert
     }
 
     pub fn pin_fingerprint(&mut self, fingerprint: [u8; 32]) {
@@ -1525,6 +1600,32 @@ impl DtlsClientHandshake {
     }
 
     pub fn create_client_hello(&self, cookie: &[u8]) -> ClientHello {
+        let extensions: [Extension; CLIENT_HELLO_EXTENSIONS] = [
+            Extension {
+                ext_type: EXT_RENEGOTIATION_INFO,
+                body: vec![0],
+            },
+            Extension {
+                ext_type: EXT_EC_POINT_FORMATS,
+                body: vec![1, 0],
+            },
+            Extension {
+                ext_type: EXT_USE_SRTP,
+                body: srtp_body_from_profiles(CLIENT_HELLO_SRTP_PROFILES),
+            },
+            Extension {
+                ext_type: EXT_EXTENDED_MASTER_SECRET,
+                body: Vec::new(),
+            },
+            Extension {
+                ext_type: EXT_SUPPORTED_GROUPS,
+                body: encode_u16_list(CLIENT_HELLO_SUPPORTED_GROUPS),
+            },
+            Extension {
+                ext_type: EXT_SIGNATURE_ALGORITHMS,
+                body: encode_u16_list(CLIENT_HELLO_SIGNATURE_ALGORITHMS),
+            },
+        ];
         ClientHello {
             version: DTLS12_VERSION,
             random: self.client_random,
@@ -1532,36 +1633,13 @@ impl DtlsClientHandshake {
             cookie: cookie.to_vec(),
             cipher_suites: CLIENT_HELLO_CIPHER_SUITES.to_vec(),
             compression_methods: vec![0],
-            extensions: vec![
-                Extension {
-                    ext_type: EXT_EXTENDED_MASTER_SECRET,
-                    body: Vec::new(),
-                },
-                Extension {
-                    ext_type: EXT_RENEGOTIATION_INFO,
-                    body: vec![0],
-                },
-                Extension {
-                    ext_type: EXT_SUPPORTED_GROUPS,
-                    body: encode_u16_list(CLIENT_HELLO_SUPPORTED_GROUPS),
-                },
-                Extension {
-                    ext_type: EXT_EC_POINT_FORMATS,
-                    body: vec![1, 0],
-                },
-                Extension {
-                    ext_type: EXT_SESSION_TICKET,
-                    body: Vec::new(),
-                },
-                Extension {
-                    ext_type: EXT_SIGNATURE_ALGORITHMS,
-                    body: encode_u16_list(CLIENT_HELLO_SIGNATURE_ALGORITHMS),
-                },
-                Extension {
-                    ext_type: EXT_USE_SRTP,
-                    body: srtp_body_from_profiles(CLIENT_HELLO_SRTP_PROFILES),
-                },
-            ],
+            // VK's Android app's hello (8.186, measured 2026-12-08): these values, in an order drawn for each handshake,
+            // and no session_ticket (the client never resumes a session); every csqtt server since 2.5.0 takes it
+            extensions: self
+                .extension_order
+                .iter()
+                .map(|&index| extensions[index].clone())
+                .collect(),
         }
     }
 
@@ -1584,11 +1662,17 @@ impl DtlsClientHandshake {
         self.peer_certificate = None;
         self.srtp_keys = None;
         self.incoming.clear();
+        self.flight.clear();
+        self.peer_alert = None;
     }
 
     fn send_client_hello(&mut self, cookie: &[u8]) -> Result<Vec<u8>> {
         let hello = self.create_client_hello(cookie);
-        validate_client_hello(&hello)?;
+        self.send_hello(&hello)
+    }
+
+    fn send_hello(&mut self, hello: &ClientHello) -> Result<Vec<u8>> {
+        validate_client_hello(hello)?;
         let body = hello.marshal()?;
         let mut message = Vec::with_capacity(body.len() + DTLS_HANDSHAKE_HEADER_LEN);
         write_handshake_msg(
@@ -1600,15 +1684,42 @@ impl DtlsClientHandshake {
         self.transcript.push(&message);
         self.message_seq = self.message_seq.wrapping_add(1);
 
-        let mut datagram = Vec::with_capacity(message.len() + DTLS_RECORD_HEADER_LEN);
-        write_dtls_record(
-            CONTENT_TYPE_HANDSHAKE,
-            0,
-            self.record_sequence,
-            &message,
-            &mut datagram,
+        self.flight = vec![(CONTENT_TYPE_HANDSHAKE, 0, message)];
+        self.seal_flight()
+    }
+
+    /// The last flight once more, for a resend timer that ran out (RFC 6347 §4.2.4), sealed anew as BoringSSL resends a
+    /// flight: each record takes its epoch's next sequence number and the Finished is protected again, where the core
+    /// sent the same datagram again. None while no flight waits for the server's answer.
+    pub fn retransmit(&mut self) -> Result<Option<Vec<u8>>> {
+        match self.state {
+            DtlsHandshakeState::AwaitingServerFlight | DtlsHandshakeState::AwaitingServerFinished
+                if !self.flight.is_empty() =>
+            {
+                self.seal_flight().map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn seal_flight(&mut self) -> Result<Vec<u8>> {
+        let mut datagram = Vec::with_capacity(
+            self.flight
+                .iter()
+                .map(|(_, _, fragment)| fragment.len() + DTLS_RECORD_HEADER_LEN + DTLS_AEAD_OVERHEAD)
+                .sum(),
         );
-        self.record_sequence = self.record_sequence.wrapping_add(1);
+        for (content_type, epoch, fragment) in &self.flight {
+            if *epoch == 0 {
+                write_dtls_record(*content_type, 0, self.record_sequence, fragment, &mut datagram);
+                self.record_sequence = self.record_sequence.wrapping_add(1);
+            } else {
+                let Some(write) = self.write.as_mut() else {
+                    bail!("the client write keys were not installed");
+                };
+                datagram.extend_from_slice(&write.protect(*content_type, fragment)?);
+            }
+        }
         Ok(datagram)
     }
 
@@ -1695,10 +1806,12 @@ impl DtlsClientHandshake {
         let (level, description) = (fragment[0], fragment[1]);
         if description == ALERT_CLOSE_NOTIFY {
             self.state = DtlsHandshakeState::Failed;
+            self.peer_alert = Some(description);
             return Ok(());
         }
         if level == ALERT_LEVEL_FATAL {
             self.state = DtlsHandshakeState::Failed;
+            self.peer_alert = Some(description);
             bail!("the peer sent a fatal DTLS alert {description}");
         }
         Ok(())
@@ -1961,28 +2074,12 @@ impl DtlsClientHandshake {
 
         self.transcript.push(&finished);
 
-        let mut datagram = Vec::with_capacity(cke.len() + finished.len() + 64);
-        write_dtls_record(
-            CONTENT_TYPE_HANDSHAKE,
-            0,
-            self.record_sequence,
-            &cke,
-            &mut datagram,
-        );
-        self.record_sequence = self.record_sequence.wrapping_add(1);
-        write_dtls_record(
-            CONTENT_TYPE_CHANGE_CIPHER_SPEC,
-            0,
-            self.record_sequence,
-            &[0x01],
-            &mut datagram,
-        );
-        self.record_sequence = self.record_sequence.wrapping_add(1);
-        let Some(write) = self.write.as_mut() else {
-            bail!("the client write keys were not installed");
-        };
-        datagram.extend_from_slice(&write.protect(CONTENT_TYPE_HANDSHAKE, &finished)?);
-
+        self.flight = vec![
+            (CONTENT_TYPE_HANDSHAKE, 0, cke),
+            (CONTENT_TYPE_CHANGE_CIPHER_SPEC, 0, vec![0x01]),
+            (CONTENT_TYPE_HANDSHAKE, 1, finished),
+        ];
+        let datagram = self.seal_flight()?;
         self.state = DtlsHandshakeState::AwaitingServerFinished;
         Ok(datagram)
     }
@@ -2137,12 +2234,34 @@ impl DtlsServerHandshake {
             Err(_) => return Ok(None),
         };
         let mut flight: Option<Vec<u8>> = None;
+        let mut answered_again = false;
 
         for record in records {
             match (record.epoch, record.content_type) {
                 (0, CONTENT_TYPE_HANDSHAKE) if self.state == DtlsHandshakeState::Connected => {
                     continue;
                 }
+                // the client's hello again: the flight it answers did not reach the client, which sends its hello on
+                // its timer until one does (RFC 6347 §4.2.4) — the reassembler drops the hello (its message_seq is
+                // behind), so it is answered here, once a datagram, where it went unanswered and the client waited out
+                // its handshake's 8 s
+                (0, CONTENT_TYPE_HANDSHAKE)
+                    if self.state == DtlsHandshakeState::AwaitingClientFlight
+                        && self.is_hello_again(record.fragment) =>
+                {
+                    if !answered_again {
+                        answered_again = true;
+                        if let Some(again) = self.flight_again() {
+                            merge_flight(&mut flight, again);
+                        }
+                    }
+                }
+                // any other ClientHello once this handshake has its own is another client's or a forgery: never
+                // answered, and never given a message number — the reassembler passed one of message_seq 1, 2 … to an
+                // arm that answered it with the ~600-byte flight (a 25-byte datagram was enough), and the client's
+                // ClientKeyExchange, message_seq 1, was then dropped as old
+                (0, CONTENT_TYPE_HANDSHAKE)
+                    if self.state != DtlsHandshakeState::Idle && carries_client_hello(record.fragment) => {}
                 (0, CONTENT_TYPE_HANDSHAKE) => {
                     if self.reassembler.feed(record.fragment).is_err() {
                         continue;
@@ -2217,9 +2336,6 @@ impl DtlsServerHandshake {
         let (msg_type, body) = handshake_message_parts(message)?;
         match msg_type {
             HANDSHAKE_TYPE_CLIENT_HELLO => {
-                if self.state == DtlsHandshakeState::AwaitingClientFlight {
-                    return Ok(self.last_flight.clone());
-                }
                 if self.state != DtlsHandshakeState::Idle {
                     bail!("a ClientHello arrived after the handshake had started");
                 }
@@ -2238,6 +2354,50 @@ impl DtlsServerHandshake {
             HANDSHAKE_TYPE_FINISHED => Ok(Some(self.handle_client_finished(body, message)?)),
             other => bail!("unexpected handshake message {other} in the server"),
         }
+    }
+
+    /// The client's ClientKeyExchange as the handshake took it (the whole message), once it has: what the client's
+    /// flight sent again carries byte for byte, its record aside.
+    pub fn client_key_exchange(&self) -> Option<&[u8]> {
+        self.transcript
+            .messages()
+            .iter()
+            .map(Vec::as_slice)
+            .find(|message| message.first() == Some(&HANDSHAKE_TYPE_CLIENT_KEY_EXCHANGE))
+    }
+
+    /// This handshake's ClientHello again, byte for byte (the record's whole fragment: the hello the client sends again
+    /// while it has no answer, as the core and a 2.5.x core resend it), never a part of it.
+    fn is_hello_again(&self, fragment: &[u8]) -> bool {
+        self.client_random.is_some()
+            && self
+                .transcript
+                .messages()
+                .first()
+                .is_some_and(|hello| hello.as_slice() == fragment)
+    }
+
+    /// The last flight once more, its records (all epoch 0: the flight that answers the hello) under this handshake's
+    /// next record sequence numbers, as BoringSSL resends a flight, never a copy of the datagram that was lost.
+    fn flight_again(&mut self) -> Option<Vec<u8>> {
+        let last = self.last_flight.as_ref()?;
+        let records = parse_dtls_records(last).ok()?;
+        if records.is_empty() || records.iter().any(|record| record.epoch != 0) {
+            return None;
+        }
+        let mut again = Vec::with_capacity(last.len());
+        for record in records {
+            write_dtls_record_with_version(
+                record.content_type,
+                record.version,
+                0,
+                self.record_sequence,
+                record.fragment,
+                &mut again,
+            );
+            self.record_sequence = self.record_sequence.wrapping_add(1);
+        }
+        Some(again)
     }
 
     fn send_server_flight(&mut self, hello: &ClientHello) -> Result<Vec<u8>> {
@@ -2515,6 +2675,45 @@ fn merge_flight(flight: &mut Option<Vec<u8>>, next: Vec<u8>) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_bound_key_needs_the_password_and_this_handshake() {
+        let handshake = derive_dtls_srtp_deterministic(&[7; 32]);
+        let relays_other_leg = derive_dtls_srtp_deterministic(&[8; 32]);
+        let binding = PasswordBinding::new(&[1; 32]);
+        let bound = binding.bind(&handshake);
+        assert_eq!(bound, PasswordBinding::new(&[1; 32]).bind(&handshake));
+        assert_ne!(bound.client_cipher_key, handshake.client_cipher_key);
+        assert_ne!(bound.server_cipher_key, handshake.server_cipher_key);
+        assert_ne!(bound.client_cipher_key, bound.server_cipher_key);
+        assert_ne!(bound, PasswordBinding::new(&[2; 32]).bind(&handshake));
+        assert_ne!(bound, binding.bind(&relays_other_leg));
+        assert_eq!(binding.client_key(&handshake), bound.client_cipher_key);
+        assert_eq!(binding.server_key(&handshake), bound.server_cipher_key);
+    }
+
+    #[test]
+    fn the_bound_keys_wire_vector() {
+        // HMAC-SHA256(wrap key, "csqtt-bind-v1" | 'c' or 's' | client cipher key | server cipher key): what every client
+        // and server must make alike
+        let handshake = DtlsSrtpKeys {
+            client_write_key: [0; 16],
+            server_write_key: [0; 16],
+            client_write_salt: [0; 14],
+            server_write_salt: [0; 14],
+            client_cipher_key: [0x11; 32],
+            server_cipher_key: [0x22; 32],
+        };
+        let binding = PasswordBinding::new(&[0x5a; 32]);
+        assert_eq!(
+            hex::encode(binding.client_key(&handshake)),
+            "8a994fdced7cfc345aaa004dbf2c81788ce9c914c0f5780f614c82f1ae096dd0"
+        );
+        assert_eq!(
+            hex::encode(binding.server_key(&handshake)),
+            "1c85054dff5235053ff93faaa0a581e2972af7edca0eb717cdb40dd66cbdae79"
+        );
+    }
+
     fn handshake_type_of(wire: &[u8]) -> u8 {
         wire[DTLS_RECORD_HEADER_LEN]
     }
@@ -2560,6 +2759,192 @@ mod tests {
 
         client.handle_datagram(&server_finished).unwrap();
         assert!(client.is_connected());
+    }
+
+    fn records_of(wire: &[u8]) -> Vec<(u8, [u8; 2], u16, u64, Vec<u8>)> {
+        parse_dtls_records(wire)
+            .unwrap()
+            .into_iter()
+            .map(|record| (record.content_type, record.version, record.epoch, record.sequence, record.fragment.to_vec()))
+            .collect()
+    }
+
+    #[test]
+    fn a_hello_sent_again_is_a_new_record_of_the_same_hello() {
+        let mut client = DtlsClientHandshake::new().unwrap();
+        let hello = records_of(&client.start().unwrap());
+        assert_eq!(hello.len(), 1);
+        assert_eq!((hello[0].0, hello[0].1, hello[0].2, hello[0].3), (CONTENT_TYPE_HANDSHAKE, DTLS10_VERSION, 0, 0));
+        for sequence in 1..=3 {
+            let again = records_of(&client.retransmit().unwrap().expect("a hello waits for its answer"));
+            // BoringSSL's resend: the same message in a record of the next sequence number, where the core sent the
+            // first datagram again
+            assert_eq!(again, vec![(CONTENT_TYPE_HANDSHAKE, DTLS10_VERSION, 0, sequence, hello[0].4.clone())]);
+        }
+    }
+
+    #[test]
+    fn a_client_flight_sent_again_is_sealed_anew_and_ends_the_handshake() {
+        let mut client = DtlsClientHandshake::new().unwrap();
+        let mut server = DtlsServerHandshake::new().unwrap();
+        let hello = client.start().unwrap();
+        let server_flight = server.handle_datagram(&hello).unwrap().unwrap();
+        let first = client.handle_datagram(&server_flight).unwrap().unwrap();
+        let again = client.retransmit().unwrap().expect("the client flight waits for the server's Finished");
+        let (first, again_records) = (records_of(&first), records_of(&again));
+        let shape = |records: &[(u8, [u8; 2], u16, u64, Vec<u8>)]| {
+            records.iter().map(|record| (record.0, record.2, record.3)).collect::<Vec<_>>()
+        };
+        // ClientKeyExchange and ChangeCipherSpec in epoch 0 after the hello's 0, the Finished epoch 1's first record
+        assert_eq!(
+            shape(&first),
+            [(CONTENT_TYPE_HANDSHAKE, 0, 1), (CONTENT_TYPE_CHANGE_CIPHER_SPEC, 0, 2), (CONTENT_TYPE_HANDSHAKE, 1, 0)]
+        );
+        // sent again: each record its epoch's next number, the Finished protected anew under it
+        assert_eq!(
+            shape(&again_records),
+            [(CONTENT_TYPE_HANDSHAKE, 0, 3), (CONTENT_TYPE_CHANGE_CIPHER_SPEC, 0, 4), (CONTENT_TYPE_HANDSHAKE, 1, 1)]
+        );
+        assert_eq!(first[0].4, again_records[0].4);
+        assert_eq!(first[1].4, again_records[1].4);
+        assert_ne!(first[2].4, again_records[2].4);
+        // the first copy lost: the server takes the one sent again and both ends hold the same keys
+        let finished = server.handle_datagram(&again).unwrap().expect("the server's Finished");
+        assert!(server.is_connected());
+        assert_eq!(client.handle_datagram(&finished).unwrap(), None);
+        assert!(client.is_connected());
+        assert_eq!(client.srtp_keys(), server.srtp_keys());
+        assert_eq!(client.retransmit().unwrap(), None, "nothing waits once connected");
+    }
+
+    #[test]
+    fn the_server_answers_its_clients_hello_again_with_its_flight_under_new_sequence_numbers() {
+        let mut client = DtlsClientHandshake::new().unwrap();
+        let mut server = DtlsServerHandshake::new().unwrap();
+        let hello = client.start().unwrap();
+        let lost = records_of(&server.handle_datagram(&hello).unwrap().unwrap());
+        assert_eq!(lost.iter().map(|record| record.3).collect::<Vec<_>>(), [0, 1, 2, 3]);
+        // another client's hello on this endpoint is not this handshake's: no answer, as before
+        let stranger = DtlsClientHandshake::new().unwrap().start().unwrap();
+        assert_eq!(server.handle_datagram(&stranger).unwrap(), None);
+        // nor a stub that carries this hello's head and random but not the hello (the review's F3): 59 bytes would
+        // otherwise draw the ~600-byte flight
+        let mut stub = hello[..DTLS_RECORD_HEADER_LEN + DTLS_HANDSHAKE_HEADER_LEN + 2 + 32].to_vec();
+        let carried = (stub.len() - DTLS_RECORD_HEADER_LEN) as u16;
+        stub[11..13].copy_from_slice(&carried.to_be_bytes());
+        // its handshake header says it carries the 34 bytes it carries (fragment_length), so it parses whole
+        stub[DTLS_RECORD_HEADER_LEN + 9..DTLS_RECORD_HEADER_LEN + 12].copy_from_slice(&[0, 0, 34]);
+        assert_eq!(parse_handshake_messages(&stub[DTLS_RECORD_HEADER_LEN..]).unwrap()[0].body.len(), 34);
+        assert_eq!(server.handle_datagram(&stub).unwrap(), None);
+        // the flight did not reach the client, which sends its hello again: the same flight, the next numbers
+        let again = server.handle_datagram(&client.retransmit().unwrap().unwrap()).unwrap().expect("an answer");
+        let again_records = records_of(&again);
+        assert_eq!(again_records.len(), lost.len());
+        for (index, (sent, resent)) in lost.iter().zip(&again_records).enumerate() {
+            assert_eq!((resent.0, resent.1, resent.2, &resent.4), (sent.0, sent.1, 0, &sent.4));
+            assert_eq!(resent.3, 4 + index as u64);
+        }
+        // a 2.5.x client sends the very datagram again: answered too, as the 2.5.x core resends
+        let third = records_of(&server.handle_datagram(&hello).unwrap().expect("an answer to the same datagram"));
+        assert_eq!(third.iter().map(|record| record.3).collect::<Vec<_>>(), [8, 9, 10, 11]);
+        // two copies in one datagram: one answer
+        let doubled = [hello.clone(), hello.clone()].concat();
+        assert_eq!(records_of(&server.handle_datagram(&doubled).unwrap().unwrap()).len(), lost.len());
+        // the handshake ends on the flight sent again
+        let client_flight = client.handle_datagram(&again).unwrap().unwrap();
+        let finished = server.handle_datagram(&client_flight).unwrap().unwrap();
+        client.handle_datagram(&finished).unwrap();
+        assert!(client.is_connected() && server.is_connected());
+        assert_eq!(client.srtp_keys(), server.srtp_keys());
+    }
+
+    /// A ClientHello of `message_seq`, empty or of `body`, alone in a record: 25 bytes when empty.
+    fn hello_record(message_seq: u16, body: &[u8]) -> Vec<u8> {
+        let mut message = Vec::new();
+        write_handshake_msg(HANDSHAKE_TYPE_CLIENT_HELLO, message_seq, body, &mut message);
+        let mut wire = Vec::new();
+        write_dtls_record(CONTENT_TYPE_HANDSHAKE, 0, 9, &message, &mut wire);
+        wire
+    }
+
+    #[test]
+    fn a_hello_but_its_clients_own_again_is_never_answered_and_the_handshake_goes_on() {
+        let mut client = DtlsClientHandshake::new().unwrap();
+        let mut server = DtlsServerHandshake::new().unwrap();
+        let server_flight = server.handle_datagram(&client.start().unwrap()).unwrap().unwrap();
+        // 25 bytes, a hello of the next message numbers: the arm that answered them sent the ~600-byte flight
+        let empty = hello_record(1, &[]);
+        assert_eq!(empty.len(), 25);
+        assert_eq!(server.handle_datagram(&empty).unwrap(), None);
+        assert_eq!(server.handle_datagram(&hello_record(2, &[])).unwrap(), None);
+        // another client's whole hello of message_seq 1, several in one record, a part of one: none is answered
+        let stranger = DtlsClientHandshake::new().unwrap().create_client_hello(&[]).marshal().unwrap();
+        assert_eq!(server.handle_datagram(&hello_record(1, &stranger)).unwrap(), None);
+        let mut several = Vec::new();
+        for message_seq in 1..=4 {
+            write_handshake_msg(HANDSHAKE_TYPE_CLIENT_HELLO, message_seq, &[], &mut several);
+        }
+        let mut record = Vec::new();
+        write_dtls_record(CONTENT_TYPE_HANDSHAKE, 0, 10, &several, &mut record);
+        assert_eq!(server.handle_datagram(&record).unwrap(), None);
+        // none took a message number: the client's ClientKeyExchange (message_seq 1) ends the handshake
+        let client_flight = client.handle_datagram(&server_flight).unwrap().unwrap();
+        let finished = server.handle_datagram(&client_flight).unwrap().expect("the server's Finished");
+        client.handle_datagram(&finished).unwrap();
+        assert!(client.is_connected() && server.is_connected());
+        assert_eq!(client.srtp_keys(), server.srtp_keys());
+    }
+
+    #[test]
+    fn a_servers_fatal_alert_ends_the_clients_handshake_with_its_description() {
+        let alert = fatal_alert(ALERT_INTERNAL_ERROR);
+        assert_eq!(alert.len(), 15);
+        assert_eq!(records_of(&alert), vec![(CONTENT_TYPE_ALERT, DTLS12_VERSION, 0, 0, vec![ALERT_LEVEL_FATAL, ALERT_INTERNAL_ERROR])]);
+        for description in [ALERT_INTERNAL_ERROR, ALERT_HANDSHAKE_FAILURE] {
+            let mut client = DtlsClientHandshake::new().unwrap();
+            client.start().unwrap();
+            assert!(client.handle_datagram(&fatal_alert(description)).is_err());
+            assert_eq!((client.state(), client.peer_alert()), (DtlsHandshakeState::Failed, Some(description)));
+        }
+        // a close_notify ends it too (with no error, as before); a warning does not
+        let mut client = DtlsClientHandshake::new().unwrap();
+        client.start().unwrap();
+        let mut warning = Vec::new();
+        write_dtls_record(CONTENT_TYPE_ALERT, 0, 0, &[ALERT_LEVEL_WARNING, 90], &mut warning);
+        assert_eq!(client.handle_datagram(&warning).unwrap(), None);
+        assert_eq!((client.state(), client.peer_alert()), (DtlsHandshakeState::AwaitingServerFlight, None));
+        let mut close = Vec::new();
+        write_dtls_record(CONTENT_TYPE_ALERT, 0, 1, &[ALERT_LEVEL_WARNING, ALERT_CLOSE_NOTIFY], &mut close);
+        assert_eq!(client.handle_datagram(&close).unwrap(), None);
+        assert_eq!((client.state(), client.peer_alert()), (DtlsHandshakeState::Failed, Some(ALERT_CLOSE_NOTIFY)));
+    }
+
+    #[test]
+    fn the_clients_flight_again_carries_its_client_key_exchange_and_nothing_else_does() {
+        let mut client = DtlsClientHandshake::new().unwrap();
+        let mut server = DtlsServerHandshake::new().unwrap();
+        let hello = client.start().unwrap();
+        let server_flight = server.handle_datagram(&hello).unwrap().unwrap();
+        assert_eq!(server.client_key_exchange(), None);
+        let client_flight = client.handle_datagram(&server_flight).unwrap().unwrap();
+        let again = client.retransmit().unwrap().expect("the flight waits for the server's Finished");
+        server.handle_datagram(&client_flight).unwrap().expect("the server's Finished");
+        let key_exchange = server.client_key_exchange().expect("the handshake took one").to_vec();
+        assert_eq!(key_exchange[0], HANDSHAKE_TYPE_CLIENT_KEY_EXCHANGE);
+        // a 2.5.x core's very datagram again and the core's flight sealed anew
+        assert!(carries_handshake_record(&client_flight, &key_exchange));
+        assert!(carries_handshake_record(&again, &key_exchange));
+        // one byte of 20–63, the hello, a ClientKeyExchange of another key, the message in an epoch-1 record: none
+        assert!(!carries_handshake_record(&[22], &key_exchange));
+        assert!(!carries_handshake_record(&hello, &key_exchange));
+        let mut other = key_exchange.clone();
+        *other.last_mut().unwrap() ^= 1;
+        let mut forged = Vec::new();
+        write_dtls_record(CONTENT_TYPE_HANDSHAKE, 0, 3, &other, &mut forged);
+        assert!(!carries_handshake_record(&forged, &key_exchange));
+        let mut epoch_one = Vec::new();
+        write_dtls_record(CONTENT_TYPE_HANDSHAKE, 1, 3, &key_exchange, &mut epoch_one);
+        assert!(!carries_handshake_record(&epoch_one, &key_exchange));
     }
 
     #[test]
@@ -2651,42 +3036,246 @@ mod tests {
         assert_eq!(client.srtp_keys(), server.srtp_keys());
     }
 
+    // VK's Android app 8.186's hello (captured 2026-12-08), written out from the capture, never read from this file's
+    // constants: the six extensions (type, length, value) and everything before them
+    const APP_EXTENSIONS: [&str; CLIENT_HELLO_EXTENSIONS] = [
+        "ff01000100",                                       // renegotiation_info
+        "000b00020100",                                     // ec_point_formats: uncompressed
+        "000e0009000600010008000700",                       // use_srtp 0x0001 0x0008 0x0007, no MKI
+        "00170000",                                         // extended_master_secret
+        "000a00080006001d00170018",                         // supported_groups x25519 P-256 P-384
+        "000d00140012040308040401050308050501080606010201", // signature_algorithms
+    ];
+    const APP_CIPHER_SUITES: &str = "0016c02bc02fcca9cca8c009c013c00ac014009c002f0035";
+
+    fn extension_types(hello: &ClientHello) -> Vec<u16> {
+        hello.extensions.iter().map(|e| e.ext_type).collect()
+    }
+
     #[test]
-    fn dtls12_client_hello_matches_boring_ssl_calls_wire_format() {
+    fn the_client_hello_is_vk_android_apps_byte_for_byte() {
+        // card p3-dtls-hello-like-vk-app: the app's hello, its six extensions in this handshake's drawn order
         let mut client = DtlsClientHandshake::new().expect("client handshake");
-        let initial_wire = client.start().expect("client start produces ClientHello");
-        assert_eq!(
-            initial_wire.len(),
-            157,
-            "ClientHello wire datagram must be exactly 157 bytes matching Chrome/WebRTC BoringSSL"
-        );
-        assert_eq!(
-            &initial_wire[0..3],
-            &[22, 0xfe, 0xff],
-            "Outer record header must be Handshake with DTLS 1.0 (0xfeff) per RFC 6347 / BoringSSL"
-        );
+        let wire = client.start().expect("client start produces ClientHello");
+        assert_eq!(wire.len(), 153, "one 153-B record, as the app's");
+        let (record, message) = wire.split_at(DTLS_RECORD_HEADER_LEN);
+        let (header, body) = message.split_at(DTLS_HANDSHAKE_HEADER_LEN);
+        // a handshake record of version 0xfeff, epoch 0, sequence 0, 140 B, holding one whole 128-B ClientHello
+        assert_eq!(record, &[22, 0xfe, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 140]);
+        assert_eq!(header, &[1, 0, 0, 128, 0, 0, 0, 0, 0, 0, 0, 128]);
 
-        let hello = client.create_client_hello(&[]);
-        assert_eq!(hello.version, DTLS12_VERSION);
-        assert_eq!(hello.cipher_suites, CLIENT_HELLO_CIPHER_SUITES.to_vec());
-        assert_eq!(hello.compression_methods, vec![0]);
+        let hello = ClientHello::parse(body).expect("parses back");
+        assert_eq!(hello, client.create_client_hello(&[]));
+        let mut types = extension_types(&hello);
+        let mut expected = vec![0xfe, 0xfd];
+        expected.extend_from_slice(&client.client_random);
+        expected.extend_from_slice(&[0, 0]); // no session id, no cookie
+        expected.extend_from_slice(&hex::decode(APP_CIPHER_SUITES).unwrap());
+        expected.extend_from_slice(&[1, 0]); // null compression only
+        expected.extend_from_slice(&[0, 64]);
+        for ext_type in &types {
+            let bytes = APP_EXTENSIONS
+                .iter()
+                .map(|text| hex::decode(text).unwrap())
+                .find(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]) == *ext_type)
+                .expect("an extension the app sends");
+            expected.extend_from_slice(&bytes);
+        }
+        assert_eq!(hex::encode(body), hex::encode(&expected));
+
+        types.sort_unstable();
+        assert_eq!(
+            types,
+            vec![0x000a, 0x000b, 0x000d, 0x000e, 0x0017, 0xff01],
+            "the six, each once, no session_ticket"
+        );
         validate_client_hello(&hello).expect("client hello is valid DTLS 1.2 ECDSA P-256");
+    }
 
-        let wire = hello.marshal().expect("marshals");
-        let parsed = ClientHello::parse(&wire).expect("parses back");
-        assert_eq!(hello, parsed);
-        assert_eq!(
-            parsed.srtp_profiles().unwrap(),
-            CLIENT_HELLO_SRTP_PROFILES.to_vec()
+    #[test]
+    fn the_hellos_extension_order_is_drawn_for_each_handshake() {
+        // BoringSSL's permute_extensions, as the app's library runs it: each of the 720 orders as likely, drawn once a
+        // handshake. Of 14 400 handshakes (20 an order), a uniform draw leaves an order out with a chance of ~1.5e-6 and
+        // passes a chi-square of 1 000 (719 degrees of freedom) with a chance of ~1.6e-11
+        let mut seen = std::collections::HashMap::new();
+        for _ in 0..14_400 {
+            let client = DtlsClientHandshake::new().unwrap();
+            *seen
+                .entry(extension_types(&client.create_client_hello(&[])))
+                .or_insert(0u32) += 1;
+        }
+        assert_eq!(seen.len(), 720, "every order of the six");
+        let chi_square: f64 = seen
+            .values()
+            .map(|&count| (f64::from(count) - 20.0).powi(2) / 20.0)
+            .sum();
+        assert!(
+            chi_square < 1000.0,
+            "the orders as likely: chi-square {chi_square:.0}"
         );
+        // a hello sent again with the server's cookie keeps its handshake's order, as BoringSSL's does
+        let mut client = DtlsClientHandshake::new().unwrap();
+        let first = ClientHello::parse(&client.start().unwrap()[25..]).unwrap();
+        let again =
+            ClientHello::parse(&client.send_client_hello(b"cookie").unwrap()[25..]).unwrap();
+        assert_eq!(again.cookie, b"cookie".to_vec());
+        assert_eq!(extension_types(&again), extension_types(&first));
+    }
+
+    // the ServerHello of a server flight: its session id's length and its extensions' types, in order
+    fn server_hello_shape(flight: &[u8]) -> (usize, Vec<u16>) {
+        let record = record_fragment_range(flight, 0).expect("a ServerHello record");
+        let message = &flight[record];
+        assert_eq!(message[0], HANDSHAKE_TYPE_SERVER_HELLO);
+        let body = &message[DTLS_HANDSHAKE_HEADER_LEN..];
+        let session_id_len = body[34] as usize;
+        let mut offset = 35 + session_id_len + 3;
+        let end = offset + 2 + u16::from_be_bytes([body[offset], body[offset + 1]]) as usize;
+        offset += 2;
+        let mut types = Vec::new();
+        while offset < end {
+            types.push(u16::from_be_bytes([body[offset], body[offset + 1]]));
+            offset += 4 + u16::from_be_bytes([body[offset + 2], body[offset + 3]]) as usize;
+        }
+        assert_eq!((offset, end), (body.len(), body.len()));
+        (session_id_len, types)
+    }
+
+    fn finish_handshake(
+        client: &mut DtlsClientHandshake,
+        server: &mut DtlsServerHandshake,
+        server_flight: &[u8],
+    ) {
+        let client_flight = client.handle_datagram(server_flight).unwrap().unwrap();
+        let server_finished = server.handle_datagram(&client_flight).unwrap().unwrap();
+        client.handle_datagram(&server_finished).unwrap();
+        assert!(client.is_connected() && server.is_connected());
+        assert_eq!(client.srtp_keys(), server.srtp_keys());
+        assert_eq!(client.record_keys(), server.record_keys());
+    }
+
+    #[test]
+    fn the_server_answers_the_apps_hello_as_the_app_does() {
+        // VK's Android app, answering this hello: a 32-B session id, these extensions in this order, no session_ticket
+        let mut client = DtlsClientHandshake::new().unwrap();
+        let mut server = DtlsServerHandshake::new().unwrap();
+        let hello = client.start().unwrap();
+        let flight = server.handle_datagram(&hello).unwrap().unwrap();
         assert_eq!(
-            parsed.supported_groups().unwrap(),
-            CLIENT_HELLO_SUPPORTED_GROUPS.to_vec()
+            server_hello_shape(&flight),
+            (32, vec![0x0017, 0xff01, 0x000b, 0x000e])
         );
+        finish_handshake(&mut client, &mut server, &flight);
+    }
+
+    #[test]
+    fn the_server_still_answers_the_hello_of_a_2_5_client() {
+        // every 2.5.x client's hello (and this one's before card p3-dtls-hello-like-vk-app): session_ticket offered, the
+        // old order; answered as before, with an empty session id and the ticket echoed
+        let mut client = DtlsClientHandshake::new().unwrap();
+        let mut server = DtlsServerHandshake::new().unwrap();
+        client.reset();
+        client.state = DtlsHandshakeState::AwaitingServerFlight;
+        let mut old = ClientHello::parse(
+            &[
+                &[0xfe, 0xfd][..],
+                &[0; 34],
+                &hex::decode(APP_CIPHER_SUITES).unwrap(),
+                &hex::decode(concat!(
+                    "0100", // null compression only
+                    "0044",
+                    "00170000",                 // extended_master_secret
+                    "ff01000100",               // renegotiation_info
+                    "000a00080006001d00170018", // supported_groups
+                    "000b00020100",             // ec_point_formats
+                    "00230000",                 // session_ticket
+                    "000d00140012040308040401050308050501080606010201", // signature_algorithms
+                    "000e0009000600010008000700", // use_srtp
+                ))
+                .unwrap(),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        old.random = client.client_random;
+        let hello = client.send_hello(&old).unwrap();
+        assert_eq!(hello.len(), 157, "2.5.x's 157-B hello");
+        let flight = server.handle_datagram(&hello).unwrap().unwrap();
         assert_eq!(
-            parsed.signature_algorithms().unwrap(),
-            CLIENT_HELLO_SIGNATURE_ALGORITHMS.to_vec()
+            server_hello_shape(&flight),
+            (0, vec![0x0017, 0xff01, 0x000b, 0x0023, 0x000e])
         );
+        finish_handshake(&mut client, &mut server, &flight);
+    }
+
+    // the elements of a certificate's tbsCertificate: (tag, content)
+    fn tbs_fields(der: &[u8]) -> Vec<(u8, Vec<u8>)> {
+        let mut position = 0;
+        let (tag, certificate) = read_der_tlv(der, &mut position).unwrap();
+        assert_eq!((tag, position), (0x30, der.len()));
+        let mut position = 0;
+        let (tag, tbs) = read_der_tlv(certificate, &mut position).unwrap();
+        assert_eq!(tag, 0x30);
+        let mut fields = Vec::new();
+        let mut position = 0;
+        while position < tbs.len() {
+            let (tag, content) = read_der_tlv(tbs, &mut position).unwrap();
+            fields.push((tag, content.to_vec()));
+        }
+        fields
+    }
+
+    #[test]
+    fn the_certificate_is_valid_from_a_day_before_it_was_made_for_31_days() {
+        // the form of the certificates of VK's Android app, both ends of a call, and of Chrome's in a call to VK's SFU
+        // (captured 2026-12-08): notBefore = made − 1 day, to the second; notAfter = notBefore + 31 days; CN=WebRTC
+        let utc_time = |secs: u64| {
+            let at = rcgen::date_time_ymd(1970, 1, 1) + std::time::Duration::from_secs(secs);
+            let mut text = format!(
+                "{:02}{:02}{:02}{:02}{:02}{:02}Z",
+                at.year() % 100,
+                u8::from(at.month()),
+                at.day(),
+                at.hour(),
+                at.minute(),
+                at.second()
+            )
+            .into_bytes();
+            text.splice(0..0, [0x17, 13]);
+            text
+        };
+        let now = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        };
+        let before = now();
+        let certificate = DtlsCertificate::generate().unwrap();
+        let after = now();
+        let fields = tbs_fields(certificate.der());
+
+        // v3, a serial, the signature's algorithm, issuer, validity, subject, the key: no extensions, as rcgen makes it
+        let tags: Vec<u8> = fields.iter().map(|(tag, _)| *tag).collect();
+        assert_eq!(tags, vec![0xa0, 0x02, 0x30, 0x30, 0x30, 0x30, 0x30]);
+        let common_name = [
+            &hex::decode("310f300d06035504030c06").unwrap()[..],
+            b"WebRTC",
+        ]
+        .concat();
+        assert_eq!((&fields[3].1, &fields[5].1), (&common_name, &common_name));
+
+        let validity = &fields[4].1;
+        assert!(
+            (before..=after).any(|made| *validity
+                == [utc_time(made - 86_400), utc_time(made + 30 * 86_400)].concat()),
+            "validity {:?}, made in {before}..={after}",
+            String::from_utf8_lossy(validity)
+        );
+
+        // the serial stays random: another certificate, another serial
+        let other = tbs_fields(DtlsCertificate::generate().unwrap().der());
+        assert_ne!(fields[1].1, other[1].1);
     }
 
     #[test]

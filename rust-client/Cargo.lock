@@ -455,12 +455,14 @@ dependencies = [
  "hex",
  "hkdf",
  "hmac",
+ "http",
  "image",
  "libc",
  "md-5",
  "netstack-smoltcp",
  "nix",
  "primp",
+ "primp-h2",
  "primp-rustls",
  "primp-tokio-rustls",
  "proptest",
@@ -1300,8 +1302,6 @@ dependencies = [
 [[package]]
 name = "primp-h2"
 version = "0.4.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08b6e92692e80a2439b5d4ba0a199a3eef7e2e75c233136ca44b6f248977e471"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -1320,8 +1320,6 @@ dependencies = [
 [[package]]
 name = "primp-hyper"
 version = "1.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "04f184a2c16beaaeb59c00d6d4951f80d72dd03a9a38be9022d41c4940a4458e"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -1420,8 +1418,6 @@ dependencies = [
 [[package]]
 name = "primp-rustls"
 version = "0.23.40"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "21e2c7ed3bcc5b76775ef13580acf5449a3e4798cd1681d5bf054b8c062afef0"
 dependencies = [
  "aws-lc-rs",
  "brotli",

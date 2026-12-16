@@ -20,6 +20,71 @@ pub struct StreamRepairCommand {
     pub worker_ids: Vec<u16>,
 }
 
+/// What this client announces in GETCONF (the server's ClientCaps): `h1` = it reads `HASHES:`; a run on «С сервера»
+/// also `t1` = it reads `TURNLOGINS:` (card p3-vk-server-calls); `c1` = it takes call packets, RTCP and silent audio
+/// (card p3-rtcp-idle-like-call); `r1` = it takes voice and video on their own SSRCs, each numbered on its own (card
+/// p3-rtp-header-like-vk); `i1` = it opens every stream with an ICE check and keeps them going (card p3-ice-in-channel),
+/// read only by the server's count of the keys a scanner lock would cut.
+pub const CLIENT_CAPS: &str = "h1,c1,r1,i1";
+pub const CLIENT_CAPS_SERVER_LOGINS: &str = "h1,t1,c1,r1,i1";
+
+/// S9 (card p3-b8-notices): `n1` = it reads `NOTICE:` and confirms each message (`NOTICEACK:`) — said only by a run the app
+/// reads (`CSQTT_EVENTS=1`, set by main), the one whose messages are stored and shown; a CLI run says nothing of it
+pub static READS_NOTICES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn client_caps() -> &'static str {
+    caps_for(crate::server_logins::active(), READS_NOTICES.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn caps_for(server_logins: bool, notices: bool) -> &'static str {
+    match (server_logins, notices) {
+        (false, false) => CLIENT_CAPS,
+        (true, false) => CLIENT_CAPS_SERVER_LOGINS,
+        (false, true) => "h1,c1,r1,i1,n1",
+        (true, true) => "h1,t1,c1,r1,i1,n1",
+    }
+}
+
+/// S9: the confirmations of a `NOTICE` set, `NOTICEACK:<id>:<rev>` for each message it holds (at most 20; an id is the
+/// server's, `[A-Za-z0-9_-]{1,32}`). A set that does not read gets none: the app is not told it either.
+pub fn notice_acks(json: &str) -> Vec<String> {
+    let Ok(set) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    set["notices"]
+        .as_array()
+        .map(|notices| {
+            notices
+                .iter()
+                .take(20)
+                .filter_map(|notice| {
+                    let id = notice["id"].as_str()?;
+                    let rev = notice["rev"].as_u64().filter(|rev| *rev > 0 && *rev <= u64::from(u32::MAX))?;
+                    let fits = !id.is_empty() && id.len() <= 32 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+                    fits.then(|| format!("NOTICEACK:{id}:{rev}"))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// B6 (D21): the app's install key, 16 bytes as 32 hex digits, in the environment only (an argument would show in
+/// /proc/<pid>/cmdline).
+pub const DEVICE_KEY_ENV: &str = "CSQTT_DEVICE_KEY";
+
+/// B6: this install's device id on one server: the first 16 bytes of HMAC-SHA256(install key, "csqtt-device-v1|" +
+/// password), as 32 lowercase hex digits. One install keeps its id for a password; servers with different passwords
+/// never see the same id; the key itself never leaves the device. A key that is not 32 hex digits gives no id: the client then sends no
+/// `dev=` and the server counts it as the password's one legacy device, as an old app.
+pub fn device_id(key_hex: &str, password: &str) -> Option<String> {
+    let key = hex::decode(key_hex.trim()).ok().filter(|key| key.len() == 16)?;
+    let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, &key);
+    let mut context = aws_lc_rs::hmac::Context::with_key(&key);
+    context.update(b"csqtt-device-v1|");
+    context.update(password.as_bytes());
+    Some(hex::encode(&context.sign().as_ref()[..16]))
+}
+
 pub fn config_request(
     local_port: &str,
     password: &str,
@@ -27,9 +92,16 @@ pub fn config_request(
     salt: &str,
     worker_id: usize,
     desired_count: Option<usize>,
+    device_id: Option<&str>,
 ) -> String {
     let desired_count = desired_count.map_or_else(String::new, |value| value.to_string());
-    format!("GETCONF:{local_port}|{password}|{generation_id}|{salt}|{worker_id}|{desired_count}")
+    let device = device_id.map_or_else(String::new, |id| format!("|dev={id}"));
+    // `caps=h1`: this client reads HASHES: (S8); `dev=`: its device id (B6). A stock 2.5 server reads fields 0-5 only,
+    // so it never sees either.
+    format!(
+        "GETCONF:{local_port}|{password}|{generation_id}|{salt}|{worker_id}|{desired_count}|caps={}{device}",
+        client_caps()
+    )
 }
 
 pub fn parse_config_response(response: &[u8]) -> Result<ConfigResponse> {
@@ -42,6 +114,8 @@ pub fn parse_config_response(response: &[u8]) -> Result<ConfigResponse> {
             "wrong_password" => bail!("FATAL_AUTH: неверный пароль подключения"),
             "expired" => bail!("FATAL_AUTH: срок действия пароля истёк"),
             "deactivated" => bail!("FATAL_AUTH: аккаунт деактивирован"),
+            // B6: the password's devices are at its limit, and none of them has been silent long enough to free a slot
+            "device_limit" => bail!("FATAL_AUTH: достигнут лимит устройств для этого пароля"),
             "protocol_mismatch" => bail!(
                 "FATAL_PROTOCOL: клиент и сервер используют разные версии протокола; выполните деплой из этой версии приложения"
             ),
@@ -76,6 +150,9 @@ pub fn is_control_response(response: &[u8]) -> bool {
         b"READY_OK".as_slice(),
         b"OK:disconnected".as_slice(),
         b"ROUTING:".as_slice(),
+        b"HASHES:".as_slice(),
+        b"TURNLOGINS:".as_slice(),
+        b"NOTICE:".as_slice(),
         b"TUNWORKERS:".as_slice(),
         b"WORKERS:".as_slice(),
         STREAM_REPAIR_PREFIX,
@@ -110,6 +187,11 @@ pub fn parse_tunworkers_response(payload: &[u8]) -> Option<(usize, usize)> {
 
 pub fn is_panel_restart_notice(response: &[u8]) -> bool {
     response == PANEL_RESTART_NOTICE
+}
+
+/// Card p3-dynamic-streams: the server's answer to a run's `KEEP:<gen>:<mask>` (stream_demand.rs), `KEPT:<gen>`.
+pub fn parse_stream_kept(response: &[u8]) -> Option<u32> {
+    std::str::from_utf8(response.strip_prefix(b"KEPT:")?).ok()?.parse().ok()
 }
 
 pub fn disconnect_request(password: &str, salt: &str) -> String {
@@ -157,15 +239,81 @@ fn parse_stream_command(payload: &[u8], prefix: &[u8]) -> Option<StreamRepairCom
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_run_the_app_reads_says_n1_and_confirms_each_message_of_a_set() {
+        // S9: n1 beside the others, only when the app reads the run
+        assert_eq!(super::caps_for(false, false), CLIENT_CAPS);
+        assert_eq!(super::caps_for(true, false), CLIENT_CAPS_SERVER_LOGINS);
+        assert_eq!(super::caps_for(false, true), "h1,c1,r1,i1,n1");
+        assert_eq!(super::caps_for(true, true), "h1,t1,c1,r1,i1,n1");
+        // one ack a message; a message the server could not have written (an odd id, no rev) is not confirmed
+        let set = r#"{"version":1,"notices":[
+            {"id":"m7f3a2c","rev":2,"text":"a","created_at":1,"expires_in":60},
+            {"id":"0123456789abcdef","rev":1,"text":"b","created_at":1,"expires_in":60},
+            {"id":"bad:id","rev":1},{"id":"x","rev":0},{"id":"y"},{"rev":1},{"id":"","rev":1}]}"#;
+        assert_eq!(super::notice_acks(set), ["NOTICEACK:m7f3a2c:2", "NOTICEACK:0123456789abcdef:1"]);
+        assert!(super::notice_acks(r#"{"version":1,"notices":[]}"#).is_empty());
+        assert!(super::notice_acks("not json").is_empty());
+        let many = (0..25).map(|i| format!(r#"{{"id":"n{i}","rev":1}}"#)).collect::<Vec<_>>().join(",");
+        assert_eq!(super::notice_acks(&format!(r#"{{"notices":[{many}]}}"#)).len(), 20);
+    }
+
     use super::*;
 
     #[test]
     fn request_matches_go_contract() {
-        let req1 = config_request("9000", "pass1234567890ab", 7, "salt", 4, None);
-        assert_eq!(req1, "GETCONF:9000|pass1234567890ab|7|salt|4|");
+        let req1 = config_request("9000", "pass1234567890ab", 7, "salt", 4, None, None);
+        assert_eq!(req1, "GETCONF:9000|pass1234567890ab|7|salt|4||caps=h1,c1,r1,i1");
 
-        let req2 = config_request("9000", "pass1234567890ab", 7, "salt", 4, Some(36));
-        assert_eq!(req2, "GETCONF:9000|pass1234567890ab|7|salt|4|36");
+        let req2 = config_request("9000", "pass1234567890ab", 7, "salt", 4, Some(36), None);
+        assert_eq!(req2, "GETCONF:9000|pass1234567890ab|7|salt|4|36|caps=h1,c1,r1,i1");
+    }
+
+    #[test]
+    fn device_id_is_the_hmac_of_the_install_key_and_the_password() {
+        // reference values: Python's hmac.new(key, b"csqtt-device-v1|" + password, sha256).digest()[:16].hex()
+        let key = "000102030405060708090a0b0c0d0e0f";
+        assert_eq!(
+            device_id(key, "pw").as_deref(),
+            Some("3491150b7870d83656cfb30a122e662e")
+        );
+        assert_eq!(
+            device_id(key, "e2e-local-password-20260830").as_deref(),
+            Some("7fc7bca3cafcaeaefbc4875cad8ef8e9")
+        );
+        assert_eq!(
+            device_id("FFEEDDCCBBAA99887766554433221100", "pw").as_deref(),
+            Some("1c87f7d4624d1a65ed3d91c4732d55ce")
+        );
+        assert_eq!(device_id(&format!(" {key}\n"), "pw"), device_id(key, "pw"));
+    }
+
+    #[test]
+    fn a_key_that_is_not_16_bytes_of_hex_gives_no_device_id() {
+        for key in [
+            "",
+            "000102030405060708090a0b0c0d0e",
+            "000102030405060708090a0b0c0d0e0f10",
+            "000102030405060708090a0b0c0d0e0",
+            "000102030405060708090a0b0c0d0e0g",
+            "AAECAwQFBgcICQoLDA0ODw==",
+        ] {
+            assert_eq!(device_id(key, "pw"), None, "{key:?}");
+        }
+    }
+
+    #[test]
+    fn the_device_id_rides_after_the_caps_field() {
+        let id = device_id("000102030405060708090a0b0c0d0e0f", "pw").unwrap();
+        assert_eq!(
+            config_request("9000", "pw", 7, "salt", 1, Some(10), Some(&id)),
+            "GETCONF:9000|pw|7|salt|1|10|caps=h1,c1,r1,i1|dev=3491150b7870d83656cfb30a122e662e"
+        );
+        // fields 0-5 are what a stock 2.5 server reads: the same with an id as without one
+        let with = config_request("9000", "pw", 7, "salt", 1, Some(10), Some(&id));
+        let without = config_request("9000", "pw", 7, "salt", 1, Some(10), None);
+        let first_six = |request: &str| request.split('|').take(6).collect::<Vec<_>>().join("|");
+        assert_eq!(first_six(&with), first_six(&without));
     }
 
     #[test]
@@ -277,6 +425,7 @@ mod tests {
             b"DENIED:wrong_password".as_slice(),
             b"DENIED:expired".as_slice(),
             b"DENIED:deactivated".as_slice(),
+            b"DENIED:device_limit".as_slice(),
         ] {
             assert!(
                 parse_config_response(response)
@@ -298,9 +447,20 @@ mod tests {
     }
 
     #[test]
+    fn the_device_limit_stops_the_run_with_its_own_text() {
+        let error = parse_config_response(b"DENIED:device_limit")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "FATAL_AUTH: достигнут лимит устройств для этого пароля"
+        );
+    }
+
+    #[test]
     fn test_two_stage_handshake_requests_and_responses() {
-        let req1 = config_request("45000", "pass123", 789, "salt99", 1, None);
-        assert_eq!(req1, "GETCONF:45000|pass123|789|salt99|1|");
+        let req1 = config_request("45000", "pass123", 789, "salt99", 1, None, None);
+        assert_eq!(req1, "GETCONF:45000|pass123|789|salt99|1||caps=h1,c1,r1,i1");
 
         let req2 = workers_request("pass123", 25);
         assert_eq!(req2, "GETWORKERS:pass123|25");

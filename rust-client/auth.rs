@@ -1,17 +1,19 @@
 use crate::{
     captcha::{CaptchaSolver, VkCaptchaError},
     dns,
+    events::Events,
     namegen::generate_name,
-    profiles::{Profile, load_saved_profile, random_profile},
-    vk_js_calls::{CredentialBroker, MAX_ACCOUNT_CREDENTIALS},
+    profiles::{Profile, load_saved_profile},
+    vk_account::{Account, VkCaptchaRefused, captcha_refused_of, unusable_of},
+    vk_guest::OwnCall,
 };
 use anyhow::{Context, Result, bail};
-use primp::{Client, Impersonate, ImpersonateOS, PseudoId, PseudoOrder, cookie::Jar, header};
+use primp::{Client, Impersonate, ImpersonateOS, cookie::Jar, header};
 use serde_json::Value;
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
     },
     time::Duration,
 };
@@ -32,6 +34,8 @@ pub struct TurnCredentials {
     pub username: Arc<str>,
     pub password: Arc<str>,
     pub server_addresses: Arc<[Arc<str>]>,
+    /// Card p3-ice-in-channel: whose call the login is of — the stream's checks look like that service's client
+    pub look: crate::ice::Look,
 }
 
 #[derive(Debug)]
@@ -67,6 +71,28 @@ impl std::fmt::Display for CallUnavailable {
 
 impl std::error::Error for CallUnavailable {}
 
+/// VK lets no guest into a call (960 on the VK Calls path, 9005 on the legacy one, «Call requires auth: anonymous
+/// calls are disabled»; closed 2026-12-02, plan VK-ACCOUNT-ENTRY M1). Never a dead call: the call is alive, the guest
+/// is refused. Nothing in the app's two ways enters as a guest any more; if anything does, the stream fails with this
+/// and nothing makes a call or drops a hash.
+#[derive(Debug)]
+pub struct GuestEntryClosed {
+    pub code: i64,
+    pub message: String,
+}
+
+impl std::fmt::Display for GuestEntryClosed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "VK пускает в звонки только вошедших в аккаунт: {} (error_code={})",
+            self.message, self.code
+        )
+    }
+}
+
+impl std::error::Error for GuestEntryClosed {}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VkRateLimitType {
     FloodControl,
@@ -87,7 +113,7 @@ impl std::fmt::Display for VkRateLimitError {
         match self.limit_type {
             VkRateLimitType::FloodControl => write!(
                 formatter,
-                "Ваш IP-адрес сети получил Flood ограничение (error_code={}) — режимы работы Капча и Авто временно заблокированы VK. Пауза {} секунд до следующей попытки. Пожалуйста, включите пока что режим Авто ВК. ({})",
+                "Ваш IP-адрес получил ограничение Flood от VK (error_code={}): гостевой вход временно заблокирован. Пауза {} с до следующей попытки. ({})",
                 self.code,
                 self.cooldown.as_secs(),
                 self.message
@@ -113,17 +139,28 @@ impl std::error::Error for VkRateLimitError {}
 
 pub struct VkAuth {
     mode: Arc<str>,
-    auto_js: Option<Arc<CredentialBroker>>,
+    /// «Свой звонок» under the connection's «Авторизация»: a guest's, or the account's, own call (`vk_guest.rs`)
+    auto_js: Option<Arc<OwnCall>>,
+    /// «По хешам» (`account`): the account that joins the server's calls
+    account: Option<Arc<Account>>,
+    /// «По ссылкам» as a guest (`links`, card p3-teams-links): the run's VK Teams links, joined by guests
+    links: Option<Arc<crate::vk_guest::LinkRun>>,
     profile: Profile,
     credentials: Arc<[VkCredentials]>,
     captcha: Arc<CaptchaSolver>,
     captcha_lockout_until: AtomicI64,
     rate_limit_lockout_until: AtomicI64,
+    /// The account's refusal (VkAccountUnusable) is said to the app once; the account itself remembers it, so later
+    /// streams fail at once without asking VK.
+    account_refusal_said: AtomicBool,
+    /// A captcha the solver could not take (VkCaptchaRefused) is said once.
+    captcha_refusal_said: AtomicBool,
+    events: Events,
 }
 
 struct LegacyAttempt<'a> {
     client: &'a Client,
-    captcha_client: &'a Client,
+    captcha_client: &'a crate::vk_web::Web,
     profile: Profile,
     saved_profile: Option<&'a crate::profiles::SavedProfile>,
 }
@@ -134,23 +171,37 @@ impl VkAuth {
         profile: Profile,
         client_ids: &[String],
         captcha: Arc<CaptchaSolver>,
-        auto_js: Option<Arc<CredentialBroker>>,
+        auto_js: Option<Arc<OwnCall>>,
+        account: Option<Arc<Account>>,
+        links: Option<Arc<crate::vk_guest::LinkRun>>,
+        events: Events,
     ) -> Self {
         let mode = if mode.eq_ignore_ascii_case("auto_js") {
             "auto_js"
+        } else if mode.eq_ignore_ascii_case("account") {
+            "account"
         } else if mode.eq_ignore_ascii_case("legacy") {
             "legacy"
+        } else if mode.eq_ignore_ascii_case("server") {
+            "server"
+        } else if mode.eq_ignore_ascii_case("links") {
+            "links"
         } else {
             "vkcalls"
         };
         Self {
             mode: Arc::from(mode),
             auto_js,
+            account,
+            links,
             profile,
             credentials: load_credentials(client_ids).into(),
             captcha,
             captcha_lockout_until: AtomicI64::new(0),
             rate_limit_lockout_until: AtomicI64::new(0),
+            account_refusal_said: AtomicBool::new(false),
+            captcha_refusal_said: AtomicBool::new(false),
+            events,
         }
     }
 
@@ -162,35 +213,64 @@ impl VkAuth {
             .join(", ")
     }
 
+    /// What a stream's account failure says to the app, once per kind. A refused account is FATAL now in both ways:
+    /// with guest entry closed no stream can come back without it, so the app goes on with another account or stops
+    /// with the cause (RunKeeps.atExit). A captcha the solver could not take stops that stream, said in «Логи».
+    fn note_account_failure(&self, error: &anyhow::Error) {
+        if let Some(unusable) = unusable_of(error) {
+            if !self.account_refusal_said.swap(true, Ordering::AcqRel) {
+                self.events
+                    .error(&unusable.event_code(), &unusable.user_message(), true);
+            }
+        } else if let Some(captcha) = captcha_refused_of(error)
+            && !self.captcha_refusal_said.swap(true, Ordering::AcqRel)
+        {
+            self.events
+                .error(VkCaptchaRefused::EVENT_CODE, &captcha.user_message(), false);
+        }
+    }
+
     pub async fn get_credentials(&self, link: &str, stream_id: usize) -> Result<TurnCredentials> {
-        if self.mode.as_ref() == "auto_js" {
-            let credential_id = stream_id / 100;
-            let auto_js_result = match self.auto_js.as_ref() {
-                Some(broker) => broker.get_credentials(credential_id).await,
-                None => Err(anyhow::anyhow!("Auto JS credential broker отсутствует")),
-            };
-            return match auto_js_result {
-                Ok(credentials) => Ok(credentials),
-                Err(auto_js_error) => {
-                    crate::log_error!(
-                        "[VK JS] Креды аккаунта {credential_id}/{MAX_ACCOUNT_CREDENTIALS} недоступны: {auto_js_error:#} · переход на Авто"
-                    );
-                    match self.vk_calls_with_retries(link, stream_id).await {
-                        Ok(credentials) => {
-                            crate::log_error!("[VK JS] Переход на Авто #{credential_id} выполнен");
-                            Ok(credentials)
-                        }
-                        Err(auto_error) => {
-                            crate::log_error!(
-                                "[VK JS] Переход на Авто #{credential_id} не выполнен: {auto_error:#}"
-                            );
-                            Err(anyhow::anyhow!(
-                                "Auto JS: {auto_js_error:#}; fallback Авто: {auto_error:#}"
-                            ))
-                        }
-                    }
+        match self.mode.as_ref() {
+            // «По хешам»: the account joins the server's call; no guest entry after it (§2.8)
+            "account" => {
+                let result = match self.account.as_ref() {
+                    Some(account) => account.join(link, stream_id).await,
+                    None => Err(anyhow::anyhow!("аккаунт VK не передан")),
+                };
+                if let Err(error) = &result {
+                    self.note_account_failure(error);
                 }
-            };
+                return result;
+            }
+            // «Свой звонок»: a VK Teams guest's own call, or a fresh session of the account in its own call — as the
+            // connection's «Авторизация» says (card p3-teams-guests); never a VK guest's entry
+            "auto_js" => {
+                let credential_id = stream_id / 100;
+                let result = match self.auto_js.as_ref() {
+                    Some(own_call) => own_call.credentials(credential_id).await,
+                    None => Err(anyhow::anyhow!("свой звонок не создан")),
+                };
+                if let Err(error) = &result {
+                    self.note_account_failure(error);
+                }
+                return result;
+            }
+            // «По ссылкам» as a guest (card p3-teams-links): a fresh guest joins one of the run's VK Teams links
+            "links" => {
+                return match self.links.as_ref() {
+                    Some(links) => links.credentials(stream_id / 100).await,
+                    None => Err(anyhow::anyhow!("ссылок VK Teams нет")),
+                };
+            }
+            // «С сервера»: the logins the server made under its own account; no VK request of the core's own
+            "server" => {
+                return match crate::server_logins::ACTIVE_LOGINS.get() {
+                    Some(logins) => logins.get(stream_id / 100).await,
+                    None => Err(anyhow::anyhow!("логинов с сервера нет")),
+                };
+            }
+            _ => {}
         }
         let now = unix_seconds();
         let rate_lockout = self.rate_limit_lockout_until.load(Ordering::Acquire);
@@ -218,22 +298,16 @@ impl VkAuth {
         if self.mode.as_ref() == "vkcalls" {
             match self.vk_calls_with_retries(link, stream_id).await {
                 Ok(credentials) => return Ok(credentials),
-                Err(error) if error.downcast_ref::<CallUnavailable>().is_some() => {
-                    return Err(error);
-                }
-                Err(error) if error.downcast_ref::<VkRateLimitError>().is_some() => {
+                Err(error) if !captcha_entry_follows(&error) => {
                     return Err(error);
                 }
                 Err(error) => {
-                    if is_network_or_dns_error(&error) {
-                        return Err(error);
-                    }
                     crate::log_error!(
-                        "[STREAM {stream_id}] [VK Auth] VK Calls path failed after 2 attempts ({error}), falling back to auto captcha"
+                        "[STREAM {stream_id}] [VK Auth] VK Calls path failed after {VK_CALLS_ATTEMPTS} attempts ({error}), falling back to auto captcha"
                     );
                 }
             }
-        } else {
+        } else if self.mode.as_ref() == "legacy" {
             crate::log_error!(
                 "[STREAM {stream_id}] [VK Auth] Legacy mode selected, skipping VK Calls path"
             );
@@ -275,7 +349,10 @@ impl VkAuth {
                     );
                     return Ok(value);
                 }
-                Err(error) if error.downcast_ref::<CallUnavailable>().is_some() => {
+                Err(error)
+                    if error.downcast_ref::<CallUnavailable>().is_some()
+                        || error.downcast_ref::<GuestEntryClosed>().is_some() =>
+                {
                     return Err(error);
                 }
                 Err(error) => {
@@ -317,15 +394,18 @@ impl VkAuth {
 
     async fn vk_calls_with_retries(&self, link: &str, stream_id: usize) -> Result<TurnCredentials> {
         let mut last_error = None;
-        for attempt in 1..=2 {
+        for attempt in 1..=VK_CALLS_ATTEMPTS {
             match self.vk_calls_path(link, stream_id).await {
                 Ok(credentials) => {
                     crate::log_error!(
-                        "[STREAM {stream_id}] [VK Auth] Success via VK Calls path (attempt {attempt}/2)"
+                        "[STREAM {stream_id}] [VK Auth] Success via VK Calls path (attempt {attempt}/{VK_CALLS_ATTEMPTS})"
                     );
                     return Ok(credentials);
                 }
-                Err(error) if error.downcast_ref::<CallUnavailable>().is_some() => {
+                Err(error)
+                    if error.downcast_ref::<CallUnavailable>().is_some()
+                        || error.downcast_ref::<GuestEntryClosed>().is_some() =>
+                {
                     return Err(error);
                 }
                 Err(error) if error.downcast_ref::<VkRateLimitError>().is_some() => {
@@ -338,12 +418,12 @@ impl VkAuth {
                     return Err(error);
                 }
                 Err(error) => {
-                    if is_network_or_dns_error(&error) {
-                        return Err(error);
-                    }
+                    // A network/DNS error is retried too, after a longer pause; when the attempts run
+                    // out it still returns (the caller never falls through to captcha on it).
+                    let delay = vk_calls_retry_delay(attempt, is_network_or_dns_error(&error));
                     last_error = Some(error);
-                    if attempt < 2 {
-                        random_delay(300, 500).await;
+                    if let Some((minimum_ms, maximum_ms)) = delay {
+                        random_delay(minimum_ms, maximum_ms).await;
                     }
                 }
             }
@@ -502,7 +582,7 @@ impl VkAuth {
                 captcha_attempts += 1;
                 let success = self
                     .captcha
-                    .solve(captcha_client, &profile, saved_profile, stream_id, &captcha)
+                    .solve(captcha_client, saved_profile, stream_id, &captcha)
                     .await
                     .map_err(|error| anyhow::anyhow!("CAPTCHA_WAIT_REQUIRED: {error}"))?;
                 let attempt =
@@ -550,164 +630,36 @@ impl VkAuth {
     }
 }
 
-pub async fn check_vk_hashes(
-    fingerprint: &str,
-    _client_ids: &[String],
-    hashes: &[String],
-) -> Vec<(String, VkHashCheck)> {
-    let profile = random_profile(fingerprint);
-    let mut results = Vec::with_capacity(hashes.len());
-    for (index, hash) in hashes.iter().enumerate() {
-        let result = check_vk_hash(&profile, hash).await;
-        results.push((hash.clone(), result));
-        if index + 1 < hashes.len() {
-            random_delay(180, 260).await;
-        }
-    }
-    results
-}
-
-async fn check_vk_hash(profile: &Profile, hash: &str) -> VkHashCheck {
-    let mut last_error = None;
-    for _ in 0..2 {
-        match check_vk_hash_attempt(profile, hash).await {
-            Ok(result) => return result,
-            Err(error) => last_error = Some(format!("{error:#}")),
-        }
-        random_delay(180, 260).await;
-    }
-    VkHashCheck::Unavailable {
-        message: last_error.unwrap_or_else(|| "VK client credentials are unavailable".to_owned()),
-    }
-}
-
-async fn check_vk_hash_attempt(profile: &Profile, hash: &str) -> Result<VkHashCheck> {
-    let client = browser_client_for_profile(Arc::new(Jar::default()), profile)?;
-    let device_id = Uuid::new_v4().to_string();
-    let name = generate_name();
-    let link_url = query_escape(&format!("https://vk.ru/call/join/{hash}"));
-    let name_encoded = query_escape(&name);
-    let token_url = format!(
-        "https://{VK_CALLS_API_HOST}/method/auth.getAnonymToken?v={VK_CALLS_API_VERSION}&client_id={VK_CONNECT_CLIENT_ID}&link={link_url}&device_id={device_id}&anonymName={name_encoded}&lang=en"
-    );
-    let token_response = post_empty(&client, &token_url, profile).await?;
-    if let Some(result) = classify_vk_hash_error(&token_response)? {
-        return Ok(result);
-    }
-    let anonymous_token = query_escape(json_string(&token_response, &["response", "token"])?);
-    let preview_url = format!(
-        "https://{VK_CALLS_API_HOST}/method/messages.getCallPreview?v={VK_CALLS_API_VERSION}&anonymous_token={anonymous_token}&device_id={device_id}&extended=1&fields=first_name,last_name,photo_200&lang=en&link={link_url}"
-    );
-    let preview_response = post_empty(&client, &preview_url, profile).await?;
-    if let Some(result) = classify_vk_hash_error(&preview_response)? {
-        return Ok(result);
-    }
-    json_number(&preview_response, &["response", "user_id"])?;
-    json_string(&preview_response, &["response", "secret"])?;
-    Ok(VkHashCheck::Valid)
-}
-
-fn classify_vk_hash_error(response: &Value) -> Result<Option<VkHashCheck>> {
-    let Some(error) = response.get("error") else {
-        return Ok(None);
-    };
-    let code = error_code(error.get("error_code"));
-    let message = vk_error_message(error).to_owned();
-    if is_fatal_call_error(code, &message) {
-        return Ok(Some(VkHashCheck::Invalid { code, message }));
-    }
-    if code == 14 {
-        return Ok(Some(VkHashCheck::Valid));
-    }
-    if is_vk_flood_control(code, &message) {
-        return Err(VkRateLimitError {
-            limit_type: VkRateLimitType::FloodControl,
-            code,
-            message,
-            cooldown: Duration::from_secs(60),
-        }
-        .into());
-    }
-    if is_vk_rate_limit(code, &message) {
-        return Err(VkRateLimitError {
-            limit_type: VkRateLimitType::RateLimit,
-            code,
-            message,
-            cooldown: Duration::from_secs(60),
-        }
-        .into());
-    }
-    bail!("VK API error: error_code={code} {message}")
-}
-
 fn browser_client_for_profile(cookie_jar: Arc<Jar>, profile: &Profile) -> Result<Client> {
     let (browser, os) = browser_identity(profile);
-    build_browser_client(cookie_jar, browser, os, false)
+    build_browser_client(cookie_jar, browser, os)
 }
 
-fn captcha_client_for_profile(cookie_jar: Arc<Jar>, profile: &Profile) -> Result<Client> {
+/// The captcha's browser: its page and its API requests as VK ID's page sends them (card p3-request-shape-like-web).
+pub(crate) fn captcha_client_for_profile(cookie_jar: Arc<Jar>, profile: &Profile) -> Result<crate::vk_web::Web> {
     let (browser, os) = browser_identity(profile);
-    let custom_order = matches!(
-        browser,
-        Impersonate::ChromeV144
-            | Impersonate::ChromeV145
-            | Impersonate::ChromeV146
-            | Impersonate::ChromeV147
-            | Impersonate::ChromeV148
-            | Impersonate::Chrome
-    );
-    build_browser_client(cookie_jar, browser, os, custom_order)
-}
-
-fn browser_identity(profile: &Profile) -> (Impersonate, ImpersonateOS) {
-    (profile.impersonate, profile.os)
-}
-
-fn build_browser_client(
-    cookie_jar: Arc<Jar>,
-    browser: Impersonate,
-    os: ImpersonateOS,
-    captcha_order: bool,
-) -> Result<Client> {
-    let mut builder = Client::builder()
+    let builder = Client::builder()
         .impersonate(browser)
         .impersonate_os(os)
         .timeout(Duration::from_secs(20))
         .cookie_provider(cookie_jar)
         .redirect(primp::redirect::Policy::limited(10))
         .dns_resolver(dns::global());
-    if captcha_order {
-        let pseudo = PseudoOrder::builder()
-            .push(PseudoId::Method)
-            .push(PseudoId::Path)
-            .push(PseudoId::Authority)
-            .push(PseudoId::Scheme)
-            .build();
-        let order = [
-            "host",
-            "content-length",
-            "sec-ch-ua-platform",
-            "accept-language",
-            "sec-ch-ua",
-            "content-type",
-            "sec-ch-ua-mobile",
-            "user-agent",
-            "accept",
-            "origin",
-            "sec-fetch-site",
-            "sec-fetch-mode",
-            "sec-fetch-dest",
-            "referer",
-            "accept-encoding",
-            "priority",
-        ]
-        .into_iter()
-        .map(header::HeaderName::from_static)
-        .collect();
-        builder = builder
-            .http2_headers_pseudo_order(pseudo)
-            .http2_headers_order(order);
-    }
+    crate::vk_web::Web::new(builder, &crate::profiles::accept_language())
+}
+
+fn browser_identity(profile: &Profile) -> (Impersonate, ImpersonateOS) {
+    (profile.impersonate, profile.os)
+}
+
+fn build_browser_client(cookie_jar: Arc<Jar>, browser: Impersonate, os: ImpersonateOS) -> Result<Client> {
+    let builder = Client::builder()
+        .impersonate(browser)
+        .impersonate_os(os)
+        .timeout(Duration::from_secs(20))
+        .cookie_provider(cookie_jar)
+        .redirect(primp::redirect::Policy::limited(10))
+        .dns_resolver(dns::global());
     let mut client = builder
         .build()
         .context("failed to initialize HTTP client")?;
@@ -829,6 +781,17 @@ fn is_vk_rate_limit(code: i64, message: &str) -> bool {
         || message.to_ascii_lowercase().contains("rate limit")
 }
 
+/// Whether a stream whose guest entry (the VK Calls path) failed with `error` goes on to the old
+/// entry, where VK's captcha is solved. Not after a dead call, a closed guest entry, a rate limit or a
+/// network failure: the old entry would meet the same. Only the guest modes (`vkcalls`, `legacy`) reach it;
+/// neither of the app's ways enters as a guest since VK closed it (2026-12-02).
+fn captcha_entry_follows(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<CallUnavailable>().is_none()
+        && error.downcast_ref::<GuestEntryClosed>().is_none()
+        && error.downcast_ref::<VkRateLimitError>().is_none()
+        && !is_network_or_dns_error(error)
+}
+
 fn is_network_or_dns_error(error: &anyhow::Error) -> bool {
     let lower = format!("{error:#}").to_ascii_lowercase();
     [
@@ -885,6 +848,13 @@ fn check_fatal_call(response: &Value) -> Result<()> {
     };
     let code = error_code(error.get("error_code"));
     let message = vk_error_message(error);
+    if is_guest_entry_closed(code, message) {
+        return Err(GuestEntryClosed {
+            code,
+            message: message.to_owned(),
+        }
+        .into());
+    }
     if is_fatal_call_error(code, message) {
         return Err(CallUnavailable {
             code,
@@ -895,16 +865,10 @@ fn check_fatal_call(response: &Value) -> Result<()> {
     Ok(())
 }
 
-fn is_fatal_call_code(code: i64) -> bool {
-    code == 951 || code == 954 || (9000..=9999).contains(&code)
-}
-
-fn is_fatal_call_error(code: i64, message: &str) -> bool {
-    let normalized = message.trim().to_ascii_lowercase();
-    is_fatal_call_code(code)
-        || normalized.contains("call not found")
-        || normalized.contains("invalid call join link")
-}
+// The call's end and VK's closed guest entry are read as the server reads them («С сервера»): one copy
+pub(crate) use crate::vk_calls::{is_fatal_call_error, is_guest_entry_closed};
+#[cfg(test)]
+use crate::vk_calls::is_fatal_call_code;
 
 fn vk_error_message(error: &Value) -> &str {
     error
@@ -918,6 +882,9 @@ fn check_ok_error(response: &Value) -> Result<()> {
     let code = error_code(response.get("error_code"));
     if code != 0 {
         let message = vk_error_message(response).to_owned();
+        if is_guest_entry_closed(code, &message) {
+            return Err(GuestEntryClosed { code, message }.into());
+        }
         if is_fatal_call_error(code, &message) {
             return Err(CallUnavailable { code, message }.into());
         }
@@ -957,60 +924,16 @@ fn error_code(value: Option<&Value>) -> i64 {
 }
 
 pub(crate) fn parse_turn_credentials(response: &Value) -> Result<TurnCredentials> {
-    let turn = response
-        .get("turn_server")
-        .or_else(|| {
-            response
-                .get("turn_servers")
-                .and_then(Value::as_array)
-                .and_then(|servers| servers.first())
-        })
-        .or_else(|| {
-            response
-                .get("iceServers")
-                .and_then(Value::as_array)
-                .and_then(|servers| servers.first())
-        })
-        .context("missing turn_server in response")?;
-    let username: Arc<str> = Arc::from(
-        turn.get("username")
-            .and_then(Value::as_str)
-            .context("missing username in turn_server")?,
-    );
-    let password: Arc<str> = Arc::from(
-        turn.get("credential")
-            .or_else(|| turn.get("password"))
-            .and_then(Value::as_str)
-            .context("missing credential in turn_server")?,
-    );
-    let mut addresses: Vec<Arc<str>> = Vec::new();
-    if let Some(urls_arr) = turn.get("urls").and_then(Value::as_array) {
-        for u in urls_arr.iter().filter_map(Value::as_str).map(str::trim) {
-            if crate::turn_endpoint::is_supported_turn_uri(u) {
-                addresses.push(Arc::from(u));
-            }
-        }
-    } else if let Some(u) = turn
-        .get("urls")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|&u| crate::turn_endpoint::is_supported_turn_uri(u))
-    {
-        addresses.push(Arc::from(u));
-    } else if let Some(u) = turn
-        .get("url")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|&u| crate::turn_endpoint::is_supported_turn_uri(u))
-    {
-        addresses.push(Arc::from(u));
-    }
+    let (username, password, urls) = crate::vk_calls::turn_server_of(response, crate::turn_endpoint::is_supported_turn_uri)?;
+    let addresses: Vec<Arc<str>> =
+        urls.into_iter().filter(|url| crate::turn_endpoint::is_supported_turn_uri(url)).map(Arc::from).collect();
     if addresses.is_empty() {
         bail!("no valid TURN addresses found");
     }
     Ok(TurnCredentials {
-        username,
-        password,
+        look: crate::ice::Look::Vk,
+        username: Arc::from(username),
+        password: Arc::from(password),
         server_addresses: addresses.into(),
     })
 }
@@ -1052,6 +975,22 @@ fn query_escape(value: &str) -> String {
         }
     }
     output
+}
+
+const VK_CALLS_ATTEMPTS: u32 = 3;
+
+/// The pause after a failed VK Calls attempt, as a (min, max) range in ms; None after the last one.
+/// A network/DNS error waits 1 s, then 2 s; any other error 300–500 ms.
+fn vk_calls_retry_delay(attempt: u32, network: bool) -> Option<(u64, u64)> {
+    if attempt >= VK_CALLS_ATTEMPTS {
+        return None;
+    }
+    Some(if network {
+        let ms = 1000 * u64::from(attempt);
+        (ms, ms)
+    } else {
+        (300, 500)
+    })
 }
 
 async fn random_delay(minimum_ms: u64, maximum_ms: u64) {
@@ -1114,6 +1053,128 @@ fn load_credentials(client_ids: &[String]) -> Vec<VkCredentials> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profiles::profile;
+
+    fn auth_of(mode: &str, events: &Events) -> VkAuth {
+        VkAuth::new(
+            mode,
+            profile("chrome", ""),
+            &[],
+            CaptchaSolver::new("auto", tokio_util::sync::CancellationToken::new()),
+            None,
+            None,
+            None,
+            events.clone(),
+        )
+    }
+
+    #[test]
+    fn the_account_mode_is_learned_never_read_as_a_guest_mode() {
+        let events = Events::new(false);
+        for (given, held) in [
+            ("account", "account"),
+            ("ACCOUNT", "account"),
+            ("auto_js", "auto_js"),
+            ("legacy", "legacy"),
+            ("links", "links"),
+            ("vkcalls", "vkcalls"),
+            ("something", "vkcalls"),
+        ] {
+            assert_eq!(auth_of(given, &events).mode.as_ref(), held, "{given}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_account_modes_never_fall_back_to_a_guest() {
+        // no account, no broker: the stream fails, and no guest request is made (it would need the network)
+        let events = Events::new(true);
+        for mode in ["account", "auto_js"] {
+            let error = crate::vk_account::tests::failed(auth_of(mode, &events).get_credentials("hash", 100).await);
+            assert!(!format!("{error:#}").contains("VK Calls"), "{mode}: {error:#}");
+        }
+    }
+
+    #[test]
+    fn a_refused_account_is_said_once_and_fatal() {
+        let events = Events::new(true);
+        let auth = auth_of("account", &events);
+        // an ordinary error says nothing
+        auth.note_account_failure(&anyhow::anyhow!("API 6: Too many requests per second"));
+        // a dead account, seen by two streams (with context around it): one event, fatal
+        for stream in 1..=2 {
+            let error = anyhow::Error::from(crate::vk_account::VkAccountUnusable {
+                code: 18,
+                message: "User was deleted or banned".to_owned(),
+            })
+            .context(format!("сессия своего звонка #{stream}"));
+            auth.note_account_failure(&error);
+        }
+        // a captcha the solver could not take: said once, not fatal
+        for _ in 0..2 {
+            auth.note_account_failure(
+                &VkCaptchaRefused {
+                    detail: "капча неизвестного вида".to_owned(),
+                }
+                .into(),
+            );
+        }
+        let errors: Vec<Value> = events
+            .captured()
+            .into_iter()
+            .filter(|(kind, _)| kind == "ERROR")
+            .map(|(_, payload)| serde_json::from_str(&payload).unwrap())
+            .collect();
+        assert_eq!(errors.len(), 2);
+        assert_eq!(errors[0]["code"], "VK_ACCOUNT_18");
+        assert_eq!(errors[0]["fatal"], true);
+        assert!(errors[0]["message"].as_str().unwrap().contains("API 18"));
+        assert_eq!(errors[1]["code"], "VK_CAPTCHA");
+        assert_eq!(errors[1]["fatal"], false);
+        assert!(errors[1]["message"].as_str().unwrap().starts_with("VK просит капчу"));
+    }
+
+    #[test]
+    fn a_closed_guest_entry_is_never_a_dead_call() {
+        for (code, message) in [
+            (960, "Call requires auth: anonymous calls are disabled"),
+            (9005, "Call requires auth: anonymous calls are disabled"),
+            (100, "anonymous calls are disabled"),
+            // the codes alone, whatever the words: each is read by its number too
+            (960, "Call requires auth"),
+            (9005, "Access denied"),
+        ] {
+            let vk = serde_json::json!({"error": {"error_code": code, "error_msg": message}});
+            let error = check_vk_error(&vk).unwrap_err();
+            assert!(error.downcast_ref::<GuestEntryClosed>().is_some(), "{code}");
+            assert!(error.downcast_ref::<CallUnavailable>().is_none(), "{code}");
+            let ok = serde_json::json!({"error_code": code, "error_msg": message});
+            assert!(check_ok_error(&ok).unwrap_err().downcast_ref::<GuestEntryClosed>().is_some());
+            assert!(!captcha_entry_follows(&check_vk_error(&vk).unwrap_err()));
+        }
+        assert!(!is_fatal_call_code(9005));
+        for code in [951, 954, 9000, 9004, 9006, 9999] {
+            assert!(is_fatal_call_code(code), "{code}");
+        }
+    }
+
+    #[test]
+    fn captcha_entry_follows_only_a_failure_that_may_pass() {
+        assert!(captcha_entry_follows(&anyhow::anyhow!("VK error 14: Captcha needed")));
+        assert!(!captcha_entry_follows(&CallUnavailable { code: 9000, message: String::new() }.into()));
+        assert!(!captcha_entry_follows(&GuestEntryClosed { code: 960, message: String::new() }.into()));
+        assert!(!captcha_entry_follows(&anyhow::anyhow!("connection reset by peer")));
+    }
+
+    #[test]
+    fn vk_calls_retry_backoff() {
+        assert_eq!(vk_calls_retry_delay(1, true), Some((1000, 1000)));
+        assert_eq!(vk_calls_retry_delay(2, true), Some((2000, 2000)));
+        assert_eq!(vk_calls_retry_delay(3, true), None);
+        assert_eq!(vk_calls_retry_delay(1, false), Some((300, 500)));
+        assert_eq!(vk_calls_retry_delay(2, false), Some((300, 500)));
+        assert_eq!(vk_calls_retry_delay(3, false), None);
+        assert!(vk_calls_retry_delay(VK_CALLS_ATTEMPTS + 1, false).is_none());
+    }
 
     #[test]
     fn query_escape_matches_go() {
@@ -1125,82 +1186,6 @@ mod tests {
         assert_eq!(error_code(Some(&serde_json::json!(951))), 951);
         assert_eq!(error_code(Some(&serde_json::json!("954"))), 954);
         assert_eq!(error_code(Some(&serde_json::json!(14.0))), 14);
-    }
-
-    #[test]
-    fn hash_check_accepts_captcha_without_solving_it() {
-        let response = serde_json::json!({
-            "error": {
-                "error_code": 14,
-                "error_msg": "Captcha needed"
-            }
-        });
-        assert_eq!(
-            classify_vk_hash_error(&response).unwrap(),
-            Some(VkHashCheck::Valid)
-        );
-    }
-
-    #[test]
-    fn hash_check_rejects_dead_call_link() {
-        let response = serde_json::json!({
-            "error": {
-                "error_code": 9008,
-                "error_msg": "invalid call join link"
-            }
-        });
-        assert_eq!(
-            classify_vk_hash_error(&response).unwrap(),
-            Some(VkHashCheck::Invalid {
-                code: 9008,
-                message: "invalid call join link".to_owned()
-            })
-        );
-    }
-
-    #[test]
-    fn hash_check_rejects_call_not_found_951() {
-        let response = serde_json::json!({
-            "error": {
-                "error_code": 951,
-                "error_msg": "Call not found"
-            }
-        });
-        assert_eq!(
-            classify_vk_hash_error(&response).unwrap(),
-            Some(VkHashCheck::Invalid {
-                code: 951,
-                message: "Call not found".to_owned()
-            })
-        );
-    }
-
-    #[test]
-    fn hash_check_rejects_call_not_found_text_with_unknown_code() {
-        let response = serde_json::json!({
-            "error": {
-                "error_code": 1,
-                "error_msg": "Requested call not found for this link"
-            }
-        });
-        assert_eq!(
-            classify_vk_hash_error(&response).unwrap(),
-            Some(VkHashCheck::Invalid {
-                code: 1,
-                message: "Requested call not found for this link".to_owned()
-            })
-        );
-    }
-
-    #[test]
-    fn hash_check_keeps_transient_vk_errors_unclassified() {
-        let response = serde_json::json!({
-            "error": {
-                "error_code": 6,
-                "error_msg": "Too many requests"
-            }
-        });
-        assert!(classify_vk_hash_error(&response).is_err());
     }
 
     #[test]
@@ -1249,7 +1234,7 @@ mod tests {
 
     #[test]
     fn browser_headers_omit_user_agent_when_profile_has_no_override() {
-        let profile = random_profile("chrome");
+        let profile = profile("chrome", "");
         let headers = browser_headers(&profile).unwrap();
         assert!(
             headers.get(header::USER_AGENT).is_none(),
@@ -1261,11 +1246,11 @@ mod tests {
 
     #[test]
     fn selected_profiles_keep_tls_and_http_identity_aligned() {
-        let firefox = random_profile("firefox");
-        let safari = random_profile("safari");
-        let chrome = random_profile("chrome");
-        let edge = random_profile("edge");
-        let opera = random_profile("opera");
+        let firefox = profile("firefox", "");
+        let safari = profile("safari", "");
+        let chrome = profile("chrome", "");
+        let edge = profile("edge", "");
+        let opera = profile("opera", "");
         let (fb, _fo) = browser_identity(&firefox);
         let (sb, _so) = browser_identity(&safari);
         let (cb, _co) = browser_identity(&chrome);

@@ -3,10 +3,8 @@ package com.csqtt.client
 import android.content.Intent
 import android.app.NotificationManager
 import android.net.VpnService
-import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.ParcelFileDescriptor
-import android.os.PowerManager
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -31,12 +29,16 @@ class TunVpnService : VpnService() {
     private var activeClientIp: String? = null
     @Volatile
     private var activeDns: String? = null
+    /** The server rule the current interface was built with (M-58): reported with vpnReady so a rule that moved on is seen. */
+    @Volatile
+    private var interfaceRule: ServerRoutingRule? = null
+    /** The plan the current interface was built from: the same plan again reuses it. */
+    @Volatile
+    private var interfacePlan: VpnPlan? = null
     @Volatile
     private var recoveryAttempts = 0
     @Volatile
     private var stopRequested = false
-    private var wakeLock: PowerManager.WakeLock? = null
-    private var wifiLock: WifiManager.WifiLock? = null
     @Volatile
     private var serviceDestroyed = false
 
@@ -52,47 +54,15 @@ class TunVpnService : VpnService() {
             private set
     }
 
-    // LOW_LATENCY Wi-Fi lock is active only with the screen on, so the deprecated HIGH_PERF mode is kept for the background VPN.
-    @Suppress("DEPRECATION")
-    private fun acquireLocks() {
-        if (wakeLock?.isHeld != true) {
-            val pm = getSystemService(PowerManager::class.java)
-            wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "csqtt:tun_vpn_service")?.apply {
-                setReferenceCounted(false)
-                acquire(24 * 60 * 60 * 1000L)
-            }
-        }
-        if (wifiLock?.isHeld != true) {
-            val wm = applicationContext.getSystemService(WifiManager::class.java)
-            wifiLock = wm?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "csqtt:tun_vpn_wifi")?.apply {
-                setReferenceCounted(false)
-                acquire()
-            }
-        }
-    }
-
-    private fun releaseLocks() {
-        runCatching {
-            if (wakeLock?.isHeld == true) wakeLock?.release()
-        }
-        wakeLock = null
-        runCatching {
-            if (wifiLock?.isHeld == true) wifiLock?.release()
-        }
-        wifiLock = null
-    }
-
     override fun onCreate() {
         super.onCreate()
         instance = this
-        acquireLocks()
         getSystemService(NotificationManager::class.java)
             .deleteNotificationChannel(CsqttConstants.Notifications.VPN_CHANNEL_ID)
         Log.d(TAG, "TunVpnService created")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        acquireLocks()
         if (intent == null) {
             if (TunnelManager.running.value && !stopRequested) {
                 Log.i(TAG, "TunVpnService restarted by Android with null intent, recovering active VPN")
@@ -111,6 +81,18 @@ class TunVpnService : VpnService() {
             return START_NOT_STICKY
         }
 
+        // an intent made for an older tunnel process, or overtaken by a newer one, is dropped (M-43)
+        if (!TunnelManager.acceptsVpnIntent(intent)) {
+            Log.i(TAG, "Dropped a stale ${intent.action} for generation ${intent.getLongExtra("vpn_generation", -1L)}")
+            // no run is on and no interface is up: nothing else will use this service
+            val idle = synchronized(interfaceLock) { vpnInterface == null }
+            if (idle && !TunnelManager.running.value && !stopRequested) {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            return START_STICKY
+        }
+
         when (intent.action) {
             "START" -> {
                 stopRequested = false
@@ -119,26 +101,23 @@ class TunVpnService : VpnService() {
                 val forceRebuild = intent.getBooleanExtra("force_rebuild", false)
                 val isRoutingReload = intent.getBooleanExtra("is_routing_reload", false)
                 val reason = intent.getStringExtra("reason") ?: "start"
-                val mtu = intent.getIntExtra("mtu", CsqttConstants.Vpn.DEFAULT_MTU)
                 if (!forceRebuild) recoveryAttempts = 0
                 serviceScope.launch {
-                    startVpn(clientIp, dns, forceRebuild, isRoutingReload, reason, mtu)
+                    startVpn(clientIp, dns, forceRebuild, isRoutingReload, reason)
                 }
             }
             "RELOAD_ROUTING" -> {
                 val clientIp = intent.getStringExtra("client_ip") ?: activeClientIp ?: return START_NOT_STICKY
                 val dns = intent.getStringExtra("dns") ?: activeDns ?: return START_NOT_STICKY
                 val reason = intent.getStringExtra("reason") ?: "routing_reload"
-                val mtu = intent.getIntExtra("mtu", CsqttConstants.Vpn.DEFAULT_MTU)
                 serviceScope.launch {
-                    startVpn(clientIp, dns, forceRebuild = true, isRoutingReload = true, reason = reason, mtu = mtu)
+                    startVpn(clientIp, dns, forceRebuild = true, isRoutingReload = true, reason = reason)
                 }
             }
             "STOP" -> {
                 stopRequested = true
                 serviceScope.launch {
                     vpnMutex.withLock { stopVpn() }
-                    releaseLocks()
                     stopSelf()
                 }
             }
@@ -153,44 +132,34 @@ class TunVpnService : VpnService() {
         forceRebuild: Boolean,
         isRoutingReload: Boolean = false,
         reason: String = "unknown",
-        mtu: Int = CsqttConstants.Vpn.DEFAULT_MTU,
     ) {
         vpnMutex.withLock {
         try {
             val serverRule = TunnelManager.activeServerRoutingRule.value
-            val isWhitelist: Boolean
-            val userSelected: Set<String>
-            if (serverRule != null) {
-                isWhitelist = serverRule.isWhite
-                userSelected = serverRule.packages.filter { it.isNotEmpty() }.toSet()
-            } else {
-                val settingsStore = SettingsStore(applicationContext)
-                isWhitelist = settingsStore.isWhitelist.first()
-                val savedApps = if (isWhitelist) {
-                    settingsStore.whitelistApps.first()
-                } else {
-                    settingsStore.excludedApps.first()
-                }
-                userSelected = savedApps.split(",").filter { it.isNotEmpty() }.toSet()
-            }
-            val transportPackages = setOf(
-                applicationContext.packageName,
-                CsqttConstants.General.PACKAGE_VK,
-                CsqttConstants.General.PACKAGE_VK_CALLS
+            // B5d2: every decision about the interface in one pure plan; an equal plan reuses the interface
+            val plan = VpnPlan.of(
+                sdk = Build.VERSION.SDK_INT,
+                ownPackage = applicationContext.packageName,
+                clientIp = clientIp,
+                serverDns = dns,
+                serverRule = serverRule,
+                settings = SettingsStore(applicationContext, ProfileScope.Run).vpnSettings.first(),
+                installed = ::isPackageInstalled,
             )
 
             val existing = synchronized(interfaceLock) {
                 vpnInterface?.takeIf {
-                    TunRecoveryPolicy.shouldReuse(
-                        hasInterface = true,
-                        descriptorValid = it.fileDescriptor.valid(),
-                        serviceDestroyed = serviceDestroyed,
-                        forceRebuild = forceRebuild,
-                        activeClientIp = activeClientIp,
-                        activeDns = activeDns,
-                        requestedClientIp = clientIp,
-                        requestedDns = dns,
-                    )
+                    interfacePlan == plan &&
+                        TunRecoveryPolicy.shouldReuse(
+                            hasInterface = true,
+                            descriptorValid = it.fileDescriptor.valid(),
+                            serviceDestroyed = serviceDestroyed,
+                            forceRebuild = forceRebuild,
+                            activeClientIp = activeClientIp,
+                            activeDns = activeDns,
+                            requestedClientIp = clientIp,
+                            requestedDns = dns,
+                        )
                 }
             }
             if (existing != null) {
@@ -199,8 +168,21 @@ class TunVpnService : VpnService() {
                     "[TUN] VPN-интерфейс переиспользован без пересборки (причина вызова: $reason)",
                     24,
                 )
-                sendTunFd(pfd = existing, previousInterface = null, dns = dns, isRoutingReload = isRoutingReload)
+                sendTunFd(pfd = existing, previousInterface = null, dns = plan.serverDnsForLog(dns), isRoutingReload = isRoutingReload, builtRule = interfaceRule)
                 return
+            }
+
+            plan.failure?.let {
+                failVpn(it)
+                return
+            }
+            if (plan.dnsOverrideRefused) {
+                TunnelManager.updateLog(
+                    "vpn_dns_override_refused",
+                    "[TUN] DNS устройства не принят (нужны 1–2 адреса IPv4; частный — только с обходом LAN): работает DNS сервера",
+                    40,
+                    isError = true,
+                )
             }
 
             if (VpnService.prepare(this) != null) {
@@ -210,50 +192,17 @@ class TunVpnService : VpnService() {
 
             val builder = Builder()
                 .setSession("CSQTT")
-                .setMtu(mtu)
+                .setMtu(plan.mtu)
                 .addAddress(clientIp, 32)
-                .addRoute("0.0.0.0", 0)
-
+            // IPv4 only, never allowFamily(AF_INET6): Android blocks IPv6 for the tunnelled apps (M-66 / D25)
+            plan.routes.forEach { builder.addRoute(it.address, it.length) }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                try {
-                    val ipWhite: Boolean
-                    val ipListStr: String
-                    if (serverRule != null) {
-                        ipWhite = serverRule.ipIsWhite
-                        ipListStr = serverRule.ips.joinToString(",")
-                    } else {
-                        val settingsStore = SettingsStore(applicationContext)
-                        ipWhite = settingsStore.ipIsWhitelist.first()
-                        ipListStr = if (ipWhite) {
-                            settingsStore.directIpsWhite.first()
-                        } else {
-                            settingsStore.directIpsBlack.first()
-                        }
+                plan.excludedRoutes.forEach { prefix ->
+                    try {
+                        builder.excludeRoute(android.net.IpPrefix(java.net.InetAddress.getByName(prefix.address), prefix.length))
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to exclude route $prefix", e)
                     }
-
-                    if (!ipWhite && ipListStr.isNotBlank()) {
-                        ipListStr.split(",", " ", "\n", "\t")
-                            .map { it.trim() }
-                            .filter { it.isNotEmpty() }
-                            .forEach { rawIp ->
-                                try {
-                                    val (ipPart, prefixPart) = if (rawIp.contains("/")) {
-                                        val split = rawIp.split("/", limit = 2)
-                                        split[0] to split[1].toInt()
-                                    } else {
-                                        rawIp to 32
-                                    }
-                                    val addr = java.net.InetAddress.getByName(ipPart)
-                                    if (addr is java.net.Inet4Address) {
-                                        builder.excludeRoute(android.net.IpPrefix(addr, prefixPart))
-                                    }
-                                } catch (e: Exception) {
-                                    Log.w(TAG, "Failed to exclude route for IP: $rawIp", e)
-                                }
-                            }
-                    }
-                } catch (e: Exception) {
-                    Log.w(TAG, "excludeRoute processing failed: ${e.message}", e)
                 }
             }
 
@@ -262,82 +211,44 @@ class TunVpnService : VpnService() {
             }
 
             var validDnsServers = 0
-            dns.split(",")
-                .map { it.trim() }
-                .filter { it.isNotEmpty() && !it.contains(":") }
-                .forEach { dnsServer ->
-                    try {
-                        builder.addDnsServer(dnsServer)
-                        builder.addRoute(dnsServer, 32)
-                        validDnsServers++
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Invalid DNS server: $dnsServer", e)
-                    }
-                }
-            if (validDnsServers == 0) {
+            plan.dnsServers.forEach { dnsServer ->
                 try {
-                    builder.addDnsServer("77.88.8.8")
-                    builder.addRoute("77.88.8.8", 32)
+                    builder.addDnsServer(dnsServer)
+                    if (dnsServer in plan.tunnelledDns) builder.addRoute(dnsServer, 32)
                     validDnsServers++
-                } catch (_: Exception) {
-                    failVpn("сервер передал некорректный DNS: $dns")
-                    return
+                } catch (e: Exception) {
+                    Log.w(TAG, "Invalid DNS server: $dnsServer", e)
                 }
             }
+            if (validDnsServers == 0) {
+                failVpn("сервер передал некорректный DNS: $dns")
+                return
+            }
 
-            if (isWhitelist) {
-                val installedIncluded = userSelected
-                    .filter { pkg -> 
-                        pkg !in transportPackages && isPackageInstalled(pkg) 
-                    }
-                    .toSet()
-                if (installedIncluded.isEmpty()) {
-                    if (serverRule == null) {
-                        failVpn("Whitelist пуст: выберите хотя бы одно установленное приложение")
-                        return
-                    } else {
-                        Log.i(TAG, "Server whitelist has no matching installed apps; falling back to full tunnel")
-                        try {
-                            builder.addDisallowedApplication(applicationContext.packageName)
-                        } catch (e: Exception) {
-                            Log.e(TAG, "Unable to exclude CSQTT UID from its VPN", e)
-                            failVpn("Android не разрешил исключить CSQTT из собственного VPN")
-                            return
-                        }
-                        transportPackages
-                            .filter { it != applicationContext.packageName && isPackageInstalled(it) }
-                            .forEach { pkg ->
-                                try { builder.addDisallowedApplication(pkg) } catch (_: Exception) {}
-                            }
-                    }
-                } else {
-                    var includedCount = 0
-                    installedIncluded.forEach { pkg ->
-                        try {
-                            builder.addAllowedApplication(pkg)
-                            includedCount++
-                        } catch (error: Exception) {
-                            Log.w(TAG, "Unable to include $pkg in VPN", error)
-                        }
-                    }
-                    if (includedCount == 0) {
-                        failVpn("Android не разрешил добавить выбранные приложения в whitelist")
-                        return
+            if (plan.allowedApps.isNotEmpty()) {
+                var includedCount = 0
+                plan.allowedApps.forEach { pkg ->
+                    try {
+                        builder.addAllowedApplication(pkg)
+                        includedCount++
+                    } catch (error: Exception) {
+                        Log.w(TAG, "Unable to include $pkg in VPN", error)
                     }
                 }
+                if (includedCount == 0) {
+                    failVpn("Android не разрешил добавить выбранные приложения в whitelist")
+                    return
+                }
             } else {
+                // CSQTT itself comes first: its own traffic carries the tunnel, so failing to exclude it fails the VPN
                 try {
-                    builder.addDisallowedApplication(applicationContext.packageName)
+                    builder.addDisallowedApplication(plan.disallowedApps.first())
                 } catch (e: Exception) {
                     Log.e(TAG, "Unable to exclude CSQTT UID from its VPN", e)
                     failVpn("Android не разрешил исключить CSQTT из собственного VPN")
                     return
                 }
-                val excluded = transportPackages.toMutableSet()
-                excluded.addAll(userSelected)
-                excluded
-                    .filter { it != applicationContext.packageName && isPackageInstalled(it) }
-                    .forEach { pkg ->
+                plan.disallowedApps.drop(1).forEach { pkg ->
                     try { builder.addDisallowedApplication(pkg) } catch (_: Exception) {}
                 }
             }
@@ -359,6 +270,8 @@ class TunVpnService : VpnService() {
                     tunFd = pfd.fd
                     activeClientIp = clientIp
                     activeDns = dns
+                    interfaceRule = serverRule
+                    interfacePlan = plan
                     true
                 }
             }
@@ -371,8 +284,17 @@ class TunVpnService : VpnService() {
                 runCatching { setUnderlyingNetworks(null) }
             }
             Log.d(TAG, "VPN interface established: IP=$clientIp DNS=$dns fd=$tunFd (reason: $reason)")
+            if (plan.dnsOverridden) {
+                TunnelManager.updateLog("vpn_dns_override", "[TUN] DNS устройства вместо DNS сервера: ${plan.dnsServers.joinToString()}", 32, level = LogLevel.OK)
+            }
+            if (plan.lanBypass) {
+                TunnelManager.updateLog("vpn_lan_bypass", "[TUN] Локальная сеть — напрямую, мимо туннеля (обход LAN)", 32, level = LogLevel.NET)
+            }
+            if (plan.mtu != CsqttConstants.Vpn.DEFAULT_MTU) {
+                TunnelManager.updateLog("vpn_mtu", "[TUN] MTU ${plan.mtu}", 32, level = LogLevel.NET)
+            }
 
-            sendTunFd(pfd, previousInterface, dns, isRoutingReload)
+            sendTunFd(pfd, previousInterface, plan.serverDnsForLog(dns), isRoutingReload, builtRule = serverRule)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -387,6 +309,7 @@ class TunVpnService : VpnService() {
         previousInterface: ParcelFileDescriptor? = null,
         dns: String? = null,
         isRoutingReload: Boolean = false,
+        builtRule: ServerRoutingRule? = null,
     ) {
         sendJob?.cancel()
         sendJob = serviceScope.launch {
@@ -409,9 +332,9 @@ class TunVpnService : VpnService() {
                         runCatching { previousInterface?.close() }
                     }
                     if (isRoutingReload) {
-                        TunnelManager.onRoutingUpdated()
+                        TunnelManager.onRoutingUpdated(builtRule)
                     } else {
-                        TunnelManager.onVpnInterfaceReady(dns)
+                        TunnelManager.onVpnInterfaceReady(dns, builtRule)
                     }
                     break
                 } catch (e: CancellationException) {
@@ -472,7 +395,6 @@ class TunVpnService : VpnService() {
     private fun failVpn(message: String) {
         stopRequested = true
         stopVpn()
-        releaseLocks()
         TunnelManager.onVpnTerminalFailure(message, VpnFailureKind.TunEstablishFailed)
     }
 
@@ -515,7 +437,6 @@ class TunVpnService : VpnService() {
         serviceDestroyed = true
         serviceJob.cancel()
         stopVpn()
-        releaseLocks()
         instance = null
         if (unexpected) {
             TunnelManager.onVpnRecoverableFailure(
@@ -532,7 +453,6 @@ class TunVpnService : VpnService() {
         serviceDestroyed = true
         serviceJob.cancel()
         stopVpn()
-        releaseLocks()
         instance = null
         TunnelManager.onVpnTerminalFailure(
             "разрешение Android VPN было отозвано",

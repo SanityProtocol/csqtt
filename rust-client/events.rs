@@ -14,11 +14,13 @@ const NETWORK_TIMEOUT_BURST_WINDOW: Duration = Duration::from_secs(15);
 #[derive(Clone)]
 pub struct Events {
     enabled: bool,
-    panel_restart_emitted: Arc<AtomicBool>,
     network_suspect_emitted: Arc<AtomicBool>,
     network_timeouts: Arc<AtomicUsize>,
     network_timeout_window_started: Arc<Mutex<Option<Instant>>>,
     unavailable_hashes: Arc<Mutex<HashSet<String>>>,
+    /// tests: every emitted event (kind, JSON), so an end-to-end case can assert what the app would have received
+    #[cfg(test)]
+    captured: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 impl Events {
@@ -29,11 +31,12 @@ impl Events {
     pub(crate) fn new(enabled: bool) -> Self {
         Self {
             enabled,
-            panel_restart_emitted: Arc::new(AtomicBool::new(false)),
             network_suspect_emitted: Arc::new(AtomicBool::new(false)),
             network_timeouts: Arc::new(AtomicUsize::new(0)),
             network_timeout_window_started: Arc::new(Mutex::new(None)),
             unavailable_hashes: Arc::new(Mutex::new(HashSet::new())),
+            #[cfg(test)]
+            captured: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -45,9 +48,19 @@ impl Events {
         if !self.enabled {
             return;
         }
-        if let Some(line) = encode_event(kind, &payload()) {
+        let payload = payload();
+        #[cfg(test)]
+        if let Ok(json) = serde_json::to_string(&payload) {
+            self.captured.lock().unwrap_or_else(|e| e.into_inner()).push((kind.to_owned(), json));
+        }
+        if let Some(line) = encode_event(kind, &payload) {
             crate::log_output!("{line}");
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn captured(&self) -> Vec<(String, String)> {
+        self.captured.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn ready(&self, worker: usize) {
@@ -70,6 +83,44 @@ impl Events {
         self.emit("ROUTING", || serde_json::json!({"routing": routing_json}));
     }
 
+    /// S8: the hashes the server sent for this password (JSON `{"version":1,"hashes":[…]}`); the app stores them (B5e)
+    pub fn hashes(&self, hashes_json: &str) {
+        self.emit("HASHES", || serde_json::json!({"hashes": hashes_json}));
+    }
+
+    /// S9 (card p3-b8-notices): the password's whole set of server messages (JSON `{"version":1,"notices":[…]}`, the
+    /// empty set too); the app keeps the set as its profile's and shows what is new
+    pub fn notices(&self, notices_json: &str) {
+        self.emit("NOTICES", || serde_json::json!({"notices": notices_json}));
+    }
+
+    /// «С сервера»: the TURN logins the run took (the server's direct answer, or a push through the tunnel), JSON as the
+    /// server wrote it; the app keeps them for its next start (D5b). Never written to «Логи».
+    pub fn turn_logins(&self, logins_json: &str) {
+        // gzip + base64: seven groups of VK's logins run past one log line's 4096 bytes (the review's F15)
+        use std::io::Write;
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let packed = gz.write_all(logins_json.as_bytes()).ok().and_then(|()| gz.finish().ok());
+        let Some(packed) = packed else {
+            return;
+        };
+        let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, packed);
+        self.emit("TURN_LOGINS", || serde_json::json!({"logins_gz": encoded}));
+    }
+
+    /// «Свой звонок» (card p3-teams-guests): which identity the run is on — `guest` (a VK Teams guest) or `account` (the
+    /// phone's VK account); `reason`: why an «Авто» run moved to the account (`closed`, `no_answer`), "" otherwise. The
+    /// app's run view and «Логи» read it, never guess it (plan CALL-PROVIDERS §2.2.1).
+    pub fn identity(&self, identity: &str, reason: &str) {
+        self.emit("VK_IDENTITY", || serde_json::json!({"identity": identity, "reason": reason}));
+    }
+
+    /// «По ссылкам» on two providers (card p3-dion, plan CALL-PROVIDERS §17.3 K4): the run went on with `provider` (`vk` |
+    /// `dion`), the reserve, because the main one refused — `reason` the main's words. «Логи» says the switch.
+    pub fn provider(&self, provider: &str, reason: &str) {
+        self.emit("PROVIDER", || serde_json::json!({"provider": provider, "reason": reason}));
+    }
+
     pub fn workers(&self, workers: u32) {
         self.emit("WORKERS", || serde_json::json!({"workers": workers}));
     }
@@ -81,14 +132,62 @@ impl Events {
         );
     }
 
-    pub fn stats(&self, active: i32, bytes_up: i64, bytes_down: i64) {
+    /// `dormant` (§1.9): the phone slept and nothing has wanted the tunnel since. The app then takes a stream count
+    /// of zero for a tunnel at rest, which repairs itself when it is needed, and restarts nothing.
+    /// `busy` (card p3-dynamic-streams), under «Динамически» only: whether the run holds its top (something loads) or
+    /// its quiet 3; a fixed count's line carries no such field. `held` (card p3-dynamic-old-server-line): the streams a
+    /// «Динамически» run holds for good because its server is older than 2.6.0 (it then says no `busy`). `waiting` (card
+    /// p3-server-gone), said only while true: the run waits for its server, its streams on their allocations — a stream
+    /// count of zero the app then restarts nothing for.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stats(
+        &self,
+        active: i32,
+        bytes_up: i64,
+        bytes_down: i64,
+        dormant: bool,
+        busy: Option<bool>,
+        held: Option<usize>,
+        waiting: bool,
+    ) {
         self.emit("STATS", || {
-            serde_json::json!({
+            let mut line = serde_json::json!({
                 "active": active,
                 "bytes_up": bytes_up,
-                "bytes_down": bytes_down
-            })
+                "bytes_down": bytes_down,
+                "dormant": dormant
+            });
+            if let Some(busy) = busy {
+                line["busy"] = serde_json::Value::Bool(busy);
+            }
+            if let Some(held) = held {
+                line["held"] = serde_json::Value::from(held);
+            }
+            if waiting {
+                line["waiting"] = serde_json::Value::Bool(true);
+            }
+            line
         });
+    }
+
+    /// M-32: the diagnostics window (only with `CSQTT_DIAGNOSTICS=1`)
+    pub fn traffic(&self, payload: serde_json::Value) {
+        self.emit("TRAFFIC", || payload);
+    }
+
+    /// M-32: a worker session's stage record (only with `CSQTT_DIAGNOSTICS=1`)
+    pub fn stream(&self, payload: serde_json::Value) {
+        self.emit("STREAM", || payload);
+    }
+
+    /// M-86: a PROBE's answer
+    pub fn probe(&self, payload: serde_json::Value) {
+        self.emit("PROBE", || payload);
+    }
+
+    /// Card p3-ping-light: one row's ping (ping.rs `Outcome`)
+    pub fn ping(&self, payload: serde_json::Value) {
+        self.emit("PING", || payload);
     }
 
     pub fn active_zero(&self) {
@@ -106,10 +205,10 @@ impl Events {
         );
     }
 
-    pub fn panel_restart(&self) {
-        if !self.panel_restart_emitted.swap(true, Ordering::AcqRel) {
-            self.emit("SERVER_RESTART", || serde_json::json!({"source": "panel"}));
-        }
+    /// D2: what the run found of its server's binding, once each (`session::ServerBinding`): `bound` (the app keeps it
+    /// for this server and password), `unbound` (an old server), `refused` (a server that bound before did not answer).
+    pub fn bind(&self, state: &str) {
+        self.emit("BIND", || serde_json::json!({"state": state}));
     }
 
     pub fn progress(&self, kind: &str) {
@@ -217,6 +316,34 @@ mod tests {
         );
     }
 
+    /// Card p3-dynamic-old-server-line: the STATS line says `held` only for a run that holds (then with no `busy`), and
+    /// `busy` only under «Динамически» — a fixed count's line carries neither.
+    #[test]
+    fn stats_say_held_only_for_a_held_run() {
+        let events = Events::new(true);
+        events.stats(19, 1, 2, false, None, Some(20), false);
+        events.stats(3, 1, 2, false, Some(false), None, false);
+        events.stats(10, 1, 2, false, None, None, false);
+        let lines: Vec<serde_json::Value> =
+            events.captured().iter().map(|(_, json)| serde_json::from_str(json).unwrap()).collect();
+        assert_eq!((lines[0]["held"].as_u64(), lines[0].get("busy")), (Some(20), None));
+        assert_eq!((lines[1].get("held"), lines[1]["busy"].as_bool()), (None, Some(false)));
+        assert_eq!((lines[2].get("held"), lines[2].get("busy")), (None, None));
+    }
+
+    /// Card p3-server-gone: the STATS line says `waiting` only while the run waits for its server, so a line from a
+    /// run that does not wait reads as it did before the card.
+    #[test]
+    fn stats_say_waiting_only_while_the_run_waits() {
+        let events = Events::new(true);
+        events.stats(0, 0, 2, false, None, None, true);
+        events.stats(2, 2, 2, false, None, None, false);
+        let lines: Vec<serde_json::Value> =
+            events.captured().iter().map(|(_, json)| serde_json::from_str(json).unwrap()).collect();
+        assert_eq!(lines[0]["waiting"].as_bool(), Some(true));
+        assert_eq!(lines[1].get("waiting"), None);
+    }
+
     #[test]
     fn disabled_events_do_not_build_payloads() {
         let events = Events::new(false);
@@ -226,17 +353,6 @@ mod tests {
             serde_json::json!({})
         });
         assert!(!built.load(Ordering::Acquire));
-    }
-
-    #[test]
-    fn panel_restart_is_deduplicated_across_workers() {
-        let first = Events::new(false);
-        let second = first.clone();
-        assert!(!first.panel_restart_emitted.load(Ordering::Acquire));
-        first.panel_restart();
-        assert!(second.panel_restart_emitted.load(Ordering::Acquire));
-        second.panel_restart();
-        assert!(first.panel_restart_emitted.load(Ordering::Acquire));
     }
 
     #[test]

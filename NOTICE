@@ -1,0 +1,67 @@
+CSQTT, SanityProtocol's fork
+
+Required Notice: Copyright 2026 amurcanov.
+Required Notice: Commercial use of CSQTT requires a separate written license from the licensor.
+Required Notice: Redistributions and derivative works must retain attribution to the original CSQTT project and these notices.
+
+This repository is a fork of the original CSQTT project, https://github.com/amurcanov/csqtt, and is distributed under the
+same terms: the PolyForm Noncommercial License 1.0.0, in LICENSE. The notices above are the licensor's and are kept
+unchanged.
+
+Changes made in this fork: Copyright 2026 SanityProtocol, https://github.com/SanityProtocol/csqtt. They are distributed
+under the same licence and the same notices.
+
+Third-party components keep their own licences. Each component named below ships its licence text in the app under
+app/src/main/assets/licenses/, and a vendored one's is also beside it in this repository. Where a component offers a choice
+of licences, it is used here under the MIT License, the text the app ships.
+
+Every third-party component the app and the server are built with, these and the libraries the builds take from crates.io
+and Maven, Rust's standard library and musl, is listed with its licence in app/src/main/assets/THIRD-PARTY.txt, which
+ci/third-party.sh makes from what the builds compile in. The app shows it under «Лицензии», the server's web panel under
+«О панели» → «Лицензия».
+
+The client core's HTTPS client and the server's are primp and its HTTP and TLS layers, vendored in rust-client/vendor/ and
+changed there:
+- primp 1.3.1, https://github.com/deedy5/primp, Copyright (c) 2024 deedy5, under the MIT License
+  (rust-client/vendor/primp/LICENSE).
+- primp-rustls 0.23.40, deedy5's fork of rustls, https://github.com/rustls/rustls, Copyright (c) 2016 Joseph
+  Birr-Pixton, under the Apache License 2.0, the ISC License or the MIT License (rust-client/vendor/primp-rustls/).
+- primp-h2 0.4.15, deedy5's fork of h2, https://github.com/hyperium/h2, Copyright (c) 2017 h2 authors, under the MIT
+  License (rust-client/vendor/primp-h2/LICENSE).
+- primp-hyper 1.9.1, deedy5's fork of hyper, https://github.com/hyperium/hyper, Copyright (c) 2014-2025 Sean McArthur,
+  under the MIT License (rust-client/vendor/primp-hyper/LICENSE).
+
+Both also take primp's other layers from crates.io, unchanged:
+- primp-reqwest 0.13.4, deedy5's fork of reqwest, https://github.com/seanmonstar/reqwest, Copyright (c) 2016-2026 Sean
+  McArthur, under the MIT License or the Apache License 2.0.
+- primp-hyper-util 0.1.22, deedy5's fork of hyper-util, https://github.com/hyperium/hyper-util, Copyright (c) 2023-2025
+  Sean McArthur, under the MIT License.
+- primp-hyper-rustls 0.27.9, deedy5's fork of hyper-rustls, https://github.com/rustls/hyper-rustls, Copyright (c) 2016
+  Joseph Birr-Pixton, under the Apache License 2.0, the ISC License or the MIT License.
+- primp-tokio-rustls 0.26.5, deedy5's fork of tokio-rustls, https://github.com/rustls/tokio-rustls, Copyright (c) 2017
+  quininer kel, under the MIT License or the Apache License 2.0.
+
+The client core's userspace TCP/IP stack is netstack-smoltcp, vendored in rust-client/vendor/ and changed there:
+- netstack-smoltcp 0.2.4, https://github.com/cavivie/netstack-smoltcp, Copyright (c) 2024 cavivie and netstack-smoltcp
+  Contributors, under the MIT License or the Apache License 2.0 (rust-client/vendor/netstack-smoltcp/).
+
+The client core's DPI split (rust-client/dpi_split.rs) is ported from Gooby, https://github.com/Endlad2/Gooby,
+Copyright 2026 Gooby contributors, under the Apache License 2.0. Its LICENSE and NOTICE ship as
+app/src/main/assets/licenses/Gooby-LICENSE.txt and Gooby-NOTICE.txt; the file's header says what changed.
+
+The app's outline icons (app/src/main/java/com/csqtt/client/ui/design/Icons.kt) are Lucide's, https://lucide.dev,
+Copyright (c) Lucide Icons and Contributors, under the ISC License, some of them derived from Feather, Copyright (c)
+2013-present Cole Bemis, under the MIT License. Both licences ship as app/src/main/assets/licenses/Lucide-LICENSE.txt.
+The server's web panel draws with the same icons (rust-server/web_panel.rs, `icon_sprite`), and its pages carry that
+licence's text beside them.
+
+Docker mode's root filesystem (csqtt-rootfs-<arch>.tar.gz, a release asset) is Alpine Linux's packages; several are under
+the GNU GPL, the GNU LGPL or the MPL. csqtt-rootfs-THIRD-PARTY.txt lists every one with its licence, and
+csqtt-rootfs-sources.tar.gz holds the complete source of those, both beside the images in the same release; ci/rootfs-sources.py
+makes them.
+
+The server's web panel draws its QR codes with qrcode-generator, carried minified in rust-server/web_panel.rs (`QRCODE_JS`)
+as amurcanov's 2.5.0 had it, unchanged:
+- qrcode-generator by Kazuhiko Arase, https://github.com/kazuhikoarase/qrcode-generator, Copyright (c) 2009 Kazuhiko Arase,
+  under the MIT License (app/src/main/assets/licenses/qrcode-generator-LICENSE). The script the panel serves opens with a
+  line naming it and its licence.
