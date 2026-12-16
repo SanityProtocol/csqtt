@@ -2,7 +2,7 @@
 
 Заметные изменения в **CSQTT** (сборка SanityProtocol). · English: [CHANGELOG.en.md](CHANGELOG.en.md)
 
-## [2.6.0]
+## [2.6.0] — 2026-12-17
 
 Первый выпуск этого репозитория: приложение для Android, сервер со своей веб-панелью и установка сервера из
 приложения — на основе [csqtt 2.5.0 от amurcanov](https://github.com/amurcanov/csqtt). Что они умеют, рассказывает

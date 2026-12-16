@@ -2,7 +2,7 @@
 
 Notable changes to **CSQTT** (SanityProtocol's build). · Русский: [CHANGELOG.md](CHANGELOG.md)
 
-## [2.6.0]
+## [2.6.0] — 2026-12-17
 
 This repository's first release: the Android app, the server with its own web panel, and installing the server from the
 app — based on [amurcanov's csqtt 2.5.0](https://github.com/amurcanov/csqtt). The [README](README.en.md) says what they
