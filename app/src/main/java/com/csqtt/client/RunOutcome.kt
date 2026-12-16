@@ -38,7 +38,7 @@ internal object StopCause {
      * «По ссылкам» + «Без входа» with no VK Teams link (D14 — T6b, card p3-teams-links): a VK Teams guest cannot join a VK
      * call (M-T4): stopped before the start, with what to do — the links sheet takes VK Teams links too.
      */
-    const val GUEST_NO_LINKS = "Нет ссылок VK Teams — добавьте свою, выберите «Авто» или «Свой звонок»."
+    const val GUEST_NO_LINKS = "Нет ссылок VK Teams и комнат Dion — добавьте свою, выберите «Авто» или «Свой звонок»."
 
     /**
      * Card p3-teams-links (D24): no VK Teams link of the run can be joined any more — the core's `VK_TEAMS_LINKS_DEAD`.

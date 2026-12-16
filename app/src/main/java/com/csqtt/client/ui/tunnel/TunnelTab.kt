@@ -83,6 +83,9 @@ import com.csqtt.client.OwnLine
 import com.csqtt.client.ownCall
 import com.csqtt.client.ownProviderLine
 import com.csqtt.client.ownWarnChoices
+import com.csqtt.client.linksWarnChoices
+import com.csqtt.client.callsNote
+import com.csqtt.client.CallsNote
 import com.csqtt.client.VkAccess
 import com.csqtt.client.CallLinks
 import com.csqtt.client.VkIdentity
@@ -942,8 +945,12 @@ private fun AccessControls(view: TunnelView) {
             enabled = !dionOnly,
         )
     }
-    if (dionOnly) Text(stringResource(R.string.identity_dion_off), style = Type.sub, color = Csq.colors.muted)
     view.now(RunKey.IDENTITY) { it.identity }?.takeIf { it != view.identity }?.let { NowLine(identityName(it), end = true) }
+    // card p3-phone-2 (D1–D3): one line under the three fields — why a pick does not serve, or who enters Dion
+    callsNote(
+        view.access, view.provider, view.provPicked, view.identity, view.vkTokenActive, view.dionUsable, view.held,
+        holdsLinks = view.ownCount > 0 || view.ownerInUse > 0,
+    )?.let { note -> Text(stringResource(note.text()), style = Type.sub, color = if (note.warn) Csq.colors.warn else Csq.colors.muted) }
     // card p3-dion-account (§20.13 O4, O5): an own server's panel is read here whatever the way — the rows that name the
     // server's accounts, the lists' server sections and «С сервера»'s offer read it
     val ownServer = if (view.linkMode) false else rememberServerPanel(view)
@@ -970,6 +977,17 @@ private fun AccessControls(view: TunnelView) {
     if (view.access.guestCannotJoin(view.identity, view.held)) {
         Text(stringResource(R.string.tunnel_guest_no_links), style = Type.sub, color = Csq.colors.danger)
     }
+}
+
+/** [CallsNote]'s words (card p3-phone-2; the operator, 2026-12-16 «Shorter»: each one row). */
+private fun CallsNote.text(): Int = when (this) {
+    CallsNote.DionNoGuest -> R.string.calls_note_dion_no_guest
+    CallsNote.DionNotSignedIn -> R.string.calls_note_dion_signed_out
+    CallsNote.VkNotSignedIn -> R.string.calls_note_vk_signed_out
+    CallsNote.DionGuest -> R.string.calls_note_dion_guest
+    CallsNote.LinksUnused -> R.string.calls_note_links_unused
+    CallsNote.LinksDionOnly -> R.string.calls_note_links_dion_only
+    CallsNote.LinksNoDion -> R.string.calls_note_links_no_dion
 }
 
 /**
@@ -1027,7 +1045,8 @@ private fun ProviderControls(view: TunnelView) {
             },
             // the user's own pick only (D48): the server's choice under «Как на сервере» stays grey, D18 — a server set to
             // Dion colours no phone orange (§20.6 P3, §22 Round 7; the review's F3)
-            warnSubs = if (ownWay) ownWarnChoices(view.identity, view.vkTokenActive, view.dionUsable) else emptySet(),
+            // card p3-phone-2 (D2): «По ссылкам» by the same rule, from the links held
+            warnSubs = if (ownWay) ownWarnChoices(view.identity, view.vkTokenActive, view.dionUsable) else linksWarnChoices(view.identity, view.held, view.vkTokenActive),
         )
     }
 }
@@ -1099,9 +1118,6 @@ private fun AccountControls(view: TunnelView) {
     val need = view.access.accountNeed(view.identity, view.held)
     if (need == AccountNeed.None) return
     val reserve = need == AccountNeed.Reserve
-    // card p3-dion: Dion first — the account is the reserve of Dion's guest, not of VK's (card p3-dion-account: of the
-    // phone's own room's guests under «Свой звонок»)
-    val afterDion = view.access != VkAccess.Server && view.held.dionMain(view.identity)
     if (!view.accountsListed) {
         // the other way to an account, a token of one: «Токен» beside the sign-in, on the same line (the operator,
         // 2026-12-01, after the rendered variants: «Paste icon + Токен»), opens its field alone (the operator, the
@@ -1121,11 +1137,7 @@ private fun AccountControls(view: TunnelView) {
         val refused = PhoneAccountRefusal.line
         Text(
             refused ?: stringResource(
-                when {
-                    reserve && afterDion -> R.string.tunnel_account_reserve_dion
-                    reserve -> R.string.tunnel_account_reserve
-                    else -> R.string.tunnel_account_needed
-                },
+                if (reserve) R.string.tunnel_account_reserve else R.string.tunnel_account_needed,
             ),
             style = Type.sub,
             color = if ((view.issues.hashes && !reserve) || refused != null) colors.danger else colors.muted,
@@ -1135,9 +1147,8 @@ private fun AccountControls(view: TunnelView) {
             stringResource(R.string.tunnel_account),
             when {
                 !view.vkTokenActive -> stringResource(R.string.tunnel_account_choose)
-                reserve && view.vkUserId.isNotEmpty() ->
-                    stringResource(if (afterDion) R.string.tunnel_account_reserve_on_dion else R.string.tunnel_account_reserve_on, view.vkUserId)
-                reserve -> stringResource(if (afterDion) R.string.tunnel_account_reserve_on_plain_dion else R.string.tunnel_account_reserve_on_plain)
+                reserve && view.vkUserId.isNotEmpty() -> stringResource(R.string.tunnel_account_reserve_on, view.vkUserId)
+                reserve -> stringResource(R.string.tunnel_account_reserve_on_plain)
                 view.vkUserId.isNotEmpty() -> stringResource(R.string.tunnel_account_on, view.vkUserId)
                 else -> stringResource(R.string.tunnel_account_on_plain)
             },
@@ -1145,9 +1156,6 @@ private fun AccountControls(view: TunnelView) {
             // the account is the phone's: a tunnel on any profile is the one another account waits for
             now = LocalRun.current?.takeIf { RunKey.ACCOUNT in it.keys }?.let { runAccountName(it.uses) },
         ) { nav.open(Routes.vkAccounts(view.profile)) }
-    }
-    if (view.access == VkAccess.Around && view.linkMode && view.ownerHashes.isNotEmpty()) {
-        Text(stringResource(R.string.tunnel_owner_unused), style = Type.sub, color = colors.muted)
     }
 }
 

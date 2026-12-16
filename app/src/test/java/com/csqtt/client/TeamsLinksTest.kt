@@ -146,7 +146,7 @@ class TeamsLinksTest {
         assertTrue(StopCause.toAutoHelps(StopCause.TEAMS_LINKS_DEAD))
         assertTrue(StopCause.linksHelp(StopCause.TEAMS_LINKS_DEAD))
         assertFalse(StopCause.linksHelp(StopCause.GUEST_CLOSED))
-        assertEquals("Нет ссылок VK Teams — добавьте свою, выберите «Авто» или «Свой звонок».", StopCause.GUEST_NO_LINKS)
+        assertEquals("Нет ссылок VK Teams и комнат Dion — добавьте свою, выберите «Авто» или «Свой звонок».", StopCause.GUEST_NO_LINKS)
     }
 
     @Test

@@ -53,7 +53,7 @@ class VkAccessTest {
         private const val TOKEN = "Токен"
         private const val PASTE = "Вставить токен"
         private const val ACCOUNT = "Аккаунт VK"
-        private const val UNUSED = "Ссылки сервера не используются."
+        private const val UNUSED = "Ссылки на звонки здесь не используются."
         private const val NEEDED = "Нужен вход в VK."
         private const val REMOVED = "Все ссылки сервера убраны"
         private const val ID = "7700077"
@@ -173,7 +173,8 @@ class VkAccessTest {
 
             // «Свой звонок»: the account alone — no hashes are needed
             pick("По ссылкам", "Свой звонок")
-            compose.waitUntil(5_000) { runBlocking { own.vkAccess.first() } == VkAccess.Around && !shown("Ссылки на звонки", substring = true) }
+            // (its links stay stored: the line under the fields may say they are not used here — card p3-phone-2, D1)
+            compose.waitUntil(5_000) { runBlocking { own.vkAccess.first() } == VkAccess.Around && !shown("Ссылки на звонки ·", substring = true) }
             assertTrue(shown(SIGN_IN))
             assertEquals(ConnectionStartBlocker.Account, runBlocking { own.startBlocker() })
 
@@ -488,7 +489,7 @@ class VkAccessTest {
                 link.followServerProvider()
                 link.saveVkAccess(VkAccess.Hashes)
             }
-            compose.waitUntil(5_000) { shown("Только гостем") && shown("В Dion телефон входит только гостем.") }
+            compose.waitUntil(5_000) { shown("Только гостем") && shown("В ссылках только Dion — вход гостем.") }
             assertNull("a guest of Dion's room starts with no account", runBlocking { link.startBlocker() })
         }
     }
@@ -504,15 +505,15 @@ class VkAccessTest {
         }
         ActivityScenario.launch(MainActivity::class.java).use {
             openTunnel("Авторизация")
-            compose.waitUntil(5_000) { shown(SIGN_IN) && shown("Вход в VK — запасной путь: если VK не пустит гостя.") }
+            compose.waitUntil(5_000) { shown(SIGN_IN) && shown("Необязательно: запасной путь.") }
             assertFalse(shown(NEEDED))
             assertNull("a guest's own call starts with no account", runBlocking { own.startBlocker() })
             runBlocking { own.saveVkIdentity(VkIdentity.Guest) }
-            compose.waitUntil(5_000) { !shown(SIGN_IN) && !shown("Вход в VK — запасной путь", substring = true) }
+            compose.waitUntil(5_000) { !shown(SIGN_IN) && !shown("Необязательно: запасной путь.") }
             assertFalse(shown(ACCOUNT))
             assertNull(runBlocking { own.startBlocker() })
             runBlocking { own.saveVkAccess(VkAccess.Hashes) }
-            compose.waitUntil(5_000) { shown("Нет ссылок VK Teams — добавьте свою, выберите «Авто» или «Свой звонок».") }
+            compose.waitUntil(5_000) { shown("Нет ссылок VK Teams и комнат Dion — добавьте свою, выберите «Авто» или «Свой звонок».") }
             assertEquals(ConnectionStartBlocker.GuestLinks, runBlocking { own.startBlocker() })
         }
     }

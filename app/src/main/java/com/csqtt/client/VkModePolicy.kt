@@ -163,6 +163,10 @@ internal data class Held(val teams: Boolean = false, val vk: Boolean = true, val
     /** VK has something for [identity]: a guest's VK Teams link, or the account's VK link — the core's `vk_links`. */
     fun vkHas(identity: VkIdentity): Boolean = (identity != VkIdentity.Account && teams) || (identity != VkIdentity.Guest && vk)
 
+    /** A VK link of these can carry the call now: a Teams link's guest, or a VK link with the phone's account signed in ([vkSelected]). */
+    fun vkServes(identity: VkIdentity, vkSelected: Boolean): Boolean =
+        (identity != VkIdentity.Account && teams) || (identity != VkIdentity.Guest && vk && vkSelected)
+
     /** The run starts on Dion: Dion first with a room, or a room and nothing of VK's for [identity] (rule 2, the core's). */
     fun dionMain(identity: VkIdentity): Boolean = dion && (dionFirst || !vkHas(identity))
 
@@ -234,6 +238,80 @@ internal fun ownProviderLine(main: String, identity: VkIdentity, vkSelected: Boo
  */
 internal fun ownWarnChoices(identity: VkIdentity, vkSelected: Boolean, dionUsable: Boolean): Set<String?> =
     listOf(Provider.VK, Provider.DION).filter { ownProviderLine(it, identity, vkSelected, dionUsable).warn }.toSet()
+
+/**
+ * «По ссылкам»'s choices of «Провайдер» drawn orange (card p3-phone-2, D2; the operator, 2026-12-16 Q1 «A»): D48's rule for
+ * the links — the user's own pick the links cannot serve while the other provider can. VK with only Dion rooms; Dion with no
+ * room and a VK link that can carry the call now ([Held.vkServes]: a VK link with no account signed in cannot — the start
+ * says «Войдите в VK», and no orange promises VK). Never «Как на сервере» (D18).
+ */
+internal fun linksWarnChoices(identity: VkIdentity, held: Held, vkSelected: Boolean): Set<String?> = setOfNotNull(
+    Provider.VK.takeIf { held.dionOnly },
+    Provider.DION.takeIf { !held.dion && held.vkServes(identity, vkSelected) },
+)
+
+/**
+ * The one line under «Звонки», «Провайдер» and «Авторизация» (card p3-phone-2, D1–D3; the operator, 2026-12-15 points 2(1)–
+ * 2(3), 2026-12-16 «Shorter»): why a pick does not serve, or who enters Dion — one at most, in this order. [warn]: orange.
+ */
+internal enum class CallsNote(val warn: Boolean) {
+    /** «Свой звонок», Dion picked, «Без входа»: a guest makes no Dion room — the call goes VK. */
+    DionNoGuest(true),
+
+    /** «Свой звонок», Dion picked, no Dion sign-in the call can use: the call goes VK. */
+    DionNotSignedIn(true),
+
+    /** «Свой звонок», VK picked, «Свой аккаунт», no VK account, Dion signed in: the call goes Dion. */
+    VkNotSignedIn(true),
+
+    /** «Свой звонок» on Dion: the phone's account makes the room, the phone joins it as a guest (D-M1). */
+    DionGuest(false),
+
+    /** «Свой звонок» on a profile that holds call links: they are not used. */
+    LinksUnused(false),
+
+    /** «По ссылкам» with Dion rooms alone: Dion's guest, whatever is picked. */
+    LinksDionOnly(false),
+
+    /** «По ссылкам», Dion picked, no room, a VK link the run can use: the call goes VK. */
+    LinksNoDion(true),
+}
+
+/**
+ * [CallsNote] for a profile: [access] its way, [provider] the «Провайдер» a run takes and [picked] whether the user chose it
+ * (orange only then, D18), [identity] its «Авторизация», [vkSelected] / [dionUsable] the phone's accounts ([ownCall]),
+ * [held] what a «По ссылкам» run holds, [holdsLinks] whether the profile holds call links at all. «С сервера»: none.
+ */
+internal fun callsNote(
+    access: VkAccess,
+    provider: String,
+    picked: Boolean,
+    identity: VkIdentity,
+    vkSelected: Boolean,
+    dionUsable: Boolean,
+    held: Held,
+    holdsLinks: Boolean,
+): CallsNote? = when (access) {
+    VkAccess.Around -> {
+        val main = Provider.of(provider)
+        when {
+            picked && ownProviderLine(main, identity, vkSelected, dionUsable).warn -> when {
+                main == Provider.VK -> CallsNote.VkNotSignedIn
+                identity == VkIdentity.Guest -> CallsNote.DionNoGuest
+                else -> CallsNote.DionNotSignedIn
+            }
+            ownCall(main, identity, vkSelected, dionUsable).main == Provider.DION -> CallsNote.DionGuest
+            holdsLinks -> CallsNote.LinksUnused
+            else -> null
+        }
+    }
+    VkAccess.Hashes -> when {
+        held.dionOnly -> CallsNote.LinksDionOnly
+        picked && Provider.DION in linksWarnChoices(identity, held, vkSelected) && Provider.of(provider) == Provider.DION -> CallsNote.LinksNoDion
+        else -> null
+    }
+    VkAccess.Server -> null
+}
 
 /** Whose account a «Туннель» row names (card p3-dion-account, plan CALL-PROVIDERS §20.13 O5, D47). */
 internal enum class Whose { Phone, Server, None }

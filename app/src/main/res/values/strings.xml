@@ -610,22 +610,26 @@
     <string name="provider_dion">Dion</string>
     <string name="provider_reserve">Запасной: %1$s</string>
     <string name="identity_guest_only">Только гостем</string>
-    <string name="identity_dion_off">В Dion телефон входит только гостем.</string>
     <string name="info_provider">Чьи серверы несут трафик: VK или Dion. Для «Свой звонок» и «По ссылкам».</string>
     <string name="info_provider_reserve">Запасной включается сам, когда основной не пускает в звонки.</string>
     <string name="info_provider_blocked">Если основной недоступен из вашей сети (сеть его блокирует), запасной сам не включится — выберите его здесь.</string>
-    <string name="info_provider_dion">Свой звонок в Dion создаёт ваш аккаунт Dion. В комнаты Dion по ссылкам телефон входит гостем, без аккаунта.</string>
+    <string name="info_provider_dion">Свой звонок в Dion: комнату создаёт ваш аккаунт Dion, а потоки входят в неё гостями — так устроен Dion. В комнаты Dion по ссылкам телефон тоже входит гостем, без аккаунта.</string>
+    <!-- card p3-phone-2 (D1–D3; the operator, 2026-12-16 «Shorter»): the one line under «Звонки / Провайдер / Авторизация», one row each -->
+    <string name="calls_note_dion_no_guest">Без входа Dion недоступен — звонок через VK.</string>
+    <string name="calls_note_dion_signed_out">Нет входа в Dion — звонок через VK.</string>
+    <string name="calls_note_vk_signed_out">Нет входа в VK — звонок через Dion.</string>
+    <string name="calls_note_dion_guest">В Dion телефон входит гостем в вашу комнату.</string>
+    <string name="calls_note_links_unused">Ссылки на звонки здесь не используются.</string>
+    <string name="calls_note_links_dion_only">В ссылках только Dion — вход гостем.</string>
+    <string name="calls_note_links_no_dion">В ссылках нет Dion — звонок через VK.</string>
     <string name="identity_auto">Авто</string>
     <string name="identity_guest">Без входа</string>
     <string name="identity_account">Свой аккаунт</string>
-    <string name="tunnel_account_reserve">Вход в VK — запасной путь: если VK не пустит гостя.</string>
-    <string name="tunnel_account_reserve_on">id %1$s · запасной, если VK не пустит гостя</string>
-    <string name="tunnel_account_reserve_on_plain">Подключён · запасной, если VK не пустит гостя</string>
+    <string name="tunnel_account_reserve">Необязательно: запасной путь.</string>
+    <string name="tunnel_account_reserve_on">id %1$s · запасной</string>
+    <string name="tunnel_account_reserve_on_plain">Подключён · запасной</string>
     <!-- card p3-dion: Dion first, the account is VK's reserve path -->
-    <string name="tunnel_account_reserve_dion">Вход в VK — запасной путь: если Dion не пустит гостя.</string>
-    <string name="tunnel_account_reserve_on_dion">id %1$s · запасной, если Dion не пустит гостя</string>
-    <string name="tunnel_account_reserve_on_plain_dion">Подключён · запасной, если Dion не пустит гостя</string>
-    <string name="tunnel_guest_no_links">Нет ссылок VK Teams — добавьте свою, выберите «Авто» или «Свой звонок».</string>
+    <string name="tunnel_guest_no_links">Нет ссылок VK Teams и комнат Dion — добавьте свою, выберите «Авто» или «Свой звонок».</string>
     <string name="info_identity">Как телефон входит в звонки: гостем или через свой аккаунт — в VK аккаунт VK, в Dion аккаунт Dion; в комнаты Dion по ссылкам — всегда гостем. При «С сервера» входит сервер, а этот выбор — на случай, если сервер не даст звонки.</string>
     <string name="info_identity_auto">Авто. Сначала гостем, без аккаунта. Если гостя не пустят или нет ответа — через ваш аккаунт, если вы вошли; в ссылки VK — сразу через аккаунт. В Dion гость не создаёт звонок, поэтому свой звонок Dion создаёт ваш аккаунт Dion, а потоки входят в него гостями. Подходит большинству.</string>
     <string name="info_identity_guest">Без входа. Только гостем, аккаунт не используется никогда. Свой звонок в Dion так не создать — он пойдёт через VK. По ссылкам — только ссылки VK Teams и комнаты Dion. Если гостя не пустят и запасного нет, подключение остановится.</string>
@@ -730,7 +734,6 @@
     <string name="tunnel_account_choose">Выберите аккаунт</string>
     <string name="tunnel_account_needed">Нужен вход в VK.</string>
     <string name="tunnel_from_link">из ссылки</string>
-    <string name="tunnel_owner_unused">Ссылки сервера не используются.</string>
     <string name="tunnel_link">Ссылка csqtt://</string>
     <string name="tunnel_link_hint">csqtt://connect?v=2&amp;host=…</string>
     <string name="tunnel_link_invalid">Неверная ссылка CSQTT v2: нужен формат csqtt://connect?v=2&amp;host=…</string>
