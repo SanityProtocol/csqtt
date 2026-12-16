@@ -19,3 +19,6 @@ scratch/
 assets-files/
 docs/
 app/src/main/assets/csqtt.server-provenance.json
+
+# ci/rootfs-sources.py reads ci/third-party.py as a module
+__pycache__/

@@ -36,12 +36,18 @@ internal object ThirdParty {
     private const val HAS_NOTICE = "(its NOTICE, below)"
     private const val NOTE = "Note: "
 
-    @Volatile private var cached: List<ThirdPartyComponent>? = null
+    @Volatile private var list: List<ThirdPartyComponent>? = null
 
     /** The app's list, read once per process; empty where the asset cannot be read. */
-    fun load(context: Context): List<ThirdPartyComponent> = cached ?: runCatching {
+    fun load(context: Context): List<ThirdPartyComponent> = list ?: runCatching {
         context.assets.open(ASSET).bufferedReader().use { parse(it.readText()) }
-    }.getOrDefault(emptyList()).also { if (it.isNotEmpty()) cached = it }
+    }.getOrDefault(emptyList()).also { if (it.isNotEmpty()) list = it }
+
+    /**
+     * The list once [load] has read it: a screen drawn again (Back from a component, a rotation) starts from it in its first
+     * frame, so that its scroll position, which is restored then, finds its rows (the review's F3).
+     */
+    fun cached(): List<ThirdPartyComponent>? = list
 
     private class Entry(val name: String, val source: String, val where: String) {
         val content = mutableListOf<String>()

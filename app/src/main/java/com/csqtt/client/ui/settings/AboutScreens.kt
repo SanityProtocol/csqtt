@@ -172,9 +172,10 @@ internal fun LicencesScreen(close: () -> Unit) {
     val nav = LocalNav.current
     val colors = Csq.colors
     val focus = LocalFocusManager.current
-    var components by remember { mutableStateOf<List<ThirdPartyComponent>?>(null) }
+    // from the cached list where there is one: the restored scroll position needs its rows in the first frame (the review's F3)
+    var components by remember { mutableStateOf(ThirdParty.cached()) }
     var query by rememberSaveable { mutableStateOf("") }
-    LaunchedEffect(Unit) { components = withContext(Dispatchers.IO) { ThirdParty.load(context) } }
+    LaunchedEffect(Unit) { if (components == null) components = withContext(Dispatchers.IO) { ThirdParty.load(context) } }
     val shown = remember(components, query) { components?.let { ThirdParty.filter(it, query) } }
     LazyScreenFrame(stringResource(R.string.licences_title), onBack = close) {
         item(key = "search", contentType = "search") {
@@ -261,8 +262,15 @@ internal fun LicenceScreen(key: String, close: () -> Unit) {
         }
         return
     }
-    var component by remember { mutableStateOf<ThirdPartyComponent?>(null) }
-    LaunchedEffect(key) { component = withContext(Dispatchers.IO) { ThirdParty.load(context).firstOrNull { it.key == key } } }
+    // from the cached list where there is one (a rotation keeps the scroll); a key no longer in the list (a route restored
+    // after an update moved a version) closes the screen
+    var component by remember(key) { mutableStateOf(ThirdParty.cached()?.firstOrNull { it.key == key }) }
+    LaunchedEffect(key) {
+        if (component == null) {
+            component = withContext(Dispatchers.IO) { ThirdParty.load(context).firstOrNull { it.key == key } }
+            if (component == null) close()
+        }
+    }
     val c = component
     ScreenFrame(c?.name ?: "", onBack = close) {
         if (c != null) {

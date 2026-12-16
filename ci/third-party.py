@@ -35,6 +35,7 @@ TITLES = {
     "BSD-2-Clause": "BSD 2-Clause License", "Zlib": "zlib License", "0BSD": "BSD Zero Clause License",
     "Unicode-3.0": "Unicode License v3", "CDLA-Permissive-2.0": "Community Data License Agreement Permissive 2.0",
     "WTFPL": "WTFPL", "CC0-1.0": "CC0 1.0 Universal", "combined": "Several licences in one file",
+    "BSL-1.0": "Boost Software License 1.0", "Unlicense": "The Unlicense", "MIT-0": "MIT No Attribution",
 }
 # A licence's text, told by its words (whitespace collapsed); a file that matches several is a combined one
 SIGNATURES = (
@@ -70,6 +71,7 @@ POM_NAMES = {  # a POM's <license><name> → the licence, where the archive carr
     "Apache-2.0": "Apache-2.0", "Apache 2.0": "Apache-2.0", "Apache License, Version 2.0": "Apache-2.0",
     "MIT License": "MIT", "BSD-3-Clause": "BSD-3-Clause", "CC0 1.0 Universal": "CC0-1.0",
     "Bouncy Castle Licence": "MIT",  # the archive's META-INF/LICENSE.md: the MIT License, Legion of the Bouncy Castle's line
+    "BSD License": "BSD-3-Clause",  # camera-core's second licence: libyuv's (its POM's url), listed as a component of its own
 }
 # What the files alone do not settle, and why. A crate keyed by name; an Android library by group:name.
 CLARIFY = {
@@ -78,6 +80,13 @@ CLARIFY = {
     "snmalloc-sys": {"file": "ci/third-party/snmalloc-LICENSE", "licence": "MIT",
                      "note": "the crate carries no licence file; this is the LICENSE of snmalloc, https://github.com/microsoft/snmalloc, whose code it builds"},
     "tun": {"file": "ci/third-party/WTFPL", "licence": "WTFPL", "note": "the crate carries no licence file; this is the WTFPL's own text"},
+    # zstd-sys builds the zstd C library it bundles into both binaries (build.rs compile_zstd; pkg-config off): that library
+    # is a component of its own (the review's F2)
+    "zstd-sys": {"also": {"name": "zstd", "version": "(zstd-sys)", "source": "C code zstd-sys builds in", "file_in_crate": "zstd/LICENSE",
+                          "licence": "BSD-3-Clause",
+                          "note": "the zstd library zstd-sys bundles and compiles in, https://github.com/facebook/zstd; it is offered "
+                                  "under the BSD-3-Clause License or the GPL-2.0, and used under the BSD-3-Clause License; zstd-sys's "
+                                  "own bindings are generated from its headers"}},
     "androidx.datastore:datastore-preferences-external-protobuf": {
         "head": "Copyright 2008 Google Inc.  All rights reserved.",
         "note": "Protocol Buffers, repackaged; the archive's licence lost Protocol Buffers' copyright line, put back here from its LICENSE"},
@@ -122,7 +131,7 @@ def identify(text):
 def clean(text):
     """A licence file as lines: CRLF, tabs and a comment prefix every line shares (`// `, `# `) gone, the common indent gone."""
     lines = [l.rstrip() for l in text.replace("\r\n", "\n").replace("\t", "    ").split("\n")]
-    for prefix in ("//", "#", " *"):
+    for prefix in ("//", "#"):
         body = [l for l in lines if l.strip()]
         if body and all(l.lstrip().startswith(prefix) for l in body) and not all(l.strip() == prefix for l in body):
             lines = [l.lstrip()[len(prefix):] if l.strip() else "" for l in lines]
@@ -230,10 +239,14 @@ def choose(name, expression, files):
     for fname, text in sorted(files.items()):
         ids = identify(text)
         if len(ids) == 1:
-            sole[ids[0]].append(text)
+            sole[ids[0]].append((fname, text))
+    sole = {lid: [t for _, t in fs] if len(fs) == 1 else fs for lid, fs in sole.items()}
     for alt in alternatives(expression):
         if all(lid in sole for lid in alt):
-            return [(lid, sole[lid][0]) for lid in sorted(alt, key=PREFERENCE.index if all(x in PREFERENCE for x in alt) else str)]
+            # several files of one licence (atomic-waker: LICENSE-MIT and LICENSE-THIRD-PARTY, the code it took from futures and
+            # tokio): every one, whole, with every copyright line they carry (the review's F1)
+            return [(lid, sole[lid][0] if len(sole[lid]) == 1 else Several(sole[lid]))
+                    for lid in sorted(alt, key=PREFERENCE.index if all(x in PREFERENCE for x in alt) else str)]
     combined = [fname for fname, text in files.items() if len(identify(text)) > 1]
     # a choice of one licence that a file carrying several holds (chrono's, rcgen's): that licence's part of it
     for alt in alternatives(expression):
@@ -268,12 +281,34 @@ def check_permissive(name, expression, chosen):
     for lid in chosen:
         if lid != "combined" and lid not in PERMISSIVE:
             fail(f"{name}: {lid} ({expression}) is not on the permissive list: decide about it first (CLARIFY / PERMISSIVE)")
+    # files that carry several licences, all of them taken: the expression must leave an all-permissive choice
+    if "combined" in chosen and not any(alt <= PERMISSIVE for alt in alternatives(expression)):
+        fail(f"{name}: {expression} has no choice wholly on the permissive list: decide about it first")
+
+
+class Several:
+    """A licence a component carries in several files: [(file name, text)]."""
+
+    def __init__(self, files):
+        self.files = files
+
+
+COPYRIGHT_LINE = re.compile(r"(?i)^\s*(copyright\b|\(c\)|©)")
 
 
 def add(component, chosen, head_extra=None):
     for lid, text in chosen:
         if lid == "combined":
             component.entries.append(("combined", [], text))
+            continue
+        if isinstance(text, Several):
+            head = []
+            for _, t in text.files:
+                for l in clean(t).split("\n"):
+                    if COPYRIGHT_LINE.match(l) and l.strip() not in head:
+                        head.append(l.strip())
+            whole = "\n\n".join(f"{fname}:\n\n{clean(t)}" for fname, t in text.files)
+            component.entries.append((lid, ([head_extra] if head_extra else []) + head, whole))
             continue
         parts = split(lid, text)
         if parts is None:
@@ -302,10 +337,10 @@ def rust_components(tree):
                 for dep in nodes[pid]["deps"]:
                     if any(kind["kind"] is None for kind in dep["dep_kinds"]):
                         stack.append(dep["pkg"])
-            for pid in seen - {root}:
+            for pid in sorted(seen - {root}):
                 crates.setdefault(pid, (packages[pid], set()))[1].add(where)
     out, by_name = [], {}
-    for pid, (p, where) in crates.items():
+    for pid, (p, where) in sorted(crates.items()):
         by_name.setdefault(p["name"], p)
     for pid, (p, where) in sorted(crates.items(), key=lambda kv: (kv[1][0]["name"], kv[1][0]["version"])):
         name, expression = p["name"], p["license"]
@@ -339,6 +374,13 @@ def rust_components(tree):
                 add(component, [(lid, text)])
         component.notices = [clean(v) for k, v in files.items() if k.upper().startswith("NOTICE")]
         out.append(component)
+        if "also" in rule:
+            also = rule["also"]
+            extra = Component(also["name"], also["version"], also["source"], where)
+            with open(os.path.join(directory, also["file_in_crate"]), encoding="utf-8") as f:
+                add(extra, [(also["licence"], f.read())])
+            extra.notes.append(also["note"])
+            out.append(extra)
     return out
 
 
@@ -359,6 +401,10 @@ def android_components(tree, android_json):
         own = [(ids[0], t) for ids, t in own if len(ids) == 1]
         if "also" in rule:
             licences = [l for l in licences if l]  # camera-core's second licence is libyuv's, listed as its own component
+        unknown = [l["name"] for l in lib["licences"] if POM_NAMES.get(l["name"] or "") is None]
+        if unknown:
+            fail(f"{ga}: its POM names {unknown}: add them to POM_NAMES (and decide about them if they are not permissive)")
+        check_permissive(ga, " / ".join(l["name"] or "?" for l in lib["licences"]), [l for l in licences if l])
         if own:
             chosen = own[:1]
         elif licences and all(licences) and len(set(licences)) == 1:
@@ -416,7 +462,8 @@ def std_components(tree, copyright_html):
         std.entries.append(("Unicode-3.0", [], text))
         std.notes.append("its Unicode tables (library/core/src/unicode/unicode_data.rs) are under the Unicode License v3: "
                          + "; ".join(unicode_heads))
-    std.notes.append(f"the standard library as Rust {version} lists it (share/doc/rust/COPYRIGHT-library.html); the crates it is built from follow")
+    std.notes.append(f"the standard library as Rust {version} lists it (share/doc/rust/COPYRIGHT-library.html); the crates it is built "
+                     f"from are listed as components of their own, from «Rust {version}'s standard library»")
     out.append(std)
     outoftree = page.split('id="out-of-tree-dependencies"', 1)[1]
     for name_version, body in re.findall(r"<h3>📦 (\S+)</h3>(.*?)(?=<h3>📦 |$)", outoftree, re.S):
@@ -463,6 +510,14 @@ def tree_components(tree, musl_copyright):
     musl.entries.append(("MIT", [], clean(musl_text)))
     musl.notes.append("its COPYRIGHT file, whole: MIT, with its authors and the parts under other terms")
     out.append(musl)
+    # Zig links its own runtime pieces (compiler_rt, the libc start-up glue) as it links the server: listed so their notice is
+    # there whatever of them a build takes in (the review's backlog: not proven either way)
+    with open(os.path.join(os.path.dirname(musl_copyright), "..", "..", "..", "LICENSE"), encoding="utf-8") as f:
+        zig_text = f.read()
+    zig_rt = Component("Zig runtime", f"(Zig-{zig})", "linked into the server by Zig", {"server"})
+    add(zig_rt, [("MIT", zig_text)])
+    zig_rt.notes.append("what Zig itself links in (compiler_rt, its start-up code), under Zig's licence")
+    out.append(zig_rt)
     return out
 
 
@@ -474,7 +529,9 @@ def render(components):
     main = {}
     for lid, members in groups.items():
         bodies = Counter(flat(body) for _, _, body in members if body is not None)
-        main[lid] = STATED.get(lid) if lid == "combined" or not bodies else next(b for _, _, b in members if b is not None and flat(b) == bodies.most_common(1)[0][0])
+        # the text most of its components carry; of two as common, the shorter (ISC: rustls-webpki's adds its own sentence)
+        best = min(bodies.items(), key=lambda kv: (-kv[1], len(kv[0]))) if bodies else None
+        main[lid] = STATED.get(lid) if lid == "combined" or not bodies else next(b for _, _, b in members if b is not None and flat(b) == best[0])
     for lid, members in groups.items():  # a component with no file of its own reads the group's text
         if main[lid] is None and any(body is None for _, _, body in members):
             fail(f"{TITLES[lid]}: a component needs the group's text and no component carries it")
@@ -514,6 +571,9 @@ def render(components):
                 for notice in c.notices:
                     owns.append((f"NOTICE of {c.name} {c.version}", notice))
                 out.append("    (its NOTICE, below)")
+        titles = [t for t, _ in owns]
+        if len(titles) != len(set(titles)):
+            fail(f"{TITLES[lid]}: two texts would carry one title {sorted(t for t in titles if titles.count(t) > 1)}: the readers could not tell them apart")
         if main[lid] is not None:
             out.append(f"= {TITLES[lid]}")
             out += ["    " + l if l else "" for l in main[lid].split("\n")]

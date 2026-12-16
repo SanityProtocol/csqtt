@@ -12,6 +12,8 @@ on:
       - ci/rootfs-pack.py
       - deploy/src/main/resources/com/csqtt/deploy/run/rootfs.pins
       - ci/rootfs-sources.py
+      - ci/third-party.py
+      - ci/third-party/MPL-2.0
       - .github/workflows/rootfs.yml
   workflow_dispatch:
 
@@ -42,7 +44,9 @@ jobs:
           exit $bad
 
       # card p3-third-party (the operator, 2026-12-16: «Publish sources beside it»): the images' GPL, LGPL and MPL packages
-      # go out with their source — both files are uploaded beside the images at every release that carries them
+      # go out with their source — both files are uploaded beside the images at every release that carries them. A later
+      # release that uploads the same pinned images again uploads these same two files with them: keep them with the images
+      # (they can be made again only while Alpine's index still rebuilds the pinned bytes)
       - name: The images' sources and notices
         run: python3 ci/rootfs-sources.py out/rootfs
 

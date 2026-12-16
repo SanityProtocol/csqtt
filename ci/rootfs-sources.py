@@ -37,7 +37,7 @@ spec.loader.exec_module(third_party)
 APORTS = "https://gitlab.alpinelinux.org/alpine/aports/-/archive/{commit}/aports.tar.gz?path=main/{origin}"
 DISTFILES = "https://distfiles.alpinelinux.org/distfiles/{branch}/{name}"
 COPYLEFT = re.compile(r"^(A?GPL|LGPL|MPL)-")
-LICENCE_FILE = re.compile(r"(?i)^(COPYING|LICEN[CS]E)([._-].*)?$")
+LICENCE_FILE = re.compile(r"(?i)^(COPYING|COPYRIGHT|LICEN[CS]E)([._-].*)?$")
 TEXTS = (  # the copyleft licences the notices carry, told by their words
     ("GPL-2.0", r"GNU GENERAL PUBLIC LICENSE\s+Version 2, June 1991"),
     ("GPL-3.0", r"GNU GENERAL PUBLIC LICENSE\s+Version 3, 29 June 2007"),
@@ -56,6 +56,8 @@ def fail(message):
 
 
 def fetch(url):
+    if not url.startswith(("https://", "http://")):
+        raise ValueError(f"not a web address: {url}")
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(request, timeout=300) as response:
         return response.read()
@@ -74,7 +76,12 @@ def installed(image):
 
 
 def copyleft(expression):
-    """No alternative of the expression is free of the GPL, the LGPL and the MPL: its source must go with its binaries."""
+    """No alternative of the expression is free of the GPL, the LGPL and the MPL: its source must go with its binaries. A
+    licence neither copyleft nor on ci/third-party.py's permissive list stops the run (the review's F11: decide first)."""
+    for alt in third_party.alternatives(expression):
+        for lid in alt:
+            if not COPYLEFT.match(lid) and lid not in third_party.PERMISSIVE:
+                fail(f"{expression}: {lid} is neither copyleft nor on the permissive list: decide about it first")
     return all(any(COPYLEFT.match(lid) for lid in alt) for alt in third_party.alternatives(expression))
 
 
@@ -118,8 +125,11 @@ def main(rootfs_dir):
     subprocess.run(["docker", "import", os.path.join(rootfs_dir, base), tag], check=True, capture_output=True)
     members = {}  # path in the archive → bytes
     texts = {}  # licence text → (licence, [where it is])
+    own_texts = defaultdict(list)  # a permissive package's source: [(file, text)], its notices whole (the review's F4)
     try:
-        for origin, commit, version in sorted(sourced):
+        # every source package: a copyleft one's sources ship; a permissive one's are read for their licence files alone
+        for origin, commit, version in sorted(origins):
+            ship = (origin, commit, version) in sourced
             top = f"{origin}-{version}"
             archive = tarfile.open(fileobj=io.BytesIO(fetch(APORTS.format(commit=commit, origin=origin))), mode="r:gz")
             recipe_files = {}
@@ -135,15 +145,18 @@ def main(rootfs_dir):
                     info = tarfile.TarInfo(name)
                     info.size = len(data)
                     t.addfile(info, io.BytesIO(data))
-            for name, data in recipe_files.items():
-                members[f"{top}/{name}"] = data
+            if ship:
+                for name, data in recipe_files.items():
+                    members[f"{top}/{name}"] = data
             entries, sums = set(), {}
             for arch in sorted(origins[(origin, commit, version)]["arches"]):
                 got, checks = recipe_values(tag, recipe.getvalue(), arch)
                 entries.update(got)
                 sums.update(checks)
+            fetched = set()
             for entry in sorted(entries):
                 if "://" not in entry:
+                    fetched.add(entry)
                     if entry not in recipe_files:
                         fail(f"{origin}: the recipe names {entry}, which its directory does not hold")
                     continue
@@ -161,12 +174,21 @@ def main(rootfs_dir):
                     data = None
                 if data is None:
                     fail(f"{origin}: {name} is neither on Alpine's distfiles nor at {url} with the recipe's sha512")
-                members[f"{top}/{name}"] = data
+                fetched.add(name)
+                if ship:
+                    members[f"{top}/{name}"] = data
                 for text_name, text in licence_texts(name, data):
+                    if not ship:
+                        own_texts[top].append((text_name, text))
+                        continue
                     for lid, rx in TEXTS:
                         if re.search(rx, text):
                             texts.setdefault(text, (lid, []))[1].append(f"{top}/{name}: {text_name}")
                             break
+                    else:
+                        own_texts[top].append((text_name, text))  # a shipped source's other licence (musl's MIT COPYRIGHT)
+            if set(sums) - fetched:
+                fail(f"{origin}: the recipe checks {sorted(set(sums) - fetched)}, which its source list does not name")
     finally:
         subprocess.run(["docker", "image", "rm", tag], capture_output=True)
 
@@ -200,8 +222,8 @@ def main(rootfs_dir):
         "in https://github.com/SanityProtocol/csqtt). Its packages keep their own licences, listed below. Each package whose "
         "licence is the GNU GPL, the GNU LGPL or the MPL has its complete source in csqtt-rootfs-sources.tar.gz, beside this "
         "file in the same release: Alpine's recipe (APKBUILD, patches and its own files, at the aports commit the package was "
-        "built from) and the upstream archives the recipe names, checked against its sha512 sums. The texts of those licences "
-        "follow the list, as the sources carry them.",
+        "built from) and the upstream archives the recipe names, checked against its sha512 sums. After the list: the licence "
+        "files of each other package's own source, whole, then each copyleft licence's text once, as the sources carry it.",
         "",
         "Generated by ci/rootfs-sources.py from the images' own package database.",
         "",
@@ -209,12 +231,19 @@ def main(rootfs_dir):
     ]
     for (name, version), p in sorted(packages.items()):
         key = (p["o"], p["c"], version)
-        lines.append(f"- {name} {version} · {p['L']} · {p['o']} · {p['c'][:12]} · {'yes' if key in sourced else 'no (permissive)'}")
+        top = f"{p['o']}-{version}"
+        said = ("yes" if key in sourced else "no: permissive, its licence files below" if top in own_texts
+                else "no: permissive; its recipe names the licence, and its source carries no licence file")
+        lines.append(f"- {name} {version} · {p['L']} · {p['o']} · {p['c'][:12]} · {said}")
     # each licence's text once (the sources' copies differ in the FSF's address and their layout; each stays whole in the
     # sources archive), with every source that carries a copy of it
     by_licence = defaultdict(list)
     for text, (lid, where) in sorted(texts.items(), key=lambda kv: (kv[1][0], kv[1][1][0])):
         by_licence[lid].append((text, where))
+    for top in sorted(own_texts):
+        for text_name, text in sorted(own_texts[top]):
+            lines += ["", f"= {top}: {text_name}"]
+            lines += ["    " + l.rstrip() if l.strip() else "" for l in text.replace("\r\n", "\n").strip("\n").split("\n")]
     for lid, copies in sorted(by_licence.items()):
         lines += ["", f"= {lid}: " + "; ".join(sorted(w for _, where in copies for w in where))]
         lines += ["    " + l.rstrip() if l.strip() else "" for l in copies[0][0].replace("\r\n", "\n").strip("\n").split("\n")]

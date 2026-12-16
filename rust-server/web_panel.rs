@@ -910,7 +910,8 @@ async fn pwa_icon_512() -> Response {
 const THIRD_PARTY_TXT: &str = include_str!("../app/src/main/assets/THIRD-PARTY.txt");
 
 async fn third_party_get() -> Response {
-    pwa_response(THIRD_PARTY_TXT, "text/plain; charset=utf-8", "private, max-age=86400")
+    // asked again on each panel load that opens it: after an update the server's new list shows at once (the review's F8)
+    pwa_response(THIRD_PARTY_TXT, "text/plain; charset=utf-8", "private, no-cache")
 }
 
 async fn qrcode_js() -> Response {
@@ -6313,7 +6314,9 @@ static PWA_ICON_512_PNG: LazyLock<Vec<u8>> = LazyLock::new(|| {
         .unwrap_or_default()
 });
 
-const PWA_SERVICE_WORKER: &str = r##"const CACHE_NAME = 'panel-shell-pwa5';
+// card p3-third-party: pwa6 — the QR script gained its licence line; a browser that installed the panel serves its cached copy
+// cache-first until the name changes (the review's F8)
+const PWA_SERVICE_WORKER: &str = r##"const CACHE_NAME = 'panel-shell-pwa6';
 const base = self.location.pathname.replace(/\/sw\.js$/, '');
 const SHELL_ASSETS = ['/manifest.webmanifest', '/pwa-icon.svg', '/pwa-icon-192.png', '/pwa-icon-512.png', '/qrcode.min.js'].map(p => (base ? base : '') + p);
 

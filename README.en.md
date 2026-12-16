@@ -97,8 +97,9 @@ reqwest, hyper, hyper-util, hyper-rustls, h2, rustls and tokio-rustls, and the c
 [netstack-smoltcp](https://github.com/cavivie/netstack-smoltcp) (these under MIT), and the server panel's QR codes are drawn by
 [qrcode-generator](https://github.com/kazuhikoarase/qrcode-generator) (MIT); their licences are in `app/src/main/assets/licenses/`,
 listed in [NOTICE](NOTICE). Every third-party library of the app and the server is listed with its licence in
-[THIRD-PARTY.txt](app/src/main/assets/THIRD-PARTY.txt); the Alpine packages of the Docker image, and their sources, are beside
-the image in each release (`csqtt-rootfs-THIRD-PARTY.txt`, `csqtt-rootfs-sources.tar.gz`).
+[THIRD-PARTY.txt](app/src/main/assets/THIRD-PARTY.txt); the Alpine packages of the Docker image with their licences, and the
+sources of those under the GPL, the LGPL and the MPL, are beside the image in each release (`csqtt-rootfs-THIRD-PARTY.txt`,
+`csqtt-rootfs-sources.tar.gz`).
 
 ## Links
 

@@ -107,7 +107,8 @@ class SettingsAboutTest {
             row("PolyForm Noncommercial 1.0.0").performScrollTo().performClick()
             compose.waitUntil(5_000) { open(scenario, Routes.LICENCES) && shown("лицензия CSQTT · © amurcanov") && shown("adler2 2.0.1") }
             row("лицензия CSQTT · © amurcanov").performClick()
-            compose.waitUntil(5_000) { shown("Required Notice: Copyright 2026 amurcanov.") }
+            // the licence is one text: its line is a part of it
+            compose.waitUntil(5_000) { compose.onAllNodes(hasText("Required Notice: Copyright 2026 amurcanov.", substring = true)).fetchSemanticsNodes().isNotEmpty() }
             Espresso.pressBack()
             compose.onNode(hasSetTextAction()).performTextInput("primp-h2")
             compose.waitUntil(5_000) { shown("primp-h2 0.4.15") && !shown("adler2 2.0.1") }
