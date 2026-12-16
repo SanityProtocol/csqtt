@@ -129,24 +129,29 @@ pub async fn take(vk: &VkServer, kind: Kind, give: &Give) -> Taken {
 /// The kind's row for the swg panel: the account's state, whether guests get in, VK's user id, and the last give taken —
 /// what the panel's sheet shows. Never a secret, and nothing that moves with each login (VK's `issued`, Dion's `checked`),
 /// so the row changes only on an event. Keys in a fixed order (serde_json's map is sorted): equal states, equal text.
+/// Card p3-vk-url: VK's also says why VK refused the account (`refused`: its code and words) and when VK last asked it for a
+/// captcha (`captcha`, Unix s) — each set once by its event, so neither moves the row between events; swgPanel's sheet words them.
 pub fn row(vk: &VkServer, kind: Kind, taken: &Taken) -> String {
-    let (state, guests, user_id) = match kind {
+    let (state, guests, user_id, refused, captcha) = match kind {
         Kind::Vk => {
             let status = vk.status();
-            (status.state, status.guests, status.user_id)
+            (status.state, status.guests, status.user_id, status.refused, status.captcha)
         }
         Kind::Dion => {
             let status = vk.dion.status();
-            (status.state, status.guests, String::new())
+            (status.state, status.guests, String::new(), String::new(), None)
         }
     };
     let mut row = serde_json::Map::new();
     row.insert("state".into(), state.into());
     row.insert("guests".into(), guests.into());
-    for (key, value) in [("user_id", user_id), ("given", taken.given.clone()), ("given_err", taken.given_err.clone())] {
+    for (key, value) in [("user_id", user_id), ("given", taken.given.clone()), ("given_err", taken.given_err.clone()), ("refused", refused)] {
         if !value.is_empty() {
             row.insert(key.into(), value.into());
         }
+    }
+    if let Some(at) = captcha {
+        row.insert("captcha".into(), at.into());
     }
     serde_json::Value::Object(row).to_string()
 }
@@ -373,6 +378,32 @@ mod tests {
         // «Убрать»
         assert_eq!(take(&vk, Kind::Vk, &removal("g4")).await.given_err, "");
         assert_eq!(super::row(&vk, Kind::Vk, &Taken::default()), r#"{"guests":"closed","state":"none"}"#);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Card p3-vk-url: the VK row carries why VK refused the account and when it asked for a captcha — what swgPanel's sheet
+    /// words (js/csqtt-guard.js vkRefused / vkCaptcha) — and nothing more.
+    #[tokio::test(start_paused = true)]
+    async fn the_vk_row_says_why_vk_refused_the_account_and_when_it_asked_for_a_captcha() {
+        use crate::protocol::DeviceKey;
+        use crate::vk_server::Asker;
+        let dir = dir("swg-refused");
+        let script = Arc::new(Script::default());
+        let vk = server(&dir, &script);
+        script.answer("users.get", serde_json::json!({"response": [{"id": 888}]}));
+        let token = Give { id: "g1".into(), token: format!("vk1.a.{}", "0123456789".repeat(3)), ..Give::default() };
+        assert_eq!(take(&vk, Kind::Vk, &token).await.given_err, "");
+        script.answer("messages.getCallToken", serde_json::json!({"error": {"error_code": 14, "error_msg": "Captcha needed"}}));
+        assert!(vk.issue("pw", DeviceKey::Legacy, 10, Asker::Connected).await.is_err());
+        let at = vk.status().captcha.expect("VK asked for a captcha");
+        let taken = Taken::default();
+        assert_eq!(row(&vk, Kind::Vk, &taken), format!(r#"{{"captcha":{at},"guests":"closed","state":"ok","user_id":"888"}}"#));
+        assert_eq!(row(&vk, Kind::Vk, &taken), row(&vk, Kind::Vk, &taken), "no move between events");
+        script.answer("messages.getCallToken", serde_json::json!({"error": {"error_code": 18, "error_msg": "User was deleted or banned"}}));
+        assert!(vk.issue("pw", DeviceKey::Legacy, 10, Asker::Connected).await.is_err());
+        let refused = row(&vk, Kind::Vk, &taken);
+        assert!(refused.contains(r#""refused":"API 18: User was deleted or banned""#) && refused.contains(r#""state":"broken""#), "{refused}");
+        assert!(!refused.contains("vk1.a.") && !refused.contains("issued"), "{refused}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
