@@ -28,8 +28,44 @@ pub struct StreamRepairCommand {
 pub const CLIENT_CAPS: &str = "h1,c1,r1,i1";
 pub const CLIENT_CAPS_SERVER_LOGINS: &str = "h1,t1,c1,r1,i1";
 
+/// S9 (card p3-b8-notices): `n1` = it reads `NOTICE:` and confirms each message (`NOTICEACK:`) — said only by a run the app
+/// reads (`CSQTT_EVENTS=1`, set by main), the one whose messages are stored and shown; a CLI run says nothing of it
+pub static READS_NOTICES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn client_caps() -> &'static str {
-    if crate::server_logins::active() { CLIENT_CAPS_SERVER_LOGINS } else { CLIENT_CAPS }
+    caps_for(crate::server_logins::active(), READS_NOTICES.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn caps_for(server_logins: bool, notices: bool) -> &'static str {
+    match (server_logins, notices) {
+        (false, false) => CLIENT_CAPS,
+        (true, false) => CLIENT_CAPS_SERVER_LOGINS,
+        (false, true) => "h1,c1,r1,i1,n1",
+        (true, true) => "h1,t1,c1,r1,i1,n1",
+    }
+}
+
+/// S9: the confirmations of a `NOTICE` set, `NOTICEACK:<id>:<rev>` for each message it holds (at most 20; an id is the
+/// server's, `[A-Za-z0-9_-]{1,32}`). A set that does not read gets none: the app is not told it either.
+pub fn notice_acks(json: &str) -> Vec<String> {
+    let Ok(set) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    set["notices"]
+        .as_array()
+        .map(|notices| {
+            notices
+                .iter()
+                .take(20)
+                .filter_map(|notice| {
+                    let id = notice["id"].as_str()?;
+                    let rev = notice["rev"].as_u64().filter(|rev| *rev > 0 && *rev <= u64::from(u32::MAX))?;
+                    let fits = !id.is_empty() && id.len() <= 32 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+                    fits.then(|| format!("NOTICEACK:{id}:{rev}"))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// B6 (D21): the app's install key, 16 bytes as 32 hex digits, in the environment only (an argument would show in
@@ -116,6 +152,7 @@ pub fn is_control_response(response: &[u8]) -> bool {
         b"ROUTING:".as_slice(),
         b"HASHES:".as_slice(),
         b"TURNLOGINS:".as_slice(),
+        b"NOTICE:".as_slice(),
         b"TUNWORKERS:".as_slice(),
         b"WORKERS:".as_slice(),
         STREAM_REPAIR_PREFIX,
@@ -202,6 +239,25 @@ fn parse_stream_command(payload: &[u8], prefix: &[u8]) -> Option<StreamRepairCom
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_run_the_app_reads_says_n1_and_confirms_each_message_of_a_set() {
+        // S9: n1 beside the others, only when the app reads the run
+        assert_eq!(super::caps_for(false, false), CLIENT_CAPS);
+        assert_eq!(super::caps_for(true, false), CLIENT_CAPS_SERVER_LOGINS);
+        assert_eq!(super::caps_for(false, true), "h1,c1,r1,i1,n1");
+        assert_eq!(super::caps_for(true, true), "h1,t1,c1,r1,i1,n1");
+        // one ack a message; a message the server could not have written (an odd id, no rev) is not confirmed
+        let set = r#"{"version":1,"notices":[
+            {"id":"m7f3a2c","rev":2,"text":"a","created_at":1,"expires_in":60},
+            {"id":"0123456789abcdef","rev":1,"text":"b","created_at":1,"expires_in":60},
+            {"id":"bad:id","rev":1},{"id":"x","rev":0},{"id":"y"},{"rev":1},{"id":"","rev":1}]}"#;
+        assert_eq!(super::notice_acks(set), ["NOTICEACK:m7f3a2c:2", "NOTICEACK:0123456789abcdef:1"]);
+        assert!(super::notice_acks(r#"{"version":1,"notices":[]}"#).is_empty());
+        assert!(super::notice_acks("not json").is_empty());
+        let many = (0..25).map(|i| format!(r#"{{"id":"n{i}","rev":1}}"#)).collect::<Vec<_>>().join(",");
+        assert_eq!(super::notice_acks(&format!(r#"{{"notices":[{many}]}}"#)).len(), 20);
+    }
+
     use super::*;
 
     #[test]

@@ -90,6 +90,12 @@ impl Events {
         self.emit("HASHES", || serde_json::json!({"hashes": hashes_json}));
     }
 
+    /// S9 (card p3-b8-notices): the password's whole set of server messages (JSON `{"version":1,"notices":[…]}`, the
+    /// empty set too); the app keeps the set as its profile's and shows what is new
+    pub fn notices(&self, notices_json: &str) {
+        self.emit("NOTICES", || serde_json::json!({"notices": notices_json}));
+    }
+
     /// «С сервера»: the TURN logins the run took (the server's direct answer, or a push through the tunnel), JSON as the
     /// server wrote it; the app keeps them for its next start (D5b). Never written to «Логи».
     pub fn turn_logins(&self, logins_json: &str) {

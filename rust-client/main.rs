@@ -350,6 +350,8 @@ async fn run(arguments: Arguments) -> Result<i32> {
     let captcha = CaptchaSolver::new(&arguments.captcha_mode, cancel.clone());
     let session_profile = profiles::profile(&arguments.fingerprint, &device_key);
     let events = Events::from_env();
+    // S9: a run the app reads says `n1` — it gets the server's messages, which the app stores and shows
+    crate::protocol::READS_NOTICES.store(events.enabled(), std::sync::atomic::Ordering::Relaxed);
     // both ways run on the phone's VK account (plan VK-ACCOUNT-ENTRY §2): its token and the install's device id come
     // first on stdin, and the app's fresh tokens later (`VK_TOKEN:`, taken off the control lines). «Свой звонок» under
     // «Авто» starts with no token — its first is asked when the run moves to the account — and «Без входа» uses none

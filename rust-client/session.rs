@@ -424,6 +424,20 @@ pub enum ControlMessage {
     Hashes(String),
     /// «С сервера»: fresh TURN logins, sent only to a client that announced `t1`
     TurnLogins(String),
+    /// S9 (card p3-b8-notices): the password's whole set of server messages, sent only to a client that said `n1`
+    Notices(String),
+}
+
+impl ControlMessage {
+    /// S9: what this stream answers the server for it — `NOTICEACK:<id>:<rev>` for each message of a set, sent the moment
+    /// the set is whole (the app stores it from the same event); every connection's set is confirmed again, and the
+    /// server ignores an ack it holds
+    pub fn answers(&self) -> Vec<String> {
+        match self {
+            Self::Notices(json) => crate::protocol::notice_acks(json),
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// The chunked control families a session reads: ROUTING, and HASHES (S8).
@@ -432,6 +446,7 @@ pub struct ControlReassembler {
     routing: RoutingReassembler,
     hashes: Option<RoutingReassembler>,
     turn_logins: Option<RoutingReassembler>,
+    notices: Option<RoutingReassembler>,
 }
 
 impl ControlReassembler {
@@ -447,6 +462,8 @@ impl ControlReassembler {
             Some(b'R') => payload.starts_with(b"ROUTING:"),
             Some(b'H') => payload.starts_with(b"HASHES:"),
             Some(b'T') => payload.starts_with(b"TURNLOGINS:"),
+            // S9: an IPv4 header may start 0x4E, but "NOTICE:" would make its total length 0x5449 — past any tunnel MTU
+            Some(b'N') => payload.starts_with(b"NOTICE:"),
             _ => false,
         }
     }
@@ -461,6 +478,10 @@ impl ControlReassembler {
             let logins = self.turn_logins.get_or_insert_with(|| RoutingReassembler::with_prefix("TURNLOGINS:"));
             return logins.feed(payload).map(ControlMessage::TurnLogins);
         }
+        if payload.starts_with(b"NOTICE:") {
+            let notices = self.notices.get_or_insert_with(|| RoutingReassembler::with_prefix("NOTICE:"));
+            return notices.feed(payload).map(ControlMessage::Notices);
+        }
         self.routing.feed(payload).map(ControlMessage::Routing)
     }
 }
@@ -471,6 +492,7 @@ impl Events {
             ControlMessage::Routing(json) => self.routing(&json),
             ControlMessage::Hashes(json) => self.hashes(&json),
             ControlMessage::TurnLogins(json) => crate::server_logins::pushed(&json, self),
+            ControlMessage::Notices(json) => self.notices(&json),
         }
     }
 }
@@ -1861,7 +1883,11 @@ async fn request_configuration(
                     }
                     if ControlReassembler::is_chunked(packet.as_slice()) {
                         if let Some(message) = routing_reassembler.feed(packet.as_slice()) {
+                            let answers = message.answers();
                             events.control(message);
+                            for answer in answers {
+                                let _ = writer.send_bytes(answer.as_bytes()).await;
+                            }
                         }
                         continue;
                     }
@@ -2157,7 +2183,13 @@ async fn reader_loop(
         }
         if ControlReassembler::is_chunked(packet.as_slice()) {
             if let Some(message) = routing_reassembler.feed(packet.as_slice()) {
+                let answers = message.answers();
                 events.control(message);
+                // S9: the writer's queue, never waited on here — a full queue drops an ack, which the next connection repeats
+                for answer in answers {
+                    let (completion, _) = oneshot::channel();
+                    let _ = writer.try_send(WriterCommand::SendBytes { data: Bytes::from(answer.into_bytes()), completion });
+                }
             }
             continue;
         }
@@ -3384,6 +3416,23 @@ mod tests {
         assert_eq!(control.feed(b"TURNLOGINS:FINISH:1"), Some(ControlMessage::TurnLogins(logins.to_owned())));
         assert!(quiet.turn_logins.is_none());
         assert!(crate::protocol::is_control_response(b"HASHES:START:1"));
+        // S9: NOTICE is control and chunked as HASHES; the whole set comes as one message, and its answers are one ack each
+        let set = r#"{"version":1,"notices":[{"id":"m1","rev":3,"text":"Работы\nв субботу","created_at":1,"expires_in":60}]}"#;
+        let n = gz_b64(set);
+        assert!(ControlReassembler::is_chunked(b"NOTICE:START:1"));
+        assert!(!ControlReassembler::is_chunked(&[0x4e, 0x00, 0x00, 0x54]), "an IPv4 header with options is tunnel data");
+        assert!(crate::protocol::is_control_response(b"NOTICE:START:1"));
+        assert_eq!(control.feed(b"NOTICE:START:1"), None);
+        assert_eq!(control.feed(format!("NOTICE:1:1:{n}").as_bytes()), None);
+        let message = control.feed(b"NOTICE:FINISH:1").unwrap();
+        assert_eq!(message, ControlMessage::Notices(set.to_owned()));
+        assert_eq!(message.answers(), ["NOTICEACK:m1:3"]);
+        assert!(ControlMessage::Hashes(hashes.to_owned()).answers().is_empty(), "only a set of messages is answered");
+        assert!(quiet.notices.is_none());
+        // the event the app reads carries the set as the server wrote it
+        let events = crate::events::Events::new(true);
+        events.control(message);
+        assert_eq!(events.captured(), [("NOTICES".to_owned(), serde_json::json!({"notices": set}).to_string())]);
     }
 
     #[test]

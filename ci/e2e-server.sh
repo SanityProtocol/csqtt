@@ -34,10 +34,16 @@ up() {
   # server expects (a WRAP session of the client's own; a wrong password's handshake answered, its GETCONF not). The
   # standalone server below keeps both at their defaults, on: its cases are new phones, which pass the lock, and one WRAP
   # start that must get no answer
-  cat > "$st/cfg/desired.json" <<'EOF'
+  # S9 (card p3-b8-notices): one message as swg-panel writes it, aimed at a password of the file the notices case connects with
+  local now; now=$(date +%s)
+  cat > "$st/cfg/desired.json" <<EOF
 {"ice_lock": false, "dtls_only": false, "passwords": [
   {"password": "e2e-expired-password-2026", "name": "e2e expired", "expires_at": 1},
-  {"password": "e2e-deactivated-password-2026", "name": "e2e deactivated", "is_deactivated": true}
+  {"password": "e2e-deactivated-password-2026", "name": "e2e deactivated", "is_deactivated": true},
+  {"password": "e2e-notices-password-2026", "name": "e2e notices"}
+], "notices": [
+  {"id": "e2e-desired-1", "rev": 1, "text": "Сообщение из desired.json\nвторая строка", "created_at": $now,
+   "expires_at": $((now + 86400)), "to": ["e2e-notices-password-2026"]}
 ]}
 EOF
   ip netns exec $NS "$bin" --config-dir "$st/cfg" --listen 0.0.0.0:$PORT --web-port $WEB_PORT \

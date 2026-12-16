@@ -3686,6 +3686,11 @@ fn post_e2e_settings(web_url: &str, body: &str) -> String {
 
 /// One POST to the panel API, logged in as the e2e user: the reply, or curl's error.
 fn e2e_api(web_url: &str, path: &str, body: &str) -> Result<String, String> {
+    e2e_request(web_url, "POST", path, Some(body))
+}
+
+/// One request to the panel API, logged in as the e2e user: the reply, or curl's error.
+fn e2e_request(web_url: &str, method: &str, path: &str, body: Option<&str>) -> Result<String, String> {
     let login = std::process::Command::new("curl")
         .args([
             "-kfsS",
@@ -3710,18 +3715,15 @@ fn e2e_api(web_url: &str, path: &str, body: &str) -> Result<String, String> {
         .filter(|value| value.split('=').next().is_some_and(|name| name.ends_with("_session")))
         .expect("CSQTT panel login did not return a session cookie")
         .to_owned();
+    let cookie = format!("cookie: {session_cookie}");
+    let url = format!("{web_url}{path}");
+    let mut args = vec!["-ksS", "--fail-with-body", "-X", method, "-H", &cookie, "-H", "content-type: application/json"];
+    if let Some(body) = body {
+        args.extend(["-d", body]);
+    }
+    args.push(&url);
     let call = std::process::Command::new("curl")
-        .args([
-            "-ksS",
-            "--fail-with-body",
-            "-H",
-            &format!("cookie: {session_cookie}"),
-            "-H",
-            "content-type: application/json",
-            "-d",
-            body,
-            &format!("{web_url}{path}"),
-        ])
+        .args(&args)
         .output()
         .expect("could not invoke curl for the CSQTT panel API");
     let reply = String::from_utf8_lossy(&call.stdout).into_owned();
@@ -6004,7 +6006,12 @@ struct E2eLaunch {
 
 impl E2eDevice {
     async fn up(peer: SocketAddr, password: &str, device_id: Option<&str>, generation: u64, salt: &str) -> Self {
-        let mut launch = Self::launch(peer, password, device_id, generation, salt).await;
+        Self::up_with(peer, password, device_id, generation, salt, Events::new(false)).await
+    }
+
+    /// S9: a run whose events are read, as the app's
+    async fn up_with(peer: SocketAddr, password: &str, device_id: Option<&str>, generation: u64, salt: &str, events: Events) -> Self {
+        let mut launch = Self::launch_with(peer, password, device_id, generation, salt, events).await;
         let tunconf = tokio::time::timeout(Duration::from_secs(20), launch.config_rx.recv())
             .await
             .expect("no TUNCONF within 20 s")
@@ -6056,6 +6063,10 @@ impl E2eDevice {
     }
 
     async fn launch(peer: SocketAddr, password: &str, device_id: Option<&str>, generation: u64, salt: &str) -> E2eLaunch {
+        Self::launch_with(peer, password, device_id, generation, salt, Events::new(false)).await
+    }
+
+    async fn launch_with(peer: SocketAddr, password: &str, device_id: Option<&str>, generation: u64, salt: &str, events: Events) -> E2eLaunch {
         let relay = Arc::new(UdpSocket::bind("0.0.0.0:0").await.unwrap());
         let endpoint = format!("turn:127.0.0.1:{}?transport=udp", relay.local_addr().unwrap().port());
         let relay_stop = CancellationToken::new();
@@ -6111,7 +6122,7 @@ impl E2eDevice {
                 dispatcher: dispatcher.clone(),
                 pool,
                 stats,
-                events: Events::new(false),
+                events,
                 config_tx,
                 config_delivery: Some(ConfigDeliveryState {
                     sent: Arc::new(AtomicBool::new(false)),
@@ -6389,4 +6400,127 @@ async fn devices_the_limit_follows_the_panel() {
     for device in [a, b] {
         device.stop().await;
     }
+}
+
+
+// ── S9 (card p3-b8-notices): server messages ──
+
+/// S9: the switch a run the app reads sets (`n1`), on for one case and off when it ends, however it ends: e2e runs one case at a
+/// time, and a case after these would otherwise be an `n1` client too — its server answer then carries a set, and the hot-DNS
+/// case's wait for «a TUNCONF unlike the first» took the workers' re-ask's answer for the DNS push (the review's F12(a))
+struct ReadsNotices;
+
+impl ReadsNotices {
+    fn on() -> Self {
+        crate::protocol::READS_NOTICES.store(true, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for ReadsNotices {
+    fn drop(&mut self) {
+        crate::protocol::READS_NOTICES.store(false, Ordering::Relaxed);
+    }
+}
+
+/// ci/e2e-server.sh's --desired server knows this password and one message aimed at it (its desired.json `notices`)
+const E2E_NOTICES_PASSWORD: &str = "e2e-notices-password-2026";
+const E2E_DESIRED_NOTICE: &str = "e2e-desired-1";
+
+/// The sets of messages the run handed the app so far, oldest first
+fn notice_sets(events: &Events) -> Vec<serde_json::Value> {
+    events
+        .captured()
+        .into_iter()
+        .filter(|(kind, _)| kind == "NOTICES")
+        .map(|(_, json)| {
+            let event: serde_json::Value = serde_json::from_str(&json).unwrap();
+            serde_json::from_str(event["notices"].as_str().unwrap()).unwrap()
+        })
+        .collect()
+}
+
+/// The first set after the `after`-th that `wanted` takes, within 10 s
+async fn wait_notice_set(events: &Events, after: usize, wanted: impl Fn(&serde_json::Value) -> bool) -> (usize, serde_json::Value) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let sets = notice_sets(events);
+        if let Some((at, set)) = sets.into_iter().enumerate().skip(after).find(|(_, set)| wanted(set)) {
+            return (at + 1, set);
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no such NOTICES set: {:?}", notice_sets(events));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The panel's word on a message: (delivered, targeted), once `done` takes it, within 10 s
+async fn wait_notice_counts(web_url: &str, id: &str, done: impl Fn(u64, u64) -> bool) -> (u64, u64) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let list: serde_json::Value = serde_json::from_str(&e2e_request(web_url, "GET", "/api/notices", None).unwrap()).unwrap();
+        let counts = list["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == id)
+            .map(|n| (n["delivered"].as_u64().unwrap(), n["targeted"].as_u64().unwrap()));
+        if let Some((delivered, targeted)) = counts
+            && done(delivered, targeted)
+        {
+            return (delivered, targeted);
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{id}: {list}");
+        // each look logs in anew (e2e_request): once a second keeps a wait to ~10 of the panel's web sessions (the review's F12)
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires ci/e2e-server.sh's --desired server, CSQTT_E2E_PEER and CSQTT_E2E_WEB"]
+async fn messages_from_desired_json_arrive_and_are_confirmed() {
+    let _n1 = ReadsNotices::on();
+    let peer: SocketAddr = std::env::var("CSQTT_E2E_PEER").expect("CSQTT_E2E_PEER is required").parse().unwrap();
+    let web_url = std::env::var("CSQTT_E2E_WEB").expect("CSQTT_E2E_WEB is required");
+    let events = Events::new(true);
+    let phone = E2eDevice::up_with(peer, E2E_NOTICES_PASSWORD, None, 20_261_216, "e2e-notices-desired", events.clone()).await;
+    // the set swg-panel's file holds for this password comes after TUNCONF, as the app gets it
+    let (_, set) = wait_notice_set(&events, 0, |set| set["notices"].as_array().is_some_and(|n| !n.is_empty())).await;
+    assert_eq!(set["version"], 1);
+    let notices = set["notices"].as_array().unwrap();
+    assert_eq!(notices.len(), 1, "{set}");
+    assert_eq!(notices[0]["id"], E2E_DESIRED_NOTICE);
+    assert_eq!(notices[0]["rev"], 1);
+    assert_eq!(notices[0]["text"], "Сообщение из desired.json\nвторая строка");
+    let left = notices[0]["expires_in"].as_i64().unwrap();
+    assert!((1..=86_400).contains(&left), "{left}");
+    // the core confirmed it on the same stream: the server counts it delivered
+    assert_eq!(wait_notice_counts(&web_url, E2E_DESIRED_NOTICE, |delivered, _| delivered == 1).await, (1, 1));
+    // a set is control: the tunnel stays up, nothing of it reached the TUN
+    assert_eq!(phone.dispatcher.active_count(), 1);
+    println!("CSQTT_E2E_NOTICES desired={set}");
+    phone.vanish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires ci/e2e-server.sh's standalone server, CSQTT_E2E_DEV_PEER and CSQTT_E2E_DEV_WEB"]
+async fn a_message_the_owner_writes_reaches_a_connected_phone_at_once() {
+    let _n1 = ReadsNotices::on();
+    let web_url = std::env::var("CSQTT_E2E_DEV_WEB").expect("CSQTT_E2E_DEV_WEB is required");
+    let events = Events::new(true);
+    let device = "000000000000000000000000000000b8";
+    let phone = E2eDevice::up_with(e2e_dev_peer(), E2E_DEV_PASSWORD, Some(device), 20_261_216, "e2e-notices-owner", events.clone()).await;
+    // the connection's set first, whatever it holds (the empty one too)
+    let (seen, _) = wait_notice_set(&events, 0, |_| true).await;
+    // the owner writes one to all: the connected phone gets it with no reconnect, and confirms it
+    e2e_request(&web_url, "POST", "/api/notices", Some(r#"{"text":"Пишет владелец","to":{"kind":"all"},"days":1}"#)).unwrap();
+    let has = |set: &serde_json::Value| set["notices"].as_array().unwrap().iter().any(|n| n["text"] == "Пишет владелец");
+    let (seen, set) = wait_notice_set(&events, seen, has).await;
+    let id = set["notices"].as_array().unwrap().iter().find(|n| n["text"] == "Пишет владелец").unwrap()["id"].as_str().unwrap().to_owned();
+    let (delivered, targeted) = wait_notice_counts(&web_url, &id, |delivered, _| delivered >= 1).await;
+    assert!(delivered >= 1 && targeted >= delivered, "{delivered} of {targeted}");
+    // deleted: the next set leaves it out
+    e2e_request(&web_url, "DELETE", &format!("/api/notices/{id}"), None).unwrap();
+    let (_, after) = wait_notice_set(&events, seen, |set| !has(set)).await;
+    println!("CSQTT_E2E_NOTICES pushed={set} after_delete={after}");
+    phone.vanish().await;
 }
