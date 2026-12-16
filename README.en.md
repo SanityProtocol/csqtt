@@ -5,7 +5,7 @@
 <!-- WHATS-NEW:START -->
 > **What's new in 2.6.0** — [full changelog](CHANGELOG.en.md)
 > - **This repository's first release:** the Android app, the server with its own web panel, and installing the server from the app, based on amurcanov's csqtt 2.5.0.
-> - **«Защита от сканеров» (scanner protection) is on from the start:** older apps cannot connect to a 2.6.0 server until it is switched off in the server's web panel.
+> - **«Защита от сканеров» (scanner protection) is on from the start:** a 2.6.0 server with its own web panel, new or updated, does not answer older apps until its switches are turned off in the panel.
 <!-- WHATS-NEW:END -->
 
 # CSQTT
@@ -44,9 +44,10 @@ server goes beside it on free ports.
 
 No Android phone? Install [swgPanel](https://github.com/SanityProtocol/swg-panel) and create a CSQTT server in it.
 
-**«Защита от сканеров»** (scanner protection) and **«Только DTLS»** (DTLS only) are on — on a new server and after an
-update to 2.6.0: the server does not answer anyone who fails its check — scanners and older apps. To let older apps connect, switch both off in the server's
-web panel.
+**«Защита от сканеров»** (scanner protection): the server does not answer anyone who fails its check — scanners and
+older apps. On an «Отдельно» server both its switches, «Проверка по DTLS» (DTLS check) and «Только DTLS» (DTLS only),
+are on — on a new one and after an update from the app; to let older apps connect, switch both off in the server's web
+panel. On swgPanel they are on for new servers and are switched in swgPanel itself.
 
 ## Connecting
 
@@ -90,7 +91,7 @@ licence from amurcanov.
 
 CSQTT was created by amurcanov — [github.com/amurcanov/csqtt](https://github.com/amurcanov/csqtt). This repository is a
 derivative work: its changes are © 2026 SanityProtocol, under the same licence and with the same notices
-([NOTICE](NOTICE)). The DPI bypass is ported from [Gooby](https://github.com/Endlad2/Gooby) (Apache 2.0), and the icons
+([NOTICE](NOTICE)). The DPI bypass's packet split is ported from [Gooby](https://github.com/Endlad2/Gooby) (Apache 2.0), and the icons
 are [Lucide](https://lucide.dev)'s (ISC and MIT); their licences are in `app/src/main/assets/licenses/`.
 
 ## Links
