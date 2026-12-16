@@ -6538,6 +6538,8 @@ async fn a_message_the_owner_writes_reaches_a_connected_phone_at_once() {
     let (_, after) = wait_notice_set(&events, seen, |set| !has(set)).await;
     println!("CSQTT_E2E_NOTICES pushed={set} after_delete={after}");
     phone.vanish().await;
+}
+
 // ---- card p3-server-gone: a server that stops answering, the wait on the kept allocation, and its end ----
 
 /// A relay whose way to the server can be cut both ways while it keeps answering its client's TURN requests (`data`) — the
