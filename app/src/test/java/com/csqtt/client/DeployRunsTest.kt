@@ -127,6 +127,19 @@ class DeployRunsTest {
         refusedFields(RunRequest(Work.Create, create = CreateSpec.of(far.draft!!).copy(docker = true)), far).getValue("docker").let {
             assertTrue(it, it.startsWith("образ сервера собрать не из чего") && it.contains("github.com"))
         }
+        // the release asked for its own file (card p3-alone-stays): none there — refused before anything ran, said at the switch
+        val image = DeployPlans.image("x86_64") { "2.6.0" }!!
+        fun asked(https: String) = Reports.box(
+            Reports.report(more = listOf("CSQTT_PRE|reach|host=github.com|url=$image|dns=1|https=$https")) { line ->
+                if (line.startsWith("CSQTT_PRE|docker|")) "CSQTT_PRE|docker|bin=/usr/bin/docker|version=27.3.1|flavour=docker-ce|enabled=enabled|active=active|rootless=0" else line
+            },
+        )
+        val missing = asked("missing")
+        assertEquals(mapOf("docker" to "образа сервера 2.6.0 нет на github.com"),
+            refusedFields(RunRequest(Work.Create, create = CreateSpec.of(missing.draft!!).copy(docker = true)), missing))
+        val there = asked("ok")
+        assertEquals(image, DeployPlans.of(RunRequest(Work.Create, create = CreateSpec.of(there.draft!!).copy(docker = true)), there, host, cores, null, credentials)
+            .plan!!.values["rootfs_url"])
         // a box with no getent says nothing of a name: nothing is refused, and the result says it was not checked (F4)
         val blind = DeployPlans.of(RunRequest(Work.Create, create = CreateSpec.of(draft).copy(panel = "vpn.example.net")), box, host, cores, null, credentials,
             names = { com.csqtt.deploy.run.NameFacts(checked = false, own = emptySet(), names = emptyMap()) })
@@ -263,6 +276,17 @@ class DeployRunsTest {
         assertEquals(listOf("github.com"), DeployPlans.reach(Work.Update))
         assertEquals(listOf("github.com"), DeployPlans.reach(Work.Restore))
         assertTrue(DeployPlans.reach(Work.Restart).isEmpty() && DeployPlans.reach(Work.Create).isEmpty())
+        // the file itself where the box's architecture is known (card p3-alone-stays)
+        val image = "https://github.com/SanityProtocol/csqtt/releases/download/v2.6.0/csqtt-rootfs-amd64.tar.gz"
+        assertEquals(image, DeployPlans.image("x86_64") { arch -> "2.6.0".takeIf { arch == "amd64" } })
+        assertNull(DeployPlans.image("riscv64") { "2.6.0" })
+        assertNull("no core for it: no file to ask for", DeployPlans.image("x86_64") { null })
+        assertEquals(listOf(image), DeployPlans.reach(Work.Update) { image })
+        assertEquals(listOf(image), DeployPlans.reach(RunRequest(Work.Create, create = CreateSpec(1, 2, "sqc0", "10.77.0.0/24", docker = true))) { image })
+        // a run that fetches nothing does not look for the file (the core is not read for it)
+        val never: () -> String? = { throw AssertionError("asked") }
+        assertTrue(DeployPlans.reach(RunRequest(Work.Create, create = CreateSpec(1, 2, "sqc0", "10.77.0.0/24")), never).isEmpty())
+        assertTrue(DeployPlans.reach(Work.Restart, never).isEmpty())
     }
 
     @Test

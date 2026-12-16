@@ -32,6 +32,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.BeforeClass
@@ -68,6 +69,10 @@ class CreateSwgTest {
 
         private val MASTER = "CSQTT_PRE|swg|panel=bare|panel_state=active|node=bare|node_state=active|version=1.8.12|domain=$HOST|port=443|base=|" +
             "panel_url=http://127.0.0.1:8088|node_key=$KEY|recovery=0"
+
+        /** A Docker swgPanel master, as alb-onyx's (swg-panel, swg-node containers). */
+        private val DOCKER_MASTER = "CSQTT_PRE|swg|panel=docker|panel_state=running|node=docker|node_state=running|version=1.8.12|domain=$HOST|port=443|base=|" +
+            "panel_url=http://127.0.0.1:8088|node_key=$KEY|recovery=0|kept=|acme=0"
 
         /** No swgPanel, but the login a removal with «Оставить данные панели» kept. */
         private const val KEPT = "CSQTT_PRE|swg|panel=|panel_state=|node=|node_state=|version=|domain=|port=|base=|panel_url=|node_key=|recovery=0|kept=bare|acme=0"
@@ -222,7 +227,7 @@ class CreateSwgTest {
             scenario.recreate()
             compose.waitUntil(15_000) { shown("csqtt0") && shown("10.66.66.0/24") }
             assertEquals("no second pairing after a recreate", 1, server.calls.count { it == "POST pair" })
-            compose.onNodeWithText("Установить").performScrollTo().performClick()
+            compose.onNodeWithText("Установить на swgPanel").performScrollTo().performClick()
             compose.waitUntil(20_000) { shown("Установлено: CSQTT 2.6.0 · csqtt0") }
             assertTrue(server.calls.toString(), server.calls.containsAll(listOf("POST nodes/n1/csqtt", "fw-open csqtt0 56002", "POST nodes/n1/csqtt/csqtt0/device")))
             val ref = runBlocking { store.swgRefs() }.values.single()
@@ -555,6 +560,55 @@ class CreateSwgTest {
             runBlocking { store.saveHomeLayout(HomeLayout.One) }
             ShellTestKit.tunnelOff()
             runBlocking { store.deleteProfile(profile) }
+        }
+    }
+
+    /**
+     * The operator's report on the 2.6.0 test build (alb-onyx, 2026-12-16; card p3-alone-stays): beside a swgPanel, «Отдельно»
+     * makes a standalone server — its button says so — and never one on the panel.
+     */
+    @Test
+    fun aStandaloneServerBesideAPanelIsMadeAlone() = standaloneBeside(MASTER)
+
+    /** The same beside a Docker swgPanel master. */
+    @Test
+    fun aStandaloneServerBesideADockerPanelIsMadeAlone() = standaloneBeside(DOCKER_MASTER)
+
+    /**
+     * alb-onyx: «Отдельно» failed beside the panel, its «Повторить» opened the sheet on «На swgPanel», and that form's
+     * «Установить» made csqtt2 in the panel. «Повторить» opens «Отдельно» again, with what was sent.
+     */
+    @Test
+    fun aFailedStandaloneServerBesideAPanelIsAskedAgainAlone() {
+        server.ends.add("failed-rolled-back")
+        standaloneBeside(DOCKER_MASTER) {
+            compose.waitUntil(20_000) { shown("Повторить") }
+            val first = checkNotNull(server.started)
+            server.started = null
+            compose.onNodeWithText("Повторить").performScrollTo().performClick()
+            compose.waitUntil(10_000) { shown("Установить отдельно") }
+            assertFalse("not the panel's form", shown("Установить на swgPanel"))
+            assertTrue("what was sent", shown(first.values.getValue("iface")))
+            compose.onNodeWithText("Установить отдельно").performScrollTo().performClick()
+            compose.waitUntil(20_000) { server.started != null }
+            assertEquals("create", server.started?.action)
+            assertTrue(server.calls.toString(), server.calls.none { it.startsWith("POST nodes/n1/csqtt") })
+        }
+    }
+
+    private fun standaloneBeside(swg: String, then: () -> Unit = {}) {
+        server.swg = swg
+        ActivityScenario.launch(MainActivity::class.java).use {
+            openCreate()
+            compose.waitUntil(15_000) { shown("Отдельно") && shown("Установлена: мастер-нода, версия 1.8.12") }
+            compose.onNodeWithText("Отдельно").performScrollTo().performClick()
+            compose.waitUntil(10_000) { shown("Установить отдельно") }
+            assertFalse(shown("Установить на swgPanel"))
+            compose.onNodeWithText("Установить отдельно").performScrollTo().performClick()
+            compose.waitUntil(20_000) { server.started != null }
+            assertTrue(server.calls.toString(), server.calls.none { it.startsWith("POST nodes/n1/csqtt") })
+            assertEquals("create", server.started?.action)
+            then()
         }
     }
 }

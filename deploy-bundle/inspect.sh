@@ -272,15 +272,25 @@ pre_clock() {
 # each nameserver one try of 2 s, so a dead first one and a live second still answer inside the 8 s bound (verify N2); wget
 # asks for headers only, bounded too (a full page at a trickle took 39 s, verify N3), and its exit 8 is the server's error
 # answer: the host was reached. No host is started past 12 s: it is reported unchecked (dns empty), which is no finding.
+# An https:// URL is asked for its file (Docker's image of the release a run fetches, card p3-alone-stays): `url=` with
+# https=ok when the server has it, missing when it says none is there (404, 410), failed for any other answer or none.
 pre_reach() {
 	pr_start=$(date +%s)
-	for pr_host in "$@"; do
+	for pr_arg in "$@"; do
+		pr_url='' pr_host=$pr_arg
+		case $pr_arg in https://*)
+			pr_url=$pr_arg pr_host=${pr_arg#https://}
+			pr_host=${pr_host%%/*}
+			;;
+		esac
 		pr_dns='' pr_https=skipped
 		if [ $(($(date +%s) - pr_start)) -lt 12 ]; then
 			pr_dns=0
 			if have getent; then tmo_s 8 env RES_OPTIONS='timeout:2 attempts:1' getent ahosts "$pr_host" >/dev/null 2>&1 && pr_dns=1; fi
 			if [ "$pr_dns" = 1 ]; then
-				if have curl; then
+				if [ -n "$pr_url" ]; then
+					pr_https=$(pre_file "$pr_url")
+				elif have curl; then
 					curl -s -o /dev/null -m 5 -I "https://$pr_host/" && pr_https=ok || pr_https=failed
 				elif have wget; then
 					pr_rc=0
@@ -289,8 +299,30 @@ pre_reach() {
 				fi
 			fi
 		fi
-		csqtt_emit PRE reach "host=$pr_host" "dns=$pr_dns" "https=$pr_https"
+		if [ -n "$pr_url" ]; then
+			csqtt_emit PRE reach "host=$pr_host" "url=$pr_url" "dns=$pr_dns" "https=$pr_https"
+		else
+			csqtt_emit PRE reach "host=$pr_host" "dns=$pr_dns" "https=$pr_https"
+		fi
 	done
+}
+
+# pre_file <url>: ok, missing or failed (pre_reach's), by the last HTTP status the server answered a request for headers
+# with: curl's own (it follows no redirect: a release's asset answers 302, a missing one 404), or the last status line
+# wget -S prints, GNU's and BusyBox's alike (it follows them)
+pre_file() {
+	pf_code=skipped
+	if have curl; then
+		pf_code=$(curl -s -o /dev/null -m 5 -I -w '%{http_code}' "$1" 2>/dev/null)
+	elif have wget; then
+		pf_code=$(tmo_s 8 wget -S -t 1 -T 5 --spider "$1" 2>&1 | sed -n 's/^ *HTTP\/[0-9.]* \([0-9][0-9][0-9]\).*/\1/p' | tail -n 1)
+	fi
+	case $pf_code in
+		[23][0-9][0-9]) echo ok ;;
+		404 | 410) echo missing ;;
+		skipped) echo skipped ;;
+		*) echo failed ;;
+	esac
 }
 
 # the core runs from /opt/sanityprotocol/csqtt/<id>/releases/…; nothing executes from /var/lib (scripts run as `sh <file>`)

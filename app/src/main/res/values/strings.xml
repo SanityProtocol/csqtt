@@ -1274,9 +1274,9 @@
     <string name="server_create_secrets_yours">заданы вами</string>
     <string name="server_create_secrets_bad">не подходят: только латиница, цифры и - _ .</string>
     <string name="server_create_changes">Что изменится на сервере · %1$s</string>
-    <string name="server_create_asking">Спрашиваем сервер о том, что можно проверить только на нём…</string>
-    <string name="server_create_checking">Проверка…</string>
-    <string name="server_create_install">Установить</string>
+    <string name="server_create_install_alone">Установить отдельно</string>
+    <string name="server_create_install_swg">Установить на swgPanel</string>
+    <string name="server_create_edit">Изменить</string>
     <string name="server_create_secrets_title_sub">пароль подключения и вход в веб-панель</string>
     <string name="server_create_main">Пароль подключения</string>
     <string name="server_create_main_hint">Тот же пароль попадёт в профиль</string>

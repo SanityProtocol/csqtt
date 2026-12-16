@@ -17,7 +17,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -41,7 +40,6 @@ import com.csqtt.client.CreateSpec
 import com.csqtt.client.CreateSummary
 import com.csqtt.client.ProtectionLines
 import com.csqtt.client.CreateTexts
-import com.csqtt.client.CreateWait
 import com.csqtt.client.R
 import com.csqtt.client.RunRequest
 import com.csqtt.client.ServerBox
@@ -75,8 +73,10 @@ import com.csqtt.deploy.run.DockerMode
  * and their ports, the subnet and the interface, Docker, «Панель только для своего прокси», Let's Encrypt and «Пароли
  * сервера» — with «Будет» under it in the engine's words, and «Установить» that starts the run at once. What the phone
  * can hold the form to, it holds before anything is sent; what only the server can say (where a typed domain leads,
- * whether it fetches Docker's image) the run's first steps ask while the form waits, and a refusal is said under its
- * field (the operator, 2026-12-03). The passwords are in memory alone ([SecretDrafts]), never in the run's record.
+ * whether the release has Docker's image) the run's first step asks, the form closed (card p3-alone-stays, the operator:
+ * the install screen at once): a refusal is the run's «Не начато», whose «Изменить» opens the form again with what was
+ * sent, each refused field's reason under it (the operator, 2026-12-03). The passwords are in memory alone
+ * ([SecretDrafts]), never in the run's record: kept for that «Изменить», drawn anew by a fresh form.
  */
 
 /** The form's passwords, in memory while it is open: what «Пароли сервера» shows and «Установить» sends. */
@@ -143,7 +143,7 @@ private fun Pair21(labels: Pair<String, String>, first: @Composable (Modifier, I
 
 /**
  * The form of VPS [arg] (its record's index), over the list it was opened from. Closed, it forgets what it held — the
- * passwords with it. While its run's first steps go on it waits; closed then, a refusal is the run's «Не начато».
+ * passwords with it, unless «Установить» closed it: they wait for an «Изменить» of the run it started.
  */
 @Composable
 internal fun CreateForm(arg: String, close: () -> Unit) {
@@ -155,24 +155,18 @@ internal fun CreateForm(arg: String, close: () -> Unit) {
     val ready by deploy.ready.collectAsStateWithLifecycle()
     val states by deploy.states.collectAsStateWithLifecycle()
     val entries by store.vpsEntries.collectAsStateWithLifecycle(initialValue = null)
-    val wait by deploy.createWait.collectAsStateWithLifecycle()
     val vps = arg.substringBefore('|').toIntOrNull()
     val entry: VpsEntry? = entries?.firstOrNull { it.index == vps }
     val state = vps?.let { states[it] }
-    // the list the form was opened over: while its run's first steps go on the VPS shows the run, and the form keeps it
+    // the list the form was opened over: the moment its run starts the VPS shows the run, and the form keeps it
     val kept = remember(vps) { arrayOfNulls<ServerBox>(1) }
     val box = when (state) {
         is VpsState.Checked -> state.box
         is VpsState.Ended -> state.box
         else -> null
     }?.also { kept[0] = it } ?: kept[0]
-    // the run this form started goes on: the form waits on its first steps
-    val waiting = wait is CreateWait.Waiting && wait?.vps == vps
     val leave = {
-        if (vps != null) {
-            deploy.formLeft(vps)
-            CreateDrafts.clear(vps)
-        }
+        if (vps != null) CreateDrafts.clear(vps)
         close()
     }
     if (!ready || entries == null) return
@@ -182,9 +176,13 @@ internal fun CreateForm(arg: String, close: () -> Unit) {
         return
     }
     val draft = box.draft
+    // a create that failed, asked again («Повторить», «Изменить»), opens with what was sent before; else with the check's proposal
+    val failed = (state as? VpsState.Ended)?.end?.takeIf { it.request.work == Work.Create && !it.ok }
+    val retry = failed?.request?.create
     // the one choice (card p3-create-swg; CREATE-NEW-PLAN §1.2, the operator's Q1): «На swgPanel» where swgPanel is here, or
-    // where the engine has no place for one of ours; «Отдельно» everywhere else
-    var how by rememberSaveable(vps) { mutableStateOf(if (box.swg?.role != null || draft == null) HOW_SWG else HOW_ALONE) }
+    // where the engine has no place for one of ours; «Отдельно» everywhere else — and where «Отдельно» was asked and did
+    // not end well, since its «Повторить» is that again (card p3-alone-stays: it led to the swgPanel form on alb-onyx)
+    var how by rememberSaveable(vps) { mutableStateOf(if (draft != null && (retry != null || box.swg?.role == null)) HOW_ALONE else HOW_SWG) }
     if (how == HOW_SWG || draft == null) {
         Sheet(
             onDismiss = leave, title = stringResource(R.string.server_create),
@@ -195,13 +193,6 @@ internal fun CreateForm(arg: String, close: () -> Unit) {
         }
         return
     }
-    // the form is on the screen: a refusal is said in it (a screen made again — the phone turned — is the same form)
-    DisposableEffect(vps) {
-        deploy.formShown(vps, true)
-        onDispose { deploy.formShown(vps, false) }
-    }
-    // a create that failed, asked again («Повторить»), opens with what was sent before; else with the check's proposal
-    val retry = (state as? VpsState.Ended)?.end?.takeIf { it.request.work == Work.Create && !it.ok }?.request?.create
     val own = remember(box, entry.host) { CreateRun.publicAddress(box.preflight, entry.host) }
     val start = retry ?: CreateSpec.of(draft)
     var connect by rememberSaveable(vps) { mutableStateOf(start.connect ?: own) }
@@ -214,25 +205,16 @@ internal fun CreateForm(arg: String, close: () -> Unit) {
     var local by rememberSaveable(vps) { mutableStateOf(start.localPanel) }
     var le by rememberSaveable(vps) { mutableStateOf(start.le) }
     var asked by rememberSaveable(vps) { mutableStateOf(false) }
-    // what the server refused, field by field: shown until that field is changed
-    var refused by remember(vps) { mutableStateOf<Map<String, String>>(emptyMap()) }
+    // what the server refused, field by field (the run's «Не начато», card p3-alone-stays): shown until that field is changed
+    var refused by remember(vps) { mutableStateOf(failed?.fields.orEmpty()) }
     var folded by rememberSaveable(vps) { mutableStateOf(true) }
-    // the passwords are drawn before the form is first drawn: «Пароли сервера» never reads as refused for a moment
-    remember(vps) { CreateDrafts.ensure(vps) }
-    LaunchedEffect(wait) {
-        when (val w = wait) {
-            is CreateWait.Refused -> if (w.vps == vps) {
-                refused = w.fields
-                deploy.createWait.value = null
-            }
-            is CreateWait.Started -> if (w.vps == vps) {
-                deploy.createWait.value = null
-                CreateDrafts.clear(vps)
-                close()
-            }
-            else -> {}
-        }
+    // the passwords are drawn before the form is first drawn: «Пароли сервера» never reads as refused for a moment. A fresh
+    // form draws them anew; one opened again over its failed run keeps what was sent (once per form: a phone turned is the same)
+    rememberSaveable(vps) {
+        if (failed == null) CreateDrafts.clear(vps)
+        true
     }
+    remember(vps) { CreateDrafts.ensure(vps) }
     val profileName by produceState("", vps) { value = store.newServerProfileName(vps) }
     val dockerRefusal = DockerMode.refusal(box.preflight)
     fun typed(text: String) = text.trim().takeIf { it.isNotEmpty() && it != own }
@@ -278,14 +260,14 @@ internal fun CreateForm(arg: String, close: () -> Unit) {
             { m, l ->
                 Field(
                     stringResource(R.string.server_create_connect), connect, { connect = it.trim(); changed("connect") }, m, labelLines = l, error = error("connect"),
-                    hint = stringResource(R.string.server_create_address_hint).takeIf { error("connect") == null }, enabled = !waiting,
+                    hint = stringResource(R.string.server_create_address_hint).takeIf { error("connect") == null },
                     keyboard = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false),
                 )
             },
             { m, l ->
                 Field(
                     stringResource(R.string.server_create_udp), udp, { udp = it.filter(Char::isDigit).take(5); changed("udpPort") }, m, labelLines = l,
-                    error = error("udpPort"), hint = free("udpPort", R.string.server_create_free_port), enabled = !waiting,
+                    error = error("udpPort"), hint = free("udpPort", R.string.server_create_free_port),
                     keyboard = KeyboardOptions(keyboardType = KeyboardType.Number),
                 )
             },
@@ -295,13 +277,13 @@ internal fun CreateForm(arg: String, close: () -> Unit) {
             { m, l ->
                 Field(
                     stringResource(R.string.server_create_subnet), subnet, { subnet = it.trim(); changed("subnet") }, m, labelLines = l, error = error("subnet"),
-                    hint = free("subnet", R.string.server_create_free_subnet), mono = true, enabled = !waiting, keyboard = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false),
+                    hint = free("subnet", R.string.server_create_free_subnet), mono = true, keyboard = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false),
                 )
             },
             { m, l ->
                 Field(
                     stringResource(R.string.server_create_iface), iface, { iface = it.trim().take(15); changed("iface") }, m, labelLines = l, error = error("iface"),
-                    hint = free("iface", R.string.server_create_free_iface), mono = true, enabled = !waiting, keyboard = KeyboardOptions(keyboardType = KeyboardType.Ascii, autoCorrectEnabled = false),
+                    hint = free("iface", R.string.server_create_free_iface), mono = true, keyboard = KeyboardOptions(keyboardType = KeyboardType.Ascii, autoCorrectEnabled = false),
                 )
             },
         )
@@ -314,13 +296,13 @@ internal fun CreateForm(arg: String, close: () -> Unit) {
                     error = error("panel").takeIf { !local },
                     hint = stringResource(if (local) R.string.server_create_panel_local_hint else R.string.server_create_address_hint)
                         .takeIf { local || error("panel") == null },
-                    enabled = !waiting && !local, keyboard = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false),
+                    enabled = !local, keyboard = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false),
                 )
             },
             { m, l ->
                 Field(
                     stringResource(R.string.server_create_web), web, { web = it.filter(Char::isDigit).take(5); changed("webPort") }, m, labelLines = l,
-                    error = error("webPort"), hint = free("webPort", R.string.server_create_free_port), enabled = !waiting,
+                    error = error("webPort"), hint = free("webPort", R.string.server_create_free_port),
                     keyboard = KeyboardOptions(keyboardType = KeyboardType.Number),
                 )
             },
@@ -332,16 +314,16 @@ internal fun CreateForm(arg: String, close: () -> Unit) {
                     stringResource(R.string.server_create_docker), docker && dockerRefusal == null, { docker = it; changed("docker") },
                     sub = error("docker") ?: dockerRefusal?.let { stringResource(R.string.server_create_docker_refused, it) }
                         ?: stringResource(if (docker) R.string.server_create_docker_on else R.string.server_create_docker_off),
-                    enabled = !waiting && dockerRefusal == null, modifier = Modifier.padding(vertical = 4.dp),
+                    enabled = dockerRefusal == null, modifier = Modifier.padding(vertical = 4.dp),
                 )
                 SwitchRow(
                     stringResource(R.string.server_create_local), local, { local = it; changed("panel") },
-                    sub = stringResource(R.string.server_create_local_sub), enabled = !waiting, modifier = Modifier.padding(vertical = 4.dp),
+                    sub = stringResource(R.string.server_create_local_sub), modifier = Modifier.padding(vertical = 4.dp),
                 )
                 // a panel only the user's own proxy reaches gets no certificate (Le: none for 127.0.0.1)
                 if (!local) {
                     SwitchRow(
-                        stringResource(R.string.server_create_le), le, { le = it }, sub = stringResource(R.string.server_create_le_sub), enabled = !waiting,
+                        stringResource(R.string.server_create_le), le, { le = it }, sub = stringResource(R.string.server_create_le_sub),
                         modifier = Modifier.padding(vertical = 4.dp),
                     )
                 }
@@ -360,7 +342,7 @@ internal fun CreateForm(arg: String, close: () -> Unit) {
                             style = Type.sub, color = if (secretsBad) Csq.colors.danger else Csq.colors.muted,
                         )
                     }
-                    Btn(stringResource(R.string.server_key_change), { nav.open(Routes.createSecrets(vps)) }, small = true, enabled = !waiting)
+                    Btn(stringResource(R.string.server_key_change), { nav.open(Routes.createSecrets(vps)) }, small = true)
                 }
             }
         }
@@ -387,24 +369,20 @@ internal fun CreateForm(arg: String, close: () -> Unit) {
                 }
             }
         }
-        if (waiting) Text(stringResource(R.string.server_create_asking), style = Type.sub, color = Csq.colors.muted)
         EndRow {
             TextBtn(stringResource(R.string.action_cancel), leave)
             Btn(
-                stringResource(if (waiting) R.string.server_create_checking else R.string.server_create_install),
+                stringResource(R.string.server_create_install_alone),
                 {
                     asked = true
                     val credentials = CreateDrafts.credentials(vps)
                     // what the server refused is asked again as it stands: a name fixed at the hoster needs no edit here
-                    if (local0.isEmpty() && credentials != null && !waiting) {
+                    if (local0.isEmpty() && credentials != null) {
                         refused = emptyMap()
-                        // only the server can say where a typed name leads, and whether it gets Docker's image: the form waits
-                        val waits = spec.typed.any { Addresses.isName(it) } || spec.docker
-                        if (deploy.run(vps, RunRequest(Work.Create, create = spec), credentials, waits)) {
-                            if (!waits) {
-                                CreateDrafts.clear(vps)
-                                close()
-                            }
+                        // the install screen at once (card p3-alone-stays): what only the server can say, the run's first step
+                        // asks; the passwords stay for its «Изменить»
+                        if (deploy.run(vps, RunRequest(Work.Create, create = spec), credentials)) {
+                            close()
                         } else {
                             val where = deploy.vpsTitle(deploy.active.value)
                             owners.messages.show(
@@ -413,7 +391,7 @@ internal fun CreateForm(arg: String, close: () -> Unit) {
                         }
                     }
                 },
-                kind = BtnKind.Primary, modifier = Modifier.widthIn(min = 140.dp), busy = waiting, enabled = !waiting,
+                kind = BtnKind.Primary, modifier = Modifier.widthIn(min = 140.dp),
             )
         }
     }

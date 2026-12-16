@@ -172,7 +172,8 @@ internal object RunCauses {
         row("""Docker does not answer""", "Проверьте Docker на сервере") { "Docker на сервере не отвечает" },
         row("""Docker is not installed here""", AGAIN) { "На сервере нет Docker" },
         row("""the root filesystem is not on the box, and none was uploaded or is to be fetched""", "$AGAIN — приложение его загрузит") { "Образа системы для контейнера на сервере нет" },
-        row("""cannot fetch the root filesystem from (\S+)""", "$AGAIN — приложение загрузит его само") { "Образ системы не скачался с ${it[1]}" },
+        // (the release has it: the run's inspection asked for the file before anything was done — card p3-alone-stays)
+        row("""cannot fetch the root filesystem from (\S+)""", RETRY) { "Образ системы не скачался с ${it[1]}" },
         row("""the root filesystem is damaged""", RETRY) { "Образ системы пришёл повреждённым" },
         row("""Docker would not import the root filesystem""", AGAIN) { "Docker не принял образ системы" },
         row("""cannot lay out the image's files""", AGAIN) { "Не удалось подготовить файлы образа" },

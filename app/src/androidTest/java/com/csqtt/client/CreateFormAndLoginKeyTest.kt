@@ -1,10 +1,12 @@
 package com.csqtt.client
 
 import android.content.Context
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
+import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -133,7 +135,7 @@ class CreateFormAndLoginKeyTest {
         while ((deploy.active.value != null || deploy.keyWork.value?.busy == true) && System.nanoTime() < until) Thread.sleep(20)
         deploy.closeResult(vps)
         deploy.keyWork.value = null
-        deploy.createWait.value = null
+        com.csqtt.client.ui.server.CreateDrafts.clear(vps)
         deploy.picked.value = null
         store.deleteVps(vps, withProfiles = true)
         Unit
@@ -149,7 +151,7 @@ class CreateFormAndLoginKeyTest {
     }
 
     @Test
-    fun aDomainTheServerRefusesIsSaidUnderItsFieldAndTheFormStaysOpen() {
+    fun aDomainTheServerRefusesIsNotStartedAndChangeOpensTheFormWithItsReason() {
         ActivityScenario.launch(MainActivity::class.java).use {
             compose.waitUntil(15_000) { shown("Сервер") }
             compose.onNodeWithText("Сервер").performClick()
@@ -157,27 +159,38 @@ class CreateFormAndLoginKeyTest {
             compose.onNodeWithText("Проверить сервер").performScrollTo().performClick()
             compose.waitUntil(10_000) { shown("Создать новый") }
             compose.onNodeWithText("Создать новый").performScrollTo().performClick()
-            compose.waitUntil(10_000) { shown("Установить") }
+            compose.waitUntil(10_000) { shown("Установить отдельно") }
+            fun passwords() = com.csqtt.client.ui.server.CreateDrafts.credentials(vps)?.let { listOf(it.mainPassword, it.webUser, it.webPass) }
+            val drawn = passwords()
 
-            // the panel's address typed as a name: only the server can say where it leads, so the form waits on it
+            // the panel's address typed as a name: only the server can say where it leads — the run's first step asks, the form
+            // closed at once (card p3-alone-stays, the operator: the install screen at once)
             val panel = compose.onAllNodes(hasSetTextAction())[4]
             panel.performScrollTo()
             panel.performTextClearance()
             panel.performTextInput(PANEL_NAME)
-            compose.onNodeWithText("Установить").performScrollTo().performClick()
-            compose.waitUntil(15_000) { shown("Домен ведёт на другой адрес (198.51.100.9)") }
-            assertTrue("the form stays open", shown("Установить"))
+            compose.onNodeWithText("Установить отдельно").performScrollTo().performClick()
+            compose.waitUntil(15_000) { shown("Домен ведёт на другой адрес (198.51.100.9)", substring = true) && shown("Изменить") }
+            assertFalse("the form is gone", shown("Установить отдельно"))
             assertNull("nothing was started on the server", server.created)
             assertNull(deploy.active.value)
 
+            // «Изменить»: the form again, with the name typed, the reason under its field, and the same passwords
+            compose.onAllNodes(hasText("Изменить") and hasClickAction()).onFirst().performScrollTo().performClick()
+            compose.waitUntil(10_000) { shown("Установить отдельно") }
+            assertTrue(shown(PANEL_NAME))
+            assertTrue("the reason, under the field", shown("Домен ведёт на другой адрес (198.51.100.9)"))
+            assertEquals(drawn, passwords())
+
             // the panel made one only the user's own proxy reaches: the name typed before is not sent, nor asked about (the
-            // review's F2) — the form does not wait, installs, and closes on the way
+            // review's F2) — installs, and the form closes on the way
             server.leadsTo = emptyList()
             compose.onNodeWithText("Панель только для своего прокси").performScrollTo().performClick()
-            compose.onNodeWithText("Установить").performScrollTo().performClick()
+            compose.onNodeWithText("Установить отдельно").performScrollTo().performClick()
             compose.waitUntil(15_000) { shown("Установлено: CSQTT 2.6.0") }
-            assertFalse("the form is gone", shown("Установить"))
+            assertFalse("the form is gone", shown("Установить отдельно"))
             assertEquals(listOf(HOST, HOST, "127.0.0.1"), listOf("panel_host", "public_ip", "web_bind").map { server.created?.values?.get(it) })
+            assertEquals("the form's passwords went with the run", drawn?.first(), server.created?.secrets?.get("main_password"))
         }
     }
 

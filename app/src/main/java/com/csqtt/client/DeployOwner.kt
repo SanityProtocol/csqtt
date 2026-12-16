@@ -287,12 +287,6 @@ internal data class JournalView(val vps: Int, val name: String, val lines: List<
  */
 internal data class KeyWork(val vps: Int, val on: Boolean, val busy: Boolean = true, val done: String? = null, val failure: String? = null)
 
-/**
- * «Создать новый»'s form while it waits for the server (the operator, 2026-12-03: a domain's answer is said in the form):
- * the run's own first steps — the sign-in, the inspection, the names asked — go on while it waits; [Refused] is what the
- * server refused, field by field, said under each and the form left open; [Started] closes it (the run is on its way, or
- * ended otherwise, which the tab says).
- */
 /** «На swgPanel»'s read for the sheet (card p3-create-swg): reading; the node and its proposal; a code wanted; why not. */
 internal sealed interface SwgRead {
     data object Reading : SwgRead
@@ -357,14 +351,6 @@ internal object SwgWords {
         "name" -> "название ноды"
         else -> field
     }
-}
-
-internal sealed interface CreateWait {
-    val vps: Int
-
-    data class Waiting(override val vps: Int) : CreateWait
-    data class Refused(override val vps: Int, val fields: Map<String, String>) : CreateWait
-    data class Started(override val vps: Int) : CreateWait
 }
 
 /** What «Сервер» draws for one VPS. Only [KeyChanged] and [Checked] outlive the process: the questions (rule 9). */
@@ -557,9 +543,6 @@ internal class DeployOwner(
 
     /** «Журнал», while its sheet is open. */
     val journal: StateFlow<JournalView?> = read.asStateFlow()
-
-    /** «Создать новый»'s form, while it waits on its run; null when no form waits. The form clears what it has read. */
-    val createWait = MutableStateFlow<CreateWait?>(null)
 
     /** «Вход без пароля» and its undoing: the one under way, or the last one's end until its dialog reads it. */
     val keyWork = MutableStateFlow<KeyWork?>(null)
@@ -1057,7 +1040,6 @@ internal class DeployOwner(
         running.value = null
         working.value = runs.isNotEmpty()
         set(run.index, state)
-        formGoes(run.index)
         // one run in the app at a time: a work's pause is this run's
         if (tunnel.asked.value != null) tunnel.release()
         true
@@ -1080,32 +1062,14 @@ internal class DeployOwner(
         if (tunnel.runsOn()?.let { it in request.tunnelProfiles } == true) tunnel.pause(WorkPause.of(request.work, title))
     }
 
-    /** A form that waits on VPS [index]'s run closes: the run is on its way, or ended in what the tab now says. */
-    private fun formGoes(index: Int) {
-        createWait.update { if (it is CreateWait.Waiting && it.vps == index) CreateWait.Started(index) else it }
-    }
-
-    /** The form is gone (closed by the user): a refusal that comes now is the run's «Не начато», as without a form. */
-    fun formLeft(index: Int) {
-        createWait.update { if (it?.vps == index) null else it }
-    }
-
-    /** How many forms of each VPS are on the screen: one made again (the phone turned) comes before the old one goes. */
-    private val formsShown = ConcurrentHashMap<Int, Int>()
-
-    /** The form of VPS [index] came on the screen ([shown]) or left it: a refusal is said in a form only while one is there. */
-    fun formShown(index: Int, shown: Boolean) {
-        formsShown.merge(index, if (shown) 1 else -1) { a, b -> (a + b).takeIf { it > 0 } }
-    }
-
     /**
      * Starts [request] on VPS [index]. False, and nothing is started, while a run goes on in the app ([active] says
      * where: one at a time, D32) or a check of this VPS does. [credentials]: «Создать новый»'s passwords as the form
-     * holds them, kept in memory for the run's start alone (null: the engine draws them). [waits]: the form waits on the
-     * run's first steps ([createWait]). [connects]: a read-back whose end, with the app in front and the tunnel as the user
-     * left it, picks the profile it wrote and starts the VPN ([connects] the flow; §0 item 26, change 1 and Q6).
+     * holds them, kept in memory for the run's start alone (null: the engine draws them). [connects]: a read-back whose end,
+     * with the app in front and the tunnel as the user left it, picks the profile it wrote and starts the VPN ([connects]
+     * the flow; §0 item 26, change 1 and Q6).
      */
-    fun run(index: Int, request: RunRequest, credentials: Credentials? = null, waits: Boolean = false, connects: Boolean = false,
+    fun run(index: Int, request: RunRequest, credentials: Credentials? = null, connects: Boolean = false,
         swgPassword: String? = null): Boolean {
         val run = synchronized(lock) {
             if (live != null || index in runs || index !in records || keyBusy(index)) return false
@@ -1119,7 +1083,6 @@ internal class DeployOwner(
                 Work.SwgCreate -> request.swg?.server?.iface.orEmpty()
                 else -> request.target
             }
-            createWait.value = if (waits) CreateWait.Waiting(index) else createWait.value?.takeIf { it.vps != index }
             begin(index, RunProgress(request, name, now()).step(RunTexts.SIGN_IN), before, credentials,
                 connects = connects && (request.work == Work.Connect || request.work == Work.SwgConnect),
                 swgPassword = swgPassword)
@@ -1150,7 +1113,10 @@ internal class DeployOwner(
             val box = open(run, access) ?: return
             update(run) { it.step(RunTexts.INSPECT) }
             // the box as it is now, never as the list showed it: the plan is made from this, and the run re-checks it
-            val report = box.inspect(DeployPlans.reach(request))
+            // a Docker run's image is asked for by its file, of the box's architecture as the check found it (card p3-alone-stays)
+            val report = box.inspect(DeployPlans.reach(request) {
+                DeployPlans.image(boxOf(run.before)?.preflight?.facts("arch")?.get("machine").orEmpty()) { arch -> core(arch)?.version }
+            })
             val at = now() / 1000
             val fresh = ServerBox.from(report, carried(), at, boxOf(run.before)?.draft?.takeIf { request.work == Work.Create })
             if (fresh == null) {
@@ -1226,12 +1192,11 @@ internal class DeployOwner(
                 if (now != null && request.work != Work.Resume) {
                     synchronized(lock) { if (live === run) coordinator(index).move(DeployState.Choosing(report, now.draft, at)) }
                 }
-                // what the form holds was refused, and the form still waits: said there, under each field; nothing ran
-                if (refused is FieldsRefused && now != null && formRefuses(run, refused, now, at)) return
-                notStarted(run, refused.reason, now, at)
+                // what the form held was refused (card p3-alone-stays: the form did not wait): «Не начато», each field's reason
+                // kept for «Изменить», which opens the form again under it; nothing ran
+                notStarted(run, refused.reason, now, at, fields = (refused as? FieldsRefused)?.fields.orEmpty())
                 return
             }
-            formGoes(index)
             update(run) { it.copy(name = planned.name) }
             synchronized(lock) { planned.notes.forEach { run.note(it) } }
             val record = RunRecord(
@@ -1320,24 +1285,13 @@ internal class DeployOwner(
         return box
     }
 
-    /**
-     * The form that waits on [run] is told what the server refused ([CreateWait.Refused]); the VPS shows the list again, as
-     * it stood when the form was opened over it. False when no form waits: the refusal is the run's «Не начато».
-     */
-    private fun formRefuses(run: Live, refused: FieldsRefused, box: ServerBox, at: Long): Boolean = synchronized(lock) {
-        val waiting = createWait.value.let { it is CreateWait.Waiting && it.vps == run.index } && (formsShown[run.index] ?: 0) > 0
-        if (!waiting || live !== run) return@synchronized false
-        createWait.value = CreateWait.Refused(run.index, refused.fields)
-        log.info("Создать новый: сервер не принял ${refused.reason}")
-        leave(run, VpsState.Checked(box, at, asked = (run.before as? VpsState.Checked)?.asked ?: false))
-    }
-
     /** Nothing was started (or nothing of it is on the server): said as that, over [box] — the list as it stands. */
-    private fun notStarted(run: Live, reason: String, box: ServerBox? = boxOf(run.before), at: Long = now() / 1000, detail: String = "") {
+    private fun notStarted(run: Live, reason: String, box: ServerBox? = boxOf(run.before), at: Long = now() / 1000, detail: String = "",
+        fields: Map<String, String> = emptyMap()) {
         val view = run.view.end(RowState.Failed)
         val end = RunEnd(
             run.view.request, view.name, RunEnd.NOT_STARTED, cause = reason, tookMs = now() - view.startedAtMs, steps = view.steps, log = view.log,
-            connects = run.connects, detail = detail,
+            connects = run.connects, detail = detail, fields = fields,
         )
         if (leave(run, VpsState.Ended(end, box, at))) {
             log.error("${RunTexts.named(end.request.work, end.name)} не начато: $reason" + (if (detail.isEmpty()) "" else " ($detail)"))

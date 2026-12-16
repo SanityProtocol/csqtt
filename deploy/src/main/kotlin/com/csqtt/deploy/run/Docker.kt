@@ -78,15 +78,26 @@ object DockerMode {
      * C3's order, by the facts: the image already on the box (inspect lists our images while Docker runs) → nothing moves; the
      * box reaches [Rootfs.HOST] (inspect's reach check) → it fetches from [url]; else the client's [copy] (its sha256 the pin's)
      * is uploaded; null: neither, and Docker mode is not offered. [fetch] false: the client brings it whatever the reach says
-     * (a fetch that failed before: the run's own advice).
+     * (a fetch that failed before: the run's own advice). Where the inspection asked for [url] itself (card p3-alone-stays),
+     * its answer decides: the release has the file, or has none ([missing]); any other answer is read as the host's.
      */
     fun source(pin: Rootfs.Pin, url: String, preflight: Preflight, inv: Inventory, copy: ByteArray?, fetch: Boolean = true): Source? {
         if (inv.images.any { it.ref == pin.tag }) return Source.Present
-        val reached = preflight.reach.any { it["host"] == Rootfs.HOST && it["dns"] == "1" && it["https"] == "ok" }
+        val reached = when (fileAnswer(url, preflight)) {
+            "ok" -> true
+            "missing" -> false
+            else -> preflight.reach.any { it["host"] == Rootfs.HOST && it["dns"] == "1" && it["https"] == "ok" }
+        }
         if (fetch && reached) return Source.Fetch(url)
         if (copy != null && copy.size.toLong() == pin.bytes && sha256Hex(copy) == pin.sha256) return Source.Upload(copy)
         return null
     }
+
+    /** The release has no [url] (the server said 404 or 410 when the inspection asked for it): no box can fetch it. */
+    fun missing(url: String, preflight: Preflight): Boolean = fileAnswer(url, preflight) == "missing"
+
+    private fun fileAnswer(url: String, preflight: Preflight): String? =
+        preflight.reach.firstOrNull { it["url"] == url && it["dns"] == "1" }?.get("https")
 
     /** Where the root filesystem comes from, for a «Будет» (a create's, an update's, a restore's). */
     fun sourceWill(choice: RootfsChoice): String = when (val source = choice.source) {

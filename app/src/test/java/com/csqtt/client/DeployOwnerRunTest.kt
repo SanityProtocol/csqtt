@@ -121,6 +121,8 @@ class DeployOwnerRunTest {
         var reports = ArrayDeque(listOf(Reports.report()))
         var open: () -> Unit = {}
         var inspect: () -> Unit = {}
+        /** What each inspection was asked to reach. */
+        val reaches = mutableListOf<List<String>>()
         var start: (String, RunPlan) -> StartOutcome = { id, _ -> StartOutcome.Started(id) }
         var result: (RunPlan?) -> RunResult = { RunResult("ok", "done", "", "") }
         var attach: ((String, (RunEvent) -> Unit) -> Attached)? = null
@@ -162,6 +164,7 @@ class DeployOwnerRunTest {
                     return com.csqtt.deploy.ssh.LoginKeyState.REMOVED.also { keyLines += "remove $publicBlob" }
                 }
                 override fun inspect(reach: List<String>): String {
+                    reaches += reach
                     this@Server.inspect()
                     return if (reports.size > 1) reports.removeFirst() else reports.first()
                 }
@@ -1114,40 +1117,40 @@ class DeployOwnerRunTest {
         com.csqtt.deploy.run.NameFacts(checked = true, own = setOf("10.0.2.15"), names = names.toMap())
 
     @Test
-    fun `a form that waits is told what the server refused, under each field, and the list stays as it was opened`() {
+    fun `a form the server refused is the run's «Не начато», each field's reason kept for «Изменить», over the form's proposal`() {
+        // card p3-alone-stays: the form does not wait for the server (the operator: the install screen at once)
         val owner = checked()
         val draft = (owner.states.value[3] as VpsState.Checked).box.draft!!
         server.names = { nameFacts("vpn.example.net" to listOf("198.51.100.9")) }
         val spec = CreateSpec.of(draft).copy(panel = "vpn.example.net")
-        // a form that waits but is not on the screen (gone with no «Отмена»): the refusal is the run's own
-        assertTrue(owner.run(3, RunRequest(Work.Create, create = spec), formPasswords, waits = true))
-        assertEquals(RunEnd.NOT_STARTED, ended(owner).end.kind)
-        owner.closeResult(3)
-        owner.formShown(3, true)
-        assertTrue(owner.run(3, RunRequest(Work.Create, create = spec), formPasswords, waits = true))
-        assertEquals(CreateWait.Refused(3, mapOf("panel" to "Домен ведёт на другой адрес (198.51.100.9)")), owner.createWait.value)
-        val state = owner.states.value[3] as VpsState.Checked
-        assertEquals("the form's proposal is the one it shows", draft, state.box.draft)
+        assertTrue(owner.run(3, RunRequest(Work.Create, create = spec), formPasswords))
+        val ended = ended(owner)
+        assertEquals(RunEnd.NOT_STARTED, ended.end.kind)
+        assertEquals("Адрес панели: Домен ведёт на другой адрес (198.51.100.9)", ended.end.cause)
+        assertEquals(mapOf("panel" to "Домен ведёт на другой адрес (198.51.100.9)"), ended.end.fields)
+        assertEquals("what was sent, for «Изменить»", spec, ended.end.request.create)
+        assertEquals("the form's proposal is the one it opens with again", draft, ended.box?.draft)
         assertTrue("nothing was started on the server", server.started.isEmpty())
         assertNull(owner.active.value)
-        assertFalse("no result: the form says it", owner.states.value[3] is VpsState.Ended)
-
-        // no form waits (it was closed): the refusal is the run's «Не начато», each field named
-        owner.createWait.value = null
-        assertTrue(owner.run(3, RunRequest(Work.Create, create = spec), formPasswords))
-        val end = ended(owner).end
-        assertEquals(RunEnd.NOT_STARTED, end.kind)
-        assertEquals("Адрес панели: Домен ведёт на другой адрес (198.51.100.9)", end.cause)
-        assertNull(owner.createWait.value)
+        // nothing ran, so no run's record holds it: a process that starts again shows the list the form was opened over
+        assertEquals(draft, (owner().states.value[3] as VpsState.Checked).box.draft)
     }
 
     @Test
-    fun `a form's run on its way closes the form - with the form's passwords and its certificate switch`() {
+    fun `a Docker run's inspection asks for the image file of the box's architecture`() {
+        val owner = checked()
+        val draft = (owner.states.value[3] as VpsState.Checked).box.draft!!
+        assertTrue(owner.run(3, RunRequest(Work.Create, create = CreateSpec.of(draft).copy(docker = true)), formPasswords))
+        ended(owner)
+        assertEquals(listOf("https://github.com/SanityProtocol/csqtt/releases/download/v2.6.0/csqtt-rootfs-amd64.tar.gz"), server.reaches.last())
+    }
+
+    @Test
+    fun `a form's run takes the form's passwords and its certificate switch`() {
         val owner = checked()
         val draft = (owner.states.value[3] as VpsState.Checked).box.draft!!
         server.reports = ArrayDeque(listOf(Reports.report(), Reports.report(more = Reports.ours(draft.id, 2))))
-        assertTrue(owner.run(3, RunRequest(Work.Create, create = CreateSpec.of(draft).copy(le = false, connect = "198.51.100.7")), formPasswords, waits = true))
-        assertEquals(CreateWait.Started(3), owner.createWait.value)
+        assertTrue(owner.run(3, RunRequest(Work.Create, create = CreateSpec.of(draft).copy(le = false, connect = "198.51.100.7")), formPasswords))
         assertEquals("no certificate's run: the form said none", listOf("create"), server.started.map { it.second.action })
         val plan = server.started.single().second
         assertEquals(listOf("FormMain16chars00", "FormWebPass20chars00"), listOf(plan.secrets["main_password"], plan.secrets["web_pass"]))
@@ -1156,20 +1159,6 @@ class DeployOwnerRunTest {
         // nothing of the form's passwords is kept with the run
         for (secret in listOf("FormMain16chars00", "FormWebPass20chars00")) assertFalse(secret, runFile.readText().contains(secret))
         assertTrue(runFile.readText().contains("198.51.100.7"))
-    }
-
-    @Test
-    fun `a waiting form is let go as soon as its run is on its way, not at the run's end`() {
-        val owner = checked(scope = CoroutineScope(Dispatchers.IO))
-        await("the check's list") { owner.states.value[3] is VpsState.Checked }
-        val draft = (owner.states.value[3] as VpsState.Checked).box.draft!!
-        val gate = CountDownLatch(1)
-        server.attach = { _, _ -> gate.await(10, TimeUnit.SECONDS); RunResult("ok", "done", "", "").let { Attached.Done(it) } }
-        assertTrue(owner.run(3, RunRequest(Work.Create, create = CreateSpec.of(draft)), formPasswords, waits = true))
-        await("the form is let go") { owner.createWait.value == CreateWait.Started(3) }
-        assertEquals("while the run goes on", 3, owner.active.value)
-        gate.countDown()
-        await("the run ends") { owner.active.value == null }
     }
 
     @Test

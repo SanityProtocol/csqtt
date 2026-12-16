@@ -228,17 +228,28 @@ internal class CutRun(val info: RunInfo?, val keptPlan: String?)
 internal object DeployPlans {
     private const val CHANGED = "Сервер изменился с последней проверки"
 
-    /** The hosts the inspection before a run must try: the release's, where a run may fetch Docker's root filesystem. */
-    fun reach(work: Work): List<String> =
-        if (work in setOf(Work.Update, Work.UpdateFrom21, Work.Repair, Work.Restore, Work.Resume)) listOf(Rootfs.HOST) else emptyList()
+    /**
+     * What the inspection before a run must try: where a run may fetch Docker's root filesystem — the [image] file itself
+     * where the box's architecture is known (card p3-alone-stays: a release without it refuses the run before anything is
+     * done), else the release's host.
+     */
+    fun reach(work: Work, image: () -> String? = { null }): List<String> =
+        if (work in setOf(Work.Update, Work.UpdateFrom21, Work.Repair, Work.Restore, Work.Resume)) listOf(image() ?: Rootfs.HOST) else emptyList()
 
     /** [reach] of a request: a create in Docker mode too, whose image the box fetches (P3 B4b-2). */
-    fun reach(request: RunRequest): List<String> = when {
-        request.work == Work.Create && request.create?.docker == true -> listOf(Rootfs.HOST)
+    fun reach(request: RunRequest, image: () -> String? = { null }): List<String> = when {
+        request.work == Work.Create && request.create?.docker == true -> listOf(image() ?: Rootfs.HOST)
         // swgPanel comes from GitHub, by its bootstrap (card p3-create-swg)
         request.work == Work.SwgInstall -> SwgInstall.reach(request.swg?.master?.docker ?: request.swg?.node?.docker ?: false)
         request.work == Work.SwgUninstall -> SwgInstall.REACH
-        else -> reach(request.work)
+        else -> reach(request.work, image)
+    }
+
+    /** The image file a Docker run on a box of [machine] (`uname -m`) fetches for the core of [version]; null: none we build. */
+    fun image(machine: String, version: (arch: String) -> String?): String? {
+        val arch = Rootfs.archOf(machine) ?: return null
+        val pin = Rootfs.pin(arch) ?: return null
+        return version(arch)?.let { Rootfs.url(it, pin) }
     }
 
     fun of(
@@ -268,8 +279,12 @@ internal object DeployPlans {
             val machine = box.preflight.facts("arch")["machine"]
             val pin = Rootfs.archOf(machine)?.let { Rootfs.pin(it) } ?: refuse("Docker: для архитектуры $machine нет образа")
             // the phone carries no copy of the root filesystem: the box has the image, or fetches it from the release
-            return DockerMode.source(pin, Rootfs.url(using.version, pin), box.preflight, box.inventory, copy = null)?.let { RootfsChoice(pin, it) }
-                ?: refuse("Docker: образ сервера собрать не из чего — ${Rootfs.HOST} с сервера недоступен")
+            val url = Rootfs.url(using.version, pin)
+            return DockerMode.source(pin, url, box.preflight, box.inventory, copy = null)?.let { RootfsChoice(pin, it) }
+                ?: refuse(
+                    if (DockerMode.missing(url, box.preflight)) "Docker: образа сервера ${using.version} нет на ${Rootfs.HOST}"
+                    else "Docker: образ сервера собрать не из чего — ${Rootfs.HOST} с сервера недоступен",
+                )
         }
         when (request.work) {
             Work.Create -> {
@@ -516,6 +531,11 @@ internal data class RunEnd(
     val connects: Boolean = false,
     val detail: String = "",
     val action: String = "",
+    /**
+     * What the server refused of «Создать новый»'s form, field by field (card p3-alone-stays): said under each when it opens
+     * again. Not kept with the run's record: a refusal comes before there is one, and a new process shows the list.
+     */
+    val fields: Map<String, String> = emptyMap(),
 ) {
     val ok: Boolean get() = kind.startsWith("ok")
 

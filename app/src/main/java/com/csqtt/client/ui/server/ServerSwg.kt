@@ -462,7 +462,7 @@ private fun SwgServerForm(vps: Int, entry: VpsEntry, box: ServerBox, read: SwgRe
     EndRow {
         TextBtn(stringResource(R.string.action_cancel), close)
         Btn(
-            stringResource(R.string.server_create_install),
+            stringResource(R.string.server_create_install_swg),
             {
                 asked = true
                 if (problems.isEmpty() && portN != null) {

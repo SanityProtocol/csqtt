@@ -73,6 +73,28 @@ class DockerTest {
     }
 
     @Test
+    fun theReleasesOwnFileDecidesWhereTheInspectionAskedForIt() {
+        // card p3-alone-stays: the 2.6.0 test build on alb-onyx reached github.com, and the release had no image yet
+        val pin = checkNotNull(Rootfs.pin("amd64"))
+        val url = Rootfs.url("2.6.0", pin)
+        fun asked(https: String) = preflight(docker, "x86_64", "host=github.com|url=$url|dns=1|https=$https")
+        val none = inventory()
+        assertEquals(DockerMode.Source.Fetch(url), DockerMode.source(pin, url, asked("ok"), none, null))
+        assertNull(DockerMode.source(pin, url, asked("missing"), none, null))
+        assertTrue(DockerMode.missing(url, asked("missing")))
+        // the image on the box already: the release is not asked
+        val present = inventory("CSQTT_INV|image|ref=${pin.tag}|id=sha256:0|runtime=docker")
+        assertEquals(DockerMode.Source.Present, DockerMode.source(pin, url, asked("missing"), present, null))
+        // no answer about the file: the host's reach, as before; a file of another release says nothing of this one
+        assertNull(DockerMode.source(pin, url, asked("failed"), none, null))
+        assertFalse(DockerMode.missing(url, asked("failed")))
+        val alsoHost = preflight(docker, "x86_64", "host=github.com|url=$url|dns=1|https=skipped", "host=github.com|dns=1|https=ok")
+        assertEquals(DockerMode.Source.Fetch(url), DockerMode.source(pin, url, alsoHost, none, null))
+        val other = preflight(docker, "x86_64", "host=github.com|url=${Rootfs.url("2.5.0", pin)}|dns=1|https=missing")
+        assertFalse(DockerMode.missing(url, other))
+    }
+
+    @Test
     fun aDockerPlanCarriesItsModeAndRootfsAndTheRunReadsThem() {
         val pin = checkNotNull(Rootfs.pin("amd64"))
         val p = Proposal("0a1b2c", "sqc0", "10.77.0.0/24", 41000, 41002, 2, docker = true)
