@@ -21,6 +21,19 @@ set -euo pipefail
 CI=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 SRC=$(cd "$1" && pwd); SUITE=$2; FILTER=${3:-}
 case "$SUITE" in server|client|app|deploy|bundle|e2e) ;; *) echo "unknown suite: $SUITE" >&2; exit 2;; esac
+# Every suite first holds the version a reader sees to the one the app and the server are built as: the READMEs' version
+# line and «Что нового» / «What's new» heading and the changelogs' newest entry say app/build.gradle.kts `versionName`, and
+# rust-server/Cargo.toml's `version` is the same (no VERSION file: all of them are rewritten together at a release).
+APPV=$(sed -n 's/^ *versionName = "\([^"]*\)"$/\1/p' "$SRC/app/build.gradle.kts")
+SRVV=$(awk -F'"' '/^\[/{p=($0=="[package]")} p&&/^version = "/{print $2; exit}' "$SRC/rust-server/Cargo.toml")
+[ -n "$APPV" ] && [ "$APPV" = "$SRVV" ] || { echo "version: app/build.gradle.kts versionName '$APPV', rust-server/Cargo.toml version '$SRVV'" >&2; exit 1; }
+for want in "README.md:<code>$APPV</code>" "README.md:**Что нового в $APPV**" "README.en.md:<code>$APPV</code>" \
+  "README.en.md:**What's new in $APPV**"; do
+  grep -qF -- "${want#*:}" "$SRC/${want%%:*}" || { echo "version: ${want%%:*} does not say ${want#*:} (the app and the server are $APPV)" >&2; exit 1; }
+done
+for f in CHANGELOG.md CHANGELOG.en.md; do
+  case "$(grep -m1 '^## \[' "$SRC/$f")" in "## [$APPV]" | "## [$APPV] "*) ;; *) echo "version: $f's newest entry is not ## [$APPV]" >&2; exit 1;; esac
+done
 GRADLE_SHA256=2ab2958f2a1e51120c326cad6f385153bb11ee93b3c216c5fccebfdfbb7ec6cb    # gradle-9.4.1-bin.zip, as ci/build-apk.sh
 SHELLCHECK_IMAGE=${CSQTT_SHELLCHECK_IMAGE:-koalaman/shellcheck-alpine:v0.11.0@sha256:9955be09ea7f0dbf7ae942ac1f2094355bb30d96fffba0ec09f5432207544002}
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT

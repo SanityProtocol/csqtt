@@ -1,0 +1,102 @@
+[Русский](README.md) | **English**&emsp;&emsp;&emsp;[Telegram channel](https://t.me/swgPanel)
+
+<p align="center"><code>2.6.0</code></p>
+
+<!-- WHATS-NEW:START -->
+> **What's new in 2.6.0** — [full changelog](CHANGELOG.en.md)
+> - **This repository's first release:** the Android app, the server with its own web panel, and installing the server from the app, based on amurcanov's csqtt 2.5.0.
+> - **«Защита от сканеров» (scanner protection) is on from the start:** older apps cannot connect to a 2.6.0 server until it is switched off in the server's web panel.
+<!-- WHATS-NEW:END -->
+
+# CSQTT
+
+A VPN that hides its traffic in a call. The phone joins a call, and the traffic goes through the call's servers to your
+own server, looking like the call's encrypted video.
+
+This is SanityProtocol's build, based on [amurcanov's CSQTT](https://github.com/amurcanov/csqtt). The licence is
+non-commercial — see [Licence](#licence).
+
+The app and the server panel speak Russian; their words are quoted below as they appear, with a translation.
+
+## What it is
+
+- **An Android app**, Android 8.0 or newer: connections from a link, a QR code or a subscription; routes — which apps and
+  sites go around the tunnel.
+- **A Linux server** with its own web panel: passwords for the people you share it with, their links and QR codes,
+  subscriptions, messages to the app, scanner protection.
+- **Installing the server from the app:** over SSH, onto your VPS. The app installs, updates, repairs and removes the
+  server.
+
+## Your own server
+
+You need a VPS you can log in to over SSH (root or sudo): Debian 11+, Ubuntu 20.04+, AlmaLinux, Rocky or RHEL 8+, or
+Fedora 40+, on x86_64, ARM64 or ARMv7. For «На swgPanel»: Debian 11+ or Ubuntu 20.04+ on x86_64 or ARM64.
+
+1. In the app: «Сервер» (Server) → «Добавить VPS» (Add VPS) — its address and SSH login.
+2. The app checks what the VPS already has and offers what can be done.
+3. «Создать новый» (Create new), then how:
+   - **«Отдельно»** (on its own) — a CSQTT server with its own web panel;
+   - **«На swgPanel»** (on swgPanel) — a CSQTT server in [swgPanel](https://github.com/SanityProtocol/swg-panel). If
+     the VPS has no swgPanel yet, the app installs it first.
+
+The connection's profile appears in the app by itself. If the VPS already runs CSQTT, it can be updated, and a new
+server goes beside it on free ports.
+
+No Android phone? Install [swgPanel](https://github.com/SanityProtocol/swg-panel) and create a CSQTT server in it.
+
+**«Защита от сканеров»** (scanner protection) and **«Только DTLS»** (DTLS only) are on — on a new server and after an
+update to 2.6.0: the server does not answer anyone who fails its check — scanners and older apps. To let older apps connect, switch both off in the server's
+web panel.
+
+## Connecting
+
+The server's owner gives you a `csqtt://` link or a QR code — from the server's web panel or from a swgPanel
+subscription page. In the app: «Профили» (Profiles) → «Добавить профиль» (Add profile) → «QR-код» (QR code), «Из
+буфера» (from the clipboard), «Вручную» (by hand) or «По подписке» (subscription — a whole list of connections that
+keeps itself up to date).
+
+How the phone joins calls is chosen in the «Туннель» (Tunnel) tab, under «Звонки» (Calls):
+
+- **«Свой звонок»** (own call) — the phone makes a call and joins it itself. No links needed. Right for most people.
+- **«По ссылкам»** (by links) — the phone joins calls by links; the links come from the server or are your own.
+- **«С сервера»** (from the server) — the server hands out the calls; no account sign-in on the phone.
+
+A Linux or Windows computer connects to a CSQTT server with
+[csq-socks](https://github.com/SanityProtocol/csq-socks), from the command line.
+
+## Updates
+
+The app checks for a new version by itself and offers its release page («Настройки» → «Обновления», Settings →
+Updates). The server is updated from the app: «Обновить» (Update) on its card in the «Сервер» tab installs the version
+that came with the app. A server on swgPanel is updated by swgPanel.
+
+## Building from source
+
+Everything builds in pinned Docker images, as in CI:
+
+```bash
+docker build -t csqtt-ci-server -f ci/Dockerfile.server ci
+docker build -t csqtt-ci-android -f ci/Dockerfile.android ci
+for a in amd64 arm64 armv7; do ci/build-server.sh . "$a" out/cores; done
+python3 ci/provenance.py . out/cores "$(git rev-parse HEAD)"
+ci/build-apk.sh . out/cores out/apk      # unsigned APKs
+ci/test.sh . app                         # tests: server, client, app, deploy, bundle
+```
+
+## Licence
+
+**PolyForm Noncommercial 1.0.0** ([LICENSE](LICENSE)): non-commercial use only. Commercial use needs a separate written
+licence from amurcanov.
+
+CSQTT was created by amurcanov — [github.com/amurcanov/csqtt](https://github.com/amurcanov/csqtt). This repository is a
+derivative work: its changes are © 2026 SanityProtocol, under the same licence and with the same notices
+([NOTICE](NOTICE)). The DPI bypass is ported from [Gooby](https://github.com/Endlad2/Gooby) (Apache 2.0), and the icons
+are [Lucide](https://lucide.dev)'s (ISC and MIT); their licences are in `app/src/main/assets/licenses/`.
+
+## Links
+
+- [Releases](https://github.com/SanityProtocol/csqtt/releases) — the app and the servers
+- [Issues](https://github.com/SanityProtocol/csqtt/issues) — report a problem
+- [swgPanel](https://github.com/SanityProtocol/swg-panel) — a panel for your own VPN: WireGuard, AmneziaWG, CSQTT and
+  more, on one server or several
+- [csq-socks](https://github.com/SanityProtocol/csq-socks) — CSQTT on a Linux or Windows computer

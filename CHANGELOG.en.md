@@ -1,0 +1,15 @@
+# Changelog
+
+Notable changes to **CSQTT** (SanityProtocol's build). · Русский: [CHANGELOG.md](CHANGELOG.md)
+
+## [2.6.0]
+
+This repository's first release: the Android app, the server with its own web panel, and installing the server from the
+app — based on [amurcanov's csqtt 2.5.0](https://github.com/amurcanov/csqtt). The [README](README.en.md) says what they
+do.
+
+- **«Защита от сканеров» (scanner protection) and «Только DTLS» (DTLS only) are on from the start** — on a new server
+  and after an update. A 2.6.0 server does not answer anyone who fails its check — scanners and older apps. To let
+  older apps connect, switch both off in the server's web panel.
+- **The app installs beside amurcanov's app** and does not replace it. It updates SanityProtocol's 2.5.3 build and keeps
+  its settings; 2.5.3 itself will not announce the new version — install 2.6.0 by hand.
