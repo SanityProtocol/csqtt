@@ -312,7 +312,9 @@ internal fun ResultCard(entry: VpsEntry, state: VpsState.Ended) {
                 }
             }
             RunTexts.left(end)?.let { Text(it, style = Type.sub, color = colors.text) }
-            if (end.kind != RunEnd.NOT_STARTED && !end.cancelled) Text(stringResource(R.string.server_result_no_profile), style = Type.sub, color = colors.muted)
+            // (a server made through a panel writes its profile before the node starts it: it stays — the verify's V-owner-1)
+            if (end.profile != null) RunTexts.profile(end)?.let { Text(it, style = Type.sub, color = colors.text) }
+            else if (end.kind != RunEnd.NOT_STARTED && !end.cancelled) Text(stringResource(R.string.server_result_no_profile), style = Type.sub, color = colors.muted)
         } else {
             RunTexts.profile(end)?.let { line ->
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

@@ -45,6 +45,12 @@ object SwgInstall {
     /** The release channel: swgPanel's releases carry no tags (a node joins at its panel's channel). */
     const val MAIN = "main"
 
+    /**
+     * A master's user over a login a removal kept: the installers then read the kept login's own user, as by hand (and
+     * rewrite a bare `admin` they are given with no kept login, which is why the form refuses it typed).
+     */
+    const val KEPT_USER = "admin"
+
     /** The hosts an install fetches from: its bootstrap (raw) and the repository it clones. */
     val REACH = listOf("raw.githubusercontent.com", "github.com")
 

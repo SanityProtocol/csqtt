@@ -319,7 +319,10 @@ internal object DeployPlans {
                     if (!spec.again && box.inventory.listens.any { it.port == master.port }) refuse("Порт ${master.port} занят на сервере: выберите другой")
                     // a login a removal kept by this method stays the panel's: no password of the app's (the review's R7); the other
                     // method's installer never sees it (the verify's V-es-2)
-                    val kept = (if (master.docker) com.csqtt.deploy.inspect.SwgHost.Method.DOCKER else com.csqtt.deploy.inspect.SwgHost.Method.BARE) in box.swg?.kept.orEmpty()
+                    // (a request made over a kept login says so by its `admin`, as the form gives it — its «Повторить» too, which meets
+                    // the half-install it left and no kept login any more: the verify of round 2, V2-1)
+                    val kept = (if (master.docker) com.csqtt.deploy.inspect.SwgHost.Method.DOCKER else com.csqtt.deploy.inspect.SwgHost.Method.BARE) in
+                        box.swg?.kept.orEmpty() || master.user == SwgInstall.KEPT_USER
                     val password = if (kept) "" else swgPassword().ifEmpty { refuse("Пароль панели не сохранился: откройте «Создать новый» снова") }
                     return Planned(SwgInstall.masterPlan(master, password, again = spec.again), null, certificate = false, fresh = false, name = "swgPanel")
                 }

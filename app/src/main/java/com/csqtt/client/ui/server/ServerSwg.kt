@@ -180,7 +180,8 @@ private fun SwgInstallBody(vps: Int, entry: VpsEntry, box: ServerBox, close: () 
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val panels by produceState<List<SwgPanel>?>(null) { value = store.swgPanels() }
-    val known = panels ?: return
+    // (a record of this VPS's own panel, kept through a removal that kept its data, is no panel to join: V2-4)
+    val known = panels?.filter { it.vps != vps } ?: return
     // a master where the app knows no panel, a node where it knows one (§1.5)
     var role by rememberSaveable(vps) { mutableStateOf(if (known.isEmpty()) "master" else "node") }
     val proposal = remember(vps) { SwgInstall.proposeMaster(box.preflight, box.inventory, entry.host, entry.title) }
@@ -306,7 +307,7 @@ private fun SwgInstallBody(vps: Int, entry: VpsEntry, box: ServerBox, close: () 
         }
     }
     // over a kept login the installer reads its user from it: given a bare `admin`, as by hand
-    val master = SwgMaster(address, portN ?: 0, le, if (kept) "admin" else user, nodeName, endpoint, docker)
+    val master = SwgMaster(address, portN ?: 0, le, if (kept) SwgInstall.KEPT_USER else user, nodeName, endpoint, docker)
     ValueBox {
         Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(stringResource(R.string.swg_will), style = Type.bodyStrong, color = Csq.colors.text)

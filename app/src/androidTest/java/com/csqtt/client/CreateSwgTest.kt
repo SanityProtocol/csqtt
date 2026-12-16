@@ -323,6 +323,31 @@ class CreateSwgTest {
         }
     }
 
+    /**
+     * The verify of round 2 (V2-1): «Повторить» of an install over a kept login meets its own half-install, no kept login any
+     * more, and still sends no password — the app's copy of the kept login, held through the removal, would replace it.
+     */
+    @Test
+    fun aRetryOverAKeptLoginStillSendsNoPassword() = runBlocking {
+        assertTrue(store.saveSwgPending(vps, "admin373", "kept-pw-123456"))
+        store.settleSwgPending(vps, true)
+        server.swg = KEPT
+        checked()
+        server.ends += "installed-not-working"
+        val spec = SwgSpec(master = com.csqtt.deploy.run.SwgMaster(HOST, 443, false, com.csqtt.deploy.run.SwgInstall.KEPT_USER, "testovyy", HOST, false))
+        assertTrue(deploy.run(vps, RunRequest(Work.SwgInstall, swg = spec)))
+        assertEquals("installed-not-working", ended().kind)
+        assertEquals("", checkNotNull(server.started).secrets["pass"])
+        deploy.closeResult(vps)
+        checked()
+        assertTrue(deploy.run(vps, RunRequest(Work.SwgInstall, swg = spec.copy(again = true))))
+        assertTrue(ended().ok)
+        assertEquals("", checkNotNull(server.started).secrets["pass"])
+        // the app's copy of the kept login stays as it was
+        assertEquals("admin373" to "kept-pw-123456", store.swgPanelLogin(vps))
+        Unit
+    }
+
     /** The run's end: a result card's, or a good end's said once over the list (the owner shows the list after a good end). */
     private fun ended(since: Long = started): RunEnd {
         val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
