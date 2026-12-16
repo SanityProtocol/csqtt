@@ -909,9 +909,32 @@ async fn pwa_icon_512() -> Response {
 /// and fetched when that dialog opens: never part of a page (it names the product, and every visit would carry its 127 KB).
 const THIRD_PARTY_TXT: &str = include_str!("../app/src/main/assets/THIRD-PARTY.txt");
 
-async fn third_party_get() -> Response {
+/// The list gzipped once, on its first request: 129 KB → about 25 KB, so that it comes within the panel's 8-s request limit
+/// on a slow link too (the verify's backlog).
+static THIRD_PARTY_GZ: LazyLock<Vec<u8>> = LazyLock::new(|| {
+    use std::io::Write;
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    match gz.write_all(THIRD_PARTY_TXT.as_bytes()) {
+        Ok(()) => gz.finish().unwrap_or_default(),
+        Err(_) => Vec::new(),
+    }
+});
+
+async fn third_party_get(headers: axum::http::HeaderMap) -> Response {
+    let gzip = headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|e| e.split(';').next().map(str::trim) == Some("gzip")));
     // asked again on each panel load that opens it: after an update the server's new list shows at once (the review's F8)
-    pwa_response(THIRD_PARTY_TXT, "text/plain; charset=utf-8", "private, no-cache")
+    let mut response = if gzip && !THIRD_PARTY_GZ.is_empty() {
+        let mut r = pwa_binary_response(THIRD_PARTY_GZ.clone(), "text/plain; charset=utf-8", "private, no-cache");
+        r.headers_mut().insert(header::CONTENT_ENCODING, header::HeaderValue::from_static("gzip"));
+        r
+    } else {
+        pwa_response(THIRD_PARTY_TXT, "text/plain; charset=utf-8", "private, no-cache")
+    };
+    response.headers_mut().insert(header::VARY, header::HeaderValue::from_static("accept-encoding"));
+    response
 }
 
 async fn qrcode_js() -> Response {
@@ -6324,7 +6347,9 @@ self.addEventListener('install', event => {
   event.waitUntil((async () => {
     try {
       const cache = await caches.open(CACHE_NAME);
-      await cache.addAll(SHELL_ASSETS);
+      // past the browser's HTTP cache: the QR script is sent «immutable» for a week, and a new cache name must take the new
+      // copy (card p3-third-party, the verify's finding 7)
+      await cache.addAll(SHELL_ASSETS.map(u => new Request(u, { cache: 'reload' })));
     } catch (_) {}
     await self.skipWaiting();
   })());
@@ -12740,6 +12765,8 @@ const PANEL_HTML: &str = concat!(
                     if (!res.ok) throw new Error(String(res.status));
                     thirdParty = thirdPartyComponents(await res.text());
                     renderThirdParty();
+                    // what was typed while the list came, or before a failed load (the verify's finding 6)
+                    filterThirdParty(document.getElementById('thirdPartySearch').value);
                 } catch (e) {
                     thirdParty = null;
                     body.textContent = 'Не удалось загрузить список. Откройте ещё раз.';
@@ -14589,6 +14616,11 @@ pub(crate) mod tests {
         let at = source.find(&[".route(", "\"/api/third-party\""].concat()).unwrap();
         assert!(start < at && at < end);
         assert!(super::QRCODE_JS.starts_with("/*! qrcode-generator · Copyright (c) 2009 Kazuhiko Arase · MIT License · "));
+        // sent gzipped where the browser takes it: the same text, a fifth of the size
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(&super::THIRD_PARTY_GZ[..]), &mut text).unwrap();
+        assert_eq!(text, super::THIRD_PARTY_TXT);
+        assert!(super::THIRD_PARTY_GZ.len() * 4 < super::THIRD_PARTY_TXT.len(), "{}", super::THIRD_PARTY_GZ.len());
         assert!(include_str!("../NOTICE").contains("- qrcode-generator by Kazuhiko Arase"));
     }
 

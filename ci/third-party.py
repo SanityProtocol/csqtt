@@ -4,11 +4,13 @@ licence each is used under, its copyright lines, and each licence's text once (c
 ci/third-party.sh runs this inside the server image, where the crates' sources, Rust's and Zig's notices are.
 
   ci/third-party.py <source tree> <android.json> <Rust's COPYRIGHT-library.html> <musl's COPYRIGHT>
-  ci/third-party.py --program csq-socks --out <file> <source tree> <Rust's COPYRIGHT-library.html>
+  ci/third-party.py --program csq-socks --out <file> <a whole fork tree> <Rust's COPYRIGHT-library.html>
 
 The second form is csq-socks' list (fork card G asked for it): the same client core, rust-client, built for x86_64 Linux and
 Windows (gnu), with Rust's standard library and the code ported into it (Gooby); no Android or server parts. csq-socks' own
-release adds what its link takes in on Windows (Zig's mingw-w64 CRT, compiler_rt).
+release adds what its link takes in on Windows (Zig's mingw-w64 CRT, compiler_rt). The tree is a whole fork tree (a `git
+archive` of a commit): Rust's version is read from rust-server/rust-toolchain.toml, Gooby's from rust-client/dpi_split.rs and
+its texts from app/src/main/assets/licenses/.
 
 - Rust: `cargo metadata` of rust-client (the app's core: its three Android targets) and rust-server (the server: its three
   musl targets), the crates their normal dependencies reach (proc-macros included; build-only and dev-only crates are not
@@ -295,14 +297,15 @@ def check_permissive(name, expression, chosen):
 CARRIES = "Licences: "
 
 
-def carries(text):
-    """A combined file's «Licences: …» line: the licences its words carry, by name, so that a search by a licence's name
-    finds it as well (the operator, 2026-12-16: «Yes, in this card»)."""
-    ids = identify(text)
+def carries(text, expression=None):
+    """A combined file's «Licences: …» line, so that a search by a licence's name finds it as well (the operator, 2026-12-16:
+    «Yes, in this card»): the licences of the crate's own expression, where it has one (ring's file also holds a BSD text
+    for code it does not build; aws-lc-sys's an MIT-0 one: the verify's finding 5), else those its words carry (Lucide)."""
+    ids = {lid for alt in alternatives(expression) for lid in alt} if expression else set(identify(text))
     if not ids:
         fail(f"a file of several licences in which no licence is told: {text[:80]!r}")
-    order = lambda lid: PREFERENCE.index(lid) if lid in PREFERENCE else len(PREFERENCE)
-    return CARRIES + ", ".join(TITLES[lid] for lid in sorted(set(ids), key=order))
+    order = lambda lid: (PREFERENCE.index(lid) if lid in PREFERENCE else len(PREFERENCE), lid)
+    return CARRIES + ", ".join(TITLES.get(lid, lid) for lid in sorted(ids, key=order))
 
 
 class Several:
@@ -312,15 +315,30 @@ class Several:
         self.files = files
 
 
-COPYRIGHT_LINE = re.compile(r"(?i)^\s*(copyright\b|\(c\)|©)")
+# a copyright line: «Copyright (c) …», «Copyright © …», «Copyright 2016 …», «(c) 2016 …», «© …» — never a licence's own
+# «copyright notice and this permission notice…» nor the template's «Copyright [yyyy] …» (the verify's finding 3)
+COPYRIGHT_LINE = re.compile(r"(?i)^\s*(copyright\s*(\(c\)|©|\d)|\(c\)\s*\d|©)")
 
 
-def add(component, chosen, head_extra=None):
+def add(component, chosen, head_extra=None, expression=None):
     for lid, text in chosen:
         if lid == "combined":
-            component.entries.append(("combined", [carries(text)], text))
+            component.entries.append(("combined", [carries(text, expression)], text))
             continue
         if isinstance(text, Several):
+            parts = [split(lid, t) for _, t in text.files]
+            if all(parts) and len({flat(body) for _, body in parts}) == 1:
+                # the same licence's words in each (miniz_oxide: LICENSE and LICENSE-MIT.md, each with its own lines): every
+                # file's copyright lines, the words once (the verify's finding 4)
+                # (their copyright lines alone: atomic-waker's LICENSE-THIRD-PARTY also says, above its MIT text, the Apache
+                # notice of the code it took, which the MIT choice does not need)
+                head = []
+                for h, _ in parts:
+                    for l in h:
+                        if COPYRIGHT_LINE.match(l) and l not in head:
+                            head.append(l)
+                component.entries.append((lid, ([head_extra] if head_extra else []) + head, parts[0][1]))
+                continue
             head = []
             for _, t in text.files:
                 for l in clean(t).split("\n"):
@@ -390,7 +408,7 @@ def rust_components(tree, programs=PROGRAMS):
             if text is None:
                 component.entries.append((lid, [], None))
             else:
-                add(component, [(lid, text)])
+                add(component, [(lid, text)], expression=expression)
         component.notices = [clean(v) for k, v in files.items() if k.upper().startswith("NOTICE")]
         out.append(component)
         if "also" in rule:

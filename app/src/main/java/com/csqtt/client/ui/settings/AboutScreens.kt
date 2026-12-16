@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -177,6 +178,12 @@ internal fun LicencesScreen(close: () -> Unit) {
     var query by rememberSaveable { mutableStateOf("") }
     LaunchedEffect(Unit) { if (components == null) components = withContext(Dispatchers.IO) { ThirdParty.load(context) } }
     val shown = remember(components, query) { components?.let { ThirdParty.filter(it, query) } }
+    // the list's frame is composed once its rows are there: its scroll position, restored after the process died, is then
+    // applied to them, not clamped to an empty list (the verify's finding 2); the read takes a frame or two
+    if (components == null) {
+        Box(Modifier.fillMaxSize().background(colors.bg))
+        return
+    }
     LazyScreenFrame(stringResource(R.string.licences_title), onBack = close) {
         item(key = "search", contentType = "search") {
             Field(
@@ -256,11 +263,17 @@ internal fun LicenceScreen(key: String, close: () -> Unit) {
         var text by remember { mutableStateOf<String?>(null) }
         LaunchedEffect(Unit) {
             text = withContext(Dispatchers.IO) {
-                runCatching { context.assets.open("$LICENCES_DIR/$OWN_LICENCE_FILE").bufferedReader().use { reflowLicence(it.readText()) } }.getOrNull()
+                runCatching { context.assets.open("$LICENCES_DIR/$OWN_LICENCE_FILE").bufferedReader().use { reflowLicence(it.readText()) } }.getOrDefault("")
             }
         }
+        // as the list: the frame and its scroll state only with the text there (verify 2's finding)
+        val own = text
+        if (own == null) {
+            Box(Modifier.fillMaxSize().background(colors.bg))
+            return
+        }
         ScreenFrame(stringResource(R.string.about_licence), onBack = close) {
-            text?.let { Card { Text(it, style = Type.fact, color = colors.text) } }
+            Card { Text(own, style = Type.fact, color = colors.text) }
             Box(Modifier.padding(bottom = 16.dp))
         }
         return
@@ -275,21 +288,24 @@ internal fun LicenceScreen(key: String, close: () -> Unit) {
         }
     }
     val c = component
-    ScreenFrame(c?.name ?: "", onBack = close) {
-        if (c != null) {
-            Card(gap = 6.dp) {
-                Text(componentSub(c) + " · " + c.source, style = Type.sub, color = colors.muted)
-                c.licences.flatMap { it.lines }.distinct().forEach { Text(it, style = Type.fact, color = colors.text) }
-                c.notes.forEach { Text(it, style = Type.sub, color = colors.muted) }
-            }
-            c.licences.forEach { licence ->
-                Section(if (c.licences.size == 1) stringResource(R.string.licences_text) else licenceTitle(licence.title))
-                Card { Text(reflowLicence(licence.text), style = Type.fact, color = colors.text) }
-            }
-            c.notices.forEach { notice ->
-                Section(stringResource(R.string.licences_notice))
-                Card { Text(reflowLicence(notice), style = Type.fact, color = colors.text) }
-            }
+    // as the list: the frame and its scroll state only with the component there (the verify's finding 2)
+    if (c == null) {
+        Box(Modifier.fillMaxSize().background(colors.bg))
+        return
+    }
+    ScreenFrame(c.name, onBack = close) {
+        Card(gap = 6.dp) {
+            Text(componentSub(c) + " · " + c.source, style = Type.sub, color = colors.muted)
+            c.licences.flatMap { it.lines }.distinct().forEach { Text(it, style = Type.fact, color = colors.text) }
+            c.notes.forEach { Text(it, style = Type.sub, color = colors.muted) }
+        }
+        c.licences.forEach { licence ->
+            Section(if (c.licences.size == 1) stringResource(R.string.licences_text) else licenceTitle(licence.title))
+            Card { Text(reflowLicence(licence.text), style = Type.fact, color = colors.text) }
+        }
+        c.notices.forEach { notice ->
+            Section(stringResource(R.string.licences_notice))
+            Card { Text(reflowLicence(notice), style = Type.fact, color = colors.text) }
         }
         Box(Modifier.padding(bottom = 16.dp))
     }

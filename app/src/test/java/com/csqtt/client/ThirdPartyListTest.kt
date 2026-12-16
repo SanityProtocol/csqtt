@@ -115,7 +115,7 @@ class ThirdPartyListTest {
         assertTrue(unicode.isNotEmpty() && unicode.all { c -> c.licences.any { it.title == "Unicode License v3" } || "unicode license" in c.name.lowercase() })
         assertEquals(emptyList<ThirdPartyComponent>(), ThirdParty.filter(real, "no-such-component-anywhere"))
         // «MIT» finds every component under the MIT License, and those whose one file carries it among others (aws-lc-sys,
-        // Lucide; ring's files carry Apache, ISC and BSD, not MIT), «Apache» likewise (ring, aws-lc-sys)
+        // Lucide; ring is named by its own licences, Apache-2.0 and ISC, not MIT), «Apache» likewise (ring, aws-lc-sys)
         val mit = ThirdParty.filter(real, "MIT").map { it.name }
         assertTrue(listOf("aws-lc-sys 0.44.0", "Lucide (icons)").all { it in mit } && "ring 0.17.14" !in mit)
         assertEquals(real.count { c -> c.licences.any { it.title == "MIT License" || "MIT License" in it.includes } }, mit.size)
