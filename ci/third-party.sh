@@ -3,7 +3,8 @@
 # Usage: ci/third-party.sh [--check] <source tree>
 #        ci/third-party.sh --csq-socks <out file> <source tree>    csq-socks' list (fork card G): rust-client for x86_64 Linux
 #                                                                    and Windows, step 2 alone (ci/third-party.py --program)
-#   1. csqtt-ci-android: :app:thirdPartyAndroid (app/third-party.gradle.kts), the app's release dependencies with their POMs'
+#   1. csqtt-ci-android: :app:thirdPartyAndroid (ci/third-party.gradle.kts, applied by ci/third-party.init.gradle.kts for this
+#      run alone: card p3-lint-script), the app's release dependencies with their POMs'
 #      licences and their archives' licence files;
 #   2. csqtt-ci-server: `cargo fetch` of both crates (their sources hold the licence files), then ci/third-party.py, which reads
 #      them with `cargo metadata`, Rust 1.97.1's notices (share/doc/rust/COPYRIGHT-library.html) and musl's (Zig's copy).
@@ -40,7 +41,7 @@ sed -i '/^distributionSha256Sum=/d' "$P"; echo "distributionSha256Sum=$GRADLE_SH
 run "${CSQTT_ANDROID_IMAGE:-csqtt-ci-android}" "
 set -euo pipefail
 cd /w/src && chmod +x gradlew && printf 'sdk.dir=%s\n' \"\$ANDROID_HOME\" > local.properties
-./gradlew --no-daemon --console=plain -q -I /ci/unsigned.init.gradle.kts :app:thirdPartyAndroid
+./gradlew --no-daemon --console=plain -q -I /ci/unsigned.init.gradle.kts -I /ci/third-party.init.gradle.kts :app:thirdPartyAndroid
 cp app/build/third-party/android.json /w/out/"
 run "${CSQTT_SERVER_IMAGE:-csqtt-ci-server}" '
 set -euo pipefail

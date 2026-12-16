@@ -15,7 +15,7 @@ its texts from app/src/main/assets/licenses/.
 - Rust: `cargo metadata` of rust-client (the app's core: its three Android targets) and rust-server (the server: its three
   musl targets), the crates their normal dependencies reach (proc-macros included; build-only and dev-only crates are not
   in the binaries), each crate's licence expression and the licence and NOTICE files in its source.
-- Android: the app's release runtime classpath (app/third-party.gradle.kts): each library with code, the licences its POM
+- Android: the app's release runtime classpath (ci/third-party.gradle.kts): each library with code, the licences its POM
   names, and the licence and notice files its archive carries.
 - Rust's standard library (in both binaries) as Rust 1.97.1 lists it, musl (linked into the server), and the third-party
   code kept in this tree (NOTICE: Gooby's port, Lucide's icons, the panel's QR script).

@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //
 // Card p3-third-party: what the release APK packs from Maven, for ci/third-party.py; ci/third-party.sh runs it, no build
-// depends on it. thirdPartyAndroid: every library of releaseRuntimeClasspath, with the licences its POM names (or the nearest
+// depends on it — applied to :app by third-party.init.gradle.kts for that run alone, never by the app's own build files (card
+// p3-lint-script: lint's release check walks the module's build scripts and crashed on this one). thirdPartyAndroid: every library of releaseRuntimeClasspath, with the licences its POM names (or the nearest
 // parent POM that names any) and the licence and notice files its jar or aar carries, an aar's classes.jar included:
 // app/build.gradle.kts drops some of those from the APK (packaging.resources.excludes), and an Apache-2.0 NOTICE must still
 // ship. Written to build/third-party/android.json, sorted, so two runs write the same bytes.
