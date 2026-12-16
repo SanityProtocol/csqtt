@@ -8576,9 +8576,10 @@ const PANEL_HTML: &str = concat!(
     <dialog id="vkAccountInfoDlg">
         <h2>Аккаунт VK для сервера</h2>
         <ul class="proxy-info-list">
-            <li><strong>С телефона — проще всего.</strong> В приложении CSQTT войдите в VK, затем на вкладке «Сервер» у этого сервера: «Аккаунт VK сервера» → «Перенести аккаунт с телефона».</li>
-            <li><strong>Из браузера на компьютере.</strong> Откройте vk.com в обычном окне браузера и войдите. Откройте инструменты разработчика (F12) → «Сеть», в фильтре наберите login.vk.ru и обновите страницу. Выберите любой запрос к login.vk.ru и скопируйте из заголовков запроса значение Cookie — его и вставьте сюда. Не выходите из VK в этом браузере: выход обрывает и вход сервера.</li>
-            <li><strong>Какой аккаунт?</strong> Лучше отдельный, не ваш личный: сервер входит им в звонки, когда VK закрывает вход гостям. Подойдёт и токен vk1.a.…, если он у вас уже есть.</li>
+            <li><strong>Через вход VK — проще всего.</strong> Откройте <a href="https://oauth.vk.ru/authorize?client_id=7793118&amp;scope=1073737727&amp;redirect_uri=https%3A%2F%2Foauth.vk.ru%2Fblank.html&amp;display=page&amp;response_type=token&amp;revoke=1&amp;v=5.199" target="_blank" rel="noopener noreferrer">вход VK</a>, войдите аккаунтом для сервера и разрешите доступ (если в браузере открыт ваш личный VK — откройте ссылку в другом браузере). Откроется страница oauth.vk.ru/blank.html с просьбой не копировать адрес. Скопируйте весь адрес из адресной строки — он начинается с https://oauth.vk.ru/blank.html#access_token= — и вставьте его в поле «Аккаунт VK сервера». Если в адресе вместо access_token стоит silent_token, откройте вход VK ещё раз в том же браузере.</li>
+            <li><strong>С телефона.</strong> В приложении CSQTT войдите в VK, затем на вкладке «Сервер» у этого сервера: «Аккаунт VK сервера» → «Перенести аккаунт с телефона».</li>
+            <li><strong>Другой способ: cookie из браузера.</strong> Откройте vk.com в обычном окне браузера и войдите. Откройте инструменты разработчика (F12) → «Сеть», в фильтре наберите login.vk.ru и обновите страницу. Выберите любой запрос к login.vk.ru и скопируйте из заголовков запроса значение Cookie — его и вставьте. Не выходите из VK в этом браузере: выход обрывает и вход сервера.</li>
+            <li><strong>Какой аккаунт?</strong> Лучше отдельный, не ваш личный: сервер входит им в звонки, когда VK закрывает вход гостям. Адрес после входа — полный доступ к аккаунту: никому его не передавайте. Подойдёт и токен vk1.a.…, если он у вас уже есть.</li>
         </ul>
         <div class="dlg-actions">
             <button class="btn btn-wide" onclick="document.getElementById('vkAccountInfoDlg').close()">Понятно</button>
@@ -9012,9 +9013,17 @@ const PANEL_HTML: &str = concat!(
                     <span class="btns"><button class="ib sm" type="button" aria-label="Как получить аккаунт VK" title="Как получить аккаунт VK" onclick="document.getElementById('vkAccountInfoDlg').showModal()"><svg class="ic" aria-hidden="true"><use href="#i-help"></use></svg></button></span>
                 </div>
                 <span class="s" id="vkAccountState">Нет. Сервер входит в звонки гостем — аккаунт не нужен.</span>
+                <!-- card p3-vk-url (the operator, 2026-12-16: «paste the entire URL», as csq-socks; layout B): the VK sign-in csq-socks
+                     uses, clickable (target=_blank, rel=noopener noreferrer: the panel sends no Referrer-Policy, so VK would get the
+                     server's address); the whole address it ends on goes as «cookies» and the server takes the token out (vk_server
+                     pasted_token) -->
                 <div class="input-group" id="vkAccountGive">
-                    <label for="vkAccountInput">Cookie или токен входа в VK</label>
-                    <input id="vkAccountInput" placeholder="cookie с login.vk.ru или vk1.a.…" autocomplete="off" spellcheck="false">
+                    <ol class="vk-steps">
+                        <li>Откройте <a href="https://oauth.vk.ru/authorize?client_id=7793118&amp;scope=1073737727&amp;redirect_uri=https%3A%2F%2Foauth.vk.ru%2Fblank.html&amp;display=page&amp;response_type=token&amp;revoke=1&amp;v=5.199" target="_blank" rel="noopener noreferrer">вход VK ↗</a>, войдите аккаунтом для сервера и разрешите доступ.</li>
+                        <li>Откроется страница VK с просьбой не копировать адрес. Скопируйте весь адрес из адресной строки и вставьте сюда:</li>
+                    </ol>
+                    <input id="vkAccountInput" aria-label="Адрес после входа в VK, токен или cookie" placeholder="https://oauth.vk.ru/blank.html#access_token=…" autocomplete="off" spellcheck="false">
+                    <span class="hint">Адрес должен начинаться с https://oauth.vk.ru/blank.html#access_token=. Если в нём silent_token, откройте вход VK ещё раз в том же браузере. Подойдут и токен vk1.a.…, и cookie — другие способы под «?».</span>
                 </div>
                 <div class="btns">
                     <button class="btn btn-tonal btn-sm" id="vkAccountSaveBtn" onclick="saveVkAccount()">Сохранить</button>
@@ -12166,13 +12175,13 @@ const PANEL_HTML: &str = concat!(
             const line = document.getElementById('vkAccountState');
             if (line) {
                 if (used) {
-                    line.textContent = 'id ' + (st.user_id || '—') + ' · используется: VK не пускает гостей · выдано ' + issued + ' ' + loginsWord(issued);
+                    line.textContent = 'id ' + (st.user_id || '—') + ' · используется: VK не пускает гостей · выдано ' + issued + ' ' + loginsWord(issued) + vkCaptchaText(st.captcha);
                     line.style.color = 'var(--warn)';
                 } else if (state === 'ok') {
-                    line.textContent = 'id ' + (st.user_id || '—') + ' · запасной, не используется · выдано ' + issued + ' ' + loginsWord(issued);
-                    line.style.color = '';
+                    line.textContent = 'id ' + (st.user_id || '—') + ' · запасной, не используется · выдано ' + issued + ' ' + loginsWord(issued) + vkCaptchaText(st.captcha);
+                    line.style.color = st.captcha ? 'var(--warn)' : '';
                 } else if (state === 'broken') {
-                    line.textContent = 'Не работает: войдите заново';
+                    line.textContent = vkRefusedText(st.refused);
                     line.style.color = 'var(--danger)';
                 } else {
                     line.textContent = 'Нет. Сервер входит в звонки гостем — аккаунт не нужен.';
@@ -12197,6 +12206,24 @@ const PANEL_HTML: &str = concat!(
             if (option) option.disabled = !offered;
             const off = document.getElementById('vkCallsServerNote');
             if (off) off.style.display = offered ? 'none' : '';
+        }
+
+        // card p3-vk-url: why VK refused the account, from its status' `refused` (the server keeps VK's code and words: «API 18:
+        // User was deleted or banned»; a pasted token VK called stale: «токен устарел»). swgPanel says the same (js/csqtt-guard.js).
+        function vkRefusedText(why) {
+            const code = (/API (\d+)/.exec(why || '') || [])[1];
+            if (code === '18') return 'Не работает: VK пишет, что аккаунт удалён или заблокирован (API 18). Войдите другим аккаунтом.';
+            if (code === '5' || code === '1116' || why === 'токен устарел') return 'Не работает: VK больше не принимает этот вход — из аккаунта вышли на всех устройствах, сменили пароль или убрали доступ. Войдите заново.';
+            if (code === '17') return 'Не работает: VK просит подтвердить аккаунт (API 17) — войдите им на vk.com и сделайте, что он просит, затем войдите заново.';
+            return 'Не работает: войдите заново' + (why ? ' (' + why + ')' : '');
+        }
+
+        // card p3-vk-url: when VK last asked the account for a captcha (its status' `captcha`, Unix s) — the server has no one to
+        // solve it and waits; the time keeps the line true after the wait has ended
+        function vkCaptchaText(at) {
+            if (!at) return '';
+            const time = new Date(at * 1000).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+            return ' · VK попросил капчу в ' + time + ' — сервер подождёт и попробует снова; если повторяется, войдите этим аккаунтом на vk.com';
         }
 
         function loginsWord(n) {
@@ -13976,6 +14003,32 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&app.config_dir);
     }
 
+    /// Card p3-vk-url (the operator, 2026-12-16: «paste the entire URL», as csq-socks; «if it works — make that link clickable»):
+    /// the card and its (?) link to the very VK sign-in csq-socks uses, each opening apart from the panel, say what the address
+    /// starts with and what to do with a silent_token, keep the cookie way as «Другой способ», and say why VK refused.
+    #[test]
+    fn the_vk_sign_in_is_csq_socks_link_opened_apart_and_its_address_explained() {
+        // csq-socks (branch csq-socks-26) `VKURL`, proven live with the server 2026-12-16
+        const VKURL: &str = "https://oauth.vk.ru/authorize?client_id=7793118&scope=1073737727&redirect_uri=https%3A%2F%2Foauth.vk.ru%2Fblank.html&display=page&response_type=token&revoke=1&v=5.199";
+        let links: Vec<&str> = PANEL_HTML.split("<a ").skip(1).filter(|tag| tag.contains("oauth.vk.ru/authorize")).collect();
+        assert_eq!(links.len(), 2, "the card's step 1 and the (?)");
+        for tag in links {
+            let href = tag.split("href=\"").nth(1).and_then(|rest| rest.split('"').next()).unwrap();
+            assert_eq!(href.replace("&amp;", "&"), VKURL);
+            assert!(tag.contains(r#"target="_blank" rel="noopener noreferrer""#), "{tag}");
+        }
+        assert_eq!(PANEL_HTML.matches("oauth.vk.ru/authorize").count(), 2, "no bare copy of the address to copy by hand");
+        assert!(PANEL_HTML.contains("Адрес должен начинаться с https://oauth.vk.ru/blank.html#access_token=. Если в нём silent_token, откройте вход VK ещё раз в том же браузере."));
+        assert!(PANEL_HTML.contains("<strong>Через вход VK — проще всего.</strong>") && PANEL_HTML.contains("<strong>Другой способ: cookie из браузера.</strong>"));
+        assert!(PANEL_HTML.contains("Адрес после входа — полный доступ к аккаунту: никому его не передавайте."));
+        // the address goes as «cookies» and the server reads it (vk_server pasted_token): the script decides nothing more
+        assert!(PANEL_HTML.contains("const body = /^vk1\\.a\\./.test(raw) ? { token: raw, via: 'paste' } : { cookies: raw, via: 'paste' };"));
+        // a refused account says why, and a captcha says when VK asked
+        assert!(PANEL_HTML.contains("line.textContent = vkRefusedText(st.refused);") && !PANEL_HTML.contains("'Не работает: войдите заново';"));
+        assert!(PANEL_HTML.contains("'Не работает: VK пишет, что аккаунт удалён или заблокирован (API 18). Войдите другим аккаунтом.'"));
+        assert_eq!(PANEL_HTML.matches("+ vkCaptchaText(st.captcha);").count(), 2, "the account in use and the reserve");
+    }
+
     /// Card p3-swg-server (the operator, 2026-12-16): «Аккаунт VK сервера» and «Аккаунт Dion сервера» each have a (?) with how
     /// to get the sign-in — from the app or a browser — and the two cards read one way: the steps only in the (?), the cookie
     /// names that work (Dion's access cookie renamed vc-authentication-token on 2026-12-12; VK's the Cookie header the browser
@@ -13993,7 +14046,7 @@ pub(crate) mod tests {
         assert!(PANEL_HTML.contains("Откройте vk.com в обычном окне браузера и войдите.") && !PANEL_HTML.contains("vk.com в приватном окне"));
         assert!(PANEL_HTML.contains("Не выходите из VK в этом браузере: выход обрывает и вход сервера."));
         assert!(PANEL_HTML.contains(r#"placeholder="vc-authentication-token=…; vc-refresh-token=…""#));
-        assert!(PANEL_HTML.contains(r#"placeholder="cookie с login.vk.ru или vk1.a.…""#) && !PANEL_HTML.contains("remixsid=…; p=…"));
+        assert!(PANEL_HTML.contains(r##"placeholder="https://oauth.vk.ru/blank.html#access_token=…""##) && !PANEL_HTML.contains("remixsid=…; p=…"));
         assert!(!PANEL_HTML.contains("Как взять: откройте dion.vc"), "the steps only in the (?)");
         // each card says where it is kept, in every state: VK in its markup and its script's three notes, Dion with and
         // without an account
@@ -14637,6 +14690,8 @@ pub(crate) mod tests {
         assert!(inspect.contains("|wrap_at' \"$is_db\""));
     }
 
+    const VK_SIGN_IN_HREF: &str = "https://oauth.vk.ru/authorize?client_id=7793118&amp;scope=1073737727&amp;redirect_uri=https%3A%2F%2Foauth.vk.ru%2Fblank.html&amp;display=page&amp;response_type=token&amp;revoke=1&amp;v=5.199";
+
     #[test]
     fn the_panel_asks_for_no_support() {
         // The operator, 2026-11-26: no donations, no support. «О панели» credits the author and links this build's
@@ -14658,6 +14713,10 @@ pub(crate) mod tests {
                 "https://t.me/swgPanel",
                 "https://github.com/SanityProtocol/csqtt/issues",
                 "https://github.com/SanityProtocol/csqtt/issues/new",
+                // card p3-vk-url (the operator, 2026-12-16: «make that link clickable»): the VK sign-in of «Аккаунт VK сервера»,
+                // in its (?) and on the card
+                VK_SIGN_IN_HREF,
+                VK_SIGN_IN_HREF,
             ]
         );
         assert!(outside(GROUP_ADMIN_HTML).is_empty() && outside(LOGIN_HTML).is_empty());

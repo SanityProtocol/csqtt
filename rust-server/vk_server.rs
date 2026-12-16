@@ -130,6 +130,10 @@ pub struct Status {
     pub guests: &'static str,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub refused: String,
+    /// When VK last asked the account for a captcha (Unix s; card p3-vk-url): the server has no one to solve it and waits,
+    /// and the owner reads it on the account's card. Cleared by the account's next success, a give, a removal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub captcha: Option<u64>,
 }
 
 /// The sealed file and its key (D2).
@@ -327,6 +331,70 @@ pub fn merge_cookies(cookies: &str, set_lines: &[String]) -> String {
     pairs.iter().map(|(key, value)| format!("{key}={value}")).collect::<Vec<_>>().join("; ")
 }
 
+/// Card p3-vk-url: a text holding `access_token=` or `silent_token` is a VK sign-in's address (VK's cookies carry neither name).
+fn is_sign_in_address(text: &str) -> bool {
+    let text: String = text.chars().filter(|c| !c.is_whitespace()).collect();   // a wrap may fall inside a name
+    text.contains("access_token=") || text.contains("silent_token")
+}
+
+/// Card p3-vk-url: the token of a pasted VK sign-in — a bare `vk1.a.…` token, or the whole address the sign-in ends on
+/// (`https://oauth.vk.ru/blank.html#access_token=…&expires_in=0&user_id=…`), under the rules csq-socks (link.py `token`) and
+/// the app (VkTokenParse) read it by: whitespace anywhere dropped (a pasted address may wrap); the address's `access_token`
+/// has the bare token's shape; a `silent_token` (VK ID's first answer) is asked for once more; a token with a term is refused
+/// — the server keeps a pasted token as it is and never renews it. A refusal never repeats the text: it is a secret.
+pub fn pasted_token(text: &str) -> Result<String, &'static str> {
+    let text: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if is_token_shape(&text) {
+        return Ok(text);
+    }
+    let fragment = text.split_once('#').map_or("", |(_, fragment)| fragment);
+    let field = |name: &str| {
+        fragment.split('&').find_map(|pair| pair.split_once('=').filter(|(key, _)| *key == name).map(|(_, value)| percent_decoded(value)))
+    };
+    let Some(token) = field("access_token") else {
+        return Err(if percent_decoded(&text).contains("silent_token") {
+            "VK выдал промежуточный адрес (silent_token), а нужен адрес с access_token. Откройте вход VK ещё раз в том же браузере — \
+             во второй раз VK отдаст нужный."
+        } else {
+            "Это не адрес входа VK. Скопируйте весь адрес из адресной строки: он начинается с https://oauth.vk.ru/blank.html#access_token="
+        });
+    };
+    if !is_token_shape(&token) {
+        return Err("В адресе нет токена VK. Скопируйте весь адрес из адресной строки: он начинается с https://oauth.vk.ru/blank.html#access_token=");
+    }
+    if field("expires_in").and_then(|value| value.parse::<u64>().ok()).is_some_and(|secs| secs > 0) {
+        return Err("У этого входа есть срок, а нужен бессрочный: войдите через ссылку «вход VK» — её адрес заканчивается на expires_in=0.");
+    }
+    Ok(token)
+}
+
+/// `^vk1\.a\.[A-Za-z0-9_.-]{20,}$` — the app's VkTokenParse and csq-socks' TOKEN.
+fn is_token_shape(text: &str) -> bool {
+    text.strip_prefix("vk1.a.").is_some_and(|rest| {
+        rest.len() >= 20 && rest.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    })
+}
+
+/// `%XX` → its byte (a malformed one stays as it is); the rest as it is.
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%'
+            && let (Some(Some(hi)), Some(Some(lo))) = (bytes.get(i + 1).map(|&b| hex(b)), bytes.get(i + 2).map(|&b| hex(b)))
+        {
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// What the owner sends to give the server its account: cookies (a sign-in's, a `Cookie` header) or a token.
 #[derive(Debug, Deserialize)]
 pub struct Given {
@@ -486,6 +554,8 @@ pub struct VkServer {
     /// Until when a guest with no answer is not asked again while the account can make the login ([GUEST_RETRY_AFTER_NO_ANSWER_SECS])
     guests_unanswered_until: StdMutex<u64>,
     account: StdMutex<Option<Account>>,
+    /// When VK last asked the account for a captcha ([Status::captcha]; in memory).
+    captcha: StdMutex<Option<u64>>,
     /// The last web token minted from the cookies, and when it was minted.
     token: tokio::sync::Mutex<Option<(String, u64)>>,
     call: tokio::sync::Mutex<Option<String>>,
@@ -561,6 +631,7 @@ impl VkServer {
             guests_off,
             guests_unanswered_until: StdMutex::new(0),
             account: StdMutex::new(account),
+            captcha: StdMutex::new(None),
             token: tokio::sync::Mutex::new(None),
             call: tokio::sync::Mutex::new(None),
             gate: Gate::default(),
@@ -601,8 +672,9 @@ impl VkServer {
         let now = now_secs();
         let issued = crate::lock_unpoison(&self.table).issued(now);
         let guests = if self.guests_work() { "ok" } else { "closed" };
+        let captcha = *crate::lock_unpoison(&self.captcha);
         match self.account() {
-            None => Status { state: "none", user_id: String::new(), via: String::new(), issued, guests, refused: String::new() },
+            None => Status { state: "none", user_id: String::new(), via: String::new(), issued, guests, refused: String::new(), captcha: None },
             Some(account) => Status {
                 state: if account.refused.is_empty() { "ok" } else { "broken" },
                 user_id: account.user_id,
@@ -610,6 +682,7 @@ impl VkServer {
                 issued,
                 guests,
                 refused: account.refused,
+                captcha,
             },
         }
     }
@@ -620,7 +693,16 @@ impl VkServer {
         // a pasted line may carry the header's name, in either case: DevTools shows an HTTP/2 request's as «cookie»
         let cookies = given.cookies.trim();
         let cookies = cookies.get(..7).filter(|name| name.eq_ignore_ascii_case("cookie:")).map_or(cookies, |_| &cookies[7..]).trim().to_owned();
-        let token = given.token.trim().to_owned();
+        // card p3-vk-url: the whole address the VK sign-in ends on is a token, whichever field it came in — the panel's paste
+        // sends anything but a bare token as cookies, and VK's cookies carry neither name. Read before the cookie branch, whose
+        // line-break refusal a wrapped address would meet.
+        let (cookies, token) = if is_sign_in_address(&cookies) {
+            (String::new(), pasted_token(&cookies).map_err(|why| anyhow!(why))?)
+        } else if given.token.trim().is_empty() || !cookies.is_empty() {
+            (cookies, String::new())
+        } else {
+            (cookies, pasted_token(&given.token).map_err(|why| anyhow!(why))?)
+        };
         let via = match given.via.as_str() {
             "sign-in" | "move" => given.via.clone(),
             _ => "paste".to_owned(),
@@ -642,7 +724,7 @@ impl VkServer {
             account.cookies = rotated;
             account.user_id = user_id;
             Some((token, now_secs()))
-        } else if token.starts_with("vk1.a.") && token.len() > 20 {
+        } else if !token.is_empty() {
             account.user_id = self.user_of(&token).await?;
             account.token = token;
             None
@@ -657,6 +739,7 @@ impl VkServer {
         }
         *self.token.lock().await = fresh_token;
         *self.call.lock().await = None;
+        *crate::lock_unpoison(&self.captcha) = None;
         eprintln!("[VK SERVER] Аккаунт VK сервера задан");
         Ok(self.status())
     }
@@ -668,6 +751,7 @@ impl VkServer {
         *crate::lock_unpoison(&self.account) = None;
         *self.token.lock().await = None;
         *self.call.lock().await = None;
+        *crate::lock_unpoison(&self.captcha) = None;
         eprintln!("[VK SERVER] Аккаунт VK сервера убран");
         Ok(self.status())
     }
@@ -817,6 +901,7 @@ impl VkServer {
             }
             Answer::Captcha => {
                 // the server has no one to solve it: it waits as for a rate limit, never asks again at once
+                *crate::lock_unpoison(&self.captcha) = Some(now_secs());
                 let pause = self.gate.hold();
                 Refused::Limited(format!("VK просит капчу, пауза {} с", pause.as_secs()))
             }
@@ -859,6 +944,7 @@ impl VkServer {
             .map_err(|error| Refused::Busy(format!("{error:#}")))?
             .to_owned();
         self.gate.succeeded();
+        *crate::lock_unpoison(&self.captcha) = None;
         Ok(Session { api_url, session_key })
     }
 
@@ -2047,6 +2133,97 @@ pub(crate) mod tests {
         let again = server(&dir, &script);
         assert_eq!(again.issue("pw", DeviceKey::Id(4), 10, direct).await.unwrap_err(), Refused::Devices);
         assert!(again.table.lock().unwrap().clients.get(&("pw".to_owned(), DeviceKey::Id(2))).unwrap().connected);
+    }
+
+    /// Card p3-vk-url: a pasted sign-in is read as csq-socks (link.py `token`) and the app (VkTokenParse) read it.
+    #[test]
+    fn a_pasted_vk_sign_in_is_read_as_csq_socks_reads_it() {
+        let token = format!("vk1.a.{}", "AbC-d_e.f0".repeat(3));
+        let address = format!("https://oauth.vk.ru/blank.html#access_token={token}&expires_in=0&user_id=1107426886");
+        assert_eq!(pasted_token(&token).as_deref(), Ok(token.as_str()), "a bare token");
+        assert_eq!(pasted_token(&format!("  {token}\n")).as_deref(), Ok(token.as_str()), "spaces around it");
+        assert_eq!(pasted_token(&address).as_deref(), Ok(token.as_str()), "the whole address");
+        let wrapped = format!("{}\n  {}", &address[..60], &address[60..]);
+        assert_eq!(pasted_token(&wrapped).as_deref(), Ok(token.as_str()), "an address wrapped over two lines");
+        let encoded = address.replace("vk1.a.", "vk1%2Ea%2E");
+        assert_eq!(pasted_token(&encoded).as_deref(), Ok(token.as_str()), "URL-encoded");
+        let no_term = format!("https://oauth.vk.ru/blank.html#access_token={token}&user_id=1");
+        assert_eq!(pasted_token(&no_term).as_deref(), Ok(token.as_str()), "no expires_in: permanent, as csq-socks reads it");
+        let silent = "https://oauth.vk.ru/blank.html#payload=%7B%22type%22%3A%22silent_token%22%2C%22token%22%3A%22x%22%7D";
+        assert!(pasted_token(silent).unwrap_err().contains("silent_token"));
+        let expiring = address.replace("expires_in=0", "expires_in=86400");
+        assert!(pasted_token(&expiring).unwrap_err().contains("бессрочный"));
+        for bad in ["", "vk1.a.short", "https://oauth.vk.ru/blank.html", "https://oauth.vk.ru/blank.html#access_token=abc&expires_in=0",
+            "https://oauth.vk.ru/blank.html#error=access_denied", "remixsid=s; p=x"] {
+            let why = pasted_token(bad).unwrap_err();
+            assert!(why.contains("access_token="), "{bad:?}: {why}");
+        }
+        // a refusal never repeats the text: it is a secret
+        assert!(!pasted_token(&expiring).unwrap_err().contains(&token));
+    }
+
+    /// Card p3-vk-url: the whole address is a token whichever field it came in (the panel's paste sends anything but a bare token
+    /// as cookies), VK names the account (`users.get`), and only the bare token is kept; a refused one asks VK nothing.
+    #[tokio::test]
+    async fn a_sign_in_address_is_a_token_in_either_field_and_only_the_token_is_kept() {
+        let token = format!("vk1.a.{}", "Zy9_x-W.v8".repeat(3));
+        let address = format!("https://oauth.vk.ru/blank.html#access_token={token}&expires_in=0&user_id=42");
+        for (n, given) in [
+            Given { cookies: String::new(), token: address.clone(), via: "paste".into() },
+            Given { cookies: format!("{}\r\n{}", &address[..50], &address[50..]), token: String::new(), via: "paste".into() },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = dir(&format!("address-{n}"));
+            let script = Arc::new(Script::default());
+            let vk = server(&dir, &script);
+            script.answer("users.get", serde_json::json!({"response": [{"id": 1107426886u64}]}));
+            let status = vk.give(given).await.unwrap();
+            assert_eq!((status.state, status.user_id.as_str()), ("ok", "1107426886"), "#{n}: VK names it, not the address");
+            assert_eq!(script.methods(), vec!["users.get".to_owned()], "#{n}: no mint from «cookies»");
+            let kept = Store::new(dir.clone()).load().unwrap().unwrap();
+            assert_eq!((kept.token.as_str(), kept.cookies.as_str()), (token.as_str(), ""), "#{n}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        let dir = dir("address-refused");
+        let script = Arc::new(Script::default());
+        let vk = server(&dir, &script);
+        for given in [
+            Given { cookies: String::new(), token: address.replace("expires_in=0", "expires_in=86400"), via: String::new() },
+            Given { cookies: "https://oauth.vk.ru/blank.html#payload=%7B%22type%22%3A%22silent_token%22%7D".into(), token: String::new(), via: String::new() },
+        ] {
+            let error = vk.give(given).await.unwrap_err().to_string();
+            assert!(!error.contains(&token), "{error}");
+        }
+        assert!(script.methods().is_empty(), "a refused address asks VK nothing");
+        assert!(!dir.join(SEALED_FILE).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Card p3-vk-url: a captcha VK asks the account for is said on its card — when it asked — until the account's next success.
+    #[tokio::test(start_paused = true)]
+    async fn a_captcha_is_said_in_the_status_until_the_next_success() {
+        let dir = dir("captcha");
+        let script = Arc::new(Script::default());
+        let vk = server(&dir, &script);
+        vk.give(given_cookies(&script)).await.unwrap();
+        assert_eq!(vk.status().captcha, None);
+        script.answer("messages.getCallToken", serde_json::json!({"error": {"error_code": 14, "error_msg": "Captcha needed"}}));
+        assert!(matches!(vk.issue("pw", DeviceKey::Legacy, 10, Asker::Connected).await.unwrap_err(), Refused::Limited(_)));
+        let status = vk.status();
+        assert!(status.captcha.is_some_and(|at| at + 5 >= now_secs()), "{status:?}");
+        assert_eq!(status.state, "ok", "a captcha is no refused account");
+        assert!(serde_json::to_value(&status).unwrap()["captcha"].is_u64(), "an int on the wire: swg-noded's row drops bools");
+        session_answers(&script);
+        script.answer("vchat.startConversation", serde_json::json!({}));
+        script.answer("vchat.getConversationParams", params("10.0.0.1"));
+        session_answers(&script);
+        script.answer("vchat.getConversationParams", params("10.0.0.2"));
+        vk.issue("pw", DeviceKey::Legacy, 10, Asker::Connected).await.unwrap();
+        assert_eq!(vk.status().captcha, None, "the next success clears it");
+        assert!(serde_json::to_value(vk.status()).unwrap().get("captcha").is_none(), "absent when none");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test(start_paused = true)]
