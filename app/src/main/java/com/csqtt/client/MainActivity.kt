@@ -57,6 +57,8 @@ class MainActivity : ComponentActivity() {
     companion object {
         /** A tab to show at once (the tile's «Заполните настройки…» opens «Туннель»: P3 B6b-3, F-TileWidget). */
         const val EXTRA_TAB = "com.csqtt.client.TAB"
+        /** S9: a message's notification was tapped — the list of the servers' messages opens. */
+        const val EXTRA_MESSAGES = "com.csqtt.client.MESSAGES"
 
         @Volatile
         var activeActivities = 0
@@ -153,6 +155,7 @@ class MainActivity : ComponentActivity() {
             importCsqttLink(intent)
             openServer(intent)
             openTab(intent)
+            openMessages(intent)
         }
 
         TunnelManager.initObservers(this)
@@ -204,7 +207,11 @@ class MainActivity : ComponentActivity() {
                     Shell(
                         hasServer = hasServer,
                         headerActions = {
-                            if (nav.tab == Tab.Home) HomeLayoutSwitch(homeLayout)
+                            if (nav.tab == Tab.Home) {
+                                // S9: the way to the servers' messages, while one is stored
+                                com.csqtt.client.ui.home.HomeMessagesButton()
+                                HomeLayoutSwitch(homeLayout)
+                            }
                             HeaderActions()
                         },
                         tabContent = { tab -> LegacyTab(tab, homeLayout, tunnelLeft) },
@@ -262,6 +269,14 @@ class MainActivity : ComponentActivity() {
         importCsqttLink(intent)
         openServer(intent)
         openTab(intent)
+        openMessages(intent)
+    }
+
+    /** [EXTRA_MESSAGES], read once: a recreate must not open the list again. */
+    private fun openMessages(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_MESSAGES, false) != true) return
+        intent.removeExtra(EXTRA_MESSAGES)
+        nav.open(Routes.messages())
     }
 
     /** [EXTRA_TAB], read once: a recreate must not bring the user back to it. */

@@ -645,6 +645,8 @@ private fun ListNotice(notice: HomeNotice, view: HomeView) {
             }
         }
         is HomeNotice.ServerQuestion -> ServerQuestionCard(notice.title, notice.text, notice.action, { actions.openServer(notice.vps) }, tone = notice.tone)
+        // S9 (F-HomeMessage): the newest unread message of a server, under the figures
+        is HomeNotice.ServerMessage -> MessageCard(notice.message, actions.openMessages) { actions.readMessage(notice.message) }
         // drawn in the state's own block: the button under the status, the network or the work in the timer's place
         HomeNotice.Captcha, is HomeNotice.PausedOn, is HomeNotice.PausedFor -> Unit
     }

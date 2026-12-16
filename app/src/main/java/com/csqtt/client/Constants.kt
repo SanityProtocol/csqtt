@@ -159,6 +159,10 @@ object CsqttConstants {
         // B5f2: «Запомнить «<сеть>»?», quietly, while the app is not in front
         const val WIFI_CHANNEL_ID = "csqtt_wifi_networks_v1"
         const val WIFI_OFFER_NOTIFICATION_ID = 5
+
+        // S9 (card p3-b8-notices): a message of a profile's server, while the app is not in front (6–8 are «Сервер»'s)
+        const val MESSAGES_CHANNEL_ID = "csqtt_server_messages_v1"
+        const val MESSAGES_NOTIFICATION_ID = 9
     }
 
     object Widget {

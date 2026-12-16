@@ -1364,4 +1364,26 @@
     <string name="server_panel_password_hidden">Пароль скрыт</string>
     <string name="server_panel_show">Показать</string>
     <string name="server_panel_hide">Скрыть</string>
+    <!-- S9 (card p3-b8-notices): the servers' messages — F-HomeMessage, F-Messages, F-Notifications -->
+    <string name="channel_messages">CSQTT: сообщения от сервера</string>
+    <string name="channel_messages_about">Сообщения владельца сервера, к которому вы подключаетесь</string>
+    <string name="messages_notice_title">Сообщение от сервера</string>
+    <string name="messages_notice_line">%1$s: %2$s</string>
+    <string name="messages_notice_read">Прочитать</string>
+    <string name="messages_home_title">Сообщение от сервера</string>
+    <string name="messages_home_all">Все сообщения</string>
+    <string name="messages_home_read">Прочитано</string>
+    <string name="messages_header">Сообщения от сервера</string>
+    <plurals name="messages_header_unread">
+        <item quantity="one">Сообщения от сервера, новое: %d</item>
+        <item quantity="few">Сообщения от сервера, новых: %d</item>
+        <item quantity="many">Сообщения от сервера, новых: %d</item>
+        <item quantity="other">Сообщения от сервера, новых: %d</item>
+    </plurals>
+    <string name="messages_title">Сообщения от сервера</string>
+    <string name="messages_none">Сообщений больше нет: их срок вышел или сервер их удалил.</string>
+    <string name="messages_new">новое</string>
+    <string name="messages_read">прочитано</string>
+    <string name="messages_links_note">Ссылки в сообщениях не нажимаются; текст можно скопировать.</string>
+    <string name="messages_close">Закрыть</string>
 </resources>

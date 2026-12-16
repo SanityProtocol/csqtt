@@ -278,6 +278,16 @@ internal fun HomeOne(view: HomeView) {
                                     if (notice.tone != null && notice.text.isNotEmpty()) NoteLine(notice.text, colors.muted)
                                     TextBtn(stringResource(R.string.server_question_go), { view.actions.openServer(notice.vps) })
                                 }
+                                // S9: a server's message under the time, as every note here: what it is, whose, and its words
+                                is HomeNotice.ServerMessage -> {
+                                    NoteLine(stringResource(R.string.messages_home_title), colors.accentText)
+                                    NoteLine(messageMeta(notice.message), colors.muted)
+                                    Text(notice.message.message.text, style = Type.body, color = colors.text, textAlign = TextAlign.Center)
+                                    NoteButtons {
+                                        TextBtn(stringResource(R.string.messages_home_all), view.actions.openMessages)
+                                        TextBtn(stringResource(R.string.messages_home_read), { view.actions.readMessage(notice.message) })
+                                    }
+                                }
                                 HomeNotice.NotificationsOff, is HomeNotice.Outcome -> Unit
                             }
                         }
@@ -334,7 +344,7 @@ internal fun HomeOne(view: HomeView) {
                         }
                         is HomeNotice.PausedOn, is HomeNotice.PausedFor, HomeNotice.WifiNameUnknown, is HomeNotice.WifiOffer,
                         is HomeNotice.Stopped, HomeNotice.Captcha, HomeNotice.NeedLink, HomeNotice.NeedAccount, HomeNotice.NeedLinkAndAccount,
-                        is HomeNotice.ServerQuestion -> Unit
+                        is HomeNotice.ServerQuestion, is HomeNotice.ServerMessage -> Unit
                     }
                 }
             }

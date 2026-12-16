@@ -407,6 +407,8 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         private val RECEIVED_HASHES = profileString("received_hashes")
         // when the server last sent this profile its set (wall clock, ms): the line under the owner's hashes says it
         private val RECEIVED_HASHES_AT = profileLong("received_hashes_at")
+        // S9 (card p3-b8-notices): the messages the profile's server last sent, as NoticeStore keeps them (a JSON list)
+        private val SERVER_NOTICES = profileString("server_notices")
         private val SUBSCRIPTION_URL = profileString("subscription_url")
         private val SUBSCRIPTION_TITLE = profileString("subscription_title")
         private val SUBSCRIPTION_UUID = profileString("subscription_uuid")
@@ -1971,9 +1973,18 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
          * verify V1 — the subscription refresh, the imports and the settings JSON all write through here).
          */
         internal fun writeLinkKeys(prefs: MutablePreferences, profile: Int, link: String) {
-            if (prefs[getProfileKey(CSQTT_LINK, profile)] != link) dropReceivedHashes(prefs, profile)
+            val old = prefs[getProfileKey(CSQTT_LINK, profile)]
+            if (old != link) dropReceivedHashes(prefs, profile)
+            // S9: the messages are the server's and the password's: another server or key drops them (the new one's come
+            // with its first connection); a link rewritten for its title, its calls or its provider keeps them, read marks
+            // and all (B8's review, F5: a subscription refresh after such a change brought every read message back as new)
+            if (old != null && linkServer(old) != linkServer(link)) prefs.remove(getProfileKey(SERVER_NOTICES, profile))
             prefs[getProfileKey(CSQTT_LINK, profile)] = link
         }
+
+        /** A link's server and password: where its messages come from. */
+        private fun linkServer(link: String): Triple<String, Int, String>? =
+            parseCsqttLink(link)?.let { Triple(it.host.lowercase(), it.port, it.password) }
 
         /**
          * The panel of [profile]'s server: an owner profile that holds its server's panel address, web password and
@@ -2610,6 +2621,18 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         }
 
         /** The name the user gave in «Переименовать» (P3 B2), else the one the profile has without it. */
+        /** S9: where [profile]'s messages are kept. */
+        internal fun serverNoticesKey(profile: Int) = getProfileKey(SERVER_NOTICES, profile)
+
+        /** S9: the live messages of every profile, one entry a message (NoticeStore.listed), newest first. */
+        internal fun profileMessages(prefs: Preferences, nowMs: Long): List<ProfileMessage> = NoticeStore.listed(
+            (CsqttConstants.Profiles.MIN_INDEX..CsqttConstants.Profiles.MAX_INDEX).mapNotNull { profile ->
+                val held = prefs[getProfileKey(SERVER_NOTICES, profile)] ?: return@mapNotNull null
+                Triple(profile, profileDisplayName(prefs, profile), NoticeStore.decode(held))
+            },
+            nowMs,
+        )
+
         internal fun profileDisplayName(prefs: Preferences, profile: Int): String =
             prefs[getProfileKey(PROFILE_NAME_OVERRIDE, profile)]?.takeIf { it.isNotBlank() } ?: storedProfileName(prefs, profile)
 
@@ -3774,6 +3797,43 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
      */
     internal suspend fun saveFormLink(link: String, epoch: Int) = editForm(linkForm = true, epoch) { profile ->
         if (link.isEmpty()) writeLinkKeys(this, profile, "") else importLinkKeys(this, link, target = profile)
+    }
+
+    /**
+     * S9 (card p3-b8-notices): the server's whole [set] for [profile] replaces what it held (NoticeStore.merge); the messages
+     * new to the phone, for the notification. Expired ones leave the list here.
+     */
+    internal suspend fun saveServerNotices(profile: Int, set: List<ServerMessage>, nowMs: Long): List<ServerMessage> {
+        var fresh = emptyList<ServerMessage>()
+        dataStore.edit { prefs ->
+            val key = getProfileKey(SERVER_NOTICES, profile)
+            val held = NoticeStore.decode(prefs[key])
+            val others = (CsqttConstants.Profiles.MIN_INDEX..CsqttConstants.Profiles.MAX_INDEX)
+                .filter { it != profile }
+                .flatMap { NoticeStore.decode(prefs[getProfileKey(SERVER_NOTICES, it)]) }
+            val (merged, new) = NoticeStore.mergeAcross(held, set, others, nowMs)
+            fresh = new
+            // written only when it changed: a set that repeats what the profile holds wakes no reader of the store (F6)
+            if (merged != held) {
+                if (merged.isEmpty()) prefs.remove(key) else prefs[key] = NoticeStore.encode(merged)
+            }
+        }
+        return fresh
+    }
+
+    /** S9: every profile's live messages, newest first (by when they came) — Home's card and icon, the list, the notification. */
+    internal val serverMessages: Flow<List<ProfileMessage>> = dataStore.data.map { prefs -> profileMessages(prefs, System.currentTimeMillis()) }
+
+    /** S9: [only] read (null: all of them), in every profile that holds it — Home's «Прочитано», the list opened. */
+    internal suspend fun markServerMessagesRead(only: ServerMessage? = null) {
+        dataStore.edit { prefs ->
+            for (profile in CsqttConstants.Profiles.MIN_INDEX..CsqttConstants.Profiles.MAX_INDEX) {
+                val key = getProfileKey(SERVER_NOTICES, profile)
+                val held = NoticeStore.decode(prefs[key] ?: continue)
+                val marked = NoticeStore.markRead(held, only)
+                if (marked != held) prefs[key] = NoticeStore.encode(marked)
+            }
+        }
     }
 
     /** S8: true when [profile]'s stored set changed (written only for a link profile). */

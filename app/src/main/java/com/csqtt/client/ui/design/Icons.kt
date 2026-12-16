@@ -57,6 +57,8 @@ internal object Icons {
     val more by stroke(circle(12f, 5f, 1f), circle(12f, 12f, 1f), circle(12f, 19f, 1f))
     // «Главная» (B1): the layout's switch, the profiles' order, a pin, and the marks of its cards
     val viewList by stroke("M4 6h.01", "M4 12h.01", "M4 18h.01", "M9 6h11", "M9 12h11", "M9 18h11")
+    // S9: a message of the server (F-HomeMessage, the header's way to the list)
+    val message by stroke("M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z")
     val viewOne by stroke(
         "M8.5 4h7a4.5 4.5 0 0 1 4.5 4.5v7a4.5 4.5 0 0 1-4.5 4.5h-7A4.5 4.5 0 0 1 4 15.5v-7A4.5 4.5 0 0 1 8.5 4z",
         "M10.4 9.7 12.5 8.3v7.4",

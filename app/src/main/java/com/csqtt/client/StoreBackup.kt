@@ -41,7 +41,9 @@ internal object StoreBackup {
 
     /** Keys the generic copy skips: ciphertexts and their plain twins (each handled by name). */
     private val notCopied: Set<String> by lazy {
-        declarations.keys.filterTo(HashSet()) { it.endsWith(ENCRYPTED) || it in secretNames } + CONNECTION_PASSWORD_LOCAL
+        // S9: a profile's server messages are not copied — the next connection brings its server's set again
+        declarations.keys.filterTo(HashSet()) { it.endsWith(ENCRYPTED) || it in secretNames } + CONNECTION_PASSWORD_LOCAL +
+            SettingsStore.serverNoticesKey(0).name
     }
 
     fun isBackup(json: String): Boolean =

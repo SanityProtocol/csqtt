@@ -60,6 +60,8 @@ object TunnelEventParser {
         /** S8: the owner's hashes the server sent, already checked (ReceivedHashes). */
         /** [prov]: the server's «Провайдер» the push names (card p3-dion). */
         data class Hashes(val hashes: List<String>, val prov: String = com.csqtt.client.Provider.VK) : Event()
+        /** S9 (card p3-b8-notices): the server's whole set of messages for the run's password, its JSON as sent. */
+        data class Notices(val json: String) : Event()
         /** «С сервера»: TURN logins the server gave the run ([json], the server's own), [groups] of them; for the cache. */
         data class ServerLogins(val json: String, val groups: Int) : Event() {
             override fun toString(): String = "ServerLogins(groups=$groups)"
@@ -120,6 +122,7 @@ object TunnelEventParser {
             "CONFIG" -> Event.Config(payload.optString("config", ""))
             "ROUTING" -> Event.Routing(payload.optString("routing", ""))
             "HASHES" -> payload.optString("hashes", "").let { json -> ReceivedHashes.parse(json)?.let { Event.Hashes(it, ReceivedHashes.provOf(json)) } }
+            "NOTICES" -> payload.optString("notices", "").takeIf { it.isNotEmpty() }?.let { Event.Notices(it) }
             "TURN_LOGINS" -> serverLoginsOf(payload)?.let { json ->
                 val groups = runCatching { JSONObject(json).optJSONArray("groups")?.length() ?: 0 }.getOrDefault(-1)
                 if (groups <= 0) null else Event.ServerLogins(json, groups)

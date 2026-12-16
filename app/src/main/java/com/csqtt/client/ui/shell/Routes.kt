@@ -124,6 +124,8 @@ internal object Routes {
     const val ABOUT = "about"
     const val LICENCES = "licences"
     const val MONITOR = "monitor"
+    // S9 (card p3-b8-notices): «Сообщения от сервера», from Home's card and its header icon, and from the notification
+    const val MESSAGES = "messages"
 
     /** A run's question that is no offer of an installation's: «Создать новый», and «Исправить» a problem of the box. */
     const val CONFIRM_CREATE = "create"
@@ -256,6 +258,7 @@ internal object Routes {
     fun about() = Dest(ABOUT, Layer.Screen)
     fun licences() = Dest(LICENCES, Layer.Screen)
     fun monitor() = Dest(MONITOR, Layer.Sheet)
+    fun messages() = Dest(MESSAGES, Layer.Sheet)
 
     /** «Восстановить полную копию?» of the file [PendingRestore] keeps under [id] (U4). */
     fun restoreConfirm(id: String) = Dest(RESTORE_CONFIRM, Layer.Dialog, id)
@@ -314,6 +317,7 @@ internal object Routes {
         ABOUT to { _, close -> AboutScreen(close) },
         LICENCES to { _, close -> LicencesScreen(close) },
         MONITOR to { _, close -> MonitorSheet(close) },
+        MESSAGES to { _, close -> com.csqtt.client.ui.home.MessagesSheet(close) },
     )
 
     /** Set by instrumented tests only: routes of their own beside the app's. */

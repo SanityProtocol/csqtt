@@ -41,6 +41,8 @@ import com.csqtt.client.ConnectionVisuals
 import com.csqtt.client.CsqttConstants
 import com.csqtt.client.DeployOwner
 import com.csqtt.client.PasswordFix
+import com.csqtt.client.ProfileMessage
+import com.csqtt.client.ServerMessageNotice
 import com.csqtt.client.RunRequest
 import com.csqtt.client.StopCause
 import com.csqtt.client.Work
@@ -135,6 +137,10 @@ internal class HomeActions(
     /** Card p3-dion (D34, D35): «Включить «С сервера»», «Выбрать VK». */
     val toServer: () -> Unit = {},
     val toVk: () -> Unit = {},
+    /** S9: «Все сообщения» — the list of the servers' messages. */
+    val openMessages: () -> Unit = {},
+    /** S9: «Прочитано» — the message leaves «Главная»; the next unread one takes its place. */
+    val readMessage: (ProfileMessage) -> Unit = {},
 )
 
 /**
@@ -185,6 +191,8 @@ internal fun HomeTab(
     val owners = LocalOwners.current
     val questions by owners.questions.pending.collectAsStateWithLifecycle()
     val pausedFor by TunnelManager.pausedForWork.collectAsStateWithLifecycle()
+    // S9: the servers' messages; the newest unread one stands on «Главная»
+    val serverMessages by store.serverMessages.collectAsStateWithLifecycle(initialValue = emptyList())
     // the server refused the password: what can be done about it, for the profile the run was on (P3 B4b-2)
     val refused = (state as? ConnectionState.Failed)?.reason == StopCause.PASSWORD_REFUSED
     val fix by produceState<PasswordFix?>(null, refused, state) {
@@ -216,6 +224,7 @@ internal fun HomeTab(
             },
             vkHas = connectionHeld.vkHas(connectionIdentity ?: VkIdentity.Auto),
             ownCall = connectionAccess == VkAccess.Around,
+            message = serverMessages.firstOrNull { !it.message.read },
             serverOffers = serverCallsOffered(
                 connectionAccess ?: VkAccess.Around, connectionLinkMode,
                 connectionLinkCalls,
@@ -309,6 +318,14 @@ internal fun HomeTab(
             addVps = {
                 owners.deploy.showForm(DeployOwner.NEW_VPS)
                 nav.select(Tab.Server)
+            },
+            openMessages = { nav.open(Routes.messages()) },
+            // on the app's scope: the mark is stored even if the screen goes the same moment
+            readMessage = { shown ->
+                TunnelManager.scope.launch {
+                    store.markServerMessagesRead(shown.message)
+                    ServerMessageNotice.cancel(context.applicationContext)
+                }
             },
         ),
         moves = settled && motion,

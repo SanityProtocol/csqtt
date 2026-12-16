@@ -80,6 +80,12 @@ internal sealed interface HomeNotice {
      * (the operator, 2026-12-01). [vps]: the VPS record it is about.
      */
     data class ServerQuestion(val title: String, val text: String, val action: String, val vps: Int?, val tone: Tone? = null) : HomeNotice
+
+    /**
+     * S9 (card p3-b8-notices; F-HomeMessage): the newest message of a profile's server that is not read yet — it stands
+     * until «Прочитано», the next unread one after it; «Все сообщения» opens the list.
+     */
+    data class ServerMessage(val message: ProfileMessage) : HomeNotice
 }
 
 internal fun homeNotices(
@@ -120,6 +126,8 @@ internal fun homeNotices(
     serverOffers: Boolean = false,
     /** Card p3-dion-account: the connection is on «Свой звонок» — a provider stop never offers the way it is on. */
     ownCall: Boolean = false,
+    /** S9: the newest unread message of any profile's server, if one is. */
+    message: ProfileMessage? = null,
 ): List<HomeNotice> = buildList {
     if (!notificationsEnabled) add(HomeNotice.NotificationsOff)
     for (question in questions) {
@@ -171,6 +179,7 @@ internal fun homeNotices(
             add(HomeNotice.Outcome(it, bad = meta.lastError.isNotEmpty(), warn = meta.lastError.isEmpty(), certOf = meta.url.takeIf { meta.refused != null }))
         }
     }
+    message?.let { add(HomeNotice.ServerMessage(it)) }
 }
 
 /**

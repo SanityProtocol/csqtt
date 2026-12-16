@@ -1307,6 +1307,27 @@ object TunnelManager {
                     }
                 }
             }
+            is TunnelEventParser.Event.Notices -> {
+                // S9 (card p3-b8-notices): the server's whole set for the run's profile replaces what it held; what is new
+                // to the phone is told by a notification while the app is not in front («Главная» shows it otherwise)
+                val profile = sourceProfile
+                val set = NoticeStore.parseSet(event.json, System.currentTimeMillis())
+                if (profile >= 0 && set != null) {
+                    activeContext()?.let { ctx ->
+                        activeScope.launch {
+                            val store = SettingsStore(ctx)
+                            val fresh = runCatching { store.saveServerNotices(profile, set, System.currentTimeMillis()) }.getOrDefault(emptyList())
+                            if (fresh.isNotEmpty()) {
+                                updateProcessLog(identity, "server_notices", "[OK] Сообщения сервера: новых ${fresh.size}", 40, false, LogLevel.OK)
+                                if (!MainActivity.isForeground) {
+                                    val newest = store.serverMessages.first().firstOrNull { shown -> fresh.any { NoticeStore.sameMessage(it, shown.message) } }
+                                    if (newest != null) ServerMessageNotice.post(ctx, newest)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             is TunnelEventParser.Event.Routing -> {
                 val routingJsonStr = event.routing.trim()
                 if (routingJsonStr.isNotEmpty()) {
