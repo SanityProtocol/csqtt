@@ -20,8 +20,9 @@ class TunnelLogPolicyTest {
     fun theWaitForTheServerReachesTheLog() {
         val wait = "server_wait" to true
         assertEquals(wait, serverWaitRecord("[СЕРВЕР] Сервер не отвечает ни на одном потоке — ожидание сервера"))
-        assertEquals(wait, serverWaitRecord("[СЕРВЕР] Сервер сообщил об остановке — ожидание сервера"))
         assertEquals(wait, serverWaitRecord("[СЕРВЕР] Сервер не ответил на подключение — ожидание сервера"))
+        // a stop the server announced — the user's own «Перезапустить», an update — is no fault (review B's F3)
+        assertEquals("server_wait" to false, serverWaitRecord("[СЕРВЕР] Сервер сообщил об остановке — ожидание сервера"))
         assertEquals("server_back" to false, serverWaitRecord("[СЕРВЕР] Сервер снова отвечает (ожидание 12 с) — потоки подключаются"))
         assertEquals("server_no_answer" to false, serverWaitRecord("[СЕРВЕР] Не отвечают ни сервер, ни VK — проверка сети"))
         // the tries and the roll calls stay in the core's own log

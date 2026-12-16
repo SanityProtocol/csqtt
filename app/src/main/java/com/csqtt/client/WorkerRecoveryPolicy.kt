@@ -3,6 +3,21 @@ package com.csqtt.client
 internal class WorkerRecoveryPolicy(
     private val minimumPeak: Int = CsqttConstants.Tunnel.WORKERS_PER_GROUP,
 ) {
+    companion object {
+        /** A fall to zero: the core's own repair has this long before the app restarts it. */
+        const val CONFIRMATION_MS = 4_000L
+
+        /**
+         * Card p3-server-gone (review B's F1): a wake with no stream left — the core makes them again, and a server that went
+         * silent in the sleep is said (STATS `waiting`) only once a new stream's handshake met the core's 4 s of silence
+         * (session.rs DTLS_SILENT_SERVER) after its allocation: the check waits past both, so the app restarts no core (new
+         * VK logins) that would have waited for its server.
+         */
+        const val AFTER_WAKE_MS = 10_000L
+
+        fun confirmationMs(afterWake: Boolean): Long = if (afterWake) AFTER_WAKE_MS else CONFIRMATION_MS
+    }
+
     private var peak = 0
     private var armedTarget = 0
 

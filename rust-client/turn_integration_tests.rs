@@ -4649,10 +4649,13 @@ async fn assert_session_refused(
     let cancel = CancellationToken::new();
     let pool = PacketPool::new(96);
     let stats = Arc::new(Stats::default());
-    // card p3-server-gone: the stream is one of a run whose other stream holds a session — a start nothing answers then
-    // ends in its GETCONF's timeout, as before; a start with none waits for its server (the operator 2026-12-16: «Same
-    // wait for all», a down server, a password the server does not know and a WRAP start to «Только DTLS» alike)
-    stats.active_connections.store(1, Ordering::Relaxed);
+    // card p3-server-gone: a WRAP start nothing answers is silence, and alone it waits for its server (the operator
+    // 2026-12-16: «Same wait for all») — so a WRAP stream here is one of a run whose other stream holds a session, where it
+    // still ends in its GETCONF's timeout. A DTLS start the server answered is no silence: it runs alone, and its GETCONF's
+    // timeout ends it as before (review B's F2: a lone answered start never waits)
+    if srtp_mode == SrtpMode::Wrap {
+        stats.active_connections.store(1, Ordering::Relaxed);
+    }
     let wrap_key = derive_wrap_key(wrap_pwd).unwrap();
     let (dispatcher, local_port) = Dispatcher::start(
         "127.0.0.1:0",
@@ -6545,6 +6548,10 @@ struct RelayCut {
     data: AtomicBool,
     all: AtomicBool,
     allocates: AtomicU64,
+    /// the client's address and its channel, once bound: a case passes datagrams to the client through them
+    client: std::sync::OnceLock<(SocketAddr, u16)>,
+    /// when each of the client's DTLS handshakes began: a ClientHello in a record numbered 0 (its resends count up)
+    hellos: std::sync::Mutex<Vec<tokio::time::Instant>>,
 }
 
 async fn relay_turn_channel_that_can_be_cut(relay: Arc<UdpSocket>, peer: SocketAddr, stop: CancellationToken, cut: Arc<RelayCut>) {
@@ -6560,6 +6567,7 @@ async fn relay_turn_channel_that_can_be_cut(relay: Arc<UdpSocket>, peer: SocketA
         .send_to(&empty_authenticated_success(CHANNEL_BIND_SUCCESS, channel_request.transaction()), client)
         .await
         .unwrap();
+    let _ = cut.client.set((client, channel));
     let mut buffer = [0u8; 65_535];
     loop {
         tokio::select! {
@@ -6569,6 +6577,15 @@ async fn relay_turn_channel_that_can_be_cut(relay: Arc<UdpSocket>, peer: SocketA
                 let wire = &buffer[..length];
                 if cut.all.load(Ordering::Acquire) {
                     continue;
+                }
+                if source == client
+                    && let Some(payload) = parse_channel_payload(wire, channel)
+                    && payload.len() > 13
+                    && payload[0] == 22
+                    && payload[13] == 1
+                    && payload[5..11].iter().all(|byte| *byte == 0)
+                {
+                    cut.hellos.lock().unwrap().push(tokio::time::Instant::now());
                 }
                 if source == peer {
                     if !cut.data.load(Ordering::Acquire) {
@@ -6618,6 +6635,7 @@ async fn relay_turn_channel_that_can_be_cut(relay: Arc<UdpSocket>, peer: SocketA
 /// thread: the run's words are the thread's in a test.
 struct GoneRun {
     cut: Arc<RelayCut>,
+    relay: Arc<UdpSocket>,
     config_rx: tokio::sync::mpsc::Receiver<String>,
     dispatcher: Arc<Dispatcher>,
     cancel: CancellationToken,
@@ -6626,12 +6644,16 @@ struct GoneRun {
 }
 
 async fn a_gone_run(peer: SocketAddr, generation: u64, cut_from_start: bool) -> GoneRun {
+    a_gone_run_in(peer, generation, cut_from_start, SrtpMode::Dtls).await
+}
+
+async fn a_gone_run_in(peer: SocketAddr, generation: u64, cut_from_start: bool, srtp_mode: SrtpMode) -> GoneRun {
     let relay = Arc::new(UdpSocket::bind("0.0.0.0:0").await.unwrap());
     let endpoint = format!("turn:127.0.0.1:{}?transport=udp", relay.local_addr().unwrap().port());
     let cut = Arc::new(RelayCut::default());
     cut.data.store(cut_from_start, Ordering::Release);
     let relay_stop = CancellationToken::new();
-    tokio::spawn(relay_turn_channel_that_can_be_cut(relay, peer, relay_stop.clone(), cut.clone()));
+    tokio::spawn(relay_turn_channel_that_can_be_cut(relay.clone(), peer, relay_stop.clone(), cut.clone()));
     crate::server_watch::reset();
     crate::call_traffic::rest(true);
     let cancel = CancellationToken::new();
@@ -6658,7 +6680,7 @@ async fn a_gone_run(peer: SocketAddr, generation: u64, cut_from_start: bool) -> 
             turn_port: None,
             turn_transport: TurnTransportMode::Udp,
             dpi_split: crate::dpi_split::DpiSplit::OFF,
-            srtp_mode: SrtpMode::Dtls,
+            srtp_mode,
             local_port: Arc::from(local_port),
             password: password.clone(),
             device_id: None,
@@ -6697,7 +6719,7 @@ async fn a_gone_run(peer: SocketAddr, generation: u64, cut_from_start: bool) -> 
             configured_workers: 0,
         },
     ));
-    GoneRun { cut, config_rx, dispatcher, cancel, relay_stop, session }
+    GoneRun { cut, relay, config_rx, dispatcher, cancel, relay_stop, session }
 }
 
 impl GoneRun {
@@ -6794,6 +6816,45 @@ async fn a_start_whose_server_is_never_heard_from_waits_on_its_allocation() {
     run.relay_stop.cancel();
 }
 
+/// Card p3-server-gone (review A's F1): what reached a waiting stream's allocation while no session read it is dropped
+/// before the next try's handshake — here DTLS-looking junk the relay passes during the wait (a WRAP server's last words
+/// would authenticate under the same keys): the try is still a silent server's, given up at DTLS's 4 s, not a handshake
+/// that heard something and runs to its 8 s deadline.
+#[tokio::test]
+async fn a_try_starts_on_an_empty_ring() {
+    let run = a_gone_run(SocketAddr::from(([127, 0, 0, 1], 9)), 20_261_223, true).await;
+    run.until(Duration::from_secs(10), "the start waits for its server", crate::server_watch::waiting).await;
+    let (client, channel) = *run.cut.client.get().expect("the channel is bound");
+    for number in 0..5u8 {
+        let junk = [23, 0xfe, 0xfd, 0, 1, 0, 0, 0, 0, 0, number, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8];
+        run.relay.send_to(&channel_data(channel, &junk), client).await.unwrap();
+    }
+    let hellos = |count: usize| run.cut.hellos.lock().unwrap().len() >= count;
+    run.until(Duration::from_secs(5), "the first try", || hellos(2)).await;
+    run.until(Duration::from_secs(16), "the second try", || hellos(3)).await;
+    let starts = run.cut.hellos.lock().unwrap().clone();
+    let between = starts[2] - starts[1];
+    // a silent try is 4 s and the gap 4–4.5 s; one that heard the junk ran 8 s
+    assert!(between < Duration::from_millis(10_500), "the first try ran {between:?}: it heard what came while it waited");
+    run.cancel.cancel();
+    run.relay_stop.cancel();
+}
+
+/// Card p3-server-gone (§2.4b, its WRAP half; review B's F2): a WRAP start whose GETCONF nothing answers, while no stream of
+/// the run has a session, waits on its allocation as a silent DTLS start does — once its GETCONF's schedule ran out — and
+/// its tries go on the one allocation.
+#[tokio::test]
+async fn a_wrap_start_whose_server_is_never_heard_from_waits_on_its_allocation() {
+    let run = a_gone_run_in(SocketAddr::from(([127, 0, 0, 1], 9)), 20_261_222, true, SrtpMode::Wrap).await;
+    let began = run.until(Duration::from_secs(12), "the WRAP start waits for its server", crate::server_watch::waiting).await;
+    assert!(began >= Duration::from_secs(5), "waited after {began:?}, before the GETCONF's schedule ran out");
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert!(!run.session.is_finished(), "the session ended where it waits");
+    assert_eq!(run.cut.allocates.load(Ordering::Acquire), 1, "a try took a new allocation");
+    run.cancel.cancel();
+    run.relay_stop.cancel();
+}
+
 /// Card p3-server-gone (plan §2.2 verdict c): the relay itself silent — no answer from the server and none from VK's side
 /// — is no server gone: the run does not wait (the TURN layer's own failures act).
 #[tokio::test]
@@ -6805,6 +6866,7 @@ async fn a_silent_relay_is_no_server_gone() {
     run.until(Duration::from_secs(5), "the stream registers", || run.dispatcher.active_count() == 1).await;
     run.cut.all.store(true, Ordering::Release);
     tokio::time::sleep(Duration::from_secs(14)).await;
+    assert!(crate::server_watch::roll_calls() >= 1, "no roll call ran: the case would hold nothing (review B's F8)");
     assert!(!crate::server_watch::waiting(), "a silent relay read as a gone server");
     run.end().await;
 }

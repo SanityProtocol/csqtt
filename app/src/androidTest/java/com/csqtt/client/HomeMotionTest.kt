@@ -161,6 +161,31 @@ class HomeMotionTest {
     }
 
     /**
+     * Card p3-server-gone (the operator's Q2 «A»; the live proof found «Одно подключение» without it): the wait for the
+     * server says, under the time, that the VPN comes back by itself — in both layouts.
+     */
+    @Test
+    fun theWaitForTheServerSaysItsLineInBothLayouts() {
+        for (layout in listOf(HomeLayout.One, HomeLayout.List)) {
+            runBlocking { store.saveHomeLayout(layout) }
+            ActivityScenario.launch(MainActivity::class.java).use {
+                compose.waitUntil(10_000) { shown("Отключено") }
+                try {
+                    connecting(); connectedWithStreamsComing()
+                    TunnelManager.activeWorkers.value = 0
+                    hidden<Boolean>("serverWaiting").value = true
+                    compose.waitUntil(5_000) { shown("Ожидание сервера") }
+                    compose.waitForIdle()
+                    assertTrue("$layout: the wait's line", shown("VPN вернётся, когда сервер ответит"))
+                } finally {
+                    hidden<Boolean>("serverWaiting").value = false
+                    off()
+                }
+            }
+        }
+    }
+
+    /**
      * The main screen has no ping (plan §0 items 22 and 24; the operator, 2026-12-01: «I will live without ping until
      * we build a proper one»): «Одно подключение», connected, has neither the «Пинг» action nor a line of its answer — the
      * ping is the lists' since card p3-b9-ping, and «Одно подключение» shows no list.

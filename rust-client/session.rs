@@ -1628,14 +1628,20 @@ async fn run_allocated_session(
             }
         }
         if !opened {
-            // the allocation's last session left its keys installed: this handshake goes in the clear, as the first did
+            // the allocation's last session left its keys installed: this handshake goes in the clear, as the first did —
+            // on an empty ring with a fresh replay window: what came while no session read it (a WRAP server's stop notice
+            // among it, under the same keys) is dropped (review A's F1)
             install_cipher_pair(&shared, (Arc::new(SessionCipher::Plain), Arc::new(SessionCipher::Plain)));
+            reader_transport = reader_transport.next_session();
+            reader_transport.receiver.drain();
             // a restarted server knows this address no more: under its lock a fresh check opens it for the hello
             if let Some(check) = allocation.ice().and_then(|ice| ice.reopen()) {
                 send_ice(&shared, &check).await;
             }
         }
         opened = false;
+        // when this session's handshake began: an answer to one begun before the run's wait says nothing of the server now
+        let handshake_started = tokio::time::Instant::now();
         let mut writer_transport = TransportWriter::new(shared.clone());
         let handshake = match install_session_ciphers(
             &shared,
@@ -1691,7 +1697,7 @@ async fn run_allocated_session(
             }
         };
         // card p3-server-gone: the server answered — a run that waited has it back
-        crate::server_watch::heard();
+        crate::server_watch::heard(handshake_started);
         drop(ticket);
         if let Some(target) = &runtime.target_workers
             && config.id > target.load(Ordering::Acquire)

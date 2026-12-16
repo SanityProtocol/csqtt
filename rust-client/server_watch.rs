@@ -76,7 +76,12 @@ pub fn is_renewal(error: &anyhow::Error) -> bool {
 
 #[derive(Default)]
 struct Wait {
+    /// the wait's start in awake time: the schedule's (2 minutes of tries at TRY_GAP are 2 minutes the phone was awake)
     since: Option<Instant>,
+    /// the same on the boot clock, which counts the phone's sleep: the figure «Логи» is told (review B's F4)
+    began: Option<crate::clock::Instant>,
+    /// the server's notice began it: its last answers to handshakes begun before say nothing of the server that comes back
+    notice: bool,
     /// the next try's time; none while a try runs (one at a time)
     next_try: Option<Instant>,
     failed: u32,
@@ -150,7 +155,13 @@ pub fn gone(cause: Cause) {
         }
         let now = Instant::now();
         let first = if cause == Cause::Notice { FIRST_TRY_AFTER_NOTICE } else { FIRST_TRY };
-        *run.lock() = Wait { since: Some(now), next_try: Some(now + first), failed: 0 };
+        *run.lock() = Wait {
+            since: Some(now),
+            began: Some(crate::clock::Instant::now()),
+            notice: cause == Cause::Notice,
+            next_try: Some(now + first),
+            failed: 0,
+        };
         run.waiting.send_replace(true);
         run.changed.notify_waiters();
         true
@@ -164,16 +175,24 @@ pub fn gone(cause: Cause) {
     }
 }
 
-/// A stream got its TUNCONF: a run that waited has its server back.
-pub fn heard() {
+/// A stream got its TUNCONF: a run that waited has its server back — unless the server's notice began the wait and the
+/// handshake began before it: a stopping server's last answer to a session it was making says nothing of the server that
+/// comes back (review A's F3; that session then ends for the wait at once, its select reading the run's word). After a roll
+/// call or a silent start, a handshake answered at all is the server alive.
+pub fn heard(handshake_started: Instant) {
     let waited = with_run(|run| {
         if !*run.waiting.borrow() {
             return None;
         }
-        let since = std::mem::take(&mut *run.lock()).since;
+        let mut wait = run.lock();
+        if wait.notice && wait.since.is_some_and(|since| handshake_started < since) {
+            return None;
+        }
+        let began = std::mem::take(&mut *wait).began;
+        drop(wait);
         run.waiting.send_replace(false);
         run.changed.notify_waiters();
-        Some(since.map_or(Duration::ZERO, |since| since.elapsed()))
+        Some(began.map_or(Duration::ZERO, |began| crate::clock::Instant::now().saturating_duration_since(began)))
     });
     if let Some(waited) = waited {
         crate::log_error!("[СЕРВЕР] Сервер снова отвечает (ожидание {} с) — потоки подключаются", waited.as_secs());
@@ -418,7 +437,8 @@ pub async fn watch(dispatcher: Arc<Dispatcher>, stats: Arc<Stats>, paused: Arc<P
             tokio::select! {
                 _ = cancel.cancelled() => return,
                 _ = words.server.changed(), if !server => {}
-                _ = demand.changed(), if !wanted => {}
+                // `wait`, not `changed`: a wish between the look above and this select is seen (review A's F7)
+                _ = demand.wait(&cancel), if !wanted => {}
                 _ = waiting.changed(), if is_waiting => {}
             }
             seen = Seen::of(&dispatcher.streams());
@@ -534,7 +554,7 @@ mod tests {
     async fn a_wait_begins_once_and_ends_at_the_first_tunconf() {
         reset();
         assert!(!waiting());
-        heard();
+        heard(Instant::now());
         assert!(!waiting(), "a TUNCONF of a run that does not wait changes nothing");
         let start = Instant::now();
         gone(Cause::Notice);
@@ -543,13 +563,13 @@ mod tests {
         tokio::time::advance(Duration::from_millis(500)).await;
         gone(Cause::Silent);
         assert_eq!(next_try(), Some(start + FIRST_TRY_AFTER_NOTICE), "a second word begins no second wait");
-        heard();
+        heard(Instant::now());
         assert!(!waiting());
         assert_eq!(next_try(), None);
         let again = Instant::now();
         gone(Cause::StartSilent);
         assert_eq!(next_try(), Some(again + FIRST_TRY));
-        heard();
+        heard(Instant::now());
     }
 
     /// One try at a time; a failed one sets the next 4 s on (and a little), 30 s once the wait is 2 minutes old; every
@@ -582,7 +602,7 @@ mod tests {
         assert!(matches!(claim(Instant::now()), Claim::Mine));
         drop(TryTicket { settled: false });
         assert!(matches!(claim(Instant::now()), Claim::Mine), "a dropped try frees the turn at once");
-        heard();
+        heard(Instant::now());
         assert!(matches!(claim(Instant::now()), Claim::Back));
     }
 
@@ -620,12 +640,68 @@ mod tests {
         }
         assert_eq!(started.elapsed(), Duration::ZERO, "at once, not at the schedule's time");
         // another stream got its TUNCONF: this one's turn is back
-        heard();
+        heard(Instant::now());
         assert!(matches!(turn(&demand, &cancel).await, Turn::Back));
         gone(Cause::Silent);
         cancel.cancel();
         assert!(matches!(turn(&demand, &cancel).await, Turn::Stop));
-        heard();
+        heard(Instant::now());
+    }
+
+    /// After the server's notice, an answer to a handshake begun before it (a stopping server's last) ends no wait; one begun
+    /// since does — and after a roll call any answer does: the server is alive (review A's F3).
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_older_than_the_notice_ends_no_wait() {
+        reset();
+        let before = Instant::now();
+        tokio::time::advance(Duration::from_millis(300)).await;
+        gone(Cause::Notice);
+        heard(before);
+        assert!(waiting(), "a stopping server's answer to a session begun before its notice ended the wait");
+        tokio::time::advance(FIRST_TRY_AFTER_NOTICE).await;
+        heard(Instant::now());
+        assert!(!waiting());
+        let before = Instant::now();
+        tokio::time::advance(Duration::from_millis(300)).await;
+        gone(Cause::Silent);
+        heard(before);
+        assert!(!waiting(), "after a roll call a handshake answered at all is the server alive");
+    }
+
+    /// A paused run tries nothing, even past the try's time; resumed before the time of its next, the try at once (review
+    /// A's F6).
+    #[tokio::test(start_paused = true)]
+    async fn a_paused_run_tries_nothing_and_at_once_when_resumed() {
+        reset();
+        let demand = DemandGate::new();
+        let cancel = CancellationToken::new();
+        let gate = Arc::new(PauseGate::new());
+        with_run(|run| {
+            let _ = run.paused.set(gate.clone());
+        });
+        gone(Cause::Silent);
+        gate.set_paused(true);
+        let waiter = turn(&demand, &cancel);
+        tokio::pin!(waiter);
+        assert!(tokio::time::timeout(Duration::from_secs(60), &mut waiter).await.is_err(), "no try while paused");
+        gate.set_paused(false);
+        match waiter.await {
+            Turn::Try(ticket) => assert!(!ticket.failed()),
+            _ => panic!("the try when resumed"),
+        }
+        // failed: the next 4 s off; paused again and resumed 1 s on — the try then, not 3 s later
+        gate.set_paused(true);
+        let waiter = turn(&demand, &cancel);
+        tokio::pin!(waiter);
+        assert!(tokio::time::timeout(Duration::from_secs(1), &mut waiter).await.is_err(), "no try while paused");
+        gate.set_paused(false);
+        let started = Instant::now();
+        match waiter.await {
+            Turn::Try(ticket) => drop(ticket),
+            _ => panic!("the try at once when resumed"),
+        }
+        assert_eq!(started.elapsed(), Duration::ZERO, "at once, not at the schedule's time");
+        heard(Instant::now());
     }
 
     /// The watcher's eye: a stream heard the server when its count moved or it is a session made since; one gone, or

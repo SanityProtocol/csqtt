@@ -101,4 +101,15 @@ class WorkerRecoveryPolicyTest {
         assertEquals("a fixed count is armed at its peak, as before", 20, fixed.armAtZero(20))
         assertTrue(fixed.shouldRecover(3, 20))
     }
+
+    /**
+     * Card p3-server-gone (review B's F1): after a wake with no stream left, the app's check outlasts the core's 4 s of a
+     * silent handshake (DTLS_SILENT_SERVER) with room for the stream's allocation before it, so a server that went silent
+     * in the sleep is waited for by the core, not answered by a restart (new VK logins); a fall to zero keeps its 4 s.
+     */
+    @Test
+    fun afterAWakeTheCheckWaitsPastASilentHandshake() {
+        assertEquals(4_000L, WorkerRecoveryPolicy.confirmationMs(afterWake = false))
+        assertTrue(WorkerRecoveryPolicy.confirmationMs(afterWake = true) >= 4_000L + 4_000L)
+    }
 }

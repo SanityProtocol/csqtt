@@ -349,6 +349,17 @@ pub struct TurnReceiver {
 }
 
 impl TurnReceiver {
+    /// Card p3-server-gone (review A's F1): what came in while no session read the allocation — a waiting stream's ring
+    /// holds the last session's datagrams, a WRAP server's stop notice among them under the same keys — dropped before the
+    /// next session's handshake. The count dropped.
+    pub fn drain(&mut self) -> usize {
+        let mut dropped = 0;
+        while self.incoming.try_recv().is_some() {
+            dropped += 1;
+        }
+        dropped
+    }
+
     pub async fn recv(&mut self) -> Result<PacketBuf> {
         loop {
             if let Some(reason) = self.shared.terminal() {

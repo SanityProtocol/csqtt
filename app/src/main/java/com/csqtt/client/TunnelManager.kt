@@ -134,11 +134,14 @@ internal fun serverWordKey(lineTrim: String): String? = when {
 
 /**
  * Card p3-server-gone (plan §2.6): «Логи»'s record of the core's line on the run's wait for its server — its key and whether
- * it is a fault — or null: the wait's start (a roll call, the server's notice, a start nothing answered), its end, and a
- * roll call that heard neither the server nor VK. The tries and the roll calls themselves stay in the core's own log.
+ * it is a fault — or null: the wait's start (a roll call or a start nothing answered: a fault; the server's own notice: none),
+ * its end, and a roll call that heard neither the server nor VK. The core's lines on its tries and roll calls are not
+ * recorded; a failed try's DTLS line is, as any stream's, under its `dtls_err_N` key (review B's F5).
  */
 internal fun serverWaitRecord(lineTrim: String): Pair<String, Boolean>? = when {
     !lineTrim.startsWith("[СЕРВЕР] ") -> null
+    // a stop the server announced (the user's own «Перезапустить», an update) is no fault (review B's F3)
+    lineTrim.startsWith("[СЕРВЕР] Сервер сообщил об остановке") -> "server_wait" to false
     lineTrim.endsWith("— ожидание сервера") -> "server_wait" to true
     lineTrim.startsWith("[СЕРВЕР] Сервер снова отвечает") -> "server_back" to false
     lineTrim.startsWith("[СЕРВЕР] Не отвечают ни сервер, ни VK") -> "server_no_answer" to false
@@ -463,7 +466,6 @@ object TunnelManager {
     private val workerRecoveryPolicy = WorkerRecoveryPolicy()
     @Volatile
     private var crashRestartStreak = 0
-    private const val WORKER_ZERO_CONFIRMATION_MS = 4_000L
     private const val STARTUP_DIAGNOSTIC_MS = 30_000L
     private const val CRASH_RESTART_STABLE_MS = 30_000L
     private const val CRASH_RESTART_MAX_DELAY_MS = 60_000L
@@ -956,7 +958,8 @@ object TunnelManager {
     }
 
     fun restartAfterVkRecovery(context: Context) {
-        if (!running.value || activeWorkers.value != 0) return
+        // card p3-server-gone (review B's F1): a core that began to wait for its server while VK was probed restarts nothing
+        if (!running.value || activeWorkers.value != 0 || serverWaiting.value) return
         requestTransportRestart(
             context.applicationContext,
             "workers_zero_vk_ready",
@@ -982,6 +985,8 @@ object TunnelManager {
     private fun endRest() {
         rest.reset()
         dormant.value = false
+        // card p3-server-gone (review B's F7): the wait was that process's; a new one says its own
+        serverWaiting.value = false
     }
 
     /** Card p3-rtcp-idle-like-call (A1): the screen as the service's receiver last reported it, for each core. */
@@ -1174,7 +1179,7 @@ object TunnelManager {
                 activeWorkers.value = event.active
                 readyAhead.value = 0
                 dormant.value = rest.connected
-                if (wokeEmpty) scheduleWorkerZeroRecovery(identity)
+                if (wokeEmpty) scheduleWorkerZeroRecovery(identity, afterWake = true)
                 if (workerRecoveryPolicy.observe(event.active)) {
                     workerRecoveryJob?.cancel()
                     workerRecoveryJob = null
@@ -1699,7 +1704,7 @@ object TunnelManager {
         }
     }
 
-    private fun scheduleWorkerZeroRecovery(identity: ProcessIdentity) {
+    private fun scheduleWorkerZeroRecovery(identity: ProcessIdentity, afterWake: Boolean = false) {
         // card p3-server-gone: a core that waits for its server brings its streams back itself
         if (serverWaiting.value) return
         // the run's own count: what was asked for, or the server's limit below it; under «Динамически» what the run holds
@@ -1710,7 +1715,7 @@ object TunnelManager {
         if (workerRecoveryJob?.isActive == true) return
         workerRecoveryJob = activeScope.launch {
             try {
-                delay(WORKER_ZERO_CONFIRMATION_MS)
+                delay(WorkerRecoveryPolicy.confirmationMs(afterWake))
                 // card p3-server-gone: the core's ACTIVE_ZERO comes as the last session ends, up to a STATS before the one
                 // that says the core waits for its server — read here, when the wait is over
                 if (!isCurrent(identity) || !running.value || !rest.recovers || serverWaiting.value) return@launch

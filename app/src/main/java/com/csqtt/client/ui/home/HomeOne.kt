@@ -304,14 +304,17 @@ internal fun HomeOne(view: HomeView) {
             // Under the time, one place for what a start is doing and for the speeds that follow it, then the streams
             // while their count is news: the state and the time above them never move.
             val traffic = rememberShowsTraffic(state)
-            HomeLine(if (traffic) Unit else view.stage, kind = { it::class }, moves = view.moves) { now ->
-                if (now is StartStage) {
-                    Text(
+            // card p3-server-gone (the operator's Q2 «A»; found missing by the live proof): the wait for the server says
+            // in this place that the VPN comes back by itself, as the list's line does
+            val waitLine = view.visuals.hint?.takeIf { state is ConnectionState.WaitingForServer }
+            HomeLine(if (traffic) Unit else view.stage ?: waitLine, kind = { it::class }, moves = view.moves) { now ->
+                when (now) {
+                    is StartStage -> Text(
                         stringResource(now.text), style = Line, color = colors.muted, textAlign = TextAlign.Center,
                         modifier = Modifier.padding(top = LineGap),
                     )
-                } else {
-                    Traffic(Modifier.padding(top = LineGap))
+                    is Int -> NoteLine(hintText(now), colors.muted, Modifier.padding(top = LineGap))
+                    else -> Traffic(Modifier.padding(top = LineGap))
                 }
             }
             HomeLine(streams, moves = view.moves) { (up, running) ->
