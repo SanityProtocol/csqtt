@@ -11,7 +11,7 @@ unchanged.
 Changes made in this fork: Copyright 2026 SanityProtocol, https://github.com/SanityProtocol/csqtt. They are distributed
 under the same licence and the same notices.
 
-Third-party components keep their own licences. Each one's licence text ships in the app under
+Third-party components keep their own licences. Each component named below ships its licence text in the app under
 app/src/main/assets/licenses/, which the app shows under «Лицензии», and a vendored one's is also beside it in this
 repository. Where a component offers a choice of licences, it is used here under the MIT License, the text the app ships.
 
@@ -26,7 +26,13 @@ changed there:
 - primp-hyper 1.9.1, deedy5's fork of hyper, https://github.com/hyperium/hyper, Copyright (c) 2014-2025 Sean McArthur,
   under the MIT License (rust-client/vendor/primp-hyper/LICENSE).
 
-The client core also takes primp's async TLS layer from crates.io, unchanged:
+Both also take primp's other layers from crates.io, unchanged:
+- primp-reqwest 0.13.4, deedy5's fork of reqwest, https://github.com/seanmonstar/reqwest, Copyright (c) 2016-2026 Sean
+  McArthur, under the MIT License or the Apache License 2.0.
+- primp-hyper-util 0.1.22, deedy5's fork of hyper-util, https://github.com/hyperium/hyper-util, Copyright (c) 2023-2025
+  Sean McArthur, under the MIT License.
+- primp-hyper-rustls 0.27.9, deedy5's fork of hyper-rustls, https://github.com/rustls/hyper-rustls, Copyright (c) 2016
+  Joseph Birr-Pixton, under the Apache License 2.0, the ISC License or the MIT License.
 - primp-tokio-rustls 0.26.5, deedy5's fork of tokio-rustls, https://github.com/rustls/tokio-rustls, Copyright (c) 2017
   quininer kel, under the MIT License or the Apache License 2.0.
 

@@ -65,14 +65,14 @@ class AboutLinksTest {
     @Test
     fun `the shipped licences lose no word, and their notices keep their header lines`() {
         val files = assets().listFiles()!!.sortedBy { it.name }
-        assertEquals(10, files.size)
+        assertEquals(13, files.size)
         for (file in files) {
             val text = file.readText()
             val words = { t: String -> t.split(Regex("\\s+")).filter(String::isNotEmpty).sorted() }
             assertEquals(file.name, words(text), words(reflowLicence(text)))
         }
         // a component's licence opens with its name and version, where it comes from and its licence, each on its own line,
-        // and keeps its copyright line (card p3-prepublish: primp's had lost it)
+        // and keeps its copyright line (card p3-prepublish)
         for (file in files.filter { it.name.endsWith("-LICENSE") && !it.name.startsWith("CSQTT") }) {
             val text = reflowLicence(file.readText())
             assertTrue(file.name, text.contains("\nUpstream source: ") && text.contains("\nLicense: ") && text.contains("\nCopyright "))
@@ -100,7 +100,10 @@ class AboutLinksTest {
         assertTrue(vendored.size >= 5)
         for (crate in vendored) {
             assertTrue(crate.name, crate.name in listed)
-            assertTrue(crate.name, crate.list()!!.any { it.startsWith("LICENSE") })
+            // the app ships the crate's own licence text, as it lies beside it, under the app's header (primp's had a
+            // copyright line of its own making)
+            val shipped = File(assets(), "${crate.name}-LICENSE").readText().substringAfter("\n\n")
+            assertTrue(crate.name, crate.listFiles()!!.filter { it.name.startsWith("LICENSE") }.any { it.readText() == shipped })
         }
     }
 

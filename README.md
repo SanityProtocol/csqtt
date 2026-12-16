@@ -89,9 +89,9 @@ ci/test.sh . app                         # тесты: server, client, app, depl
 CSQTT создал amurcanov — [github.com/amurcanov/csqtt](https://github.com/amurcanov/csqtt). Этот репозиторий —
 производная работа: изменения © 2026 SanityProtocol, под той же лицензией и с теми же уведомлениями
 ([NOTICE](NOTICE)). Разделение пакетов для обхода DPI перенесено из [Gooby](https://github.com/Endlad2/Gooby) (Apache 2.0), значки —
-[Lucide](https://lucide.dev) (ISC и MIT), HTTPS-клиент — [primp](https://github.com/deedy5/primp) с его ответвлениями rustls,
-h2, hyper и tokio-rustls, сетевой стек ядра — [netstack-smoltcp](https://github.com/cavivie/netstack-smoltcp) (MIT); их
-лицензии лежат в `app/src/main/assets/licenses/`, перечень — в [NOTICE](NOTICE).
+[Lucide](https://lucide.dev) (ISC и MIT), HTTPS-клиент — [primp](https://github.com/deedy5/primp) с его ответвлениями reqwest,
+hyper, hyper-util, hyper-rustls, h2, rustls и tokio-rustls, сетевой стек ядра — [netstack-smoltcp](https://github.com/cavivie/netstack-smoltcp)
+(эти — по MIT); их лицензии лежат в `app/src/main/assets/licenses/`, перечень — в [NOTICE](NOTICE).
 
 ## Ссылки
 

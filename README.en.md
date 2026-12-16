@@ -93,8 +93,9 @@ CSQTT was created by amurcanov — [github.com/amurcanov/csqtt](https://github.c
 derivative work: its changes are © 2026 SanityProtocol, under the same licence and with the same notices
 ([NOTICE](NOTICE)). The DPI bypass's packet split is ported from [Gooby](https://github.com/Endlad2/Gooby) (Apache 2.0), the icons
 are [Lucide](https://lucide.dev)'s (ISC and MIT), the HTTPS client is [primp](https://github.com/deedy5/primp) with its forks of
-rustls, h2, hyper and tokio-rustls, and the core's network stack is [netstack-smoltcp](https://github.com/cavivie/netstack-smoltcp)
-(MIT); their licences are in `app/src/main/assets/licenses/`, listed in [NOTICE](NOTICE).
+reqwest, hyper, hyper-util, hyper-rustls, h2, rustls and tokio-rustls, and the core's network stack is
+[netstack-smoltcp](https://github.com/cavivie/netstack-smoltcp) (these under MIT); their licences are in
+`app/src/main/assets/licenses/`, listed in [NOTICE](NOTICE).
 
 ## Links
 
