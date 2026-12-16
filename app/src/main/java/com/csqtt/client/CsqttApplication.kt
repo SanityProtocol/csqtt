@@ -11,6 +11,16 @@ class CsqttApplication : Application() {
     /** What outlives the screens (§4.2 rules 8 and 9): made once, with the process. */
     internal val owners by lazy { AppOwners(this) }
 
+    /**
+     * Card p3-phone-2 (R3; the operator, 2026-12-15 point 3: «make sure we're not using more RAM than we should»): the app's
+     * screens went out of sight — the apps' icons and list «Маршруты» read are dropped (up to ~4.4 MB of bitmaps kept for the
+     * process's life, which a VPN keeps for hours). The next «Маршруты» reads them again ahead, as it does in a new process.
+     */
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) com.csqtt.client.ui.routes.dropAppsRead()
+    }
+
     override fun onCreate() {
         super.onCreate()
         // B5g: the log's tail an earlier process left goes in front of this one's; a crash writes this one's

@@ -113,6 +113,12 @@ internal object InstalledApps {
     }
 }
 
+/** The apps' list and icons go when the app's screens are out of sight (card p3-phone-2, R3: [CsqttApplication.onTrimMemory]). */
+internal fun dropAppsRead() {
+    InstalledApps.cached = null
+    AppIcons.clear()
+}
+
 /** The icons of the rows on screen, kept for the next ones: at most [SIZE] of them, each drawn at 96 px. */
 internal object AppIcons {
     private const val SIZE = 120
@@ -121,6 +127,8 @@ internal object AppIcons {
 
     /** The icon if it is kept, without reading it: a row draws it in its first frame. */
     fun kept(packageName: String): ImageBitmap? = cache.get(packageName)
+
+    fun clear() = cache.evictAll()
 
     fun read(context: Context, packageName: String): ImageBitmap? = cache.get(packageName) ?: runCatching {
         context.packageManager.getApplicationIcon(packageName).toBitmap(PX, PX).asImageBitmap()

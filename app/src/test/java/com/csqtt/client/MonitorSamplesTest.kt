@@ -40,7 +40,7 @@ class MonitorSamplesTest {
 
     private fun read(at: Long, app: Long, core: Pair<Int, Long>? = null, pss: Long = 30_000, rss: Long? = null) = MonitorRead(
         atMs = at, app = CpuRead(1, app, at), core = core?.let { CpuRead(it.first, it.second, at) },
-        appPssKb = pss, parts = MemoryParts(3_000, 10_000, 6_000, 9_000, 4_000), coreRssKb = rss,
+        appPssKb = pss, parts = MemoryParts(3_000, 10_000, 6_000, 9_000, stackKb = 500, otherKb = 1_500, systemKb = 1_500, swapKb = 500), coreRssKb = rss,
     )
 
     @Test
@@ -105,5 +105,21 @@ class MonitorSamplesTest {
         assertEquals("−1,2", signedFigure(-1229))
         assertEquals("Gooby · NOTICE", licenceHeading("Gooby-NOTICE.txt"))
         assertEquals("CSQTT · LICENSE", licenceHeading("CSQTT-LICENSE"))
+    }
+
+    @Test
+    fun `the core is named at every look - its memory, running unread, or not running`() {
+        // card p3-phone-2 (R1; the operator's shot of 2026-12-15 had no «ядро» line at all)
+        val p = MonitorPeriod(share)
+        p.start(0)
+        p.add(read(0, 1000, 50 to 500, rss = 18_000))
+        assertEquals(18_000L, p.figures.coreRssKb)
+        assertEquals(true, p.figures.coreRunning)
+        p.add(MonitorRead(5_000, CpuRead(1, 1100, 5_000), CpuRead(50, 600, 5_000), 30_000, null, coreRssKb = null, coreRunning = true))
+        assertNull(p.figures.coreRssKb)
+        assertEquals("a core whose memory /proc did not give", true, p.figures.coreRunning)
+        p.add(read(10_000, 1200))
+        assertNull(p.figures.coreRssKb)
+        assertEquals("no core process", false, p.figures.coreRunning)
     }
 }

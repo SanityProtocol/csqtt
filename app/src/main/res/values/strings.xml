@@ -345,6 +345,8 @@
     <string name="monitor_cpu_more">пик %1$s · средний %2$s</string>
     <string name="monitor_pss">Память PSS · приложение</string>
     <string name="monitor_core_rss">ядро RSS %1$s</string>
+    <string name="monitor_core_off">ядро не запущено</string>
+    <string name="monitor_core_unread">ядро: не прочитать</string>
     <string name="monitor_delta">Δ %1$s</string>
     <string name="monitor_parts">Состав памяти (PSS)</string>
     <string name="monitor_every">раз в 5 с</string>
@@ -352,7 +354,10 @@
     <string name="monitor_native">Native heap</string>
     <string name="monitor_graphics">Графика</string>
     <string name="monitor_code">Код</string>
-    <string name="monitor_other">Стек · прочее · система</string>
+    <string name="monitor_stack">Стек</string>
+    <string name="monitor_other">Прочее</string>
+    <string name="monitor_system">Система (общие страницы Android)</string>
+    <string name="monitor_swap">Подкачка (сжато в памяти)</string>
     <string name="monitor_net">Скорость и сеть</string>
     <string name="monitor_tunnel_on">туннель включён</string>
     <string name="monitor_tunnel_off">туннель выключен</string>

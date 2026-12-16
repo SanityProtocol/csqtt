@@ -144,7 +144,11 @@ internal fun MonitorSheet(close: () -> Unit) {
             Figure(
                 stringResource(R.string.monitor_pss), figures.appPssKb?.let { megabytes(it) },
                 listOfNotNull(
-                    figures.coreRssKb?.let { stringResource(R.string.monitor_core_rss, megabytes(it)) },
+                    // the core is always named once a look was taken (card p3-phone-2, R1): its memory, or why there is none
+                    figures.appPssKb?.let {
+                        figures.coreRssKb?.let { stringResource(R.string.monitor_core_rss, megabytes(it)) }
+                            ?: stringResource(if (figures.coreRunning) R.string.monitor_core_unread else R.string.monitor_core_off)
+                    },
                     figures.pssDeltaKb?.let { stringResource(R.string.monitor_delta, signedMegabytes(it)) },
                 ).joinToString(" · ").ifEmpty { null },
                 Modifier.weight(1f),
@@ -157,7 +161,10 @@ internal fun MonitorSheet(close: () -> Unit) {
             Value(stringResource(R.string.monitor_native), parts?.nativeKb?.let { megabytes(it) })
             Value(stringResource(R.string.monitor_graphics), parts?.graphicsKb?.let { megabytes(it) })
             Value(stringResource(R.string.monitor_code), parts?.codeKb?.let { megabytes(it) })
+            Value(stringResource(R.string.monitor_stack), parts?.stackKb?.let { megabytes(it) })
             Value(stringResource(R.string.monitor_other), parts?.otherKb?.let { megabytes(it) })
+            Value(stringResource(R.string.monitor_system), parts?.systemKb?.let { megabytes(it) })
+            Value(stringResource(R.string.monitor_swap), parts?.swapKb?.let { megabytes(it) })
         }
         Card(gap = 0.dp) {
             val on = connection.powerIsOn

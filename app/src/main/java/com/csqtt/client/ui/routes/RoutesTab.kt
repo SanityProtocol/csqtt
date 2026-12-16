@@ -26,6 +26,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -44,7 +45,10 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import com.csqtt.client.DnsChoice
 import com.csqtt.client.DnsProviders
 import com.csqtt.client.DnsRefusal
@@ -138,9 +142,13 @@ internal fun RoutesTab(auth: TunnelAuthSnapshot, epoch: Int, left: MutableMap<St
     val connection = entries.firstOrNull { it.index == connectionIndex }?.takeIf { shownIsNotConnection(profile, connectionIndex) }
     val write = { block: suspend () -> Unit -> writeRoutes(drafts, store, profile, block) }
     // what «Приложения» shows first — the own list or the server's — read while the tab is on screen: the sheet opens with
-    // its rows and their icons
-    LaunchedEffect(profile, view.onServer) {
-        readAppsAhead(context, if (view.onServer && rule != null) rule.packages.toSet() else if (view.appsWhitelist) view.whiteApps else view.blackApps)
+    // its rows and their icons. Again each time the app comes back to the screen: what was read goes when it leaves
+    // (card p3-phone-2, R3: CsqttApplication.onTrimMemory), and this tab may have stayed composed the while
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    // the choice as it is at each return, not as it was when the tab was first shown (the verify's V3)
+    val chosen by rememberUpdatedState(if (view.onServer && rule != null) rule.packages.toSet() else if (view.appsWhitelist) view.whiteApps else view.blackApps)
+    LaunchedEffect(profile, view.onServer, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { readAppsAhead(context, chosen) }
     }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {

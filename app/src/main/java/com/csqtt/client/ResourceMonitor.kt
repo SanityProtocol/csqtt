@@ -59,12 +59,19 @@ internal object MonitorSampler {
         // the clock right before the CPU times, so a slow memory read moves neither
         val nowMs = SystemClock.elapsedRealtime()
         fun stat(name: String): Long = memory.getMemoryStat(name)?.toLongOrNull() ?: 0L
+        // the swapped-out pages, proportional: the total PSS counts them past the three public PSS fields
+        val swapPssKb = (memory.totalPss - memory.dalvikPss - memory.nativePss - memory.otherPss).toLong().coerceAtLeast(0)
         val parts = MemoryParts(
             javaKb = stat("summary.java-heap"),
             nativeKb = stat("summary.native-heap"),
             graphicsKb = stat("summary.graphics"),
             codeKb = stat("summary.code"),
-            otherKb = stat("summary.stack") + stat("summary.private-other") + stat("summary.system"),
+            // card p3-phone-2 (R1; the operator, 2026-12-15 point 3): the three buckets apart, and the swapped pages out of
+            // «Система» — Android's system is the total PSS less the private pages, and the total counts the swapped ones
+            stackKb = stat("summary.stack"),
+            otherKb = stat("summary.private-other"),
+            systemKb = (stat("summary.system") - swapPssKb).coerceAtLeast(0),
+            swapKb = swapPssKb,
         )
         return MonitorRead(
             atMs = nowMs,
@@ -73,6 +80,7 @@ internal object MonitorSampler {
             appPssKb = memory.totalPss.toLong().takeIf { it > 0 } ?: pssOf(context),
             parts = parts,
             coreRssKb = core?.let { pid -> readText("/proc/$pid/status")?.let(ProcStat::rssKb) },
+            coreRunning = core != null,
         )
     }
 
@@ -93,8 +101,20 @@ internal object MonitorSampler {
 /** The CPU time a process had used at [atMs] (elapsedRealtime), in clock ticks. */
 internal data class CpuRead(val pid: Int, val ticks: Long, val atMs: Long)
 
-/** The parts of the app's PSS, as Android sums them, in KB. */
-internal data class MemoryParts(val javaKb: Long, val nativeKb: Long, val graphicsKb: Long, val codeKb: Long, val otherKb: Long)
+/**
+ * The parts of the app's PSS, as Android sums them, in KB: they add up to it. [systemKb] is Android's shared pages without
+ * [swapKb], the app's pages swapped out (compressed in memory on a phone), which Android counts in its «system».
+ */
+internal data class MemoryParts(
+    val javaKb: Long,
+    val nativeKb: Long,
+    val graphicsKb: Long,
+    val codeKb: Long,
+    val stackKb: Long,
+    val otherKb: Long,
+    val systemKb: Long,
+    val swapKb: Long,
+)
 
 /** One look: each process's CPU time (null where it could not be read or the core does not run) and the memory. */
 internal data class MonitorRead(
@@ -104,6 +124,8 @@ internal data class MonitorRead(
     val appPssKb: Long?,
     val parts: MemoryParts?,
     val coreRssKb: Long?,
+    /** The core runs (its process is known), whether or not its memory could be read. */
+    val coreRunning: Boolean = coreRssKb != null,
 )
 
 internal object ProcStat {
@@ -206,6 +228,7 @@ internal class MonitorPeriod(private val share: (CpuRead?, CpuRead?) -> Double?)
             appPssKb = read.appPssKb ?: old.appPssKb,
             pssDeltaKb = read.appPssKb?.let { now -> firstPssKb?.let { now - it } } ?: old.pssDeltaKb,
             coreRssKb = read.coreRssKb,
+            coreRunning = read.coreRunning,
             parts = read.parts ?: old.parts,
         )
     }
@@ -219,5 +242,7 @@ internal data class MonitorFigures(
     val appPssKb: Long? = null,
     val pssDeltaKb: Long? = null,
     val coreRssKb: Long? = null,
+    /** Card p3-phone-2 (R1): the core ran at the last look — with no memory read of it, «не прочитать», else «не запущено». */
+    val coreRunning: Boolean = false,
     val parts: MemoryParts? = null,
 )
