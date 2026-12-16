@@ -87,6 +87,7 @@ import com.csqtt.client.checkHelp
 import com.csqtt.client.checkRows
 import com.csqtt.client.serverTabVps
 import com.csqtt.client.ui.components.Btn
+import com.csqtt.client.ui.components.Sheet
 import com.csqtt.client.ui.components.BtnKind
 import com.csqtt.client.ui.components.Card
 import com.csqtt.client.ui.components.ChipKind
@@ -651,7 +652,19 @@ private fun Found(entry: VpsEntry, box: ServerBox, profiles: List<ServerProfile>
             if (issue.repairable) ({ Btn(stringResource(R.string.server_issue_fix), { nav.open(Routes.runConfirm(entry.index, Routes.CONFIRM_FIX, issue.code)) }, small = true) }) else null,
         )
     }
+    // swgPanel here (card p3-create-swg, F-ServerNode): one card that holds its node's servers, which are no cards of their own
+    val swgHost = box.swg?.takeIf { it.role != null }
+    var removingSwg by rememberSaveable(entry.index) { mutableStateOf(false) }
+    if (swgHost != null) {
+        SwgPanelCard(entry.index, box, swgHost, onAdd = { nav.open(Routes.runConfirm(entry.index, Routes.CONFIRM_CREATE)) }, onRemove = { removingSwg = true })
+        if (removingSwg) {
+            Sheet(onDismiss = { removingSwg = false }, title = stringResource(R.string.swg_remove_title)) {
+                SwgRemoveBody(entry.index) { removingSwg = false }
+            }
+        }
+    }
     for (view in views) {
+        if (swgHost != null && box.swgOwned(view.entry)) continue
         val slot = view.connectSlot(runsOn)
         Instance(
             view, slot, look, reading?.takeIf { it.request.target == view.key },

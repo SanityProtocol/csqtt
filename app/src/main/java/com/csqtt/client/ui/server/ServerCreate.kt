@@ -176,10 +176,23 @@ internal fun CreateForm(arg: String, close: () -> Unit) {
         close()
     }
     if (!ready || entries == null) return
-    val draft = box?.draft?.takeIf { box.canCreate }
-    if (vps == null || entry == null || box == null || draft == null) {
+    if (vps == null || entry == null || box == null || !box.canCreate) {
         // the list it was opened from is gone (a new check, the VPS deleted), or puts no new server any more
         LaunchedEffect(Unit) { leave() }
+        return
+    }
+    val draft = box.draft
+    // the one choice (card p3-create-swg; CREATE-NEW-PLAN §1.2, the operator's Q1): «На swgPanel» where swgPanel is here, or
+    // where the engine has no place for one of ours; «Отдельно» everywhere else
+    var how by rememberSaveable(vps) { mutableStateOf(if (box.swg?.role != null || draft == null) HOW_SWG else HOW_ALONE) }
+    if (how == HOW_SWG || draft == null) {
+        Sheet(
+            onDismiss = leave, title = stringResource(R.string.server_create),
+            subtitle = if (box.entries.isEmpty()) stringResource(R.string.server_create_sub_empty) else stringResource(R.string.server_create_sub_beside),
+        ) {
+            HowChoice(how, { how = it }, box.swg, aloneRefused = if (draft == null) box.noDraft.orEmpty() else null)
+            SwgCreateBody(vps, entry, box, leave)
+        }
         return
     }
     // the form is on the screen: a refusal is said in it (a screen made again — the phone turned — is the same form)
@@ -258,6 +271,7 @@ internal fun CreateForm(arg: String, close: () -> Unit) {
         title = stringResource(R.string.server_create),
         subtitle = if (box.entries.isEmpty()) stringResource(R.string.server_create_sub_empty) else stringResource(R.string.server_create_sub_beside),
     ) {
+        HowChoice(how, { how = it }, box.swg, aloneRefused = null)
         SectionTitle(stringResource(R.string.server_create_sec_connection))
         Pair21(
             stringResource(R.string.server_create_connect) to stringResource(R.string.server_create_udp),

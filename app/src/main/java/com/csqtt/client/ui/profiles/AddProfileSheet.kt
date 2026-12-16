@@ -39,13 +39,18 @@ import kotlinx.coroutines.launch
 internal fun AddProfileSheet(close: () -> Unit) {
     val nav = LocalNav.current
     val store = LocalStore.current
-    val messages = LocalOwners.current.messages
+    val owners = LocalOwners.current
+    val messages = owners.messages
     val context = LocalContext.current.applicationContext
     Sheet(onDismiss = close, title = stringResource(R.string.profiles_add), messages = messages) {
         Card(flush = true) {
             Way(Icons.qr, R.string.add_qr, R.string.add_qr_sub, divided = false) { nav.open(Routes.qrScanner()) }
             Way(Icons.clipboard, R.string.add_clipboard, R.string.add_clipboard_sub) {
                 val copied = copiedText(context)
+                // a panel's code in the clipboard lands as a scanned one does (card p3-create-swg, §2.3a, Q8)
+                if (parseCsqttLink(copied) == null && com.csqtt.client.ui.server.SwgHandOver.take(copied, context, nav, owners, store) { nav.closeRoutes(Routes.ADD_PROFILE) }) {
+                    return@Way
+                }
                 if (parseCsqttLink(copied) == null) {
                     messages.show(context.getString(R.string.add_clipboard_empty))
                 } else {

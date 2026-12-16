@@ -259,7 +259,8 @@ internal fun VkAccountsSheet(profileArg: String, close: () -> Unit) {
     // the account asked to be deleted, until the question is answered: its key in the list
     var deleting by rememberSaveable { mutableStateOf<String?>(null) }
     // card p3-dion-account (§20.13 O4, D46): an own server's account is the list's second section, named for its scope
-    val hasPanel by produceState<Boolean?>(null, profile) { value = store.serverPanelWithCert(profile) != null }
+    // (card p3-create-swg: a server made on swgPanel is the phone's own too — its account goes through the panel)
+    val hasPanel by produceState<Boolean?>(null, profile) { value = store.serverPanelWithCert(profile) != null || store.swgRefs()[profile] != null }
     val serverName by produceState("", profile) { value = store.profileEntries.first().firstOrNull { it.index == profile }?.name.orEmpty() }
     val own = hasPanel == true
     // opened before «Туннель» read the panel (from «Главная»'s stop): the sheet reads it itself (the review's F8)

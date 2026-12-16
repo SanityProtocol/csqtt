@@ -1,5 +1,6 @@
 package com.csqtt.client
 
+import com.csqtt.deploy.inspect.SwgHost
 import com.csqtt.deploy.inspect.Classification
 import com.csqtt.deploy.inspect.Classifier
 import com.csqtt.deploy.inspect.Finding
@@ -322,15 +323,33 @@ internal class ServerBox private constructor(
      */
     val opensList: Boolean get() = stops.isEmpty() || entries.isNotEmpty()
 
-    /** Whether a new server can be put here: nothing stops one, and the engine has a place for it. */
-    val canCreate: Boolean get() = stops.isEmpty() && draft != null
+    /**
+     * swgPanel on this VPS (card p3-create-swg; CREATE-NEW-PLAN §3.1), read from the same report every time, never kept: its
+     * role, its release, its panel, its node's servers. Null where no part of it is here.
+     */
+    val swg: SwgHost? by lazy { SwgHost.from(preflight, inventory) }
+
+    /** A server on swgPanel's node is one of the panel card's rows, never an instance card of its own (the plan's §1.8). */
+    fun swgOwned(entry: Entry): Boolean = entry.installation.owner == Owner.SWG_BARE || entry.installation.owner == Owner.SWG_DOCKER
+
+    /**
+     * Whether «Создать новый» is offered: nothing stops a new install, and there is a way to make one — the engine's place
+     * for one of ours («Отдельно»), or a swgPanel node here to put one on («На swgPanel»).
+     */
+    val canCreate: Boolean get() = stops.isEmpty() && (draft != null || swg?.role == SwgHost.Role.MASTER || swg?.role == SwgHost.Role.NODE)
 
     /** The servers among the entries: what «Нашлось N серверов CSQTT» counts — not leftovers, not another protocol's. */
     val servers: Int
         get() = entries.count { it.installation.state != InstallState.LEFTOVER && it.compatibility != Compatibility.OTHER_PROTOCOL }
 
     /** «1 сервер CSQTT», «8 записей» (leftovers and other protocols among them), «серверов CSQTT нет». */
-    fun countText(): String = when {
+    fun countText(): String = swg?.takeIf { it.role != null }?.let { host ->
+        // the node's servers one by one (a Docker node's fold into one entry: SwgHost.servers), and every other server
+        val n = host.servers.size + entries.count {
+            !swgOwned(it) && it.installation.state != InstallState.LEFTOVER && it.compatibility != Compatibility.OTHER_PROTOCOL
+        }
+        if (n == 0) "swgPanel" else "swgPanel и $n ${ServerTexts.plural(n, "сервер", "сервера", "серверов")} CSQTT"
+    } ?: when {
         entries.isEmpty() -> "серверов CSQTT нет"
         servers == entries.size -> "$servers ${ServerTexts.plural(servers, "сервер", "сервера", "серверов")} CSQTT"
         else -> "${entries.size} ${ServerTexts.plural(entries.size, "запись", "записи", "записей")}"

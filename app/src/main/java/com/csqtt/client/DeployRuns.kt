@@ -22,6 +22,9 @@ import com.csqtt.deploy.run.RootfsChoice
 import com.csqtt.deploy.run.RunInfo
 import com.csqtt.deploy.run.RunPlan
 import com.csqtt.deploy.run.RunResult
+import com.csqtt.deploy.run.SwgInstall
+import com.csqtt.deploy.run.SwgNode
+import com.csqtt.deploy.run.SwgStop
 import com.csqtt.deploy.run.UpdateRun
 import com.csqtt.deploy.run.proposalOfKeptPlan
 import org.json.JSONArray
@@ -56,7 +59,16 @@ internal enum class Work(val action: Action?) {
     FixBox(null),
 
     /** «Продолжить» a create or a move that a reboot or a kill cut off: [RunRequest.resumeOf] is its run. */
-    Resume(null);
+    Resume(null),
+
+    /** «На swgPanel» (card p3-create-swg): swgPanel installed — a master or a node, [RunRequest.swg]'s. */
+    SwgInstall(null),
+
+    /** swgPanel's own uninstaller over every swg component on the box (CREATE-NEW-PLAN K6, the operator's Q1 «In 2.6.0»). */
+    SwgUninstall(null),
+
+    /** A csqtt server made by the panel on its node, and this phone's device on it: no run.sh unit, the panel's calls. */
+    SwgCreate(null);
 
     val removes: Boolean get() = this == Remove || this == RemoveWithStore || this == RemoveLeftovers
 
@@ -88,7 +100,29 @@ internal data class RunRequest(
     val create: CreateSpec? = null,
     val tunnelProfiles: List<Int> = emptyList(),
     val pauseTunnel: Boolean = false,
+    /** [Work.SwgInstall], [Work.SwgUninstall], [Work.SwgCreate]: what is asked (card p3-create-swg). */
+    val swg: SwgSpec? = null,
 )
+
+/**
+ * «На swgPanel» (card p3-create-swg; CREATE-NEW-PLAN §1.4–§1.6): one of — a master's install ([master]; its password is the
+ * VPS record's pending one, never here), a node's ([node]: the panel it joins), a server on a node ([server]); [keepData]
+ * for a removal. No secret.
+ */
+internal data class SwgSpec(
+    val master: com.csqtt.deploy.run.SwgMaster? = null,
+    val node: SwgNodeAsk? = null,
+    val server: SwgServerAsk? = null,
+    val keepData: Boolean = false,
+)
+
+/** A node's install: the panel it joins ([SwgPanel.id]), its name there, Docker or not, the address its clients dial. */
+internal data class SwgNodeAsk(val panel: String, val name: String, val docker: Boolean, val endpoint: String)
+
+/** A server asked of panel [panel] on its node [node]: the four values of the panel's own create sheet. */
+internal data class SwgServerAsk(val panel: String, val node: String, val iface: String, val host: String, val port: Int, val subnet: String,
+    /** «Подключиться» on a server the node has: this phone's device and its profile only, nothing made on the server (§1.8). */
+    val deviceOnly: Boolean = false)
 
 /**
  * «Создать новый»'s form (F-CreateNewP3; P3 B4b-2): the ports, the interface and the subnet as the form holds them (the
@@ -159,6 +193,23 @@ internal class Planned(
     val notes: List<String> = emptyList(),
 )
 
+/** A node's record made in its panel for an install (card p3-create-swg): the URL nodes dial, its pin, the token, the channel. */
+internal data class SwgMadeNode(val id: String, val panelUrl: String, val pin: String?, val token: String, val ref: String)
+
+/** The words of «На swgPanel» (card p3-create-swg): what stops an install, said as the screens say a stop. */
+internal object SwgTexts {
+    fun stop(stop: SwgStop, detail: String): String = when (stop) {
+        SwgStop.OS -> "swgPanel ставится на Ubuntu 20.04 и новее или Debian 11 и новее, а здесь ${detail.ifEmpty { "другая система" }}"
+        SwgStop.ARCH -> "swgPanel работает на x86_64 и arm64, а здесь ${detail.ifEmpty { "другой процессор" }}"
+        SwgStop.DECLARATIVE -> "Система этого сервера собирается из описания${detail.takeIf { it.isNotEmpty() }?.let { " ($it)" }.orEmpty()}: swgPanel ставится через него"
+        SwgStop.NO_SYSTEMD -> "На сервере нет systemd, без него swgPanel не работает"
+        SwgStop.SWG_PRESENT -> "swgPanel уже есть на этом сервере"
+        SwgStop.RECOVERY -> "На сервере осталась прерванная смена способа установки swgPanel: завершите её в терминале"
+        SwgStop.UNREACHABLE -> "С сервера не открывается $detail, откуда скачивается swgPanel"
+        SwgStop.DOCKER_FLAVOUR -> "Docker этого сервера ($detail) для swgPanel не подходит: выключите «Установить в Docker»"
+    }
+}
+
 /** A run the box lists as cut off, with the plan it kept: what «Продолжить» runs again. */
 internal class CutRun(val info: RunInfo?, val keptPlan: String?)
 
@@ -175,8 +226,12 @@ internal object DeployPlans {
         if (work in setOf(Work.Update, Work.UpdateFrom21, Work.Repair, Work.Restore, Work.Resume)) listOf(Rootfs.HOST) else emptyList()
 
     /** [reach] of a request: a create in Docker mode too, whose image the box fetches (P3 B4b-2). */
-    fun reach(request: RunRequest): List<String> =
-        if (request.work == Work.Create && request.create?.docker == true) listOf(Rootfs.HOST) else reach(request.work)
+    fun reach(request: RunRequest): List<String> = when {
+        request.work == Work.Create && request.create?.docker == true -> listOf(Rootfs.HOST)
+        // swgPanel comes from GitHub, by its bootstrap (card p3-create-swg)
+        request.work == Work.SwgInstall || request.work == Work.SwgUninstall -> SwgInstall.REACH
+        else -> reach(request.work)
+    }
 
     fun of(
         request: RunRequest,
@@ -189,6 +244,10 @@ internal object DeployPlans {
         names: (List<String>) -> NameFacts = { NameFacts(false, emptySet(), emptyMap()) },
         /** The address the run's SSH session reached (card 4a: a box behind NAT leads here by it). */
         reachedAt: String? = null,
+        /** A master's install: the password its panel gets, kept on the VPS record before the run (card p3-create-swg). */
+        swgPassword: () -> String = { "" },
+        /** A node's install: its record in the panel it joins, made LAST — after every check here passed (plan §1.5). */
+        swgNode: (SwgNodeAsk) -> SwgMadeNode = { throw PlanRefused("Панель недоступна") },
     ): Planned {
         fun refuse(reason: String): Nothing = throw PlanRefused(reason)
         fun theCore(): Core {
@@ -246,6 +305,30 @@ internal object DeployPlans {
                 val plan = CreateRun.plan(proposal, connect, using, credentials(), rootfs = rootfs, panelHost = spec?.panel ?: own)
                 return Planned(plan, proposal.id, certificate = spec?.certificate ?: true, fresh = true, name = proposal.instance, version = using.version, notes = notes)
             }
+            Work.SwgInstall -> {
+                val spec = request.swg ?: refuse("Нечего устанавливать")
+                val master = spec.master
+                SwgInstall.stops(box.preflight, box.swg, master?.docker ?: spec.node?.docker ?: false).firstOrNull()
+                    ?.let { (stop, detail) -> refuse(SwgTexts.stop(stop, detail)) }
+                if (master != null) {
+                    // the panel's port, free on the box as it is now (run.sh's recheck asks again at the start)
+                    if (box.inventory.listens.any { it.proto.startsWith("tcp") && it.port == master.port }) {
+                        throw FieldsRefused(mapOf("swgPort" to "порт ${master.port} занят на сервере"))
+                    }
+                    val password = swgPassword().ifEmpty { refuse("Пароль панели не сохранился: откройте «Создать новый» снова") }
+                    return Planned(SwgInstall.masterPlan(master, password), null, certificate = false, fresh = false, name = "swgPanel")
+                }
+                val node = spec.node ?: refuse("Нечего устанавливать")
+                val made = swgNode(node)
+                return Planned(SwgInstall.nodePlan(SwgNode(made.panelUrl, node.name, node.endpoint, node.docker, made.ref, made.pin), made.token),
+                    null, certificate = false, fresh = false, name = "swgPanel")
+            }
+            Work.SwgUninstall -> {
+                if (box.swg?.role == null) refuse("$CHANGED: swgPanel на нём больше нет")
+                return Planned(SwgInstall.uninstallPlan(request.swg?.keepData == true), null, certificate = false, fresh = false, name = "swgPanel")
+            }
+            // the panel makes it: nothing runs here, the owner drives the panel's calls (DeployOwner.swgCreate)
+            Work.SwgCreate -> return Planned(null, null, certificate = false, fresh = false, name = request.swg?.server?.iface.orEmpty())
             Work.FixBox -> {
                 val problem = box.classification.problems.firstOrNull { it.code == request.target } ?: refuse("$CHANGED: этой проблемы на нём больше нет")
                 val fix = BoxRepair.plan(problem, box.inventory.dockerStopped) ?: refuse("Для этой проблемы исправления нет")
@@ -321,7 +404,7 @@ internal object DeployPlans {
                 Planned(Maintenance.restore(install, using, choice), id(), certificate = true, fresh = true, name = install.name, version = using.version)
             }
             // (answered above, before an installation is looked for)
-            Work.Create, Work.FixBox, Work.Resume -> refuse("Это действие здесь не запускается")
+            Work.Create, Work.FixBox, Work.Resume, Work.SwgInstall, Work.SwgUninstall, Work.SwgCreate -> refuse("Это действие здесь не запускается")
         }
     }
 
@@ -479,11 +562,38 @@ internal data class RunRecord(
             .put("profile", profile ?: -1).put("drop", JSONArray(dropProfiles)).put("resume_of", resumeOf)
             .put("tunnel", JSONArray(tunnelProfiles)).put("pause", pauseTunnel)
             .apply { create?.let { put("create", it.json()) } }
+            .apply { swg?.let { put("swg", it.json()) } }
 
         private fun request(o: JSONObject) = RunRequest(
             Work.valueOf(o.getString("work")), o.optString("target"), o.optLong("seed"), o.optInt("profile", -1).takeIf { it >= 0 },
             o.optJSONArray("drop").ints(), o.optString("resume_of"), o.optJSONObject("create")?.let(::spec),
-            o.optJSONArray("tunnel").ints(), o.optBoolean("pause"),
+            o.optJSONArray("tunnel").ints(), o.optBoolean("pause"), o.optJSONObject("swg")?.let(::swg),
+        )
+
+        private fun SwgSpec.json() = JSONObject().put("keep_data", keepData)
+            .apply {
+                master?.let { m ->
+                    put("master", JSONObject().put("address", m.address).put("port", m.port).put("le", m.letsEncrypt).put("user", m.user)
+                        .put("node_name", m.nodeName).put("endpoint", m.endpoint).put("docker", m.docker))
+                }
+                node?.let { n -> put("node", JSONObject().put("panel", n.panel).put("name", n.name).put("docker", n.docker).put("endpoint", n.endpoint)) }
+                server?.let { v ->
+                    put("server", JSONObject().put("panel", v.panel).put("node", v.node).put("iface", v.iface).put("host", v.host)
+                        .put("port", v.port).put("subnet", v.subnet).put("device_only", v.deviceOnly))
+                }
+            }
+
+        private fun swg(o: JSONObject) = SwgSpec(
+            o.optJSONObject("master")?.let { m ->
+                com.csqtt.deploy.run.SwgMaster(m.getString("address"), m.getInt("port"), m.optBoolean("le"), m.getString("user"),
+                    m.getString("node_name"), m.getString("endpoint"), m.optBoolean("docker"))
+            },
+            o.optJSONObject("node")?.let { n -> SwgNodeAsk(n.getString("panel"), n.getString("name"), n.optBoolean("docker"), n.optString("endpoint")) },
+            o.optJSONObject("server")?.let { v ->
+                SwgServerAsk(v.getString("panel"), v.getString("node"), v.getString("iface"), v.getString("host"), v.getInt("port"), v.getString("subnet"),
+                    v.optBoolean("device_only"))
+            },
+            o.optBoolean("keep_data"),
         )
 
         private fun CreateSpec.json() = JSONObject().put("udp", udpPort).put("web", webPort).put("iface", iface).put("subnet", subnet)
@@ -684,6 +794,9 @@ internal object RunTexts {
         Work.Remove, Work.RemoveWithStore, Work.RemoveLeftovers -> "Идёт удаление"
         Work.Restore -> "Идёт восстановление"
         Work.FixBox -> "Идёт исправление"
+        Work.SwgInstall -> "Идёт установка swgPanel"
+        Work.SwgUninstall -> "Идёт удаление swgPanel"
+        Work.SwgCreate -> "Идёт создание сервера"
     }
 
     /** The work as a line of the notification and of the log: «Установка sqc-3f2a1c». */
@@ -697,11 +810,16 @@ internal object RunTexts {
         Work.Remove, Work.RemoveWithStore, Work.RemoveLeftovers -> "Удаление"
         Work.Restore -> "Восстановление"
         Work.FixBox -> "Исправление"
+        Work.SwgInstall -> "Установка swgPanel"
+        Work.SwgUninstall -> "Удаление swgPanel"
+        Work.SwgCreate -> "Сервер CSQTT на swgPanel"
     }.let { if (name.isEmpty()) it else "$it $name" }
 
     /** The result's heading. */
     fun title(end: RunEnd): String = when {
         end.kind == RunEnd.NOT_STARTED -> "Не начато"
+        // swg-install's own end: swgPanel is on the box and does not work yet (card p3-create-swg)
+        end.kind == "installed-not-working" -> "swgPanel установлена, но пока не работает"
         end.kind == RunEnd.INTERRUPTED -> when (end.request.work) {
             Work.Create, Work.Resume -> "Установка прервана"
             Work.Repair, Work.RebuildManifest -> "Починка прервана"
@@ -725,6 +843,11 @@ internal object RunTexts {
             Work.Remove, Work.RemoveWithStore, Work.RemoveLeftovers -> "Удалено"
             Work.Restore -> "Восстановлено"
             Work.FixBox -> "Исправлено"
+            Work.SwgInstall -> "Установлено: swgPanel" + end.version.takeIf { it.isNotEmpty() }?.let { " $it" }.orEmpty()
+            Work.SwgUninstall -> "swgPanel удалена"
+            Work.SwgCreate -> if (end.request.swg?.server?.deviceOnly == true) {
+                if (end.profileMade) "Профиль «${end.profileName}» создан" else "Профиль «${end.profileName}» обновлён"
+            } else "Установлено:$version".removeSuffix(":") + end.instance.takeIf { it.isNotEmpty() }?.let { " · $it" }.orEmpty()
         }
     }
 
@@ -734,6 +857,8 @@ internal object RunTexts {
      * sanity-csqtt-….service»), which read as work still going on.
      */
     fun question(end: RunEnd, vps: String): Pair<String, String> {
+        // swgPanel installed: the question is step 2 (card p3-create-swg; CREATE-NEW-PLAN §1.6)
+        if (end.ok && end.request.work == Work.SwgInstall) return "swgPanel установлена" to listOfNotNull(vps.ifEmpty { null }, "осталось добавить сервер CSQTT").joinToString(" · ")
         val failed = !end.ok && !end.cancelled && end.kind != RunEnd.INTERRUPTED && end.kind != RunEnd.LOST
         val step = when {
             failed && end.kind != RunEnd.NOT_STARTED -> phase(end.step.ifEmpty { "start" }) ?: "Завершение"
@@ -758,6 +883,9 @@ internal object RunTexts {
         Work.Remove, Work.RemoveWithStore, Work.RemoveLeftovers -> "удалить сервер"
         Work.Restore -> "восстановить сервер"
         Work.FixBox -> "исправить сервер"
+        Work.SwgInstall -> "установить swgPanel"
+        Work.SwgUninstall -> "удалить swgPanel"
+        Work.SwgCreate -> "создать сервер на swgPanel"
     }
 
     /** A good end in a few words, after its VPS's name (§0 item 26, change 2): «Albania: сервер обновлён». */
@@ -771,6 +899,9 @@ internal object RunTexts {
         Work.Remove, Work.RemoveWithStore, Work.RemoveLeftovers -> "сервер удалён"
         Work.Restore -> "сервер восстановлен"
         Work.FixBox -> "исправлено"
+        Work.SwgInstall -> "swgPanel установлена"
+        Work.SwgUninstall -> "swgPanel удалена"
+        Work.SwgCreate -> "сервер на swgPanel создан"
     }
 
     /**

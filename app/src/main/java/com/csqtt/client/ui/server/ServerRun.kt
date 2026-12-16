@@ -315,6 +315,11 @@ internal fun ResultCard(entry: VpsEntry, state: VpsState.Ended) {
             }
         }
         for (note in end.notes) Text(note, style = Type.sub, color = colors.text)
+        // swgPanel installed (card p3-create-swg, F-NodeInstalled): the question «Шаг 2 из 2», kept like every deploy question
+        if (end.ok && end.request.work == Work.SwgInstall) {
+            SwgStep2(onLater = close, onNext = { nav.open(Routes.runConfirm(entry.index, Routes.CONFIRM_CREATE)) })
+            return@Column
+        }
         FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (!end.ok) {
                 val copied = stringResource(R.string.server_result_copied)
@@ -331,6 +336,12 @@ internal fun ResultCard(entry: VpsEntry, state: VpsState.Ended) {
                 // a create is asked again: its new server is proposed anew, and the question names it (the review's F9);
                 // where the list under the result can put none, the way on is a check of the server (the verify's N4)
                 val createsAgain = end.request.work == Work.Create
+                // a swgPanel install that did not finish (§1.9): finished by «Повторить», or removed whole — with its node's record
+                if (end.request.work == Work.SwgInstall) {
+                    Btn(stringResource(R.string.swg_remove_installed), {
+                        startRun(context, owners, entry.index, RunRequest(Work.SwgUninstall, swg = com.csqtt.client.SwgSpec(node = end.request.swg?.node)))
+                    }, small = true)
+                }
                 if (createsAgain && state.box?.canCreate != true) {
                     Btn(stringResource(R.string.server_check), { deploy.check(entry.index) }, kind = BtnKind.Primary, small = true)
                 } else {

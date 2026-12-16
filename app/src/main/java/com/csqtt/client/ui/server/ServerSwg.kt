@@ -1,0 +1,609 @@
+package com.csqtt.client.ui.server
+
+import android.content.Intent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import androidx.core.net.toUri
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.csqtt.client.R
+import com.csqtt.client.RunRequest
+import com.csqtt.client.ServerBox
+import com.csqtt.client.SwgNodeAsk
+import com.csqtt.client.SwgPanel
+import com.csqtt.client.SwgRead
+import com.csqtt.client.SwgServerAsk
+import com.csqtt.client.SwgSpec
+import com.csqtt.client.SwgTexts
+import com.csqtt.client.VpsEntry
+import com.csqtt.client.Work
+import com.csqtt.client.copySensitive
+import com.csqtt.client.ServerTexts
+import com.csqtt.client.ui.components.Btn
+import com.csqtt.client.ui.components.BtnKind
+import com.csqtt.client.ui.components.Card
+import com.csqtt.client.ui.components.Cell
+import com.csqtt.client.ui.components.Chip
+import com.csqtt.client.ui.components.ChipKind
+import com.csqtt.client.ui.components.Field
+import com.csqtt.client.ui.components.IconBtn
+import com.csqtt.client.ui.components.Loader
+import com.csqtt.client.ui.components.RadioMark
+import com.csqtt.client.ui.components.SwitchRow
+import com.csqtt.client.ui.components.TextBtn
+import com.csqtt.client.ui.components.ValueBox
+import com.csqtt.client.ui.design.Csq
+import com.csqtt.client.ui.design.Icons
+import com.csqtt.client.ui.design.Type
+import com.csqtt.client.ui.profiles.copiedText
+import com.csqtt.client.ui.shell.LocalOwners
+import com.csqtt.client.ui.shell.LocalStore
+import com.csqtt.client.ui.shell.SecretDrafts
+import com.csqtt.deploy.inspect.SwgHost
+import com.csqtt.deploy.run.SwgInstall
+import com.csqtt.deploy.run.SwgMaster
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+
+/*
+ * «Создать новый»: «Отдельно» or «На swgPanel» (card p3-create-swg; CREATE-NEW-PLAN §1.2–§1.8, boards F-CreateMaster,
+ * F-CreateNode, F-CreateNodeCode, F-CreateOnNode, F-CreateOnNodeCode, F-NodeInstalled, F-ServerNode; the card's boards
+ * variants/create-swg). What the form holds is the user's; what only the panel or the box can say they say, here.
+ */
+
+internal const val HOW_ALONE = "alone"
+internal const val HOW_SWG = "swg"
+
+/** The one choice (§1.2): «Отдельно» or «На swgPanel», the second's line saying what this server has. */
+@Composable
+internal fun HowChoice(how: String, onHow: (String) -> Unit, host: SwgHost?, aloneRefused: String?) {
+    SectionLabel(stringResource(R.string.swg_how))
+    Card(flush = true) {
+        Cell(
+            stringResource(R.string.swg_alone), sub = aloneRefused?.let { stringResource(R.string.swg_alone_off, it) } ?: stringResource(R.string.swg_alone_sub),
+            selected = how == HOW_ALONE, onClick = if (aloneRefused == null) ({ onHow(HOW_ALONE) }) else null, leading = { RadioMark(how == HOW_ALONE) },
+            divided = true,
+        )
+        val line = when (host?.role) {
+            SwgHost.Role.MASTER -> stringResource(R.string.swg_on_master, host.version.ifEmpty { "?" })
+            SwgHost.Role.NODE, SwgHost.Role.HOST -> stringResource(R.string.swg_on_node, host.version.ifEmpty { "?" })
+            null -> stringResource(R.string.swg_on_none)
+        }
+        Cell(stringResource(R.string.swg_on), sub = line, selected = how == HOW_SWG, onClick = { onHow(HOW_SWG) }, leading = { RadioMark(how == HOW_SWG) })
+    }
+}
+
+@Composable
+private fun SectionLabel(text: String) {
+    Text(text, style = Type.section, color = Csq.colors.muted, modifier = Modifier.padding(start = 4.dp, top = 4.dp))
+}
+
+/** «swgPanel на этом сервере» (F-CreateOnNode): what it is, from the inspection alone. */
+@Composable
+private fun HostFacts(host: SwgHost, box: ServerBox, nodeName: String?) {
+    ValueBox {
+        Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(stringResource(R.string.swg_here), style = Type.bodyStrong, color = Csq.colors.text, modifier = Modifier.weight(1f))
+                if (host.running) Chip(stringResource(R.string.swg_state_running), kind = ChipKind.Ok, dot = true, small = true)
+                else Chip(stringResource(R.string.swg_state_stopped), kind = ChipKind.Warn, small = true)
+            }
+            val role = when {
+                host.role == SwgHost.Role.MASTER && nodeName != null -> stringResource(R.string.swg_role_master_named, nodeName)
+                host.role == SwgHost.Role.MASTER -> stringResource(R.string.swg_role_master)
+                nodeName != null -> stringResource(R.string.swg_role_node_named, nodeName)
+                else -> stringResource(R.string.swg_role_node)
+            }
+            val method = stringResource(if (host.method == SwgHost.Method.DOCKER) R.string.swg_method_docker else R.string.swg_method_bare)
+            Text(listOf(role, stringResource(R.string.swg_facts_version, host.version.ifEmpty { "?" }), method).joinToString(" · "), style = Type.sub, color = Csq.colors.muted)
+            val panel = host.pagesUrl ?: host.nodePanelUrl.takeIf { host.role == SwgHost.Role.NODE }
+            Text(listOfNotNull(ServerTexts.system(box.preflight).ifEmpty { null }, panel?.let { stringResource(R.string.swg_facts_panel, it) }).joinToString(" · "),
+                style = Type.sub, color = Csq.colors.muted)
+        }
+    }
+}
+
+/**
+ * «На swgPanel» of VPS [vps]: swgPanel not here → «Шаг 1 из 2» (a master or a node); a panel alone → said; a node → the
+ * server's form (its access read first: root's code on a master's box, the app's token or «Код из панели» for a node).
+ */
+@Composable
+internal fun SwgCreateBody(vps: Int, entry: VpsEntry, box: ServerBox, close: () -> Unit) {
+    val host = box.swg
+    when (host?.role) {
+        null -> SwgInstallBody(vps, entry, box, close)
+        SwgHost.Role.HOST -> {
+            HostFacts(host, box, null)
+            Text(com.csqtt.client.DeployOwner.SWG_HOST_ONLY, style = Type.sub, color = Csq.colors.text)
+            OpenPanelRow(host.pagesUrl)
+            EndRow { TextBtn(stringResource(R.string.action_cancel), close) }
+        }
+        else -> SwgServerBody(vps, entry, box, host, close)
+    }
+}
+
+@Composable
+private fun OpenPanelRow(url: String?) {
+    val context = LocalContext.current
+    if (url == null) return
+    Btn(stringResource(R.string.server_panel_open), {
+        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, url.toUri()).apply { addCategory(Intent.CATEGORY_BROWSABLE) }) }
+    }, small = true, icon = Icons.external)
+}
+
+// ---- «Шаг 1 из 2»: a master or a node ---------------------------------------------------------------------------------
+
+private object SwgDrafts {
+    fun key(vps: Int) = "swg:$vps:pass"
+
+    /** A master's password, in memory while the form is open (SecretDrafts), drawn once; kept by the run before it starts. */
+    fun password(vps: Int): String = SecretDrafts.typed(key(vps)) ?: SwgInstall.password().also { SecretDrafts.type(key(vps), it) }
+}
+
+@Composable
+private fun SwgInstallBody(vps: Int, entry: VpsEntry, box: ServerBox, close: () -> Unit) {
+    val owners = LocalOwners.current
+    val deploy = owners.deploy
+    val store = LocalStore.current
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val panels by produceState<List<SwgPanel>?>(null) { value = store.swgPanels() }
+    val known = panels ?: return
+    // a master where the app knows no panel, a node where it knows one (§1.5)
+    var role by rememberSaveable(vps) { mutableStateOf(if (known.isEmpty()) "master" else "node") }
+    val proposal = remember(vps) { SwgInstall.proposeMaster(box.preflight, box.inventory, entry.host, entry.title) }
+    var address by rememberSaveable(vps) { mutableStateOf(proposal.address) }
+    var port by rememberSaveable(vps) { mutableStateOf(proposal.port.toString()) }
+    var user by rememberSaveable(vps) { mutableStateOf(proposal.user) }
+    var password by remember(vps) { mutableStateOf(SwgDrafts.password(vps)) }
+    var le by rememberSaveable(vps) { mutableStateOf(proposal.letsEncrypt) }
+    var docker by rememberSaveable(vps) { mutableStateOf(false) }
+    var nodeName by rememberSaveable(vps) { mutableStateOf(proposal.nodeName) }
+    var endpoint by rememberSaveable(vps) { mutableStateOf(proposal.endpoint) }
+    var unfolded by rememberSaveable(vps) { mutableStateOf(false) }
+    // the panel added last is chosen: a code just read (§2.3a) or paired lands here chosen
+    var panelId by rememberSaveable(vps) { mutableStateOf(known.lastOrNull()?.id.orEmpty()) }
+    var code by rememberSaveable(vps) { mutableStateOf("") }
+    var codeSaid by rememberSaveable(vps) { mutableStateOf("") }
+    var pairing by remember { mutableStateOf(false) }
+    var asked by rememberSaveable(vps) { mutableStateOf(false) }
+    var all by remember { mutableStateOf(known) }
+    val stop = SwgInstall.stops(box.preflight, box.swg, docker).firstOrNull()?.let { (s, d) -> SwgTexts.stop(s, d) }
+
+    SectionLabel(stringResource(R.string.swg_step1))
+    Card(flush = true) {
+        Cell(stringResource(R.string.swg_role_master), sub = stringResource(R.string.swg_master_sub), selected = role == "master", onClick = { role = "master" },
+            leading = { RadioMark(role == "master") }, divided = true)
+        Cell(stringResource(R.string.swg_role_node), sub = stringResource(R.string.swg_node_sub), selected = role == "node", onClick = { role = "node" },
+            leading = { RadioMark(role == "node") })
+    }
+    val portN = port.toIntOrNull()?.takeIf { it in 1..65_535 }
+    val nameOk = nodeName.isNotEmpty() && nodeName.length <= 40 && nodeName.all { it.isLetterOrDigit() || it == '-' || it == '_' }
+    val panel = all.firstOrNull { it.id == panelId }
+    if (role == "master") {
+        SectionLabel(stringResource(R.string.swg_sec_panel))
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Field(stringResource(R.string.swg_panel_address), address, { address = it.trim() }, Modifier.weight(2f),
+                error = stringResource(R.string.swg_address_bad).takeIf { asked && address.isBlank() },
+                hint = stringResource(R.string.server_create_address_hint), keyboard = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false))
+            Field(stringResource(R.string.swg_port), port, { port = it.filter(Char::isDigit).take(5) }, Modifier.weight(1f),
+                error = stringResource(R.string.swg_port_busy).takeIf { asked && (portN == null || box.inventory.listens.any { l -> l.proto.startsWith("tcp") && l.port == portN }) },
+                keyboard = KeyboardOptions(keyboardType = KeyboardType.Number))
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Field(stringResource(R.string.swg_login), user, { user = it.filter { c -> c.isLetterOrDigit() || c == '_' || c == '-' }.take(32) }, Modifier.weight(1f),
+                keyboard = KeyboardOptions(keyboardType = KeyboardType.Ascii, autoCorrectEnabled = false))
+            Field(stringResource(R.string.swg_password), password, { password = it.filterNot(Char::isWhitespace).take(64); SecretDrafts.type(SwgDrafts.key(vps), password) },
+                Modifier.weight(1f), mono = true,
+                trailing = { IconBtn(Icons.refresh, stringResource(R.string.swg_password_new), { password = SwgInstall.password(); SecretDrafts.type(SwgDrafts.key(vps), password) }, small = true) })
+        }
+    } else {
+        SectionLabel(stringResource(R.string.swg_sec_yours))
+        if (all.isNotEmpty()) {
+            Card(flush = true) {
+                all.forEachIndexed { i, p ->
+                    Cell(p.url.ifEmpty { p.id }, selected = panelId == p.id, onClick = { panelId = p.id }, leading = { RadioMark(panelId == p.id) },
+                        divided = i < all.lastIndex)
+                }
+            }
+        }
+        Field(
+            stringResource(R.string.swg_code), code, { code = it.trim(); codeSaid = "" }, mono = true,
+            error = codeSaid.ifEmpty { null }, hint = stringResource(R.string.swg_code_hint),
+            trailing = {
+                IconBtn(Icons.clipboard, stringResource(R.string.swg_code_paste), { code = copiedText(context); codeSaid = "" }, small = true)
+            },
+        )
+        if (code.isNotEmpty()) {
+            Btn(stringResource(R.string.swg_code_take), {
+                pairing = true
+                scope.launch {
+                    val (p, said) = deploy.swgPair(code)
+                    pairing = false
+                    if (p != null) {
+                        all = store.swgPanels()
+                        panelId = p.id
+                        code = ""
+                    } else codeSaid = said
+                }
+            }, small = true, busy = pairing, enabled = !pairing)
+        }
+        Field(stringResource(R.string.swg_node_name), nodeName, { nodeName = it.take(40) },
+            error = stringResource(R.string.swg_node_name_bad).takeIf { asked && !nameOk }, hint = stringResource(R.string.swg_node_name_hint))
+    }
+    SectionLabel(stringResource(R.string.server_create_sec_options))
+    ValueBox {
+        Column(Modifier.padding(horizontal = 14.dp, vertical = 2.dp)) {
+            if (role == "master") SwitchRow(stringResource(R.string.swg_le), le, { le = it }, sub = stringResource(R.string.swg_le_sub), modifier = Modifier.padding(vertical = 4.dp))
+            SwitchRow(stringResource(R.string.swg_docker), docker, { docker = it }, modifier = Modifier.padding(vertical = 4.dp))
+            Row(
+                Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp).clickable(role = Role.Button) { unfolded = !unfolded },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(stringResource(if (role == "master") R.string.swg_node_row else R.string.swg_endpoint_row), style = Type.body, color = Csq.colors.text)
+                    Text((if (role == "master") "$nodeName · " else "") + stringResource(R.string.swg_endpoint_auto, endpoint), style = Type.sub, color = Csq.colors.muted)
+                }
+                Icon(if (unfolded) Icons.chevronUp else Icons.chevronDown, null, Modifier.size(18.dp), tint = Csq.colors.muted)
+            }
+            if (unfolded) {
+                if (role == "master") {
+                    Field(stringResource(R.string.swg_node_name), nodeName, { nodeName = it.take(40) },
+                        error = stringResource(R.string.swg_node_name_bad).takeIf { asked && !nameOk }, hint = stringResource(R.string.swg_node_name_hint))
+                }
+                Field(stringResource(R.string.swg_endpoint), endpoint, { endpoint = it.trim() }, modifier = Modifier.padding(bottom = 10.dp),
+                    keyboard = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false))
+            }
+        }
+    }
+    val master = SwgMaster(address, portN ?: 0, le, user, nodeName, endpoint, docker)
+    ValueBox {
+        Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(stringResource(R.string.swg_will), style = Type.bodyStrong, color = Csq.colors.text)
+            Text(
+                if (role == "master") stringResource(R.string.swg_will_master, "https://$address" + (portN?.takeIf { it != 443 }?.let { ":$it" } ?: ""))
+                else stringResource(R.string.swg_will_node, nodeName, panel?.url?.ifEmpty { null } ?: panel?.id.orEmpty()),
+                style = Type.sub, color = Csq.colors.text,
+            )
+            Text(stringResource(R.string.server_confirm_unchanged), style = Type.bodyStrong, color = Csq.colors.text, modifier = Modifier.padding(top = 6.dp))
+            for (line in com.csqtt.client.CreateSummary.unchanged(box)) Text(line, style = Type.sub, color = Csq.colors.text)
+            Text(stringResource(R.string.swg_next), style = Type.sub, color = Csq.colors.muted, modifier = Modifier.padding(top = 4.dp))
+        }
+    }
+    stop?.let { Text(it, style = Type.sub, color = Csq.colors.danger) }
+    EndRow {
+        TextBtn(stringResource(R.string.action_cancel), close)
+        Btn(
+            stringResource(R.string.swg_install),
+            {
+                asked = true
+                val ready = stop == null && if (role == "master") address.isNotBlank() && portN != null && user.isNotBlank() && password.length >= 8 &&
+                    box.inventory.listens.none { it.proto.startsWith("tcp") && it.port == portN } else nameOk && panel != null
+                if (ready) {
+                    val spec = if (role == "master") SwgSpec(master = master) else SwgSpec(node = SwgNodeAsk(panelId, nodeName, docker, endpoint))
+                    if (deploy.run(vps, RunRequest(Work.SwgInstall, swg = spec), swgPassword = password.takeIf { role == "master" })) {
+                        SecretDrafts.clear(SwgDrafts.key(vps))
+                        close()
+                    } else {
+                        val where = deploy.vpsTitle(deploy.active.value)
+                        owners.messages.show(if (where.isEmpty()) context.getString(R.string.server_run_wait) else context.getString(R.string.server_run_busy, where))
+                    }
+                }
+            },
+            kind = BtnKind.Primary, modifier = Modifier.widthIn(min = 170.dp), enabled = stop == null,
+        )
+    }
+}
+
+// ---- a node is here: «Сервер CSQTT» (F-CreateOnNode), or its access first (F-CreateOnNodeCode) --------------------------
+
+@Composable
+private fun SwgServerBody(vps: Int, entry: VpsEntry, box: ServerBox, host: SwgHost, close: () -> Unit) {
+    val owners = LocalOwners.current
+    val deploy = owners.deploy
+    val context = LocalContext.current
+    val reads by deploy.swgReads.collectAsStateWithLifecycle()
+    val read = reads[vps]
+    LaunchedEffect(vps) { if (read == null || read is SwgRead.Failed) deploy.swgRead(vps) }
+    HostFacts(host, box, (read as? SwgRead.Ready)?.node?.name)
+    when (read) {
+        null, SwgRead.Reading -> Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Loader(18.dp, Csq.colors.muted)
+            Text(stringResource(R.string.swg_reading), style = Type.sub, color = Csq.colors.muted)
+        }
+        is SwgRead.Failed -> {
+            Text(read.reason, style = Type.sub, color = Csq.colors.danger)
+            EndRow {
+                TextBtn(stringResource(R.string.action_cancel), close)
+                Btn(stringResource(R.string.swg_read_again), { deploy.swgRead(vps) }, kind = BtnKind.Primary)
+            }
+        }
+        is SwgRead.NeedCode -> {
+            var code by rememberSaveable(vps) { mutableStateOf("") }
+            SectionLabel(stringResource(R.string.swg_sec_access))
+            Text(read.said.ifEmpty { stringResource(R.string.swg_code_need) }, style = Type.sub, color = if (read.said.isEmpty()) Csq.colors.text else Csq.colors.danger)
+            Field(stringResource(R.string.swg_code), code, { code = it.trim() }, mono = true, hint = stringResource(R.string.swg_code_hint),
+                trailing = { IconBtn(Icons.clipboard, stringResource(R.string.swg_code_paste), { code = copiedText(context) }, small = true) })
+            EndRow {
+                TextBtn(stringResource(R.string.action_cancel), close)
+                Btn(stringResource(R.string.swg_code_take), { deploy.swgRead(vps, code) }, kind = BtnKind.Primary, enabled = code.isNotEmpty())
+            }
+        }
+        is SwgRead.Ready -> SwgServerForm(vps, entry, box, read, close)
+    }
+}
+
+@Composable
+private fun SwgServerForm(vps: Int, entry: VpsEntry, box: ServerBox, read: SwgRead.Ready, close: () -> Unit) {
+    val owners = LocalOwners.current
+    val deploy = owners.deploy
+    val context = LocalContext.current
+    val d = read.defaults
+    if (d == null) {
+        Text(read.why, style = Type.sub, color = Csq.colors.danger)
+        EndRow {
+            TextBtn(stringResource(R.string.action_cancel), close)
+            Btn(stringResource(R.string.swg_read_again), { deploy.swgRead(vps) }, kind = BtnKind.Primary)
+        }
+        return
+    }
+    var host by rememberSaveable(vps, read.node.id) { mutableStateOf(d.host.takeIf { it != "0.0.0.0" } ?: entry.host) }
+    var port by rememberSaveable(vps, read.node.id) { mutableStateOf(d.port.toString()) }
+    var subnet by rememberSaveable(vps, read.node.id) { mutableStateOf(d.subnet) }
+    var iface by rememberSaveable(vps, read.node.id) { mutableStateOf(d.iface) }
+    var asked by rememberSaveable(vps) { mutableStateOf(false) }
+    val portN = port.toIntOrNull()?.takeIf { it in 1..65_535 }
+    // the one check on the phone before the request (§1.4): against what this box's inspection says is claimed
+    val problems = buildMap {
+        if (host.isBlank() || host.any(Char::isWhitespace)) put("host", context.getString(R.string.swg_address_bad))
+        if (portN == null || box.inventory.listens.any { it.proto.startsWith("udp") && it.port == portN }) put("port", context.getString(R.string.swg_port_busy))
+        if (!Regex("^[A-Za-z0-9][A-Za-z0-9_-]{0,14}$").matches(iface) || box.inventory.tuns.any { it.name == iface }) put("iface", context.getString(R.string.swg_iface_bad))
+        if (!Regex("""^\d{1,3}\.\d{1,3}\.\d{1,3}\.0/24$""").matches(subnet)) put("subnet", context.getString(R.string.swg_subnet_bad))
+    }
+    fun err(f: String) = problems[f]?.takeIf { asked }
+    SectionLabel(stringResource(R.string.swg_sec_server))
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Field(stringResource(R.string.server_create_connect), host, { host = it.trim() }, Modifier.weight(2f), error = err("host"),
+            hint = stringResource(R.string.server_create_address_hint), keyboard = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false))
+        Field(stringResource(R.string.server_create_udp), port, { port = it.filter(Char::isDigit).take(5) }, Modifier.weight(1f), error = err("port"),
+            hint = stringResource(R.string.server_create_free_port).takeIf { err("port") == null }, keyboard = KeyboardOptions(keyboardType = KeyboardType.Number))
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Field(stringResource(R.string.server_create_subnet), subnet, { subnet = it.trim() }, Modifier.weight(2f), error = err("subnet"), mono = true,
+            hint = stringResource(R.string.server_create_free_subnet).takeIf { err("subnet") == null })
+        Field(stringResource(R.string.server_create_iface), iface, { iface = it.trim().take(15) }, Modifier.weight(1f), error = err("iface"), mono = true,
+            hint = stringResource(R.string.server_create_free_iface).takeIf { err("iface") == null })
+    }
+    val profileName = entry.title
+    ValueBox {
+        Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(stringResource(R.string.swg_will), style = Type.bodyStrong, color = Csq.colors.text)
+            Text(stringResource(R.string.swg_will_server, host, port, iface, profileName), style = Type.sub, color = Csq.colors.text)
+            Text(stringResource(R.string.server_confirm_unchanged), style = Type.bodyStrong, color = Csq.colors.text, modifier = Modifier.padding(top = 6.dp))
+            for (line in com.csqtt.client.CreateSummary.unchanged(box)) Text(line, style = Type.sub, color = Csq.colors.text)
+            Text("• " + stringResource(R.string.swg_changes_server, port), style = Type.sub, color = Csq.colors.text, modifier = Modifier.padding(top = 4.dp))
+        }
+    }
+    EndRow {
+        TextBtn(stringResource(R.string.action_cancel), close)
+        Btn(
+            stringResource(R.string.server_create_install),
+            {
+                asked = true
+                if (problems.isEmpty() && portN != null) {
+                    val ask = SwgServerAsk(read.panel.id, read.node.id, iface, host, portN, subnet)
+                    if (deploy.run(vps, RunRequest(Work.SwgCreate, swg = SwgSpec(server = ask)))) close()
+                    else {
+                        val where = deploy.vpsTitle(deploy.active.value)
+                        owners.messages.show(if (where.isEmpty()) context.getString(R.string.server_run_wait) else context.getString(R.string.server_run_busy, where))
+                    }
+                }
+            },
+            kind = BtnKind.Primary, modifier = Modifier.widthIn(min = 140.dp),
+        )
+    }
+}
+
+// ---- the list: the panel card (F-ServerNode) ---------------------------------------------------------------------------
+
+/**
+ * swgPanel on this VPS as one card that HOLDS its servers (the operator, 2026-12-01): «ПАНЕЛЬ», its release and role, its
+ * panel; «Открыть панель»; each server of its node with «Подключиться» and «В панели»; «Добавить сервер CSQTT на панель» —
+ * or «Подключить панель» where the app has no access to it. ⋮: «Доступ к панели» (a master this app installed), «Удалить
+ * с сервера».
+ */
+@Composable
+internal fun SwgPanelCard(vps: Int, box: ServerBox, host: SwgHost, onAdd: () -> Unit, onRemove: () -> Unit) {
+    val context = LocalContext.current
+    val owners = LocalOwners.current
+    val store = LocalStore.current
+    val panels by produceState<List<SwgPanel>>(emptyList(), vps) { value = store.swgPanels() }
+    val access = panels.any { it.vps == vps || (it.url.isNotEmpty() && it.url.trimEnd('/').equals(host.nodePanelUrl.trimEnd('/'), ignoreCase = true)) }
+    val login by produceState(Pair("", ""), vps) { value = store.swgPanelLogin(vps) }
+    var menu by rememberSaveable(vps) { mutableStateOf(false) }
+    var showAccess by rememberSaveable(vps) { mutableStateOf(false) }
+    val accent = Csq.colors.accent
+    Column(Modifier.fillMaxWidth().clip(com.csqtt.client.ui.design.Shape.card).border(1.5.dp, accent, com.csqtt.client.ui.design.Shape.card)) {
+        Column(Modifier.fillMaxWidth().background(Csq.colors.accentSoft).padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(40.dp).clip(com.csqtt.client.ui.design.Shape.card).background(accent), contentAlignment = Alignment.Center) {
+                    Icon(Icons.layers, null, Modifier.size(22.dp), tint = Color.White)
+                }
+                Column(Modifier.weight(1f)) {
+                    Text(stringResource(R.string.swg_card_kind), style = Type.section, color = Csq.colors.accentText)
+                    val role = stringResource(when (host.role) {
+                        SwgHost.Role.MASTER -> R.string.swg_card_master
+                        SwgHost.Role.HOST -> R.string.swg_card_host
+                        else -> R.string.swg_card_node
+                    })
+                    Text(stringResource(R.string.swg_card_title, host.version.ifEmpty { "?" }, role), style = Type.bodyStrong, color = Csq.colors.text)
+                    val state = stringResource(if (host.running) R.string.swg_state_running else R.string.swg_state_stopped)
+                    val url = host.pagesUrl ?: host.nodePanelUrl
+                    Text(if (url.isEmpty()) state else stringResource(R.string.swg_card_sub, url, state), style = Type.sub, color = Csq.colors.muted)
+                }
+                Box {
+                    IconBtn(Icons.more, stringResource(R.string.swg_more), { menu = true }, small = true)
+                    com.csqtt.client.ui.components.Menu(menu, { menu = false }) {
+                        if (login.first.isNotEmpty()) Cell(stringResource(R.string.swg_access), sub = stringResource(R.string.swg_access_sub), onClick = { menu = false; showAccess = true })
+                        Cell(stringResource(R.string.swg_remove), onClick = { menu = false; onRemove() })
+                    }
+                }
+            }
+            OpenPanelRow(host.pagesUrl ?: host.nodePanelUrl.takeIf { it.startsWith("https://") })
+            if (showAccess) {
+                Text("${stringResource(R.string.swg_login)}: ${login.first}", style = Type.mono, color = Csq.colors.text)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("${stringResource(R.string.swg_password)}: ${login.second}", style = Type.mono, color = Csq.colors.text, modifier = Modifier.weight(1f))
+                    val copied = stringResource(R.string.swg_password_copied)
+                    IconBtn(Icons.copy, stringResource(R.string.swg_copy), {
+                        if (context.copySensitive("panel-password", login.second)) owners.messages.show(copied)
+                    }, small = true)
+                }
+            }
+        }
+        val scope = rememberCoroutineScope()
+        host.servers.forEach { server ->
+            Column(
+                Modifier.fillMaxWidth().background(Csq.colors.surface).padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(Modifier.weight(1f)) {
+                        Text(stringResource(R.string.swg_server_title, server.iface), style = Type.bodyStrong, color = Csq.colors.text)
+                        Text(stringResource(R.string.swg_server_sub, server.port?.toString() ?: "?",
+                            stringResource(if (server.running) R.string.swg_state_running else R.string.swg_server_stopped)), style = Type.sub, color = Csq.colors.muted)
+                    }
+                    if (server.running) Chip(stringResource(R.string.swg_state_running), kind = ChipKind.Ok, dot = true, small = true)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    // this phone's device on it, and its profile (the panel's; nothing changes on the server)
+                    Btn(stringResource(R.string.swg_connect), {
+                        scope.launch { owners.deploy.swgConnect(vps, server.iface)?.let { owners.messages.show(it) } }
+                    }, Modifier.weight(1f), kind = BtnKind.Primary, small = true)
+                    Btn(stringResource(R.string.swg_in_panel), {
+                        (host.pagesUrl ?: host.nodePanelUrl.takeIf { it.startsWith("https://") })?.let { url ->
+                            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, url.toUri()).apply { addCategory(Intent.CATEGORY_BROWSABLE) }) }
+                        }
+                    }, Modifier.weight(1f), small = true)
+                }
+            }
+        }
+        Row(
+            Modifier.fillMaxWidth().background(Csq.colors.surface).clickable(role = Role.Button, onClick = onAdd).defaultMinSize(minHeight = 48.dp)
+                .padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(if (access) Icons.plus else Icons.link, null, Modifier.size(18.dp), tint = Csq.colors.accentText)
+            Column {
+                Text(stringResource(if (access) R.string.swg_add_server else R.string.swg_connect_panel), style = Type.bodyStrong, color = Csq.colors.accentText)
+                if (!access) Text(stringResource(R.string.swg_connect_panel_sub), style = Type.sub, color = Csq.colors.muted)
+            }
+        }
+    }
+}
+
+// ---- after an install: «Шаг 2 из 2» (F-NodeInstalled) ------------------------------------------------------------------
+
+@Composable
+internal fun SwgStep2(onLater: () -> Unit, onNext: () -> Unit) {
+    Card(gap = 10.dp, modifier = Modifier.border(1.dp, Csq.colors.accent, com.csqtt.client.ui.design.Shape.card)) {
+        Text(stringResource(R.string.swg_step2), style = Type.bodyStrong, color = Csq.colors.text)
+        Text(stringResource(R.string.swg_step2_text), style = Type.sub, color = Csq.colors.text)
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Btn(stringResource(R.string.swg_later), onLater, Modifier.weight(1f))
+            Btn(stringResource(R.string.swg_go_on), onNext, Modifier.weight(1f), kind = BtnKind.Primary)
+        }
+    }
+}
+
+// ---- a panel's code read by «Добавить профиль» (§2.3a; the operator 2026-11-27 «Let's make it smart», Q8 «Both») ---------
+
+internal object SwgHandOver {
+    /**
+     * [text] a panel's code (a scan, a paste): exchanged at once — it lives 15 minutes and works once — and the «Сервер» tab
+     * opened where the node goes: one VPS, its «Создать новый» (a fresh check first where none is kept); several, the VPS
+     * list; none, «Добавить VPS». «На swgPanel · Нода» then has this panel chosen. False: [text] is no panel's code.
+     */
+    fun take(text: String, context: android.content.Context, nav: com.csqtt.client.ui.shell.NavModel, owners: com.csqtt.client.AppOwners,
+        store: com.csqtt.client.SettingsStore, close: () -> Unit): Boolean {
+        val read = com.csqtt.client.SwgCode.read(text) ?: return false
+        if (read.url.isEmpty()) {
+            owners.messages.show(context.getString(R.string.swg_handover_box_code))
+            return true
+        }
+        com.csqtt.client.TunnelManager.scope.launch(kotlinx.coroutines.Dispatchers.Main) {
+            val (panel, said) = owners.deploy.swgPair(text)
+            if (panel == null) {
+                owners.messages.show(said)
+                return@launch
+            }
+            close()
+            nav.select(com.csqtt.client.ui.shell.Tab.Server)
+            val vpses = store.vpsEntries.first()
+            val one = vpses.singleOrNull()
+            when {
+                one == null -> {}
+                else -> owners.deploy.picked.value = one.index
+            }
+            if (vpses.size > 1) nav.open(com.csqtt.client.ui.shell.Routes.vpsList())
+            if (one != null) {
+                val box = (owners.deploy.states.value[one.index] as? com.csqtt.client.VpsState.Checked)?.box
+                if (box?.canCreate == true) nav.open(com.csqtt.client.ui.shell.Routes.runConfirm(one.index, com.csqtt.client.ui.shell.Routes.CONFIRM_CREATE))
+                else owners.deploy.check(one.index)
+            }
+            owners.messages.show(context.getString(R.string.swg_handover_done, panel.url))
+        }
+        return true
+    }
+}
+
+// ---- «Удалить с сервера» (plan K6; the operator's Q1 «In 2.6.0») -------------------------------------------------------
+
+@Composable
+internal fun SwgRemoveBody(vps: Int, close: () -> Unit) {
+    val owners = LocalOwners.current
+    val context = LocalContext.current
+    var keep by rememberSaveable(vps) { mutableStateOf(false) }
+    Text(stringResource(R.string.swg_remove_goes), style = Type.sub, color = Csq.colors.text)
+    Text(stringResource(R.string.swg_remove_profiles), style = Type.sub, color = Csq.colors.muted)
+    // what swgPanel's own uninstaller leaves (the operator, 2026-12-16 «Leave it, say so»)
+    Text(stringResource(R.string.swg_remove_acme), style = Type.sub, color = Csq.colors.muted)
+    SwitchRow(stringResource(R.string.swg_remove_keep), keep, { keep = it }, sub = stringResource(R.string.swg_remove_keep_sub))
+    EndRow {
+        TextBtn(stringResource(R.string.action_cancel), close)
+        Btn(stringResource(R.string.swg_remove_action), {
+            if (owners.deploy.run(vps, RunRequest(Work.SwgUninstall, swg = SwgSpec(keepData = keep)))) close()
+            else owners.messages.show(context.getString(R.string.server_run_wait))
+        }, kind = BtnKind.Danger)
+    }
+}

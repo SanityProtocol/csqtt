@@ -512,6 +512,20 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         private val SSH_APP_KEY_PENDING = profileString("ssh_app_key_pending", VPS)
         private val SSH_APP_KEY_PENDING_ENCRYPTED = profileString("ssh_app_key_pending_encrypted", VPS)
         private val SSH_APP_KEY_PENDING_PUB = profileString("ssh_app_key_pending_pub", VPS)
+        // swgPanel's master installed by this app (card p3-create-swg; CREATE-NEW-PLAN §1.5): its panel's login and password,
+        // which the panel keeps only as a hash — kept here so a killed app never loses them; PENDING while the install runs,
+        // moved on its `ok`, dropped on any other end. A backup with the servers' secrets carries them like the SSH password
+        private val SWG_LOGIN = profileString("deploy_swg_login", VPS)
+        private val SWG_PASSWORD = profileString("deploy_swg_password", VPS)
+        private val SWG_PASSWORD_ENCRYPTED = profileString("deploy_swg_password_encrypted", VPS)
+        private val SWG_PENDING_LOGIN = profileString("deploy_swg_pending_login", VPS)
+        private val SWG_PENDING_PASSWORD = profileString("deploy_swg_pending_password", VPS)
+        private val SWG_PENDING_PASSWORD_ENCRYPTED = profileString("deploy_swg_pending_password_encrypted", VPS)
+        // the swgPanel server a profile was made from: `<panel>|<node id>|<iface>` (SwgRef), beside its vps_ref
+        private val SWG_REF = profileString("swg_ref")
+        // the swgPanels this app has access to (SwgPanels): each one's address or VPS, its trust and its token, the whole
+        // list encrypted — one key, never in a backup (a restored phone pairs again: CREATE-NEW-PLAN §4)
+        private val SWG_PANELS = stringPreferencesKey("swg_panels_v1")
         private val EXCLUDED_APPS = profileString("excluded_apps")
         private val WHITELIST_APPS = profileString("whitelist_apps")
 
@@ -1210,7 +1224,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 CLIENT_ID_CHECK_RESULTS, CONNECTION_GENERATION, TUNNEL_LAST_DIAGNOSTIC, TUNNEL_LAST_DIAGNOSTIC_AT,
                 TUNNEL_WAS_RUNNING, TUNNEL_WAS_RUNNING_BOOT, TUNNEL_WAS_RUNNING_UPDATE, PROFILE_EPOCH, VK_ACCOUNTS,
                 VK_ACCOUNT_SELECTED, VK_ACCOUNT_REFUSED, DION_ACCOUNTS, DION_ACCOUNT_SELECTED, SERVER_LOGINS, SERVER_VK_IDS, BOUND_SERVERS,
-                UI_OWNER_MODE, LAST_STOP_CAUSE, RUN_PROFILE, DEVICE_KEY,
+                UI_OWNER_MODE, LAST_STOP_CAUSE, RUN_PROFILE, DEVICE_KEY, SWG_PANELS,
                 // B5f2 (F7): the networks' names and what any other network gets stay on this phone; card B6a-3's file
                 // carries them only when asked
                 WIFI_PAUSE, WIFI_NO_PAUSE, WIFI_UNKNOWN,
@@ -3329,6 +3343,89 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             saved = true
         }
         return saved
+    }
+
+    // ---- swgPanel (card p3-create-swg) --------------------------------------------------------------------------------
+
+    /** The panels the app has access to; a list that cannot be read is none (its tokens are minted again). */
+    internal suspend fun swgPanels(): List<SwgPanel> = withContext(Dispatchers.IO) {
+        SwgPanels.decode(dataStore.data.first()[SWG_PANELS]?.let { secureStore.decrypt(it) })
+    }
+
+    /** [panel] kept (by its id: a VPS's, or an address), [drop] ids gone; written only from a verified answer (§4). */
+    internal suspend fun saveSwgPanel(panel: SwgPanel?, drop: Set<String> = emptySet()) {
+        dataStore.edit { prefs ->
+            val now = SwgPanels.decode(prefs[SWG_PANELS]?.let { secureStore.decrypt(it) })
+                .filter { it.id != panel?.id && it.id !in drop } + listOfNotNull(panel)
+            if (now.isEmpty()) prefs.remove(SWG_PANELS) else prefs[SWG_PANELS] = secureStore.encrypt(SwgPanels.encode(now))
+        }
+    }
+
+    /** The login and password of a master this app installed on VPS [vps]; ("", "") when none. [pending]: its install's. */
+    internal suspend fun swgPanelLogin(vps: Int, pending: Boolean = false): Pair<String, String> {
+        val prefs = dataStore.data.first()
+        return if (pending) prefs[getProfileKey(SWG_PENDING_LOGIN, vps)].orEmpty() to
+            readSecret(prefs, SWG_PENDING_PASSWORD_ENCRYPTED, SWG_PENDING_PASSWORD, vps)
+        else prefs[getProfileKey(SWG_LOGIN, vps)].orEmpty() to readSecret(prefs, SWG_PASSWORD_ENCRYPTED, SWG_PASSWORD, vps)
+    }
+
+    /** A master's install about to start: its login and password kept first, so a death during the run loses neither. */
+    internal suspend fun saveSwgPending(vps: Int, login: String, password: String): Boolean {
+        var saved = false
+        dataStore.edit { prefs ->
+            if (!vpsRecordExists(prefs, vps)) return@edit
+            prefs[getProfileKey(SWG_PENDING_LOGIN, vps)] = login
+            prefs.putSecret(SWG_PENDING_PASSWORD_ENCRYPTED, SWG_PENDING_PASSWORD, password, vps)
+            saved = true
+        }
+        return saved
+    }
+
+    /** The install's end: [ok] moves the pending login and password to the panel's; [ok] false drops them. */
+    internal suspend fun settleSwgPending(vps: Int, ok: Boolean) {
+        dataStore.edit { prefs ->
+            if (!vpsRecordExists(prefs, vps)) return@edit
+            val login = prefs[getProfileKey(SWG_PENDING_LOGIN, vps)].orEmpty()
+            val password = readSecret(prefs, SWG_PENDING_PASSWORD_ENCRYPTED, SWG_PENDING_PASSWORD, vps)
+            if (ok && login.isNotEmpty() && password.isNotEmpty()) {
+                prefs[getProfileKey(SWG_LOGIN, vps)] = login
+                prefs.putSecret(SWG_PASSWORD_ENCRYPTED, SWG_PASSWORD, password, vps)
+            }
+            prefs.remove(getProfileKey(SWG_PENDING_LOGIN, vps))
+            prefs.putSecret(SWG_PENDING_PASSWORD_ENCRYPTED, SWG_PENDING_PASSWORD, "", vps)
+        }
+    }
+
+    /** swgPanel removed from VPS [vps] by the app: the login and password it kept for it go. */
+    internal suspend fun dropSwgLogin(vps: Int) {
+        dataStore.edit { prefs ->
+            if (!vpsRecordExists(prefs, vps)) return@edit
+            prefs.remove(getProfileKey(SWG_LOGIN, vps))
+            prefs.putSecret(SWG_PASSWORD_ENCRYPTED, SWG_PASSWORD, "", vps)
+        }
+    }
+
+    /** The swgPanel server each profile was made from (SwgRef), by profile. */
+    internal suspend fun swgRefs(): Map<Int, SwgRef> {
+        val prefs = dataStore.data.first()
+        return (CsqttConstants.Profiles.MIN_INDEX..CsqttConstants.Profiles.MAX_INDEX).mapNotNull { i ->
+            prefs[getProfileKey(SWG_REF, i)]?.let(SwgRef::parse)?.let { i to it }
+        }.toMap()
+    }
+
+    /**
+     * A profile from a device a swgPanel gave this phone ([link], built from the panel's answer), into [target] (the profile
+     * already made from that server, or a new one), tied to VPS [vps] and to [ref]. Its name: [name]. Null with no room.
+     */
+    internal suspend fun saveSwgProfile(link: String, target: Int?, name: String, vps: Int, ref: SwgRef): Pair<Int, String>? {
+        var written: Pair<Int, String>? = null
+        dataStore.edit { prefs ->
+            val profile = importLinkKeys(prefs, link, target, name) ?: return@edit
+            prefs[getProfileKey(SWG_REF, profile)] = ref.encode()
+            prefs[getProfileKey(VPS_REF, profile)] = vps
+            written = profile to profileDisplayName(prefs, profile)
+        }
+        return written
     }
 
     /**

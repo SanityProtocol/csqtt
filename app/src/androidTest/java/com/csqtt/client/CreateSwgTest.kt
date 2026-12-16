@@ -1,0 +1,229 @@
+package com.csqtt.client
+
+import android.content.Context
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import com.csqtt.deploy.plan.Version
+import com.csqtt.deploy.run.Attached
+import com.csqtt.deploy.run.CancelOutcome
+import com.csqtt.deploy.run.Connection
+import com.csqtt.deploy.run.Core
+import com.csqtt.deploy.run.RunEvent
+import com.csqtt.deploy.run.RunInfo
+import com.csqtt.deploy.run.RunPlan
+import com.csqtt.deploy.run.RunResult
+import com.csqtt.deploy.run.StartOutcome
+import com.csqtt.deploy.run.SwgRelayed
+import com.csqtt.deploy.ssh.HostKeyPins
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.BeforeClass
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.util.Base64
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
+
+/**
+ * «Создать новый» on swgPanel on the device (card p3-create-swg; CREATE-NEW-PLAN §1.4–§1.7): on a VPS with a master the
+ * sheet opens at «На swgPanel», takes the app's access by root's code, shows the panel's proposal, keeps it through a
+ * recreate, and «Установить» makes the server, opens its port, gets this phone's device and writes the profile tied to it;
+ * on a clean VPS «Мастер-нода» starts swgPanel's install with its password kept before the run, and its good end asks
+ * «Шаг 2 из 2», kept through a recreate. The box and the panel are fakes (the device suite has no VPS).
+ */
+@RunWith(AndroidJUnit4::class)
+class CreateSwgTest {
+    companion object {
+        @JvmStatic
+        @BeforeClass
+        fun noSystemPromptsOverTheApp() = ShellTestKit.noSystemPromptsOverTheApp()
+
+        private const val HOST = "203.0.113.63"
+        private val KEY = "c".repeat(64)
+
+        /** The noble fixture, and swgPanel on it as [swg] says (a `PRE swg` line; empty: none). */
+        fun report(swg: String): String {
+            val lines = DeployChoiceSurvivesTest.report("noble").lines().filter { it.startsWith("CSQTT_") && !it.startsWith("CSQTT_END") } +
+                listOfNotNull(swg.takeIf { it.isNotEmpty() })
+            return lines.joinToString("\n", postfix = "\nCSQTT_END|${lines.size}\n")
+        }
+
+        private val MASTER = "CSQTT_PRE|swg|panel=bare|panel_state=active|node=bare|node_state=active|version=1.8.12|domain=$HOST|port=443|base=|" +
+            "panel_url=http://127.0.0.1:8088|node_key=$KEY|recovery=0"
+    }
+
+    /** The box and the panel on it: what the app asked of them is kept. */
+    private class Server(@Volatile var swg: String) : Opener {
+        val calls = CopyOnWriteArrayList<String>()
+        @Volatile var started: RunPlan? = null
+
+        private fun ok(data: JSONObject) = SwgRelayed.Answer(200, JSONObject().put("ok", true)
+            .put("panel", JSONObject().put("version", "1.8.12").put("url", "https://$HOST")).put("data", data).toString())
+
+        fun panel(method: String, path: String, body: String): SwgRelayed {
+            calls += "$method $path"
+            return when {
+                path == "pair" -> ok(JSONObject().put("token", "swgat_test"))
+                path.startsWith("nodes?key=") && path.endsWith(KEY) -> ok(node())
+                path.startsWith("nodes?key=") -> SwgRelayed.Answer(404, JSONObject().put("ok", false).put("panel", JSONObject()).put("code", "not_found").toString())
+                path == "nodes/n1/csqtt/defaults" -> ok(JSONObject().put("iface", "csqtt0").put("host", HOST).put("port", 56002)
+                    .put("subnet", "10.66.66.0/24").put("line", "2.5").put("build", "2.6.0"))
+                path == "nodes/n1/csqtt" -> ok(JSONObject(body).put("state", "starting"))
+                path == "nodes/n1/csqtt/csqtt0/device" -> ok(JSONObject().put("host", HOST).put("port", 56002).put("password", "DevPass16chars000")
+                    .put("hashes", JSONArray()))
+                path == "nodes/n1" -> ok(node())
+                else -> SwgRelayed.Answer(404, "{}")
+            }
+        }
+
+        private fun node() = JSONObject().put("id", "n1").put("name", "Тестовый").put("kind", "awg").put("online", true).put("synced", true)
+            .put("endpoint_host", HOST).put("csqtt", JSONObject().put("lines", JSONArray().put("2.5")))
+            .put("servers", JSONArray().apply {
+                if (calls.any { it == "POST nodes/n1/csqtt" }) put(JSONObject().put("iface", "csqtt0").put("port", 56002).put("line", "2.5")
+                    .put("build", "2.6.0-1").put("state", "running"))
+            })
+
+        override fun open(access: VpsAccess, pins: HostKeyPins, stage: (CheckStage, RootWay?) -> Unit): Box = object : Box {
+            override fun inspect(reach: List<String>): String = report(swg)
+            override fun start(runId: String, plan: RunPlan): StartOutcome = StartOutcome.Started(runId).also { started = plan }
+            override fun attach(runId: String, onEvent: (RunEvent) -> Unit): Attached {
+                val result = RunResult("ok", "result", "", "")
+                onEvent(RunEvent.Result(result))
+                // swgPanel is on the box once its install is over
+                if (started?.action == "swg-install") swg = MASTER
+                return Attached.Done(result)
+            }
+
+            override fun cancel(runId: String): CancelOutcome = CancelOutcome.Requested
+            override fun runs(): List<RunInfo> = emptyList()
+            override fun keptPlan(runId: String): String? = null
+            override fun readBack(id: String, fallbackHost: String): Connection = throw UnsupportedOperationException()
+            override fun journal(id: String): List<String> = emptyList()
+            override fun swgCode(): Result<String> = Result.success("swga1_" + Base64.getUrlEncoder().withoutPadding()
+                .encodeToString("""{"u":"","k":"","t":"n.s"}""".toByteArray())).also { calls += "code" }
+            override fun swgApi(token: String, method: String, path: String, body: String): SwgRelayed = panel(method, path, body)
+            override fun fwOpen(iface: String, port: Int): Result<String> = Result.success("ufw").also { calls += "fw-open $iface $port" }
+            override fun fwClose(ifaces: List<String>): Result<String> = Result.success("closed")
+            override fun close() {}
+        }
+    }
+
+    @get:Rule
+    val compose = createEmptyComposeRule()
+
+    private val context: Context get() = InstrumentationRegistry.getInstrumentation().targetContext
+    private val store by lazy { SettingsStore(context) }
+    private val deploy get() = (context.applicationContext as CsqttApplication).owners.deploy
+    private lateinit var carriedBefore: () -> Version
+    private lateinit var coreBefore: (String) -> Core?
+    private lateinit var tcpBefore: (String, Int) -> Boolean
+    private val server = Server(MASTER)
+    private var vps = -1
+
+    @Before
+    fun aVps() = runBlocking {
+        vps = checkNotNull(store.saveVpsAccess(null, VpsAccess(name = "Тестовый", host = HOST, sshPort = "22", login = "root", password = "root-pw")))
+        carriedBefore = deploy.carried
+        coreBefore = deploy.core
+        deploy.carried = { Version(2, 6, 0) }
+        deploy.core = { Core(ByteArray(8), "2.6.0") }
+        deploy.outsideUdp = { _, _, _ -> true }
+        tcpBefore = deploy.outsideTcp
+        deploy.outsideTcp = { _, _ -> true }
+        deploy.opener = server
+        deploy.checker = Checker { access, pins, stage, _ -> server.open(access, pins, stage).inspect(emptyList()) }
+        deploy.form.value = null
+        deploy.picked.value = vps
+        deploy.swgReads.value = emptyMap()
+    }
+
+    @After
+    fun restore() = runBlocking {
+        deploy.checker = EngineChecker
+        deploy.opener = EngineOpener
+        deploy.outsideUdp = { h, p, pw -> com.csqtt.deploy.run.Outside.udp(h, p, password = pw) }
+        deploy.outsideTcp = tcpBefore
+        deploy.carried = carriedBefore
+        deploy.core = coreBefore
+        deploy.cancel(vps)
+        val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
+        while (deploy.active.value != null && System.nanoTime() < until) Thread.sleep(20)
+        deploy.closeResult(vps)
+        deploy.picked.value = null
+        deploy.swgReads.value = emptyMap()
+        store.saveSwgPanel(null, setOf("vps:$vps"))
+        store.deleteVps(vps, withProfiles = true)
+        Unit
+    }
+
+    private fun shown(text: String, substring: Boolean = false): Boolean =
+        compose.onAllNodes(hasText(text, substring = substring)).fetchSemanticsNodes().isNotEmpty()
+
+    private fun openCreate() {
+        compose.waitUntil(15_000) { shown("Сервер") }
+        compose.onNodeWithText("Сервер").performClick()
+        compose.waitUntil(10_000) { shown("Проверить сервер") }
+        compose.onNodeWithText("Проверить сервер").performScrollTo().performClick()
+        compose.waitUntil(10_000) { shown("Создать новый") }
+        compose.onNodeWithText("Создать новый").performScrollTo().performClick()
+    }
+
+    @Test
+    fun aServerOnTheMasterHereIsMadeThroughItsPanelAndItsProfileWritten() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            openCreate()
+            // Q1: «На swgPanel» chosen where swgPanel is; the app's access by root's code, then the panel's proposal
+            compose.waitUntil(15_000) { shown("Установлена: мастер-нода, версия 1.8.12") }
+            compose.waitUntil(15_000) { shown("csqtt0") && shown("10.66.66.0/24") }
+            assertTrue(server.calls.toString(), server.calls.containsAll(listOf("code", "POST pair", "GET nodes/n1/csqtt/defaults")))
+            // rule 11: the read and the form outlive a recreate (the owner holds the read)
+            scenario.recreate()
+            compose.waitUntil(15_000) { shown("csqtt0") && shown("10.66.66.0/24") }
+            assertEquals("no second pairing after a recreate", 1, server.calls.count { it == "POST pair" })
+            compose.onNodeWithText("Установить").performScrollTo().performClick()
+            compose.waitUntil(20_000) { shown("Установлено: CSQTT 2.6.0 · csqtt0") }
+            assertTrue(server.calls.toString(), server.calls.containsAll(listOf("POST nodes/n1/csqtt", "fw-open csqtt0 56002", "POST nodes/n1/csqtt/csqtt0/device")))
+            val ref = runBlocking { store.swgRefs() }.values.single()
+            assertEquals(SwgRef("vps:$vps", "n1", "csqtt0"), ref)
+        }
+    }
+
+    @Test
+    fun aMasterIsInstalledWithItsPasswordKeptAndStepTwoAskedThrough() {
+        server.swg = ""
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            openCreate()
+            compose.waitUntil(10_000) { shown("Сначала установим ноду") }
+            compose.onNodeWithText("На swgPanel").performClick()
+            compose.waitUntil(10_000) { shown("Установить swgPanel") }
+            compose.onNodeWithText("Установить swgPanel").performScrollTo().performClick()
+            compose.waitUntil(20_000) { shown("Шаг 2 из 2 · Сервер CSQTT") }
+            val plan = checkNotNull(server.started)
+            assertEquals("swg-install" to "master", plan.action to plan.values["role"])
+            // the login and the password kept for the panel, the pending pair moved on the install's ok
+            val (login, password) = runBlocking { store.swgPanelLogin(vps) }
+            assertEquals(plan.values["user"], login)
+            assertTrue(password.length >= 12)
+            assertEquals("" to "", runBlocking { store.swgPanelLogin(vps, pending = true) })
+            scenario.recreate()
+            compose.waitUntil(15_000) { shown("Шаг 2 из 2 · Сервер CSQTT") }
+            // «Дальше» opens the server's form on the new master
+            compose.onNodeWithText("Дальше").performScrollTo().performClick()
+            compose.waitUntil(15_000) { shown("csqtt0") && shown("10.66.66.0/24") }
+            Unit
+        }
+    }
+}

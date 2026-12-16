@@ -169,7 +169,8 @@ internal fun DionAccountsSheet(profileArg: String, close: () -> Unit) {
     val store = rememberProfileStore(profile)
     val storedAccounts by store.dionAccounts.collectAsStateWithLifecycle(initialValue = null)
     val storedSelected by store.dionSelected.collectAsStateWithLifecycle(initialValue = null)
-    val hasPanel by produceState<Boolean?>(null, profile) { value = store.serverPanelWithCert(profile) != null }
+    // (card p3-create-swg: a server made on swgPanel is the phone's own too — its account goes through the panel)
+    val hasPanel by produceState<Boolean?>(null, profile) { value = store.serverPanelWithCert(profile) != null || store.swgRefs()[profile] != null }
     val serverName by produceState("", profile) { value = store.profileEntries.first().firstOrNull { it.index == profile }?.name.orEmpty() }
     var deleting by rememberSaveable { mutableStateOf<String?>(null) }
     val own = hasPanel == true
@@ -208,7 +209,7 @@ internal fun DionAccountsSheet(profileArg: String, close: () -> Unit) {
             kind = if (selectedKey.isEmpty()) BtnKind.Primary else BtnKind.Plain,
         )
         // a server older than card p3-dion has no Dion account (its block draws nothing): no section
-        if (own && ServerDionAccounts.states[profile]?.status?.known == true) {
+        if (own && (ServerDionAccounts.states[profile]?.status?.known == true || ServerDionAccounts.states[profile]?.swg == true)) {
             SectionLabel(stringResource(R.string.accounts_server_section, serverName))
             Card { ServerDionBlock(profile) }
             Text(stringResource(R.string.accounts_dion_separate), style = Type.sub, color = colors.muted)

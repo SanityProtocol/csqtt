@@ -60,6 +60,12 @@ internal data class ServerAccountUi(
     val unreachable: Boolean = false,
     /** A refusal or a failure of the last act, said under the buttons (red). */
     val line: String? = null,
+    /**
+     * A server on swgPanel (card p3-create-swg, the operator's Q2): its account goes through the panel, which keeps nothing
+     * and lets nothing read it back — [swgGiven] is the VK id the phone gave it ("" when unknown), null when none was.
+     */
+    val swg: Boolean = false,
+    val swgGiven: String? = null,
 )
 
 /**
@@ -101,7 +107,33 @@ internal object ServerAccounts {
         }
     }
 
+    private fun deploy(context: Context) = (context.applicationContext as com.csqtt.client.CsqttApplication).owners.deploy
+
+    private suspend fun swgServer(store: SettingsStore, profile: Int): Boolean =
+        store.serverPanelWithCert(profile) == null && store.swgRefs()[profile] != null
+
+    /** A swgPanel server's give or removal, through its panel (card p3-create-swg): true when the panel took it. */
+    private suspend fun swgAct(store: SettingsStore, profile: Int, context: Context, cookies: String, token: String, userId: String, remove: Boolean): Boolean {
+        val answer = deploy(context).swgAccount(profile, "vk", cookies, token, remove)
+        if (answer is com.csqtt.client.SwgAnswer.Ok) {
+            store.saveServerVkId(profile, if (remove) "" else userId)
+            states[profile] = ServerAccountUi(swg = true, swgGiven = if (remove) null else userId)
+            return true
+        }
+        val line = when (answer) {
+            is com.csqtt.client.SwgAnswer.Refused -> com.csqtt.client.SwgWords.refusal(answer)
+            else -> com.csqtt.client.SwgWords.answer(answer, "")
+        }
+        states[profile] = (states[profile] ?: ServerAccountUi(swg = true)).copy(line = line)
+        return false
+    }
+
     suspend fun refresh(store: SettingsStore, profile: Int, context: Context) {
+        if (swgServer(store, profile)) {
+            // nothing to read: the id the phone gave it, as it recorded it
+            states[profile] = ServerAccountUi(swg = true, swgGiven = store.serverVkIds()[profile]?.takeIf { it.isNotEmpty() })
+            return
+        }
         val (panel, cert) = store.serverPanelWithCert(profile) ?: return
         val result = withContext(Dispatchers.IO) { ServerVkAccount.status(panel, cert) }
         val status = take(store, profile, result, context)
@@ -117,6 +149,7 @@ internal object ServerAccounts {
             states[profile] = (states[profile] ?: ServerAccountUi()).copy(line = context.getString(R.string.server_account_on_phone))
             return false
         }
+        if (swgServer(store, profile)) return swgAct(store, profile, context, cookies, token, userId, remove = false)
         val (panel, cert) = store.serverPanelWithCert(profile) ?: return false
         val result = withContext(Dispatchers.IO) { ServerVkAccount.give(panel, cert, cookies, token, via) }
         val status = take(store, profile, result, context) ?: return false
@@ -140,6 +173,7 @@ internal object ServerAccounts {
     }
 
     suspend fun remove(store: SettingsStore, profile: Int, context: Context): Boolean {
+        if (swgServer(store, profile)) return swgAct(store, profile, context, "", "", "", remove = true)
         val (panel, cert) = store.serverPanelWithCert(profile) ?: return false
         val result = withContext(Dispatchers.IO) { ServerVkAccount.remove(panel, cert) }
         val status = take(store, profile, result, context) ?: return false
@@ -182,6 +216,10 @@ internal fun ServerVkBlock(profile: Int) {
     val colors = Csq.colors
     val nav = LocalNav.current
     val ui = ServerAccounts.states[profile] ?: ServerAccountUi()
+    if (ui.swg) {
+        SwgServerVk(profile, ui)
+        return
+    }
     val status = ui.status
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Column(Modifier.weight(1f)) {
@@ -225,6 +263,43 @@ internal fun ServerVkBlock(profile: Int) {
     } else if (ui.line != null) {
         Text(ui.line, style = Type.sub, color = colors.danger)
     }
+}
+
+/**
+ * The same block for a server on swgPanel (card p3-create-swg, the operator's Q2; variants/create-swg board 4): the id
+ * given and «Что сервер ответил, видно в панели», with «Убрать»; none given — the three buttons, as for an own server.
+ */
+@Composable
+private fun SwgServerVk(profile: Int, ui: ServerAccountUi) {
+    val colors = Csq.colors
+    val nav = LocalNav.current
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.weight(1f)) {
+            Text(stringResource(R.string.accounts_server_account), style = Type.body, color = colors.text)
+            Text(
+                when (ui.swgGiven) {
+                    null -> stringResource(R.string.server_account_none)
+                    "" -> stringResource(R.string.swg_account_given_noid)
+                    else -> stringResource(R.string.swg_account_given, ui.swgGiven)
+                },
+                style = Type.sub, color = colors.muted,
+            )
+        }
+        if (ui.swgGiven != null) IconBtn(Icons.trash, stringResource(R.string.server_account_remove), { nav.open(Routes.serverVkRemove(profile)) }, small = true)
+    }
+    if (ui.swgGiven != null) {
+        Text(stringResource(R.string.swg_account_in_panel), style = Type.sub, color = colors.muted)
+    } else {
+        val paste = stringResource(R.string.server_account_paste)
+        val move = stringResource(R.string.server_account_move)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Btn(stringResource(R.string.tunnel_note_sign_in), { openVkSignInForServer(nav, profile) }, modifier = Modifier.weight(1f), icon = Icons.user, kind = BtnKind.Primary)
+            Btn("", { nav.open(Routes.serverVkPaste(profile)) }, modifier = Modifier.semantics { contentDescription = paste }, icon = Icons.clipboard, kind = BtnKind.Tonal)
+            Btn("", { nav.open(Routes.serverVkMove(profile)) }, modifier = Modifier.semantics { contentDescription = move }, icon = Icons.phoneMove, kind = BtnKind.Tonal)
+        }
+        Text(stringResource(R.string.server_account_under), style = Type.sub, color = colors.muted)
+    }
+    ui.line?.let { Text(it, style = Type.sub, color = colors.danger) }
 }
 
 /** «Войти в VK» FOR the server: the page's VK cookies are cleared before (and after) — they go to the server only (D2). */

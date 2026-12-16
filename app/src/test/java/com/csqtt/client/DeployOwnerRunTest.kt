@@ -693,6 +693,30 @@ class DeployOwnerRunTest {
         assertEquals(1, server.started.size)
     }
 
+    /**
+     * Card p3-create-swg (the operator, 2026-12-16 «Keep reconnecting itself»): a swgPanel removal on a box that answers no SSH
+     * for longer than an ordinary run's tries (a small VPS busy with a module build) is followed on by itself to its result.
+     */
+    @Test
+    fun `a swgPanel run keeps reconnecting by itself past an ordinary run's tries`() {
+        val swg = "CSQTT_PRE|swg|panel=bare|panel_state=active|node=bare|node_state=active|version=1.8.12|domain=203.0.113.5|port=443|" +
+            "base=|panel_url=http://127.0.0.1:8088|node_key=|recovery=0"
+        val owner = checked(Reports.report(more = listOf(swg)))
+        owner.swgRetryPausesMs = List(6) { 0L }
+        var drops = 5
+        server.attach = { _, emit ->
+            if (drops-- > 0) throw SshError(SshFailure.TIMEOUT, "no answer")
+            emit(RunEvent.Result(RunResult("ok", "result", "", "")))
+            Attached.Done(RunResult("ok", "result", "", ""))
+        }
+        assertTrue(owner.run(3, RunRequest(Work.SwgUninstall, swg = SwgSpec(keepData = false))))
+        assertEquals("swg-uninstall", server.started.single().second.action)
+        await("the removal's end") { owner.states.value[3] is VpsState.Checked || owner.states.value[3] is VpsState.Ended }
+        val end = (owner.states.value[3] as? VpsState.Ended)?.end ?: said(owner)
+        assertTrue("five drops, more than retryPausesMs's two, and still its result: $end", end.ok)
+        assertEquals("the first try and the five after it", 6, server.opens.get())
+    }
+
     @Test
     fun `a link that cannot be made again leaves the run as lost - it is followed again by its id, at once or by the next process`() {
         val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))

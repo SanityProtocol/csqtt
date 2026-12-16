@@ -149,6 +149,8 @@ private fun decodeQrImage(context: Context, uri: Uri): String? = runCatching {
 internal fun QrScanner(close: () -> Unit) {
     val context = LocalContext.current.applicationContext
     val nav = LocalNav.current
+    val owners = com.csqtt.client.ui.shell.LocalOwners.current
+    val store = com.csqtt.client.ui.shell.LocalStore.current
     val messages = LocalOwners.current.messages
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -189,6 +191,10 @@ internal fun QrScanner(close: () -> Unit) {
     /** True when the code was a link and the scanner is done; false resumes the scanning. */
     fun take(text: String, missing: String): Boolean {
         val raw = text.trim()
+        // a panel's code (card p3-create-swg, §2.3a): not refused — the create flow, with that panel chosen
+        if (parseCsqttLink(raw) == null && com.csqtt.client.ui.server.SwgHandOver.take(raw, context, nav, owners, store) { nav.closeRoutes(Routes.QR_SCANNER, Routes.ADD_PROFILE) }) {
+            return true
+        }
         if (parseCsqttLink(raw) == null) {
             messages.show(missing)
             return false

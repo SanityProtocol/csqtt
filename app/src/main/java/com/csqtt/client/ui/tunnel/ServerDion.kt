@@ -39,6 +39,7 @@ import com.csqtt.client.DionPageLog
 import com.csqtt.client.DionSession
 import com.csqtt.client.R
 import com.csqtt.client.ServerDionAccount
+import com.csqtt.client.ServerVkAccount
 import com.csqtt.client.SettingsStore
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.dionKeep
@@ -68,6 +69,9 @@ internal data class ServerDionUi(
     val status: ServerDionAccount.Status? = null,
     /** A refusal or a failure of the last act, said under the buttons (red). */
     val line: String? = null,
+    /** A server on swgPanel (card p3-create-swg, Q2): nothing reads its account back; [swgGiven] a sign-in was given through the panel. */
+    val swg: Boolean = false,
+    val swgGiven: Boolean = false,
 )
 
 /**
@@ -105,18 +109,39 @@ internal object ServerDionAccounts {
         }
     }
 
+    private suspend fun swgServer(store: SettingsStore, profile: Int): Boolean =
+        store.serverPanelWithCert(profile) == null && store.swgRefs()[profile] != null
+
+    /** A swgPanel server's give or removal, through its panel (card p3-create-swg): true when the panel took it. */
+    private suspend fun swgAct(store: SettingsStore, profile: Int, context: Context, cookies: String, remove: Boolean): Boolean {
+        val answer = (context.applicationContext as com.csqtt.client.CsqttApplication).owners.deploy.swgAccount(profile, "dion", cookies, "", remove)
+        if (answer is com.csqtt.client.SwgAnswer.Ok) {
+            states[profile] = ServerDionUi(swg = true, swgGiven = !remove)
+            return true
+        }
+        val line = if (answer is com.csqtt.client.SwgAnswer.Refused) com.csqtt.client.SwgWords.refusal(answer) else com.csqtt.client.SwgWords.answer(answer, "")
+        states[profile] = (states[profile] ?: ServerDionUi(swg = true)).copy(line = line)
+        return false
+    }
+
     suspend fun refresh(store: SettingsStore, profile: Int, context: Context) {
+        if (swgServer(store, profile)) {
+            if (states[profile] == null) states[profile] = ServerDionUi(swg = true)
+            return
+        }
         val (panel, cert) = store.serverPanelWithCert(profile) ?: return
         take(store, profile, withContext(Dispatchers.IO) { ServerDionAccount.status(panel, cert) }, context, keepRoom = false)
     }
 
     /** Gives the server its Dion account (the two cookies). True when the server took it. */
     suspend fun give(store: SettingsStore, profile: Int, cookies: String, context: Context): Boolean {
+        if (swgServer(store, profile)) return swgAct(store, profile, context, cookies, remove = false)
         val (panel, cert) = store.serverPanelWithCert(profile) ?: return false
         return take(store, profile, withContext(Dispatchers.IO) { ServerDionAccount.give(panel, cert, cookies) }, context, keepRoom = true)
     }
 
     suspend fun remove(store: SettingsStore, profile: Int, context: Context): Boolean {
+        if (swgServer(store, profile)) return swgAct(store, profile, context, "", remove = true)
         val (panel, cert) = store.serverPanelWithCert(profile) ?: return false
         return take(store, profile, withContext(Dispatchers.IO) { ServerDionAccount.remove(panel, cert) }, context, keepRoom = true)
     }
@@ -131,12 +156,15 @@ internal fun ServerDionBlock(profile: Int) {
     val colors = Csq.colors
     val nav = LocalNav.current
     val ui = ServerDionAccounts.states[profile] ?: ServerDionUi()
+    // a server on swgPanel (card p3-create-swg, Q2): what was given through the panel, never read back
+    val status = if (ui.swg) ServerDionAccount.Status(if (ui.swgGiven) "given" else ServerVkAccount.STATE_NONE)
     // a server older than card p3-dion has no Dion account to take (the review's F8): no block, no sign-in that cannot land
-    val status = ui.status?.takeIf { it.known } ?: return
+    else ui.status?.takeIf { it.known } ?: return
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Column(Modifier.weight(1f)) {
             Text(stringResource(R.string.accounts_server_account), style = Type.body, color = colors.text)
             val (line, tone) = when {
+                ui.swg && ui.swgGiven -> stringResource(R.string.swg_dion_given) to colors.muted
                 status.held && !status.works -> stringResource(R.string.server_dion_broken) to colors.danger
                 status.works && status.guests == com.csqtt.client.ServerVkAccount.GUESTS_CLOSED -> stringResource(R.string.server_dion_closed) to colors.warn
                 status.works && !status.room -> stringResource(R.string.server_dion_no_room) to colors.muted
@@ -147,7 +175,8 @@ internal fun ServerDionBlock(profile: Int) {
         }
         if (status.held) IconBtn(Icons.trash, stringResource(R.string.server_dion_remove), { nav.open(Routes.serverDionRemove(profile)) }, small = true)
     }
-    if (!status.works) {
+    if (ui.swg && ui.swgGiven) Text(stringResource(R.string.swg_account_in_panel), style = Type.sub, color = colors.muted)
+    else if (!status.works) {
         val paste = stringResource(R.string.server_dion_paste)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             Btn(stringResource(R.string.server_dion_sign_in), { nav.open(Routes.dionSignIn(profile)) }, modifier = Modifier.weight(1f), icon = Icons.user, kind = BtnKind.Tonal)
