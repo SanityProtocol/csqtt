@@ -725,7 +725,7 @@
     <string name="server_account_given">Аккаунт VK передан серверу</string>
     <string name="server_account_moved">Аккаунт VK перенесён на сервер</string>
     <string name="server_account_removed">Аккаунт VK убран с сервера</string>
-    <string name="tunnel_hashes_button">Ссылки на звонки · %1$d из %2$d</string>
+    <string name="tunnel_hashes_button">Ссылки на звонки · %1$d</string>
     <string name="tunnel_hashes_add">Ссылки на звонки · добавить</string>
     <string name="tunnel_hashes_missing">Добавьте хотя бы одну ссылку на звонок</string>
     <string name="tunnel_account">Аккаунт VK</string>
@@ -837,18 +837,16 @@
     <string name="tunnel_turn_ips">%1$s · IP: %2$s</string>
 
     <string name="hashes_title">Ссылки на звонки</string>
-    <string name="hashes_sub_owner">Ссылка на звонок VK, VK Teams или на комнату Dion. Нужна хотя бы одна.</string>
+    <string name="hashes_sub_owner">Нужна хотя бы одна</string>
     <string name="hashes_sub_participant">Ссылки сервера скрыты, но их можно проверить и убрать</string>
     <string name="hashes_field">Ссылка %1$d</string>
-    <string name="hashes_field_main">Ссылка %1$d (основная) *</string>
-    <string name="hashes_placeholder">Ссылка VK, VK Teams или Dion</string>
+    <string name="hashes_placeholder">Вставьте ссылку</string>
     <string name="hashes_not_teams">Это не ссылка на звонок VK Teams: нужна calls.myteam.mail.ru/join/…</string>
     <string name="hashes_teams_guest">VK Teams · гостем</string>
     <!-- card p3-dion: a Dion room in the sheet (D35, sheet.png) -->
     <string name="hashes_dion_guest">Dion · гостем</string>
     <string name="hashes_not_dion">Это не ссылка на комнату Dion: нужна dion.vc/event/…</string>
     <string name="hashes_owner_dion_n">Dion %1$d</string>
-    <string name="hashes_teams_order">VK Teams — гостем, без аккаунта: сначала ссылки VK Teams, одна за другой; ссылки VK — если войдёт аккаунт.</string>
     <string name="hashes_ok">Активна</string>
     <string name="hashes_bad">Недействительна</string>
     <string name="hashes_checking">Проверяем…</string>
@@ -857,7 +855,6 @@
     <string name="hashes_duplicate">Такая ссылка уже есть выше</string>
     <string name="hashes_clear">Очистить ссылку %1$d</string>
     <string name="hashes_paste">Вставить в ссылку %1$d</string>
-    <string name="hashes_more">Больше ссылок — меньше потоков на каждой.</string>
     <string name="hashes_unchecked">Не удалось проверить: %1$d. Эти поля остались без статуса.</string>
     <string name="hashes_check">Проверить актив</string>
     <string name="hashes_check_count">Проверить актив (%1$d)</string>
@@ -876,9 +873,22 @@
     <string name="hashes_remove">Убрать</string>
     <string name="hashes_return">Вернуть</string>
     <string name="hashes_own">Свои ссылки</string>
-    <string name="hashes_own_hint">Нет ссылок? В VK: Звонки → Создать звонок → Скопировать ссылку и вставьте её сюда. Окно звонка можно закрыть — только не нажимайте «Завершить». Подходят и ссылки VK Teams (calls.myteam.mail.ru): в них телефон входит без аккаунта. И комнаты Dion (dion.vc/event/…) — в них тоже гостем.</string>
+    <string name="hashes_own_hint">Как получить: в VK — Звонки → Создать звонок → Скопировать ссылку. Окно звонка можно закрыть — только не нажимайте «Завершить».</string>
     <string name="hashes_check_sign_in">Войдите в VK, чтобы проверить</string>
-    <string name="hashes_limit">Используются первые %1$d ссылок: сначала с сервера, потом ваши. Ссылки сервера не показываются.</string>
+    <string name="hashes_limit">Подключение берёт первые %1$d ссылок этого вида: сначала ссылки сервера, потом ваши.</string>
+    <!-- card p3-phone-2 (D6; the operator, 2026-12-16 «Build as drawn»): the three tabs, each its own top text -->
+    <string name="hashes_tab_teams">VK Teams</string>
+    <string name="hashes_tab_vk">VK</string>
+    <string name="hashes_tab_dion">Dion</string>
+    <string name="hashes_tab_teams_text">Звонки VK Teams (calls.myteam.mail.ru/join/…). Телефон входит в них гостем, без аккаунта. Работает одна ссылка, остальные — запасные.</string>
+    <string name="hashes_tab_vk_text">Звонки VK (vk.com/call/join/…). В них входит ваш аккаунт VK. Потоки идут во все ссылки сразу — «Потоки на ссылку» на каждую.</string>
+    <string name="hashes_tab_dion_text">Комнаты Dion (dion.vc/event/…). Телефон входит в них гостем. Работает одна комната, остальные — запасные.</string>
+    <string name="hashes_tab_vk_unused">При «Без входа» ссылки VK не используются: в них входит только аккаунт.</string>
+    <string name="hashes_tab_teams_unused">При «Свой аккаунт» ссылки VK Teams не используются: в них входят гостем.</string>
+    <string name="hashes_kind_teams">ссылка VK Teams</string>
+    <string name="hashes_kind_vk">ссылка VK</string>
+    <string name="hashes_kind_dion">комната Dion</string>
+    <string name="hashes_elsewhere">Это %1$s — сохранится во вкладке «%2$s».</string>
 
     <string name="vk_accounts_title">Аккаунты VK</string>
     <string name="vk_accounts_sub">Для всех подключений</string>

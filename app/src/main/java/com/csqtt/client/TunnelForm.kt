@@ -238,15 +238,6 @@ internal object StreamsPlan {
 }
 
 /**
- * How many of a participant's own hash fields the sheet shows: every one that is filled, and room up to the count the
- * tunnel takes with the owner's hashes that are in use; one at least, so that there is always somewhere to paste.
- */
-internal fun ownHashRows(ownerInUse: Int, own: List<String>): Int {
-    val filled = own.indexOfLast { it.isNotBlank() } + 1
-    return maxOf(filled, CsqttConstants.Tunnel.CORE_VK_HASHES - ownerInUse, 1).coerceAtMost(own.size)
-}
-
-/**
  * The hashes a start connects with, of the owner's in use and the profile's own: the ones no check found dead — and
  * every one of them when a check found them all dead, as a start then tries them all. What the «Потоки» zones count
  * and what [resolveConnectionSource] hands the core are this one list.

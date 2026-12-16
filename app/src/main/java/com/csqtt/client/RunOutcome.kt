@@ -91,6 +91,9 @@ internal object StopCause {
 
     /** The causes «Главная» also answers with «Ссылки на звонки» (D24, D27): a link of one's own helps too. */
     fun linksHelp(cause: String): Boolean = cause == TEAMS_LINKS_DEAD || cause == NO_VK_LINKS
+
+    /** The links sheet's tab a [linksHelp] stop opens (card p3-phone-2, D6): VK for no VK link, VK Teams for dead Teams links. */
+    fun linksKind(cause: String): LinkKind = if (cause == NO_VK_LINKS) LinkKind.Vk else LinkKind.Teams
     const val FOREGROUND_REFUSED = "Android не дал запустить туннель в фоне"
     const val VPN_REVOKED = "VPN отключён Android или другим приложением: включите снова"
     /** B6: the server refused this phone: the password's other devices fill its limit, none silent long enough to give way. */

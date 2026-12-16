@@ -17,6 +17,9 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.snapshots.SnapshotStateList
 import androidx.compose.runtime.toMutableStateList
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -37,12 +40,15 @@ import com.csqtt.client.TunnelManager
 import com.csqtt.client.VkHashCheck
 import com.csqtt.client.VkHashValidationCodec
 import com.csqtt.client.VkHashValidationStatus
-import com.csqtt.client.ownHashRows
+import com.csqtt.client.LinkKind
+import com.csqtt.client.LinkTabs
+import com.csqtt.client.VkIdentity
 import com.csqtt.client.ui.components.Btn
 import com.csqtt.client.ui.components.BtnKind
 import com.csqtt.client.ui.components.Card
 import com.csqtt.client.ui.components.Chip
 import com.csqtt.client.ui.components.ChipKind
+import com.csqtt.client.ui.components.Seg
 import com.csqtt.client.ui.components.Field
 import com.csqtt.client.ui.components.IconBtn
 import com.csqtt.client.ui.components.Sheet
@@ -58,7 +64,6 @@ import com.csqtt.client.ui.shell.LocalOwners
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
-private const val FIELDS = OWN_HASH_FIELDS
 private const val MIN_LENGTH = 16
 
 /**
@@ -76,19 +81,21 @@ internal fun notTeamsLink(line: String): Boolean = CallLinks.namesTeams(line) &&
 internal fun notDionRoom(line: String): Boolean = CallLinks.namesDion(line) && !CallLinks.isDion(line)
 
 /**
- * «Хеши звонков VK» (the canvas, F-Hashes, F-HashesParticipant): the profile's own hashes, each with what the last
- * check said of it; for a participant, the owner's first — never shown, each to be taken out or put back — and the
- * participant's own beside them. The check runs above the screens ([VkHashCheck], U2): the sheet can be closed while it
- * runs. «Сохранить» stores the fields, and so does closing the sheet any other way than «Отмена»: a hash that was
- * pasted is not lost to a swipe.
+ * «Ссылки на звонки» (the canvas, F-Hashes, F-HashesParticipant; card p3-phone-2, D6: three tabs) — the profile's own links
+ * by kind, VK Teams · VK · Dion, each tab its own top text and up to six of its kind, each link with what the last check said
+ * of it; for a participant, the server's of the tab's kind first — never shown, each to be taken out or put back. The tabs
+ * are a view over the one stored list ([LinkTabs]). The check runs above the screens ([VkHashCheck], U2): the sheet can be
+ * closed while it runs. «Сохранить» stores the fields, and so does closing the sheet any other way than «Отмена»: a link
+ * that was pasted is not lost to a swipe. [arg]: the profile, and the kind a «Главная» stop asks for (`<profile>|<kind>`).
  */
 @Composable
-internal fun HashesSheet(profileArg: String, close: () -> Unit) {
-    val profile = profileArg.toIntOrNull()
+internal fun HashesSheet(arg: String, close: () -> Unit) {
+    val profile = arg.substringBefore('|').toIntOrNull()
     if (profile == null) {
         LaunchedEffect(Unit) { close() }
         return
     }
+    val asked = LinkKind.ofKey(arg.substringAfter('|', ""))
     val colors = Csq.colors
     val context = LocalContext.current.applicationContext
     val store = rememberProfileStore(profile)
@@ -101,18 +108,24 @@ internal fun HashesSheet(profileArg: String, close: () -> Unit) {
     val resultsJson by store.vkHashCheckResults.collectAsStateWithLifecycle(initialValue = "{}")
     val fingerprint by store.selectedFingerprint.collectAsStateWithLifecycle(initialValue = CsqttConstants.Tunnel.DEFAULT_FINGERPRINT)
     val clientIds by store.activeClientIds.collectAsStateWithLifecycle(initialValue = CsqttConstants.Tunnel.DEFAULT_CLIENT_IDS)
+    val identity by store.vkIdentity.collectAsStateWithLifecycle(initialValue = VkIdentity.Auto)
     val check by VkHashCheck.state.collectAsStateWithLifecycle()
     // the check asks VK with the phone's account (plan VK-ACCOUNT-ENTRY §3.8): with none, the button leads to the sign-in
     val token by store.vkAccessToken.collectAsStateWithLifecycle(initialValue = null)
     val nav = LocalNav.current
 
-    // the fields as typed: the stored hashes once the store has answered, then the user's edits. The user's own hashes
-    // only: the owner's never enter the saved state
-    val fields = rememberSaveable(saver = listSaver(save = { it.toList() }, restore = { it.toMutableStateList() })) { mutableStateListOf<String>() }
+    // each tab's fields as typed: the stored links of its kind once the store has answered, then the user's edits. The
+    // user's own links only: the server's never enter the saved state
+    val saver = listSaver<SnapshotStateList<String>, String>(save = { it.toList() }, restore = { it.toMutableStateList() })
+    val teamsFields = rememberSaveable(saver = saver) { mutableStateListOf() }
+    val vkFields = rememberSaveable(saver = saver) { mutableStateListOf() }
+    val dionFields = rememberSaveable(saver = saver) { mutableStateListOf() }
+    val tabs = mapOf(LinkKind.Teams to teamsFields, LinkKind.Vk to vkFields, LinkKind.Dion to dionFields)
     LaunchedEffect(stored) {
         val raw = stored ?: return@LaunchedEffect
-        if (fields.isEmpty()) fields.addAll((storedHashes(raw) + List(FIELDS) { "" }).take(FIELDS))
+        if (teamsFields.isEmpty()) LinkTabs.split(storedHashes(raw)).forEach { (kind, list) -> tabs.getValue(kind).addAll(list) }
     }
+    val all = LinkTabs.join(tabs)
 
     // a field that is edited forgets what the last check said of the hash that stood in it: entered again (its call
     // was started again), the hash is tried, and reads as not checked until it is
@@ -126,16 +139,10 @@ internal fun HashesSheet(profileArg: String, close: () -> Unit) {
         if (linkMode) ReceivedHashes.ownerSet(parseCsqttLink(link)?.serverSet.orEmpty(), received) else emptyList()
     }
     val ownerInUse = ownerHashes.filterNot { it in removed }
-    // card p3-teams-links: the server's VK Teams links first, then its VK ones, each numbered within its kind
-    val ownerTeams = ownerHashes.filter(CallLinks::isTeams)
-    // card p3-dion: the server's Dion room first, as the board draws it (sheet.png)
-    val ownerDion = ownerHashes.filter(CallLinks::isDion)
-    val ownerVk = ownerHashes.filter(CallLinks::isVk)
-    val teamsHere = ownerTeams.any { it !in removed } || fields.any(CallLinks::isTeams)
     val checking = (check as? VkHashCheck.State.Running)?.profile == profile
     val checkBusy = check is VkHashCheck.State.Running
     // the check asks VK with the account: VK links only — a VK Teams link is a guest's (card p3-teams-links)
-    val toCheck = (ownerInUse + fields.map(String::trim)).filter { it.length >= MIN_LENGTH && CallLinks.isVk(it) && !notTeamsLink(it) && !notDionRoom(it) }.distinct()
+    val toCheck = (ownerInUse + all.map(String::trim)).filter { it.length >= MIN_LENGTH && CallLinks.isVk(it) && !notTeamsLink(it) && !notDionRoom(it) }.distinct()
     val last = (check as? VkHashCheck.State.Done)?.takeIf { it.profile == profile && it.hashes == toCheck }
     // waited for on the check itself, not on its state as drawn: a check that ends as the one before it did is no
     // change of that state to see
@@ -148,21 +155,34 @@ internal fun HashesSheet(profileArg: String, close: () -> Unit) {
     // on the app's scope: the fields are stored also when the sheet goes the same moment
     // (nothing to store before the fields were read: an empty list would wipe the stored hashes)
     val save = {
-        if (fields.isNotEmpty()) {
+        if (teamsFields.isNotEmpty()) {
             // not those a check is running for: it has dropped their old verdicts, and its own are not to follow them
             val gone = forgotten.toSet() - rechecking.toSet()
+            val next = hashesToStore(LinkTabs.join(tabs))
+            // the tabs give the links back by kind: a list that holds the same of each kind stays as it is stored
+            val kept = stored?.let { LinkTabs.sameByKind(storedHashes(it), storedHashes(next)) } == true
             drafts.write(TunnelManager.scope) {
-                store.saveVkHashesOnly(hashesToStore(fields.toList()))
+                if (!kept) store.saveVkHashesOnly(next)
                 store.forgetVkHashCheckResults(gone)
             }
         }
     }
     // «Переподключить» on this sheet's foot takes what the fields hold, as «Сохранить» would
     HoldDraft(save)
-    val edit = { index: Int, raw: String ->
+    // the tab in sight: the one a stop asked for, else the first holding a link (the server's in use count), else VK Teams —
+    // until the user changes a link: from then on it stays, so a tab whose last link is emptied to be typed again does
+    // not turn into another under the fingers
+    // the links as a run will hold them: the server's in use and the own ones as they would be stored, wherever typed, each once
+    val inUse = (ownerInUse + all.map(String::trim).filter { it.length >= MIN_LENGTH && !notTeamsLink(it) && !notDionRoom(it) }).distinct()
+    var picked by rememberSaveable { mutableStateOf<String?>(null) }
+    val held = inUse.map(LinkKind::of).toSet()
+    val tab = picked?.let(LinkKind::ofKey) ?: LinkTabs.start(asked, held)
+    val stay = { if (picked == null) picked = tab.key }
+    val edit = { fields: SnapshotStateList<String>, index: Int, raw: String ->
         val next = stripVkUrlStatic(raw.filterNot(Char::isWhitespace))
         val previous = fields[index].trim()
         if (next != previous) {
+            stay()
             if (previous in checked && previous !in forgotten) forgotten.add(previous)
             fields[index] = next
         }
@@ -178,91 +198,114 @@ internal fun HashesSheet(profileArg: String, close: () -> Unit) {
         messages = LocalOwners.current.messages,
     ) {
         // the sheet is made at once, and its fields when the store has answered: windows stack in the order they are made
-        if (fields.isEmpty()) return@Sheet
-        if (ownerHashes.isNotEmpty()) {
+        if (teamsFields.isEmpty()) return@Sheet
+        // each tab names its kind and how many links it holds — the profile's own and the server's in use
+        Seg(
+            LinkKind.entries.map { kind ->
+                val count = inUse.count { LinkKind.of(it) == kind }
+                stringResource(kind.tabName()) + if (count > 0) " $count" else ""
+            },
+            LinkKind.entries.indexOf(tab),
+            { picked = LinkKind.entries[it].key },
+        )
+        // a tab the connection's «Авторизация» does not use says so first
+        val unused = when {
+            tab == LinkKind.Vk && identity == VkIdentity.Guest -> R.string.hashes_tab_vk_unused
+            tab == LinkKind.Teams && identity == VkIdentity.Account -> R.string.hashes_tab_teams_unused
+            else -> null
+        }
+        unused?.let { Text(stringResource(it), style = Type.sub, color = colors.warn, modifier = Modifier.padding(start = 4.dp)) }
+        Text(stringResource(tab.topText()), style = Type.sub, color = colors.text, modifier = Modifier.padding(start = 4.dp))
+        val server = ownerHashes.filter { LinkKind.of(it) == tab }
+        if (server.isNotEmpty()) {
             Section(stringResource(R.string.hashes_from_owner))
             Card(flush = true) {
-                (ownerDion + ownerTeams + ownerVk).forEachIndexed { index, hash ->
-                    val teams = CallLinks.isTeams(hash)
-                    val dion = CallLinks.isDion(hash)
-                    val number = if (dion) ownerDion.indexOf(hash) else if (teams) ownerTeams.indexOf(hash) else ownerVk.indexOf(hash)
-                    OwnerRow(number, hash in removed, results[hash], divided = index > 0, teams = teams, dion = dion) {
+                server.forEachIndexed { index, hash ->
+                    OwnerRow(index, hash in removed, results[hash], divided = index > 0, kind = tab) {
                         // taken out and put back at once: each is its own action, with its way back beside it
+                        stay()
                         val next = if (hash in removed) removed - hash else removed + hash
                         TunnelManager.scope.launch { store.saveLinkHashesRemoved(next) }
                     }
                 }
             }
         }
-        // the own ones under their heading on every sheet — an own server's too — and how to make one, under the heading
-        // where its text starts (the operator, 2026-12-03; the canvas, vk-account-entry/hint: «Свой сервер без хешей — та же строка»)
+        // the own ones under their heading on every sheet — an own server's too — and, for VK, how to make one
         Section(stringResource(R.string.hashes_own))
-        Text(stringResource(R.string.hashes_own_hint), style = Type.sub, color = colors.muted, modifier = Modifier.padding(start = 4.dp))
-        val rows = if (ownerHashes.isEmpty()) FIELDS else ownHashRows(ownerInUse.count(CallLinks::isVk), fields)
+        if (tab == LinkKind.Vk) {
+            Text(stringResource(R.string.hashes_own_hint), style = Type.sub, color = colors.muted, modifier = Modifier.padding(start = 4.dp))
+        }
+        val fields = tabs.getValue(tab)
+        val rows = if (ownerHashes.isEmpty()) fields.size else LinkTabs.rows(server.count { it !in removed }, fields)
+        // a link twice is said where it stands again, over the three tabs in their order
+        val firstOf = all.map(String::trim)
+        val offset = LinkKind.entries.takeWhile { it != tab }.sumOf { tabs.getValue(it).size }
         for (index in 0 until rows) {
             val value = fields[index]
-            val first = fields.indexOfFirst { it.isNotBlank() && it == value }
+            val first = firstOf.indexOfFirst { it.isNotBlank() && it == value.trim() }
+            val error = when {
+                // card p3-teams-links: VK Teams' host, but not a call link of it
+                notTeamsLink(value) -> stringResource(R.string.hashes_not_teams)
+                // card p3-dion: Dion's site, but not a room of it
+                notDionRoom(value) -> stringResource(R.string.hashes_not_dion)
+                value.isNotBlank() && value.length < MIN_LENGTH -> stringResource(R.string.hashes_short)
+                value.isNotBlank() && first != offset + index -> stringResource(R.string.hashes_duplicate)
+                else -> null
+            }
             HashField(
                 number = index + 1,
-                main = index == 0 && ownerHashes.isEmpty(),
                 value = value,
                 status = results[value.trim()],
                 checking = checking && value.trim().length >= MIN_LENGTH && CallLinks.isVk(value),
                 teams = CallLinks.isTeams(value),
                 dion = CallLinks.isDion(value),
-                error = when {
-                    // card p3-teams-links: VK Teams' host, but not a call link of it
-                    notTeamsLink(value) -> stringResource(R.string.hashes_not_teams)
-                    // card p3-dion: Dion's site, but not a room of it
-                    notDionRoom(value) -> stringResource(R.string.hashes_not_dion)
-                    value.isNotBlank() && value.length < MIN_LENGTH -> stringResource(R.string.hashes_short)
-                    value.isNotBlank() && first != index -> stringResource(R.string.hashes_duplicate)
-                    else -> null
-                },
+                error = error,
+                // a link of another kind stays where it was typed and says where «Сохранить» puts it
+                hint = LinkTabs.elsewhere(tab, value)?.takeIf { error == null && value.length >= MIN_LENGTH }
+                    ?.let { stringResource(R.string.hashes_elsewhere, stringResource(it.kindName()), stringResource(it.tabName())) },
                 // a link to a call is cut down to its hash as it is typed or pasted
-                onChange = { raw -> edit(index, raw) },
-                paste = { copiedText(context).takeIf { it.isNotBlank() }?.let { edit(index, it) } },
+                onChange = { raw -> edit(fields, index, raw) },
+                paste = { copiedText(context).takeIf { it.isNotBlank() }?.let { edit(fields, index, it) } },
             )
         }
-        Text(
-            when {
-                // card p3-teams-links (D26): how the run takes the two kinds
-                teamsHere -> stringResource(R.string.hashes_teams_order)
-                ownerHashes.isEmpty() -> stringResource(R.string.hashes_more)
-                else -> stringResource(R.string.hashes_limit, CsqttConstants.Tunnel.CORE_VK_HASHES)
-            },
-            style = Type.sub, color = colors.muted,
-        )
-        if (last != null && last.unchecked > 0) {
+        // a kind past what the core takes (a link typed into another kind's tab): the first ones run
+        val kindTotal = inUse.count { LinkKind.of(it) == tab }
+        if (kindTotal > LinkTabs.PER_TAB) {
+            Text(stringResource(R.string.hashes_limit, LinkTabs.PER_TAB), style = Type.sub, color = colors.muted)
+        }
+        if (tab == LinkKind.Vk && last != null && last.unchecked > 0) {
             Text(stringResource(R.string.hashes_unchecked, last.unchecked), style = Type.sub, color = colors.muted)
         }
-        val signedOut = token?.isBlank() == true
-        Btn(
-            when {
-                checking -> stringResource(R.string.hashes_checking)
-                // one check at a time, whichever profile it is for
-                checkBusy -> stringResource(R.string.hashes_check_busy)
-                signedOut -> stringResource(R.string.hashes_check_sign_in)
-                ownerHashes.isNotEmpty() -> stringResource(R.string.hashes_check_count, toCheck.size)
-                else -> stringResource(R.string.hashes_check)
-            },
-            {
-                if (signedOut) {
-                    save()
-                    openVkSignIn(nav, profile)
-                } else {
-                    val again = forgotten.filter { it in toCheck }.toSet()
-                    if (VkHashCheck.start(context, profile, toCheck, fingerprint, clientIds, enteredAgain = again)) rechecking.addAll(again)
-                }
-            },
-            modifier = Modifier.fillMaxWidth(), kind = BtnKind.Tonal, icon = if (signedOut) Icons.user else Icons.activity, busy = checking,
-            enabled = !checkBusy && (signedOut || toCheck.isNotEmpty()) && token != null,
-        )
-        if (checking) {
-            Text(
-                stringResource(R.string.hashes_check_close), style = Type.sub, color = colors.muted, textAlign = TextAlign.Center,
-                modifier = Modifier.fillMaxWidth(),
+        // «Проверить актив» asks VK with the account: on the VK tab alone
+        if (tab == LinkKind.Vk) {
+            val signedOut = token?.isBlank() == true
+            Btn(
+                when {
+                    checking -> stringResource(R.string.hashes_checking)
+                    // one check at a time, whichever profile it is for
+                    checkBusy -> stringResource(R.string.hashes_check_busy)
+                    signedOut -> stringResource(R.string.hashes_check_sign_in)
+                    ownerHashes.isNotEmpty() -> stringResource(R.string.hashes_check_count, toCheck.size)
+                    else -> stringResource(R.string.hashes_check)
+                },
+                {
+                    if (signedOut) {
+                        save()
+                        openVkSignIn(nav, profile)
+                    } else {
+                        val again = forgotten.filter { it in toCheck }.toSet()
+                        if (VkHashCheck.start(context, profile, toCheck, fingerprint, clientIds, enteredAgain = again)) rechecking.addAll(again)
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(), kind = BtnKind.Tonal, icon = if (signedOut) Icons.user else Icons.activity, busy = checking,
+                enabled = !checkBusy && (signedOut || toCheck.isNotEmpty()) && token != null,
             )
+            if (checking) {
+                Text(
+                    stringResource(R.string.hashes_check_close), style = Type.sub, color = colors.muted, textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
         }
         Hairline()
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End), verticalAlignment = Alignment.CenterVertically) {
@@ -279,6 +322,27 @@ internal fun HashesSheet(profileArg: String, close: () -> Unit) {
     }
 }
 
+/** A tab's name: «VK Teams», «VK», «Dion». */
+private fun LinkKind.tabName(): Int = when (this) {
+    LinkKind.Teams -> R.string.hashes_tab_teams
+    LinkKind.Vk -> R.string.hashes_tab_vk
+    LinkKind.Dion -> R.string.hashes_tab_dion
+}
+
+/** What a link of this kind is, in a field's line: «ссылка VK Teams», «ссылка VK», «комната Dion». */
+private fun LinkKind.kindName(): Int = when (this) {
+    LinkKind.Teams -> R.string.hashes_kind_teams
+    LinkKind.Vk -> R.string.hashes_kind_vk
+    LinkKind.Dion -> R.string.hashes_kind_dion
+}
+
+/** A tab's own top text (D6): what its links are and how a run takes them. */
+private fun LinkKind.topText(): Int = when (this) {
+    LinkKind.Teams -> R.string.hashes_tab_teams_text
+    LinkKind.Vk -> R.string.hashes_tab_vk_text
+    LinkKind.Dion -> R.string.hashes_tab_dion_text
+}
+
 @Composable
 private fun Section(text: String) {
     Text(text, style = Type.section, color = Csq.colors.muted, modifier = Modifier.padding(start = 4.dp, top = 2.dp).semantics { heading() })
@@ -287,8 +351,10 @@ private fun Section(text: String) {
 /** One of the owner's hashes: its number, what the last check said, and never the hash itself (K9). */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun OwnerRow(index: Int, removed: Boolean, status: VkHashValidationStatus?, divided: Boolean, teams: Boolean = false, dion: Boolean = false, toggle: () -> Unit) {
+private fun OwnerRow(index: Int, removed: Boolean, status: VkHashValidationStatus?, divided: Boolean, kind: LinkKind, toggle: () -> Unit) {
     val colors = Csq.colors
+    val teams = kind == LinkKind.Teams
+    val dion = kind == LinkKind.Dion
     val (word, kind) = when {
         removed -> R.string.hashes_owner_off to ChipKind.Muted
         // card p3-teams-links: a server's VK Teams link is a guest's — no check of the account's says anything of it
@@ -326,7 +392,6 @@ private fun OwnerRow(index: Int, removed: Boolean, status: VkHashValidationStatu
 @Composable
 private fun HashField(
     number: Int,
-    main: Boolean,
     value: String,
     status: VkHashValidationStatus?,
     checking: Boolean,
@@ -337,11 +402,13 @@ private fun HashField(
     teams: Boolean = false,
     /** card p3-dion: a Dion room — a guest's too. */
     dion: Boolean = false,
+    /** Card p3-phone-2 (D6): a link of another kind — where «Сохранить» puts it. */
+    hint: String? = null,
 ) {
     val colors = Csq.colors
     Field(
-        stringResource(if (main) R.string.hashes_field_main else R.string.hashes_field, number), value, onChange,
-        placeholder = stringResource(R.string.hashes_placeholder), mono = true, error = error,
+        stringResource(R.string.hashes_field, number), value, onChange,
+        placeholder = stringResource(R.string.hashes_placeholder), mono = true, error = error, hint = hint,
         // what the last check said, in a word beside the label: the colour never says it alone
         labelEnd = {
             if (value.length >= MIN_LENGTH && error == null) {

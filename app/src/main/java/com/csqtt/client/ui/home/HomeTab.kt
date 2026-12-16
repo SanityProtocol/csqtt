@@ -15,6 +15,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import com.csqtt.client.LinkKind
 import com.csqtt.client.heldNow
 import com.csqtt.client.serverCallsOffered
 import com.csqtt.client.Held
@@ -124,8 +125,11 @@ internal class HomeActions(
     val addVps: () -> Unit = {},
     /** «Включить «Авто»» of a «Без входа» stop (D15, D16): the connection's «Авторизация» becomes «Авто». */
     val toAuto: () -> Unit = {},
-    /** «Ссылки на звонки» of the «no VK Teams link works» stop (D24): the connection's links sheet. */
-    val openLinks: () -> Unit = {},
+    /**
+     * «Ссылки на звонки» of the «no VK Teams link works» stop (D24) and of the «no VK link for the account» one (D27): the
+     * connection's links sheet, on the tab of the kind the stop asks for (card p3-phone-2, D6).
+     */
+    val openLinks: (LinkKind) -> Unit = {},
     /** «Включить «Свой звонок»» of the «no VK link for the account» stop (D27): the connection's «Звонки» becomes «Свой звонок». */
     val toOwnCall: () -> Unit = {},
     /** Card p3-dion (D34, D35): «Включить «С сервера»», «Выбрать VK». */
@@ -234,10 +238,10 @@ internal fun HomeTab(
             addProfile = { nav.open(Routes.addProfile()) },
             reviewCertificate = { url -> nav.open(Routes.subCert(url)) },
             vkSignIn = { openVkSignIn(nav, auth.profile) },
-            openLinks = {
+            openLinks = { kind ->
                 TunnelManager.scope.launch(Dispatchers.Main) {
                     store.showConnection()
-                    nav.open(Routes.hashes(auth.profile))
+                    nav.open(Routes.hashes(auth.profile, kind))
                 }
             },
             toOwnCall = {

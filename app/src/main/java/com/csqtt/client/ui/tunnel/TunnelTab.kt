@@ -170,9 +170,6 @@ internal fun portLeftKey(profile: Int, epoch: Int) = "tunnel:$profile:$epoch:por
 /** The epoch of the form a note was made for, or null for a key that is no note's. */
 internal fun leftNoteEpoch(key: String): Int? = key.split(':').takeIf { it.size == 5 && it[0] == "tunnel" && it[4] == "left" }?.get(2)?.toIntOrNull()
 
-/** How many hashes of its own a profile holds: the fields of «Хеши звонков VK», and the «N из 6» of its button. */
-internal const val OWN_HASH_FIELDS = 6
-
 /** What a port field's text is read as when it is no number: no port the store can hold, so the draft stands. */
 private const val NO_PORT = -1
 
@@ -1089,7 +1086,7 @@ private fun HashesControls(view: TunnelView) {
         Text(stringResource(R.string.tunnel_accept_hint), style = Type.sub, color = colors.muted)
     } else {
         Btn(
-            if (view.ownCount > 0) stringResource(R.string.tunnel_hashes_button, view.ownCount, OWN_HASH_FIELDS)
+            if (view.ownCount > 0) stringResource(R.string.tunnel_hashes_button, view.ownCount)
             else stringResource(R.string.tunnel_hashes_add),
             { nav.open(Routes.hashes(view.profile)) },
             modifier = Modifier.fillMaxWidth(), icon = Icons.link, kind = if (view.issues.hashes) BtnKind.Danger else BtnKind.Plain,

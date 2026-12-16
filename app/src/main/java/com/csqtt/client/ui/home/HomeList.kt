@@ -570,7 +570,7 @@ private fun ListNotice(notice: HomeNotice, view: HomeView) {
             if (notice.cause != StopCause.VK_SIGN_IN && notice.cause != StopCause.SERVER_UNREACHABLE && !notice.links) {
                 Btn(stringResource(R.string.home_stopped_logs), actions.openLogs, small = true)
             }
-            if (notice.links) Btn(stringResource(R.string.tunnel_owner_hashes), actions.openLinks, small = true)
+            if (notice.links) Btn(stringResource(R.string.tunnel_owner_hashes), { actions.openLinks(StopCause.linksKind(notice.cause)) }, small = true)
             // the server refused the password (P3 B4b-2): read it from the server, or mend the profile by hand
             when (val fix = notice.fix) {
                 is PasswordFix.FromServer ->

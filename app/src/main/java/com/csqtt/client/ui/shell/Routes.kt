@@ -156,7 +156,8 @@ internal object Routes {
 
     // «Туннель»'s sheets and questions (B3) are a profile's: each carries the profile it was opened for, so that it
     // reads and writes that one whatever is opened behind it
-    fun hashes(profile: Int) = Dest(HASHES, Layer.Sheet, profile.toString())
+    /** «Ссылки на звонки» of [profile], on [kind]'s tab where a «Главная» stop asks for one (card p3-phone-2, D6). */
+    fun hashes(profile: Int, kind: com.csqtt.client.LinkKind? = null) = Dest(HASHES, Layer.Sheet, if (kind == null) "$profile" else "$profile|${kind.key}")
     fun vkAccounts(profile: Int) = Dest(VK_ACCOUNTS, Layer.Sheet, profile.toString())
 
     /** «Токен VK»: the token's field alone, from «Токен» beside «Войти в VK» (card p3-vk-phone-account). */

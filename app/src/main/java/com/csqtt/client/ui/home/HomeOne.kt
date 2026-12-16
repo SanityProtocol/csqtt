@@ -192,7 +192,7 @@ internal fun HomeOne(view: HomeView) {
                                     if (notice.toOwnCall && notice.cause == StopCause.NO_VK_LINKS) {
                                         NoteLine(stringResource(R.string.home_no_vk_links_text), colors.muted)
                                         NoteButtons {
-                                            TextBtn(stringResource(R.string.tunnel_owner_hashes), view.actions.openLinks)
+                                            TextBtn(stringResource(R.string.tunnel_owner_hashes), { view.actions.openLinks(StopCause.linksKind(notice.cause)) })
                                             TextBtn(stringResource(R.string.home_to_own_call), view.actions.toOwnCall)
                                         }
                                     }
@@ -219,7 +219,7 @@ internal fun HomeOne(view: HomeView) {
                                         )
                                         NoteButtons {
                                             // D24 (card p3-teams-links): a VK Teams link of one's own helps too
-                                            if (notice.links) TextBtn(stringResource(R.string.tunnel_owner_hashes), view.actions.openLinks)
+                                            if (notice.links) TextBtn(stringResource(R.string.tunnel_owner_hashes), { view.actions.openLinks(StopCause.linksKind(notice.cause)) })
                                             TextBtn(stringResource(R.string.home_to_auto), view.actions.toAuto)
                                         }
                                     }

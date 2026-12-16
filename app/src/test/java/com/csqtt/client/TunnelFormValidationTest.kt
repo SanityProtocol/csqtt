@@ -129,16 +129,6 @@ class TunnelFormValidationTest {
         assertEquals("the dead one that was taken out does not count", LinkNote.Outdated, note(listOf(a, b), removed = setOf(b), results = mapOf(a to VkHashValidationStatus.Invalid)))
     }
 
-    @Test
-    fun `the participant's own fields are the filled ones and room up to what the tunnel takes`() {
-        // the core takes six hashes in all: with three of the owner's in use, three of the participant's own can serve
-        val none = List(6) { "" }
-        assertEquals(6, ownHashRows(ownerInUse = 0, own = none))
-        assertEquals(3, ownHashRows(ownerInUse = 3, own = none))
-        assertEquals("one at least, to paste into", 1, ownHashRows(ownerInUse = 6, own = none))
-        assertEquals(1, ownHashRows(ownerInUse = 7, own = none))
-        assertEquals("a filled one is never out of sight", 5, ownHashRows(ownerInUse = 6, own = listOf("", "", "", "", "x".repeat(16), "")))
-    }
 
     // the review of P3 B3 (F1, F5): a draft is typed over a stored value, and stands only while the store holds it
 
