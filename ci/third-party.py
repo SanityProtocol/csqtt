@@ -4,6 +4,11 @@ licence each is used under, its copyright lines, and each licence's text once (c
 ci/third-party.sh runs this inside the server image, where the crates' sources, Rust's and Zig's notices are.
 
   ci/third-party.py <source tree> <android.json> <Rust's COPYRIGHT-library.html> <musl's COPYRIGHT>
+  ci/third-party.py --program csq-socks --out <file> <source tree> <Rust's COPYRIGHT-library.html>
+
+The second form is csq-socks' list (fork card G asked for it): the same client core, rust-client, built for x86_64 Linux and
+Windows (gnu), with Rust's standard library and the code ported into it (Gooby); no Android or server parts. csq-socks' own
+release adds what its link takes in on Windows (Zig's mingw-w64 CRT, compiler_rt).
 
 - Rust: `cargo metadata` of rust-client (the app's core: its three Android targets) and rust-server (the server: its three
   musl targets), the crates their normal dependencies reach (proc-macros included; build-only and dev-only crates are not
@@ -27,6 +32,7 @@ PROGRAMS = (  # the binaries' Rust code: (where, crate directory, the targets it
     ("app", "rust-client", ("aarch64-linux-android", "armv7-linux-androideabi", "x86_64-linux-android")),
     ("server", "rust-server", ("x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "armv7-unknown-linux-musleabihf")),
 )
+CSQ_SOCKS = (("csq-socks", "rust-client", ("x86_64-unknown-linux-gnu", "x86_64-pc-windows-gnu")),)
 PREFERENCE = ("MIT", "Apache-2.0", "ISC", "BSD-3-Clause", "BSD-2-Clause", "Zlib", "0BSD", "Unicode-3.0",
               "CDLA-Permissive-2.0", "WTFPL", "CC0-1.0")
 PERMISSIVE = set(PREFERENCE) | {"BSL-1.0", "Unlicense", "MIT-0"}
@@ -286,6 +292,19 @@ def check_permissive(name, expression, chosen):
         fail(f"{name}: {expression} has no choice wholly on the permissive list: decide about it first")
 
 
+CARRIES = "Licences: "
+
+
+def carries(text):
+    """A combined file's «Licences: …» line: the licences its words carry, by name, so that a search by a licence's name
+    finds it as well (the operator, 2026-12-16: «Yes, in this card»)."""
+    ids = identify(text)
+    if not ids:
+        fail(f"a file of several licences in which no licence is told: {text[:80]!r}")
+    order = lambda lid: PREFERENCE.index(lid) if lid in PREFERENCE else len(PREFERENCE)
+    return CARRIES + ", ".join(TITLES[lid] for lid in sorted(set(ids), key=order))
+
+
 class Several:
     """A licence a component carries in several files: [(file name, text)]."""
 
@@ -299,7 +318,7 @@ COPYRIGHT_LINE = re.compile(r"(?i)^\s*(copyright\b|\(c\)|©)")
 def add(component, chosen, head_extra=None):
     for lid, text in chosen:
         if lid == "combined":
-            component.entries.append(("combined", [], text))
+            component.entries.append(("combined", [carries(text)], text))
             continue
         if isinstance(text, Several):
             head = []
@@ -318,9 +337,9 @@ def add(component, chosen, head_extra=None):
             component.entries.append((lid, ([head_extra] if head_extra else []) + head, body))
 
 
-def rust_components(tree):
+def rust_components(tree, programs=PROGRAMS):
     crates = {}
-    for where, crate_dir, targets in PROGRAMS:
+    for where, crate_dir, targets in programs:
         for target in targets:
             meta = json.loads(subprocess.run(
                 ["cargo", "metadata", "--locked", "--offline", "--format-version", "1", "--filter-platform", target],
@@ -431,12 +450,12 @@ def android_components(tree, android_json):
     return out
 
 
-def std_components(tree, copyright_html):
+def std_components(tree, copyright_html, where=("app", "server")):
     with open(copyright_html, encoding="utf-8") as f:
         page = f.read()
     version = re.search(r'channel = "([^"]+)"', open(os.path.join(tree, "rust-server/rust-toolchain.toml")).read()).group(1)
     out = []
-    std = Component("Rust standard library", version, "Rust", {"app", "server"})
+    std = Component("Rust standard library", version, "Rust", set(where))
     intree = page.split('id="in-tree-files"', 1)[1].split('id="out-of-tree-dependencies"', 1)[0]
     mit_heads, unicode_heads = [], []
     for block in re.findall(r"<b>File/Directory:</b>\s*<code>(.*?)</code>(.*?)(?=<b>File/Directory:</b>|$)", intree, re.S):
@@ -476,7 +495,7 @@ def std_components(tree, copyright_html):
         expression = html.unescape(re.search(r"<b>License:</b>\s*(.*?)</p>", body, re.S).group(1)).strip()
         files = {html.unescape(n): html.unescape(t) for n, t in
                  re.findall(r"<summary><code>(.*?)</code></summary>\s*<pre>(.*?)</pre>", body, re.S)}
-        component = Component(name, ver, f"Rust {version}'s standard library", {"app", "server"})
+        component = Component(name, ver, f"Rust {version}'s standard library", set(where))
         chosen = choose(name, expression, files)
         if chosen is None:
             fail(f"Rust's {name_version} ({expression}): no notice carries a licence of the expression")
@@ -486,18 +505,24 @@ def std_components(tree, copyright_html):
     return out
 
 
-def tree_components(tree, musl_copyright):
-    """The third-party code this tree keeps (NOTICE) and musl, which Zig links into the server."""
-    out = []
+def gooby_component(tree, where):
+    """Gooby's strategies, ported into the client core (rust-client/dpi_split.rs): wherever the core goes."""
     lic = lambda f: open(os.path.join(tree, "app/src/main/assets/licenses", f), encoding="utf-8").read()
     with open(os.path.join(tree, "rust-client/dpi_split.rs"), encoding="utf-8") as f:
         revision = re.search(r"Gooby, https://github\.com/Endlad2/Gooby \(revision ([0-9a-f]+)", f.read()).group(1)
-    gooby = Component("Gooby", revision, "ported into rust-client/dpi_split.rs", {"app"})
+    gooby = Component("Gooby", revision, "ported into rust-client/dpi_split.rs", {where})
     add(gooby, [("Apache-2.0", lic("Gooby-LICENSE.txt"))])
     gooby.notices = [clean(lic("Gooby-NOTICE.txt"))]
-    out.append(gooby)
+    return gooby
+
+
+def tree_components(tree, musl_copyright):
+    """The third-party code this tree keeps (NOTICE) and musl, which Zig links into the server."""
+    out = [gooby_component(tree, "app")]
+    lic = lambda f: open(os.path.join(tree, "app/src/main/assets/licenses", f), encoding="utf-8").read()
     lucide = Component("Lucide", "(icons)", "drawn in the app's and the panel's code", {"app", "server"})
-    lucide.entries.append(("combined", [], clean(lic("Lucide-LICENSE.txt"))))
+    lucide_text = clean(lic("Lucide-LICENSE.txt"))
+    lucide.entries.append(("combined", [carries(lucide_text)], lucide_text))
     out.append(lucide)
     qr = Component("qrcode-generator", "(minified)", "embedded in the server's web panel", {"server"})
     add(qr, [("MIT", lic("qrcode-generator-LICENSE"))])
@@ -521,7 +546,33 @@ def tree_components(tree, musl_copyright):
     return out
 
 
-def render(components):
+CSQTT_HEAD = [
+    "CSQTT: third-party components",
+    "",
+    "The CSQTT app (its Android code and the client core) and the CSQTT server are built with the components below, "
+    "{total} of them. Each is listed under the licence it is used under: its version, where it comes from and which of "
+    "the two carries it (the app also carries the server, which it installs), then its copyright lines. Each licence's "
+    "text follows its list, once; a component whose licence file words its licence differently carries its own text, "
+    "and a NOTICE a component carries is given whole. Where a component offers a choice of licences, it is used under "
+    "the first of {preference}… that its files carry.",
+    "",
+    "Generated by ci/third-party.py from rust-client/Cargo.lock, rust-server/Cargo.lock, the app's release dependencies "
+    "and the notices of Rust and musl: do not edit it by hand, run ci/third-party.sh.",
+]
+CSQ_SOCKS_HEAD = [
+    "csq-socks: third-party components",
+    "",
+    "csq-socks runs the CSQTT client core (rust-client, https://github.com/SanityProtocol/csqtt), built for x86_64 Linux and "
+    "Windows, which is built with the components below, {total} of them. Each is listed under the licence it is used under: "
+    "its version and where it comes from, then its copyright lines. Each licence's text follows its list, once; a component "
+    "whose licence file words its licence differently carries its own text, and a NOTICE a component carries is given whole. "
+    "Where a component offers a choice of licences, it is used under the first of {preference}… that its files carry.",
+    "",
+    "Generated by ci/third-party.py --program csq-socks from rust-client/Cargo.lock and Rust's notices.",
+]
+
+
+def render(components, header=CSQTT_HEAD, tags=("app", "server")):
     groups = defaultdict(list)  # licence → [(component, head, body)]
     for c in components:
         for lid, head, body in c.entries:
@@ -535,23 +586,10 @@ def render(components):
     for lid, members in groups.items():  # a component with no file of its own reads the group's text
         if main[lid] is None and any(body is None for _, _, body in members):
             fail(f"{TITLES[lid]}: a component needs the group's text and no component carries it")
-    where = lambda c: ", ".join(w for w in ("app", "server") if w in c.where)
+    where = lambda c: ", ".join(w for w in tags if w in c.where)
     order = sorted(groups, key=lambda lid: (lid == "combined", -len(groups[lid]), lid))
     noticed = set()  # a component in several groups gives its NOTICE once
-    total = len(components)
-    out = [
-        "CSQTT: third-party components",
-        "",
-        "The CSQTT app (its Android code and the client core) and the CSQTT server are built with the components below, "
-        f"{total} of them. Each is listed under the licence it is used under: its version, where it comes from and which of "
-        "the two carries it (the app also carries the server, which it installs), then its copyright lines. Each licence's "
-        "text follows its list, once; a component whose licence file words its licence differently carries its own text, "
-        "and a NOTICE a component carries is given whole. Where a component offers a choice of licences, it is used under "
-        "the first of " + ", ".join(PREFERENCE[:5]) + "… that its files carry.",
-        "",
-        "Generated by ci/third-party.py from rust-client/Cargo.lock, rust-server/Cargo.lock, the app's release dependencies "
-        "and the notices of Rust and musl: do not edit it by hand, run ci/third-party.sh.",
-    ]
+    out = [line.format(total=len(components), preference=", ".join(PREFERENCE[:5])) for line in header]
     for lid in order:
         members = sorted(groups[lid], key=lambda m: m[0].key())
         out += ["", f"# {TITLES[lid]} · {len(members)}"]
@@ -584,9 +622,21 @@ def render(components):
 
 
 def main():
-    if len(sys.argv) != 5:
+    args = sys.argv[1:]
+    if args[:1] == ["--program"]:
+        if len(args) != 6 or args[1] != "csq-socks" or args[2] != "--out":
+            sys.exit(__doc__)
+        out_file, tree, copyright_html = args[3:]
+        components = rust_components(tree, CSQ_SOCKS) + std_components(tree, copyright_html, ("csq-socks",)) \
+            + [gooby_component(tree, "csq-socks")]
+        text = render(components, CSQ_SOCKS_HEAD, ("csq-socks",))
+        with open(out_file, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        print(f"{out_file}: {len(components)} components, {len(text.encode())} bytes")
+        return
+    if len(args) != 4:
         sys.exit(__doc__)
-    tree, android_json, copyright_html, musl_copyright = sys.argv[1:]
+    tree, android_json, copyright_html, musl_copyright = args
     components = rust_components(tree) + std_components(tree, copyright_html) + android_components(tree, android_json) \
         + tree_components(tree, musl_copyright)
     text = render(components)

@@ -4,8 +4,11 @@ package com.csqtt.client
 
 import android.content.Context
 
-/** One licence a component is used under: its name, its copyright lines, and the text to show for it. */
-internal data class ThirdPartyLicence(val title: String, val lines: List<String>, val text: String)
+/**
+ * One licence a component is used under: its name, its copyright lines, and the text to show for it. [includes]: for a file
+ * that carries several licences («Several licences in one file»), their names, which the search finds it by.
+ */
+internal data class ThirdPartyLicence(val title: String, val lines: List<String>, val text: String, val includes: List<String> = emptyList())
 
 /**
  * A third-party component of the app or the server, as assets/THIRD-PARTY.txt lists it (card p3-third-party): [name] is its
@@ -35,6 +38,7 @@ internal object ThirdParty {
     private const val OWN_FILES = "(its licence files, below)"
     private const val HAS_NOTICE = "(its NOTICE, below)"
     private const val NOTE = "Note: "
+    private const val CARRIES = "Licences: "
 
     @Volatile private var list: List<ThirdPartyComponent>? = null
 
@@ -91,8 +95,9 @@ internal object ThirdParty {
                 val shown = own ?: main ?: error("${entry.name}: no text under ${group.title}")
                 val licence = ThirdPartyLicence(
                     group.title,
-                    lines.filter { it != OWN_WORDING && it != OWN_FILES && it != HAS_NOTICE && !it.startsWith(NOTE) },
+                    lines.filter { it != OWN_WORDING && it != OWN_FILES && it != HAS_NOTICE && !it.startsWith(NOTE) && !it.startsWith(CARRIES) },
                     shown,
+                    lines.firstOrNull { it.startsWith(CARRIES) }?.removePrefix(CARRIES)?.split(", ").orEmpty(),
                 )
                 val notes = lines.filter { it.startsWith(NOTE) }.map { it.removePrefix(NOTE) }
                 val notices = if (HAS_NOTICE in lines) listOfNotNull(group.texts["NOTICE of ${entry.name}"]?.joined()) else emptyList()
@@ -109,11 +114,17 @@ internal object ThirdParty {
         return byKey.values.sortedWith(compareBy({ it.name.lowercase() }, { it.source }))
     }
 
-    /** What «Лицензии»'s search leaves: a name, or a licence's name, that holds [query]; every component for a blank one. */
+    /**
+     * What «Лицензии»'s search leaves: a name, or a licence's name, that holds [query] — the licences inside a file of several
+     * included; every component for a blank one.
+     */
     fun filter(components: List<ThirdPartyComponent>, query: String): List<ThirdPartyComponent> {
         val q = query.trim()
         if (q.isEmpty()) return components
-        return components.filter { c -> c.name.contains(q, ignoreCase = true) || c.licences.any { it.title.contains(q, ignoreCase = true) } }
+        return components.filter { c ->
+            c.name.contains(q, ignoreCase = true) ||
+                c.licences.any { l -> l.title.contains(q, ignoreCase = true) || l.includes.any { it.contains(q, ignoreCase = true) } }
+        }
     }
 
     private fun List<String>.joined(): String = joinToString("\n").trim('\n')

@@ -12642,6 +12642,8 @@ const PANEL_HTML: &str = concat!(
         // server's alone, by name
         const THIRD_PARTY_OWN = ['(its own wording, below)', '(its licence files, below)'];
         const THIRD_PARTY_NOTICE = '(its NOTICE, below)';
+        // a file of several licences names them («Licences: A, B»): the row shows them and the search finds them by them
+        const THIRD_PARTY_CARRIES = 'Licences: ';
         function thirdPartyComponents(text) {
             const groups = [];
             let group = null, into = null;
@@ -12670,10 +12672,13 @@ const PANEL_HTML: &str = concat!(
                     const own = lines.some((l) => THIRD_PARTY_OWN.includes(l)) ? g.texts[e.name] : null;
                     const key = e.name + '|' + e.from;
                     const c = byKey.get(key) || { name: e.name, from: e.from, where: e.where, licences: [], notes: [], notices: [] };
+                    const carries = lines.find((l) => l.startsWith(THIRD_PARTY_CARRIES));
                     c.licences.push({
                         title: g.title,
-                        lines: lines.filter((l) => !THIRD_PARTY_OWN.includes(l) && l !== THIRD_PARTY_NOTICE && !l.startsWith('Note: ')),
+                        lines: lines.filter((l) => !THIRD_PARTY_OWN.includes(l) && l !== THIRD_PARTY_NOTICE && !l.startsWith('Note: ')
+                            && !l.startsWith(THIRD_PARTY_CARRIES)),
                         text: (own || g.texts[g.title] || []).join('\n').trim(),
+                        includes: carries ? carries.slice(THIRD_PARTY_CARRIES.length).split(', ') : [],
                     });
                     for (const l of lines) if (l.startsWith('Note: ') && !c.notes.includes(l.slice(6))) c.notes.push(l.slice(6));
                     const notice = lines.includes(THIRD_PARTY_NOTICE) && g.texts['NOTICE of ' + e.name];
@@ -12685,6 +12690,7 @@ const PANEL_HTML: &str = concat!(
                 .sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()) || a.from.localeCompare(b.from));
         }
         const thirdPartyTitle = (t) => t === 'Several licences in one file' ? 'Несколько лицензий в одном файле' : t;
+        const thirdPartyNames = (c) => [...new Set(c.licences.flatMap((l) => l.includes.length ? l.includes : [thirdPartyTitle(l.title)]))];
         let thirdParty = null;
         // a row's copyright lines and texts are drawn when it is first opened: 240 licence texts at once would be most of a
         // megabyte of page
@@ -12699,7 +12705,7 @@ const PANEL_HTML: &str = concat!(
         function renderThirdParty() {
             const body = document.getElementById('thirdPartyBody');
             body.innerHTML = thirdParty.map((c, i) => '<details class="tp-c" data-i="' + i + '"><summary><span class="grow"><span class="t">'
-                + esc(c.name) + '</span><span class="s">' + esc(c.licences.map((l) => thirdPartyTitle(l.title)).join(' + ') + ' · ' + c.from)
+                + esc(c.name) + '</span><span class="s">' + esc(thirdPartyNames(c).join(' + ') + ' · ' + c.from)
                 + '</span></span><svg class="ic" aria-hidden="true"><use href="#i-chevron-right"></use></svg></summary></details>').join('')
                 + '<p class="s" id="thirdPartyNone" style="display: none">Ничего не найдено</p>';
             body.querySelectorAll('details.tp-c').forEach((d) => d.addEventListener('toggle', () => {
@@ -12717,7 +12723,8 @@ const PANEL_HTML: &str = concat!(
             let shown = 0;
             document.querySelectorAll('#thirdPartyBody details.tp-c').forEach((d) => {
                 const c = thirdParty[Number(d.dataset.i)];
-                const hit = !q || c.name.toLowerCase().includes(q) || c.licences.some((l) => l.title.toLowerCase().includes(q));
+                const hit = !q || c.name.toLowerCase().includes(q)
+                    || c.licences.some((l) => l.title.toLowerCase().includes(q) || l.includes.some((n) => n.toLowerCase().includes(q)));
                 d.style.display = hit ? '' : 'none';
                 if (hit) shown++;
             });
@@ -14570,7 +14577,11 @@ pub(crate) mod tests {
         assert!(!server.iter().any(|l| l.starts_with("- netstack-smoltcp ")), "the client core's own stack is not the server's");
         assert!(PANEL_HTML.contains("onclick=\"openThirdPartyDlg()\"") && PANEL_HTML.contains("await api('/api/third-party')"));
         // as the app's «Лицензии» (the operator, 2026-12-16): one list by name with a search over names and licences
-        assert!(PANEL_HTML.contains("oninput=\"filterThirdParty(this.value)\"") && PANEL_HTML.contains("c.licences.some((l) => l.title.toLowerCase().includes(q))"));
+        assert!(PANEL_HTML.contains("oninput=\"filterThirdParty(this.value)\"") && PANEL_HTML.contains("c.licences.some((l) => l.title.toLowerCase().includes(q)"));
+        // a file of several licences is found by the licences it carries (the operator, 2026-12-16: «Yes, in this card»)
+        assert!(PANEL_HTML.contains("l.includes.some((n) => n.toLowerCase().includes(q))"));
+        let ring = super::THIRD_PARTY_TXT.split("\n- ring ").nth(1).unwrap();
+        assert!(ring.lines().nth(1).unwrap().starts_with("    Licences: ") && ring.lines().nth(1).unwrap().contains("ISC License"), "{ring:.200}");
         assert!(!PANEL_HTML.contains(super::THIRD_PARTY_TXT.lines().next().unwrap()), "never part of the page");
         // behind the login: among the routes the auth layer wraps
         let source = include_str!("web_panel.rs");

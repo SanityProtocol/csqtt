@@ -76,6 +76,7 @@ class ThirdPartyListTest {
             |
             |# Several licences in one file · 1
             |- delta 3.0 · crates.io · app
+            |    Licences: Apache License 2.0, ISC License
             |    (its licence files, below)
             |= delta 3.0
             |    LICENSE:
@@ -95,6 +96,10 @@ class ThirdPartyListTest {
         assertEquals(listOf("Copyright (c) 2021 Beta"), beta.licences.single().lines)
         assertEquals("LICENSE:\n\nBoth texts.", list[2].licences.single().text)
         assertEquals(ThirdParty.SEVERAL, list[2].licences.single().title)
+        assertEquals(listOf("Apache License 2.0", "ISC License"), list[2].licences.single().includes)
+        assertEquals(emptyList<String>(), list[2].licences.single().lines)
+        // a licence inside a file of several finds it (the operator, 2026-12-16: «Yes, in this card»)
+        assertEquals(listOf("alpha 1.0", "delta 3.0"), ThirdParty.filter(list, "apache").map { it.name })
         val gamma = list[3]
         assertEquals(listOf("the crate carries no licence file"), gamma.notes)
         assertEquals(emptyList<String>(), gamma.licences.single().lines)
@@ -109,5 +114,12 @@ class ThirdPartyListTest {
         val unicode = ThirdParty.filter(real, "unicode license")
         assertTrue(unicode.isNotEmpty() && unicode.all { c -> c.licences.any { it.title == "Unicode License v3" } || "unicode license" in c.name.lowercase() })
         assertEquals(emptyList<ThirdPartyComponent>(), ThirdParty.filter(real, "no-such-component-anywhere"))
+        // «MIT» finds every component under the MIT License, and those whose one file carries it among others (aws-lc-sys,
+        // Lucide; ring's files carry Apache, ISC and BSD, not MIT), «Apache» likewise (ring, aws-lc-sys)
+        val mit = ThirdParty.filter(real, "MIT").map { it.name }
+        assertTrue(listOf("aws-lc-sys 0.44.0", "Lucide (icons)").all { it in mit } && "ring 0.17.14" !in mit)
+        assertEquals(real.count { c -> c.licences.any { it.title == "MIT License" || "MIT License" in it.includes } }, mit.size)
+        val apache = ThirdParty.filter(real, "apache").map { it.name }
+        assertTrue(listOf("ring 0.17.14", "aws-lc-sys 0.44.0").all { it in apache } && "Lucide (icons)" !in apache)
     }
 }

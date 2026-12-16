@@ -223,10 +223,13 @@ internal fun LicencesScreen(close: () -> Unit) {
     }
 }
 
-/** A component's second line in «Лицензии»: its licences and which of the two carries it. */
+/**
+ * A component's second line in «Лицензии»: its licences (those inside a file of several, by name) and which of the two
+ * carries it.
+ */
 @Composable
 private fun componentSub(c: ThirdPartyComponent): String =
-    c.licences.map { licenceTitle(it.title) }.distinct().joinToString(" + ") + " · " + whereText(c.where)
+    c.licences.flatMap { l -> l.includes.ifEmpty { listOf(licenceTitle(l.title)) } }.distinct().joinToString(" + ") + " · " + whereText(c.where)
 
 @Composable
 private fun licenceTitle(title: String): String = if (title == ThirdParty.SEVERAL) stringResource(R.string.licences_several) else title
