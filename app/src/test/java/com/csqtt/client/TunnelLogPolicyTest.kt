@@ -15,6 +15,22 @@ class TunnelLogPolicyTest {
         assertEquals(null, serverWordKey("ошибка [ICE] в середине"))
     }
 
+    /** Card p3-server-gone (plan §2.6): the core's lines on the run's wait for its server, as server_watch.rs says them. */
+    @Test
+    fun theWaitForTheServerReachesTheLog() {
+        val wait = "server_wait" to true
+        assertEquals(wait, serverWaitRecord("[СЕРВЕР] Сервер не отвечает ни на одном потоке — ожидание сервера"))
+        assertEquals(wait, serverWaitRecord("[СЕРВЕР] Сервер сообщил об остановке — ожидание сервера"))
+        assertEquals(wait, serverWaitRecord("[СЕРВЕР] Сервер не ответил на подключение — ожидание сервера"))
+        assertEquals("server_back" to false, serverWaitRecord("[СЕРВЕР] Сервер снова отвечает (ожидание 12 с) — потоки подключаются"))
+        assertEquals("server_no_answer" to false, serverWaitRecord("[СЕРВЕР] Не отвечают ни сервер, ни VK — проверка сети"))
+        // the tries and the roll calls stay in the core's own log
+        assertEquals(null, serverWaitRecord("[СЕРВЕР] Сервер пока не отвечает (попытка 2), следующая через 4 с"))
+        assertEquals(null, serverWaitRecord("[СЕРВЕР] Ответа сервера нет 5 с — проверка потоков"))
+        assertEquals(null, serverWaitRecord("[СЕРВЕР] Сервер ответил на проверку"))
+        assertEquals(null, serverWaitRecord("[СЕССИЯ #1] Ждёт сервер"))
+    }
+
     @Test
     fun removesStatusStickersFromVisibleLogs() {
         assertEquals(

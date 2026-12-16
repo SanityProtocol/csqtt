@@ -132,6 +132,19 @@ internal fun serverWordKey(lineTrim: String): String? = when {
     else -> null
 }
 
+/**
+ * Card p3-server-gone (plan §2.6): «Логи»'s record of the core's line on the run's wait for its server — its key and whether
+ * it is a fault — or null: the wait's start (a roll call, the server's notice, a start nothing answered), its end, and a
+ * roll call that heard neither the server nor VK. The tries and the roll calls themselves stay in the core's own log.
+ */
+internal fun serverWaitRecord(lineTrim: String): Pair<String, Boolean>? = when {
+    !lineTrim.startsWith("[СЕРВЕР] ") -> null
+    lineTrim.endsWith("— ожидание сервера") -> "server_wait" to true
+    lineTrim.startsWith("[СЕРВЕР] Сервер снова отвечает") -> "server_back" to false
+    lineTrim.startsWith("[СЕРВЕР] Не отвечают ни сервер, ни VK") -> "server_no_answer" to false
+    else -> null
+}
+
 /** A DNS pair by its provider's name ([DnsProviders], the one table); any other pair is the user's own. */
 internal fun dnsProfileName(dns: String): String = DnsProviders.of(dns)?.name ?: "Пользовательский DNS"
 
@@ -2303,6 +2316,14 @@ object TunnelManager {
                     val serverWord = serverWordKey(lineTrim)
                     if (serverWord != null) {
                         updateProcessLog(identity, serverWord, lineTrim, 27, false, LogLevel.NET)
+                        return@forEachLine
+                    }
+
+                    // card p3-server-gone: the run's wait for its server, in the core's words (plan §2.6)
+                    val serverWait = serverWaitRecord(lineTrim)
+                    if (serverWait != null) {
+                        val (key, fault) = serverWait
+                        updateProcessLog(identity, key, lineTrim, 28, fault, if (fault) LogLevel.ERR else LogLevel.NET)
                         return@forEachLine
                     }
 
