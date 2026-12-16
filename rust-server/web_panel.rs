@@ -12588,7 +12588,7 @@ const PANEL_HTML: &str = concat!(
 );
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn login_limit_behind_a_local_proxy_is_per_visitor() {
         use std::net::IpAddr;
@@ -14024,7 +14024,7 @@ mod tests {
 
     /// An App as `main` makes one, its store in a fresh directory: the panel's path `secret`, the owner's link page at
     /// `/owner-sub/sub`, a group's at `/group-sub/sub-group` and its admin page at `/group-admin/admin`.
-    fn router_app(secret: &str) -> std::sync::Arc<crate::App> {
+    pub(crate) fn router_app(secret: &str) -> std::sync::Arc<crate::App> {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(

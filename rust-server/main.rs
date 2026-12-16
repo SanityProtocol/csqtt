@@ -43,6 +43,7 @@ mod path_probe;
 mod protocol;
 mod proxy_route;
 mod swgpanel;
+mod swgpanel_desired;
 mod teams_links;
 mod tokio_io;
 mod tproxy;
@@ -1681,6 +1682,15 @@ struct SwgDesiredFile {
     // no web panel, so the swg panel sets the way only here; absent or unknown → «Свой звонок», as the store reads it
     #[serde(default)]
     vk_calls: Option<String>,
+    // card p3-swg-server: «Провайдер» — "dion", else VK (absent: a panel before card calls writes none)
+    #[serde(default)]
+    prov: Option<String>,
+    // card p3-swg-server: the server's own VK / Dion account, given once per `id` (swgpanel_desired.rs). Each read on its own
+    // there, so a give of a wrong shape is ignored and never holds back the passwords, as a strict field would
+    #[serde(default)]
+    vk_account: Option<serde_json::Value>,
+    #[serde(default)]
+    dion_account: Option<serde_json::Value>,
 }
 
 // The panel's App routing, in its own words; mapped onto csqtt's RoutingRule by swgpanel_app_rule. The panel validates it
@@ -1760,7 +1770,14 @@ struct SwgDesiredPw {
 // Watch desired.json and reconcile on start, on SIGHUP, and on mtime change (3s poll). desired.json is the
 // panel's INPUT (sole writer); the csqtt.db store is csqtt's OUTPUT (sole writer) → no write race.
 async fn swgpanel_desired_loop(app: Arc<App>, path: std::path::PathBuf) {
-    swgpanel_reconcile_desired(&app, &path).await;
+    // card p3-swg-server: the accounts' gives go to a task of their own (a VK or Dion check takes seconds), and the live
+    // streams are written for the panel
+    let (gives, wanted) = tokio::sync::watch::channel(swgpanel_desired::Gives::default());
+    tokio::spawn(swgpanel_desired::accounts_loop(app.clone(), wanted));
+    tokio::spawn(swgpanel_desired::streams_loop(app.clone()));
+    if let Some(given) = swgpanel_reconcile_desired(&app, &path).await {
+        gives.send_replace(given);
+    }
     let mut last = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
     let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
     let mut ticker = tokio::time::interval(Duration::from_secs(3));
@@ -1785,11 +1802,15 @@ async fn swgpanel_desired_loop(app: Arc<App>, path: std::path::PathBuf) {
                 let m = std::fs::metadata(&path).and_then(|md| md.modified()).ok();
                 if m != last {
                     last = m;
-                    swgpanel_reconcile_desired(&app, &path).await;
+                    if let Some(given) = swgpanel_reconcile_desired(&app, &path).await {
+                        gives.send_replace(given);
+                    }
                 }
             }
             _ = hup => {
-                swgpanel_reconcile_desired(&app, &path).await;
+                if let Some(given) = swgpanel_reconcile_desired(&app, &path).await {
+                    gives.send_replace(given);
+                }
                 last = std::fs::metadata(&path).and_then(|md| md.modified()).ok();
             }
         }
@@ -1841,16 +1862,18 @@ fn swgpanel_apply_routing(db: &mut model::Database, desired: &SwgDesiredFile, ma
     changed
 }
 
-async fn swgpanel_reconcile_desired(app: &Arc<App>, path: &std::path::Path) {
+// Returns the accounts' gives the file holds (card p3-swg-server), None when it could not be read — the gives then stay
+// as they were.
+async fn swgpanel_reconcile_desired(app: &Arc<App>, path: &std::path::Path) -> Option<swgpanel_desired::Gives> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
-        Err(_) => return, // absent/unreadable → never wipe live passwords on a transient read error
+        Err(_) => return None, // absent/unreadable → never wipe live passwords on a transient read error
     };
     let desired: SwgDesiredFile = match serde_json::from_str(&text) {
         Ok(d) => d,
         Err(error) => {
             eprintln!("[DESIRED] parse {}: {error}", path.display());
-            return;
+            return None;
         }
     };
     let want: std::collections::HashMap<&str, &SwgDesiredPw> = desired
@@ -1945,12 +1968,19 @@ async fn swgpanel_reconcile_desired(app: &Arc<App>, path: &std::path::Path) {
         if calls_changed {
             db.vk_calls = vk_calls.to_owned();
         }
-        if changed || switches_changed || calls_changed {
+        // card p3-swg-server: the provider the same way ("" = VK, as the web panel stores it); the mint reads it at once,
+        // and a change wakes the keeper as the web panel's settings do
+        let prov = if desired.prov.as_deref() == Some(model::PROV_DION) { model::PROV_DION } else { "" };
+        let prov_changed = db.prov != prov;
+        if prov_changed {
+            db.prov = prov.to_owned();
+        }
+        if changed || switches_changed || calls_changed || prov_changed {
             app.db_persistence.submit(db.clone());
         }
         app.ice_lock.store(ice_lock, Ordering::Relaxed);
         app.dtls_only.store(dtls_only, Ordering::Relaxed);
-        if calls_changed {
+        if calls_changed || prov_changed {
             app.vk.teams_wake.notify_one();
         }
     }
@@ -1965,6 +1995,7 @@ async fn swgpanel_reconcile_desired(app: &Arc<App>, path: &std::path::Path) {
     {
         eprintln!("[DESIRED] refresh credentials: {error:#}");
     }
+    Some(swgpanel_desired::Gives::of(desired.vk_account.as_ref(), desired.dion_account.as_ref()))
 }
 
 async fn run_tproxy_child(
@@ -2451,6 +2482,9 @@ mod swg_app_routing_tests {
             ice_lock: None,
             dtls_only: None,
             vk_calls: None,
+            prov: None,
+            vk_account: None,
+            dion_account: None,
         };
         assert!(swgpanel_apply_routing(&mut db, &desired, "owner"));
         let id = |p: &str| db.passwords[p].routing_rule_id.clone();
@@ -2462,7 +2496,7 @@ mod swg_app_routing_tests {
         // the same desired again changes nothing (stable ids, no churn)
         assert!(!swgpanel_apply_routing(&mut db, &desired, "owner"));
         // the server rule and the overrides gone: every swg rule dropped, every password cleared
-        let bare = SwgDesiredFile { app_routing: None, ice_lock: None, dtls_only: None, vk_calls: None, passwords: vec![pw("a", None), pw("b", None), pw("c", None), pw("d", None)] };
+        let bare = SwgDesiredFile { app_routing: None, ice_lock: None, dtls_only: None, vk_calls: None, prov: None, vk_account: None, dion_account: None, passwords: vec![pw("a", None), pw("b", None), pw("c", None), pw("d", None)] };
         assert!(swgpanel_apply_routing(&mut db, &bare, "owner"));
         assert!(db.routing_rules.is_empty());
         assert!(db.passwords.values().all(|e| e.routing_rule_id.is_empty()));
@@ -2472,10 +2506,10 @@ mod swg_app_routing_tests {
     fn a_rule_nobody_uses_any_more_is_dropped_and_others_are_kept() {
         let mut db = db_with(&["a"]);
         db.routing_rules.insert("user-made".into(), model::RoutingRule { id: "user-made".into(), ..Default::default() });
-        let one = SwgDesiredFile { app_routing: None, ice_lock: None, dtls_only: None, vk_calls: None, passwords: vec![pw("a", Some(r("only", &["com.x"], "direct", &[], false, "direct", &[])))] };
+        let one = SwgDesiredFile { app_routing: None, ice_lock: None, dtls_only: None, vk_calls: None, prov: None, vk_account: None, dion_account: None, passwords: vec![pw("a", Some(r("only", &["com.x"], "direct", &[], false, "direct", &[])))] };
         swgpanel_apply_routing(&mut db, &one, "owner");
         let first = db.passwords["a"].routing_rule_id.clone();
-        let two = SwgDesiredFile { app_routing: None, ice_lock: None, dtls_only: None, vk_calls: None, passwords: vec![pw("a", Some(r("only", &["com.y"], "direct", &[], false, "direct", &[])))] };
+        let two = SwgDesiredFile { app_routing: None, ice_lock: None, dtls_only: None, vk_calls: None, prov: None, vk_account: None, dion_account: None, passwords: vec![pw("a", Some(r("only", &["com.y"], "direct", &[], false, "direct", &[])))] };
         swgpanel_apply_routing(&mut db, &two, "owner");
         assert!(!db.routing_rules.contains_key(&first), "the old override's rule is gone");
         assert!(db.routing_rules.contains_key("user-made"), "a rule the panel did not make is never touched");
