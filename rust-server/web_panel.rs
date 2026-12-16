@@ -9014,11 +9014,11 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <span class="s" id="vkAccountState">Нет. Сервер входит в звонки гостем — аккаунт не нужен.</span>
                 <!-- card p3-vk-url (the operator, 2026-12-16: «paste the entire URL», as csq-socks; layout B): the VK sign-in csq-socks
-                     uses, clickable (target=_blank, rel=noopener noreferrer: the panel sends no Referrer-Policy, so VK would get the
-                     server's address); the whole address it ends on goes as «cookies» and the server takes the token out (vk_server
-                     pasted_token) -->
+                     uses, clickable, opened apart from the panel (target=_blank, rel=noopener noreferrer — beside the panel's own
+                     Referrer-Policy: no-referrer); the whole address it ends on goes as «cookies» and the server takes the token out
+                     (vk_server pasted_token) -->
                 <div class="input-group" id="vkAccountGive">
-                    <ol class="vk-steps">
+                    <ol class="steps">
                         <li>Откройте <a href="https://oauth.vk.ru/authorize?client_id=7793118&amp;scope=1073737727&amp;redirect_uri=https%3A%2F%2Foauth.vk.ru%2Fblank.html&amp;display=page&amp;response_type=token&amp;revoke=1&amp;v=5.199" target="_blank" rel="noopener noreferrer">вход VK ↗</a>, войдите аккаунтом для сервера и разрешите доступ.</li>
                         <li>Откроется страница VK с просьбой не копировать адрес. Скопируйте весь адрес из адресной строки и вставьте сюда:</li>
                     </ol>
@@ -12222,8 +12222,11 @@ const PANEL_HTML: &str = concat!(
         // solve it and waits; the time keeps the line true after the wait has ended
         function vkCaptchaText(at) {
             if (!at) return '';
-            const time = new Date(at * 1000).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
-            return ' · VK попросил капчу в ' + time + ' — сервер подождёт и попробует снова; если повторяется, войдите этим аккаунтом на vk.com';
+            const when = new Date(at * 1000);
+            const time = when.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+            // another day's captcha says its date, so the line stays true on a reserve account VK has let guests back to
+            const day = when.toDateString() === new Date().toDateString() ? '' : when.toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' }) + ' ';
+            return ' · VK попросил капчу ' + day + 'в ' + time + ' — сервер подождёт и попробует снова; если повторяется, войдите этим аккаунтом на vk.com';
         }
 
         function loginsWord(n) {

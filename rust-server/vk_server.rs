@@ -331,10 +331,12 @@ pub fn merge_cookies(cookies: &str, set_lines: &[String]) -> String {
     pairs.iter().map(|(key, value)| format!("{key}={value}")).collect::<Vec<_>>().join("; ")
 }
 
-/// Card p3-vk-url: a text holding `access_token=` or `silent_token` is a VK sign-in's address (VK's cookies carry neither name).
+/// Card p3-vk-url: a text holding `access_token=` or `silent_token`, or one that is a web address (VK's «deny» page, the
+/// sign-in link itself), is a VK sign-in's address, never a Cookie header (VK's cookies carry neither name, and a header is
+/// no address): its refusal then says what the address must be, not that VK took no cookie (the review's F2).
 fn is_sign_in_address(text: &str) -> bool {
     let text: String = text.chars().filter(|c| !c.is_whitespace()).collect();   // a wrap may fall inside a name
-    text.contains("access_token=") || text.contains("silent_token")
+    text.contains("access_token=") || text.contains("silent_token") || text.starts_with("https://") || text.starts_with("http://")
 }
 
 /// Card p3-vk-url: the token of a pasted VK sign-in — a bare `vk1.a.…` token, or the whole address the sign-in ends on
@@ -363,7 +365,7 @@ pub fn pasted_token(text: &str) -> Result<String, &'static str> {
         return Err("В адресе нет токена VK. Скопируйте весь адрес из адресной строки: он начинается с https://oauth.vk.ru/blank.html#access_token=");
     }
     if field("expires_in").and_then(|value| value.parse::<u64>().ok()).is_some_and(|secs| secs > 0) {
-        return Err("У этого входа есть срок, а нужен бессрочный: войдите через ссылку «вход VK» — её адрес заканчивается на expires_in=0.");
+        return Err("У этого входа есть срок, а нужен бессрочный: откройте вход VK ещё раз — нужен адрес, в котором стоит expires_in=0.");
     }
     Ok(token)
 }
@@ -2195,6 +2197,11 @@ pub(crate) mod tests {
         ] {
             let error = vk.give(given).await.unwrap_err().to_string();
             assert!(!error.contains(&token), "{error}");
+        }
+        for text in ["https://oauth.vk.ru/blank.html#error=access_denied&error_reason=user_denied",
+            "https://oauth.vk.ru/authorize?client_id=7793118&scope=1073737727&display=page&response_type=token&revoke=1&v=5.199"] {
+            let error = vk.give(Given { cookies: text.into(), token: String::new(), via: String::new() }).await.unwrap_err().to_string();
+            assert!(error.contains("https://oauth.vk.ru/blank.html#access_token="), "{text}: {error}");
         }
         assert!(script.methods().is_empty(), "a refused address asks VK nothing");
         assert!(!dir.join(SEALED_FILE).exists());

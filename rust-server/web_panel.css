@@ -233,9 +233,9 @@ dialog p { font-size: 14px; line-height: 20px; color: var(--muted); }
 .dlg-actions > span { display: flex; gap: 6px; align-items: center; margin-left: auto; }
 .proxy-info-list { padding-left: 20px; color: var(--muted); font-size: 14px; line-height: 21px; display: flex; flex-direction: column; gap: 10px; }
 .proxy-info-list strong { color: var(--text); }
-/* the server's VK account: its two steps, the sign-in link inside the first */
-.vk-steps { margin: 0 0 8px; padding-left: 20px; color: var(--muted); font-size: 14px; line-height: 21px; }
-.vk-steps a { font-weight: 600; }
+/* a card's numbered steps, a link inside one */
+.steps { margin: 0 0 8px; padding-left: 20px; color: var(--muted); font-size: 14px; line-height: 21px; }
+.steps a { font-weight: 600; }
 
 /* monitoring */
 .dashboard { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; align-items: start; }
