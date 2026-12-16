@@ -171,7 +171,8 @@ internal object RunCauses {
         row("""Docker could not be enabled at boot""", AGAIN) { "Docker не удалось включить при загрузке сервера" },
         row("""Docker does not answer""", "Проверьте Docker на сервере") { "Docker на сервере не отвечает" },
         row("""Docker is not installed here""", AGAIN) { "На сервере нет Docker" },
-        row("""the root filesystem is not on the box, and none was uploaded or is to be fetched""", "$AGAIN — приложение его загрузит") { "Образа системы для контейнера на сервере нет" },
+        // (the app carries no image: the next install's check asks the release for it, and the server fetches it — card p3-alone-stays)
+        row("""the root filesystem is not on the box, and none was uploaded or is to be fetched""", "$AGAIN: при следующей установке сервер скачает его сам") { "Образа системы для контейнера на сервере нет" },
         // (the release has it: the run's inspection asked for the file before anything was done — card p3-alone-stays)
         row("""cannot fetch the root filesystem from (\S+)""", RETRY) { "Образ системы не скачался с ${it[1]}" },
         row("""the root filesystem is damaged""", RETRY) { "Образ системы пришёл повреждённым" },

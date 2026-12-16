@@ -179,6 +179,13 @@ internal fun CreateForm(arg: String, close: () -> Unit) {
     // a create that failed, asked again («Повторить», «Изменить»), opens with what was sent before; else with the check's proposal
     val failed = (state as? VpsState.Ended)?.end?.takeIf { it.request.work == Work.Create && !it.ok }
     val retry = failed?.request?.create
+    // a fresh sheet draws the passwords anew; one opened again over its failed run keeps what was sent — once per sheet, above
+    // its two forms, so a phone turned or «На swgPanel» and back is the same sheet (the review's F1). Drawn before the form is
+    // first drawn: «Пароли сервера» never reads as refused for a moment
+    rememberSaveable(vps) {
+        if (failed == null) CreateDrafts.clear(vps)
+        true
+    }
     // the one choice (card p3-create-swg; CREATE-NEW-PLAN §1.2, the operator's Q1): «На swgPanel» where swgPanel is here, or
     // where the engine has no place for one of ours; «Отдельно» everywhere else — and where «Отдельно» was asked and did
     // not end well, since its «Повторить» is that again (card p3-alone-stays: it led to the swgPanel form on alb-onyx)
@@ -208,12 +215,6 @@ internal fun CreateForm(arg: String, close: () -> Unit) {
     // what the server refused, field by field (the run's «Не начато», card p3-alone-stays): shown until that field is changed
     var refused by remember(vps) { mutableStateOf(failed?.fields.orEmpty()) }
     var folded by rememberSaveable(vps) { mutableStateOf(true) }
-    // the passwords are drawn before the form is first drawn: «Пароли сервера» never reads as refused for a moment. A fresh
-    // form draws them anew; one opened again over its failed run keeps what was sent (once per form: a phone turned is the same)
-    rememberSaveable(vps) {
-        if (failed == null) CreateDrafts.clear(vps)
-        true
-    }
     remember(vps) { CreateDrafts.ensure(vps) }
     val profileName by produceState("", vps) { value = store.newServerProfileName(vps) }
     val dockerRefusal = DockerMode.refusal(box.preflight)

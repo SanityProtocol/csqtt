@@ -354,9 +354,9 @@ internal fun ResultCard(entry: VpsEntry, state: VpsState.Ended) {
                     Btn(stringResource(R.string.server_check), { deploy.check(entry.index) }, kind = BtnKind.Primary, small = true)
                 } else {
                     Btn(
-                        // a create the server refused before anything ran goes back to its form, with the reasons under the fields
-                        // (card p3-alone-stays); one that ran is asked again through the same form
-                        stringResource(if (createsAgain && end.kind == RunEnd.NOT_STARTED) R.string.server_create_edit else R.string.server_retry),
+                        // a create whose fields the server refused goes back to its form, with the reasons under them (card
+                        // p3-alone-stays); any other is asked again through the same form (the review's F2)
+                        stringResource(if (createsAgain && end.fields.isNotEmpty()) R.string.server_create_edit else R.string.server_retry),
                         {
                             if (createsAgain) nav.open(Routes.runConfirm(entry.index, Routes.CONFIRM_CREATE))
                             // a swgPanel install goes over what it left (the review's EK3): one that started

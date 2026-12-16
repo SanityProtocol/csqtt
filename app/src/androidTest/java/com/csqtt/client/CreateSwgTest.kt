@@ -1,6 +1,7 @@
 package com.csqtt.client
 
 import android.content.Context
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onFirst
@@ -10,6 +11,8 @@ import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.printToString
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextClearance
+import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -581,22 +584,23 @@ class CreateSwgTest {
     @Test
     fun aFailedStandaloneServerBesideAPanelIsAskedAgainAlone() {
         server.ends.add("failed-rolled-back")
-        standaloneBeside(DOCKER_MASTER) {
+        // an interface name the box would not propose: back after «Повторить» only if what was sent is (the review's F3)
+        standaloneBeside(DOCKER_MASTER, iface = "sqc7") {
             compose.waitUntil(20_000) { shown("Повторить") }
-            val first = checkNotNull(server.started)
+            assertEquals("sqc7", server.started?.values?.get("iface"))
             server.started = null
             compose.onNodeWithText("Повторить").performScrollTo().performClick()
             compose.waitUntil(10_000) { shown("Установить отдельно") }
             assertFalse("not the panel's form", shown("Установить на swgPanel"))
-            assertTrue("what was sent", shown(first.values.getValue("iface")))
+            assertTrue("what was sent", shown("sqc7"))
             compose.onNodeWithText("Установить отдельно").performScrollTo().performClick()
             compose.waitUntil(20_000) { server.started != null }
-            assertEquals("create", server.started?.action)
+            assertEquals("create" to "sqc7", server.started?.action to server.started?.values?.get("iface"))
             assertTrue(server.calls.toString(), server.calls.none { it.startsWith("POST nodes/n1/csqtt") })
         }
     }
 
-    private fun standaloneBeside(swg: String, then: () -> Unit = {}) {
+    private fun standaloneBeside(swg: String, iface: String? = null, then: () -> Unit = {}) {
         server.swg = swg
         ActivityScenario.launch(MainActivity::class.java).use {
             openCreate()
@@ -604,6 +608,13 @@ class CreateSwgTest {
             compose.onNodeWithText("Отдельно").performScrollTo().performClick()
             compose.waitUntil(10_000) { shown("Установить отдельно") }
             assertFalse(shown("Установить на swgPanel"))
+            iface?.let { name ->
+                // the form's fields: the connection's address, its UDP port, the subnet, the interface…
+                val field = compose.onAllNodes(hasSetTextAction())[3]
+                field.performScrollTo()
+                field.performTextClearance()
+                field.performTextInput(name)
+            }
             compose.onNodeWithText("Установить отдельно").performScrollTo().performClick()
             compose.waitUntil(20_000) { server.started != null }
             assertTrue(server.calls.toString(), server.calls.none { it.startsWith("POST nodes/n1/csqtt") })
