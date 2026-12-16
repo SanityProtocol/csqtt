@@ -189,7 +189,8 @@ private fun SwgInstallBody(vps: Int, entry: VpsEntry, box: ServerBox, close: () 
     var user by rememberSaveable(vps) { mutableStateOf(proposal.user) }
     var password by remember(vps) { mutableStateOf(SwgDrafts.password(vps)) }
     var le by rememberSaveable(vps) { mutableStateOf(proposal.letsEncrypt) }
-    var docker by rememberSaveable(vps) { mutableStateOf(false) }
+    // a login a removal kept: the install starts on the method that kept it (the verify's V-es-2)
+    var docker by rememberSaveable(vps) { mutableStateOf(box.swg?.kept == setOf(SwgHost.Method.DOCKER)) }
     var nodeName by rememberSaveable(vps) { mutableStateOf(proposal.nodeName) }
     var endpoint by rememberSaveable(vps) { mutableStateOf(proposal.endpoint) }
     var unfolded by rememberSaveable(vps) { mutableStateOf(false) }
@@ -201,8 +202,9 @@ private fun SwgInstallBody(vps: Int, entry: VpsEntry, box: ServerBox, close: () 
     var asked by rememberSaveable(vps) { mutableStateOf(false) }
     var all by remember { mutableStateOf(known) }
     val stop = SwgInstall.stops(box.preflight, box.swg, docker).firstOrNull()?.let { (s, d) -> SwgTexts.stop(s, d) }
-    // a login a removal kept: the installer keeps it, whatever password it is given (install-host.sh KEEP_AUTH; the review's R7)
-    val kept = box.swg?.kept == true
+    // a login a removal kept by the chosen method: that method's installer keeps it, given no password (KEEP_AUTH; the review's
+    // R7); the other method's never sees it, and installs a login of the app's (the verify's V-es-2)
+    val kept = (if (docker) SwgHost.Method.DOCKER else SwgHost.Method.BARE) in box.swg?.kept.orEmpty()
 
     SectionLabel(stringResource(R.string.swg_step1))
     Card(flush = true) {
@@ -309,7 +311,8 @@ private fun SwgInstallBody(vps: Int, entry: VpsEntry, box: ServerBox, close: () 
         Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(stringResource(R.string.swg_will), style = Type.bodyStrong, color = Csq.colors.text)
             Text(
-                if (role == "master") stringResource(R.string.swg_will_master, "https://$address" + (portN?.takeIf { it != 443 }?.let { ":$it" } ?: ""))
+                if (role == "master") stringResource(if (kept) R.string.swg_will_master_kept else R.string.swg_will_master,
+                    "https://$address" + (portN?.takeIf { it != 443 }?.let { ":$it" } ?: ""))
                 else stringResource(R.string.swg_will_node, nodeName, panel?.url?.ifEmpty { null } ?: panel?.id.orEmpty()),
                 style = Type.sub, color = Csq.colors.text,
             )
@@ -473,7 +476,9 @@ internal fun SwgPanelCard(vps: Int, box: ServerBox, host: SwgHost, onAdd: () -> 
     val store = LocalStore.current
     val panels by produceState<List<SwgPanel>>(emptyList(), vps) { value = store.swgPanels() }
     val access = panels.any { it.vps == vps || (it.url.isNotEmpty() && it.url.trimEnd('/').equals(host.nodePanelUrl.trimEnd('/'), ignoreCase = true)) }
-    val login by produceState(Pair("", ""), vps) { value = store.swgPanelLogin(vps) }
+    // read again when a check settles a lost install's login (the verify's V-owner-5)
+    val settled by owners.deploy.swgLogins.collectAsStateWithLifecycle()
+    val login by produceState(Pair("", ""), vps, settled) { value = store.swgPanelLogin(vps) }
     var menu by rememberSaveable(vps) { mutableStateOf(false) }
     var showAccess by rememberSaveable(vps) { mutableStateOf(false) }
     val accent = Csq.colors.accent

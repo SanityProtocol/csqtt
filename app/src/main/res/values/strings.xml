@@ -1499,4 +1499,5 @@
     <string name="swg_password_short">Не короче 8 знаков</string>
     <string name="swg_panel_none">Выберите панель или введите код из неё</string>
     <string name="swg_changes">Что изменится</string>
+    <string name="swg_will_master_kept">Панель swgPanel по адресу %1$s на этом сервере, с прежним входом.</string>
 </resources>

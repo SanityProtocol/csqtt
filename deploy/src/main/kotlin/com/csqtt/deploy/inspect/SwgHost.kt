@@ -31,8 +31,11 @@ data class SwgHost(
     val servers: List<SwgServer>,
     /** The UDP ports the app opened for csqtt servers on this node. */
     val openedPorts: List<SwgPort>,
-    /** No panel here, but the login a removal kept: a new install keeps it, whatever password it is given (KEEP_AUTH). */
-    val kept: Boolean = false,
+    /**
+     * No panel here, but the login a removal kept, by the method that kept it: that method's installer keeps it when given no
+     * password (KEEP_AUTH); the other method's never sees it.
+     */
+    val kept: Set<Method> = emptySet(),
     /** acme.sh is on the box (a master's Let's Encrypt brings it; swgPanel's uninstaller leaves it). */
     val acme: Boolean = false,
 ) {
@@ -81,10 +84,11 @@ data class SwgHost(
                 version = f["version"].trim(), domain = f["domain"].trim(), port = f["port"].toIntOrNull()?.takeIf { it in 1..65_535 },
                 base = f["base"].trim(), nodePanelUrl = f["panel_url"].trim(),
                 nodeKey = f["node_key"].takeIf { it.length == 64 && it.all { c -> c in '0'..'9' || c in 'a'..'f' } }.orEmpty(),
-                recovery = f["recovery"] == "1", servers = servers(inv), openedPorts = inv.swgPorts, kept = f["kept"] == "1",
+                recovery = f["recovery"] == "1", servers = servers(inv), openedPorts = inv.swgPorts,
+                kept = f["kept"].split('+').mapNotNull(::method).toSet(),
                 acme = f["acme"] == "1",
             )
-            return host.takeIf { it.role != null || it.recovery || it.kept || it.openedPorts.isNotEmpty() }
+            return host.takeIf { it.role != null || it.recovery || it.kept.isNotEmpty() || it.openedPorts.isNotEmpty() }
         }
 
         /**

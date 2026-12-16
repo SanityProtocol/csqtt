@@ -3481,6 +3481,11 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         dataStore.edit { prefs ->
             val gone = if (withProfiles) vpsDeletePreview(prefs, index).let { (it.keep + it.shadows).toSet() } else emptySet()
             removed = removing(prefs, gone) { deleteVpsKeysAndProfiles(it, index, withProfiles) }
+            // the access to a panel on this VPS goes with it: its slot is the next VPS's (the review's O16, the verify's V-owner-8)
+            prefs[SWG_PANELS]?.let { kept ->
+                val now = SwgPanels.decode(secureStore.decrypt(kept)).filter { it.vps != index }
+                if (now.isEmpty()) prefs.remove(SWG_PANELS) else prefs[SWG_PANELS] = secureStore.encrypt(SwgPanels.encode(now))
+            }
         }
         return removed
     }

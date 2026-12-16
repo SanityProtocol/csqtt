@@ -827,7 +827,7 @@ swg_ctr() {  # swg_ctr <name>: its state (running, exited, …) or nothing
 }
 pre_swg() {
 	ps_panel='' ps_pstate='' ps_node='' ps_nstate='' ps_ver='' ps_domain='' ps_port='' ps_base='' ps_purl='' ps_key='' ps_rec=0
-	ps_kept=0 ps_acme=0
+	ps_acme=0
 	ps_conf=/etc/swg-panel/install.conf ps_agent=/etc/swg-agent/config.json ps_dd=/opt/swg-panel-docker
 	# a part is installed by its unit (bare) or its container (Docker): what the uninstaller keeps for a later install — the
 	# install.conf, the login, the .env — is no install (the review's ES4: a removal that kept the data still read as swgPanel)
@@ -851,20 +851,22 @@ print(str(p.get("url") or "").replace("\n", "")); print(k)' "$ps_agent" 2>/dev/n
 			ps_purl=$(printf '%s\n' "$ps_out" | sed -n 1p) ps_key=$(printf '%s\n' "$ps_out" | sed -n 2p)
 		fi
 	fi
-	if [ -z "$ps_panel$ps_node" ] && [ -f "$ps_dd/.env" ]; then
+	# a Docker deployment is its compose file beside the .env: the uninstaller strips it on every keep path, and bootstrap.sh
+	# tells a kept deployment from a convert's staging by it (and removes the staging): no container — after `compose down`,
+	# a cut install — is still a deployment (the verify's V-es-1: read as nothing, a bare install let bootstrap remove it)
+	if [ -z "$ps_panel$ps_node" ] && [ -f "$ps_dd/.env" ] && [ -f "$ps_dd/docker-compose.yml" ]; then
 		ps_env=$ps_dd/.env
-		ps_pc=$(swg_ctr swg-panel) ps_nc=$(swg_ctr swg-node) ps_live=0
-		docker_live && ps_live=1
-		# with the daemon up its containers say it; with no daemon to ask, the compose file's choice is read from the .env: a
-		# panel-only one carries the placeholder token, a node-only one the placeholder password (the review's ES8)
+		ps_pc=$(swg_ctr swg-panel) ps_nc=$(swg_ctr swg-node)
+		# its containers say it, else the compose file's choice in the .env: a panel-only one carries the placeholder token, a
+		# node-only one the placeholder password (the review's ES8)
 		ps_pw=$(swg_conf "$ps_env" PANEL_PASSWORD)
-		if [ -n "$ps_pc" ] || { [ "$ps_live" = 0 ] && [ -n "$ps_pw" ] && [ "$ps_pw" != unused-on-node-only ]; }; then
+		if [ -n "$ps_pc" ] || { [ -n "$ps_pw" ] && [ "$ps_pw" != unused-on-node-only ]; }; then
 			ps_panel=docker ps_pstate=${ps_pc:-unknown}
 			ps_domain=$(swg_conf "$ps_env" PANEL_DOMAIN) ps_port=$(swg_conf "$ps_env" PANEL_PORT) ps_base=$(swg_conf "$ps_env" PANEL_BASE)
 		fi
 		ps_tok=$(head -n 1 "$ps_dd/data/node/panel-token" 2>/dev/null | tr -d '[:space:]')
 		[ -n "$ps_tok" ] || ps_tok=$(swg_conf "$ps_env" NODE_TOKEN)
-		if [ -n "$ps_nc" ] || { [ "$ps_live" = 0 ] && [ -n "$ps_tok" ] && [ "$ps_tok" != set-in-nodes-screen ]; }; then
+		if [ -n "$ps_nc" ] || { [ -n "$ps_tok" ] && [ "$ps_tok" != set-in-nodes-screen ]; }; then
 			ps_node=docker ps_nstate=${ps_nc:-unknown}
 			ps_purl=$(head -n 1 "$ps_dd/data/node/panel-url" 2>/dev/null | tr -d '[:space:]')
 			[ -n "$ps_purl" ] || ps_purl=$(swg_conf "$ps_env" PANEL_URL)
@@ -882,8 +884,13 @@ print(str(p.get("url") or "").replace("\n", "")); print(k)' "$ps_agent" 2>/dev/n
 	fi
 	# convert.sh's marker is a file (bootstrap.sh sources it; the review's ES7)
 	[ -e /var/lib/swg-recovery ] && ps_rec=1
-	# a panel's login kept by a removal: a later install keeps it, whatever password it is given (install-host.sh KEEP_AUTH)
-	[ -z "$ps_panel" ] && { [ -f /etc/swg-panel/auth ] || [ -f "$ps_dd/data/etc/auth" ]; } && ps_kept=1
+	# a panel's login kept by a removal, by the method that kept it: that method's installer keeps it when given no password
+	# (install-host.sh / install-docker.sh KEEP_AUTH); the other's never sees it (the verify's V-es-2)
+	ps_kept=''
+	if [ -z "$ps_panel" ]; then
+		[ -s /etc/swg-panel/auth ] && ps_kept=bare
+		[ -s "$ps_dd/data/etc/auth" ] && [ ! -f "$ps_dd/docker-compose.yml" ] && ps_kept="${ps_kept:+$ps_kept+}docker"
+	fi
 	# acme.sh, which a master's Let's Encrypt brings and swgPanel's uninstaller leaves (its removal sheet says so)
 	[ -f /root/.acme.sh/acme.sh ] && ps_acme=1
 	csqtt_emit PRE swg "panel=$ps_panel" "panel_state=$ps_pstate" "node=$ps_node" "node_state=$ps_nstate" "version=$ps_ver" \

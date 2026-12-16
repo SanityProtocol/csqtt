@@ -345,7 +345,7 @@ internal fun ResultCard(entry: VpsEntry, state: VpsState.Ended) {
                 val createsAgain = end.request.work == Work.Create
                 // a swgPanel install that did not finish (§1.9): finished by «Повторить», or removed whole — with its node's record —
                 // through the removal sheet (what goes, what stays); never after «Не начато», which installed nothing (the review's U8)
-                if (end.request.work == Work.SwgInstall && end.kind != RunEnd.NOT_STARTED) {
+                if (end.request.work == Work.SwgInstall && end.kind != RunEnd.NOT_STARTED && state.box?.swg?.role != null) {
                     Btn(stringResource(R.string.swg_remove_installed), { removing = true }, small = true)
                 }
                 if (createsAgain && state.box?.canCreate != true) {
@@ -355,8 +355,8 @@ internal fun ResultCard(entry: VpsEntry, state: VpsState.Ended) {
                         stringResource(R.string.server_retry),
                         {
                             if (createsAgain) nav.open(Routes.runConfirm(entry.index, Routes.CONFIRM_CREATE))
-                            // a swgPanel install goes over what it left (the review's EK3)
-                            else if (end.request.work == Work.SwgInstall) {
+                            // a swgPanel install goes over what it left (the review's EK3): one that started
+                            else if (end.request.work == Work.SwgInstall && end.kind != RunEnd.NOT_STARTED) {
                                 startRun(context, owners, entry.index, end.request.copy(swg = end.request.swg?.copy(again = true)))
                             }
                             // the tap's own end, asked again: a «Подключиться» starts the VPN again (§0 item 26, the review's F1)

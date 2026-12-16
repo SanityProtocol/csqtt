@@ -53,11 +53,12 @@ object SwgInstall {
 
     private val SAFE_PASS = ('a'..'z') + ('A'..'Z') + ('0'..'9') - setOf('l', 'I', 'O', '0', '1')
 
-    fun masterPlan(m: SwgMaster, password: String): RunPlan = RunPlan("swg-install", linkedMapOf(
+    fun masterPlan(m: SwgMaster, password: String, again: Boolean = false): RunPlan = RunPlan("swg-install", linkedMapOf(
         "role" to "master", "method" to method(m.docker), "ref" to MAIN, "domain" to m.address, "port" to m.port.toString(),
         "tls" to m.tls, "user" to m.user, "node_name" to m.nodeName, "endpoint" to m.endpoint,
-        // run_recheck's: the panel's port, free when the run starts
-        "ports" to m.port.toString(),
+        // run_recheck's: the panel's port, free when the run starts — but a retry's own half-installed panel may hold it
+        // (the verify's V-ek-1)
+        "ports" to if (again) "" else m.port.toString(),
     ), mapOf("pass" to password))
 
     fun nodePlan(n: SwgNode, token: String): RunPlan = RunPlan("swg-install", linkedMapOf(
@@ -101,7 +102,8 @@ object SwgInstall {
         fun clean(s: String) = s.trim().lowercase().map { TRANSLIT[it] ?: if (it.isWhitespace()) "_" else it.toString() }.joinToString("")
             .filter { it in 'a'..'z' || it in '0'..'9' || it == '-' || it == '_' }
             .take(40).takeIf { n -> n.any { it.isLetterOrDigit() } }.orEmpty()
-        return clean(vpsName).ifEmpty { clean(fallback.replace('.', '-')) }.ifEmpty { "node" }
+        // (a VPS named by its address keeps the address's shape: 157-228-66-67, never 1572286667 — the verify's EK12)
+        return clean(vpsName.replace('.', '-')).ifEmpty { clean(fallback.replace('.', '-')) }.ifEmpty { "node" }
     }
 
     /** A name the installers take as it is. */

@@ -2857,6 +2857,15 @@ action_swg_install() {
 		elif command -v docker-compose >/dev/null 2>&1; then
 			(cd "$SWG_DOCKER_DIR" && run_cmd docker-compose --profile master up -d swg-panel) || true
 		fi
+		# a re-made panel answers its local door again before the result: the app checks it from outside and pairs at once
+		# (the verify's V-es-3; install-docker.sh waits on the same /healthz)
+		si_door=$(swg_door) si_i=0
+		while [ -n "$si_door" ] && [ "$si_i" -lt 60 ]; do
+			python3 -c 'import sys, urllib.request
+urllib.request.build_opener(urllib.request.ProxyHandler({})).open("http://127.0.0.1:%s/healthz" % sys.argv[1], timeout=2)' "$si_door" 2>/dev/null && break
+			si_i=$((si_i + 1))
+			sleep 1
+		done
 	fi
 	run_phase result 95
 	[ "$si_rc" = 0 ] && run_result ok "" ""

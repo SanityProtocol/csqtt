@@ -65,7 +65,7 @@ class CreateSwgTest {
             "panel_url=http://127.0.0.1:8088|node_key=$KEY|recovery=0"
 
         /** No swgPanel, but the login a removal with «Оставить данные панели» kept. */
-        private const val KEPT = "CSQTT_PRE|swg|panel=|panel_state=|node=|node_state=|version=|domain=|port=|base=|panel_url=|node_key=|recovery=0|kept=1|acme=0"
+        private const val KEPT = "CSQTT_PRE|swg|panel=|panel_state=|node=|node_state=|version=|domain=|port=|base=|panel_url=|node_key=|recovery=0|kept=bare|acme=0"
     }
 
     /** The box and the panel on it: what the app asked of them is kept. */
@@ -78,6 +78,10 @@ class CreateSwgTest {
         @Volatile var listed = false
         /** The link drops at the first look at the node (the wait for the node to start the server). */
         @Volatile var dropAtWait = false
+        /** The link drops whenever a run is followed (a 1-vCPU box busy with a module build). */
+        @Volatile var attachDrops = false
+        /** How the next runs end, in turn; then ok. */
+        val ends = java.util.concurrent.ConcurrentLinkedQueue<String>()
 
         private fun ok(data: JSONObject) = SwgRelayed.Answer(200, JSONObject().put("ok", true)
             .put("panel", JSONObject().put("version", "1.8.12").put("url", "https://$HOST")).put("data", data).toString())
@@ -111,7 +115,8 @@ class CreateSwgTest {
                 report(swg, ports.map { "CSQTT_INV|swgport|iface=$it|port=5600${it.last()}|fw=ufw" })
             override fun start(runId: String, plan: RunPlan): StartOutcome = StartOutcome.Started(runId).also { started = plan }
             override fun attach(runId: String, onEvent: (RunEvent) -> Unit): Attached {
-                val result = RunResult("ok", "result", "", "")
+                if (attachDrops) throw com.csqtt.deploy.ssh.SshError(com.csqtt.deploy.ssh.SshFailure.CLOSED, "the link dropped")
+                val result = RunResult(ends.poll() ?: "ok", "result", "", "")
                 onEvent(RunEvent.Result(result))
                 // swgPanel is on the box once its install is over
                 if (started?.action == "swg-install") swg = MASTER
@@ -239,9 +244,13 @@ class CreateSwgTest {
     }
 
     private fun checked() {
-        deploy.check(vps)
         val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
-        while (deploy.states.value[vps] !is VpsState.Checked && System.nanoTime() < until) Thread.sleep(20)
+        // the run before wholly over: a check asked while it still is does nothing
+        while (deploy.busy.value && System.nanoTime() < until) Thread.sleep(20)
+        started = System.currentTimeMillis()
+        deploy.check(vps)
+        // this check's own list: a closed result shows the one before at once (the owner's busy holds until the check ends)
+        while ((deploy.busy.value || deploy.states.value[vps] !is VpsState.Checked) && System.nanoTime() < until) Thread.sleep(20)
         assertTrue(deploy.states.value[vps].toString(), deploy.states.value[vps] is VpsState.Checked)
     }
 
@@ -251,8 +260,24 @@ class CreateSwgTest {
      */
     @Test
     fun aCheckClosesOnlyThePortsOfServersThePanelNoLongerHasAndSettlesALostInstallsLogin() = runBlocking {
+        // a master's install whose link stayed lost to its end: its password still pending
+        server.swg = ""
+        checked()
+        server.attachDrops = true
+        val pauses = deploy.swgRetryPausesMs
+        deploy.swgRetryPausesMs = listOf(0L)
+        val spec = SwgSpec(master = com.csqtt.deploy.run.SwgMaster(HOST, 443, false, "admin123", "testovyy", HOST, false))
+        try {
+            assertTrue(deploy.run(vps, RunRequest(Work.SwgInstall, swg = spec), swgPassword = "pending-pw-1234"))
+            assertEquals(RunEnd.LOST, ended().kind)
+        } finally {
+            deploy.swgRetryPausesMs = pauses
+            server.attachDrops = false
+        }
+        assertEquals("admin123" to "pending-pw-1234", store.swgPanelLogin(vps, pending = true))
+        // the install went on without the phone: the next check finds the master
+        server.swg = MASTER
         store.saveSwgPanel(SwgPanel.onVps(vps, "swgat_test", "https://$HOST"))
-        assertTrue(store.saveSwgPending(vps, "admin123", "pending-pw-1234"))
         server.ports = listOf("csqtt0", "csqtt7")
         server.listed = true
         checked()
@@ -296,5 +321,51 @@ class CreateSwgTest {
             compose.waitUntil(20_000) { shown("Шаг 2 из 2 · Сервер CSQTT") }
             assertEquals("" to "", runBlocking { store.swgPanelLogin(vps) })
         }
+    }
+
+    /** The run's end: a result card's, or a good end's said once over the list (the owner shows the list after a good end). */
+    private fun ended(since: Long = started): RunEnd {
+        val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
+        fun good() = deploy.goodEnd.value?.takeIf { it.vps == vps && it.atMs >= since }?.end
+        while (deploy.states.value[vps] !is VpsState.Ended && good() == null && System.nanoTime() < until) Thread.sleep(20)
+        return (deploy.states.value[vps] as? VpsState.Ended)?.end ?: checkNotNull(good()) { deploy.states.value[vps].toString() }
+    }
+
+    private var started = 0L
+
+    /** The operator's «Keep the switch, fix it»: a removal that keeps the panel's data keeps the app's login and its access. */
+    @Test
+    fun aRemovalThatKeepsTheDataKeepsTheAppsLogin() = runBlocking {
+        store.saveSwgPanel(SwgPanel.onVps(vps, "swgat_test", "https://$HOST"))
+        assertTrue(store.saveSwgPending(vps, "admin123", "kept-pw-123456"))
+        store.settleSwgPending(vps, true)
+        checked()
+        assertTrue(deploy.run(vps, RunRequest(Work.SwgUninstall, swg = SwgSpec(keepData = true))))
+        assertTrue(ended().ok)
+        assertEquals("1", server.started?.values?.get("keep_data"))
+        assertEquals("admin123" to "kept-pw-123456", store.swgPanelLogin(vps))
+        assertTrue(store.swgPanels().any { it.id == "vps:$vps" })
+        Unit
+    }
+
+    /** The verify's V-ek-1: «Повторить» of a master that ended «not working» goes with the password it kept, its port unchecked. */
+    @Test
+    fun aMasterRetryAfterNotWorkingGoesWithItsKeptPassword() = runBlocking {
+        server.swg = ""
+        checked()
+        server.ends += "installed-not-working"
+        val spec = SwgSpec(master = com.csqtt.deploy.run.SwgMaster(HOST, 443, false, "admin123", "testovyy", HOST, false))
+        assertTrue(deploy.run(vps, RunRequest(Work.SwgInstall, swg = spec), swgPassword = "first-pass-1234"))
+        assertEquals("installed-not-working", ended().kind)
+        // its login was kept on that end; the retry finds no pending pair
+        assertEquals("" to "", store.swgPanelLogin(vps, pending = true))
+        deploy.closeResult(vps)
+        checked()
+        assertTrue(deploy.run(vps, RunRequest(Work.SwgInstall, swg = spec.copy(again = true))))
+        assertTrue(ended().ok)
+        val plan = checkNotNull(server.started)
+        assertEquals("first-pass-1234", plan.secrets["pass"])
+        assertEquals("", plan.values["ports"])
+        Unit
     }
 }

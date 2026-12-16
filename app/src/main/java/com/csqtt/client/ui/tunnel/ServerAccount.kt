@@ -278,7 +278,8 @@ private fun SwgServerVk(profile: Int, ui: ServerAccountUi) {
             Text(stringResource(R.string.accounts_server_account), style = Type.body, color = colors.text)
             Text(
                 when (ui.swgGiven) {
-                    null -> stringResource(R.string.server_account_none)
+                    // nothing the phone knows of: what the server holds is the panel's to show (Q2; the verify's U12)
+                    null -> stringResource(R.string.swg_account_in_panel)
                     "" -> stringResource(R.string.swg_account_given_noid)
                     else -> stringResource(R.string.swg_account_given, ui.swgGiven)
                 },

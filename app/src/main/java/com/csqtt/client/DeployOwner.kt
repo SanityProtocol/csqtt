@@ -254,6 +254,9 @@ internal interface RunWrites {
     /** The password kept for the install of VPS [vps], to be sent with its plan. */
     suspend fun swgPendingPassword(vps: Int): String = ""
 
+    /** The password of the master's login the app keeps for VPS [vps] (settled); "" when none. */
+    suspend fun swgLoginPassword(vps: Int): String = ""
+
     /** The install's end: [ok] keeps the login and password as the panel's, anything else drops them. */
     suspend fun settleSwg(vps: Int, ok: Boolean) {}
 
@@ -665,11 +668,14 @@ internal class DeployOwner(
             loaded.value = true
             // a run that was under way when the process died goes on at the server: it is found again by its id. One is
             // followed at a time; another is shown as lost, with «Подключиться снова» (the review's F4)
-            attach.drop(1).forEach { (index, record) ->
+            // a server made through a panel runs nothing on the box: it goes on only by «Подключиться снова», never unasked at
+            // the next start, where it would make again a server deleted in the panel meanwhile (the verify of O1)
+            val (asked, onBox) = attach.partition { it.second.request.work == Work.SwgCreate }
+            (asked + onBox.drop(1)).forEach { (index, record) ->
                 if (record.seen) seen += index
                 set(index, VpsState.Ended(lostEnd(record), null, now() / 1000))
             }
-            attach.firstOrNull()?.let { (index, record) -> follow(index, record) }
+            onBox.firstOrNull()?.let { (index, record) -> follow(index, record) }
         }
     }
 
@@ -845,6 +851,11 @@ internal class DeployOwner(
             // whatever was kept is replaced by this check, also when it fails: a question about an older inspection
             // does not stand beside a newer failure
             coordinator(index).move(DeployState.Connecting)
+            // a master's install of the app's that started and whose end the app never saw: noted before its record goes, so the
+            // check can settle its login (the review's O5; the verify of round 2: the record was gone by the check's end)
+            if (kept(index)?.let { it.request.work == Work.SwgInstall && it.request.swg?.master != null && it.runId.isNotEmpty() && it.end == null } == true) {
+                swgUnsettled += index
+            }
             keep(index, null)
             scope.launch { runCheck(index, run) }
         }
@@ -1156,7 +1167,8 @@ internal class DeployOwner(
                 val pw = run.swgPassword
                 if (pw != null && !writes.swgPending(index, m.user, pw)) return notStarted(run, "Запись VPS не найдена")
             }
-            val swgPassword = if (request.swg?.master != null) writes.swgPendingPassword(index) else ""
+            val swgPassword = if (request.swg?.master == null) "" else writes.swgPendingPassword(index)
+                .ifEmpty { if (request.swg?.again == true) writes.swgLoginPassword(index) else "" }
             // «Удалить установленное» after a node's install that did not finish (§1.9): its record in the panel goes too, found
             // by the key the box still holds — the panel deletes only a record this app made that no node ever synced with
             if (request.work == Work.SwgUninstall) request.swg?.node?.let { ask ->
@@ -1996,6 +2008,12 @@ internal class DeployOwner(
     // «На swgPanel» (card p3-create-swg; CREATE-NEW-PLAN §1.4–§1.7, §2; plan docs/CSQTT-CREATE-SWG-PLAN.md §3.2)
     // ================================================================================================================
 
+    /** Moves when a login the app keeps for a master changes outside a run's end (a check settling a lost install's). */
+    val swgLogins = MutableStateFlow(0)
+
+    /** VPSes whose check found a master's install of the app's that started and never ended here (under [lock]). */
+    private val swgUnsettled = HashSet<Int>()
+
     /** The sheet's read of «На swgPanel», by VPS: the panel's access, the node in it, its proposal for a server. */
     val swgReads = MutableStateFlow<Map<Int, SwgRead>>(emptyMap())
 
@@ -2091,8 +2109,10 @@ internal class DeployOwner(
             val way = SwgWay.Https(read.url, read.pin)
             when (val paired = SwgApi.pair(way, read.text, writes.swgInstallId(), SwgPanels.label())) {
                 is SwgAnswer.Ok -> {
-                    val panel = swgKeep(read.url, if (paired.byPin) read.pin else "", paired.data.optString("token"))
-                    return swgNodeRead(panel, SwgWay.Https(read.url, panel.pin), host)
+                    val pin = if (paired.byPin) read.pin else ""
+                    val panel = swgKeep(read.url, pin, paired.data.optString("token"))
+                    // (the way it was paired by: a record of one of the app's VPSes keeps no pin — the verify's V-owner-7)
+                    return swgNodeRead(panel, SwgWay.Https(read.url, pin), host)
                 }
                 is SwgAnswer.Refused -> return SwgRead.NeedCode(SwgWords.code(paired.code, paired.error))
                 else -> return SwgRead.NeedCode(SwgWords.answer(paired, read.url))
@@ -2122,7 +2142,10 @@ internal class DeployOwner(
             return null
         }
         return SwgPanel.onVps(index, paired.data.optString("token"), paired.url).also { new ->
-            writes.saveSwgPanel(new, writes.swgPanels().filter { it.vps == null && sameUrl(it.url, new.url) }.map { it.id }.toSet())
+            writes.saveSwgPanel(new)
+            // the panel's record kept by its address too (a code read before) takes the new token, as this pairing revoked its
+            // own: a profile made through either keeps working (the review's U15, the verify's V-ui-4)
+            writes.swgPanels().filter { it.vps == null && sameUrl(it.url, new.url) }.forEach { writes.saveSwgPanel(it.copy(token = new.token)) }
         }
     }
 
@@ -2201,6 +2224,8 @@ internal class DeployOwner(
                 coordinator(index).move(DeployState.Running(record.runId))
             }
         }
+        // (followed again: the run is here now, not «идёт без телефона» — the review's O17)
+        update(run) { it.copy(lost = false) }
         val opened = mutableListOf<Box>()
         fun ended(kind: String, step: String, cause: String) = RunEnd(request, record.name, kind, step = step, cause = cause)
         try {
@@ -2258,7 +2283,9 @@ internal class DeployOwner(
                 }
                 // the node's own words: an end of its own, never «Установлено» (the review's O18)
                 "failed" -> return finish(run, box, access, record, ended("failed-not-rolled-back", RunTexts.SWG_WAIT,
-                    "Нода не запустила сервер" + reason.takeIf { it.isNotBlank() }?.let { ": $it" }.orEmpty()))
+                    "Нода не запустила сервер" + reason.takeIf { it.isNotBlank() }?.let { ": $it" }.orEmpty())
+                    // (the profile written before the wait stays, and says so: the verify's V-owner-1)
+                    .copy(profile = written?.profile, profileName = written?.name.orEmpty(), profileMade = written?.made == true, instance = ask.iface))
                 else -> run.note("Создано в панели. Нода применит, когда вернётся на связь: «Проверить снова» покажет")
             }
             // (finish takes the end's version from the record: the build the node runs, as a create's is the core it installed)
@@ -2284,7 +2311,13 @@ internal class DeployOwner(
      * held, or no answer from it, none — the next check tries again.
      */
     private suspend fun swgAfterCheck(index: Int, host: SwgHost) = kotlinx.coroutines.withContext(Dispatchers.IO) {
-        if (host.role == SwgHost.Role.MASTER && writes.swgPendingPassword(index).isNotEmpty()) writes.settleSwg(index, true)
+        // (only after an install of the app's that started: a pending pair of one that never did is no login — the verify's
+        // V-owner-4); the card reads the login again (V-owner-5)
+        val started = synchronized(lock) { swgUnsettled.remove(index) }
+        if (host.role == SwgHost.Role.MASTER && started && writes.swgPendingPassword(index).isNotEmpty()) {
+            writes.settleSwg(index, true)
+            swgLogins.update { it + 1 }
+        }
         val stale = host.stalePorts.map { it.iface }.distinct()
         if (stale.isEmpty()) return@withContext
         val access = access(index) ?: return@withContext
@@ -2340,7 +2373,9 @@ internal class DeployOwner(
                 // the app's access to its own new master, paired at once, so «Шаг 2» opens with the panel's proposal
                 if (end.ok && record.request.swg?.master != null) runCatching { swgOnBox(index, box) }
             }
-            Work.SwgUninstall -> if (end.ok) {
+            // (a removal that kept the panel's data keeps the app's copy of its login and its access: a reinstall over it keeps that
+            // login, and the pairing is in the kept data — the operator, 2026-12-16 «Keep the switch, fix it»)
+            Work.SwgUninstall -> if (end.ok && record.request.swg?.keepData != true) {
                 writes.dropSwgLogin(index)
                 writes.saveSwgPanel(null, setOf("vps:$index"))
             }
@@ -2399,6 +2434,7 @@ internal class DeployOwner(
                 override suspend fun swgInstallId(): String = SwgPanels.installId(store.deviceKey())
                 override suspend fun swgPending(vps: Int, login: String, password: String): Boolean = store.saveSwgPending(vps, login, password)
                 override suspend fun swgPendingPassword(vps: Int): String = store.swgPanelLogin(vps, pending = true).second
+                override suspend fun swgLoginPassword(vps: Int): String = store.swgPanelLogin(vps).second
                 override suspend fun settleSwg(vps: Int, ok: Boolean) = store.settleSwgPending(vps, ok)
                 override suspend fun dropSwgLogin(vps: Int) = store.dropSwgLogin(vps)
                 override suspend fun swgProfile(vps: Int, into: Int?, link: String, name: String, ref: SwgRef): RecordWritten? =

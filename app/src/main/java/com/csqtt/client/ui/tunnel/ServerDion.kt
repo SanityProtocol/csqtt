@@ -165,6 +165,8 @@ internal fun ServerDionBlock(profile: Int) {
             Text(stringResource(R.string.accounts_server_account), style = Type.body, color = colors.text)
             val (line, tone) = when {
                 ui.swg && ui.swgGiven -> stringResource(R.string.swg_dion_given) to colors.muted
+                // nothing the phone knows of: what the server holds is the panel's to show (Q2; the verify's U12)
+                ui.swg -> stringResource(R.string.swg_account_in_panel) to colors.muted
                 status.held && !status.works -> stringResource(R.string.server_dion_broken) to colors.danger
                 status.works && status.guests == com.csqtt.client.ServerVkAccount.GUESTS_CLOSED -> stringResource(R.string.server_dion_closed) to colors.warn
                 status.works && !status.room -> stringResource(R.string.server_dion_no_room) to colors.muted

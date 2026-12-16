@@ -317,9 +317,11 @@ internal object DeployPlans {
                     // the panel's port, free on the box as it is now (run.sh's recheck asks again at the start, of any socket);
                     // a retry's own panel may hold it already
                     if (!spec.again && box.inventory.listens.any { it.port == master.port }) refuse("Порт ${master.port} занят на сервере: выберите другой")
-                    // a login a removal kept stays the panel's: no password of the app's (the review's R7)
-                    val password = if (box.swg?.kept == true) "" else swgPassword().ifEmpty { refuse("Пароль панели не сохранился: откройте «Создать новый» снова") }
-                    return Planned(SwgInstall.masterPlan(master, password), null, certificate = false, fresh = false, name = "swgPanel")
+                    // a login a removal kept by this method stays the panel's: no password of the app's (the review's R7); the other
+                    // method's installer never sees it (the verify's V-es-2)
+                    val kept = (if (master.docker) com.csqtt.deploy.inspect.SwgHost.Method.DOCKER else com.csqtt.deploy.inspect.SwgHost.Method.BARE) in box.swg?.kept.orEmpty()
+                    val password = if (kept) "" else swgPassword().ifEmpty { refuse("Пароль панели не сохранился: откройте «Создать новый» снова") }
+                    return Planned(SwgInstall.masterPlan(master, password, again = spec.again), null, certificate = false, fresh = false, name = "swgPanel")
                 }
                 val node = spec.node ?: refuse("Нечего устанавливать")
                 val made = swgNode(node)
@@ -938,6 +940,10 @@ internal object RunTexts {
     fun left(end: RunEnd): String? = when {
         end.cancelled -> "Сервер остался таким, каким был до начала."
         // a server made through a panel runs nothing on the box by itself: the panel holds what was made (the review's O1, O7)
+        // («Подключиться» makes nothing: it asks this phone's device of a server that exists — the verify's V-owner-6)
+        end.request.work == Work.SwgCreate && end.request.swg?.server?.deviceOnly == true && end.kind == RunEnd.LOST ->
+            "Подключитесь снова: приложение доведёт дело до конца."
+        end.request.work == Work.SwgCreate && end.request.swg?.server?.deviceOnly == true && end.kind.startsWith("failed") -> null
         end.request.work == Work.SwgCreate && end.kind == RunEnd.LOST -> "Сервер создаётся через панель. Подключитесь снова: приложение доведёт дело до конца."
         end.request.work == Work.SwgCreate && end.kind.startsWith("failed") -> "Сервер остался в панели: «Повторить» доведёт дело до конца, или удалите его в панели."
         end.kind == RunEnd.NOT_STARTED -> "На сервере ничего не изменено."

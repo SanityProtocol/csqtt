@@ -23,7 +23,7 @@ class SwgHostTest {
     private fun host(vararg lines: String): SwgHost? = report(*lines).let { SwgHost.from(Preflight.from(it), Inventory.from(it)) }
 
     private fun swg(panel: String = "", pstate: String = "", node: String = "", nstate: String = "", domain: String = "", port: String = "",
-        base: String = "", url: String = "", key: String = "", rec: String = "0", kept: String = "0", acme: String = "0") =
+        base: String = "", url: String = "", key: String = "", rec: String = "0", kept: String = "", acme: String = "0") =
         "PRE|swg|panel=$panel|panel_state=$pstate|node=$node|node_state=$nstate|version=1.8.12|domain=$domain|port=$port|base=$base|" +
             "panel_url=$url|node_key=$key|recovery=$rec|kept=$kept|acme=$acme"
 
@@ -50,11 +50,12 @@ class SwgHostTest {
         // a key that is not a sha256 is no key
         assertEquals("", host(swg(node = "bare", key = "zz"))!!.nodeKey)
         // a removal that kept the panel's login: no swgPanel here, but a later install keeps that login (the review's R7)
-        val kept = host(swg(kept = "1"))!!
+        val kept = host(swg(kept = "docker"))!!
         assertNull(kept.role)
-        assertTrue(kept.kept)
+        assertEquals(setOf(SwgHost.Method.DOCKER), kept.kept)
+        assertEquals(setOf(SwgHost.Method.BARE, SwgHost.Method.DOCKER), host(swg(kept = "bare+docker"))!!.kept)
         assertTrue(host(swg("bare", "active", "bare", "active", acme = "1"))!!.acme)
-        assertFalse(master.acme || master.kept)
+        assertFalse(master.acme || master.kept.isNotEmpty())
     }
 
     @Test
@@ -137,7 +138,7 @@ class SwgHostTest {
             assertTrue("CSQTT_INV|swgport|iface=csqtt0|port=56002|fw=ufw" in out, out)
             // never the token, its own sha256 (the node's signing key) or the Cloudflare token beside the address
             for (secret in listOf("tok-abc", sha("tok-abc"), "cf-secret-1")) assertFalse(secret in out, out)
-            assertEquals("0" to "0", f["kept"] to f["acme"])
+            assertEquals("" to "0", f["kept"] to f["acme"])
             // removed with «Оставить данные панели»: the units go, install.conf and the login stay — no swgPanel, a kept
             // login (the review's ES4); acme.sh, which the uninstaller leaves, is said
             File(root, "etc/systemd/system").deleteRecursively()
@@ -145,7 +146,7 @@ class SwgHostTest {
             put("root/.acme.sh/acme.sh", "#!/bin/sh\n")
             val kept = facts(runPreSwg(root))
             assertEquals("" to "", kept["panel"] to kept["node"])
-            assertEquals("1" to "1", kept["kept"] to kept["acme"])
+            assertEquals("bare" to "1", kept["kept"] to kept["acme"])
         } finally {
             root.deleteRecursively()
         }
@@ -157,6 +158,7 @@ class SwgHostTest {
         try {
             fun put(path: String, text: String) = File(root, path).apply { parentFile.mkdirs(); writeText(text) }
             put("opt/swg-panel-docker/.env", "NODE_TOKEN=tok-env\nPANEL_URL=https://panel.example.net\nTLS_VERIFY=yes\n")
+            put("opt/swg-panel-docker/docker-compose.yml", "services: {}\n")
             // what the node learned overrides its .env (bootstrap.sh _salv_learned)
             put("opt/swg-panel-docker/data/node/panel-token", "tok-learned\n")
             var f = facts(runPreSwg(root))
@@ -178,6 +180,12 @@ class SwgHostTest {
             put("opt/swg-panel-docker/.env", "PANEL_PASSWORD=unused-on-node-only\nNODE_TOKEN=tok-env\nPANEL_URL=https://panel.example.net\n")
             f = facts(runPreSwg(root))
             assertEquals("" to "docker", f["panel"] to f["node"])
+            // removed with «Оставить данные панели»: the compose file goes, the data and the login stay — no swgPanel, a login
+            // Docker's installer keeps (V-es-1: no compose file is a kept deployment, never one to read as installed; V-es-2)
+            File(root, "opt/swg-panel-docker/docker-compose.yml").delete()
+            put("opt/swg-panel-docker/data/etc/auth", "admin373:pbkdf2_sha256\$x\n")
+            f = facts(runPreSwg(root))
+            assertEquals(Triple("", "", "docker"), Triple(f["panel"], f["node"], f["kept"]))
         } finally {
             root.deleteRecursively()
         }

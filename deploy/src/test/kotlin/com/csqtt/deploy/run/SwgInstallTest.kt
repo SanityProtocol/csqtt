@@ -43,6 +43,8 @@ class SwgInstallTest {
         assertEquals("selfsigned", m.copy(letsEncrypt = false).tls)
         assertEquals("selfsigned", m.copy(address = "10.0.0.5").tls)
         assertEquals("docker", SwgInstall.masterPlan(m.copy(docker = true), "p").planText().lines().first { it.startsWith("method=") }.substringAfter('='))
+        // a retry over a half-installed master: its own panel may hold the port, which run_recheck would refuse (V-ek-1)
+        assertEquals("", SwgInstall.masterPlan(m, "pw", again = true).values["ports"])
     }
 
     @Test
@@ -92,6 +94,8 @@ class SwgInstallTest {
         assertFalse(SwgInstall.nodeNameOk(""))
         assertEquals("msk-main", SwgInstall.nodeName("msk-main (old!)").removeSuffix("_old"))
         assertEquals("203-0-113-77", SwgInstall.nodeName("  ", "203.0.113.77"))
+        // a VPS named by its address keeps its shape (the verify's EK12: the live run's node was «1572286667»)
+        assertEquals("157-228-66-67", SwgInstall.nodeName("157.228.66.67"))
         assertEquals(40, SwgInstall.nodeName("x".repeat(60)).length)
         assertEquals("node", SwgInstall.nodeName("!!!", "..."))
     }
@@ -119,7 +123,7 @@ class SwgInstallTest {
         val (pa, ia) = box(*ubuntu, swg + "0")
         assertEquals(emptyList<Any>(), SwgInstall.stops(pa, SwgHost.from(pa, ia), docker = false, again = true))
         // a kept login is no swgPanel: an install is offered (R7)
-        val (pk, ik) = box(*ubuntu, "PRE|swg|panel=|panel_state=|node=|node_state=|version=|domain=|port=|base=|panel_url=|node_key=|recovery=0|kept=1|acme=0")
+        val (pk, ik) = box(*ubuntu, "PRE|swg|panel=|panel_state=|node=|node_state=|version=|domain=|port=|base=|panel_url=|node_key=|recovery=0|kept=bare|acme=0")
         assertEquals(emptyList<Any>(), SwgInstall.stops(pk, SwgHost.from(pk, ik), docker = false))
         assertEquals(listOf(SwgStop.SWG_PRESENT, SwgStop.RECOVERY), stops(extra = arrayOf(swg + "1")))
         assertEquals(listOf(SwgStop.UNREACHABLE), stops(extra = arrayOf("PRE|reach|host=raw.githubusercontent.com|dns=1|https=failed",
@@ -185,6 +189,7 @@ class SwgInstallTest {
                 run_phase() { RUN_STEP=${'$'}1; }
                 run_result() { echo "RESULT ${'$'}1 [${'$'}2]"; exit 0; }
                 run_cmd() { "${'$'}@"; }
+                swg_door() { :; }
                 docker() { echo "DOCKER ${'$'}* PW=${'$'}{PANEL_PASSWORD-unset}"; }
                 bash() { echo "ARGS ${'$'}*"; env | grep -E '^(HOME|ROLE|PANEL_DOMAIN|PORT|TLS_MODE|BASIC_USER|BASIC_PASS|HOST_NODE_NAME|SWG_ON_CONFLICT|SWG_OTHER_PANEL|SWG_RESULT_FILE|SWG_REF)=' | sort
                     [ -n "${'$'}NO_VERDICT" ] || echo '{"v": 1, "ok": true}' >"${'$'}SWG_RESULT_FILE"; return 0; }
