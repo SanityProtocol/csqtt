@@ -9866,11 +9866,16 @@ const PANEL_HTML: &str = concat!(
             <button class="btn btn-ghost" onclick="document.getElementById('licenceDlg').close()">Закрыть</button>
         </div>
     </dialog>
-    <!-- card p3-third-party: «Сторонние компоненты» — the server's part of THIRD-PARTY.txt, fetched from api/third-party when
-         it opens; a licence per fold, its components with their copyright lines, then its text once -->
+    <!-- card p3-third-party: «Сторонние компоненты» — the server's components from THIRD-PARTY.txt, fetched from api/third-party
+         when it opens; as the app's «Лицензии» (the operator, 2026-12-16: «C»): one list by name with a search, a row opens
+         its copyright lines and its licence's text -->
     <dialog id="thirdPartyDlg" class="w720">
         <h2>Сторонние компоненты</h2>
-        <p class="s" style="margin-top: -8px">Из чего собран сервер: по лицензиям, текст каждой — один раз, в конце её списка.</p>
+        <p class="s" id="thirdPartyLead" style="margin-top: -8px">Из чего собран сервер, у каждого компонента — его лицензия.</p>
+        <div class="search">
+            <svg class="ic" aria-hidden="true"><use href="#i-search"></use></svg>
+            <input type="text" id="thirdPartySearch" placeholder="Название или лицензия" aria-label="Название или лицензия" oninput="filterThirdParty(this.value)">
+        </div>
         <div id="thirdPartyBody" class="licence"></div>
         <div class="dlg-actions">
             <button class="btn btn-ghost" onclick="document.getElementById('thirdPartyDlg').close()">Закрыть</button>
@@ -12630,60 +12635,103 @@ const PANEL_HTML: &str = concat!(
 
         // card p3-third-party: THIRD-PARTY.txt as ci/third-party.py writes it — «# licence · n», «- name version · from ·
         // where», a line indented by 4 is the content of what is above it, «= title» a text (the licence's own, a component's
-        // own wording, a NOTICE) — read into its licences, each with the components the server carries
-        function thirdPartyGroups(text) {
+        // own wording, a NOTICE) — read as the app reads it (ThirdParty.kt): one entry a component, its licences merged; the
+        // server's alone, by name
+        const THIRD_PARTY_OWN = ['(its own wording, below)', '(its licence files, below)'];
+        const THIRD_PARTY_NOTICE = '(its NOTICE, below)';
+        function thirdPartyComponents(text) {
             const groups = [];
             let group = null, into = null;
             for (const line of text.replace(/\r\n/g, '\n').split('\n')) {
                 if (line.startsWith('# ')) {
-                    group = { title: line.slice(2).replace(/ · \d+$/, ''), comps: [], texts: {} };
+                    group = { title: line.slice(2).replace(/ · \d+$/, ''), entries: [], texts: {} };
                     groups.push(group);
                     into = null;
                 } else if (!group) {
                     continue;
                 } else if (line.startsWith('- ')) {
                     const [name, from, where] = line.slice(2).split(' · ');
-                    const comp = { name, from, where: (where || '').split(', '), lines: [] };
-                    group.comps.push(comp);
-                    into = comp.lines;
+                    const entry = { name, from, where: (where || '').split(', '), lines: [] };
+                    group.entries.push(entry);
+                    into = entry.lines;
                 } else if (line.startsWith('= ')) {
                     into = group.texts[line.slice(2)] = [];
                 } else if (into && (line.startsWith('    ') || line === '')) {
                     into.push(line.slice(4));
                 }
             }
-            return groups.map((g) => ({ ...g, comps: g.comps.filter((c) => c.where.includes('server')) })).filter((g) => g.comps.length);
+            const byKey = new Map();
+            for (const g of groups) {
+                for (const e of g.entries) {
+                    const lines = e.lines.filter(Boolean);
+                    const own = lines.some((l) => THIRD_PARTY_OWN.includes(l)) ? g.texts[e.name] : null;
+                    const key = e.name + '|' + e.from;
+                    const c = byKey.get(key) || { name: e.name, from: e.from, where: e.where, licences: [], notes: [], notices: [] };
+                    c.licences.push({
+                        title: g.title,
+                        lines: lines.filter((l) => !THIRD_PARTY_OWN.includes(l) && l !== THIRD_PARTY_NOTICE && !l.startsWith('Note: ')),
+                        text: (own || g.texts[g.title] || []).join('\n').trim(),
+                    });
+                    for (const l of lines) if (l.startsWith('Note: ') && !c.notes.includes(l.slice(6))) c.notes.push(l.slice(6));
+                    const notice = lines.includes(THIRD_PARTY_NOTICE) && g.texts['NOTICE of ' + e.name];
+                    if (notice && !c.notices.includes(notice.join('\n').trim())) c.notices.push(notice.join('\n').trim());
+                    byKey.set(key, c);
+                }
+            }
+            return [...byKey.values()].filter((c) => c.where.includes('server'))
+                .sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()) || a.from.localeCompare(b.from));
         }
-        const THIRD_PARTY_MARKS = {
-            '(its own wording, below)': 'свой текст лицензии — ниже',
-            '(its licence files, below)': 'файлы лицензий — ниже',
-            '(its NOTICE, below)': 'его NOTICE — ниже',
-        };
-        function thirdPartyHtml(text) {
-            const block = (lines) => esc(reflowLicence((lines || []).join('\n').trim()));
-            return thirdPartyGroups(text).map((g) => {
-                const title = g.title === 'Several licences in one file' ? 'Несколько лицензий в одном файле' : g.title;
-                const comps = g.comps.map((c) => '<div class="tp-c"><span class="t">' + esc(c.name) + '</span><span class="s">' + esc(c.from) + '</span>'
-                    + c.lines.filter(Boolean).map((l) => '<span class="s">' + esc(THIRD_PARTY_MARKS[l] || l) + '</span>').join('') + '</div>').join('');
-                const own = g.comps.flatMap((c) => [c.name, 'NOTICE of ' + c.name]).filter((t) => g.texts[t])
-                    .map((t) => '<span class="sec">' + esc(t) + '</span><pre>' + block(g.texts[t]) + '</pre>').join('');
-                const main = g.texts[g.title] ? '<span class="sec">Текст лицензии</span><pre>' + block(g.texts[g.title]) + '</pre>' : '';
-                return '<details class="tp-group"><summary><span class="t">' + esc(title) + '</span><span class="s">' + g.comps.length + '</span></summary>'
-                    + comps + main + own + '</details>';
-            }).join('');
+        const thirdPartyTitle = (t) => t === 'Several licences in one file' ? 'Несколько лицензий в одном файле' : t;
+        let thirdParty = null;
+        // a row's copyright lines and texts are drawn when it is first opened: 240 licence texts at once would be most of a
+        // megabyte of page
+        function thirdPartyDetail(c) {
+            const pre = (text) => '<pre>' + esc(reflowLicence(text)) + '</pre>';
+            const lines = [...new Set(c.licences.flatMap((l) => l.lines))].map((l) => '<span class="s tp-l">' + esc(l) + '</span>').join('')
+                + c.notes.map((n) => '<span class="s">' + esc(n) + '</span>').join('');
+            const texts = c.licences.map((l) => '<span class="sec">' + esc(c.licences.length > 1 ? thirdPartyTitle(l.title) : 'Текст лицензии') + '</span>' + pre(l.text)).join('')
+                + c.notices.map((n) => '<span class="sec">NOTICE</span>' + pre(n)).join('');
+            return '<div class="tp-d">' + lines + texts + '</div>';
         }
-        let thirdPartyLoaded = false;
+        function renderThirdParty() {
+            const body = document.getElementById('thirdPartyBody');
+            body.innerHTML = thirdParty.map((c, i) => '<details class="tp-c" data-i="' + i + '"><summary><span class="grow"><span class="t">'
+                + esc(c.name) + '</span><span class="s">' + esc(c.licences.map((l) => thirdPartyTitle(l.title)).join(' + ') + ' · ' + c.from)
+                + '</span></span><svg class="ic" aria-hidden="true"><use href="#i-chevron-right"></use></svg></summary></details>').join('')
+                + '<p class="s" id="thirdPartyNone" style="display: none">Ничего не найдено</p>';
+            body.querySelectorAll('details.tp-c').forEach((d) => d.addEventListener('toggle', () => {
+                if (d.open && !d.dataset.drawn) {
+                    d.insertAdjacentHTML('beforeend', thirdPartyDetail(thirdParty[Number(d.dataset.i)]));
+                    d.dataset.drawn = '1';
+                }
+            }));
+            document.getElementById('thirdPartyLead').textContent = 'Из чего собран сервер, у каждого компонента — его лицензия. Компонентов: ' + thirdParty.length + '.';
+        }
+        // as the app's search: a name or a licence's name that holds what is typed, any case
+        function filterThirdParty(query) {
+            if (!thirdParty) return;
+            const q = query.trim().toLowerCase();
+            let shown = 0;
+            document.querySelectorAll('#thirdPartyBody details.tp-c').forEach((d) => {
+                const c = thirdParty[Number(d.dataset.i)];
+                const hit = !q || c.name.toLowerCase().includes(q) || c.licences.some((l) => l.title.toLowerCase().includes(q));
+                d.style.display = hit ? '' : 'none';
+                if (hit) shown++;
+            });
+            document.getElementById('thirdPartyNone').style.display = shown > 0 ? 'none' : '';
+        }
         async function openThirdPartyDlg() {
             const dlg = document.getElementById('thirdPartyDlg');
             const body = document.getElementById('thirdPartyBody');
-            if (!thirdPartyLoaded) {
+            if (!thirdParty) {
                 body.textContent = 'Загрузка…';
                 try {
                     const res = await api('/api/third-party');
                     if (!res.ok) throw new Error(String(res.status));
-                    body.innerHTML = thirdPartyHtml(await res.text());
-                    thirdPartyLoaded = true;
+                    thirdParty = thirdPartyComponents(await res.text());
+                    renderThirdParty();
                 } catch (e) {
+                    thirdParty = null;
                     body.textContent = 'Не удалось загрузить список. Откройте ещё раз.';
                 }
             }
@@ -14507,7 +14555,8 @@ pub(crate) mod tests {
     }
 
     /// Card p3-third-party: the server carries THIRD-PARTY.txt and serves it behind the login; «О панели» → «Сторонние
-    /// компоненты» reads the server's part of it when it opens, never as part of the page; the QR script names its licence
+    /// компоненты» reads the server's part of it when it opens, never as part of the page, and lists it as the app does (one
+    /// list, a search); the QR script names its licence
     /// wherever it goes, the panel's file and each link's own page.
     #[test]
     fn the_panel_shows_the_servers_third_party_list_and_the_qr_script_names_its_licence() {
@@ -14517,6 +14566,8 @@ pub(crate) mod tests {
         }
         assert!(!server.iter().any(|l| l.starts_with("- netstack-smoltcp ")), "the client core's own stack is not the server's");
         assert!(PANEL_HTML.contains("onclick=\"openThirdPartyDlg()\"") && PANEL_HTML.contains("await api('/api/third-party')"));
+        // as the app's «Лицензии» (the operator, 2026-12-16): one list by name with a search over names and licences
+        assert!(PANEL_HTML.contains("oninput=\"filterThirdParty(this.value)\"") && PANEL_HTML.contains("c.licences.some((l) => l.title.toLowerCase().includes(q))"));
         assert!(!PANEL_HTML.contains(super::THIRD_PARTY_TXT.lines().next().unwrap()), "never part of the page");
         // behind the login: among the routes the auth layer wraps
         let source = include_str!("web_panel.rs");
@@ -14683,6 +14734,7 @@ pub(crate) mod tests {
                 "handleHubClientCbChange",
                 "handleHubSearch",
                 "handleImportFile",
+                "filterThirdParty",
                 "handleMainSearch",
                 "insertLinkTitleToken",
                 "linkTitleChanged",

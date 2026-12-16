@@ -198,13 +198,15 @@ input.bad, input.bad:focus { border-color: var(--danger); }
 .about-mark svg { width: 30px; height: 30px; }
 .about-ini { width: 32px; height: 32px; border-radius: 10px; background: var(--raised); color: var(--muted); display: inline-flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 600; flex: none; }
 .licence pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 12.5px/18px Roboto, system-ui, sans-serif; margin: 6px 0 14px; color: var(--text); }
-/* «Сторонние компоненты»: a licence per fold, its components, then its text */
-.tp-group { border-top: 1px solid var(--line-soft); }
-.tp-group:first-child { border-top: 0; }
-.tp-group summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 44px; cursor: pointer; list-style: none; font-weight: 600; }
-.tp-group summary::-webkit-details-marker { display: none; }
-.tp-group[open] summary { margin-bottom: 4px; }
-.tp-c { padding: 5px 0; }
+/* «Сторонние компоненты»: one list by name; a row opens its copyright lines and its licence's text */
+.tp-c { border-top: 1px solid var(--line-soft); }
+.tp-c:first-child { border-top: 0; }
+.tp-c summary { display: flex; align-items: center; gap: 8px; min-height: 52px; padding: 6px 0; cursor: pointer; list-style: none; }
+.tp-c summary::-webkit-details-marker { display: none; }
+.tp-c summary .ic { color: var(--muted); flex: none; }
+.tp-c[open] summary .ic { transform: rotate(90deg); }
+.tp-d { padding: 0 0 10px; }
+.tp-d .tp-l { color: var(--text); }
 /* «Защита от сканеров»: each switch's sentence sits under its row */
 .ice-card .toggle-row + .s { margin-top: -10px; }
 .link-title-tokens { margin-top: 8px; }
