@@ -337,6 +337,17 @@
     <string name="about_licence_sub">© amurcanov · уведомления об использованных компонентах</string>
     <string name="about_opens_outside">открыть вне приложения</string>
     <string name="licences_title">Лицензии</string>
+    <!-- card p3-third-party: «Лицензии» as one list of the third-party components with a search (the operator, 2026-12-16: «C») -->
+    <string name="licences_search">Название или лицензия</string>
+    <string name="licences_own_sub">лицензия CSQTT · © amurcanov</string>
+    <string name="licences_third_party">Сторонние компоненты · %1$d</string>
+    <string name="licences_none">Ничего не найдено</string>
+    <string name="licences_where_app">приложение</string>
+    <string name="licences_where_server">сервер</string>
+    <string name="licences_where_both">приложение и сервер</string>
+    <string name="licences_several">несколько лицензий в одном файле</string>
+    <string name="licences_text">Текст лицензии</string>
+    <string name="licences_notice">NOTICE</string>
     <string name="monitor_title">Монитор ресурсов</string>
     <string name="monitor_sub">Замер идёт, только пока это окно открыто</string>
     <string name="monitor_period">Замер за период</string>

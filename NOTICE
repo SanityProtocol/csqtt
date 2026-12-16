@@ -12,8 +12,13 @@ Changes made in this fork: Copyright 2026 SanityProtocol, https://github.com/San
 under the same licence and the same notices.
 
 Third-party components keep their own licences. Each component named below ships its licence text in the app under
-app/src/main/assets/licenses/, which the app shows under «Лицензии», and a vendored one's is also beside it in this
-repository. Where a component offers a choice of licences, it is used here under the MIT License, the text the app ships.
+app/src/main/assets/licenses/, and a vendored one's is also beside it in this repository. Where a component offers a choice
+of licences, it is used here under the MIT License, the text the app ships.
+
+Every third-party component the app and the server are built with, these and the libraries the builds take from crates.io
+and Maven, Rust's standard library and musl, is listed with its licence in app/src/main/assets/THIRD-PARTY.txt, which
+ci/third-party.sh makes from what the builds compile in. The app shows it under «Лицензии», the server's web panel under
+«О панели» → «Лицензия».
 
 The client core's HTTPS client and the server's are primp and its HTTP and TLS layers, vendored in rust-client/vendor/ and
 changed there:
@@ -49,3 +54,14 @@ Copyright (c) Lucide Icons and Contributors, under the ISC License, some of them
 2013-present Cole Bemis, under the MIT License. Both licences ship as app/src/main/assets/licenses/Lucide-LICENSE.txt.
 The server's web panel draws with the same icons (rust-server/web_panel.rs, `icon_sprite`), and its pages carry that
 licence's text beside them.
+
+Docker mode's root filesystem (csqtt-rootfs-<arch>.tar.gz, a release asset) is Alpine Linux's packages; several are under
+the GNU GPL, the GNU LGPL or the MPL. csqtt-rootfs-THIRD-PARTY.txt lists every one with its licence, and
+csqtt-rootfs-sources.tar.gz holds the complete source of those, both beside the images in the same release; ci/rootfs-sources.py
+makes them.
+
+The server's web panel draws its QR codes with qrcode-generator, carried minified in rust-server/web_panel.rs (`QRCODE_JS`)
+as amurcanov's 2.5.0 had it, unchanged:
+- qrcode-generator by Kazuhiko Arase, https://github.com/kazuhikoarase/qrcode-generator, Copyright (c) 2009 Kazuhiko Arase,
+  under the MIT License (app/src/main/assets/licenses/qrcode-generator-LICENSE). The script the panel serves opens with a
+  line naming it and its licence.

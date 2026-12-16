@@ -12,7 +12,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -21,17 +23,20 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringArrayResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import com.csqtt.client.BuildConfig
@@ -39,6 +44,8 @@ import com.csqtt.client.CsqttConstants.Links
 import com.csqtt.client.LogBook
 import com.csqtt.client.Messages
 import com.csqtt.client.R
+import com.csqtt.client.ThirdParty
+import com.csqtt.client.ThirdPartyComponent
 import com.csqtt.client.copySensitive
 import com.csqtt.client.deviceLines
 import com.csqtt.client.supportReport
@@ -46,6 +53,8 @@ import com.csqtt.client.ui.components.Btn
 import com.csqtt.client.ui.components.BtnKind
 import com.csqtt.client.ui.components.Card
 import com.csqtt.client.ui.components.Cell
+import com.csqtt.client.ui.components.Field
+import com.csqtt.client.ui.components.LazyScreenFrame
 import com.csqtt.client.ui.components.ScreenFrame
 import com.csqtt.client.ui.components.Sheet
 import com.csqtt.client.ui.design.CGlyph
@@ -153,30 +162,125 @@ internal fun AboutScreen(close: () -> Unit) {
 }
 
 /**
- * «Лицензии» (P3 B6b-1): the files the app ships in `assets/licenses/`, one after another under their names, in the
- * screen's one scroll — the app's own licence and notices first, then each component's.
+ * «Лицензии» (P3 B6b-1; card p3-third-party, the operator, 2026-12-16: «C — one list with search»): the app's own licence on
+ * top, then every third-party component the app and the server it installs are built with (assets/THIRD-PARTY.txt), one
+ * alphabetical list, a search over names and licences above it. A row opens the component: [LicenceScreen].
  */
 @Composable
 internal fun LicencesScreen(close: () -> Unit) {
     val context = LocalContext.current
+    val nav = LocalNav.current
     val colors = Csq.colors
-    var texts by remember { mutableStateOf<List<Pair<String, String>>?>(null) }
-    LaunchedEffect(Unit) { texts = withContext(Dispatchers.IO) { readLicences(context) } }
-    ScreenFrame(stringResource(R.string.licences_title), onBack = close) {
-        texts?.forEach { (name, text) ->
-            Section(name)
-            Card { Text(text, style = Type.fact, color = colors.text) }
+    val focus = LocalFocusManager.current
+    var components by remember { mutableStateOf<List<ThirdPartyComponent>?>(null) }
+    var query by rememberSaveable { mutableStateOf("") }
+    LaunchedEffect(Unit) { components = withContext(Dispatchers.IO) { ThirdParty.load(context) } }
+    val shown = remember(components, query) { components?.let { ThirdParty.filter(it, query) } }
+    LazyScreenFrame(stringResource(R.string.licences_title), onBack = close) {
+        item(key = "search", contentType = "search") {
+            Field(
+                label = "", value = query, onValueChange = { query = it }, placeholder = stringResource(R.string.licences_search),
+                keyboard = KeyboardOptions(imeAction = ImeAction.Search), onDone = { focus.clearFocus() },
+                trailing = { Icon(Icons.search, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.muted) },
+                modifier = Modifier.padding(bottom = 10.dp),
+            )
         }
-        Box(Modifier.padding(bottom = 16.dp))
+        item(key = "own", contentType = "own") {
+            Card(flush = true, modifier = Modifier.padding(bottom = 10.dp)) {
+                Cell(
+                    stringResource(R.string.about_licence), sub = stringResource(R.string.licences_own_sub),
+                    onClick = { nav.open(Routes.licence(OWN_KEY)) },
+                    leading = { Icon(Icons.shield, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.muted) },
+                    trailing = { Icon(Icons.chevronRight, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.muted) },
+                )
+            }
+        }
+        item(key = "section", contentType = "section") {
+            Box(Modifier.padding(bottom = 10.dp)) {
+                Section(stringResource(R.string.licences_third_party, components?.size ?: 0))
+            }
+        }
+        when {
+            shown == null -> Unit
+            shown.isEmpty() -> item(key = "none", contentType = "none") {
+                Text(stringResource(R.string.licences_none), style = Type.sub, color = colors.muted, modifier = Modifier.padding(horizontal = 4.dp))
+            }
+            else -> itemsIndexed(shown, key = { _, c -> c.key }, contentType = { _, _ -> "component" }) { i, c ->
+                val first = i == 0
+                val last = i == shown.lastIndex
+                // the rows make one card: its corners on the first and the last
+                val shape = RoundedCornerShape(if (first) 20.dp else 0.dp, if (first) 20.dp else 0.dp, if (last) 20.dp else 0.dp, if (last) 20.dp else 0.dp)
+                Cell(
+                    c.name, sub = componentSub(c), divided = !first,
+                    modifier = Modifier.clip(shape).background(colors.surface),
+                    onClick = { nav.open(Routes.licence(c.key)) },
+                    trailing = { Icon(Icons.chevronRight, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.muted) },
+                )
+            }
+        }
+        item(key = "end", contentType = "end") { Box(Modifier.padding(bottom = 16.dp)) }
     }
 }
 
-/** The shipped licence files in the order «Лицензии» shows them: the app's own first, by name; null where none is shipped. */
-internal fun readLicences(context: Context): List<Pair<String, String>> {
-    val names = runCatching { context.assets.list(LICENCES_DIR)?.toList() }.getOrNull().orEmpty()
-    return names.sortedWith(compareBy({ !it.startsWith(OWN_LICENCE) }, { it.lowercase() })).mapNotNull { file ->
-        runCatching { context.assets.open("$LICENCES_DIR/$file").bufferedReader().use { it.readText() } }.getOrNull()
-            ?.let { licenceHeading(file) to reflowLicence(it) }
+/** A component's second line in «Лицензии»: its licences and which of the two carries it. */
+@Composable
+private fun componentSub(c: ThirdPartyComponent): String =
+    c.licences.map { licenceTitle(it.title) }.distinct().joinToString(" + ") + " · " + whereText(c.where)
+
+@Composable
+private fun licenceTitle(title: String): String = if (title == ThirdParty.SEVERAL) stringResource(R.string.licences_several) else title
+
+@Composable
+private fun whereText(where: Set<String>): String = stringResource(
+    when {
+        "app" in where && "server" in where -> R.string.licences_where_both
+        "server" in where -> R.string.licences_where_server
+        else -> R.string.licences_where_app
+    },
+)
+
+/**
+ * One entry of «Лицензии»: the app's own licence ([OWN_KEY]: assets/licenses/CSQTT-LICENSE), or a third-party component by
+ * [ThirdPartyComponent.key] — its licences, which of the two carries it and where it comes from, its copyright lines and
+ * notes, then each licence's text (its own wording where it has one) and any NOTICE it carries.
+ */
+@Composable
+internal fun LicenceScreen(key: String, close: () -> Unit) {
+    val context = LocalContext.current
+    val colors = Csq.colors
+    if (key == OWN_KEY) {
+        var text by remember { mutableStateOf<String?>(null) }
+        LaunchedEffect(Unit) {
+            text = withContext(Dispatchers.IO) {
+                runCatching { context.assets.open("$LICENCES_DIR/$OWN_LICENCE_FILE").bufferedReader().use { reflowLicence(it.readText()) } }.getOrNull()
+            }
+        }
+        ScreenFrame(stringResource(R.string.about_licence), onBack = close) {
+            text?.let { Card { Text(it, style = Type.fact, color = colors.text) } }
+            Box(Modifier.padding(bottom = 16.dp))
+        }
+        return
+    }
+    var component by remember { mutableStateOf<ThirdPartyComponent?>(null) }
+    LaunchedEffect(key) { component = withContext(Dispatchers.IO) { ThirdParty.load(context).firstOrNull { it.key == key } } }
+    val c = component
+    ScreenFrame(c?.name ?: "", onBack = close) {
+        if (c != null) {
+            Card(gap = 6.dp) {
+                Text(componentSub(c) + " · " + c.source, style = Type.sub, color = colors.muted)
+                c.licences.flatMap { it.lines }.distinct().forEach { Text(it, style = Type.fact, color = colors.text) }
+                c.notes.forEach { Text(it, style = Type.sub, color = colors.muted) }
+            }
+            c.licences.forEach { licence ->
+                Section(if (c.licences.size == 1) stringResource(R.string.licences_text) else licenceTitle(licence.title))
+                Card { Text(reflowLicence(licence.text), style = Type.fact, color = colors.text) }
+            }
+            c.notices.forEach { notice ->
+                Section(stringResource(R.string.licences_notice))
+                Card { Text(reflowLicence(notice), style = Type.fact, color = colors.text) }
+            }
+        }
+        Box(Modifier.padding(bottom = 16.dp))
     }
 }
 
@@ -197,13 +301,6 @@ internal fun reflowLicence(text: String): String =
 // its own line (the review's F6: primp's and Gooby's notice headers ran together)
 private val ITEM = Regex("^(\\(?[0-9a-zA-Z]{1,3}[.)]\\s|[-*\u2022]\\s|-{3,}$|[A-Z][A-Za-z ]{0,24}:\\s|Copyright|https?://)")
 private val SPACES = Regex(" {2,}")
-
-/**
- * «Gooby-NOTICE.txt» → «Gooby · NOTICE», «primp-rustls-LICENSE» → «primp-rustls · LICENSE»: a component's own name keeps its
- * hyphens (card p3-prepublish).
- */
-internal fun licenceHeading(file: String): String =
-    file.removeSuffix(".txt").let { name -> name.lastIndexOf('-').let { if (it > 0) "${name.take(it)} · ${name.drop(it + 1)}" else name } }
 
 /**
  * Opens [url] in the phone's browser; where nothing can open it, says so in the shell's message. Classic's list of browser
@@ -256,4 +353,7 @@ private fun OutsideMark() {
 
 private const val REPORT_LABEL = "CSQTT Report"
 private const val LICENCES_DIR = "licenses"
-private const val OWN_LICENCE = "CSQTT"
+private const val OWN_LICENCE_FILE = "CSQTT-LICENSE"
+
+/** [LicenceScreen]'s key of the app's own licence: no component's key, which always holds a «|». */
+internal const val OWN_KEY = "csqtt"

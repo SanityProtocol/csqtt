@@ -11,6 +11,7 @@ on:
       - ci/build-rootfs.sh
       - ci/rootfs-pack.py
       - deploy/src/main/resources/com/csqtt/deploy/run/rootfs.pins
+      - ci/rootfs-sources.py
       - .github/workflows/rootfs.yml
   workflow_dispatch:
 
@@ -40,6 +41,11 @@ jobs:
           done
           exit $bad
 
+      # card p3-third-party (the operator, 2026-12-16: «Publish sources beside it»): the images' GPL, LGPL and MPL packages
+      # go out with their source — both files are uploaded beside the images at every release that carries them
+      - name: The images' sources and notices
+        run: python3 ci/rootfs-sources.py out/rootfs
+
       - name: Upload the root filesystems
         if: ${{ !cancelled() && hashFiles('out/rootfs/SHA256SUMS') != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -48,6 +54,8 @@ jobs:
           path: |
             out/rootfs/csqtt-rootfs-*.tar.gz
             out/rootfs/csqtt-rootfs-*.provenance.json
+            out/rootfs/csqtt-rootfs-sources.tar.gz
+            out/rootfs/csqtt-rootfs-THIRD-PARTY.txt
             out/rootfs/SHA256SUMS
           if-no-files-found: error
           retention-days: 30

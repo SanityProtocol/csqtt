@@ -94,8 +94,11 @@ derivative work: its changes are © 2026 SanityProtocol, under the same licence 
 ([NOTICE](NOTICE)). The DPI bypass's packet split is ported from [Gooby](https://github.com/Endlad2/Gooby) (Apache 2.0), the icons
 are [Lucide](https://lucide.dev)'s (ISC and MIT), the HTTPS client is [primp](https://github.com/deedy5/primp) with its forks of
 reqwest, hyper, hyper-util, hyper-rustls, h2, rustls and tokio-rustls, and the core's network stack is
-[netstack-smoltcp](https://github.com/cavivie/netstack-smoltcp) (these under MIT); their licences are in
-`app/src/main/assets/licenses/`, listed in [NOTICE](NOTICE).
+[netstack-smoltcp](https://github.com/cavivie/netstack-smoltcp) (these under MIT), and the server panel's QR codes are drawn by
+[qrcode-generator](https://github.com/kazuhikoarase/qrcode-generator) (MIT); their licences are in `app/src/main/assets/licenses/`,
+listed in [NOTICE](NOTICE). Every third-party library of the app and the server is listed with its licence in
+[THIRD-PARTY.txt](app/src/main/assets/THIRD-PARTY.txt); the Alpine packages of the Docker image, and their sources, are beside
+the image in each release (`csqtt-rootfs-THIRD-PARTY.txt`, `csqtt-rootfs-sources.tar.gz`).
 
 ## Links
 

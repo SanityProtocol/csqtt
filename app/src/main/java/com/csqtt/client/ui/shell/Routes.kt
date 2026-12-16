@@ -25,6 +25,7 @@ import com.csqtt.client.ui.routes.ServerListSheet
 import com.csqtt.client.ui.server.CreateSecretsSheet
 import com.csqtt.client.ui.settings.AboutScreen
 import com.csqtt.client.ui.settings.BackupSheet
+import com.csqtt.client.ui.settings.LicenceScreen
 import com.csqtt.client.ui.settings.LicencesScreen
 import com.csqtt.client.ui.settings.MonitorSheet
 import com.csqtt.client.ui.settings.RestoreConfirmDialog
@@ -123,6 +124,7 @@ internal object Routes {
     const val WHATS_NEW = "whats-new"
     const val ABOUT = "about"
     const val LICENCES = "licences"
+    const val LICENCE = "licence"
     const val MONITOR = "monitor"
     // S9 (card p3-b8-notices): «Сообщения от сервера», from Home's card and its header icon, and from the notification
     const val MESSAGES = "messages"
@@ -257,6 +259,8 @@ internal object Routes {
     fun whatsNew() = Dest(WHATS_NEW, Layer.Sheet)
     fun about() = Dest(ABOUT, Layer.Screen)
     fun licences() = Dest(LICENCES, Layer.Screen)
+    /** One entry of «Лицензии» (card p3-third-party): the app's own licence or a third-party component, by its key. */
+    fun licence(key: String) = Dest(LICENCE, Layer.Screen, key)
     fun monitor() = Dest(MONITOR, Layer.Sheet)
     fun messages() = Dest(MESSAGES, Layer.Sheet)
 
@@ -316,6 +320,7 @@ internal object Routes {
         WHATS_NEW to { _, close -> WhatsNewSheet(close) },
         ABOUT to { _, close -> AboutScreen(close) },
         LICENCES to { _, close -> LicencesScreen(close) },
+        LICENCE to { dest, close -> LicenceScreen(dest.arg, close) },
         MONITOR to { _, close -> MonitorSheet(close) },
         MESSAGES to { _, close -> com.csqtt.client.ui.home.MessagesSheet(close) },
     )

@@ -78,6 +78,12 @@ jobs:
         if: ${{ !cancelled() && hashFiles('src/deploy-bundle/**') != '' }}
         run: recipe/ci/test.sh src bundle
 
+      # card p3-third-party: app/src/main/assets/THIRD-PARTY.txt is what the tree makes (a moved dependency without the list
+      # made again fails here); a `ref` tree from before the list has none, and skips
+      - name: Third-party list
+        if: ${{ !cancelled() && hashFiles('src/app/src/main/assets/THIRD-PARTY.txt') != '' }}
+        run: recipe/ci/test.sh src third-party
+
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 150

@@ -5,10 +5,12 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
 import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.espresso.Espresso
@@ -27,7 +29,8 @@ import org.junit.runner.RunWith
 /**
  * «О приложении» of «Настройки» (P3 B6b-1): each row opens its sheet or screen and Back closes it; «О приложении» names this
  * build without a version in SanityProtocol's line, links our channel, and «Собрать отчёт» copies the phone's lines and
- * the log as «Логи» copies it — a password written into the log reaches it hidden; «Лицензии» shows the shipped files;
+ * the log as «Логи» copies it — a password written into the log reaches it hidden; «Лицензии» lists the app's licence and every
+ * third-party component, with a search;
  * «Монитор ресурсов» samples while it is open and not after it is closed (K3).
  */
 @RunWith(AndroidJUnit4::class)
@@ -99,14 +102,19 @@ class SettingsAboutTest {
             assertTrue("the log under the phone's lines", copied.contains("password=${LogRedaction.HIDDEN}"))
             assertFalse("a secret reached the report", copied.contains(PLANTED))
 
-            // «Лицензии»: the five shipped files, the app's own first, then by name
+            // «Лицензии» (card p3-third-party, the operator: «C»): the app's own licence on top, then every third-party
+            // component in one list with a search; a component opens with its copyright line and its licence's text
             row("PolyForm Noncommercial 1.0.0").performScrollTo().performClick()
-            val headings = listOf("CSQTT · LICENSE", "Gooby · LICENSE", "Gooby · NOTICE", "Lucide · LICENSE", "primp · LICENSE")
-            compose.waitUntil(5_000) { headings.all(::shown) }
-            // one scrolling column: every heading is laid out, each below the one before it
-            val tops = headings.map { compose.onNode(hasText(it)).fetchSemanticsNode().positionInRoot.y }
-            assertTrue("the headings in order: ${headings.zip(tops)}", tops.zipWithNext().all { (a, b) -> b > a })
-            assertTrue(open(scenario, Routes.LICENCES))
+            compose.waitUntil(5_000) { open(scenario, Routes.LICENCES) && shown("лицензия CSQTT · © amurcanov") && shown("adler2 2.0.1") }
+            row("лицензия CSQTT · © amurcanov").performClick()
+            compose.waitUntil(5_000) { shown("Required Notice: Copyright 2026 amurcanov.") }
+            Espresso.pressBack()
+            compose.onNode(hasSetTextAction()).performTextInput("primp-h2")
+            compose.waitUntil(5_000) { shown("primp-h2 0.4.15") && !shown("adler2 2.0.1") }
+            row("primp-h2 0.4.15").performClick()
+            compose.waitUntil(5_000) { shown("Copyright (c) 2017 h2 authors") && shown("Текст лицензии") }
+            Espresso.pressBack()
+            compose.waitUntil(5_000) { shown("primp-h2 0.4.15") && open(scenario, Routes.LICENCES) }
             Espresso.pressBack()
             compose.waitUntil(5_000) { !open(scenario, Routes.LICENCES) && open(scenario, Routes.ABOUT) }
             Espresso.pressBack()

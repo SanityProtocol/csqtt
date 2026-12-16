@@ -91,7 +91,10 @@ CSQTT создал amurcanov — [github.com/amurcanov/csqtt](https://github.com
 ([NOTICE](NOTICE)). Разделение пакетов для обхода DPI перенесено из [Gooby](https://github.com/Endlad2/Gooby) (Apache 2.0), значки —
 [Lucide](https://lucide.dev) (ISC и MIT), HTTPS-клиент — [primp](https://github.com/deedy5/primp) с его ответвлениями reqwest,
 hyper, hyper-util, hyper-rustls, h2, rustls и tokio-rustls, сетевой стек ядра — [netstack-smoltcp](https://github.com/cavivie/netstack-smoltcp)
-(эти — по MIT); их лицензии лежат в `app/src/main/assets/licenses/`, перечень — в [NOTICE](NOTICE).
+(эти — по MIT), QR-коды панели сервера рисует [qrcode-generator](https://github.com/kazuhikoarase/qrcode-generator) (MIT); их
+лицензии лежат в `app/src/main/assets/licenses/`, перечень — в [NOTICE](NOTICE). Все сторонние библиотеки приложения и сервера
+с их лицензиями собраны в [THIRD-PARTY.txt](app/src/main/assets/THIRD-PARTY.txt); пакеты Alpine в образе для Docker и их
+исходники лежат рядом с образом в каждом выпуске (`csqtt-rootfs-THIRD-PARTY.txt`, `csqtt-rootfs-sources.tar.gz`).
 
 ## Ссылки
 

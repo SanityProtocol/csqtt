@@ -1,6 +1,5 @@
 package com.csqtt.client
 
-import com.csqtt.client.ui.settings.licenceHeading
 import com.csqtt.client.ui.settings.reflowLicence
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -65,7 +64,7 @@ class AboutLinksTest {
     @Test
     fun `the shipped licences lose no word, and their notices keep their header lines`() {
         val files = assets().listFiles()!!.sortedBy { it.name }
-        assertEquals(13, files.size)
+        assertEquals(14, files.size)
         for (file in files) {
             val text = file.readText()
             val words = { t: String -> t.split(Regex("\\s+")).filter(String::isNotEmpty).sorted() }
@@ -80,6 +79,13 @@ class AboutLinksTest {
         val gooby = reflowLicence(File(assets(), "Gooby-NOTICE.txt").readText())
         assertTrue(gooby, Regex("\n-{3,}\nSource: ").containsMatchIn(gooby))
     }
+
+    /**
+     * «Gooby-NOTICE.txt» → «Gooby · NOTICE», «primp-rustls-LICENSE» → «primp-rustls · LICENSE»: a component's own name keeps its
+     * hyphens (card p3-prepublish). «Лицензии» shows the generated list since card p3-third-party; NOTICE's names are read here.
+     */
+    private fun licenceHeading(file: String): String =
+        file.removeSuffix(".txt").let { name -> name.lastIndexOf('-').let { if (it > 0) "${name.take(it)} · ${name.drop(it + 1)}" else name } }
 
     private fun repo(path: String): File = listOf(File(path), File("../$path")).first(File::exists)
 

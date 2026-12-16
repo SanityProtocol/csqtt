@@ -1,7 +1,6 @@
 package com.csqtt.client
 
 import com.csqtt.client.ui.settings.clock
-import com.csqtt.client.ui.settings.licenceHeading
 import com.csqtt.client.ui.settings.megabyteFigure
 import com.csqtt.client.ui.settings.percent
 import com.csqtt.client.ui.settings.signedFigure
@@ -103,11 +102,6 @@ class MonitorSamplesTest {
         assertEquals("3,0", megabyteFigure(3 * 1024))
         assertEquals("+0,4", signedFigure(410))
         assertEquals("−1,2", signedFigure(-1229))
-        assertEquals("Gooby · NOTICE", licenceHeading("Gooby-NOTICE.txt"))
-        assertEquals("CSQTT · LICENSE", licenceHeading("CSQTT-LICENSE"))
-        // a component's own name keeps its hyphens (card p3-prepublish)
-        assertEquals("primp-rustls · LICENSE", licenceHeading("primp-rustls-LICENSE"))
-        assertEquals("netstack-smoltcp · LICENSE", licenceHeading("netstack-smoltcp-LICENSE"))
     }
 
     @Test

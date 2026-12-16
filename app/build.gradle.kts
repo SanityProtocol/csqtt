@@ -228,3 +228,6 @@ dependencies {
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
 }
+
+// card p3-third-party: the libraries the release APK packs, for THIRD-PARTY.txt (ci/third-party.sh)
+apply(from = "third-party.gradle.kts")

@@ -23,6 +23,8 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -310,6 +312,31 @@ internal fun Menu(expanded: Boolean, onDismiss: () -> Unit, content: @Composable
 
 /** The check mark of a menu's chosen row, for a test that asks where it stands. */
 internal const val MENU_CHECK_TAG = "menu-check"
+
+/**
+ * [ScreenFrame] for a long list (card p3-third-party: «Лицензии»'s 383 components): the same look, its rows composed only
+ * as they come into view. [content]'s items stand with no gap between them, so that rows can make one card.
+ */
+@Composable
+internal fun LazyScreenFrame(title: String, onBack: () -> Unit, modifier: Modifier = Modifier, content: LazyListScope.() -> Unit) {
+    val colors = Csq.colors
+    Box(modifier.fillMaxSize().background(colors.bg).windowInsetsPadding(WindowInsets.safeDrawing), contentAlignment = Alignment.TopCenter) {
+        LazyColumn(Modifier.widthIn(max = 720.dp).fillMaxSize().padding(horizontal = 16.dp)) {
+            item(key = "frame-back", contentType = "frame") {
+                Box(Modifier.defaultMinSize(minHeight = 48.dp).padding(bottom = 10.dp), contentAlignment = Alignment.CenterStart) {
+                    IconBtn(Icons.arrowLeft, stringResource(R.string.action_back), onBack)
+                }
+            }
+            item(key = "frame-title", contentType = "frame") {
+                Text(
+                    title, style = Type.title, color = colors.text,
+                    modifier = Modifier.padding(start = 4.dp, end = 4.dp, bottom = 10.dp).semantics { heading() },
+                )
+            }
+            content()
+        }
+    }
+}
 
 /** A screen of its own over the tabs («Настройки»): the way back at the top, its title, and what it holds. */
 @Composable

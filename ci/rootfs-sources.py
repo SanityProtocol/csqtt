@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 SanityProtocol
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+"""The sources and the notices of Docker mode's root filesystem (card p3-third-party; the operator, 2026-12-16: «Publish sources
+beside it»). The images are Alpine Linux's packages (ci/build-rootfs.sh); several are under the GPL, the LGPL or the MPL, whose
+binaries we hand out only with their source.
+
+  ci/rootfs-sources.py <rootfs dir>
+
+<rootfs dir> holds csqtt-rootfs-<arch>.tar.gz (one or more). Written beside them, both uploaded beside the images at a release:
+- csqtt-rootfs-sources.tar.gz: for every source package with no permissive choice in its licence, Alpine's recipe at the aports
+  commit the package was built from (APKBUILD, patches, its own files) and every upstream archive the recipe names, each
+  checked against the recipe's sha512 — the complete source of the binaries the images carry.
+- csqtt-rootfs-THIRD-PARTY.txt: every package of the images with its version, licence, source package and aports commit, and
+  the licence texts those sources carry.
+Reproducible: members sorted, owners 0:0, every mtime the minirootfs release's (ci/build-rootfs.sh RELEASED), gzip with no name
+and no time. A recipe is evaluated with sh inside the amd64 image itself (docker import, no network), never on the host.
+"""
+import gzip
+import hashlib
+import importlib.util
+import io
+import os
+import re
+import subprocess
+import sys
+import tarfile
+import urllib.request
+from collections import defaultdict
+
+CI = os.path.dirname(os.path.abspath(__file__))
+sys.dont_write_bytecode = True  # the licence parser is ci/third-party.py's; no __pycache__ left in ci/
+spec = importlib.util.spec_from_file_location("third_party", os.path.join(CI, "third-party.py"))
+third_party = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(third_party)
+
+APORTS = "https://gitlab.alpinelinux.org/alpine/aports/-/archive/{commit}/aports.tar.gz?path=main/{origin}"
+DISTFILES = "https://distfiles.alpinelinux.org/distfiles/{branch}/{name}"
+COPYLEFT = re.compile(r"^(A?GPL|LGPL|MPL)-")
+LICENCE_FILE = re.compile(r"(?i)^(COPYING|LICEN[CS]E)([._-].*)?$")
+TEXTS = (  # the copyleft licences the notices carry, told by their words
+    ("GPL-2.0", r"GNU GENERAL PUBLIC LICENSE\s+Version 2, June 1991"),
+    ("GPL-3.0", r"GNU GENERAL PUBLIC LICENSE\s+Version 3, 29 June 2007"),
+    ("LGPL-2.1", r"GNU LESSER GENERAL PUBLIC LICENSE\s+Version 2\.1, February 1999"),
+    ("LGPL-3.0", r"GNU LESSER GENERAL PUBLIC LICENSE\s+Version 3, 29 June 2007"),
+    ("MPL-2.0", r"Mozilla Public License,? Version 2\.0"),
+)
+# a licence no source carries the text of: its own text, kept in ci/third-party/ (ca-certificates' recipe names the MPL 2.0 and
+# its archive, Alpine's, holds no copy)
+OWN_TEXTS = {"MPL-2.0": ("third-party/MPL-2.0", "the MPL 2.0's own text, https://www.mozilla.org/MPL/2.0/")}
+USER_AGENT = "csqtt-ci rootfs-sources"
+
+
+def fail(message):
+    sys.exit(f"rootfs-sources.py: {message}")
+
+
+def fetch(url):
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(request, timeout=300) as response:
+        return response.read()
+
+
+def installed(image):
+    """apk's database of one image: a dict per package (P name, V version, o origin, L licence, c commit, A arch)."""
+    with tarfile.open(image, "r:gz") as tar:
+        data = tar.extractfile("./lib/apk/db/installed").read().decode()
+    out = []
+    for record in data.split("\n\n"):
+        fields = dict(line.split(":", 1) for line in record.split("\n") if len(line) > 2 and line[1] == ":")
+        if "P" in fields:
+            out.append(fields)
+    return out
+
+
+def copyleft(expression):
+    """No alternative of the expression is free of the GPL, the LGPL and the MPL: its source must go with its binaries."""
+    return all(any(COPYLEFT.match(lid) for lid in alt) for alt in third_party.alternatives(expression))
+
+
+def recipe_values(image, recipe, carch):
+    """The recipe's `source` and `sha512sums`, as sh reads the APKBUILD inside the image, with no network."""
+    script = ('mkdir /r && cd /r && tar -xf - && . ./APKBUILD >/dev/null 2>&1; printf "%s\\n" "$source"; echo @@@; '
+              'printf "%s\\n" "$sha512sums"')
+    run = subprocess.run(["docker", "run", "--rm", "-i", "--network", "none", "-e", f"CARCH={carch}", image, "sh", "-c", script],
+                         input=recipe, capture_output=True, check=True)
+    source, sums = run.stdout.decode().split("@@@\n", 1)
+    entries = source.split()
+    checks = dict(reversed(line.split(None, 1)) for line in sums.strip().split("\n") if line.strip())
+    return entries, {name.strip(): digest for name, digest in checks.items()}
+
+
+def main(rootfs_dir):
+    with open(os.path.join(CI, "build-rootfs.sh"), encoding="utf-8") as f:
+        script = f.read()
+    alpine = re.search(r"(?m)^ALPINE=(\S+)$", script).group(1)
+    branch = re.search(r"(?m)^BRANCH=(\S+)$", script).group(1)
+    released = re.search(r"(?m)^RELEASED=(\S+)$", script).group(1)
+    import datetime
+    mtime = int(datetime.datetime.strptime(released, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc).timestamp())
+    images = sorted(f for f in os.listdir(rootfs_dir) if re.fullmatch(r"csqtt-rootfs-(amd64|arm64|armv7)\.tar\.gz", f))
+    if not images:
+        fail(f"no csqtt-rootfs-<arch>.tar.gz in {rootfs_dir}")
+    packages = {}  # (name, version) → fields, with the arches it is in
+    for image in images:
+        for p in installed(os.path.join(rootfs_dir, image)):
+            packages.setdefault((p["P"], p["V"]), {**p, "arches": set()})["arches"].add(p["A"])
+    origins = defaultdict(lambda: {"licences": set(), "arches": set(), "names": set()})  # (origin, commit, version)
+    for (name, version), p in packages.items():
+        o = origins[(p["o"], p["c"], version)]
+        o["licences"].add(p["L"])
+        o["arches"] |= p["arches"]
+        o["names"].add(name)
+    sourced = {key for key, o in origins.items() if any(copyleft(l) for l in o["licences"])}
+
+    base = next(i for i in images if "amd64" in i) if any("amd64" in i for i in images) else images[0]
+    tag = f"csqtt-rootfs-sources:{os.getpid()}"
+    subprocess.run(["docker", "import", os.path.join(rootfs_dir, base), tag], check=True, capture_output=True)
+    members = {}  # path in the archive → bytes
+    texts = {}  # licence text → (licence, [where it is])
+    try:
+        for origin, commit, version in sorted(sourced):
+            top = f"{origin}-{version}"
+            archive = tarfile.open(fileobj=io.BytesIO(fetch(APORTS.format(commit=commit, origin=origin))), mode="r:gz")
+            recipe_files = {}
+            for m in archive.getmembers():
+                rel = m.name.split(f"/main/{origin}/", 1)
+                if m.isreg() and len(rel) == 2:
+                    recipe_files[rel[1]] = archive.extractfile(m).read()
+            if "APKBUILD" not in recipe_files:
+                fail(f"{origin} at {commit}: no APKBUILD")
+            recipe = io.BytesIO()
+            with tarfile.open(fileobj=recipe, mode="w:") as t:
+                for name, data in sorted(recipe_files.items()):
+                    info = tarfile.TarInfo(name)
+                    info.size = len(data)
+                    t.addfile(info, io.BytesIO(data))
+            for name, data in recipe_files.items():
+                members[f"{top}/{name}"] = data
+            entries, sums = set(), {}
+            for arch in sorted(origins[(origin, commit, version)]["arches"]):
+                got, checks = recipe_values(tag, recipe.getvalue(), arch)
+                entries.update(got)
+                sums.update(checks)
+            for entry in sorted(entries):
+                if "://" not in entry:
+                    if entry not in recipe_files:
+                        fail(f"{origin}: the recipe names {entry}, which its directory does not hold")
+                    continue
+                name, url = entry.split("::", 1) if "::" in entry else (entry.rsplit("/", 1)[-1], entry)
+                if name not in sums:
+                    fail(f"{origin}: no sha512 for {name}")
+                data = None
+                for where in (DISTFILES.format(branch=branch, name=name), url):
+                    try:
+                        data = fetch(where)
+                    except Exception:
+                        continue
+                    if hashlib.sha512(data).hexdigest() == sums[name]:
+                        break
+                    data = None
+                if data is None:
+                    fail(f"{origin}: {name} is neither on Alpine's distfiles nor at {url} with the recipe's sha512")
+                members[f"{top}/{name}"] = data
+                for text_name, text in licence_texts(name, data):
+                    for lid, rx in TEXTS:
+                        if re.search(rx, text):
+                            texts.setdefault(text, (lid, []))[1].append(f"{top}/{name}: {text_name}")
+                            break
+    finally:
+        subprocess.run(["docker", "image", "rm", tag], capture_output=True)
+
+    needed = {lid for key in sourced for l in origins[key]["licences"] for alt in third_party.alternatives(l) for lid in alt
+              if COPYLEFT.match(lid)}
+    carried = {lid for lid, _ in texts.values()}
+    for lid, (path, said) in OWN_TEXTS.items():
+        if any(l.startswith(lid) for l in needed) and lid not in carried:
+            with open(os.path.join(CI, path), encoding="utf-8") as f:
+                texts[f.read()] = (lid, [said])
+            carried.add(lid)
+    missing = sorted(l for l in needed if not any(l.startswith(c) for c in carried))
+    if missing:
+        fail(f"no source carries the text of {missing}: add one")
+
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w:", format=tarfile.GNU_FORMAT) as tar:
+        for path in sorted(members):
+            info = tarfile.TarInfo(path)
+            info.size, info.mtime, info.mode = len(members[path]), mtime, 0o644
+            tar.addfile(info, io.BytesIO(members[path]))
+    sources = os.path.join(rootfs_dir, "csqtt-rootfs-sources.tar.gz")
+    with open(sources, "wb") as f:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=f, mtime=0, compresslevel=9) as gz:
+            gz.write(raw.getvalue())
+
+    lines = [
+        "CSQTT: Docker mode's root filesystem, its packages and their licences",
+        "",
+        f"csqtt-rootfs-<arch>.tar.gz is Alpine Linux {alpine}'s minirootfs with iptables and iproute2 installed (ci/build-rootfs.sh "
+        "in https://github.com/SanityProtocol/csqtt). Its packages keep their own licences, listed below. Each package whose "
+        "licence is the GNU GPL, the GNU LGPL or the MPL has its complete source in csqtt-rootfs-sources.tar.gz, beside this "
+        "file in the same release: Alpine's recipe (APKBUILD, patches and its own files, at the aports commit the package was "
+        "built from) and the upstream archives the recipe names, checked against its sha512 sums. The texts of those licences "
+        "follow the list, as the sources carry them.",
+        "",
+        "Generated by ci/rootfs-sources.py from the images' own package database.",
+        "",
+        "# Packages: name version · licence · source package · aports commit · its source in csqtt-rootfs-sources.tar.gz",
+    ]
+    for (name, version), p in sorted(packages.items()):
+        key = (p["o"], p["c"], version)
+        lines.append(f"- {name} {version} · {p['L']} · {p['o']} · {p['c'][:12]} · {'yes' if key in sourced else 'no (permissive)'}")
+    # each licence's text once (the sources' copies differ in the FSF's address and their layout; each stays whole in the
+    # sources archive), with every source that carries a copy of it
+    by_licence = defaultdict(list)
+    for text, (lid, where) in sorted(texts.items(), key=lambda kv: (kv[1][0], kv[1][1][0])):
+        by_licence[lid].append((text, where))
+    for lid, copies in sorted(by_licence.items()):
+        lines += ["", f"= {lid}: " + "; ".join(sorted(w for _, where in copies for w in where))]
+        lines += ["    " + l.rstrip() if l.strip() else "" for l in copies[0][0].replace("\r\n", "\n").strip("\n").split("\n")]
+    with open(os.path.join(rootfs_dir, "csqtt-rootfs-THIRD-PARTY.txt"), "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(lines).rstrip("\n") + "\n")
+    size = os.path.getsize(sources)
+    print(f"{sources}: {len(sourced)} source packages, {len(members)} files, {size} bytes, "
+          f"sha256 {hashlib.sha256(open(sources, 'rb').read()).hexdigest()}")
+
+
+def licence_texts(name, data):
+    """The top-level COPYING / LICENSE files of an upstream tar archive: [(path, text)]."""
+    if not re.search(r"\.tar(\.\w+)?$|\.tgz$", name):
+        return []
+    try:
+        archive = tarfile.open(fileobj=io.BytesIO(data), mode="r:*")
+    except tarfile.TarError:
+        return []
+    out = []
+    for m in archive.getmembers():
+        parts = m.name.strip("./").split("/")
+        if m.isreg() and len(parts) <= 2 and LICENCE_FILE.match(parts[-1]):
+            out.append((m.name, archive.extractfile(m).read().decode("utf-8", "replace")))
+    return out
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        sys.exit(__doc__)
+    main(sys.argv[1])
