@@ -354,6 +354,9 @@ struct ClientInfo {
     routing_rule_id: String,
     #[serde(default)]
     link: String,
+    /// card p3-swg-server §4: the link for other apps, only while it differs from `link`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    link_plain: Option<String>,
     #[serde(default)]
     sub_uuid: String,
     #[serde(default)]
@@ -576,6 +579,33 @@ fn make_entry_link(
 ) -> String {
     let (own, token_mode, owner) = db.entry_link_inputs(entry);
     make_client_link(host, port, password, own, token_mode, owner, db.vk_calls(), &crate::teams_links::link_calls(db), &link_title(db, Some(entry), host))
+}
+
+/// Whether this server's links carry keys our app alone reads (card p3-swg-server §4): the way of calls, the server's VK
+/// Teams links and Dion room, the provider. MCRF Android 2.1.1 refuses a link with any key it does not know
+/// (CsqttLinkQuery.kt: `v host peer password hashes token workers name`), so a client on another app needs a link without them.
+fn links_carry_app_keys(db: &model::Database) -> bool {
+    db.vk_calls() != model::VK_CALLS_OWN || crate::teams_links::link_calls(db) != crate::teams_links::LinkCalls::default()
+}
+
+/// «Для других приложений» (card p3-swg-server §4; the operator, 2026-12-16: «B, but rename the csqtt link header "Ссылка
+/// для CSQTT"»): the owner's link as every app takes it — the same hashes, password and title, none of our app's keys — or
+/// None while the link carries none of them, and so is every app's already.
+fn make_main_link_plain(host: &str, port: u16, db: &model::Database) -> Option<String> {
+    links_carry_app_keys(db).then(|| {
+        let (own, token_mode, owner) = db.main_link_inputs();
+        let calls = crate::teams_links::LinkCalls::default();
+        make_client_link(host, port, &db.main_password, own, token_mode, owner, model::VK_CALLS_OWN, &calls, &link_title(db, None, host))
+    })
+}
+
+/// The same for a client's link.
+fn make_entry_link_plain(host: &str, port: u16, password: &str, entry: &model::PasswordEntry, db: &model::Database) -> Option<String> {
+    links_carry_app_keys(db).then(|| {
+        let (own, token_mode, owner) = db.entry_link_inputs(entry);
+        let calls = crate::teams_links::LinkCalls::default();
+        make_client_link(host, port, password, own, token_mode, owner, model::VK_CALLS_OWN, &calls, &link_title(db, Some(entry), host))
+    })
 }
 
 const CAESAR_SHIFT: u8 = 47;
@@ -1914,6 +1944,7 @@ fn entry_client_info(
         group_id: entry.group_id.clone(),
         routing_rule_id: entry.routing_rule_id.clone(),
         link: make_entry_link(host, peer_port, password, entry, db),
+        link_plain: make_entry_link_plain(host, peer_port, password, entry, db),
         sub_uuid: entry.sub_uuid.clone(),
         workers: entry.workers,
         device_limit: Some(entry.device_limit()),
@@ -1952,6 +1983,7 @@ fn owner_client_info(
         group_id: String::new(),
         routing_rule_id: db.main_routing_rule_id.clone(),
         link: make_main_link(host, peer_port, db),
+        link_plain: make_main_link_plain(host, peer_port, db),
         sub_uuid: db.main_sub_uuid.clone(),
         workers: db.main_workers,
         device_limit: None,
@@ -3377,12 +3409,16 @@ fn html_escape(input: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-fn render_client_sub_html(client_name: &str, csqtt_link: &str) -> String {
+fn render_client_sub_html(client_name: &str, csqtt_link: &str, plain_link: Option<&str>) -> String {
     let name_esc = html_escape(client_name);
     let link_esc = html_escape(csqtt_link);
+    // card p3-swg-server §4: the link for other apps and «Ссылка для CSQTT» over the first, only while the two differ. The
+    // name goes in last: a name that reads like one of the page's parts stays a name
     public_page(CLIENT_SUB_HTML)
-        .replace("__CLIENT_NAME__", &name_esc)
+        .replace("__CSQTT_LINK_PLAIN__", &html_escape(plain_link.unwrap_or_default()))
+        .replace("__PLAIN_HIDDEN__", if plain_link.is_some() { "" } else { " hidden" })
         .replace("__CSQTT_LINK__", &link_esc)
+        .replace("__CLIENT_NAME__", &name_esc)
 }
 
 fn render_group_sub_html(group_name: &str, clients_json: &str, count: usize) -> String {
@@ -3422,7 +3458,8 @@ async fn client_sub_page(
     {
         let main_peer_port = state.app.listen.port();
         let link = make_main_link(&host, main_peer_port, &db);
-        return Html(render_client_sub_html("Владелец", &link)).into_response();
+        let plain = make_main_link_plain(&host, main_peer_port, &db);
+        return Html(render_client_sub_html("Владелец", &link, plain.as_deref())).into_response();
     }
 
     let client_entry = db
@@ -3441,12 +3478,13 @@ async fn client_sub_page(
         entry.dtls_port
     };
     let link = make_entry_link(&host, client_peer_port, password, entry, &db);
+    let plain = make_entry_link_plain(&host, client_peer_port, password, entry, &db);
     let client_name = if entry.name.is_empty() {
         "Клиент".to_string()
     } else {
         entry.name.clone()
     };
-    Html(render_client_sub_html(&client_name, &link)).into_response()
+    Html(render_client_sub_html(&client_name, &link, plain.as_deref())).into_response()
 }
 
 async fn client_sub_json(
@@ -3524,6 +3562,9 @@ async fn client_sub_json(
 struct GroupSubClientItem {
     name: String,
     link: String,
+    /// card p3-swg-server §4: the link for other apps — the page's alone (the feed is our app's), only while it differs
+    #[serde(skip_serializing_if = "Option::is_none")]
+    link_plain: Option<String>,
     sub_uuid: String,
 }
 
@@ -3563,6 +3604,7 @@ async fn group_sub_page(
             };
             let link =
                 make_entry_link(&host, client_peer_port, password, entry, &db);
+            let link_plain = make_entry_link_plain(&host, client_peer_port, password, entry, &db);
             let name = if entry.name.is_empty() {
                 "Клиент".to_string()
             } else {
@@ -3571,6 +3613,7 @@ async fn group_sub_page(
             items.push(GroupSubClientItem {
                 name,
                 link,
+                link_plain,
                 sub_uuid: entry.sub_uuid.clone(),
             });
         }
@@ -3629,6 +3672,7 @@ async fn group_sub_json(
             items.push(GroupSubClientItem {
                 name,
                 link,
+                link_plain: None,
                 sub_uuid: entry.sub_uuid.clone(),
             });
         }
@@ -4006,6 +4050,7 @@ async fn group_admin_data_get(
     for (_pass, p_entry) in &db.passwords {
         if p_entry.group_id == group.id {
             let link = make_entry_link(&host, peer_port, _pass, p_entry, &db);
+            let link_plain = make_entry_link_plain(&host, peer_port, _pass, p_entry, &db);
             clients.push(serde_json::json!({
                 "password": _pass,
                 "name": p_entry.name,
@@ -4024,6 +4069,7 @@ async fn group_admin_data_get(
                 "sub_uuid": p_entry.sub_uuid,
                 "workers": p_entry.workers.unwrap_or(0),
                 "link": link,
+                "link_plain": link_plain,
             }));
         }
     }
@@ -6286,6 +6332,10 @@ const CLIENT_SUB_HTML: &str = r##"<!DOCTYPE html>
             color: var(--text-main);
             background: var(--surface-hover);
         }
+        .link-block { width: 100%; display: flex; flex-direction: column; gap: 6px; text-align: left; }
+        .row-label { font-size: 13px; color: var(--text-muted); padding-left: 2px; }
+        .row-hint { font-size: 12.5px; color: var(--text-muted); padding-left: 2px; }
+        [hidden] { display: none !important; }
         .qr-box {
             background: #ffffff;
             padding: 12px;
@@ -6372,11 +6422,25 @@ const CLIENT_SUB_HTML: &str = r##"<!DOCTYPE html>
         </div>
         <div style="display: flex; flex-direction: column; align-items: center; gap: 16px; margin: 16px 0;">
             <div id="qrCodeContainer" class="qr-box"></div>
-            <div style="width: 100%; display: flex; gap: 8px; align-items: center;">
-                <input id="qrDlgLink" readonly="" value="__CSQTT_LINK__" style="flex: 1; height: 42px; font-size: 12px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; padding: 0 10px; background: var(--surface-hover); color: var(--text-muted); border-radius: 8px; border: 1px solid var(--border);" onclick="this.select()">
-                <button class="btn btn-ghost" id="qrDlgCopyBtn" onclick="copyQrDlgLink(this)" style="height: 42px; width: 44px; padding: 0; display: flex; align-items: center; justify-content: center; flex-shrink: 0; background: #27272a; border: 1px solid #3f3f46; color: #ffffff; border-radius: 8px;" title="Копировать ссылку">
-                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
-                </button>
+            <div class="link-block">
+                <div class="row-label"__PLAIN_HIDDEN__>Ссылка для CSQTT</div>
+                <div style="width: 100%; display: flex; gap: 8px; align-items: center;">
+                    <input id="qrDlgLink" readonly="" value="__CSQTT_LINK__" style="flex: 1; height: 42px; font-size: 12px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; padding: 0 10px; background: var(--surface-hover); color: var(--text-muted); border-radius: 8px; border: 1px solid var(--border);" onclick="this.select()">
+                    <button class="btn btn-ghost" id="qrDlgCopyBtn" onclick="copyQrDlgLink(this)" style="height: 42px; width: 44px; padding: 0; display: flex; align-items: center; justify-content: center; flex-shrink: 0; background: #27272a; border: 1px solid #3f3f46; color: #ffffff; border-radius: 8px;" title="Копировать ссылку">
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+                    </button>
+                </div>
+            </div>
+            <!-- card p3-swg-server §4: the link for other apps, only while it differs from the first -->
+            <div class="link-block"__PLAIN_HIDDEN__>
+                <div class="row-label">Для других приложений</div>
+                <div style="width: 100%; display: flex; gap: 8px; align-items: center;">
+                    <input id="qrDlgLinkPlain" readonly="" value="__CSQTT_LINK_PLAIN__" style="flex: 1; height: 42px; font-size: 12px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; padding: 0 10px; background: var(--surface-hover); color: var(--text-muted); border-radius: 8px; border: 1px solid var(--border);" onclick="this.select()">
+                    <button class="btn btn-ghost" onclick="copyQrDlgLink(this, 'qrDlgLinkPlain')" style="height: 42px; width: 44px; padding: 0; display: flex; align-items: center; justify-content: center; flex-shrink: 0; background: #27272a; border: 1px solid #3f3f46; color: #ffffff; border-radius: 8px;" title="Копировать ссылку">
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+                    </button>
+                </div>
+                <div class="row-hint">Без звонков сервера: их знает только приложение CSQTT.</div>
             </div>
         </div>
         <div class="dlg-actions" style="justify-content: center; display: flex; margin-top: 16px;">
@@ -6418,8 +6482,8 @@ const CLIENT_SUB_HTML: &str = r##"<!DOCTYPE html>
                 return false;
             }
         }
-        async function copyQrDlgLink(btn) {
-            const link = document.getElementById('qrDlgLink')?.value || '';
+        async function copyQrDlgLink(btn, field) {
+            const link = document.getElementById(field || 'qrDlgLink')?.value || '';
             if (!link) return;
             if (await copyToClipboard(link)) {
                 if (btn) {
@@ -6596,6 +6660,8 @@ const GROUP_SUB_HTML: &str = r##"<!DOCTYPE html>
             height: 100%;
             display: block;
         }
+        .row-label { width: 100%; text-align: left; font-size: 13px; color: var(--text-muted); padding-left: 2px; margin-bottom: 6px; }
+        .row-hint { width: 100%; text-align: left; font-size: 12.5px; color: var(--text-muted); padding-left: 2px; margin: -6px 0 12px; }
         .input-row {
             width: 100%;
             display: flex;
@@ -6776,12 +6842,21 @@ const GROUP_SUB_HTML: &str = r##"<!DOCTYPE html>
                     </div>
                     <hr class="divider">
                     <div class="qr-box" id="qr-box-${idx}"></div>
+                    ${c.link_plain ? '<div class="row-label">Ссылка для CSQTT</div>' : ''}
                     <div class="input-row">
                         <input class="link-input" readonly value="${esc(c.link)}" onclick="this.select()">
                         <button class="btn btn-copy" onclick="copyCardLink(this, '${esc(c.link)}')" title="Копировать ссылку">
                             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
                         </button>
                     </div>
+                    ${c.link_plain ? `<div class="row-label">Для других приложений</div>
+                    <div class="input-row">
+                        <input class="link-input" readonly value="${esc(c.link_plain)}" onclick="this.select()">
+                        <button class="btn btn-copy" onclick="copyCardLink(this, '${esc(c.link_plain)}')" title="Копировать ссылку">
+                            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+                        </button>
+                    </div>
+                    <div class="row-hint">Без звонков сервера: их знает только приложение CSQTT.</div>` : ''}
                     <a href="${esc(c.link)}" class="btn btn-primary">Подключить в приложении CSQTT</a>
                 </div>
                 `;
@@ -6940,11 +7015,19 @@ const GROUP_ADMIN_HTML: &str = concat!(
         </div>
         <div id="qrCodeContainer"></div>
         <div class="input-group">
-            <label for="qrDlgLink">Ссылка</label>
+            <label for="qrDlgLink" id="qrDlgLinkLabel">Ссылка</label>
             <div class="field-row">
                 <input type="text" id="qrDlgLink" class="mono" readonly onclick="this.select()">
                 <button class="ib sm" onclick="copyQrLink()" title="Копировать" aria-label="Копировать ссылку"><svg class="ic" aria-hidden="true"><use href="#i-copy"></use></svg></button>
             </div>
+        <div class="input-group" id="qrDlgPlainGroup" style="display: none; margin-top: 8px;">
+            <label for="qrDlgLinkPlain">Для других приложений</label>
+            <div class="field-row">
+                <input type="text" id="qrDlgLinkPlain" class="mono" readonly onclick="this.select()">
+                <button class="ib sm" onclick="copyQrLink('qrDlgLinkPlain')" title="Копировать" aria-label="Копировать ссылку для других приложений"><svg class="ic" aria-hidden="true"><use href="#i-copy"></use></svg></button>
+            </div>
+            <span class="hint">Без звонков сервера: их знает только приложение CSQTT.</span>
+        </div>
         </div>
         <div class="dlg-actions">
             <button class="btn btn-wide" onclick="document.getElementById('qrDlg').close()">Закрыть</button>
@@ -7359,7 +7442,16 @@ const GROUP_ADMIN_HTML: &str = concat!(
             document.getElementById('qrDlgLink').value = link;
             const container = document.getElementById('qrCodeContainer');
             container.innerHTML = generateQrSvg(link);
+            showPlainLink(activeClient.link_plain);
             document.getElementById('qrDlg').showModal();
+        }
+
+        // card p3-swg-server §4: the link for other apps under the client's own, only while the two differ; the first is
+        // then «Ссылка для CSQTT»
+        function showPlainLink(plain) {
+            document.getElementById('qrDlgPlainGroup').style.display = plain ? '' : 'none';
+            document.getElementById('qrDlgLinkPlain').value = plain || '';
+            document.getElementById('qrDlgLinkLabel').textContent = plain ? 'Ссылка для CSQTT' : 'Ссылка';
         }
 
         async function copyClientSubLink(subUuid, btn) {
@@ -7379,8 +7471,8 @@ const GROUP_ADMIN_HTML: &str = concat!(
             }
         }
 
-        async function copyQrLink() {
-            const link = document.getElementById('qrDlgLink')?.value || '';
+        async function copyQrLink(field) {
+            const link = document.getElementById(field || 'qrDlgLink')?.value || '';
             if (await copyToClipboard(link)) {
                 showToast('Ссылка скопирована');
             }
@@ -7660,6 +7752,7 @@ const GROUP_ADMIN_HTML: &str = concat!(
             document.getElementById('qrDlgLink').value = link;
             const container = document.getElementById('qrCodeContainer');
             container.innerHTML = generateQrSvg(link);
+            showPlainLink(client.link_plain);
             document.getElementById('qrDlg').showModal();
         }
 
@@ -8583,11 +8676,19 @@ const PANEL_HTML: &str = concat!(
         </div>
         <div id="qrCodeContainer"></div>
         <div class="input-group">
-            <label for="qrDlgLink">Ссылка</label>
+            <label for="qrDlgLink" id="qrDlgLinkLabel">Ссылка</label>
             <div class="field-row">
                 <input id="qrDlgLink" class="mono" readonly onclick="this.select()">
                 <button class="ib sm" id="qrDlgCopyBtn" onclick="copyQrDlgLink(this)" title="Копировать ссылку" aria-label="Копировать ссылку"><svg class="ic" aria-hidden="true"><use href="#i-copy"></use></svg></button>
             </div>
+        </div>
+        <div class="input-group" id="qrDlgPlainGroup" style="display: none;">
+            <label for="qrDlgLinkPlain">Для других приложений</label>
+            <div class="field-row">
+                <input id="qrDlgLinkPlain" class="mono" readonly onclick="this.select()">
+                <button class="ib sm" onclick="copyQrDlgLink(this, 'qrDlgLinkPlain')" title="Копировать ссылку" aria-label="Копировать ссылку для других приложений"><svg class="ic" aria-hidden="true"><use href="#i-copy"></use></svg></button>
+            </div>
+            <span class="hint">Без звонков сервера: их знает только приложение CSQTT.</span>
         </div>
         <div class="dlg-actions">
             <button class="btn btn-wide" onclick="document.getElementById('qrDlg').close()">Закрыть</button>
@@ -12559,7 +12660,16 @@ const PANEL_HTML: &str = concat!(
             if (linkInput) linkInput.value = link;
             const container = document.getElementById('qrCodeContainer');
             if (container) container.innerHTML = generateQrSvg(link);
+            showPlainLink(client.link_plain);
             document.getElementById('qrDlg').showModal();
+        }
+
+        // card p3-swg-server §4: the link for other apps under the client's own, only while the two differ; the first is
+        // then «Ссылка для CSQTT»
+        function showPlainLink(plain) {
+            document.getElementById('qrDlgPlainGroup').style.display = plain ? '' : 'none';
+            document.getElementById('qrDlgLinkPlain').value = plain || '';
+            document.getElementById('qrDlgLinkLabel').textContent = plain ? 'Ссылка для CSQTT' : 'Ссылка';
         }
 
         function openQrModalForActiveClient() {
@@ -12568,8 +12678,8 @@ const PANEL_HTML: &str = concat!(
             }
         }
 
-        async function copyQrDlgLink(btn) {
-            const link = document.getElementById('qrDlgLink')?.value || '';
+        async function copyQrDlgLink(btn, field) {
+            const link = document.getElementById(field || 'qrDlgLink')?.value || '';
             if (await copyToClipboard(link)) {
                 if (btn) {
                     btn.style.color = 'var(--ok)';
@@ -12911,6 +13021,61 @@ pub(crate) mod tests {
         assert!(decrypt_csqtt_link(&super::make_main_link("1.2.3.4", 46000, &db)).unwrap().contains("&calls=server"));
         db.vk_calls = "anything".to_owned();
         assert_eq!(db.vk_calls(), "own");
+    }
+
+    /// Card p3-swg-server §4: MCRF Android 2.1.1 refuses a csqtt link with any key but `v host peer password hashes token
+    /// workers name`. While the server's links carry our app's keys (a way of calls, VK Teams links, a Dion room, Dion as the
+    /// provider) the panel and the pages also give a link for other apps: the same link with none of them. With none, no
+    /// second link (the one is every app's); the feeds, read by our app, never carry it.
+    #[test]
+    fn a_link_for_other_apps_carries_none_of_our_apps_keys_and_only_while_the_link_does() {
+        const MCRF: [&str; 8] = ["v", "host", "peer", "password", "hashes", "token", "workers", "name"];
+        let keys = |link: &str| -> Vec<String> {
+            let payload = decrypt_csqtt_link(link).unwrap();
+            let query = payload.split_once('?').unwrap().1.to_owned();
+            query.split('&').map(|pair| pair.split('=').next().unwrap().to_owned()).collect()
+        };
+        let mut db = crate::model::Database { main_password: "owner-main-password".into(), ..Default::default() };
+        let entry = crate::model::PasswordEntry { vk_hashes: "vkhash0123456789".into(), name: "Маша".into(), ..Default::default() };
+        let plain = |db: &crate::model::Database| super::make_entry_link_plain("1.2.3.4", 46000, "client-pass-0001", &entry, db);
+        assert_eq!((plain(&db), super::make_main_link_plain("1.2.3.4", 46000, &db)), (None, None), "«Свой звонок» on VK: one link");
+        assert!(super::entry_client_info(&db, "1.2.3.4", 46000, 0, "client-pass-0001", &entry).link_plain.is_none());
+        let teams = crate::vk_teams::link_of("abcdefghijklmnopqrstuvwxyz012345");
+        for (calls, prov, room, teams) in [
+            (crate::model::VK_CALLS_HASHES, "", "", ""),
+            (crate::model::VK_CALLS_SERVER, "", "", ""),
+            ("", crate::model::PROV_DION, "", ""),
+            (crate::model::VK_CALLS_HASHES, crate::model::PROV_DION, "kqz-mtr-wpa", teams.as_str()),
+        ] {
+            (db.vk_calls, db.prov, db.dion_room, db.teams_links) = (calls.into(), prov.into(), room.into(), teams.into());
+            let case = format!("{calls}/{prov}/{room}/{teams}");
+            let full = make_entry_link("1.2.3.4", 46000, "client-pass-0001", &entry, &db);
+            assert!(keys(&full).iter().any(|key| ["calls", "teams", "dion", "prov"].contains(&key.as_str())), "{case}");
+            let other = plain(&db).expect(&case);
+            assert_eq!(keys(&other), ["v", "host", "peer", "password", "hashes", "name"], "{case}: every key one MCRF takes");
+            assert!(keys(&other).iter().all(|key| MCRF.contains(&key.as_str())));
+            // the same link but for those keys: its hashes and title as they are
+            let strip = |payload: String| {
+                payload.split('&').filter(|pair| !["calls=", "teams=", "dion=", "prov="].iter().any(|key| pair.starts_with(key))).collect::<Vec<_>>().join("&")
+            };
+            assert_eq!(strip(decrypt_csqtt_link(&full).unwrap()), decrypt_csqtt_link(&other).unwrap(), "{case}");
+            let owner = super::make_main_link_plain("1.2.3.4", 46000, &db).expect(&case);
+            assert!(keys(&owner).iter().all(|key| MCRF.contains(&key.as_str())), "{case}: the owner's too");
+            let info = super::entry_client_info(&db, "1.2.3.4", 46000, 0, "client-pass-0001", &entry);
+            assert_eq!(serde_json::to_value(&info).unwrap()["link_plain"], other.as_str(), "{case}: the clients list says it");
+        }
+        // the pages: the second link and «Ссылка для CSQTT» only while there is one
+        let page = super::render_client_sub_html("Маша", "csqtt://full", Some("csqtt://plain"));
+        assert!(page.contains(r#"value="csqtt://plain""#) && page.contains(r#"<div class="row-label">Ссылка для CSQTT</div>"#));
+        assert!(!page.contains("__PLAIN_HIDDEN__") && !page.contains("__CSQTT_LINK_PLAIN__"));
+        let page = super::render_client_sub_html("Маша", "csqtt://full", None);
+        assert!(page.contains(r#"<div class="row-label" hidden>Ссылка для CSQTT</div>"#) && page.contains(r#"<div class="link-block" hidden>"#));
+        let item = super::GroupSubClientItem { name: "Маша".into(), link: "csqtt://full".into(), link_plain: None, sub_uuid: "s".into() };
+        assert!(serde_json::to_value(&item).unwrap().get("link_plain").is_none(), "the feed's item carries one link");
+        for (page, call) in [(PANEL_HTML, "showPlainLink(client.link_plain);"), (GROUP_ADMIN_HTML, "showPlainLink(activeClient.link_plain);")] {
+            assert!(page.contains(call) && page.contains(r#"id="qrDlgPlainGroup""#) && page.contains("'Ссылка для CSQTT'"));
+        }
+        assert!(super::GROUP_SUB_HTML.contains("${c.link_plain ? `<div class=\"row-label\">Для других приложений</div>"));
     }
 
     #[test]
@@ -14210,8 +14375,11 @@ pub(crate) mod tests {
             assert!(!page.contains("__PWA_ICON__") && !page.contains("__QRCODE_JS__") && !page.contains("og:image"));
         }
         // the templates' own names go in after the page's parts: a name that reads like a part stays a name
-        let page = super::render_client_sub_html("__QRCODE_JS__", "csqtt://x");
+        let page = super::render_client_sub_html("__QRCODE_JS__", "csqtt://x", None);
         assert!(page.contains("<title>Подписка: __QRCODE_JS__</title>"));
+        // card p3-swg-server: the link parts too
+        let page = super::render_client_sub_html("__PLAIN_HIDDEN__ __CSQTT_LINK__", "csqtt://x", None);
+        assert!(page.contains("<title>Подписка: __PLAIN_HIDDEN__ __CSQTT_LINK__</title>"));
         let _ = std::fs::remove_dir_all(&app.config_dir);
     }
 }
