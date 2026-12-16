@@ -1627,11 +1627,13 @@ async fn run_allocated_session(
                 bail!("TURN-аллокация закрылась, пока поток ждал сервер");
             }
         }
-        // a restarted server knows this address no more: under its lock a fresh check opens it for the hello
-        if !opened
-            && let Some(check) = allocation.ice().and_then(|ice| ice.reopen())
-        {
-            send_ice(&shared, &check).await;
+        if !opened {
+            // the allocation's last session left its keys installed: this handshake goes in the clear, as the first did
+            install_cipher_pair(&shared, (Arc::new(SessionCipher::Plain), Arc::new(SessionCipher::Plain)));
+            // a restarted server knows this address no more: under its lock a fresh check opens it for the hello
+            if let Some(check) = allocation.ice().and_then(|ice| ice.reopen()) {
+                send_ice(&shared, &check).await;
+            }
         }
         opened = false;
         let mut writer_transport = TransportWriter::new(shared.clone());

@@ -3357,6 +3357,9 @@ async fn getconf_timeout_recovers_without_terminating_the_tunnel() {
     let password: Arc<str> = Arc::from("e2e-local-password-20260830");
     let wrap_key = derive_wrap_key(&password).unwrap();
     let stats = Arc::new(Stats::default());
+    // card p3-server-gone: the streams are of a run whose other stream holds a session — an unanswered GETCONF then ends
+    // the session, as here; a start with none waits for its server (a_start_whose_server_is_never_heard_from_…)
+    stats.active_connections.store(1, Ordering::Relaxed);
     let (dispatcher, local_port) = Dispatcher::start(
         "127.0.0.1:0",
         None,
@@ -4646,6 +4649,10 @@ async fn assert_session_refused(
     let cancel = CancellationToken::new();
     let pool = PacketPool::new(96);
     let stats = Arc::new(Stats::default());
+    // card p3-server-gone: the stream is one of a run whose other stream holds a session — a start nothing answers then
+    // ends in its GETCONF's timeout, as before; a start with none waits for its server (the operator 2026-12-16: «Same
+    // wait for all», a down server, a password the server does not know and a WRAP start to «Только DTLS» alike)
+    stats.active_connections.store(1, Ordering::Relaxed);
     let wrap_key = derive_wrap_key(wrap_pwd).unwrap();
     let (dispatcher, local_port) = Dispatcher::start(
         "127.0.0.1:0",
