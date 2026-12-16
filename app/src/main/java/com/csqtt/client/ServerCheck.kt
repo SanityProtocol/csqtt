@@ -714,13 +714,16 @@ internal object InstanceViews {
                 "«Обновить с сервера» прочитает данные с сервера"
         }
         val first = entry.offers.firstOrNull { !it.folded }?.action
+        // a move turns on what the build it replaces did not keep (the confirm's orange lines, ProtectionLines): a 2.5 store
+        // reads «Защита от сканеров» and «Только DTLS» as on, so the apps without the checks stop connecting — where the
+        // installed build keeps both, its clients connect as before (card p3-prepublish)
+        val moved = if (ProtectionLines.of(entry.installation.build).isEmpty()) "клиенты подключатся как раньше" else CUT_BY_MOVE
         return when {
             first == Action.UPDATE_FROM_21 -> "После обновления клиенты 2.1 перестанут подключаться: им нужна новая ссылка"
             first == Action.REPAIR && entry.installation.owner == Owner.OURS -> "«Починить» ставит тот же выпуск заново, база клиентов остаётся"
-            first == Action.REPAIR -> "«Починить» перенесёт сервер на $carried с клиентами и паролями"
+            first == Action.REPAIR -> "«Починить» перенесёт сервер на $carried с клиентами и паролями; $moved"
             first == Action.RESTORE -> "«Восстановить» вернёт сервер под тем же именем, с паролями клиентов"
-            first == Action.UPDATE && entry.installation.owner != Owner.OURS ->
-                "Переедет на $carried с клиентами и паролями; клиенты 2.5 подключатся как раньше"
+            first == Action.UPDATE && entry.installation.owner != Owner.OURS -> "Переедет на $carried с клиентами и паролями; $moved"
             // what the phone holds for it, never «подключён»: that word is the VPN's alone (§0 item 26, R1)
             profiles.size == 1 -> "Профиль на телефоне: «${profiles.single().name}»"
             profiles.size > 1 -> "Профили на телефоне: " + profiles.joinToString(", ") { "«${it.name}»" }
@@ -753,6 +756,13 @@ internal object InstanceViews {
         return ShownAction(offer.action, text, sub, primary = offer.recommended && !destroys, danger = destroys)
     }
 }
+
+/**
+ * What a move of another install costs where it turns the protections on, and where they are switched off again (card
+ * p3-prepublish; no product named). The server panel's «Защита от сканеров» holds both: «Проверка по DTLS» lets an old app
+ * on DTLS back, «Только DTLS» one on WRAP — the card's name covers both (the operator, 2026-12-16: «A1»).
+ */
+internal const val CUT_BY_MOVE = "старые приложения перестанут подключаться, пока в панели сервера включена «Защита от сканеров»"
 
 /** The check's notice under its VPS's name in the header (card p3-notices-look). */
 internal const val SERVER_CHECK_READY = "Проверка готова"

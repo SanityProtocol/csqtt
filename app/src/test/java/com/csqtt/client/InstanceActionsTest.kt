@@ -81,8 +81,31 @@ class InstanceActionsTest {
         assertEquals(listOf("Обновить"), view.row())
         assertEquals(listOf("Удалить"), view.menu())
         assertNull(view.qualifier)
-        assertEquals("Переедет на 2.6.0 с клиентами и паролями; клиенты 2.5 подключатся как раньше", view.note)
+        assertEquals("Переедет на 2.6.0 с клиентами и паролями; старые приложения перестанут подключаться, пока в панели сервера " +
+            "включена «Защита от сканеров»", view.note)
         assertTrue(view.sub, view.sub.contains("UDP 46000 · панель 46002"))
+    }
+
+    /**
+     * Card p3-prepublish: «клиенты 2.5 подключатся как раньше» was false — the move turns on «Защита от сканеров» and «Только
+     * DTLS» where the installed build did not keep them (its 2.5 store reads both as on), as the confirm says in orange. The
+     * note says so for an update and a repair of someone else's install alike, and «как раньше» only where the build keeps both.
+     */
+    @Test
+    fun `a stock server's move says the old apps stop connecting, unless its build keeps both protections`() {
+        fun stock(base: String, exe: String = "") =
+            views(Reports.report(base, edit = { if (it.startsWith("CSQTT_INV|exe|")) it + exe else it })).single()
+        val cut = "старые приложения перестанут подключаться, пока в панели сервера включена «Защита от сканеров»"
+        assertEquals("Переедет на 2.6.0 с клиентами и паролями; $cut", stock("v253main-systemd-noble").note)
+        assertEquals("card 6's lock alone: «Только DTLS» still turns on", "Переедет на 2.6.0 с клиентами и паролями; $cut",
+            stock("v253main-systemd-noble", "|lock=1|dtls=0").note)
+        assertEquals("Переедет на 2.6.0 с клиентами и паролями; клиенты подключатся как раньше",
+            stock("v253main-systemd-noble", "|lock=1|dtls=1").note)
+        val broken = stock("v253main-systemd-noble+B2")
+        assertEquals(listOf("Починить"), broken.row())
+        assertEquals("«Починить» перенесёт сервер на 2.6.0 с клиентами и паролями; $cut", broken.note)
+        // the words name no product (the operator, 2026-12-15)
+        assertFalse(cut, listOf("iPhone", "csq-socks", "MRTT", "Rawline", "2.5").any { it in cut })
     }
 
     @Test

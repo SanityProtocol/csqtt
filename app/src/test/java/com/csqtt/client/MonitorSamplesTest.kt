@@ -105,6 +105,9 @@ class MonitorSamplesTest {
         assertEquals("−1,2", signedFigure(-1229))
         assertEquals("Gooby · NOTICE", licenceHeading("Gooby-NOTICE.txt"))
         assertEquals("CSQTT · LICENSE", licenceHeading("CSQTT-LICENSE"))
+        // a component's own name keeps its hyphens (card p3-prepublish)
+        assertEquals("primp-rustls · LICENSE", licenceHeading("primp-rustls-LICENSE"))
+        assertEquals("netstack-smoltcp · LICENSE", licenceHeading("netstack-smoltcp-LICENSE"))
     }
 
     @Test

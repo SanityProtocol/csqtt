@@ -1,5 +1,6 @@
 package com.csqtt.client
 
+import com.csqtt.client.ui.settings.licenceHeading
 import com.csqtt.client.ui.settings.reflowLicence
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -64,16 +65,43 @@ class AboutLinksTest {
     @Test
     fun `the shipped licences lose no word, and their notices keep their header lines`() {
         val files = assets().listFiles()!!.sortedBy { it.name }
-        assertEquals(5, files.size)
+        assertEquals(10, files.size)
         for (file in files) {
             val text = file.readText()
             val words = { t: String -> t.split(Regex("\\s+")).filter(String::isNotEmpty).sorted() }
             assertEquals(file.name, words(text), words(reflowLicence(text)))
         }
-        val primp = reflowLicence(File(assets(), "primp-LICENSE").readText())
-        assertTrue(primp, primp.contains("\nUpstream source: ") && primp.contains("\nLicense: "))
+        // a component's licence opens with its name and version, where it comes from and its licence, each on its own line,
+        // and keeps its copyright line (card p3-prepublish: primp's had lost it)
+        for (file in files.filter { it.name.endsWith("-LICENSE") && !it.name.startsWith("CSQTT") }) {
+            val text = reflowLicence(file.readText())
+            assertTrue(file.name, text.contains("\nUpstream source: ") && text.contains("\nLicense: ") && text.contains("\nCopyright "))
+        }
         val gooby = reflowLicence(File(assets(), "Gooby-NOTICE.txt").readText())
         assertTrue(gooby, Regex("\n-{3,}\nSource: ").containsMatchIn(gooby))
+    }
+
+    private fun repo(path: String): File = listOf(File(path), File("../$path")).first(File::exists)
+
+    /**
+     * Card p3-prepublish: NOTICE and the app's «Лицензии» agree both ways — every component the app ships a licence for is
+     * named in NOTICE, every component NOTICE lists ships its licence, and every crate vendored in rust-client/vendor is
+     * listed in NOTICE and carries its licence beside it.
+     */
+    @Test
+    fun `NOTICE and the shipped licences name the same components, every vendored crate among them`() {
+        val notice = repo("NOTICE").readText()
+        val shipped = assets().list()!!.toSet()
+        val named = { name: String -> Regex("(?<![\\w-])${Regex.escape(name)}(?![\\w-])").containsMatchIn(notice) }
+        for (component in shipped.map { licenceHeading(it).substringBefore(" · ") }.toSet() - "CSQTT") assertTrue(component, named(component))
+        val listed = Regex("^- (\\S+) ", RegexOption.MULTILINE).findAll(notice).map { it.groupValues[1] }.toList()
+        assertEquals(emptyList<String>(), listed.filterNot { "$it-LICENSE" in shipped })
+        val vendored = repo("rust-client/vendor").listFiles()!!.filter(File::isDirectory)
+        assertTrue(vendored.size >= 5)
+        for (crate in vendored) {
+            assertTrue(crate.name, crate.name in listed)
+            assertTrue(crate.name, crate.list()!!.any { it.startsWith("LICENSE") })
+        }
     }
 
     @Test

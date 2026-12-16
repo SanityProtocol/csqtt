@@ -198,9 +198,12 @@ internal fun reflowLicence(text: String): String =
 private val ITEM = Regex("^(\\(?[0-9a-zA-Z]{1,3}[.)]\\s|[-*\u2022]\\s|-{3,}$|[A-Z][A-Za-z ]{0,24}:\\s|Copyright|https?://)")
 private val SPACES = Regex(" {2,}")
 
-/** «Gooby-NOTICE.txt» → «Gooby · NOTICE», «primp-LICENSE» → «primp · LICENSE». */
+/**
+ * «Gooby-NOTICE.txt» → «Gooby · NOTICE», «primp-rustls-LICENSE» → «primp-rustls · LICENSE»: a component's own name keeps its
+ * hyphens (card p3-prepublish).
+ */
 internal fun licenceHeading(file: String): String =
-    file.removeSuffix(".txt").split('-', limit = 2).let { if (it.size == 2) "${it[0]} · ${it[1]}" else it[0] }
+    file.removeSuffix(".txt").let { name -> name.lastIndexOf('-').let { if (it > 0) "${name.take(it)} · ${name.drop(it + 1)}" else name } }
 
 /**
  * Opens [url] in the phone's browser; where nothing can open it, says so in the shell's message. Classic's list of browser
