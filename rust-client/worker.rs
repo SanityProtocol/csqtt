@@ -1822,6 +1822,21 @@ fn credential_cohort_index(group_index_for_hash: usize) -> usize {
 mod tests {
     use super::*;
 
+    /// Card p3-server-gone (the second verify's W1): the watcher's wait for the wish wakes when the wish comes back, and
+    /// counts no stream as parked meanwhile.
+    #[tokio::test]
+    async fn the_watchers_wait_wakes_with_the_wish_and_counts_no_stream() {
+        let gate = DemandGate::new();
+        gate.slept(Duration::from_secs(600));
+        assert!(!gate.is_wanted());
+        let wanted = gate.wanted();
+        tokio::pin!(wanted);
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut wanted).await.is_err(), "woke with no wish");
+        assert_eq!(gate.parked_now(), 0, "counted as a parked stream");
+        gate.want("трафик");
+        tokio::time::timeout(Duration::from_secs(1), wanted).await.expect("not woken by the wish");
+    }
+
     #[tokio::test]
     async fn pause_gate_blocks_new_work_until_resume() {
         let gate = Arc::new(PauseGate::new());
