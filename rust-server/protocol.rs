@@ -176,6 +176,8 @@ fn is_dpi_control(plain: &[u8]) -> bool {
         || plain.starts_with(b"TUNCONF:")
         || plain.starts_with(b"ROUTING:")
         || plain.starts_with(b"HASHES:")
+        || plain.starts_with(b"NOTICE:")
+        || plain.starts_with(NOTICE_ACK)
         || plain.starts_with(b"WORKERS:")
         || plain.starts_with(b"GETWORKERS:")
         || plain.starts_with(b"TUNWORKERS:")
@@ -309,6 +311,8 @@ pub fn record_packet_dpi(
         b"TUNCONF:".as_slice(),
         b"ROUTING:".as_slice(),
         b"HASHES:".as_slice(),
+        b"NOTICE:".as_slice(),
+        NOTICE_ACK,
         b"WORKERS:".as_slice(),
         b"GETWORKERS:".as_slice(),
         b"TUNWORKERS:".as_slice(),
@@ -860,6 +864,9 @@ pub struct Session {
     pub is_srtp: bool,
     pub handshake_done: AtomicBool,
     pub has_tunnel: AtomicBool,
+    /// S9 (card p3-b8-notices): this session said `n1` on worker ≤ 1 and was accepted — it gets its password's messages
+    /// now and at every change (set under `App::notice_send`)
+    pub reads_notices: AtomicBool,
     pub stream_debug: StreamDebugMetrics,
     pub cancel_token: CancellationToken,
 }
@@ -895,6 +902,7 @@ impl Session {
             is_srtp,
             handshake_done: AtomicBool::new(true),
             has_tunnel: AtomicBool::new(false),
+            reads_notices: AtomicBool::new(false),
             stream_debug: StreamDebugMetrics::new(stream_debug_active),
             cancel_token: CancellationToken::new(),
         })
@@ -4722,6 +4730,8 @@ fn is_control_payload(payload: &[u8]) -> bool {
         || payload.starts_with(STREAM_KEEP)
         || payload == b"READY"
         || payload.first().is_some_and(|byte| *byte == 0xff)
+        // S9: `N` could begin an IPv4 header (IHL 14), but its total length would read "TI", 21 577 bytes — no tunnel packet
+        || payload.starts_with(NOTICE_ACK)
 }
 
 #[inline(always)]
@@ -4733,11 +4743,12 @@ fn is_idle_keepalive(payload: &[u8]) -> bool {
 #[inline(always)]
 fn should_flush_udp_immediately(payload: &[u8]) -> bool {
     // control messages only (send_plain); tunnel data goes through send_data_client. A non-priority control packet is
-    // dropped when the TX headroom is gone, and HASHES has no retry, so it is priority like ROUTING
+    // dropped when the TX headroom is gone, and HASHES has no retry, so it is priority like ROUTING; NOTICE likewise (S9)
     payload.starts_with(b"GETCONF:")
         || payload.starts_with(b"TUNCONF:")
         || payload.starts_with(b"ROUTING:")
         || payload.starts_with(b"HASHES:")
+        || payload.starts_with(b"NOTICE:")
         || payload.starts_with(b"WORKERS:")
         || payload.starts_with(b"GETWORKERS:")
         || payload.starts_with(b"TUNWORKERS:")
@@ -5189,6 +5200,12 @@ async fn process_control_payload(
     if payload.starts_with(b"GETWORKERS:") {
         let text = std::str::from_utf8(payload)?;
         return handle_getworkers(app, &writer, session, text).await;
+    }
+    if payload.starts_with(NOTICE_ACK) {
+        if let Some((id, rev)) = parse_notice_ack(payload) {
+            take_notice_ack(app, &session.password, id, rev).await;
+        }
+        return Ok(());
     }
     if payload.starts_with(STREAM_KEEP) {
         // the streams the client's run keeps, on one of them: the rest of that run's sessions go
@@ -5751,6 +5768,9 @@ struct ClientCaps {
     /// `i1`: opens each stream with an ICE check and keeps them going (card p3-ice-in-channel) — a key whose DTLS session
     /// comes without it is listed as one the lock would cut
     ice: bool,
+    /// `n1`: reads `NOTICE:` and confirms each message with `NOTICEACK:` (S9, card p3-b8-notices) — said only by an app's
+    /// run, which stores and shows them
+    notices: bool,
 }
 
 impl ClientCaps {
@@ -5768,6 +5788,7 @@ impl ClientCaps {
                 "c1" => caps.call = true,
                 "r1" => caps.rtp = true,
                 "i1" => caps.ice = true,
+                "n1" => caps.notices = true,
                 _ => {}
             }
         }
@@ -5840,6 +5861,88 @@ fn hashes_message(caps: &ClientCaps, worker_id: u16, rejected: bool, hashes: &[S
         message["prov"] = serde_json::json!(prov);
     }
     serde_json::to_string(&message).ok()
+}
+
+/// S9 (card p3-b8-notices): a client's confirmation of one message, `NOTICEACK:<id>:<rev>` — sent by a core that said `n1`
+/// for each message of a set it took; counted for the session's own password, never for one the payload names
+const NOTICE_ACK: &[u8] = b"NOTICEACK:";
+
+/// S9: whether a GETCONF's session gets the password's messages — a client that said `n1`, an accepted session, worker ≤ 1
+/// (as ROUTING and HASHES)
+fn sends_notices(caps: &ClientCaps, worker_id: u16, rejected: bool) -> bool {
+    caps.notices && !rejected && worker_id <= 1
+}
+
+/// `NOTICEACK:<id>:<rev>` → (id, rev); anything else (a long or odd id, a rev that is no number) is no ack
+fn parse_notice_ack(payload: &[u8]) -> Option<(&str, u32)> {
+    let text = std::str::from_utf8(payload.strip_prefix(NOTICE_ACK)?).ok()?;
+    let (id, rev) = text.trim().split_once(':')?;
+    crate::model::valid_notice_id(id).then_some(())?;
+    Some((id, rev.parse().ok().filter(|rev| *rev > 0)?))
+}
+
+/// S9: the set a password's client is sent — the live messages aimed at it, newest first, each with the seconds it has
+/// left (`expires_in`: the phone counts its expiry from when it got the set, whatever its clock says)
+fn notices_message(db: &Database, password: &str, now: i64, standalone: bool) -> String {
+    let notices: Vec<serde_json::Value> = db
+        .notices_for(password, now, standalone)
+        .into_iter()
+        .map(|n| {
+            serde_json::json!({
+                "id": n.id,
+                "rev": n.rev,
+                "text": n.text,
+                "created_at": n.created_at,
+                "expires_in": n.expires_at - now,
+            })
+        })
+        .collect();
+    serde_json::json!({ "version": 1, "notices": notices }).to_string()
+}
+
+async fn notices_json(app: &Arc<App>, password: &str) -> Result<String> {
+    let db = db_read(app).await?;
+    Ok(notices_message(&db, password, crate::model::now(), devices_enabled()))
+}
+
+/// S9: an ack held already costs a read lock; a new one is recorded under the write lock and its row queued there, so it
+/// is ahead of any snapshot that drops it (an edit's)
+async fn take_notice_ack(app: &Arc<App>, password: &str, id: &str, rev: u32) {
+    let (now, standalone) = (crate::model::now(), devices_enabled());
+    match db_read(app).await {
+        Ok(db) if db.notice_ack_is_new(id, rev, password, now, standalone) => {}
+        _ => return,
+    }
+    let mut db = app.db.write().await;
+    if let Some(row) = db.record_notice_ack(id, rev, password, now, standalone) {
+        app.db_persistence.submit_notice_acks(vec![row]);
+    }
+}
+
+/// S9: after a change of the messages (the panel's, or desired.json's), every session that reads them gets its
+/// password's set again — under `notice_send`, so no connection's send or other push interleaves with it
+pub async fn push_notices(app: &Arc<App>) {
+    let _sending = app.notice_send.lock().await;
+    let targets: Vec<(u64, String)> = app
+        .sessions
+        .iter()
+        .filter(|entry| entry.value().reads_notices.load(Ordering::Acquire))
+        .map(|entry| (entry.value().id, entry.value().password.clone()))
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    let (now, standalone) = (crate::model::now(), devices_enabled());
+    let sets: Vec<(u64, String)> = match db_read(app).await {
+        Ok(db) => targets
+            .into_iter()
+            .map(|(id, password)| (id, notices_message(&db, &password, now, standalone)))
+            .collect(),
+        Err(_) => return,
+    };
+    for (session_id, json) in sets {
+        send_chunked(&ControlWriter { app, session_id }, "NOTICE", &json).await;
+    }
 }
 
 /// Sends `json` as `<PREFIX>:START:<n>`, `<PREFIX>:<i>:<n>:<base64 gzip>` in 650-byte chunks, `<PREFIX>:FINISH:<n>`:
@@ -6662,6 +6765,16 @@ async fn handle_getconf(
         tokio::spawn(async move { push_turn_logins(&app, &password, device, session_id, streams).await });
     }
     drop(epoch);
+    // S9: the password's whole set of messages, the empty one too (a message deleted on the server leaves the phone so),
+    // after HASHES; from here on the pushes reach this session as well. After the epoch lock is let go: a push holds
+    // `notice_send` for a while, and the password's other streams must not wait on it for their TUNCONF (the review's F7)
+    if sends_notices(&caps, worker_id, reject_session) {
+        let _sending = app.notice_send.lock().await;
+        session.reads_notices.store(true, Ordering::Release);
+        if let Ok(json) = notices_json(app, password).await {
+            send_chunked(writer, "NOTICE", &json).await;
+        }
+    }
     if reject_session {
         drop_exact_session(app, session);
     }
@@ -7109,6 +7222,67 @@ mod tests {
         let mut keys: Vec<&str> = value.as_object().unwrap().keys().map(String::as_str).collect();
         keys.sort_unstable();
         assert_eq!(keys, ["hashes", "version"]);
+    }
+
+    #[test]
+    fn a_client_that_says_n1_reads_messages_and_its_acks_are_read_strictly() {
+        let parts = |request: &'static str| -> Vec<&'static str> { request.split('|').collect() };
+        // S9: `n1` after field 5 only, beside the others
+        assert!(ClientCaps::from_getconf(&parts("9000|pw|7|salt|1|20|caps=h1,c1,r1,i1,n1|dev=00000000000000000000000000000001")).notices);
+        assert!(!ClientCaps::from_getconf(&parts("9000|pw|7|salt|1|20|caps=h1,c1,r1,i1")).notices);
+        assert!(!ClientCaps::from_getconf(&parts("9000|caps=n1|7|salt|1|")).notices, "field 1 is the password");
+        // NOTICEACK:<id>:<rev>, nothing looser
+        assert_eq!(parse_notice_ack(b"NOTICEACK:m7f3a2c:2"), Some(("m7f3a2c", 2)));
+        assert_eq!(parse_notice_ack(b"NOTICEACK:0123456789abcdef:1\n"), Some(("0123456789abcdef", 1)));
+        for bad in [&b"NOTICEACK:id"[..], b"NOTICEACK:id:0", b"NOTICEACK:id:-1", b"NOTICEACK:id:x", b"NOTICEACK::1",
+                    b"NOTICEACK:a:b:1", b"NOTICEACK:\xd1\x8f:1", b"NOTICE:id:1"] {
+            assert_eq!(parse_notice_ack(bad), None, "{}", String::from_utf8_lossy(bad));
+        }
+        let long = format!("NOTICEACK:{}:1", "a".repeat(crate::model::NOTICE_ID_MAX + 1));
+        assert_eq!(parse_notice_ack(long.as_bytes()), None);
+        // the ack reaches the control task; NOTICE is a priority control downstream; both read as control in the DPI view
+        assert!(is_control_payload(b"NOTICEACK:m7f3a2c:2"));
+        assert!(!is_control_payload(b"NOTICE:START:1"), "the client never sends a set");
+        assert!(should_flush_udp_immediately(b"NOTICE:1:1:H4sI"));
+        assert!(is_dpi_control(b"NOTICE:FINISH:1") && is_dpi_control(b"NOTICEACK:a:1"));
+        // an IPv4 packet whose header starts with N (IHL 14) is tunnel data, not an ack
+        assert!(!is_control_payload(&[0x4e, 0x00, 0x00, 0x54, 0, 0, 0, 0]));
+        // the review's F13: who is sent a set — n1, accepted, worker ≤ 1; nobody else
+        let n1 = ClientCaps { notices: true, ..Default::default() };
+        assert!(sends_notices(&n1, 1, false) && sends_notices(&n1, 0, false));
+        assert!(!sends_notices(&n1, 2, false), "another stream of the run");
+        assert!(!sends_notices(&n1, 1, true), "a rejected session");
+        assert!(!sends_notices(&ClientCaps { hashes: true, ..Default::default() }, 1, false), "no n1");
+    }
+
+    #[test]
+    fn a_password_is_sent_its_live_messages_newest_first_with_the_seconds_left() {
+        use crate::model::{Notice, NoticeTo};
+        let mut db = Database { main_password: "owner".into(), ..Database::default() };
+        db.passwords.insert("masha".into(), PasswordEntry::default());
+        let n = |id: &str, created_at: i64, expires_at: i64| Notice {
+            id: id.into(),
+            rev: 2,
+            text: format!("«{id}»\nвторая строка"),
+            created_at,
+            expires_at,
+            to: NoticeTo::All,
+            ..Notice::default()
+        };
+        db.notices.insert("a".into(), n("a", 100, 10_000));
+        db.notices.insert("b".into(), n("b", 200, 1_600));
+        db.notices.insert("c".into(), n("c", 300, 999));
+        let set: serde_json::Value = serde_json::from_str(&notices_message(&db, "masha", 1_000, true)).unwrap();
+        assert_eq!(
+            set,
+            serde_json::json!({ "version": 1, "notices": [
+                { "id": "b", "rev": 2, "text": "«b»\nвторая строка", "created_at": 200, "expires_in": 600 },
+                { "id": "a", "rev": 2, "text": "«a»\nвторая строка", "created_at": 100, "expires_in": 9_000 },
+            ]})
+        );
+        // the whole set is sent, the empty one too: a message deleted on the server leaves the phone so
+        let none: serde_json::Value = serde_json::from_str(&notices_message(&db, "stranger", 1_000, true)).unwrap();
+        assert_eq!(none, serde_json::json!({ "version": 1, "notices": [] }));
     }
 
     #[test]

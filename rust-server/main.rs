@@ -430,6 +430,9 @@ pub struct App {
         std::sync::OnceLock<dataplane::DataplaneHandle<protocol::ProtocolCommand>>,
     /// «С сервера»: the server's VK account and the TURN logins it hands out (vk_server.rs)
     pub vk: vk_server::VkServer,
+    /// S9 (card p3-b8-notices): every NOTICE send, a connection's and a push's, one at a time — two sends to one session
+    /// would interleave their chunks, and a push between a GETCONF's read and its flag would miss that phone
+    pub notice_send: tokio::sync::Mutex<()>,
 }
 
 #[inline]
@@ -1312,6 +1315,10 @@ async fn async_main() -> Result<()> {
     db.admin_id.clear();
     db.bot_token.clear();
     db.web_sessions.clear();
+    // S9: a standalone server's expired messages go at its start (under --desired they are swg-panel's: it removes them)
+    if swgpanel::desired_path().is_none() {
+        db.drop_expired_notices(model::now());
+    }
 
     let deploy_overrides_path = args.config_dir.join("deploy-overrides.json");
     let deploy_overrides_present = deploy_overrides_path.exists();
@@ -1442,6 +1449,7 @@ async fn async_main() -> Result<()> {
         restart_pending: AtomicBool::new(false),
         dataplane: std::sync::OnceLock::new(),
         vk: vk_server::VkServer::new(args.config_dir.clone(), Box::new(vk_http::Https::new(&args.config_dir))),
+        notice_send: tokio::sync::Mutex::new(()),
     });
 
     {
@@ -1691,6 +1699,98 @@ struct SwgDesiredFile {
     vk_account: Option<serde_json::Value>,
     #[serde(default)]
     dion_account: Option<serde_json::Value>,
+    // S9 (card p3-b8-notices): the messages to the clients — the file is the whole set (absent or empty: none). Read raw and
+    // parsed one by one (swgpanel_notices), so a malformed message, or a `notices` that is no list, never refuses the file
+    // and with it every password's reconcile
+    #[serde(default)]
+    notices: serde_json::Value,
+}
+
+// One message of desired.json's `notices` (docs/CSQTT-B8-NOTICES-PLAN.md §4): the panel's id and rev (it raises rev when
+// the text changes, only then — a failover copy gets the same ids and revs), `to` = "all" or a list of the file's passwords
+#[derive(serde::Deserialize)]
+struct SwgNotice {
+    id: String,
+    rev: u32,
+    text: String,
+    created_at: i64,
+    expires_at: i64,
+    to: serde_json::Value,
+}
+
+// The messages desired.json asks for at `now`: each valid one (an id of [A-Za-z0-9_-]{1,32}, the first of a repeated id, a
+// rev ≥ 1, a clean text, a `to` the server reads, shown at most 90 days), unexpired, the 20 newest by created_at. What is
+// skipped is said once a reconcile in the log; the rest of the file is read as always.
+fn swgpanel_notices(desired: &SwgDesiredFile, now: i64) -> std::collections::BTreeMap<String, model::Notice> {
+    let mut wanted: Vec<model::Notice> = Vec::new();
+    let mut skipped = 0usize;
+    let items = match &desired.notices {
+        serde_json::Value::Array(items) => items.as_slice(),
+        serde_json::Value::Null => &[],
+        _ => {
+            eprintln!("[DESIRED] notices: not a list, no messages");
+            &[]
+        }
+    };
+    for item in items {
+        let parsed = serde_json::from_value::<SwgNotice>(item.clone()).ok().and_then(|n| {
+            let to = match &n.to {
+                serde_json::Value::String(all) if all == "all" => model::NoticeTo::All,
+                serde_json::Value::Array(list) => model::NoticeTo::Passwords(
+                    list.iter().filter_map(|p| p.as_str().filter(|p| !p.is_empty()).map(str::to_owned)).collect(),
+                ),
+                _ => return None,
+            };
+            let text = model::clean_notice_text(&n.text).ok()?;
+            let ok = model::valid_notice_id(&n.id)
+                && n.rev > 0
+                && n.expires_at > n.created_at
+                && n.expires_at - n.created_at <= model::NOTICE_DAYS_MAX * 86_400
+                && !wanted.iter().any(|w| w.id == n.id);
+            ok.then(|| model::Notice { id: n.id, rev: n.rev, text, created_at: n.created_at, expires_at: n.expires_at, to, ..Default::default() })
+        });
+        match parsed {
+            Some(notice) if notice.expires_at > now => wanted.push(notice),
+            Some(_) => {}
+            None => skipped += 1,
+        }
+    }
+    if skipped > 0 {
+        eprintln!("[DESIRED] notices: {skipped} malformed message(s) skipped");
+    }
+    wanted.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
+    if wanted.len() > model::NOTICES_LIVE_MAX {
+        eprintln!("[DESIRED] notices: {} live, the {} newest kept", wanted.len(), model::NOTICES_LIVE_MAX);
+        wanted.truncate(model::NOTICES_LIVE_MAX);
+    }
+    wanted.into_iter().map(|n| (n.id.clone(), n)).collect()
+}
+
+// The store's messages made what desired.json asks: a new rev replaces its message and drops its acks; a change of anything
+// else keeps them; a message the file no longer holds goes. Returns whether the store changed.
+fn swgpanel_apply_notices(db: &mut model::Database, wanted: std::collections::BTreeMap<String, model::Notice>) -> bool {
+    let mut changed = false;
+    let before = db.notices.len();
+    db.notices.retain(|id, _| wanted.contains_key(id));
+    changed |= db.notices.len() != before;
+    for (id, notice) in wanted {
+        match db.notices.get_mut(&id) {
+            Some(held) if held.rev == notice.rev => {
+                if held.text != notice.text || held.created_at != notice.created_at || held.expires_at != notice.expires_at || held.to != notice.to {
+                    held.text = notice.text;
+                    held.created_at = notice.created_at;
+                    held.expires_at = notice.expires_at;
+                    held.to = notice.to;
+                    changed = true;
+                }
+            }
+            _ => {
+                db.notices.insert(id, notice);
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 // The panel's App routing, in its own words; mapped onto csqtt's RoutingRule by swgpanel_app_rule. The panel validates it
@@ -1887,6 +1987,7 @@ async fn swgpanel_reconcile_desired(app: &Arc<App>, path: &std::path::Path) -> O
     let mut cut: Vec<String> = Vec::new();
     let mut removed: Vec<String> = Vec::new();
     let mut changed = false;
+    let notices_changed;
     {
         let mut db = app.db.write().await;
         let main_pw = db.main_password.clone();
@@ -1949,6 +2050,7 @@ async fn swgpanel_reconcile_desired(app: &Arc<App>, path: &std::path::Path) -> O
             }
         }
         changed |= swgpanel_apply_routing(&mut db, &desired, &main_pw);
+        notices_changed = swgpanel_apply_notices(&mut db, swgpanel_notices(&desired, model::now()));
         // card p3-ice-in-channel: the switches are the panel's here — kept in the store as standalone, the dataplane told
         // after; they change no credential. Absent = on (card p3-server-panel-fixes)
         let (ice_lock, dtls_only) = (desired.ice_lock.unwrap_or(true), desired.dtls_only.unwrap_or(true));
@@ -1975,7 +2077,7 @@ async fn swgpanel_reconcile_desired(app: &Arc<App>, path: &std::path::Path) -> O
         if prov_changed {
             db.prov = prov.to_owned();
         }
-        if changed || switches_changed || calls_changed || prov_changed {
+        if changed || switches_changed || calls_changed || prov_changed || notices_changed {
             app.db_persistence.submit(db.clone());
         }
         app.ice_lock.store(ice_lock, Ordering::Relaxed);
@@ -1994,6 +2096,11 @@ async fn swgpanel_reconcile_desired(app: &Arc<App>, path: &std::path::Path) -> O
         && let Err(error) = protocol::refresh_credentials(app).await
     {
         eprintln!("[DESIRED] refresh credentials: {error:#}");
+    }
+    // S9: a change of the messages reaches the phones that are connected now (a removed or switched-off password's sessions
+    // are dropped above; a new one has none yet)
+    if notices_changed {
+        protocol::push_notices(app).await;
     }
     Some(swgpanel_desired::Gives::of(desired.vk_account.as_ref(), desired.dion_account.as_ref()))
 }
@@ -2484,7 +2591,7 @@ mod swg_app_routing_tests {
             vk_calls: None,
             prov: None,
             vk_account: None,
-            dion_account: None,
+            dion_account: None, notices: serde_json::Value::Null,
         };
         assert!(swgpanel_apply_routing(&mut db, &desired, "owner"));
         let id = |p: &str| db.passwords[p].routing_rule_id.clone();
@@ -2496,20 +2603,93 @@ mod swg_app_routing_tests {
         // the same desired again changes nothing (stable ids, no churn)
         assert!(!swgpanel_apply_routing(&mut db, &desired, "owner"));
         // the server rule and the overrides gone: every swg rule dropped, every password cleared
-        let bare = SwgDesiredFile { app_routing: None, ice_lock: None, dtls_only: None, vk_calls: None, prov: None, vk_account: None, dion_account: None, passwords: vec![pw("a", None), pw("b", None), pw("c", None), pw("d", None)] };
+        let bare = SwgDesiredFile { app_routing: None, ice_lock: None, dtls_only: None, vk_calls: None, prov: None, vk_account: None, dion_account: None, notices: serde_json::Value::Null, passwords: vec![pw("a", None), pw("b", None), pw("c", None), pw("d", None)] };
         assert!(swgpanel_apply_routing(&mut db, &bare, "owner"));
         assert!(db.routing_rules.is_empty());
         assert!(db.passwords.values().all(|e| e.routing_rule_id.is_empty()));
     }
 
     #[test]
+    fn a_desired_server_takes_its_messages_from_the_file_and_a_bad_one_never_costs_the_rest() {
+        let now = 1_765_800_000;
+        let day = 86_400;
+        let file = serde_json::json!({
+            "passwords": [{"password": "a"}, {"password": "b"}],
+            "notices": [
+                {"id": "m1", "rev": 1, "text": "Работы в субботу\r\n", "created_at": now - 10, "expires_at": now + 7 * day, "to": "all"},
+                {"id": "m2", "rev": 3, "text": "Только вам", "created_at": now - 5, "expires_at": now + day, "to": ["a", "", "nobody"]},
+                {"id": "m1", "rev": 9, "text": "a repeated id", "created_at": now, "expires_at": now + day, "to": "all"},
+                {"id": "bad id", "rev": 1, "text": "x", "created_at": now, "expires_at": now + day, "to": "all"},
+                {"id": "m3", "rev": 0, "text": "x", "created_at": now, "expires_at": now + day, "to": "all"},
+                {"id": "m4", "rev": 1, "text": "bell\u{7}", "created_at": now, "expires_at": now + day, "to": "all"},
+                {"id": "m5", "rev": 1, "text": "x", "created_at": now, "expires_at": now + day, "to": "everyone"},
+                {"id": "m6", "rev": 1, "text": "x", "created_at": now, "expires_at": now + 91 * day, "to": "all"},
+                {"id": "m7", "rev": 1, "text": "expired", "created_at": now - 2 * day, "expires_at": now - day, "to": "all"},
+                {"id": "m8", "rev": "1", "text": "x", "created_at": now, "expires_at": now + day, "to": "all"},
+                "not an object"
+            ]
+        });
+        let desired: SwgDesiredFile = serde_json::from_value(file).unwrap();
+        assert_eq!(desired.passwords.len(), 2, "the passwords read as always");
+        let wanted = swgpanel_notices(&desired, now);
+        assert_eq!(wanted.keys().collect::<Vec<_>>(), ["m1", "m2"]);
+        assert_eq!(wanted["m1"].text, "Работы в субботу");
+        assert_eq!(wanted["m1"].to, model::NoticeTo::All);
+        assert_eq!(wanted["m2"].to, model::NoticeTo::Passwords(vec!["a".into(), "nobody".into()]));
+        assert_eq!(wanted["m2"].rev, 3);
+
+        // a `notices` that is not a list, or none: no messages, and the file still read
+        for notices in [serde_json::json!({"id": "m1"}), serde_json::json!("all"), serde_json::Value::Null] {
+            let desired: SwgDesiredFile = serde_json::from_value(serde_json::json!({"passwords": [{"password": "a"}], "notices": notices})).unwrap();
+            assert!(swgpanel_notices(&desired, now).is_empty());
+            assert_eq!(desired.passwords.len(), 1);
+        }
+        let absent: SwgDesiredFile = serde_json::from_value(serde_json::json!({"passwords": []})).unwrap();
+        assert!(swgpanel_notices(&absent, now).is_empty());
+
+        // more than 20 live: the 20 newest
+        let many: Vec<serde_json::Value> = (0..23)
+            .map(|i| serde_json::json!({"id": format!("n{i:02}"), "rev": 1, "text": "x", "created_at": now - 100 + i, "expires_at": now + day, "to": "all"}))
+            .collect();
+        let desired: SwgDesiredFile = serde_json::from_value(serde_json::json!({"notices": many})).unwrap();
+        let wanted = swgpanel_notices(&desired, now);
+        assert_eq!(wanted.len(), model::NOTICES_LIVE_MAX);
+        assert!(!wanted.contains_key("n00") && !wanted.contains_key("n02") && wanted.contains_key("n03"));
+    }
+
+    #[test]
+    fn the_store_follows_the_files_messages_and_a_new_rev_drops_its_acks() {
+        let now = 1_765_800_000;
+        let mut db = db_with(&["a", "b"]);
+        let one = |rev: u32, text: &str, expires_at: i64| {
+            let notice = model::Notice { id: "m1".into(), rev, text: text.into(), created_at: now, expires_at, to: model::NoticeTo::All, ..Default::default() };
+            std::collections::BTreeMap::from([("m1".to_owned(), notice)])
+        };
+        assert!(swgpanel_apply_notices(&mut db, one(1, "x", now + 100)));
+        assert!(!swgpanel_apply_notices(&mut db, one(1, "x", now + 100)), "the same file again: no change");
+        assert!(db.record_notice_ack("m1", 1, "a", now, false).is_some());
+        // the expiry moves: the acks stay
+        assert!(swgpanel_apply_notices(&mut db, one(1, "x", now + 200)));
+        assert_eq!(db.notices["m1"].acks.len(), 1);
+        // a new rev: the new text, no acks
+        assert!(swgpanel_apply_notices(&mut db, one(2, "y", now + 200)));
+        assert_eq!((db.notices["m1"].rev, db.notices["m1"].text.as_str(), db.notices["m1"].acks.len()), (2, "y", 0));
+        // gone from the file: gone from the store
+        assert!(swgpanel_apply_notices(&mut db, Default::default()));
+        assert!(db.notices.is_empty());
+        // under --desired «all» is the users' alone
+        swgpanel_apply_notices(&mut db, one(1, "x", now + 100));
+        assert_eq!(db.notice_counts(&db.notices["m1"], now, false), (0, 2));
+    }
+
+    #[test]
     fn a_rule_nobody_uses_any_more_is_dropped_and_others_are_kept() {
         let mut db = db_with(&["a"]);
         db.routing_rules.insert("user-made".into(), model::RoutingRule { id: "user-made".into(), ..Default::default() });
-        let one = SwgDesiredFile { app_routing: None, ice_lock: None, dtls_only: None, vk_calls: None, prov: None, vk_account: None, dion_account: None, passwords: vec![pw("a", Some(r("only", &["com.x"], "direct", &[], false, "direct", &[])))] };
+        let one = SwgDesiredFile { app_routing: None, ice_lock: None, dtls_only: None, vk_calls: None, prov: None, vk_account: None, dion_account: None, notices: serde_json::Value::Null, passwords: vec![pw("a", Some(r("only", &["com.x"], "direct", &[], false, "direct", &[])))] };
         swgpanel_apply_routing(&mut db, &one, "owner");
         let first = db.passwords["a"].routing_rule_id.clone();
-        let two = SwgDesiredFile { app_routing: None, ice_lock: None, dtls_only: None, vk_calls: None, prov: None, vk_account: None, dion_account: None, passwords: vec![pw("a", Some(r("only", &["com.y"], "direct", &[], false, "direct", &[])))] };
+        let two = SwgDesiredFile { app_routing: None, ice_lock: None, dtls_only: None, vk_calls: None, prov: None, vk_account: None, dion_account: None, notices: serde_json::Value::Null, passwords: vec![pw("a", Some(r("only", &["com.y"], "direct", &[], false, "direct", &[])))] };
         swgpanel_apply_routing(&mut db, &two, "owner");
         assert!(!db.routing_rules.contains_key(&first), "the old override's rule is gone");
         assert!(db.routing_rules.contains_key("user-made"), "a rule the panel did not make is never touched");

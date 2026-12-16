@@ -3303,6 +3303,196 @@ async fn groups_delete(State(state): State<WebState>, Path(id): Path<String>) ->
     StatusCode::OK.into_response()
 }
 
+// ── S9 (card p3-b8-notices): «Сообщения» — the owner's messages to the clients ──
+
+#[derive(Deserialize)]
+struct NoticeToRequest {
+    kind: String,
+    #[serde(default)]
+    group: String,
+    #[serde(default)]
+    passwords: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct NoticeRequest {
+    text: String,
+    to: NoticeToRequest,
+    /// days it is shown, counted from now, 1–90; on an edit none keeps the date it has
+    #[serde(default)]
+    days: Option<i64>,
+}
+
+/// Under `--desired` the messages are swg-panel's (desired.json `notices`): the panel's writes are refused
+fn notices_are_swg_panels() -> Option<Response> {
+    crate::swgpanel::desired_path()
+        .is_some()
+        .then(|| (StatusCode::CONFLICT, "Сообщения задаёт swgPanel").into_response())
+}
+
+/// A request's text, targets and expiry, checked whole before any of it is taken
+fn notice_from_request(
+    db: &model::Database,
+    request: NoticeRequest,
+    now: i64,
+    keep_expiry: Option<i64>,
+) -> Result<(String, model::NoticeTo, i64), &'static str> {
+    let text = model::clean_notice_text(&request.text)?;
+    let to = match request.to.kind.as_str() {
+        "all" => model::NoticeTo::All,
+        "group" if db.groups.contains_key(&request.to.group) => model::NoticeTo::Group(request.to.group),
+        "group" => return Err("Нет такой группы"),
+        "passwords" => {
+            // a key deleted (or the owner's changed) since the message was written is left out, not refused: the edit of
+            // a message to Маша and Олег goes on after Олег is gone (the review's F2)
+            let mut chosen: Vec<String> = Vec::new();
+            for password in request.to.passwords {
+                if (password == db.main_password || db.passwords.contains_key(&password)) && !chosen.contains(&password) {
+                    chosen.push(password);
+                }
+            }
+            if chosen.is_empty() {
+                return Err("Выберите хотя бы одного клиента");
+            }
+            model::NoticeTo::Passwords(chosen)
+        }
+        _ => return Err("Кому — всем, группе или выбранным"),
+    };
+    let expires_at = match (request.days, keep_expiry) {
+        (Some(days), _) if (1..=model::NOTICE_DAYS_MAX).contains(&days) => now + days * 86_400,
+        (Some(_), _) => return Err("Показывать от 1 до 90 дней"),
+        (None, Some(kept)) => kept,
+        (None, None) => now + 7 * 86_400,
+    };
+    Ok((text, to, expires_at))
+}
+
+/// One message as the page shows it: whom it is for in names, until when, «доставлено N из M»
+fn notice_info(db: &model::Database, notice: &model::Notice, now: i64) -> serde_json::Value {
+    let name_of = |password: &str| {
+        if password == db.main_password {
+            "Владелец".to_owned()
+        } else {
+            db.passwords.get(password).map(|entry| entry.name.clone()).filter(|name| !name.is_empty()).unwrap_or_else(|| "Без имени".to_owned())
+        }
+    };
+    let to = match &notice.to {
+        model::NoticeTo::All => serde_json::json!({ "kind": "all" }),
+        model::NoticeTo::Group(group) => serde_json::json!({
+            "kind": "group",
+            "group": group,
+            "name": db.groups.get(group).map(|g| g.name.clone()),
+        }),
+        model::NoticeTo::Passwords(list) => {
+            // the keys the server still has, as the names are (the verify's V2): a key deleted since is no target
+            let kept: Vec<&String> = list.iter().filter(|p| **p == db.main_password || db.passwords.contains_key(*p)).collect();
+            serde_json::json!({
+                "kind": "passwords",
+                "passwords": kept,
+                "names": kept.iter().map(|p| name_of(p)).collect::<Vec<_>>(),
+            })
+        }
+    };
+    // the owner's key counts as a client standalone only; under --desired it is the instance's (a panel there is a belt)
+    let (delivered, targeted) = db.notice_counts(notice, now, crate::swgpanel::desired_path().is_none());
+    serde_json::json!({
+        "id": notice.id,
+        "text": notice.text,
+        "created_at": notice.created_at,
+        "expires_at": notice.expires_at,
+        "to": to,
+        "delivered": delivered,
+        "targeted": targeted,
+    })
+}
+
+async fn notices_get(State(state): State<WebState>) -> Response {
+    let now = now();
+    let db = state.app.db.read().await;
+    let mut live: Vec<&model::Notice> = db.notices.values().filter(|n| n.expires_at > now).collect();
+    live.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
+    let notices: Vec<serde_json::Value> = live.into_iter().map(|n| notice_info(&db, n, now)).collect();
+    Json(serde_json::json!({ "notices": notices })).into_response()
+}
+
+/// After a saved change: the store written, then every connected phone that reads messages gets its set again
+async fn notices_saved(state: &WebState, revision: u64) -> Response {
+    if let Err(response) = wait_for_persistence(state, revision).await {
+        return response;
+    }
+    let app = state.app.clone();
+    tokio::spawn(async move { protocol::push_notices(&app).await });
+    StatusCode::OK.into_response()
+}
+
+async fn notices_create(State(state): State<WebState>, Json(request): Json<NoticeRequest>) -> Response {
+    if let Some(refused) = notices_are_swg_panels() {
+        return refused;
+    }
+    let now = now();
+    let revision = {
+        let mut db = state.app.db.write().await;
+        db.drop_expired_notices(now);
+        if db.live_notice_count(now) >= model::NOTICES_LIVE_MAX {
+            return (StatusCode::CONFLICT, "Активных уже 20 — удалите одно, чтобы отправить новое.").into_response();
+        }
+        let (text, to, expires_at) = match notice_from_request(&db, request, now, None) {
+            Ok(checked) => checked,
+            Err(message) => return (StatusCode::BAD_REQUEST, message).into_response(),
+        };
+        let id = model::new_notice_id();
+        db.notices.insert(id.clone(), model::Notice { id, rev: 1, text, created_at: now, expires_at, to, ..Default::default() });
+        state.app.db_persistence.submit(db.clone())
+    };
+    notices_saved(&state, revision).await
+}
+
+/// An edit keeps the id; a new text raises rev, so the phones show it as new and its old acks go
+async fn notices_update(State(state): State<WebState>, Path(id): Path<String>, Json(request): Json<NoticeRequest>) -> Response {
+    if let Some(refused) = notices_are_swg_panels() {
+        return refused;
+    }
+    let now = now();
+    let revision = {
+        let mut db = state.app.db.write().await;
+        db.drop_expired_notices(now);
+        let Some(kept) = db.notices.get(&id).map(|n| n.expires_at) else {
+            return (StatusCode::NOT_FOUND, "Сообщение уже удалено или истекло").into_response();
+        };
+        let (text, to, expires_at) = match notice_from_request(&db, request, now, Some(kept)) {
+            Ok(checked) => checked,
+            Err(message) => return (StatusCode::BAD_REQUEST, message).into_response(),
+        };
+        let Some(notice) = db.notices.get_mut(&id) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        if notice.text != text {
+            notice.text = text;
+            notice.rev = notice.rev.saturating_add(1);
+            notice.acks.clear();
+        }
+        notice.to = to;
+        notice.expires_at = expires_at;
+        state.app.db_persistence.submit(db.clone())
+    };
+    notices_saved(&state, revision).await
+}
+
+async fn notices_delete(State(state): State<WebState>, Path(id): Path<String>) -> Response {
+    if let Some(refused) = notices_are_swg_panels() {
+        return refused;
+    }
+    let revision = {
+        let mut db = state.app.db.write().await;
+        db.drop_expired_notices(now());
+        if db.notices.remove(&id).is_none() {
+            return (StatusCode::NOT_FOUND, "Сообщение уже удалено или истекло").into_response();
+        }
+        state.app.db_persistence.submit(db.clone())
+    };
+    notices_saved(&state, revision).await
+}
+
 async fn group_admin_link_post(State(state): State<WebState>, Path(id): Path<String>) -> Response {
     let mut db = state.app.db.write().await;
     let Some(group) = db.groups.get_mut(&id) else {
@@ -5895,6 +6085,8 @@ fn web_router(app: &Arc<App>) -> Router {
         )
         .route("/api/groups", get(groups_get).post(groups_create))
         .route("/api/groups/{id}", put(groups_update).delete(groups_delete))
+        .route("/api/notices", get(notices_get).post(notices_create))
+        .route("/api/notices/{id}", put(notices_update).delete(notices_delete))
         .route(
             "/api/groups/{id}/admin-link",
             post(group_admin_link_post).delete(group_admin_link_delete),
@@ -6156,7 +6348,7 @@ macro_rules! icon_sprite {
             "<!-- The icons are Lucide's, https://lucide.dev. Their licence:\n\n",
             include_str!("../app/src/main/assets/licenses/Lucide-LICENSE.txt"),
             "-->",
-            r##"<svg width="0" height="0" style="position: absolute" aria-hidden="true"><symbol id="i-activity" viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"></path></symbol><symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M22 21v-2a4 4 0 0 0-3-3.87"></path><path d="M16 3.13a4 4 0 0 1 0 7.75"></path></symbol><symbol id="i-user" viewBox="0 0 24 24"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"></path><circle cx="12" cy="7" r="4"></circle></symbol><symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-6-6-6"></path><path d="M12 19h8"></path></symbol><symbol id="i-settings" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"></path><circle cx="12" cy="12" r="3"></circle></symbol><symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"></circle><path d="m21 21-4.3-4.3"></path></symbol><symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"></path><path d="m6 6 12 12"></path></symbol><symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14"></path><path d="M12 5v14"></path></symbol><symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></symbol><symbol id="i-list" viewBox="0 0 24 24"><path d="M3 6h18"></path><path d="M7 12h10"></path><path d="M10 18h4"></path></symbol><symbol id="i-qr" viewBox="0 0 24 24"><rect width="5" height="5" x="3" y="3" rx="1"></rect><rect width="5" height="5" x="16" y="3" rx="1"></rect><rect width="5" height="5" x="3" y="16" rx="1"></rect><path d="M21 16h-3a2 2 0 0 0-2 2v3"></path><path d="M21 21v.01"></path><path d="M12 7v3a2 2 0 0 1-2 2H7"></path><path d="M3 12h.01"></path><path d="M12 3h.01"></path><path d="M12 16v.01"></path><path d="M16 12h1"></path><path d="M21 12v.01"></path><path d="M12 21v-1"></path></symbol><symbol id="i-copy" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2"></rect><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path></symbol><symbol id="i-pencil" viewBox="0 0 24 24"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"></path></symbol><symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18"></path><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"></path><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"></path></symbol><symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"></path></symbol><symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M12 8v4"></path><path d="M12 16h.01"></path></symbol><symbol id="i-refresh" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"></path><path d="M21 3v5h-5"></path><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"></path><path d="M8 16H3v5"></path></symbol><symbol id="i-power" viewBox="0 0 24 24"><path d="M12 2v10"></path><path d="M18.4 6.6a9 9 0 1 1-12.77.04"></path></symbol><symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path><path d="M12 17h.01"></path></symbol><symbol id="i-external" viewBox="0 0 24 24"><path d="M15 3h6v6"></path><path d="M10 14 21 3"></path><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path></symbol><symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><path d="m7 10 5 5 5-5"></path><path d="M12 15V3"></path></symbol><symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"></path></symbol><symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M12 16v-4"></path><path d="M12 8h.01"></path></symbol><symbol id="i-server" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2"></rect><rect width="20" height="8" x="2" y="14" rx="2"></rect><path d="M6 6h.01"></path><path d="M6 18h.01"></path></symbol><symbol id="i-cpu" viewBox="0 0 24 24"><rect width="16" height="16" x="4" y="4" rx="2"></rect><rect width="6" height="6" x="9" y="9"></rect><path d="M15 2v2"></path><path d="M15 20v2"></path><path d="M2 15h2"></path><path d="M2 9h2"></path><path d="M20 15h2"></path><path d="M20 9h2"></path><path d="M9 2v2"></path><path d="M9 20v2"></path></symbol><symbol id="i-drive" viewBox="0 0 24 24"><path d="M22 12H2"></path><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"></path><path d="M6 16h.01"></path><path d="M10 16h.01"></path></symbol><symbol id="i-updown" viewBox="0 0 24 24"><path d="m21 16-4 4-4-4"></path><path d="M17 20V4"></path><path d="m3 8 4-4 4 4"></path><path d="M7 4v16"></path></symbol><symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M12 6v6l4 2"></path></symbol><symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"></path><circle cx="12" cy="12" r="3"></circle></symbol><symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"></path><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"></path><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"></path><path d="m2 2 20 20"></path></symbol><symbol id="i-play" viewBox="0 0 24 24"><path d="m6 3 14 9-14 9V3Z"></path></symbol><symbol id="i-stop" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"></rect></symbol><symbol id="i-moon" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path></symbol><symbol id="i-code" viewBox="0 0 24 24"><path d="m16 18 6-6-6-6"></path><path d="m8 6-6 6 6 6"></path></symbol><symbol id="i-send" viewBox="0 0 24 24"><path d="m22 2-7 20-4-9-9-4Z"></path><path d="M22 2 11 13"></path></symbol><symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"></path><path d="m9 12 2 2 4-4"></path></symbol></svg>"##
+            r##"<svg width="0" height="0" style="position: absolute" aria-hidden="true"><symbol id="i-activity" viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"></path></symbol><symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M22 21v-2a4 4 0 0 0-3-3.87"></path><path d="M16 3.13a4 4 0 0 1 0 7.75"></path></symbol><symbol id="i-user" viewBox="0 0 24 24"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"></path><circle cx="12" cy="7" r="4"></circle></symbol><symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-6-6-6"></path><path d="M12 19h8"></path></symbol><symbol id="i-settings" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"></path><circle cx="12" cy="12" r="3"></circle></symbol><symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"></circle><path d="m21 21-4.3-4.3"></path></symbol><symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"></path><path d="m6 6 12 12"></path></symbol><symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14"></path><path d="M12 5v14"></path></symbol><symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></symbol><symbol id="i-list" viewBox="0 0 24 24"><path d="M3 6h18"></path><path d="M7 12h10"></path><path d="M10 18h4"></path></symbol><symbol id="i-qr" viewBox="0 0 24 24"><rect width="5" height="5" x="3" y="3" rx="1"></rect><rect width="5" height="5" x="16" y="3" rx="1"></rect><rect width="5" height="5" x="3" y="16" rx="1"></rect><path d="M21 16h-3a2 2 0 0 0-2 2v3"></path><path d="M21 21v.01"></path><path d="M12 7v3a2 2 0 0 1-2 2H7"></path><path d="M3 12h.01"></path><path d="M12 3h.01"></path><path d="M12 16v.01"></path><path d="M16 12h1"></path><path d="M21 12v.01"></path><path d="M12 21v-1"></path></symbol><symbol id="i-copy" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2"></rect><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path></symbol><symbol id="i-pencil" viewBox="0 0 24 24"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"></path></symbol><symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18"></path><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"></path><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"></path></symbol><symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"></path></symbol><symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M12 8v4"></path><path d="M12 16h.01"></path></symbol><symbol id="i-refresh" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"></path><path d="M21 3v5h-5"></path><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"></path><path d="M8 16H3v5"></path></symbol><symbol id="i-power" viewBox="0 0 24 24"><path d="M12 2v10"></path><path d="M18.4 6.6a9 9 0 1 1-12.77.04"></path></symbol><symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path><path d="M12 17h.01"></path></symbol><symbol id="i-external" viewBox="0 0 24 24"><path d="M15 3h6v6"></path><path d="M10 14 21 3"></path><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path></symbol><symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><path d="m7 10 5 5 5-5"></path><path d="M12 15V3"></path></symbol><symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"></path></symbol><symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M12 16v-4"></path><path d="M12 8h.01"></path></symbol><symbol id="i-server" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2"></rect><rect width="20" height="8" x="2" y="14" rx="2"></rect><path d="M6 6h.01"></path><path d="M6 18h.01"></path></symbol><symbol id="i-cpu" viewBox="0 0 24 24"><rect width="16" height="16" x="4" y="4" rx="2"></rect><rect width="6" height="6" x="9" y="9"></rect><path d="M15 2v2"></path><path d="M15 20v2"></path><path d="M2 15h2"></path><path d="M2 9h2"></path><path d="M20 15h2"></path><path d="M20 9h2"></path><path d="M9 2v2"></path><path d="M9 20v2"></path></symbol><symbol id="i-drive" viewBox="0 0 24 24"><path d="M22 12H2"></path><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"></path><path d="M6 16h.01"></path><path d="M10 16h.01"></path></symbol><symbol id="i-updown" viewBox="0 0 24 24"><path d="m21 16-4 4-4-4"></path><path d="M17 20V4"></path><path d="m3 8 4-4 4 4"></path><path d="M7 4v16"></path></symbol><symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M12 6v6l4 2"></path></symbol><symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"></path><circle cx="12" cy="12" r="3"></circle></symbol><symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"></path><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"></path><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"></path><path d="m2 2 20 20"></path></symbol><symbol id="i-play" viewBox="0 0 24 24"><path d="m6 3 14 9-14 9V3Z"></path></symbol><symbol id="i-stop" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"></rect></symbol><symbol id="i-moon" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path></symbol><symbol id="i-code" viewBox="0 0 24 24"><path d="m16 18 6-6-6-6"></path><path d="m8 6-6 6 6 6"></path></symbol><symbol id="i-send" viewBox="0 0 24 24"><path d="m22 2-7 20-4-9-9-4Z"></path><path d="M22 2 11 13"></path></symbol><symbol id="i-message" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></symbol><symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"></path><path d="m9 12 2 2 4-4"></path></symbol></svg>"##
         )
     };
 }
@@ -7975,6 +8167,7 @@ const PANEL_HTML: &str = concat!(
         <div class="tabs">
             <button class="tab-btn active" data-tab="monitoring" onclick="switchTab('monitoring')"><svg class="ic" aria-hidden="true"><use href="#i-activity"></use></svg><span>Мониторинг</span></button>
             <button class="tab-btn" data-tab="clients" onclick="switchTab('clients')"><svg class="ic" aria-hidden="true"><use href="#i-users"></use></svg><span>Клиенты</span></button>
+            <button class="tab-btn" data-tab="messages" onclick="switchTab('messages')"><svg class="ic" aria-hidden="true"><use href="#i-message"></use></svg><span>Сообщения</span></button>
             <button class="tab-btn" data-tab="logs" onclick="switchTab('logs')"><svg class="ic" aria-hidden="true"><use href="#i-terminal"></use></svg><span>Логи</span></button>
             <button class="tab-btn" data-tab="settings" onclick="switchTab('settings')"><svg class="ic" aria-hidden="true"><use href="#i-settings"></use></svg><span>Настройки</span></button>
         </div>
@@ -8053,6 +8246,71 @@ const PANEL_HTML: &str = concat!(
                     <button class="btn btn-primary" onclick="openNewClientDlg()"><svg class="ic" aria-hidden="true"><use href="#i-plus"></use></svg>Создать доступ</button>
                 </div>
                 <div id="clientsCards" class="client-cards-grid"></div>
+            </div>
+        </div>
+
+        <div id="messages-section" style="display: none;">
+            <div class="page">
+                <div class="wh">
+                    <h1>Сообщения</h1>
+                </div>
+                <div class="notice-grid">
+                    <div class="card">
+                        <h3>Новое сообщение</h3>
+            <div class="input-group">
+                <label for="noticeText">Текст</label>
+                <textarea id="noticeText" class="plain" rows="4" maxlength="1000" placeholder="Что сказать клиентам" oninput="noticeTextChanged('notice')"></textarea>
+                <span class="hint cnt" id="noticeTextCount">0 / 1000</span>
+                <span class="hint">Только текст; ссылки в приложении не нажимаются.</span>
+                <span class="hint">Покажут только новые версии приложения: в старых сообщение не будет доставлено.</span>
+            </div>
+            <span class="sec">Кому</span>
+            <div class="seg" data-for="noticeTo" role="group" aria-label="Кому">
+                <button type="button" data-value="all">Всем</button>
+                <button type="button" data-value="group">Группе</button>
+                <button type="button" data-value="passwords">Выбранным</button>
+            </div>
+            <select id="noticeTo" onchange="noticeToChanged('notice')" hidden>
+                <option value="all">Всем</option>
+                <option value="group">Группе</option>
+                <option value="passwords">Выбранным</option>
+            </select>
+            <div class="input-group" id="noticeGroupBox" style="display: none;">
+                <select id="noticeGroup" aria-label="Группа" onchange="noticeGroupHint('notice')"></select>
+                <span class="hint" id="noticeGroupHint"></span>
+            </div>
+            <div class="notice-pick" id="noticePickBox" style="display: none;">
+                <div class="search">
+                    <svg class="ic" aria-hidden="true"><use href="#i-search"></use></svg>
+                    <input type="text" id="noticePickSearch" placeholder="Найти клиента" aria-label="Найти клиента" oninput="renderNoticePick('notice')">
+                </div>
+                <div class="cells scroll" id="noticePickList"></div>
+                <span class="hint" id="noticePickCount">Выбрано: 0</span>
+            </div>
+                        <div class="grid2">
+                            <div class="input-group">
+                                <label for="noticeDays">Показывать</label>
+                                <select id="noticeDays">
+                                    <option value="1">1 день</option>
+                                    <option value="3">3 дня</option>
+                                    <option value="7" selected>7 дней</option>
+                                    <option value="14">14 дней</option>
+                                    <option value="30">30 дней</option>
+                                    <option value="90">90 дней</option>
+                                </select>
+                                <span class="hint">не дольше 90 дней</span>
+                            </div>
+                        </div>
+                        <span class="hint cnt" id="noticeFullLine" style="display: none;">Активных уже 20 — удалите одно, чтобы отправить новое.</span>
+                        <div class="dlg-actions">
+                            <button class="btn btn-primary btn-wide" id="noticeSendBtn" onclick="sendNotice()"><svg class="ic" aria-hidden="true"><use href="#i-send"></use></svg>Отправить</button>
+                        </div>
+                    </div>
+                    <div class="notice-list">
+                        <span class="sec" id="noticeCount">Активные сообщения · 0 из 20</span>
+                        <div id="noticeCards" class="notice-list"></div>
+                    </div>
+                </div>
             </div>
         </div>
 
@@ -8409,6 +8667,68 @@ const PANEL_HTML: &str = concat!(
                 <button class="btn btn-ghost" id="edit_closeBtn" style="display: none;" onclick="document.getElementById('editDlg').close()">Закрыть</button>
                 <button class="btn btn-tonal" id="edit_statusBtn" onclick="executeToggle()">Выключить</button>
                 <button class="btn btn-primary btn-wide" onclick="saveClientChanges()" id="edit_saveBtn">Сохранить</button>
+            </span>
+        </div>
+    </dialog>
+
+    <dialog id="noticeEditDlg" class="sheet">
+        <div class="dlg-header">
+            <h2>Сообщение</h2>
+            <button class="close-btn" onclick="document.getElementById('noticeEditDlg').close()" aria-label="Закрыть"><svg class="ic" aria-hidden="true"><use href="#i-x"></use></svg></button>
+        </div>
+        <div class="input-group">
+            <label for="noticeEditText">Текст</label>
+            <textarea id="noticeEditText" class="plain" rows="4" maxlength="1000" placeholder="Что сказать клиентам" oninput="noticeTextChanged('noticeEdit')"></textarea>
+            <span class="hint cnt" id="noticeEditTextCount">0 / 1000</span>
+            <span class="hint">Только текст; ссылки в приложении не нажимаются.</span>
+            <span class="hint">Покажут только новые версии приложения: в старых сообщение не будет доставлено.</span>
+        </div>
+        <span class="sec">Кому</span>
+        <div class="seg" data-for="noticeEditTo" role="group" aria-label="Кому">
+            <button type="button" data-value="all">Всем</button>
+            <button type="button" data-value="group">Группе</button>
+            <button type="button" data-value="passwords">Выбранным</button>
+        </div>
+        <select id="noticeEditTo" onchange="noticeToChanged('noticeEdit')" hidden>
+            <option value="all">Всем</option>
+            <option value="group">Группе</option>
+            <option value="passwords">Выбранным</option>
+        </select>
+        <div class="input-group" id="noticeEditGroupBox" style="display: none;">
+            <select id="noticeEditGroup" aria-label="Группа" onchange="noticeGroupHint('noticeEdit')"></select>
+            <span class="hint" id="noticeEditGroupHint"></span>
+        </div>
+        <div class="notice-pick" id="noticeEditPickBox" style="display: none;">
+            <div class="search">
+                <svg class="ic" aria-hidden="true"><use href="#i-search"></use></svg>
+                <input type="text" id="noticeEditPickSearch" placeholder="Найти клиента" aria-label="Найти клиента" oninput="renderNoticePick('noticeEdit')">
+            </div>
+            <div class="cells scroll" id="noticeEditPickList"></div>
+            <span class="hint" id="noticeEditPickCount">Выбрано: 0</span>
+        </div>
+        <div class="grid2">
+            <div class="input-group">
+                <label for="noticeEditDays">Показывать</label>
+                <select id="noticeEditDays">
+                    <option value="" id="noticeEditKeep">как сейчас</option>
+                    <option value="1">1 день</option>
+                    <option value="3">3 дня</option>
+                    <option value="7">7 дней</option>
+                    <option value="14">14 дней</option>
+                    <option value="30">30 дней</option>
+                    <option value="90">90 дней</option>
+                </select>
+            </div>
+        </div>
+        <div class="facts">
+            <div><svg class="ic" aria-hidden="true"><use href="#i-info"></use></svg><span id="noticeEditFacts"></span></div>
+        </div>
+        <div class="hr"></div>
+        <div class="dlg-actions split">
+            <button class="btn btn-ghost danger" onclick="deleteEditedNotice()">Удалить</button>
+            <span>
+                <button class="btn btn-ghost" onclick="document.getElementById('noticeEditDlg').close()">Отмена</button>
+                <button class="btn btn-primary btn-wide" id="noticeEditSaveBtn" onclick="saveNoticeEdit()">Сохранить</button>
             </span>
         </div>
     </dialog>
@@ -12562,17 +12882,323 @@ const PANEL_HTML: &str = concat!(
         }
         async function logout() { await api("/api/logout", {method: "POST"}); sessionStorage.clear(); location.reload(); }
 
+        // ── S9 (card p3-b8-notices): «Сообщения», the owner's messages to the clients. The form and the edit sheet share
+        // their helpers by an id prefix: 'notice' (the form) and 'noticeEdit' (the sheet). A message's text reaches the
+        // page as text only (textContent), never as markup.
+        const NOTICES_MAX = 20;
+        let noticeItems = [];
+        let noticeClients = [];
+        let noticeGroups = [];
+        let noticeEditing = null;
+        const noticePicked = { notice: new Set(), noticeEdit: new Set() };
+        const noticeShortDate = new Intl.DateTimeFormat('ru-RU', { day: 'numeric', month: 'short' });
+        const noticeLongDate = new Intl.DateTimeFormat('ru-RU', { day: 'numeric', month: 'long' });
+
+        function noticePlural(n, one, few, many) {
+            const tens = n % 100, ones = n % 10;
+            if (tens >= 11 && tens <= 14) return many;
+            return ones === 1 ? one : ones >= 2 && ones <= 4 ? few : many;
+        }
+
+        async function loadNotices(listOnly) {
+            try {
+                const [n, c, g] = await Promise.all([
+                    api('/api/notices'),
+                    listOnly ? null : api('/api/clients'),
+                    listOnly ? null : api('/api/groups'),
+                ]);
+                if (n.ok) noticeItems = (await n.json()).notices || [];
+                if (g && g.ok) noticeGroups = (await g.json()).map(x => ({ id: x.id, name: x.name, count: x.member_count || 0 }));
+                if (c && c.ok) {
+                    noticeClients = (await c.json())
+                        .map(x => ({ password: x.password, name: x.is_owner ? 'Владелец' : (x.name || 'Без имени'), group: x.group_id || '', owner: !!x.is_owner }))
+                        .sort((a, b) => (b.owner - a.owner) || a.name.localeCompare(b.name, 'ru'));
+                }
+            } catch (e) {
+                return;
+            }
+            renderNotices();
+            if (!listOnly) {
+                // a key deleted while the form was being written leaves the selection
+                for (const pw of [...noticePicked.notice]) {
+                    if (!noticeClients.some(c => c.password === pw)) noticePicked.notice.delete(pw);
+                }
+                fillNoticeGroups('notice');
+                renderNoticePick('notice');
+                noticeToChanged('notice');
+                syncSegs();
+            }
+        }
+
+        function noticeWho(to) {
+            if (to.kind === 'group') return to.name ? 'Группе «' + to.name + '»' : 'Группе, которой больше нет';
+            if (to.kind === 'passwords') {
+                const names = to.names || [];
+                return 'Выбранным: ' + (names.length <= 3 ? names.join(', ') : names.slice(0, 3).join(', ') + ' и ещё ' + (names.length - 3));
+            }
+            return 'Всем';
+        }
+
+        function noticeButton(label, icon, cls, onClick) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = cls;
+            button.innerHTML = '<svg class="ic" aria-hidden="true"><use href="#i-' + icon + '"></use></svg>';
+            button.append(label);
+            button.addEventListener('click', onClick);
+            return button;
+        }
+
+        function renderNotices() {
+            const box = document.getElementById('noticeCards');
+            document.getElementById('noticeCount').textContent = 'Активные сообщения · ' + noticeItems.length + ' из ' + NOTICES_MAX;
+            const full = noticeItems.length >= NOTICES_MAX;
+            document.getElementById('noticeSendBtn').disabled = full;
+            document.getElementById('noticeFullLine').style.display = full ? '' : 'none';
+            box.replaceChildren();
+            if (!noticeItems.length) {
+                const empty = document.createElement('div');
+                empty.className = 'card';
+                const title = document.createElement('h3');
+                title.textContent = 'Пока нет сообщений';
+                const line = document.createElement('span');
+                line.className = 's';
+                line.textContent = 'Отправленное появится здесь: кому, до какого дня и сколько клиентов его уже получили.';
+                empty.append(title, line);
+                box.append(empty);
+                return;
+            }
+            for (const item of noticeItems) {
+                const card = document.createElement('div');
+                card.className = 'card';
+                const text = document.createElement('span');
+                text.className = 'notice-text';
+                text.textContent = item.text;
+                const meta = document.createElement('span');
+                meta.className = 's';
+                meta.append(noticeWho(item.to) + ' · до ' + noticeShortDate.format(new Date(item.expires_at * 1000)) + ' · доставлено ');
+                const count = document.createElement('b');
+                count.textContent = item.delivered + ' из ' + item.targeted;
+                meta.append(count);
+                const buttons = document.createElement('div');
+                buttons.className = 'btns';
+                buttons.append(
+                    noticeButton('Изменить', 'pencil', 'btn btn-sm', () => openNoticeEdit(item.id)),
+                    noticeButton('Удалить', 'trash', 'btn btn-sm danger', () => confirmDeleteNotice(item.id)),
+                );
+                card.append(text, meta, buttons);
+                box.append(card);
+            }
+        }
+
+        function noticeTextChanged(p) {
+            const n = [...document.getElementById(p + 'Text').value].length;
+            document.getElementById(p + 'TextCount').textContent = n + ' / 1000';
+        }
+
+        function noticeToChanged(p) {
+            const to = document.getElementById(p + 'To').value;
+            document.getElementById(p + 'GroupBox').style.display = to === 'group' ? '' : 'none';
+            document.getElementById(p + 'PickBox').style.display = to === 'passwords' ? '' : 'none';
+        }
+
+        function fillNoticeGroups(p) {
+            const select = document.getElementById(p + 'Group');
+            const kept = select.value;
+            select.replaceChildren(...noticeGroups.map(g => new Option(g.name, g.id)));
+            if (noticeGroups.some(g => g.id === kept)) select.value = kept;
+            noticeGroupHint(p);
+        }
+
+        function noticeGroupHint(p) {
+            const group = noticeGroups.find(g => g.id === document.getElementById(p + 'Group').value);
+            document.getElementById(p + 'GroupHint').textContent = group
+                ? 'в группе ' + group.count + ' ' + noticePlural(group.count, 'клиент', 'клиента', 'клиентов')
+                : 'Групп пока нет — их создают на вкладке «Клиенты».';
+        }
+
+        function renderNoticePick(p) {
+            const picked = noticePicked[p];
+            const query = document.getElementById(p + 'PickSearch').value.trim().toLowerCase();
+            const groupName = id => (noticeGroups.find(g => g.id === id) || {}).name || '';
+            const rows = noticeClients.filter(c => !query || c.name.toLowerCase().includes(query));
+            const list = document.getElementById(p + 'PickList');
+            list.replaceChildren(...rows.map(c => {
+                const row = document.createElement('label');
+                row.className = 'cell';
+                const box = document.createElement('input');
+                box.type = 'checkbox';
+                box.checked = picked.has(c.password);
+                box.addEventListener('change', () => {
+                    if (box.checked) picked.add(c.password); else picked.delete(c.password);
+                    noticePickCount(p);
+                });
+                const name = document.createElement('span');
+                name.className = 'grow t';
+                name.textContent = c.name;
+                row.append(box, name);
+                const group = groupName(c.group);
+                if (group) {
+                    const chip = document.createElement('span');
+                    chip.className = 'chip sm';
+                    chip.textContent = group;
+                    row.append(chip);
+                }
+                return row;
+            }));
+            if (!rows.length) {
+                const none = document.createElement('div');
+                none.className = 'cell s';
+                none.textContent = query ? 'Никого не нашли' : 'Клиентов пока нет';
+                list.append(none);
+            }
+            noticePickCount(p);
+        }
+
+        function noticePickCount(p) {
+            document.getElementById(p + 'PickCount').textContent = 'Выбрано: ' + noticePicked[p].size;
+        }
+
+        // the request the form or the sheet makes, or null with the reason said
+        function noticeRequest(p) {
+            const text = document.getElementById(p + 'Text').value;
+            if (!text.trim()) {
+                showToast('Напишите текст сообщения', 'error');
+                return null;
+            }
+            const to = { kind: document.getElementById(p + 'To').value };
+            if (to.kind === 'group') {
+                to.group = document.getElementById(p + 'Group').value;
+                if (!to.group) {
+                    showToast('Выберите группу', 'error');
+                    return null;
+                }
+            }
+            if (to.kind === 'passwords') {
+                to.passwords = [...noticePicked[p]];
+                if (!to.passwords.length) {
+                    showToast('Выберите хотя бы одного клиента', 'error');
+                    return null;
+                }
+            }
+            const days = document.getElementById(p + 'Days').value;
+            return { text, to, days: days ? Number(days) : null };
+        }
+
+        async function sendNotice() {
+            const body = noticeRequest('notice');
+            if (!body) return;
+            const button = document.getElementById('noticeSendBtn');
+            button.disabled = true;
+            try {
+                const r = await api('/api/notices', { method: 'POST', body: JSON.stringify(body) });
+                if (!r.ok) {
+                    showToast((await r.text()) || 'Не удалось отправить', 'error');
+                    return;
+                }
+                document.getElementById('noticeText').value = '';
+                noticeTextChanged('notice');
+                noticePicked.notice.clear();
+                renderNoticePick('notice');
+                showToast('Сообщение отправлено');
+            } catch (e) {
+                // api() said it
+            } finally {
+                button.disabled = false;
+                await loadNotices(true);
+            }
+        }
+
+        async function openNoticeEdit(id) {
+            // the keys and the message as they are now: a key added on another device since the tab opened is in the list
+            // (the verify's V2), and a message deleted there meanwhile opens nothing
+            await loadNotices(false);
+            const item = noticeItems.find(x => x.id === id);
+            if (!item) {
+                showToast('Сообщение уже удалено или истекло', 'error');
+                return;
+            }
+            noticeEditing = id;
+            document.getElementById('noticeEditText').value = item.text;
+            noticeTextChanged('noticeEdit');
+            document.getElementById('noticeEditTo').value = item.to.kind;
+            // the server lists only the keys it still has: one deleted since is neither counted nor sent (F2, V2)
+            noticePicked.noticeEdit = new Set(item.to.kind === 'passwords' ? item.to.passwords : []);
+            fillNoticeGroups('noticeEdit');
+            if (item.to.kind === 'group') {
+                document.getElementById('noticeEditGroup').value = item.to.group;
+                noticeGroupHint('noticeEdit');
+            }
+            document.getElementById('noticeEditPickSearch').value = '';
+            renderNoticePick('noticeEdit');
+            document.getElementById('noticeEditKeep').textContent = 'до ' + noticeLongDate.format(new Date(item.expires_at * 1000));
+            document.getElementById('noticeEditDays').value = '';
+            document.getElementById('noticeEditFacts').textContent = 'Доставлено ' + item.delivered + ' из ' + item.targeted
+                + ' · после правки текст заменится у тех, кто его уже видел';
+            noticeToChanged('noticeEdit');
+            syncSegs();
+            document.getElementById('noticeEditDlg').showModal();
+        }
+
+        async function saveNoticeEdit() {
+            if (!noticeEditing) return;
+            const body = noticeRequest('noticeEdit');
+            if (!body) return;
+            const button = document.getElementById('noticeEditSaveBtn');
+            button.disabled = true;
+            try {
+                const r = await api('/api/notices/' + encodeURIComponent(noticeEditing), { method: 'PUT', body: JSON.stringify(body) });
+                if (!r.ok) {
+                    showToast((await r.text()) || 'Не удалось сохранить', 'error');
+                    return;
+                }
+                document.getElementById('noticeEditDlg').close();
+                showToast('Сообщение сохранено');
+            } catch (e) {
+                // api() said it
+            } finally {
+                button.disabled = false;
+                await loadNotices(true);
+            }
+        }
+
+        function confirmDeleteNotice(id) {
+            showConfirm('Удалить сообщение?', 'Оно исчезнет у клиентов при их следующем подключении.', 'Удалить', 'btn-danger', async () => {
+                try {
+                    const r = await api('/api/notices/' + encodeURIComponent(id), { method: 'DELETE' });
+                    if (!r.ok && r.status !== 404) {
+                        showToast((await r.text()) || 'Не удалось удалить', 'error');
+                        return;
+                    }
+                    if (noticeEditing === id) document.getElementById('noticeEditDlg').close();
+                    showToast('Сообщение удалено');
+                } catch (e) {
+                    // api() said it
+                } finally {
+                    await loadNotices(true);
+                }
+            });
+        }
+
+        function deleteEditedNotice() {
+            if (noticeEditing) confirmDeleteNotice(noticeEditing);
+        }
+
         function switchTab(tabId) {
             document.querySelectorAll('.tab-btn').forEach(btn => {
                 btn.classList.toggle('active', btn.getAttribute('data-tab') === tabId);
             });
             document.getElementById('monitoring-section').style.display = tabId === 'monitoring' ? 'block' : 'none';
             document.getElementById('clients-section').style.display = tabId === 'clients' ? 'block' : 'none';
+            document.getElementById('messages-section').style.display = tabId === 'messages' ? 'block' : 'none';
             document.getElementById('logs-section').style.display = tabId === 'logs' ? 'block' : 'none';
             document.getElementById('settings-section').style.display = tabId === 'settings' ? 'block' : 'none';
             localStorage.setItem('csqtt-active-tab', tabId);
             if (tabId === 'clients') {
                 loadClients();
+            }
+            if (tabId === 'messages') {
+                loadNotices(false);
             }
             if (tabId === 'logs') {
                 loadLogs();
@@ -12585,6 +13211,7 @@ const PANEL_HTML: &str = concat!(
         let updateIntervalId = null;
         let logsIntervalId = null;
         let nextClientsRefreshAt = 0;
+        let nextNoticesRefreshAt = 0;
         function startUpdateInterval(ms) {
             if (updateIntervalId) clearInterval(updateIntervalId);
             updateIntervalId = setInterval(() => {
@@ -12592,6 +13219,11 @@ const PANEL_HTML: &str = concat!(
                 if (document.getElementById('clients-section').style.display !== 'none' && Date.now() >= nextClientsRefreshAt) {
                     loadClients();
                     nextClientsRefreshAt = Date.now() + 30000;
+                }
+                // S9: «доставлено N из M» grows as phones connect — the list only, never the form being written
+                if (document.getElementById('messages-section').style.display !== 'none' && Date.now() >= nextNoticesRefreshAt) {
+                    loadNotices(true);
+                    nextNoticesRefreshAt = Date.now() + 15000;
                 }
             }, ms);
             if (!logsIntervalId) {
@@ -13696,6 +14328,8 @@ pub(crate) mod tests {
                 "/api/logs",
                 "/api/logs/clear",
                 "/api/logs/toggle",
+                "/api/notices",
+                "/api/notices/{}",
                 "/api/reboot",
                 "/api/routing-rules",
                 "/api/routing-rules/{}",
@@ -13881,7 +14515,7 @@ pub(crate) mod tests {
 
         // a segmented control offers the values of the select it sets, no other and no fewer
         let controls = attribute_values(PANEL_HTML, "data-for");
-        assert_eq!(controls, ["ruleMode", "ruleDomainsMode", "ruleIpMode"]);
+        assert_eq!(controls, ["noticeTo", "noticeEditTo", "ruleMode", "ruleDomainsMode", "ruleIpMode"]);
         for id in controls {
             let control = &PANEL_HTML[PANEL_HTML.find(&format!(" data-for=\"{id}\"")).unwrap()..];
             let control = &control[..control.find("</div>").unwrap()];
@@ -13924,6 +14558,7 @@ pub(crate) mod tests {
                 "deactivateProxy",
                 "deleteCurrentGroup",
                 "deleteCurrentRoutingRule",
+                "deleteEditedNotice",
                 "deleteGroupAdminLink",
                 "deleteProxy",
                 "executeDelete",
@@ -13942,6 +14577,9 @@ pub(crate) mod tests {
                 "linkTitleChanged",
                 "logout",
                 "nameNoLimit",
+                "noticeGroupHint",
+                "noticeTextChanged",
+                "noticeToChanged",
                 "onRuleDomainsModeChange",
                 "onRuleModeChange",
                 "openApiDocsDlg",
@@ -13961,6 +14599,7 @@ pub(crate) mod tests {
                 "openTemplateDomainsDlg",
                 "promptBatchAction",
                 "removeDionAccount",
+                "renderNoticePick",
                 "removeVkAccount",
                 "saveAutoRestartInterval",
                 "saveClientChanges",
@@ -13969,12 +14608,14 @@ pub(crate) mod tests {
                 "saveGroupSettings",
                 "saveLinkTitle",
                 "saveMainPassword",
+                "saveNoticeEdit",
                 "saveProfileDlg",
                 "saveProv",
                 "saveRoutingRule",
                 "saveVkAccount",
                 "saveVkCalls",
                 "selectAllRuleTargets",
+                "sendNotice",
                 "switchApiDocsTab",
                 "switchImportExportTab",
                 "switchTab",
@@ -14384,6 +15025,7 @@ pub(crate) mod tests {
             restart_pending: AtomicBool::new(false),
             dataplane: std::sync::OnceLock::new(),
             vk: crate::vk_server::VkServer::new(dir.clone(), Box::new(crate::vk_http::Https::new(&dir))),
+            notice_send: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -14505,5 +15147,131 @@ pub(crate) mod tests {
         let page = super::render_client_sub_html("__PLAIN_HIDDEN__ __CSQTT_LINK__", "csqtt://x", None);
         assert!(page.contains("<title>Подписка: __PLAIN_HIDDEN__ __CSQTT_LINK__</title>"));
         let _ = std::fs::remove_dir_all(&app.config_dir);
+    }
+
+    #[test]
+    fn the_messages_form_and_sheet_have_every_field_their_helpers_name() {
+        // the helpers take a prefix and put each id together ('notice' + 'Text'): the id test above cannot see them
+        for prefix in ["notice", "noticeEdit"] {
+            for part in ["Text", "TextCount", "To", "GroupBox", "Group", "GroupHint", "PickBox", "PickSearch", "PickList", "PickCount", "Days"] {
+                assert!(PANEL_HTML.contains(&format!(" id=\"{prefix}{part}\"")), "#{prefix}{part}");
+            }
+        }
+        for id in ["messages-section", "noticeCards", "noticeCount", "noticeSendBtn", "noticeFullLine", "noticeEditDlg", "noticeEditKeep", "noticeEditFacts", "noticeEditSaveBtn"] {
+            assert!(PANEL_HTML.contains(&format!(" id=\"{id}\"")), "#{id}");
+        }
+        // a message's text is put in as text, never as markup
+        let script = &PANEL_HTML[PANEL_HTML.find("function renderNotices()").unwrap()..];
+        let script = &script[..script.find("function noticeTextChanged").unwrap()];
+        assert!(script.contains("text.textContent = item.text") && !script.contains("item.text +") && !script.contains("${item.text"));
+        // the words the operator chose (2026-12-16, «Build as drawn»)
+        for words in [
+            "Покажут только новые версии приложения: в старых сообщение не будет доставлено.",
+            "Активных уже 20 — удалите одно, чтобы отправить новое.",
+            "Пока нет сообщений",
+            "Отправленное появится здесь: кому, до какого дня и сколько клиентов его уже получили.",
+            "после правки текст заменится у тех, кто его уже видел",
+        ] {
+            assert!(PANEL_HTML.contains(words), "{words}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_owner_writes_messages_and_sees_who_got_them() {
+        use axum::extract::{Json, Path, State};
+        use axum::http::StatusCode;
+        use axum::response::Response;
+        let app = router_app("");
+        {
+            let mut db = app.db.write().await;
+            let entry = |name: &str, group: &str| crate::model::PasswordEntry { name: name.into(), group_id: group.into(), ..Default::default() };
+            db.passwords.insert("masha-password-01".into(), entry("Маша", "g1"));
+            db.passwords.insert("laptop-password-1".into(), entry("Ноутбук", ""));
+        }
+        let state = || super::WebState { app: app.clone() };
+        let request = |value: serde_json::Value| Json(serde_json::from_value::<super::NoticeRequest>(value).unwrap());
+        let body = |response: Response| async move {
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            String::from_utf8(bytes.to_vec()).unwrap()
+        };
+        let list = || async { serde_json::from_str::<serde_json::Value>(&body(super::notices_get(State(state())).await).await).unwrap()["notices"].clone() };
+
+        // to all, by default for 7 days
+        let response = super::notices_create(State(state()), request(serde_json::json!({"text": "Работы в субботу", "to": {"kind": "all"}}))).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        // to the chosen ones (the owner too), for a day
+        let chosen = serde_json::json!({"text": "Вам двоим", "to": {"kind": "passwords", "passwords": ["laptop-password-1", "owner-main-password", "laptop-password-1"]}, "days": 1});
+        assert_eq!(super::notices_create(State(state()), request(chosen)).await.status(), StatusCode::OK);
+        let notices = list().await;
+        assert_eq!(notices.as_array().unwrap().len(), 2);
+        let all = notices.as_array().unwrap().iter().find(|n| n["text"] == "Работы в субботу").unwrap().clone();
+        let two = notices.as_array().unwrap().iter().find(|n| n["text"] == "Вам двоим").unwrap().clone();
+        let now = crate::model::now();
+        assert!((all["expires_at"].as_i64().unwrap() - now - 7 * 86_400).abs() <= 2);
+        assert!((two["expires_at"].as_i64().unwrap() - now - 86_400).abs() <= 2);
+        assert_eq!((all["delivered"].as_u64(), all["targeted"].as_u64()), (Some(0), Some(3)), "the owner, Маша, Ноутбук");
+        assert_eq!(two["to"]["names"], serde_json::json!(["Ноутбук", "Владелец"]));
+        assert_eq!((two["delivered"].as_u64(), two["targeted"].as_u64()), (Some(0), Some(2)));
+        assert!(all.get("rev").is_none(), "rev is the server's business");
+        // a phone of Маша confirms «all»: N moves
+        let id = all["id"].as_str().unwrap().to_owned();
+        assert!(app.db.write().await.record_notice_ack(&id, 1, "masha-password-01", now, true).is_some());
+        let all = list().await.as_array().unwrap().iter().find(|n| n["id"] == id.as_str()).unwrap().clone();
+        assert_eq!(all["delivered"].as_u64(), Some(1));
+
+        // an edit of the group and the expiry keeps the confirmations; a new text raises rev and drops them
+        let edit = |text: &str, days: Option<i64>| request(serde_json::json!({"text": text, "to": {"kind": "group", "group": "g1"}, "days": days}));
+        let kept = app.db.read().await.notices[&id].expires_at;
+        assert_eq!(super::notices_update(State(state()), Path(id.clone()), edit("Работы в субботу", None)).await.status(), StatusCode::OK);
+        {
+            let db = app.db.read().await;
+            assert_eq!((db.notices[&id].rev, db.notices[&id].acks.len(), db.notices[&id].expires_at), (1, 1, kept));
+            assert_eq!(db.notices[&id].to, crate::model::NoticeTo::Group("g1".into()));
+        }
+        assert_eq!(super::notices_update(State(state()), Path(id.clone()), edit("Работы в воскресенье", Some(3))).await.status(), StatusCode::OK);
+        {
+            let db = app.db.read().await;
+            assert_eq!((db.notices[&id].rev, db.notices[&id].acks.len()), (2, 0));
+            assert!((db.notices[&id].expires_at - now - 3 * 86_400).abs() <= 2);
+        }
+        // what is refused, before anything is taken
+        for (bad, why) in [
+            (serde_json::json!({"text": "  ", "to": {"kind": "all"}}), "Текст пуст"),
+            (serde_json::json!({"text": "x", "to": {"kind": "all"}, "days": 91}), "Показывать от 1 до 90 дней"),
+            (serde_json::json!({"text": "x", "to": {"kind": "group", "group": "nope"}}), "Нет такой группы"),
+            (serde_json::json!({"text": "x", "to": {"kind": "passwords", "passwords": []}}), "Выберите хотя бы одного клиента"),
+            (serde_json::json!({"text": "x", "to": {"kind": "passwords", "passwords": ["stranger"]}}), "Выберите хотя бы одного клиента"),
+            (serde_json::json!({"text": "x", "to": {"kind": "everyone"}}), "Кому — всем, группе или выбранным"),
+        ] {
+            let response = super::notices_create(State(state()), request(bad)).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(body(response).await, why);
+        }
+        assert_eq!(super::notices_update(State(state()), Path("gone".into()), edit("x", None)).await.status(), StatusCode::NOT_FOUND);
+        // the review's F2: a chosen key deleted since is left out of an edit, not refused
+        let two_id = two["id"].as_str().unwrap().to_owned();
+        let gone = request(serde_json::json!({"text": "Вам двоим", "to": {"kind": "passwords", "passwords": ["laptop-password-1", "deleted-since"]}}));
+        assert_eq!(super::notices_update(State(state()), Path(two_id.clone()), gone).await.status(), StatusCode::OK);
+        assert_eq!(app.db.read().await.notices[&two_id].to, crate::model::NoticeTo::Passwords(vec!["laptop-password-1".into()]));
+        // and the list names a chosen key only while the server has it (the verify's V2)
+        app.db.write().await.notices.get_mut(&two_id).unwrap().to =
+            crate::model::NoticeTo::Passwords(vec!["laptop-password-1".into(), "deleted-since".into()]);
+        let listed = list().await.as_array().unwrap().iter().find(|n| n["id"] == two_id.as_str()).unwrap()["to"].clone();
+        assert_eq!(listed, serde_json::json!({"kind": "passwords", "passwords": ["laptop-password-1"], "names": ["Ноутбук"]}));
+        // 20 live at most
+        for i in 0..18 {
+            let response = super::notices_create(State(state()), request(serde_json::json!({"text": format!("№{i}"), "to": {"kind": "all"}}))).await;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let response = super::notices_create(State(state()), request(serde_json::json!({"text": "21-е", "to": {"kind": "all"}}))).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(body(response).await, "Активных уже 20 — удалите одно, чтобы отправить новое.");
+        // a delete frees a place, and the store has it all after a restart
+        assert_eq!(super::notices_delete(State(state()), Path(id.clone())).await.status(), StatusCode::OK);
+        assert_eq!(super::notices_delete(State(state()), Path(id.clone())).await.status(), StatusCode::NOT_FOUND);
+        let stored = crate::model::load_database(&app.config_dir).unwrap();
+        assert_eq!(stored.notices.len(), 19);
+        assert!(!stored.notices.contains_key(&id));
+        assert_eq!(list().await.as_array().unwrap().len(), 19);
     }
 }

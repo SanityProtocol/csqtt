@@ -306,7 +306,18 @@ dialog p { font-size: 14px; line-height: 20px; color: var(--muted); }
 .login h1 { margin: 0; text-align: center; font-size: 22px; line-height: 28px; font-weight: 600; }
 #e { min-height: 17px; color: var(--danger); font-size: 12.5px; line-height: 17px; }
 
+/* «Сообщения»: the form beside the list, one column on a phone */
+.notice-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 18px; align-items: start; }
+.notice-list { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.notice-pick { display: flex; flex-direction: column; gap: 8px; }
+.notice-pick .cells.scroll { max-height: 232px; }
+.notice-pick .cell { min-height: 44px; cursor: pointer; }
+.notice-text { font-size: 15px; line-height: 21px; white-space: pre-wrap; overflow-wrap: anywhere; }
+textarea.plain { font-family: inherit; font-size: 15px; line-height: 21px; min-height: 110px; }
+.hint.cnt { text-align: right; }
+
 @media (max-width: 768px) {
+    .notice-grid { grid-template-columns: minmax(0, 1fr); }
     .header-container { height: 56px; padding: 0 16px; }
     .brand-logo { width: 128px; }
     .brand-version { width: 67px; margin-bottom: 2.5px; }

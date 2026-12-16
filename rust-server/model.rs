@@ -6,7 +6,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Condvar, LazyLock, Mutex},
@@ -475,6 +475,10 @@ pub struct Database {
     pub groups: BTreeMap<String, ClientGroup>,
     #[serde(default)]
     pub routing_rules: BTreeMap<String, RoutingRule>,
+    /// S9 (card p3-b8-notices): the messages to the clients, by id — the owner's (csqttPanel's «Сообщения») or, under
+    /// `--desired`, swg-panel's (desired.json `notices`); tables `notices` and `notice_acks`
+    #[serde(default)]
+    pub notices: BTreeMap<String, Notice>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -728,6 +732,8 @@ struct DatabasePersistenceState {
 enum PersistenceUpdate {
     Snapshot(Box<Database>),
     Traffic(TrafficSnapshot),
+    /// S9: acks to write; a snapshot never writes ack rows, so these are never dropped for one (`submit_snapshot`)
+    NoticeAcks(Vec<NoticeAckRow>),
 }
 
 #[derive(Default)]
@@ -747,7 +753,9 @@ impl PersistenceQueue {
 
     fn submit_snapshot(&mut self, snapshot: Database) -> (u64, bool) {
         let revision = self.next_revision();
-        self.pending.clear();
+        // a snapshot holds every row but the acks (S9): pending acks stay, ahead of it, so its delete of the acks of a
+        // changed or removed message runs after them
+        self.pending.retain(|(_, update)| matches!(update, PersistenceUpdate::NoticeAcks(_)));
         self.pending
             .push_back((revision, PersistenceUpdate::Snapshot(Box::new(snapshot))));
         let start_worker = !self.worker_running;
@@ -771,8 +779,33 @@ impl PersistenceQueue {
         (revision, start_worker)
     }
 
+    fn submit_notice_acks(&mut self, mut acks: Vec<NoticeAckRow>) -> (u64, bool) {
+        let revision = self.next_revision();
+        if let Some((pending_revision, PersistenceUpdate::NoticeAcks(pending))) = self.pending.back_mut() {
+            pending.append(&mut acks);
+            *pending_revision = revision;
+        } else {
+            self.pending.push_back((revision, PersistenceUpdate::NoticeAcks(acks)));
+        }
+        let start_worker = !self.worker_running;
+        self.worker_running = true;
+        (revision, start_worker)
+    }
+
     fn take_pending(&mut self) -> Option<(u64, PersistenceUpdate)> {
         self.pending.pop_front()
+    }
+
+    /// An update written (or failed). A waiter is told by a snapshot or traffic only: an ack delta (S9) may stand ahead of a
+    /// snapshot that dropped earlier updates with lower revisions than its own, and its completion would tell their
+    /// waiters that a change is on disk which the snapshot behind it has not written yet (B8's review, F1). False for an
+    /// ack: its error is the worker's to log, never a waiter's.
+    fn finish(&mut self, revision: u64, acks: bool, successful: bool) -> bool {
+        if acks {
+            return false;
+        }
+        self.complete(revision, successful);
+        true
     }
 
     fn complete(&mut self, revision: u64, successful: bool) {
@@ -830,6 +863,23 @@ impl DatabasePersistence {
         revision
     }
 
+    /// S9: acks are written as they come, never through a snapshot (it would clone the whole store for each)
+    pub fn submit_notice_acks(&self, acks: Vec<NoticeAckRow>) -> u64 {
+        if acks.is_empty() {
+            return 0;
+        }
+        let (revision, _) = {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.queue.submit_notice_acks(acks)
+        };
+        self.inner.queue_ready.notify_one();
+        revision
+    }
+
     pub async fn wait(&self, revision: u64) -> Result<()> {
         loop {
             let notified = self.inner.notify.notified();
@@ -877,6 +927,7 @@ fn database_persistence_worker(inner: Arc<DatabasePersistenceInner>) {
             }
             state.queue.take_pending().expect("pending database update")
         };
+        let acks = matches!(update, PersistenceUpdate::NoticeAcks(_));
         let result = persist_database_update(&inner.config_dir, &mut connection, update);
         let error = result.err().map(|error| format!("{error:#}"));
         if error.is_some() {
@@ -887,8 +938,12 @@ fn database_persistence_worker(inner: Arc<DatabasePersistenceInner>) {
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.queue.complete(revision, error.is_none());
-            if let Some(error) = error {
+            if !state.queue.finish(revision, acks, error.is_none()) {
+                // S9: a lost ack comes again with the phone's next connection
+                if let Some(error) = error {
+                    eprintln!("[DB] message acks not written: {error}");
+                }
+            } else if let Some(error) = error {
                 state.last_error = Some(error);
             } else if state.queue.successful_revision >= revision {
                 state.last_error = None;
@@ -1052,6 +1107,168 @@ pub fn is_expired(entry: &PasswordEntry) -> bool {
     entry.expires_at != 0 && now() > entry.expires_at
 }
 
+/// S9 (card p3-b8-notices): a message's text, at most this many characters (code points)
+pub const NOTICE_TEXT_MAX: usize = 1000;
+/// S9: at most this many live messages a server; a password gets at most these
+pub const NOTICES_LIVE_MAX: usize = 20;
+/// S9: a message is shown at most this many days (7 by default, the panel's first choice)
+pub const NOTICE_DAYS_MAX: i64 = 90;
+/// S9: an id swg-panel gives, `[A-Za-z0-9_-]`, at most this long (a standalone server's are 16 hex)
+pub const NOTICE_ID_MAX: usize = 32;
+
+/// S9 (card p3-b8-notices): one message to the clients. `rev` rises when the text changes, only then; `acks` are the
+/// passwords that confirmed this rev (`NOTICEACK:<id>:<rev>`) — never in a snapshot: written to `notice_acks` as deltas
+/// ([`DatabasePersistence::submit_notice_acks`]) and read back at load.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Notice {
+    pub id: String,
+    pub rev: u32,
+    pub text: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub to: NoticeTo,
+    #[serde(skip)]
+    pub acks: BTreeSet<String>,
+}
+
+/// S9: whom a message is for. `All`: every password row, and standalone the owner's key too (under `--desired` the owner's
+/// key is the instance's, no user's).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "lowercase")]
+pub enum NoticeTo {
+    #[default]
+    All,
+    Group(String),
+    Passwords(Vec<String>),
+}
+
+/// S9: an `NOTICEACK` to write — the password confirmed the message's rev
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoticeAckRow {
+    pub notice_id: String,
+    pub password: String,
+    pub rev: u32,
+}
+
+/// S9: a message's text as the server keeps and sends it: line ends made `\n`, the end's whitespace trimmed; refused
+/// when empty, over [`NOTICE_TEXT_MAX`] characters, or holding a control character other than a line break (the app
+/// shows plain text, so nothing in it may steer a terminal or hide a line).
+pub fn clean_notice_text(raw: &str) -> std::result::Result<String, &'static str> {
+    let text = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let text = text.trim_end();
+    if text.trim().is_empty() {
+        return Err("Текст пуст");
+    }
+    if text.chars().count() > NOTICE_TEXT_MAX {
+        return Err("Текст длиннее 1000 символов");
+    }
+    if text.chars().any(|c| c.is_control() && c != '\n') {
+        return Err("В тексте есть управляющие символы");
+    }
+    Ok(text.to_owned())
+}
+
+/// S9: an id swg-panel may give a message
+pub fn valid_notice_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= NOTICE_ID_MAX && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// S9: a new standalone message's id, 16 hex
+pub fn new_notice_id() -> String {
+    let mut bytes = [0u8; 8];
+    OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+impl Database {
+    /// S9: whether `notice` is aimed at `password` (the owner's key or a row). Standalone the owner's key is a client as any:
+    /// in «Всем», and «Выбранным» when chosen; under `--desired` it is the instance's, no user's, and nothing reaches it.
+    pub fn notice_aims_at(&self, notice: &Notice, password: &str, standalone: bool) -> bool {
+        if password.is_empty() {
+            return false;
+        }
+        if password == self.main_password {
+            return standalone
+                && match &notice.to {
+                    NoticeTo::All => true,
+                    NoticeTo::Group(_) => false,
+                    NoticeTo::Passwords(list) => list.iter().any(|p| p == password),
+                };
+        }
+        let Some(entry) = self.passwords.get(password) else {
+            return false;
+        };
+        match &notice.to {
+            NoticeTo::All => true,
+            NoticeTo::Group(group) => !group.is_empty() && entry.group_id == *group,
+            NoticeTo::Passwords(list) => list.iter().any(|p| p == password),
+        }
+    }
+
+    /// S9: the live messages aimed at `password`, newest first, at most [`NOTICES_LIVE_MAX`]
+    pub fn notices_for(&self, password: &str, now: i64, standalone: bool) -> Vec<&Notice> {
+        let mut out: Vec<&Notice> = self
+            .notices
+            .values()
+            .filter(|n| n.expires_at > now && self.notice_aims_at(n, password, standalone))
+            .collect();
+        out.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
+        out.truncate(NOTICES_LIVE_MAX);
+        out
+    }
+
+    /// S9: «доставлено N из M» — M the live keys the message is aimed at (not switched off, not expired; the owner's
+    /// standalone), N those of them whose ack holds the current rev
+    pub fn notice_counts(&self, notice: &Notice, now: i64, standalone: bool) -> (usize, usize) {
+        let live = |pw: &str| {
+            pw == self.main_password
+                || self.passwords.get(pw).is_some_and(|e| !e.is_deactivated && (e.expires_at == 0 || e.expires_at >= now))
+        };
+        let mut targeted = 0;
+        let mut delivered = 0;
+        let owner = std::iter::once(self.main_password.as_str()).filter(|pw| !pw.is_empty());
+        for pw in owner.chain(self.passwords.keys().map(String::as_str)) {
+            if self.notice_aims_at(notice, pw, standalone) && live(pw) {
+                targeted += 1;
+                if notice.acks.contains(pw) {
+                    delivered += 1;
+                }
+            }
+        }
+        (delivered, targeted)
+    }
+
+    /// S9: whether an `NOTICEACK:<id>:<rev>` from a session of `password` would add an ack: the message exists, is live,
+    /// is aimed at that password and holds that rev, and the ack is not held yet (read under the read lock first, so an
+    /// ack every connection repeats costs no write).
+    pub fn notice_ack_is_new(&self, id: &str, rev: u32, password: &str, now: i64, standalone: bool) -> bool {
+        self.notices.get(id).is_some_and(|n| {
+            n.rev == rev && n.expires_at > now && !n.acks.contains(password) && self.notice_aims_at(n, password, standalone)
+        })
+    }
+
+    /// S9: records the ack ([`Self::notice_ack_is_new`] checked again under the write lock); the row to write, if any
+    pub fn record_notice_ack(&mut self, id: &str, rev: u32, password: &str, now: i64, standalone: bool) -> Option<NoticeAckRow> {
+        if !self.notice_ack_is_new(id, rev, password, now, standalone) {
+            return None;
+        }
+        self.notices.get_mut(id)?.acks.insert(password.to_owned());
+        Some(NoticeAckRow { notice_id: id.to_owned(), password: password.to_owned(), rev })
+    }
+
+    /// S9: a standalone server's expired messages go (at start, and before the panel lists or writes); true if any went
+    pub fn drop_expired_notices(&mut self, now: i64) -> bool {
+        let before = self.notices.len();
+        self.notices.retain(|_, n| n.expires_at > now);
+        self.notices.len() != before
+    }
+
+    /// S9: the live messages of the server (the limit counts these)
+    pub fn live_notice_count(&self, now: i64) -> usize {
+        self.notices.values().filter(|n| n.expires_at > now).count()
+    }
+}
+
 // swg-panel: .2 of the instance's --tun-addr /24 (stock: 10.66.67.2).
 pub fn owner_tunnel_ip() -> String {
     crate::swgpanel::subnet_addr(2)
@@ -1192,6 +1409,21 @@ CREATE TABLE IF NOT EXISTS routing_rules (
     domains_is_whitelist INTEGER NOT NULL DEFAULT 0,
     ip_is_whitelist      INTEGER NOT NULL DEFAULT 0,
     ips_json             TEXT NOT NULL DEFAULT '[]'
+);
+CREATE TABLE IF NOT EXISTS notices (
+    id         TEXT PRIMARY KEY,
+    rev        INTEGER NOT NULL,
+    text       TEXT    NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    to_kind    TEXT    NOT NULL DEFAULT 'all',
+    to_value   TEXT    NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS notice_acks (
+    notice_id TEXT    NOT NULL,
+    password  TEXT    NOT NULL,
+    rev       INTEGER NOT NULL,
+    PRIMARY KEY (notice_id, password)
 );
 ";
 
@@ -1596,6 +1828,54 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
                 .with_context(|| format!("write group {}", group.id))?;
         }
     }
+    for notice_id in existing_row_keys(&transaction, "SELECT id FROM notices")? {
+        if !db.notices.contains_key(&notice_id) {
+            transaction
+                .execute("DELETE FROM notices WHERE id = ?1", rusqlite::params![notice_id])
+                .with_context(|| format!("remove message {notice_id}"))?;
+        }
+    }
+    {
+        let mut insert = transaction
+            .prepare(
+                "INSERT INTO notices (id, rev, text, created_at, expires_at, to_kind, to_value)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(id) DO UPDATE SET
+                    rev = excluded.rev,
+                    text = excluded.text,
+                    created_at = excluded.created_at,
+                    expires_at = excluded.expires_at,
+                    to_kind = excluded.to_kind,
+                    to_value = excluded.to_value",
+            )
+            .context("prepare notices insert")?;
+        for notice in db.notices.values() {
+            let (kind, value) = match &notice.to {
+                NoticeTo::All => ("all", String::new()),
+                NoticeTo::Group(group) => ("group", group.clone()),
+                NoticeTo::Passwords(list) => ("passwords", serde_json::to_string(list).unwrap_or_else(|_| "[]".to_owned())),
+            };
+            insert
+                .execute(rusqlite::params![
+                    notice.id,
+                    i64::from(notice.rev),
+                    notice.text,
+                    notice.created_at,
+                    notice.expires_at,
+                    kind,
+                    value,
+                ])
+                .with_context(|| format!("write message {}", notice.id))?;
+        }
+    }
+    // S9: the acks themselves are written as they come (write_notice_acks); here only those of a message gone or edited go
+    transaction
+        .execute(
+            "DELETE FROM notice_acks WHERE NOT EXISTS
+                (SELECT 1 FROM notices n WHERE n.id = notice_acks.notice_id AND n.rev = notice_acks.rev)",
+            [],
+        )
+        .context("drop the acks of messages gone or edited")?;
     for rule_id in existing_row_keys(&transaction, "SELECT id FROM routing_rules")? {
         if !db.routing_rules.contains_key(&rule_id) {
             transaction
@@ -1984,6 +2264,47 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
     }
     {
         let mut select = connection
+            .prepare("SELECT id, rev, text, created_at, expires_at, to_kind, to_value FROM notices")
+            .context("prepare notices select")?;
+        let mut rows = select.query([]).context("read notices")?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0).context("read message id")?;
+            let kind: String = row.get(5).unwrap_or_default();
+            let value: String = row.get(6).unwrap_or_default();
+            let to = match kind.as_str() {
+                "group" => NoticeTo::Group(value),
+                "passwords" => NoticeTo::Passwords(serde_json::from_str(&value).unwrap_or_default()),
+                _ => NoticeTo::All,
+            };
+            let notice = Notice {
+                id: id.clone(),
+                rev: u32::try_from(row.get::<_, i64>(1).unwrap_or(1)).unwrap_or(1),
+                text: row.get(2).unwrap_or_default(),
+                created_at: row.get(3).unwrap_or_default(),
+                expires_at: row.get(4).unwrap_or_default(),
+                to,
+                acks: BTreeSet::new(),
+            };
+            db.notices.insert(id, notice);
+        }
+        // the acks of the rev each message holds; a row of another rev (one that slipped past an edit) is no ack
+        let mut acks = connection
+            .prepare(
+                "SELECT a.notice_id, a.password FROM notice_acks a
+                 JOIN notices n ON n.id = a.notice_id AND n.rev = a.rev",
+            )
+            .context("prepare notice_acks select")?;
+        let mut rows = acks.query([]).context("read notice_acks")?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0).context("read ack message")?;
+            let password: String = row.get(1).context("read ack password")?;
+            if let Some(notice) = db.notices.get_mut(&id) {
+                notice.acks.insert(password);
+            }
+        }
+    }
+    {
+        let mut select = connection
             .prepare(
                 "SELECT id, name, port, username, password, fail_closed, host
                  FROM local_proxy_profiles ORDER BY sort_order",
@@ -2324,7 +2645,27 @@ fn persist_database_update(
             Ok(())
         }
         PersistenceUpdate::Traffic(traffic) => write_traffic(connection, &traffic),
+        PersistenceUpdate::NoticeAcks(acks) => write_notice_acks(connection, &acks),
     }
+}
+
+/// S9: an ack row per password and message, its rev the one it confirmed
+fn write_notice_acks(connection: &mut Connection, acks: &[NoticeAckRow]) -> Result<()> {
+    let transaction = connection.transaction().context("begin notice ack transaction")?;
+    {
+        let mut insert = transaction
+            .prepare(
+                "INSERT INTO notice_acks (notice_id, password, rev) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(notice_id, password) DO UPDATE SET rev = excluded.rev",
+            )
+            .context("prepare notice_acks insert")?;
+        for ack in acks {
+            insert
+                .execute(rusqlite::params![ack.notice_id, ack.password, i64::from(ack.rev)])
+                .with_context(|| format!("write the ack of message {}", ack.notice_id))?;
+        }
+    }
+    transaction.commit().context("commit notice acks")
 }
 
 pub fn save_database(config_dir: &Path, db: &Database) -> Result<()> {
@@ -2403,9 +2744,11 @@ mod tests {
     }
 
     use super::{
-        Database, DatabasePersistence, PasswordEntry, PersistenceQueue, PersistenceUpdate,
-        TrafficCounters, TrafficSnapshot, load_database, save_database,
+        Database, DatabasePersistence, NOTICE_ID_MAX, NOTICE_TEXT_MAX, NOTICES_LIVE_MAX, Notice, NoticeAckRow, NoticeTo,
+        PasswordEntry, PersistenceQueue, PersistenceUpdate, TrafficCounters, TrafficSnapshot, clean_notice_text,
+        load_database, new_notice_id, now, save_database, valid_notice_id,
     };
+    use std::collections::{BTreeMap, BTreeSet};
 
     #[test]
     fn dns_survives_database_restart() {
@@ -3592,6 +3935,168 @@ mod tests {
         // no name and no password of a client is in it, and nothing is left beside it
         assert!(!directory.join(format!("{}.tmp", super::CLIENT_COUNT_FILE)).exists());
         assert_eq!(load_database(&directory).expect("load database").passwords.len(), 1);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    // ── S9 (card p3-b8-notices) ──
+
+    fn notice(id: &str, rev: u32, created_at: i64, expires_at: i64, to: NoticeTo) -> Notice {
+        Notice { id: id.into(), rev, text: format!("text of {id}"), created_at, expires_at, to, ..Notice::default() }
+    }
+
+    fn notice_db() -> Database {
+        let mut db = Database { main_password: "owner".into(), ..Database::default() };
+        let entry = |group: &str| PasswordEntry { group_id: group.into(), ..PasswordEntry::default() };
+        db.passwords.insert("masha".into(), entry("friends"));
+        db.passwords.insert("oleg".into(), entry("friends"));
+        db.passwords.insert("laptop".into(), entry(""));
+        db.passwords.insert("off".into(), PasswordEntry { is_deactivated: true, ..entry("friends") });
+        db.passwords.insert("gone".into(), PasswordEntry { expires_at: 50, ..entry("") });
+        db
+    }
+
+    #[test]
+    fn a_message_reaches_its_targets_and_counts_who_confirmed_it() {
+        let now = 1_000;
+        let mut db = notice_db();
+        db.notices.insert("all".into(), notice("all", 1, 10, 2_000, NoticeTo::All));
+        db.notices.insert("grp".into(), notice("grp", 1, 20, 2_000, NoticeTo::Group("friends".into())));
+        db.notices.insert("two".into(), notice("two", 1, 30, 2_000, NoticeTo::Passwords(vec!["laptop".into(), "owner".into(), "stranger".into()])));
+        db.notices.insert("old".into(), notice("old", 1, 40, 900, NoticeTo::All));
+        let ids = |db: &Database, pw: &str, standalone: bool| -> Vec<String> {
+            db.notices_for(pw, now, standalone).iter().map(|n| n.id.clone()).collect()
+        };
+        // a password gets all + its group + itself, newest first; an expired message reaches nobody
+        assert_eq!(ids(&db, "masha", true), ["grp", "all"]);
+        assert_eq!(ids(&db, "laptop", true), ["two", "all"]);
+        // the owner standalone: «Всем», and a list that names it; under --desired nothing reaches the instance's key
+        assert_eq!(ids(&db, "owner", true), ["two", "all"]);
+        assert_eq!(ids(&db, "owner", false), Vec::<String>::new());
+        assert!(!db.notice_aims_at(&db.notices["grp"], "owner", true), "the owner is in no group");
+        assert!(ids(&db, "stranger", true).is_empty(), "a password the server has not is no target");
+        // a password that left the group loses its message
+        db.passwords.get_mut("masha").unwrap().group_id.clear();
+        assert_eq!(ids(&db, "masha", true), ["all"]);
+        db.passwords.get_mut("masha").unwrap().group_id = "friends".into();
+
+        // M: the live targets (the switched-off and the expired out; the owner in «Всем» standalone); N: those that confirmed
+        assert_eq!(db.notice_counts(&db.notices["all"], now, true), (0, 4), "owner, masha, oleg, laptop");
+        assert_eq!(db.notice_counts(&db.notices["all"], now, false), (0, 3));
+        assert_eq!(db.notice_counts(&db.notices["grp"], now, true), (0, 2), "masha, oleg — never the switched-off");
+        assert!(db.record_notice_ack("all", 1, "masha", now, true).is_some());
+        assert!(db.record_notice_ack("all", 1, "masha", now, true).is_none(), "a held ack adds nothing");
+        assert!(!db.notice_ack_is_new("all", 1, "masha", now, true));
+        assert!(db.record_notice_ack("all", 2, "oleg", now, true).is_none(), "another rev is no ack");
+        assert!(db.record_notice_ack("grp", 1, "laptop", now, true).is_none(), "a message not aimed at it");
+        assert!(db.record_notice_ack("nope", 1, "oleg", now, true).is_none());
+        assert!(db.record_notice_ack("old", 1, "oleg", now, true).is_none(), "an expired message");
+        let row = db.record_notice_ack("all", 1, "owner", now, true).unwrap();
+        assert_eq!(row, NoticeAckRow { notice_id: "all".into(), password: "owner".into(), rev: 1 });
+        assert_eq!(db.notice_counts(&db.notices["all"], now, true), (2, 4));
+        db.passwords.get_mut("masha").unwrap().is_deactivated = true;
+        assert_eq!(db.notice_counts(&db.notices["all"], now, true), (1, 3), "a switched-off target leaves N and M");
+
+        // at most 20 a password, the newest; the live count and the standalone clean-up
+        for i in 0..25 {
+            db.notices.insert(format!("n{i:02}"), notice(&format!("n{i:02}"), 1, 100 + i, 2_000, NoticeTo::All));
+        }
+        let got = ids(&db, "laptop", true);
+        assert_eq!(got.len(), NOTICES_LIVE_MAX);
+        assert_eq!(got[0], "n24");
+        assert_eq!(db.live_notice_count(now), 28);
+        assert!(db.drop_expired_notices(now) && !db.notices.contains_key("old"));
+        assert!(!db.drop_expired_notices(now));
+    }
+
+    #[test]
+    fn a_message_is_plain_text_of_at_most_1000_characters() {
+        assert_eq!(clean_notice_text("Работы в субботу\r\nс 3 до 4  \n "), Ok("Работы в субботу\nс 3 до 4".to_owned()));
+        assert_eq!(clean_notice_text("a\rb"), Ok("a\nb".to_owned()));
+        assert!(clean_notice_text("  \n ").is_err());
+        assert!(clean_notice_text("tab\there").is_err());
+        assert!(clean_notice_text("bell\u{7}").is_err());
+        assert!(clean_notice_text("rtl\u{202e}x").is_ok(), "a format character is not a control one");
+        let cyrillic = "ж".repeat(NOTICE_TEXT_MAX);
+        assert_eq!(clean_notice_text(&cyrillic).unwrap().chars().count(), 1000, "characters, not bytes");
+        assert!(clean_notice_text(&format!("{cyrillic}ж")).is_err());
+        assert!(valid_notice_id("m7f3a2c_-Z") && valid_notice_id(&"a".repeat(NOTICE_ID_MAX)));
+        assert!(!valid_notice_id("") && !valid_notice_id(&"a".repeat(NOTICE_ID_MAX + 1)) && !valid_notice_id("a:b") && !valid_notice_id("я"));
+        assert!(valid_notice_id(&new_notice_id()));
+    }
+
+    #[test]
+    fn a_snapshot_keeps_the_acks_queued_before_it() {
+        let mut queue = PersistenceQueue::default();
+        let ack = NoticeAckRow { notice_id: "a".into(), password: "p".into(), rev: 1 };
+        queue.submit_notice_acks(vec![ack.clone()]);
+        queue.submit_notice_acks(vec![NoticeAckRow { password: "q".into(), ..ack.clone() }]);
+        queue.submit_traffic(TrafficSnapshot::default());
+        queue.submit_snapshot(Database::default());
+        let Some((_, PersistenceUpdate::NoticeAcks(acks))) = queue.take_pending() else { panic!("the acks first") };
+        assert_eq!(acks.len(), 2, "coalesced");
+        assert!(matches!(queue.take_pending(), Some((_, PersistenceUpdate::Snapshot(_)))), "the traffic went, the snapshot after");
+        assert!(queue.take_pending().is_none());
+
+        // the review's F1: an ack kept ahead of a snapshot that dropped an earlier one tells that one's waiter nothing — the
+        // change is on disk only when the snapshot behind the ack is
+        let mut queue = PersistenceQueue::default();
+        let (s1, _) = queue.submit_snapshot(Database::default());
+        let (a2, _) = queue.submit_notice_acks(vec![ack]);
+        let (s3, _) = queue.submit_snapshot(Database::default());
+        assert!(s1 < a2 && a2 < s3);
+        let Some((revision, PersistenceUpdate::NoticeAcks(_))) = queue.take_pending() else { panic!("the ack kept, first") };
+        assert!(!queue.finish(revision, true, true));
+        assert!(queue.processed_revision < s1 && queue.successful_revision < s1, "S1's waiter is still waiting");
+        let Some((revision, PersistenceUpdate::Snapshot(_))) = queue.take_pending() else { panic!("then S3") };
+        assert!(queue.finish(revision, false, true));
+        assert!(queue.successful_revision >= s1, "S3 holds S1's change: its waiter is told now");
+    }
+
+    #[tokio::test]
+    async fn messages_and_their_acks_round_trip_through_the_store() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let directory = std::env::temp_dir().join(format!("csqtt-notices-test-{unique}"));
+        let persistence = DatabasePersistence::new(directory.clone()).unwrap();
+        let mut db = notice_db();
+        let far = now() + 86_400;
+        db.notices.insert("all".into(), notice("all", 1, 10, far, NoticeTo::All));
+        db.notices.insert("grp".into(), notice("grp", 2, 20, far, NoticeTo::Group("friends".into())));
+        db.notices.insert("two".into(), notice("two", 1, 30, far, NoticeTo::Passwords(vec!["laptop".into(), "masha".into()])));
+        persistence.wait(persistence.submit(db.clone())).await.unwrap();
+        // acks go as deltas; a snapshot right after them keeps them
+        let n = now();
+        let rows: Vec<NoticeAckRow> = [("all", "masha"), ("all", "oleg"), ("grp", "oleg"), ("two", "laptop")]
+            .iter()
+            .filter_map(|(id, pw)| db.record_notice_ack(id, db.notices[*id].rev, pw, n, true))
+            .collect();
+        assert_eq!(rows.len(), 4);
+        persistence.submit_notice_acks(rows);
+        db.dns = "1.1.1.1".into();
+        persistence.wait(persistence.submit(db.clone())).await.unwrap();
+        let loaded = load_database(&directory).unwrap();
+        let without_acks = |m: &BTreeMap<String, Notice>| m.values().map(|n| Notice { acks: BTreeSet::new(), ..n.clone() }).collect::<Vec<_>>();
+        assert_eq!(without_acks(&loaded.notices), without_acks(&db.notices));
+        let acks = |db: &Database, id: &str| db.notices[id].acks.iter().cloned().collect::<Vec<_>>();
+        assert_eq!(acks(&loaded, "all"), ["masha", "oleg"]);
+        assert_eq!(acks(&loaded, "grp"), ["oleg"]);
+        assert_eq!(loaded.notices["two"].to, NoticeTo::Passwords(vec!["laptop".into(), "masha".into()]));
+        assert_eq!(loaded.notices["grp"].to, NoticeTo::Group("friends".into()));
+        assert_eq!(loaded.notices["grp"].rev, 2);
+        // an edit (rev 3) and a removal: their acks leave the table with the snapshot; the rest stay
+        let mut edited = loaded.clone();
+        edited.notices.get_mut("grp").unwrap().rev = 3;
+        edited.notices.get_mut("grp").unwrap().acks.clear();
+        edited.notices.remove("two");
+        persistence.wait(persistence.submit(edited)).await.unwrap();
+        let store = rusqlite::Connection::open(directory.join(super::DATABASE_FILE)).unwrap();
+        let rows: i64 = store.query_row("SELECT COUNT(*) FROM notice_acks", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 2, "the two acks of «all»");
+        // a row of another rev that slipped past (a delta behind the edit) is no ack at load
+        store.execute("INSERT INTO notice_acks (notice_id, password, rev) VALUES ('grp', 'masha', 2)", []).unwrap();
+        let reloaded = load_database(&directory).unwrap();
+        assert!(reloaded.notices["grp"].acks.is_empty());
+        assert!(!reloaded.notices.contains_key("two"));
+        assert_eq!(acks(&reloaded, "all"), ["masha", "oleg"]);
         let _ = std::fs::remove_dir_all(directory);
     }
 }
