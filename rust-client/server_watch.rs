@@ -77,10 +77,9 @@ pub fn is_renewal(error: &anyhow::Error) -> bool {
 #[derive(Default)]
 struct Wait {
     since: Option<Instant>,
-    /// none while a try runs
+    /// the next try's time; none while a try runs (one at a time)
     next_try: Option<Instant>,
     failed: u32,
-    trying: bool,
 }
 
 struct Run {
@@ -151,7 +150,7 @@ pub fn gone(cause: Cause) {
         }
         let now = Instant::now();
         let first = if cause == Cause::Notice { FIRST_TRY_AFTER_NOTICE } else { FIRST_TRY };
-        *run.lock() = Wait { since: Some(now), next_try: Some(now + first), failed: 0, trying: false };
+        *run.lock() = Wait { since: Some(now), next_try: Some(now + first), failed: 0 };
         run.waiting.send_replace(true);
         run.changed.notify_waiters();
         true
@@ -232,7 +231,6 @@ impl TryTicket {
         self.settled = true;
         let (failed, renew, next) = with_run(|run| {
             let mut wait = run.lock();
-            wait.trying = false;
             wait.failed = wait.failed.saturating_add(1);
             let now = Instant::now();
             let next = gap(wait.since, now);
@@ -261,8 +259,7 @@ impl Drop for TryTicket {
         }
         with_run(|run| {
             let mut wait = run.lock();
-            if wait.trying {
-                wait.trying = false;
+            if *run.waiting.borrow() && wait.next_try.is_none() {
                 wait.next_try = Some(Instant::now());
             }
             drop(wait);
@@ -284,15 +281,12 @@ fn claim(now: Instant) -> Claim {
             return Claim::Back;
         }
         let mut wait = run.lock();
-        if wait.trying {
-            return Claim::Later(None);
-        }
         match wait.next_try {
             Some(at) if at <= now => {
-                wait.trying = true;
                 wait.next_try = None;
                 Claim::Mine
             }
+            // later, or none while another stream tries
             at => Claim::Later(at),
         }
     })
@@ -303,7 +297,7 @@ fn try_now() {
     with_run(|run| {
         let mut wait = run.lock();
         let now = Instant::now();
-        if !wait.trying && wait.next_try.is_some_and(|at| at > now) {
+        if wait.next_try.is_some_and(|at| at > now) {
             wait.next_try = Some(now);
         }
     });
@@ -546,7 +540,7 @@ mod tests {
         gone(Cause::Notice);
         assert!(waiting());
         assert_eq!(next_try(), Some(start + FIRST_TRY_AFTER_NOTICE));
-        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::advance(Duration::from_millis(500)).await;
         gone(Cause::Silent);
         assert_eq!(next_try(), Some(start + FIRST_TRY_AFTER_NOTICE), "a second word begins no second wait");
         heard();
@@ -592,30 +586,39 @@ mod tests {
         assert!(matches!(claim(Instant::now()), Claim::Back));
     }
 
-    /// A waiting stream's turn: none while the tunnel is not wanted; the try at once when it is wanted again, whatever the
-    /// schedule said; back when another stream heard the server; stopped by the run's end.
+    /// A waiting stream's turn: none while the tunnel is not wanted, even past the try's time; the try at once when it is
+    /// wanted again before that time; back when another stream heard the server; stopped by the run's end.
     #[tokio::test(start_paused = true)]
     async fn a_turn_waits_for_the_wish_and_ends_back_or_stopped() {
         reset();
         let demand = DemandGate::new();
         let cancel = CancellationToken::new();
         gone(Cause::Silent);
-        let ticket = TryTicket { settled: false };
-        with_run(|run| run.lock().trying = true);
-        assert!(!ticket.failed());
-        // the next try is 4 s off; the phone sleeps (nothing wants the tunnel), then a packet wants it again
+        with_run(|run| run.lock().next_try = None);
+        assert!(!TryTicket { settled: false }.failed());
+        // the next try is 4 s off; the phone sleeps (nothing wants the tunnel): no try for a minute, its time long past
         demand.slept(Duration::from_secs(600));
         assert!(!demand.is_wanted());
         let waiter = turn(&demand, &cancel);
         tokio::pin!(waiter);
         assert!(tokio::time::timeout(Duration::from_secs(60), &mut waiter).await.is_err(), "no try while unwanted");
         demand.want("трафик");
+        match waiter.await {
+            Turn::Try(ticket) => assert!(!ticket.failed()),
+            _ => panic!("the try when wanted again"),
+        }
+        // failed again: the next 4 s off; the phone sleeps again and is wanted 1 s on — the try then, not 3 s later
+        demand.slept(Duration::from_secs(600));
+        let waiter = turn(&demand, &cancel);
+        tokio::pin!(waiter);
+        assert!(tokio::time::timeout(Duration::from_secs(1), &mut waiter).await.is_err(), "no try while unwanted");
+        demand.want("трафик");
         let started = Instant::now();
         match waiter.await {
             Turn::Try(ticket) => drop(ticket),
             _ => panic!("the try at once when wanted again"),
         }
-        assert!(started.elapsed() < TRY_GAP, "at once, not at the schedule's time");
+        assert_eq!(started.elapsed(), Duration::ZERO, "at once, not at the schedule's time");
         // another stream got its TUNCONF: this one's turn is back
         heard();
         assert!(matches!(turn(&demand, &cancel).await, Turn::Back));
