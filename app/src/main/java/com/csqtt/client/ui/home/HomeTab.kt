@@ -312,7 +312,11 @@ internal fun HomeTab(
             // the run on «Сервер», on that VPS; read back, the VPN starts again — the app in front, the tunnel left as it
             // was meanwhile (§0 item 26, Q6: «Reconnect too»)
             refreshFromServer = { fix ->
-                startRun(context, owners, fix.vps, RunRequest(Work.Connect, profile = fix.profile), connects = true)
+                // a swgPanel server's profile: this phone's device asked of its panel again, the profile rewritten, the VPN
+                // started at its end — the server row's own «Подключиться» (card p3-swg-refresh)
+                // (through startRun, which names the VPS another run goes on: the review's F1)
+                val request = if (fix.swgIface.isNotEmpty()) RunRequest(Work.SwgConnect, fix.swgIface) else RunRequest(Work.Connect, profile = fix.profile)
+                startRun(context, owners, fix.vps, request, connects = true)
                 openServerQuestion(owners.deploy, nav, fix.vps)
             },
             addVps = {

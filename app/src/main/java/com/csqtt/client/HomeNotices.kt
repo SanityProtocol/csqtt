@@ -186,10 +186,13 @@ internal fun homeNotices(
  * What «Главная» offers when the server refused the connection password (P3 B4b-2; the canvas, F-HomeOneRefused,
  * F-HomeOneRefusedNoSsh): an own server's profile that links a VPS record reads its connection back from there
  * ([FromServer]: «Обновить с сервера»); one the app has no SSH access to is mended by hand or by adding its VPS
- * ([NoSsh]). A link's or a subscription's server is its owner's: nothing is offered (SettingsStore.passwordFix).
+ * ([NoSsh]). A link's or a subscription's server is its owner's: nothing is offered (SettingsStore.passwordFix) — but a
+ * profile the app wrote from a swgPanel server's device is read again from that panel ([FromServer.swgIface], card
+ * p3-swg-refresh; the operator 2026-12-16, «Before 2.6.0»).
  */
 internal sealed interface PasswordFix {
-    data class FromServer(val vps: Int, val profile: Int) : PasswordFix
+    /** [swgIface]: the swgPanel server whose device the profile is ("" for a standalone server's read-back). */
+    data class FromServer(val vps: Int, val profile: Int, val swgIface: String = "") : PasswordFix
     data object NoSsh : PasswordFix
 }
 

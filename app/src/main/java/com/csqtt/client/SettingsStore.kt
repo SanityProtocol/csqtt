@@ -2181,6 +2181,10 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             // a profile that held nothing until now is added now
             if (!profileInUse(prefs, profile)) stampAdded(prefs, profile, now)
             useParticipantLink(prefs, profile, link)
+            // a link put in by hand is no swgPanel server's device any more: its tie to a server row goes, so «Обновить с
+            // сервера» never writes the panel's device over the user's own link (the review's F2); saveSwgProfile ties it
+            // again right after, for a device the panel gave
+            prefs.remove(getProfileKey(SWG_REF, profile))
             writeServerWay(prefs, profile, parseCsqttLink(link)?.calls, made)
             writeServerProv(prefs, profile, parseCsqttLink(link)?.prov)
             prefs.remove(getProfileKey(LINK_HASHES_REMOVED, profile))
@@ -3272,13 +3276,20 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
     /**
      * P3 B4b-2: what «Главная» offers when the server refused profile [profile]'s connection password (null: the
      * connection's — a cause restored after the process died names no run): «Обновить с сервера» from the VPS record it
-     * links; for an own server's profile that links none, the way to its form and to «Добавить VPS»; nothing for a link's
-     * profile or a subscription's node, whose password is their owner's.
+     * links; for an own server's profile that links none, the way to its form and to «Добавить VPS»; a swgPanel server's
+     * profile the same, through its panel (card p3-swg-refresh); nothing for any other link's profile or a subscription's
+     * node, whose password is their owner's.
      */
     internal suspend fun passwordFix(profile: Int?): PasswordFix? = withContext(Dispatchers.IO) {
         val prefs = dataStore.data.first()
         val index = profile ?: connectionOf(prefs)
         val entry = profileEntries(prefs).firstOrNull { it.index == index } ?: return@withContext null
+        // a swgPanel server's device, written as a link: its panel gives it again, through the VPS it is on (card
+        // p3-swg-refresh: a device deleted or its password changed in the panel left no way out but deleting the profile)
+        prefs[getProfileKey(SWG_REF, index)]?.let(SwgRef::parse)?.let { ref ->
+            val vps = linkedVps(prefs, index)?.takeIf { vps -> vpsEntries(prefs).any { it.index == vps } }
+            return@withContext if (vps != null) PasswordFix.FromServer(vps, index, ref.iface) else PasswordFix.NoSsh
+        }
         if (entry.kind != ProfileKind.OwnServer) return@withContext null
         val vps = linkedVps(prefs, index)?.takeIf { vps -> vpsEntries(prefs).any { it.index == vps } }
         if (vps != null) PasswordFix.FromServer(vps, index) else PasswordFix.NoSsh

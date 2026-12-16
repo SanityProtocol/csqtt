@@ -6,6 +6,8 @@ import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.printToString
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.test.core.app.ActivityScenario
@@ -185,6 +187,9 @@ class CreateSwgTest {
         deploy.cancel(vps)
         val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
         while (deploy.active.value != null && System.nanoTime() < until) Thread.sleep(20)
+        // a good end is said for 5 s on its VPS's index, and the next test's VPS takes the same free index: nothing said is
+        // left over for it (ServerPlainTest's way)
+        deploy.goodEnd.value?.let { said -> (said.atMs + GoodEnd.SHOWN_MS - System.currentTimeMillis()).takeIf { it > 0 }?.let { Thread.sleep(it + 200) } }
         deploy.closeResult(vps)
         deploy.picked.value = null
         deploy.swgReads.value = emptyMap()
@@ -490,13 +495,66 @@ class CreateSwgTest {
         ActivityScenario.launch(MainActivity::class.java).use {
             swgRow()
             compose.waitUntil(10_000) { shown("профиль устарел") && shown("На сервере UDP 56004, в профиле «Тестовый csqtt0» — 56002", substring = true) }
-            compose.onAllNodes(hasText("Обновить с сервера")).onFirst().performScrollTo().performClick()
+            // (a freshly booted emulator draws the row again just after the check: the tap is made again until it lands, and
+            // a button that never comes back fails with the screen as it was)
+            val tapped = runCatching {
+                compose.waitUntil(15_000) { runCatching { compose.onAllNodes(hasText("Обновить с сервера")).onFirst().performScrollTo().performClick() }.isSuccess }
+            }
+            tapped.onFailure { throw AssertionError(compose.onRoot(useUnmergedTree = true).printToString(maxDepth = 60), it) }
             compose.waitUntil(20_000) { "POST nodes/n1/csqtt/csqtt0/device" in server.calls && deploy.active.value == null }
             assertTrue(vpnStarts.isEmpty())
             // rewritten in place: the same profile, the panel's port now (the review's T1: a refresh that wrote nothing stays red)
             val (written, _) = runBlocking { store.swgServerProfiles.first() }.single { it.second.iface == "csqtt0" }
             assertEquals(profile to 56004, written.index to written.port)
             Unit
+        }
+    }
+
+    /**
+     * Card p3-swg-refresh (the operator, «Before 2.6.0»): a swgPanel server's profile whose password its server refused — a
+     * device deleted or changed in the panel — is offered «Обновить с сервера» on «Главная», which asks the panel for this
+     * phone's device again, rewrites the profile and starts the VPN on it.
+     */
+    @Test
+    fun aSwgProfileTheServerRefusedIsReadAgainFromItsPanel() = startsRecorded {
+        server.node = csqtt0(56002)
+        server.listed = true
+        val link = SwgDevice("$HOST", 56002, "OldPass16chars000", listOf("E".repeat(20)), emptyList(), emptyList(), "", "", false).link("Тестовый csqtt0")
+        val (profile, _) = checkNotNull(runBlocking { store.saveSwgProfile(link, null, "Тестовый csqtt0", vps, SwgRef("vps:$vps", "n1", "csqtt0")) })
+        // the VPS checked: a run on it starts from its list
+        checked()
+        runBlocking { store.saveHomeLayout(HomeLayout.List) }
+        TunnelManager.applyRunIdentity(TunnelManager.RunIdentity(profile, null, emptyList()))
+        TunnelManager.failure.value = StopCause.PASSWORD_REFUSED
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use {
+                compose.waitUntil(15_000) { shown("Обновить с сервера") }
+                compose.onNodeWithText("Обновить с сервера").performScrollTo().performClick()
+                compose.waitUntil(20_000) { vpnStarts.isNotEmpty() }
+                assertTrue(server.calls.toString(), "POST nodes/n1/csqtt/csqtt0/device" in server.calls)
+                assertEquals(profile, vpnStarts.single().getIntExtra(CsqttConstants.General.EXTRA_RUN_PROFILE, -1))
+                // rewritten in place: the panel's device now
+                val (written, _) = runBlocking { store.swgServerProfiles.first() }.single { it.second.iface == "csqtt0" }
+                assertEquals(profile, written.index)
+                Unit
+            }
+        } finally {
+            TunnelManager.failure.value = null
+        }
+        // its VPS record gone (the profile kept): no panel to ask through — no «Обновить с сервера» (the review's T2)
+        runBlocking { store.deleteVps(vps, withProfiles = false) }
+        TunnelManager.applyRunIdentity(TunnelManager.RunIdentity(profile, null, emptyList()))
+        TunnelManager.failure.value = StopCause.PASSWORD_REFUSED
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use {
+                compose.waitUntil(15_000) { shown("Доступа по SSH к нему у приложения нет", substring = true) }
+                assertTrue(!shown("Обновить с сервера"))
+            }
+        } finally {
+            TunnelManager.failure.value = null
+            runBlocking { store.saveHomeLayout(HomeLayout.One) }
+            ShellTestKit.tunnelOff()
+            runBlocking { store.deleteProfile(profile) }
         }
     }
 }
