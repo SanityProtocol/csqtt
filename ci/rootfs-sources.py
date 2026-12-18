@@ -18,6 +18,7 @@ and no time. A recipe is evaluated with sh inside the amd64 image itself (docker
 """
 import gzip
 import hashlib
+import http.client
 import importlib.util
 import io
 import os
@@ -25,6 +26,8 @@ import re
 import subprocess
 import sys
 import tarfile
+import time
+import urllib.error
 import urllib.request
 from collections import defaultdict
 
@@ -71,8 +74,15 @@ def fetch(url):
     if not url.startswith(("https://", "http://")):
         raise ValueError(f"not a web address: {url}")
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(request, timeout=300) as response:
-        return response.read()
+    for attempt in (1, 2):  # once more after 30 s when the server did not answer or answered 429 / 5xx (card ci-cache)
+        try:
+            with urllib.request.urlopen(request, timeout=300) as response:
+                return response.read()
+        except (OSError, http.client.HTTPException) as e:  # URLError, a timeout, a reset or a cut read
+            if attempt == 2 or (isinstance(e, urllib.error.HTTPError) and e.code != 429 and e.code < 500):
+                raise
+            print(f"rootfs-sources.py: {url}: {e}; once more in 30 s", file=sys.stderr)
+            time.sleep(30)
 
 
 def installed(image):

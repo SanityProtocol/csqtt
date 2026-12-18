@@ -2,6 +2,10 @@
 # (job `test`, M-159: ci/test.sh server | client | app | deploy | bundle) and, in `build`, the client's end-to-end cases
 # against the core it built (ci/e2e-server.sh + ci/test.sh e2e).
 # - Toolchains are pinned in ci/Dockerfile.server and ci/Dockerfile.android; actions are pinned by commit.
+# - Downloads (card ci-cache): Gradle's and cargo's are kept between runs (the cache step of each job), the images' base comes
+#   from public ECR's copy of Docker Hub first (ci/build-image.sh), and an image build that failed, or a Gradle build that
+#   failed on a download, runs once more (ci/build-image.sh, ci/gradle.sh; cargo retries by itself). A step after an image
+#   that did not build stops at once («No such image»): the scripts CI runs never pull a CI image's name from a registry.
 # - The cores' manifest (csqtt.server-provenance.json) is generated here from the cores this run built, and the APK carries
 #   exactly those cores.
 # - The APKs are UNSIGNED: the signing key never leaves the laptop. This workflow publishes nothing to Releases; release
@@ -31,6 +35,9 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    env:  # the kept downloads ci/'s scripts mount (their laptop knobs), restored and saved by the cache step
+      CSQTT_GRADLE_HOME: ${{ github.workspace }}/cache/gradle
+      CSQTT_CARGO_REGISTRY: ${{ github.workspace }}/cache/cargo
     steps:
       - name: Free disk space
         run: |
@@ -51,8 +58,22 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
 
+      # card ci-cache: Gradle's downloads (its distribution, the plugins and libraries) and cargo's registry (the index and
+      # the .crate files; their unpacked sources are made again), one entry per job and per set of build files. Restored by
+      # the nearest key when a build file moved on; saved when the job succeeds and its key was not there.
+      - name: Downloads cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            cache/gradle/wrapper/dists
+            cache/gradle/caches/modules-2
+            cache/cargo/index
+            cache/cargo/cache
+          key: ${{ github.job }}-downloads-${{ hashFiles('src/**/Cargo.lock', 'src/**/*.gradle.kts', 'src/gradle/wrapper/gradle-wrapper.properties', 'src/gradle/*.toml') }}
+          restore-keys: ${{ github.job }}-downloads-
+
       - name: Server build image
-        run: docker build -t csqtt-ci-server -f recipe/ci/Dockerfile.server recipe/ci
+        run: recipe/ci/build-image.sh server
 
       - name: Server tests
         run: recipe/ci/test.sh src server
@@ -63,7 +84,7 @@ jobs:
 
       - name: Android build image
         if: ${{ !cancelled() }}  # a red suite above still lets this one report
-        run: docker build -t csqtt-ci-android -f recipe/ci/Dockerfile.android recipe/ci
+        run: recipe/ci/build-image.sh android
 
       - name: App unit tests
         if: ${{ !cancelled() }}  # a red suite above still lets this one report
@@ -87,6 +108,9 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 150
+    env:  # as in `test`
+      CSQTT_GRADLE_HOME: ${{ github.workspace }}/cache/gradle
+      CSQTT_CARGO_REGISTRY: ${{ github.workspace }}/cache/cargo
     steps:
       - name: Free disk space
         # the Android image (SDK + NDK) and three Rust target dirs need more than a hosted runner has free; these
@@ -109,6 +133,18 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
 
+      # as in `test`, an entry of this job's own
+      - name: Downloads cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            cache/gradle/wrapper/dists
+            cache/gradle/caches/modules-2
+            cache/cargo/index
+            cache/cargo/cache
+          key: ${{ github.job }}-downloads-${{ hashFiles('src/**/Cargo.lock', 'src/**/*.gradle.kts', 'src/gradle/wrapper/gradle-wrapper.properties', 'src/gradle/*.toml') }}
+          restore-keys: ${{ github.job }}-downloads-
+
       - name: Source commit
         id: src
         run: |
@@ -116,7 +152,7 @@ jobs:
           echo "short=$(git -C src rev-parse --short=8 HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Server build image
-        run: docker build -t csqtt-ci-server -f recipe/ci/Dockerfile.server recipe/ci
+        run: recipe/ci/build-image.sh server
 
       - name: Server cores (amd64, arm64, armv7)
         run: for a in amd64 arm64 armv7; do recipe/ci/build-server.sh src "$a" out/cores; done
@@ -125,7 +161,7 @@ jobs:
         run: python3 recipe/ci/provenance.py src out/cores "${{ steps.src.outputs.sha }}"
 
       - name: Android build image
-        run: docker build -t csqtt-ci-android -f recipe/ci/Dockerfile.android recipe/ci
+        run: recipe/ci/build-image.sh android
 
       - name: APKs (unsigned)
         run: recipe/ci/build-apk.sh src out/cores out/apk

@@ -26,7 +26,7 @@ sed -i '/^distributionSha256Sum=/d' "$P"; echo "distributionSha256Sum=$GRADLE_SH
 SIGN=(); MODE=unsigned
 if [ -n "${CSQTT_SIGNING_DIR:-}" ]; then SIGN=(-v "$(cd "$CSQTT_SIGNING_DIR" && pwd):/s:ro"); MODE=signed; fi
 read -r -a XARGS <<< "${CSQTT_DOCKER_ARGS:-}"
-docker run --rm ${XARGS[@]+"${XARGS[@]}"} -v "$W:/w" -v "$REG:/tmp/ch/registry" -v "$GH:/tmp/gh" -v "$CI:/ci:ro" ${SIGN[@]+"${SIGN[@]}"} \
+docker run --rm --pull never ${XARGS[@]+"${XARGS[@]}"} -v "$W:/w" -v "$REG:/tmp/ch/registry" -v "$GH:/tmp/gh" -v "$CI:/ci:ro" ${SIGN[@]+"${SIGN[@]}"} \
   -e CARGO_HOME=/tmp/ch -e GRADLE_USER_HOME=/tmp/gh -e MODE=$MODE -u "$(id -u):$(id -g)" -e HOME=/tmp "$IMAGE" bash -c '
 set -euo pipefail
 cp -a /usr/local/cargo/bin /tmp/ch/ 2>/dev/null || true; export PATH=/tmp/ch/bin:/usr/local/cargo/bin:$PATH
@@ -42,7 +42,7 @@ if [ "$MODE" = signed ]; then
 else
   INIT=(-I /ci/unsigned.init.gradle.kts)
 fi
-./gradlew --no-daemon --console=plain "${INIT[@]}" assembleRelease 2>&1 | grep -vE "^w: |warning:|^> Task |^$" | tail -40
+/ci/gradle.sh --no-daemon --console=plain "${INIT[@]}" assembleRelease 2>&1 | grep -vE "^w: |warning:|^> Task |^$" | tail -40
 mkdir -p /w/apk && cp app/build/outputs/apk/release/*.apk /w/apk/
 '
 cp "$W"/apk/*.apk "$OUT/"

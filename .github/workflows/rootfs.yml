@@ -33,7 +33,11 @@ jobs:
       - name: Root filesystems (amd64, arm64, armv7), each held to its pin
         run: |
           pins=deploy/src/main/resources/com/csqtt/deploy/run/rootfs.pins
-          for a in amd64 arm64 armv7; do ci/build-rootfs.sh "$a" out/rootfs; done
+          # Alpine's index and packages come from its CDN with no retry of apk's own: an architecture that failed is built once
+          # more after 30 s (card ci-cache). No cache here: the run proves the live index still rebuilds the pinned bytes
+          for a in amd64 arm64 armv7; do
+            ci/build-rootfs.sh "$a" out/rootfs || { echo "csqtt-rootfs-$a did not build; once more in 30 s"; sleep 30; ci/build-rootfs.sh "$a" out/rootfs; }
+          done
           (cd out/rootfs && sha256sum csqtt-rootfs-*.tar.gz > SHA256SUMS)
           bad=0
           for a in amd64 arm64 armv7; do
