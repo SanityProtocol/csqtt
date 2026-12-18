@@ -12,6 +12,8 @@ import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsNotDisplayed
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasSetTextAction
@@ -212,8 +214,11 @@ class ProfilesSheetTest {
             compose.waitUntil(5_000) { !shown("QR-код") }
             assertTrue("«Профили» closed when «Добавить профиль» was opened", shown(SHEET))
             // the round (+) beside the sheet's «Пинг» is «Главная»'s own control (csqtt 2.6.1 item 7): the same way in, the
-            // sheet left open under it. The sheet's is the one on top; its bottom button has the words, not this name
-            compose.onAllNodes(hasContentDescription("Добавить профиль")).onLast().performClick()
+            // sheet left open under it. «Главная»'s (+) is drawn under the sheet with the same name (its bottom button has the
+            // words, not this name): there are two, and the one tapped is in the window that says «Мои профили» (the review's F1)
+            val plus = hasContentDescription("Добавить профиль")
+            assertEquals("«Главная»'s (+) and the sheet's", 2, compose.onAllNodes(plus).fetchSemanticsNodes().size)
+            compose.onNode(plus and hasAnyAncestor(hasAnyDescendant(hasText(SHEET)))).performClick()
             compose.waitUntil(5_000) { shown("QR-код") }
             ShellTestKit.shell("input keyevent 4")
             compose.waitUntil(5_000) { !shown("QR-код") }
