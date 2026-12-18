@@ -12683,7 +12683,7 @@ const PANEL_HTML: &str = concat!(
         function openLicenceDlg() {
             const part = (title, text) => `<span class="sec">${title}</span><pre>${esc(reflowLicence(text))}</pre>`;
             const text = (id) => document.getElementById(id).textContent;
-            // NOTICE's title line («CSQTT, SanityProtocol's fork») in the panel's words (the operator, 2026-12-15)
+            // NOTICE's title line («CSQTT, SanityProtocol's build») in the panel's words (the operator, 2026-12-15)
             const notice = 'сборка SanityProtocol\n\n' + text('licenceNotice').replace(/^[^\n]*\n/, '');
             document.getElementById('licenceBody').innerHTML = part('CSQTT', notice) + part('PolyForm Noncommercial 1.0.0', text('licenceLicense'));
             const dlg = document.getElementById('licenceDlg');
@@ -14641,8 +14641,9 @@ pub(crate) mod tests {
         }
         assert!(include_str!("../NOTICE").contains("amurcanov") && include_str!("../LICENSE").contains("PolyForm Noncommercial"));
         // NOTICE's title line is said in the panel's words (the operator, 2026-12-15: «Remove the line csqtt, SanityProtocol'
-        // fork. Instead put "сборка SanityProtocol"»)
-        assert!(include_str!("../NOTICE").starts_with("CSQTT, SanityProtocol's fork\n"));
+        // fork. Instead put "сборка SanityProtocol"»); the line reads «build» since the repository stopped being a fork
+        // (the operator, 2026-12-18, csqtt 2.6.1 item 5)
+        assert!(include_str!("../NOTICE").starts_with("CSQTT, SanityProtocol's build\n"));
         assert!(PANEL_HTML.contains("const notice = 'сборка SanityProtocol\\n\\n' + text('licenceNotice').replace(/^[^\\n]*\\n/, '');"));
         assert!(!GROUP_ADMIN_HTML.contains("about-card") && !GROUP_ADMIN_HTML.contains("licenceDlg"));
     }

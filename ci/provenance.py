@@ -61,7 +61,7 @@ def main(src, cores, commit):
         "package": "csqtt",
         "version": version,
         "wireProtocolRevision": wire,
-        "source": "github.com/SanityProtocol/csqtt (a fork of amurcanov/csqtt)",
+        "source": "github.com/SanityProtocol/csqtt (based on amurcanov/csqtt)",
         "sourceCommit": commit,
         "buildInputSha256": hashlib.sha256(listing.encode()).hexdigest().upper(),
         "toolchain": {"image": re.search(r"^FROM (\S+)", docker, re.M).group(1), "rust": arg("RUST"), "zig": arg("ZIG"),

@@ -483,7 +483,7 @@ private fun SwgServerForm(vps: Int, entry: VpsEntry, box: ServerBox, read: SwgRe
 
 /**
  * swgPanel on this VPS as one card that HOLDS its servers (the operator, 2026-12-01): «ПАНЕЛЬ», its release and role, its
- * panel; «Открыть панель»; each server of its node with «Подключиться» and «В панели»; «Добавить сервер CSQTT на панель» —
+ * panel; «Открыть панель»; each server of its node with «Подключиться» and «В панели»; «Добавить сервер CSQTT в панель» —
  * or «Подключить панель» where the app has no access to it. ⋮: «Доступ к панели» (a master this app installed), «Удалить
  * с сервера».
  */

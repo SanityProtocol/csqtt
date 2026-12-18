@@ -28,7 +28,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
-import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
@@ -101,6 +100,7 @@ import com.csqtt.client.ui.design.Icons
 import com.csqtt.client.ui.design.Shape
 import com.csqtt.client.ui.design.Type
 import com.csqtt.client.ui.settings.rememberWifiNameAccess
+import com.csqtt.client.ui.profiles.AddProfileButton
 import com.csqtt.client.ui.profiles.PingButton
 import com.csqtt.client.ui.profiles.ProfileGroup
 import com.csqtt.client.ui.profiles.SortMenu
@@ -715,15 +715,7 @@ private fun Profiles(entries: List<ProfileEntry>) {
             PingButton(shown)
             Spacer(Modifier.width(8.dp))
             // the one filled control of the section (the operator, 2026-11-25): it adds a profile
-            val add = stringResource(R.string.profiles_add)
-            Box(
-                Modifier.minimumInteractiveComponentSize().size(36.dp).clip(CircleShape).background(colors.accent)
-                    .clickable(role = Role.Button) { nav.open(Routes.addProfile()) }
-                    .semantics { contentDescription = add },
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(Icons.plus, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.onAccent)
-            }
+            AddProfileButton()
         }
         ProfileGroup(
             rows = shown, flat = listed, order = order, sort = sort, connection = active, acts = acts, eye = false,

@@ -104,7 +104,9 @@ internal fun Btn(
     Row(
         modifier = modifier
             .alpha(if (enabled) 1f else 0.5f)
-            .defaultMinSize(minHeight = if (small) 36.dp else 48.dp)
+            // an icon with no word (the account rows' paste and «Перенести»): the width it had with its gap for a word, the
+            // icon in the middle (csqtt 2.6.1 item 3)
+            .defaultMinSize(minWidth = if (text.isNotEmpty()) Dp.Unspecified else if (small) 50.dp else 58.dp, minHeight = if (small) 36.dp else 48.dp)
             .clip(Shape.pill)
             .background(ground)
             .border(1.dp, edge, Shape.pill)
@@ -113,11 +115,15 @@ internal fun Btn(
         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (busy) Loader(18.dp, ink) else if (icon != null) Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp), tint = ink)
-        Text(
-            text, style = if (small) Type.buttonSmall else Type.button, color = ink, textAlign = TextAlign.Center,
-            maxLines = 2, overflow = TextOverflow.Ellipsis,
-        )
+        // 18 dp high, as wide as the glyph is (a wider one: «Перенести»'s phone and arrow)
+        if (busy) Loader(18.dp, ink)
+        else if (icon != null) Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp * (icon.viewportWidth / icon.viewportHeight), 18.dp), tint = ink)
+        if (text.isNotEmpty()) {
+            Text(
+                text, style = if (small) Type.buttonSmall else Type.button, color = ink, textAlign = TextAlign.Center,
+                maxLines = 2, overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 

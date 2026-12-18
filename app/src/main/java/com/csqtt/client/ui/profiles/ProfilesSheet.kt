@@ -116,7 +116,14 @@ internal fun ProfilesSheet(close: () -> Unit, look: Boolean = false) {
         messages = LocalOwners.current.messages,
     ) {
         if (own.isNotEmpty()) {
-            Heading(stringResource(R.string.profiles_mine), sortControl, actions = ping)
+            // «Пинг» and, after it, the round (+) of «Главная» (the operator, 2026-12-17, csqtt 2.6.1 item 7); «Добавить профиль»
+            // at the bottom stays. A subscription's heading has no (+): its «Обновить» and settings fill that row already
+            Heading(stringResource(R.string.profiles_mine), sortControl) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ping()
+                    AddProfileButton()
+                }
+            }
             ProfileGroup(own, listed, order, sort, active, acts, eye = true, shown = shown, fresh = fresh) { profileSheetLine(it).withPing(it, pings) }
         }
         var first = own.isEmpty()
