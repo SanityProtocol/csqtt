@@ -12,6 +12,7 @@ on:
       - ci/rootfs-pack.py
       - deploy/src/main/resources/com/csqtt/deploy/run/rootfs.pins
       - ci/rootfs-sources.py
+      - ci/rootfs-sources-test.py
       - ci/third-party.py
       - ci/third-party/MPL-2.0
       - .github/workflows/rootfs.yml
@@ -29,6 +30,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # 2.6.1 item 15: the sources step takes Alpine's recipes from GitLab, or from its mirror on GitHub when GitLab fails
+      # (since 2026-12-18 GitLab answers GitHub's runners «418 I'm a teapot»); both paths, with no network, before the images
+      - name: The sources step's own tests
+        run: python3 ci/rootfs-sources-test.py
 
       - name: Root filesystems (amd64, arm64, armv7), each held to its pin
         run: |

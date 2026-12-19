@@ -15,6 +15,7 @@ binaries we hand out only with their source.
   the licence texts those sources carry.
 Reproducible: members sorted, owners 0:0, every mtime the minirootfs release's (ci/build-rootfs.sh RELEASED), gzip with no name
 and no time. A recipe is evaluated with sh inside the amd64 image itself (docker import, no network), never on the host.
+The recipes come from Alpine's GitLab, or from its mirror on GitHub when GitLab fails (class Recipes): the same files either way.
 """
 import gzip
 import hashlib
@@ -26,6 +27,7 @@ import re
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -38,6 +40,9 @@ third_party = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(third_party)
 
 APORTS = "https://gitlab.alpinelinux.org/alpine/aports/-/archive/{commit}/aports.tar.gz?path=main/{origin}"
+# Alpine's own mirror of aports, read when GitLab fails: since 2026-12-18 gitlab.alpinelinux.org answers GitHub's runners
+# «418 I'm a teapot» (2.6.1 item 15)
+MIRROR = "https://github.com/alpinelinux/aports"
 DISTFILES = "https://distfiles.alpinelinux.org/distfiles/{branch}/{name}"
 COPYLEFT = re.compile(r"^(A?GPL|LGPL|MPL)-")
 LICENCE_FILE = re.compile(r"(?i)^(COPYING|COPYRIGHT|LICEN[CS]E|NOTICE)([._-].*)?$")
@@ -83,6 +88,79 @@ def fetch(url):
                 raise
             print(f"rootfs-sources.py: {url}: {e}; once more in 30 s", file=sys.stderr)
             time.sleep(30)
+
+
+class Recipes:
+    """Alpine's recipe of a source package: the regular files under main/<origin>/ at the aports commit the package was built
+    from, {path below main/<origin>/: bytes}. GitLab's archive first; from the first time it fails (a refusal, no answer, not an
+    archive), the same commits from MIRROR for the rest of the run. The files are the same: GitLab's archive is `git archive`,
+    which would differ from the blobs only through .gitattributes, and aports' sets no export-ignore, export-subst or eol
+    (compared byte for byte for every source package of the 2.6.0 images, 2026-12-19)."""
+
+    def __init__(self, wanted):
+        self.wanted = sorted(wanted)  # every (origin, commit) of the run
+        self.mirror = None  # {(origin, commit): files}, once GitLab has failed
+        self.answered = {}  # where from → how many recipes, for the run's last line
+
+    def files(self, origin, commit):
+        if self.mirror is None:
+            url = APORTS.format(commit=commit, origin=origin)
+            try:
+                with tarfile.open(fileobj=io.BytesIO(fetch(url)), mode="r:gz") as archive:
+                    files = {}
+                    for m in archive.getmembers():
+                        rel = m.name.split(f"/main/{origin}/", 1)
+                        if m.isreg() and len(rel) == 2:
+                            files[rel[1]] = archive.extractfile(m).read()
+                return self.took(APORTS.split("/")[2], files)
+            except (OSError, http.client.HTTPException, tarfile.TarError) as e:
+                print(f"rootfs-sources.py: {url}: {e}; the recipes come from {MIRROR}, at the same commits, from here on",
+                      file=sys.stderr)
+                self.mirror = mirror_recipes(self.wanted)
+        return self.took(MIRROR.split("://", 1)[1], self.mirror[(origin, commit)])
+
+    def took(self, where, files):
+        self.answered[where] = self.answered.get(where, 0) + 1
+        return files
+
+
+def mirror_recipes(wanted):
+    """{(origin, commit): files} for every pair of `wanted`, from MIRROR with no history and no other package's files: the commits
+    and their trees in one shallow fetch (4.3 MB for the 2.6.0 images), then only the blobs under each main/<origin>/ in a
+    second (155 KB). git checks every object it receives against its name: these are the very commits' files."""
+    with tempfile.TemporaryDirectory(prefix="csqtt-aports-") as where:
+        def git(*args, data=None, network=False):
+            for attempt in (1, 2):  # a fetch once more after 30 s, as fetch()
+                run = subprocess.run(["git", "-C", where, *args], input=data, capture_output=True,
+                                     env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+                if run.returncode == 0:
+                    return run.stdout
+                if not network or attempt == 2:
+                    fail(f"{MIRROR}: git {args[0]}: {run.stderr.decode(errors='replace').strip()}")
+                print(f"rootfs-sources.py: {MIRROR}: git {args[0]} failed; once more in 30 s", file=sys.stderr)
+                time.sleep(30)
+
+        git("init", "--quiet", "--bare")
+        git("remote", "add", "origin", MIRROR)
+        git("config", "remote.origin.promisor", "true")
+        git("config", "remote.origin.partialclonefilter", "blob:none")
+        git("fetch", "--quiet", "--no-tags", "--depth", "1", "--filter=blob:none", "origin", *sorted({c for _, c in wanted}),
+            network=True)
+        blobs = {}  # (origin, commit) → {path: blob id}
+        for origin, commit in wanted:
+            top = f"main/{origin}/"
+            blobs[(origin, commit)] = files = {}
+            for line in git("ls-tree", "-r", "-z", commit, "--", top).split(b"\0"):
+                if line:
+                    meta, path = line.split(b"\t", 1)
+                    mode, kind, oid = meta.decode().split()
+                    if kind == "blob" and mode != "120000":  # as the archive's regular files: no symlink, no submodule
+                        files[path.decode()[len(top):]] = oid
+        oids = sorted({oid for files in blobs.values() for oid in files.values()})
+        git("-c", "fetch.negotiationAlgorithm=noop", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
+            "--recurse-submodules=no", "--filter=blob:none", "--stdin", "origin", data="".join(o + "\n" for o in oids).encode(),
+            network=True)
+        return {key: {path: git("cat-file", "blob", oid) for path, oid in files.items()} for key, files in blobs.items()}
 
 
 def installed(image):
@@ -149,17 +227,13 @@ def main(rootfs_dir):
     texts = {}  # licence text → (licence, [where it is])
     own_texts = defaultdict(list)  # a permissive package's source: [(file, text)], its notices whole (the review's F4)
     no_holder = set()  # permissive packages whose licence files name no holder: their sources ship
+    recipes = Recipes({(origin, commit) for origin, commit, _ in origins})
     try:
         # every source package: a copyleft one's sources ship; a permissive one's are read for their licence files alone
         for origin, commit, version in sorted(origins):
             ship = (origin, commit, version) in sourced
             top = f"{origin}-{version}"
-            archive = tarfile.open(fileobj=io.BytesIO(fetch(APORTS.format(commit=commit, origin=origin))), mode="r:gz")
-            recipe_files = {}
-            for m in archive.getmembers():
-                rel = m.name.split(f"/main/{origin}/", 1)
-                if m.isreg() and len(rel) == 2:
-                    recipe_files[rel[1]] = archive.extractfile(m).read()
+            recipe_files = recipes.files(origin, commit)
             if "APKBUILD" not in recipe_files:
                 fail(f"{origin} at {commit}: no APKBUILD")
             recipe = io.BytesIO()
@@ -283,7 +357,8 @@ def main(rootfs_dir):
         f.write("\n".join(lines).rstrip("\n") + "\n")
     size = os.path.getsize(sources)
     print(f"{sources}: {len(sourced) + len(no_holder)} source packages ({len(no_holder)} for their notices), {len(members)} files, {size} bytes, "
-          f"sha256 {hashlib.sha256(open(sources, 'rb').read()).hexdigest()}")
+          f"sha256 {hashlib.sha256(open(sources, 'rb').read()).hexdigest()}; the recipes: "
+          + ", ".join(f"{n} from {where}" for where, n in recipes.answered.items()))
 
 
 def licence_texts(name, data):
