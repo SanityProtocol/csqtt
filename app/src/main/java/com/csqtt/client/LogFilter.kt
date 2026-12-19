@@ -22,6 +22,8 @@ internal object LogFilter {
     private val heartbeatKeys = setOf(
         "stats", "ready", "dtls_status", "sleep", "sleep_lock", "vk_probe", "vpn_mtu", "vpn_lan_bypass", "wrap_status",
         "stream_probe_ping", "stream_probe_ack", "stream_probe_rebind", "stream_probe_all", "stream_load", "stream_idle",
+        // the curtain's tile shown again at every change of the state (card p3-samsung-tile); a tap on it is news
+        "tile_state",
     )
     private val heartbeatPrefixes = listOf("turn_permission", "turn_channel", "turn_ready", "turn_refresh", "captcha_wv_")
     private val captchaNews = setOf("captcha_wv_step_4", "captcha_wv_fallback")

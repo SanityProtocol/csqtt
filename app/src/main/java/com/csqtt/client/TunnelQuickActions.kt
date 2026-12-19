@@ -215,19 +215,28 @@ internal fun quickTapFor(state: ConnectionState, stopping: Boolean): QuickTap = 
     else -> QuickTap.START
 }
 
-/** [open] starts an activity the way its caller may: the tile collapses the shade, the widget sends a PendingIntent. */
-internal suspend fun toggleTunnelFromQuickAction(context: Context, open: (Intent) -> Unit) {
+/**
+ * [open] starts an activity the way its caller may: the tile collapses the shade, the widget sends a PendingIntent. [said]
+ * hears the way the tap goes, in the log's words, before it is taken (card p3-samsung-tile: the tile's own lines in «Логи»).
+ */
+internal suspend fun toggleTunnelFromQuickAction(context: Context, said: (String) -> Unit = {}, open: (Intent) -> Unit) {
     when (quickTapFor(TunnelManager.currentConnectionState(), TunnelManager.stopping.value)) {
-        QuickTap.IGNORE -> return
+        QuickTap.IGNORE -> {
+            said("пропущено, идёт остановка")
+            return
+        }
         QuickTap.OPEN_CAPTCHA -> {
+            said("открыта капча")
             open(ManlCaptchaWebViewManager.promptIntent(context))
             return
         }
         QuickTap.STOP -> {
+            said("отключение")
             context.startService(Intent(context, TunnelService::class.java).apply { action = QuickTunnelAction.STOP })
             return
         }
         QuickTap.RESUME -> {
+            said("возобновление")
             TunnelStart.resume(context)
             return
         }
@@ -235,16 +244,19 @@ internal suspend fun toggleTunnelFromQuickAction(context: Context, open: (Intent
     }
     val openMain = Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     if (VpnService.prepare(context) != null) {
+        said("нет разрешения на VPN — открыто приложение")
         context.showRaisedToast("Откройте CSQTT и выдайте VPN-разрешение", Toast.LENGTH_LONG)
         open(openMain)
         return
     }
     val startIntent = buildTunnelStartIntent(context)
     if (startIntent == null) {
+        said("подключение не заполнено — открыт «Туннель»")
         context.showRaisedToast("Заполните настройки подключения в CSQTT", Toast.LENGTH_LONG)
         // the settings it lacks are «Туннель»'s (F-TileWidget)
         open(Intent(openMain).putExtra(MainActivity.EXTRA_TAB, Tab.Tunnel.name))
         return
     }
+    said("подключение")
     context.startForegroundService(startIntent)
 }

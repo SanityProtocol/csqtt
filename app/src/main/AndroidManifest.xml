@@ -100,12 +100,9 @@
             <meta-data
                 android:name="android.service.quicksettings.ACTIVE_TILE"
                 android:value="true" />
-            <meta-data
-                android:name="android.service.quicksettings.SEM_ACTIVE_TILE"
-                android:value="true" />
-            <meta-data
-                android:name="android.service.quicksettings.SEM_DEFAULT_TILE_NAME"
-                android:value="@string/app_name" />
+            <!-- No Samsung «SEM_» key here (card p3-samsung-tile): with SEM_DEFAULT_TILE_NAME One UI takes the tile for one of
+                 Samsung's own, and unless that tile also names a Samsung platform version it shows every state the app sends
+                 as unavailable and drops the tap — the greyed tile that did nothing on Samsung phones. -->
         </service>
 
         <service
