@@ -127,6 +127,9 @@ internal interface Box : Closeable {
     /** [start] with what one try leaves to the next and how the core goes (2.6.1 item 13); a test's box answers as its plain start. */
     fun start(runId: String, plan: RunPlan, watch: StartWatch): StartOutcome = start(runId, plan)
 
+    /** The upload directories [watch]'s tries left, removed (Runner.clean): when no try follows them. */
+    fun clean(watch: StartWatch) {}
+
     /** Follows run [runId] from its first line to its end: every event to [onEvent]. */
     fun attach(runId: String, onEvent: (RunEvent) -> Unit): Attached
 
@@ -205,6 +208,7 @@ internal object EngineOpener : Opener {
 
             override fun start(runId: String, plan: RunPlan): StartOutcome = runner.start(runId, plan)
             override fun start(runId: String, plan: RunPlan, watch: StartWatch): StartOutcome = runner.start(runId, plan, watch)
+            override fun clean(watch: StartWatch) = runner.clean(watch)
             override fun attach(runId: String, onEvent: (RunEvent) -> Unit): Attached = runner.attach(runId) { event, _ -> onEvent(event) }
             override fun cancel(runId: String): CancelOutcome = runner.cancel(runId)
             override fun runs(): List<RunInfo> = runner.status()
@@ -1451,19 +1455,20 @@ internal class DeployOwner(
                     }
                     attached == Attached.Interrupted -> return interrupted(run, record)
                     // its start threw and the box has no such run: run.sh never reached its log, so nothing began there and it
-                    // is sent again over this new session — for a link's kind, a few times, never after «Отменить»; a box's
-                    // own error (no room in /tmp) would only meet itself again (2.6.1 item 13)
+                    // is sent again over this new session — for a lost link, a few times, never after «Отменить»; a box's
+                    // own error (no room in /tmp) or a deadline (a link too slow for the core) would only meet itself
+                    // again (2.6.1 item 13)
                     resendable(run) -> {
                         val tries = "${run.resends + 2} из ${retryPausesMs.size + 1}"
                         delay(retryPausesMs[run.resends++])
-                        if (run.cancelAsked || synchronized(lock) { live !== run }) return gone(run, record)
+                        if (run.cancelAsked || synchronized(lock) { live !== run }) return gone(run, record, box)
                         "Работа не дошла до сервера: отправляю ещё раз ($tries)".let { line ->
                             log.info(line)
                             update(run) { it.line(line) }
                         }
-                        record = send(run, box, record, run.resend ?: return gone(run, record)) ?: return
+                        record = send(run, box, record, run.resend ?: return gone(run, record, box)) ?: return
                     }
-                    else -> return gone(run, record)
+                    else -> return gone(run, record, box)
                 }
             } catch (error: Exception) {
                 run.box?.let { runCatching { it.close() } }
@@ -1680,9 +1685,11 @@ internal class DeployOwner(
      * The box has no such run: its start never reached it. What was kept before it is kept again — the list and its
      * question, in the process that asked; a later process has only the run's id, and keeps nothing — and it is said, with
      * why where this process knows it: the error its start threw (2.6.1 item 13), never a cause guessed. A start the box
-     * answered «started» whose log cannot be read here goes on there: it is left as lost, never «nothing changed».
+     * answered «started» whose log cannot be read here goes on there: it is left as lost, never «nothing changed». What the
+     * start's tries left in the box's /tmp goes over [box], the session that found no run.
      */
-    private fun gone(run: Live, record: RunRecord) {
+    private fun gone(run: Live, record: RunRecord, box: Box) {
+        run.watch?.let { watch -> runCatching { box.clean(watch) } }
         if (run.started && run.startError == null) {
             return lost(run, record, Words("Работа на сервере запущена, но её ход отсюда не читается", "the start answered started; its tail gave no CSQTT_TAIL header"))
         }
@@ -1702,9 +1709,12 @@ internal class DeployOwner(
             (if (why.advice.isEmpty()) "" else ". ${why.advice}"), detail = error.message.orEmpty())
     }
 
-    /** A start that threw a link's kind, of a run the box does not have, with tries left (2.6.1 item 13). */
+    /**
+     * A start whose link was lost (CLOSED), of a run the box does not have, with tries left (2.6.1 item 13). Not a TIMEOUT:
+     * an upload past its deadline on a link that slow would run out the same way at every try (the review's F1).
+     */
     private fun resendable(run: Live): Boolean =
-        run.resend != null && run.startError?.kind?.retryable == true && !run.cancelAsked && run.resends < retryPausesMs.size
+        run.resend != null && run.startError?.kind == SshFailure.CLOSED && !run.cancelAsked && run.resends < retryPausesMs.size
 
     /**
      * The link is lost and could not be made again. The run goes on at the server; what was kept of it stays, so it is

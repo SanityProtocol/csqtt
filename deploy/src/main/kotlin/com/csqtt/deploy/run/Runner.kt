@@ -141,8 +141,7 @@ class Runner(private val remote: Remote, private val root: RootRunner) {
      * [RunPlan.coreUrl] first, and uploaded when that fails (2.6.1 item 13). [watch] carries what one try leaves to the next.
      */
     fun start(runId: String, plan: RunPlan, watch: StartWatch = StartWatch()): StartOutcome {
-        // an earlier try's directory, its link gone before it could remove it: a partial core in a /tmp that may be RAM
-        watch.left.toList().forEach { if (Uploads.removeDir(remote, it)) watch.left -= it }
+        clean(watch)
         val script = script()
         val dir = Uploads.privateDir(remote, script.size.toLong() + (plan.core?.size ?: 0) + (plan.rootfs?.size ?: 0))
         watch.left += dir
@@ -173,6 +172,14 @@ class Runner(private val remote: Remote, private val root: RootRunner) {
         } finally {
             if (Uploads.removeDir(remote, dir)) watch.left -= dir
         }
+    }
+
+    /**
+     * Removes the upload directories earlier tries of [watch] left, their link gone before they could: a partial core in a
+     * /tmp that may be RAM. A next try does it first; the app does it over its new session when no try follows (2.6.1 item 13).
+     */
+    fun clean(watch: StartWatch) {
+        watch.left.toList().forEach { if (Uploads.removeDir(remote, it)) watch.left -= it }
     }
 
     /** The log's complete lines since [offset], as the login user; a line still being written waits for the next tail. */

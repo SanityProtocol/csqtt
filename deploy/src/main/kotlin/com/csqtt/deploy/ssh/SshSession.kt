@@ -3,8 +3,8 @@
 //
 // deploy v3's SSH transport (CSQTT-APP-PLAN §6.2 step 1, §6.3; P2 B1). What today's createSSHClient got wrong, and this does:
 // - the keepalive is configured BEFORE connect (sshj starts its keepalive thread inside connect only if an interval is set
-//   then; today's code sets it after, so a dead link hung for minutes: M-140, DE-T1), and it is the KEEP_ALIVE kind, which
-//   expects replies and drops a link that stops answering;
+//   then; today's code sets it after, so a dead link hung for minutes: M-140, DE-T1), and it is KEEP_ALIVE's rule, which
+//   expects replies and drops a link that stops answering — unless the server keeps taking an upload (UploadAwareKeepAlive);
 // - connecting and the handshake are bounded (15 s each) and retried once for a transient failure, never for a refused login
 //   (fail2ban) or a changed host key (the user's question);
 // - every failure path closes the transport: a refused login no longer leaks a connected client;
@@ -57,7 +57,7 @@ data class SshTimeouts(
     /** The server's banner, the key exchange and the login (a port that accepts and stays silent waits this long). */
     val handshakeMs: Int = 15_000,
     val keepAliveSeconds: Int = 10,
-    /** Unanswered keepalives before sshj drops the link (~30–40 s for a link that went away). */
+    /** Unanswered keepalives before the link is dropped (~30–40 s for a link that went away), with no upload taken meanwhile. */
     val keepAliveMisses: Int = 3,
 )
 
@@ -85,8 +85,8 @@ class SshSession private constructor(private val client: SSHClient, private val 
      * command exits (session.c's "delay detach of session"); the session stays usable. Only when the deadline finds a
      * write in progress, which on a dead path holds sshj's locks inside a socket write, is the socket itself closed. A
      * chunk that makes no progress for 30 s means the link is lost and ends the call as CLOSED, since the keepalive cannot
-     * run behind that lock (verify N1). While [stdin] goes up, every growth of the window the server grants is kept in
-     * [moved]: the server took more of it, and the keepalive reads that as a live link (2.6.1 item 13).
+     * run behind that lock (verify N1). While [stdin] (more than one chunk) goes up, every growth of the window the server
+     * grants is kept in [moved]: the server took more of it, and the keepalive reads that as a live link (2.6.1 item 13).
      */
     fun exec(command: RemoteCommand, stdin: ByteArray? = null, deadlineMs: Long = 60_000): ExecResult {
         val session = try {
@@ -171,7 +171,8 @@ class SshSession private constructor(private val client: SSHClient, private val 
      * The deadline and the stalled write (see [exec]). [written]: an upload's bytes sent so far, null when the call has none to
      * speak of; with the window the server still grants, the most it ever let us send — which grows only when the server
      * took more (sshj gives the window back on its SSH_MSG_CHANNEL_WINDOW_ADJUST). Read [written] FIRST: a write in between
-     * then only lowers the sum, so a growth seen is always the server's.
+     * then only lowers the sum, so a growth seen after the first sample is the server's (the first, read in the middle of a
+     * write, may be low by a chunk: one early mark, ~0.5 s into the upload — the review's N1).
      */
     private fun watchdog(cmd: Session.Command, deadlineMs: Long, writing: AtomicLong, cut: AtomicReference<SshFailure?>,
         done: CountDownLatch, written: AtomicLong?): Thread =

@@ -215,6 +215,10 @@ class RunnerTest {
         }
         // its removal met the dead link: the directory, with its partial core, is the next try's to remove
         assertEquals(setOf("/tmp/tmp.Old1"), watch.left)
+        // or, where no try follows, the app's over the session that found no run (the review's F2); one that cannot be removed stays listed
+        val dead = StartBox({ ExecResult(ByteArray(0), "", 0) }).apply { this.dead = true }
+        Runner(dead, RootRunner(dead, Privilege.Root)).clean(watch)
+        assertEquals(setOf("/tmp/tmp.Old1"), watch.left)
         val second = StartBox({ ExecResult(ByteArray(0), "", 0) }, "/tmp/tmp.New2")
         assertEquals(StartOutcome.Started("r1"), Runner(second, RootRunner(second, Privilege.Root)).start("r1", plan, watch))
         assertEquals(listOf("rm", "-rf", "/tmp/tmp.Old1"), second.calls.first())

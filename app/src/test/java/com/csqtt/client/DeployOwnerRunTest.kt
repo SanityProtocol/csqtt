@@ -126,6 +126,8 @@ class DeployOwnerRunTest {
         var start: (String, RunPlan) -> StartOutcome = { id, _ -> StartOutcome.Started(id) }
         /** How the engine's start says its core went (2.6.1 item 13): null, said not at all. */
         var way: com.csqtt.deploy.run.CoreWay? = null
+        /** The ends of a failed start that removed what its tries left (Box.clean). */
+        val cleans = java.util.concurrent.atomic.AtomicInteger()
         var result: (RunPlan?) -> RunResult = { RunResult("ok", "done", "", "") }
         var attach: ((String, (RunEvent) -> Unit) -> Attached)? = null
         var cancel: CancelOutcome = CancelOutcome.Requested
@@ -175,6 +177,9 @@ class DeployOwnerRunTest {
                 override fun start(runId: String, plan: RunPlan, watch: com.csqtt.deploy.run.StartWatch): StartOutcome {
                     way?.let { watch.core(it) }
                     return start(runId, plan)
+                }
+                override fun clean(watch: com.csqtt.deploy.run.StartWatch) {
+                    cleans.incrementAndGet()
                 }
 
                 override fun attach(runId: String, onEvent: (RunEvent) -> Unit): Attached {
@@ -996,6 +1001,8 @@ class DeployOwnerRunTest {
         assertEquals(1, tries)
         assertEquals("Работа на сервере не началась: в /tmp на сервере не хватило места. На сервере ничего не изменено. Освободите место и повторите", end.cause)
         assertTrue(end.detail, end.detail.endsWith("No space left on device"))
+        // what its try left in the box's /tmp is removed over the session that found no run (the review's F2)
+        assertEquals(1, server.cleans.get())
         // no room in either for the bytes: said before any byte went
         server.start = { _, _ -> throw SshError(SshFailure.OTHER, "no room for the upload: /tmp has 12 MB free, /var/tmp 9 MB, 17 MB needed") }
         val roomless = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
@@ -1009,6 +1016,14 @@ class DeployOwnerRunTest {
         assertTrue(dropping.run(3, RunRequest(Work.Restart, ours)))
         assertEquals(3, tries)
         assertEquals("Работа на сервере не началась: связь оборвалась раньше — попыток: 3. На сервере ничего не изменено", ended(dropping).end.cause)
+        // an upload past its deadline: a link that slow would run out the same way at every try — not sent again (the review's F1)
+        tries = 0
+        server.start = { _, _ -> tries++; throw SshError(SshFailure.TIMEOUT, "\"dd of=/tmp/tmp.X/core bs=65536\" did not finish in 600 s") }
+        val slow = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        assertTrue(slow.run(3, RunRequest(Work.Restart, ours)))
+        assertEquals(1, tries)
+        assertEquals("Работа на сервере не началась: сервер не ответил вовремя. На сервере ничего не изменено. Сервер занят или связь с ним " +
+            "медленная: повторите позже", ended(slow).end.cause)
     }
 
     @Test
