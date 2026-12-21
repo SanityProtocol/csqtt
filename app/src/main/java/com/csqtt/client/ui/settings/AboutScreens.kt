@@ -47,8 +47,7 @@ import com.csqtt.client.Messages
 import com.csqtt.client.R
 import com.csqtt.client.ThirdParty
 import com.csqtt.client.ThirdPartyComponent
-import com.csqtt.client.copySensitive
-import com.csqtt.client.deviceLines
+import com.csqtt.client.shareReportFile
 import com.csqtt.client.supportReport
 import com.csqtt.client.ui.components.Btn
 import com.csqtt.client.ui.components.BtnKind
@@ -137,15 +136,13 @@ internal fun AboutScreen(close: () -> Unit) {
             LinkCell(Icons.send, stringResource(R.string.about_telegram), Links.TELEGRAM_HANDLE, divided = true) { open(Links.TELEGRAM) }
             LinkCell(Icons.search, stringResource(R.string.about_issues), divided = true) { open(Links.ISSUES) }
             LinkCell(Icons.warning, stringResource(R.string.about_report_bug), divided = true) { open(Links.NEW_ISSUE) }
-            val collected = stringResource(R.string.about_collected)
-            val notCopied = stringResource(R.string.about_collect_failed)
+            val notShared = stringResource(R.string.about_collect_failed)
             Cell(
                 stringResource(R.string.about_collect), sub = stringResource(R.string.about_collect_sub), divided = true,
                 leading = { Icon(Icons.file, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.muted) },
                 onClick = {
-                    // copied, not shared: it goes into the issue the row above opens; «Логи» keeps «Поделиться файлом»
-                    val report = supportReport(deviceLines(), LogBook.app.snapshot())
-                    messages.show(if (context.copySensitive(REPORT_LABEL, report)) collected else notCopied)
+                    // a file, not the clipboard: Telegram and a GitHub issue both take it; the share sheet is the answer
+                    if (!context.shareReportFile(supportReport(LogBook.app.snapshot()))) messages.show(notShared)
                 },
             )
         }
@@ -378,7 +375,6 @@ private fun OutsideMark() {
     Icon(Icons.external, contentDescription = null, modifier = Modifier.size(16.dp), tint = Csq.colors.muted)
 }
 
-private const val REPORT_LABEL = "CSQTT Report"
 private const val LICENCES_DIR = "licenses"
 private const val OWN_LICENCE_FILE = "CSQTT-LICENSE"
 

@@ -329,9 +329,8 @@
     <string name="about_issues">Открыть существующие задачи</string>
     <string name="about_report_bug">Сообщить об ошибке или сбое</string>
     <string name="about_collect">Собрать отчёт для разработчиков</string>
-    <string name="about_collect_sub">версии, устройство, последние события — без паролей и ссылок на звонки</string>
-    <string name="about_collected">Отчёт скопирован</string>
-    <string name="about_collect_failed">Не удалось скопировать отчёт</string>
+    <string name="about_collect_sub">файл .txt: версии, устройство, последние события — без паролей и ссылок на звонки</string>
+    <string name="about_collect_failed">Не удалось поделиться отчётом</string>
     <string name="about_licence_section">Лицензия</string>
     <string name="about_licence">PolyForm Noncommercial 1.0.0</string>
     <string name="about_licence_sub">© amurcanov · уведомления об использованных компонентах</string>

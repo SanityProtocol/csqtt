@@ -2,15 +2,15 @@ package com.csqtt.client
 
 import com.csqtt.client.ui.settings.reflowLicence
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.time.LocalDate
 
 /**
  * The app's own links (P3 B6b-1; the operator, 2026-11-26: our channel, no donations): `CsqttConstants.Links` is ours and
  * amurcanov's profile, «О приложении» and «Что нового» open only those, by name, and nothing in the app names a Telegram
- * channel but ours. Also «Лицензии»'s reflow and the report's size.
+ * channel but ours. Also «Лицензии»'s reflow and the report's file name.
  */
 class AboutLinksTest {
     private fun source(path: String): File = listOf(File("app/src/main/java/com/csqtt/client/$path"), File("src/main/java/com/csqtt/client/$path"))
@@ -114,19 +114,7 @@ class AboutLinksTest {
     }
 
     @Test
-    fun `the report fits an issue, its newest records kept`() {
-        val entries = (1..500L).map { LogEntry(it, 1_765_000_000_000L + it * 1000, "core", "запись $it " + "x".repeat(200)) }
-        val export = { e: List<LogEntry> -> LogText.export(e, "HEADER") }
-        val report = supportReport("DEVICE", entries, limit = 20_000, export = export)
-        assertTrue(report.length <= 20_000)
-        assertTrue(report.startsWith("DEVICE\n\n"))
-        assertTrue("the note of what was left out", report.contains("ранние записи лога не вошли"))
-        assertTrue("the newest record", report.contains("запись 500 "))
-        assertFalse("the oldest record", report.contains("запись 1 "))
-        // as many of the newest as fit: the room used to within a couple of records (~220 characters each; the verify's V2)
-        assertTrue("${report.length}", report.length > 20_000 - 2 * 230)
-        val small = supportReport("DEVICE", entries.takeLast(3), limit = 20_000, export = export)
-        assertFalse(small.contains("не вошли"))
-        assertTrue(small.contains("запись 498 ") && small.contains("запись 500 "))
+    fun `the report's file is named by its day`() {
+        assertEquals("csqtt-report-2026-12-02.txt", reportFileName(LocalDate.of(2026, 12, 2)))
     }
 }
