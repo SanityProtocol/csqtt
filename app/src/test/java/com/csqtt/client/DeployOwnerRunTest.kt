@@ -124,6 +124,8 @@ class DeployOwnerRunTest {
         /** What each inspection was asked to reach. */
         val reaches = mutableListOf<List<String>>()
         var start: (String, RunPlan) -> StartOutcome = { id, _ -> StartOutcome.Started(id) }
+        /** How the engine's start says its core went (2.6.1 item 13): null, said not at all. */
+        var way: com.csqtt.deploy.run.CoreWay? = null
         var result: (RunPlan?) -> RunResult = { RunResult("ok", "done", "", "") }
         var attach: ((String, (RunEvent) -> Unit) -> Attached)? = null
         var cancel: CancelOutcome = CancelOutcome.Requested
@@ -170,6 +172,10 @@ class DeployOwnerRunTest {
                 }
 
                 override fun start(runId: String, plan: RunPlan): StartOutcome = this@Server.start(runId, plan).also { if (it is StartOutcome.Started) started += runId to plan }
+                override fun start(runId: String, plan: RunPlan, watch: com.csqtt.deploy.run.StartWatch): StartOutcome {
+                    way?.let { watch.core(it) }
+                    return start(runId, plan)
+                }
 
                 override fun attach(runId: String, onEvent: (RunEvent) -> Unit): Attached {
                     attach?.let { return it(runId, onEvent) }
@@ -937,6 +943,121 @@ class DeployOwnerRunTest {
     }
 
     @Test
+    fun `a start the link cut is sent again by its id, and one that went through after all is followed as its own`() {
+        // 2.6.1 item 13 (b): the files go up over the phone's network; the link drops twice, and the box, asked by the id
+        // over a new session, has no such run — so nothing began there and the same start goes again, in the same tap
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        val ids = mutableListOf<String>()
+        server.start = { id, _ ->
+            ids += id
+            if (ids.size <= 2) throw SshError(SshFailure.CLOSED, "\"dd of=/tmp/tmp.X/core bs=65536\": the link stopped carrying data for 30 s")
+            StartOutcome.Started(id)
+        }
+        var follows = 0
+        server.attach = { _, onEvent ->
+            if (follows++ < 2) Attached.NotFound else RunResult("ok", "done", "", "").let { onEvent(RunEvent.Result(it)); Attached.Done(it) }
+        }
+        assertTrue(owner.run(3, RunRequest(Work.Restart, ours)))
+        assertTrue(said(owner).ok)
+        assertEquals("one run, its id kept, three tries", 1, ids.toSet().size)
+        assertEquals(3, ids.size)
+        assertTrue(log.all.toString(), log.all.any { it == "Работа не дошла до сервера: отправляю ещё раз (3 из 3)" })
+        // each try's reason is in «Логи», the link's own words
+        assertEquals(2, log.all.count { it.startsWith("ERR Запуск на сервере не прошёл: CLOSED: \"dd of=/tmp/tmp.X/core") })
+
+        // a try sent again finds the run an earlier one did start after all (its reply was what the link lost): its own
+        val again = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        ids.clear()
+        follows = 0
+        server.start = { id, _ ->
+            ids += id
+            if (ids.size == 1) throw SshError(SshFailure.CLOSED, "the link dropped") else StartOutcome.Busy(id)
+        }
+        server.attach = { _, onEvent ->
+            if (follows++ < 1) Attached.NotFound else RunResult("ok", "done", "", "").let { onEvent(RunEvent.Result(it)); Attached.Done(it) }
+        }
+        assertTrue(again.run(3, RunRequest(Work.Restart, ours)))
+        assertTrue(said(again).ok)
+    }
+
+    @Test
+    fun `a start the box itself refused is said as that and not sent again, and a link that never held says how many tries`() {
+        // 2.6.1 item 13 (a): a full /tmp ends the upload with dd's own words; another try would only meet it again
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        var tries = 0
+        server.start = { _, _ ->
+            tries++
+            throw SshError(SshFailure.OTHER, "writing /tmp/tmp.X/core failed: dd: error writing '/tmp/tmp.X/core': No space left on device")
+        }
+        server.attach = { _, _ -> Attached.NotFound }
+        assertTrue(owner.run(3, RunRequest(Work.Restart, ours)))
+        val end = ended(owner).end
+        assertEquals(RunEnd.NOT_STARTED, end.kind)
+        assertEquals(1, tries)
+        assertEquals("Работа на сервере не началась: в /tmp на сервере не хватило места. На сервере ничего не изменено. Освободите место и повторите", end.cause)
+        assertTrue(end.detail, end.detail.endsWith("No space left on device"))
+        // no room in either for the bytes: said before any byte went
+        server.start = { _, _ -> throw SshError(SshFailure.OTHER, "no room for the upload: /tmp has 12 MB free, /var/tmp 9 MB, 17 MB needed") }
+        val roomless = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        assertTrue(roomless.run(3, RunRequest(Work.Restart, ours)))
+        assertEquals("Работа на сервере не началась: на сервере не хватает места: в /tmp свободно 12 МБ, в /var/tmp — 9 МБ, а нужно 17 МБ. " +
+            "На сервере ничего не изменено. Освободите место и повторите", ended(roomless).end.cause)
+        // the link drops at every try: the link, and how many tries it had
+        tries = 0
+        server.start = { _, _ -> tries++; throw SshError(SshFailure.CLOSED, "the link dropped") }
+        val dropping = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        assertTrue(dropping.run(3, RunRequest(Work.Restart, ours)))
+        assertEquals(3, tries)
+        assertEquals("Работа на сервере не началась: связь оборвалась раньше — попыток: 3. На сервере ничего не изменено", ended(dropping).end.cause)
+    }
+
+    @Test
+    fun `a start the box answered whose log cannot be read here is left as lost, never as nothing changed`() {
+        // 2.6.1 item 13 (a): the run goes on at the box; «На сервере ничего не изменено» would be false
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        server.attach = { _, _ -> Attached.NotFound }
+        assertTrue(owner.run(3, RunRequest(Work.Restart, ours)))
+        val end = ended(owner).end
+        assertEquals(RunEnd.LOST, end.kind)
+        assertEquals("Работа на сервере запущена, но её ход отсюда не читается", end.cause)
+        assertTrue("its record kept: the run is followed again by its id", runFile.exists())
+    }
+
+    @Test
+    fun `how the core went to the box is in the run's log and its report`() {
+        // 2.6.1 item 13: the box fetched it, or it goes from here, with why the box could not
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1, version = "2.5.9")))
+        server.way = com.csqtt.deploy.run.CoreWay.Fetched("https://github.com/SanityProtocol/csqtt/releases/download/v2.6.0/csqtt-linux-amd64")
+        assertTrue(owner.run(3, RunRequest(Work.Update, ours)))
+        said(owner)
+        assertTrue(log.all.contains("Ядро CSQTT сервер скачал сам: https://github.com/SanityProtocol/csqtt/releases/download/v2.6.0/csqtt-linux-amd64"))
+        server.way = com.csqtt.deploy.run.CoreWay.Uploaded("curl: (28) Connection timed out after 15001 milliseconds")
+        val later = checked(Reports.report(more = Reports.ours("0a1b2c", 1, version = "2.5.9")))
+        assertTrue(later.run(3, RunRequest(Work.Update, ours)))
+        said(later)
+        assertTrue(log.all.toString(), log.all.contains("Ядро CSQTT уходит на сервер отсюда (0,0 МБ); сервер сам его не скачал: curl: (28) Connection timed out after 15001 milliseconds"))
+    }
+
+    @Test
+    fun `an update's core is fetched by the box where the run's inspection reached its file, else it goes from here`() {
+        val url = "https://github.com/SanityProtocol/csqtt/releases/download/v2.6.0/csqtt-linux-amd64"
+        val old = Reports.ours("0a1b2c", 1, version = "2.5.9")
+        val owner = checked(Reports.report(more = old))
+        server.reports = ArrayDeque(listOf(Reports.report(more = old + "CSQTT_PRE|reach|host=github.com|url=$url|dns=1|https=ok"), Reports.report(more = Reports.ours("0a1b2c", 1))))
+        assertTrue(owner.run(3, RunRequest(Work.Update, ours)))
+        said(owner)
+        assertEquals(url, server.reaches.first().last())
+        assertEquals(url, server.started.single().second.coreUrl)
+        // a release not out yet (404): the client's upload
+        server.started.clear()
+        val later = checked(Reports.report(more = old))
+        server.reports = ArrayDeque(listOf(Reports.report(more = old + "CSQTT_PRE|reach|host=github.com|url=$url|dns=1|https=missing"), Reports.report(more = Reports.ours("0a1b2c", 1))))
+        assertTrue(later.run(3, RunRequest(Work.Update, ours)))
+        said(later)
+        assertNull(server.started.single().second.coreUrl)
+    }
+
+    @Test
     fun `a process that died between a result's two writes shows the result, and follows nothing`() {
         val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
         server.result = { RunResult("failed-rolled-back", "verify", "the panel answered 502", "") }
@@ -1142,7 +1263,9 @@ class DeployOwnerRunTest {
         val draft = (owner.states.value[3] as VpsState.Checked).box.draft!!
         assertTrue(owner.run(3, RunRequest(Work.Create, create = CreateSpec.of(draft).copy(docker = true)), formPasswords))
         ended(owner)
-        assertEquals(listOf("https://github.com/SanityProtocol/csqtt/releases/download/v2.6.0/csqtt-rootfs-amd64.tar.gz"), server.reaches.last())
+        // and the core's own file after it, which the box fetches first where it reaches it (2.6.1 item 13)
+        assertEquals(listOf("https://github.com/SanityProtocol/csqtt/releases/download/v2.6.0/csqtt-rootfs-amd64.tar.gz",
+            "https://github.com/SanityProtocol/csqtt/releases/download/v2.6.0/csqtt-linux-amd64"), server.reaches.last())
     }
 
     @Test

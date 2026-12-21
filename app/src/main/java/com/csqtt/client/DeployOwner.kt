@@ -28,6 +28,8 @@ import com.csqtt.deploy.run.RunPlan
 import com.csqtt.deploy.run.RunResult
 import com.csqtt.deploy.run.Runner
 import com.csqtt.deploy.run.StartOutcome
+import com.csqtt.deploy.run.StartWatch
+import com.csqtt.deploy.run.CoreWay
 import com.csqtt.deploy.ssh.HostKeyChanged
 import com.csqtt.deploy.ssh.HostKeyPins
 import com.csqtt.deploy.ssh.LoginKey
@@ -122,6 +124,9 @@ internal interface Box : Closeable {
 
     fun start(runId: String, plan: RunPlan): StartOutcome
 
+    /** [start] with what one try leaves to the next and how the core goes (2.6.1 item 13); a test's box answers as its plain start. */
+    fun start(runId: String, plan: RunPlan, watch: StartWatch): StartOutcome = start(runId, plan)
+
     /** Follows run [runId] from its first line to its end: every event to [onEvent]. */
     fun attach(runId: String, onEvent: (RunEvent) -> Unit): Attached
 
@@ -199,6 +204,7 @@ internal object EngineOpener : Opener {
                     .stdoutText.lines().filter { it.startsWith("CSQTT_") }.joinToString("\n", postfix = "\n")
 
             override fun start(runId: String, plan: RunPlan): StartOutcome = runner.start(runId, plan)
+            override fun start(runId: String, plan: RunPlan, watch: StartWatch): StartOutcome = runner.start(runId, plan, watch)
             override fun attach(runId: String, onEvent: (RunEvent) -> Unit): Attached = runner.attach(runId) { event, _ -> onEvent(event) }
             override fun cancel(runId: String): CancelOutcome = runner.cancel(runId)
             override fun runs(): List<RunInfo> = runner.status()
@@ -593,6 +599,16 @@ internal class DeployOwner(
 
         /** Puts back what was kept for the VPS before this run's id was: for a run that turns out never to have begun. */
         @Volatile var back: (() -> Unit)? = null
+
+        /**
+         * The start of this process's run (2.6.1 item 13): its companion across tries; the error its last try threw (null:
+         * it answered), with the plan to send again and how many times it was; [started]: the box answered «started».
+         */
+        @Volatile var watch: StartWatch? = null
+        @Volatile var startError: SshError? = null
+        @Volatile var resend: RunPlan? = null
+        @Volatile var resends = 0
+        @Volatile var started = false
 
         /** The run whose lines the card shows, and the card as it stood before that run's first line. */
         var followed: String? = null
@@ -1114,9 +1130,10 @@ internal class DeployOwner(
             update(run) { it.step(RunTexts.INSPECT) }
             // the box as it is now, never as the list showed it: the plan is made from this, and the run re-checks it
             // a Docker run's image is asked for by its file, of the box's architecture as the check found it (card p3-alone-stays)
-            val report = box.inspect(DeployPlans.reach(request) {
-                DeployPlans.image(boxOf(run.before)?.preflight?.facts("arch")?.get("machine").orEmpty()) { arch -> core(arch)?.version }
-            })
+            val machine = boxOf(run.before)?.preflight?.facts("arch")?.get("machine").orEmpty()
+            // and the core's own file on its release, which the box fetches first where it reaches it (2.6.1 item 13)
+            val report = box.inspect(DeployPlans.reach(request) { DeployPlans.image(machine) { arch -> core(arch)?.version } } +
+                DeployPlans.coreReach(request.work) { DeployPlans.coreFile(machine, carried().toString()) })
             val at = now() / 1000
             val fresh = ServerBox.from(report, carried(), at, boxOf(run.before)?.draft?.takeIf { request.work == Work.Create })
             if (fresh == null) {
@@ -1203,7 +1220,8 @@ internal class DeployOwner(
                 request, planned.name, run.view.startedAtMs, readBack = planned.readBack.orEmpty(), certificate = planned.certificate,
                 fresh = planned.fresh, version = planned.version, action = planned.plan?.action.orEmpty(),
             )
-            val plan = planned.plan
+            // a core the box reached on its release is fetched there first (2.6.1 item 13)
+            val plan = planned.plan?.let { DeployPlans.fetching(it, fresh) }
             if (request.work == Work.SwgCreate || request.work == Work.SwgConnect) {
                 // the panel makes it, or gives this phone its device on it: its calls, here (cards p3-create-swg, p3-swg-connect)
                 swgCreate(run, box, access, record, fresh.swg)
@@ -1326,9 +1344,27 @@ internal class DeployOwner(
         }
         run.back = back
         update(run) { it.step(RunTexts.START) }
+        val bytes = plan.core?.size ?: 0
+        run.watch = StartWatch { way -> coreWent(run, way, bytes) }
+        return send(run, box, record, plan)
+    }
+
+    /**
+     * Sends [plan] as run [record]'s start over [box]; null when the box refused it or another work holds it, said so. A
+     * start that threw keeps its error and its plan (2.6.1 item 13): [chain] asks for the run by its id over a new session,
+     * and where the box has none sends it again (a link's kind) or says why it did not begin.
+     */
+    private fun send(run: Live, box: Box, record: RunRecord, plan: RunPlan): RunRecord? {
+        synchronized(lock) {
+            if (live !== run) return null
+            run.starting = true
+        }
         val outcome = try {
-            box.start(record.runId, plan)
-        } catch (_: SshError) {
+            box.start(record.runId, plan, run.watch ?: StartWatch()).also { run.startError = null }
+        } catch (error: SshError) {
+            run.startError = error
+            run.resend = plan
+            log.error("Запуск на сервере не прошёл: ${error.message}")
             runCatching { box.close() }
             run.box = null
             null
@@ -1336,20 +1372,33 @@ internal class DeployOwner(
             run.starting = false
         }
         when (outcome) {
-            null, is StartOutcome.Started -> {}
-            is StartOutcome.Busy -> {
-                back()
+            null -> {}
+            is StartOutcome.Started -> run.started = true
+            // (a try sent again meets the run an earlier try did start after all: its own)
+            is StartOutcome.Busy -> if (outcome.activeRunId == record.runId) run.started = true else {
+                run.back?.invoke()
                 notStarted(run, "На сервере уже идёт другая работа" + (outcome.activeRunId.takeIf { it.isNotEmpty() }?.let { " ($it)" } ?: "") + ". Дождитесь её конца и проверьте сервер снова")
                 return null
             }
             is StartOutcome.Refused -> {
-                back()
+                run.back?.invoke()
                 notStarted(run, RunCauses.startRefused(outcome.reason), detail = outcome.reason)
                 return null
             }
         }
         // («Отменить» asked while the plan was on its way: [chain] tells the run first thing, by the id it has now)
         return record
+    }
+
+    /** How the run's core goes to the box (2.6.1 item 13), in its card's log and «Логи»: the report then says it too. */
+    private fun coreWent(run: Live, way: CoreWay, bytes: Int) {
+        val line = when (way) {
+            is CoreWay.Fetched -> "Ядро CSQTT сервер скачал сам: ${way.url}"
+            is CoreWay.Uploaded -> "Ядро CSQTT уходит на сервер отсюда (${RunTexts.megabytes(bytes.toLong())})" +
+                (way.why?.let { "; сервер сам его не скачал: $it" } ?: "")
+        }
+        log.info(line)
+        update(run) { it.line(line) }
     }
 
     /**
@@ -1388,9 +1437,11 @@ internal class DeployOwner(
                         }
                         return finish(run, box, access, record, RunEnd(request, record.name, "ok", tookMs = took))
                     }
-                    // the certificate's run is one of its own, after a verified instance: cut off, it undoes nothing
+                    // the certificate's run is one of its own, after a verified instance: cut off, it undoes nothing; one whose
+                    // start threw keeps the reason for the report (2.6.1 item 13)
                     certificate -> {
-                        run.note("Получение сертификата Let's Encrypt прервалось: панель осталась на своём")
+                        val why = run.startError?.takeIf { attached == Attached.NotFound }?.message.orEmpty()
+                        run.note("Получение сертификата Let's Encrypt прервалось: панель осталась на своём", detail = why)
                         return finish(run, box, access, record, RunEnd(request, record.name, "ok", tookMs = took))
                     }
                     attached is Attached.Done -> {
@@ -1399,7 +1450,20 @@ internal class DeployOwner(
                             ?: return finish(run, box, access, record, end)
                     }
                     attached == Attached.Interrupted -> return interrupted(run, record)
-                    else -> return gone(run)
+                    // its start threw and the box has no such run: run.sh never reached its log, so nothing began there and it
+                    // is sent again over this new session — for a link's kind, a few times, never after «Отменить»; a box's
+                    // own error (no room in /tmp) would only meet itself again (2.6.1 item 13)
+                    resendable(run) -> {
+                        val tries = "${run.resends + 2} из ${retryPausesMs.size + 1}"
+                        delay(retryPausesMs[run.resends++])
+                        if (run.cancelAsked || synchronized(lock) { live !== run }) return gone(run, record)
+                        "Работа не дошла до сервера: отправляю ещё раз ($tries)".let { line ->
+                            log.info(line)
+                            update(run) { it.line(line) }
+                        }
+                        record = send(run, box, record, run.resend ?: return gone(run, record)) ?: return
+                    }
+                    else -> return gone(run, record)
                 }
             } catch (error: Exception) {
                 run.box?.let { runCatching { it.close() } }
@@ -1439,9 +1503,11 @@ internal class DeployOwner(
         }
         val outcome = try {
             box.start(next.runId, LeRun.plan(record.readBack, panelHost))
-        } catch (_: SshError) {
+        } catch (error: SshError) {
             // the link dropped while the plan was sent: whether the run began is asked by its id over a new session —
-            // never a second certificate run beside one that may go on (the review's F2)
+            // never a second certificate run beside one that may go on (the review's F2); its reason kept (2.6.1 item 13)
+            run.startError = error
+            log.error("Запуск получения сертификата не прошёл: ${error.message}")
             null
         } finally {
             run.starting = false
@@ -1612,9 +1678,14 @@ internal class DeployOwner(
 
     /**
      * The box has no such run: its start never reached it. What was kept before it is kept again — the list and its
-     * question, in the process that asked; a later process has only the run's id, and keeps nothing — and it is said.
+     * question, in the process that asked; a later process has only the run's id, and keeps nothing — and it is said, with
+     * why where this process knows it: the error its start threw (2.6.1 item 13), never a cause guessed. A start the box
+     * answered «started» whose log cannot be read here goes on there: it is left as lost, never «nothing changed».
      */
-    private fun gone(run: Live) {
+    private fun gone(run: Live, record: RunRecord) {
+        if (run.started && run.startError == null) {
+            return lost(run, record, Words("Работа на сервере запущена, но её ход отсюда не читается", "the start answered started; its tail gave no CSQTT_TAIL header"))
+        }
         val back = run.back
         synchronized(lock) {
             if (live !== run) return
@@ -1624,8 +1695,16 @@ internal class DeployOwner(
             }
         }
         back?.invoke()
-        notStarted(run, "Работа на сервере не началась: связь оборвалась раньше. На сервере ничего не изменено")
+        val error = run.startError ?: return notStarted(run, "Работа на сервере не началась. На сервере ничего не изменено")
+        val why = RunCauses.startFailed(error.kind, error.detail)
+        val tries = if (run.resends > 0) " — попыток: ${run.resends + 1}" else ""
+        notStarted(run, "Работа на сервере не началась: ${why.fact}$tries. На сервере ничего не изменено" +
+            (if (why.advice.isEmpty()) "" else ". ${why.advice}"), detail = error.message.orEmpty())
     }
+
+    /** A start that threw a link's kind, of a run the box does not have, with tries left (2.6.1 item 13). */
+    private fun resendable(run: Live): Boolean =
+        run.resend != null && run.startError?.kind?.retryable == true && !run.cancelAsked && run.resends < retryPausesMs.size
 
     /**
      * The link is lost and could not be made again. The run goes on at the server; what was kept of it stays, so it is

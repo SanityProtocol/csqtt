@@ -20,6 +20,19 @@ class Core(val bytes: ByteArray, val version: String) {
     val sha256: String = sha256Hex(bytes)
 }
 
+/**
+ * The core's own file on its release (2.6.1 item 13): csqtt-linux-<arch>, the very bytes the app carries, uploaded beside the
+ * root filesystems at a release. The box fetches it itself where the run's inspection reached that file; a build whose release
+ * is not out yet answers 404 there, and then, or when the fetch fails or brings other bytes, the client uploads its copy.
+ */
+object CoreRelease {
+    fun url(version: String, arch: String): String = "https://github.com/SanityProtocol/csqtt/releases/download/v$version/csqtt-linux-$arch"
+
+    /** The inspection asked for [url] and its server has the file. */
+    fun reached(url: String, preflight: com.csqtt.deploy.inspect.Preflight): Boolean =
+        preflight.reach.any { it["url"] == url && it["dns"] == "1" && it["https"] == "ok" }
+}
+
 /** A new instance's credentials: made here, sent once, never persisted; the panel may change them afterwards. */
 class Credentials(val mainPassword: String, val webUser: String, val webPass: String, val secretPath: String) {
     init {

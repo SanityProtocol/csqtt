@@ -25,13 +25,21 @@ import kotlin.random.Random
 class RunPlan(val action: String, val values: Map<String, String> = emptyMap(), val secrets: Map<String, String> = emptyMap(),
     val core: ByteArray? = null,
     /** Docker mode's root filesystem, when the client brings it (C3; P2 B13a): its sha256 is the plan's. */
-    val rootfs: ByteArray? = null) {
+    val rootfs: ByteArray? = null,
+    /**
+     * Where the box may fetch [core] itself (2.6.1 item 13: CoreRelease): tried first, the client's upload of [core] when it
+     * fails. The engine's alone: it is not written into the plan file.
+     */
+    val coreUrl: String? = null) {
     init {
         // one key=value line each: a key is a word, and no value may start another line
         for ((key, value) in values + secrets) {
             require(KEY.matches(key) && '\n' !in value && '\r' !in value) { "the plan cannot carry $key" }
         }
     }
+
+    /** This plan, its core fetched by the box from [url] first. */
+    fun fetchingCore(url: String): RunPlan = RunPlan(action, values, secrets, core, rootfs, url)
 
     internal fun planText(): String = (mapOf("action" to action) + values).entries.joinToString("") { "${it.key}=${it.value}\n" }
 
@@ -94,6 +102,23 @@ sealed interface CancelOutcome {
     data class Refused(val reason: String) : CancelOutcome
 }
 
+/** How a start's core reached the box (2.6.1 item 13). */
+sealed interface CoreWay {
+    /** The box fetched it from [url]. */
+    data class Fetched(val url: String) : CoreWay
+
+    /** The client uploads it: [why] the box's own fetch failed, null when none was tried. */
+    data class Uploaded(val why: String?) : CoreWay
+}
+
+/**
+ * A start's companion across its tries (2.6.1 item 13): the upload directories a try made and could not remove (its link went
+ * first), which the next try removes over its new session, and [core], told how the core goes before its bytes move.
+ */
+class StartWatch(val core: (CoreWay) -> Unit = {}) {
+    internal val left = LinkedHashSet<String>()
+}
+
 data class RunInfo(val id: String, val active: Boolean, val result: String, val action: String) {
     /** A log with no result and no live unit: the run was cut off (a reboot, an OOM kill). */
     val interrupted: Boolean get() = !active && result.isEmpty()
@@ -111,12 +136,28 @@ class Runner(private val remote: Remote, private val root: RootRunner) {
         private fun script(): ByteArray = Bundle.bytes("lib/marker.sh") + Bundle.bytes("run.sh")
     }
 
-    fun start(runId: String, plan: RunPlan): StartOutcome {
+    /**
+     * Sends the run: its files into a private directory, then `run.sh start`. The core is fetched by the box from the plan's
+     * [RunPlan.coreUrl] first, and uploaded when that fails (2.6.1 item 13). [watch] carries what one try leaves to the next.
+     */
+    fun start(runId: String, plan: RunPlan, watch: StartWatch = StartWatch()): StartOutcome {
+        // an earlier try's directory, its link gone before it could remove it: a partial core in a /tmp that may be RAM
+        watch.left.toList().forEach { if (Uploads.removeDir(remote, it)) watch.left -= it }
         val script = script()
         val dir = Uploads.privateDir(remote, script.size.toLong() + (plan.core?.size ?: 0) + (plan.rootfs?.size ?: 0))
+        watch.left += dir
         try {
             Uploads.writeFile(remote, "$dir/run.sh", script)
-            plan.core?.let { Uploads.writeFile(remote, "$dir/core", it) }
+            plan.core?.let { core ->
+                val url = plan.coreUrl
+                val failed = url?.let { Uploads.fetchFile(remote, "$dir/core", it, sha256Hex(core)) }
+                if (url != null && failed == null) {
+                    watch.core(CoreWay.Fetched(url))
+                } else {
+                    watch.core(CoreWay.Uploaded(failed))
+                    Uploads.writeFile(remote, "$dir/core", core)
+                }
+            }
             plan.rootfs?.let { Uploads.writeFile(remote, "$dir/rootfs", it) }
             Uploads.writeFile(remote, "$dir/plan", plan.planText().toByteArray())
             // the private directory is the login user's, 0700; run.sh installs the secrets 0600 for root and the directory goes
@@ -130,7 +171,7 @@ class Runner(private val remote: Remote, private val root: RootRunner) {
                 else -> StartOutcome.Refused(line.fields.drop(1).joinToString(" "))
             }
         } finally {
-            Uploads.removeDir(remote, dir)
+            if (Uploads.removeDir(remote, dir)) watch.left -= dir
         }
     }
 

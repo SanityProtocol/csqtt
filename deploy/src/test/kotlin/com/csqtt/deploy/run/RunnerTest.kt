@@ -13,9 +13,11 @@ import com.csqtt.deploy.ssh.RemoteCommand
 import com.csqtt.deploy.ssh.RootRunner
 import com.csqtt.deploy.wire.LineCodec
 import com.csqtt.deploy.wire.Report
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import java.io.File
 import java.time.Instant
@@ -139,6 +141,85 @@ class RunnerTest {
         assertEquals(StartOutcome.Busy("20261124070000-abcd"), outcome)
         // the private upload directory goes whatever the outcome
         assertTrue(honest.calls.any { it == listOf("rm", "-rf", "/tmp/tmp.Up1") })
+    }
+
+    /** A box for a start (2.6.1 item 13): what dd wrote by path, sha256sum honest, the box's fetch answered by [fetch]. */
+    private class StartBox(val fetch: (List<String>) -> ExecResult, val dirName: String = "/tmp/tmp.Up1") : Remote {
+        val calls = mutableListOf<List<String>>()
+        val written = HashMap<String, ByteArray>()
+        var dead = false
+
+        override fun exec(command: RemoteCommand, stdin: ByteArray?, deadlineMs: Long): ExecResult {
+            val words = command.words
+            calls += words
+            if (dead) throw com.csqtt.deploy.ssh.SshError(com.csqtt.deploy.ssh.SshFailure.CLOSED, "the link dropped")
+            fun ok(text: String) = ExecResult(text.toByteArray(), "", 0)
+            return when {
+                words.take(3) == listOf("env", "LC_ALL=C", "df") -> ok("")
+                words.firstOrNull() == "mktemp" -> ok("$dirName\n")
+                words.firstOrNull() == "dd" -> {
+                    val path = words[1].removePrefix("of=")
+                    // the link drops in the middle of the core
+                    if (path.endsWith("/core") && dropCore) { dead = true; throw com.csqtt.deploy.ssh.SshError(com.csqtt.deploy.ssh.SshFailure.CLOSED, "the link stopped carrying data for 30 s") }
+                    written[path] = stdin ?: ByteArray(0); ok("")
+                }
+                words.firstOrNull() == "sha256sum" -> ok(sha256Hex(written[words[1]] ?: ByteArray(0)) + "  ${words[1]}\n")
+                words.take(2) == listOf("/bin/sh", "-s") -> fetch(words)
+                words.firstOrNull() == "rm" -> ok("")
+                else -> ok("CSQTT_START|started|${words[3]}\nCSQTT_END|1\n")
+            }
+        }
+
+        var dropCore = false
+    }
+
+    @Test
+    fun theBoxFetchesTheCoreFirstAndTheClientUploadsItWhenThatFails() {
+        val core = ByteArray(5_000) { (it * 3).toByte() }
+        val url = CoreRelease.url("2.6.1", "amd64")
+        assertEquals("https://github.com/SanityProtocol/csqtt/releases/download/v2.6.1/csqtt-linux-amd64", url)
+        val plan = RunPlan("update", mapOf("id" to "0a1b2c"), core = core).fetchingCore(url)
+        // the box has it: no byte of the core goes from here, and the plan file never names the URL
+        val fetched = StartBox({ ExecResult(ByteArray(0), "", 0) })
+        val ways = mutableListOf<CoreWay>()
+        assertEquals(StartOutcome.Started("r1"), Runner(fetched, RootRunner(fetched, Privilege.Root)).start("r1", plan, StartWatch { ways += it }))
+        assertEquals(listOf("/bin/sh", "-s", url, "/tmp/tmp.Up1/core", sha256Hex(core)), fetched.calls.single { it.take(2) == listOf("/bin/sh", "-s") })
+        assertTrue(fetched.calls.none { it == listOf("dd", "of=/tmp/tmp.Up1/core", "bs=65536") })
+        assertEquals(listOf<CoreWay>(CoreWay.Fetched(url)), ways)
+        assertTrue("github" !in String(fetched.written.getValue("/tmp/tmp.Up1/plan")))
+        // the box could not (a filtered GitHub, a release not out yet): the client's own bytes, in the same start
+        val failed = StartBox({ ExecResult(ByteArray(0), "curl: (28) Connection timed out after 15001 milliseconds\n", 28) })
+        ways.clear()
+        assertEquals(StartOutcome.Started("r2"), Runner(failed, RootRunner(failed, Privilege.Root)).start("r2", plan, StartWatch { ways += it }))
+        assertArrayEquals(core, failed.written.getValue("/tmp/tmp.Up1/core"))
+        assertEquals(listOf<CoreWay>(CoreWay.Uploaded("curl: (28) Connection timed out after 15001 milliseconds")), ways)
+        // no URL (deploy-cli, a box that did not reach it): uploaded, no fetch tried
+        val plain = StartBox({ fail("fetched").let { ExecResult(ByteArray(0), "", 0) } })
+        ways.clear()
+        Runner(plain, RootRunner(plain, Privilege.Root)).start("r3", RunPlan("update", core = core), StartWatch { ways += it })
+        assertEquals(listOf<CoreWay>(CoreWay.Uploaded(null)), ways)
+        assertArrayEquals(core, plain.written.getValue("/tmp/tmp.Up1/core"))
+    }
+
+    @Test
+    fun aTryCutOffWithItsLinkLeavesItsDirectoryToTheNextTry() {
+        val core = ByteArray(5_000) { it.toByte() }
+        val plan = RunPlan("update", mapOf("id" to "0a1b2c"), core = core)
+        val watch = StartWatch()
+        val first = StartBox({ ExecResult(ByteArray(0), "", 0) }, "/tmp/tmp.Old1").apply { dropCore = true }
+        try {
+            Runner(first, RootRunner(first, Privilege.Root)).start("r1", plan, watch)
+            fail("started")
+        } catch (error: com.csqtt.deploy.ssh.SshError) {
+            assertEquals(com.csqtt.deploy.ssh.SshFailure.CLOSED, error.kind)
+        }
+        // its removal met the dead link: the directory, with its partial core, is the next try's to remove
+        assertEquals(setOf("/tmp/tmp.Old1"), watch.left)
+        val second = StartBox({ ExecResult(ByteArray(0), "", 0) }, "/tmp/tmp.New2")
+        assertEquals(StartOutcome.Started("r1"), Runner(second, RootRunner(second, Privilege.Root)).start("r1", plan, watch))
+        assertEquals(listOf("rm", "-rf", "/tmp/tmp.Old1"), second.calls.first())
+        assertTrue(second.calls.contains(listOf("rm", "-rf", "/tmp/tmp.New2")))
+        assertTrue(watch.left.isEmpty())
     }
 
     @Test

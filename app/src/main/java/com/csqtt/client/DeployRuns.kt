@@ -6,8 +6,10 @@ import com.csqtt.deploy.plan.Action
 import com.csqtt.deploy.plan.Proposal
 import com.csqtt.deploy.plan.ProposalRefused
 import com.csqtt.deploy.plan.Proposer
+import com.csqtt.deploy.plan.Version
 import com.csqtt.deploy.run.BoxRepair
 import com.csqtt.deploy.run.Core
+import com.csqtt.deploy.run.CoreRelease
 import com.csqtt.deploy.run.CreateRun
 import com.csqtt.deploy.run.Credentials
 import com.csqtt.deploy.run.DockerMode
@@ -244,6 +246,29 @@ internal object DeployPlans {
         request.work == Work.SwgUninstall -> SwgInstall.REACH
         else -> reach(request.work, image)
     }
+
+    /**
+     * What the inspection before a run that installs a core asks for besides [reach]'s, after them (whose answer decides a
+     * Docker run): the core's own [file] on its release, which the box then fetches first where it reached it (2.6.1 item 13).
+     */
+    fun coreReach(work: Work, file: () -> String?): List<String> =
+        if (work in setOf(Work.Create, Work.Update, Work.UpdateFrom21, Work.Repair, Work.Restore, Work.Resume)) listOfNotNull(file()) else emptyList()
+
+    /** The core's file on its release of [version] for a box of [machine] (`uname -m`); null: an architecture we build none for. */
+    fun coreFile(machine: String, version: String): String? = Rootfs.archOf(machine)?.let { CoreRelease.url(version, it) }
+
+    /**
+     * [plan] with its core fetched by the box first (2.6.1 item 13), where the run's inspection of [box] reached the core's
+     * file on its release; else as it is, the client uploading it.
+     */
+    fun fetching(plan: RunPlan, box: ServerBox): RunPlan {
+        if (plan.core == null) return plan
+        val url = coreFile(box.preflight.facts("arch")["machine"], box.carried.toString()) ?: return plan
+        return if (CoreRelease.reached(url, box.preflight)) plan.fetchingCore(url) else plan
+    }
+
+    /** What a run that installs a core says of it in its «Будет» (2.6.1 item 13): the box fetches it, else it goes from here. */
+    fun coreWill(version: Version): String = "Сервер скачает ядро CSQTT $version с github.com, а если не сможет — оно уйдёт на сервер отсюда"
 
     /** The image file a Docker run on a box of [machine] (`uname -m`) fetches for the core of [version]; null: none we build. */
     fun image(machine: String, version: (arch: String) -> String?): String? {
@@ -727,7 +752,8 @@ internal object CreateSummary {
             }
             DockerMode.hostChanges(box.preflight) + listOfNotNull(if (pin != null && source != null) DockerMode.sourceWill(RootfsChoice(pin, source)) else null)
         }
-        return docker + CreateRun.hostChanges(box.preflight, p) + if (spec.certificate) LeRun.will(box.preflight, panel) else emptyList()
+        return docker + DeployPlans.coreWill(box.carried) + CreateRun.hostChanges(box.preflight, p) +
+            if (spec.certificate) LeRun.will(box.preflight, panel) else emptyList()
     }
 
     fun unchanged(box: ServerBox): List<String> =
@@ -738,6 +764,9 @@ internal object CreateSummary {
 internal object RunTexts {
     /** How many of a run's lines its card keeps: what «Журнал установки» shows and «Скопировать отчёт» carries. */
     const val LOG_LINES = 200
+
+    /** [bytes] in megabytes, one decimal, as Russian writes it: «16,4 МБ». */
+    fun megabytes(bytes: Long): String = String.format(java.util.Locale.forLanguageTag("ru"), "%.1f МБ", bytes / 1_048_576.0)
 
     const val SIGN_IN = "Подключение по SSH"
     const val INSPECT = "Проверка сервера"
@@ -1139,7 +1168,7 @@ internal object Confirmations {
             val puts = work == Work.Update || work == Work.UpdateFrom21 || work == Work.Repair || work == Work.Restore
             return Confirmation(
                 request, "${shown.text} ${install.name}", if (move || work == Work.Update) installed?.let { "$it → ${box.carried}" } else null,
-                plan.will + host, unchanged(plan.unchanged), offer.warning, null, emptyList(), null, emptyList(), false, shown.text, danger = false,
+                plan.will + host + listOfNotNull(if (puts) DeployPlans.coreWill(box.carried) else null), unchanged(plan.unchanged), offer.warning, null, emptyList(), null, emptyList(), false, shown.text, danger = false,
                 onServer = view.profiles, warn = if (puts) ProtectionLines.of(install.build) else emptyList(),
             )
         }

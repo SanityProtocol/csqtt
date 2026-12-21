@@ -43,6 +43,16 @@ internal object RunCauses {
             "Задайте пароль панели (CSQTT_WEB_PASS) в /var/lib/sanityprotocol/csqtt/$instance/env и перезапустите сервер")
     } else Said("Настройки подключения с сервера прочитать не удалось")
 
+    /**
+     * Why a start that threw did not begin (2.6.1 item 13), as a fact to follow «Работа на сервере не началась:»: the link's
+     * kinds as the link, the box's own error — the engine's upload words ([detail]) — as that, with what to do.
+     */
+    fun startFailed(kind: com.csqtt.deploy.ssh.SshFailure, detail: String): Said = when {
+        kind == com.csqtt.deploy.ssh.SshFailure.TIMEOUT -> Said("сервер не ответил вовремя", "Сервер занят или связь с ним медленная: повторите позже")
+        kind.retryable -> Said("связь оборвалась раньше")
+        else -> match(UPLOAD, detail) ?: Said("сервер не принял файлы работы", "Подробности $IN_REPORT")
+    }
+
     /** A start run.sh refused (StartOutcome.Refused): what the card says of it. */
     fun startRefused(reason: String): String =
         said(reason)?.let { "Сервер не начал работу: ${low(it.text)}" } ?: "Сервер не начал работу — подробности $IN_REPORT"
@@ -265,6 +275,19 @@ internal object RunCauses {
         row("""the line did not reach (\S+)""", DISK) { "Строка ключа не попала в ${it[1]}" },
         row("""cannot remove (\S+)""") { "Не удалось удалить ${it[1]}" },
         row("""could not rewrite (\S+) \(is the disk full\?\); it is unchanged""", DISK) { "Не удалось переписать ${it[1]}; файл не изменён" },
+    )
+
+    /** Uploads' own errors on the box (deploy ssh/Remote.kt), as a start's [startFailed] says them. */
+    private val UPLOAD = listOf(
+        row("""no room for the upload: /tmp has (\d+) MB free, /var/tmp (\d+) MB, (\d+) MB needed""", "Освободите место и повторите") {
+            "на сервере не хватает места: в /tmp свободно ${it[1]} МБ, в /var/tmp — ${it[2]} МБ, а нужно ${it[3]} МБ"
+        },
+        row("""writing (/tmp|/var/tmp)/\S+ failed: .*(?:No space left on device|Disk quota exceeded).*""", "Освободите место и повторите") {
+            "в ${it[1]} на сервере не хватило места"
+        },
+        row("""writing \S+ failed: .*""", DETAILS) { "файл не записался на сервере" },
+        row("""\S+ arrived damaged: .*""", RETRY) { "файл пришёл на сервер повреждённым" },
+        row("""mktemp -d failed in /tmp and /var/tmp""", DISK) { "на сервере не создать временную папку ни в /tmp, ни в /var/tmp" },
     )
 
     /**

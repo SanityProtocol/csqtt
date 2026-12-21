@@ -7,6 +7,7 @@ import com.csqtt.deploy.run.Core
 import com.csqtt.deploy.run.CreateRun
 import com.csqtt.deploy.run.Credentials
 import com.csqtt.deploy.run.RunInfo
+import com.csqtt.deploy.run.RunPlan
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -290,6 +291,28 @@ class DeployRunsTest {
     }
 
     @Test
+    fun `a run that installs a core asks for its file on the release, and the box fetches it only where that file was reached`() {
+        // 2.6.1 item 13: after the image (whose answer decides a Docker run), a create's too, Docker or not
+        val image = "https://github.com/SanityProtocol/csqtt/releases/download/v2.6.0/csqtt-rootfs-amd64.tar.gz"
+        val coreUrl = "https://github.com/SanityProtocol/csqtt/releases/download/v2.6.0/csqtt-linux-amd64"
+        assertEquals(coreUrl, DeployPlans.coreFile("x86_64", "2.6.0"))
+        assertNull(DeployPlans.coreFile("riscv64", "2.6.0"))
+        val core: () -> String? = { coreUrl }
+        for (work in listOf(Work.Create, Work.Update, Work.UpdateFrom21, Work.Repair, Work.Restore, Work.Resume)) assertEquals(listOf(coreUrl), DeployPlans.coreReach(work, core))
+        assertTrue(DeployPlans.coreReach(Work.Create) { null }.isEmpty())
+        for (work in listOf(Work.Restart, Work.Remove, Work.FixBox, Work.SwgInstall, Work.Connect)) {
+            assertTrue("no core, no file", DeployPlans.coreReach(work) { throw AssertionError("asked") }.isEmpty())
+        }
+        // the box reached the file: fetched there; any other answer (a release not out: 404; a filtered host; not asked) → uploaded
+        val plan = RunPlan("update", mapOf("id" to "0a1b2c"), core = ByteArray(8))
+        fun box(https: String?) = Reports.box(Reports.report(more = listOfNotNull(https?.let { "CSQTT_PRE|reach|host=github.com|url=$coreUrl|dns=1|https=$it" })))
+        assertEquals(coreUrl, DeployPlans.fetching(plan, box("ok")).coreUrl)
+        for (https in listOf("missing", "failed", "skipped", null)) assertNull(https, DeployPlans.fetching(plan, box(https)).coreUrl)
+        // a run with no core fetches nothing
+        assertNull(DeployPlans.fetching(RunPlan("restart", mapOf("id" to "0a1b2c")), box("ok")).coreUrl)
+    }
+
+    @Test
     fun `every phase run_sh names has its words`() {
         val script = String(Bundle.bytes("run.sh"))
         val names = Regex("""run_phase (?:"([^"$]+)"|([a-z]+)) """).findAll(script).map { it.groupValues[1].ifEmpty { it.groupValues[2] } }.toSet()
@@ -402,7 +425,9 @@ class DeployRunsTest {
         assertEquals(listOf("Других серверов CSQTT на этом VPS нет."), CreateSummary.unchanged(clean))
         assertEquals(listOf("$ours — без изменений"), CreateSummary.unchanged(oursNow))
         val changes = CreateSummary.changes(clean, spec, host)
-        assertEquals(CreateRun.hostChanges(clean.preflight, draft) + com.csqtt.deploy.run.LeRun.will(clean.preflight, host), changes)
+        // the core first: the box fetches it, else it goes from here (2.6.1 item 13)
+        assertEquals(listOf("Сервер скачает ядро CSQTT 2.6.0 с github.com, а если не сможет — оно уйдёт на сервер отсюда") +
+            CreateRun.hostChanges(clean.preflight, draft) + com.csqtt.deploy.run.LeRun.will(clean.preflight, host), changes)
         // a panel only the user's own proxy reaches: no certificate's lines, no panel port in the firewall
         val local = CreateSummary.changes(clean, spec.copy(localPanel = true), host)
         assertFalse(local.any { "Let's Encrypt" in it || "TCP ${draft.webPort}" in it })
@@ -506,6 +531,10 @@ class DeployRunsTest {
         // and a server of ours outside Docker says none of it
         val plain = InstanceViews.of(oursOld, 3, host, emptyList()).single()
         assertFalse(Confirmations.of(oursOld, plain, Action.UPDATE, 0, host)!!.will.any { "Docker" in it || "образ" in it })
+        // the runs that put a core on the box say where it comes from (2.6.1 item 13); a restart puts none
+        assertEquals("Сервер скачает ядро CSQTT 2.6.0 с github.com, а если не сможет — оно уйдёт на сервер отсюда",
+            Confirmations.of(oursOld, plain, Action.UPDATE, 0, host)!!.will.last())
+        assertTrue(Confirmations.of(oursOld, plain, Action.RESTART, 0, host)!!.will.none { "ядро" in it })
     }
 
     @Test
