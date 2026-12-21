@@ -239,13 +239,18 @@ run_recheck() {
 	rr_net=$(plan subnet)
 	if [ -n "$rr_net" ] && [ "$(plan resume)" != 1 ]; then
 		# every address and route on the box against the planned /24, read as inspect.sh reads them, which is all the planner
-		# saw: a typed route (a swg-panel exit table's `prohibit 10.0.0.0/8`) bends only the traffic sent to its table (B7 verify N1)
+		# saw: a typed route (a swg-panel exit table's `prohibit 10.0.0.0/8`) bends only the traffic sent to its table (B7 verify N1).
+		# A main-table route over a whole private range (10.0.0.0/8, 0.0.0.0/1…) is no conflict: our /24 inside it wins over it, and
+		# the planner takes one there only where nothing else is free (Proposer.Taken.broad has the same rule: change both)
 		rr_hit=$( { ip -4 -o addr show 2>/dev/null | awk '{print $4}'
-			ip -4 route show table all 2>/dev/null | awk '$1 != "default" && $1 != "broadcast" && $1 != "local" && $1 ~ /^[0-9]/ {print $1}'; } |
+			ip -4 route show table all 2>/dev/null | awk '$1 != "default" && $1 != "broadcast" && $1 != "local" && $1 ~ /^[0-9]/ {
+				t = "main"; for (i = 2; i < NF; i++) if ($i == "table") t = $(i + 1); print $1, t}'; } |
 			awk -v net="$rr_net" 'function n(a, p) {split(a, p, "."); return ((p[1] * 256 + p[2]) * 256 + p[3]) * 256 + p[4]}
+				function same(a, b, l, i, d) {d = 1; for (i = l; i < 32; i++) d *= 2; return int(a / d) == int(b / d)}
 				BEGIN {split(net, w, "/"); s = n(w[1])}
-				{split($0, c, "/"); l = (c[2] == "") ? 32 : c[2] + 0; m = (l < 24) ? l : 24; d = 1; for (i = m; i < 32; i++) d *= 2
-				 if (int(s / d) == int(n(c[1]) / d)) {print $0; exit}}')
+				{split($1, c, "/"); l = (c[2] == "") ? 32 : c[2] + 0; a = n(c[1])
+				 if ($2 == "main" && (l <= 8 && same(a, n("10.0.0.0"), l) || l <= 12 && same(a, n("172.16.0.0"), l) || l <= 16 && same(a, n("192.168.0.0"), l))) next
+				 if (same(s, a, (l < 24) ? l : 24)) {print $1; exit}}')
 		[ -z "$rr_hit" ] || run_result failed-cleaned "$rr_net now overlaps $rr_hit" "check again: the app proposes another subnet"
 	fi
 	if [ -n "$rr_own" ] && ip link show "$rr_own" >/dev/null 2>&1 && [ "$(plan resume)" != 1 ]; then

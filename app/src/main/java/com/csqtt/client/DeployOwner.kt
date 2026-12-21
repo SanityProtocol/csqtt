@@ -731,7 +731,9 @@ internal class DeployOwner(
         }
         return when (val state = coordinator(index).state) {
             is DeployState.HostKeyChanged -> VpsState.KeyChanged(entry.host, entry.sshPort, state.pinned, state.presented).also { if (state.seen) seen += index }
-            is DeployState.Choosing -> ServerBox.from(state.report, carried(), state.checkedAt, state.draft)
+            // (a list kept with no proposal is asked for one again: an app updated since may make it — 2.6.1 item 11)
+            is DeployState.Choosing -> (if (state.draft != null) ServerBox.from(state.report, carried(), state.checkedAt, state.draft)
+                else ServerBox.checked(state.report, carried(), state.checkedAt))
                 ?.takeIf { it.opensList }?.let { if (state.seen) seen += index; VpsState.Checked(it, state.checkedAt) } ?: nothing()
             is DeployState.Running -> kept(index)?.takeIf { it.runId == state.runId }?.let { record ->
                 val end = record.end

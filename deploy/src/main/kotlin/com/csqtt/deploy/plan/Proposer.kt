@@ -25,7 +25,7 @@ data class Proposal(val id: String, val iface: String, val subnet: String, val u
 /** A field of a proposal that cannot stand, and why (the app shows it beside the field). */
 data class ProposalProblem(val field: String, val reason: String)
 
-/** A proposal could not be made: why (a seventh instance of ours, no free /24 left). */
+/** A proposal could not be made: why (a seventh instance of ours, every private /24 taken). */
 class ProposalRefused(val reason: String) : Exception(reason)
 
 /**
@@ -86,8 +86,8 @@ object Proposer {
         do id = "%06x".format(random.nextInt(0x1000000)) while (id in ids)
         val ifaces = takenIfaces(classification, inv)
         val iface = (0..99).map { "sqc$it" }.first { it !in ifaces }
-        val subnet = (0..255).map { "10.77.$it.0/24" }.firstOrNull { cidr -> overlaps(cidr, takenNets(classification, inv)).not() }
-            ?: throw ProposalRefused("в 10.77.0.0/16 не осталось свободной подсети /24")
+        val subnet = firstFree(blocking(classification, inv))
+            ?: throw ProposalRefused("все частные подсети /24 на сервере заняты" + (covering(takenNets(classification, inv))?.let { " (${it.name})" } ?: ""))
         val slot = SLOTS.firstOrNull { it !in usedSlots(classification) }
             ?: throw ProposalRefused("на сервере уже ${SLOTS.count()} наших экземпляров — больше не поддерживается")
         val ports = takenPorts(classification, inv)
@@ -116,7 +116,7 @@ object Proposer {
             net == null || net.second != 24 -> out += ProposalProblem("subnet", "нужна подсеть /24, например 10.77.0.0/24")
             p.subnet != network -> out += ProposalProblem("subnet", "адрес сети: $network")
             !isPrivate(net.first) || inStock(net.first) -> out += ProposalProblem("subnet", "частная сеть вне 10.66.0.0/16, например 10.77.0.0/24")
-            overlaps(p.subnet, takenNets(classification, inv)) -> out += ProposalProblem("subnet", "пересекается с занятой")
+            else -> blocking(classification, inv).firstOrNull { it.overlaps(net.first, 24) }?.let { out += ProposalProblem("subnet", "пересекается с ${it.name}") }
         }
         val ports = takenPorts(classification, inv)
         for ((field, port) in listOf("udpPort" to p.udpPort, "webPort" to p.webPort)) {
@@ -207,7 +207,7 @@ object Proposer {
         return Plan(offer.action, install.name, proposal,
             Expect(emptySet(), proposal?.iface, proposal?.subnet, unit?.id, binary?.second,
                 binary?.first, install.containers.firstOrNull()?.id, if (move) stockPorts else emptySet()),
-            will + listOfNotNull(envPassword), if (offer.action in setOf(Action.CONNECT, Action.JOURNAL)) emptyList() else others, offer.confirm)
+            will + listOfNotNull(proposal?.let { subnetNote(it.subnet, classification, inv) }, envPassword), if (offer.action in setOf(Action.CONNECT, Action.JOURNAL)) emptyList() else others, offer.confirm)
     }
 
     /** The instance a move becomes: our resources, the stock install's client-facing ports (its clients keep dialling them). */
@@ -225,14 +225,74 @@ object Proposer {
     private fun takenIfaces(c: Classification, inv: Inventory): Set<String> =
         (inv.tuns.map { it.name } + inv.addrs.map { it.dev } + c.installations.mapNotNull { it.claims.iface }).toSet()
 
-    private fun takenNets(c: Classification, inv: Inventory): List<Pair<Int, Int>> =
-        (inv.addrs.map { it.cidr } + inv.routes.map { it.dst } + c.installations.mapNotNull { it.claims.subnet }).mapNotNull { parse(it) }
+    /**
+     * A network the box uses: an address's, a route's or an installation's, [name]d as the screens say it. [broad]: a route of
+     * the main table over a whole private range (a hoster's 10.0.0.0/8, a VPN's 0.0.0.0/1): a /24 of ours inside it wins over it
+     * there, and takes only its own 256 addresses out of its reach.
+     */
+    private class Taken(val net: Int, val prefix: Int, holder: String, val broad: Boolean) {
+        val name: String = "${text(net)}/$prefix" + if (holder.isEmpty()) "" else " ($holder)"
+
+        fun overlaps(other: Int, otherPrefix: Int): Boolean = minOf(prefix, otherPrefix).let { masked(net, it) == masked(other, it) }
+    }
+
+    private fun takenNets(c: Classification, inv: Inventory): List<Taken> {
+        fun taken(cidr: String, holder: String, broad: (Int, Int) -> Boolean = { _, _ -> false }) =
+            parse(cidr)?.let { (net, prefix) -> Taken(net, prefix, holder, broad(net, prefix)) }
+        return inv.addrs.mapNotNull { taken(it.cidr, it.dev) } +
+            // (run.sh's run_recheck has the same rule for a broad route: change both)
+            inv.routes.mapNotNull { r ->
+                taken(r.dst, r.dev) { net, prefix -> r.table == "main" && PRIVATE.any { (range, p) -> prefix <= p && masked(range, prefix) == net } }
+            } + c.installations.mapNotNull { install -> install.claims.subnet?.let { taken(it, install.name) } }
+    }
+
+    /** What a /24 of ours must stay clear of: every network in use; where that leaves none free, all but the [Taken.broad] ones. */
+    private fun blocking(c: Classification, inv: Inventory): List<Taken> =
+        takenNets(c, inv).let { all -> if (firstFree(all) != null) all else all.filterNot { it.broad } }
+
+    /** The first /24 of [BLOCKS] clear of [taken]. */
+    private fun firstFree(taken: List<Taken>): String? {
+        for (block in BLOCKS) {
+            if (taken.any { it.prefix <= 16 && it.overlaps(block, 16) }) continue
+            for (third in if (block == HOME) ROUND else 0..255) {
+                val net = block or (third shl 8)
+                if (taken.none { it.overlaps(net, 24) }) return "${text(net)}/24"
+            }
+        }
+        return null
+    }
+
+    /** The widest network over the whole of 10.77.0.0/16, where ours are made first; null where some of it is outside each. */
+    private fun covering(taken: List<Taken>): Taken? = taken.filter { it.prefix <= 16 && it.overlaps(BLOCKS.first(), 16) }.minByOrNull { it.prefix }
+
+    /** What the screens say of [subnet] beside it: the network it lies inside, or why it is not one of 10.77.0.0/16's; else null. */
+    fun subnetNote(subnet: String, classification: Classification, inv: Inventory): String? {
+        val (net, prefix) = parse(subnet) ?: return null
+        if (prefix != 24 || blocking(classification, inv).any { it.overlaps(net, 24) }) return null
+        val taken = takenNets(classification, inv)
+        taken.filter { it.overlaps(net, 24) }.maxByOrNull { it.prefix }?.let { inside ->
+            return "Свободных подсетей на сервере нет, поэтому ${text(net)}/24 взята внутри ${inside.name}: эти 256 адресов той сети станут серверу недоступны"
+        }
+        return covering(taken)?.let { "Подсети 10.77.0.0/16 заняты: ${it.name}. Взята свободная ${text(net)}/24" }
+    }
 
     private fun takenPorts(c: Classification, inv: Inventory): Set<Int> =
         FAMILY_PORTS + SWG_PORTS + c.installations.flatMap { listOfNotNull(it.claims.udpPort, it.claims.webPort) } + inv.listens.mapNotNull { it.port }
 
+    private fun ip(a: Int, b: Int): Int = (a shl 24) or (b shl 16)
+    private fun text(n: Int): String = "${n ushr 24 and 255}.${n ushr 16 and 255}.${n ushr 8 and 255}.${n and 255}"
+    private fun masked(n: Int, prefix: Int): Int = if (prefix == 0) 0 else n and (-1 shl (32 - prefix))
+
     /** RFC 1918 space: 10/8, 172.16/12, 192.168/16. */
-    private fun isPrivate(n: Int): Boolean = (n ushr 24) == 10 || (n ushr 20) == (172 shl 4 or 1) || (n ushr 16) == (192 shl 8 or 168)
+    private val PRIVATE = listOf(ip(10, 0) to 8, ip(172, 16) to 12, ip(192, 168) to 16)
+    private fun isPrivate(n: Int): Boolean = PRIVATE.any { (net, prefix) -> masked(n, prefix) == net }
+
+    /** From 77 up and round: away from the low numbers other VPNs and home routers take. */
+    private val ROUND = (77..255) + (0..76)
+    private val HOME = ip(192, 168)
+
+    /** Where a new instance's /24 is looked for, in order: 10.77.0.0/16, the rest of 10/8 but the stock family's, 172.16/12, 192.168/16. */
+    private val BLOCKS = ROUND.filter { it != 66 }.map { ip(10, it) } + (16..31).map { ip(172, it) } + HOME
 
     /** The stock family's 10.66.0.0/16 (10.66.67/24 the main's, 10.66.68/24 the side's). */
     private fun inStock(n: Int): Boolean = (n ushr 16) == (10 shl 8 or 66)
@@ -250,17 +310,6 @@ object Proposer {
         if (octets.size != 4 || octets.any { it !in 0..255 }) return null
         val prefix = parts.getOrNull(1)?.toIntOrNull() ?: 32
         if (prefix !in 0..32) return null
-        val address = octets.fold(0) { acc, o -> (acc shl 8) or o }
-        val mask = if (prefix == 0) 0 else -1 shl (32 - prefix)
-        return (address and mask) to prefix
-    }
-
-    private fun overlaps(cidr: String, taken: List<Pair<Int, Int>>): Boolean {
-        val (net, prefix) = parse(cidr) ?: return true
-        return taken.any { (other, otherPrefix) ->
-            val shorter = minOf(prefix, otherPrefix)
-            val mask = if (shorter == 0) 0 else -1 shl (32 - shorter)
-            (net and mask) == (other and mask)
-        }
+        return masked(octets.fold(0) { acc, o -> (acc shl 8) or o }, prefix) to prefix
     }
 }

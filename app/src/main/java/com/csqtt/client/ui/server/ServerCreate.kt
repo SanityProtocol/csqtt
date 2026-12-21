@@ -288,6 +288,10 @@ internal fun CreateForm(arg: String, close: () -> Unit) {
                 )
             },
         )
+        // the subnet the engine could not take from 10.77.0.0/16, or took inside a wide route: what is in the way, by name
+        if (error("subnet") == null) Proposer.subnetNote(spec.subnet, box.classification, box.inventory)?.let {
+            Text(it, style = Type.sub, color = Csq.colors.muted, modifier = Modifier.padding(horizontal = 4.dp))
+        }
         SectionTitle(stringResource(R.string.server_create_sec_panel))
         Pair21(
             stringResource(R.string.server_create_panel) to stringResource(R.string.server_create_web),

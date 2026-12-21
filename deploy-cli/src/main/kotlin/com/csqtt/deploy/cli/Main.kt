@@ -571,6 +571,7 @@ private fun create(session: SshSession, p: Properties, target: File, words: List
         com.csqtt.deploy.run.DockerMode.hostChanges(preflight) + com.csqtt.deploy.run.DockerMode.sourceWill(rootfs)
     } else emptyList()
     (plan.will + CreateRun.hostChanges(preflight, proposal) + dockerWill).forEach { println("will: $it") }
+    Proposer.subnetNote(proposal.subnet, classification, inventory)?.let { println("will: $it") }
     println("will: clients dial ${addresses.first}; the panel is opened at ${addresses.second}")
     plan.unchanged.forEach { println("unchanged: $it") }
     return runCreate(remote, root, runner, target, proposal, addresses, core, p, resumeOf = null, rootfs = rootfs)

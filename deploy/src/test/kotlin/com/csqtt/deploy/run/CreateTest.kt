@@ -92,6 +92,44 @@ class CreateTest {
     }
 
     @Test
+    fun theRunReChecksTheSubnetByThePlannersRule() {
+        // 2.6.1 item 11: run_recheck's own lines on the image's sh and awk, over the box's addresses and routes as `ip` prints them
+        val script = com.csqtt.deploy.bundle.Bundle.bytes("run.sh").toString(Charsets.UTF_8)
+        val lines = "\trr_net=\$(plan subnet)\n" + script.substringAfter("\trr_net=\$(plan subnet)\n").substringBefore("\n\tif [ -n \"\$rr_own\" ]") + "\n"
+        val dir = kotlin.io.path.createTempDirectory("recheck").toFile()
+        fun recheck(routes: String, addrs: String = "2: eth0    inet 203.0.113.7/24 scope global eth0", subnet: String = "10.77.0.0/24"): String {
+            java.io.File(dir, "routes").writeText(routes + "\n")
+            java.io.File(dir, "addrs").writeText(addrs + "\n")
+            val sh = java.io.File(dir, "recheck.sh")
+            sh.writeText("plan() { case \$1 in subnet) echo $subnet ;; esac; }\nrun_result() { echo \"\$2\"; }\n" +
+                "ip() { case \"\$*\" in *addr*) cat ${dir.path}/addrs ;; *) cat ${dir.path}/routes ;; esac; }\n" + lines)
+            val proc = ProcessBuilder("sh", sh.path).redirectErrorStream(true).start()
+            val said = proc.inputStream.bufferedReader().readText().trim()
+            assertTrue(proc.waitFor(30, java.util.concurrent.TimeUnit.SECONDS))
+            return said
+        }
+        try {
+            val default = "default via 203.0.113.1 dev eth0"
+            assertEquals("", recheck(default))
+            // a main-table route over a whole private range is no conflict, as Proposer has it
+            for (wide in listOf("10.0.0.0/8 via 203.0.113.1 dev eth1", "0.0.0.0/1 via 10.8.0.1 dev tun0", "8.0.0.0/5 dev wg0 scope link")) {
+                assertEquals(wide, "", recheck("$default\n$wide"))
+            }
+            assertEquals("", recheck("172.16.0.0/12 dev eth1", subnet = "172.16.0.0/24"))
+            assertEquals("", recheck("192.168.0.0/16 dev eth1", subnet = "192.168.77.0/24"))
+            // a narrower one, another table's and the box's own address are
+            assertEquals("10.77.0.0/24 now overlaps 10.77.0.0/16", recheck("$default\n10.77.0.0/16 dev wg0 scope link"))
+            assertEquals("10.77.0.0/24 now overlaps 10.77.0.9", recheck("10.77.0.9 dev wg0 scope link"))
+            assertEquals("10.77.0.0/24 now overlaps 10.0.0.0/9", recheck("10.0.0.0/9 dev wg0 scope link"))
+            assertEquals("10.77.0.0/24 now overlaps 10.0.0.0/8", recheck("10.0.0.0/8 via 203.0.113.1 dev eth1 table 100"))
+            assertEquals("10.77.0.0/24 now overlaps 10.5.0.2/8", recheck("10.0.0.0/8 dev eth1 proto kernel scope link src 10.5.0.2",
+                "3: eth1    inet 10.5.0.2/8 scope global eth1"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun aMovedInstanceIsReadAndUndoneAsItsRulesSay() {
         val script = com.csqtt.deploy.bundle.Bundle.bytes("run.sh").toString(Charsets.UTF_8)
         fun body(f: String) = script.substringAfter("$f() {").substringBefore("\n}\n")
