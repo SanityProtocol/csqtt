@@ -1816,12 +1816,12 @@ pub(crate) mod tests {
         serde_json::json!({"type": "okay", "data": {"access_token": "vk1.a.web", "expires": 1, "user_id": user}})
     }
 
-    fn session_answers(script: &Script) {
+    pub(crate) fn session_answers(script: &Script) {
         script.answer("messages.getCallToken", serde_json::json!({"response": {"token": "ct", "api_base_url": "https://calls.okcdn.ru/fb.do"}}));
         script.answer("auth.anonymLogin", serde_json::json!({"session_key": "sk"}));
     }
 
-    fn params(host: &str) -> Value {
+    pub(crate) fn params(host: &str) -> Value {
         let end = now_secs() + 8 * 3600;
         serde_json::json!({"turn_server": {"username": format!("{end}:u-{host}"), "credential": "c", "urls": [format!("turn:{host}:3478?transport=udp")]}})
     }
@@ -1833,7 +1833,7 @@ pub(crate) mod tests {
             "urls": [format!("turn:{first}:19302"), format!("turn:{second}:19302")]}})
     }
 
-    fn given_cookies(script: &Script) -> Given {
+    pub(crate) fn given_cookies(script: &Script) -> Given {
         script.answer_with_cookies("web_token", minted(777), &["remixir=new; path=/", "httoken=; Max-Age=0"]);
         Given { cookies: "remixsid=s; remixir=old; httoken=h".into(), token: String::new(), via: "sign-in".into() }
     }

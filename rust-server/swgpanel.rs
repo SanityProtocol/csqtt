@@ -110,6 +110,19 @@ pub fn tunes_host_for(tuning: HostTuning, no_nat: bool) -> bool {
 pub fn desired_path() -> Option<&'static PathBuf> {
     get().desired_path.as_ref()
 }
+/// Whether swg-panel runs this server (`--desired`): it owns the passwords and their limits.
+pub fn run_by_swg() -> bool {
+    #[cfg(test)]
+    if let Some(as_swg) = TEST_RUN_BY_SWG.with(std::cell::Cell::get) {
+        return as_swg;
+    }
+    desired_path().is_some()
+}
+#[cfg(test)]
+thread_local! {
+    /// A test's word for `--desired`: the config above is one a process, and the tests share theirs.
+    pub static TEST_RUN_BY_SWG: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
 
 pub fn instance() -> &'static str {
     &get().instance

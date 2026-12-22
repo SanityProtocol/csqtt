@@ -59,7 +59,8 @@ struct CreateClientRequest {
     local_port: Option<u16>,
     #[serde(default)]
     group_id: Option<String>,
-    /// B6b: devices connected at once; none: the default (create) or the stored value kept (update)
+    /// B6b: devices connected at once, the key's own number: 1–100, or 0 for none of its own (its group's or the server's
+    /// then); absent: none (create) or the stored one kept (update)
     #[serde(default)]
     device_limit: Option<u32>,
 }
@@ -72,10 +73,12 @@ fn validate_workers(workers: Option<u32>) -> Result<Option<u32>, &'static str> {
     }
 }
 
+/// A key's or a group's own connections number, as `validate_workers`: 0 is «none of its own».
 fn validate_device_limit(limit: Option<u32>) -> Result<Option<u32>, &'static str> {
     match limit {
-        Some(n) if !model::DEVICE_LIMIT_RANGE.contains(&n) => Err("device_limit must be between 1 and 100"),
-        _ => Ok(limit),
+        None | Some(0) => Ok(None),
+        Some(n) if model::DEVICE_LIMIT_RANGE.contains(&n) => Ok(Some(n)),
+        _ => Err("device_limit must be 0 (default) or between 1 and 100"),
     }
 }
 
@@ -115,6 +118,10 @@ struct SettingsRequest {
     /// «Название подключения» (card p3-link-titles): the template, `{client}` = «Имя клиента»
     #[serde(default)]
     link_title: Option<String>,
+    /// «Подключений одновременно» of the server (card p3-limits-server), 1–100: the keys with no number of their own or
+    /// their group's
+    #[serde(default)]
+    device_limit: Option<u32>,
 }
 
 /// The preview of «Название подключения» (card p3-link-titles): a template not stored
@@ -361,9 +368,12 @@ struct ClientInfo {
     sub_uuid: String,
     #[serde(default)]
     workers: Option<u32>,
-    /// B6b: a password's device limit; none for the owner's main password, which has no limit
+    /// B6b: the password's device limit in force; none for the owner's main password, which has no limit
     #[serde(default)]
     device_limit: Option<u32>,
+    /// Card p3-limits-server: its own number; none: `device_limit` is its group's or the server's
+    #[serde(default)]
+    device_limit_own: Option<u32>,
     /// The owner's main password. The panel opens the owner's sheet for it: the server neither renames it, nor ends
     /// its term, nor deletes it, nor switches it off (the last two answer 404).
     is_owner: bool,
@@ -1438,6 +1448,7 @@ async fn settings_get(State(state): State<WebState>) -> impl IntoResponse {
         "vk_calls": db.vk_calls(),
         // card p3-link-titles: «Название подключения», the template in force (`{client}` = «Имя клиента»)
         "link_title": db.link_title_template(),
+        "device_limit": db.server_device_limit(),
         // card p3-teams-links: the server's own VK Teams links, read only — each with when it was last joined (made or
         // checked) since the server started, null before its first check
         "teams_links": crate::teams_links::stored(&db.teams_links).iter().map(|link| serde_json::json!({
@@ -1703,6 +1714,11 @@ async fn settings_post(
     {
         return (StatusCode::BAD_REQUEST, message).into_response();
     }
+    if let Some(limit) = request.device_limit
+        && !model::DEVICE_LIMIT_RANGE.contains(&limit)
+    {
+        return (StatusCode::BAD_REQUEST, "device_limit must be between 1 and 100").into_response();
+    }
     let requested_auto_restart_interval = request.auto_restart_interval_hours;
     let (revision, retired_main_password, applied_dns) = {
         let mut db = state.app.db.write().await;
@@ -1731,6 +1747,9 @@ async fn settings_post(
         }
         if let Some(hashes) = requested_vk_hashes {
             db.vk_hashes = hashes;
+        }
+        if request.device_limit.is_some() {
+            db.device_limit = request.device_limit;
         }
         if let Some(calls) = requested_vk_calls {
             db.vk_calls = calls;
@@ -1980,7 +1999,8 @@ fn entry_client_info(
         link_plain: make_entry_link_plain(host, peer_port, password, entry, db),
         sub_uuid: entry.sub_uuid.clone(),
         workers: entry.workers,
-        device_limit: Some(entry.device_limit()),
+        device_limit: Some(db.device_limit_of(entry, crate::swgpanel::run_by_swg())),
+        device_limit_own: entry.device_limit,
         is_owner: false,
     }
 }
@@ -2020,6 +2040,7 @@ fn owner_client_info(
         sub_uuid: db.main_sub_uuid.clone(),
         workers: db.main_workers,
         device_limit: None,
+        device_limit_own: None,
         is_owner: true,
     }
 }
@@ -2253,7 +2274,7 @@ async fn clients_create(
             now().saturating_add(request.days.saturating_mul(86400))
         };
         let sub_uuid = model::random_uuid_v4();
-        let ip = model::get_next_ip(&db, &crate::protocol::held_addresses(&state.app)).unwrap_or_default();
+        let ip = crate::protocol::new_key_address(&state.app, &mut db, &[]);
         db.passwords.insert(
             password.clone(),
             PasswordEntry {
@@ -2275,9 +2296,7 @@ async fn clients_create(
                 sub_uuid: sub_uuid.clone(),
                 workers: validated_workers,
                 device_limit,
-                old_app_at: None,
-                clock_off_at: None,
-                wrap_at: None,
+                ..Default::default()
             },
         );
         // the entry just stored, through the one maker of a client's link (its hashes, group and title)
@@ -2406,7 +2425,7 @@ async fn client_update(
             }
             entry.workers = validated_workers;
             // B6b: lowering the limit cuts nobody; it holds for the next device that connects
-            if device_limit.is_some() {
+            if request.device_limit.is_some() {
                 entry.device_limit = device_limit;
             }
             state.app.db_persistence.submit(db.clone())
@@ -2917,6 +2936,9 @@ struct ServerExportData {
     /// «Название подключения» (card p3-link-titles): the template; none in an older file, which keeps the server's own
     #[serde(default)]
     link_title: Option<String>,
+    /// Card p3-limits-server: the server's connections number; a file without it keeps the server's own
+    #[serde(default)]
+    device_limit: Option<u32>,
     groups: std::collections::BTreeMap<String, ClientGroup>,
     routing_rules: std::collections::BTreeMap<String, RoutingRule>,
     clients: Vec<ExportClientEntry>,
@@ -2984,7 +3006,7 @@ async fn api_export_get(State(state): State<WebState>) -> impl IntoResponse {
         })
         .collect();
     let export = ServerExportData {
-        version: 1,
+        version: EXPORT_VERSION,
         exported_at: now(),
         main_password: db.main_password.clone(),
         dns: db.dns.clone(),
@@ -2995,6 +3017,7 @@ async fn api_export_get(State(state): State<WebState>) -> impl IntoResponse {
         vk_calls: db.vk_calls().to_owned(),
         prov: db.prov().to_owned(),
         link_title: Some(db.link_title_template().to_owned()),
+        device_limit: Some(db.server_device_limit()),
         groups: db.groups.clone(),
         routing_rules: db.routing_rules.clone(),
         clients,
@@ -3011,6 +3034,15 @@ fn imported_vk_calls(value: &str, account_works: bool) -> Option<String> {
         model::VK_CALLS_SERVER if account_works => Some(model::VK_CALLS_SERVER.to_owned()),
         _ => None,
     }
+}
+
+/// The version an export says. 2 since card p3-limits-server: a key's `device_limit` in it is the key's own number.
+const EXPORT_VERSION: u32 = 2;
+
+/// A key's own connections number as an imported file has it. A version 1 file is of a server whose dialogs wrote a 3 into
+/// every key, and is read as such a store is (`read_stored_default_limits_once`): a 3 is no own number.
+fn imported_device_limit(limit: Option<u32>, version: u32) -> Option<u32> {
+    model::device_limit_in_range(limit).filter(|limit| version >= EXPORT_VERSION || *limit != model::DEFAULT_DEVICE_LIMIT)
 }
 
 #[derive(Deserialize)]
@@ -3084,10 +3116,8 @@ async fn api_import_post(
                             routing_rule_id: c.routing_rule_id,
                             sub_uuid,
                             workers: c.workers.filter(|&w| (3..=100).contains(&w)),
-                            device_limit: c.device_limit.filter(|limit| model::DEVICE_LIMIT_RANGE.contains(limit)),
-                            old_app_at: None,
-                            clock_off_at: None,
-                            wrap_at: None,
+                            device_limit: imported_device_limit(c.device_limit, export.version),
+                            ..Default::default()
                         },
                     );
                     added_clients += 1;
@@ -3133,6 +3163,9 @@ async fn api_import_post(
             {
                 db.set_link_title(template);
             }
+            if let Some(limit) = model::device_limit_in_range(export.device_limit) {
+                db.device_limit = Some(limit);
+            }
         }
         state.app.db_persistence.submit(db.clone())
     };
@@ -3170,6 +3203,8 @@ struct GroupInfo {
     active_sessions: usize,
     /// The streams limit of the group's keys that set none of their own; none: no limit
     workers: Option<u32>,
+    /// The connections number of the group's keys that set none of their own; none: the server's
+    device_limit: Option<u32>,
 }
 
 fn group_info(group: &ClientGroup, member_count: usize, (up, down): (i64, i64), active_sessions: usize) -> GroupInfo {
@@ -3184,6 +3219,7 @@ fn group_info(group: &ClientGroup, member_count: usize, (up, down): (i64, i64), 
         down,
         active_sessions,
         workers: group.workers,
+        device_limit: group.device_limit,
     }
 }
 
@@ -3229,6 +3265,7 @@ async fn groups_create(
         admin_uuid: String::new(),
         sub_uuid: model::random_uuid_v4(),
         workers: None,
+        device_limit: None,
         vk_token: None,
         vk_hashes: None,
     };
@@ -3249,6 +3286,8 @@ struct UpdateGroupRequest {
     routing_rule_id: Option<String>,
     /// 0: no limit; 3–100: the streams limit of the group's keys that set none of their own
     workers: Option<u32>,
+    /// 0: the server's; 1–100: the connections number of the group's keys that set none of their own
+    device_limit: Option<u32>,
 }
 
 /// What a request changes in a group. All of it is checked before any of it is taken: a refused value leaves the group
@@ -3268,6 +3307,10 @@ fn apply_group_update(group: &mut ClientGroup, request: UpdateGroupRequest) -> R
         Some(workers) => Some(validate_workers(Some(workers))?),
         None => None,
     };
+    let device_limit = match request.device_limit {
+        Some(limit) => Some(validate_device_limit(Some(limit))?),
+        None => None,
+    };
     if let Some(name) = name {
         group.name = name;
     }
@@ -3276,6 +3319,9 @@ fn apply_group_update(group: &mut ClientGroup, request: UpdateGroupRequest) -> R
     }
     if let Some(workers) = workers {
         group.workers = workers;
+    }
+    if let Some(device_limit) = device_limit {
+        group.device_limit = device_limit;
     }
     Ok(())
 }
@@ -4291,6 +4337,8 @@ async fn group_admin_data_get(
                 "vk_token": p_entry.vk_token_enabled,
                 "sub_uuid": p_entry.sub_uuid,
                 "workers": p_entry.workers.unwrap_or(0),
+                // card p3-limits-server: the number in force; the group's owner sees it and cannot change it
+                "device_limit": db.device_limit_of(p_entry, crate::swgpanel::run_by_swg()),
                 "link": link,
                 "link_plain": link_plain,
             }));
@@ -4420,7 +4468,7 @@ async fn group_admin_client_create(
         0
     };
     let sub_uuid = model::random_uuid_v4();
-    let ip = model::get_next_ip(&db, &crate::protocol::held_addresses(&state.app)).unwrap_or_default();
+    let ip = crate::protocol::new_key_address(&state.app, &mut db, &[]);
     let entry = model::PasswordEntry {
         ip,
         expires_at,
@@ -4439,10 +4487,7 @@ async fn group_admin_client_create(
         routing_rule_id: String::new(),
         sub_uuid: sub_uuid.clone(),
         workers: validated_workers,
-        device_limit: None,
-        old_app_at: None,
-        clock_off_at: None,
-        wrap_at: None,
+        ..Default::default()
     };
     db.passwords.insert(pass.clone(), entry);
     let snapshot = db.clone();
@@ -9251,7 +9296,7 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <div class="api-card-body">
                     <p style="font-size: 12px; color: var(--text-muted); margin-bottom: 6px;">
-                        Возвращает массив клиентов: расход трафика, статус активности, срок, <code>ip</code>, <code>sub_uuid</code> и <code>link</code>. У главного пароля владельца <code>is_owner</code> равно <code>true</code>.
+                        Возвращает массив клиентов: расход трафика, статус активности, срок, <code>ip</code>, <code>sub_uuid</code> и <code>link</code>. У главного пароля владельца <code>is_owner</code> равно <code>true</code>. <code>device_limit</code> — действующее число подключений одновременно, <code>device_limit_own</code> — своё число ключа (<code>null</code> — от группы или сервера; при сохранении <code>device_limit</code>: <code>0</code> убирает своё).
                     </p>
                     <p style="font-size: 11px; color: var(--primary);">
                         Фильтры (Query): <code>?group_id={id|root}</code>, <code>?active=true|false</code>, <code>?search=текст</code>.
@@ -9468,7 +9513,7 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <div class="api-card-body">
                     <p style="font-size: 12px; color: var(--text-muted);">
-                        Возвращает все группы: <code>id</code>, <code>name</code>, привязанное правило <code>routing_rule_id</code>, потоки для ключей группы <code>workers</code> (<code>null</code> — без ограничения), постоянный <code>sub_uuid</code> групповой подписки, статус админ-панели и <code>admin_uuid</code>.
+                        Возвращает все группы: <code>id</code>, <code>name</code>, привязанное правило <code>routing_rule_id</code>, потоки для ключей группы <code>workers</code> (<code>null</code> — без ограничения), подключения <code>device_limit</code> (<code>null</code> — как у сервера), постоянный <code>sub_uuid</code> групповой подписки, статус админ-панели и <code>admin_uuid</code>.
                     </p>
                 </div>
             </div>
@@ -9492,7 +9537,7 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <div class="api-card-body">
                     <pre class="api-code-block"><code>{ "name": "Новое Имя Группы", "routing_rule_id": "rule_id_here", "workers": 10 }</code></pre>
-                    <p style="font-size: 12px; color: var(--text-muted); margin-top: 6px;">Все поля необязательны. <code>workers</code>: <code>0</code> — без ограничения, <code>3</code>–<code>100</code> — потоки для ключей группы, у которых нет своего значения.</p>
+                    <p style="font-size: 12px; color: var(--text-muted); margin-top: 6px;">Все поля необязательны. <code>workers</code>: <code>0</code> — без ограничения, <code>3</code>–<code>100</code> — потоки для ключей группы, у которых нет своего значения. <code>device_limit</code>: <code>0</code> — как у сервера, <code>1</code>–<code>100</code> — сколько подключений одновременно у ключей группы, у которых нет своего значения.</p>
                 </div>
             </div>
 
@@ -9800,7 +9845,7 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <div class="api-card-body">
                     <p style="font-size: 12px; color: var(--text-muted);">
-                        Получение и сохранение настроек: главный пароль, DNS, интервал автоперезапуска, ссылки VK сервера (<code>vk_hashes</code>), звонки (<code>vk_calls</code>: own, hashes, server), провайдер (<code>prov</code>: vk, dion), защита от сканеров (<code>ice_lock</code> — проверка по DTLS, <code>dtls_only</code> — только DTLS), название подключения (<code>link_title</code>: шаблон с <code>{client}</code>, <code>{group}</code>, <code>{server}</code>; <code>{client}</code> — имя клиента, по умолчанию; пустой — без названия). GET также отдаёт ссылки VK Teams и комнату Dion сервера. <code>POST /api/settings/link-title-preview</code> с <code>{"link_title": …}</code> возвращает пример названия, не сохраняя шаблон.
+                        Получение и сохранение настроек: главный пароль, DNS, интервал автоперезапуска, ссылки VK сервера (<code>vk_hashes</code>), звонки (<code>vk_calls</code>: own, hashes, server), провайдер (<code>prov</code>: vk, dion), защита от сканеров (<code>ice_lock</code> — проверка по DTLS, <code>dtls_only</code> — только DTLS), подключений одновременно у ключей без своего значения (<code>device_limit</code>: 1–100), название подключения (<code>link_title</code>: шаблон с <code>{client}</code>, <code>{group}</code>, <code>{server}</code>; <code>{client}</code> — имя клиента, по умолчанию; пустой — без названия). GET также отдаёт ссылки VK Teams и комнату Dion сервера. <code>POST /api/settings/link-title-preview</code> с <code>{"link_title": …}</code> возвращает пример названия, не сохраняя шаблон.
                     </p>
                 </div>
             </div>
@@ -11475,6 +11520,7 @@ const PANEL_HTML: &str = concat!(
                 filtered.vk_calls = data.vk_calls;
                 filtered.prov = data.prov;
                 filtered.link_title = data.link_title;
+                filtered.device_limit = data.device_limit;
             }
             return filtered;
         }
@@ -13846,7 +13892,7 @@ pub(crate) mod tests {
         assert_eq!(super::validate_device_limit(None), Ok(None));
         assert_eq!(super::validate_device_limit(Some(1)), Ok(Some(1)));
         assert_eq!(super::validate_device_limit(Some(100)), Ok(Some(100)));
-        assert!(super::validate_device_limit(Some(0)).is_err());
+        assert_eq!(super::validate_device_limit(Some(0)), Ok(None), "none of its own");
         assert!(super::validate_device_limit(Some(101)).is_err());
     }
 
@@ -15222,6 +15268,88 @@ pub(crate) mod tests {
         assert_eq!(super::settings_post(State(state()), post(serde_json::json!({"link_title": "{client}"}))).await.status(), ok);
         assert_eq!(stored(), None);
         assert_eq!(body(super::settings_get(State(state())).await.into_response()).await["link_title"], "{client}");
+        let _ = std::fs::remove_dir_all(&app.config_dir);
+    }
+
+    /// Card p3-limits-server: the connections number through the API — a key's own, its group's, the server's — and through
+    /// an export and an import, a version 1 file's 3 being no key's own number.
+    #[tokio::test]
+    async fn the_connections_number_through_the_api_and_an_export() {
+        use axum::extract::{Path, State};
+        use axum::{Json, response::IntoResponse};
+        let app = router_app("");
+        let state = || super::WebState { app: app.clone() };
+        let (ok, bad) = (axum::http::StatusCode::OK, axum::http::StatusCode::BAD_REQUEST);
+        async fn body(response: axum::response::Response) -> serde_json::Value {
+            serde_json::from_slice(&axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap()
+        }
+        fn read<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Json<T> {
+            Json(serde_json::from_value(value).unwrap())
+        }
+        let settings = |limit: u32| super::settings_post(State(state()), read(serde_json::json!({ "device_limit": limit })));
+        let group = |limit: u32| {
+            super::groups_update(State(state()), Path("g1".to_owned()), read(serde_json::json!({ "device_limit": limit })))
+        };
+        let key = |password: &str, limit: Option<u32>| {
+            let mut value = serde_json::json!({"name": password, "days": 0, "password": password, "group_id": "g1"});
+            if let Some(limit) = limit {
+                value["device_limit"] = limit.into();
+            }
+            value
+        };
+        let create = |password: &'static str, limit| {
+            super::clients_create(State(state()), axum::http::HeaderMap::new(), read(key(password, limit)))
+        };
+        let update = |password: &'static str, limit| {
+            super::client_update(State(state()), Path(password.to_owned()), read(key(password, limit)))
+        };
+        // the number in force and the key's own, as the lists give them
+        let shown = || async {
+            let db = app.db.read().await;
+            ["with-own-number-1", "with-none-of-its-1"].map(|password| {
+                let info = super::entry_client_info(&db, "203.0.113.5", 46000, 0, password, &db.passwords[password]);
+                (info.device_limit.unwrap(), info.device_limit_own)
+            })
+        };
+        assert_eq!(create("with-own-number-1", Some(3)).await.status(), ok);
+        assert_eq!(create("with-none-of-its-1", None).await.status(), ok);
+        assert_eq!(shown().await, [(3, Some(3)), (3, None)]);
+        assert_eq!(settings(8).await.status(), ok);
+        assert_eq!(shown().await, [(3, Some(3)), (8, None)]);
+        assert_eq!(group(5).await.status(), ok);
+        assert_eq!(shown().await, [(3, Some(3)), (5, None)]);
+        let data = body(super::group_admin_data_get(State(state()), Path("group-admin".to_owned())).await.into_response()).await;
+        let numbers: BTreeSet<u64> = data["clients"].as_array().unwrap().iter().map(|c| c["device_limit"].as_u64().unwrap()).collect();
+        assert_eq!(numbers, BTreeSet::from([3, 5]), "the group's owner sees the number in force");
+        // absent keeps a key's own, 0 clears it; the group's 0 leaves the server's; out of range is refused, the server's 0 too
+        assert_eq!(update("with-own-number-1", None).await.status(), ok);
+        assert_eq!(shown().await[0], (3, Some(3)));
+        assert_eq!(update("with-own-number-1", Some(0)).await.status(), ok);
+        assert_eq!(shown().await[0], (5, None));
+        assert_eq!(group(0).await.status(), ok);
+        assert_eq!(shown().await, [(8, None), (8, None)]);
+        for response in [settings(0).await, settings(101).await, group(101).await, update("with-own-number-1", Some(101)).await] {
+            assert_eq!(response.status(), bad);
+        }
+        assert_eq!(body(super::settings_get(State(state())).await.into_response()).await["device_limit"], 8);
+
+        // an export and an import on another server: a 3 of a key's own stays one, from a clients-only file too
+        assert_eq!(update("with-own-number-1", Some(3)).await.status(), ok);
+        let exported = body(super::api_export_get(State(state())).await.into_response()).await;
+        assert_eq!((&exported["version"], &exported["device_limit"]), (&2.into(), &8.into()));
+        assert!(PANEL_HTML.contains("filtered.device_limit = data.device_limit;"), "the server's number goes with the settings");
+        let mut clients_only = exported.clone();
+        clients_only.as_object_mut().unwrap().remove("device_limit");
+        let mut version_1 = clients_only.clone();
+        version_1["version"] = 1.into();
+        for (file, own, servers) in [(exported, Some(3), Some(8)), (clients_only, Some(3), None), (version_1, None, None)] {
+            let other = router_app("");
+            let response = super::api_import_post(State(super::WebState { app: other.clone() }), read(serde_json::json!({ "config": file }))).await;
+            assert_eq!(response.status(), ok);
+            let db = other.db.read().await;
+            assert_eq!((db.passwords["with-own-number-1"].device_limit, db.device_limit), (own, servers));
+            let _ = std::fs::remove_dir_all(&other.config_dir);
+        }
         let _ = std::fs::remove_dir_all(&app.config_dir);
     }
 

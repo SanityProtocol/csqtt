@@ -1381,6 +1381,7 @@ async fn async_main() -> Result<()> {
     // again after a gap, the review's F2), the unknown count with each start
     let started = now();
     ice_counting_starts(&mut db, started);
+    db.read_stored_default_limits_once();
     db.ice_unknown = format!("0 {started}");
     let (ice_lock, dtls_only) = (!db.ice_lock_off, !db.dtls_only_off);
 
@@ -1862,6 +1863,13 @@ struct SwgDesiredPw {
     name: String,
     #[serde(default)]
     is_deactivated: bool,
+    // card p3-limits-server: the streams cap (3–100; absent or 0: «Без ограничения») and how many of the password's devices
+    // may be on at once (1–100). Absent is 1 and is WRITTEN as 1: only a panel or node before the card leaves it out, and one
+    // device per password is what they know; the store's own empty value would mean 3
+    #[serde(default)]
+    workers: Option<u32>,
+    #[serde(default)]
+    device_limit: Option<u32>,
     // This password's own App routing, overriding the server's: absent → the server's rule; present → its own rule, and
     // one with everything at its default means NO rule for it, whatever the server's says.
     #[serde(default)]
@@ -2009,6 +2017,8 @@ async fn swgpanel_reconcile_desired(app: &Arc<App>, path: &std::path::Path) -> O
             if *pw == main_pw {
                 continue;
             }
+            let workers = d.workers.filter(|workers| (3..=100).contains(workers));
+            let device_limit = Some(model::device_limit_in_range(d.device_limit).unwrap_or(model::DESIRED_DEVICE_LIMIT));
             match db.passwords.get_mut(*pw) {
                 Some(entry) => {
                     if entry.expires_at != d.expires_at
@@ -2016,6 +2026,8 @@ async fn swgpanel_reconcile_desired(app: &Arc<App>, path: &std::path::Path) -> O
                         || entry.vk_hashes != d.vk_hash
                         || entry.name != d.name
                         || entry.is_deactivated != d.is_deactivated
+                        || entry.workers != workers
+                        || entry.device_limit != device_limit
                     {
                         if d.is_deactivated && !entry.is_deactivated {
                             cut.push((*pw).to_owned());
@@ -2025,14 +2037,16 @@ async fn swgpanel_reconcile_desired(app: &Arc<App>, path: &std::path::Path) -> O
                         entry.vk_hashes = d.vk_hash.clone();
                         entry.name = d.name.clone();
                         entry.is_deactivated = d.is_deactivated;
+                        entry.workers = workers;
+                        entry.device_limit = device_limit;
                         changed = true;
                     }
                 }
                 None => {
-                    // as the stock web panel's client_create: the address and the subscription id are given here
-                    // --desired: one device per password, each session on its own row's address, so the rows alone
-                    // decide, as before B6 (a peer deleted and another added in one update: the freed address at once)
-                    let ip = model::get_next_ip(&db, &Default::default()).unwrap_or_default();
+                    // as the stock web panel's client_create: the address and the subscription id are given here. Skips
+                    // the addresses in use, but for those of the passwords removed above, whose sessions end below: a peer
+                    // deleted and another added in one update still gives the freed address at once
+                    let ip = protocol::new_key_address(app, &mut db, &removed);
                     db.passwords.insert(
                         (*pw).to_owned(),
                         model::PasswordEntry {
@@ -2042,6 +2056,8 @@ async fn swgpanel_reconcile_desired(app: &Arc<App>, path: &std::path::Path) -> O
                             vk_hashes: d.vk_hash.clone(),
                             name: d.name.clone(),
                             is_deactivated: d.is_deactivated,
+                            workers,
+                            device_limit,
                             sub_uuid: model::random_uuid_v4(),
                             ..Default::default()
                         },
@@ -2050,6 +2066,8 @@ async fn swgpanel_reconcile_desired(app: &Arc<App>, path: &std::path::Path) -> O
                 }
             }
         }
+        // card p3-limits-server: the further addresses a lowered limit left over go back, those in use once they are free
+        changed |= db.settle_extra_ips(&protocol::held_addresses_without(app, &removed), true);
         changed |= swgpanel_apply_routing(&mut db, &desired, &main_pw);
         notices_changed = swgpanel_apply_notices(&mut db, swgpanel_notices(&desired, model::now()));
         // card p3-ice-in-channel: the switches are the panel's here — kept in the store as standalone, the dataplane told
@@ -2571,7 +2589,7 @@ mod swg_app_routing_tests {
     }
 
     fn pw(p: &str, own: Option<SwgAppRouting>) -> SwgDesiredPw {
-        SwgDesiredPw { password: p.into(), expires_at: 0, vk_hash: String::new(), name: String::new(), is_deactivated: false, app_routing: own }
+        SwgDesiredPw { password: p.into(), expires_at: 0, vk_hash: String::new(), name: String::new(), is_deactivated: false, workers: None, device_limit: None, app_routing: own }
     }
 
     fn db_with(pws: &[&str]) -> model::Database {

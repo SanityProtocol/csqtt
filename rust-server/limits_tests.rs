@@ -1,0 +1,479 @@
+// SPDX-FileCopyrightText: 2026 SanityProtocol
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+//
+// Card p3-limits-server: GETCONFs through the server's own handler, over a store and with the dataplane's commands read
+// instead of run — which device of a key is admitted, the address it gets and what the store keeps of it.
+
+use super::*;
+use crate::dataplane::{DataplaneHandle, SentCommands};
+use crate::model::PasswordEntry;
+
+const A: Option<u128> = Some(0xa);
+const B: Option<u128> = Some(0xb);
+const C: Option<u128> = Some(0xc);
+/// an app that sends no device id
+const OLD: Option<u128> = None;
+
+struct Server {
+    app: Arc<App>,
+    sent: SentCommands<ProtocolCommand>,
+    next: u64,
+}
+
+/// A phone's answer: the line it was sent, and its session.
+struct Answer {
+    line: String,
+    session: Arc<Session>,
+}
+
+impl Answer {
+    fn ip(&self) -> String {
+        let ip = self.line.strip_prefix("TUNCONF:").and_then(|rest| rest.split(':').next());
+        ip.unwrap_or_else(|| panic!("no address: {}", self.line)).to_owned()
+    }
+
+    fn workers(&self) -> u16 {
+        let count = self.line.split(":workers=").nth(1).unwrap_or_else(|| panic!("no count: {}", self.line));
+        count.chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap()
+    }
+}
+
+impl Server {
+    fn with(db: Database, by_swg: bool) -> Self {
+        crate::swgpanel::TEST_RUN_BY_SWG.with(|word| word.set(Some(by_swg)));
+        let app = crate::web_panel::tests::router_app("");
+        let (handle, sent) = DataplaneHandle::unattended();
+        assert!(app.dataplane.set(handle).is_ok());
+        *app.db.try_write().unwrap() = Database { main_password: "owner-main-password".into(), ..db };
+        Self { app, sent, next: 0 }
+    }
+
+    fn new(keys: &[(&str, &str, Option<u32>)], by_swg: bool) -> Self {
+        let mut db = Database::default();
+        for (password, ip, device_limit) in keys {
+            let entry = PasswordEntry { ip: (*ip).into(), device_limit: *device_limit, ..Default::default() };
+            db.passwords.insert((*password).into(), entry);
+        }
+        Self::with(db, by_swg)
+    }
+
+    /// One stream of a run of a phone: worker `worker` of a run configured for `count` streams.
+    async fn stream(&mut self, password: &str, device: Option<u128>, run: u64, worker: u16, count: &str) -> Answer {
+        self.next += 1;
+        let id = self.next;
+        let mut line = format!("GETCONF:9000|{password}|{run}|salt-{run}|{worker}|{count}");
+        if let Some(device) = device {
+            line.push_str(&format!("|caps=h1|dev={device:032x}"));
+        }
+        let (.., key) = parse_getconf_identity(line.as_bytes()).unwrap();
+        let address = SocketAddr::from(([198, 51, 100, 1], 10_000 + id as u16));
+        let session =
+            Session::new(id, address, password, key, run, &format!("salt-{run}"), false, Arc::new(AtomicBool::new(false)), now() as u64);
+        self.app.sessions.insert(id, session.clone());
+        self.sent.drain();
+        process_control_payload(&self.app, &session, line.as_bytes()).await.unwrap();
+        let line = self
+            .sent
+            .drain()
+            .into_iter()
+            .find_map(|command| match command {
+                ProtocolCommand::SendPlain { session_id, payload } if session_id == id => Some(String::from_utf8(payload).unwrap()),
+                _ => None,
+            })
+            .expect("an answer");
+        Answer { line, session }
+    }
+
+    async fn connect(&mut self, password: &str, device: Option<u128>, run: u64) -> Answer {
+        self.stream(password, device, run, 1, "10").await
+    }
+
+    fn on(&self, answer: &Answer) -> bool {
+        self.app.sessions.contains_key(&answer.session.id)
+    }
+
+    fn stop(&self, answer: &Answer) {
+        self.app.sessions.remove(&answer.session.id);
+    }
+
+    async fn extras(&self, password: &str) -> Vec<String> {
+        self.app.db.read().await.passwords[password].extra_ips.clone()
+    }
+
+    async fn new_key(&self) -> String {
+        new_key_address(&self.app, &mut *self.app.db.write().await, &[])
+    }
+
+    async fn desired(&self, passwords: serde_json::Value) {
+        let path = self.app.config_dir.join("desired.json");
+        std::fs::write(&path, serde_json::json!({ "passwords": passwords }).to_string()).unwrap();
+        assert!(crate::swgpanel_reconcile_desired(&self.app, &path).await.is_some());
+    }
+
+    /// No address is recorded twice, and none is in use by two keys or two devices.
+    async fn every_address_is_one_devices(&self) {
+        let mut recorded = std::collections::HashSet::new();
+        for (password, entry) in &self.app.db.read().await.passwords {
+            for address in entry.addresses() {
+                assert!(recorded.insert(address), "{address:?} is recorded twice, {password} the second");
+            }
+        }
+        let mut used: std::collections::HashMap<[u8; 4], (String, DeviceKey)> = Default::default();
+        for session in self.app.sessions.iter() {
+            let Some(address) = *lock_unpoison(&session.tunnel_ip) else { continue };
+            let holder = (session.password.clone(), session.device);
+            assert_eq!(*used.entry(address).or_insert_with(|| holder.clone()), holder, "{address:?}");
+        }
+    }
+}
+
+fn pool(last: u8) -> String {
+    format!("10.66.67.{last}")
+}
+
+#[tokio::test]
+async fn two_devices_of_one_key_are_on_at_once_each_on_its_own_address() {
+    for by_swg in [false, true] {
+        let mut server = Server::new(&[("alice", "10.66.67.3", Some(2)), ("bob", "10.66.67.4", Some(1))], by_swg);
+        let a = server.connect("alice", A, 1).await;
+        let b = server.connect("alice", B, 2).await;
+        assert_eq!((a.ip(), b.ip()), (pool(3), pool(5)), "by_swg={by_swg}: the key's own, then the lowest nobody has");
+        assert!(server.on(&a) && server.on(&b));
+        assert_eq!(server.extras("alice").await, [pool(5)], "the second address is the key's from now on");
+        // the other streams of a run and the device's next run stay on its address
+        assert_eq!(server.stream("alice", B, 2, 2, "10").await.ip(), pool(5));
+        assert_eq!(server.connect("alice", B, 3).await.ip(), pool(5));
+        // a third device is one too many while both carry
+        assert!(server.connect("alice", C, 4).await.line.starts_with("DENIED:device_limit"), "by_swg={by_swg}");
+        assert_eq!(server.connect("bob", A, 5).await.ip(), pool(4), "another key's device with the same id");
+        server.every_address_is_one_devices().await;
+    }
+}
+
+#[tokio::test]
+async fn a_new_key_never_gets_an_address_of_another_key() {
+    let mut server = Server::new(&[("alice", "10.66.67.3", Some(3))], true);
+    let a = server.connect("alice", A, 1).await;
+    let b = server.connect("alice", B, 2).await;
+    assert_eq!(b.ip(), pool(4));
+    assert_eq!(server.new_key().await, pool(5));
+    // both phones off: the address is still alice's
+    server.stop(&a);
+    server.stop(&b);
+    assert_eq!(server.new_key().await, pool(5));
+    server.desired(serde_json::json!([{"password": "alice", "device_limit": 3}, {"password": "bob", "device_limit": 1}])).await;
+    assert_eq!(server.app.db.read().await.passwords["bob"].ip, pool(5));
+    // and the second phone finds it again, whichever comes first
+    assert_eq!(server.connect("alice", B, 3).await.ip(), pool(4));
+    assert_eq!(server.connect("alice", A, 4).await.ip(), pool(3));
+    assert_eq!(server.connect("bob", A, 5).await.ip(), pool(5));
+    server.every_address_is_one_devices().await;
+}
+
+#[tokio::test]
+async fn a_restart_keeps_a_keys_addresses() {
+    let mut server = Server::new(&[("alice", "10.66.67.3", Some(2)), ("bob", "10.66.67.4", Some(2))], true);
+    let dir = server.app.config_dir.join("restart");
+    std::fs::create_dir_all(&dir).unwrap();
+    // the keys are in the store before the second address is given
+    crate::model::save_database(&dir, &*server.app.db.read().await).unwrap();
+    server.connect("alice", A, 1).await;
+    server.connect("alice", B, 2).await;
+    crate::model::save_database(&dir, &*server.app.db.read().await).unwrap();
+    let mut server = Server::with(crate::model::load_database(&dir).unwrap(), true);
+    // the other key's second phone first: it gets an address of neither
+    server.connect("bob", A, 1).await;
+    assert_eq!(server.connect("bob", B, 2).await.ip(), pool(6));
+    // which device is on which address is not kept, whose addresses they are is
+    assert_eq!(server.connect("alice", B, 3).await.ip(), pool(3));
+    assert_eq!(server.connect("alice", A, 4).await.ip(), pool(5));
+    server.every_address_is_one_devices().await;
+}
+
+#[tokio::test]
+async fn a_lowered_limit_cuts_nobody_and_gives_the_spare_address_back_once_free() {
+    let mut server = Server::new(&[("alice", "10.66.67.3", Some(2))], true);
+    let one = |limit: u32| serde_json::json!([{"password": "alice", "device_limit": limit}]);
+    let a = server.connect("alice", A, 1).await;
+    let b = server.connect("alice", B, 2).await;
+    server.desired(one(1)).await;
+    assert!(server.on(&a) && server.on(&b), "a lower limit holds for the next connection");
+    assert_eq!(server.extras("alice").await, [pool(4)], "in use: still the key's");
+    assert_eq!(server.new_key().await, pool(5));
+    // the next connection is the one device: the other goes, and its address with it
+    let again = server.connect("alice", A, 3).await;
+    assert_eq!(again.ip(), pool(3));
+    assert!(server.on(&again) && !server.on(&b));
+    server.desired(one(1)).await;
+    assert!(server.extras("alice").await.is_empty());
+    assert_eq!(server.new_key().await, pool(4));
+}
+
+/// A phone remembers the address it had; given to another key in between, it is that key's, also while that key is off.
+#[tokio::test]
+async fn a_phone_never_returns_to_an_address_that_became_another_keys() {
+    let mut server = Server::new(&[("alice", "10.66.67.3", Some(2))], true);
+    let a = server.connect("alice", A, 1).await;
+    let b = server.connect("alice", B, 2).await;
+    assert_eq!(b.ip(), pool(4));
+    server.stop(&a);
+    server.stop(&b);
+    // the limit is lowered with both off: the address goes back, and to bob, who has not connected yet
+    server.desired(serde_json::json!([{"password": "alice", "device_limit": 1}])).await;
+    server.desired(serde_json::json!([{"password": "alice", "device_limit": 2}, {"password": "bob"}])).await;
+    assert_eq!(server.app.db.read().await.passwords["bob"].ip, pool(4));
+    assert_eq!(server.connect("alice", B, 3).await.ip(), pool(3));
+    assert_eq!(server.connect("alice", A, 4).await.ip(), pool(5));
+    assert_eq!(server.connect("bob", A, 5).await.ip(), pool(4));
+    server.every_address_is_one_devices().await;
+}
+
+#[tokio::test]
+async fn a_deleted_keys_addresses_are_free_and_its_phones_are_cut() {
+    let mut server = Server::new(&[("alice", "10.66.67.3", Some(2)), ("bob", "10.66.67.4", Some(1))], true);
+    let a = server.connect("alice", A, 1).await;
+    let b = server.connect("alice", B, 2).await;
+    server.desired(serde_json::json!([{"password": "bob"}, {"password": "carol"}, {"password": "dave"}])).await;
+    assert!(!server.on(&a) && !server.on(&b));
+    {
+        let db = server.app.db.read().await;
+        assert_eq!((db.passwords["carol"].ip.clone(), db.passwords["dave"].ip.clone()), (pool(3), pool(5)));
+    }
+    assert!(server.connect("alice", B, 3).await.line.starts_with("DENIED:wrong_password"));
+    assert_eq!(server.connect("dave", A, 4).await.ip(), pool(5));
+    server.every_address_is_one_devices().await;
+}
+
+fn full_pool(alice: PasswordEntry) -> Database {
+    let mut db = Database::default();
+    let taken: Vec<[u8; 4]> = alice.addresses().collect();
+    for last in (3..=250u8).filter(|last| !taken.contains(&[10, 66, 67, *last])) {
+        let entry = PasswordEntry { ip: pool(last), device_limit: Some(2), ..Default::default() };
+        db.passwords.insert(format!("key-{last}"), entry);
+    }
+    db.passwords.insert("alice".into(), alice);
+    db
+}
+
+#[tokio::test]
+async fn a_full_pool_takes_a_further_address_back_from_a_key_off_for_an_hour_only() {
+    let alice = |last_on: i64| PasswordEntry {
+        ip: pool(3),
+        extra_ips: vec![pool(4)],
+        device_limit: Some(2),
+        last_on,
+        ..Default::default()
+    };
+    // off for less than an hour: hers still, the second phone of another key waits
+    let mut server = Server::with(full_pool(alice(now() - 3_000)), true);
+    assert_eq!(server.connect("key-9", A, 1).await.ip(), pool(9));
+    assert!(server.connect("key-9", B, 2).await.line.starts_with("NOCONF"));
+    assert_eq!(server.new_key().await, "");
+    assert_eq!(server.extras("alice").await, [pool(4)]);
+    // on right now, whatever the flush has stamped: hers
+    let mut server = Server::with(full_pool(alice(0)), true);
+    server.connect("alice", A, 1).await;
+    server.connect("key-9", A, 2).await;
+    assert!(server.connect("key-9", B, 3).await.line.starts_with("NOCONF"));
+    assert_eq!(server.extras("alice").await, [pool(4)]);
+    // off for longer: it goes to the phone that connects, and alice keeps her own
+    let mut server = Server::with(full_pool(alice(now() - 3_700)), true);
+    server.connect("key-9", A, 1).await;
+    assert_eq!(server.connect("key-9", B, 2).await.ip(), pool(4));
+    assert!(server.extras("alice").await.is_empty());
+    assert_eq!(server.connect("alice", A, 3).await.ip(), pool(3));
+    server.every_address_is_one_devices().await;
+    // or to a new key
+    let server = Server::with(full_pool(alice(now() - 3_700)), true);
+    assert_eq!(server.new_key().await, pool(4));
+    assert!(server.extras("alice").await.is_empty());
+}
+
+#[tokio::test]
+async fn the_flush_stamps_when_a_key_was_last_on() {
+    let mut server = Server::new(&[("alice", "10.66.67.3", None)], true);
+    let a = server.connect("alice", A, 1).await;
+    a.session.last_inbound.store(1_234, Ordering::Relaxed);
+    flush_traffic(&server.app).await;
+    assert_eq!(server.app.db.read().await.passwords["alice"].last_on, 1_234);
+}
+
+/// desired.json of a panel and node before the card names neither number: one device a key, the newest replacing the other,
+/// on the key's own address, with every stream it asks for — also on a store a standalone server left with values of its own.
+#[tokio::test]
+async fn an_older_panel_gets_the_behaviour_before_the_card() {
+    let mut db = Database { main_workers: Some(4), device_limit: Some(9), ..Default::default() };
+    db.groups.insert(
+        "g".into(),
+        crate::model::ClientGroup { id: "g".into(), workers: Some(4), device_limit: Some(9), ..Default::default() },
+    );
+    let entry = PasswordEntry { ip: pool(3), group_id: "g".into(), workers: Some(5), device_limit: Some(7), ..Default::default() };
+    db.passwords.insert("alice".into(), entry);
+    let mut server = Server::with(db, true);
+    server.desired(serde_json::json!([{"password": "alice"}, {"password": "bob"}])).await;
+    {
+        let db = server.app.db.read().await;
+        for key in ["alice", "bob"] {
+            assert_eq!((db.passwords[key].workers, db.passwords[key].device_limit), (None, Some(1)), "{key}: 1 is written");
+        }
+    }
+    for key in ["alice", "bob", "owner-main-password"] {
+        let own = match key {
+            "alice" => pool(3),
+            "bob" => pool(4),
+            _ => pool(2),
+        };
+        // new app, old app and new app in turn: each on the key's own address, the one before it gone
+        let mut before: Option<Answer> = None;
+        for (run, device) in [(1, A), (2, B), (3, OLD), (4, OLD), (5, A)] {
+            let answer = server.stream(key, device, run, 1, "40").await;
+            assert_eq!((answer.ip(), answer.workers()), (own.clone(), 40), "{key}, run {run}");
+            assert!(before.is_none_or(|before| !server.on(&before)), "{key}, run {run}");
+            before = Some(answer);
+        }
+    }
+    let db = server.app.db.read().await;
+    assert!(db.passwords.values().all(|entry| entry.extra_ips.is_empty()));
+}
+
+#[tokio::test]
+async fn desired_json_sets_and_clears_the_two_numbers() {
+    let server = Server::new(&[("alice", "10.66.67.3", None)], true);
+    for (row, workers, device_limit) in [
+        (serde_json::json!({"password": "alice", "workers": 20, "device_limit": 3}), Some(20), Some(3)),
+        (serde_json::json!({"password": "alice", "workers": 0, "device_limit": 100}), None, Some(100)),
+        (serde_json::json!({"password": "alice", "workers": 2, "device_limit": 0}), None, Some(1)),
+        (serde_json::json!({"password": "alice", "workers": 101, "device_limit": 101}), None, Some(1)),
+        (serde_json::json!({"password": "alice", "workers": null, "device_limit": null}), None, Some(1)),
+    ] {
+        server.desired(serde_json::json!([row.clone(), row.as_object().map(|row| {
+            let mut other = row.clone();
+            other.insert("password".into(), "bob".into());
+            other
+        })])).await;
+        let db = server.app.db.read().await;
+        for key in ["alice", "bob"] {
+            assert_eq!((db.passwords[key].workers, db.passwords[key].device_limit), (workers, device_limit), "{key}: {row}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_streams_a_client_is_told_are_the_smaller_of_its_count_and_the_limit() {
+    for (limit, asked, told) in [
+        (Some(20), "10", 10), // below the limit: the client's own count, not the limit
+        (Some(20), "20", 20),
+        (Some(20), "50", 20),
+        (Some(20), "", 20), // a client that says none: the limit, as before
+        (None, "50", 50),
+        (None, "", 3),
+    ] {
+        let mut server = Server::new(&[("alice", "10.66.67.3", None)], false);
+        server.app.db.write().await.passwords.get_mut("alice").unwrap().workers = limit;
+        let answer = server.stream("alice", A, 1, 1, asked).await;
+        assert_eq!(answer.workers(), told, "limit {limit:?}, asked «{asked}»");
+        assert_eq!(answer.session.desired_stream_count.load(Ordering::Relaxed), u64::from(told));
+    }
+    // a stream past the limit is refused, one past the count alone is not
+    let mut server = Server::new(&[("alice", "10.66.67.3", None)], false);
+    server.app.db.write().await.passwords.get_mut("alice").unwrap().workers = Some(20);
+    assert!(server.stream("alice", A, 1, 21, "50").await.line.starts_with("DENIED:invalid_worker_count"));
+    assert_eq!(server.stream("alice", A, 1, 20, "50").await.workers(), 20);
+}
+
+#[test]
+fn the_stream_count_as_a_table() {
+    for (limit, asked, agreed, told) in [
+        (Some(20), 10, 0, 10),
+        (Some(20), 50, 0, 20),
+        (Some(20), 0, 0, 20),
+        (Some(20), 50, 8, 20), // agreed under an older limit of 8: raised with it
+        (Some(20), 0, 8, 8),
+        (Some(8), 0, 50, 8),
+        (Some(8), 50, 50, 8),
+        // no limit: as before the card, the agreed count first
+        (None, 10, 0, 10),
+        (None, 10, 30, 30),
+        (None, 0, 30, 30),
+        (None, 0, 0, 3),
+    ] {
+        assert_eq!(effective_streams(limit, asked, agreed), told, "{limit:?} {asked} {agreed}");
+    }
+}
+
+/// «С сервера»: at one device a key under swg-panel its logins are one set, whichever device asks, as before the card; from two
+/// up each device has its own, and no more of them wait than the limit.
+#[tokio::test(start_paused = true)]
+async fn the_servers_own_logins_follow_the_limit() {
+    use crate::vk_server::tests::{Script, given_cookies, params, server as vk_server, session_answers};
+    for limit in [1, 2] {
+        crate::swgpanel::TEST_RUN_BY_SWG.with(|word| word.set(Some(true)));
+        let mut app = crate::web_panel::tests::router_app("");
+        let script = Arc::new(Script::default());
+        let dir = app.config_dir.clone();
+        Arc::get_mut(&mut app).unwrap().vk = vk_server(&dir, &script);
+        app.vk.give(given_cookies(&script)).await.unwrap();
+        session_answers(&script);
+        script.answer("vchat.startConversation", serde_json::json!({}));
+        for host in ["10.0.1.1", "10.0.1.2", "10.0.1.3", "10.0.1.4", "10.0.1.5", "10.0.1.6"] {
+            script.answer("vchat.getConversationParams", params(host));
+            session_answers(&script);
+        }
+        {
+            let mut db = app.db.write().await;
+            db.vk_calls = "server".into();
+            let entry = PasswordEntry { ip: pool(3), device_limit: Some(limit), ..Default::default() };
+            db.passwords.insert("alice".into(), entry);
+        }
+        let first = turn_logins_for(&app, "alice", DeviceKey::Id(1), 10, true).await;
+        assert_eq!((first.refused.as_str(), first.groups.len()), ("", 1), "limit {limit}");
+        let made = script.methods().len();
+        let second = turn_logins_for(&app, "alice", DeviceKey::Id(2), 10, true).await;
+        assert_eq!(second.refused, "", "limit {limit}");
+        let third = turn_logins_for(&app, "alice", DeviceKey::Id(3), 10, true).await;
+        if limit == 1 {
+            assert_eq!((second.groups.len(), third.refused.as_str()), (1, ""));
+            assert_eq!(script.methods().len(), made, "nothing made again");
+        } else {
+            assert!(script.methods().len() > made, "a set of its own");
+            assert_eq!(third.refused, crate::turn_logins::refusal::DEVICES);
+        }
+    }
+}
+
+/// Standalone the number is the key's, else its group's, else the server's; an old app holds no slot and is never refused.
+#[tokio::test]
+async fn standalone_the_groups_and_the_servers_number_hold_where_a_key_has_none() {
+    let mut server = Server::new(&[("own", "10.66.67.3", Some(1)), ("grouped", "10.66.67.4", None), ("plain", "10.66.67.5", None)], false);
+    {
+        let mut db = server.app.db.write().await;
+        db.device_limit = Some(2);
+        db.groups.insert("g".into(), crate::model::ClientGroup { id: "g".into(), device_limit: Some(1), ..Default::default() });
+        db.passwords.get_mut("grouped").unwrap().group_id = "g".into();
+        db.passwords.get_mut("own").unwrap().group_id = "g".into();
+    }
+    for (key, admitted) in [("own", 1), ("grouped", 1), ("plain", 2)] {
+        for (index, device) in [A, B, C].into_iter().enumerate() {
+            let line = server.connect(key, device, index as u64 + 1).await.line;
+            assert_eq!(line.starts_with("TUNCONF:"), index < admitted, "{key}, device {index}: {line}");
+        }
+        assert!(server.connect(key, OLD, 9).await.line.starts_with("TUNCONF:"), "{key}: an old app");
+    }
+    server.every_address_is_one_devices().await;
+}
+
+/// The owner's main password has no limit standalone; its further devices hold addresses nothing records, and no key gets one.
+#[tokio::test]
+async fn the_owners_devices_share_no_address_with_a_key() {
+    let mut server = Server::new(&[("alice", "10.66.67.3", Some(2))], false);
+    let ips = [
+        server.connect("owner-main-password", A, 1).await.ip(),
+        server.connect("owner-main-password", B, 2).await.ip(),
+        server.connect("alice", A, 3).await.ip(),
+        server.connect("alice", B, 4).await.ip(),
+        server.connect("owner-main-password", C, 5).await.ip(),
+    ];
+    assert_eq!(ips, [pool(2), pool(4), pool(3), pool(5), pool(6)]);
+    assert_eq!(server.new_key().await, pool(7));
+    server.every_address_is_one_devices().await;
+}

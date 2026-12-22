@@ -6320,6 +6320,32 @@ async fn devices_a_server_run_by_swg_panel_keeps_one_device_per_password() {
     }
 }
 
+/// Card p3-limits-server: a password whose `device_limit` in desired.json is 2 has two devices on at once under swg-panel, each
+/// on an address of its own and carrying; a third is refused, and a device's next run is on the address it had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires ci/e2e-server.sh's --desired server and CSQTT_E2E_PEER"]
+async fn devices_a_server_run_by_swg_panel_takes_the_limit_of_desired_json() {
+    let peer: SocketAddr = std::env::var("CSQTT_E2E_PEER")
+        .expect("CSQTT_E2E_PEER is required")
+        .parse()
+        .expect("CSQTT_E2E_PEER must be an IP:port socket address");
+    let password = "e2e-two-devices-password-2026";
+    let a = E2eDevice::up(peer, password, Some(E2E_DEVICE_A), 511, "devices-two-a").await;
+    let b = E2eDevice::up(peer, password, Some(E2E_DEVICE_B), 512, "devices-two-b").await;
+    assert_ne!(a.address, b.address);
+    assert!(a.alive().await && b.alive().await, "one of the two carries nothing");
+    let refusal = E2eDevice::refused(peer, password, E2E_DEVICE_C, 513, "devices-two-c").await;
+    assert!(refusal.contains("лимит устройств"), "{refusal}");
+    let b_address = b.address;
+    b.stop().await;
+    let b2 = E2eDevice::up(peer, password, Some(E2E_DEVICE_B), 514, "devices-two-b2").await;
+    assert_eq!(b2.address, b_address);
+    assert!(a.alive().await && b2.alive().await, "the second device's next run cut the first");
+    for device in [a, b2] {
+        device.stop().await;
+    }
+}
+
 /// B6b: the standalone server's panel (ci/e2e-server.sh), where the owner sets a password's device limit.
 fn e2e_dev_web() -> String {
     std::env::var("CSQTT_E2E_DEV_WEB").expect("CSQTT_E2E_DEV_WEB is required (ci/e2e-server.sh up prints DEV_WEB)")

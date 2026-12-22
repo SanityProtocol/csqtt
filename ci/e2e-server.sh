@@ -40,7 +40,8 @@ up() {
 {"ice_lock": false, "dtls_only": false, "passwords": [
   {"password": "e2e-expired-password-2026", "name": "e2e expired", "expires_at": 1},
   {"password": "e2e-deactivated-password-2026", "name": "e2e deactivated", "is_deactivated": true},
-  {"password": "e2e-notices-password-2026", "name": "e2e notices"}
+  {"password": "e2e-notices-password-2026", "name": "e2e notices"},
+  {"password": "e2e-two-devices-password-2026", "name": "e2e two devices", "device_limit": 2}
 ], "notices": [
   {"id": "e2e-desired-1", "rev": 1, "text": "Сообщение из desired.json\nвторая строка", "created_at": $now,
    "expires_at": $((now + 86400)), "to": ["e2e-notices-password-2026"]}

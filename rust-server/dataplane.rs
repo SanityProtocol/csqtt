@@ -124,6 +124,36 @@ fn decrement_queue_len(queued: &AtomicUsize) {
     });
 }
 
+/// A handle with no dataplane behind it: a test reads what was sent.
+#[cfg(test)]
+pub struct SentCommands<C>(async_mpsc::Receiver<RuntimeCommand<C>>);
+
+#[cfg(test)]
+impl<C> SentCommands<C> {
+    pub fn drain(&mut self) -> Vec<C> {
+        std::iter::from_fn(|| self.0.try_recv().ok())
+            .filter_map(|command| match command {
+                RuntimeCommand::Logic(command) => Some(command),
+                RuntimeCommand::Shutdown => None,
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+impl<C> DataplaneHandle<C> {
+    pub fn unattended() -> (Self, SentCommands<C>) {
+        let (sender, receiver) = async_mpsc::channel(4096);
+        let inner = HandleInner {
+            sender,
+            cancel_token: CancellationToken::new(),
+            shutdown_flag: Arc::new(AtomicBool::new(false)),
+            queued_commands: Arc::new(AtomicUsize::new(0)),
+        };
+        (Self { inner: Arc::new(inner) }, SentCommands(receiver))
+    }
+}
+
 pub struct DataplaneRuntime<C> {
     handle: DataplaneHandle<C>,
     join: Option<JoinHandle<Result<()>>>,

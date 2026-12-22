@@ -32,6 +32,9 @@ pub struct ClientGroup {
     pub sub_uuid: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workers: Option<u32>,
+    /// Card p3-limits-server: «Подключений одновременно» of the group's keys that set none of their own; none: the server's
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_limit: Option<u32>,
     /// Read from older stores and exports only, and dropped at load (M-169); never written out again.
     #[serde(default, skip_serializing)]
     pub vk_token: Option<String>,
@@ -179,10 +182,19 @@ pub struct PasswordEntry {
     pub sub_uuid: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workers: Option<u32>,
-    /// B6b: how many of the password's devices may be connected at once (1–100); none stored = DEFAULT_DEVICE_LIMIT, so
-    /// every password a server had before B6 gets 3. A server run by swg-panel (`--desired`) counts no devices (P4).
+    /// B6b: how many of the password's devices may be connected at once (1–100), its own number; none: its group's, else the
+    /// server's (`Database::device_limit_of`). Under `--desired` always written, 1 where desired.json names none
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_limit: Option<u32>,
+    /// Card p3-limits-server: the key's further tunnel addresses, beside `ip` — one more the first time two of its devices are
+    /// on at once, kept across restarts (`settle_extra_ips` gives them back). The column is comma-separated; swg-noded reads
+    /// it beside `ip`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_ips: Vec<String>,
+    /// Card p3-limits-server: when (Unix s) a device of the key was last on, stamped by the traffic flush; in memory only, so
+    /// a reader takes the server's start for a key not seen since
+    #[serde(skip)]
+    pub last_on: i64,
     /// Card p3-ice-in-channel (plan §3b.2): the last time (Unix s) a DTLS session of the key was made by a client that
     /// sends no ICE checks (no `i1` in its GETCONF) — a key the lock would cut; written at most once an hour
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -202,12 +214,19 @@ pub const DEFAULT_DEVICE_LIMIT: u32 = 3;
 /// B6b: the range an owner may set.
 pub const DEVICE_LIMIT_RANGE: std::ops::RangeInclusive<u32> = 1..=100;
 
+/// The limit under `--desired` where desired.json names none: only an older panel or node leaves it out, and today's one
+/// device per password is what it expects.
+pub const DESIRED_DEVICE_LIMIT: u32 = 1;
+
+/// A stored or received connections number, none when out of range.
+pub fn device_limit_in_range(limit: Option<u32>) -> Option<u32> {
+    limit.filter(|limit| DEVICE_LIMIT_RANGE.contains(limit))
+}
+
 impl PasswordEntry {
-    /// B6b: the password's device limit, the default when none (or none in range) is stored.
-    pub fn device_limit(&self) -> u32 {
-        self.device_limit
-            .filter(|limit| DEVICE_LIMIT_RANGE.contains(limit))
-            .unwrap_or(DEFAULT_DEVICE_LIMIT)
+    /// The key's own address and its further ones.
+    pub fn addresses(&self) -> impl Iterator<Item = [u8; 4]> + '_ {
+        std::iter::once(&self.ip).chain(&self.extra_ips).filter_map(|ip| crate::tun_device::parse_ipv4(ip))
     }
 }
 
@@ -403,6 +422,11 @@ pub struct Database {
     pub main_routing_rule_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main_workers: Option<u32>,
+    /// Card p3-limits-server: «Подключений одновременно» of the keys that set none of their own and whose group sets none.
+    /// Always written (meta row `device_limit`, the default too): a store without the row is one no 2.6.1 has started on
+    /// (`read_stored_default_limits_once`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_limit: Option<u32>,
     /// «Звонки VK» of the server (plan VK-ACCOUNT-ENTRY §4a, §4c): "hashes" = «По хешам», "server" = «С сервера», anything
     /// else (empty) = «Свой звонок», the default; written into its links only when it is not the default (`calls=…`)
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -661,7 +685,94 @@ impl Database {
             }
             self.passwords.insert(new_key, entry);
         }
+        for tag in self.drop_bad_extra_ips() {
+            repairs.push(format!("password tag={tag} further address dropped"));
+        }
         repairs
+    }
+
+    /// Card p3-limits-server: at load, a further address stays only while it is this server's and nobody else's. A row's own
+    /// address wins over another's further one: 2.6.0, run on the store in between, knows no further addresses and may have
+    /// given one to a new key. Returns the tags of the keys that lost one.
+    fn drop_bad_extra_ips(&mut self) -> Vec<String> {
+        let mut taken: std::collections::HashSet<String> = self.passwords.values().map(|entry| entry.ip.clone()).collect();
+        let mut dropped = Vec::new();
+        for (password, entry) in &mut self.passwords {
+            let before = entry.extra_ips.len();
+            entry.extra_ips.retain(|ip| ip_in_pool(ip) && taken.insert(ip.clone()));
+            if entry.extra_ips.len() != before {
+                dropped.push(secret_tag(password));
+            }
+        }
+        dropped
+    }
+
+    /// Card p3-limits-server: the connections number in force for a key — its own, else its group's, else the server's.
+    /// `desired`: under swg-panel only what desired.json wrote on the key counts, and nothing written is 1, never the 3 an
+    /// empty value means standalone.
+    pub fn device_limit_of(&self, entry: &PasswordEntry, desired: bool) -> u32 {
+        let own = device_limit_in_range(entry.device_limit);
+        if desired {
+            return own.unwrap_or(DESIRED_DEVICE_LIMIT);
+        }
+        own.or_else(|| self.groups.get(&entry.group_id).and_then(|group| device_limit_in_range(group.device_limit)))
+            .unwrap_or_else(|| self.server_device_limit())
+    }
+
+    /// The server's own connections number.
+    pub fn server_device_limit(&self) -> u32 {
+        device_limit_in_range(self.device_limit).unwrap_or(DEFAULT_DEVICE_LIMIT)
+    }
+
+    /// Card p3-limits-server: once, at the first start of a build that has the server's number. 2.6.0's dialogs wrote 3 into
+    /// every key on create and on edit, so the server's number would reach almost nobody: a stored 3 is read as «no own
+    /// number», the same limit until the owner changes a default. The row the save then writes keeps it from running again.
+    pub fn read_stored_default_limits_once(&mut self) {
+        if self.device_limit.is_some() {
+            return;
+        }
+        for entry in self.passwords.values_mut() {
+            if entry.device_limit == Some(DEFAULT_DEVICE_LIMIT) {
+                entry.device_limit = None;
+            }
+        }
+        self.device_limit = Some(DEFAULT_DEVICE_LIMIT);
+    }
+
+    /// Card p3-limits-server: the further addresses beyond each key's limit go back to the pool, but for those a session
+    /// holds (`held`): such a one stays the key's until it is free. `desired` at limit 1 keeps none, the newest device replaces
+    /// the other there; from 2 up (and standalone) a limit of n is n devices and the one connection of apps without an id.
+    /// Returns whether any went.
+    pub fn settle_extra_ips(&mut self, held: &std::collections::HashSet<[u8; 4]>, desired: bool) -> bool {
+        let over: Vec<(String, usize)> = self
+            .passwords
+            .iter()
+            .filter(|(_, entry)| !entry.extra_ips.is_empty())
+            .filter_map(|(password, entry)| {
+                let limit = self.device_limit_of(entry, desired) as usize;
+                let keep = if desired && limit == 1 { 0 } else { limit };
+                (entry.extra_ips.len() > keep).then(|| (password.clone(), entry.extra_ips.len() - keep))
+            })
+            .collect();
+        let mut changed = false;
+        for (password, mut excess) in over {
+            let Some(entry) = self.passwords.get_mut(&password) else {
+                continue;
+            };
+            // the last given go first
+            for index in (0..entry.extra_ips.len()).rev() {
+                if excess == 0 {
+                    break;
+                }
+                if crate::tun_device::parse_ipv4(&entry.extra_ips[index]).is_some_and(|ip| held.contains(&ip)) {
+                    continue;
+                }
+                entry.extra_ips.remove(index);
+                excess -= 1;
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn resolve_routing_rule<'a>(&'a self, password: &str) -> Option<&'a RoutingRule> {
@@ -1291,32 +1402,24 @@ pub fn ip_in_pool(ip: &str) -> bool {
 // row records).
 pub fn import_ip(db: &Database, ip: &str, held: &std::collections::HashSet<[u8; 4]>) -> String {
     if ip_in_pool(ip)
-        && !db.passwords.values().any(|entry| entry.ip == ip)
-        && crate::tun_device::parse_ipv4(ip).is_none_or(|addr| !held.contains(&addr))
+        && crate::tun_device::parse_ipv4(ip)
+            .is_some_and(|addr| !held.contains(&addr) && !db.passwords.values().any(|entry| entry.addresses().any(|taken| taken == addr)))
     {
         return ip.to_owned();
     }
     get_next_ip(db, held).unwrap_or_default()
 }
 
-/// The lowest pool address no row has and none of `held` (the live sessions' addresses, B6).
+/// The lowest pool address no row has, neither as its own nor as a further one (card p3-limits-server), and none of `held`
+/// (the live sessions' addresses, B6).
 pub fn get_next_ip(db: &Database, held: &std::collections::HashSet<[u8; 4]>) -> Option<String> {
-    let mut buf = String::with_capacity(16);
-    for i in 3..=250u8 {
-        buf.clear();
-        use std::fmt::Write;
-        // swg-panel: pool base follows the instance's --tun-addr /24 (stock: 10.66.67).
-        let p = crate::swgpanel::subnet_prefix();
-        if held.contains(&[p[0], p[1], p[2], i]) {
-            continue;
-        }
-        let _ = write!(buf, "{}.{}.{}.{i}", p[0], p[1], p[2]);
-        let is_used = db.passwords.values().any(|d| d.ip == buf);
-        if !is_used {
-            return Some(buf);
-        }
-    }
-    None
+    // swg-panel: pool base follows the instance's --tun-addr /24 (stock: 10.66.67).
+    let p = crate::swgpanel::subnet_prefix();
+    let recorded: std::collections::HashSet<[u8; 4]> = db.passwords.values().flat_map(PasswordEntry::addresses).collect();
+    (3..=250u8)
+        .map(|last| [p[0], p[1], p[2], last])
+        .find(|address| !held.contains(address) && !recorded.contains(address))
+        .map(|address| std::net::Ipv4Addr::from(address).to_string())
 }
 
 pub fn resolve_session_ip(db: &Database, session_password: &str) -> Option<String> {
@@ -1371,6 +1474,7 @@ CREATE TABLE IF NOT EXISTS passwords (
     sub_uuid       TEXT    NOT NULL DEFAULT '',
     workers        INTEGER,
     device_limit   INTEGER,
+    extra_ips      TEXT    NOT NULL DEFAULT '',
     old_app_at     INTEGER,
     clock_off_at   INTEGER,
     wrap_at        INTEGER
@@ -1396,6 +1500,7 @@ CREATE TABLE IF NOT EXISTS client_groups (
     admin_uuid      TEXT NOT NULL DEFAULT '',
     sub_uuid        TEXT NOT NULL DEFAULT '',
     workers         INTEGER,
+    device_limit    INTEGER,
     vk_token        TEXT,
     vk_hashes       TEXT
 );
@@ -1499,6 +1604,12 @@ fn ensure_client_group_columns(connection: &Connection) -> Result<()> {
         connection
             .execute("ALTER TABLE client_groups ADD COLUMN workers INTEGER", [])
             .context("add workers column")?;
+    }
+    // card p3-limits-server: NULL = the server's number
+    if !columns.iter().any(|column| column == "device_limit") {
+        connection
+            .execute("ALTER TABLE client_groups ADD COLUMN device_limit INTEGER", [])
+            .context("add group device_limit column")?;
     }
     if !columns.iter().any(|column| column == "vk_token") {
         connection
@@ -1642,6 +1753,12 @@ fn ensure_password_columns(connection: &Connection) -> Result<()> {
             .execute("ALTER TABLE passwords ADD COLUMN device_limit INTEGER", [])
             .context("add device_limit column")?;
     }
+    // card p3-limits-server: with a default, so that 2.6.0, which writes named columns, still adds rows to this store
+    if !columns.iter().any(|column| column == "extra_ips") {
+        connection
+            .execute("ALTER TABLE passwords ADD COLUMN extra_ips TEXT NOT NULL DEFAULT ''", [])
+            .context("add extra_ips column")?;
+    }
     // card p3-ice-in-channel (and p3-server-panel-fixes' wrap_at): NULL = never seen; swg-noded reads the store by named
     // columns, so new ones are invisible to it
     for column in ["old_app_at", "clock_off_at", "wrap_at"] {
@@ -1750,6 +1867,7 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
         ("main_old_app_at", optional_time(db.main_old_app_at)),
         ("main_clock_off_at", optional_time(db.main_clock_off_at)),
         ("main_wrap_at", optional_time(db.main_wrap_at)),
+        ("device_limit", db.device_limit.map(|limit| limit.to_string())),
         // card p3-link-titles: only while not the default; an empty template is a row of its own (no titles)
         ("link_title", db.link_title.clone()),
         // card p3-swg-server: the accounts' state for the swg panel, only under --desired (empty otherwise: no row)
@@ -1801,8 +1919,8 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
     {
         let mut insert = transaction
             .prepare(
-                "INSERT INTO client_groups (id, name, routing_rule_id, admin_uuid, sub_uuid, workers, vk_token, vk_hashes)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                "INSERT INTO client_groups (id, name, routing_rule_id, admin_uuid, sub_uuid, workers, vk_token, vk_hashes, device_limit)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
                     routing_rule_id = excluded.routing_rule_id,
@@ -1810,7 +1928,8 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
                     sub_uuid = excluded.sub_uuid,
                     workers = excluded.workers,
                     vk_token = excluded.vk_token,
-                    vk_hashes = excluded.vk_hashes",
+                    vk_hashes = excluded.vk_hashes,
+                    device_limit = excluded.device_limit",
             )
             .context("prepare client_groups insert")?;
         for group in db.groups.values() {
@@ -1824,6 +1943,7 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
                     group.workers.map(|w| w as i64),
                     group.vk_token.as_deref(),
                     group.vk_hashes.as_deref(),
+                    group.device_limit.map(i64::from),
                 ])
                 .with_context(|| format!("write group {}", group.id))?;
         }
@@ -1931,8 +2051,8 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
                     password, ip, expires_at, down_bytes, up_bytes,
                     vk_hash, ports, is_deactivated, name, vk_hashes, vk_token_enabled,
                     dtls_port, wg_port, local_port, group_id, routing_rule_id, sub_uuid, workers, device_limit,
-                    old_app_at, clock_off_at, wrap_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+                    old_app_at, clock_off_at, wrap_at, extra_ips
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
                 ON CONFLICT(password) DO UPDATE SET
                     ip = excluded.ip,
                     expires_at = excluded.expires_at,
@@ -1954,7 +2074,8 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
                     device_limit = excluded.device_limit,
                     old_app_at = excluded.old_app_at,
                     clock_off_at = excluded.clock_off_at,
-                    wrap_at = excluded.wrap_at",
+                    wrap_at = excluded.wrap_at,
+                    extra_ips = excluded.extra_ips",
             )
             .context("prepare passwords insert")?;
         for (password, entry) in &db.passwords {
@@ -1982,6 +2103,7 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
                     entry.old_app_at,
                     entry.clock_off_at,
                     entry.wrap_at,
+                    entry.extra_ips.join(","),
                 ])
                 .with_context(|| format!("write password {}", secret_tag(password)))?;
         }
@@ -2093,6 +2215,8 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                 "main_old_app_at" => db.main_old_app_at = value.parse().ok(),
                 "main_clock_off_at" => db.main_clock_off_at = value.parse().ok(),
                 "main_wrap_at" => db.main_wrap_at = value.parse().ok(),
+                // a row that is no number is still a row: the one-time reading has been done
+                "device_limit" => db.device_limit = Some(value.parse().unwrap_or(DEFAULT_DEVICE_LIMIT)),
                 "link_title" => db.set_link_title(value),
                 _ => {}
             }
@@ -2112,7 +2236,7 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                 "SELECT password, ip, expires_at, down_bytes, up_bytes,
                         vk_hash, ports, is_deactivated, name, vk_hashes, vk_token_enabled,
                         dtls_port, wg_port, local_port, group_id, routing_rule_id, sub_uuid, workers, device_limit,
-                        old_app_at, clock_off_at, wrap_at
+                        old_app_at, clock_off_at, wrap_at, extra_ips
                  FROM passwords",
             )
             .context("prepare passwords select")?;
@@ -2160,6 +2284,15 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                 old_app_at: row.get::<_, Option<i64>>(19).ok().flatten(),
                 clock_off_at: row.get::<_, Option<i64>>(20).ok().flatten(),
                 wrap_at: row.get::<_, Option<i64>>(21).ok().flatten(),
+                extra_ips: row
+                    .get::<_, String>(22)
+                    .unwrap_or_default()
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|ip| !ip.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+                last_on: 0,
             };
             db.passwords.insert(password, entry);
         }
@@ -2189,7 +2322,7 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
     }
     {
         let mut select = connection
-            .prepare("SELECT id, name, routing_rule_id, admin_uuid, sub_uuid, workers, vk_token, vk_hashes FROM client_groups")
+            .prepare("SELECT id, name, routing_rule_id, admin_uuid, sub_uuid, workers, vk_token, vk_hashes, device_limit FROM client_groups")
             .context("prepare client_groups select")?;
         let mut rows = select.query([]).context("read client_groups")?;
         while let Some(row) = rows.next()? {
@@ -2208,6 +2341,7 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                 .and_then(|w| (3..=100).contains(&w).then_some(w as u32));
             let vk_token: Option<String> = row.get(6).ok().flatten();
             let vk_hashes: Option<String> = row.get(7).ok().flatten();
+            let device_limit = row.get::<_, Option<i64>>(8).ok().flatten().and_then(|limit| u32::try_from(limit).ok());
             db.groups.insert(
                 id.clone(),
                 ClientGroup {
@@ -2217,6 +2351,7 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                     admin_uuid,
                     sub_uuid,
                     workers,
+                    device_limit: device_limit_in_range(device_limit),
                     vk_token,
                     vk_hashes,
                 },
@@ -3660,15 +3795,103 @@ mod tests {
         persistence.wait(revision).await.unwrap();
         let restored = load_database(&directory).unwrap();
         assert_eq!(restored.passwords["limited"].device_limit, Some(7));
-        assert_eq!(restored.passwords["limited"].device_limit(), 7);
         // none stored — every password a server had before B6 — is the default 3
         assert_eq!(restored.passwords["default"].device_limit, None);
-        assert_eq!(restored.passwords["default"].device_limit(), super::DEFAULT_DEVICE_LIMIT);
+        let of = |entry: &PasswordEntry| restored.device_limit_of(entry, false);
+        assert_eq!(of(&restored.passwords["limited"]), 7);
+        assert_eq!(of(&restored.passwords["default"]), super::DEFAULT_DEVICE_LIMIT);
         // a value out of range never limits a password to 0 or 1000
-        assert_eq!(with(Some(0)).device_limit(), 3);
-        assert_eq!(with(Some(101)).device_limit(), 3);
-        assert_eq!(with(Some(100)).device_limit(), 100);
+        assert_eq!(of(&with(Some(0))), 3);
+        assert_eq!(of(&with(Some(101))), 3);
+        assert_eq!(of(&with(Some(100))), 100);
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    fn limits_dir(name: &str) -> std::path::PathBuf {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        std::env::temp_dir().join(format!("csqtt-limits-{name}-{unique}"))
+    }
+
+    /// Card p3-limits-server: 2.6.0's dialogs wrote a 3 into every key; it is read once as «no own number», at the first start.
+    #[test]
+    fn a_stored_three_is_read_as_no_own_number_once() {
+        let directory = limits_dir("once");
+        let mut db = Database::default();
+        for (password, limit) in [("three", Some(3)), ("five", Some(5)), ("none", None)] {
+            db.passwords.insert(password.into(), PasswordEntry { device_limit: limit, ..Default::default() });
+        }
+        save_database(&directory, &db).unwrap(); // a store with no server's number, as 2.6.0 leaves one
+        let mut first = load_database(&directory).unwrap();
+        assert_eq!(first.device_limit, None);
+        first.read_stored_default_limits_once();
+        let own = |db: &Database| ["three", "five", "none"].map(|password| db.passwords[password].device_limit);
+        assert_eq!((own(&first), first.device_limit), ([None, Some(5), None], Some(3)));
+        assert_eq!(first.device_limit_of(&first.passwords["three"], false), 3, "the same limit until the owner changes a default");
+        // the owner then sets a 3 of a key's own, and the server's 8: the next start changes nothing
+        first.passwords.get_mut("none").unwrap().device_limit = Some(3);
+        first.device_limit = Some(8);
+        save_database(&directory, &first).unwrap();
+        let mut second = load_database(&directory).unwrap();
+        second.read_stored_default_limits_once();
+        assert_eq!((own(&second), second.device_limit), ([None, Some(5), Some(3)], Some(8)));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    /// Card p3-limits-server: 2.6.0 runs on the store in between. It writes the columns it names (its statement, below), so
+    /// the further addresses stay — and it may give one to a new key, whose own it is then.
+    #[test]
+    fn a_store_that_went_back_to_2_6_0_gives_no_address_twice() {
+        let directory = limits_dir("back");
+        let mut db = Database { device_limit: Some(4), ..Default::default() };
+        let entry = PasswordEntry {
+            ip: "10.66.67.3".into(),
+            extra_ips: vec!["10.66.67.4".into(), "10.66.67.5".into()],
+            device_limit: Some(3),
+            ..Default::default()
+        };
+        db.passwords.insert("alice".into(), entry);
+        save_database(&directory, &db).unwrap();
+        assert_eq!(load_database(&directory).unwrap().passwords["alice"].extra_ips, ["10.66.67.4", "10.66.67.5"]);
+        let connection = rusqlite::Connection::open(directory.join("csqtt.db")).unwrap();
+        for (password, ip) in [("alice", "10.66.67.3"), ("bob", "10.66.67.4")] {
+            connection
+                .execute(
+                    "INSERT INTO passwords (
+                        password, ip, expires_at, down_bytes, up_bytes,
+                        vk_hash, ports, is_deactivated, name, vk_hashes, vk_token_enabled,
+                        dtls_port, wg_port, local_port, group_id, routing_rule_id, sub_uuid, workers, device_limit,
+                        old_app_at, clock_off_at, wrap_at
+                    ) VALUES (?1, ?2, 0, 7, 7, '', '', 0, '', '', 0, 0, 0, 0, '', '', '', NULL, 3, NULL, NULL, NULL)
+                    ON CONFLICT(password) DO UPDATE SET ip = excluded.ip, down_bytes = excluded.down_bytes,
+                        up_bytes = excluded.up_bytes, device_limit = excluded.device_limit",
+                    (password, ip),
+                )
+                .unwrap();
+        }
+        drop(connection);
+        let back = load_database(&directory).unwrap();
+        assert_eq!(back.passwords["bob"].ip, "10.66.67.4");
+        assert_eq!(back.passwords["alice"].extra_ips, ["10.66.67.5"]);
+        assert_eq!(back.device_limit, Some(4), "the server's number is a row 2.6.0 leaves alone");
+        assert_eq!(super::get_next_ip(&back, &Default::default()).as_deref(), Some("10.66.67.6"));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn the_connections_number_is_the_keys_else_its_groups_else_the_servers() {
+        let mut db = Database::default();
+        db.groups.insert("g".into(), super::ClientGroup { id: "g".into(), device_limit: Some(5), ..Default::default() });
+        let key = |group: &str, device_limit| PasswordEntry { group_id: group.into(), device_limit, ..Default::default() };
+        assert_eq!(db.device_limit_of(&key("", None), false), 3);
+        db.device_limit = Some(8);
+        assert_eq!(db.device_limit_of(&key("", None), false), 8);
+        assert_eq!(db.device_limit_of(&key("g", None), false), 5);
+        assert_eq!(db.device_limit_of(&key("g", Some(2)), false), 2);
+        db.groups.get_mut("g").unwrap().device_limit = None;
+        assert_eq!(db.device_limit_of(&key("g", None), false), 8);
+        // under swg-panel only the key's own, and an empty value is 1
+        assert_eq!(db.device_limit_of(&key("g", None), true), 1);
+        assert_eq!(db.device_limit_of(&key("g", Some(6)), true), 6);
     }
 
     #[tokio::test]
@@ -3689,6 +3912,7 @@ mod tests {
                 admin_uuid: "admin-uuid-456".to_string(),
                 sub_uuid: "sub-uuid-789".to_string(),
                 workers: Some(99),
+                device_limit: Some(6),
                 vk_token: Some("vk1.a.group_custom_token".to_string()),
                 vk_hashes: Some("group_hash_1,group_hash_2".to_string()),
                 routing_rule_id: String::new(),
@@ -3702,6 +3926,7 @@ mod tests {
         assert_eq!(restored_group.name, "Test Group");
         assert_eq!(restored_group.admin_uuid, "admin-uuid-456");
         assert_eq!(restored_group.workers, Some(99));
+        assert_eq!(restored_group.device_limit, Some(6));
         // M-169: a group's stored token is dropped at load; its hashes stay
         assert_eq!(restored_group.vk_token, None);
         assert_eq!(
