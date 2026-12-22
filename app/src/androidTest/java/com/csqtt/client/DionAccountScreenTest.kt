@@ -148,6 +148,31 @@ class DionAccountScreenTest {
         }
     }
 
+    /** The same line «По ссылкам» after a check found the VK link dead (the start leaves it out), and «С сервера» by the kept logins. */
+    @Test
+    fun theFirstLineFollowsTheLinksAStartUsesAndTheServersLogins() {
+        val link = "D".repeat(20)
+        runBlocking {
+            own.saveVkAccess(VkAccess.Hashes)
+            own.saveProvider(Provider.VK)
+            own.saveVkHashesOnly("$link,https://dion.vc/event/kqz-mtr-wpa")
+        }
+        ActivityScenario.launch(MainActivity::class.java).use {
+            compose.waitUntil(10_000) { shown("Главная") }
+            compose.waitForIdle()
+            TunnelManager.starting.value = true
+            compose.waitUntil(5_000) { shown("Получение доступа VK…") }
+            runBlocking { own.mergeVkHashCheckResults(mapOf(link to VkHashValidationStatus.Invalid)) }
+            compose.waitUntil(5_000) { shown("Получение доступа Dion…") }
+            runBlocking { own.saveVkAccess(VkAccess.Server) }
+            compose.waitUntil(5_000) { shown("Получение доступа VK…") }
+            runBlocking {
+                own.saveServerLogins("203.0.113.27:46000", "pw-twenty-seven", """{"groups": [[{"k": "d", "e": ${now + 600}}]]}""")
+            }
+            compose.waitUntil(5_000) { shown("Получение доступа Dion…") }
+        }
+    }
+
     @Test
     fun ownAccountWithNoVkAccountStartsOnThePhonesDion() = runBlocking {
         own.saveVkIdentity(VkIdentity.Account)

@@ -140,6 +140,22 @@ internal suspend fun SettingsStore.held(): Held {
     return calls.held(provider.first(), vkAccess.first(), vkIdentity.first(), vkAccessToken.first().isNotBlank(), dionUsableNow())
 }
 
+/**
+ * csqtt 2.6.1 item 16: whether a start of the selected profile made now gets its access from Dion ([profileStartsOnDion]), by
+ * what that start reads: «По ссылкам» the links it would carry ([readConnectionSource]: a link a check found dead is left
+ * out), «Свой звонок» the phone's accounts ([held]), «С сервера» the server's logins the phone keeps.
+ */
+internal suspend fun SettingsStore.startsOnDion(): Boolean {
+    val access = vkAccess.first()
+    val source = if (access == VkAccess.Around) null else readConnectionSource(this).source
+    return profileStartsOnDion(
+        access,
+        vkIdentity.first(),
+        held = if (access == VkAccess.Hashes) Held.of(source?.hashes.orEmpty(), provider.first()) else held(),
+        serverOnDion = access == VkAccess.Server && source != null && loginsOnDion(serverLogins(source.peer, source.password)),
+    )
+}
+
 /** The phone's selected Dion account can serve an own call now (card p3-dion-account): a room, or a sign-in to make one. */
 internal suspend fun SettingsStore.dionUsableNow(): Boolean = dionUsable.first()
 

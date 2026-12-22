@@ -33,6 +33,7 @@ import com.csqtt.client.ConnectionStartCache
 import com.csqtt.client.Provider
 import com.csqtt.client.VkAccess
 import com.csqtt.client.VkIdentity
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
 import com.csqtt.client.VkAccounts
 import com.csqtt.client.VkRefusal
@@ -64,9 +65,7 @@ import com.csqtt.client.answerWifiOffer
 import com.csqtt.client.TunnelStart
 import com.csqtt.client.connectionVisuals
 import com.csqtt.client.homeNotices
-import com.csqtt.client.loginsOnDion
-import com.csqtt.client.profileStartsOnDion
-import com.csqtt.client.readConnectionSource
+import com.csqtt.client.startsOnDionNow
 import com.csqtt.client.startBlocker
 import com.csqtt.client.startStage
 import com.csqtt.client.ui.components.IconBtn
@@ -189,11 +188,9 @@ internal fun HomeTab(
     val connectionLink by connection.csqttLink.collectAsStateWithLifecycle(initialValue = "")
     val connectionLinkCalls = remember(connectionLink) { com.csqtt.client.ui.legacy.utils.parseCsqttLink(connectionLink)?.calls }
     val connectionProfile by connection.selectedProfileIndex.collectAsStateWithLifecycle(initialValue = -1)
-    // csqtt 2.6.1 item 16: «С сервера»'s provider before a run says it — its server's logins as kept, read again at a run's end
-    val serverOnDion by produceState(false, connection, connectionProfile, connectionAccess, onDion == null) {
-        value = connectionAccess == VkAccess.Server &&
-            readConnectionSource(connection).source?.let { loginsOnDion(connection.serverLogins(it.peer, it.password)) } == true
-    }
+    // csqtt 2.6.1 item 16: the provider a start of the connection opens with; read only while no run says its own
+    val startsOnDion by remember(connection, onDion == null) { if (onDion == null) connection.startsOnDionNow() else emptyFlow() }
+        .collectAsStateWithLifecycle(initialValue = false)
     val vkRefused by connection.vkAccountRefused.collectAsStateWithLifecycle(initialValue = ConnectionStartCache.refused.orEmpty())
     val notifications = rememberNotificationsEnabled()
     val owners = LocalOwners.current
@@ -217,10 +214,7 @@ internal fun HomeTab(
         visuals = connectionVisuals(state, cooldown, configurationValid = start.blocker == null),
         // the run says its provider once it has its parameters; until then the connection's profile does, so a start's first
         // line is already right (csqtt 2.6.1 item 16)
-        stage = startStage(
-            state, progress, tunconf,
-            onDion ?: profileStartsOnDion(connectionAccess, connectionIdentity ?: VkIdentity.Auto, connectionHeld, serverOnDion),
-        ),
+        stage = startStage(state, progress, tunconf, onDion ?: startsOnDion),
         notices = homeNotices(
             state, notifications, wifi, start.linkMissing, subscription, vkAccounts, start.accountSelected, vkRefused, questions,
             pausedFor, fix,

@@ -4,7 +4,6 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
@@ -73,7 +72,6 @@ import com.csqtt.client.ui.components.Sheet
 import com.csqtt.client.ui.components.TextBtn
 import com.csqtt.client.ui.design.Csq
 import com.csqtt.client.ui.design.Icons
-import com.csqtt.client.ui.design.Shape
 import com.csqtt.client.ui.design.Type
 import com.csqtt.client.ui.profiles.copiedText
 import com.csqtt.client.ui.shell.LocalNav

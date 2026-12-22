@@ -324,11 +324,10 @@ internal fun runStartsOnDion(params: TunnelParams, switched: Boolean): Boolean =
 /**
  * A start of a profile on the way [access] gets its access from Dion, by what the profile holds — [runStartsOnDion]'s answer
  * before the run has its parameters (csqtt 2.6.1 item 16: until then a Dion profile's start said «Получение доступа VK…»).
- * [access] is null before the store has answered; [held]: the profile's ([SettingsStore.held]); [serverOnDion]: the logins the
- * phone keeps of its server are Dion's ([loginsOnDion]), for «С сервера».
+ * [held]: what the start would hold; [serverOnDion]: the logins the phone keeps of its server are Dion's ([loginsOnDion]), for
+ * «С сервера». [SettingsStore.startsOnDion] reads both.
  */
-internal fun profileStartsOnDion(access: VkAccess?, identity: VkIdentity, held: Held, serverOnDion: Boolean): Boolean = when (access) {
-    null -> false
+internal fun profileStartsOnDion(access: VkAccess, identity: VkIdentity, held: Held, serverOnDion: Boolean): Boolean = when (access) {
     VkAccess.Server -> serverOnDion
     else -> held.dionMain(identity)
 }

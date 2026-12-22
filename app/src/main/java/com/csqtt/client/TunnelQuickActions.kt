@@ -153,6 +153,10 @@ internal suspend fun SettingsStore.runRead(): RunRead = RunRead(
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 internal fun SettingsStore.heldNow(): Flow<Held> = writes.conflate().mapLatest { held() }.distinctUntilChanged()
 
+/** csqtt 2.6.1 item 16: [startsOnDion] of the selected profile, now and after every write of the store. */
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+internal fun SettingsStore.startsOnDionNow(): Flow<Boolean> = writes.conflate().mapLatest { startsOnDion() }.distinctUntilChanged()
+
 /** The profile's reading and its VK account, now and after every write of the store: what a run's record is compared with. */
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 internal fun SettingsStore.runReadNow(): Flow<Pair<RunRead, String>> =
