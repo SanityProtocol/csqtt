@@ -65,6 +65,34 @@ class StartStagesTest {
         assertTrue("VK first, moved to Dion", runStartsOnDion(dionFirst.copy(provider = Provider.VK), switched = true))
     }
 
+    /** csqtt 2.6.1 item 16: the first line of a start is the profile's provider's, before the run has its parameters. */
+    @Test
+    fun theFirstStageIsTheProfilesProvider() {
+        fun first(access: VkAccess, identity: VkIdentity, held: Held, serverOnDion: Boolean = false) = startStage(
+            ConnectionState.Preparing, progress = null, tunconf = false, dion = profileStartsOnDion(access, identity, held, serverOnDion),
+        )
+        val both = "vkhashAAAAAAAAAAAAAA1,https://dion.vc/event/kqz-mtr-wpa"
+        // «По ссылкам»: Dion picked with a room; VK picked; Dion picked and no room; a room alone, whatever is picked
+        assertEquals(StartStage.DionAccess, first(VkAccess.Hashes, VkIdentity.Auto, Held.of(both, Provider.DION)))
+        assertEquals(StartStage.VkAccess, first(VkAccess.Hashes, VkIdentity.Auto, Held.of(both, Provider.VK)))
+        assertEquals(StartStage.VkAccess, first(VkAccess.Hashes, VkIdentity.Auto, Held.of("vkhashAAAAAAAAAAAAAA1", Provider.DION)))
+        assertEquals(StartStage.DionAccess, first(VkAccess.Hashes, VkIdentity.Auto, Held.of("https://dion.vc/event/kqz-mtr-wpa", Provider.VK)))
+        // «Свой звонок»: as the start decides it (ownCall) for every pick, «Авторизация» and account
+        for (provider in listOf(Provider.VK, Provider.DION)) for (identity in VkIdentity.entries) {
+            for (vkSelected in listOf(false, true)) for (dionUsable in listOf(false, true)) {
+                val own = ownCall(provider, identity, vkSelected, dionUsable)
+                assertEquals(
+                    "$provider $identity vk=$vkSelected dion=$dionUsable",
+                    if (own.main == Provider.DION) StartStage.DionAccess else StartStage.VkAccess,
+                    first(VkAccess.Around, identity, own.held(vkSelected, identity)),
+                )
+            }
+        }
+        // «С сервера»: by the logins the phone keeps, whatever links the profile holds
+        assertEquals(StartStage.DionAccess, first(VkAccess.Server, VkIdentity.Auto, Held(), serverOnDion = true))
+        assertEquals(StartStage.VkAccess, first(VkAccess.Server, VkIdentity.Auto, Held.of(both, Provider.DION)))
+    }
+
     @Test
     fun theTunconfAloneLeavesOnlyTheVpn() {
         assertEquals(StartStage.Vpn, startStage(connecting, TunnelStartupStage.WAITING_FOR_CREDENTIALS, tunconf = true))

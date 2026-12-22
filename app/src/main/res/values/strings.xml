@@ -620,8 +620,7 @@
     <string name="dion_page_network">нет связи (%1$s)</string>
     <string name="dion_page_http">сервер Dion ответил %1$d</string>
     <string name="dion_page_closed">страница закрылась</string>
-    <string name="dion_phone_sign_in_note">Вход останется только в приложении — на сервер он не уйдёт. В вашем Dion появится одна встреча: не удаляйте её.</string>
-    <string name="dion_phone_signed_in">Вход в Dion выполнен, комната создана</string>
+    <string name="dion_phone_signed_in">Вход в Dion выполнен. В вашем Dion появилась встреча — не удаляйте её.</string>
     <string name="dion_phone_signed_in_no_room">Вход в Dion выполнен. Комната создастся при подключении.</string>
     <string name="dion_phone_sign_in_refused">Dion не принял вход — войдите снова</string>
     <string name="tunnel_provider">Провайдер</string>
@@ -684,7 +683,6 @@
     <string name="server_dion_paste_hint">vc-authentication-token и vc-refresh-token одного входа. Один вход — один сервер.</string>
     <string name="server_dion_paste_placeholder">vc-authentication-token=…; vc-refresh-token=…</string>
     <string name="dion_sign_in_title">Вход в Dion для сервера</string>
-    <string name="dion_sign_in_note">Вход уйдёт на ваш сервер и сразу сотрётся с телефона.</string>
     <string name="dion_sign_in_sent">Аккаунт Dion отправлен на сервер</string>
     <string name="dion_sign_in_not_sent">Не отправлено — войдите снова</string>
     <string name="home_choose_vk">Выбрать VK</string>
@@ -938,7 +936,6 @@
     <string name="vk_account_unreadable">Токен этого аккаунта не читается: войдите в него снова</string>
     <string name="vk_sign_in_title">Войдите в аккаунт VK</string>
     <string name="vk_sign_in_token">Получение токена…</string>
-    <string name="vk_sign_in_note">Войдите любым способом: токен приложение получит само.</string>
 
     <string name="turn_title">TURN-подсети</string>
     <string name="turn_sub">Через какие серверы VK идёт туннель</string>

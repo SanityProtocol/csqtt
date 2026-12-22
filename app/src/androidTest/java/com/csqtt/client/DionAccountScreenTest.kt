@@ -132,6 +132,22 @@ class DionAccountScreenTest {
         }
     }
 
+    /** csqtt 2.6.1 item 16: a start still being prepared (no run has its parameters) names the profile's Dion, not VK. */
+    @Test
+    fun aStartsFirstLineOnHomeIsDions() {
+        runBlocking { signedIn() }
+        ActivityScenario.launch(MainActivity::class.java).use {
+            compose.waitUntil(10_000) { shown("Главная") }
+            compose.waitForIdle()
+            TunnelManager.starting.value = true
+            compose.waitUntil(5_000) { shown("Получение доступа Dion…") }
+            assertTrue("VK is not named", !shown("Получение доступа VK…"))
+            // VK picked: the same moment of the start is VK's
+            runBlocking { own.saveProvider(Provider.VK) }
+            compose.waitUntil(5_000) { shown("Получение доступа VK…") }
+        }
+    }
+
     @Test
     fun ownAccountWithNoVkAccountStartsOnThePhonesDion() = runBlocking {
         own.saveVkIdentity(VkIdentity.Account)

@@ -118,7 +118,7 @@ class RiskDialogSurvivesTest {
             compose.onNodeWithText("Продолжить").performClick()
             compose.waitUntil(10_000) { answered() && shown("Войдите в аккаунт VK") }
             assertFalse(asked())
-            compose.onNode(androidx.compose.ui.test.hasContentDescription("Закрыть")).performClick()
+            compose.onNodeWithText("Отмена").performClick()
             compose.waitUntil(5_000) { !shown("Войдите в аккаунт VK") }
             compose.onNodeWithText("Токен").performScrollTo().performClick()
             compose.waitUntil(5_000) { shown("Токен VK") }

@@ -163,7 +163,8 @@ internal enum class StartStage(@StringRes val text: Int) {
  * The stage of the start [state] is in, null when it is not a start. [progress] is the running process's
  * ([TunnelManager.startProgress]; none yet while the service prepares), [tunconf] whether it sent its TUNCONF: with a
  * stream ready or the TUNCONF here, only the VPN interface is left. [dion]: the start is on Dion
- * ([TunnelManager.startOnDion]) — its access is Dion's, not VK's (card p3-ping-light, the operator 2026-12-15).
+ * ([TunnelManager.startOnDion], [profileStartsOnDion] before the run says it) — its access is Dion's, not VK's (card
+ * p3-ping-light, the operator 2026-12-15).
  */
 internal fun startStage(state: ConnectionState, progress: TunnelStartupStage?, tunconf: Boolean, dion: Boolean = false): StartStage? = when {
     state != ConnectionState.Preparing && state != ConnectionState.Connecting -> null

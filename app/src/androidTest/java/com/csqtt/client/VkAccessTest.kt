@@ -239,7 +239,7 @@ class VkAccessTest {
                 assertFalse(TunnelManager.running.value)
                 assertEquals(null, TunnelManager.failure.value)
                 compose.waitUntil(10_000) { shown("Войдите в аккаунт VK") }
-                compose.onAllNodes(hasContentDescription("Закрыть")).onLast().performClick()
+                compose.onAllNodes(hasText("Отмена")).onLast().performClick()
                 compose.waitUntil(5_000) { shown(needed) }
             }
             // «Одно подключение»: a line under the time, and its two buttons
@@ -585,9 +585,9 @@ class VkAccessTest {
                 route?.first == Routes.VK_SIGN_IN
             }
             assertEquals(LINK, Routes.vkSignInArg(route!!.second))
-            // its own ✕ closes it (the question before the first sign-in is answered in this test's setup)
+            // its own «Отмена» closes it (the question before the first sign-in is answered in this test's setup)
             compose.waitUntil(10_000) { shown("Войдите в аккаунт VK") }
-            compose.onAllNodes(hasContentDescription("Закрыть")).onLast().performClick()
+            compose.onAllNodes(hasText("Отмена")).onLast().performClick()
             compose.waitUntil(5_000) { shown(REMOVED) }
             assertEquals(VkAccess.Hashes, runBlocking { link.vkAccess.first() })
             // with an account on the phone the note has no sign-in: only «Свои хеши»

@@ -1402,17 +1402,12 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             prefs[getProfileKey(VPS_REF, profile)]?.takeIf { it in profileIndices }
 
         /**
-         * K4 (D20): the user has a server of their own, whichever profile is open: a VPS record with an address, or a
-         * profile that dials an address of its own — not a link's, and not a subscription's node (a 2.5.3 subscription
-         * slot keeps its owner mode and address until its next refresh makes it a link). «Сервер» is in the tab bar for
-         * them; a participant has four tabs (D28).
+         * K4 (D20): the user has added a server: a VPS record with an address, what «Сервер» lists ([vpsEntries]). The
+         * tab is in the bar for them; anyone else has four tabs (D28). A profile whose server's address was typed by hand
+         * is no VPS record (csqtt 2.6.1 item 6; the operator, 2026-12-22): it put the tab in the bar over «Серверов пока нет».
          */
-        internal fun userHasServer(prefs: Preferences): Boolean = profileIndices.any { index ->
-            !prefs[getProfileKey(DEPLOY_IP, index)].isNullOrBlank() ||
-                (prefs[getProfileKey(CSQTT_LINK_MODE, index)] != true &&
-                    !prefs[getProfileKey(PEER, index)].isNullOrBlank() &&
-                    prefs[getProfileKey(SUBSCRIPTION_URL, index)].isNullOrBlank())
-        }
+        internal fun userHasServer(prefs: Preferences): Boolean =
+            profileIndices.any { index -> !prefs[getProfileKey(DEPLOY_IP, index)].isNullOrBlank() }
 
         /**
          * The VPS record a settings file's server goes to for [profile]: its own, or a free one (the profile's own

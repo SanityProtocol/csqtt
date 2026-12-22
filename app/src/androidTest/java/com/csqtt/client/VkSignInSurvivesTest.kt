@@ -1,6 +1,5 @@
 package com.csqtt.client
 
-import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onLast
@@ -92,8 +91,8 @@ class VkSignInSurvivesTest {
             scenario.onActivity { activity -> routes = activity.nav.stack.map { it.route to it.arg } }
             assertEquals(under + (Routes.VK_SIGN_IN to SLOT.toString()), routes)
 
-            // its own ✕ closes it back to where it was opened from
-            compose.onAllNodes(hasContentDescription("Закрыть")).onLast().performClick()
+            // its own «Отмена» closes it back to where it was opened from
+            compose.onAllNodes(hasText("Отмена")).onLast().performClick()
             compose.waitUntil(5_000) { !shown(SIGN_IN) }
             assertTrue(if (listed) shown(ACCOUNTS) else shown("Войти в VK"))
         }

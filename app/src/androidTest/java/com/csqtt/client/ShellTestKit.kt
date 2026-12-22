@@ -167,11 +167,12 @@ internal object ShellTestKit {
     const val RECONNECT = "Переподключить"
     const val RECONNECTING = "Переподключение…"
 
-    /** A store with one link profile and no server, or with an own-server profile beside it. */
+    /** A store with a link profile and one whose server's address was typed by hand; [withServer]: a VPS record too. */
     fun backup(withServer: Boolean): String {
-        val server = if (withServer) """, {"index": 4, "peer": "203.0.113.40", "csqtt_link_mode": false}""" else ""
-        return """{"format": "${StoreBackup.FORMAT}", "version": ${StoreBackup.VERSION}, "vps": [],
-            "profiles": [{"index": 0, "csqtt_link_mode": true}$server], "settings": {"active_profile": 0}}"""
+        val server = if (withServer) """{"index": 4, "deploy_ip": "203.0.113.40", "deploy_login": "root"}""" else ""
+        return """{"format": "${StoreBackup.FORMAT}", "version": ${StoreBackup.VERSION}, "vps": [$server],
+            "profiles": [{"index": 0, "csqtt_link_mode": true}, {"index": 4, "peer": "203.0.113.40", "csqtt_link_mode": false}],
+            "settings": {"active_profile": 0}}"""
     }
 
     /**

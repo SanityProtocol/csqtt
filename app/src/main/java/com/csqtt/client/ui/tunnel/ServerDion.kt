@@ -13,8 +13,9 @@ import android.webkit.WebViewClient
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -33,6 +34,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.csqtt.client.DionPageLog
@@ -50,6 +52,7 @@ import com.csqtt.client.ui.components.FactKind
 import com.csqtt.client.ui.components.Facts
 import com.csqtt.client.ui.components.Field
 import com.csqtt.client.ui.components.IconBtn
+import com.csqtt.client.ui.components.PageWindow
 import com.csqtt.client.ui.components.Sheet
 import com.csqtt.client.ui.components.TextBtn
 import com.csqtt.client.ui.design.Csq
@@ -295,18 +298,16 @@ internal fun DionSignInDialog(profileArg: String, close: () -> Unit) {
             clearDionCookies()
         }
     }
-    DialogFrame(
-        title = stringResource(if (forPhone) R.string.dion_phone_sign_in_title else R.string.dion_sign_in_title), onDismiss = close,
-        actions = { TextBtn(stringResource(R.string.action_cancel), close) },
-    ) {
-        Text(stringResource(if (forPhone) R.string.dion_phone_sign_in_note else R.string.dion_sign_in_note), style = Type.sub, color = Csq.colors.muted)
+    PageWindow(stringResource(if (forPhone) R.string.dion_phone_sign_in_title else R.string.dion_sign_in_title), close) {
         // a page not loaded, an HTTP error, its renderer gone: the words and «Повторить» in the web view's place
         val cause = failed
         if (cause != null) {
-            Text(stringResource(R.string.dion_page_failed, cause), style = Type.body, color = Csq.colors.text)
-            Btn(stringResource(R.string.server_retry), { attempt++ }, kind = BtnKind.Tonal)
+            Column(Modifier.padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(stringResource(R.string.dion_page_failed, cause), style = Type.body, color = Csq.colors.text, textAlign = TextAlign.Center)
+                Btn(stringResource(R.string.server_retry), { attempt++ }, kind = BtnKind.Tonal)
+            }
         } else {
-            key(webView) { AndroidView(factory = { webView }, modifier = Modifier.fillMaxWidth().height(460.dp)) }
+            key(webView) { AndroidView(factory = { webView }, modifier = Modifier.fillMaxSize()) }
         }
     }
 }

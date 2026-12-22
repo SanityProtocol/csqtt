@@ -178,7 +178,7 @@ class VkAccountWhileConnectedTest {
             // in to meanwhile
             compose.onNodeWithText("Войти в другой аккаунт").performScrollTo().performClick()
             compose.waitUntil(10_000) { shown(SIGN_IN) }
-            compose.onAllNodes(hasContentDescription("Закрыть")).onLast().performClick()
+            compose.onAllNodes(hasText("Отмена")).onLast().performClick()
             compose.waitUntil(5_000) { !shown(SIGN_IN) }
             assertEquals(token('c'), stored())
 

@@ -322,6 +322,18 @@ internal fun runStartsOnDion(params: TunnelParams, switched: Boolean): Boolean =
     if (params.vkHashMode == CsqttConstants.VkAutoHash.MODE_SERVER) loginsOnDion(params.serverLogins) else coreOnDion(params, switched)
 
 /**
+ * A start of a profile on the way [access] gets its access from Dion, by what the profile holds — [runStartsOnDion]'s answer
+ * before the run has its parameters (csqtt 2.6.1 item 16: until then a Dion profile's start said «Получение доступа VK…»).
+ * [access] is null before the store has answered; [held]: the profile's ([SettingsStore.held]); [serverOnDion]: the logins the
+ * phone keeps of its server are Dion's ([loginsOnDion]), for «С сервера».
+ */
+internal fun profileStartsOnDion(access: VkAccess?, identity: VkIdentity, held: Held, serverOnDion: Boolean): Boolean = when (access) {
+    null -> false
+    VkAccess.Server -> serverOnDion
+    else -> held.dionMain(identity)
+}
+
+/**
  * The server's logins (shared/turn_logins.rs `Logins`) are Dion's: the first group's first login says `k: "d"`. None, or
  * unreadable: not Dion — VK is the server's own calls' default.
  */
@@ -542,7 +554,7 @@ object TunnelManager {
     private var startSwitched = false
 
     private fun publishStartOnDion() {
-        startOnDion.value = currentParams?.let { runStartsOnDion(it, startSwitched) } ?: false
+        startOnDion.value = currentParams?.let { runStartsOnDion(it, startSwitched) }
     }
 
     // Card p3-apply-bar: what the run's start read of its profile (RunRead), beside the parameters made from it. Set
@@ -680,9 +692,10 @@ object TunnelManager {
     /**
      * Card p3-ping-light (PL-9, the operator 2026-12-15): the run's access is Dion's, so the line under «Подключение…» names
      * Dion. Set from the run's parameters ([runStartsOnDion]) as they are set, at each new process, and at the core's move
-     * to the other provider (`PROVIDER`).
+     * to the other provider (`PROVIDER`). Null while no run has its parameters — a start still being prepared too: the
+     * profile says it then ([profileStartsOnDion]).
      */
-    internal val startOnDion = MutableStateFlow(false)
+    internal val startOnDion = MutableStateFlow<Boolean?>(null)
     /** This process sent its TUNCONF: of a start, only the VPN interface is left. */
     internal val tunconfHere: StateFlow<Boolean> = tunconfThisProcess
     /** P3 §1.9: at rest, where a stream count is no news. */
