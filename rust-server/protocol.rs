@@ -5387,7 +5387,8 @@ fn newest_replaces(db: &Database, access: &CredentialAccess) -> bool {
 
 /// Card p3-limits-server: the streams a client is told and holds. «Потоки» is a cap: the smaller of the client's own count and
 /// the limit. Its count is GETCONF's field 5 first (the run's own number, on every stream), else the one agreed before, so
-/// that a count agreed under an older, lower limit does not outlive it; a client that says neither gets the limit.
+/// that a raised limit is not held down by a count agreed under the lower one; a client that says neither gets the limit.
+/// With no limit the agreed count comes first, as before the card.
 fn effective_streams(limit: Option<u16>, asked: u16, agreed: u16) -> u16 {
     let agreed = Some(agreed).filter(|count| (3..=MAX_STREAM_WORKERS_U16).contains(count));
     let asked = Some(asked).filter(|count| *count > 0);
@@ -6074,16 +6075,6 @@ pub fn held_addresses_without(app: &Arc<App>, gone: &[String]) -> std::collectio
         .collect()
 }
 
-/// Card p3-limits-server: a new key's address — the lowest free one, and with the pool full one of the key longest off
-/// ([reclaim_idle_addresses]). Empty when none is left: the key then gets one when it connects.
-pub fn new_key_address(app: &Arc<App>, db: &mut Database, gone: &[String]) -> String {
-    let free = |db: &Database| get_next_ip(db, &held_addresses_without(app, gone));
-    if let Some(ip) = free(db) {
-        return ip;
-    }
-    if reclaim_idle_addresses(app, db, now()) { free(db).unwrap_or_default() } else { String::new() }
-}
-
 /// B6: the tunnel address of a session of `password`'s `device`, chosen under the db write lock (`db`): the one the device
 /// already has; else the one it had last (`remembered`) while it is the password's and free; else the password's own — the
 /// row's, `.2` for the owner — or a further one of its row, the first no other device of it holds; else the lowest free pool
@@ -6293,7 +6284,7 @@ fn evict_device(app: &Arc<App>, password: &str, device: DeviceKey, why: &str) {
 /// B6b: the pool is full: the stalest silent device holding an address no other row records (the owner's further devices'),
 /// or one of this password's `own` (a silent old run of the same phone: an app updated from 2.5 is a new device beside its
 /// old run's legacy sessions), so that a device that carries gets an address before one that vanished keeps it. A further
-/// address of another key is that key's, and goes back by [reclaim_idle_addresses] alone.
+/// address of another key is that key's, and goes back ahead of need (`Database::give_back_idle_extra_ips`).
 fn stalest_silent_extra_device(
     app: &Arc<App>,
     db: &Database,
@@ -6324,56 +6315,6 @@ fn stalest_silent_extra_device(
         .filter(|(_, (last_inbound, extra))| *extra && now.saturating_sub(*last_inbound) >= DEVICE_LIVE_SECS)
         .min_by_key(|(_, (last_inbound, _))| *last_inbound)
         .map(|(owner, _)| owner)
-}
-
-/// Card p3-limits-server: how long no device of a key has been on before a full pool takes its further addresses back. The
-/// swg panel routes by address and hears of a change at the next sync or two, so one freed at once could reach another user
-/// while the panel still takes it for the first.
-const EXTRA_ADDRESS_IDLE_SECS: i64 = 3_600;
-
-/// Card p3-limits-server: the pool is full: the key longest off, at least [EXTRA_ADDRESS_IDLE_SECS], gives its further
-/// addresses back; what is left of a device on one of them ends first. A key not seen since the server started counts from
-/// the start. Returns whether a key gave any.
-fn reclaim_idle_addresses(app: &Arc<App>, db: &mut Database, now: i64) -> bool {
-    let mut live: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
-    for entry in app.sessions.iter() {
-        let session = entry.value();
-        if lock_unpoison(&session.tunnel_ip).is_some() {
-            let on = live.entry(session.password.clone()).or_insert(0);
-            *on = (*on).max(session.last_inbound.load(Ordering::Relaxed) as i64);
-        }
-    }
-    let longest_off = db
-        .passwords
-        .iter()
-        .filter(|(_, entry)| !entry.extra_ips.is_empty())
-        .map(|(password, entry)| (entry.last_on.max(app.started).max(live.get(password).copied().unwrap_or(0)), password))
-        .filter(|(on, _)| now.saturating_sub(*on) >= EXTRA_ADDRESS_IDLE_SECS)
-        .min()
-        .map(|(_, password)| password.clone());
-    let Some(password) = longest_off else {
-        return false;
-    };
-    let Some(entry) = db.passwords.get_mut(&password) else {
-        return false;
-    };
-    let freed: Vec<[u8; 4]> = entry.extra_ips.drain(..).filter_map(|ip| crate::tun_device::parse_ipv4(&ip)).collect();
-    let left: std::collections::HashSet<DeviceKey> = app
-        .sessions
-        .iter()
-        .filter(|session| session.password == password && lock_unpoison(&session.tunnel_ip).is_some_and(|ip| freed.contains(&ip)))
-        .map(|session| session.device)
-        .collect();
-    for device in left {
-        evict_device(app, &password, device, "the address pool is full, and the key has been off for an hour");
-    }
-    log_event(
-        app,
-        "INFO",
-        "SESSION",
-        &format!("The address pool is full: password {} gave {} further address(es) back", secret_tag(&password), freed.len()),
-    );
-    true
 }
 
 async fn handle_getconf(
@@ -6722,22 +6663,10 @@ async fn handle_getconf(
                             &mut changed,
                         );
                     }
-                    if ip_str.is_empty() && reclaim_idle_addresses(app, &mut db, now()) {
-                        changed = true;
-                        ip_str = device_tunnel_ip(
-                            app,
-                            &mut db,
-                            &access,
-                            password,
-                            device,
-                            remembered,
-                            session.id,
-                            &mut changed,
-                        );
-                    }
                     if let Some(ip) = crate::tun_device::parse_ipv4(&ip_str) {
                         *lock_unpoison(&session.tunnel_ip) = Some(ip);
                         epoch.remember(device, ip);
+                        db.address_used.insert(ip, now());
                     }
                     purge_stale_password_sessions(
                         app,
@@ -7060,11 +6989,10 @@ pub async fn flush_traffic(app: &Arc<App>) {
         let session = entry.value();
         let up = session.up_bytes.swap(0, Ordering::Relaxed);
         let down = session.down_bytes.swap(0, Ordering::Relaxed);
-        // card p3-limits-server: when a device of the key was last on (`reclaim_idle_addresses`)
-        if lock_unpoison(&session.tunnel_ip).is_some()
-            && let Some(entry) = db.passwords.get_mut(&session.password)
-        {
-            entry.last_on = entry.last_on.max(session.last_inbound.load(Ordering::Relaxed) as i64);
+        // card p3-limits-server: when the address was last used (`give_back_idle_extra_ips`, below)
+        if let Some(ip) = *lock_unpoison(&session.tunnel_ip) {
+            let last = session.last_inbound.load(Ordering::Relaxed) as i64;
+            db.address_used.entry(ip).and_modify(|used| *used = last.max(*used)).or_insert(last);
         }
         if up == 0 && down == 0 {
             continue;
@@ -7086,6 +7014,29 @@ pub async fn flush_traffic(app: &Arc<App>) {
                 up_bytes: db.main_up_bytes,
                 down_bytes: db.main_down_bytes,
             });
+        }
+    }
+    if db.passwords.values().any(|entry| !entry.extra_ips.is_empty()) {
+        let given_back = db.give_back_idle_extra_ips(&held_addresses(app), app.started, now());
+        for (password, address) in &given_back {
+            let silent: std::collections::HashSet<DeviceKey> = app
+                .sessions
+                .iter()
+                .filter(|session| session.password == *password && *lock_unpoison(&session.tunnel_ip) == Some(*address))
+                .map(|session| session.device)
+                .collect();
+            for device in silent {
+                evict_device(app, password, device, "the address pool is nearly full, and it sent nothing for an hour");
+            }
+            log_event(
+                app,
+                "INFO",
+                "SESSION",
+                &format!("The address pool is nearly full: password {} gave an unused further address back", secret_tag(password)),
+            );
+        }
+        if !given_back.is_empty() {
+            app.db_persistence.submit(db.clone());
         }
     }
     drop(db);

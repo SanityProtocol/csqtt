@@ -40,8 +40,13 @@ impl Answer {
 
 impl Server {
     fn with(db: Database, by_swg: bool) -> Self {
+        Self::with_start(db, by_swg, now())
+    }
+
+    fn with_start(db: Database, by_swg: bool, started: i64) -> Self {
         crate::swgpanel::TEST_RUN_BY_SWG.with(|word| word.set(Some(by_swg)));
-        let app = crate::web_panel::tests::router_app("");
+        let mut app = crate::web_panel::tests::router_app("");
+        Arc::get_mut(&mut app).unwrap().started = started;
         let (handle, sent) = DataplaneHandle::unattended();
         assert!(app.dataplane.set(handle).is_ok());
         *app.db.try_write().unwrap() = Database { main_password: "owner-main-password".into(), ..db };
@@ -101,7 +106,16 @@ impl Server {
     }
 
     async fn new_key(&self) -> String {
-        new_key_address(&self.app, &mut *self.app.db.write().await, &[])
+        get_next_ip(&*self.app.db.read().await, &held_addresses(&self.app)).unwrap_or_default()
+    }
+
+    /// An address was last used, or given back, this many seconds ago.
+    async fn used(&self, last: u8, ago: i64) {
+        self.app.db.write().await.address_used.insert([10, 66, 67, last], now() - ago);
+    }
+
+    async fn given_back(&self, last: u8, ago: i64) {
+        assert!(self.app.db.write().await.address_given_back.insert([10, 66, 67, last], now() - ago).is_some());
     }
 
     async fn desired(&self, passwords: serde_json::Value) {
@@ -206,6 +220,8 @@ async fn a_lowered_limit_cuts_nobody_and_gives_the_spare_address_back_once_free(
     assert!(server.on(&again) && !server.on(&b));
     server.desired(one(1)).await;
     assert!(server.extras("alice").await.is_empty());
+    assert_eq!(server.new_key().await, pool(5), "it rests: the swg panel may still route it as hers");
+    server.given_back(4, 120).await;
     assert_eq!(server.new_key().await, pool(4));
 }
 
@@ -220,6 +236,7 @@ async fn a_phone_never_returns_to_an_address_that_became_another_keys() {
     server.stop(&b);
     // the limit is lowered with both off: the address goes back, and to bob, who has not connected yet
     server.desired(serde_json::json!([{"password": "alice", "device_limit": 1}])).await;
+    server.given_back(4, 120).await;
     server.desired(serde_json::json!([{"password": "alice", "device_limit": 2}, {"password": "bob"}])).await;
     assert_eq!(server.app.db.read().await.passwords["bob"].ip, pool(4));
     assert_eq!(server.connect("alice", B, 3).await.ip(), pool(3));
@@ -244,58 +261,118 @@ async fn a_deleted_keys_addresses_are_free_and_its_phones_are_cut() {
     server.every_address_is_one_devices().await;
 }
 
-fn full_pool(alice: PasswordEntry) -> Database {
+/// Every pool address recorded: alice has .3 and `further` more from .4 on, each other key one of its own.
+fn full_pool(further: u8) -> Database {
     let mut db = Database::default();
-    let taken: Vec<[u8; 4]> = alice.addresses().collect();
-    for last in (3..=250u8).filter(|last| !taken.contains(&[10, 66, 67, *last])) {
+    let alice = PasswordEntry {
+        ip: pool(3),
+        extra_ips: (4..4 + further).map(pool).collect(),
+        device_limit: Some(100),
+        ..Default::default()
+    };
+    db.passwords.insert("alice".into(), alice);
+    for last in 4 + further..=250 {
         let entry = PasswordEntry { ip: pool(last), device_limit: Some(2), ..Default::default() };
         db.passwords.insert(format!("key-{last}"), entry);
     }
-    db.passwords.insert("alice".into(), alice);
     db
 }
 
 #[tokio::test]
-async fn a_full_pool_takes_a_further_address_back_from_a_key_off_for_an_hour_only() {
-    let alice = |last_on: i64| PasswordEntry {
-        ip: pool(3),
-        extra_ips: vec![pool(4)],
-        device_limit: Some(2),
-        last_on,
-        ..Default::default()
-    };
-    // off for less than an hour: hers still, the second phone of another key waits
-    let mut server = Server::with(full_pool(alice(now() - 3_000)), true);
-    assert_eq!(server.connect("key-9", A, 1).await.ip(), pool(9));
-    assert!(server.connect("key-9", B, 2).await.line.starts_with("NOCONF"));
-    assert_eq!(server.new_key().await, "");
+async fn a_further_address_unused_for_an_hour_goes_back_ahead_of_need_and_rests() {
+    let mut server = Server::with(full_pool(2), true);
+    // alice's first phone stays on; .4 was used 50 minutes ago, .5 an hour ago
+    let a = server.connect("alice", A, 1).await;
+    server.used(4, 3_000).await;
+    server.used(5, 3_600).await;
+    flush_traffic(&server.app).await;
     assert_eq!(server.extras("alice").await, [pool(4)]);
-    // on right now, whatever the flush has stamped: hers
-    let mut server = Server::with(full_pool(alice(0)), true);
-    server.connect("alice", A, 1).await;
+    assert!(server.on(&a));
+    let mut stored = Vec::new();
+    for _ in 0..100 {
+        stored = crate::model::load_database(&server.app.config_dir).unwrap().passwords["alice"].extra_ips.clone();
+        if stored.len() == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(stored, [pool(4)], "the node reads the store");
+    // it rests first, the swg panel may still route it as alice's; then it is anyone's
     server.connect("key-9", A, 2).await;
     assert!(server.connect("key-9", B, 3).await.line.starts_with("NOCONF"));
-    assert_eq!(server.extras("alice").await, [pool(4)]);
-    // off for longer: it goes to the phone that connects, and alice keeps her own
-    let mut server = Server::with(full_pool(alice(now() - 3_700)), true);
-    server.connect("key-9", A, 1).await;
-    assert_eq!(server.connect("key-9", B, 2).await.ip(), pool(4));
-    assert!(server.extras("alice").await.is_empty());
-    assert_eq!(server.connect("alice", A, 3).await.ip(), pool(3));
+    assert_eq!(server.new_key().await, "");
+    assert_eq!(crate::model::import_ip(&*server.app.db.read().await, &pool(5), &Default::default()), "");
+    server.given_back(5, 119).await;
+    assert_eq!(server.new_key().await, "");
+    server.given_back(5, 120).await;
+    assert_eq!(server.new_key().await, pool(5));
+    assert_eq!(server.connect("key-9", B, 4).await.ip(), pool(5));
     server.every_address_is_one_devices().await;
-    // or to a new key
-    let server = Server::with(full_pool(alice(now() - 3_700)), true);
-    assert_eq!(server.new_key().await, pool(4));
-    assert!(server.extras("alice").await.is_empty());
 }
 
 #[tokio::test]
-async fn the_flush_stamps_when_a_key_was_last_on() {
-    let mut server = Server::new(&[("alice", "10.66.67.3", None)], true);
-    let a = server.connect("alice", A, 1).await;
-    a.session.last_inbound.store(1_234, Ordering::Relaxed);
+async fn only_as_many_go_back_as_are_missing_the_longest_unused_first() {
+    let server = Server::with(full_pool(12), true);
+    for last in 4..16 {
+        server.used(last, 4_000 + i64::from(last)).await;
+    }
+    for _ in 0..3 {
+        flush_traffic(&server.app).await; // the resting ones count as free: no more go on the next passes
+        assert_eq!(server.extras("alice").await, [4, 5, 6, 7].map(pool));
+    }
+    // with eight addresses free nothing goes back, however long unused
+    let mut db = full_pool(12);
+    for last in 243..=250 {
+        db.passwords.remove(&format!("key-{last}"));
+    }
+    let server = Server::with(db, true);
+    server.used(4, 1_000_000).await;
     flush_traffic(&server.app).await;
-    assert_eq!(server.app.db.read().await.passwords["alice"].last_on, 1_234);
+    assert_eq!(server.extras("alice").await.len(), 12);
+}
+
+/// After a start nothing is stamped: ten minutes without a holder are enough, and what a phone came back to stays.
+#[tokio::test]
+async fn after_a_restart_a_full_pool_has_addresses_again_in_ten_minutes() {
+    let mut server = Server::with_start(full_pool(3), true, now() - 590);
+    let a = server.connect("alice", A, 1).await;
+    let b = server.connect("alice", B, 2).await;
+    assert_eq!((a.ip(), b.ip()), (pool(3), pool(4)));
+    flush_traffic(&server.app).await;
+    assert_eq!(server.extras("alice").await.len(), 3);
+    let db = server.app.db.read().await.clone();
+    let mut server = Server::with_start(Database { address_used: Default::default(), ..db }, true, now() - 600);
+    let b = server.connect("alice", B, 3).await;
+    let a = server.connect("alice", A, 4).await;
+    assert_eq!((b.ip(), a.ip()), (pool(3), pool(4)));
+    flush_traffic(&server.app).await;
+    assert!(server.on(&a) && server.on(&b));
+    assert_eq!(server.extras("alice").await, [pool(4)]);
+    server.given_back(5, 120).await;
+    server.given_back(6, 120).await;
+    // a new key and another key's first second phone
+    server.app.db.write().await.passwords.insert("new".into(), PasswordEntry { ip: pool(5), ..Default::default() });
+    server.connect("key-9", A, 5).await;
+    assert_eq!(server.connect("key-9", B, 6).await.ip(), pool(6));
+    server.every_address_is_one_devices().await;
+}
+
+#[tokio::test]
+async fn a_device_silent_for_an_hour_ends_with_its_address_and_a_short_visit_counts_as_use() {
+    let mut server = Server::with(full_pool(1), true);
+    let a = server.connect("alice", A, 1).await;
+    let b = server.connect("alice", B, 2).await;
+    assert_eq!(b.ip(), pool(4));
+    // on and off again between two flushes
+    server.stop(&b);
+    flush_traffic(&server.app).await;
+    assert_eq!(server.extras("alice").await, [pool(4)]);
+    // a phone that vanished: its session is still here, an hour silent
+    let b = server.connect("alice", B, 3).await;
+    b.session.last_inbound.store(now() as u64 - 3_600, Ordering::Relaxed);
+    server.used(4, 3_600).await;
+    flush_traffic(&server.app).await;
+    assert!(server.extras("alice").await.is_empty() && !server.on(&b) && server.on(&a));
 }
 
 /// desired.json of a panel and node before the card names neither number: one device a key, the newest replacing the other,

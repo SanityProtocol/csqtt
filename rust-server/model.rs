@@ -191,10 +191,6 @@ pub struct PasswordEntry {
     /// it beside `ip`
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_ips: Vec<String>,
-    /// Card p3-limits-server: when (Unix s) a device of the key was last on, stamped by the traffic flush; in memory only, so
-    /// a reader takes the server's start for a key not seen since
-    #[serde(skip)]
-    pub last_on: i64,
     /// Card p3-ice-in-channel (plan §3b.2): the last time (Unix s) a DTLS session of the key was made by a client that
     /// sends no ICE checks (no `i1` in its GETCONF) — a key the lock would cut; written at most once an hour
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -209,7 +205,7 @@ pub struct PasswordEntry {
     pub wrap_at: Option<i64>,
 }
 
-/// B6b: a password's device limit when none is stored (the operator, 2026-11-23: a new peer starts at 3).
+/// B6b: the server's connections number until its owner sets one (the operator, 2026-11-23: a new peer starts at 3).
 pub const DEFAULT_DEVICE_LIMIT: u32 = 3;
 /// B6b: the range an owner may set.
 pub const DEVICE_LIMIT_RANGE: std::ops::RangeInclusive<u32> = 1..=100;
@@ -217,6 +213,18 @@ pub const DEVICE_LIMIT_RANGE: std::ops::RangeInclusive<u32> = 1..=100;
 /// The limit under `--desired` where desired.json names none: only an older panel or node leaves it out, and today's one
 /// device per password is what it expects.
 pub const DESIRED_DEVICE_LIMIT: u32 = 1;
+
+/// Card p3-limits-server: the pool addresses kept free ahead of need, so that a phone does not meet a pool that idle further
+/// addresses fill: its app stops on NOCONF.
+pub const FREE_ADDRESSES_KEPT: usize = 8;
+/// How long no device has used a further address before it may go back to the pool.
+pub const EXTRA_ADDRESS_IDLE_SECS: i64 = 3_600;
+/// The same for one not used since the server's start: a phone that was on has connected again by then.
+pub const EXTRA_ADDRESS_IDLE_AFTER_START_SECS: i64 = 600;
+/// How long a further address given back is nobody's: the swg panel routes by address and hears of a change at the node's next
+/// sync or two, and until then a new holder would get the first one's networks and route. NOT a guarantee: a node that does
+/// not sync (the panel unreachable, swg-noded stopped) keeps the old map for longer, which only the node's side can close.
+pub const EXTRA_ADDRESS_REST_SECS: i64 = 120;
 
 /// A stored or received connections number, none when out of range.
 pub fn device_limit_in_range(limit: Option<u32>) -> Option<u32> {
@@ -427,6 +435,13 @@ pub struct Database {
     /// (`read_stored_default_limits_once`)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_limit: Option<u32>,
+    /// Card p3-limits-server, in memory only: when (Unix s) a device last used each address, stamped when it gets it and by the
+    /// traffic flush; none: not since the server's start
+    #[serde(skip)]
+    pub address_used: std::collections::HashMap<[u8; 4], i64>,
+    /// Card p3-limits-server, in memory only: when a key's further address was given back (`EXTRA_ADDRESS_REST_SECS`)
+    #[serde(skip)]
+    pub address_given_back: std::collections::HashMap<[u8; 4], i64>,
     /// «Звонки VK» of the server (plan VK-ACCOUNT-ENTRY §4a, §4c): "hashes" = «По хешам», "server" = «С сервера», anything
     /// else (empty) = «Свой звонок», the default; written into its links only when it is not the default (`calls=…`)
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -739,6 +754,46 @@ impl Database {
         self.device_limit = Some(DEFAULT_DEVICE_LIMIT);
     }
 
+    /// Card p3-limits-server: whether an address was given back too short a time ago to be given again.
+    fn address_rests(&self, address: &[u8; 4], now: i64) -> bool {
+        self.address_given_back.get(address).is_some_and(|at| (0..EXTRA_ADDRESS_REST_SECS).contains(&(now - at)))
+    }
+
+    /// Card p3-limits-server: with fewer than [FREE_ADDRESSES_KEPT] pool addresses free (a resting one counts: it is on its
+    /// way), as many further addresses as are missing go back, the longest unused first, each unused for
+    /// [EXTRA_ADDRESS_IDLE_SECS], also while another device of its key is on. `held` may hold one of them: a device silent for
+    /// that long, whose sessions the caller ends. Returns the keys and their addresses.
+    pub fn give_back_idle_extra_ips(
+        &mut self,
+        held: &std::collections::HashSet<[u8; 4]>,
+        started: i64,
+        now: i64,
+    ) -> Vec<(String, [u8; 4])> {
+        self.address_given_back.retain(|_, at| (0..EXTRA_ADDRESS_REST_SECS).contains(&(now - *at)));
+        let recorded: std::collections::HashSet<[u8; 4]> = self.passwords.values().flat_map(PasswordEntry::addresses).collect();
+        let free = pool_addresses().filter(|address| !held.contains(address) && !recorded.contains(address)).count();
+        let mut idle: Vec<(Option<i64>, [u8; 4], String)> = self
+            .passwords
+            .iter()
+            .flat_map(|(password, entry)| entry.extra_ips.iter().map(move |ip| (password, ip)))
+            .filter_map(|(password, ip)| Some((password, crate::tun_device::parse_ipv4(ip)?)))
+            .map(|(password, address)| (self.address_used.get(&address).copied(), address, password.clone()))
+            .filter(|(used, ..)| match used {
+                Some(used) => now - used >= EXTRA_ADDRESS_IDLE_SECS,
+                None => now - started >= EXTRA_ADDRESS_IDLE_AFTER_START_SECS,
+            })
+            .collect();
+        idle.sort();
+        idle.truncate(FREE_ADDRESSES_KEPT.saturating_sub(free));
+        for (_, address, password) in &idle {
+            if let Some(entry) = self.passwords.get_mut(password) {
+                entry.extra_ips.retain(|ip| crate::tun_device::parse_ipv4(ip) != Some(*address));
+            }
+            self.address_given_back.insert(*address, now);
+        }
+        idle.into_iter().map(|(_, address, password)| (password, address)).collect()
+    }
+
     /// Card p3-limits-server: the further addresses beyond each key's limit go back to the pool, but for those a session
     /// holds (`held`): such a one stays the key's until it is free. `desired` at limit 1 keeps none, the newest device replaces
     /// the other there; from 2 up (and standalone) a limit of n is n devices and the one connection of apps without an id.
@@ -764,10 +819,12 @@ impl Database {
                 if excess == 0 {
                     break;
                 }
-                if crate::tun_device::parse_ipv4(&entry.extra_ips[index]).is_some_and(|ip| held.contains(&ip)) {
+                let address = crate::tun_device::parse_ipv4(&entry.extra_ips[index]);
+                if address.is_some_and(|ip| held.contains(&ip)) {
                     continue;
                 }
                 entry.extra_ips.remove(index);
+                self.address_given_back.extend(address.map(|address| (address, now())));
                 excess -= 1;
                 changed = true;
             }
@@ -1398,27 +1455,31 @@ pub fn ip_in_pool(ip: &str) -> bool {
 // The address an IMPORTED client gets: its own only when it is in this server's pool and no client already has it —
 // an export merged into a server with clients (or two clients of one export on one address) gave two clients one
 // tunnel address, and each broke the other's traffic. Clients are inserted one by one, so earlier ones in the same
-// import count as taken. `held`: the addresses live sessions hold (B6: a password's other devices hold pool addresses no
+// import count as taken. `held`: the addresses live sessions hold (B6: the owner's further devices hold pool addresses no
 // row records).
 pub fn import_ip(db: &Database, ip: &str, held: &std::collections::HashSet<[u8; 4]>) -> String {
     if ip_in_pool(ip)
         && crate::tun_device::parse_ipv4(ip)
-            .is_some_and(|addr| !held.contains(&addr) && !db.passwords.values().any(|entry| entry.addresses().any(|taken| taken == addr)))
+            .is_some_and(|addr| !held.contains(&addr) && !db.address_rests(&addr, now()) && !db.passwords.values().any(|entry| entry.addresses().any(|taken| taken == addr)))
     {
         return ip.to_owned();
     }
     get_next_ip(db, held).unwrap_or_default()
 }
 
-/// The lowest pool address no row has, neither as its own nor as a further one (card p3-limits-server), and none of `held`
-/// (the live sessions' addresses, B6).
-pub fn get_next_ip(db: &Database, held: &std::collections::HashSet<[u8; 4]>) -> Option<String> {
-    // swg-panel: pool base follows the instance's --tun-addr /24 (stock: 10.66.67).
+/// The addresses keys get: .3–.250 of this server's /24 (swg-panel: the instance's --tun-addr; stock: 10.66.67).
+fn pool_addresses() -> impl Iterator<Item = [u8; 4]> {
     let p = crate::swgpanel::subnet_prefix();
+    (3..=250u8).map(move |last| [p[0], p[1], p[2], last])
+}
+
+/// The lowest pool address no row has, neither as its own nor as a further one (card p3-limits-server), none of `held`
+/// (the live sessions' addresses, B6) and none given back a moment ago.
+pub fn get_next_ip(db: &Database, held: &std::collections::HashSet<[u8; 4]>) -> Option<String> {
+    let now = now();
     let recorded: std::collections::HashSet<[u8; 4]> = db.passwords.values().flat_map(PasswordEntry::addresses).collect();
-    (3..=250u8)
-        .map(|last| [p[0], p[1], p[2], last])
-        .find(|address| !held.contains(address) && !recorded.contains(address))
+    pool_addresses()
+        .find(|address| !held.contains(address) && !recorded.contains(address) && !db.address_rests(address, now))
         .map(|address| std::net::Ipv4Addr::from(address).to_string())
 }
 
@@ -2292,7 +2353,6 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                     .filter(|ip| !ip.is_empty())
                     .map(str::to_owned)
                     .collect(),
-                last_on: 0,
             };
             db.passwords.insert(password, entry);
         }

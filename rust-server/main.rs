@@ -2046,7 +2046,7 @@ async fn swgpanel_reconcile_desired(app: &Arc<App>, path: &std::path::Path) -> O
                     // as the stock web panel's client_create: the address and the subscription id are given here. Skips
                     // the addresses in use, but for those of the passwords removed above, whose sessions end below: a peer
                     // deleted and another added in one update still gives the freed address at once
-                    let ip = protocol::new_key_address(app, &mut db, &removed);
+                    let ip = model::get_next_ip(&db, &protocol::held_addresses_without(app, &removed)).unwrap_or_default();
                     db.passwords.insert(
                         (*pw).to_owned(),
                         model::PasswordEntry {

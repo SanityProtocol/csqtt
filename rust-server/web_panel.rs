@@ -2274,7 +2274,7 @@ async fn clients_create(
             now().saturating_add(request.days.saturating_mul(86400))
         };
         let sub_uuid = model::random_uuid_v4();
-        let ip = crate::protocol::new_key_address(&state.app, &mut db, &[]);
+        let ip = model::get_next_ip(&db, &crate::protocol::held_addresses(&state.app)).unwrap_or_default();
         db.passwords.insert(
             password.clone(),
             PasswordEntry {
@@ -4468,7 +4468,7 @@ async fn group_admin_client_create(
         0
     };
     let sub_uuid = model::random_uuid_v4();
-    let ip = crate::protocol::new_key_address(&state.app, &mut db, &[]);
+    let ip = model::get_next_ip(&db, &crate::protocol::held_addresses(&state.app)).unwrap_or_default();
     let entry = model::PasswordEntry {
         ip,
         expires_at,
@@ -15333,16 +15333,16 @@ pub(crate) mod tests {
         }
         assert_eq!(body(super::settings_get(State(state())).await.into_response()).await["device_limit"], 8);
 
-        // an export and an import on another server: a 3 of a key's own stays one, from a clients-only file too
+        // an export and an import on another server: a 3 of a key's own stays one, also where the file has no server's number
         assert_eq!(update("with-own-number-1", Some(3)).await.status(), ok);
         let exported = body(super::api_export_get(State(state())).await.into_response()).await;
         assert_eq!((&exported["version"], &exported["device_limit"]), (&2.into(), &8.into()));
         assert!(PANEL_HTML.contains("filtered.device_limit = data.device_limit;"), "the server's number goes with the settings");
-        let mut clients_only = exported.clone();
-        clients_only.as_object_mut().unwrap().remove("device_limit");
-        let mut version_1 = clients_only.clone();
+        let mut no_number = exported.clone();
+        no_number.as_object_mut().unwrap().remove("device_limit");
+        let mut version_1 = no_number.clone();
         version_1["version"] = 1.into();
-        for (file, own, servers) in [(exported, Some(3), Some(8)), (clients_only, Some(3), None), (version_1, None, None)] {
+        for (file, own, servers) in [(exported, Some(3), Some(8)), (no_number, Some(3), None), (version_1, None, None)] {
             let other = router_app("");
             let response = super::api_import_post(State(super::WebState { app: other.clone() }), read(serde_json::json!({ "config": file }))).await;
             assert_eq!(response.status(), ok);
