@@ -9,6 +9,8 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.csqtt.client.ui.tunnel.ServerDionAccounts
+import com.csqtt.client.ui.tunnel.ServerDionUi
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
@@ -129,6 +131,42 @@ class DionAccountScreenTest {
             openTunnel()
             compose.waitUntil(5_000) { shown("$EMAIL · вход закончился · комната готова") && shown("Запасной: VK") }
             assertTrue("usable: its room", runBlocking { store.dionUsable.first() })
+        }
+    }
+
+    /**
+     * csqtt 2.6.1 item 4: an own server's third button offers the phone's accounts whose sign-in still renews, says what is
+     * left on the phone, and with no answer from the server's panel sends nothing and keeps the account.
+     */
+    @Test
+    fun theMoveToTheServerOffersOnlyALiveSignInAndKeepsItWhenTheServerIsSilent() {
+        val vps = runBlocking {
+            signedIn()
+            store.saveDionAccount("a-lapsed", jwt(JSONObject().put("exp", now - 90)), jwt(JSONObject().put("exp", now - 60)), now - 60, "boris@example.ru")
+            store.selectDionAccount("u-27")
+            ShellTestKit.aServerFor(store, OWN, "127.0.0.1", "MainPass16chars00")
+        }
+        val none = ServerDionUi(ServerDionAccount.Status(ServerVkAccount.STATE_NONE))
+        try {
+            ServerDionAccounts.states[OWN] = none
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                compose.waitUntil(10_000) { shown("Главная") }
+                scenario.onActivity { it.nav.open(com.csqtt.client.ui.shell.Routes.dionAccounts(OWN)) }
+                val move = hasContentDescription("Перенести аккаунт с телефона")
+                compose.waitUntil(10_000) { compose.onAllNodes(move).fetchSemanticsNodes().isNotEmpty() }
+                compose.onNode(move).performScrollTo().performClick()
+                compose.waitUntil(5_000) { shown("Аккаунт с телефона") }
+                compose.waitUntil(5_000) { shown("$EMAIL · выбран на этом телефоне") }
+                // (the lapsed one is still in «Аккаунты Dion» under this sheet, with what is wrong with it)
+                assertTrue("a sign-in that ended is not offered", !shown("boris@example.ru"))
+                assertTrue(shown("Встреча телефона останется в вашем Dion", substring = true) && shown("«Свой звонок» на телефоне пойдёт через VK", substring = true))
+                compose.onNodeWithText("Перенести").performClick()
+                compose.waitUntil(20_000) { shown("Панель сервера не ответила") }
+                assertEquals(listOf("a-lapsed", "u-27"), runBlocking { store.dionAccounts.first() }.map { it.key })
+            }
+        } finally {
+            ServerDionAccounts.states.remove(OWN)
+            runBlocking { store.deleteVps(vps, withProfiles = false) }
         }
     }
 

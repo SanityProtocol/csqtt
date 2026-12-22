@@ -32,7 +32,8 @@ The app and the server panel speak Russian; their words are quoted below as they
 You need a VPS you can log in to over SSH (root or sudo): Debian 11+, Ubuntu 20.04+, AlmaLinux, Rocky or RHEL 8+, or
 Fedora 40+, on x86_64, ARM64 or ARMv7. For «На swgPanel»: Debian 11+ or Ubuntu 20.04+ on x86_64 or ARM64.
 
-1. In the app: «Сервер» (Server) → «Добавить VPS» (Add VPS) — its address and SSH login.
+1. In the app: «Добавить профиль» (Add profile) → «Установить свой сервер» (Install your own server) → «Добавить VPS»
+   (Add VPS) — its address and SSH login.
 2. The app checks what the VPS already has and offers what can be done.
 3. «Создать новый» (Create new), then how:
    - **«Отдельно»** (on its own) — a CSQTT server with its own web panel;

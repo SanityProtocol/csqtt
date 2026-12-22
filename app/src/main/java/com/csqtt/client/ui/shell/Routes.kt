@@ -54,6 +54,7 @@ import com.csqtt.client.ui.tunnel.ServerVkMoveSheet
 import com.csqtt.client.ui.tunnel.ServerVkPasteSheet
 import com.csqtt.client.ui.tunnel.DionAccountsSheet
 import com.csqtt.client.ui.tunnel.DionSignInDialog
+import com.csqtt.client.ui.tunnel.ServerDionMoveSheet
 import com.csqtt.client.ui.tunnel.ServerDionPasteSheet
 import com.csqtt.client.ui.tunnel.ServerDionRemoveDialog
 import com.csqtt.client.ui.tunnel.ServerVkRemoveDialog
@@ -87,9 +88,10 @@ internal object Routes {
     const val SERVER_VK_PASTE = "server-vk-paste"
     const val SERVER_VK_MOVE = "server-vk-move"
     const val SERVER_VK_REMOVE = "server-vk-remove"
-    // «Аккаунт Dion сервера» (card p3-dion): the sign-in for the server, paste, «Убрать»
+    // «Аккаунт Dion сервера» (card p3-dion): the sign-in for the server, paste, «Перенести», «Убрать»
     const val DION_SIGN_IN = "dion-sign-in"
     const val SERVER_DION_PASTE = "server-dion-paste"
+    const val SERVER_DION_MOVE = "server-dion-move"
     const val SERVER_DION_REMOVE = "server-dion-remove"
     // «Аккаунты Dion» (card p3-dion-account): the phone's Dion accounts and an own server's
     const val DION_ACCOUNTS = "dion-accounts"
@@ -192,6 +194,7 @@ internal object Routes {
 
     fun dionAccounts(profile: Int) = Dest(DION_ACCOUNTS, Layer.Sheet, profile.toString())
     fun serverDionPaste(profile: Int) = Dest(SERVER_DION_PASTE, Layer.Sheet, profile.toString())
+    fun serverDionMove(profile: Int) = Dest(SERVER_DION_MOVE, Layer.Sheet, profile.toString())
     fun serverDionRemove(profile: Int) = Dest(SERVER_DION_REMOVE, Layer.Dialog, profile.toString())
     fun turnSubnets(profile: Int) = Dest(TURN_SUBNETS, Layer.Sheet, profile.toString())
 
@@ -291,6 +294,7 @@ internal object Routes {
         DION_SIGN_IN to { dest, close -> DionSignInDialog(dest.arg, close) },
         DION_ACCOUNTS to { dest, close -> DionAccountsSheet(dest.arg, close) },
         SERVER_DION_PASTE to { dest, close -> ServerDionPasteSheet(dest.arg, close) },
+        SERVER_DION_MOVE to { dest, close -> ServerDionMoveSheet(dest.arg, close) },
         SERVER_DION_REMOVE to { dest, close -> ServerDionRemoveDialog(dest.arg, close) },
         TURN_SUBNETS to { dest, close -> TurnSubnetsSheet(dest.arg, close) },
         RISK to { dest, close -> RiskDialog(dest.arg, close) },

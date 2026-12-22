@@ -27,6 +27,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -37,16 +38,21 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.csqtt.client.DionPageLog
 import com.csqtt.client.DionSession
 import com.csqtt.client.R
 import com.csqtt.client.ServerDionAccount
+import com.csqtt.client.ServerPanel
 import com.csqtt.client.ServerVkAccount
 import com.csqtt.client.SettingsStore
+import com.csqtt.client.SubscriptionCertRecord
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.dionKeep
 import com.csqtt.client.ui.components.Btn
 import com.csqtt.client.ui.components.BtnKind
+import com.csqtt.client.ui.components.Card
+import com.csqtt.client.ui.components.Cell
 import com.csqtt.client.ui.components.DialogFrame
 import com.csqtt.client.ui.components.FactKind
 import com.csqtt.client.ui.components.Facts
@@ -116,13 +122,15 @@ internal object ServerDionAccounts {
         store.serverPanelWithCert(profile) == null && store.swgRefs()[profile] != null
 
     /** A swgPanel server's give or removal, through its panel (card p3-create-swg): true when the panel took it. */
-    private suspend fun swgAct(store: SettingsStore, profile: Int, context: Context, cookies: String, remove: Boolean): Boolean {
+    private suspend fun swgAct(store: SettingsStore, profile: Int, context: Context, cookies: String, remove: Boolean, move: Boolean = false): Boolean {
         val answer = (context.applicationContext as com.csqtt.client.CsqttApplication).owners.deploy.swgAccount(profile, "dion", cookies, "", remove)
         if (answer is com.csqtt.client.SwgAnswer.Ok) {
             states[profile] = ServerDionUi(swg = true, swgGiven = !remove)
             return true
         }
-        val line = if (answer is com.csqtt.client.SwgAnswer.Refused) com.csqtt.client.SwgWords.refusal(answer) else com.csqtt.client.SwgWords.answer(answer, "")
+        val said = if (answer is com.csqtt.client.SwgAnswer.Refused) com.csqtt.client.SwgWords.refusal(answer) else com.csqtt.client.SwgWords.answer(answer, "")
+        // no answer to a move: nothing reads the account back through the panel, so the owner looks there
+        val line = if (move && answer is com.csqtt.client.SwgAnswer.Unreachable) context.getString(R.string.server_dion_move_unknown_swg, said) else said
         states[profile] = (states[profile] ?: ServerDionUi(swg = true)).copy(line = line)
         return false
     }
@@ -141,6 +149,37 @@ internal object ServerDionAccounts {
         if (swgServer(store, profile)) return swgAct(store, profile, context, cookies, remove = false)
         val (panel, cert) = store.serverPanelWithCert(profile) ?: return false
         return take(store, profile, withContext(Dispatchers.IO) { ServerDionAccount.give(panel, cert, cookies) }, context, keepRoom = true)
+    }
+
+    /**
+     * «Перенести» (csqtt 2.6.1 item 4): the phone's account [key] goes to the server and leaves the phone once the server
+     * said yes ([DionSession.move]). True when it moved; else its line says why. A tunnel on the account runs on: its room
+     * is Dion's, and a run's streams are guests of it.
+     */
+    suspend fun move(store: SettingsStore, profile: Int, key: String, context: Context): Boolean {
+        val moved = DionSession.move(store.dionKeep(), key) { cookies ->
+            withContext(Dispatchers.Main) { if (swgServer(store, profile)) swgAct(store, profile, context, cookies, remove = false, move = true) else moveToOwn(store, profile, cookies, context) }
+        }
+        val line = when (moved) {
+            DionSession.Moved.NoAnswer -> R.string.server_dion_move_no_dion
+            DionSession.Moved.Ended -> R.string.server_dion_move_ended
+            // the give said it
+            DionSession.Moved.Done, DionSession.Moved.Kept -> null
+        }
+        if (line != null) states[profile] = (states[profile] ?: ServerDionUi(swg = swgServer(store, profile))).copy(line = context.getString(line))
+        return moved == DionSession.Moved.Done
+    }
+
+    private suspend fun moveToOwn(store: SettingsStore, profile: Int, cookies: String, context: Context): Boolean {
+        // the certificate read for each request: the first one's is recorded, and the next is held to it
+        suspend fun ask(call: (ServerPanel, SubscriptionCertRecord?) -> ServerDionAccount.Result): ServerDionAccount.Result {
+            val (panel, cert) = store.serverPanelWithCert(profile) ?: return ServerDionAccount.Result(ServerDionAccount.Outcome.Failed(""), null)
+            return withContext(Dispatchers.IO) { call(panel, cert) }.also { store.recordServerPanelCert(profile, it.observed) }
+        }
+        val moved = ServerDionAccount.moved({ ask(ServerDionAccount::status) }, { ask { panel, cert -> ServerDionAccount.give(panel, cert, cookies) } })
+        take(store, profile, moved.result, context, keepRoom = true)
+        if (moved.unsure) states[profile] = (states[profile] ?: ServerDionUi()).copy(line = context.getString(R.string.server_dion_move_unknown))
+        return moved.taken
     }
 
     suspend fun remove(store: SettingsStore, profile: Int, context: Context): Boolean {
@@ -183,9 +222,11 @@ internal fun ServerDionBlock(profile: Int) {
     if (ui.swg && ui.swgGiven) Text(stringResource(R.string.swg_account_in_panel), style = Type.sub, color = colors.muted)
     else if (!status.works) {
         val paste = stringResource(R.string.server_dion_paste)
+        val move = stringResource(R.string.server_account_move)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             Btn(stringResource(R.string.server_dion_sign_in), { nav.open(Routes.dionSignIn(profile)) }, modifier = Modifier.weight(1f), icon = Icons.user, kind = BtnKind.Tonal)
             Btn("", { nav.open(Routes.serverDionPaste(profile)) }, modifier = Modifier.semantics { contentDescription = paste }, icon = Icons.clipboard, kind = BtnKind.Tonal)
+            Btn("", { nav.open(Routes.serverDionMove(profile)) }, modifier = Modifier.semantics { contentDescription = move }, icon = Icons.phoneMove, kind = BtnKind.Tonal)
         }
     }
     ui.line?.let { Text(it, style = Type.sub, color = colors.danger) }
@@ -396,6 +437,72 @@ internal fun ServerDionPasteSheet(profileArg: String, close: () -> Unit) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End), verticalAlignment = Alignment.CenterVertically) {
             TextBtn(stringResource(R.string.action_cancel), close)
             Btn(stringResource(R.string.server_paste_send), { send(typed) }, kind = BtnKind.Primary, modifier = Modifier.widthIn(min = 140.dp), enabled = typed.isNotBlank() && !busy)
+        }
+    }
+}
+
+/**
+ * «Аккаунт с телефона» for Dion (csqtt 2.6.1 item 4), VK's sheet's twin: one of the phone's Dion accounts goes to the server
+ * and leaves the phone. Only a sign-in that still renews can move; its number is the one «Аккаунты Dion» shows. No
+ * stopped tunnel is asked for, as in «Аккаунты Dion»'s deletion: the run's room lives on Dion's side.
+ */
+@Composable
+internal fun ServerDionMoveSheet(profileArg: String, close: () -> Unit) {
+    val profile = profileArg.toIntOrNull()
+    if (profile == null) {
+        LaunchedEffect(Unit) { close() }
+        return
+    }
+    val colors = Csq.colors
+    val store = rememberProfileStore(profile)
+    val context = LocalContext.current.applicationContext
+    val messages = LocalOwners.current.messages
+    val accounts by store.dionAccounts.collectAsStateWithLifecycle(initialValue = null)
+    val selected by store.dionSelected.collectAsStateWithLifecycle(initialValue = "")
+    var picked by rememberSaveable { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    val now = System.currentTimeMillis() / 1000
+    val list = (accounts ?: return).withIndex().filter { it.value.signedIn(now) }
+    val chosen = (list.firstOrNull { it.value.key == picked } ?: list.firstOrNull { it.value.key != selected } ?: list.firstOrNull())?.value
+    Sheet(onDismiss = close, title = stringResource(R.string.server_move_title), subtitle = stringResource(R.string.server_dion_move_sub), messages = messages) {
+        if (chosen != null) {
+            Text(stringResource(R.string.server_move_line), style = Type.sub, color = colors.muted)
+            Card(flush = true) {
+                list.forEachIndexed { row, (index, entry) ->
+                    val name = stringResource(R.string.vk_account_n, index + 1)
+                    val who = entry.email.ifEmpty { name }
+                    Cell(
+                        title = name, sub = if (entry.key == selected) stringResource(R.string.server_dion_move_selected, who) else who,
+                        selected = entry.key == chosen.key, divided = row > 0, onClick = { picked = entry.key },
+                    )
+                }
+            }
+            Text(stringResource(if (chosen.room.isEmpty()) R.string.server_dion_move_room else R.string.server_dion_move_rooms), style = Type.sub, color = colors.muted)
+            if (chosen.key == selected) Text(stringResource(R.string.server_dion_move_selected_warn), style = Type.sub, color = colors.warn)
+        } else if (!busy) {
+            Text(stringResource(R.string.server_dion_move_none), style = Type.sub, color = colors.muted)
+        }
+        ServerDionAccounts.states[profile]?.line?.let { Text(it, style = Type.sub, color = colors.danger) }
+        Hairline()
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End), verticalAlignment = Alignment.CenterVertically) {
+            TextBtn(stringResource(R.string.action_cancel), close)
+            Btn(
+                stringResource(R.string.server_move_action),
+                {
+                    if (chosen != null && !busy) {
+                        busy = true
+                        TunnelManager.scope.launch(Dispatchers.Main) {
+                            val moved = ServerDionAccounts.move(store, profile, chosen.key, context)
+                            busy = false
+                            if (moved) {
+                                messages.show(context.getString(R.string.server_dion_moved))
+                                close()
+                            }
+                        }
+                    }
+                },
+                kind = BtnKind.Primary, modifier = Modifier.widthIn(min = 140.dp), enabled = chosen != null && !busy,
+            )
         }
     }
 }

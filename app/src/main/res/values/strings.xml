@@ -621,7 +621,7 @@
     <string name="dion_page_http">сервер Dion ответил %1$d</string>
     <string name="dion_page_closed">страница закрылась</string>
     <string name="dion_phone_signed_in">Вход в Dion выполнен. В вашем Dion появилась встреча — не удаляйте её.</string>
-    <string name="dion_phone_signed_in_no_room">Вход в Dion выполнен. Комната создастся при подключении.</string>
+    <string name="dion_phone_signed_in_no_room">Вход в Dion выполнен. Комната создастся при подключении: в вашем Dion появится встреча — не удаляйте её.</string>
     <string name="dion_phone_sign_in_refused">Dion не принял вход — войдите снова</string>
     <string name="tunnel_provider">Провайдер</string>
     <string name="provider_vk">VK</string>
@@ -682,6 +682,18 @@
     <string name="server_dion_paste_field">Cookie входа в Dion</string>
     <string name="server_dion_paste_hint">vc-authentication-token и vc-refresh-token одного входа. Один вход — один сервер.</string>
     <string name="server_dion_paste_placeholder">vc-authentication-token=…; vc-refresh-token=…</string>
+    <!-- csqtt 2.6.1 item 4: «Перенести» of the phone's Dion account -->
+    <string name="server_dion_move_sub">Какой аккаунт Dion будет раздавать звонки на сервере</string>
+    <string name="server_dion_move_selected">%1$s · выбран на этом телефоне</string>
+    <string name="server_dion_move_room">Комнату для звонков сервер создаст сам.</string>
+    <string name="server_dion_move_rooms">Комнату для звонков сервер создаст сам. Встреча телефона останется в вашем Dion — удалите её там, если не нужна.</string>
+    <string name="server_dion_move_selected_warn">Это выбранный аккаунт телефона. После переноса «Свой звонок» на телефоне пойдёт через VK, пока вы не выберете другой аккаунт или не войдёте в Dion.</string>
+    <string name="server_dion_move_none">На телефоне нет аккаунта Dion с действующим входом. Войдите в Dion для сервера.</string>
+    <string name="server_dion_move_no_dion">Dion не ответил: аккаунт остался на телефоне. Попробуйте ещё раз.</string>
+    <string name="server_dion_move_ended">Вход в этот аккаунт закончился — войдите в Dion для сервера.</string>
+    <string name="server_dion_move_unknown">Сервер не ответил, и неизвестно, дошёл ли до него аккаунт. На телефоне он остался; если сервер его уже получил, удалите его с телефона.</string>
+    <string name="server_dion_move_unknown_swg">%1$s. Неизвестно, дошёл ли до сервера аккаунт. На телефоне он остался; если в панели он уже есть, удалите его с телефона.</string>
+    <string name="server_dion_moved">Аккаунт Dion перенесён на сервер</string>
     <string name="dion_sign_in_title">Вход в Dion для сервера</string>
     <string name="dion_sign_in_sent">Аккаунт Dion отправлен на сервер</string>
     <string name="dion_sign_in_not_sent">Не отправлено — войдите снова</string>

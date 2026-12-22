@@ -1,5 +1,6 @@
 package com.csqtt.client
 
+import kotlinx.coroutines.delay
 import org.json.JSONObject
 
 /**
@@ -47,6 +48,28 @@ internal object ServerDionAccount {
 
     fun remove(panel: ServerPanel, cert: SubscriptionCertRecord?): Result =
         call(panel, cert, "DELETE", "api/dion-account", null) { statusOf(it, null) }
+
+    /** A moved account's give: [taken] — the server holds it; [unsure] — it did not say, and the phone cannot tell. */
+    data class Moved(val result: Result, val taken: Boolean, val unsure: Boolean = false)
+
+    /**
+     * The give of an account that leaves the phone (csqtt 2.6.1 item 4). The server is read first: one that does not
+     * answer is sent nothing. With no answer to the [give] it is read again — an account that works where none did is the
+     * one sent; one still without it did not take it; no answer, or one that worked before too, leaves it unknown.
+     */
+    suspend fun moved(read: suspend () -> Result, give: suspend () -> Result): Moved {
+        val before = read()
+        val worked = (before.outcome as? Outcome.Ok ?: return Moved(before, taken = false)).status.works
+        val given = give()
+        if (given.outcome !is Outcome.Failed) return Moved(given, taken = given.outcome is Outcome.Ok)
+        delay(READ_BACK_MS)
+        val after = read()
+        val works = (after.outcome as? Outcome.Ok ?: return Moved(given, taken = false, unsure = true)).status.works
+        return if (works && !worked) Moved(after, taken = true) else Moved(given, taken = false, unsure = works)
+    }
+
+    /** The server checks the account with Dion for 15 s, as long as the phone waits for its answer: it ends in this. */
+    private const val READ_BACK_MS = 2_000L
 
     internal fun statusOf(account: JSONObject?, room: JSONObject?): Status = Status(
         state = account?.optString("state").orEmpty().ifEmpty { ServerVkAccount.STATE_NONE },

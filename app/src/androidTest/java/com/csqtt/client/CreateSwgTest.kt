@@ -96,6 +96,9 @@ class CreateSwgTest {
         @Volatile var attachDrops = false
         /** The port the panel's device answer names (card p3-swg-connect: a server it moved). */
         @Volatile var devicePort = 56002
+        /** The link drops at a server's account given through the panel (csqtt 2.6.1 item 4), and the bodies it took. */
+        @Volatile var accountDrops = false
+        val given = CopyOnWriteArrayList<String>()
         /** The node's own servers on the box (`INV unit` + `proc`), as its inspection shows them (card p3-swg-connect). */
         @Volatile var node: List<String> = emptyList()
         /** How the next runs end, in turn; then ok. */
@@ -115,6 +118,11 @@ class CreateSwgTest {
                 path == "nodes/n1/csqtt" -> ok(JSONObject(body).put("state", "starting"))
                 path == "nodes/n1/csqtt/csqtt0/device" -> ok(JSONObject().put("host", HOST).put("port", devicePort).put("password", "DevPass16chars000")
                     .put("hashes", JSONArray().put("E".repeat(20))))
+                path == "nodes/n1/csqtt/csqtt0/account" -> {
+                    given += body
+                    if (accountDrops) throw com.csqtt.deploy.ssh.SshError(com.csqtt.deploy.ssh.SshFailure.CLOSED, "the link dropped")
+                    ok(JSONObject())
+                }
                 path == "nodes/n1" && dropAtWait -> throw com.csqtt.deploy.ssh.SshError(com.csqtt.deploy.ssh.SshFailure.CLOSED, "the link dropped")
                 path == "nodes/n1" -> ok(node())
                 else -> SwgRelayed.Answer(404, "{}")
@@ -489,6 +497,47 @@ class CreateSwgTest {
             assertEquals("no SSH", opened, server.opens.get())
             assertEquals(null, deploy.active.value)
             Unit
+        }
+    }
+
+    /**
+     * csqtt 2.6.1 item 4: the phone's Dion account goes to a server on swgPanel by the button with the arrow — it stays while
+     * the panel does not answer, with what to check said, and leaves the phone once the panel took it.
+     */
+    @Test
+    fun thePhonesDionAccountMovesToTheServerThroughThePanel() {
+        val now = System.currentTimeMillis() / 1000
+        val access = DionAccountScreenTest.jwt(JSONObject().put("exp", now + 60 * 3600).put("user_id", "u-63"))
+        val refresh = DionAccountScreenTest.jwt(JSONObject().put("exp", now + 30 * 86400).put("refresh_id", "r"))
+        val link = SwgDevice(HOST, 56002, "DevPass16chars000", listOf("E".repeat(20)), emptyList(), emptyList(), "", "", false).link("Тестовый csqtt0")
+        val before = runBlocking { store.dionAccountsStash() }
+        try {
+            val profile = runBlocking {
+                store.dionAccountsRestore(null to null)
+                store.saveDionAccount("u-63", access, refresh, now + 30 * 86400, "anna@example.ru")
+                store.saveSwgPanel(SwgPanel.onVps(vps, "swgat_test", "https://$HOST"))
+                checkNotNull(store.saveSwgProfile(link, null, "Тестовый csqtt0", vps, SwgRef("vps:$vps", "n1", "csqtt0"))).first
+            }
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                compose.waitUntil(15_000) { shown("Главная") }
+                scenario.onActivity { it.nav.open(com.csqtt.client.ui.shell.Routes.dionAccounts(profile)) }
+                val move = androidx.compose.ui.test.hasContentDescription("Перенести аккаунт с телефона")
+                compose.waitUntil(10_000) { compose.onAllNodes(move).fetchSemanticsNodes().isNotEmpty() }
+                compose.onNode(move).performScrollTo().performClick()
+                compose.waitUntil(5_000) { shown("Аккаунт с телефона") && shown("anna@example.ru · выбран на этом телефоне") }
+                server.accountDrops = true
+                compose.onNodeWithText("Перенести").performClick()
+                compose.waitUntil(10_000) { shown("Неизвестно, дошёл ли до сервера аккаунт", substring = true) }
+                assertEquals("no answer: the account stays", listOf("u-63"), runBlocking { store.dionAccounts.first() }.map { it.key })
+                server.accountDrops = false
+                compose.onNodeWithText("Перенести").performClick()
+                compose.waitUntil(10_000) { shown("Аккаунт Dion перенесён на сервер") && shown("Передан через панель") }
+                val cookies = "vc-access-token=$access; vc-refresh-token=$refresh"
+                assertEquals(List(2) { "dion" to cookies }, server.given.map { JSONObject(it) }.map { it.getString("kind") to it.getString("cookies") })
+                assertTrue("it left the phone", runBlocking { store.dionAccounts.first() }.isEmpty())
+            }
+        } finally {
+            runBlocking { store.dionAccountsRestore(before) }
         }
     }
 

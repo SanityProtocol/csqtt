@@ -315,6 +315,7 @@ internal interface DionKeep {
     suspend fun dionStrike(key: String, sealedRefresh: String)
     suspend fun dionRoomMade(key: String, slug: String)
     suspend fun dionRoomGone(slug: String): String?
+    suspend fun removeDionAccount(key: String)
 }
 
 /** The phone's store as [DionSession] keeps its accounts in it. */
@@ -331,6 +332,7 @@ internal fun SettingsStore.dionKeep(): DionKeep {
         override suspend fun dionStrike(key: String, sealedRefresh: String) = store.dionStrike(key, sealedRefresh)
         override suspend fun dionRoomMade(key: String, slug: String) = store.dionRoomMade(key, slug)
         override suspend fun dionRoomGone(slug: String) = store.dionRoomGone(slug)
+        override suspend fun removeDionAccount(key: String) = store.removeDionAccount(key)
     }
 }
 
@@ -374,6 +376,13 @@ internal object DionSession {
 
     private const val REFRESH_UNDER_S = 3_600L
     private const val KEEP_ALIVE_UNDER_S = 7 * 24 * 3_600L
+
+    /**
+     * A moved session's access token has at least this left when it is sent: a server refreshes one with under an hour (dion_server.rs
+     * `give`), and with no answer the phone could not know whether its refresh token was spent. An hour more is for the
+     * two clocks and for a swgPanel's relay.
+     */
+    private const val MOVE_UNDER_S = 2 * 3_600L
 
     private fun nowS(): Long = now()
 
@@ -436,6 +445,38 @@ internal object DionSession {
             val ends = store.dionEntry(key)?.takeIf { it.session }?.sessionEnds ?: return@detached
             if (ends != 0L && ends - nowS() < KEEP_ALIVE_UNDER_S) refreshLocked(store, key)
         }
+    }
+
+    /** What «Перенести» became. */
+    enum class Moved {
+        /** The server took it; the account left the phone. */
+        Done,
+
+        /** The server did not take it, or did not say: the account stays. */
+        Kept,
+
+        /** Dion did not answer the refresh before the move: nothing was sent, the account stays. */
+        NoAnswer,
+
+        /** The sign-in has ended: there is no session to move. */
+        Ended,
+    }
+
+    /**
+     * «Перенести» (csqtt 2.6.1 item 4): the session of [key] is handed to [give] (its two cookies; true: the server took
+     * it) and leaves the phone after that yes only. Whole under the one lock: the refresh token is spent once, so no
+     * keep-alive and no room being made may send it while it is on its way.
+     */
+    suspend fun move(store: DionKeep, key: String, give: suspend (String) -> Boolean): Moved = detached move@{
+        val held = store.dionTokens(key) ?: return@move Moved.Ended
+        if ((DionApi.expiry(held.access) ?: 0L) - nowS() < MOVE_UNDER_S && refreshLocked(store, key) == null) {
+            return@move if (store.dionTokens(key) == null) Moved.Ended else Moved.NoAnswer
+        }
+        val tokens = store.dionTokens(key) ?: return@move Moved.Ended
+        val cookies = ServerDionAccount.cookiesOf(tokens.access, tokens.refresh) ?: return@move Moved.Ended
+        if (!give(cookies)) return@move Moved.Kept
+        store.removeDionAccount(key)
+        Moved.Done
     }
 
     /** A room for [key]: its access token (refreshed first when it has under an hour), a slug, the room. The slug, or "". */

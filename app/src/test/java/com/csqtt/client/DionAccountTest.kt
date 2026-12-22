@@ -160,6 +160,9 @@ class DionAccountTest {
             json = DionAccounts.roomMade(json, key, slug)
         }
         override suspend fun dionRoomGone(slug: String): String? = DionAccounts.holding(json, slug).also { json = DionAccounts.roomGone(json, slug) }
+        override suspend fun removeDionAccount(key: String) {
+            json = DionAccounts.remove(json, key)
+        }
     }
 
     /** Dion as a fake: each path answered from a queue, else as a healthy Dion; every call recorded. */
@@ -330,6 +333,81 @@ class DionAccountTest {
         dion.sent.clear()
         assertEquals("https://dion.vc/event/new-room-1", DionSession.roomForStart(keep))
         assertTrue(dion.sent.isEmpty())
+    }
+
+    // ------------------------------------------------------------ «Перенести» to the server (csqtt 2.6.1 item 4)
+
+    @Test
+    fun `a moved account's two cookies go to the server, and it leaves the phone only after the server's yes`() = runBlocking {
+        val keep = FakeKeep()
+        val (access, refresh) = access(60) to refresh(30)
+        keep.saveDionAccount("u1", access, refresh, NOW + 30 * 86400, "")
+        val given = mutableListOf<String>()
+        assertEquals(DionSession.Moved.Kept, DionSession.move(keep, "u1") { given += it; false })
+        assertEquals("the server did not take it: the account stays, its session unspent", refresh, keep.dionTokens("u1")!!.refresh)
+        assertEquals(DionSession.Moved.Done, DionSession.move(keep, "u1") { given += it; assertTrue("still held while it is on its way", keep.dionTokens("u1") != null); true })
+        assertEquals(List(2) { "vc-access-token=$access; vc-refresh-token=$refresh" }, given)
+        assertNull(keep.dionEntry("u1"))
+        assertTrue("60 h left: Dion is asked nothing", dion.sent.isEmpty())
+    }
+
+    @Test
+    fun `a session with under two hours is refreshed before the move, so the server never spends the phone's refresh token`() = runBlocking {
+        val soon = { FakeKeep().also { runBlocking { it.saveDionAccount("u1", jwt(JSONObject().put("exp", NOW + 7100).put("user_id", "u1")), refresh(30), NOW + 30 * 86400, "") } } }
+        val keep = soon()
+        val spent = keep.dionTokens("u1")!!.refresh
+        var given = ""
+        assertEquals(DionSession.Moved.Kept, DionSession.move(keep, "u1") { given = it; false })
+        assertEquals(listOf("/platform/v1/auth/refresh/web"), dion.paths())
+        val rotated = keep.dionTokens("u1")!!
+        assertTrue("the rotated pair is kept and sent", rotated.refresh != spent && given == "vc-access-token=${rotated.access}; vc-refresh-token=${rotated.refresh}")
+        // Dion gives no refresh: nothing is sent, the account stays
+        val silent = soon()
+        dion.answer("/platform/v1/auth/refresh/web", DionApi.Answer(502, ""))
+        assertEquals(DionSession.Moved.NoAnswer, DionSession.move(silent, "u1") { error("nothing to send") })
+        assertEquals(spent, silent.dionTokens("u1")!!.refresh)
+        // Dion refuses it: the sign-in has ended, and an ended one is not sent either
+        val lost = soon()
+        dion.answer("/platform/v1/auth/refresh/web", DionApi.Answer(401, ""))
+        repeat(2) { assertEquals(DionSession.Moved.Ended, DionSession.move(lost, "u1") { error("nothing to send") }) }
+        assertTrue("it stays in the list, its session struck", !lost.dionEntry("u1")!!.session)
+    }
+
+    @Test
+    fun `a keep-alive waits for a move on its way and finds the account gone`() = runBlocking {
+        val keep = FakeKeep()
+        keep.saveDionAccount("u1", access(60), refresh(6), NOW + 6 * 86400, "")
+        val sent = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val yes = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val move = launch(kotlinx.coroutines.Dispatchers.Default) { DionSession.move(keep, "u1") { sent.complete(Unit); yes.await(); true } }
+        kotlinx.coroutines.withTimeout(5_000) { sent.await() }
+        val renew = launch(kotlinx.coroutines.Dispatchers.Default) { DionSession.keepAlive(keep) }
+        kotlinx.coroutines.delay(200)
+        val during = dion.paths()
+        yes.complete(Unit)
+        kotlinx.coroutines.withTimeout(5_000) { move.join(); renew.join() }
+        assertEquals("nothing refreshed while the session was on its way", emptyList<String>(), during)
+        assertEquals("nor after it: the account is the server's", emptyList<String>(), dion.paths())
+    }
+
+    @Test
+    fun `no answer to the give is settled by reading the server again, and what cannot be told is said`() = runBlocking {
+        fun ok(state: String) = ServerDionAccount.Result(ServerDionAccount.Outcome.Ok(ServerDionAccount.Status(state)), null)
+        val silent = ServerDionAccount.Result(ServerDionAccount.Outcome.Failed("timeout"), null)
+        val refused = ServerDionAccount.Result(ServerDionAccount.Outcome.Refused(422, "Вход Dion закончился"), null)
+        fun moved(before: ServerDionAccount.Result, given: ServerDionAccount.Result?, after: ServerDionAccount.Result?): Triple<ServerDionAccount.Result, Boolean, Boolean> = runBlocking {
+            val reads = ArrayDeque(listOfNotNull(before, after))
+            val done = ServerDionAccount.moved({ reads.removeFirst() }, { given ?: error("nothing may be sent") })
+            assertTrue("every read expected was made", reads.isEmpty())
+            Triple(done.result, done.taken, done.unsure)
+        }
+        assertEquals("a server that does not answer is sent nothing", Triple(silent, false, false), moved(silent, null, null))
+        assertEquals(Triple(ok("ok"), true, false), moved(ok("none"), ok("ok"), null))
+        assertEquals(Triple(refused, false, false), moved(ok("none"), refused, null))
+        assertEquals("the server has it after all", Triple(ok("ok"), true, false), moved(ok("broken"), silent, ok("ok")))
+        assertEquals("it does not", Triple(silent, false, false), moved(ok("none"), silent, ok("none")))
+        assertEquals("nobody says", Triple(silent, false, true), moved(ok("none"), silent, silent))
+        assertEquals("one that worked before may be the old one", Triple(silent, false, true), moved(ok("ok"), silent, ok("ok")))
     }
 
     @Test
