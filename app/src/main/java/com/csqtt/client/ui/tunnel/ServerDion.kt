@@ -91,6 +91,9 @@ internal data class ServerDionUi(
 internal object ServerDionAccounts {
     val states = mutableStateMapOf<Int, ServerDionUi>()
 
+    /** A move to [profile]'s server on its way: kept here, for its sheet can be closed and opened again meanwhile. */
+    val moving = mutableStateMapOf<Int, Boolean>()
+
     private fun failure(context: Context, outcome: ServerDionAccount.Outcome): String = when (outcome) {
         is ServerDionAccount.Outcome.Refused -> context.getString(
             R.string.server_account_failed, outcome.message.ifBlank { context.getString(R.string.server_account_code, outcome.code) },
@@ -130,7 +133,7 @@ internal object ServerDionAccounts {
         }
         val said = if (answer is com.csqtt.client.SwgAnswer.Refused) com.csqtt.client.SwgWords.refusal(answer) else com.csqtt.client.SwgWords.answer(answer, "")
         // no answer to a move: nothing reads the account back through the panel, so the owner looks there
-        val line = if (move && answer is com.csqtt.client.SwgAnswer.Unreachable) context.getString(R.string.server_dion_move_unknown_swg, said) else said
+        val line = if (move && answer is com.csqtt.client.SwgAnswer.Unreachable && !answer.unsent) context.getString(R.string.server_dion_move_unknown_swg, said) else said
         states[profile] = (states[profile] ?: ServerDionUi(swg = true)).copy(line = line)
         return false
     }
@@ -157,8 +160,16 @@ internal object ServerDionAccounts {
      * is Dion's, and a run's streams are guests of it.
      */
     suspend fun move(store: SettingsStore, profile: Int, key: String, context: Context): Boolean {
-        val moved = DionSession.move(store.dionKeep(), key) { cookies ->
-            withContext(Dispatchers.Main) { if (swgServer(store, profile)) swgAct(store, profile, context, cookies, remove = false, move = true) else moveToOwn(store, profile, cookies, context) }
+        if (moving[profile] == true) return false
+        moving[profile] = true
+        // what an earlier act said is not this one's
+        states[profile]?.let { states[profile] = it.copy(line = null) }
+        val moved = try {
+            DionSession.move(store.dionKeep(), key) { cookies ->
+                withContext(Dispatchers.Main) { if (swgServer(store, profile)) swgAct(store, profile, context, cookies, remove = false, move = true) else moveToOwn(store, profile, cookies, context) }
+            }
+        } finally {
+            moving.remove(profile)
         }
         val line = when (moved) {
             DionSession.Moved.NoAnswer -> R.string.server_dion_move_no_dion
@@ -262,7 +273,7 @@ private val DION_ORIGINS = listOf("https://dion.vc", "https://api.dion.vc", "htt
  * phone no Dion session stays in the page (plan §2.3). VBridge 3.29 signs in the same way (its DionLogin): a page, its two
  * cookies. Card p3-dion-account (A1): FOR the phone ([Routes.dionSignInIsForPhone]) the same page, the two cookies kept in
  * the phone's own Dion accounts (DionSession.signIn: the account, its room) instead of sent — and wiped from the page just
- * the same, so a later sign-in for a server starts from nothing and the phone's session never reaches a server (A5).
+ * the same, so a later sign-in for a server starts from nothing (A5): the phone's session reaches a server by «Перенести» alone.
  */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -460,7 +471,7 @@ internal fun ServerDionMoveSheet(profileArg: String, close: () -> Unit) {
     val accounts by store.dionAccounts.collectAsStateWithLifecycle(initialValue = null)
     val selected by store.dionSelected.collectAsStateWithLifecycle(initialValue = "")
     var picked by rememberSaveable { mutableStateOf<String?>(null) }
-    var busy by remember { mutableStateOf(false) }
+    val busy = ServerDionAccounts.moving[profile] == true
     val now = System.currentTimeMillis() / 1000
     val list = (accounts ?: return).withIndex().filter { it.value.signedIn(now) }
     val chosen = (list.firstOrNull { it.value.key == picked } ?: list.firstOrNull { it.value.key != selected } ?: list.firstOrNull())?.value
@@ -489,12 +500,9 @@ internal fun ServerDionMoveSheet(profileArg: String, close: () -> Unit) {
             Btn(
                 stringResource(R.string.server_move_action),
                 {
-                    if (chosen != null && !busy) {
-                        busy = true
+                    if (chosen != null) {
                         TunnelManager.scope.launch(Dispatchers.Main) {
-                            val moved = ServerDionAccounts.move(store, profile, chosen.key, context)
-                            busy = false
-                            if (moved) {
+                            if (ServerDionAccounts.move(store, profile, chosen.key, context)) {
                                 messages.show(context.getString(R.string.server_dion_moved))
                                 close()
                             }

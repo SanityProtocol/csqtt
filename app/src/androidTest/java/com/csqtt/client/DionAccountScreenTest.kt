@@ -159,7 +159,7 @@ class DionAccountScreenTest {
                 compose.waitUntil(5_000) { shown("$EMAIL · выбран на этом телефоне") }
                 // (the lapsed one is still in «Аккаунты Dion» under this sheet, with what is wrong with it)
                 assertTrue("a sign-in that ended is not offered", !shown("boris@example.ru"))
-                assertTrue(shown("Встреча телефона останется в вашем Dion", substring = true) && shown("«Свой звонок» на телефоне пойдёт через VK", substring = true))
+                assertTrue(shown("Встреча телефона останется в вашем Dion", substring = true) && shown("«Свой звонок» на телефоне не пойдёт через Dion", substring = true))
                 compose.onNodeWithText("Перенести").performClick()
                 compose.waitUntil(20_000) { shown("Панель сервера не ответила") }
                 assertEquals(listOf("a-lapsed", "u-27"), runBlocking { store.dionAccounts.first() }.map { it.key })

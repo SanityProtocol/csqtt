@@ -84,7 +84,8 @@ internal sealed interface SwgAnswer {
         val synced: Boolean = false) : SwgAnswer
     /** 401 or 404 with no `panel` in it: a panel before 1.8.12 (API.md), or not a panel at all. */
     data object TooOld : SwgAnswer
-    data class Unreachable(val reason: String) : SwgAnswer
+    /** [unsent]: the panel was not reached at all, so it took nothing; else a call may have landed and its answer been lost. */
+    data class Unreachable(val reason: String, val unsent: Boolean = false) : SwgAnswer
     data object CertificateChanged : SwgAnswer
 }
 
@@ -153,7 +154,7 @@ internal object SwgApi {
             val stream = if (code in 200..299) c.inputStream else c.errorStream
             Raw.Got(code, stream?.bufferedReader()?.use { it.readText() }.orEmpty(), trust.byPin)
         } catch (e: Exception) {
-            Raw.Failed(if (trust.refused) SwgAnswer.CertificateChanged else SwgAnswer.Unreachable(e.message ?: e.javaClass.simpleName))
+            Raw.Failed(if (trust.refused) SwgAnswer.CertificateChanged else SwgAnswer.Unreachable(e.message ?: e.javaClass.simpleName, unsent = e is java.net.ConnectException || e is java.net.UnknownHostException))
         } finally {
             runCatching { c?.disconnect() }
         }

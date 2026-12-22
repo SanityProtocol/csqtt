@@ -687,7 +687,7 @@
     <string name="server_dion_move_selected">%1$s · выбран на этом телефоне</string>
     <string name="server_dion_move_room">Комнату для звонков сервер создаст сам.</string>
     <string name="server_dion_move_rooms">Комнату для звонков сервер создаст сам. Встреча телефона останется в вашем Dion — удалите её там, если не нужна.</string>
-    <string name="server_dion_move_selected_warn">Это выбранный аккаунт телефона. После переноса «Свой звонок» на телефоне пойдёт через VK, пока вы не выберете другой аккаунт или не войдёте в Dion.</string>
+    <string name="server_dion_move_selected_warn">Это выбранный аккаунт телефона. После переноса «Свой звонок» на телефоне не пойдёт через Dion, пока вы не выберете другой аккаунт или не войдёте в Dion.</string>
     <string name="server_dion_move_none">На телефоне нет аккаунта Dion с действующим входом. Войдите в Dion для сервера.</string>
     <string name="server_dion_move_no_dion">Dion не ответил: аккаунт остался на телефоне. Попробуйте ещё раз.</string>
     <string name="server_dion_move_ended">Вход в этот аккаунт закончился — войдите в Dion для сервера.</string>

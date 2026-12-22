@@ -193,7 +193,8 @@ internal object DionApi {
  * tokens are encrypted on their own; `x` is the JWT's own `exp`, kept beside it so a screen can say a lapsed sign-in with
  * no key-store read; the room's slug is not secret to the phone (masked in every log line). Dion refusing the session
  * strikes the tokens and keeps the room — a room with no session IS «вход закончился»; the room still serves guests until
- * it dies. Never in a backup, never in the settings file, never sent to a server.
+ * it dies. Never in a backup, never in the settings file; sent to a server by «Перенести» alone, which takes it from the
+ * phone ([DionSession.move]).
  */
 internal object DionAccounts {
     /** An account of the list, as a screen and a start read it — no secret. */
@@ -338,8 +339,9 @@ internal fun SettingsStore.dionKeep(): DionKeep {
 
 /**
  * The phone's Dion session at work (card p3-dion-account, plan CALL-PROVIDERS §20.3 A4, §20.4): one request at a time for
- * every account (a keep-alive and a remake never overlap), a refresh only when a room must be made with an access token
- * that has under an hour left, or — the keep-alive — when the refresh token has under 7 days left; its rotated pair is
+ * every account (a keep-alive, a remake and a move to a server never overlap), a refresh only when a room must be made with
+ * an access token that has under an hour left, before a move with under two ([move]), or — the keep-alive — when the
+ * refresh token has under 7 days left; its rotated pair is
  * written in one store edit before the new access token is used, and only while the stored refresh token is the one
  * sent; the old one is never sent again. 401/403 strikes the tokens, keeps the room; no answer changes nothing.
  * Stated limits: an app killed between Dion's answer and the write strands the session (sign in again); a phone that

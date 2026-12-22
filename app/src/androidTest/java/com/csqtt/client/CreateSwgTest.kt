@@ -1,6 +1,7 @@
 package com.csqtt.client
 
 import android.content.Context
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
@@ -98,6 +99,9 @@ class CreateSwgTest {
         @Volatile var devicePort = 56002
         /** The link drops at a server's account given through the panel (csqtt 2.6.1 item 4), and the bodies it took. */
         @Volatile var accountDrops = false
+        /** The box does not answer SSH, so nothing reaches the panel; [accountHeld]: the panel's answer waits for it. */
+        @Volatile var closed = false
+        @Volatile var accountHeld: java.util.concurrent.CountDownLatch? = null
         val given = CopyOnWriteArrayList<String>()
         /** The node's own servers on the box (`INV unit` + `proc`), as its inspection shows them (card p3-swg-connect). */
         @Volatile var node: List<String> = emptyList()
@@ -121,6 +125,7 @@ class CreateSwgTest {
                 path == "nodes/n1/csqtt/csqtt0/account" -> {
                     given += body
                     if (accountDrops) throw com.csqtt.deploy.ssh.SshError(com.csqtt.deploy.ssh.SshFailure.CLOSED, "the link dropped")
+                    accountHeld?.await(20, TimeUnit.SECONDS)
                     ok(JSONObject())
                 }
                 path == "nodes/n1" && dropAtWait -> throw com.csqtt.deploy.ssh.SshError(com.csqtt.deploy.ssh.SshFailure.CLOSED, "the link dropped")
@@ -136,7 +141,7 @@ class CreateSwgTest {
                     .put("build", "2.6.0-1").put("state", "running"))
             })
 
-        override fun open(access: VpsAccess, pins: HostKeyPins, stage: (CheckStage, RootWay?) -> Unit): Box = opens.incrementAndGet().let { object : Box {
+        override fun open(access: VpsAccess, pins: HostKeyPins, stage: (CheckStage, RootWay?) -> Unit): Box = opens.incrementAndGet().let { if (closed) throw com.csqtt.deploy.ssh.SshError(com.csqtt.deploy.ssh.SshFailure.CLOSED, "no answer"); object : Box {
             override fun inspect(reach: List<String>): String =
                 report(swg, ports.map { "CSQTT_INV|swgport|iface=$it|port=5600${it.last()}|fw=ufw" } + node)
             override fun start(runId: String, plan: RunPlan): StartOutcome = StartOutcome.Started(runId).also { started = plan }
@@ -525,13 +530,30 @@ class CreateSwgTest {
                 compose.waitUntil(10_000) { compose.onAllNodes(move).fetchSemanticsNodes().isNotEmpty() }
                 compose.onNode(move).performScrollTo().performClick()
                 compose.waitUntil(5_000) { shown("Аккаунт с телефона") && shown("anna@example.ru · выбран на этом телефоне") }
+                // the panel's VPS does not answer: nothing was sent, and nothing is said to be unknown
+                server.closed = true
+                compose.onNodeWithText("Перенести").performClick()
+                compose.waitUntil(10_000) { shown("Панель не отвечает", substring = true) }
+                assertTrue(server.given.isEmpty() && !shown("Неизвестно, дошёл ли до сервера аккаунт", substring = true))
+                server.closed = false
                 server.accountDrops = true
                 compose.onNodeWithText("Перенести").performClick()
                 compose.waitUntil(10_000) { shown("Неизвестно, дошёл ли до сервера аккаунт", substring = true) }
                 assertEquals("no answer: the account stays", listOf("u-63"), runBlocking { store.dionAccounts.first() }.map { it.key })
                 server.accountDrops = false
+                // the sheet closed and opened again while the answer is waited for: no second move of the same account
+                val answer = java.util.concurrent.CountDownLatch(1)
+                server.accountHeld = answer
                 compose.onNodeWithText("Перенести").performClick()
+                compose.waitUntil(10_000) { server.given.size == 2 }
+                compose.onNodeWithText("Отмена").performClick()
+                compose.waitUntil(5_000) { !shown("Аккаунт с телефона") }
+                compose.onNode(move).performScrollTo().performClick()
+                compose.waitUntil(5_000) { shown("Аккаунт с телефона") }
+                compose.onNode(hasText("Перенести")).assert(androidx.compose.ui.test.isNotEnabled())
+                answer.countDown()
                 compose.waitUntil(10_000) { shown("Аккаунт Dion перенесён на сервер") && shown("Передан через панель") }
+                assertTrue("nothing red over a server that has it", !shown("Вход в этот аккаунт закончился", substring = true))
                 val cookies = "vc-access-token=$access; vc-refresh-token=$refresh"
                 assertEquals(List(2) { "dion" to cookies }, server.given.map { JSONObject(it) }.map { it.getString("kind") to it.getString("cookies") })
                 assertTrue("it left the phone", runBlocking { store.dionAccounts.first() }.isEmpty())

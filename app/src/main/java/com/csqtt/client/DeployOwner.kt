@@ -2147,18 +2147,20 @@ internal class DeployOwner(
      */
     suspend fun swgAccount(profile: Int, kind: String, cookies: String, token: String, remove: Boolean): SwgAnswer =
         kotlinx.coroutines.withContext(Dispatchers.IO) {
-            val ref = writes.swgRefs()[profile] ?: return@withContext SwgAnswer.Unreachable("no swgPanel server")
+            val ref = writes.swgRefs()[profile] ?: return@withContext SwgAnswer.Unreachable("no swgPanel server", unsent = true)
             val panel = writes.swgPanels().firstOrNull { it.id == ref.panel } ?: return@withContext SwgAnswer.Refused(401, "unauthorized", "")
             val vps = panel.vps ?: return@withContext SwgApi.account(SwgWay.Https(panel.url, panel.pin), panel.token, ref.node, ref.iface, kind, cookies, token, remove)
             // the panel's VPS not answering SSH is no answer, never a crash of the caller's scope (the review's O2)
+            var opened = false
             runCatching {
-                val box = opener.open(access(vps) ?: return@withContext SwgAnswer.Unreachable("no SSH access"), pins) { _, _ -> }
+                val box = opener.open(access(vps) ?: return@withContext SwgAnswer.Unreachable("no SSH access", unsent = true), pins) { _, _ -> }
+                opened = true
                 try {
                     SwgApi.account(SwgWay.OnBox(vps, box::swgApi), panel.token, ref.node, ref.iface, kind, cookies, token, remove)
                 } finally {
                     runCatching { box.close() }
                 }
-            }.getOrElse { if (it is kotlinx.coroutines.CancellationException) throw it else SwgAnswer.Unreachable(words(it, null).text) }
+            }.getOrElse { if (it is kotlinx.coroutines.CancellationException) throw it else SwgAnswer.Unreachable(words(it, null).text, unsent = !opened) }
         }
 
     private suspend fun readSwg(index: Int, code: String?): SwgRead {
