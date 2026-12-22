@@ -100,6 +100,10 @@ class DeployOwnerRunTest {
             keys += "drop $vps ${password ?: "kept"}"; order?.add("drop")
         }
 
+        /** The panels the app has an access to already. */
+        val panels = java.util.concurrent.CopyOnWriteArrayList<SwgPanel>()
+        override suspend fun swgPanels(): List<SwgPanel> = panels.toList()
+
         /** swgPanel's profiles (card p3-swg-connect): the ones written, by the ref they carry. */
         val swgWritten = java.util.concurrent.CopyOnWriteArrayList<SwgRef>()
 
@@ -2046,7 +2050,7 @@ class DeployOwnerRunTest {
     }
 
     @Test
-    fun `the rows ask the panel once for a list, and never pair for it`() {
+    fun `the rows never pair with a panel to ask it`() {
         val node = Node()
         val owner = acting(node)
         owner.swgLook(3)
@@ -2055,7 +2059,7 @@ class DeployOwnerRunTest {
         assertEquals(emptyMap<Int, SwgNodeView>(), owner.swgNodes.value)
     }
 
-    /** Another run's new list of the box is not read against the panel's word from before it: a new server is not «удаляется». */
+    /** Another run's new list of the box is not read against the panel's word from before it: a new server is not «нет в панели». */
     @Test
     fun `a panel's list from before a run is dropped with it`() {
         val node = Node()
@@ -2072,5 +2076,46 @@ class DeployOwnerRunTest {
         assertTrue(owner.run(3, RunRequest(Work.SwgRestart, "csqtt1")))
         over(owner)
         assertEquals("csqtt1", owner.swgNodes.value[3]!!.servers.single().iface)
+        // a run that did not start shows the box's new list all the same (the review's F3)
+        assertTrue(owner.run(3, RunRequest(Work.Connect, "", profile = 6)))
+        await("not started") { (owner.states.value[3] as? VpsState.Ended)?.end?.kind == RunEnd.NOT_STARTED }
+        assertEquals(null, owner.swgNodes.value[3])
+    }
+
+    /** The review's F1: once a call may have reached the panel, nothing short of its yes says «Не начато». */
+    @Test
+    fun `a delete that may have been taken is never not started`() {
+        // the first ask unanswered, the second refused
+        val node = Node()
+        node.answer = { if (node.asked.size > 1) refusal(401, "unauthorized") else com.csqtt.deploy.run.SwgRelayed.Failed("timed out") }
+        val owner = acting(node)
+        assertTrue(owner.run(3, RunRequest(Work.SwgRemove, "csqtt1")))
+        assertEquals(RunEnd.LOST, over(owner).kind)
+        // followed again with the panel away: still lost, and done once the panel is back
+        val rest = server.panel
+        server.panel = { _, _ -> com.csqtt.deploy.run.SwgRelayed.Failed("no panel") }
+        owner.followAgain(3)
+        assertEquals(RunEnd.LOST, over(owner).kind)
+        server.panel = rest
+        node.answer = { null }
+        owner.followAgain(3)
+        assertEquals("ok", over(owner).kind)
+    }
+
+    /** The review's F4 and F5: a look refused at the sign-in is not repeated for its list, and a new list has its own. */
+    @Test
+    fun `a look at the panel is one for a list`() {
+        val node = Node()
+        val owner = acting(node)
+        // the access the app got from this panel before
+        writes.panels += SwgPanel.onVps(3, "swgat_test", "http://127.0.0.1:8088")
+        server.refuse = { SshError(SshFailure.AUTH, "denied") }
+        val before = server.opens.get()
+        repeat(3) { owner.swgLook(3); Thread.sleep(100) }
+        assertEquals("one sign-in for three visits", before + 1, server.opens.get())
+        server.refuse = { null }
+        owner.check(3)
+        owner.swgLook(3)
+        await("the look") { owner.swgNodes.value[3] != null }
     }
 }

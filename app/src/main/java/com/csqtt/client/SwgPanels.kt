@@ -334,7 +334,7 @@ internal object SwgRows {
 
     /**
      * What a row can do through its panel (card p3-swg-actions), by the node as the panel lists it ([node]; null: not read).
-     * [leaving]: the panel has no such server any more and the box still does — the node takes it off at its next sync.
+     * [leaving]: the panel has no such server and the box's list still does — deleted, and not checked since.
      */
     data class Acts(val restart: Boolean = false, val remove: Boolean = false, val leaving: Boolean = false)
 

@@ -777,7 +777,7 @@ class CreateSwgTest {
             swgRow()
             compose.waitUntil(10_000) { shown("Перезапустить") }
             assertTrue(deploy.run(vps, RunRequest(Work.SwgRemove, "csqtt0")))
-            compose.waitUntil(20_000) { shown("удаляется") }
+            compose.waitUntil(20_000) { shown("нет в панели") }
             assertTrue(shown("нода его ещё не убрала", substring = true))
             assertTrue(!shown("Перезапустить") && !shown("Подключиться"))
         }

@@ -41,6 +41,7 @@ import com.csqtt.deploy.ssh.RootRunner
 import com.csqtt.deploy.ssh.SshAuth
 import com.csqtt.deploy.ssh.SshError
 import com.csqtt.deploy.ssh.SshFailure
+import com.csqtt.deploy.ssh.SshFailures
 import com.csqtt.deploy.ssh.SshSession
 import com.csqtt.deploy.ssh.SshTarget
 import com.csqtt.deploy.ssh.asRemote
@@ -1320,6 +1321,8 @@ internal class DeployOwner(
     /** Nothing was started (or nothing of it is on the server): said as that, over [box] — the list as it stands. */
     private fun notStarted(run: Live, reason: String, box: ServerBox? = boxOf(run.before), at: Long = now() / 1000, detail: String = "",
         fields: Map<String, String> = emptyMap()) {
+        // a list newer than the one the panel's word was read for: the card asks again (card p3-swg-actions, the review's F3)
+        if (box !== boxOf(run.before)) swgNodes.update { it - run.index }
         val view = run.view.end(RowState.Failed)
         val end = RunEnd(
             run.view.request, view.name, RunEnd.NOT_STARTED, cause = reason, tookMs = now() - view.startedAtMs, steps = view.steps, log = view.log,
@@ -1764,7 +1767,7 @@ internal class DeployOwner(
             }
             log.begin("${RunTexts.named(record.request.work, record.name)} · ${access.host.trim()}: продолжаем следить")
             try {
-                // the panel's server has no run on the box: its calls are asked again from the first, each answers the same twice
+                // the panel's server has no run on the box: its calls are asked again from the first — each answers the same twice, but a restart, which is done again
                 if (record.request.work.viaPanel) {
                     val box = try {
                         open(run, access)
@@ -2130,18 +2133,30 @@ internal class DeployOwner(
      * alone, and of the list on the screen: a new check drops it, and the card asks for it again ([swgLook]).
      */
     val swgNodes = MutableStateFlow<Map<Int, SwgNodeView>>(emptyMap())
-    private val swgLooking = HashSet<Int>()
 
-    /** Reads VPS [index]'s node from its panel for the rows, once for a list; nothing without an access the app already holds. */
+    /** The list each VPS's node is being read for; and the one whose look was refused at the SSH sign-in: not tried again for it. */
+    private val swgLooking = HashMap<Int, ServerBox>()
+    private val swgRefused = HashMap<Int, ServerBox>()
+
+    /**
+     * Reads VPS [index]'s node from its panel for the rows, once for a list; nothing without an access the app already holds. A
+     * look nobody tapped never repeats a refused sign-in: a server that counts them would shut the phone out (the review's F4).
+     */
     fun swgLook(index: Int) {
         synchronized(lock) {
-            if (index in swgNodes.value || live?.index == index || index in runs || !swgLooking.add(index)) return
+            if (index in swgNodes.value || live?.index == index || index in runs) return
+        }
+        val list = boxOf(shown.value[index]) ?: return
+        synchronized(lock) {
+            // (a look for the list before this one may still be out: what it brings is not kept)
+            if (swgLooking[index] === list || swgRefused[index] === list) return
+            swgLooking[index] = list
         }
         scope.launch {
             try {
                 swgNode(index)
             } finally {
-                synchronized(lock) { swgLooking -= index }
+                synchronized(lock) { if (swgLooking[index] === list) swgLooking -= index }
             }
         }
     }
@@ -2169,6 +2184,7 @@ internal class DeployOwner(
             }
         } catch (error: Exception) {
             if (error is kotlinx.coroutines.CancellationException) throw error
+            if (SshFailures.classify(error) == SshFailure.AUTH) synchronized(lock) { swgRefused[index] = list }
             return@withContext null to words(error, null, RunCauses.IN_LOGS).text
         }
         if (answer !is SwgAnswer.Ok) return@withContext null to SwgWords.answer(answer, panel.url)
@@ -2201,7 +2217,11 @@ internal class DeployOwner(
         update(run) { it.copy(lost = false) }
         val opened = mutableListOf<Box>()
         fun look(): SwgHost? = ServerBox.from(box.inspect(emptyList()), carried(), now() / 1000, null)?.swg
-        suspend fun refused(why: String) = finish(run, box, access, record, RunEnd(request, record.name, RunEnd.NOT_STARTED, cause = why))
+        // the call may have reached the panel: asked before this one (a run followed again), or sent and not answered. From then
+        // on only the panel's yes, or the server gone, is an end; anything else leaves it unknown (the review's F1)
+        var sent = started.runId.isNotEmpty()
+        suspend fun refused(why: String) =
+            if (sent) lost(run, record, Words(why)) else finish(run, box, access, record, RunEnd(request, record.name, RunEnd.NOT_STARTED, cause = why))
         try {
             val before = host ?: look() ?: return refused(SWG_CHECK_AGAIN)
             val pid = before.servers.firstOrNull { it.iface == iface }?.pid
@@ -2223,6 +2243,7 @@ internal class DeployOwner(
             // no answer to a call that was sent: the panel may have done it
             fun unsure(a: SwgAnswer) = a is SwgAnswer.Unreachable && !a.unsent || a is SwgAnswer.Refused && a.status >= 500
             var answer = ask()
+            if (unsure(answer)) sent = true
             // a delete is asked again: done already, it answers that there is no such server
             if (removes && unsure(answer)) answer = ask()
             val refusal = answer as? SwgAnswer.Refused
