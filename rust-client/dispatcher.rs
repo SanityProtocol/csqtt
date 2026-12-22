@@ -585,6 +585,8 @@ pub struct Dispatcher {
     pub(crate) probes: crate::probe::Probes,
     /// §1.9: a packet from the phone is somebody wanting the tunnel
     pub(crate) demand: Arc<crate::worker::DemandGate>,
+    /// Card p3-share-path: the hotspot guests' side of the tunnel
+    pub(crate) share: crate::share::Share,
 }
 
 impl Dispatcher {
@@ -610,6 +612,7 @@ impl Dispatcher {
             termination: Arc::new(OnceLock::new()),
             probes: crate::probe::Probes::default(),
             demand: Arc::new(crate::worker::DemandGate::new()),
+            share: Default::default(),
         }
     }
 
@@ -651,6 +654,7 @@ impl Dispatcher {
             termination: Arc::new(OnceLock::new()),
             probes: crate::probe::Probes::default(),
             demand: Arc::new(crate::worker::DemandGate::new()),
+            share: Default::default(),
         });
         let io_dispatcher = dispatcher.clone();
         let task = spawn_critical(
@@ -680,6 +684,7 @@ impl Dispatcher {
         Self::start_with_domain_routing(
             listen,
             tun_uds,
+            None,
             pool,
             stats,
             cancel,
@@ -692,6 +697,7 @@ impl Dispatcher {
     pub async fn start_with_domain_routing(
         listen: &str,
         tun_uds: Option<String>,
+        share_uds: Option<String>,
         pool: Arc<PacketPool>,
         stats: Arc<Stats>,
         cancel: CancellationToken,
@@ -730,6 +736,7 @@ impl Dispatcher {
             termination: Arc::new(OnceLock::new()),
             probes: crate::probe::Probes::default(),
             demand: Arc::new(crate::worker::DemandGate::new()),
+            share: Default::default(),
         });
         crate::log_error!(
             "[КЛИЕНТ] Профиль очередей для {worker_count} потоков: буфер I/O: {} pkts, квант: {} байт",
@@ -761,6 +768,15 @@ impl Dispatcher {
             },
         );
         dispatcher.tasks.lock().await.push(pump_task);
+
+        #[cfg(unix)]
+        if let Some(name) = share_uds {
+            // not a critical task: whatever happens to the share tun ends sharing, never the core
+            let share_task = tokio::spawn(dispatcher.clone().run_share(name, pool.clone(), stats.clone()));
+            dispatcher.tasks.lock().await.push(share_task);
+        }
+        #[cfg(not(unix))]
+        let _ = share_uds;
 
         if let Some(name) = tun_uds {
             crate::log_error!("[КЛИЕНТ] Запуск UDS-слушателя: {name} для получения TUN FD...");
@@ -932,25 +948,14 @@ impl Dispatcher {
         self.inbound.pop()
     }
 
-    pub fn push_inbound(&self, packet: PacketBuf) {
-        let mut packet = packet;
-        if let Err(returned) = self.inbound.push(packet) {
-            packet = returned;
-            let evicted = self.inbound.pop();
-            drop(evicted);
-            let _ = self.inbound.push(packet);
-            let total = INBOUND_DOWNLINK_EVICTED.fetch_add(1, Ordering::Relaxed) + 1;
-            if total <= 8 || total.is_multiple_of(1000) {
-                crate::log_error!(
-                    "[ОШИБКА] Даунлинк: пакет #{total} вытеснен из приёмной очереди (лимит {})",
-                    self.inbound.capacity()
-                );
-            }
+    pub fn push_inbound(&self, mut packet: PacketBuf) {
+        // here and not in return_packet: the direct relay's answers, a guest's among them, come this way alone
+        if let Some(guests) = self.share.sharing()
+            && guests.inbound(packet.as_mut_slice(), self.share.tunnel())
+        {
+            return push_evicting(&guests.queue, &guests.wake, packet);
         }
-        // After the push, every time: deciding from the length BEFORE it lost a wakeup — the writers could drain the
-        // queue and park between that check and the push, and the packet then waited for the next downlink packet.
-        // Notify coalesces into one stored permit, so this costs nothing when nobody waits.
-        self.tun_wake.notify_one();
+        push_evicting(&self.inbound, &self.tun_wake, packet);
     }
 
     pub fn return_packet(&self, mut packet: PacketBuf) {
@@ -1038,7 +1043,7 @@ impl Dispatcher {
             let read_stats = stats.clone();
             let mut read_task = tokio::spawn(async move {
                 read_dispatcher
-                    .read_tun(read_device, read_pool, read_stats, read_cancel)
+                    .read_tun(read_device, read_pool, read_stats, read_cancel, false)
                     .await;
             });
 
@@ -1047,7 +1052,7 @@ impl Dispatcher {
             let write_stats = stats.clone();
             let mut write_task = tokio::spawn(async move {
                 write_dispatcher
-                    .write_tun(device, write_stats, write_cancel)
+                    .write_tun(device, write_stats, write_cancel, false)
                     .await;
             });
 
@@ -1102,6 +1107,63 @@ impl Dispatcher {
             };
             crate::log_error!("[КЛИЕНТ] TUN FD заменён без перезапуска потоков");
             file = next;
+        }
+    }
+
+    /// Card p3-share-path: serves the share tun the app hands over, for as long as the app keeps its connection open. A
+    /// new connection takes over from the one before it (a changed DNS setting sends the tun again), the guests' table kept.
+    #[cfg(unix)]
+    async fn run_share(self: Arc<Self>, name: String, pool: Arc<PacketPool>, stats: Arc<Stats>) {
+        let receiver = match tokio::task::spawn_blocking(move || tun::FdReceiver::bind(&name)).await {
+            Ok(Ok(receiver)) => receiver,
+            Ok(Err(error)) => return crate::log_error!("[РАЗДАЧА] Недоступна: {error}"),
+            Err(error) => return crate::log_error!("[РАЗДАЧА] Недоступна: {error}"),
+        };
+        let mut next = None;
+        while !self.cancel.is_cancelled() {
+            let received = match next.take() {
+                Some(received) => received,
+                None => match receiver.receive_with_text(&self.cancel).await {
+                    Ok(received) => received,
+                    Err(_) => return,
+                },
+            };
+            let device = match tokio::io::unix::AsyncFd::new(received.file) {
+                Ok(device) => Arc::new(device),
+                Err(error) => {
+                    crate::log_error!("[РАЗДАЧА] Не удалось зарегистрировать TUN FD: {error}");
+                    if let Some(guests) = self.share.guests() {
+                        guests.close();
+                    }
+                    continue;
+                }
+            };
+            let guests = self.share.open(&received.text, self.inbound.capacity());
+            crate::log_error!("[РАЗДАЧА] Идёт, DNS туннеля: {}", String::from_utf8_lossy(&received.text));
+            let stop = self.cancel.child_token();
+            let mut read_task =
+                tokio::spawn(self.clone().read_tun(device.clone(), pool.clone(), stats.clone(), stop.clone(), true));
+            let mut write_task = tokio::spawn({
+                let (dispatcher, stats, stop) = (self.clone(), stats.clone(), stop.clone());
+                async move { dispatcher.write_tun(device, stats, stop, true).await }
+            });
+            tokio::select! {
+                biased;
+                replacement = receiver.receive_with_text(&self.cancel) => next = replacement.ok(),
+                _ = received.connection.closed() => {}
+                _ = &mut read_task => {}
+                _ = &mut write_task => {}
+            }
+            stop.cancel();
+            if !read_task.is_finished() {
+                let _ = read_task.await;
+            }
+            if !write_task.is_finished() {
+                let _ = write_task.await;
+            }
+            if next.is_none() {
+                guests.close();
+            }
         }
     }
 
@@ -1176,7 +1238,9 @@ impl Dispatcher {
         pool: Arc<PacketPool>,
         stats: Arc<Stats>,
         cancel: CancellationToken,
+        shared: bool,
     ) {
+        let guests = if shared { self.share.guests() } else { None };
         let mut eof_streak = 0u32;
         let mut error_streak = 0u32;
         loop {
@@ -1244,6 +1308,14 @@ impl Dispatcher {
                         if !Self::is_forwardable_packet(packet.as_slice()) {
                             continue;
                         }
+                        match guests {
+                            None => self.share.phone_sends(packet.as_slice()),
+                            Some(guests) => {
+                                if !guests.outbound(packet.as_mut_slice(), self.share.tunnel()) {
+                                    continue;
+                                }
+                            }
+                        }
                         self.demand.want("трафик");
                         if self.workers.load().is_empty() {
                             if let Some(diag) = &stats.diag {
@@ -1254,7 +1326,7 @@ impl Dispatcher {
                         stats
                             .total_bytes_up
                             .fetch_add(length as i64, Ordering::Relaxed);
-                        self.dispatch(packet).await;
+                        self.dispatch_from(packet, guests.is_none()).await;
                     }
                     Ok(Err(error)) if is_transient_tun_error(&error) => {
                         error_streak += 1;
@@ -1267,7 +1339,8 @@ impl Dispatcher {
                         retry_delay = Some(tun_retry_backoff(error_streak));
                         break;
                     }
-                    Ok(Err(error)) if is_dead_tun_error(&error) => {
+                    // the share tun removed by the system answers EBADFD: any lasting error ends that tun's reader
+                    Ok(Err(error)) if is_dead_tun_error(&error) || shared => {
                         crate::log_error!("[TUN] Чтение TUN: дескриптор мёртв: {error}");
                         return;
                     }
@@ -1475,8 +1548,8 @@ impl Dispatcher {
         }
     }
 
-    /// `counted`: the uplink task's packets (M-32); a probe's SYN and RST come from another task, so they are not counted
-    /// (the uplink task is each counter's one writer).
+    /// `counted`: the uplink task's packets (M-32); a probe's SYN and RST and the guests' packets come from other tasks, so
+    /// they are not counted (the uplink task is each counter's one writer).
     pub(crate) async fn send_to_workers(
         &self,
         mut packet: PacketBuf,
@@ -1548,6 +1621,7 @@ impl Dispatcher {
         flow: Option<FlowKey>,
         ip_fragment: Option<Fragment>,
         packet_len: usize,
+        counted: bool,
     ) {
         let count = workers.len();
         if count == 0 || fragments.is_empty() {
@@ -1571,7 +1645,7 @@ impl Dispatcher {
         };
 
         let target = &workers[selected_idx];
-        let counters = target.channels.counters.as_ref();
+        let counters = target.channels.counters.as_ref().filter(|_| counted);
         let mut failed = false;
         for mut frag in fragments {
             let frag_len = frag.len() as u64;
@@ -1599,7 +1673,12 @@ impl Dispatcher {
         }
     }
 
-    pub async fn dispatch(&self, mut packet: PacketBuf) {
+    pub async fn dispatch(&self, packet: PacketBuf) {
+        self.dispatch_from(packet, true).await;
+    }
+
+    /// `counted`: see [Self::send_to_workers]
+    pub(crate) async fn dispatch_from(&self, mut packet: PacketBuf, counted: bool) {
         self.inspect_domain_routing(&packet);
         if let Some(relay) = &self.direct_relay
             && relay.try_handle(&packet).await
@@ -1614,7 +1693,7 @@ impl Dispatcher {
         crate::mss_clamp::clamp_tcp_mss(packet.as_mut_slice(), crate::wire_protocol::TUNNEL_TCP_MSS);
 
         if packet.len() <= 1280 {
-            self.send_to_workers(packet, &workers, true).await;
+            self.send_to_workers(packet, &workers, counted).await;
         } else {
             let packet_len = packet.len();
             let flow = flow_key(packet.as_slice());
@@ -1638,7 +1717,7 @@ impl Dispatcher {
                 }
             });
             if frags.len() == expected_frags {
-                self.send_fragments_to_workers(frags, &workers, flow, ip_fragment, packet_len)
+                self.send_fragments_to_workers(frags, &workers, flow, ip_fragment, packet_len, counted)
                     .await;
             } else {
                 crate::log_error!(
@@ -1656,13 +1735,17 @@ impl Dispatcher {
         device: Arc<tokio::io::unix::AsyncFd<File>>,
         stats: Arc<Stats>,
         cancel: CancellationToken,
+        shared: bool,
     ) {
+        let guests = if shared { self.share.guests() } else { None };
+        let pop = || guests.map_or_else(|| self.pop_inbound(), |guests| guests.queue.pop());
+        let wake = guests.map_or(&*self.tun_wake, |guests| &guests.wake);
         let mut pending: Option<(PacketBuf, usize)> = None;
         let mut dropped = 0u64;
         let mut error_streak = 0u32;
         loop {
             if pending.is_none() {
-                if let Some(mut packet) = self.pop_inbound() {
+                if let Some(mut packet) = pop() {
                     strip_legacy_downlink_prefix(&mut packet);
                     if packet.len() >= 20 && Self::is_forwardable_packet(packet.as_slice()) {
                         pending = Some((packet, 0));
@@ -1671,7 +1754,7 @@ impl Dispatcher {
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => return,
-                        _ = self.tun_wake.notified() => {},
+                        _ = wake.notified() => {},
                     }
                     continue;
                 }
@@ -1712,7 +1795,7 @@ impl Dispatcher {
                                 .total_bytes_down
                                 .fetch_add(packet.len() as i64, Ordering::Relaxed);
                             burst += 1;
-                            if let Some(mut next_packet) = self.pop_inbound() {
+                            if let Some(mut next_packet) = pop() {
                                 strip_legacy_downlink_prefix(&mut next_packet);
                                 if next_packet.len() >= 20
                                     && Self::is_forwardable_packet(next_packet.as_slice())
@@ -1753,7 +1836,11 @@ impl Dispatcher {
                         retry_delay = Some(tun_retry_backoff(error_streak));
                         break;
                     }
-                    Err(error) if is_dead_tun_error(&error) => {
+                    // EBADFD: the system removed the share tun, which wakes a writer's write and not a waiting reader
+                    Err(error)
+                        if is_dead_tun_error(&error)
+                            || (shared && error.raw_os_error() == Some(libc::EBADFD)) =>
+                    {
                         crate::log_error!("[TUN] Запись TUN: дескриптор мёртв: {error}");
                         return;
                     }
@@ -1955,6 +2042,28 @@ fn log_dropped_packet(counter: &mut u64, reason: &str) {
     if *counter <= 8 || counter.is_multiple_of(1000) {
         crate::log_error!("[ОШИБКА] Запись TUN: пакет #{counter} отброшен ({reason})");
     }
+}
+
+/// Puts a packet into a tun's queue, the oldest one out when it is full, and wakes the tun's writer.
+#[inline]
+fn push_evicting(inbound: &ArrayQueue<PacketBuf>, wake: &Notify, mut packet: PacketBuf) {
+    if let Err(returned) = inbound.push(packet) {
+        packet = returned;
+        let evicted = inbound.pop();
+        drop(evicted);
+        let _ = inbound.push(packet);
+        let total = INBOUND_DOWNLINK_EVICTED.fetch_add(1, Ordering::Relaxed) + 1;
+        if total <= 8 || total.is_multiple_of(1000) {
+            crate::log_error!(
+                "[ОШИБКА] Даунлинк: пакет #{total} вытеснен из приёмной очереди (лимит {})",
+                inbound.capacity()
+            );
+        }
+    }
+    // After the push, every time: deciding from the length BEFORE it lost a wakeup — the writers could drain the
+    // queue and park between that check and the push, and the packet then waited for the next downlink packet.
+    // Notify coalesces into one stored permit, so this costs nothing when nobody waits.
+    wake.notify_one();
 }
 
 #[cfg(unix)]
@@ -2233,6 +2342,132 @@ mod tests {
         assert_eq!(outbound.pop().unwrap().as_slice()[19], 2);
     }
 
+    /// Card p3-share-path: what the share tun carries, whom it wakes, and how sharing ends without ending the core.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_share_tun_is_served_while_the_app_keeps_its_connection() {
+        use crate::tun::tests::{receive_ack, send_fd_with_text};
+        use std::os::{fd::OwnedFd, unix::net::{UnixDatagram, UnixStream}};
+        const WAIT: Duration = Duration::from_secs(5);
+
+        async fn until(what: &str, done: impl Fn() -> bool) {
+            for _ in 0..500 {
+                if done() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("{what}");
+        }
+        let name = format!("csqtt-share-test-{}-{}", std::process::id(), rand::random::<u64>());
+        // the app's side: the tun handed over with the resolvers, the answer read, the connection kept
+        let share = async |tun: File| {
+            until("the core does not listen", || {
+                std::fs::read_to_string("/proc/net/unix").unwrap().contains(&name)
+            })
+            .await;
+            let connection = send_fd_with_text(&name, &tun, b"1.1.1.1");
+            assert_eq!(receive_ack(&connection), 1);
+            connection
+        };
+        let tun = || {
+            let (system, tun) = UnixDatagram::pair().unwrap();
+            system.set_read_timeout(Some(WAIT)).unwrap();
+            (system, File::from(OwnedFd::from(tun)))
+        };
+        let (pool, cancel) = (PacketPool::new(16), CancellationToken::new());
+        let (dispatcher, _) = Dispatcher::start_with_domain_routing(
+            "127.0.0.1:0",
+            None,
+            Some(name.clone()),
+            pool.clone(),
+            Arc::new(Stats::default()),
+            cancel.clone(),
+            DomainRoutingConfig::default(),
+            3,
+        )
+        .await
+        .unwrap();
+        dispatcher.share.set_tunnel("10.66.67.2");
+        let guest = |source: [u8; 4]| {
+            let mut packet = ipv4_packet(17, 40001, 443, 60);
+            packet[12..16].copy_from_slice(&source);
+            packet[16..20].copy_from_slice(&[203, 0, 113, 7]);
+            packet
+        };
+        let answer = |port: u16| {
+            let mut bytes = ipv4_packet(17, 443, port, 60);
+            bytes[12..16].copy_from_slice(&[203, 0, 113, 7]);
+            bytes[16..20].copy_from_slice(&[10, 66, 67, 2]);
+            let mut packet = pool.acquire();
+            packet.extend_tail(bytes.len()).unwrap().copy_from_slice(&bytes);
+            packet
+        };
+        // 40001's pool port
+        const PORT: u16 = 9281;
+        let goes_to_the_guest = |system: &UnixDatagram| {
+            dispatcher.push_inbound(answer(PORT));
+            let mut packet = [0u8; 100];
+            assert_eq!(system.recv(&mut packet).unwrap(), 60);
+            assert_eq!(packet[16..20], [192, 0, 2, 1]);
+            assert_eq!(packet[22..24], 40001u16.to_be_bytes());
+        };
+
+        let (system, file) = tun();
+        let first = share(file).await;
+        dispatcher.demand.slept(Duration::from_secs(600));
+        // what the phone itself sends into that tun with nobody connected, and a source that is not the tun's
+        let mut v6 = vec![0u8; 60];
+        (v6[0], v6[5], v6[24]) = (0x60, 20, 0x20);
+        let mut multicast = guest([192, 0, 2, 1]);
+        multicast[16] = 239;
+        for packet in [v6, multicast, guest([192, 168, 43, 9])] {
+            system.send(&packet).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!dispatcher.demand.is_wanted(), "the phone's own noise woke the tunnel");
+        system.send(&guest([192, 0, 2, 1])).unwrap();
+        until("a guest did not wake the tunnel", || dispatcher.demand.is_wanted()).await;
+        goes_to_the_guest(&system);
+        dispatcher.push_inbound(answer(40001));
+        assert_eq!(dispatcher.pop_inbound().expect("the phone's own packet").as_slice()[22..24], 40001u16.to_be_bytes());
+
+        // the tun sent again (another DNS setting): the new one carries on with the guests known, the old one is let go
+        let (again, file) = tun();
+        let second = share(file).await;
+        drop(first);
+        until("the replaced tun is still held", || system.send(&[0]).is_err()).await;
+        goes_to_the_guest(&again);
+
+        // the app closes: a guest's packet is nobody's, and the core lives on
+        drop(second);
+        until("the tun is still held after the app closed", || again.send(&[0]).is_err()).await;
+        until("a guest's packet is still taken", || {
+            dispatcher.push_inbound(answer(PORT));
+            dispatcher.pop_inbound().is_some()
+        })
+        .await;
+
+        // the system takes the tun away: the core says so by closing, and serves the next one
+        let (system, tun_end) = UnixStream::pair().unwrap();
+        let third = share(File::from(OwnedFd::from(tun_end))).await;
+        drop(system);
+        let mut end = std::net::TcpStream::from(third);
+        end.set_read_timeout(Some(WAIT)).unwrap();
+        assert_eq!(std::io::Read::read(&mut end, &mut [0]).unwrap(), 0, "the app is not told");
+        let (system, file) = tun();
+        let _fourth = share(file).await;
+        until("the next tun is not served", || {
+            dispatcher.push_inbound(answer(PORT));
+            dispatcher.pop_inbound().is_none()
+        })
+        .await;
+        goes_to_the_guest(&system);
+        assert!(!cancel.is_cancelled());
+        assert_eq!(dispatcher.termination(), None);
+        tokio::time::timeout(WAIT, dispatcher.shutdown()).await.expect("sharing holds the core's end");
+    }
+
     #[test]
     fn return_packet_delivers_fifo() {
         let pool = PacketPool::new(16);
@@ -2256,6 +2491,7 @@ mod tests {
             termination: Arc::new(OnceLock::new()),
             probes: crate::probe::Probes::default(),
             demand: Arc::new(crate::worker::DemandGate::new()),
+            share: Default::default(),
         };
 
         let mut p1 = pool.acquire();
@@ -2503,6 +2739,7 @@ mod tests {
             termination: Arc::new(OnceLock::new()),
             probes: crate::probe::Probes::default(),
             demand: Arc::new(crate::worker::DemandGate::new()),
+            share: Default::default(),
         };
         let packet = || {
             let mut p = pool.acquire();
@@ -2545,6 +2782,7 @@ mod tests {
             termination: Arc::new(OnceLock::new()),
             probes: crate::probe::Probes::default(),
             demand: Arc::new(crate::worker::DemandGate::new()),
+            share: Default::default(),
         };
 
         let p_empty = pool.acquire();
@@ -2618,6 +2856,7 @@ mod tests {
             termination: Arc::new(OnceLock::new()),
             probes: crate::probe::Probes::default(),
             demand: Arc::new(crate::worker::DemandGate::new()),
+            share: Default::default(),
         };
 
         let src: SocketAddr = "10.66.67.2:54321".parse().unwrap();

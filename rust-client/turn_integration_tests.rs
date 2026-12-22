@@ -5705,6 +5705,31 @@ async fn test_50_streams_full_capacity_100mbit_profile() {
     shutdown_fifty_stream_rig(rig).await;
 }
 
+/// Card p3-share-path: a stream's uplink counters have one writer, the phone's reader; the guests' packets, whole and
+/// split, leave them alone.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_guests_packets_stay_out_of_the_streams_counters() {
+    let rig = start_fifty_stream_rig().await;
+    let counters = crate::diag::Diagnostics::new().register(Default::default());
+    for entry in rig.dispatcher.workers_snapshot().iter() {
+        rig.dispatcher.register(WorkerChannels { counters: Some(counters.clone()), ..entry.channels.clone() });
+    }
+    for (counted, expected) in [(false, 0), (true, 3)] {
+        for length in [600, 1400] {
+            let mut packet = rig.pool.acquire();
+            packet.read_area()[..length].fill(0x5a);
+            packet.set_read_len(length).unwrap();
+            rig.dispatcher.dispatch_from(packet, counted).await;
+        }
+        assert_eq!(counters.up.packets.get(), expected, "counted: {counted}");
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let sent: u64 = rig.relay.meters.iter().map(|m| m.upstream_packets.load(Ordering::Relaxed)).sum();
+    assert_eq!(sent, 6, "every packet left, counted or not");
+    shutdown_fifty_stream_rig(rig).await;
+}
+
 /// P1 Bt part 2: at a 1280 MTU the kernel cuts a 1400-byte UDP datagram in two, and only the first piece carries the
 /// ports. The tail used to take a flow of its own (port-less, "small UDP", pinned) on another worker than its head; now a
 /// datagram leaves on one worker, as the core's own split keeps a packet's pieces together — so every stream carries

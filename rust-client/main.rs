@@ -41,6 +41,7 @@ mod repair;
 mod rtp_shape;
 mod server_watch;
 mod session;
+mod share;
 mod sni;
 #[path = "../shared/spsc_ring.rs"]
 mod spsc_ring;
@@ -179,6 +180,9 @@ struct Arguments {
     salt: String,
     #[arg(long, default_value = "")]
     tun_uds: String,
+    /// Card p3-share-path («Раздать VPN»): the socket the app hands the share tun over, beside the VPN's (share.rs)
+    #[arg(long, default_value = "")]
+    share_uds: String,
     #[arg(long, default_value_t = false)]
     validate_vk_hashes: bool,
     /// Card p3-ping-light: one press of «Пинг» (ping.rs) — the rows on stdin, a `PING` event each, no session
@@ -618,6 +622,7 @@ async fn run(arguments: Arguments) -> Result<i32> {
     events.process(std::process::id());
     let pool = PacketPool::new(packet_pool_size(MAX_WORKERS));
     let tun_uds = (!arguments.tun_uds.is_empty()).then_some(arguments.tun_uds.clone());
+    let share_uds = (!arguments.share_uds.is_empty()).then_some(arguments.share_uds.clone());
     let mut direct_domains = crate::sni::parse_direct_domains(&arguments.direct_domains);
     for file_path in &arguments.domains_file {
         if let Ok(content) = std::fs::read_to_string(file_path) {
@@ -645,6 +650,7 @@ async fn run(arguments: Arguments) -> Result<i32> {
     let dispatcher_result = Dispatcher::start_with_domain_routing(
         &arguments.listen,
         tun_uds,
+        share_uds,
         pool.clone(),
         stats.clone(),
         cancel.clone(),
@@ -752,6 +758,7 @@ async fn run(arguments: Arguments) -> Result<i32> {
     let watch_task = tokio::spawn(server_watch::watch(dispatcher.clone(), stats.clone(), paused.clone(), cancel.clone()));
     let (config_tx, mut config_rx) = tokio::sync::mpsc::channel::<String>(32);
     let config_events = events.clone();
+    let config_dispatcher = dispatcher.clone();
     let config_task = tokio::spawn(async move {
         let mut last_config = None;
         while let Some(config) = config_rx.recv().await {
@@ -763,6 +770,7 @@ async fn run(arguments: Arguments) -> Result<i32> {
                 let mut fields = value.splitn(3, ':');
                 let ip = fields.next().unwrap_or_default();
                 let dns = fields.next().unwrap_or_default();
+                config_dispatcher.share.set_tunnel(ip);
                 crate::log_error!("[КЛИЕНТ] Tunnel IP: {ip}/32 | DNS: {dns}");
             }
             config_events.config(&config);
@@ -1196,6 +1204,7 @@ fn normalize_cli_argument(argument: String) -> String {
         "gen",
         "salt",
         "tun-uds",
+        "share-uds",
         "validate-vk-hashes",
         "ping",
         "adb",

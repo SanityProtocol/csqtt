@@ -190,7 +190,7 @@ async fn run_full_preresolve_task(
     }
 }
 
-fn is_local_or_private_ip(ip: &IpAddr) -> bool {
+pub(crate) fn is_local_or_private_ip(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let octets = v4.octets();
