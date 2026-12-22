@@ -242,7 +242,8 @@ run_ok() {  # after run_plan: true when it did what it was asked, else what beca
 
 # ── the servers here ────────────────────────────────────────────────────────────────────────────────────────────────
 # ours: `<id> <what> <version>` for each server of the app's on the box: `server`; `docker`, made by the app; `kept`, removed in the
-# app with its users kept; `cut`, an install a reboot cut off. A state dir with no manifest is another's doing: foreign()
+# app with its users kept; `cut`, an install a reboot cut off; `move`, the app's move of another server cut off, which only the app
+# can finish. A state dir with no manifest is another's doing: foreign()
 ours() {
 	for ou_d in "$STATE"/*/; do
 		ou_d=${ou_d%/}
@@ -253,12 +254,14 @@ ours() {
 		ou_run=$(sed -n 's/.*"run":"\([a-z0-9-]*\)".*/\1/p' "$ou_d/manifest.json")
 		ou_what='cut'
 		if [ -f "$ou_d/unit.saved" ]; then ou_what=kept
-		elif [ -f "$RUNS/$ou_run/log" ] && [ ! -s "$RUNS/$ou_run/result" ]; then ou_what='cut'
+		elif [ -f "$RUNS/$ou_run/log" ] && [ ! -s "$RUNS/$ou_run/result" ]; then
+			! grep -qs '^move_role=.' "$RUNS/$ou_run/plan" || ou_what=move
 		elif [ -f "$ou_d/docker" ]; then ou_what=docker
 		elif grep -qs "^ExecStart=$ROOT/$ou_id/current/csqtt-server " "/etc/systemd/system/sanity-csqtt-$ou_id.service"; then ou_what=server; fi
 		say "$ou_id $ou_what ${ou_rel%-*}"
 	done
 }
+moving() { say "Приложение переносило сюда другой сервер (sqc-$1), и перенос прервался. Откройте приложение и нажмите «Продолжить». Ничего не изменено"; }
 foreign() {  # the csqtt servers here that this script does not touch, and whose they are
 	systemctl list-unit-files --no-legend --plain --type=service 2>/dev/null | awk '{print $1}' | while read -r fo_u; do
 		case $fo_u in
@@ -274,7 +277,7 @@ foreign() {  # the csqtt servers here that this script does not touch, and whose
 }
 older() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1)" = "$1" ]; }  # older <a> <b>: a is before b
 
-# access <id>: how to open the panel and connect. Secrets: only to a terminal, never into a log or a pipe
+# access <id> [new]: how to open the panel and connect. Secrets: only to a terminal, never into a log or a pipe
 access() {
 	if [ ! -t 1 ]; then
 		say "Адрес панели, логин, пароль и ссылка здесь не показаны: вывод идёт не в терминал. Увидеть их: войдите на сервер и выполните"
@@ -293,14 +296,18 @@ access() {
 	ac_user=$(rb web_user)
 	say ""
 	say "Сервер sqc-$1"
-	say "  Веб-панель:  https://${ac_host:-$(rb public_ip)}:$ac_web/${ac_secret:+$ac_secret/}"
+	# (the app can make a panel that opens on the server alone)
+	ac_open=" и TCP $ac_web" ac_note=''
+	[ "$(rb web_bind)" != 127.0.0.1 ] || { ac_open='' ac_host=127.0.0.1 ac_note=' (открывается только на самом сервере)'; }
+	say "  Веб-панель:  https://${ac_host:-$(rb public_ip)}:$ac_web/${ac_secret:+$ac_secret/}$ac_note"
 	say "  Логин:       ${ac_user:-admin}"
 	say "  Пароль:      $ac_pass"
 	[ -z "$ac_link" ] || say "  Ваша ссылка: $ac_link"
 	say ""
-	say "Браузер предупредит о сертификате панели: это ожидаемо, продолжайте. В панели добавляйте участников: у каждого своя ссылка и QR-код."
-	say "Если у хостера свой файрвол, откройте в нём UDP $(rb udp_port) и TCP $ac_web."
-	say "«Защита от сканеров» включена: старые приложения не подключатся, пока в панели не выключить оба её переключателя."
+	[ -n "$(rb cert_le)" ] || say "Браузер предупредит о сертификате панели: это ожидаемо, продолжайте."
+	say "В панели добавляйте участников: у каждого своя ссылка и QR-код."
+	say "Если у хостера свой файрвол, откройте в нём UDP $(rb udp_port)$ac_open."
+	[ "${2:-}" != new ] || say "«Защита от сканеров» включена: старые приложения не подключатся, пока в панели не выключить оба её переключателя."
 }
 
 # ── the commands ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -340,6 +347,8 @@ EOF
 plan_remove() { printf 'action=remove\nid=%s\npurge=1\n' "$1"; }
 
 cmd_install() {
+	in_move=$(ours | awk '$2 == "move" {print $1; exit}')
+	[ -z "$in_move" ] || die "$(moving "$in_move")"
 	in_cut=$(ours | awk '$2 == "cut" {print $1; exit}')
 	[ -z "$in_cut" ] || die "Установка sqc-$in_cut прервалась. Удалите её: $(again uninstall)"
 	in_have=$(ours | awk '$2 == "server" || $2 == "docker" {print $1}')
@@ -379,7 +388,7 @@ $in_others"
 	run_plan
 	run_ok || exit 1
 	say "✓ Сервер установлен"
-	access "$in_id"
+	access "$in_id" new
 	say "Обновить или удалить его: та же команда с update или uninstall вместо install. Показать эти данные снова: install."
 }
 
@@ -406,7 +415,10 @@ cmd_update() {
 		say "sqc-$up_id:"
 		plan_update "$up_id" "$VERSION" "$CORE_SHA" "$(sha256sum "$ROOT/$up_id/current/csqtt-server" 2>/dev/null | cut -d' ' -f1)" >"$T/up/plan"
 		run_plan
-		if run_ok; then say "✓ sqc-$up_id обновлён до $VERSION"; else up_rc=1; fi
+		if run_ok; then say "✓ sqc-$up_id обновлён до $VERSION"; else
+			up_rc=1
+			[ "$CAUSE" != cancelled ] || break
+		fi
 	done
 	return $up_rc
 }
@@ -421,7 +433,7 @@ cmd_uninstall() {
 		un_i=0
 		while read -r un_id un_what un_ver; do
 			un_i=$((un_i + 1))
-			case $un_what in kept) un_ver="удалён раньше, остались его пользователи" ;; cut) un_ver="незаконченная установка" ;; esac
+			case $un_what in kept) un_ver="удалён раньше, остались его пользователи" ;; cut) un_ver="незаконченная установка" ;; move) un_ver="незаконченный перенос" ;; esac
 			say "  $un_i) sqc-$un_id — $un_ver"
 		done <<<"$un_list"
 		ask "Какой удалить? [1–$un_n]" ''
@@ -429,9 +441,12 @@ cmd_uninstall() {
 	fi
 	un_id=$(awk -v n="$un_pick" 'NR == n {print $1}' <<<"$un_list")
 	[ -n "$un_id" ] || die "Нет такого номера. Ничего не изменено"
+	[ "$(awk -v n="$un_pick" 'NR == n {print $2}' <<<"$un_list")" != move ] || die "$(moving "$un_id")"
+	# run.sh passes over a container Docker does not show, and its server would come back with Docker
+	[ ! -f "$STATE/$un_id/docker" ] || docker info >/dev/null 2>&1 || die "sqc-$un_id работает в Docker, а Docker не отвечает. Запустите его (systemctl start docker) и повторите. Ничего не изменено"
 	say "Будет удалён sqc-$un_id: сервер, веб-панель, все пользователи, пароли и настройки. Вернуть их будет нельзя."
-	ask "Введите «удалить» (или yes):" yes
-	case $REPLY in удалить | yes) ;; *) die "Ничего не изменено" ;; esac
+	# (no default: Enter alone is a no)
+	[ $YES = 1 ] || { ask "Введите «удалить» (или yes):" ''; case $REPLY in удалить | yes) ;; *) die "Ничего не изменено" ;; esac; }
 	plan_remove "$un_id" >"$T/up/plan"
 	run_plan
 	run_ok || exit 1

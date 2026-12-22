@@ -124,8 +124,9 @@ class OneLinerTest {
         agrees("half the internet each", box(route("0.0.0.0/1"), route("128.0.0.0/1")))
         agrees("nothing free", box(route("10.0.0.0/8", "9"), route("172.16.0.0/12", "9"), route("192.168.0.0/16", "9")))
         agrees("addresses inside", box(route("10.0.0.0/8"), "CSQTT_INV|addr|dev=eth1|cidr=10.77.0.5/23", route("10.77.2.7")))
-        // (the ports are drawn: many draws on a box whose range is mostly taken)
-        val busy = box(*(40_000..59_990).map { "CSQTT_INV|listen|proto=udp|addr=0.0.0.0|port=$it|comm=x|pid=1" }.toTypedArray())
+        // (the ports are drawn: on a box with one in ten free, a draw that did not look would soon take a busy one. Not fewer: the
+        // app's own proposal gives up after 10 000 draws)
+        val busy = box(*(40_000..59_999).filter { it % 10 != 0 }.map { "CSQTT_INV|listen|proto=udp|addr=0.0.0.0|port=$it|comm=x|pid=1" }.toTypedArray())
         for (seed in 1..5) agrees("few ports, seed $seed", busy, seed)
     }
 
@@ -150,6 +151,63 @@ class OneLinerTest {
         val pairs = versions.flatMap { a -> versions.map { b -> a to b } }
         val said = bash(pairs.joinToString("") { (a, b) -> "if older $a $b; then echo yes; else echo no; fi\n" })
         assertEquals(pairs.map { (a, b) -> if (checkNotNull(Version.parse(a)) < checkNotNull(Version.parse(b))) "yes" else "no" }, said)
+    }
+
+    /** A box with these servers of ours, and runs that only say what they were asked; then [command], [typed] on stdin. */
+    private fun commanded(servers: String, command: String, typed: String, more: String = "") = bash("""
+        STATE=${'$'}(mktemp -d) RUNS=${'$'}STATE/runs ROOT=${'$'}STATE/opt T=${'$'}STATE/t; mkdir -p ${'$'}T/up; trap 'rm -rf "${'$'}STATE"' EXIT
+        ours() { printf '%s\n' $servers; }
+        run_plan() { KIND=ok; echo "run: ${'$'}(tr '\n' ' ' <"${'$'}T/up/plan")"; }
+        inspect() { : >"${'$'}T/judged"; }; fetch_core() { CORE_SHA=0; }; older() { return 1; }; access() { echo "access ${'$'}1"; }
+        $more
+        $command
+        """.trimIndent() + "\n", typed)
+
+    private fun List<String>.runs() = filter { "run: " in it }.map { it.substringAfter("run: ").trim() }
+
+    @Test
+    fun nothingIsRemovedWithoutTheWord() {
+        val one = "'0a1b2c server 2.6.0'"
+        for (no in listOf("\n", "", "нет\n", "y\n", "д\n")) assertEquals(no, emptyList<String>(), commanded(one, "cmd_uninstall", no).runs())
+        for (yes in listOf("удалить\n", "yes\n")) assertEquals(listOf("action=remove id=0a1b2c purge=1"), commanded(one, "cmd_uninstall", yes).runs())
+        assertEquals(listOf("action=remove id=0a1b2c purge=1"), commanded(one, "cmd_uninstall", "", "YES=1").runs())
+        // of several, the one picked; none without a pick, and -y does not choose
+        val two = "$one '0a1b2d kept 2.6.0'"
+        assertEquals(listOf("action=remove id=0a1b2d purge=1"), commanded(two, "cmd_uninstall", "2\nудалить\n").runs())
+        for (no in listOf("\nудалить\n", "3\nудалить\n", "2\n\n")) assertEquals(no, emptyList<String>(), commanded(two, "cmd_uninstall", no).runs())
+        assertEquals(emptyList<String>(), commanded(two, "cmd_uninstall", "", "YES=1").runs())
+    }
+
+    @Test
+    fun aDockerServerIsRemovedOnlyWhileDockerAnswers() {
+        val here = "mkdir ${'$'}STATE/0a1b2c; : >${'$'}STATE/0a1b2c/docker; docker()"
+        assertEquals(emptyList<String>(), commanded("'0a1b2c docker 2.6.0'", "cmd_uninstall", "удалить\n", "$here { return 1; }").runs())
+        assertEquals(1, commanded("'0a1b2c docker 2.6.0'", "cmd_uninstall", "удалить\n", "$here { return 0; }").runs().size)
+    }
+
+    @Test
+    fun aMoveCutOffIsTheAppsToFinish() {
+        fun kind(plan: String) = bash("""
+            STATE=${'$'}(mktemp -d) RUNS=${'$'}STATE/runs; mkdir -p ${'$'}STATE/0a1b2c ${'$'}RUNS/1-a; trap 'rm -rf "${'$'}STATE"' EXIT
+            echo '{"run":"1-a"}' >${'$'}STATE/0a1b2c/manifest.json; : >${'$'}RUNS/1-a/log; printf '$plan' >${'$'}RUNS/1-a/plan
+            ours
+            """.trimIndent() + "\n").single().split(' ')[1]
+        assertEquals("move", kind("action=create\\nmove_role=standard\\n"))
+        assertEquals("cut", kind("action=create\\nmove_role=\\n"))
+        assertEquals("cut", kind("action=create\\n"))
+        for (command in listOf("cmd_install", "cmd_uninstall")) {
+            val said = commanded("'0a1b2c move 2.6.0'", command, "удалить\n")
+            assertEquals(command, emptyList<String>(), said.runs())
+            assertTrue("$said", said.any { "«Продолжить»" in it })
+        }
+    }
+
+    @Test
+    fun aStopStopsEveryUpdateAfterIt() {
+        val two = "'0a1b2c server 2.6.0' '0a1b2d server 2.6.0'"
+        assertEquals(2, commanded(two, "cmd_update", "y\n", "VERSION=2.6.1").runs().size)
+        val stopped = "VERSION=2.6.1; run_plan() { KIND=failed-cleaned CAUSE=cancelled; echo 'run: x'; }"
+        assertEquals(1, commanded(two, "cmd_update", "y\n", stopped).runs().size)
     }
 
     @Test
