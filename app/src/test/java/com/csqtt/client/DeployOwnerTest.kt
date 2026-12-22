@@ -116,7 +116,7 @@ class DeployOwnerTest {
         stateFile.writeText(stateFile.readText().lines().filterNot { it.startsWith("draft_") }.joinToString("\n"))
         val restored = owner(check = Checker { _, _, _, _ -> error("no check was asked for") }).states.value[3] as VpsState.Checked
         assertTrue(restored.box.canCreate)
-        assertEquals("172.16.0.0/24", restored.box.draft?.subnet)
+        assertEquals("172.16.77.0/24", restored.box.draft?.subnet)
         assertEquals(Reports.NOW, restored.atSeconds)
     }
 

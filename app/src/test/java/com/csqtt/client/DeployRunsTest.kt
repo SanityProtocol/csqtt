@@ -504,9 +504,9 @@ class DeployRunsTest {
         val wide = listOf("CSQTT_INV|route|dst=10.0.0.0/8|dev=eth1|table=main")
         val box = Reports.box(Reports.report("v253main-systemd-noble", more = wide))
         assertTrue(box.canCreate)
-        assertEquals("172.16.0.0/24", plan(RunRequest(Work.Create), box).plan!!.values["subnet"])
+        assertEquals("172.16.77.0/24", plan(RunRequest(Work.Create), box).plan!!.values["subnet"])
         val move = RunRequest(Work.Update, box.entries.single().installation.name, seed = 7L)
-        assertEquals("172.16.0.0/24", plan(move, box).plan!!.values["subnet"])
+        assertEquals("172.16.77.0/24", plan(move, box).plan!!.values["subnet"])
         // the form's own subnet inside that route is refused by the route's name, under its field
         val typed = RunRequest(Work.Create, create = CreateSpec.of(box.draft!!).copy(subnet = "10.77.0.0/24"))
         assertEquals(mapOf("subnet" to "пересекается с 10.0.0.0/8 (eth1)"), refusedFields(typed, box))

@@ -254,7 +254,7 @@ object Proposer {
     private fun firstFree(taken: List<Taken>): String? {
         for (block in BLOCKS) {
             if (taken.any { it.prefix <= 16 && it.overlaps(block, 16) }) continue
-            for (third in if (block == HOME) ROUND else 0..255) {
+            for (third in if (block ushr 24 == 10) 0..255 else ROUND) {
                 val net = block or (third shl 8)
                 if (taken.none { it.overlaps(net, 24) }) return "${text(net)}/24"
             }
@@ -287,12 +287,11 @@ object Proposer {
     private val PRIVATE = listOf(ip(10, 0) to 8, ip(172, 16) to 12, ip(192, 168) to 16)
     private fun isPrivate(n: Int): Boolean = PRIVATE.any { (net, prefix) -> masked(n, prefix) == net }
 
-    /** From 77 up and round: away from the low numbers other VPNs and home routers take. */
+    /** From 77 up and round: away from the low numbers other VPNs, home routers and a hoster's gateway or DNS take. */
     private val ROUND = (77..255) + (0..76)
-    private val HOME = ip(192, 168)
 
     /** Where a new instance's /24 is looked for, in order: 10.77.0.0/16, the rest of 10/8 but the stock family's, 172.16/12, 192.168/16. */
-    private val BLOCKS = ROUND.filter { it != 66 }.map { ip(10, it) } + (16..31).map { ip(172, it) } + HOME
+    private val BLOCKS = ROUND.filter { it != 66 }.map { ip(10, it) } + (16..31).map { ip(172, it) } + ip(192, 168)
 
     /** The stock family's 10.66.0.0/16 (10.66.67/24 the main's, 10.66.68/24 the side's). */
     private fun inStock(n: Int): Boolean = (n ushr 16) == (10 shl 8 or 66)

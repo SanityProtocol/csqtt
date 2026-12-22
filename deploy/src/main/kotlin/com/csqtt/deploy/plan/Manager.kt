@@ -283,7 +283,7 @@ object Manager {
             domain != null -> "Панель на домене $domain: переезд её сертификат по домену не сохранит, он пока не поддерживается"
             blocking.isNotEmpty() -> "Сначала нужно разобраться: ${blocking.joinToString()}"
             classification.installations.count { it.owner == Owner.OURS } >= MAX_OURS -> "На сервере уже $MAX_OURS наших экземпляров"
-            // the instance the move becomes must be possible (no free /24 under a 10/8 route…): named, not offered (N3)
+            // the instance the move becomes must be possible (no free /24 among the box's own networks…): named, not offered (N3)
             else -> try {
                 Proposer.proposeMove(install, classification, inv)
                 null

@@ -391,16 +391,16 @@ class ManagerTest {
         assertEquals("10.77.0.0/24" to null, subnetOn())
         assertEquals("10.78.0.0/24" to "Подсети 10.77.0.0/16 заняты: 10.77.0.0/16 (wg0). Взята свободная 10.78.0.0/24",
             subnetOn("CSQTT_INV|addr|dev=wg0|cidr=10.77.0.1/16", route("10.77.0.0/16", "wg0")))
-        assertEquals("172.16.0.0/24" to "Подсети 10.77.0.0/16 заняты: 10.0.0.0/8 (eth1). Взята свободная 172.16.0.0/24", subnetOn(route("10.0.0.0/8")))
+        assertEquals("172.16.77.0/24" to "Подсети 10.77.0.0/16 заняты: 10.0.0.0/8 (eth1). Взята свободная 172.16.77.0/24", subnetOn(route("10.0.0.0/8")))
         assertEquals("192.168.77.0/24", subnetOn(route("10.0.0.0/8"), route("172.16.0.0/12")).first)
         // the stock family's 10.66/16 is never taken: all the rest of 10/8 in use
-        assertEquals("172.16.0.0/24", subnetOn(*(0..255).filter { it != 66 }.map { route("10.$it.0.0/16") }.toTypedArray()).first)
+        assertEquals("172.16.77.0/24", subnetOn(*(0..255).filter { it != 66 }.map { route("10.$it.0.0/16") }.toTypedArray()).first)
         // the move is offered, takes the same subnet, and says why
         val (c, inv) = box(*stockMain(), route("10.0.0.0/8"))
         val entry = Manager.entries(c, carried, inv).single()
         val move = Proposer.offerPlan(entry, entry.offers.first { it.action == Action.UPDATE }, c, inv, carried)
-        assertEquals("172.16.0.0/24", move.proposal?.subnet)
-        assertTrue(move.will.joinToString(), "Подсети 10.77.0.0/16 заняты: 10.0.0.0/8 (eth1). Взята свободная 172.16.0.0/24" in move.will)
+        assertEquals("172.16.77.0/24", move.proposal?.subnet)
+        assertTrue(move.will.joinToString(), "Подсети 10.77.0.0/16 заняты: 10.0.0.0/8 (eth1). Взята свободная 172.16.77.0/24" in move.will)
         // while some subnet is free, one inside a wide route is refused by name, and nothing is said of one in 10.77 that is free
         val typed = Proposer.propose(c, inv, Random(1)).copy(subnet = "10.77.0.0/24")
         assertEquals(listOf("subnet" to "пересекается с 10.0.0.0/8 (eth1)"), Proposer.problems(typed, c, inv).map { it.field to it.reason })
@@ -417,8 +417,8 @@ class ManagerTest {
         // an address, a narrower route and another table's route are never taken over
         assertEquals("10.78.0.0/24", subnetOn(*all, "CSQTT_INV|addr|dev=eth2|cidr=10.77.3.4/16").first)
         assertEquals("10.77.1.0/24", subnetOn(*all, route("10.77.0.0/24", "wg0")).first)
-        assertEquals("172.16.0.0/24", subnetOn(*all, route("10.0.0.0/8", "eth1", "100")).first)
-        assertEquals("172.16.0.0/24", subnetOn(*all, "CSQTT_INV|addr|dev=eth1|cidr=10.5.0.2/8").first)
+        assertEquals("172.16.77.0/24", subnetOn(*all, route("10.0.0.0/8", "eth1", "100")).first)
+        assertEquals("172.16.77.0/24", subnetOn(*all, "CSQTT_INV|addr|dev=eth1|cidr=10.5.0.2/8").first)
     }
 
     @Test
