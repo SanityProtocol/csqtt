@@ -1,5 +1,6 @@
 use crate::model::LocalProxyProfile;
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -188,10 +189,20 @@ async fn start_tproxy_child_with_retry(
     )
 }
 
+/// What the server writes to its TPROXY child's stdin: its own pid beside the profile. The child holds it against
+/// getppid() once its parent-death signal is armed (main.rs). A parent whose pid is 1 is no sign of a dead one: in a
+/// container the server itself is pid 1 (issue #1).
+#[derive(Serialize, Deserialize)]
+pub(crate) struct TproxyBootstrap {
+    pub parent_pid: u32,
+    pub profile: LocalProxyProfile,
+}
+
 fn spawn_tproxy_child(config: &LocalProxyProfile, port: u16, status_path: &Path) -> Result<Child> {
     let executable =
         std::env::current_exe().context("resolve csqtt executable for TPROXY child")?;
-    let payload = serde_json::to_vec(config).context("serialize TPROXY child configuration")?;
+    let bootstrap = TproxyBootstrap { parent_pid: std::process::id(), profile: config.clone() };
+    let payload = serde_json::to_vec(&bootstrap).context("serialize TPROXY child configuration")?;
     let mut child = Command::new(executable)
         .arg("--tproxy-child")
         .arg("--tproxy-port")

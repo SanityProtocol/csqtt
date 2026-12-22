@@ -223,8 +223,17 @@ fn keeps_worker(mask: u128, worker_id: u64) -> bool {
 /// p3-rtp-header-like-vk): this server keeps a replay window a kind for a client that sent `r1`, so the client may number
 /// its voice and video apart. `ice-v1` (card p3-ice-in-channel): this server answers ICE checks and checks a client that
 /// checks, so the client waits for its checks' answers and keeps consent going.
-fn connect_tunconf(ip: &str, dns: &str, port: impl std::fmt::Display, workers: u16) -> String {
-    pad_tunconf(&format!("TUNCONF:{ip}:{dns}:{port}:stream-v1:workers={workers}:keep-v1:call-v1:rtp-v1:ice-v1"))
+/// Each word goes only to a client that says its own in `caps=`: other apps (Rawline) refuse a line with anything after
+/// `workers=`, and to a client with no `caps=` the line is 2.5's to the byte. `keep-v1` has no word of its own there and
+/// goes with `c1`: `c1` is younger than KEEP, so every client that says it can read `keep-v1` (`h1` is older).
+fn connect_tunconf(ip: &str, dns: &str, port: impl std::fmt::Display, workers: u16, caps: &ClientCaps) -> String {
+    let mut line = format!("TUNCONF:{ip}:{dns}:{port}:stream-v1:workers={workers}");
+    for (said, word) in [(caps.call, ":keep-v1:call-v1"), (caps.rtp, ":rtp-v1"), (caps.ice, ":ice-v1")] {
+        if said {
+            line.push_str(word);
+        }
+    }
+    pad_tunconf(&line)
 }
 
 #[inline(always)]
@@ -6649,7 +6658,7 @@ async fn handle_getconf(
                             link_hashes = link_hashes_for_access(&db, &access);
                             link_calls = crate::teams_links::link_calls(&db);
                         }
-                        connect_tunconf(&ip_str, &dns, client_port, effective_desired_count)
+                        connect_tunconf(&ip_str, &dns, client_port, effective_desired_count, &caps)
                     } else {
                         "NOCONF".to_owned()
                     }
@@ -7681,11 +7690,37 @@ mod tests {
         assert!(parse_getconf_identity(b"GETCONF:9000||1|salt").is_none());
     }
 
+    /// The connect line a GETCONF (its text after `GETCONF:`) is answered with.
+    fn line_for(getconf: &str) -> String {
+        let caps = ClientCaps::from_getconf(&getconf.split('|').collect::<Vec<_>>());
+        connect_tunconf("10.66.67.2", "1.1.1.1", 9000, 20, &caps)
+    }
+
+    /// Rawline (phone and desktop) refuses a line with anything after `workers=`: a client that says no `caps=` gets
+    /// 2.5's line to the byte, and one that says some of the words gets the answers to those alone.
+    #[test]
+    fn the_connect_line_answers_only_the_words_a_client_said() {
+        const PLAIN: &str = "TUNCONF:10.66.67.2:1.1.1.1:9000:stream-v1:workers=20";
+        // 2.5's six fields (Rawline, a 2.5 app), and 2.1's form: a device id before the password, no caps either
+        assert_eq!(line_for("9000|pw|7|salt|1|20"), PLAIN);
+        assert_eq!(line_for("9000|device-1|pw|7|salt|1|20"), PLAIN);
+        assert_eq!(line_for("9000|caps=c1|7|salt|1|20"), PLAIN, "field 1 is the password");
+        assert_eq!(line_for("9000|pw|7|salt|1|20|caps=h1"), PLAIN);
+        assert_eq!(line_for("9000|pw|7|salt|1|20|caps=h1,c1"), format!("{PLAIN}:keep-v1:call-v1"));
+        assert_eq!(line_for("9000|pw|7|salt|1|20|caps=r1"), format!("{PLAIN}:rtp-v1"));
+        assert_eq!(line_for("9000|pw|7|salt|1|20|caps=i1"), format!("{PLAIN}:ice-v1"));
+        // every form the released 2.6.0 core says (csq-socks 1.2.0 runs it too; «С сервера» adds t1, the app n1)
+        for caps in ["h1,c1,r1,i1", "h1,t1,c1,r1,i1", "h1,c1,r1,i1,n1", "h1,t1,c1,r1,i1,n1"] {
+            let said = format!("9000|pw|7|salt|1|20|caps={caps}|dev=3491150b7870d83656cfb30a122e662e");
+            assert_eq!(line_for(&said), format!("{PLAIN}:keep-v1:call-v1:rtp-v1:ice-v1"), "{caps}");
+        }
+    }
+
     /// Card p3-dynamic-streams: the connect line says `keep-v1` after `workers=`, where no app reads a routing rule; a
     /// client's KEEP is a control payload, never tunnel data, and the server's KEPT goes out at once.
     #[test]
     fn the_connect_line_offers_the_keep_where_no_app_reads_a_rule() {
-        let line = connect_tunconf("10.66.67.2", "1.1.1.1", 9000, 20);
+        let line = line_for("9000|pw|7|salt|1|20|caps=h1,c1,r1,i1");
         // card p3-rtcp-idle-like-call (S3): `call-v1` after `keep-v1`, the fifth field still starting `workers=`
         // card p3-rtp-header-like-vk: `rtp-v1` after `call-v1`; card p3-ice-in-channel: `ice-v1` after `rtp-v1`
         assert_eq!(line, "TUNCONF:10.66.67.2:1.1.1.1:9000:stream-v1:workers=20:keep-v1:call-v1:rtp-v1:ice-v1");

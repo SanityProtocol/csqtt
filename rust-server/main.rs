@@ -2116,10 +2116,10 @@ async fn run_tproxy_child(
     std::io::stdin()
         .read_to_string(&mut payload)
         .context("read TPROXY child bootstrap")?;
-    let profile: model::LocalProxyProfile =
+    let proxy_route::TproxyBootstrap { parent_pid, profile } =
         serde_json::from_str(&payload).context("decode TPROXY child bootstrap")?;
     proxy_route::validate_config(&profile)?;
-    arm_tproxy_child_parent_death()?;
+    arm_tproxy_child_parent_death(parent_pid)?;
     let sockets =
         tproxy::bind_sockets(port).with_context(|| format!("bind TPROXY child {port}"))?;
     let cancel = tokio_util::sync::CancellationToken::new();
@@ -2209,25 +2209,26 @@ async fn serve_tproxy_status(
 }
 
 #[cfg(target_os = "linux")]
-fn arm_tproxy_child_parent_death() -> Result<()> {
+fn arm_tproxy_child_parent_death(parent_pid: u32) -> Result<()> {
     let result = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) };
     if result != 0 {
         return Err(std::io::Error::last_os_error()).context("arm TPROXY parent-death signal");
     }
-    let docker_mode = std::env::var("CSQTT_SERVICE_MANAGER").is_ok_and(|value| value == "docker");
-    if tproxy_parent_exited_during_startup(unsafe { libc::getppid() }, docker_mode) {
+    if tproxy_parent_gone(parent_pid) {
         bail!("TPROXY parent exited before child startup");
     }
     Ok(())
 }
 
+/// Whether the parent that wrote the bootstrap died before the signal above was armed: this process then belongs to
+/// whoever took it over (pid 1 or a subreaper), and its getppid() is no longer the pid that parent gave.
 #[cfg(target_os = "linux")]
-fn tproxy_parent_exited_during_startup(parent_pid: libc::pid_t, docker_mode: bool) -> bool {
-    parent_pid == 1 && !docker_mode
+fn tproxy_parent_gone(parent_pid: u32) -> bool {
+    u32::try_from(unsafe { libc::getppid() }) != Ok(parent_pid)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn arm_tproxy_child_parent_death() -> Result<()> {
+fn arm_tproxy_child_parent_death(_parent_pid: u32) -> Result<()> {
     Ok(())
 }
 
@@ -2456,10 +2457,11 @@ mod lock_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn docker_tproxy_child_accepts_a_healthy_pid_one_parent() {
-        assert!(super::tproxy_parent_exited_during_startup(1, false));
-        assert!(!super::tproxy_parent_exited_during_startup(1, true));
-        assert!(!super::tproxy_parent_exited_during_startup(42, false));
+    fn a_tproxy_child_knows_its_parent_by_the_pid_it_was_given() {
+        // the test process's own parent stands for the server; in a container that pid may well be 1
+        let parent = u32::try_from(unsafe { libc::getppid() }).unwrap();
+        assert!(!super::tproxy_parent_gone(parent), "the parent that wrote the bootstrap is alive");
+        assert!(super::tproxy_parent_gone(parent + 1), "taken over by another process: the parent died");
     }
 
     #[test]
