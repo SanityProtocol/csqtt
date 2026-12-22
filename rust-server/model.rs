@@ -187,8 +187,8 @@ pub struct PasswordEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_limit: Option<u32>,
     /// Card p3-limits-server: the key's further tunnel addresses, beside `ip` — one more the first time two of its devices are
-    /// on at once, kept across restarts (`settle_extra_ips` gives them back). The column is comma-separated; swg-noded reads
-    /// it beside `ip`
+    /// on at once, kept across restarts (`settle_extra_ips` and `give_back_idle_extra_ips` give them back). The column is
+    /// comma-separated; swg-noded reads it beside `ip`
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_ips: Vec<String>,
     /// Card p3-ice-in-channel (plan §3b.2): the last time (Unix s) a DTLS session of the key was made by a client that

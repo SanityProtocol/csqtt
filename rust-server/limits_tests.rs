@@ -285,12 +285,14 @@ async fn a_further_address_unused_for_an_hour_goes_back_ahead_of_need_and_rests(
     let a = server.connect("alice", A, 1).await;
     server.used(4, 3_000).await;
     server.used(5, 3_600).await;
+    crate::model::save_database(&server.app.config_dir, &*server.app.db.read().await).unwrap(); // both in the store
     flush_traffic(&server.app).await;
     assert_eq!(server.extras("alice").await, [pool(4)]);
     assert!(server.on(&a));
     let mut stored = Vec::new();
     for _ in 0..100 {
-        stored = crate::model::load_database(&server.app.config_dir).unwrap().passwords["alice"].extra_ips.clone();
+        let store = crate::model::load_database(&server.app.config_dir).unwrap();
+        stored = store.passwords.get("alice").map(|entry| entry.extra_ips.clone()).unwrap_or_default();
         if stored.len() == 1 {
             break;
         }
@@ -320,6 +322,17 @@ async fn only_as_many_go_back_as_are_missing_the_longest_unused_first() {
         flush_traffic(&server.app).await; // the resting ones count as free: no more go on the next passes
         assert_eq!(server.extras("alice").await, [4, 5, 6, 7].map(pool));
     }
+    // a free address the owner's further phone holds is not free: with seven others, one goes back
+    let mut db = full_pool(12);
+    for last in 243..=250 {
+        db.passwords.remove(&format!("key-{last}"));
+    }
+    let mut owners = Server::with(db, false);
+    owners.connect("owner-main-password", A, 1).await;
+    assert_eq!(owners.connect("owner-main-password", B, 2).await.ip(), pool(243));
+    owners.used(4, 1_000_000).await;
+    flush_traffic(&owners.app).await;
+    assert_eq!(owners.extras("alice").await.len(), 11);
     // with eight addresses free nothing goes back, however long unused
     let mut db = full_pool(12);
     for last in 243..=250 {
@@ -359,7 +372,8 @@ async fn after_a_restart_a_full_pool_has_addresses_again_in_ten_minutes() {
 
 #[tokio::test]
 async fn a_device_silent_for_an_hour_ends_with_its_address_and_a_short_visit_counts_as_use() {
-    let mut server = Server::with(full_pool(1), true);
+    // started an hour ago: an address with no stamp would go back at once
+    let mut server = Server::with_start(full_pool(1), true, now() - 3_600);
     let a = server.connect("alice", A, 1).await;
     let b = server.connect("alice", B, 2).await;
     assert_eq!(b.ip(), pool(4));
@@ -367,8 +381,13 @@ async fn a_device_silent_for_an_hour_ends_with_its_address_and_a_short_visit_cou
     server.stop(&b);
     flush_traffic(&server.app).await;
     assert_eq!(server.extras("alice").await, [pool(4)]);
-    // a phone that vanished: its session is still here, an hour silent
+    // a phone on for longer than an hour, sending all the while: its session's last packet is the use
     let b = server.connect("alice", B, 3).await;
+    server.used(4, 3_600).await;
+    flush_traffic(&server.app).await;
+    assert_eq!(server.extras("alice").await, [pool(4)]);
+    assert!(server.on(&b));
+    // a phone that vanished: its session is still here, an hour silent
     b.session.last_inbound.store(now() as u64 - 3_600, Ordering::Relaxed);
     server.used(4, 3_600).await;
     flush_traffic(&server.app).await;

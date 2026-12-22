@@ -6078,7 +6078,7 @@ pub fn held_addresses_without(app: &Arc<App>, gone: &[String]) -> std::collectio
 /// B6: the tunnel address of a session of `password`'s `device`, chosen under the db write lock (`db`): the one the device
 /// already has; else the one it had last (`remembered`) while it is the password's and free; else the password's own — the
 /// row's, `.2` for the owner — or a further one of its row, the first no other device of it holds; else the lowest free pool
-/// address, which the row keeps from then on (card p3-limits-server: addresses belong to the key; admission bounds how
+/// address, which the row keeps until it is given back (card p3-limits-server: addresses belong to the key; admission bounds how
 /// many it can need). The owner's password has no row: its further devices hold addresses nothing records, as before.
 /// Empty when none is left (NOCONF). A password's only device gets the password's own address, as before B6.
 #[allow(clippy::too_many_arguments)]
