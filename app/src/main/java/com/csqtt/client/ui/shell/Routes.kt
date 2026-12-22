@@ -135,6 +135,10 @@ internal object Routes {
     const val CONFIRM_CREATE = "create"
     const val CONFIRM_FIX = "fix"
 
+    /** A swgPanel server's, through its panel (card p3-swg-actions): the target is its interface. */
+    const val CONFIRM_SWG_RESTART = "swg-restart"
+    const val CONFIRM_SWG_REMOVE = "swg-remove"
+
     /** A csqtt:// link waiting for the user's answer (M-70, M-71), by the id [PendingLink] keeps it under. */
     fun linkImport(id: String) = Dest(LINK_IMPORT, Layer.Dialog, id)
 
@@ -224,7 +228,7 @@ internal object Routes {
      * the instance a move becomes. A removal's question is a dialog, the rest a sheet.
      */
     fun runConfirm(vps: Int, kind: String, target: String = "", seed: Long = 0) =
-        Dest(RUN_CONFIRM, if (kind.startsWith("REMOVE")) Layer.Dialog else Layer.Sheet, "$vps|$kind|$target|$seed")
+        Dest(RUN_CONFIRM, if (kind.startsWith("REMOVE") || kind == CONFIRM_SWG_REMOVE) Layer.Dialog else Layer.Sheet, "$vps|$kind|$target|$seed")
 
     /** «Вход без пароля» ([on]) or «Отключить вход без пароля» of VPS [vps] (P3 B4b-2). */
     fun loginKey(vps: Int, on: Boolean) = Dest(LOGIN_KEY, Layer.Dialog, "$vps|${if (on) "on" else "off"}")

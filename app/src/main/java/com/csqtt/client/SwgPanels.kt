@@ -1,5 +1,7 @@
 package com.csqtt.client
 
+import com.csqtt.deploy.inspect.SwgHost
+import com.csqtt.deploy.inspect.SwgServer
 import com.csqtt.deploy.run.SwgRelayed
 import org.json.JSONArray
 import org.json.JSONObject
@@ -209,6 +211,14 @@ internal object SwgApi {
         call(way, token, "POST", "nodes/${seg(node)}/csqtt/${seg(iface)}/device",
             JSONObject().put("label", label).put("hashes", JSONArray(hashes.take(6))))
 
+    /** swgPanel 1.8.14 (card p3-swg-actions): any csqtt server of the node; the answer's `online` false = at the node's next sync. */
+    fun restartServer(way: SwgWay, token: String, node: String, iface: String): SwgAnswer =
+        call(way, token, "POST", "nodes/${seg(node)}/csqtt/${seg(iface)}/restart", JSONObject())
+
+    /** The server and the devices that are on no other; the same delete again answers `not_found`. */
+    fun deleteServer(way: SwgWay, token: String, node: String, iface: String): SwgAnswer =
+        call(way, token, "POST", "nodes/${seg(node)}/csqtt/${seg(iface)}/delete", JSONObject())
+
     /** Card 2 `calls` (swgPanel 1.8.13): the server's own VK or Dion sign-in, relayed and kept nowhere; `needs_26` before 2.6. */
     fun account(way: SwgWay, token: String, node: String, iface: String, kind: String, cookies: String = "", vkToken: String = "",
         remove: Boolean = false): SwgAnswer {
@@ -221,7 +231,7 @@ internal object SwgApi {
         return call(way, token, "POST", "nodes/${seg(node)}/csqtt/${seg(iface)}/account", body)
     }
 
-    private fun seg(s: String): String = URLEncoder.encode(s, "UTF-8").replace("+", "%20")
+    internal fun seg(s: String): String = URLEncoder.encode(s, "UTF-8").replace("+", "%20")
 }
 
 /** A node as the panel answers it (`GET nodes/…`). */
@@ -238,11 +248,15 @@ internal data class SwgNodeView(val id: String, val name: String, val kind: Stri
     }
 }
 
-/** One csqtt server of a node: `state` stopped, failed (with [reason]), running or starting. */
-internal data class SwgServerView(val iface: String, val port: Int, val line: String, val build: String, val state: String, val reason: String) {
+/**
+ * One csqtt server of a node: `state` stopped, failed (with [reason]), running or starting. [devices]: how many devices lose
+ * it when it is deleted; null from a panel before 1.8.14, which has neither a restart nor a delete for the app.
+ */
+internal data class SwgServerView(val iface: String, val port: Int, val line: String, val build: String, val state: String, val reason: String,
+    val devices: Int? = null) {
     companion object {
         fun of(o: JSONObject) = SwgServerView(o.optString("iface"), o.optInt("port"), o.optString("line"), o.optString("build"),
-            o.optString("state"), o.optString("reason"))
+            o.optString("state"), o.optString("reason"), if (o.has("devices")) o.optInt("devices") else null)
     }
 }
 
@@ -316,6 +330,26 @@ internal object SwgRows {
         runsOn != null && mine.any { it.index == runsOn } -> ConnectSlot.On
         mine.isEmpty() -> ConnectSlot.ReadAndConnect
         else -> ConnectSlot.Connect
+    }
+
+    /**
+     * What a row can do through its panel (card p3-swg-actions), by the node as the panel lists it ([node]; null: not read).
+     * [leaving]: the panel has no such server any more and the box still does — the node takes it off at its next sync.
+     */
+    data class Acts(val restart: Boolean = false, val remove: Boolean = false, val leaving: Boolean = false)
+
+    fun acts(node: SwgNodeView?, server: SwgServer): Acts {
+        // (a failover node is the panel's own copy: nothing of it is changed from here)
+        if (node == null || node.failoverOf.isNotEmpty()) return Acts()
+        val listed = node.servers.firstOrNull { it.iface == server.iface } ?: return Acts(leaving = true)
+        val can = listed.devices != null
+        return Acts(restart = can && server.running && listed.state != "stopped", remove = can)
+    }
+
+    /** Where «В панели» leads: the server's own page once its node is known, else the panel's main page; null with no address. */
+    fun page(host: SwgHost, node: SwgNodeView?, iface: String): String? {
+        val url = host.pagesUrl ?: host.nodePanelUrl.takeIf { it.startsWith("https://") } ?: return null
+        return if (node == null) url else url.trimEnd('/') + "/#/node/${SwgApi.seg(node.id)}/${SwgApi.seg(iface)}"
     }
 
     /** The row's line: the standalone card's words for the phone's profiles; a moved port's, as a standalone card says it. */

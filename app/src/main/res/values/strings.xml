@@ -1484,6 +1484,13 @@
     <string name="swg_connect">Подключиться</string>
     <string name="swg_in_panel">В панели</string>
     <string name="swg_add_server">Добавить сервер CSQTT в панель</string>
+    <string name="swg_add_server_more">Ещё один CSQTT в панель</string>
+    <string name="swg_restart">Перезапустить</string>
+    <string name="swg_server_leaving">удаляется</string>
+    <string name="swg_server_leaving_text">В панели этого сервера уже нет: нода уберёт его, когда выйдет на связь</string>
+    <string name="swg_remove_reading">Спрашиваем панель, сколько устройств на сервере…</string>
+    <string name="swg_remove_unread">Панель не ответила, сколько устройств на сервере: %1$s</string>
+    <string name="swg_server_gone">В панели этого сервера уже нет</string>
     <string name="swg_connect_panel">Подключить панель</string>
     <string name="swg_connect_panel_sub">нужен код из панели</string>
     <string name="swg_more">Ещё у панели</string>

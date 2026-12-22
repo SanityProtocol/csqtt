@@ -1881,4 +1881,196 @@ class DeployOwnerRunTest {
         // one look at the node, never the 3-minute wait of a server made now
         assertEquals(1, server.panelCalls.count { it == "GET nodes/n1" })
     }
+
+    // ---- card p3-swg-actions: «Перезапустить» and «Удалить» of a swgPanel server, through its panel ------------------------
+
+    /** The node behind [aMaster]'s panel: csqtt1 on the box ([pid]; null: gone) and in the panel ([listed], [devices]; null: an older panel). */
+    private inner class Node(var pid: Int? = 9, var listed: Boolean = true, var devices: Int? = 3) {
+        var online = true
+        /** What the node does when it syncs after the call; what the panel answers instead of taking it. */
+        var act: (String) -> Unit = { if (it == "restart") pid = 10 else pid = null }
+        var answer: (String) -> com.csqtt.deploy.run.SwgRelayed? = { null }
+        val asked = java.util.concurrent.CopyOnWriteArrayList<String>()
+
+        private fun json() = org.json.JSONObject().put("id", "n1").put("name", "Хельсинки").put("servers", org.json.JSONArray().apply {
+            if (listed) put(org.json.JSONObject().put("iface", "csqtt1").put("port", 56002).put("state", "running").apply { devices?.let { put("devices", it) } })
+        })
+
+        fun report(): String = Reports.report(more = listOf(master) + (pid?.let { listOf(
+            "CSQTT_INV|unit|id=swg-csqtt-csqtt1.service|load=loaded|active=active|sub=running|result=success|status=0|restarts=0|pid=$it|" +
+                "file_state=enabled|fragment=/etc/systemd/system/swg-csqtt-csqtt1.service|exec=/opt/swg-csqtt/csqtt1/csqtt|exec_ok=1|" +
+                "flags=--listen 0.0.0.0:56002 --iface csqtt1|pre=|pre_status=|env=",
+            "CSQTT_INV|proc|pid=$it|exe=/opt/swg-csqtt/csqtt1/csqtt|deleted=0|comm=csqtt|unit=swg-csqtt-csqtt1.service|ctr=|tun=csqtt1|sha=|" +
+                "flags=--listen 0.0.0.0:56002 --iface csqtt1") } ?: emptyList()))
+
+        private val master = aMaster()
+
+        init {
+            val rest = server.panel
+            server.panel = { method, path ->
+                val op = path.removePrefix("nodes/n1/csqtt/csqtt1/")
+                when {
+                    path == "nodes/n1" || path.startsWith("nodes?key=") -> panelOk(json())
+                    op == "restart" || op == "delete" -> {
+                        asked += op
+                        answer(op) ?: panelOk(org.json.JSONObject().put("iface", "csqtt1").put("online", online)).also {
+                            if (op == "delete") listed = false
+                            if (online) act(op)
+                        }
+                    }
+                    else -> rest(method, path)
+                }
+            }
+            // each look at the box is the box as it is then
+            server.inspect = { server.reports = ArrayDeque(listOf(report())) }
+        }
+    }
+
+    private fun refusal(status: Int, code: String, error: String = "x") = com.csqtt.deploy.run.SwgRelayed.Answer(status,
+        org.json.JSONObject().put("ok", false).put("panel", org.json.JSONObject().put("version", "1.8.14")).put("code", code).put("error", error).toString())
+
+    private fun acting(node: Node) = checked(node.report()).also { it.swgActLooks = 3; it.swgActLookMs = 1 }
+
+    /** The run's end, whether it stands as a result or was said once. */
+    private fun over(owner: DeployOwner): RunEnd {
+        await("its end") { !owner.busy.value && (owner.goodEnd.value != null || owner.states.value[3] is VpsState.Ended) }
+        return owner.goodEnd.value?.end ?: ended(owner).end
+    }
+
+    @Test
+    fun `a swgPanel server's restart is over when the box runs another process of it`() {
+        val node = Node()
+        val owner = acting(node)
+        assertTrue(owner.run(3, RunRequest(Work.SwgRestart, "csqtt1")))
+        val end = over(owner)
+        assertEquals("ok" to "Перезапущен", end.kind to RunTexts.title(end))
+        assertEquals(listOf("restart"), node.asked.toList())
+        assertEquals("no run of ours on the box", 0, server.started.size)
+        assertEquals("the rows have the panel's own look", 3, owner.swgNodes.value[3]!!.servers.single().devices)
+    }
+
+    @Test
+    fun `a restart the node did not do is never said to be done`() {
+        val still = Node().apply { act = {} }
+        val end = over(acting(still).also { assertTrue(it.run(3, RunRequest(Work.SwgRestart, "csqtt1"))) })
+        assertEquals(RunEnd.WAITS, end.kind)
+        assertTrue(end.toString(), RunTexts.title(end)!!.contains("ещё не выполнила") && end.notes.any { "через минуту" in it })
+    }
+
+    @Test
+    fun `a delete is over when the box has the server no more, and its profile goes when asked`() {
+        val node = Node()
+        val owner = acting(node)
+        assertTrue(owner.run(3, RunRequest(Work.SwgRemove, "csqtt1")))
+        val end = over(owner)
+        assertEquals("ok" to "Удалено", end.kind to RunTexts.title(end))
+        assertEquals(listOf("delete"), node.asked.toList())
+        assertEquals(emptyList<Any>(), owner.swgNodes.value[3]!!.servers)
+    }
+
+    @Test
+    fun `a delete with the node away is said as the panel's, and the row left on the box is leaving`() {
+        val node = Node().apply { online = false }
+        val owner = acting(node)
+        assertTrue(owner.run(3, RunRequest(Work.SwgRemove, "csqtt1")))
+        val end = over(owner)
+        assertEquals(RunEnd.WAITS, end.kind)
+        assertTrue(end.toString(), end.notes.any { "не на связи" in it })
+        val box = (owner.states.value[3] as VpsState.Ended).box!!
+        assertEquals(SwgRows.Acts(leaving = true), SwgRows.acts(owner.swgNodes.value[3], box.swg!!.servers.single()))
+    }
+
+    @Test
+    fun `a delete whose answer is lost is asked again, and gone already is done`() {
+        val node = Node()
+        node.answer = { op ->
+            if (node.asked.size > 1) refusal(404, "not_found", "no such server")
+            else { node.listed = false; node.act(op); com.csqtt.deploy.run.SwgRelayed.Failed("timed out") }
+        }
+        val owner = acting(node)
+        assertTrue(owner.run(3, RunRequest(Work.SwgRemove, "csqtt1")))
+        assertEquals("ok", over(owner).kind)
+        assertEquals(listOf("delete", "delete"), node.asked.toList())
+    }
+
+    @Test
+    fun `no answer at all is lost, never a failure said for sure`() {
+        for (work in listOf(Work.SwgRestart, Work.SwgRemove)) {
+            val node = Node().apply { answer = { com.csqtt.deploy.run.SwgRelayed.Failed("timed out") } }
+            val owner = acting(node)
+            assertTrue(owner.run(3, RunRequest(work, "csqtt1")))
+            val end = over(owner)
+            assertEquals(work.name, RunEnd.LOST, end.kind)
+            assertTrue(RunTexts.left(end)!!.startsWith("Сервер мог уже"))
+            owner.closeResult(3)
+        }
+    }
+
+    @Test
+    fun `an older panel and a refusal start nothing, and a missing call is no deleted server`() {
+        val node = Node()
+        for ((work, answer, said) in listOf(
+            Triple(Work.SwgRemove, refusal(404, "not_found", "no such route"), "Нужна swgPanel 1.8.14 или новее: обновите панель"),
+            Triple(Work.SwgRestart, refusal(409, "stopped"), "Сервер остановлен: запустите его в панели"),
+            Triple(Work.SwgRestart, refusal(404, "not_found", "no such server"), "В панели этого больше нет"),
+            Triple(Work.SwgRemove, refusal(409, "failover_read_only"), "Резервная нода: её серверами управляет панель"),
+        )) {
+            node.answer = { answer }
+            val owner = acting(node)
+            assertTrue(owner.run(3, RunRequest(work, "csqtt1")))
+            val end = over(owner)
+            assertEquals(RunEnd.NOT_STARTED to said, end.kind to end.cause)
+            owner.closeResult(3)
+        }
+    }
+
+    /** The process died in the middle: shown as lost, and a delete is never asked again by the app itself. */
+    @Test
+    fun `a delete left by a dead process is shown lost and asked by nobody`() {
+        val node = Node().apply { answer = { com.csqtt.deploy.run.SwgRelayed.Failed("timed out") } }
+        val before = acting(node)
+        assertTrue(before.run(3, RunRequest(Work.SwgRemove, "csqtt1")))
+        assertEquals(RunEnd.LOST, over(before).kind)
+        val asked = node.asked.size
+        // the panel would take it now: the next process still asks nothing by itself
+        node.answer = { null }
+        val later = owner()
+        await("shown") { later.states.value[3] is VpsState.Ended }
+        assertEquals(RunEnd.LOST, ended(later).end.kind)
+        Thread.sleep(200)
+        assertEquals(asked, node.asked.size)
+        // «Подключиться снова» finishes it
+        later.swgActLookMs = 1
+        later.followAgain(3)
+        assertEquals("ok", over(later).kind)
+    }
+
+    @Test
+    fun `the rows ask the panel once for a list, and never pair for it`() {
+        val node = Node()
+        val owner = acting(node)
+        owner.swgLook(3)
+        Thread.sleep(200)
+        assertEquals("no access kept: nothing asked", emptyList<String>(), server.panelCalls.toList())
+        assertEquals(emptyMap<Int, SwgNodeView>(), owner.swgNodes.value)
+    }
+
+    /** Another run's new list of the box is not read against the panel's word from before it: a new server is not «удаляется». */
+    @Test
+    fun `a panel's list from before a run is dropped with it`() {
+        val node = Node()
+        val owner = acting(node)
+        owner.swgNodes.value = mapOf(3 to SwgNodeView.of(org.json.JSONObject().put("id", "n1").put("name", "n").put("servers", org.json.JSONArray())))
+        val rest = server.panel
+        server.panel = { method, path -> if (path.endsWith("/device")) refusal(409, "server_full") else rest(method, path) }
+        assertTrue(owner.run(3, RunRequest(Work.SwgConnect, "csqtt1")))
+        assertFalse(over(owner).ok)
+        assertEquals(null, owner.swgNodes.value[3])
+        // and what a run read itself stays for the rows
+        server.panel = rest
+        owner.closeResult(3)
+        assertTrue(owner.run(3, RunRequest(Work.SwgRestart, "csqtt1")))
+        over(owner)
+        assertEquals("csqtt1", owner.swgNodes.value[3]!!.servers.single().iface)
+    }
 }

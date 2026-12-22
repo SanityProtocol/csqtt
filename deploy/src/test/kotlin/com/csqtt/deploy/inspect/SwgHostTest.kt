@@ -71,7 +71,7 @@ class SwgHostTest {
             // a server stopped in the panel keeps its store; the shared binaries' directory is no server
             "INV|store|dir=/opt/swg-csqtt/csqtt4|files=csqtt.db|lock=none|schema=|env_keys=|public_ip=|domain=",
             "INV|store|dir=/opt/swg-csqtt/.bin|files=csqtt.db|lock=none|schema=|env_keys=|public_ip=|domain=")!!
-        assertEquals(listOf(SwgServer("csqtt0", 56002, true), SwgServer("csqtt4", null, false)), bare.servers)
+        assertEquals(listOf(SwgServer("csqtt0", 56002, true, 9), SwgServer("csqtt4", null, false)), bare.servers)
         // a Docker node: the classifier folds its servers into one installation; here each csqtt process is one, by its own
         // --iface (swg-noded's _csqtt_argv); the container's AmneziaWG (amneziawg-go awg0) holds a TUN and is none (EK1)
         val docker = host(swg(node = "docker", nstate = "running"),
@@ -80,7 +80,7 @@ class SwgHostTest {
             "INV|proc|pid=82|exe=/usr/local/bin/csqtt-swg|deleted=0|comm=csqtt-swg|unit=|ctr=0123456789ab|tun=csqtt1|sha=|flags=--listen 0.0.0.0:46000 --desired /b --iface csqtt1",
             "INV|proc|pid=83|exe=/usr/local/bin/amneziawg-go|deleted=0|comm=amneziawg-go|unit=|ctr=0123456789ab|tun=awg0|sha=|flags=",
             "INV|store|dir=/opt/swg-panel-docker/data/node/csqtt/csqtt3|files=csqtt.db|lock=held|schema=|env_keys=|public_ip=|domain=")!!
-        assertEquals(listOf(SwgServer("csqtt3", 56012, true), SwgServer("csqtt1", 46000, true)), docker.servers)
+        assertEquals(listOf(SwgServer("csqtt3", 56012, true, 81), SwgServer("csqtt1", 46000, true, 82)), docker.servers)
     }
 
     @Test

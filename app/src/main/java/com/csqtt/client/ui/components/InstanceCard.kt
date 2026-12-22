@@ -129,7 +129,7 @@ internal fun StatusPill(text: String, kind: ChipKind, busy: Boolean, modifier: M
  * text fits its share on one line; else each action a row of its own, ⋮ beside the last.
  */
 @Composable
-private fun ActionsRow(hasMore: Boolean, content: @Composable () -> Unit) {
+internal fun ActionsRow(hasMore: Boolean, content: @Composable () -> Unit) {
     Layout(content, Modifier.fillMaxWidth()) { measurables, constraints ->
         val gap = 8.dp.roundToPx()
         val buttons = if (hasMore) measurables.dropLast(1) else measurables

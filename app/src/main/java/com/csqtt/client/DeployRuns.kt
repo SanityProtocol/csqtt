@@ -77,12 +77,19 @@ internal enum class Work(val action: Action?) {
      * 2026-12-16, «A: like a standalone card»): this phone's device on [RunRequest.target], the profile from it — a
      * read-back, as [Connect] is; nothing is made on the server.
      */
-    SwgConnect(null);
+    SwgConnect(null),
+
+    /** «Перезапустить» and «Удалить» of a server of a swgPanel node (card p3-swg-actions): the panel's calls; [RunRequest.target] is its interface. */
+    SwgRestart(null),
+    SwgRemove(null);
 
     val removes: Boolean get() = this == Remove || this == RemoveWithStore || this == RemoveLeftovers
 
     /** Nothing runs on the server: its connection is read, no more. */
     val readsOnly: Boolean get() = this == Connect || this == SwgConnect
+
+    /** The panel's calls, no run of ours on the box: nothing to follow there, and nothing asked again but by the user. */
+    val viaPanel: Boolean get() = this == SwgCreate || this == SwgConnect || this == SwgRestart || this == SwgRemove
 
     companion object {
         fun of(action: Action): Work? = entries.firstOrNull { it.action == action }
@@ -383,7 +390,7 @@ internal object DeployPlans {
             // the panel makes it: nothing runs here, the owner drives the panel's calls (DeployOwner.swgCreate)
             Work.SwgCreate -> return Planned(null, null, certificate = false, fresh = false, name = request.swg?.server?.iface.orEmpty())
             // this phone's device on a server the node has (card p3-swg-connect): the owner asks the panel, nothing runs here
-            Work.SwgConnect -> return Planned(null, null, certificate = false, fresh = false, name = request.target)
+            Work.SwgConnect, Work.SwgRestart, Work.SwgRemove -> return Planned(null, null, certificate = false, fresh = false, name = request.target)
             Work.FixBox -> {
                 val problem = box.classification.problems.firstOrNull { it.code == request.target } ?: refuse("$CHANGED: этой проблемы на нём больше нет")
                 val fix = BoxRepair.plan(problem, box.inventory.dockerStopped) ?: refuse("Для этой проблемы исправления нет")
@@ -459,7 +466,8 @@ internal object DeployPlans {
                 Planned(Maintenance.restore(install, using, choice), id(), certificate = true, fresh = true, name = install.name, version = using.version)
             }
             // (answered above, before an installation is looked for)
-            Work.Create, Work.FixBox, Work.Resume, Work.SwgInstall, Work.SwgUninstall, Work.SwgCreate, Work.SwgConnect -> refuse("Это действие здесь не запускается")
+            Work.Create, Work.FixBox, Work.Resume, Work.SwgInstall, Work.SwgUninstall, Work.SwgCreate, Work.SwgConnect,
+            Work.SwgRestart, Work.SwgRemove -> refuse("Это действие здесь не запускается")
         }
     }
 
@@ -506,7 +514,7 @@ internal data class RunProgress(
     val written: RecordWritten? = null,
 ) {
     /** The engine cannot stop a run inside its switch (run.sh: «the run finishes or undoes itself»), nor one that ended. */
-    val cancellable: Boolean get() = !cancelling && !over && phase !in UNSTOPPABLE && request.work != Work.SwgCreate && request.work != Work.SwgConnect
+    val cancellable: Boolean get() = !cancelling && !over && phase !in UNSTOPPABLE && !request.work.viaPanel
 
     /** The step that turns is done, and [title] turns after it. */
     fun step(title: String, fact: String? = null): RunProgress =
@@ -568,6 +576,9 @@ internal data class RunEnd(
         const val NOT_STARTED = "not-started"
         const val INTERRUPTED = "interrupted"
         const val LOST = "lost"
+
+        /** The panel took a restart or a delete, and the node has not done it yet (card p3-swg-actions). */
+        const val WAITS = "ok-waits"
 
         fun of(request: RunRequest, name: String, result: RunResult, tookMs: Long) = RunEnd(request, name, result.kind, result.step, result.cause, tookMs)
     }
@@ -806,6 +817,8 @@ internal object RunTexts {
         SWG_PORT to "Порт в файрволе",
         SWG_DEVICE to "Устройство для этого телефона",
         SWG_WAIT to "Нода запускает сервер",
+        SWG_ACT to "Запрос панели",
+        SWG_APPLY to "Нода выполняет",
     )
     const val SWG_NODE = "swg node"
     const val SWG_NODE_STEP = "Нода в панели"
@@ -813,6 +826,8 @@ internal object RunTexts {
     const val SWG_PORT = "swg port"
     const val SWG_DEVICE = "swg device"
     const val SWG_WAIT = "swg wait"
+    const val SWG_ACT = "swg act"
+    const val SWG_APPLY = "swg apply"
 
     private val PHASES = mapOf(
         "start" to "Запуск на сервере",
@@ -865,6 +880,8 @@ internal object RunTexts {
         Work.SwgUninstall -> "Идёт удаление swgPanel"
         Work.SwgCreate -> "Идёт создание сервера"
         Work.SwgConnect -> "Получаем устройство в панели"
+        Work.SwgRestart -> "Идёт перезапуск"
+        Work.SwgRemove -> "Идёт удаление"
     }
 
     /** The work as a line of the notification and of the log: «Установка sqc-3f2a1c». */
@@ -882,6 +899,8 @@ internal object RunTexts {
         Work.SwgUninstall -> "Удаление swgPanel"
         Work.SwgCreate -> "Сервер CSQTT на swgPanel"
         Work.SwgConnect -> "Подключение к"
+        Work.SwgRestart -> "Перезапуск"
+        Work.SwgRemove -> "Удаление"
     }.let { if (name.isEmpty()) it else "$it $name" }
 
     /** The result's heading. */
@@ -916,6 +935,8 @@ internal object RunTexts {
             Work.SwgUninstall -> "swgPanel удалена"
             Work.SwgCreate -> "Установлено:$version".removeSuffix(":") + end.instance.takeIf { it.isNotEmpty() }?.let { " · $it" }.orEmpty()
             Work.SwgConnect -> if (end.profileMade) "Профиль «${end.profileName}» создан" else "Профиль «${end.profileName}» обновлён"
+            Work.SwgRestart -> if (end.kind == RunEnd.WAITS) "Перезапуск принят панелью, нода его ещё не выполнила" else "Перезапущен"
+            Work.SwgRemove -> if (end.kind == RunEnd.WAITS) "Удалён в панели, нода его ещё не убрала" else "Удалено"
         }
     }
 
@@ -955,6 +976,8 @@ internal object RunTexts {
         Work.SwgUninstall -> "удалить swgPanel"
         Work.SwgCreate -> "создать сервер на swgPanel"
         Work.SwgConnect -> "получить устройство в панели"
+        Work.SwgRestart -> "перезапустить сервер"
+        Work.SwgRemove -> "удалить сервер"
     }
 
     /** A good end in a few words, after its VPS's name (§0 item 26, change 2): «Albania: сервер обновлён». */
@@ -972,6 +995,8 @@ internal object RunTexts {
         Work.SwgUninstall -> "swgPanel удалена"
         Work.SwgCreate -> "сервер на swgPanel создан"
         Work.SwgConnect -> "профиль «${end.profileName}» " + if (end.profileMade) "создан" else "обновлён"
+        Work.SwgRestart -> if (end.kind == RunEnd.WAITS) "перезапуск принят панелью" else "сервер перезапущен"
+        Work.SwgRemove -> if (end.kind == RunEnd.WAITS) "сервер удалён в панели" else "сервер удалён"
     }
 
     /**
@@ -1004,6 +1029,10 @@ internal object RunTexts {
         // («Подключиться» makes nothing: it asks this phone's device of a server that exists — the verify's V-owner-6)
         end.request.work == Work.SwgConnect && end.kind == RunEnd.LOST -> "Подключитесь снова: приложение доведёт дело до конца."
         end.request.work == Work.SwgConnect && end.kind.startsWith("failed") -> null
+        end.request.work == Work.SwgRestart && end.kind == RunEnd.LOST ->
+            "Сервер мог уже перезапуститься: «Проверить сервер» покажет, работает ли он. «Подключиться снова» перезапустит его ещё раз."
+        end.request.work == Work.SwgRemove && end.kind == RunEnd.LOST ->
+            "Сервер мог уже удалиться: «Проверить сервер» покажет, есть ли он. «Подключиться снова» доведёт удаление до конца."
         end.request.work == Work.SwgCreate && end.kind == RunEnd.LOST -> "Сервер создаётся через панель. Подключитесь снова: приложение доведёт дело до конца."
         end.request.work == Work.SwgCreate && end.kind.startsWith("failed") -> "Сервер остался в панели: «Повторить» доведёт дело до конца, или удалите его в панели."
         end.kind == RunEnd.NOT_STARTED -> "На сервере ничего не изменено."
@@ -1194,6 +1223,36 @@ internal object Confirmations {
             request, "Удалить ${install.name}" + (if (work == Work.RemoveWithStore) " вместе с базой" else "") + "?", null, emptyList(), emptyList(),
             offer.warning, lead, facts, plan.confirm, view.profiles, dropByDefault = work != Work.Remove, button = "Удалить", danger = true,
             onServer = view.profiles,
+        )
+    }
+
+    /** «Перезапустить» of a server of a swgPanel node (card p3-swg-actions), in a standalone restart's words. */
+    fun swgRestart(iface: String, mine: List<ServerProfile>) = Confirmation(
+        RunRequest(Work.SwgRestart, iface, tunnelProfiles = mine.map { it.index }), "Перезапустить $iface", null,
+        listOf("$iface будет перезапущен: клиенты переподключатся"), listOf("Настройки сервера, пользователи и их ссылки."), null, null, emptyList(), null,
+        emptyList(), false, "Перезапустить", danger = false, onServer = mine,
+    )
+
+    /**
+     * «Удалить» of one: [devices] lose it, as the panel counts them when the question opens (null: not read yet). A device that
+     * is on another server too keeps that one, and the panel keeps the users (API.md).
+     */
+    fun swgRemove(iface: String, devices: Int?, mine: List<ServerProfile>): Confirmation {
+        val some = devices != null && devices > 0
+        return Confirmation(
+            RunRequest(Work.SwgRemove, iface, tunnelProfiles = mine.map { it.index }), "Удалить $iface?", null, emptyList(), emptyList(), null,
+            when {
+                devices == null -> null
+                some -> "Этот сервер ${ServerTexts.plural(devices, "потеряет", "потеряют", "потеряют")} $devices " +
+                    "${ServerTexts.plural(devices, "устройство", "устройства", "устройств")}: все, кто подключён через него, отключатся. Вернуть сервер будет нельзя."
+                else -> "На сервере нет устройств. Вернуть его будет нельзя."
+            },
+            listOfNotNull(
+                if (some) false to "Тем, у кого нет другого сервера, понадобится новая ссылка" else null,
+                if (some) true to "Устройства, у которых есть другой сервер, останутся на нём" else null,
+                true to "Пользователи останутся в панели",
+            ),
+            null, mine, dropByDefault = true, button = "Удалить", danger = true, onServer = mine,
         )
     }
 

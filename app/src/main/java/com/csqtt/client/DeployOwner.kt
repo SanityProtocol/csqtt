@@ -329,11 +329,12 @@ internal object SwgWords {
         "server_full" -> "На сервере не осталось адресов для нового устройства"
         "exists" -> "Сервер с этим именем уже есть в панели, с другими настройками"
         "node_synced" -> "Эта нода уже работала с панелью. Восстановите её из панели"
-        "failover_read_only" -> "Резервная нода: серверы на ней создаёт панель"
+        "failover_read_only" -> "Резервная нода: её серверами управляет панель"
+        "stopped" -> "Сервер остановлен: запустите его в панели"
         "needs_26" -> "Серверу нужна сборка CSQTT 2.6 или новее"
         "invalid" -> "Панель не приняла ${field(r.field)}: ${r.error}"
         // a call a panel before 1.8.13 does not have (the server's account: swg card 2), and card 2's own (the review's U11)
-        "not_found" -> if (r.error == "no such route") "Нужна swgPanel 1.8.13 или новее: обновите панель" else "В панели этого больше нет"
+        "not_found" -> if (r.error == DeployOwner.SWG_NO_ROUTE) "Нужна swgPanel 1.8.13 или новее: обновите панель" else "В панели этого больше нет"
         "not_reported" -> "Нода ещё не сообщила о сервере: повторите, когда она выйдет на связь"
         "node_update" -> "Обновите ноду в панели: её сборка этого не умеет"
         else -> r.error.ifEmpty { "Панель ответила кодом ${r.status}" }
@@ -579,6 +580,9 @@ internal class DeployOwner(
         @Volatile var box: Box? = null
         @Volatile var at: TunnelAt? = null
 
+        /** This run read the node from its panel itself: what the rows go by after it ([swgNodes]). */
+        @Volatile var looked = false
+
         /** A note was added that the user must read: the end stands as its card (§0 item 26, change 2). */
         @Volatile var heed = false
 
@@ -676,7 +680,7 @@ internal class DeployOwner(
             // followed at a time; another is shown as lost, with «Подключиться снова» (the review's F4)
             // a server made through a panel runs nothing on the box: it goes on only by «Подключиться снова», never unasked at
             // the next start, where it would make again a server deleted in the panel meanwhile (the verify of O1)
-            val (asked, onBox) = attach.partition { it.second.request.work == Work.SwgCreate || it.second.request.work == Work.SwgConnect }
+            val (asked, onBox) = attach.partition { it.second.request.work.viaPanel }
             (asked + onBox.drop(1)).forEach { (index, record) ->
                 if (record.seen) seen += index
                 set(index, VpsState.Ended(lostEnd(record), null, now() / 1000))
@@ -941,6 +945,8 @@ internal class DeployOwner(
                         (runs[index] === run).also { mine ->
                             if (mine) {
                                 coordinator(index).move(DeployState.Choosing(report, box.draft, at))
+                                // the panel's own word on the list before is not this one's: the card reads it anew
+                                swgNodes.update { it - index }
                                 log.ok("Найдено серверов CSQTT: ${box.servers} · проблем сервера: ${box.issues.size}")
                                 log.info("Ждём ваш выбор на вкладке «Сервер»")
                                 end(index, run, VpsState.Checked(box, at))
@@ -1228,7 +1234,9 @@ internal class DeployOwner(
             )
             // a core the box reached on its release is fetched there first (2.6.1 item 13)
             val plan = planned.plan?.let { DeployPlans.fetching(it, fresh) }
-            if (request.work == Work.SwgCreate || request.work == Work.SwgConnect) {
+            if (request.work == Work.SwgRestart || request.work == Work.SwgRemove) {
+                swgAct(run, box, access, record, fresh.swg)
+            } else if (request.work == Work.SwgCreate || request.work == Work.SwgConnect) {
                 // the panel makes it, or gives this phone its device on it: its calls, here (cards p3-create-swg, p3-swg-connect)
                 swgCreate(run, box, access, record, fresh.swg)
             } else if (plan == null) {
@@ -1585,6 +1593,9 @@ internal class DeployOwner(
         // the server's work is over: what is left is the app's own, and there is nothing to stop (the review's F10)
         update(run) { it.copy(over = true) }
         if (!end.ok) update(run) { it.end(RowState.Failed) }
+        // the box's list is read anew below: a panel's word from before the run is not held against it (a server made since
+        // would read as one being removed); the card asks again
+        if (!run.looked) swgNodes.update { it - index }
         if (end.ok && record.readBack.isNotEmpty()) {
             update(run) { it.step(RunTexts.READ_BACK).copy(phase = "", waitingFor = null) }
             val connection = try {
@@ -1631,7 +1642,7 @@ internal class DeployOwner(
             gone.forEach { run.note("Профиль «$it» удалён из приложения", heed = false) }
             if (gone.size < request.dropProfiles.size) run.note("Профиль, на котором сейчас работает туннель, оставлен")
         }
-        if (request.work == Work.SwgInstall || request.work == Work.SwgUninstall || request.work == Work.SwgCreate || request.work == Work.SwgConnect) {
+        if (request.work == Work.SwgInstall || request.work == Work.SwgUninstall || request.work.viaPanel) {
             swgReads.update { it - index }
         }
         if (request.work == Work.SwgInstall || request.work == Work.SwgUninstall) {
@@ -1754,14 +1765,15 @@ internal class DeployOwner(
             log.begin("${RunTexts.named(record.request.work, record.name)} · ${access.host.trim()}: продолжаем следить")
             try {
                 // the panel's server has no run on the box: its calls are asked again from the first, each answers the same twice
-                if (record.request.work == Work.SwgCreate || record.request.work == Work.SwgConnect) {
+                if (record.request.work.viaPanel) {
                     val box = try {
                         open(run, access)
                     } catch (error: Exception) {
                         lost(run, record, words(error, access, RunCauses.IN_LOGS))
                         null
                     } ?: return@launch
-                    swgCreate(run, box, access, record)
+                    if (record.request.work == Work.SwgRestart || record.request.work == Work.SwgRemove) swgAct(run, box, access, record)
+                    else swgCreate(run, box, access, record)
                     return@launch
                 }
                 chain(run, access, record)
@@ -2113,6 +2125,143 @@ internal class DeployOwner(
     fun swgConnect(index: Int, iface: String, connects: Boolean): Boolean =
         run(index, RunRequest(Work.SwgConnect, iface), connects = connects)
 
+    /**
+     * The node of each VPS as its panel lists it (card p3-swg-actions): which servers a row can restart or delete. Memory
+     * alone, and of the list on the screen: a new check drops it, and the card asks for it again ([swgLook]).
+     */
+    val swgNodes = MutableStateFlow<Map<Int, SwgNodeView>>(emptyMap())
+    private val swgLooking = HashSet<Int>()
+
+    /** Reads VPS [index]'s node from its panel for the rows, once for a list; nothing without an access the app already holds. */
+    fun swgLook(index: Int) {
+        synchronized(lock) {
+            if (index in swgNodes.value || live?.index == index || index in runs || !swgLooking.add(index)) return
+        }
+        scope.launch {
+            try {
+                swgNode(index)
+            } finally {
+                synchronized(lock) { swgLooking -= index }
+            }
+        }
+    }
+
+    /**
+     * VPS [index]'s node as its panel lists it now, or null and why not. Through a panel the app has access to already: a
+     * look never pairs. What it read is kept for the rows while the list it was read for stands.
+     */
+    suspend fun swgNode(index: Int): Pair<SwgNodeView?, String> = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        val list = boxOf(shown.value[index])
+        val host = list?.swg?.takeIf { it.node != null && it.nodeKey.isNotEmpty() } ?: return@withContext null to SWG_CHECK_AGAIN
+        val panel = writes.swgPanels().firstOrNull {
+            if (host.role == SwgHost.Role.MASTER) it.vps == index else sameUrl(it.url, host.nodePanelUrl)
+        } ?: return@withContext null to SWG_NEED_CODE
+        val answer = try {
+            val vps = panel.vps
+            if (vps == null) SwgApi.nodeByKey(SwgWay.Https(panel.url, panel.pin), panel.token, host.nodeKey)
+            else {
+                val box = opener.open(access(vps) ?: return@withContext null to "Доступ к VPS панели по SSH не найден", pins) { _, _ -> }
+                try {
+                    SwgApi.nodeByKey(SwgWay.OnBox(vps, box::swgApi), panel.token, host.nodeKey)
+                } finally {
+                    runCatching { box.close() }
+                }
+            }
+        } catch (error: Exception) {
+            if (error is kotlinx.coroutines.CancellationException) throw error
+            return@withContext null to words(error, null, RunCauses.IN_LOGS).text
+        }
+        if (answer !is SwgAnswer.Ok) return@withContext null to SwgWords.answer(answer, panel.url)
+        val node = SwgNodeView.of(answer.data)
+        synchronized(lock) { if (boxOf(shown.value[index]) === list) swgNodes.update { it + (index to node) } }
+        node to ""
+    }
+
+    /** What [run] read of its node just now, for the rows; null: no answer, so nothing is held for them. */
+    private fun looked(run: Live, node: SwgNodeView?) {
+        run.looked = node != null
+        swgNodes.update { if (node == null) it - run.index else it + (run.index to node) }
+    }
+
+    /** How often, and how many times, the box is looked at for a restart or a delete the panel took: a node syncs every 5 s. */
+    internal var swgActLooks = 20
+    internal var swgActLookMs = 3_000L
+
+    /**
+     * «Перезапустить» and «Удалить» of a server of this box's node (card p3-swg-actions): asked of the panel, then seen on the
+     * box — another process of the server, or the server gone. The record is kept from just before the call: a return after
+     * the process died shows it as lost, and never asks it again by itself.
+     */
+    private suspend fun swgAct(run: Live, box: Box, access: VpsAccess, started: RunRecord, host: SwgHost? = null) {
+        val index = run.index
+        val request = started.request
+        val iface = request.target
+        val removes = request.work == Work.SwgRemove
+        var record = started
+        update(run) { it.copy(lost = false) }
+        val opened = mutableListOf<Box>()
+        fun look(): SwgHost? = ServerBox.from(box.inspect(emptyList()), carried(), now() / 1000, null)?.swg
+        suspend fun refused(why: String) = finish(run, box, access, record, RunEnd(request, record.name, RunEnd.NOT_STARTED, cause = why))
+        try {
+            val before = host ?: look() ?: return refused(SWG_CHECK_AGAIN)
+            val pid = before.servers.firstOrNull { it.iface == iface }?.pid
+            val found = swgDeviceAsk(index, box, iface, before, opened)
+            val panel = found.panel ?: return refused(found.why)
+            val node = found.ask!!.node
+            val way = found.way!!
+            update(run) { it.step(RunTexts.phase(RunTexts.SWG_ACT)!!) }
+            if (record.runId.isEmpty()) {
+                record = record.copy(runId = Runner.newRunId(), action = SWG_ACT_ACTION)
+                synchronized(lock) {
+                    if (live !== run) return
+                    run.runId = record.runId
+                    keep(index, record)
+                    coordinator(index).move(DeployState.Running(record.runId))
+                }
+            }
+            fun ask() = if (removes) SwgApi.deleteServer(way, panel.token, node, iface) else SwgApi.restartServer(way, panel.token, node, iface)
+            // no answer to a call that was sent: the panel may have done it
+            fun unsure(a: SwgAnswer) = a is SwgAnswer.Unreachable && !a.unsent || a is SwgAnswer.Refused && a.status >= 500
+            var answer = ask()
+            // a delete is asked again: done already, it answers that there is no such server
+            if (removes && unsure(answer)) answer = ask()
+            val refusal = answer as? SwgAnswer.Refused
+            val gone = removes && refusal?.code == "not_found" && refusal.error != SWG_NO_ROUTE
+            val sure = !unsure(answer)
+            if (!sure && removes) return lost(run, record, Words(SwgWords.answer(answer, panel.url)))
+            if (sure && !gone && answer !is SwgAnswer.Ok) {
+                return refused(if (refusal?.error == SWG_NO_ROUTE) "Нужна swgPanel 1.8.14 или новее: обновите панель" else SwgWords.answer(answer, panel.url))
+            }
+            val online = (answer as? SwgAnswer.Ok)?.data?.optBoolean("online", true) ?: true
+            update(run) { it.step(RunTexts.phase(RunTexts.SWG_APPLY)!!) }
+            var done = false
+            for (at in 1..(if (online) swgActLooks else 1)) {
+                val now = look()
+                val server = now?.servers?.firstOrNull { it.iface == iface }
+                done = now != null && if (removes) server == null else server?.running == true && server.pid != null && server.pid != pid
+                if (done || !online) break
+                delay(swgActLookMs)
+            }
+            if (!done && !sure) return lost(run, record, Words(SwgWords.answer(answer, panel.url)))
+            // the port the app opened for it (a server still there keeps it: the check that finds it gone closes it)
+            if (removes && done && before.openedPorts.any { it.iface == iface }) box.fwClose(listOf(iface))
+            if (!done) run.note(
+                if (online) "Проверьте сервер через минуту: список покажет, " + if (removes) "убран ли он" else "работает ли он"
+                else "Нода сейчас не на связи с панелью: " + (if (removes) "уберёт сервер" else "перезапустит сервер") + ", когда вернётся",
+            )
+            val listed = (SwgApi.node(way, panel.token, node) as? SwgAnswer.Ok)?.let { SwgNodeView.of(it.data) }
+            looked(run, listed)
+            finish(run, box, access, record, RunEnd(request, record.name, if (done) "ok" else RunEnd.WAITS))
+        } catch (error: Exception) {
+            if (error is kotlinx.coroutines.CancellationException) throw error
+            // nothing was asked of the panel yet: the caller says «Не начато»
+            if (record.runId.isEmpty()) throw error
+            lost(run, record, words(error, access, RunCauses.IN_LOGS))
+        } finally {
+            opened.forEach { runCatching { it.close() } }
+        }
+    }
+
     /** The panel, the node and the way to it, for a server of this box's node; or why not ([why]) with [panel] null. */
     private class SwgFound(val panel: SwgPanel?, val ask: SwgServerAsk?, val way: SwgWay?, val why: String = "")
 
@@ -2358,8 +2507,9 @@ internal class DeployOwner(
             val until = now() + SWG_WAIT_MS
             var build = ""
             do {
-                val seen = SwgApi.node(way, panel.token, ask.node)
-                val server = (seen as? SwgAnswer.Ok)?.let { SwgNodeView.of(it.data) }?.servers?.firstOrNull { it.iface == ask.iface }
+                val seen = (SwgApi.node(way, panel.token, ask.node) as? SwgAnswer.Ok)?.let { SwgNodeView.of(it.data) }
+                looked(run, seen)
+                val server = seen?.servers?.firstOrNull { it.iface == ask.iface }
                 state = server?.state.orEmpty()
                 reason = server?.reason.orEmpty()
                 build = server?.build.orEmpty()
@@ -2500,6 +2650,10 @@ internal class DeployOwner(
         // card p3-create-swg
         const val SWG_LINE = "2.5"
         const val SWG_CREATE_ACTION = "swg-create"
+        const val SWG_ACT_ACTION = "swg-act"
+
+        /** The panel's sentence for a call it does not have, under the same `not_found` as a server it does not have. */
+        const val SWG_NO_ROUTE = "no such route"
         const val SWG_NOT_WORKING = "installed-not-working"
         const val SWG_WAIT_MS = 180_000L
         const val SWG_LOOK_MS = 10_000L

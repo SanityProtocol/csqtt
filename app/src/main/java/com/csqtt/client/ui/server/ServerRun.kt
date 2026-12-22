@@ -54,6 +54,8 @@ import com.csqtt.client.RunTexts
 import com.csqtt.client.RunProgress
 import com.csqtt.client.ServerBox
 import com.csqtt.client.ServerProfile
+import com.csqtt.client.SwgNodeView
+import com.csqtt.client.SwgRows
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.pauseRowShown
 import com.csqtt.client.tunnelRunsOn
@@ -455,14 +457,78 @@ internal fun RunConfirm(arg: String, close: () -> Unit) {
         CreateForm(arg, close)
         return
     }
+    arg.split('|').let { parts ->
+        val kind = parts.getOrNull(1)
+        if (kind == Routes.CONFIRM_SWG_RESTART || kind == Routes.CONFIRM_SWG_REMOVE) {
+            SwgServerConfirm(parts[0].toIntOrNull() ?: -1, parts.getOrNull(2).orEmpty(), kind == Routes.CONFIRM_SWG_REMOVE, close)
+            return
+        }
+    }
+    val (entry, _, confirmation) = rememberConfirmation(arg, close) ?: return
+    RunQuestion(entry.index, confirmation, close)
+}
+
+/**
+ * «Перезапустить» or «Удалить» ([removes]) of the server [iface] of VPS [vps]'s swgPanel node (card p3-swg-actions): a
+ * standalone server's own question. How many devices lose it is read from the panel as the question opens; nothing is
+ * deleted before it is known.
+ */
+@Composable
+private fun SwgServerConfirm(vps: Int, iface: String, removes: Boolean, close: () -> Unit) {
+    val deploy = LocalOwners.current.deploy
+    val store = LocalStore.current
+    val ready by deploy.ready.collectAsStateWithLifecycle()
+    val states by deploy.states.collectAsStateWithLifecycle()
+    val written by store.swgServerProfiles.collectAsStateWithLifecycle(initialValue = null)
+    if (!ready) return
+    val profiles = written ?: return
+    val box = when (val state = states[vps]) {
+        is VpsState.Checked -> state.box
+        is VpsState.Ended -> state.box
+        else -> null
+    }
+    // the list it was opened from is gone, or has no such server: so is the question
+    if (box?.swg?.servers?.any { it.iface == iface } != true) {
+        LaunchedEffect(Unit) { close() }
+        return
+    }
+    val mine = SwgRows.profiles(vps, iface, profiles.map { it.first }, profiles.associate { it.first.index to it.second })
+    if (!removes) {
+        RunQuestion(vps, Confirmations.swgRestart(iface, mine), close)
+        return
+    }
+    val read by produceState<Pair<SwgNodeView?, String>?>(null, vps, iface) { value = deploy.swgNode(vps) }
+    val server = read?.first?.servers?.firstOrNull { it.iface == iface }
+    val devices = server?.devices
+    val waiting: (@Composable () -> Unit)? = if (devices != null) null else {
+        {
+            val answer = read
+            when {
+                answer == null -> Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Loader(18.dp, Csq.colors.accentText)
+                    Text(stringResource(R.string.swg_remove_reading), style = Type.body, color = Csq.colors.muted)
+                }
+                answer.first == null -> Text(stringResource(R.string.swg_remove_unread, answer.second), style = Type.body, color = Csq.colors.danger)
+                else -> Text(stringResource(R.string.swg_server_gone), style = Type.body, color = Csq.colors.text)
+            }
+        }
+    }
+    RunQuestion(vps, Confirmations.swgRemove(iface, devices, mine), close, waiting)
+}
+
+/**
+ * [confirmation] asked, and its run started on VPS [vps]. [waiting]: what a removal's dialog shows while the question is not
+ * whole yet, or cannot be (a swgPanel server's devices are read as it opens): nothing is started meanwhile.
+ */
+@Composable
+internal fun RunQuestion(vps: Int, confirmation: Confirmation, close: () -> Unit, waiting: (@Composable () -> Unit)? = null) {
     val owners = LocalOwners.current
     val context = LocalContext.current.applicationContext
-    val (entry, _, confirmation) = rememberConfirmation(arg, close) ?: return
     // «Приостановить туннель» (variant C): off by default, offered while the tunnel runs on a profile on this server
     var pause by rememberSaveable { mutableStateOf(false) }
     val tunnelOn = rememberTunnelOn(confirmation.onServer)
     val start = { request: RunRequest ->
-        startRun(context, owners, entry.index, request.copy(pauseTunnel = pause && tunnelOn != null))
+        startRun(context, owners, vps, request.copy(pauseTunnel = pause && tunnelOn != null))
         close()
     }
     val pauseRow = @Composable {
@@ -502,10 +568,14 @@ internal fun RunConfirm(arg: String, close: () -> Unit) {
                     if (TunnelManager.connectionState.value.powerIsOn && TunnelManager.runTargetProfile() in drop) owners.messages.show(running)
                     else start(confirmation.request.copy(dropProfiles = drop))
                 },
-                kind = BtnKind.Destroy, enabled = phrase == null || typed.trim().equals(phrase, ignoreCase = true),
+                kind = BtnKind.Destroy, enabled = waiting == null && (phrase == null || typed.trim().equals(phrase, ignoreCase = true)),
             )
         },
     ) {
+        if (waiting != null) {
+            waiting()
+            return@DialogFrame
+        }
         confirmation.lead?.let { Text(it, style = Type.body, color = Csq.colors.text) }
         confirmation.warning?.let { Text(it, style = Type.fact, color = Csq.colors.warn) }
         Facts(
