@@ -44,6 +44,26 @@ The connection's profile appears in the app by itself. If the VPS already runs C
 server goes beside it on free ports.
 
 No Android phone? Install [swgPanel](https://github.com/SanityProtocol/swg-panel) and create a CSQTT server in it.
+Or install a separate server with a command:
+
+### Without a phone
+
+Sign in to the VPS over SSH and run:
+
+```bash
+sudo bash -c "$(curl -fsSL https://github.com/SanityProtocol/csqtt/releases/latest/download/bootstrap.sh)" -- install
+```
+
+The command checks the server, shows what will be installed and asks before it starts; it speaks Russian. At the end it prints
+the web panel's address, login, password and your link; to see them again, run the same command again. Add people in the web
+panel.
+
+- Update: the same command with `update` instead of `install`. Users and settings are kept.
+- Remove: `uninstall`. Everything goes: the server, its users, passwords and settings.
+- No questions: `-y`. Your own ports and address: `--port`, `--web-port`, `--address`.
+
+Signed in as root, you do not need `sudo`; if `curl` is missing, `apt install curl`. The VPS must reach github.com; if it cannot,
+install the server from the app. It is the same server the app installs: the app finds, updates and removes it.
 
 **«Защита от сканеров»** (scanner protection): the server does not answer anyone who fails its check — scanners and
 older apps. On an «Отдельно» server both its switches, «Проверка по DTLS» (DTLS check) and «Только DTLS» (DTLS only),
@@ -70,7 +90,7 @@ A Linux or Windows computer connects to a CSQTT server with
 
 The app checks for a new version by itself and offers its release page («Настройки» → «Обновления», Settings →
 Updates). The server is updated from the app: «Обновить» (Update) on its card in the «Сервер» tab installs the version
-that came with the app. A server on swgPanel is updated by swgPanel.
+that came with the app. Without a phone, use [the command on the server](#without-a-phone). A server on swgPanel is updated by swgPanel.
 
 ## Building from source
 

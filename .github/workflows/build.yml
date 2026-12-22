@@ -160,6 +160,12 @@ jobs:
       - name: Cores manifest
         run: python3 recipe/ci/provenance.py src out/cores "${{ steps.src.outputs.sha }}"
 
+      # the one-line install (csqtt 2.6.1 item 9): bootstrap.sh stamped for exactly these cores, and the two scripts it fetches;
+      # release assets like the cores. A `ref` tree from before it has none, and skips
+      - name: One-line install
+        if: ${{ hashFiles('src/bootstrap.sh') != '' }}
+        run: recipe/ci/build-bootstrap.sh src out/cores out/cores
+
       - name: Android build image
         run: recipe/ci/build-image.sh android
 
@@ -176,6 +182,9 @@ jobs:
             out/cores/csqtt-linux-armv7
             out/cores/csqtt.server-provenance.json
             out/cores/SHA256SUMS
+            out/cores/bootstrap.sh
+            out/cores/csqtt-run.sh
+            out/cores/csqtt-inspect.sh
           if-no-files-found: error
           retention-days: 30
 

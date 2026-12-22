@@ -1,0 +1,492 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 SanityProtocol
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+#
+# A csqtt server installed, updated and removed from the server itself, with no phone (csqtt 2.6.1 item 9):
+#   sudo bash -c "$(curl -fsSL https://github.com/SanityProtocol/csqtt/releases/latest/download/bootstrap.sh)" -- install
+#   … -- update | uninstall
+# It drives the app's own engine (deploy-bundle/): inspect.sh reads the box, this script writes the plan the app would write,
+# run.sh does every change. So the server is the app's in every way, and the app finds, updates and removes it.
+# This file is a template: ci/build-bootstrap.sh stamps the version and the sha256 of the files it fetches (marker.sh + run.sh is
+# over the 128 KiB one argument of `bash -c` may hold, so they cannot be in here). CSQTT_BASE takes them from elsewhere (a
+# mirror, file:///dir); the sha256 hold either way.
+# The app's rules that stand here a second time — judge(), older(), the plans' keys — are held to the engine's by OneLinerTest.
+set -u
+export LC_ALL=C
+PATH=/usr/sbin:/usr/bin:/sbin:/bin:$PATH
+VERSION='@VERSION@'
+SHA_RUN='@SHA_RUN@' SHA_INSPECT='@SHA_INSPECT@'
+SHA_AMD64='@SHA_AMD64@' SHA_ARM64='@SHA_ARM64@' SHA_ARMV7='@SHA_ARMV7@'
+URL=https://github.com/SanityProtocol/csqtt/releases
+BASE=${CSQTT_BASE:-$URL/download/v$VERSION}
+STATE=/var/lib/sanityprotocol/csqtt RUNS=/var/lib/sanityprotocol/csqtt-deploy ROOT=/opt/sanityprotocol/csqtt LOCK=/run/sanity-csqtt-deploy.lock
+BUSY='На сервере уже идёт другая установка (например, из приложения). Дождитесь её конца и повторите'
+YES=0 PORT='' WEB='' ADDRESS='' T='' KIND='' CAUSE=''
+
+say() { printf '%s\n' "$*"; }
+die() { printf '✗ %s\n' "$*" >&2; exit 1; }
+again() { say "sudo bash -c \"\$(curl -fsSL $URL/latest/download/bootstrap.sh)\" -- $1"; }
+
+# a question: the answer, or the default given; asked only of a terminal on stdin (main refuses to go on without one or -y), so
+# a script piped into sudo-rs, which runs it in the terminal's background, never stops on a read
+ask() {
+	[ $YES = 0 ] || { REPLY=$2; return 0; }
+	printf '%s ' "$1"
+	read -r REPLY || die "Ответа нет: ничего не изменено"
+	REPLY=${REPLY:-$2}
+}
+yes_no() { ask "$1" "$2"; case $REPLY in [Yy]* | Д* | д*) return 0 ;; *) return 1 ;; esac; }
+
+fetch() {  # fetch <release file> <sha256> <where>
+	curl -fsSL --retry 2 --connect-timeout 15 -o "$3" "$BASE/$1" || die "Не скачался $1 с GitHub. Проверьте доступ сервера к github.com; если он закрыт, установите сервер из приложения: оно передаёт файлы по SSH"
+	[ "$(sha256sum "$3" | cut -d' ' -f1)" = "$2" ] || die "$1 скачан с повреждением. Запустите команду ещё раз"
+}
+fetch_core() {
+	case $(uname -m) in
+	x86_64) set -- amd64 "$SHA_AMD64" ;; aarch64) set -- arm64 "$SHA_ARM64" ;; armv7l) set -- armv7 "$SHA_ARMV7" ;;
+	*) die "Процессор $(uname -m) не поддерживается: нужен x86_64, ARM64 или ARMv7" ;;
+	esac
+	say "Скачиваю сервер $VERSION…"
+	fetch "csqtt-linux-$1" "$2" "$T/up/core"
+	CORE_SHA=$2
+}
+
+# judge <seed> <UDP port or ''> <panel port or ''> (stdin: inspect.sh's report): what the app's PreflightRules and Proposer make of
+# it. `stop|<finding>|<detail>` for each thing that refuses the box, `bad|<port>` for a port asked for that cannot be, and
+# the new instance's iface=, subnet=, slot=, udp=, web=
+judge() {
+	awk -F'|' -v seed="$1" -v udp="$2" -v web="$3" '
+	function num(a, p) {split(a, p, "."); return ((p[1] * 256 + p[2]) * 256 + p[3]) * 256 + p[4]}
+	function size(l, d) {d = 1; for (; l < 32; l++) d *= 2; return d}
+	function same(a, b, l, d) {d = size(l); return int(a / d) == int(b / d)}
+	function stop(name, detail) {print "stop|" name "|" detail}
+	function taken(cidr, main, c, l, a) {
+		if (cidr !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/) return
+		split(cidr, c, "/"); l = (c[2] == "") ? 32 : c[2] + 0; a = num(c[1]); nets++
+		net[nets] = a; len[nets] = (l < 24) ? l : 24
+		# a main-table route over a whole private range (run.sh run_recheck and Proposer.Taken.broad have the same rule)
+		broad[nets] = main && (l <= 8 && same(a, num("10.0.0.0"), l) || l <= 12 && same(a, num("172.16.0.0"), l) || l <= 16 && same(a, num("192.168.0.0"), l))
+	}
+	function flags(v, w, i, k, f, x) {
+		k = split(v, w, " ")
+		for (i = 1; i <= k; i++) {
+			f = w[i]; x = w[i + 1]
+			if (f ~ /=/) {x = f; sub(/^[^=]*=/, "", x); sub(/=.*/, "", f)}
+			if (f == "--iface") iface[x] = 1
+			else if (f == "--instance-slot") slot[x] = 1
+			else if (f == "--tun-addr") taken(x, 0)
+			else if (f == "--listen" || f == "--web-port") {sub(/.*:/, "", x); port[x + 0] = 1}
+		}
+	}
+	function hit(s, l, all, i) {
+		for (i = 1; i <= nets; i++) if ((all || !broad[i]) && (l == 24 || len[i] <= 16) && same(s, net[i], (len[i] < l) ? len[i] : l)) return 1
+		return 0
+	}
+	function block(a, b, all, i, c) {
+		if (hit(num(a "." b ".0.0"), 16, all)) return ""
+		for (i = 0; i < 256; i++) {c = (a == 10) ? i : (i + 77) % 256; if (!hit(num(a "." b "." c ".0"), 24, all)) return a "." b "." c ".0/24"}
+		return ""
+	}
+	function subnet(all, i, b, r) {
+		for (i = 0; i < 256; i++) {b = (i + 77) % 256; if (b != 66 && (r = block(10, b, all)) != "") return r}
+		for (b = 16; b < 32; b++) if ((r = block(172, b, all)) != "") return r
+		return block(192, 168, all)
+	}
+	# what is listened on or claimed, and the ports of the stock servers and of swgPanel (Proposer.FAMILY_PORTS, SWG_PORTS)
+	function busy(p) {return (p in port) || p == 46000 || p >= 46002 && p <= 46004 || p == 46100 || p == 46102 || p >= 42821 && p <= 42899 || p == 51820 || p >= 56000 && p <= 56009}
+	function pick(want, other, p) {
+		if (want != "") {if (want !~ /^[0-9]+$/ || want + 0 < 1024 || want + 0 > 65535 || busy(want + 0) || want + 0 == other) print "bad|" want; return want + 0}
+		do p = 40000 + int(rand() * 20000); while (busy(p) || p == other)
+		return p
+	}
+	{delete v; for (i = 3; i <= NF; i++) {k = $i; sub(/=.*/, "", k); v[k] = substr($i, length(k) + 2)}}
+	$1 == "CSQTT_PRE" {for (k in v) f[$2, k] = v[k]}
+	$1 == "CSQTT_INV" {
+		flags(v["flags"]); flags(v["kept_flags"]); flags(v["docker_flags"])
+		if ($2 == "tun") iface[v["name"]] = 1
+		if ($2 == "addr") {iface[v["dev"]] = 1; taken(v["cidr"], 0)}
+		if ($2 == "route") taken(v["dst"], v["table"] == "main")
+		if ($2 == "listen") port[v["port"] + 0] = 1
+	}
+	END {
+		srand(seed)
+		if (f["priv", "uid"] != "0") stop("NOT_ROOT")
+		id = f["os", "id"]; split(f["os", "version"], o, "."); old = 0
+		if (id == "debian" || id == "raspbian") old = f["os", "version"] != "" && o[1] + 0 < 11
+		else if (id == "ubuntu") old = o[1] + 0 < 20 || o[1] + 0 == 20 && o[2] + 0 < 4
+		else if (id ~ /^(almalinux|rocky|rhel|ol|centos)$/) old = o[1] + 0 < 8
+		else if (id == "fedora") old = o[1] + 0 < 40
+		else old = id !~ /^(arch|manjaro|endeavouros)$/ && (" " f["os", "like"] " ") !~ / arch /
+		if (id == "") stop("OS_UNKNOWN"); else if (old) stop("OS_UNSUPPORTED", f["os", "name"])
+		if (f["init", "systemd"] != "1") stop("NO_SYSTEMD"); else if (f["init", "systemd_run"] != "1") stop("NO_SYSTEMD_RUN")
+		if (f["declarative", "kind"] != "" || f["declarative", "etc_ro"] == "1") stop("DECLARATIVE")
+		if (f["arch", "machine"] !~ /^(x86_64|aarch64|armv7l)$/) stop("ARCH_UNSUPPORTED", f["arch", "machine"])
+		if (f["virt", "wsl"] == "1") stop("NOT_A_VPS")
+		if (f["tun", "dev"] != "1") stop("TUN_DEVICE_MISSING"); else if (f["tun", "probe"] == "failed") stop("NO_TUN", f["tun", "error"])
+		if (f["nat", "probe"] == "failed") stop("NO_NAT", f["nat", "error"])
+		if (f["forwarding", "ipv4"] != "1" && f["forwarding", "writable"] != "1") stop("FORWARDING_LOCKED")
+		if (f["ipv4", "dev"] == "") stop("NO_IPV4")
+		if (f["ipv4", "dev"] ~ /^br-/) stop("UPLINK_LIKE_DOCKER_BRIDGE", f["ipv4", "dev"])
+		drop = f["firewall", "nft_drop"]; sub(/[, ]+$/, "", drop); if (drop != "") stop("FORWARD_DROPPED_BY_NFT", drop)
+		if (f["firewall", "mixed"] == "1") stop("MIXED_IPTABLES")
+		room = f["disk", "varlib_kb"]; if (room == "" || f["disk", "opt_kb"] != "" && f["disk", "opt_kb"] + 0 < room + 0) room = f["disk", "opt_kb"]
+		if (room != "" && room + 0 < 300000) stop("DISK_LOW", int(room / 1024))
+		if (f["rundir", "noexec"] != "") stop("RUNDIR_NOEXEC")
+		for (i = 0; ("sqc" i) in iface; i++);
+		for (s = 2; s <= 7 && (s in slot); s++);
+		if (s > 7) stop("NO_SLOT")
+		n = subnet(1); if (n == "") n = subnet(0); if (n == "") stop("NO_SUBNET")
+		u = pick(udp, 0); w = pick(web, u)
+		print "iface=sqc" i "\nsubnet=" n "\nslot=" s "\nudp=" u "\nweb=" w
+	}'
+}
+
+why() {  # why <finding> <detail>: a refusal in the user's words
+	case $1 in
+	NOT_ROOT) say "нужны права root" ;;
+	OS_UNKNOWN | OS_UNSUPPORTED) say "система ${2:-неизвестна} не поддерживается: нужны Debian 11+, Ubuntu 20.04+, AlmaLinux, Rocky или RHEL 8+ или Fedora 40+" ;;
+	NO_SYSTEMD | NO_SYSTEMD_RUN) say "нет systemd: сервер работает как его служба" ;;
+	DECLARATIVE) say "системные файлы здесь только для чтения (NixOS или похожая система)" ;;
+	ARCH_UNSUPPORTED) say "процессор $2 не поддерживается" ;;
+	NOT_A_VPS) say "это WSL, а не сервер" ;;
+	TUN_DEVICE_MISSING) say "нет /dev/net/tun: выполните «modprobe tun» или включите TUN/TAP в панели хостера" ;;
+	NO_TUN) say "TUN не создаётся: попросите хостера включить TUN/TAP" ;;
+	NO_NAT) say "NAT не работает: попросите хостера включить его (iptable_nat, xt_TCPMSS)" ;;
+	FORWARDING_LOCKED) say "хостер запрещает пересылку пакетов (net.ipv4.ip_forward)" ;;
+	NO_IPV4) say "нет выхода в интернет по IPv4" ;;
+	UPLINK_LIKE_DOCKER_BRIDGE) say "сетевой интерфейс назван $2, как сеть Docker: сервер не выпустит через него клиентов" ;;
+	FORWARD_DROPPED_BY_NFT) say "файрвол nftables запрещает пересылку: таблицы $2" ;;
+	MIXED_IPTABLES) say "правила есть и в iptables-legacy, и в iptables-nft: оставьте что-то одно" ;;
+	DISK_LOW) say "мало места на диске: свободно $2 МБ, нужно 300" ;;
+	RUNDIR_NOEXEC) say "/opt смонтирован с noexec: программы оттуда не запускаются" ;;
+	NO_SLOT) say "здесь уже 6 серверов CSQTT, больше не поддерживается" ;;
+	NO_SUBNET) say "все частные подсети /24 на сервере заняты" ;;
+	*) say "$1 $2" ;;
+	esac
+}
+
+inspect() {
+	say "Проверяю сервер…"
+	fetch csqtt-inspect.sh "$SHA_INSPECT" "$T/inspect.sh"
+	sh "$T/inspect.sh" >"$T/report" 2>/dev/null
+	grep -q '^CSQTT_END|' "$T/report" || die "Проверка сервера прервалась. Запустите команду ещё раз"
+	judge "$(od -An -N3 -tu4 /dev/urandom | tr -d ' ')" "$PORT" "$WEB" <"$T/report" >"$T/judged"
+}
+stops() {  # stops <findings, as a pattern>: ends here when one of them refuses the box
+	grep -E "^stop\|($1)\|" "$T/judged" >"$T/stops" || return 0
+	while IFS='|' read -r _ st_name st_detail; do printf '✗ %s\n' "$(why "$st_name" "$(plain "$st_detail")")" >&2; done <"$T/stops"
+	die "Ничего не изменено"
+}
+judged() { sed -n "s/^$1=//p" "$T/judged"; }
+plain() { printf '%s\n' "$1" | sed 's/%7C/|/g; s/%0D//g; s/%0A/ /g; s/%25/%/g'; }  # a field of the engine's line protocol
+
+# ── the engine's runs ───────────────────────────────────────────────────────────────────────────────────────────────
+engine() { sh "$T/up/run.sh" "$@"; }
+
+# run_plan: starts the run $T/up holds and follows it until its unit has ended (run.sh calls the box busy until then); its
+# result in KIND and CAUSE. Ctrl-C asks the run to stop, and it undoes itself or says the switch has begun
+run_plan() {
+	rp_id=$(date -u +%Y%m%d%H%M%S)-$(od -An -N2 -tx1 /dev/urandom | tr -d ' \n')
+	rp_out=$(engine start "$rp_id" "$T/up")
+	case $rp_out in
+	*'CSQTT_START|started|'*) ;;
+	*'CSQTT_START|busy|'*) die "$BUSY" ;;
+	*) die "Не запустилось: $(plain "$rp_out")" ;;
+	esac
+	KIND='' CAUSE='' rp_part='' rp_beat=''
+	trap run_cancel INT
+	exec 3<"$RUNS/$rp_id/log"
+	while :; do
+		rp_state=$(systemctl is-active "sanity-csqtt-deploy-$rp_id" 2>/dev/null)
+		while IFS= read -r rp_line <&3; do
+			rp_line=$rp_part$rp_line rp_part=''
+			follow_line
+		done
+		rp_part=$rp_part$rp_line
+		# (an empty answer is Ctrl-C having ended systemctl too)
+		case $rp_state in inactive | failed | unknown) break ;; esac
+		sleep 1
+	done
+	exec 3<&-
+	trap - INT
+	[ -n "$KIND" ] || { KIND=interrupted CAUSE="установка прервалась"; }
+}
+run_cancel() {
+	case $(engine cancel "$rp_id") in
+	*'CSQTT_CANCEL|requested|'*) say "Останавливаю…" ;;
+	*) say "Останавливать поздно: дождитесь конца" ;;
+	esac
+}
+follow_line() {
+	IFS='|' read -r fl_kind fl_1 _ fl_3 _ <<<"$rp_line"
+	case $fl_kind in
+	CSQTT_PHASE)
+		case $fl_1 in
+		stage) say "  подготовка" ;; packages) say "  установка iptables" ;; 'state and unit') say "  файлы и служба" ;; host) say "  сеть и файрвол" ;;
+		switch) say "  запуск" ;; verify) say "  проверка" ;; 'roll back') say "  возврат прежней версии" ;; recover) say "  завершение прошлого обновления" ;;
+		stop) say "  остановка" ;; remove) say "  удаление" ;;
+		esac ;;
+	CSQTT_BEAT) [ "$fl_1" = "$rp_beat" ] || { rp_beat=$fl_1; say "  жду: $(plain "$fl_1")"; } ;;
+	CSQTT_RESULT) KIND=$fl_1 CAUSE=$(plain "$fl_3") ;;
+	esac
+}
+run_ok() {  # after run_plan: true when it did what it was asked, else what became of it
+	case $KIND in
+	ok*) return 0 ;;
+	failed-cleaned) if [ "$CAUSE" = cancelled ]; then say "✗ Остановлено, всё как было"; else say "✗ Не получилось, всё как было: $CAUSE"; fi ;;
+	failed-rolled-back) say "✗ Новая версия не заработала, вернулась прежняя: $CAUSE" ;;
+	*) say "✗ Не получилось: $CAUSE" ;;
+	esac >&2
+	return 1
+}
+
+# ── the servers here ────────────────────────────────────────────────────────────────────────────────────────────────
+# ours: `<id> <what> <version>` for each server of the app's on the box: `server`; `docker`, made by the app; `kept`, removed in the
+# app with its users kept; `cut`, an install a reboot cut off. A state dir with no manifest is another's doing: foreign()
+ours() {
+	for ou_d in "$STATE"/*/; do
+		ou_d=${ou_d%/}
+		ou_id=${ou_d##*/}
+		[ -f "$ou_d/manifest.json" ] || continue
+		ou_rel=$(readlink "$ROOT/$ou_id/current" 2>/dev/null)
+		ou_rel=${ou_rel##*/}
+		ou_run=$(sed -n 's/.*"run":"\([a-z0-9-]*\)".*/\1/p' "$ou_d/manifest.json")
+		ou_what='cut'
+		if [ -f "$ou_d/unit.saved" ]; then ou_what=kept
+		elif [ -f "$RUNS/$ou_run/log" ] && [ ! -s "$RUNS/$ou_run/result" ]; then ou_what='cut'
+		elif [ -f "$ou_d/docker" ]; then ou_what=docker
+		elif grep -qs "^ExecStart=$ROOT/$ou_id/current/csqtt-server " "/etc/systemd/system/sanity-csqtt-$ou_id.service"; then ou_what=server; fi
+		say "$ou_id $ou_what ${ou_rel%-*}"
+	done
+}
+foreign() {  # the csqtt servers here that this script does not touch, and whose they are
+	systemctl list-unit-files --no-legend --plain --type=service 2>/dev/null | awk '{print $1}' | while read -r fo_u; do
+		case $fo_u in
+		swg-csqtt-*) say "  $fo_u — сервер swgPanel, им управляет её панель" ;;
+		csqtt.service | csqtt25.service) say "  $fo_u — сервер CSQTT от amurcanov; перенести его к нам может приложение" ;;
+		mrtt*.service) say "  $fo_u — MRTT, другой протокол" ;;
+		sanity-csqtt-le.service | sanity-csqtt-deploy-*) ;;
+		sanity-csqtt-*.service)
+			fo_id=${fo_u#sanity-csqtt-}
+			[ -f "$STATE/${fo_id%.service}/manifest.json" ] || say "  $fo_u — сделан вручную, с ним работает приложение" ;;
+		esac
+	done
+}
+older() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1)" = "$1" ]; }  # older <a> <b>: a is before b
+
+# access <id>: how to open the panel and connect. Secrets: only to a terminal, never into a log or a pipe
+access() {
+	if [ ! -t 1 ]; then
+		say "Адрес панели, логин, пароль и ссылка здесь не показаны: вывод идёт не в терминал. Увидеть их: войдите на сервер и выполните"
+		again install
+		return
+	fi
+	ac_rb=$(engine readback "$1")
+	rb() { plain "$(sed -n "s/^CSQTT_RB|$1|//p" <<<"$ac_rb" | head -n 1)"; }
+	ac_web=$(rb web_port) ac_pass=$(rb web_pass) ac_secret=$(rb secret_path) ac_host=$(rb panel_host)
+	[ -n "$ac_web" ] || { say "Данные сервера sqc-$1 не прочитались: $(rb error)"; return; }
+	ac_secret=${ac_secret#/} ac_secret=${ac_secret%/}
+	ac_quoted=${ac_pass//\\/\\\\}
+	# the owner's link as the panel itself makes it: the last of its list. The password goes on curl's stdin, never in its arguments
+	ac_link=$(printf 'url = "https://127.0.0.1:%s%s/api/links"\nheader = "Authorization: Bearer %s"\n' "$ac_web" "${ac_secret:+/$ac_secret}" "${ac_quoted//\"/\\\"}" |
+		curl -sk --noproxy '*' -m 10 -K - 2>/dev/null | grep -o '"link":"[^"]*"' | tail -n 1 | cut -d'"' -f4)
+	ac_user=$(rb web_user)
+	say ""
+	say "Сервер sqc-$1"
+	say "  Веб-панель:  https://${ac_host:-$(rb public_ip)}:$ac_web/${ac_secret:+$ac_secret/}"
+	say "  Логин:       ${ac_user:-admin}"
+	say "  Пароль:      $ac_pass"
+	[ -z "$ac_link" ] || say "  Ваша ссылка: $ac_link"
+	say ""
+	say "Браузер предупредит о сертификате панели: это ожидаемо, продолжайте. В панели добавляйте участников: у каждого своя ссылка и QR-код."
+	say "Если у хостера свой файрвол, откройте в нём UDP $(rb udp_port) и TCP $ac_web."
+	say "«Защита от сканеров» включена: старые приложения не подключатся, пока в панели не выключить оба её переключателя."
+}
+
+# ── the commands ────────────────────────────────────────────────────────────────────────────────────────────────────
+random() { head -c 8192 /dev/urandom | tr -dc "$2" | cut -c "1-$1"; }
+private() { case $1 in 10.* | 192.168.* | 172.1[6-9].* | 172.2[0-9].* | 172.3[01].* | 100.6[4-9].* | 100.[7-9][0-9].* | 100.1[01][0-9].* | 100.12[0-7].*) return 0 ;; esac; return 1; }
+
+# the plans, key by key as the app writes them (CreateRun, UpdateRun, Maintenance)
+plan_create() {  # plan_create <id> <iface> <subnet> <udp> <web> <slot> <version> <core sha256> <address>
+	cat <<EOF
+action=create
+id=$1
+iface=$2
+subnet=$3
+udp=$4
+web=$5
+slot=$6
+web_bind=
+version=$7
+core_sha=$8
+public_ip=$9
+panel_host=$9
+web_user=admin
+ports=$4 $5
+EOF
+}
+plan_update() {  # plan_update <id> <version> <core sha256> <sha256 of the binary it runs>
+	cat <<EOF
+action=update
+id=$1
+version=$2
+core_sha=$3
+expect_unit=sanity-csqtt-$1.service
+expect_bin=/opt/sanityprotocol/csqtt/$1/current/csqtt-server
+expect_sha=$4
+EOF
+}
+plan_remove() { printf 'action=remove\nid=%s\npurge=1\n' "$1"; }
+
+cmd_install() {
+	in_cut=$(ours | awk '$2 == "cut" {print $1; exit}')
+	[ -z "$in_cut" ] || die "Установка sqc-$in_cut прервалась. Удалите её: $(again uninstall)"
+	in_have=$(ours | awk '$2 == "server" || $2 == "docker" {print $1}')
+	if [ -n "$in_have" ]; then
+		say "Сервер CSQTT здесь уже есть."
+		for in_id in $in_have; do access "$in_id"; done
+		[ $YES = 0 ] || return 0
+		say ""
+		yes_no "Поставить ещё один? [y/N]" n || return 0
+	fi
+	inspect
+	stops '.*'
+	in_bad=$(sed -n 's/^bad|//p' "$T/judged" | head -n 1)
+	[ -z "$in_bad" ] || die "Порт $in_bad не подходит: занят или не из 1024–65535"
+	in_addr=$ADDRESS
+	[ -n "$in_addr" ] || in_addr=$(sed -n 's/^CSQTT_PRE|ipv4|.*|src=\([^|]*\).*/\1/p' "$T/report")
+	# behind the hoster's NAT the box does not know its own address: asked where the server itself asks
+	if [ -z "$ADDRESS" ] && { [ -z "$in_addr" ] || private "$in_addr"; }; then
+		in_addr=$(curl -4 -fsS --connect-timeout 5 -m 10 https://api.ipify.org 2>/dev/null)
+		[[ $in_addr =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Внешний адрес сервера не определился. Укажите его: $(again 'install --address 203.0.113.5')"
+	fi
+	in_udp=$(judged udp) in_web=$(judged web)
+	say ""
+	say "Будет установлен сервер CSQTT $VERSION:"
+	say "  адрес:       $in_addr"
+	say "  подключения: UDP $in_udp"
+	say "  веб-панель:  TCP $in_web"
+	say "  сеть:        $(judged subnet), пересылка пакетов и сетевые буферы; порты откроются в файрволе сервера"
+	in_others=$(foreign)
+	[ -z "$in_others" ] || say "Останется без изменений:
+$in_others"
+	yes_no "Установить? [Y/n]" y || { say "Ничего не изменено"; return 0; }
+	fetch_core
+	until in_id=$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n'); [ ! -e "$STATE/$in_id" ] && [ ! -e "$ROOT/$in_id" ]; do :; done
+	plan_create "$in_id" "$(judged iface)" "$(judged subnet)" "$in_udp" "$in_web" "$(judged slot)" "$VERSION" "$CORE_SHA" "$in_addr" >"$T/up/plan"
+	printf 'main_password=%s\nweb_pass=%s\nsecret_path=%s\n' "$(random 16 A-Za-z0-9)" "$(random 20 A-Za-z0-9)" "$(random 12 a-z0-9)" >"$T/up/secrets"
+	run_plan
+	run_ok || exit 1
+	say "✓ Сервер установлен"
+	access "$in_id"
+	say "Обновить или удалить его: та же команда с update или uninstall вместо install. Показать эти данные снова: install."
+}
+
+cmd_update() {
+	up_list=$(ours)
+	up_todo=''
+	while read -r up_id up_what up_ver; do
+		case $up_what in
+		docker) say "sqc-$up_id работает в Docker: обновите его в приложении" ;;
+		server)
+			if older "$VERSION" "$up_ver"; then say "sqc-$up_id: стоит более новая версия, $up_ver"
+			elif [ "$up_ver" = "$VERSION" ] && systemctl is-active --quiet "sanity-csqtt-$up_id.service"; then say "sqc-$up_id: уже $VERSION"
+			else say "sqc-$up_id: $up_ver → $VERSION"; up_todo="$up_todo $up_id"; fi ;;
+		esac
+	done <<<"$up_list"
+	if ! grep -qE ' (server|docker) ' <<<"$up_list"; then nothing_here; exit 1; fi
+	[ -n "$up_todo" ] || return 0
+	yes_no "Обновить? Пользователи и настройки сохранятся, подключения прервутся на несколько секунд. [Y/n]" y || { say "Ничего не изменено"; return 0; }
+	inspect
+	stops 'DISK_LOW|RUNDIR_NOEXEC'
+	fetch_core
+	up_rc=0
+	for up_id in $up_todo; do
+		say "sqc-$up_id:"
+		plan_update "$up_id" "$VERSION" "$CORE_SHA" "$(sha256sum "$ROOT/$up_id/current/csqtt-server" 2>/dev/null | cut -d' ' -f1)" >"$T/up/plan"
+		run_plan
+		if run_ok; then say "✓ sqc-$up_id обновлён до $VERSION"; else up_rc=1; fi
+	done
+	return $up_rc
+}
+
+cmd_uninstall() {
+	un_list=$(ours)
+	[ -n "$un_list" ] || { nothing_here; exit 1; }
+	un_n=$(grep -c . <<<"$un_list")
+	un_pick=1
+	if [ "$un_n" -gt 1 ]; then
+		[ $YES = 0 ] || die "Серверов несколько: запустите без -y и выберите"
+		un_i=0
+		while read -r un_id un_what un_ver; do
+			un_i=$((un_i + 1))
+			case $un_what in kept) un_ver="удалён раньше, остались его пользователи" ;; cut) un_ver="незаконченная установка" ;; esac
+			say "  $un_i) sqc-$un_id — $un_ver"
+		done <<<"$un_list"
+		ask "Какой удалить? [1–$un_n]" ''
+		un_pick=$REPLY
+	fi
+	un_id=$(awk -v n="$un_pick" 'NR == n {print $1}' <<<"$un_list")
+	[ -n "$un_id" ] || die "Нет такого номера. Ничего не изменено"
+	say "Будет удалён sqc-$un_id: сервер, веб-панель, все пользователи, пароли и настройки. Вернуть их будет нельзя."
+	ask "Введите «удалить» (или yes):" yes
+	case $REPLY in удалить | yes) ;; *) die "Ничего не изменено" ;; esac
+	plan_remove "$un_id" >"$T/up/plan"
+	run_plan
+	run_ok || exit 1
+	say "✓ sqc-$un_id удалён"
+	# the runs' logs go with the last server, under run.sh's own lock: a run the app has just started keeps its directory
+	[ -e "$STATE" ] || { flock -n $LOCK rm -rf "$RUNS" && rmdir "${RUNS%/*}" 2>/dev/null; }
+	return 0
+}
+
+nothing_here() {
+	say "Серверов CSQTT, поставленных этой командой или приложением, здесь нет."
+	nh_others=$(foreign)
+	[ -z "$nh_others" ] || say "Есть другие:
+$nh_others"
+}
+
+usage() {
+	say "Сервер CSQTT $VERSION. Команды: install, update, uninstall"
+	say "  -y              без вопросов"
+	say "  --port N        порт подключений, UDP (install)"
+	say "  --web-port N    порт веб-панели, TCP (install)"
+	say "  --address X     внешний адрес сервера или домен (install)"
+}
+
+main() {
+	# `bash -c "$(curl …)" install`, without the `--`: the word is the script's name then
+	case $0 in install | update | uninstall) set -- "$0" "$@" ;; esac
+	cmd=''
+	while [ $# -gt 0 ]; do
+		case $1 in
+		install | update | uninstall) [ -z "$cmd" ] || die "Одна команда за раз"; cmd=$1 ;;
+		-y | --yes) YES=1 ;;
+		--port | --web-port | --address)
+			[ -n "${2:-}" ] || die "После $1 нужно значение"
+			case $1 in --port) PORT=$2 ;; --web-port) WEB=$2 ;; *) ADDRESS=$2 ;; esac
+			shift ;;
+		-h | --help) usage; return 0 ;;
+		*) usage >&2; die "Неизвестно: $1" ;;
+		esac
+		shift
+	done
+	[ -n "$cmd" ] || { usage; return 1; }
+	[[ $ADDRESS =~ ^([A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?)?$ ]] || die "--address: адрес IPv4 или домен, например vpn.example.net"
+	case $VERSION in *@*) die "Это заготовка: готовый файл лежит в выпуске, $URL" ;; esac
+	[ "$(id -u)" = 0 ] || die "Нужны права root: $(again "$cmd")"
+	[ $YES = 1 ] || [ -t 0 ] || die "Нужен терминал. Запустите так: $(again "$cmd") — или добавьте -y, чтобы обойтись без вопросов"
+	for tool in curl sha256sum awk systemctl flock od; do command -v $tool >/dev/null 2>&1 || die "На сервере нет $tool"; done
+	# (an install on its way must not read as one cut off)
+	[ ! -e $LOCK ] || flock -n $LOCK true || die "$BUSY"
+	umask 077
+	T=$(mktemp -d) || die "Нет места для временных файлов"
+	trap 'rm -rf "$T"' EXIT
+	mkdir "$T/up"
+	fetch csqtt-run.sh "$SHA_RUN" "$T/up/run.sh"
+	"cmd_$cmd"
+}
+
+main "$@"
