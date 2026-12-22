@@ -190,6 +190,12 @@ impl Events {
         self.emit("PING", || payload);
     }
 
+    /// Card p3-share-pairing: how a job with the phone's Wireless debugging ended (adb.rs). A pairing's holds the key: the
+    /// app never writes this event to «Логи».
+    pub fn adb(&self, payload: serde_json::Value) {
+        self.emit("ADB", || payload);
+    }
+
     pub fn active_zero(&self) {
         self.emit("ACTIVE_ZERO", || serde_json::json!({}));
     }

@@ -1,5 +1,8 @@
 #![allow(linker_messages)]
 
+mod adb;
+#[cfg(test)]
+mod adb_tests;
 mod auth;
 #[path = "../shared/call_shape.rs"]
 mod call_shape;
@@ -181,6 +184,9 @@ struct Arguments {
     /// Card p3-ping-light: one press of «Пинг» (ping.rs) — the rows on stdin, a `PING` event each, no session
     #[arg(long, default_value_t = false)]
     ping: bool,
+    /// Card p3-share-pairing: one job with the phone's own Wireless debugging (adb.rs) — on stdin, an `ADB` event back
+    #[arg(long, default_value_t = false)]
+    adb: bool,
     #[arg(long = "domain-routing", default_value_t = false)]
     domain_routing: bool,
     #[arg(long = "template-domains", default_value_t = false)]
@@ -299,6 +305,13 @@ async fn run(arguments: Arguments) -> Result<i32> {
         let cancel = CancellationToken::new();
         let parent = start_parent_monitor(cancel.clone());
         let ended = ping::run(profiles::profile(&arguments.fingerprint, &device_key), Events::from_env(), cancel).await;
+        parent.abort();
+        return ended;
+    }
+    if arguments.adb {
+        let cancel = CancellationToken::new();
+        let parent = start_parent_monitor(cancel.clone());
+        let ended = adb::run(Events::from_env(), cancel).await;
         parent.abort();
         return ended;
     }
@@ -1185,6 +1198,7 @@ fn normalize_cli_argument(argument: String) -> String {
         "tun-uds",
         "validate-vk-hashes",
         "ping",
+        "adb",
         "domain-routing",
         "template-domains",
         "domain-whitelist",

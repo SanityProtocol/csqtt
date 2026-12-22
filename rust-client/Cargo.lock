@@ -443,6 +443,7 @@ dependencies = [
  "anyhow",
  "arc-swap",
  "aws-lc-rs",
+ "aws-lc-sys",
  "base64 0.23.1",
  "bytes",
  "clap",
