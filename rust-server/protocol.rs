@@ -876,6 +876,9 @@ pub struct Session {
     /// S9 (card p3-b8-notices): this session said `n1` on worker ≤ 1 and was accepted — it gets its password's messages
     /// now and at every change (set under `App::notice_send`)
     pub reads_notices: AtomicBool,
+    /// Card p3-controls-server: its client said `o1` (set at admission, under the db lock): the sessions that did not end when
+    /// «only apps that follow the restrictions» goes on
+    pub follows: AtomicBool,
     pub stream_debug: StreamDebugMetrics,
     pub cancel_token: CancellationToken,
 }
@@ -912,6 +915,7 @@ impl Session {
             handshake_done: AtomicBool::new(true),
             has_tunnel: AtomicBool::new(false),
             reads_notices: AtomicBool::new(false),
+            follows: AtomicBool::new(false),
             stream_debug: StreamDebugMetrics::new(stream_debug_active),
             cancel_token: CancellationToken::new(),
         })
@@ -1938,6 +1942,45 @@ pub fn drop_password_sessions(app: &Arc<App>, password: &str) {
             session.cancel_token.cancel();
         }
     }
+}
+
+/// Card p3-controls-server: «only apps that follow the restrictions» went on: the sessions admitted without the word end, but for the
+/// owner's main password's. One whose GETCONF is still being handled (no address yet) is judged there.
+pub async fn drop_unfollowing_sessions(app: &Arc<App>) {
+    let main = app.db.read().await.main_password.clone();
+    let ids: Vec<u64> = app
+        .sessions
+        .iter()
+        .filter(|session| {
+            session.password != main && !session.follows.load(Ordering::Acquire) && lock_unpoison(&session.tunnel_ip).is_some()
+        })
+        .map(|session| session.id)
+        .collect();
+    for session_id in ids {
+        let _ = command(app, ProtocolCommand::DropSession { session_id });
+        if let Some((_, removed)) = app.sessions.remove_if(&session_id, |_, current| current.id == session_id) {
+            removed.cancel_token.cancel();
+        }
+    }
+}
+
+/// Card p3-controls-server: the owner takes one binding of a key away (the store's change is the caller's, under the db lock): the
+/// device's sessions end, and its app, connecting again, is refused for a while (`UNBOUND_REST_SECS`).
+pub fn cut_unbound_device(app: &Arc<App>, password: &str, device: u128) {
+    evict_device(app, password, DeviceKey::Id(device), "the owner unbound it");
+}
+
+/// Card p3-controls-server: [cut_unbound_device] and the store's change with it, for the panels. False: the key has no such binding.
+pub async fn unbind_device(app: &Arc<App>, password: &str, device: u128, bound_at: i64) -> bool {
+    {
+        let mut db = app.db.write().await;
+        if !db.unbind_device(password, device, bound_at, now()) {
+            return false;
+        }
+        app.db_persistence.submit(db.clone());
+    }
+    cut_unbound_device(app, password, device);
+    true
 }
 
 pub fn drop_all_sessions(app: &Arc<App>) {
@@ -5075,6 +5118,7 @@ async fn turn_logins_for(
 ) -> crate::turn_logins::Logins {
     use crate::turn_logins::{Logins, VERSION, refusal};
     let refused = |why: &str| Logins { version: VERSION, refused: why.to_owned(), ..Default::default() };
+    let asked_as = device.id();
     let (limit, device, asker, order) = {
         let db = app.db.read().await;
         let Ok(access) = getconf_credential_access(&db, password) else {
@@ -5095,6 +5139,15 @@ async fn turn_logins_for(
             crate::vk_server::Asker::Connected
         };
         let device = if one { DeviceKey::Legacy } else { device };
+        // card p3-controls-server: a device the owner's switches would turn away gets no logins either, or it would take the
+        // waiting place of one that has its own. The request does not say `o1`, so an id is given the benefit of the doubt: its
+        // GETCONF is judged on the word. A connected session was admitted: its push goes on
+        if direct
+            && let CredentialAccess::Slot(key) = &access
+            && let Some(why) = db.turns_away(key, asked_as, true, crate::model::now())
+        {
+            return refused(if why == crate::owner_controls::DENIED_DEACTIVATED { refusal::DENIED } else { refusal::DEVICES });
+        }
         // the provider order and the Dion room (card p3-dion) from this snapshot: the server keeps no copy of either
         (resolve_worker_limit_access(&db, &access).unwrap_or(u32::from(MAX_STREAM_WORKERS_U16)), device, asker, db.call_order())
     };
@@ -5797,6 +5850,14 @@ impl DeviceKey {
             .map_or(Self::Legacy, Self::Id)
     }
 
+    /// The id its client sent; none for the legacy device.
+    fn id(self) -> Option<u128> {
+        match self {
+            Self::Legacy => None,
+            Self::Id(id) => Some(id),
+        }
+    }
+
     /// For the log: ` dev=` and the id's first 8 hex digits, as the client logs it; nothing for the legacy device.
     fn log_tag(self) -> String {
         match self {
@@ -5825,6 +5886,9 @@ struct ClientCaps {
     /// `n1`: reads `NOTICE:` and confirms each message with `NOTICEACK:` (S9, card p3-b8-notices) — said only by an app's
     /// run, which stores and shows them
     notices: bool,
+    /// `o1` (card p3-controls-server): holds to the owner's restrictions — the streams limit, a forced rule, the client settings —
+    /// and sends a device id. It is the app's word, not a proof
+    follows: bool,
 }
 
 impl ClientCaps {
@@ -5843,6 +5907,7 @@ impl ClientCaps {
                 "r1" => caps.rtp = true,
                 "i1" => caps.ice = true,
                 "n1" => caps.notices = true,
+                "o1" => caps.follows = true,
                 _ => {}
             }
         }
@@ -5898,8 +5963,22 @@ fn link_hashes_for_access(db: &Database, access: &CredentialAccess) -> Vec<Strin
 /// Card p3-teams-links: the server's VK Teams links ride in a field of their own, `teams` — never in `hashes`, which an
 /// app before the card takes for VK hashes and puts in place of the owner's set. The message goes when either list holds
 /// one; an app before the card ignores a message whose `hashes` is empty (ReceivedHashes takes 1–16).
-fn hashes_message(caps: &ClientCaps, worker_id: u16, rejected: bool, hashes: &[String], teams: &[String], dion: &[String], prov: &str) -> Option<String> {
-    if !caps.hashes || rejected || worker_id > 1 || (hashes.is_empty() && teams.is_empty() && dion.is_empty()) {
+///
+/// Card p3-controls-server: `set`, the client settings the owner fixed — for a client that said `o1` (`Some`), and then always,
+/// also empty and with no links to send, so that «nothing is fixed any more» arrives.
+#[allow(clippy::too_many_arguments)]
+fn hashes_message(
+    caps: &ClientCaps,
+    worker_id: u16,
+    rejected: bool,
+    hashes: &[String],
+    teams: &[String],
+    dion: &[String],
+    prov: &str,
+    set: Option<&crate::owner_controls::ClientSet>,
+) -> Option<String> {
+    let no_links = !caps.hashes || (hashes.is_empty() && teams.is_empty() && dion.is_empty());
+    if rejected || worker_id > 1 || (no_links && set.is_none()) {
         return None;
     }
     let mut message = serde_json::json!({ "version": 1, "hashes": hashes });
@@ -5913,6 +5992,9 @@ fn hashes_message(caps: &ClientCaps, worker_id: u16, rejected: bool, hashes: &[S
     // and «Провайдер» when it is Dion (the review's F15): a phone on a plain link follows the owner's change; none is VK
     if prov == crate::model::PROV_DION {
         message["prov"] = serde_json::json!(prov);
+    }
+    if let Some(set) = set {
+        message["set"] = serde_json::json!(set);
     }
     serde_json::to_string(&message).ok()
 }
@@ -6121,7 +6203,12 @@ fn device_tunnel_ip(
     if mine.is_empty() {
         return String::new(); // the pool gave the row no address of its own
     }
-    let Some(ip) = get_next_ip(db, &held) else {
+    // card p3-controls-server: a further address of this key that went back a moment ago rests for every other key only
+    let resting = match access {
+        CredentialAccess::Slot(slot_key) => db.take_back_resting(slot_key, &held, now()),
+        CredentialAccess::Main => None,
+    };
+    let Some(ip) = resting.map(|ip| std::net::Ipv4Addr::from(ip).to_string()).or_else(|| get_next_ip(db, &held)) else {
         return String::new();
     };
     if let CredentialAccess::Slot(slot_key) = access
@@ -6529,11 +6616,14 @@ async fn handle_getconf(
         routing_rule,
         link_hashes,
         link_calls,
+        client_set,
         effective_desired_count,
         logins_device,
     ) = {
         let mut db = db_write(app).await?;
         let mut changed = false;
+        // what the store keeps beside the credentials: no reload of them for it
+        let mut noted = false;
         let mut reject_session = false;
         let access = getconf_credential_access(&db, password);
         let server_worker_limit = access
@@ -6575,6 +6665,19 @@ async fn handle_getconf(
         } else {
             access
         };
+        // card p3-controls-server: the owner's two switches, before the device limit: a device they turn away makes no other
+        // give way. The owner's main password is exempt from both
+        let access = match access {
+            Ok(CredentialAccess::Slot(key)) => {
+                let at = now();
+                noted |= db.note_unfollowing(&key, device.id(), caps.follows, at);
+                match db.turns_away(&key, device.id(), caps.follows, at) {
+                    Some(refusal) => Err(refusal),
+                    None => Ok(CredentialAccess::Slot(key)),
+                }
+            }
+            other => other,
+        };
         let authorization_rejected = access.is_err();
         // B6b: a device beyond the password's limit is refused unless silent devices give way, before anything is
         // admitted or addressed (the epoch lock serialises the password's GETCONFs, so two newcomers never share a slot)
@@ -6600,6 +6703,7 @@ async fn handle_getconf(
         let mut routing_rule = None;
         let mut link_hashes = Vec::new();
         let mut link_calls = crate::teams_links::LinkCalls::default();
+        let mut client_set = None;
         let response = match access {
             Err(response) => {
                 reject_session = true;
@@ -6610,8 +6714,9 @@ async fn handle_getconf(
                 "DENIED:device_limit".to_owned()
             }
             Ok(access) => match epoch.admit(device, generation_id, session_salt) {
-                PasswordEpochDecision::Current | PasswordEpochDecision::Replaced => {
+                decision @ (PasswordEpochDecision::Current | PasswordEpochDecision::Replaced) => {
                     set_public_epoch(session, generation_id, session_salt);
+                    session.follows.store(caps.follows, Ordering::Release);
                     session
                         .worker_id
                         .store(u64::from(worker_id), Ordering::Release);
@@ -6686,6 +6791,12 @@ async fn handle_getconf(
                         session.id,
                     );
                     if !ip_str.is_empty() {
+                        // card p3-controls-server: the device's place, taken under the locks the check above was made under, so
+                        // two newcomers never share one
+                        if let (CredentialAccess::Slot(key), Some(id)) = (&access, device.id()) {
+                            noted |= db.bind_device(key, id, matches!(decision, PasswordEpochDecision::Replaced), now());
+                        }
+                        client_set = caps.follows.then(|| db.client_set.clone());
                         tunnel_ip = crate::tun_device::parse_ipv4(&ip_str);
                         routing_rule = resolve_routing_rule_access(&db, &access).cloned();
                         // S8: only a client that announced it reads HASHES:, so the work is done only for one
@@ -6700,7 +6811,7 @@ async fn handle_getconf(
                 }
             },
         };
-        if changed {
+        if changed || noted {
             app.db_persistence.submit(db.clone());
         }
         (
@@ -6712,6 +6823,7 @@ async fn handle_getconf(
             routing_rule,
             link_hashes,
             link_calls,
+            client_set,
             effective_desired_count,
             logins_device,
         )
@@ -6795,7 +6907,7 @@ async fn handle_getconf(
         {
             log_event(app, "WARNING", "ROUTING", &warning);
         }
-        let json_val = serde_json::json!({
+        let mut json_val = serde_json::json!({
             "version": 2,
             "name": rule.name,
             "mode": if rule.is_whitelist { "whitelist" } else { "blacklist" },
@@ -6809,10 +6921,14 @@ async fn handle_getconf(
             "ip_is_whitelist": rule.ip_is_whitelist,
             "ips": &rule.ips
         });
+        // card p3-controls-server: only to a client that said it holds to it
+        if rule.forced && caps.follows {
+            json_val["forced"] = true.into();
+        }
         send_chunked(writer, "ROUTING", &serde_json::to_string(&json_val).unwrap_or_default()).await;
     }
     // S8: the hashes the participant's link carries, to a client that reads HASHES:, after the rule, worker ≤ 1 as it
-    if let Some(json) = hashes_message(&caps, worker_id, reject_session, &link_hashes, &link_calls.teams, &link_calls.dion, link_calls.prov) {
+    if let Some(json) = hashes_message(&caps, worker_id, reject_session, &link_hashes, &link_calls.teams, &link_calls.dion, link_calls.prov, client_set.as_ref()) {
         send_chunked(writer, "HASHES", &json).await;
     }
     // «С сервера» (D5a): a client on it gets its logins at every connect (the same ones while they have an hour), and
@@ -7204,6 +7320,10 @@ pub async fn password_janitor(app: Arc<App>) {
 mod limits_tests;
 
 #[cfg(test)]
+#[path = "controls_tests.rs"]
+mod controls_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::PasswordEntry;
@@ -7245,26 +7365,26 @@ mod tests {
     fn hashes_sent_only_with_capability() {
         let set = vec!["hash-a".to_owned(), "hash-b".to_owned()];
         let h1 = ClientCaps { hashes: true, ..Default::default() };
-        let json = hashes_message(&h1, 1, false, &set, &[], &[], "").expect("a client with h1, worker 1, accepted");
+        let json = hashes_message(&h1, 1, false, &set, &[], &[], "", None).expect("a client with h1, worker 1, accepted");
         assert_eq!(json, r#"{"hashes":["hash-a","hash-b"],"version":1}"#);
-        assert!(hashes_message(&ClientCaps::default(), 1, false, &set, &[], &[], "").is_none(), "an old client takes it for tunnel data");
-        assert!(hashes_message(&h1, 2, false, &set, &[], &[], "").is_none(), "worker <= 1 only, as ROUTING");
-        assert!(hashes_message(&h1, 1, true, &set, &[], &[], "").is_none(), "a rejected session");
-        assert!(hashes_message(&h1, 1, false, &[], &[], &[], "").is_none(), "an empty set never replaces a working one");
+        assert!(hashes_message(&ClientCaps::default(), 1, false, &set, &[], &[], "", None).is_none(), "an old client takes it for tunnel data");
+        assert!(hashes_message(&h1, 2, false, &set, &[], &[], "", None).is_none(), "worker <= 1 only, as ROUTING");
+        assert!(hashes_message(&h1, 1, true, &set, &[], &[], "", None).is_none(), "a rejected session");
+        assert!(hashes_message(&h1, 1, false, &[], &[], &[], "", None).is_none(), "an empty set never replaces a working one");
         // card p3-teams-links: Teams links in a field of their own, never among the hashes; a Teams-only message goes too
         let teams = vec!["https://calls.myteam.mail.ru/join/abcdefghijklmnopqrstuvwxyz012345".to_owned()];
-        let with: serde_json::Value = serde_json::from_str(&hashes_message(&h1, 1, false, &set, &teams, &[], "").unwrap()).unwrap();
+        let with: serde_json::Value = serde_json::from_str(&hashes_message(&h1, 1, false, &set, &teams, &[], "", None).unwrap()).unwrap();
         assert_eq!(with["hashes"], serde_json::json!(set));
         assert_eq!(with["teams"], serde_json::json!(teams));
-        let only: serde_json::Value = serde_json::from_str(&hashes_message(&h1, 1, false, &[], &teams, &[], "").unwrap()).unwrap();
+        let only: serde_json::Value = serde_json::from_str(&hashes_message(&h1, 1, false, &[], &teams, &[], "", None).unwrap()).unwrap();
         assert_eq!(only["hashes"], serde_json::json!([]), "an app before the card ignores a message with no hash");
         // card p3-dion: the server's Dion room in a field of its own; a room alone goes too
         let room = vec!["https://dion.vc/event/kqz-mtr-wpa".to_owned()];
-        let dion: serde_json::Value = serde_json::from_str(&hashes_message(&h1, 1, false, &[], &[], &room, "").unwrap()).unwrap();
+        let dion: serde_json::Value = serde_json::from_str(&hashes_message(&h1, 1, false, &[], &[], &room, "", None).unwrap()).unwrap();
         assert_eq!((dion["dion"].clone(), dion["hashes"].clone()), (serde_json::json!(room), serde_json::json!([])));
         assert!(dion.get("teams").is_none() && dion.get("prov").is_none(), "VK, the default, is said by nothing");
         // the review's F15: Dion first reaches a phone on a plain link through the push
-        let first: serde_json::Value = serde_json::from_str(&hashes_message(&h1, 1, false, &[], &[], &room, "dion").unwrap()).unwrap();
+        let first: serde_json::Value = serde_json::from_str(&hashes_message(&h1, 1, false, &[], &[], &room, "dion", None).unwrap()).unwrap();
         assert_eq!(first["prov"], "dion");
         assert!(!json.contains("teams") && !json.contains("prov"), "no Teams links, VK first: today's message, byte for byte");
     }
@@ -7308,7 +7428,7 @@ mod tests {
     fn hashes_never_carry_token() {
         // the message holds the hash list and its version, nothing else: no field can carry a VK token (M-169)
         let h1 = ClientCaps { hashes: true, ..Default::default() };
-        let json = hashes_message(&h1, 0, false, &["x".to_owned()], &[], &[], "").unwrap();
+        let json = hashes_message(&h1, 0, false, &["x".to_owned()], &[], &[], "", None).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         let mut keys: Vec<&str> = value.as_object().unwrap().keys().map(String::as_str).collect();
         keys.sort_unstable();

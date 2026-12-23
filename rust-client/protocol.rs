@@ -116,6 +116,8 @@ pub fn parse_config_response(response: &[u8]) -> Result<ConfigResponse> {
             "deactivated" => bail!("FATAL_AUTH: аккаунт деактивирован"),
             // B6: the password's devices are at its limit, and none of them has been silent long enough to free a slot
             "device_limit" => bail!("FATAL_AUTH: достигнут лимит устройств для этого пароля"),
+            // card p3-controls-server: every place of the key is held by a device bound to it; only a client that says `o1` gets it
+            "device_bound" => bail!("FATAL_AUTH: ключ занят другим устройством; место освобождает владелец сервера"),
             "protocol_mismatch" => bail!(
                 "FATAL_PROTOCOL: клиент и сервер используют разные версии протокола; выполните деплой из этой версии приложения"
             ),
@@ -455,6 +457,12 @@ mod tests {
             error,
             "FATAL_AUTH: достигнут лимит устройств для этого пароля"
         );
+    }
+
+    #[test]
+    fn a_key_bound_to_other_devices_stops_the_run_with_its_own_text() {
+        let error = parse_config_response(b"DENIED:device_bound").unwrap_err().to_string();
+        assert_eq!(error, "FATAL_AUTH: ключ занят другим устройством; место освобождает владелец сервера");
     }
 
     #[test]

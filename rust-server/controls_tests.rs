@@ -1,0 +1,383 @@
+// SPDX-FileCopyrightText: 2026 SanityProtocol
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+//
+// Card p3-controls-server: what a client is told, refused and bound to under the owner's controls — GETCONFs through the
+// server's own handler, on limits_tests.rs's server.
+
+use super::limits_tests::{A, B, Answer, C, OLD, Server, full_pool, pool};
+use super::*;
+use crate::owner_controls::ClientSet;
+
+/// 2.6.0's words, and those of an app that follows the restrictions
+const V260: &str = "h1,c1,r1,i1,n1";
+const FOLLOWS: &str = "h1,c1,r1,i1,n1,o1";
+
+/// The message of one kind sent after the connect line, put together from its chunks as the client does.
+fn message(answer: &Answer, kind: &str) -> Option<serde_json::Value> {
+    use base64::Engine;
+    use std::io::Read;
+    let whole: String = answer
+        .after
+        .iter()
+        .filter_map(|line| line.strip_prefix(kind)?.strip_prefix(':'))
+        .filter(|rest| rest.as_bytes()[0].is_ascii_digit())
+        .map(|rest| rest.splitn(3, ':').nth(2).unwrap())
+        .collect();
+    if whole.is_empty() {
+        return None;
+    }
+    let packed = base64::engine::general_purpose::STANDARD.decode(whole).unwrap();
+    let mut json = String::new();
+    flate2::read::GzDecoder::new(&packed[..]).read_to_string(&mut json).unwrap();
+    Some(serde_json::from_str(&json).unwrap())
+}
+
+async fn bound(server: &Server, password: &str) -> Vec<(u128, i64)> {
+    server.app.db.read().await.passwords[password].bound.iter().map(|bound| (bound.device, bound.bound_at)).collect()
+}
+
+async fn desired_with(server: &Server, controls: serde_json::Value, unbind: serde_json::Value) {
+    let mut file = controls;
+    file["passwords"] = serde_json::json!([{"password": "alice", "device_limit": 1, "unbind": unbind}]);
+    server.desired_file(file).await;
+}
+
+fn unbind_text(device: Option<u128>, bound_at: i64) -> String {
+    format!("{}@{bound_at}", crate::owner_controls::device_hex(device.unwrap()))
+}
+
+fn forced_rule() -> crate::model::RoutingRule {
+    crate::model::RoutingRule { id: "r".into(), name: "Свои".into(), direct_domains: vec!["ya.ru".into()], forced: true, ..Default::default() }
+}
+
+#[tokio::test]
+async fn with_nothing_set_every_client_is_answered_as_before_and_nothing_is_bound() {
+    for by_swg in [false, true] {
+        let mut server = Server::new(&[("alice", "10.66.67.3", Some(1))], by_swg);
+        {
+            let mut db = server.app.db.write().await;
+            db.passwords.get_mut("alice").unwrap().vk_hashes = "abcdefghijklmnop".into();
+            let rule = crate::model::RoutingRule { forced: false, ..forced_rule() };
+            db.routing_rules.insert("r".into(), rule);
+            db.passwords.get_mut("alice").unwrap().routing_rule_id = "r".into();
+        }
+        for (says, device) in [("h1", OLD), (V260, A)] {
+            server.says = says;
+            let answer = server.connect("alice", device, 1).await;
+            assert_eq!(answer.ip(), pool(3));
+            if device.is_some() {
+                assert_eq!(message(&answer, "HASHES").unwrap(), serde_json::json!({"version": 1, "hashes": ["abcdefghijklmnop"]}));
+            }
+            let rule = serde_json::json!({
+                "version": 2, "name": "Свои", "mode": "blacklist", "is_whitelist": false, "packages": [], "domains_mode": "blacklist",
+                "domains_is_whitelist": false, "domains": ["ya.ru"], "template_domains": false, "ip_mode": "blacklist",
+                "ip_is_whitelist": false, "ips": []
+            });
+            assert_eq!(message(&answer, "ROUTING").unwrap(), rule);
+            server.stop(&answer);
+        }
+        assert!(bound(&server, "alice").await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_forced_rule_and_the_client_settings_reach_only_an_app_that_said_the_word() {
+    let mut server = Server::new(&[("alice", "10.66.67.3", Some(1))], true);
+    {
+        let mut db = server.app.db.write().await;
+        db.routing_rules.insert("r".into(), forced_rule());
+        db.passwords.get_mut("alice").unwrap().routing_rule_id = "r".into();
+        db.client_set = ClientSet { calls: true, streams: Some(0), lan: Some(false), ..Default::default() };
+    }
+    server.says = V260;
+    let old = server.connect("alice", A, 1).await;
+    assert!(message(&old, "ROUTING").unwrap().get("forced").is_none(), "2.6.0 is told nothing new");
+    assert!(message(&old, "HASHES").is_none(), "no links, so no message, as before");
+    server.stop(&old);
+
+    server.says = FOLLOWS;
+    let new = server.connect("alice", A, 2).await;
+    assert_eq!(message(&new, "ROUTING").unwrap()["forced"], true);
+    assert_eq!(
+        message(&new, "HASHES").unwrap(),
+        serde_json::json!({"version": 1, "hashes": [], "set": {"calls": true, "streams": 0, "lan": false}})
+    );
+    assert!(message(&server.stream("alice", A, 2, 2, "10").await, "HASHES").is_none(), "once a run, on worker 1");
+    server.stop(&new);
+
+    // nothing fixed any more: said, or the app would hold to the old settings
+    server.app.db.write().await.client_set = ClientSet::default();
+    let none = server.connect("alice", A, 3).await;
+    assert_eq!(message(&none, "HASHES").unwrap()["set"], serde_json::json!({}));
+    // the owner's own key is told them too
+    let owner = server.connect("owner-main-password", B, 4).await;
+    assert_eq!(message(&owner, "HASHES").unwrap()["set"], serde_json::json!({}));
+}
+
+/// Which refusal each kind of client gets: every word here is one its own core ends the run on (the stop itself is proven with
+/// the released clients on the card's rig).
+#[tokio::test]
+async fn each_kind_of_client_gets_a_refusal_it_stops_on() {
+    for (strict, bind, says, device, refusal) in [
+        (true, false, "h1", OLD, "DENIED:deactivated"),
+        (true, false, V260, A, "DENIED:deactivated"),
+        (true, false, FOLLOWS, OLD, "DENIED:deactivated"),
+        (false, true, "h1", OLD, "DENIED:deactivated"),
+        (false, true, V260, A, "DENIED:device_limit"),
+        (false, true, FOLLOWS, A, "DENIED:device_bound"),
+        (true, true, V260, A, "DENIED:deactivated"),
+        (true, true, FOLLOWS, A, "DENIED:device_bound"),
+    ] {
+        let mut server = Server::new(&[("alice", "10.66.67.3", Some(1))], true);
+        {
+            let mut db = server.app.db.write().await;
+            (db.strict_apps, db.bind_devices) = (strict, bind);
+            if bind {
+                assert!(db.bind_device("alice", B.unwrap(), true, 1_000));
+            }
+        }
+        server.says = says;
+        let answer = server.connect("alice", device, 1).await;
+        assert_eq!(answer.line, refusal, "strict={strict} bind={bind} says={says} device={device:?}");
+        assert!(!server.on(&answer) && answer.after.is_empty());
+        // the owner's main password is exempt from both switches
+        assert!(server.connect("owner-main-password", device, 2).await.line.starts_with("TUNCONF:"));
+    }
+}
+
+#[tokio::test]
+async fn an_app_that_follows_is_let_in_and_the_switch_going_on_cuts_only_the_others() {
+    let mut server = Server::new(&[("alice", "10.66.67.3", Some(3)), ("bob", "10.66.67.4", Some(1))], true);
+    let old = server.connect("bob", A, 1).await;
+    let owner = server.connect("owner-main-password", A, 2).await;
+    server.says = FOLLOWS;
+    let new = server.connect("alice", A, 3).await;
+    let second = server.stream("alice", A, 3, 2, "10").await;
+    let file = |on: bool| serde_json::json!({"strict_apps": on, "passwords": [{"password": "alice", "device_limit": 3}, {"password": "bob"}]});
+    server.desired_file(file(true)).await;
+    assert!(!server.on(&old), "admitted without the word");
+    assert!(server.on(&new) && server.on(&second) && server.on(&owner));
+    assert!(server.connect("alice", B, 4).await.line.starts_with("TUNCONF:"));
+    // off again: as before
+    server.desired_file(file(false)).await;
+    server.says = V260;
+    assert_eq!(server.connect("bob", A, 5).await.ip(), pool(4));
+}
+
+#[tokio::test]
+async fn a_key_is_held_by_the_first_devices_and_a_stranger_never_makes_them_give_way() {
+    for by_swg in [false, true] {
+        let mut server = Server::new(&[("alice", "10.66.67.3", Some(1)), ("bob", "10.66.67.4", Some(2))], by_swg);
+        server.app.db.write().await.bind_devices = true;
+        let a = server.connect("alice", A, 1).await;
+        assert_eq!(bound(&server, "alice").await.len(), 1);
+        // under swg-panel the newest device replaces the one of a key of one: not a bound one
+        assert_eq!(server.connect("alice", B, 2).await.line, "DENIED:device_limit", "by_swg={by_swg}");
+        assert!(server.on(&a));
+        // off for a day, it is still its place
+        server.stop(&a);
+        assert_eq!(server.connect("alice", B, 3).await.line, "DENIED:device_limit");
+        assert_eq!(server.connect("alice", A, 4).await.ip(), pool(3));
+        // two places: the first two
+        server.connect("bob", A, 5).await;
+        let b = server.connect("bob", B, 6).await;
+        server.stop(&b);
+        assert_eq!(server.connect("bob", C, 7).await.line, "DENIED:device_limit");
+        assert_eq!(bound(&server, "bob").await.iter().map(|bound| bound.0).collect::<Vec<_>>(), [0xa, 0xb]);
+        // a lowered limit unbinds nobody; how many are on at once is the limit's as before
+        server.app.db.write().await.passwords.get_mut("bob").unwrap().device_limit = Some(1);
+        assert_eq!(server.connect("bob", C, 8).await.line, "DENIED:device_limit");
+        assert_eq!(bound(&server, "bob").await.len(), 2);
+        server.every_address_is_one_devices().await;
+    }
+}
+
+#[tokio::test]
+async fn two_newcomers_at_the_same_moment_never_share_a_place() {
+    for _ in 0..20 {
+        let server = Server::new(&[("alice", "10.66.67.3", Some(1))], true);
+        server.app.db.write().await.bind_devices = true;
+        let mut tasks = Vec::new();
+        for id in 1..=8u64 {
+            let app = server.app.clone();
+            let line = format!("GETCONF:9000|alice|{id}|salt-{id}|1|10|caps=h1|dev={id:032x}");
+            let (.., key) = parse_getconf_identity(line.as_bytes()).unwrap();
+            let address = SocketAddr::from(([198, 51, 100, 1], 20_000 + id as u16));
+            let session = Session::new(id, address, "alice", key, id, &format!("salt-{id}"), false, Arc::new(AtomicBool::new(false)), now() as u64);
+            app.sessions.insert(id, session.clone());
+            tasks.push(tokio::spawn(async move { process_control_payload(&app, &session, line.as_bytes()).await.unwrap() }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        let places = bound(&server, "alice").await;
+        assert_eq!(places.len(), 1);
+        let on: Vec<u64> = server.app.sessions.iter().map(|session| session.id).collect();
+        assert_eq!(on, [places[0].0 as u64], "the bound one alone is on");
+    }
+}
+
+#[tokio::test]
+async fn an_unbind_frees_one_exact_place_and_its_device_rests_ten_minutes() {
+    let mut server = Server::new(&[("alice", "10.66.67.3", Some(1))], true);
+    let on = || serde_json::json!({"bind_devices": true});
+    desired_with(&server, on(), serde_json::json!([])).await;
+    let a = server.connect("alice", A, 1).await;
+    let (_, bound_at) = bound(&server, "alice").await[0];
+    // another moment, another device, junk: nothing
+    desired_with(&server, on(), serde_json::json!([unbind_text(A, bound_at - 1), unbind_text(B, bound_at), "junk", "x@1", ""])).await;
+    assert!(server.on(&a) && bound(&server, "alice").await.len() == 1);
+
+    desired_with(&server, on(), serde_json::json!([unbind_text(A, bound_at)])).await;
+    assert!(!server.on(&a), "its sessions end");
+    assert!(bound(&server, "alice").await.is_empty());
+    assert_eq!(server.connect("alice", A, 1).await.line, "DENIED:device_limit", "its app comes back by itself, first");
+    // ten minutes on, the place still free, it may have it again
+    let unbound_at = |server: &Server, ago: i64| {
+        server.app.db.try_write().unwrap().unbound_at.insert(("alice".into(), A.unwrap()), now() - ago);
+    };
+    unbound_at(&server, 595);
+    assert_eq!(server.connect("alice", A, 1).await.line, "DENIED:device_limit");
+    // the panel repeats the unbind until it sees it done: the wait does not start again
+    desired_with(&server, on(), serde_json::json!([unbind_text(A, bound_at)])).await;
+    unbound_at(&server, 600);
+    let again = server.connect("alice", A, 1).await;
+    assert_eq!(again.ip(), pool(3));
+    // bound anew at another moment: the old unbind, still in the file, does not touch it
+    server.app.db.write().await.passwords.get_mut("alice").unwrap().bound[0].bound_at = bound_at + 600;
+    desired_with(&server, on(), serde_json::json!([unbind_text(A, bound_at)])).await;
+    assert!(server.on(&again) && bound(&server, "alice").await.len() == 1);
+    // and a new phone takes a freed place at once
+    desired_with(&server, on(), serde_json::json!([unbind_text(A, bound_at + 600)])).await;
+    assert_eq!(server.connect("alice", B, 2).await.ip(), pool(3));
+    // off: nothing is remembered, nobody is cut
+    let b = server.connect("alice", B, 3).await;
+    desired_with(&server, serde_json::json!({}), serde_json::json!([])).await;
+    assert!(server.on(&b) && bound(&server, "alice").await.is_empty());
+    assert!(server.app.db.read().await.unbound_at.is_empty());
+    assert_eq!(server.connect("alice", A, 4).await.ip(), pool(3));
+}
+
+#[tokio::test]
+async fn binding_goes_on_without_cutting_anyone_and_last_at_is_a_runs_start() {
+    let mut server = Server::new(&[("alice", "10.66.67.3", Some(1))], true);
+    let a = server.connect("alice", A, 1).await;
+    desired_with(&server, serde_json::json!({"bind_devices": true}), serde_json::json!([])).await;
+    assert!(server.on(&a) && bound(&server, "alice").await.is_empty());
+    // its next stream takes the place
+    server.stream("alice", A, 1, 2, "10").await;
+    assert_eq!(bound(&server, "alice").await.len(), 1);
+    let last_at = |server: &Server| server.app.db.try_read().unwrap().passwords["alice"].bound[0].last_at;
+    server.app.db.write().await.passwords.get_mut("alice").unwrap().bound[0].last_at = 5;
+    server.stream("alice", A, 1, 3, "10").await;
+    assert_eq!(last_at(&server), 5, "a further stream of the run writes nothing");
+    server.connect("alice", A, 2).await;
+    assert!(last_at(&server) > 5);
+}
+
+#[tokio::test]
+async fn a_deleted_keys_bindings_go_with_it_and_a_restart_keeps_the_rest() {
+    let mut server = Server::new(&[("alice", "10.66.67.3", Some(1)), ("bob", "10.66.67.4", Some(1))], true);
+    {
+        let mut db = server.app.db.write().await;
+        (db.strict_apps, db.bind_devices) = (true, true);
+        db.client_set = ClientSet { prov: true, streams: Some(16), lan: Some(true), dns: true, calls: false };
+        db.words_since = 77;
+        db.routing_rules.insert("r".into(), forced_rule());
+    }
+    server.says = FOLLOWS;
+    server.connect("alice", A, 1).await;
+    server.connect("bob", B, 2).await;
+    let dir = server.app.config_dir.join("restart");
+    std::fs::create_dir_all(&dir).unwrap();
+    crate::model::save_database(&dir, &*server.app.db.read().await).unwrap();
+    let mut db = crate::model::load_database(&dir).unwrap();
+    {
+        let was = server.app.db.read().await;
+        assert!(db.strict_apps && db.bind_devices && db.words_since == 77);
+        assert_eq!(db.client_set, was.client_set);
+        assert_eq!(db.routing_rules["r"], forced_rule());
+        assert_eq!(db.passwords["alice"].bound, was.passwords["alice"].bound);
+        assert_eq!(db.passwords["bob"].bound[0].device, 0xb);
+    }
+    // 2.6.0, run on the store in between, deletes a key and knows no bindings; the key made again has none of the old one's
+    db.passwords.remove("alice");
+    crate::model::save_database(&dir, &db).unwrap();
+    let store = rusqlite::Connection::open(dir.join("csqtt.db")).unwrap();
+    store.execute("INSERT INTO bound_devices VALUES ('alice', '0000000000000000000000000000000a', 1, 1)", []).unwrap();
+    store.execute("INSERT INTO bound_devices VALUES ('bob', 'junk', 1, 1)", []).unwrap();
+    drop(store);
+    let db = crate::model::load_database(&dir).unwrap();
+    assert!(!db.passwords.contains_key("alice") && db.passwords["bob"].bound.len() == 1);
+    crate::model::save_database(&dir, &db).unwrap();
+    let store = rusqlite::Connection::open(dir.join("csqtt.db")).unwrap();
+    assert_eq!(store.query_row("SELECT count(*) FROM bound_devices", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+}
+
+#[tokio::test]
+async fn the_keys_a_switch_would_cut_are_noted_once_an_hour() {
+    let mut server = Server::new(&[("alice", "10.66.67.3", Some(1)), ("bob", "10.66.67.4", Some(1)), ("carol", "10.66.67.5", Some(1))], true);
+    server.connect("alice", OLD, 1).await;
+    server.says = V260;
+    server.connect("bob", A, 2).await;
+    server.says = FOLLOWS;
+    server.connect("carol", A, 3).await;
+    let seen = |server: &Server, key: &str| {
+        let db = server.app.db.try_read().unwrap();
+        (db.passwords[key].no_word_at.is_some(), db.passwords[key].no_id_at.is_some())
+    };
+    assert_eq!([seen(&server, "alice"), seen(&server, "bob"), seen(&server, "carol")], [(true, true), (true, false), (false, false)]);
+    let mut db = server.app.db.write().await;
+    let at = db.passwords["bob"].no_word_at.unwrap();
+    assert!(!db.note_unfollowing("bob", A, false, at + 3_599));
+    assert!(db.note_unfollowing("bob", A, false, at + 3_600));
+    assert_eq!(db.passwords["bob"].no_word_at, Some(at + 3_600));
+}
+
+/// O1's left-over: every pool address recorded, and a phone whose own further address went back less than two minutes ago.
+#[tokio::test]
+async fn an_address_that_rests_is_still_its_own_keys() {
+    let mut server = Server::with(full_pool(2), true);
+    server.connect("alice", A, 1).await;
+    server.connect("alice", B, 2).await;
+    {
+        let mut db = server.app.db.write().await;
+        db.passwords.get_mut("alice").unwrap().extra_ips.pop();
+        db.address_given_back.insert([10, 66, 67, 5], (now(), "alice".into()));
+    }
+    server.connect("key-9", A, 3).await;
+    assert!(server.connect("key-9", B, 4).await.line.starts_with("NOCONF"), "it rests for every other key");
+    assert_eq!(server.connect("alice", C, 5).await.ip(), pool(5));
+    assert_eq!(server.extras("alice").await, [pool(4), pool(5)]);
+    assert!(server.app.db.read().await.address_given_back.is_empty());
+    server.every_address_is_one_devices().await;
+}
+
+/// «С сервера»: a stranger's direct request is refused before it takes the waiting place of the bound phone.
+#[tokio::test]
+async fn a_direct_request_for_logins_is_judged_by_the_switches_too() {
+    let server = Server::new(&[("alice", "10.66.67.3", Some(1))], true);
+    {
+        let mut db = server.app.db.write().await;
+        db.vk_calls = crate::model::VK_CALLS_SERVER.into();
+        db.bind_devices = true;
+        assert!(db.bind_device("alice", 0xa, true, 1_000));
+    }
+    let ask = |device: DeviceKey| {
+        let app = server.app.clone();
+        async move { turn_logins_for(&app, "alice", device, 10, true).await.refused }
+    };
+    use crate::turn_logins::refusal;
+    assert_eq!(ask(DeviceKey::Id(0xb)).await, refusal::DEVICES);
+    assert_eq!(ask(DeviceKey::Legacy).await, refusal::DENIED);
+    let own = ask(DeviceKey::Id(0xa)).await;
+    assert!(own != refusal::DEVICES && own != refusal::DENIED, "{own}");
+    {
+        let mut db = server.app.db.write().await;
+        db.set_bind_devices(false);
+        db.strict_apps = true;
+    }
+    assert_eq!(ask(DeviceKey::Legacy).await, refusal::DENIED);
+    let other = ask(DeviceKey::Id(0xb)).await;
+    assert!(other != refusal::DEVICES && other != refusal::DENIED, "an id is judged at its GETCONF: {other}");
+}

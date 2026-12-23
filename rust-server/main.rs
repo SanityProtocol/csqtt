@@ -38,6 +38,7 @@ mod model;
 #[path = "../shared/mss_clamp.rs"]
 mod mss_clamp;
 mod net_setup;
+mod owner_controls;
 mod packet;
 mod path_probe;
 mod protocol;
@@ -1382,6 +1383,10 @@ async fn async_main() -> Result<()> {
     let started = now();
     ice_counting_starts(&mut db, started);
     db.read_stored_default_limits_once();
+    // card p3-controls-server: since when the keys the owner's two switches would cut are noted
+    if db.words_since == 0 {
+        db.words_since = started;
+    }
     db.ice_unknown = format!("0 {started}");
     let (ice_lock, dtls_only) = (!db.ice_lock_off, !db.dtls_only_off);
 
@@ -1688,6 +1693,15 @@ struct SwgDesiredFile {
     // card p3-server-panel-fixes: «Только DTLS» (WRAP refused) the same way; absent → on
     #[serde(default)]
     dtls_only: Option<bool>,
+    // card p3-controls-server: «only apps that follow the restrictions» and «bind to device», absent → off (off also forgets the
+    // bindings); the client settings the owner fixed, absent → none
+    #[serde(default)]
+    strict_apps: Option<bool>,
+    #[serde(default)]
+    bind_devices: Option<bool>,
+    // read on its own: a set of a shape this core does not know fixes nothing and never holds back the passwords
+    #[serde(default)]
+    client_set: serde_json::Value,
     // card p3-swg-vk-calls (swg card csqtt-26, CALL-PROVIDERS §6.2): «Звонки» — own | hashes | server. Under --desired there is
     // no web panel, so the swg panel sets the way only here; absent or unknown → «Свой звонок», as the store reads it
     #[serde(default)]
@@ -1813,6 +1827,9 @@ struct SwgAppRouting {
     ips_mode: String, // "direct" | "tunnel"
     #[serde(default)]
     ips: Vec<String>,
+    // card p3-controls-server: the rule is in force whatever the user chose; of a rule that asks for nothing there is nothing to force
+    #[serde(default)]
+    forced: bool,
 }
 
 const SWG_RULE_ID: &str = "swg";
@@ -1849,6 +1866,7 @@ fn swgpanel_app_rule(r: &SwgAppRouting) -> Option<model::RoutingRule> {
         domains_is_whitelist: domains_whitelist,
         ip_is_whitelist: ips_whitelist,
         ips: r.ips.clone(),
+        forced: r.forced,
     })
 }
 
@@ -1870,6 +1888,10 @@ struct SwgDesiredPw {
     workers: Option<u32>,
     #[serde(default)]
     device_limit: Option<u32>,
+    // card p3-controls-server: the bindings to take away, each `<device id>@<bound_at>`. The panel repeats one until the node no
+    // longer reports it; one the store does not hold changes nothing
+    #[serde(default)]
+    unbind: Vec<String>,
     // This password's own App routing, overriding the server's: absent → the server's rule; present → its own rule, and
     // one with everything at its default means NO rule for it, whatever the server's says.
     #[serde(default)]
@@ -1995,8 +2017,10 @@ async fn swgpanel_reconcile_desired(app: &Arc<App>, path: &std::path::Path) -> O
     // client_delete / client_toggle do. A session of a password that stays usable is never touched.
     let mut cut: Vec<String> = Vec::new();
     let mut removed: Vec<String> = Vec::new();
+    let mut unbound: Vec<(&str, u128)> = Vec::new();
     let mut changed = false;
     let notices_changed;
+    let strict_goes_on;
     {
         let mut db = app.db.write().await;
         let main_pw = db.main_password.clone();
@@ -2066,6 +2090,22 @@ async fn swgpanel_reconcile_desired(app: &Arc<App>, path: &std::path::Path) -> O
                 }
             }
         }
+        // card p3-controls-server: the two switches and the client settings; the bindings first, so that off has nothing to unbind
+        let mut controls_changed = db.set_bind_devices(desired.bind_devices.unwrap_or(false));
+        for (password, wanted) in &want {
+            for (device, bound_at) in wanted.unbind.iter().filter_map(|text| owner_controls::parse_unbind(text)) {
+                if db.unbind_device(password, device, bound_at, now()) {
+                    unbound.push((password, device));
+                }
+            }
+        }
+        controls_changed |= !unbound.is_empty();
+        let strict_apps = desired.strict_apps.unwrap_or(false);
+        strict_goes_on = strict_apps && !db.strict_apps;
+        let client_set = owner_controls::ClientSet::from_desired(&desired.client_set);
+        controls_changed |= db.strict_apps != strict_apps || db.client_set != client_set;
+        db.strict_apps = strict_apps;
+        db.client_set = client_set;
         // card p3-limits-server: the further addresses a lowered limit left over go back, those in use once they are free
         changed |= db.settle_extra_ips(&protocol::held_addresses_without(app, &removed), true);
         changed |= swgpanel_apply_routing(&mut db, &desired, &main_pw);
@@ -2096,7 +2136,7 @@ async fn swgpanel_reconcile_desired(app: &Arc<App>, path: &std::path::Path) -> O
         if prov_changed {
             db.prov = prov.to_owned();
         }
-        if changed || switches_changed || calls_changed || prov_changed || notices_changed {
+        if changed || controls_changed || switches_changed || calls_changed || prov_changed || notices_changed {
             app.db_persistence.submit(db.clone());
         }
         app.ice_lock.store(ice_lock, Ordering::Relaxed);
@@ -2110,6 +2150,12 @@ async fn swgpanel_reconcile_desired(app: &Arc<App>, path: &std::path::Path) -> O
     }
     for pw in removed.iter().chain(&cut) {
         protocol::drop_password_sessions(app, pw);
+    }
+    for (password, device) in unbound {
+        protocol::cut_unbound_device(app, password, device);
+    }
+    if strict_goes_on {
+        protocol::drop_unfollowing_sessions(app).await;
     }
     if changed
         && let Err(error) = protocol::refresh_credentials(app).await
@@ -2562,7 +2608,7 @@ mod swg_app_routing_tests {
     fn r(apps: &str, pk: &[&str], dm: &str, d: &[&str], tpl: bool, im: &str, ips: &[&str]) -> SwgAppRouting {
         let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         SwgAppRouting { apps_mode: apps.into(), packages: v(pk), domains_mode: dm.into(), domains: v(d),
-                        template_domains: tpl, ips_mode: im.into(), ips: v(ips) }
+                        template_domains: tpl, ips_mode: im.into(), ips: v(ips), forced: false }
     }
 
     #[test]
@@ -2589,7 +2635,7 @@ mod swg_app_routing_tests {
     }
 
     fn pw(p: &str, own: Option<SwgAppRouting>) -> SwgDesiredPw {
-        SwgDesiredPw { password: p.into(), expires_at: 0, vk_hash: String::new(), name: String::new(), is_deactivated: false, workers: None, device_limit: None, app_routing: own }
+        SwgDesiredPw { password: p.into(), expires_at: 0, vk_hash: String::new(), name: String::new(), is_deactivated: false, workers: None, device_limit: None, unbind: Vec::new(), app_routing: own }
     }
 
     fn db_with(pws: &[&str]) -> model::Database {
@@ -2609,6 +2655,9 @@ mod swg_app_routing_tests {
             passwords: vec![pw("a", None), pw("b", Some(tg.clone())), pw("c", Some(tg)), pw("d", Some(SwgAppRouting::default()))],
             ice_lock: None,
             dtls_only: None,
+            strict_apps: None,
+            bind_devices: None,
+            client_set: Default::default(),
             vk_calls: None,
             prov: None,
             vk_account: None,
@@ -2624,10 +2673,43 @@ mod swg_app_routing_tests {
         // the same desired again changes nothing (stable ids, no churn)
         assert!(!swgpanel_apply_routing(&mut db, &desired, "owner"));
         // the server rule and the overrides gone: every swg rule dropped, every password cleared
-        let bare = SwgDesiredFile { app_routing: None, ice_lock: None, dtls_only: None, vk_calls: None, prov: None, vk_account: None, dion_account: None, notices: serde_json::Value::Null, passwords: vec![pw("a", None), pw("b", None), pw("c", None), pw("d", None)] };
+        let bare = SwgDesiredFile { app_routing: None, ice_lock: None, dtls_only: None, strict_apps: None, bind_devices: None, client_set: Default::default(), vk_calls: None, prov: None, vk_account: None, dion_account: None, notices: serde_json::Value::Null, passwords: vec![pw("a", None), pw("b", None), pw("c", None), pw("d", None)] };
         assert!(swgpanel_apply_routing(&mut db, &bare, "owner"));
         assert!(db.routing_rules.is_empty());
         assert!(db.passwords.values().all(|e| e.routing_rule_id.is_empty()));
+    }
+
+    #[test]
+    fn a_forced_rule_is_another_rule_and_every_other_keeps_its_id() {
+        let plain = swgpanel_app_rule(&r("except", &["org.telegram.messenger"], "direct", &["ya.ru"], true, "direct", &["10.0.0.0/8"])).unwrap();
+        // the id 2.6.0 gave this rule: a changed one would rewrite every stored rule at the update
+        let before = r#"{"id":"","name":"swg-panel","is_whitelist":false,"packages":["org.telegram.messenger"],"template_domains":true,"direct_domains":["ya.ru"],"domains_is_whitelist":false,"ip_is_whitelist":false,"ips":["10.0.0.0/8"]}"#;
+        assert_eq!(serde_json::to_string(&model::RoutingRule { id: String::new(), ..plain.clone() }).unwrap(), before);
+        let wanted = SwgAppRouting { forced: true, ..r("except", &["org.telegram.messenger"], "direct", &["ya.ru"], true, "direct", &["10.0.0.0/8"]) };
+        let forced = swgpanel_app_rule(&wanted).unwrap();
+        assert!(forced.forced && swgpanel_rule_id(&forced) != swgpanel_rule_id(&plain));
+        assert!(swgpanel_app_rule(&SwgAppRouting { forced: true, ..Default::default() }).is_none(), "nothing to force");
+    }
+
+    #[test]
+    fn desired_takes_the_owners_controls_and_absent_is_off() {
+        let none: SwgDesiredFile = serde_json::from_str(r#"{"passwords": [{"password": "a"}]}"#).unwrap();
+        assert!(none.strict_apps.is_none() && none.bind_devices.is_none() && none.client_set.is_null() && none.passwords[0].unbind.is_empty());
+        let some: SwgDesiredFile = serde_json::from_str(
+            r#"{"strict_apps": true, "bind_devices": true, "client_set": {"calls": true, "streams": 101, "lan": true, "later": 1},
+                "app_routing": {"domains": ["ya.ru"], "forced": true}, "passwords": [{"password": "a", "unbind": ["x@1"]}]}"#,
+        )
+        .unwrap();
+        assert_eq!((some.strict_apps, some.bind_devices), (Some(true), Some(true)));
+        assert!(some.app_routing.unwrap().forced && some.passwords[0].unbind == ["x@1"]);
+        let set = owner_controls::ClientSet::from_desired(&some.client_set);
+        assert_eq!(set, owner_controls::ClientSet { calls: true, lan: Some(true), ..Default::default() }, "101 streams are no setting");
+        // a set of another shape fixes nothing, and the passwords still come
+        for other in [r#"null"#, r#"[1]"#, r#"{"streams": "many"}"#] {
+            let file: SwgDesiredFile = serde_json::from_str(&format!(r#"{{"client_set": {other}, "passwords": [{{"password": "a"}}]}}"#)).unwrap();
+            assert_eq!(owner_controls::ClientSet::from_desired(&file.client_set), Default::default());
+            assert_eq!(file.passwords.len(), 1);
+        }
     }
 
     #[test]
@@ -2707,10 +2789,10 @@ mod swg_app_routing_tests {
     fn a_rule_nobody_uses_any_more_is_dropped_and_others_are_kept() {
         let mut db = db_with(&["a"]);
         db.routing_rules.insert("user-made".into(), model::RoutingRule { id: "user-made".into(), ..Default::default() });
-        let one = SwgDesiredFile { app_routing: None, ice_lock: None, dtls_only: None, vk_calls: None, prov: None, vk_account: None, dion_account: None, notices: serde_json::Value::Null, passwords: vec![pw("a", Some(r("only", &["com.x"], "direct", &[], false, "direct", &[])))] };
+        let one = SwgDesiredFile { app_routing: None, ice_lock: None, dtls_only: None, strict_apps: None, bind_devices: None, client_set: Default::default(), vk_calls: None, prov: None, vk_account: None, dion_account: None, notices: serde_json::Value::Null, passwords: vec![pw("a", Some(r("only", &["com.x"], "direct", &[], false, "direct", &[])))] };
         swgpanel_apply_routing(&mut db, &one, "owner");
         let first = db.passwords["a"].routing_rule_id.clone();
-        let two = SwgDesiredFile { app_routing: None, ice_lock: None, dtls_only: None, vk_calls: None, prov: None, vk_account: None, dion_account: None, notices: serde_json::Value::Null, passwords: vec![pw("a", Some(r("only", &["com.y"], "direct", &[], false, "direct", &[])))] };
+        let two = SwgDesiredFile { app_routing: None, ice_lock: None, dtls_only: None, strict_apps: None, bind_devices: None, client_set: Default::default(), vk_calls: None, prov: None, vk_account: None, dion_account: None, notices: serde_json::Value::Null, passwords: vec![pw("a", Some(r("only", &["com.y"], "direct", &[], false, "direct", &[])))] };
         swgpanel_apply_routing(&mut db, &two, "owner");
         assert!(!db.routing_rules.contains_key(&first), "the old override's rule is gone");
         assert!(db.routing_rules.contains_key("user-made"), "a rule the panel did not make is never touched");

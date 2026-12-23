@@ -8,26 +8,30 @@ use super::*;
 use crate::dataplane::{DataplaneHandle, SentCommands};
 use crate::model::PasswordEntry;
 
-const A: Option<u128> = Some(0xa);
-const B: Option<u128> = Some(0xb);
-const C: Option<u128> = Some(0xc);
+pub(super) const A: Option<u128> = Some(0xa);
+pub(super) const B: Option<u128> = Some(0xb);
+pub(super) const C: Option<u128> = Some(0xc);
 /// an app that sends no device id
-const OLD: Option<u128> = None;
+pub(super) const OLD: Option<u128> = None;
 
-struct Server {
-    app: Arc<App>,
+pub(super) struct Server {
+    pub(super) app: Arc<App>,
     sent: SentCommands<ProtocolCommand>,
     next: u64,
+    /// the words of `caps=` an app that sends an id says
+    pub(super) says: &'static str,
 }
 
 /// A phone's answer: the line it was sent, and its session.
-struct Answer {
-    line: String,
-    session: Arc<Session>,
+pub(super) struct Answer {
+    pub(super) line: String,
+    pub(super) session: Arc<Session>,
+    /// what came after the line, whole
+    pub(super) after: Vec<String>,
 }
 
 impl Answer {
-    fn ip(&self) -> String {
+    pub(super) fn ip(&self) -> String {
         let ip = self.line.strip_prefix("TUNCONF:").and_then(|rest| rest.split(':').next());
         ip.unwrap_or_else(|| panic!("no address: {}", self.line)).to_owned()
     }
@@ -39,7 +43,7 @@ impl Answer {
 }
 
 impl Server {
-    fn with(db: Database, by_swg: bool) -> Self {
+    pub(super) fn with(db: Database, by_swg: bool) -> Self {
         Self::with_start(db, by_swg, now())
     }
 
@@ -50,10 +54,10 @@ impl Server {
         let (handle, sent) = DataplaneHandle::unattended();
         assert!(app.dataplane.set(handle).is_ok());
         *app.db.try_write().unwrap() = Database { main_password: "owner-main-password".into(), ..db };
-        Self { app, sent, next: 0 }
+        Self { app, sent, next: 0, says: "h1" }
     }
 
-    fn new(keys: &[(&str, &str, Option<u32>)], by_swg: bool) -> Self {
+    pub(super) fn new(keys: &[(&str, &str, Option<u32>)], by_swg: bool) -> Self {
         let mut db = Database::default();
         for (password, ip, device_limit) in keys {
             let entry = PasswordEntry { ip: (*ip).into(), device_limit: *device_limit, ..Default::default() };
@@ -63,12 +67,12 @@ impl Server {
     }
 
     /// One stream of a run of a phone: worker `worker` of a run configured for `count` streams.
-    async fn stream(&mut self, password: &str, device: Option<u128>, run: u64, worker: u16, count: &str) -> Answer {
+    pub(super) async fn stream(&mut self, password: &str, device: Option<u128>, run: u64, worker: u16, count: &str) -> Answer {
         self.next += 1;
         let id = self.next;
         let mut line = format!("GETCONF:9000|{password}|{run}|salt-{run}|{worker}|{count}");
         if let Some(device) = device {
-            line.push_str(&format!("|caps=h1|dev={device:032x}"));
+            line.push_str(&format!("|caps={}|dev={device:032x}", self.says));
         }
         let (.., key) = parse_getconf_identity(line.as_bytes()).unwrap();
         let address = SocketAddr::from(([198, 51, 100, 1], 10_000 + id as u16));
@@ -77,31 +81,27 @@ impl Server {
         self.app.sessions.insert(id, session.clone());
         self.sent.drain();
         process_control_payload(&self.app, &session, line.as_bytes()).await.unwrap();
-        let line = self
-            .sent
-            .drain()
-            .into_iter()
-            .find_map(|command| match command {
-                ProtocolCommand::SendPlain { session_id, payload } if session_id == id => Some(String::from_utf8(payload).unwrap()),
-                _ => None,
-            })
-            .expect("an answer");
-        Answer { line, session }
+        let mut sent = self.sent.drain().into_iter().filter_map(|command| match command {
+            ProtocolCommand::SendPlain { session_id, payload } if session_id == id => Some(String::from_utf8(payload).unwrap()),
+            _ => None,
+        });
+        let line = sent.next().expect("an answer");
+        Answer { line, session, after: sent.collect() }
     }
 
-    async fn connect(&mut self, password: &str, device: Option<u128>, run: u64) -> Answer {
+    pub(super) async fn connect(&mut self, password: &str, device: Option<u128>, run: u64) -> Answer {
         self.stream(password, device, run, 1, "10").await
     }
 
-    fn on(&self, answer: &Answer) -> bool {
+    pub(super) fn on(&self, answer: &Answer) -> bool {
         self.app.sessions.contains_key(&answer.session.id)
     }
 
-    fn stop(&self, answer: &Answer) {
+    pub(super) fn stop(&self, answer: &Answer) {
         self.app.sessions.remove(&answer.session.id);
     }
 
-    async fn extras(&self, password: &str) -> Vec<String> {
+    pub(super) async fn extras(&self, password: &str) -> Vec<String> {
         self.app.db.read().await.passwords[password].extra_ips.clone()
     }
 
@@ -114,18 +114,22 @@ impl Server {
         self.app.db.write().await.address_used.insert([10, 66, 67, last], now() - ago);
     }
 
-    async fn given_back(&self, last: u8, ago: i64) {
-        assert!(self.app.db.write().await.address_given_back.insert([10, 66, 67, last], now() - ago).is_some());
+    pub(super) async fn given_back(&self, last: u8, ago: i64) {
+        self.app.db.write().await.address_given_back.get_mut(&[10, 66, 67, last]).expect("given back").0 = now() - ago;
     }
 
     async fn desired(&self, passwords: serde_json::Value) {
+        self.desired_file(serde_json::json!({ "passwords": passwords })).await;
+    }
+
+    pub(super) async fn desired_file(&self, file: serde_json::Value) {
         let path = self.app.config_dir.join("desired.json");
-        std::fs::write(&path, serde_json::json!({ "passwords": passwords }).to_string()).unwrap();
+        std::fs::write(&path, file.to_string()).unwrap();
         assert!(crate::swgpanel_reconcile_desired(&self.app, &path).await.is_some());
     }
 
     /// No address is recorded twice, and none is in use by two keys or two devices.
-    async fn every_address_is_one_devices(&self) {
+    pub(super) async fn every_address_is_one_devices(&self) {
         let mut recorded = std::collections::HashSet::new();
         for (password, entry) in &self.app.db.read().await.passwords {
             for address in entry.addresses() {
@@ -141,7 +145,7 @@ impl Server {
     }
 }
 
-fn pool(last: u8) -> String {
+pub(super) fn pool(last: u8) -> String {
     format!("10.66.67.{last}")
 }
 
@@ -262,7 +266,7 @@ async fn a_deleted_keys_addresses_are_free_and_its_phones_are_cut() {
 }
 
 /// Every pool address recorded: alice has .3 and `further` more from .4 on, each other key one of its own.
-fn full_pool(further: u8) -> Database {
+pub(super) fn full_pool(further: u8) -> Database {
     let mut db = Database::default();
     let alice = PasswordEntry {
         ip: pool(3),

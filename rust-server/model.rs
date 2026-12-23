@@ -54,6 +54,10 @@ pub struct RoutingRule {
     pub domains_is_whitelist: bool,
     pub ip_is_whitelist: bool,
     pub ips: Vec<String>,
+    /// Card p3-controls-server: in force whatever the user chose (an app that said `o1` holds to it). Out of the JSON while false,
+    /// so an existing rule keeps its `swgpanel_rule_id` and its line in an export
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub forced: bool,
 }
 
 /// The most entries one list of a rule may carry: the client refuses a longer one, and with it the whole rule
@@ -115,6 +119,10 @@ impl RoutingRule {
             if list.len() > ROUTING_LIST_MAX {
                 return Err(format!("В списке {what} {} записей; не больше {ROUTING_LIST_MAX}", list.len()));
             }
+        }
+        // card p3-controls-server: «everything through the VPN, no exceptions» is not offered as a forced rule
+        if self.forced && self.entries() == 0 && !self.template_domains {
+            return Err("В правиле, заданном сервером, ничего нет: добавьте приложения, домены или адреса".to_owned());
         }
         Ok(())
     }
@@ -203,6 +211,15 @@ pub struct PasswordEntry {
     /// by «Только DTLS» — the key that switch cuts; written at most once an hour
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrap_at: Option<i64>,
+    /// Card p3-controls-server: the last time (Unix s) a client of the key came without the word `o1`, and without a device id —
+    /// the keys «only apps that follow the restrictions» and «bind to device» would cut; each written at most once an hour
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_word_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_id_at: Option<i64>,
+    /// Card p3-controls-server: the devices that hold the key's places while «bind to device» is on (table `bound_devices`)
+    #[serde(skip)]
+    pub bound: Vec<crate::owner_controls::BoundDevice>,
 }
 
 /// B6b: the server's connections number until its owner sets one (the operator, 2026-11-23: a new peer starts at 3).
@@ -439,9 +456,27 @@ pub struct Database {
     /// traffic flush; none: not since the server's start
     #[serde(skip)]
     pub address_used: std::collections::HashMap<[u8; 4], i64>,
-    /// Card p3-limits-server, in memory only: when a key's further address was given back (`EXTRA_ADDRESS_REST_SECS`)
+    /// Card p3-limits-server, in memory only: when a key's further address was given back (`EXTRA_ADDRESS_REST_SECS`), and whose
+    /// it was: that key may have it again at once (`take_back_resting`)
     #[serde(skip)]
-    pub address_given_back: std::collections::HashMap<[u8; 4], i64>,
+    pub address_given_back: std::collections::HashMap<[u8; 4], (i64, String)>,
+    /// Card p3-controls-server: «only apps that follow the restrictions»; off by default. Meta row `strict_apps` ("1", only while
+    /// on), under `--desired` desired.json's `strict_apps`
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict_apps: bool,
+    /// Card p3-controls-server: «bind to device»; off by default. Meta row `bind_devices`, desired.json's `bind_devices`
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bind_devices: bool,
+    /// Card p3-controls-server: the client settings the owner fixed. Meta row `client_set` (JSON), desired.json's `client_set`
+    #[serde(default)]
+    pub client_set: crate::owner_controls::ClientSet,
+    /// Card p3-controls-server: when (Unix s) this server started noting `no_word_at` / `no_id_at`, at the first start of a build
+    /// that does: the panel says so while that is under 7 days old
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub words_since: i64,
+    /// Card p3-controls-server, in memory only: when a (key, device) was unbound (`UNBOUND_REST_SECS`)
+    #[serde(skip)]
+    pub unbound_at: std::collections::HashMap<(String, u128), i64>,
     /// «Звонки VK» of the server (plan VK-ACCOUNT-ENTRY §4a, §4c): "hashes" = «По хешам», "server" = «С сервера», anything
     /// else (empty) = «Свой звонок», the default; written into its links only when it is not the default (`calls=…`)
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -756,7 +791,19 @@ impl Database {
 
     /// Card p3-limits-server: whether an address was given back too short a time ago to be given again.
     fn address_rests(&self, address: &[u8; 4], now: i64) -> bool {
-        self.address_given_back.get(address).is_some_and(|at| (0..EXTRA_ADDRESS_REST_SECS).contains(&(now - at)))
+        self.address_given_back.get(address).is_some_and(|(at, _)| (0..EXTRA_ADDRESS_REST_SECS).contains(&(now - at)))
+    }
+
+    /// Card p3-controls-server: a further address `password` gave back a moment ago, which rests for every other key, is its own
+    /// again: with every other address recorded its phone would get none, and stop. The caller records it.
+    pub fn take_back_resting(&mut self, password: &str, held: &std::collections::HashSet<[u8; 4]>, now: i64) -> Option<[u8; 4]> {
+        let address = pool_addresses().find(|address| {
+            !held.contains(address)
+                && self.address_rests(address, now)
+                && self.address_given_back.get(address).is_some_and(|(_, whose)| whose == password)
+        })?;
+        self.address_given_back.remove(&address);
+        Some(address)
     }
 
     /// Card p3-limits-server: with fewer than [FREE_ADDRESSES_KEPT] pool addresses free (a resting one counts: it is on its
@@ -769,7 +816,7 @@ impl Database {
         started: i64,
         now: i64,
     ) -> Vec<(String, [u8; 4])> {
-        self.address_given_back.retain(|_, at| (0..EXTRA_ADDRESS_REST_SECS).contains(&(now - *at)));
+        self.address_given_back.retain(|_, (at, _)| (0..EXTRA_ADDRESS_REST_SECS).contains(&(now - *at)));
         let recorded: std::collections::HashSet<[u8; 4]> = self.passwords.values().flat_map(PasswordEntry::addresses).collect();
         let free = pool_addresses().filter(|address| !held.contains(address) && !recorded.contains(address)).count();
         let mut idle: Vec<(Option<i64>, [u8; 4], String)> = self
@@ -789,7 +836,7 @@ impl Database {
             if let Some(entry) = self.passwords.get_mut(password) {
                 entry.extra_ips.retain(|ip| crate::tun_device::parse_ipv4(ip) != Some(*address));
             }
-            self.address_given_back.insert(*address, now);
+            self.address_given_back.insert(*address, (now, password.clone()));
         }
         idle.into_iter().map(|(_, address, password)| (password, address)).collect()
     }
@@ -824,7 +871,7 @@ impl Database {
                     continue;
                 }
                 entry.extra_ips.remove(index);
-                self.address_given_back.extend(address.map(|address| (address, now())));
+                self.address_given_back.extend(address.map(|address| (address, (now(), password.clone()))));
                 excess -= 1;
                 changed = true;
             }
@@ -1538,7 +1585,16 @@ CREATE TABLE IF NOT EXISTS passwords (
     extra_ips      TEXT    NOT NULL DEFAULT '',
     old_app_at     INTEGER,
     clock_off_at   INTEGER,
-    wrap_at        INTEGER
+    wrap_at        INTEGER,
+    no_word_at     INTEGER,
+    no_id_at       INTEGER
+);
+CREATE TABLE IF NOT EXISTS bound_devices (
+    password TEXT    NOT NULL,
+    device   TEXT    NOT NULL,
+    bound_at INTEGER NOT NULL,
+    last_at  INTEGER NOT NULL,
+    PRIMARY KEY (password, device)
 );
 CREATE TABLE IF NOT EXISTS local_proxy_profiles (
     id         TEXT PRIMARY KEY,
@@ -1574,7 +1630,8 @@ CREATE TABLE IF NOT EXISTS routing_rules (
     direct_domains       TEXT NOT NULL DEFAULT '[]',
     domains_is_whitelist INTEGER NOT NULL DEFAULT 0,
     ip_is_whitelist      INTEGER NOT NULL DEFAULT 0,
-    ips_json             TEXT NOT NULL DEFAULT '[]'
+    ips_json             TEXT NOT NULL DEFAULT '[]',
+    forced               INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS notices (
     id         TEXT PRIMARY KEY,
@@ -1721,6 +1778,11 @@ fn ensure_routing_rule_columns(connection: &Connection) -> Result<()> {
             )
             .context("add ips_json column")?;
     }
+    if !columns.iter().any(|column| column == "forced") {
+        connection
+            .execute("ALTER TABLE routing_rules ADD COLUMN forced INTEGER NOT NULL DEFAULT 0", [])
+            .context("add forced column")?;
+    }
     Ok(())
 }
 
@@ -1822,7 +1884,7 @@ fn ensure_password_columns(connection: &Connection) -> Result<()> {
     }
     // card p3-ice-in-channel (and p3-server-panel-fixes' wrap_at): NULL = never seen; swg-noded reads the store by named
     // columns, so new ones are invisible to it
-    for column in ["old_app_at", "clock_off_at", "wrap_at"] {
+    for column in ["old_app_at", "clock_off_at", "wrap_at", "no_word_at", "no_id_at"] {
         if !columns.iter().any(|existing| existing == column) {
             connection
                 .execute(&format!("ALTER TABLE passwords ADD COLUMN {column} INTEGER"), [])
@@ -1929,6 +1991,11 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
         ("main_clock_off_at", optional_time(db.main_clock_off_at)),
         ("main_wrap_at", optional_time(db.main_wrap_at)),
         ("device_limit", db.device_limit.map(|limit| limit.to_string())),
+        // card p3-controls-server: a row only while something is on or set (none: off, as in a store from before)
+        ("strict_apps", db.strict_apps.then(|| "1".to_owned())),
+        ("bind_devices", db.bind_devices.then(|| "1".to_owned())),
+        ("client_set", db.client_set.stored()),
+        ("words_since", (db.words_since != 0).then(|| db.words_since.to_string())),
         // card p3-link-titles: only while not the default; an empty template is a row of its own (no titles)
         ("link_title", db.link_title.clone()),
         // card p3-swg-server: the accounts' state for the swg panel, only under --desired (empty otherwise: no row)
@@ -2072,8 +2139,8 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
             .prepare(
                 "INSERT INTO routing_rules (
                     id, name, is_whitelist, packages_json, template_domains, direct_domains,
-                    domains_is_whitelist, ip_is_whitelist, ips_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                    domains_is_whitelist, ip_is_whitelist, ips_json, forced
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                  ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
                     is_whitelist = excluded.is_whitelist,
@@ -2082,7 +2149,8 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
                     direct_domains = excluded.direct_domains,
                     domains_is_whitelist = excluded.domains_is_whitelist,
                     ip_is_whitelist = excluded.ip_is_whitelist,
-                    ips_json = excluded.ips_json",
+                    ips_json = excluded.ips_json,
+                    forced = excluded.forced",
             )
             .context("prepare routing_rules insert")?;
         for rule in db.routing_rules.values() {
@@ -2101,6 +2169,7 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
                     i64::from(rule.domains_is_whitelist),
                     i64::from(rule.ip_is_whitelist),
                     ips,
+                    i64::from(rule.forced),
                 ])
                 .with_context(|| format!("write routing rule {}", rule.id))?;
         }
@@ -2112,8 +2181,8 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
                     password, ip, expires_at, down_bytes, up_bytes,
                     vk_hash, ports, is_deactivated, name, vk_hashes, vk_token_enabled,
                     dtls_port, wg_port, local_port, group_id, routing_rule_id, sub_uuid, workers, device_limit,
-                    old_app_at, clock_off_at, wrap_at, extra_ips
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+                    old_app_at, clock_off_at, wrap_at, extra_ips, no_word_at, no_id_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
                 ON CONFLICT(password) DO UPDATE SET
                     ip = excluded.ip,
                     expires_at = excluded.expires_at,
@@ -2136,7 +2205,9 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
                     old_app_at = excluded.old_app_at,
                     clock_off_at = excluded.clock_off_at,
                     wrap_at = excluded.wrap_at,
-                    extra_ips = excluded.extra_ips",
+                    extra_ips = excluded.extra_ips,
+                    no_word_at = excluded.no_word_at,
+                    no_id_at = excluded.no_id_at",
             )
             .context("prepare passwords insert")?;
         for (password, entry) in &db.passwords {
@@ -2165,8 +2236,24 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
                     entry.clock_off_at,
                     entry.wrap_at,
                     entry.extra_ips.join(","),
+                    entry.no_word_at,
+                    entry.no_id_at,
                 ])
                 .with_context(|| format!("write password {}", secret_tag(password)))?;
+        }
+    }
+    // card p3-controls-server: the bindings are few and only while the switch is on: written anew, in the same transaction
+    transaction.execute("DELETE FROM bound_devices", []).context("clear bound devices")?;
+    {
+        let mut insert = transaction
+            .prepare("INSERT INTO bound_devices (password, device, bound_at, last_at) VALUES (?1, ?2, ?3, ?4)")
+            .context("prepare bound_devices insert")?;
+        for (password, entry) in &db.passwords {
+            for bound in &entry.bound {
+                insert
+                    .execute(rusqlite::params![password, crate::owner_controls::device_hex(bound.device), bound.bound_at, bound.last_at])
+                    .with_context(|| format!("write a bound device of {}", secret_tag(password)))?;
+            }
         }
     }
     for profile_id in existing_row_keys(&transaction, "SELECT id FROM local_proxy_profiles")? {
@@ -2278,6 +2365,10 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                 "main_wrap_at" => db.main_wrap_at = value.parse().ok(),
                 // a row that is no number is still a row: the one-time reading has been done
                 "device_limit" => db.device_limit = Some(value.parse().unwrap_or(DEFAULT_DEVICE_LIMIT)),
+                "strict_apps" => db.strict_apps = value == "1",
+                "bind_devices" => db.bind_devices = value == "1",
+                "client_set" => db.client_set = crate::owner_controls::ClientSet::from_stored(&value),
+                "words_since" => db.words_since = value.parse().unwrap_or(0),
                 "link_title" => db.set_link_title(value),
                 _ => {}
             }
@@ -2297,7 +2388,7 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                 "SELECT password, ip, expires_at, down_bytes, up_bytes,
                         vk_hash, ports, is_deactivated, name, vk_hashes, vk_token_enabled,
                         dtls_port, wg_port, local_port, group_id, routing_rule_id, sub_uuid, workers, device_limit,
-                        old_app_at, clock_off_at, wrap_at, extra_ips
+                        old_app_at, clock_off_at, wrap_at, extra_ips, no_word_at, no_id_at
                  FROM passwords",
             )
             .context("prepare passwords select")?;
@@ -2353,8 +2444,27 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                     .filter(|ip| !ip.is_empty())
                     .map(str::to_owned)
                     .collect(),
+                no_word_at: row.get::<_, Option<i64>>(23).ok().flatten(),
+                no_id_at: row.get::<_, Option<i64>>(24).ok().flatten(),
+                bound: Vec::new(),
             };
             db.passwords.insert(password, entry);
+        }
+        // card p3-controls-server: a row whose key is gone (2.6.0, run on the store in between, deletes keys only) is dropped
+        let mut select = connection
+            .prepare("SELECT password, device, bound_at, last_at FROM bound_devices ORDER BY bound_at, device")
+            .context("prepare bound_devices select")?;
+        let mut rows = select.query([]).context("read bound_devices")?;
+        while let Some(row) = rows.next()? {
+            let password: String = row.get(0).context("read bound password")?;
+            let device: String = row.get(1).context("read bound device")?;
+            if let (Some(entry), Some(device)) = (db.passwords.get_mut(&password), crate::owner_controls::device_from_hex(&device)) {
+                entry.bound.push(crate::owner_controls::BoundDevice {
+                    device,
+                    bound_at: row.get(2).context("read bound_at")?,
+                    last_at: row.get(3).context("read bound last_at")?,
+                });
+            }
         }
         let mut names_by_group: std::collections::HashMap<
             String,
@@ -2422,7 +2532,7 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
         let mut select = connection
             .prepare(
                 "SELECT id, name, is_whitelist, packages_json, template_domains, direct_domains,
-                        domains_is_whitelist, ip_is_whitelist, ips_json
+                        domains_is_whitelist, ip_is_whitelist, ips_json, forced
                  FROM routing_rules",
             )
             .context("prepare routing_rules select")?;
@@ -2453,6 +2563,7 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                     domains_is_whitelist,
                     ip_is_whitelist,
                     ips,
+                    forced: row.get::<_, i64>(9).unwrap_or(0) != 0,
                 },
             );
         }

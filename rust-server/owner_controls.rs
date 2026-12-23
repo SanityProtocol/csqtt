@@ -1,0 +1,185 @@
+// SPDX-FileCopyrightText: 2026 SanityProtocol
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+//
+// Card p3-controls-server (2.6.1, owner controls O2): what the server's owner sets for its clients beyond a key's limits — the
+// client settings the owner fixes, «only apps that follow the restrictions» and «bind to device». Both switches are off unless
+// switched on; with nothing set here every client is answered as before the card. The owner's main password has no row, and
+// neither switch reaches it: callers ask only for a key of `Database::passwords`.
+
+use crate::model::Database;
+use serde::{Deserialize, Serialize};
+
+/// The refusal every core before the card ends its run on, whatever its version (2.5.3's knows no `device_limit`).
+pub const DENIED_DEACTIVATED: &str = "DENIED:deactivated";
+/// 2.6.0 stops on it.
+pub const DENIED_DEVICE_LIMIT: &str = "DENIED:device_limit";
+/// Only for a client that said `o1`: an older core takes a refusal it does not know for one that may pass, and tries again.
+pub const DENIED_DEVICE_BOUND: &str = "DENIED:device_bound";
+
+/// How long an unbound device is refused: its app connects again by itself and would take the place back first.
+pub const UNBOUND_REST_SECS: i64 = 600;
+/// How long `no_word_at` / `no_id_at` stands before it is written again, as `old_app_at`.
+const NOTE_SECS: i64 = 3_600;
+
+/// The settings the owner fixed for every client of the server; what is not here the user chooses. Sent in HASHES as `set` to a
+/// client that said `o1`, stored as this JSON in the meta row `client_set`, read from desired.json's `client_set`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClientSet {
+    /// the server's own way of calls (`vk_calls`)
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub calls: bool,
+    /// the server's own provider (`prov`)
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub prov: bool,
+    /// 0: «Динамически»; 3–100: that many
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub streams: Option<u32>,
+    /// the server's DNS
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dns: bool,
+    /// «Локальная сеть напрямую»
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lan: Option<bool>,
+}
+
+impl ClientSet {
+    pub fn streams_ok(&self) -> bool {
+        self.streams.is_none_or(|streams| streams == 0 || (3..=100).contains(&streams))
+    }
+
+    /// A count no client could take is no setting.
+    pub fn cleaned(mut self) -> Self {
+        if !self.streams_ok() {
+            self.streams = None;
+        }
+        self
+    }
+
+    /// The meta row's value; none: nothing is set.
+    pub fn stored(&self) -> Option<String> {
+        (*self != Self::default()).then(|| serde_json::to_string(self).ok()).flatten()
+    }
+
+    pub fn from_stored(value: &str) -> Self {
+        serde_json::from_str::<Self>(value).unwrap_or_default().cleaned()
+    }
+
+    pub fn from_desired(value: &serde_json::Value) -> Self {
+        Self::deserialize(value).unwrap_or_default().cleaned()
+    }
+}
+
+/// A device that holds one of its key's places (table `bound_devices`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoundDevice {
+    pub device: u128,
+    pub bound_at: i64,
+    /// when a run of the device last connected; not kept up while it is on
+    pub last_at: i64,
+}
+
+/// A device id as the client sends it and the store, the panels and desired.json write it: 32 lowercase hex digits.
+pub fn device_hex(device: u128) -> String {
+    format!("{device:032x}")
+}
+
+pub fn device_from_hex(hex: &str) -> Option<u128> {
+    (hex.len() == 32 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())).then(|| u128::from_str_radix(hex, 16).ok()).flatten()
+}
+
+/// desired.json's `unbind`: `<device id>@<bound_at>`, one exact binding.
+pub fn parse_unbind(text: &str) -> Option<(u128, i64)> {
+    let (device, bound_at) = text.split_once('@')?;
+    Some((device_from_hex(device)?, bound_at.parse().ok()?))
+}
+
+impl Database {
+    /// Whether the owner's switches turn a client of `key` away, and the refusal it stops on. `device`: none for an app that sends
+    /// no id. `follows`: it said `o1` — which also promises an id, so without one the word does not count. Asked before the key's
+    /// limit is looked at, so that a device with no place never makes a bound one give way.
+    pub fn turns_away(&self, key: &str, device: Option<u128>, follows: bool, now: i64) -> Option<&'static str> {
+        if self.strict_apps && !(follows && device.is_some()) {
+            return Some(DENIED_DEACTIVATED);
+        }
+        if !self.bind_devices {
+            return None;
+        }
+        let Some(device) = device else {
+            return Some(DENIED_DEACTIVATED);
+        };
+        let entry = self.passwords.get(key)?;
+        if entry.bound.iter().any(|bound| bound.device == device) {
+            return None;
+        }
+        let rests = self
+            .unbound_at
+            .get(&(key.to_owned(), device))
+            .is_some_and(|at| (0..UNBOUND_REST_SECS).contains(&(now - at)));
+        let places = self.device_limit_of(entry, crate::swgpanel::run_by_swg()) as usize;
+        (rests || entry.bound.len() >= places).then_some(if follows { DENIED_DEVICE_BOUND } else { DENIED_DEVICE_LIMIT })
+    }
+
+    /// Notes a key's client that a switch would cut — one without the word (or without the id it promises), one without an id — for
+    /// the list the owner sees before switching it on; at most once an hour a key. Returns whether the store changed.
+    pub fn note_unfollowing(&mut self, key: &str, device: Option<u128>, follows: bool, now: i64) -> bool {
+        let Some(entry) = self.passwords.get_mut(key) else {
+            return false;
+        };
+        let mut changed = false;
+        for (seen, at) in [(!follows || device.is_none(), &mut entry.no_word_at), (device.is_none(), &mut entry.no_id_at)] {
+            if seen && at.is_none_or(|at| now.saturating_sub(at) >= NOTE_SECS) {
+                *at = Some(now);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// An admitted device takes its place, or keeps it: `connects` — a new run of it — is when it was last seen. Returns whether
+    /// the store changed. The caller has asked [Self::turns_away] under the same lock.
+    pub fn bind_device(&mut self, key: &str, device: u128, connects: bool, now: i64) -> bool {
+        if !self.bind_devices {
+            return false;
+        }
+        let Some(entry) = self.passwords.get_mut(key) else {
+            return false;
+        };
+        match entry.bound.iter_mut().find(|bound| bound.device == device) {
+            Some(bound) if connects => bound.last_at = now,
+            Some(_) => return false,
+            None => entry.bound.push(BoundDevice { device, bound_at: now, last_at: now }),
+        }
+        true
+    }
+
+    /// Takes one exact binding away and refuses its device for [UNBOUND_REST_SECS]; false: the key has no such binding (it was
+    /// taken away already, or the device was bound again since), and nothing changes. The caller ends the device's sessions.
+    pub fn unbind_device(&mut self, key: &str, device: u128, bound_at: i64, now: i64) -> bool {
+        let Some(entry) = self.passwords.get_mut(key) else {
+            return false;
+        };
+        let before = entry.bound.len();
+        entry.bound.retain(|bound| (bound.device, bound.bound_at) != (device, bound_at));
+        if entry.bound.len() == before {
+            return false;
+        }
+        self.unbound_at.retain(|_, at| (0..UNBOUND_REST_SECS).contains(&(now - *at)));
+        self.unbound_at.insert((key.to_owned(), device), now);
+        true
+    }
+
+    /// «Bind to device»: going off forgets every binding. Returns whether anything changed.
+    pub fn set_bind_devices(&mut self, on: bool) -> bool {
+        let mut changed = self.bind_devices != on;
+        self.bind_devices = on;
+        if !on {
+            self.unbound_at.clear();
+            for entry in self.passwords.values_mut().filter(|entry| !entry.bound.is_empty()) {
+                entry.bound.clear();
+                changed = true;
+            }
+        }
+        changed
+    }
+}

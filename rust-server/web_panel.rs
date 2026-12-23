@@ -5,6 +5,7 @@ use crate::{
         self, ClientGroup, PasswordEntry, RoutingRule, is_expired, now, random_password,
         random_token,
     },
+    owner_controls::{ClientSet, device_from_hex, device_hex},
     protocol, read_unpoison,
 };
 use axum::{
@@ -122,6 +123,14 @@ struct SettingsRequest {
     /// their group's
     #[serde(default)]
     device_limit: Option<u32>,
+    /// Card p3-controls-server: «only apps that follow the restrictions», «bind to device» (off forgets the bindings), and the
+    /// client settings the owner fixed — the whole set, each key only when it is fixed
+    #[serde(default)]
+    strict_apps: Option<bool>,
+    #[serde(default)]
+    bind_devices: Option<bool>,
+    #[serde(default)]
+    client_set: Option<ClientSet>,
 }
 
 /// The preview of «Название подключения» (card p3-link-titles): a template not stored
@@ -374,6 +383,9 @@ struct ClientInfo {
     /// Card p3-limits-server: its own number; none: `device_limit` is its group's or the server's
     #[serde(default)]
     device_limit_own: Option<u32>,
+    /// Card p3-controls-server: the devices that hold its places, only while «bind to device» is on
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bound_devices: Option<Vec<BoundInfo>>,
     /// The owner's main password. The panel opens the owner's sheet for it: the server neither renames it, nor ends
     /// its term, nor deletes it, nor switches it off (the last two answer 404).
     is_owner: bool,
@@ -591,10 +603,42 @@ fn make_entry_link(
     make_client_link(host, port, password, own, token_mode, owner, db.vk_calls(), &crate::teams_links::link_calls(db), &link_title(db, Some(entry), host))
 }
 
+/// Card p3-controls-server: a device that holds a place of its key, as the panels name it back to unbind it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+struct BoundInfo {
+    device: String,
+    bound_at: i64,
+    #[serde(default)]
+    last_at: i64,
+}
+
+fn bound_info(db: &model::Database, entry: &PasswordEntry) -> Option<Vec<BoundInfo>> {
+    db.bind_devices.then(|| {
+        let bound = entry.bound.iter();
+        bound.map(|b| BoundInfo { device: device_hex(b.device), bound_at: b.bound_at, last_at: b.last_at }).collect()
+    })
+}
+
+/// Card p3-controls-server: the body of «unbind»: none — the old call, which only ends the key's sessions; one exact binding — that
+/// device is unbound, cut and refused for a while. `Ok(Some(done))`: false when the key has no such binding (any more).
+async fn unbind_asked(state: &WebState, password: &str, body: &[u8]) -> Result<Option<bool>, &'static str> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
+    let asked = serde_json::from_slice::<BoundInfo>(body).map_err(|_| "device and bound_at are required")?;
+    let device = device_from_hex(&asked.device).ok_or("device must be 32 hex digits")?;
+    Ok(Some(crate::protocol::unbind_device(&state.app, password, device, asked.bound_at).await))
+}
+
 /// Whether this server's links carry keys our app alone reads (card p3-swg-server §4): the way of calls, the server's VK
 /// Teams links and Dion room, the provider. MCRF Android 2.1.1 refuses a link with any key it does not know
 /// (CsqttLinkQuery.kt: `v host peer password hashes token workers name`), so a client on another app needs a link without them.
+///
+/// Card p3-controls-server: under «only apps that follow the restrictions» no other app is let in, so no link is offered for one.
 fn links_carry_app_keys(db: &model::Database) -> bool {
+    if db.strict_apps {
+        return false;
+    }
     db.vk_calls() != model::VK_CALLS_OWN || crate::teams_links::link_calls(db) != crate::teams_links::LinkCalls::default()
 }
 
@@ -1467,7 +1511,29 @@ async fn settings_get(State(state): State<WebState>) -> impl IntoResponse {
         "peer_port": state.app.listen.port(),
         "restart_required": db.main_password != state.app.startup_main_password,
         "ice_lock": ice_lock_view(&db, &state.app, now()),
+        // card p3-controls-server
+        "strict_apps": switch_view(&db, db.strict_apps, |entry| entry.no_word_at, now()),
+        "bind_devices": switch_view(&db, db.bind_devices, |entry| entry.no_id_at, now()),
+        "client_set": &db.client_set,
     }))
+}
+
+/// Card p3-controls-server: one of the owner's two switches for the panel, as «Защита от сканеров»: the keys it would cut, each
+/// with when a client it turns away last came in the last 7 days, most recent first, and since when the server notes them. The
+/// owner's main password is exempt, and is not among them.
+fn switch_view(db: &model::Database, on: bool, seen: impl Fn(&PasswordEntry) -> Option<i64>, now: i64) -> serde_json::Value {
+    let mut keys: Vec<(i64, &str)> = db
+        .passwords
+        .iter()
+        .filter(|(password, _)| **password != db.main_password)
+        .filter_map(|(_, entry)| Some((seen(entry).filter(|at| now.saturating_sub(*at) < ICE_LIST_SECS)?, entry.name.as_str())))
+        .collect();
+    keys.sort_by_key(|(at, name)| (std::cmp::Reverse(*at), *name));
+    serde_json::json!({
+        "on": on,
+        "keys": keys.iter().map(|(at, name)| serde_json::json!({ "name": name, "at": at })).collect::<Vec<_>>(),
+        "since": db.words_since,
+    })
 }
 
 /// Card p3-ice-in-channel (plan §3b.2): how far back the lock's list looks.
@@ -1719,6 +1785,9 @@ async fn settings_post(
     {
         return (StatusCode::BAD_REQUEST, "device_limit must be between 1 and 100").into_response();
     }
+    if request.client_set.as_ref().is_some_and(|set| !set.streams_ok()) {
+        return (StatusCode::BAD_REQUEST, "client_set.streams must be 0 or between 3 and 100").into_response();
+    }
     let requested_auto_restart_interval = request.auto_restart_interval_hours;
     let (revision, retired_main_password, applied_dns) = {
         let mut db = state.app.db.write().await;
@@ -1766,6 +1835,15 @@ async fn settings_post(
         if let Some(template) = request.link_title {
             db.set_link_title(template);
         }
+        if let Some(on) = request.strict_apps {
+            db.strict_apps = on;
+        }
+        if let Some(on) = request.bind_devices {
+            db.set_bind_devices(on);
+        }
+        if let Some(set) = request.client_set {
+            db.client_set = set;
+        }
         (
             state.app.db_persistence.submit(db.clone()),
             retired_main_password,
@@ -1797,6 +1875,16 @@ async fn settings_post(
     if let Some(on) = request.dtls_only {
         state.app.dtls_only.store(!state.app.db.read().await.dtls_only_off, Ordering::Relaxed);
         log_event(&state.app, "INFO", "ICE", if on { "WRAP выключен: только DTLS" } else { "WRAP включён" });
+    }
+    // card p3-controls-server: from the change of the store on no such client is let in; those that are in go now
+    if let Some(on) = request.strict_apps {
+        if on {
+            crate::protocol::drop_unfollowing_sessions(&state.app).await;
+        }
+        log_event(&state.app, "INFO", "SESSION", if on { "Только приложения, которые соблюдают ограничения: включено" } else { "Только приложения, которые соблюдают ограничения: выключено" });
+    }
+    if let Some(on) = request.bind_devices {
+        log_event(&state.app, "INFO", "SESSION", if on { "Привязка к устройству включена" } else { "Привязка к устройству выключена" });
     }
     // the way or the provider changed: the keeper looks at once — the server's VK Teams links (only under «По ссылкам»,
     // D21) and its Dion room (card p3-dion)
@@ -2001,6 +2089,7 @@ fn entry_client_info(
         workers: entry.workers,
         device_limit: Some(db.device_limit_of(entry, crate::swgpanel::run_by_swg())),
         device_limit_own: entry.device_limit,
+        bound_devices: bound_info(db, entry),
         is_owner: false,
     }
 }
@@ -2041,6 +2130,7 @@ fn owner_client_info(
         workers: db.main_workers,
         device_limit: None,
         device_limit_own: None,
+        bound_devices: None,
         is_owner: true,
     }
 }
@@ -2463,7 +2553,12 @@ async fn client_toggle(State(state): State<WebState>, Path(password): Path<Strin
     StatusCode::OK.into_response()
 }
 
-async fn client_unbind(State(state): State<WebState>, Path(password): Path<String>) -> Response {
+async fn client_unbind(State(state): State<WebState>, Path(password): Path<String>, body: axum::body::Bytes) -> Response {
+    match unbind_asked(&state, &password, &body).await {
+        Err(message) => return (StatusCode::BAD_REQUEST, message).into_response(),
+        Ok(Some(done)) => return Json(serde_json::json!({ "ok": true, "unbound": done })).into_response(),
+        Ok(None) => {}
+    }
     crate::protocol::drop_password_sessions(&state.app, &password);
     crate::protocol::forget_idle_password_epoch(&state.app, &password);
     StatusCode::OK.into_response()
@@ -4320,7 +4415,7 @@ async fn group_admin_data_get(
         if p_entry.group_id == group.id {
             let link = make_entry_link(&host, peer_port, _pass, p_entry, &db);
             let link_plain = make_entry_link_plain(&host, peer_port, _pass, p_entry, &db);
-            clients.push(serde_json::json!({
+            let mut client = serde_json::json!({
                 "password": _pass,
                 "name": p_entry.name,
                 "expires": p_entry.expires_at,
@@ -4341,7 +4436,12 @@ async fn group_admin_data_get(
                 "device_limit": db.device_limit_of(p_entry, crate::swgpanel::run_by_swg()),
                 "link": link,
                 "link_plain": link_plain,
-            }));
+            });
+            // card p3-controls-server: only while «bind to device» is on
+            if let Some(bound) = bound_info(&db, p_entry) {
+                client["bound_devices"] = serde_json::json!(bound);
+            }
+            clients.push(client);
         }
     }
     (
@@ -4629,6 +4729,7 @@ async fn group_admin_client_extend(
 async fn group_admin_client_unbind(
     State(state): State<WebState>,
     Path((admin_uuid, password)): Path<(String, String)>,
+    body: axum::body::Bytes,
 ) -> Response {
     let db = state.app.db.read().await;
     let Some(group) = db
@@ -4646,6 +4747,11 @@ async fn group_admin_client_unbind(
         return (StatusCode::FORBIDDEN, "forbidden").into_response();
     }
     drop(db);
+    match unbind_asked(&state, &password, &body).await {
+        Err(message) => return (StatusCode::BAD_REQUEST, message).into_response(),
+        Ok(Some(done)) => return (StatusCode::OK, Json(serde_json::json!({ "ok": true, "unbound": done }))).into_response(),
+        Ok(None) => {}
+    }
     crate::protocol::drop_password_sessions(&state.app, &password);
     crate::protocol::forget_idle_password_epoch(&state.app, &password);
     let _ = refresh_credentials_report(&state).await;
@@ -4792,6 +4898,7 @@ struct RoutingRuleInfo {
     ip_is_whitelist: bool,
     ip_mode: String,
     ips: Vec<String>,
+    forced: bool,
     assigned_groups: Vec<String>,
     target_group_ids: Vec<String>,
     assigned_clients: Vec<String>,
@@ -4843,6 +4950,7 @@ async fn routing_rules_get(State(state): State<WebState>) -> Response {
                 "blacklist".to_string()
             },
             ips: rule.ips.clone(),
+            forced: rule.forced,
             assigned_groups: assigned_groups.clone(),
             target_group_ids: assigned_groups,
             assigned_clients: assigned_clients.clone(),
@@ -4890,6 +4998,9 @@ struct CreateRoutingRuleRequest {
     ip_is_whitelist: bool,
     #[serde(default)]
     ips: Vec<String>,
+    /// Card p3-controls-server: in force whatever the user chose; absent: off (create) or the stored mark kept (update)
+    #[serde(default)]
+    forced: Option<bool>,
     #[serde(default)]
     assigned_groups: Vec<String>,
     #[serde(default)]
@@ -4951,6 +5062,7 @@ async fn routing_rules_create(
         domains_is_whitelist,
         ip_is_whitelist,
         ips: request.ips,
+        forced: request.forced.unwrap_or(false),
     };
     if let Err(message) = rule.check_for_save() {
         return (StatusCode::BAD_REQUEST, message).into_response();
@@ -5030,15 +5142,17 @@ async fn routing_rules_update(
         domains_is_whitelist,
         ip_is_whitelist,
         ips: request.ips,
+        forced: false,
     };
-    if let Err(message) = candidate.check_for_save() {
-        return (StatusCode::BAD_REQUEST, message).into_response();
-    }
     let revision = {
         let mut db = state.app.db.write().await;
         let Some(rule) = db.routing_rules.get_mut(&id) else {
             return StatusCode::NOT_FOUND.into_response();
         };
+        candidate.forced = request.forced.unwrap_or(rule.forced);
+        if let Err(message) = candidate.check_for_save() {
+            return (StatusCode::BAD_REQUEST, message).into_response();
+        }
         *rule = candidate;
 
         for group in db.groups.values_mut() {
@@ -9367,7 +9481,7 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <div class="api-card-body">
                     <p style="font-size: 12px; color: var(--text-muted);">
-                        Сбрасывает эпоху пароля и активные сессии клиента, позволяя подключиться заново.
+                        Сбрасывает эпоху пароля и активные сессии клиента, позволяя подключиться заново. С телом <code>{ "device": "…", "bound_at": … }</code> (из <code>bound_devices</code> ключа, пока включена привязка к устройству) отвязывает одно устройство: оно отключается и 10 минут не принимается. Ответ: <code>{ "ok": true, "unbound": true }</code>.
                     </p>
                 </div>
             </div>
@@ -9845,7 +9959,7 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <div class="api-card-body">
                     <p style="font-size: 12px; color: var(--text-muted);">
-                        Получение и сохранение настроек: главный пароль, DNS, интервал автоперезапуска, ссылки VK сервера (<code>vk_hashes</code>), звонки (<code>vk_calls</code>: own, hashes, server), провайдер (<code>prov</code>: vk, dion), защита от сканеров (<code>ice_lock</code> — проверка по DTLS, <code>dtls_only</code> — только DTLS), подключений одновременно у ключей без своего значения (<code>device_limit</code>: 1–100), название подключения (<code>link_title</code>: шаблон с <code>{client}</code>, <code>{group}</code>, <code>{server}</code>; <code>{client}</code> — имя клиента, по умолчанию; пустой — без названия). GET также отдаёт ссылки VK Teams и комнату Dion сервера. <code>POST /api/settings/link-title-preview</code> с <code>{"link_title": …}</code> возвращает пример названия, не сохраняя шаблон.
+                        Получение и сохранение настроек: главный пароль, DNS, интервал автоперезапуска, ссылки VK сервера (<code>vk_hashes</code>), звонки (<code>vk_calls</code>: own, hashes, server), провайдер (<code>prov</code>: vk, dion), защита от сканеров (<code>ice_lock</code> — проверка по DTLS, <code>dtls_only</code> — только DTLS), подключений одновременно у ключей без своего значения (<code>device_limit</code>: 1–100), только приложения, которые соблюдают ограничения (<code>strict_apps</code>), привязка к устройству (<code>bind_devices</code>), настройки клиентов, заданные сервером (<code>client_set</code>: <code>{ "calls": true, "prov": true, "streams": 0, "dns": true, "lan": false }</code>, только заданные), название подключения (<code>link_title</code>: шаблон с <code>{client}</code>, <code>{group}</code>, <code>{server}</code>; <code>{client}</code> — имя клиента, по умолчанию; пустой — без названия). GET также отдаёт ссылки VK Teams и комнату Dion сервера. <code>POST /api/settings/link-title-preview</code> с <code>{"link_title": …}</code> возвращает пример названия, не сохраняя шаблон.
                     </p>
                 </div>
             </div>
@@ -15350,6 +15464,115 @@ pub(crate) mod tests {
             assert_eq!((db.passwords["with-own-number-1"].device_limit, db.device_limit), (own, servers));
             let _ = std::fs::remove_dir_all(&other.config_dir);
         }
+        let _ = std::fs::remove_dir_all(&app.config_dir);
+    }
+
+    /// Card p3-controls-server: the two switches, the client settings, the forced mark and an exact unbind through the API.
+    #[tokio::test]
+    async fn the_owners_controls_through_the_api() {
+        use axum::extract::{Path, State};
+        use axum::{Json, response::IntoResponse};
+        let app = router_app("");
+        let state = || super::WebState { app: app.clone() };
+        let (ok, bad) = (axum::http::StatusCode::OK, axum::http::StatusCode::BAD_REQUEST);
+        async fn body(response: axum::response::Response) -> serde_json::Value {
+            serde_json::from_slice(&axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap()
+        }
+        fn read<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Json<T> {
+            Json(serde_json::from_value(value).unwrap())
+        }
+        let settings = |value: serde_json::Value| super::settings_post(State(state()), read(value));
+        let shown = || async { body(super::settings_get(State(state())).await.into_response()).await };
+        let now = crate::model::now();
+        {
+            let mut db = app.db.write().await;
+            db.vk_calls = crate::model::VK_CALLS_SERVER.into();
+            db.words_since = 5;
+            for (password, name, no_word_at, no_id_at) in [
+                ("alice-password-1", "Алиса", Some(now - 60), None),
+                ("bob-password-001", "Боб", Some(now - 30), Some(now - 30)),
+                ("carol-password-1", "Карина", Some(now - 8 * 86_400), None),
+            ] {
+                let entry = crate::model::PasswordEntry {
+                    name: name.into(),
+                    group_id: "g1".into(),
+                    ip: "10.66.67.3".into(),
+                    device_limit: Some(1),
+                    no_word_at,
+                    no_id_at,
+                    ..Default::default()
+                };
+                db.passwords.insert(password.into(), entry);
+            }
+        }
+        let first = shown().await;
+        assert_eq!(first["strict_apps"], serde_json::json!({"on": false, "since": 5, "keys": [{"name": "Боб", "at": now - 30}, {"name": "Алиса", "at": now - 60}]}));
+        assert_eq!(first["bind_devices"], serde_json::json!({"on": false, "since": 5, "keys": [{"name": "Боб", "at": now - 30}]}));
+        assert_eq!(first["client_set"], serde_json::json!({}));
+        let key = || async {
+            let db = app.db.read().await;
+            super::entry_client_info(&db, "203.0.113.5", 46000, 0, "alice-password-1", &db.passwords["alice-password-1"])
+        };
+        assert!(key().await.link_plain.is_some());
+        assert!(serde_json::to_value(key().await).unwrap().get("bound_devices").is_none(), "nothing new while it is off");
+
+        assert_eq!(settings(serde_json::json!({"client_set": {"streams": 2}})).await.status(), bad);
+        assert_eq!(settings(serde_json::json!({"client_set": {"streams": 101}})).await.status(), bad);
+        let set = serde_json::json!({"prov": true, "streams": 3, "lan": false});
+        assert_eq!(settings(serde_json::json!({"client_set": set, "strict_apps": true, "bind_devices": true})).await.status(), ok);
+        // a save of something else keeps all three
+        assert_eq!(settings(serde_json::json!({"device_limit": 2})).await.status(), ok);
+        let on = shown().await;
+        assert_eq!((&on["strict_apps"]["on"], &on["bind_devices"]["on"], &on["client_set"]), (&true.into(), &true.into(), &set));
+        assert!(key().await.link_plain.is_none(), "no link is offered for an app that would be refused");
+
+        app.db.write().await.bind_device("alice-password-1", 0xa, true, 1_000);
+        let named = "0000000000000000000000000000000a";
+        assert_eq!(
+            serde_json::to_value(key().await).unwrap()["bound_devices"],
+            serde_json::json!([{"device": named, "bound_at": 1_000, "last_at": 1_000}])
+        );
+        let unbind = |value: Option<serde_json::Value>| {
+            let sent = value.map(|value| value.to_string()).unwrap_or_default();
+            super::client_unbind(State(state()), Path("alice-password-1".to_owned()), sent.into())
+        };
+        // the old call, with no body, ends the key's sessions and unbinds nothing
+        assert_eq!(unbind(None).await.status(), ok);
+        assert_eq!(app.db.read().await.passwords["alice-password-1"].bound.len(), 1);
+        for wrong in [serde_json::json!({}), serde_json::json!({"device": "a", "bound_at": 1_000}), serde_json::json!({"device": named})] {
+            assert_eq!(unbind(Some(wrong)).await.status(), bad);
+        }
+        let exact = || Some(serde_json::json!({"device": named, "bound_at": 1_000}));
+        assert_eq!(body(unbind(Some(serde_json::json!({"device": named, "bound_at": 999}))).await).await["unbound"], false);
+        assert_eq!(body(unbind(exact()).await).await["unbound"], true);
+        assert_eq!(body(unbind(exact()).await).await["unbound"], false, "a second time it does nothing");
+        assert!(app.db.read().await.passwords["alice-password-1"].bound.is_empty());
+
+        // the group's admin: their own group's keys only
+        app.db.write().await.bind_device("bob-password-001", 0xb, true, 2_000);
+        app.db.write().await.passwords.get_mut("carol-password-1").unwrap().group_id.clear();
+        let by_admin = |password: &'static str| {
+            let sent = serde_json::json!({"device": "0000000000000000000000000000000b", "bound_at": 2_000}).to_string();
+            super::group_admin_client_unbind(State(state()), Path(("group-admin".to_owned(), password.to_owned())), sent.into())
+        };
+        assert_eq!(by_admin("carol-password-1").await.status(), axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(body(by_admin("bob-password-001").await).await["unbound"], true);
+
+        // a forced rule: with something in it, and kept by a save that does not name the mark (today's dialog)
+        let rule = |mut value: serde_json::Value| {
+            value["name"] = "Правило".into();
+            value
+        };
+        let create = |value| super::routing_rules_create(State(state()), read(rule(value)));
+        assert_eq!(create(serde_json::json!({"forced": true})).await.status(), bad);
+        assert_eq!(create(serde_json::json!({"forced": true, "direct_domains": ["ya.ru"]})).await.status(), ok);
+        let id = app.db.read().await.routing_rules.keys().next().unwrap().clone();
+        let update = |value| super::routing_rules_update(State(state()), Path(id.clone()), read(rule(value)));
+        assert_eq!(update(serde_json::json!({"direct_domains": ["vk.com"]})).await.status(), ok);
+        assert!(app.db.read().await.routing_rules[&id].forced);
+        assert_eq!(update(serde_json::json!({"direct_domains": []})).await.status(), bad, "nothing left to force");
+        assert_eq!(update(serde_json::json!({"direct_domains": [], "forced": false})).await.status(), ok);
+        assert!(!app.db.read().await.routing_rules[&id].forced);
         let _ = std::fs::remove_dir_all(&app.config_dir);
     }
 
