@@ -333,6 +333,10 @@ pub struct RoutingReassembler {
     chunks: Vec<Option<String>>,
     received_count: usize,
     finished: bool,
+    /// a set came whole on this session
+    whole: bool,
+    /// the last whole set's pieces are no text: their bytes, until said
+    broken: Option<usize>,
 }
 
 impl Default for RoutingReassembler {
@@ -347,7 +351,7 @@ impl RoutingReassembler {
     }
 
     pub fn with_prefix(prefix: &'static str) -> Self {
-        Self { prefix, total_chunks: 0, chunks: Vec::new(), received_count: 0, finished: false }
+        Self { prefix, total_chunks: 0, chunks: Vec::new(), received_count: 0, finished: false, whole: false, broken: None }
     }
 
     pub fn feed(&mut self, payload: &[u8]) -> Option<String> {
@@ -408,6 +412,16 @@ impl RoutingReassembler {
     }
 
     fn assemble(&mut self) -> Option<String> {
+        let bytes = self.chunks.iter().flatten().map(String::len).sum();
+        let text = self.text();
+        match text {
+            Some(_) => self.whole = true,
+            None => self.broken = Some(bytes),
+        }
+        text
+    }
+
+    fn text(&mut self) -> Option<String> {
         use base64::Engine;
         let mut b64_combined = String::new();
         for chunk in &self.chunks {
@@ -444,6 +458,8 @@ pub enum ControlMessage {
     TurnLogins(String),
     /// S9 (card p3-b8-notices): the password's whole set of server messages, sent only to a client that said `n1`
     Notices(String),
+    /// Card p3-core-words: all pieces of a set came and are no text: the event it stands for, the bytes that came
+    Broken(&'static str, usize),
 }
 
 impl ControlMessage {
@@ -486,7 +502,37 @@ impl ControlReassembler {
         }
     }
 
+    /// The kinds of which pieces came on this session and no whole set yet, as the events they stand for, and how many of how
+    /// many pieces came (card p3-core-words).
+    fn missing(&self) -> impl Iterator<Item = (&'static str, usize, usize)> {
+        [
+            ("ROUTING", Some(&self.routing)),
+            ("HASHES", self.hashes.as_ref()),
+            ("TURN_LOGINS", self.turn_logins.as_ref()),
+            ("NOTICES", self.notices.as_ref()),
+        ]
+        .into_iter()
+        .filter_map(|(kind, set)| set.map(|set| (kind, set)))
+        .filter(|(_, set)| set.total_chunks > 0 && !set.whole)
+        .map(|(kind, set)| (kind, set.received_count, set.total_chunks))
+    }
+
     pub fn feed(&mut self, payload: &[u8]) -> Option<ControlMessage> {
+        let message = self.feed_whole(payload);
+        if message.is_some() {
+            return message;
+        }
+        [
+            ("ROUTING", Some(&mut self.routing)),
+            ("HASHES", self.hashes.as_mut()),
+            ("TURN_LOGINS", self.turn_logins.as_mut()),
+            ("NOTICES", self.notices.as_mut()),
+        ]
+        .into_iter()
+        .find_map(|(kind, set)| Some(ControlMessage::Broken(kind, set?.broken.take()?)))
+    }
+
+    fn feed_whole(&mut self, payload: &[u8]) -> Option<ControlMessage> {
         if payload.starts_with(b"HASHES:") {
             // built on the first HASHES: line, so a server without S8 costs nothing
             let hashes = self.hashes.get_or_insert_with(|| RoutingReassembler::with_prefix("HASHES:"));
@@ -511,11 +557,75 @@ impl Events {
             ControlMessage::Hashes(json) => self.hashes(&json),
             ControlMessage::TurnLogins(json) => crate::server_logins::pushed(&json, self),
             ControlMessage::Notices(json) => self.notices(&json),
+            ControlMessage::Broken(kind, bytes) => self.unread(kind, "broken", bytes),
+        }
+    }
+}
+
+/// Card p3-core-words: a set of the server's words that came in part. After [`QUIET`] without a piece it is asked for again
+/// with the stream's own GETCONF, which any server answers with all of them — the pieces of every answer join
+/// ([`RoutingReassembler`]) — [`ASKS`] times at most; and [`SAY`] after its first piece it is said to be lost, before the app
+/// takes 30 s of silence for a server that has nothing to say. One that comes whole later is handed on all the same.
+const QUIET: Duration = Duration::from_millis(1_500);
+const ASKS: u8 = 3;
+const SAY: Duration = Duration::from_secs(25);
+
+#[derive(Default)]
+struct Late {
+    /// the first piece's time and the last one's, while a set is not whole
+    waits: Option<(tokio::time::Instant, tokio::time::Instant)>,
+    asks: u8,
+    said: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LateStep {
+    Nothing,
+    AskAgain(Vec<(&'static str, usize, usize)>),
+    Lost(Vec<(&'static str, usize, usize)>),
+}
+
+impl Late {
+    fn ask_at(&self) -> Option<tokio::time::Instant> {
+        self.waits.filter(|_| self.asks < ASKS).map(|(_, last)| last + QUIET)
+    }
+
+    fn due(&self) -> Option<tokio::time::Instant> {
+        let say = self.waits.filter(|_| !self.said).map(|(began, _)| began + SAY);
+        self.ask_at().into_iter().chain(say).min()
+    }
+
+    /// The time of [`Self::due`] came.
+    fn act(&mut self, control: &ControlReassembler) -> LateStep {
+        let now = tokio::time::Instant::now();
+        let kinds: Vec<_> = control.missing().collect();
+        if kinds.is_empty() {
+            *self = Self::default();
+            LateStep::Nothing
+        } else if self.ask_at().is_some_and(|at| at <= now) {
+            self.asks += 1;
+            self.waits = self.waits.map(|(began, _)| (began, now));
+            LateStep::AskAgain(kinds)
+        } else {
+            self.said = true;
+            LateStep::Lost(kinds)
+        }
+    }
+
+    /// A piece came.
+    fn seen(&mut self, control: &ControlReassembler) {
+        if control.missing().next().is_none() {
+            *self = Self::default();
+        } else {
+            let now = tokio::time::Instant::now();
+            self.waits = Some((self.waits.map_or(now, |(began, _)| began), now));
         }
     }
 }
 
 struct ReaderRuntime {
+    /// this stream's GETCONF, sent again for a set that did not come whole
+    getconf: Bytes,
     dispatcher: Arc<Dispatcher>,
     events: Events,
     repair: Arc<RepairState>,
@@ -1751,6 +1861,7 @@ async fn run_allocated_session(
             session_cancel.clone(),
         ));
         let reader_runtime = ReaderRuntime {
+            getconf: build_registration_payload(&config),
             dispatcher: runtime.dispatcher.clone(),
             events: runtime.events.clone(),
             repair: config.repair.clone(),
@@ -2231,6 +2342,7 @@ async fn reader_loop(
     cancel: CancellationToken,
 ) -> Result<()> {
     let ReaderRuntime {
+        getconf,
         dispatcher,
         events,
         repair,
@@ -2250,10 +2362,27 @@ async fn reader_loop(
     let mut takes_call = *server_call.borrow_and_update();
     let mut rng = crate::obfs::seeded_rng();
     let started = tokio::time::Instant::now();
+    let mut late = Late::default();
+    late.seen(&routing_reassembler);
     loop {
         let (packet, gap) = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(()),
+            // ahead of the packets, which under a load are always there; no set waits: not polled
+            _ = async { tokio::time::sleep_until(late.due().unwrap_or(started)).await }, if late.due().is_some() => {
+                match late.act(&routing_reassembler) {
+                    LateStep::Nothing => {}
+                    LateStep::AskAgain(kinds) => {
+                        for (kind, came, of) in kinds {
+                            crate::log_error!("[СЕРВЕР] Пришло не целиком: {kind}, {came} из {of} — запрашиваем ещё раз");
+                        }
+                        let (completion, _) = oneshot::channel();
+                        let _ = writer.try_send(WriterCommand::SendBytes { data: getconf.clone(), completion });
+                    }
+                    LateStep::Lost(kinds) => kinds.iter().for_each(|(kind, _, _)| events.unread(kind, "lost", 0)),
+                }
+                continue;
+            }
             result = transport.recv() => result?,
         };
         if server_call.has_changed().unwrap_or(false) {
@@ -2327,6 +2456,7 @@ async fn reader_loop(
                     let _ = writer.try_send(WriterCommand::SendBytes { data: Bytes::from(answer.into_bytes()), completion });
                 }
             }
+            late.seen(&routing_reassembler);
             continue;
         }
         if packet.as_slice().starts_with(b"TUNWORKERS:")
@@ -3599,6 +3729,66 @@ mod tests {
         assert_eq!(reassembler.feed(b"ROUTING:START:1"), None);
         assert_eq!(reassembler.feed(b"ROUTING:1:1:not-valid-base64-!!!"), None);
         assert_eq!(reassembler.feed(b"ROUTING:FINISH:1"), None);
+        // the session says so (card p3-core-words)
+        let mut control = ControlReassembler::new();
+        for line in ["ROUTING:START:1", "ROUTING:1:1:not-valid-base64-!!!"] {
+            assert_eq!(control.feed(line.as_bytes()), None);
+            assert_eq!(control.missing().map(|(kind, ..)| kind).collect::<Vec<_>>(), ["ROUTING"]);
+        }
+        let message = control.feed(b"ROUTING:FINISH:1").unwrap();
+        assert_eq!(message, ControlMessage::Broken("ROUTING", 20));
+        let events = crate::events::Events::new(true);
+        events.control(message);
+        let said = serde_json::json!({"kind": "ROUTING", "why": "broken", "bytes": 20}).to_string();
+        assert_eq!(events.captured(), [("UNREAD".to_owned(), said)]);
+        assert_eq!(control.feed(b"HASHES:START:2"), None, "said once");
+        assert_eq!(control.missing().map(|(kind, ..)| kind).collect::<Vec<_>>(), ["HASHES"], "a broken set is no missing one");
+    }
+
+    /// Card p3-core-words: a piece lost on the way — the set is asked for again once nothing more comes, the pieces of the
+    /// answers join, and one that never comes whole is said to be lost, once, within the app's 30 s.
+    #[tokio::test(start_paused = true)]
+    async fn a_set_with_a_lost_piece_is_asked_for_again_and_joined() {
+        use base64::Engine;
+        let rule = r#"{"forced":true}"#;
+        let whole = base64::engine::general_purpose::STANDARD.encode(rule);
+        let (first, second) = whole.split_at(8);
+        let began = tokio::time::Instant::now();
+        let mut control = ControlReassembler::new();
+        let mut late = Late::default();
+        late.seen(&control);
+        assert!(late.due().is_none(), "nothing came: nothing waits");
+        for line in ["ROUTING:START:2".to_owned(), format!("ROUTING:1:2:{first}"), "ROUTING:FINISH:2".into()] {
+            tokio::time::advance(Duration::from_millis(100)).await;
+            assert_eq!(control.feed(line.as_bytes()), None);
+            late.seen(&control);
+        }
+        assert_eq!(late.due(), Some(began + Duration::from_millis(300) + QUIET), "counted from the last piece");
+        tokio::time::advance(QUIET).await;
+        assert_eq!(late.act(&control), LateStep::AskAgain(vec![("ROUTING", 1, 2)]));
+        // the second answer loses the other piece
+        assert_eq!(control.feed(b"ROUTING:START:2"), None);
+        assert_eq!(control.feed(format!("ROUTING:2:2:{second}").as_bytes()), Some(ControlMessage::Routing(rule.into())));
+        late.seen(&control);
+        assert!(late.due().is_none());
+        // the rest of that answer begins no new wait
+        assert_eq!(control.feed(b"ROUTING:FINISH:2"), None);
+        late.seen(&control);
+        assert!(late.due().is_none());
+
+        // no answer brings the missing piece
+        let began = tokio::time::Instant::now();
+        let (mut control, mut late) = (ControlReassembler::new(), Late::default());
+        control.feed(b"ROUTING:START:2");
+        late.seen(&control);
+        let mut steps = Vec::new();
+        while let Some(at) = late.due() {
+            tokio::time::advance(at.saturating_duration_since(tokio::time::Instant::now())).await;
+            steps.push((began.elapsed(), late.act(&control)));
+        }
+        let asked = |n: u32| (QUIET * n, LateStep::AskAgain(vec![("ROUTING", 0, 2)]));
+        assert_eq!(steps, [asked(1), asked(2), asked(3), (SAY, LateStep::Lost(vec![("ROUTING", 0, 2)]))]);
+        assert!(SAY < Duration::from_secs(30));
     }
 
     #[test]

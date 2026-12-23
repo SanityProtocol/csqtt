@@ -162,6 +162,14 @@ internal fun serverWaitRecord(lineTrim: String): Pair<String, Boolean>? = when {
     else -> null
 }
 
+/** Card p3-core-words: «Логи»'s record of words of the server that came and could not be read. */
+internal fun unreadLine(event: TunnelEventParser.Event.Unread): String = when (event.kind) {
+    "ROUTING" -> "[СЕРВЕР] Правила маршрутизации от сервера не прочитаны: действуют прежние"
+    "HASHES" -> "[СЕРВЕР] Настройки от сервера не прочитаны: действуют прежние"
+    "NOTICES" -> "[СЕРВЕР] Сообщения сервера не прочитаны"
+    else -> "[СЕРВЕР] Логины от сервера не прочитаны"
+} + " (${event.why})"
+
 /** A DNS pair by its provider's name ([DnsProviders], the one table); any other pair is the user's own. */
 internal fun dnsProfileName(dns: String): String = DnsProviders.of(dns)?.name ?: "Пользовательский DNS"
 
@@ -1358,7 +1366,8 @@ object TunnelManager {
             }
             is TunnelEventParser.Event.Hashes -> {
                 val link = sourceLink
-                noteClientSet(identity, event.set)
+                setSaid = Said(identity, identity.firstStreamLife.get())
+                noteClientSet(event.set)
                 // an owner's run gets its own hashes back (the main password's set): neither masked nor stored (review F3)
                 if (link != null && event.hashes.isNotEmpty()) {
                     // masked in every later line, like the link's; stored for the next connect, a recovery restart included
@@ -1403,9 +1412,19 @@ object TunnelManager {
                     }
                 }
             }
+            is TunnelEventParser.Event.Unread -> {
+                updateProcessLog(identity, "server_unread_${event.kind}", unreadLine(event), 40, true)
+                val life = identity.firstStreamLife.get()
+                when (event.kind) {
+                    "ROUTING" -> onRoutingUnread(identity, life)
+                    // the settings held stay: the wait of the first stream takes them back from a silent server only
+                    "HASHES" -> setSaid = Said(identity, life)
+                }
+            }
             is TunnelEventParser.Event.Routing -> {
                 val routingJsonStr = event.routing.trim()
                 if (routingJsonStr.isNotEmpty()) {
+                    val life = identity.firstStreamLife.get()
                     activeScope.launch(Dispatchers.Main) {
                         if (!isCurrent(identity)) return@launch
                         val rule = parseServerRoutingRuleJson(routingJsonStr)
@@ -1414,7 +1433,7 @@ object TunnelManager {
                             return@launch
                         }
                         val (clientIp, dns) = tunconfAddresses()
-                        onRoutingPush(identity, routingJsonStr, rule, clientIp, dns)
+                        onRoutingPush(identity, life, routingJsonStr, rule, clientIp, dns)
                     }
                 }
             }
@@ -1695,7 +1714,7 @@ object TunnelManager {
         // routing of the tunnel's start, so what is in force now is sent again (review B1, M-57). The rule itself comes
         // in a ROUTING message of its own (rust-server protocol.rs: worker ≤ 1, after the GETCONF answer); a line that
         // carries one is an older server's
-        onConnectLine(identity, routingJson, newServerRule, clientIp, dns)
+        onConnectLine(identity, identity.firstStreamLife.get(), routingJson, newServerRule, clientIp, dns)
 
         activeContext()?.let { ctx ->
             lastVpnStartAttemptMs = SystemClock.elapsedRealtime()
@@ -3373,13 +3392,22 @@ object TunnelManager {
     /** What the user added to a forced rule on the run's profile, from the one observer of it; under [routingPushLock]. */
     private var forcedAdditions = ForcedAdditions.NONE
 
-    /** Card p3-controls-app: the core process whose server said its client settings, none fixed included ([noteClientSet]). */
-    @Volatile
-    private var setProcess: Any? = null
+    /**
+     * Where a word of the server came last: core process [process], life [life] of its stream of worker ≤ 1 — the count of
+     * [ProcessIdentity.firstStreamLife], which moves at each start and each end, so a word ahead of its life's own start is one less.
+     */
+    private data class Said(val process: Any, val life: Long)
 
-    /** B5b: the core process whose rule is awaited or came ([routingSeen]); under [routingPushLock]. */
+    /** Whether it came in the life that began as [mine]. */
+    private fun Said?.within(process: Any, mine: Long) = this != null && this.process === process && life >= mine - 1
+
+    /** Card p3-controls-app: where the server last said its client settings, none fixed included ([noteClientSet]). */
+    @Volatile
+    private var setSaid: Said? = null
+
+    /** B5b: the core process whose rule is awaited or came, and where a rule last came; under [routingPushLock]. */
     private var routingProcess: Any? = null
-    private var routingSeen = false
+    private var ruleSaid: Said? = null
 
     /**
      * How long after a core process's stream of worker ≤ 1 is up ([onFirstStreamUp]) a server that sent no rule is taken to
@@ -3395,7 +3423,7 @@ object TunnelManager {
     internal fun resetServerRule() = synchronized(routingPushLock) {
         sentRule = null
         routingProcess = null
-        routingSeen = false
+        ruleSaid = null
     }
 
     /**
@@ -3404,19 +3432,12 @@ object TunnelManager {
      * [onFirstStreamUp]. A later line of the same process — the panel's DNS or group edited, a
      * lost interface, a retry — changes nothing of the rule. A line carrying a rule ([json], an older server's) is its push.
      */
-    private fun onConnectLine(process: Any, json: String?, rule: ServerRoutingRule?, clientIp: String, dns: String) {
+    private fun onConnectLine(process: Any, life: Long, json: String?, rule: ServerRoutingRule?, clientIp: String, dns: String) {
         if (json != null && rule != null) {
-            onRoutingPush(process, json, rule, clientIp, dns)
+            onRoutingPush(process, life, json, rule, clientIp, dns)
             return
         }
-        val first = synchronized(routingPushLock) {
-            (routingProcess !== process).also { fresh ->
-                if (fresh) {
-                    routingProcess = process
-                    routingSeen = false
-                }
-            }
-        }
+        val first = synchronized(routingPushLock) { (routingProcess !== process).also { routingProcess = process } }
         if (!first) return
         settleServerRule(newProcess = true, clientIp, dns)
     }
@@ -3426,6 +3447,8 @@ object TunnelManager {
      * stream alone, so [ruleWaitMs] counts from here — nothing said by then: it has none (or is an older one). Counted from
      * the first connect line, a forced rule and the owner's settings went whenever that stream was slower than the others.
      * [life] moved meanwhile: the stream ended, and the word may have been lost with it; the wait begins anew when it is back.
+     * Each life is asked for itself ([Said.within]): the server says its rule at each, so one that says none any more has
+     * taken it away, and the user's own routing is back without a reconnect (card p3-core-words).
      */
     private fun onFirstStreamUp(process: Any, life: AtomicLong) {
         val mine = life.incrementAndGet()
@@ -3433,13 +3456,11 @@ object TunnelManager {
             delay(ruleWaitMs)
             val (current, none) = synchronized(routingPushLock) {
                 val current = routingProcess === process && life.get() == mine
-                val none = current && !routingSeen
-                if (none) routingSeen = true
-                current to none
+                current to (current && !ruleSaid.within(process, mine))
             }
             val (clientIp, dns) = tunconfAddresses()
             if (none) noteServerRule(null, null, newProcess = false, clientIp, dns)
-            if (current && setProcess !== process) noteClientSet(process, null)
+            if (current && !setSaid.within(process, mine)) noteClientSet(null)
         }
     }
 
@@ -3447,17 +3468,45 @@ object TunnelManager {
      * B5b: the rule core process [process] passed on from its server. The first of a process it has not had a connect line
      * of yet (the core does not order the two) also tells the new core.
      */
-    private fun onRoutingPush(process: Any, json: String, rule: ServerRoutingRule, clientIp: String, dns: String) {
+    private fun onRoutingPush(process: Any, life: Long, json: String, rule: ServerRoutingRule, clientIp: String, dns: String) {
         val first = synchronized(routingPushLock) {
-            (routingProcess !== process).also { routingProcess = process; routingSeen = true }
+            (routingProcess !== process).also { routingProcess = process; ruleSaid = Said(process, life) }
         }
         noteServerRule(json, rule, newProcess = first, clientIp, dns)
     }
 
+    /**
+     * Card p3-core-words: the server of core process [process] has a rule and it could not be read — so the silence of
+     * [onFirstStreamUp] lifts nothing: the rule held stays in force, and a run that has none yet takes the one the profile
+     * stored from the server's last word. The server's own, once it is read, replaces it.
+     */
+    private fun onRoutingUnread(process: Any, life: Long) {
+        val (first, held) = synchronized(routingPushLock) {
+            val first = routingProcess !== process
+            routingProcess = process
+            ruleSaid = Said(process, life)
+            first to (sentRule != null)
+        }
+        val (clientIp, dns) = tunconfAddresses()
+        if (first) settleServerRule(newProcess = true, clientIp, dns)
+        val profile = sourceProfile
+        val ctx = observersContext ?: activeContext()
+        if (held || profile < 0 || ctx == null) return
+        activeScope.launch {
+            val stored = runCatching { SettingsStore(ctx, ProfileScope.Fixed(profile)).routesView.first().serverRule }.getOrNull() ?: return@launch
+            val taken = synchronized(routingPushLock) {
+                (routingProcess === process && sourceProfile == profile && sentRule == null).also { if (it) sentRule = stored }
+            }
+            if (taken) settleServerRule(newProcess = false, clientIp, dns)
+        }
+    }
+
     /** A connect line and a push of a stand-in core process, as the parser hands them on (device tests: no core runs). */
-    internal fun connectLineForTest(process: Any, json: String?, rule: ServerRoutingRule?) = onConnectLine(process, json, rule, "", "")
+    internal fun connectLineForTest(process: Any, json: String?, rule: ServerRoutingRule?) = onConnectLine(process, 0L, json, rule, "", "")
     internal fun firstStreamForTest(process: Any, life: AtomicLong) = onFirstStreamUp(process, life)
-    internal fun routingPushForTest(process: Any, json: String, rule: ServerRoutingRule) = onRoutingPush(process, json, rule, "", "")
+    internal fun routingUnreadForTest(process: Any, life: Long = 0L) = onRoutingUnread(process, life)
+    internal fun routingPushForTest(process: Any, json: String, rule: ServerRoutingRule, life: Long = 0L) =
+        onRoutingPush(process, life, json, rule, "", "")
 
     /**
      * B5b (P3 plan §0 item 21): a rule the server sent — [rule], as [json] came — or none ([json] null: none came in
@@ -3476,12 +3525,10 @@ object TunnelManager {
     }
 
     /**
-     * Card p3-controls-app: the client settings the server of core process [process] says its owner fixed — [set]; null: it
-     * says none. Kept on the run's profile for the next connection. The write is the server's, no change of the user's: the
+     * Card p3-controls-app: the client settings the run's server says its owner fixed — [set]; null: it says none. Kept on the run's profile for the next connection. The write is the server's, no change of the user's: the
      * run's record follows it, so it raises no «Переподключить» ([RunRead.following]).
      */
-    private fun noteClientSet(process: Any, set: ClientSet?) {
-        setProcess = process
+    private fun noteClientSet(set: ClientSet?) {
         val profile = sourceProfile
         val link = sourceLink
         val ctx = observersContext ?: activeContext()

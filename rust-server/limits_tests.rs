@@ -81,12 +81,24 @@ impl Server {
         self.app.sessions.insert(id, session.clone());
         self.sent.drain();
         process_control_payload(&self.app, &session, line.as_bytes()).await.unwrap();
-        let mut sent = self.sent.drain().into_iter().filter_map(|command| match command {
+        // the sets go out on a task of their own (card p3-core-words); the longest here is one of its pauses at most
+        let mut sent = self.words_for(id).into_iter();
+        let line = sent.next().expect("an answer");
+        let mut after: Vec<_> = sent.collect();
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+            after.extend(self.words_for(id));
+        }
+        Answer { line, session, after }
+    }
+
+    /// The lines queued for a session since the last look.
+    pub(super) fn words_for(&mut self, id: u64) -> Vec<String> {
+        let words = self.sent.drain().into_iter().filter_map(|command| match command {
             ProtocolCommand::SendPlain { session_id, payload } if session_id == id => Some(String::from_utf8(payload).unwrap()),
             _ => None,
         });
-        let line = sent.next().expect("an answer");
-        Answer { line, session, after: sent.collect() }
+        words.collect()
     }
 
     pub(super) async fn connect(&mut self, password: &str, device: Option<u128>, run: u64) -> Answer {

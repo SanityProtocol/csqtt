@@ -54,8 +54,19 @@ impl Events {
             self.captured.lock().unwrap_or_else(|e| e.into_inner()).push((kind.to_owned(), json));
         }
         if let Some(line) = encode_event(kind, &payload) {
+            if line.len() > crate::logging::MAX_PROTOCOL_LINE_BYTES {
+                return self.unread(kind, "long", line.len());
+            }
             crate::log_output!("{line}");
         }
+    }
+
+    /// Card p3-core-words: words of the server came and cannot be handed on. `kind`: the event they stand for; `why`: `long`
+    /// (the event would pass the line's limit), `broken` (its pieces came and are no text) or `lost` (some never came, asked
+    /// for again too; `bytes` 0). The app keeps the rule and the settings it has: silence means "none", this does not.
+    pub fn unread(&self, kind: &str, why: &str, bytes: usize) {
+        crate::log_error!("[СЕРВЕР] Не прочитано от сервера: {kind} ({why}, {bytes} Б)");
+        self.emit("UNREAD", || serde_json::json!({"kind": kind, "why": why, "bytes": bytes}));
     }
 
     #[cfg(test)]
@@ -294,6 +305,46 @@ fn encode_event<T: Serialize>(kind: &str, payload: &T) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Card p3-core-words: the largest message of each kind a server can send goes out whole. A rule: three lists of 4096
+    /// (rust-server ROUTING_LIST_MAX), a package of 255, a domain of 253, a range of addresses; a set of messages: 20 of 1000
+    /// characters (NOTICES_LIVE_MAX, NOTICE_TEXT_MAX), each escaped twice; the links of the owner's calls: 16 of 128 and the like.
+    #[test]
+    fn the_largest_message_of_each_kind_is_one_whole_event() {
+        let list = |entry: String| vec![entry; 4096];
+        let rule = serde_json::json!({
+            "version": 2, "name": "я".repeat(200), "packages": list("p".repeat(255)), "domains": list("d".repeat(253)),
+            "ips": list("255.255.255.255-255.255.255.255".into()), "forced": true,
+        })
+        .to_string();
+        let notices = serde_json::json!({"version": 1, "notices": vec![
+            serde_json::json!({"id": "i".repeat(32), "rev": u32::MAX, "text": "\"\n".repeat(500), "created_at": i64::MAX, "expires_in": i64::MAX});
+            20
+        ]})
+        .to_string();
+        let hashes = serde_json::json!({"version": 1, "hashes": vec!["h".repeat(128); 16], "teams": vec!["t".repeat(256); 16], "dion": vec!["d".repeat(256); 16]}).to_string();
+        let events = Events::new(true);
+        events.routing(&rule);
+        events.notices(&notices);
+        events.hashes(&hashes);
+        let sizes: Vec<(String, usize)> = events.captured().iter().map(|(kind, json)| (kind.clone(), json.len())).collect();
+        assert_eq!(sizes.iter().map(|(kind, _)| kind.as_str()).collect::<Vec<_>>(), ["ROUTING", "NOTICES", "HASHES"]);
+        assert!((2_200_000..2_400_000).contains(&sizes[0].1), "{sizes:?}");
+        assert!(sizes[1].1 < 100_000 && sizes[2].1 < 12_000, "{sizes:?}");
+        // the core reads the same rule back from the app in one line
+        assert!(sizes[0].1 < crate::logging::MAX_PROTOCOL_LINE_BYTES / 3 * 2);
+    }
+
+    #[test]
+    fn an_event_too_long_for_a_line_says_so() {
+        let events = Events::new(true);
+        events.routing(&"r".repeat(crate::logging::MAX_PROTOCOL_LINE_BYTES));
+        let said = events.captured();
+        assert_eq!(said.last().unwrap().0, "UNREAD");
+        let what: serde_json::Value = serde_json::from_str(&said.last().unwrap().1).unwrap();
+        assert_eq!((what["kind"].as_str(), what["why"].as_str()), (Some("ROUTING"), Some("long")));
+        assert!(what["bytes"].as_u64().unwrap() > crate::logging::MAX_PROTOCOL_LINE_BYTES as u64);
+    }
 
     #[test]
     fn no_payload_lifecycle_events_are_json_objects() {

@@ -194,6 +194,67 @@ class RoutesServerRulesTest {
         assertEquals(rule, runBlocking { awaitStored(rule) })
     }
 
+    /** Card p3-core-words: a server whose rule came and could not be read is no server without one. */
+    @Test
+    fun aRuleThatCannotBeReadKeepsTheOneHeld() {
+        TunnelManager.ruleWaitMs = 1_000L
+        val rule = parseServerRoutingRule(JSON)!!
+        runBlocking { run.saveServerRoutingRule(JSON) }
+        ShellTestKit.tunnelOn(RUN)
+        TunnelManager.resetServerRule()
+        // a new run knows no rule; its server's cannot be read: the stored one is in force, and the silence lifts nothing
+        val process = Any()
+        TunnelManager.connectLineForTest(process, null, null)
+        assertNull(inForce())
+        TunnelManager.routingUnreadForTest(process)
+        val until = System.currentTimeMillis() + 5_000
+        while (inForce() != rule && System.currentTimeMillis() < until) Thread.sleep(20)
+        assertEquals(rule, inForce())
+        TunnelManager.firstStreamForTest(process, java.util.concurrent.atomic.AtomicLong())
+        Thread.sleep(2_000)
+        assertEquals(rule, inForce())
+        assertEquals(rule, runBlocking { run.routesView.first().serverRule })
+    }
+
+    /**
+     * Card p3-core-words: the owner takes the rule away while the phone runs: the server says none at the next life of stream
+     * 1, and the own rules are back without a reconnect. A life that ended, one whose rule came again or came unreadable: it stays.
+     */
+    @Test
+    fun aRuleTheServerSaysNoMoreGoesAtTheNextLifeOfTheFirstStream() {
+        TunnelManager.ruleWaitMs = 600L
+        ShellTestKit.tunnelOn(RUN)
+        val process = Any()
+        val life = java.util.concurrent.atomic.AtomicLong()
+        fun up() = TunnelManager.firstStreamForTest(process, life)
+        fun down() = life.incrementAndGet()
+        TunnelManager.connectLineForTest(process, null, null)
+        up()
+        TunnelManager.routingPushForTest(process, JSON, rule, life.get())
+        Thread.sleep(1_200)
+        assertEquals("the first life's own", rule, inForce())
+        // a server that restarts: the life ends within its wait, twice
+        repeat(2) { down(); up(); Thread.sleep(200) }
+        down()
+        Thread.sleep(1_200)
+        assertEquals("no life was up long enough to say none", rule, inForce())
+        // the next life's word comes just ahead of its READY
+        TunnelManager.routingPushForTest(process, JSON, rule, life.get())
+        up()
+        Thread.sleep(1_200)
+        assertEquals(rule, inForce())
+        // the next one's could not be read
+        down(); up()
+        TunnelManager.routingUnreadForTest(process, life.get())
+        Thread.sleep(1_200)
+        assertEquals(rule, inForce())
+        // and the next one says nothing: taken away
+        down(); up()
+        val until = System.currentTimeMillis() + 5_000
+        while (inForce() != null && System.currentTimeMillis() < until) Thread.sleep(20)
+        assertNull(inForce())
+    }
+
     private suspend fun awaitStored(want: ServerRoutingRule): ServerRoutingRule? {
         val until = System.currentTimeMillis() + 5_000
         while (System.currentTimeMillis() < until) {

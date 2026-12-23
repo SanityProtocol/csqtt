@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-use std::sync::{LazyLock, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Instant;
 
 pub fn extract_tls_sni(payload: &[u8]) -> Option<&str> {
@@ -239,29 +239,60 @@ pub fn is_template_domain(sni: &str) -> bool {
     false
 }
 
-pub fn is_domain_in_list(sni: &str, direct_domains: &[String]) -> bool {
-    let sni_trimmed = sni.trim_end_matches('.');
-    let sni_bytes = sni_trimmed.as_bytes();
-    for domain in direct_domains {
-        let domain_trimmed = domain.trim().trim_end_matches('.');
-        if domain_trimmed.is_empty() {
-            continue;
-        }
-        let domain_bytes = domain_trimmed.as_bytes();
-        if sni_bytes.eq_ignore_ascii_case(domain_bytes) {
-            return true;
-        }
-        if sni_bytes.len() > domain_bytes.len()
-            && sni_bytes[sni_bytes.len() - domain_bytes.len() - 1] == b'.'
-            && sni_bytes[sni_bytes.len() - domain_bytes.len()..].eq_ignore_ascii_case(domain_bytes)
-        {
-            return true;
-        }
-    }
-    false
+/// Card p3-core-words: the domains a run keeps — a server's rule (4096 a list) with the user's own 1024 beside it. It was 1024,
+/// and the rest of a longer rule was dropped unsaid.
+pub const DOMAINS_MAX: usize = 4096 + 1024;
+
+/// A list of domains asked by suffix: every packet to a known name asks it, so an answer costs the name's labels, not the list.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Domains {
+    list: Arc<Vec<String>>,
+    names: Arc<HashSet<String>>,
 }
 
-pub fn is_direct_domain(sni: &str, template_domains: bool, direct_domains: &[String]) -> bool {
+impl From<Vec<String>> for Domains {
+    fn from(list: Vec<String>) -> Self {
+        let names = list
+            .iter()
+            .map(|domain| domain.trim().trim_end_matches('.').to_ascii_lowercase())
+            .filter(|domain| !domain.is_empty())
+            .collect();
+        Self { list: Arc::new(list), names: Arc::new(names) }
+    }
+}
+
+impl std::ops::Deref for Domains {
+    type Target = [String];
+
+    fn deref(&self) -> &[String] {
+        &self.list
+    }
+}
+
+pub fn is_domain_in_list(sni: &str, domains: &Domains) -> bool {
+    if domains.names.is_empty() {
+        return false;
+    }
+    let name = sni.trim_end_matches('.');
+    let lower;
+    let mut rest = if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        lower = name.to_ascii_lowercase();
+        lower.as_str()
+    } else {
+        name
+    };
+    loop {
+        if domains.names.contains(rest) {
+            return true;
+        }
+        let Some((_, parent)) = rest.split_once('.') else {
+            return false;
+        };
+        rest = parent;
+    }
+}
+
+pub fn is_direct_domain(sni: &str, template_domains: bool, direct_domains: &Domains) -> bool {
     let sni_trimmed = sni.trim_end_matches('.');
     if template_domains && is_template_domain(sni_trimmed) {
         return true;
@@ -274,8 +305,8 @@ pub fn is_direct_domain_mode(
     sni: &str,
     is_whitelist: bool,
     template_domains: bool,
-    direct_domains: &[String],
-    forced_domains: &[String],
+    direct_domains: &Domains,
+    forced_domains: &Domains,
 ) -> bool {
     let sni_trimmed = sni.trim_end_matches('.');
     if is_domain_in_list(sni_trimmed, forced_domains) {
@@ -292,7 +323,7 @@ pub fn is_direct_domain_mode(
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum IpRule {
     Single(Ipv4Addr),
     Cidr(Ipv4Addr, u8),
@@ -324,6 +355,7 @@ impl IpRule {
 
 pub fn parse_ip_rules(input: &str) -> Vec<IpRule> {
     let mut rules = Vec::new();
+    let mut seen = HashSet::new();
     for token in input.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
         let cleaned = token
             .trim()
@@ -337,7 +369,7 @@ pub fn parse_ip_rules(input: &str) -> Vec<IpRule> {
                 && prefix <= 32
             {
                 let rule = IpRule::Cidr(ip, prefix);
-                if !rules.contains(&rule) {
+                if seen.insert(rule.clone()) {
                     rules.push(rule);
                 }
             }
@@ -349,14 +381,14 @@ pub fn parse_ip_rules(input: &str) -> Vec<IpRule> {
                 let end = u32::from(ip2);
                 if start <= end {
                     let rule = IpRule::Range(start, end);
-                    if !rules.contains(&rule) {
+                    if seen.insert(rule.clone()) {
                         rules.push(rule);
                     }
                 }
             }
         } else if let Ok(ip) = cleaned.parse::<Ipv4Addr>() {
             let rule = IpRule::Single(ip);
-            if !rules.contains(&rule) {
+            if seen.insert(rule.clone()) {
                 rules.push(rule);
             }
         }
@@ -377,8 +409,8 @@ pub fn evaluate_route(
     domain_routing_enabled: bool,
     domain_is_whitelist: bool,
     template_domains: bool,
-    direct_domains: &[String],
-    forced_domains: &[String],
+    direct_domains: &Domains,
+    forced_domains: &Domains,
     ip_routing_enabled: bool,
     ip_is_whitelist: bool,
     ip_rules: &[IpRule],
@@ -448,7 +480,7 @@ impl DnsDomainMap {
     }
 
     /// Remembers `ips` as forced-tunnel when `domain` is a `!domain`. Nothing to do for an empty list.
-    pub fn learn_forced(&self, domain: &str, ips: &[IpAddr], forced_domains: &[String]) {
+    pub fn learn_forced(&self, domain: &str, ips: &[IpAddr], forced_domains: &Domains) {
         if forced_domains.is_empty() || ips.is_empty() || !is_domain_in_list(domain, forced_domains) {
             return;
         }
@@ -541,6 +573,7 @@ pub fn split_forced_domains(domains: Vec<String>) -> (Vec<String>, Vec<String>) 
 /// A leading `!` marks a force-tunnel entry (M-31); it is kept, and the rest is cleaned like any entry.
 pub fn parse_direct_domains(input: &str) -> Vec<String> {
     let mut result = Vec::new();
+    let mut seen = HashSet::new();
     let mut force_next = false;
     for token in input.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
         let mut cleaned = token.trim();
@@ -579,7 +612,7 @@ pub fn parse_direct_domains(input: &str) -> Vec<String> {
         }
         if cleaned_domain.len() >= 3
             && cleaned_domain.contains('.')
-            && !result.contains(&cleaned_domain)
+            && seen.insert(cleaned_domain.clone())
         {
             result.push(cleaned_domain);
         }
@@ -767,6 +800,123 @@ pub fn extract_src_addr(packet: &[u8]) -> Option<SocketAddr> {
 mod tests {
     use super::*;
 
+    fn list(domains: &[String]) -> Domains {
+        domains.to_vec().into()
+    }
+
+    // the cases below write their lists out
+    fn is_direct_domain(sni: &str, template_domains: bool, direct: &[String]) -> bool {
+        super::is_direct_domain(sni, template_domains, &list(direct))
+    }
+
+    fn is_direct_domain_mode(sni: &str, whitelist: bool, template: bool, direct: &[String], forced: &[String]) -> bool {
+        super::is_direct_domain_mode(sni, whitelist, template, &list(direct), &list(forced))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_route(
+        dst_ip: &IpAddr,
+        domain: Option<&str>,
+        domains_on: bool,
+        whitelist: bool,
+        template: bool,
+        direct: &[String],
+        forced: &[String],
+        ips_on: bool,
+        ip_whitelist: bool,
+        rules: &[IpRule],
+    ) -> RouteVerdict {
+        super::evaluate_route(
+            dst_ip, domain, domains_on, whitelist, template, &list(direct), &list(forced), ips_on, ip_whitelist, rules,
+        )
+    }
+
+    /// The lookup before card p3-core-words: the list read through.
+    fn is_domain_in_list_by_reading_it_through(sni: &str, direct_domains: &[String]) -> bool {
+        let sni_trimmed = sni.trim_end_matches('.');
+        let sni_bytes = sni_trimmed.as_bytes();
+        for domain in direct_domains {
+            let domain_trimmed = domain.trim().trim_end_matches('.');
+            if domain_trimmed.is_empty() {
+                continue;
+            }
+            let domain_bytes = domain_trimmed.as_bytes();
+            if sni_bytes.eq_ignore_ascii_case(domain_bytes) {
+                return true;
+            }
+            if sni_bytes.len() > domain_bytes.len()
+                && sni_bytes[sni_bytes.len() - domain_bytes.len() - 1] == b'.'
+                && sni_bytes[sni_bytes.len() - domain_bytes.len()..].eq_ignore_ascii_case(domain_bytes)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn a_domain_asked_by_suffix_answers_as_the_list_read_through() {
+        let labels = ["a", "b", "ru", "com", "x-y", "example", "Пример"];
+        let mut random = 7u64;
+        let mut name = |parts: usize| {
+            (0..parts)
+                .map(|_| {
+                    random = random.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                    labels[(random >> 33) as usize % labels.len()]
+                })
+                .collect::<Vec<_>>()
+                .join(".")
+        };
+        let entries: Vec<String> = (0..60).map(|n| name(2 + n % 3)).chain(["".into(), " Spaced.ru. ".into()]).collect();
+        let domains = list(&entries);
+        let mut listed = 0;
+        for n in 0..4_000 {
+            let asked = match n % 4 {
+                0 => name(1 + n % 5).to_ascii_uppercase(),
+                1 => name(1 + n % 5) + ".",
+                _ => name(1 + n % 5),
+            };
+            let expected = is_domain_in_list_by_reading_it_through(&asked, &entries);
+            assert_eq!(is_domain_in_list(&asked, &domains), expected, "{asked}");
+            listed += usize::from(expected);
+        }
+        assert!((400..3_600).contains(&listed), "{listed} of 4000 were listed: the cases say little");
+        assert!(is_domain_in_list("www.spaced.ru", &domains) && !is_domain_in_list("notspaced.ru", &domains));
+        assert!(!is_domain_in_list("", &domains) && !is_domain_in_list("ru", &list(&[])));
+    }
+
+    /// Card p3-core-words: the largest list a run keeps, with the user's own beside it; a phone's core parses it on every change.
+    #[test]
+    fn the_largest_list_is_read_whole() {
+        let text: String = (0..DOMAINS_MAX).map(|n| format!("name-{n}.example,")).collect();
+        let domains = parse_direct_domains(&(text.clone() + &text));
+        assert_eq!(domains.len(), DOMAINS_MAX);
+        let domains = Domains::from(domains);
+        assert!(is_domain_in_list(&format!("www.name-{}.example", DOMAINS_MAX - 1), &domains));
+        let rules: String = (0..4096u32).map(|n| format!("10.0.{}.{},", n / 256, n % 256)).collect();
+        assert_eq!(parse_ip_rules(&(rules.clone() + &rules)).len(), 4096);
+    }
+
+    /// Card p3-core-words, by hand: a lookup's cost by the list's length, beside the reading through it replaced.
+    #[test]
+    #[ignore = "a measurement: --release -- --ignored --nocapture"]
+    fn what_a_lookup_costs() {
+        for length in [10, 1024, DOMAINS_MAX] {
+            let entries: Vec<String> = (0..length).map(|n| format!("name-{n}.example")).collect();
+            let domains = list(&entries);
+            let ask = |f: &dyn Fn(&str) -> bool| {
+                let began = Instant::now();
+                for _ in 0..20_000 {
+                    std::hint::black_box(f(std::hint::black_box("rr5---sn-abcdef.googlevideo.com")));
+                }
+                began.elapsed().as_nanos() / 20_000
+            };
+            let through = ask(&|name| is_domain_in_list_by_reading_it_through(name, &entries));
+            let suffix = ask(&|name| is_domain_in_list(name, &domains));
+            println!("LOOKUP {length} domains: read through {through} ns, by suffix {suffix} ns");
+        }
+    }
+
     #[test]
     fn test_direct_domain_matching() {
         let custom = vec!["discord.com".to_string(), "telegram.org".to_string()];
@@ -809,11 +959,11 @@ mod tests {
         // learned IPs of a `!` name stay forced whatever name is seen for them later
         let map = DnsDomainMap::default();
         let shared: IpAddr = "95.0.0.2".parse().unwrap();
-        map.learn_forced("example.ru", &[shared], &forced);
+        map.learn_forced("example.ru", &[shared], &list(&forced));
         assert!(!map.is_forced(&shared));
-        map.learn_forced("panel.example.ru", &[shared], &[]);
+        map.learn_forced("panel.example.ru", &[shared], &list(&[]));
         assert!(!map.is_forced(&shared));
-        map.learn_forced("www.panel.example.ru.", &[shared], &forced);
+        map.learn_forced("www.panel.example.ru.", &[shared], &list(&forced));
         map.insert(shared, "example.ru".to_string());
         assert!(map.is_forced(&shared));
         map.clear_forced();

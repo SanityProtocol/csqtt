@@ -117,7 +117,8 @@ const MAX_VK_HASHES: usize = 6;
 pub const MAX_WORKERS: usize = 100;
 const STREAMS_PER_RUNTIME_WORKER: usize = 8;
 const STDIN_QUEUE_CAPACITY: usize = 64;
-const MAX_STDIN_LINE_BYTES: usize = 64 * 1024;
+/// An `UPDATE_DOMAINS` carries the largest rule a server sends (card p3-core-words): a line past this ends the run.
+const MAX_STDIN_LINE_BYTES: usize = 4 * 1024 * 1024;
 type StdinLine = std::io::Result<String>;
 
 #[derive(Parser)]
@@ -634,24 +635,25 @@ async fn run(arguments: Arguments) -> Result<i32> {
     let tun_uds = (!arguments.tun_uds.is_empty()).then_some(arguments.tun_uds.clone());
     let share_uds = (!arguments.share_uds.is_empty()).then_some(arguments.share_uds.clone());
     let mut direct_domains = crate::sni::parse_direct_domains(&arguments.direct_domains);
+    let mut seen: std::collections::HashSet<String> = direct_domains.iter().cloned().collect();
     for file_path in &arguments.domains_file {
         if let Ok(content) = std::fs::read_to_string(file_path) {
             let file_domains = crate::sni::parse_direct_domains(&content);
             for domain in file_domains {
-                if !direct_domains.contains(&domain) {
+                if seen.insert(domain.clone()) {
                     direct_domains.push(domain);
                 }
             }
         }
     }
-    direct_domains.truncate(1024);
+    direct_domains.truncate(crate::sni::DOMAINS_MAX);
     let (direct_domains, forced_domains) = crate::sni::split_forced_domains(direct_domains);
     let ip_rules = crate::sni::parse_ip_rules(&arguments.direct_ips);
     let domain_routing = dispatcher::DomainRoutingConfig {
         enabled: arguments.domain_routing,
         template_domains: arguments.template_domains,
-        direct_domains: Arc::new(direct_domains),
-        forced_domains: Arc::new(forced_domains),
+        direct_domains: direct_domains.into(),
+        forced_domains: forced_domains.into(),
         is_whitelist: arguments.domain_whitelist,
         ip_routing_enabled: arguments.ip_routing,
         ip_is_whitelist: arguments.ip_whitelist,

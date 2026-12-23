@@ -132,6 +132,46 @@ async fn a_forced_rule_and_the_client_settings_reach_only_an_app_that_said_the_w
     assert_eq!(message(&owner, "HASHES").unwrap()["set"], serde_json::json!({}));
 }
 
+/// Card p3-core-words: a rule of 500 entries a list goes out a few pieces at a time on its own — the connect line, the settings
+/// and the messages are not behind it, the handler does not wait for it, and it ends with its session.
+#[tokio::test(start_paused = true)]
+async fn a_long_rule_is_paced_behind_the_short_words() {
+    let mut server = Server::new(&[("alice", "10.66.67.3", Some(1))], true);
+    {
+        let mut db = server.app.db.write().await;
+        let name = |i: usize| (0..5u8).map(|n| crate::owner_controls::device_hex(rand::random::<u128>() ^ (i as u128 + u128::from(n)))).collect::<Vec<_>>().join(".");
+        let rule = crate::model::RoutingRule { direct_domains: (0..500).map(name).collect(), ..forced_rule() };
+        db.routing_rules.insert("r".into(), rule);
+        db.passwords.get_mut("alice").unwrap().routing_rule_id = "r".into();
+        db.client_set = ClientSet { calls: true, ..Default::default() };
+    }
+    server.says = FOLLOWS;
+    let started = tokio::time::Instant::now();
+    let mut answer = server.connect("alice", A, 1).await;
+    assert_eq!(started.elapsed(), Duration::ZERO, "the answer waits for no piece");
+    assert!(message(&answer, "HASHES").is_some());
+    let first = |kind: &str| answer.after.iter().position(|line| line.starts_with(kind)).unwrap();
+    assert!(first("HASHES:") < first("ROUTING:"));
+    assert!(message(&answer, "NOTICE").is_some(), "nor do the messages wait");
+    assert_eq!(answer.after.iter().filter(|line| line.starts_with("ROUTING:")).count(), CHUNKS_AT_ONCE + 1, "START and the first pieces");
+    while !answer.after.iter().any(|line| line.starts_with("ROUTING:FINISH")) {
+        tokio::time::sleep(CHUNKS_PAUSE).await;
+        let next = server.words_for(answer.session.id);
+        assert!(next.len() <= CHUNKS_AT_ONCE + 1, "{}", next.len());
+        answer.after.extend(next);
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+    assert_eq!(message(&answer, "ROUTING").unwrap()["domains"].as_array().unwrap().len(), 500);
+
+    // a session that is gone takes no more of them
+    let gone = server.connect("alice", A, 2).await;
+    server.app.sessions.remove(&gone.session.id);
+    tokio::time::sleep(CHUNKS_PAUSE * 2).await;
+    server.words_for(gone.session.id);
+    tokio::time::sleep(CHUNKS_PAUSE * 4).await;
+    assert!(server.words_for(gone.session.id).is_empty());
+}
+
 /// Which refusal each kind of client gets: every word here is one its own core calls `FATAL_AUTH`, on which its app ends the run
 /// (shown with the released cores on the card's rig).
 #[tokio::test]

@@ -35,6 +35,10 @@ type Aes128CtrCore = ctr::CtrCore<aes::Aes128, ctr::flavors::Ctr128BE>;
 pub(crate) const MAX_ACTIVE_SESSIONS: usize = 3072;
 const CONTROL_EVENT_CAPACITY: usize = 1024;
 const CONTROL_TASK_CAPACITY: usize = 128;
+/// [`send_chunked`]'s pace: the client's queue of a stream takes 16 packets (rust-client turn.rs) and VK's relay about 2 Mbit/s
+/// a stream; a GETCONF goes out twice, so two sets come at once — 8 packets together, 1.6 Mbit/s.
+const CHUNKS_AT_ONCE: usize = 4;
+const CHUNKS_PAUSE: Duration = Duration::from_millis(30);
 const DB_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const TRAFFIC_FLUSH_INTERVAL: Duration = Duration::from_secs(30);
 const SESSION_SETUP_IDLE_MS: u64 = 15_000;
@@ -6109,7 +6113,8 @@ pub async fn push_notices(app: &Arc<App>) {
 }
 
 /// Sends `json` as `<PREFIX>:START:<n>`, `<PREFIX>:<i>:<n>:<base64 gzip>` in 650-byte chunks, `<PREFIX>:FINISH:<n>`:
-/// ROUTING's framing, which S8's HASHES shares.
+/// ROUTING's framing, which S8's HASHES shares. A pause after every [`CHUNKS_AT_ONCE`]: sent at once, a long set ran over
+/// the queues on its way and did not come whole (card p3-core-words). It ends with its session.
 async fn send_chunked(writer: &ControlWriter<'_>, prefix: &str, json: &str) {
     use base64::Engine;
     use flate2::Compression;
@@ -6132,6 +6137,12 @@ async fn send_chunked(writer: &ControlWriter<'_>, prefix: &str, json: &str) {
         let end = std::cmp::min(i * chunk_size, encoded.len());
         let chunk = if start < encoded.len() { &encoded[start..end] } else { "" };
         let _ = writer.write(format!("{prefix}:{i}:{total_chunks}:{chunk}").as_bytes()).await;
+        if i % CHUNKS_AT_ONCE == 0 {
+            tokio::time::sleep(CHUNKS_PAUSE).await;
+            if !writer.app.sessions.contains_key(&writer.session_id) {
+                return;
+            }
+        }
     }
     let _ = writer.write(format!("{prefix}:FINISH:{total_chunks}").as_bytes()).await;
 }
@@ -6911,6 +6922,7 @@ async fn handle_getconf(
         )?;
     }
     writer.write(response.as_bytes()).await?;
+    let mut routing = None;
     if !reject_session
         && worker_id <= 1
         && let Some(stored) = routing_rule
@@ -6952,12 +6964,10 @@ async fn handle_getconf(
         if rule.forced && caps.follows {
             json_val["forced"] = true.into();
         }
-        send_chunked(writer, "ROUTING", &serde_json::to_string(&json_val).unwrap_or_default()).await;
+        routing = Some(serde_json::to_string(&json_val).unwrap_or_default());
     }
-    // S8: the hashes the participant's link carries, to a client that reads HASHES:, after the rule, worker ≤ 1 as it
-    if let Some(json) = hashes_message(&caps, worker_id, reject_session, &link_hashes, &link_calls.teams, &link_calls.dion, link_calls.prov, client_set.as_ref()) {
-        send_chunked(writer, "HASHES", &json).await;
-    }
+    // S8: the hashes the participant's link carries, to a client that reads HASHES:, worker ≤ 1 as the rule
+    let hashes = hashes_message(&caps, worker_id, reject_session, &link_hashes, &link_calls.teams, &link_calls.dion, link_calls.prov, client_set.as_ref());
     // «С сервера» (D5a): a client on it gets its logins at every connect (the same ones while they have an hour), and
     // the sweep sends it fresh ones while it stays; off the GETCONF answer's path, which never waits on VK
     if caps.turn_logins && !reject_session && worker_id <= 1 {
@@ -6973,8 +6983,21 @@ async fn handle_getconf(
         });
     }
     drop(epoch);
+    // On a task of their own (card p3-core-words): a long rule is paced for seconds, and neither the epoch lock nor one of the
+    // few places for control tasks waits on it; the settings go ahead of it.
+    if hashes.is_some() || routing.is_some() {
+        let (app, session_id) = (app.clone(), session.id);
+        tokio::spawn(async move {
+            let writer = ControlWriter { app: &app, session_id };
+            for (prefix, json) in [("HASHES", hashes), ("ROUTING", routing)] {
+                if let Some(json) = json {
+                    send_chunked(&writer, prefix, &json).await;
+                }
+            }
+        });
+    }
     // S9: the password's whole set of messages, the empty one too (a message deleted on the server leaves the phone so),
-    // after HASHES; from here on the pushes reach this session as well. After the epoch lock is let go: a push holds
+    // beside the rule; from here on the pushes reach this session as well. After the epoch lock is let go: a push holds
     // `notice_send` for a while, and the password's other streams must not wait on it for their TUNCONF (the review's F7)
     if sends_notices(&caps, worker_id, reject_session) {
         let _sending = app.notice_send.lock().await;

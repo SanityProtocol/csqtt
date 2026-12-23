@@ -44,6 +44,41 @@ class TunnelEventParserTest {
         assertEquals("a line with no `held`, an older core's too, is not held", null, older.held)
     }
 
+    /** Card p3-core-words: a rule cut at 4096 bytes read as no event at all, and 30 s later as «no rule». */
+    @Test
+    fun wordsOfTheServerThatCannotBeReadAreToldFromNone() {
+        val rule = org.json.JSONObject().put("routing", "{\"domains\":[${(0..299).joinToString(",") { "\"site-$it.example\"" }}]}").toString()
+        for (kind in listOf("ROUTING", "HASHES", "NOTICES")) {
+            assertEquals(TunnelEventParser.Event.Unread(kind, "broken"), TunnelEventParser.parse("__CSQTT_EVENT__|$kind|" + rule.take(4_000)))
+        }
+        assertEquals(
+            TunnelEventParser.Event.Unread("ROUTING", "lost"),
+            TunnelEventParser.parse("__CSQTT_EVENT__|UNREAD|{\"kind\":\"ROUTING\",\"why\":\"lost\",\"bytes\":0}"),
+        )
+        assertNull("any other broken event stays none", TunnelEventParser.parse("__CSQTT_EVENT__|STATS|{\"active\":"))
+        assertTrue(unreadLine(TunnelEventParser.Event.Unread("ROUTING", "lost")).contains("действуют прежние"))
+    }
+
+    /** Card p3-core-words: the largest rule a server sends, from the core's line to the line that takes it back to the core. */
+    @Test
+    fun theLargestRuleIsReadWholeAndGoesBackWhole() {
+        fun list(entry: (Int) -> String) = org.json.JSONArray((0 until 4096).map(entry))
+        val json = org.json.JSONObject()
+            .put("version", 2).put("forced", true).put("mode", "blacklist")
+            .put("packages", list { "p$it." + "a".repeat(200) })
+            .put("domains", list { "d$it." + "b".repeat(60) + ".example" })
+            .put("ips", list { "10.${it / 256}.${it % 256}.0/24" })
+        val line = "__CSQTT_EVENT__|ROUTING|" + org.json.JSONObject().put("routing", json.toString())
+        val event = TunnelEventParser.parse(line) as TunnelEventParser.Event.Routing
+        val rule = parseServerRoutingRule(event.routing)!!
+        assertEquals(listOf(4096, 4096, 4096), listOf(rule.packages.size, rule.domains.size, rule.ips.size))
+        assertTrue(rule.forced)
+        val command = rule.toUpdate().toCommand()
+        assertTrue(command.length in 300_000 until 4 * 1024 * 1024)
+        assertFalse(command.contains('\n'))
+        assertTrue(command.contains("d4095."))
+    }
+
     @Test
     fun parsesFatalError() {
         val event = TunnelEventParser.parse(

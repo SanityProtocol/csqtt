@@ -105,6 +105,10 @@ async fn resolve_direct_domain(domain: &str) -> Vec<IpAddr> {
         .unwrap_or_default()
 }
 
+/// The names of a rule asked of DNS ahead of time: as many as a run kept before card p3-core-words, so a longer rule asks DNS no more
+/// than it did; the rest is learnt from the phone's own DNS answers and from SNI.
+const PRERESOLVE_MAX: usize = 1024;
+
 async fn run_full_preresolve_task(
     direct_ips: Arc<ArcSwap<std::collections::HashSet<IpAddr>>>,
     dns_domain_map: Arc<crate::sni::DnsDomainMap>,
@@ -251,7 +255,7 @@ impl DirectRelay {
             let routing_clone = domain_routing.clone();
             let generation_clone = preresolve_generation.clone();
             let include_template = config.template_domains;
-            let custom_domains = config.direct_domains.to_vec();
+            let custom_domains = config.direct_domains.iter().take(PRERESOLVE_MAX).cloned().collect();
             handle.spawn(async move {
                 run_full_preresolve_task(
                     ips_clone,
@@ -472,7 +476,7 @@ impl DirectRelay {
             let routing_clone = self.domain_routing.clone();
             let generation_clone = self.preresolve_generation.clone();
             let include_template = config.template_domains;
-            let custom_domains = config.direct_domains.to_vec();
+            let custom_domains = config.direct_domains.iter().take(PRERESOLVE_MAX).cloned().collect();
             handle.spawn(async move {
                 run_full_preresolve_task(
                     ips_clone,
@@ -1515,7 +1519,7 @@ mod tests {
             std::iter::once(shared_ip).collect::<std::collections::HashSet<IpAddr>>(),
         ));
         let dns_domain_map = Arc::new(crate::sni::DnsDomainMap::default());
-        dns_domain_map.learn_forced("lk.example.ru", &[shared_ip], &["lk.example.ru".to_string()]);
+        dns_domain_map.learn_forced("lk.example.ru", &[shared_ip], &vec!["lk.example.ru".to_string()].into());
         dns_domain_map.insert(shared_ip, "example.ru".to_string());
         let pool = PacketPool::new(16);
         let (inbound_tx, _inbound_rx) = mpsc::channel(64);

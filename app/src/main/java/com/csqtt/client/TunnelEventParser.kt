@@ -6,6 +6,8 @@ object TunnelEventParser {
     private const val PREFIX = CsqttConstants.General.CSQTT_EVENT_PREFIX
     const val CALL_NOT_FOUND_CODE = 951
     const val MIN_SERVER_WORKERS = 3
+    /** The events that carry what the server's owner set: a broken one of them is told from none ([Event.Unread]). */
+    private val SERVER_WORDS = setOf("ROUTING", "HASHES", "NOTICES")
 
     sealed class Event {
         data class Started(val message: String = "") : Event()
@@ -69,6 +71,11 @@ object TunnelEventParser {
         data class Hashes(val hashes: List<String>, val prov: String = com.csqtt.client.Provider.VK, val set: ClientSet? = null) : Event()
         /** S9 (card p3-b8-notices): the server's whole set of messages for the run's password, its JSON as sent. */
         data class Notices(val json: String) : Event()
+        /**
+         * Card p3-core-words: words of the server came and could not be handed on — [kind] the event they stand for (ROUTING,
+         * HASHES, NOTICES, TURN_LOGINS), [why] `long`, `broken` or `lost`. Not the silence of a server that has nothing to say.
+         */
+        data class Unread(val kind: String, val why: String) : Event()
         /** «С сервера»: TURN logins the server gave the run ([json], the server's own), [groups] of them; for the cache. */
         data class ServerLogins(val json: String, val groups: Int) : Event() {
             override fun toString(): String = "ServerLogins(groups=$groups)"
@@ -96,7 +103,7 @@ object TunnelEventParser {
         val payload = try {
             JSONObject(withoutPrefix.substring(typeEnd + 1))
         } catch (_: Exception) {
-            return null
+            return if (type in SERVER_WORDS) Event.Unread(type, "broken") else null
         }
 
         return when (type) {
@@ -131,6 +138,7 @@ object TunnelEventParser {
                 val hashes = ReceivedHashes.parse(json)
                 if (hashes == null && set == null) null else Event.Hashes(hashes.orEmpty(), ReceivedHashes.provOf(json), set)
             }
+            "UNREAD" -> Event.Unread(payload.optString("kind", ""), payload.optString("why", ""))
             "NOTICES" -> payload.optString("notices", "").takeIf { it.isNotEmpty() }?.let { Event.Notices(it) }
             "TURN_LOGINS" -> serverLoginsOf(payload)?.let { json ->
                 val groups = runCatching { JSONObject(json).optJSONArray("groups")?.length() ?: 0 }.getOrDefault(-1)

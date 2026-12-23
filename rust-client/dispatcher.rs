@@ -522,9 +522,9 @@ pub struct WorkerChannels {
 pub struct DomainRoutingConfig {
     pub enabled: bool,
     pub template_domains: bool,
-    pub direct_domains: Arc<Vec<String>>,
+    pub direct_domains: crate::sni::Domains,
     /// `!domain` entries without the `!` (M-31): always the tunnel.
-    pub forced_domains: Arc<Vec<String>>,
+    pub forced_domains: crate::sni::Domains,
     pub is_whitelist: bool,
     pub ip_routing_enabled: bool,
     pub ip_is_whitelist: bool,
@@ -1491,13 +1491,13 @@ impl Dispatcher {
                 }
             }
         }
-        domains.truncate(1024);
+        domains.truncate(crate::sni::DOMAINS_MAX);
         let (domains, forced) = crate::sni::split_forced_domains(domains);
         let new_config = DomainRoutingConfig {
             enabled,
             template_domains: template,
-            direct_domains: Arc::new(domains.clone()),
-            forced_domains: Arc::new(forced),
+            direct_domains: domains.into(),
+            forced_domains: forced.into(),
             is_whitelist,
             ip_routing_enabled,
             ip_is_whitelist,
@@ -1511,7 +1511,7 @@ impl Dispatcher {
             "[КЛИЕНТ] Горячее обновление доменов: вкл={}, список RU={}, кастомных={}, ЧС/БС={}, IP вкл={}, IP ЧС/БС={}, IP правил={}",
             enabled,
             template,
-            domains.len(),
+            new_config.direct_domains.len(),
             is_whitelist,
             ip_routing_enabled,
             ip_is_whitelist,
