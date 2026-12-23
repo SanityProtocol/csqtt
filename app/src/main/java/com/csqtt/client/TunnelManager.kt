@@ -3448,19 +3448,18 @@ object TunnelManager {
      * the first connect line, a forced rule and the owner's settings went whenever that stream was slower than the others.
      * [life] moved meanwhile: the stream ended, and the word may have been lost with it; the wait begins anew when it is back.
      * Each life is asked for itself ([Said.within]): the server says its rule at each, so one that says none any more has
-     * taken it away, and the user's own routing is back without a reconnect (card p3-core-words).
+     * taken it away, and the user's own routing is back without a reconnect. Words lost on the way are no silence: the core
+     * says so within the wait ([onRoutingUnread], card p3-core-words).
      */
     private fun onFirstStreamUp(process: Any, life: AtomicLong) {
         val mine = life.incrementAndGet()
         activeScope.launch {
             delay(ruleWaitMs)
-            val (current, none) = synchronized(routingPushLock) {
-                val current = routingProcess === process && life.get() == mine
-                current to (current && !ruleSaid.within(process, mine))
-            }
+            fun current() = synchronized(routingPushLock) { routingProcess === process && life.get() == mine }
+            if (!current()) return@launch
             val (clientIp, dns) = tunconfAddresses()
-            if (none) noteServerRule(null, null, newProcess = false, clientIp, dns)
-            if (current && !setSaid.within(process, mine)) noteClientSet(null)
+            noteServerRule(null, null, newProcess = false, clientIp, dns) { current() && !ruleSaid.within(process, mine) }
+            if (!setSaid.within(process, mine)) noteClientSet(null)
         }
     }
 
@@ -3512,21 +3511,33 @@ object TunnelManager {
      * B5b (P3 plan §0 item 21): a rule the server sent — [rule], as [json] came — or none ([json] null: none came in
      * [ruleWaitMs] after a process's first stream was up). It is the run's, stored on the run's profile for the screens
      * (never read back by a run), and put in force unless the profile has «Свои правила»: then it is kept, not applied.
-     * [newProcess]: the first a new core process hears of routing — it is told whatever is in force.
+     * [newProcess]: the first a new core process hears of routing — it is told whatever is in force. [still]: whether it holds,
+     * asked under the lock a rule that comes at the same moment takes.
      */
-    private fun noteServerRule(json: String?, rule: ServerRoutingRule?, newProcess: Boolean, clientIp: String, dns: String) {
+    private fun noteServerRule(
+        json: String?,
+        rule: ServerRoutingRule?,
+        newProcess: Boolean,
+        clientIp: String,
+        dns: String,
+        still: () -> Boolean = { true },
+    ) {
         // the profile the arrival belongs to, not the one a later write would look up
         val profile = sourceProfile
-        synchronized(routingPushLock) { sentRule = rule }
-        if (profile >= 0) (observersContext ?: activeContext())?.let { ctx ->
-            scope.launch(ruleWrites) { runCatching { SettingsStore(ctx, ProfileScope.Fixed(profile)).saveServerRoutingRule(json) } }
+        synchronized(routingPushLock) {
+            if (!still()) return
+            sentRule = rule
+            if (profile >= 0) (observersContext ?: activeContext())?.let { ctx ->
+                scope.launch(ruleWrites) { runCatching { SettingsStore(ctx, ProfileScope.Fixed(profile)).saveServerRoutingRule(json) } }
+            }
         }
         settleServerRule(newProcess, clientIp, dns)
     }
 
     /**
-     * Card p3-controls-app: the client settings the run's server says its owner fixed — [set]; null: it says none. Kept on the run's profile for the next connection. The write is the server's, no change of the user's: the
-     * run's record follows it, so it raises no «Переподключить» ([RunRead.following]).
+     * Card p3-controls-app: the client settings the run's server says its owner fixed — [set]; null: it says none. Kept on the
+     * run's profile for the next connection. The write is the server's, no change of the user's: the run's record follows it,
+     * so it raises no «Переподключить» ([RunRead.following]).
      */
     private fun noteClientSet(set: ClientSet?) {
         val profile = sourceProfile

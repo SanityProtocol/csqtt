@@ -3631,8 +3631,7 @@ async fn notices_saved(state: &WebState, revision: u64) -> Response {
     if let Err(response) = wait_for_persistence(state, revision).await {
         return response;
     }
-    let app = state.app.clone();
-    tokio::spawn(async move { protocol::push_notices(&app).await });
+    protocol::push_notices(&state.app);
     StatusCode::OK.into_response()
 }
 
@@ -16233,7 +16232,6 @@ pub(crate) mod tests {
             restart_pending: AtomicBool::new(false),
             dataplane: std::sync::OnceLock::new(),
             vk: crate::vk_server::VkServer::new(dir.clone(), Box::new(crate::vk_http::Https::new(&dir))),
-            notice_send: tokio::sync::Mutex::new(()),
         })
     }
 

@@ -93,18 +93,27 @@ async fn a_forced_rule_and_the_client_settings_reach_only_an_app_that_said_the_w
     let old = server.connect("alice", A, 1).await;
     assert!(message(&old, "ROUTING").unwrap().get("forced").is_none(), "2.6.0 is told nothing new");
     assert!(message(&old, "HASHES").is_none(), "no links, so no message, as before");
+    assert!(!old.line.contains("says"), "{}", old.line);
     server.stop(&old);
 
     server.says = FOLLOWS;
     let new = server.connect("alice", A, 2).await;
     assert_eq!(message(&new, "ROUTING").unwrap()["forced"], true);
+    // the connect line says both follow, so one lost on the way is no rule taken away (card p3-core-words)
+    assert!(new.line.ends_with(":says-set:says-rule"), "{}", new.line);
     assert_eq!(
         message(&new, "HASHES").unwrap(),
         serde_json::json!({"version": 1, "hashes": [], "set": {"calls": true, "streams": 0, "lan": false}, "calls": "own"}),
         "the way the server is on is said beside the set: the phone's link can name another"
     );
-    assert!(message(&server.stream("alice", A, 2, 2, "10").await, "HASHES").is_none(), "once a run, on worker 1");
+    let second = server.stream("alice", A, 2, 2, "10").await;
+    assert!(message(&second, "HASHES").is_none() && !second.line.contains("says"), "once a run, on worker 1");
     server.stop(&new);
+
+    server.app.db.write().await.passwords.get_mut("alice").unwrap().routing_rule_id.clear();
+    let gone = server.connect("alice", A, 7).await;
+    assert!(gone.line.ends_with(":says-set") && message(&gone, "ROUTING").is_none(), "{}", gone.line);
+    server.stop(&gone);
 
     server.app.db.write().await.vk_calls = crate::model::VK_CALLS_SERVER.to_owned();
     let moved = server.connect("alice", A, 5).await;
@@ -148,7 +157,7 @@ async fn a_long_rule_is_paced_behind_the_short_words() {
     server.says = FOLLOWS;
     let started = tokio::time::Instant::now();
     let mut answer = server.connect("alice", A, 1).await;
-    assert_eq!(started.elapsed(), Duration::ZERO, "the answer waits for no piece");
+    assert!(started.elapsed() < CHUNKS_PAUSE * 2, "the answer waits for no piece: {:?}", started.elapsed());
     assert!(message(&answer, "HASHES").is_some());
     let first = |kind: &str| answer.after.iter().position(|line| line.starts_with(kind)).unwrap();
     assert!(first("HASHES:") < first("ROUTING:"));

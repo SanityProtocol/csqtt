@@ -431,9 +431,6 @@ pub struct App {
         std::sync::OnceLock<dataplane::DataplaneHandle<protocol::ProtocolCommand>>,
     /// «С сервера»: the server's VK account and the TURN logins it hands out (vk_server.rs)
     pub vk: vk_server::VkServer,
-    /// S9 (card p3-b8-notices): every NOTICE send, a connection's and a push's, one at a time — two sends to one session
-    /// would interleave their chunks, and a push between a GETCONF's read and its flag would miss that phone
-    pub notice_send: tokio::sync::Mutex<()>,
 }
 
 #[inline]
@@ -1455,7 +1452,6 @@ async fn async_main() -> Result<()> {
         restart_pending: AtomicBool::new(false),
         dataplane: std::sync::OnceLock::new(),
         vk: vk_server::VkServer::new(args.config_dir.clone(), Box::new(vk_http::Https::new(&args.config_dir))),
-        notice_send: tokio::sync::Mutex::new(()),
     });
 
     {
@@ -2166,7 +2162,7 @@ async fn swgpanel_reconcile_desired(app: &Arc<App>, path: &std::path::Path) -> O
     // S9: a change of the messages reaches the phones that are connected now (a removed or switched-off password's sessions
     // are dropped above; a new one has none yet)
     if notices_changed {
-        protocol::push_notices(app).await;
+        protocol::push_notices(app);
     }
     Some(swgpanel_desired::Gives::of(desired.vk_account.as_ref(), desired.dion_account.as_ref()))
 }

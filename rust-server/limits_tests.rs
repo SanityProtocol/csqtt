@@ -81,12 +81,16 @@ impl Server {
         self.app.sessions.insert(id, session.clone());
         self.sent.drain();
         process_control_payload(&self.app, &session, line.as_bytes()).await.unwrap();
-        // the sets go out on a task of their own (card p3-core-words); the longest here is one of its pauses at most
+        // the sets go out on a task of their own, the rule one pause after the settings (card p3-core-words)
         let mut sent = self.words_for(id).into_iter();
         let line = sent.next().expect("an answer");
         let mut after: Vec<_> = sent.collect();
         for _ in 0..8 {
             tokio::task::yield_now().await;
+            after.extend(self.words_for(id));
+        }
+        if after.iter().any(|line| line.starts_with("HASHES:")) {
+            tokio::time::sleep(CHUNKS_PAUSE + Duration::from_millis(5)).await;
             after.extend(self.words_for(id));
         }
         Answer { line, session, after }

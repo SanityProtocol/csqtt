@@ -36,7 +36,7 @@ pub(crate) const MAX_ACTIVE_SESSIONS: usize = 3072;
 const CONTROL_EVENT_CAPACITY: usize = 1024;
 const CONTROL_TASK_CAPACITY: usize = 128;
 /// [`send_chunked`]'s pace: the client's queue of a stream takes 16 packets (rust-client turn.rs) and VK's relay about 2 Mbit/s
-/// a stream; a GETCONF goes out twice, so two sets come at once — 8 packets together, 1.6 Mbit/s.
+/// a stream; a GETCONF goes out twice, so two copies of a set come at once: 8 pieces each 30 ms, 1.6 Mbit/s.
 const CHUNKS_AT_ONCE: usize = 4;
 const CHUNKS_PAUSE: Duration = Duration::from_millis(30);
 const DB_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -230,14 +230,23 @@ fn keeps_worker(mask: u128, worker_id: u64) -> bool {
 /// Each word goes only to a client that says its own in `caps=`: other apps (Rawline) refuse a line with anything after
 /// `workers=`, and to a client with no `caps=` the line is 2.5's to the byte. `keep-v1` has no word of its own there and
 /// goes with `c1`: `c1` is younger than KEEP, so every client that says it can read `keep-v1` (`h1` is older).
-fn connect_tunconf(ip: &str, dns: &str, port: impl std::fmt::Display, workers: u16, caps: &ClientCaps) -> String {
+/// To a client that says `o1`, on the stream they go to: `says-set` and `says-rule` ([`says`]).
+fn connect_tunconf(ip: &str, dns: &str, port: impl std::fmt::Display, workers: u16, caps: &ClientCaps, says: &str) -> String {
     let mut line = format!("TUNCONF:{ip}:{dns}:{port}:stream-v1:workers={workers}");
     for (said, word) in [(caps.call, ":keep-v1:call-v1"), (caps.rtp, ":rtp-v1"), (caps.ice, ":ice-v1")] {
         if said {
             line.push_str(word);
         }
     }
+    line.push_str(says);
     pad_tunconf(&line)
+}
+
+/// Card p3-core-words: the connect line comes for sure (the GETCONF is repeated until it does), what is sent after it may be
+/// lost whole. So it says that the client settings follow, and whether a rule does: a client that gets none of a rule that
+/// was announced asks again, and takes its loss for no «the server has no rule».
+fn says(rule: bool) -> &'static str {
+    if rule { ":says-set:says-rule" } else { ":says-set" }
 }
 
 #[inline(always)]
@@ -878,8 +887,11 @@ pub struct Session {
     pub handshake_done: AtomicBool,
     pub has_tunnel: AtomicBool,
     /// S9 (card p3-b8-notices): this session said `n1` on worker ≤ 1 and was accepted — it gets its password's messages
-    /// now and at every change (set under `App::notice_send`)
+    /// now and at every change
     pub reads_notices: AtomicBool,
+    /// Its NOTICE sends, a connection's and a push's, one at a time: two would interleave their chunks. `reads_notices` is set
+    /// and the messages are read under it, so a change between the two reaches this phone
+    notice_send: tokio::sync::Mutex<()>,
     /// Card p3-controls-server: its client said `o1` (set at admission, under the db lock): the sessions that did not end when
     /// «only apps that follow the restrictions» goes on
     pub follows: AtomicBool,
@@ -919,6 +931,7 @@ impl Session {
             handshake_done: AtomicBool::new(true),
             has_tunnel: AtomicBool::new(false),
             reads_notices: AtomicBool::new(false),
+            notice_send: tokio::sync::Mutex::new(()),
             follows: AtomicBool::new(false),
             stream_debug: StreamDebugMetrics::new(stream_debug_active),
             cancel_token: CancellationToken::new(),
@@ -6087,29 +6100,24 @@ async fn take_notice_ack(app: &Arc<App>, password: &str, id: &str, rev: u32) {
 }
 
 /// S9: after a change of the messages (the panel's, or desired.json's), every session that reads them gets its
-/// password's set again — under `notice_send`, so no connection's send or other push interleaves with it
-pub async fn push_notices(app: &Arc<App>) {
-    let _sending = app.notice_send.lock().await;
-    let targets: Vec<(u64, String)> = app
-        .sessions
-        .iter()
-        .filter(|entry| entry.value().reads_notices.load(Ordering::Acquire))
-        .map(|entry| (entry.value().id, entry.value().password.clone()))
-        .collect();
-    if targets.is_empty() {
-        return;
+/// password's set again, each on a task of its own: a long set is paced (card p3-core-words)
+pub fn push_notices(app: &Arc<App>) {
+    for entry in app.sessions.iter().filter(|entry| entry.value().reads_notices.load(Ordering::Acquire)) {
+        send_notices(app, entry.value(), entry.value().password.clone());
     }
-    let (now, standalone) = (crate::model::now(), !crate::swgpanel::run_by_swg());
-    let sets: Vec<(u64, String)> = match db_read(app).await {
-        Ok(db) => targets
-            .into_iter()
-            .map(|(id, password)| (id, notices_message(&db, &password, now, standalone)))
-            .collect(),
-        Err(_) => return,
-    };
-    for (session_id, json) in sets {
-        send_chunked(&ControlWriter { app, session_id }, "NOTICE", &json).await;
-    }
+}
+
+/// The password's whole set of messages to one session, the empty one too, and from here on the pushes reach it. One set of
+/// a session at a time, read when its turn comes: none goes out after a newer one.
+fn send_notices(app: &Arc<App>, session: &Arc<Session>, password: String) {
+    let (app, session) = (app.clone(), session.clone());
+    tokio::spawn(async move {
+        let _sending = session.notice_send.lock().await;
+        session.reads_notices.store(true, Ordering::Release);
+        if let Ok(json) = notices_json(&app, &password).await {
+            send_chunked(&ControlWriter { app: &app, session_id: session.id }, "NOTICE", &json).await;
+        }
+    });
 }
 
 /// Sends `json` as `<PREFIX>:START:<n>`, `<PREFIX>:<i>:<n>:<base64 gzip>` in 650-byte chunks, `<PREFIX>:FINISH:<n>`:
@@ -6842,7 +6850,8 @@ async fn handle_getconf(
                             link_hashes = link_hashes_for_access(&db, &access);
                             link_calls = crate::teams_links::link_calls(&db);
                         }
-                        connect_tunconf(&ip_str, &dns, client_port, effective_desired_count, &caps)
+                        let words = if caps.follows && worker_id <= 1 { says(routing_rule.is_some()) } else { "" };
+                        connect_tunconf(&ip_str, &dns, client_port, effective_desired_count, &caps, words)
                     } else {
                         "NOCONF".to_owned()
                     }
@@ -6992,19 +7001,15 @@ async fn handle_getconf(
             for (prefix, json) in [("HASHES", hashes), ("ROUTING", routing)] {
                 if let Some(json) = json {
                     send_chunked(&writer, prefix, &json).await;
+                    tokio::time::sleep(CHUNKS_PAUSE).await;
                 }
             }
         });
     }
     // S9: the password's whole set of messages, the empty one too (a message deleted on the server leaves the phone so),
-    // beside the rule; from here on the pushes reach this session as well. After the epoch lock is let go: a push holds
-    // `notice_send` for a while, and the password's other streams must not wait on it for their TUNCONF (the review's F7)
+    // beside the rule
     if sends_notices(&caps, worker_id, reject_session) {
-        let _sending = app.notice_send.lock().await;
-        session.reads_notices.store(true, Ordering::Release);
-        if let Ok(json) = notices_json(app, password).await {
-            send_chunked(writer, "NOTICE", &json).await;
-        }
+        send_notices(app, session, password.to_owned());
     }
     if reject_session {
         drop_exact_session(app, session);
@@ -7931,7 +7936,7 @@ mod tests {
     /// The connect line a GETCONF (its text after `GETCONF:`) is answered with.
     fn line_for(getconf: &str) -> String {
         let caps = ClientCaps::from_getconf(&getconf.split('|').collect::<Vec<_>>());
-        connect_tunconf("10.66.67.2", "1.1.1.1", 9000, 20, &caps)
+        connect_tunconf("10.66.67.2", "1.1.1.1", 9000, 20, &caps, "")
     }
 
     /// Rawline (phone and desktop) refuses a line with anything after `workers=`: a client that says no `caps=` gets
