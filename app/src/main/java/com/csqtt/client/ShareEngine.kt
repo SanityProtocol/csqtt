@@ -31,6 +31,8 @@ internal enum class ShareEnd(val log: String) {
     HotspotOff("точка доступа выключена на телефоне"),
     NotOurs("телефон повёл точку доступа мимо VPN"),
     NetworkLost("сеть раздачи пропала"),
+    /** Our network stood, and the phone did not say in time where the hotspot goes out. */
+    NoWay("телефон не сказал, куда ведёт точка доступа"),
     NoNetwork("телефон не дал сеть раздачи"),
     NoCore("ядро не приняло сеть раздачи"),
     Refused("телефон не дал включить точку доступа"),
@@ -239,6 +241,7 @@ internal class ShareEngine(private val world: ShareWorld) {
 
     /** Null: the hotspot is on and goes out through our network. */
     private suspend fun switchOn(hands: ShareHands, trial: Boolean): ShareEnd? {
+        var last: ShareWay? = null
         repeat(WAY_TRIES) {
             mayBeOn = true
             world.keepMayBeOn(true)
@@ -246,11 +249,19 @@ internal class ShareEngine(private val world: ShareWorld) {
             val way = start(hands, band24 = false) ?: start(hands, band24 = true) ?: return if (trial) ShareEnd.Refused else byHand(hands)
             if (way == ShareWay.Ours) return null
             if (!switchOff(hands)) return ShareEnd.StillOn
+            last = way
         }
-        return ShareEnd.NotOurs
+        return missed(last)
     }
 
-    /** The hotspot's way out; null: the phone did not start it. */
+    /** The end of a hotspot that is on and not in our network: past the VPN is said only of one seen there while the network stood. */
+    private fun missed(way: ShareWay?): ShareEnd = when {
+        !world.network.value -> ShareEnd.NetworkLost
+        way == ShareWay.Other -> ShareEnd.NotOurs
+        else -> ShareEnd.NoWay
+    }
+
+    /** The hotspot's way out, None if the phone did not say in time or our network is gone; null: the phone did not start it. */
     private suspend fun start(hands: ShareHands, band24: Boolean): ShareWay? = if (hands.start(band24) == 0) wayOut(hands) else null
 
     private suspend fun byHand(hands: ShareHands): ShareEnd? {
@@ -258,13 +269,14 @@ internal class ShareEngine(private val world: ShareWorld) {
         val on = firstOf({ hands.hotspot.first { it.on }; true }, { world.sleepThrough(IDLE_MS); false })
         if (!on) return ShareEnd.Refused
         show(ShareState.Starting)
-        return if (wayOut(hands) == ShareWay.Ours) null else ShareEnd.NotOurs
+        val way = wayOut(hands)
+        return if (way == ShareWay.Ours) null else missed(way)
     }
 
     private suspend fun wayOut(hands: ShareHands): ShareWay? = firstOf(
         {
             val view = withTimeoutOrNull(WAY_WAIT_MS) { hands.hotspot.first { it.on && it.way != ShareWay.None } }
-            if (view?.way == ShareWay.Ours && world.network.value) ShareWay.Ours else ShareWay.Other
+            if (view == null || !world.network.value) ShareWay.None else view.way
         },
         {
             // before Android 16 a start is answered before the access point is on, and that it failed is not said: it is at

@@ -29,6 +29,10 @@ class ShareEngineTest {
         var coreAnswers = true
         var networkComes = true
         val shown = mutableListOf<ShareState>()
+        /** When each start and each stop was sent. */
+        val starts = mutableListOf<Long>()
+        val stops = mutableListOf<Long>()
+        val now get() = scope.testScheduler.currentTime
         /** What csqtt keeps past its own death. */
         var kept = false
         var left = false
@@ -82,6 +86,7 @@ class ShareEngineTest {
             if (!alive.value) return -1
             assertTrue("a start before it was written down", phone.kept)
             phone.done += "on"
+            phone.starts += phone.now
             val code = codes.first()
             if (codes.size > 1) codes = codes.drop(1)
             bands += band24
@@ -97,6 +102,7 @@ class ShareEngineTest {
 
         override suspend fun stop() {
             phone.done += "off"
+            phone.stops += phone.now
             if (stops && alive.value) phone.later(300) { hotspot.value = HotspotView() }
         }
 
@@ -194,6 +200,73 @@ class ShareEngineTest {
         engine.on()
         advanceTimeBy(3_000)
         assertTrue(engine.state.value is ShareState.On)
+    }
+
+    /** Three ways for a start to miss our network: each hotspot is off as soon, and in the same order; only the end's name differs. */
+    @Test
+    fun aStartThatMissesOurNetwork() {
+        fun misses(why: ShareEnd, onFor: Long, trial: Boolean, set: (Phone) -> Unit) = rules { engine, phone ->
+            set(phone)
+            if (trial) engine.trial() else engine.on()
+            advanceTimeBy(30_000)
+            assertEquals("$why", listOf("helper", "network") + (if (trial) emptyList() else listOf("core")) + listOf("on", "off", "on", "off"), phone.done.filter { it != "network off" })
+            assertEquals("$why", listOf(onFor, onFor), phone.stops.zip(phone.starts) { off, on -> off - on })
+            assertFalse("$why", phone.kept)
+            assertFalse("$why", phone.network.value)
+            assertEquals(ShareState.Off(why), engine.state.value)
+        }
+        for (trial in listOf(true, false)) {
+            misses(ShareEnd.NotOurs, 300, trial) { it.next.way = ShareWay.Other }
+            misses(ShareEnd.NoWay, 10_000, trial) { it.next.way = ShareWay.None }
+            // the network goes between the start and the hotspot's coming on; the hotspot names it all the same, or another way
+            misses(ShareEnd.NetworkLost, 300, trial) { it.later(1_100) { it.network.value = false } }
+            misses(ShareEnd.NetworkLost, 300, trial) { phone ->
+                phone.next.way = ShareWay.Other
+                phone.later(1_100) { phone.network.value = false }
+            }
+        }
+    }
+
+    /** The same three while it is on. */
+    @Test
+    fun aSharingThatLosesItsWay() {
+        fun ended(why: ShareEnd, event: (Phone) -> Unit) = rules { engine, phone ->
+            sharing(engine, phone)
+            val at = phone.now
+            phone.stops.clear()
+            event(phone)
+            advanceTimeBy(2_000)
+            assertEquals("$why", listOf(at), phone.stops)
+            assertEquals("$why", "off", phone.done.first())
+            assertFalse("$why", phone.kept)
+            assertEquals(ShareState.Off(why), engine.state.value)
+        }
+        ended(ShareEnd.NotOurs) { it.next.hotspot.value = HotspotView(true, 1, ShareWay.Other) }
+        ended(ShareEnd.NetworkLost) { it.network.value = false }
+        // no way named for a moment is no end: the network stands, and the guests in it
+        rules { engine, phone ->
+            sharing(engine, phone)
+            phone.next.hotspot.value = HotspotView(true, 1, ShareWay.None)
+            advanceTimeBy(60_000)
+            assertEquals(emptyList<String>(), phone.done)
+            assertTrue(phone.network.value)
+            assertTrue(engine.state.value is ShareState.On)
+        }
+    }
+
+    @Test
+    fun aHotspotByHandThatMissesOurNetwork() {
+        for ((way, why) in listOf(ShareWay.Other to ShareEnd.NotOurs, ShareWay.None to ShareEnd.NoWay)) rules { engine, phone ->
+            phone.next.codes = listOf(5)
+            engine.on()
+            advanceTimeBy(3_000)
+            assertEquals(ShareState.ByHand, engine.state.value)
+            phone.next.hotspot.value = HotspotView(true, 0, way)
+            advanceTimeBy(if (way == ShareWay.None) 12_000 else 2_000)
+            assertEquals("network off", phone.done.last())
+            assertFalse(phone.next.hotspot.value.on)
+            assertEquals(ShareState.Off(why), engine.state.value)
+        }
     }
 
     @Test
