@@ -26,6 +26,7 @@ import com.csqtt.client.ui.design.isDarkMode
 import com.csqtt.client.ui.design.systemBars
 import com.csqtt.client.ui.legacy.utils.parseCsqttLink
 import com.csqtt.client.ui.home.HomeLayoutSwitch
+import com.csqtt.client.ui.share.ShareWords
 import com.csqtt.client.ui.shell.FirstFrame
 import com.csqtt.client.ui.shell.LegacyEffects
 import com.csqtt.client.ui.shell.HeaderActions
@@ -217,6 +218,7 @@ class MainActivity : ComponentActivity() {
                         tabContent = { tab -> LegacyTab(tab, homeLayout, tunnelLeft) },
                     )
                     UpdateOfferDialog()
+                    ShareWords()
                     LegacyEffects()
                     UpdateCheckSchedule()
                 }

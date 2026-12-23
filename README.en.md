@@ -87,6 +87,26 @@ How the phone joins calls is chosen in the «Туннель» (Tunnel) tab, unde
 A Linux or Windows computer connects to a CSQTT server with
 [csq-socks](https://github.com/SanityProtocol/csq-socks), from the command line.
 
+## Sharing the VPN
+
+A TV, a laptop or another phone joins your phone's hotspot, and its internet goes through the VPN. Nothing has to be set
+up on it. The phone needs Android 13 or newer; no root.
+
+- **Set up once.** Tap the hotspot icon on «Главная» (Home) and go through three steps: developer options, wireless
+  debugging and a 6-digit code. The phone has to be on a Wi-Fi network for this. CSQTT then checks whether sharing works
+  on this phone; some phones do not allow it.
+- **Every day.** A tap on the icon turns sharing on and off; a long press opens the QR code and the network's name and
+  password. If the phone does not let apps turn the hotspot on, CSQTT asks you to do it.
+- **After a restart** the phone has to join a known Wi-Fi network once. Some phones turn wireless debugging off then:
+  CSQTT asks you to turn it on again, with no code this time.
+- **USB debugging stays on:** sharing does not work without it. A new computer can connect to the phone only with your
+  permission. If you stop using sharing, turn it off in the phone's settings.
+- **If CSQTT closes while sharing,** the hotspot may stay on, and its devices then reach the internet without the VPN.
+  CSQTT warns you once it is running again; it does not turn the hotspot off by itself. If you stopped CSQTT in the
+  phone's settings (Force stop), there is no warning until you open it: turn the hotspot off yourself.
+
+The icon can be removed: «Настройки» (Settings) → «Раздать VPN» (Share VPN).
+
 ## Updates
 
 The app checks for a new version by itself and offers its release page («Настройки» → «Обновления», Settings →

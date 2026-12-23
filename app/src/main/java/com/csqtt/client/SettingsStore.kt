@@ -601,6 +601,8 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         private val SHARE_ENABLED = booleanPreferencesKey("share_enabled")
         private val SHARE_STOP_WHEN_IDLE = booleanPreferencesKey("share_stop_when_idle")
         private val SHARE_KEY = stringPreferencesKey("share_key")
+        /** The hotspot's name and password as the user typed them, on a phone that does not give them. */
+        private val SHARE_NET = stringPreferencesKey("share_net")
         // the phone's boot count while a hotspot csqtt started may be on; absent: none is
         private val SHARE_HOTSPOT_BOOT = intPreferencesKey("share_hotspot_boot")
         // P3 B6a-2 (§1.7): where the auto-pause acts — two lists and what any other network gets
@@ -1246,7 +1248,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 // carries them only when asked
                 WIFI_PAUSE, WIFI_NO_PAUSE, WIFI_UNKNOWN,
                 // this phone's: whether it can share, its own debugging's key, and a hotspot that may be on
-                SHARE_ENABLED, SHARE_KEY, SHARE_HOTSPOT_BOOT,
+                SHARE_ENABLED, SHARE_KEY, SHARE_NET, SHARE_HOTSPOT_BOOT,
             ).mapTo(HashSet()) { it.name }
         }
 
@@ -4160,6 +4162,15 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
 
     internal suspend fun saveShareKey(key: String?) {
         dataStore.edit { prefs -> if (key == null) prefs.remove(SHARE_KEY) else prefs[SHARE_KEY] = secureStore.encrypt(key) }
+    }
+
+    /** Typed once for the QR code; encrypted, and in no copy of the settings. */
+    internal val shareNet: Flow<TypedNet> = dataStore.data.map { it[SHARE_NET] }.distinctUntilChanged().map { kept ->
+        TypedNet(secureStore.decrypt(kept)?.split('\n', limit = 2)?.takeIf { it.size == 2 }?.let { ShareNet(it[0], it[1]) })
+    }
+
+    internal suspend fun saveShareNet(net: ShareNet?) {
+        dataStore.edit { prefs -> if (net == null) prefs.remove(SHARE_NET) else prefs[SHARE_NET] = secureStore.encrypt(net.name + "\n" + net.password) }
     }
 
     /** A hotspot csqtt started may be on; nothing after a restart of the phone, which ends every hotspot. */

@@ -55,7 +55,7 @@ class ShareTryActivity : Activity() {
         }
         button("3. Код: ждать окно") { SharePairing.begin(this) }
         button("4. Запустить помощника") { said = "помощник: ${ShareManager.wakeHelper()?.log ?: "работает"}" }
-        button("5. Проба без VPN") { ShareManager.trial() }
+        button("5. Проба без VPN") { ShareManager.tryPhone() }
         button("6. Раздать") { ShareManager.on() }
         button("7. Остановить") { ShareManager.off() }
         button("Стенд: вместо VPN и ядра") {

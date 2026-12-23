@@ -18,6 +18,7 @@ import android.os.Build
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -35,6 +36,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
@@ -67,13 +69,15 @@ internal object ShareManager {
     @Volatile
     private var pairedAt = Long.MIN_VALUE
 
-    @Volatile
-    private var trying = false
+    private val mutableTrial = MutableStateFlow<ShareTrial?>(null)
     private lateinit var app: Context
     private val store by lazy { SettingsStore(app) }
     private val engine by lazy { ShareEngine(Phone()) }
 
     val state: StateFlow<ShareState> get() = engine.state
+
+    /** The set-up's check: null until one is asked for. */
+    val trial: StateFlow<ShareTrial?> = mutableTrial
 
     /** A hotspot is on that csqtt did not start: its guests go past the VPN. */
     val outside: Flow<Boolean> by lazy { combine(hotspotOn, engine.state) { on, state -> on == true && state is ShareState.Off }.distinctUntilChanged() }
@@ -87,12 +91,45 @@ internal object ShareManager {
     fun off() = engine.off()
 
     /** The set-up's last step: the network, the hotspot, its way out, and off again. Needs no VPN. */
-    fun trial() { if (engine.trial()) trying = true }
+    fun tryPhone() {
+        val before = mutableTrial.value
+        mutableTrial.value = ShareTrial()
+        if (!engine.trial()) mutableTrial.value = before
+    }
+
+    /** The set-up begins anew: what an earlier check said is no answer to it. */
+    fun forgetTrial() = mutableTrial.update { if (it?.over == true) null else it }
+
+    /** What the set-up's screen looks at. */
+    suspend fun facts() = ShareFacts(
+        developer = global(Settings.Global.DEVELOPMENT_SETTINGS_ENABLED),
+        wifi = onWifi(),
+        wireless = global(WIRELESS) || helper.value?.alive?.value == true,
+        paired = store.shareKey() != null,
+        notifications = NotificationManagerCompat.from(app).areNotificationsEnabled(),
+        nearby = nearbyGranted(),
+    )
+
+    /** USB debugging was switched on for the helper and is still on. */
+    val usbDebugging: Boolean get() = global(Settings.Global.ADB_ENABLED)
+
+    private fun nearbyGranted() = Build.VERSION.SDK_INT < LOCAL_NETWORK_SDK || granted(LOCAL_NETWORK)
+
+    private fun global(name: String) = Settings.Global.getInt(app.contentResolver, name, 0) == 1
+
+    @Suppress("DEPRECATION")
+    @SuppressLint("MissingPermission")
+    private fun onWifi(): Boolean {
+        val connectivity = app.getSystemService(ConnectivityManager::class.java) ?: return false
+        return connectivity.allNetworks.any { connectivity.getNetworkCapabilities(it)?.let { caps ->
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        } == true }
+    }
 
     /** What of the set-up is missing; null: all done, as far as the phone tells. */
     suspend fun missing(): ShareStep? = when {
-        Settings.Global.getInt(app.contentResolver, Settings.Global.DEVELOPMENT_SETTINGS_ENABLED, 0) != 1 -> ShareStep.DeveloperOptions
-        Build.VERSION.SDK_INT >= LOCAL_NETWORK_SDK && !granted(LOCAL_NETWORK) -> ShareStep.LocalNetwork
+        !global(Settings.Global.DEVELOPMENT_SETTINGS_ENABLED) -> ShareStep.DeveloperOptions
+        !nearbyGranted() -> ShareStep.LocalNetwork
         store.shareKey() == null -> ShareStep.Pairing
         else -> null
     }
@@ -374,6 +411,7 @@ internal object ShareManager {
         private var sharedSince = false
 
         override fun changed(state: ShareState) {
+            val trying = mutableTrial.value?.over == false
             when (state) {
                 is ShareState.On -> if (!sharedSince) say("on", "Точка доступа раздаёт VPN")
                 ShareState.ByHand -> say("by_hand", "Телефон не даёт включить точку доступа: её включает пользователь")
@@ -384,7 +422,6 @@ internal object ShareManager {
                     error = true,
                 )
                 is ShareState.Off -> if (trying) {
-                    trying = false
                     say("trial", "Проба: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE} — ${state.why?.log ?: "прервана"}", state.why != ShareEnd.Worked)
                 } else {
                     say("off", "Раздача ${if (sharedSince) "остановлена" else "не началась"}: ${state.why?.log ?: "выключена пользователем"}")
@@ -392,6 +429,9 @@ internal object ShareManager {
                 ShareState.Starting, ShareState.Stopping -> Unit
             }
             if (state is ShareState.On) sharedSince = true else if (state is ShareState.Off) sharedSince = false
+            if (trying && state is ShareState.Off) mutableTrial.value = ShareTrial(over = true, end = state.why)
+            if (trying && state is ShareState.Lost) mutableTrial.value = ShareTrial(over = true, end = ShareEnd.StillOn)
+            ShareNews.changed(app, state, trying)
         }
     }
 
@@ -403,19 +443,12 @@ internal object ShareManager {
         }
         override fun justPaired(): Boolean = pairedAt != Long.MIN_VALUE && SystemClock.elapsedRealtime() - pairedAt < JUST_PAIRED_MS
 
-        @Suppress("DEPRECATION")
-        @SuppressLint("MissingPermission")
-        override fun onWifi(): Boolean {
-            val connectivity = app.getSystemService(ConnectivityManager::class.java) ?: return false
-            return connectivity.allNetworks.any { connectivity.getNetworkCapabilities(it)?.let { caps ->
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-            } == true }
-        }
+        override fun onWifi() = ShareManager.onWifi()
 
         private var switchedOn = false
 
         override fun wirelessOn() {
-            if (!granted(Manifest.permission.WRITE_SECURE_SETTINGS) || Settings.Global.getInt(app.contentResolver, WIRELESS, 0) == 1) return
+            if (!granted(Manifest.permission.WRITE_SECURE_SETTINGS) || global(WIRELESS)) return
             if (runCatching { Settings.Global.putInt(app.contentResolver, WIRELESS, 1) }.getOrDefault(false)) switchedOn = true
         }
 
@@ -445,7 +478,7 @@ internal object ShareManager {
     }
 
     private const val TRANSPORT_TEST = 7
-    private const val WIRELESS = "adb_wifi_enabled"
+    const val WIRELESS = "adb_wifi_enabled"
     private const val AP_DISABLING = 10
     private const val AP_DISABLED = 11
     private const val AP_ENABLING = 12

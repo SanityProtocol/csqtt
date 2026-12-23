@@ -20,6 +20,7 @@ import com.csqtt.client.heldNow
 import com.csqtt.client.serverCallsOffered
 import com.csqtt.client.Held
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.node.Ref
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -59,6 +60,7 @@ import com.csqtt.client.StoredSecretState
 import com.csqtt.client.Tap
 import com.csqtt.client.TunnelAuthSnapshot
 import com.csqtt.client.connectionStore
+import com.csqtt.client.ShareManager
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.WifiOfferNotice
 import com.csqtt.client.answerWifiOffer
@@ -71,6 +73,7 @@ import com.csqtt.client.startStage
 import com.csqtt.client.ui.components.IconBtn
 import com.csqtt.client.ui.design.Icons
 import com.csqtt.client.ui.legacy.utils.parseCsqttLink
+import com.csqtt.client.ui.share.HomeShareIcon
 import com.csqtt.client.ui.shell.LocalNav
 import com.csqtt.client.ui.server.openServerQuestion
 import com.csqtt.client.ui.shell.LocalOwners
@@ -102,6 +105,9 @@ internal class HomeView(
      * memory ([HomeMotion.wanted]).
      */
     val moves: Boolean,
+    /** Card p3-share-screens: room is kept for the icon of «Раздать VPN»; [shareIcon] once it is known to be offered. */
+    val shareRoom: Boolean = false,
+    val shareIcon: (@Composable (Modifier) -> Unit)? = null,
 )
 
 internal class HomeActions(
@@ -208,6 +214,7 @@ internal fun HomeTab(
     var settled by remember { mutableStateOf(false) }
     if (start.loaded && !settled) SideEffect { settled = true }
     val motion = remember(context) { HomeMotion.wanted(context) }
+    val shareOffered by store.shareEnabled.collectAsStateWithLifecycle(initialValue = null)
 
     val view = HomeView(
         state = state,
@@ -340,6 +347,8 @@ internal fun HomeTab(
             },
         ),
         moves = settled && motion,
+        shareRoom = ShareManager.supported && shareOffered != false,
+        shareIcon = if (ShareManager.supported && shareOffered == true) { modifier -> HomeShareIcon(start, modifier) } else null,
     )
     when (layout) {
         HomeLayout.One -> HomeOne(view)

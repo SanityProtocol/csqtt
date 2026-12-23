@@ -43,6 +43,9 @@ import com.csqtt.client.ui.server.SshKeysSheet
 import com.csqtt.client.ui.server.VpsDeleteDialog
 import com.csqtt.client.ui.server.VpsListSheet
 import com.csqtt.client.ui.server.VpsRenameDialog
+import com.csqtt.client.ui.share.ShareAskDialog
+import com.csqtt.client.ui.share.ShareSetupScreen
+import com.csqtt.client.ui.share.ShareSheet
 import com.csqtt.client.ui.tunnel.HashesSheet
 import com.csqtt.client.ui.tunnel.InfoDialog
 import com.csqtt.client.ui.tunnel.RiskDialog
@@ -130,6 +133,10 @@ internal object Routes {
     const val MONITOR = "monitor"
     // S9 (card p3-b8-notices): «Сообщения от сервера», from Home's card and its header icon, and from the notification
     const val MESSAGES = "messages"
+    // «Раздать VPN» (card p3-share-screens): the set-up, the sheet, the questions
+    const val SHARE_SETUP = "share-setup"
+    const val SHARE = "share"
+    const val SHARE_ASK = "share-ask"
 
     /** A run's question that is no offer of an installation's: «Создать новый», and «Исправить» a problem of the box. */
     const val CONFIRM_CREATE = "create"
@@ -271,6 +278,11 @@ internal object Routes {
     fun monitor() = Dest(MONITOR, Layer.Sheet)
     fun messages() = Dest(MESSAGES, Layer.Sheet)
 
+    fun shareSetup() = Dest(SHARE_SETUP, Layer.Screen)
+    fun share() = Dest(SHARE, Layer.Sheet)
+    /** [topic] of [com.csqtt.client.ui.share.ShareAsk]. */
+    fun shareAsk(topic: String) = Dest(SHARE_ASK, Layer.Dialog, topic)
+
     /** «Восстановить полную копию?» of the file [PendingRestore] keeps under [id] (U4). */
     fun restoreConfirm(id: String) = Dest(RESTORE_CONFIRM, Layer.Dialog, id)
 
@@ -331,6 +343,9 @@ internal object Routes {
         LICENCE to { dest, close -> LicenceScreen(dest.arg, close) },
         MONITOR to { _, close -> MonitorSheet(close) },
         MESSAGES to { _, close -> com.csqtt.client.ui.home.MessagesSheet(close) },
+        SHARE_SETUP to { _, close -> ShareSetupScreen(close) },
+        SHARE to { _, close -> ShareSheet(close) },
+        SHARE_ASK to { dest, close -> ShareAskDialog(dest.arg, close) },
     )
 
     /** Set by instrumented tests only: routes of their own beside the app's. */

@@ -388,6 +388,11 @@ class TunnelService : Service() {
                     postTunnelStatus()
                 }
             }
+            ACTION_SHARE_OFF -> {
+                ShareManager.off()
+                if (!foregroundStarted) stopSelf(startId)
+                return if (foregroundStarted) START_STICKY else START_NOT_STICKY
+            }
             ACTION_WIFI_IN_FRONT -> {
                 // a poke that outlived its run created this instance: nothing to do here
                 if (!foregroundStarted || isStopping) {
@@ -1642,6 +1647,7 @@ class TunnelService : Service() {
             profileName = TunnelManager.runName(),
             // the run's time, ticked by the system itself (no repost), while the connection carries traffic
             startedAtMs = uptime.startedAtMs.takeIf { it > 0 && showsTraffic(state) },
+            share = ShareNews.line(this),
         )
     }
 
@@ -1764,6 +1770,9 @@ class TunnelService : Service() {
         /** «Возобновить» of a pause: the C of «Главная», the notification's button. */
         internal const val ACTION_RESUME = "com.csqtt.client.RESUME"
 
+        /** «Остановить раздачу» of the notification (card p3-share-screens). */
+        internal const val ACTION_SHARE_OFF = "com.csqtt.client.SHARE_OFF"
+
         /** Tells the running service to look at its pause again; with no service nothing is sent — none is started for it. */
         internal fun poke(context: Context, action: String) {
             if (instance == null) return
@@ -1806,6 +1815,8 @@ internal fun tunnelNotification(
     notice: TunnelNotice,
     profileName: String? = null,
     startedAtWallMs: Long? = null,
+    /** «раздача: 2 устройства», with «Остановить раздачу»; null: nothing is shared. */
+    share: String? = null,
 ): Notification {
     val openIntent = PendingIntent.getActivity(
         context, 0,
@@ -1829,7 +1840,7 @@ internal fun tunnelNotification(
     // its line a step smaller (noticeShape); B6b-3 kept the header clear because the template put a sub text in the title's
     // row of a closed notice and cut the title — our own body has no such row
     return NotificationCompat.Builder(context, TUNNEL_NOTIFICATION_CHANNEL_ID)
-        .noticeShape(context, notice.title, notice.text, profileName)
+        .noticeShape(context, notice.title, notice.text, listOfNotNull(profileName?.takeIf { it.isNotBlank() }, share).joinToString(" · "))
         .setSmallIcon(R.drawable.ic_stat_c)
         .setColor(toneColor(context, notice.tone))
         .setOngoing(true)
@@ -1855,13 +1866,22 @@ internal fun tunnelNotification(
             else setWhen(0L).setShowWhen(false).setUsesChronometer(false)
         }
         .addAction(R.drawable.ic_stop, "Отключить", stopIntent)
+        .apply {
+            if (share != null) addAction(
+                0, context.getString(R.string.share_stop),
+                PendingIntent.getService(
+                    context, 7, Intent(context, TunnelService::class.java).setAction(TunnelService.ACTION_SHARE_OFF),
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                ),
+            )
+        }
         .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
         .apply {
             // a title that names the Wi-Fi network: a lock screen that hides sensitive content shows the one without it
             val public = notice.publicTitle
             if (public == null) setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             else setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-                .setPublicVersion(tunnelNotification(context, notice.copy(title = public, publicTitle = null), profileName, startedAtWallMs))
+                .setPublicVersion(tunnelNotification(context, notice.copy(title = public, publicTitle = null), profileName, startedAtWallMs, share))
         }
         .setCategory(NotificationCompat.CATEGORY_SERVICE)
         .setOnlyAlertOnce(true)
@@ -1881,12 +1901,13 @@ internal fun tunnelNotification(
 internal fun pauseColor(context: Context): Int = toneColor(context, Tone.NeedsYou)
 
 /** What the tunnel's notice is made of; [said] is what tells two of them apart, [build] makes it (only when posted). */
-internal data class NoticeParts(val notice: TunnelNotice, val profileName: String?, val startedAtMs: Long?) {
-    val said: String get() = listOf(notice.title, notice.text, profileName.orEmpty(), startedAtMs?.toString().orEmpty()).joinToString("\n")
+internal data class NoticeParts(val notice: TunnelNotice, val profileName: String?, val startedAtMs: Long?, val share: String? = null) {
+    val said: String get() = listOf(notice.title, notice.text, profileName.orEmpty(), startedAtMs?.toString().orEmpty(), share.orEmpty()).joinToString("\n")
 
     fun build(context: Context): Notification = tunnelNotification(
         context, notice, profileName,
         startedAtMs?.let { System.currentTimeMillis() - (SystemClock.elapsedRealtime() - it) },
+        share,
     )
 }
 

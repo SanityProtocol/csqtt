@@ -130,6 +130,9 @@ private val UnderNotice = 6.dp
 private val BesideScreen = 16.dp
 private val MaxWidth = 720.dp
 
+/** The header's margin: the icon of «Раздать VPN» stands under the gear. */
+private val HeaderMargin = 20.dp
+
 /** The room the list layout starts with, at each placement: a device test reads where the content stood from its first frame on. */
 @VisibleForTesting
 internal var homeAboveProbe: ((Int) -> Unit)? = null
@@ -139,7 +142,7 @@ internal var homeAboveProbe: ((Int) -> Unit)? = null
  * the state and the cards, which come and go; the profiles' card, whose room is kept on the first frames, before the
  * store has said which profiles there are.
  */
-private enum class Part { Always, Comes, Profiles }
+private enum class Part { Always, Comes, Profiles, Share }
 
 /**
  * «Список профилей», Home's other layout: the C in its disc, the status, the timer, the line of the moment under them,
@@ -202,6 +205,7 @@ internal fun HomeList(view: HomeView) {
                     .then(if (view.moves && known) Modifier.animateContentSize(HomeMotion.spec()) else Modifier)
                     .onSizeChanged { if (known) firstFrame.keepHomeListRoom(shape, it.height) },
             ) { Profiles(entries.orEmpty()) }
+            view.shareIcon?.let { icon -> Box(Modifier.layoutId(Part.Share)) { icon(Modifier) } }
         },
     ) { measurables, constraints ->
         // what the screen gives: a scrolling parent hands its own height down as the least height of what it scrolls
@@ -209,7 +213,9 @@ internal fun HomeList(view: HomeView) {
         val width = minOf(constraints.maxWidth, MaxWidth.roundToPx())
         val side = BesideScreen.roundToPx()
         val inner = Constraints.fixedWidth((width - 2 * side).coerceAtLeast(0))
-        val parts = measurables.map { it.layoutId as Part to it.measure(inner) }
+        // in the corner beside the C and in nobody's way: it counts for no height
+        val share = measurables.firstOrNull { it.layoutId == Part.Share }?.measure(Constraints())
+        val parts = measurables.filter { it.layoutId != Part.Share }.map { it.layoutId as Part to it.measure(inner) }
         fun height(part: Part) = parts.sumOf { (id, placed) -> if (id == part) placed.height else 0 }
         // before the store has answered there are no rows yet: the room they had is theirs already
         val reserved = if (known) 0 else (kept - height(Part.Profiles)).coerceAtLeast(0)
@@ -228,6 +234,9 @@ internal fun HomeList(view: HomeView) {
                 placed.place((constraints.maxWidth - width) / 2 + side, y)
                 y += placed.height
             }
+            // under the header's gear; the notifications card, when it is there, is as wide as the screen
+            val notice = parts.first().second.height
+            share?.place((constraints.maxWidth + width) / 2 - HeaderMargin.roundToPx() - share.width, if (notice > 0) above + notice else 2.dp.roundToPx())
         }
     }
 }

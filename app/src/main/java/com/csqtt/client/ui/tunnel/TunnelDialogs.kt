@@ -58,6 +58,9 @@ internal object InfoTopic {
 
     /** «Автопауза при Wi-Fi» of «Настройки» (P3 B6a-2). */
     const val WIFI = "wifi"
+
+    /** «Раздать VPN» of «Настройки» (card p3-share-screens). */
+    const val SHARE = "share"
 }
 
 /**
@@ -159,6 +162,7 @@ internal fun InfoDialog(topic: String, close: () -> Unit) {
         InfoTopic.CAPTCHA -> R.string.tunnel_captcha to CaptchaInfo
         InfoTopic.PAUSE -> R.string.server_pause to listOf(R.string.info_pause)
         InfoTopic.WIFI -> R.string.wifi_title to listOf(R.string.info_wifi, R.string.info_wifi_lists, R.string.info_wifi_location)
+        InfoTopic.SHARE -> R.string.share_title to listOf(R.string.info_share, R.string.info_share_icon, R.string.info_share_left)
         else -> {
             LaunchedEffect(Unit) { close() }
             return

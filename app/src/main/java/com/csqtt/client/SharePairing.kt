@@ -1,7 +1,6 @@
 package com.csqtt.client
 
 import android.app.Notification
-import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.RemoteInput
@@ -9,9 +8,12 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.database.ContentObserver
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -51,6 +53,25 @@ class SharePairing : Service() {
     private var looking: Job? = null
     private var working: Job? = null
     private var port: Int? = null
+
+    /** «Отладка по Wi-Fi» goes on while the phone's settings are in front: the notification says what comes next. */
+    private var wireless = false
+    private val switched = object : ContentObserver(Handler(Looper.getMainLooper())) {
+        override fun onChange(selfChange: Boolean) {
+            val on = wirelessOn()
+            if (on == wireless) return
+            wireless = on
+            if (current.value == PairingState.Looking) show(PairingState.Looking)
+        }
+    }
+
+    private fun wirelessOn() = Settings.Global.getInt(contentResolver, ShareManager.WIRELESS, 0) == 1
+
+    override fun onCreate() {
+        super.onCreate()
+        wireless = wirelessOn()
+        contentResolver.registerContentObserver(Settings.Global.getUriFor(ShareManager.WIRELESS), false, switched)
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -114,21 +135,22 @@ class SharePairing : Service() {
     }
 
     private fun notification(state: PairingState): Notification {
-        getSystemService(NotificationManager::class.java)?.createNotificationChannel(
-            NotificationChannel(CHANNEL_ID, getString(R.string.channel_share), NotificationManager.IMPORTANCE_HIGH).apply { setShowBadge(false) },
-        )
         val (title, line) = when (state) {
-            PairingState.Idle, PairingState.Looking -> "Откройте окно с кодом" to "Отладка по Wi-Fi → подключить устройство по коду"
-            PairingState.Asking -> "Введите код из окна" to "Шесть цифр, не закрывая окно"
+            PairingState.Idle, PairingState.Looking ->
+                if (wireless) "Остался последний шаг" to "Нажмите «Отладка по Wi-Fi», затем «Подключить устройство с помощью кода подключения»."
+                else "Включите отладку по Wi-Fi" to "Потом CSQTT подскажет последний шаг."
+            PairingState.Asking -> "Введите код из этого окна" to "Шесть цифр, не закрывая окно"
             PairingState.WrongCode -> "Код не подошёл" to "Введите шесть цифр из окна ещё раз"
             PairingState.Working -> "Подключаемся…" to ""
             PairingState.Paired -> "Готово" to "Вернитесь в CSQTT"
         }
-        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, ShareNews.channel(this))
             .setSmallIcon(R.drawable.ic_stat_c)
             .setColor(toneColor(this, if (state == PairingState.Paired) Tone.Done else Tone.NeedsYou))
             .noticeShape(this, title, line, null)
-            .setOnlyAlertOnce(state != PairingState.Asking)
+            // it comes up over the settings when there is something to do next, and not before
+            .setOnlyAlertOnce(state != PairingState.Asking && state != PairingState.Looking)
+            .setSilent((state == PairingState.Idle || state == PairingState.Looking) && !wireless)
             .setLocalOnly(true)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
         // only while the window is not open: leaving the settings would close it, and its digits with it
@@ -156,13 +178,13 @@ class SharePairing : Service() {
     }
 
     override fun onDestroy() {
+        contentResolver.unregisterContentObserver(switched)
         scope.cancel()
         current.value = PairingState.Idle
         super.onDestroy()
     }
 
     companion object {
-        private const val CHANNEL_ID = "csqtt_share_v1"
         private const val NOTIFICATION_ID = 10
         private const val ACTION_CODE = "com.csqtt.client.SHARE_CODE"
         private const val CODE = "code"

@@ -1,0 +1,280 @@
+package com.csqtt.client
+
+import android.os.SystemClock
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isSelectable
+import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
+import androidx.compose.ui.test.longClick
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.unit.DpRect
+import androidx.compose.ui.unit.dp
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import com.csqtt.client.ShellTestKit.recreateFromSavedStateAlone
+import com.csqtt.client.ShellTestKit.savedStateBytes
+import com.csqtt.client.ui.shell.Routes
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
+import org.junit.Before
+import org.junit.BeforeClass
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/**
+ * «Раздать VPN» on the screen (card p3-share-screens), its state set by hand: no hotspot is started and nothing of the phone's
+ * settings is touched. What it says and when is ShareScreensTest's.
+ */
+@RunWith(AndroidJUnit4::class)
+class ShareScreensUiTest {
+    companion object {
+        @JvmStatic
+        @BeforeClass
+        fun noSystemPromptsOverTheApp() = ShellTestKit.noSystemPromptsOverTheApp()
+
+        private const val TITLE = "Раздать VPN"
+        private const val PASSWORD = "очень-тайный-пароль"
+
+        /** The state the screens read, as if the phone had come to it. */
+        @Suppress("UNCHECKED_CAST")
+        internal fun show(state: ShareState) {
+            val engine = ShareManager::class.java.getDeclaredMethod("getEngine").apply { isAccessible = true }.invoke(ShareManager)
+            (ShareEngine::class.java.getDeclaredField("mutableState").apply { isAccessible = true }.get(engine) as MutableStateFlow<ShareState>).value = state
+        }
+    }
+
+    @get:Rule
+    val compose = createEmptyComposeRule()
+
+    private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
+    private val store by lazy { SettingsStore(context) }
+    private lateinit var layoutBefore: HomeLayout
+
+    @Before
+    fun aPhoneThatWasNeverSetUp() = runBlocking {
+        assumeTrue(ShareManager.supported)
+        layoutBefore = store.homeLayout.first()
+        store.saveHomeLayout(HomeLayout.One)
+        store.saveShareEnabled(true)
+        store.saveShareKey(null)
+        store.saveShareNet(null)
+        show(ShareState.Off())
+    }
+
+    @After
+    fun restore() = runBlocking<Unit> {
+        show(ShareState.Off())
+        ShareNews.changed(context, ShareState.Off(), trial = false)
+        store.saveShareEnabled(true)
+        store.saveShareNet(null)
+        store.saveHomeLayout(layoutBefore)
+    }
+
+    private fun shown(text: String) = compose.onAllNodes(hasText(text)).fetchSemanticsNodes().isNotEmpty()
+    private fun wait(text: String) = compose.waitUntil(10_000) { shown(text) }
+    private fun gone(text: String) = compose.waitUntil(10_000) { !shown(text) }
+    private val icon get() = compose.onNode(hasContentDescription(TITLE) and hasClickAction())
+    private fun iconIsThere() = compose.onAllNodes(hasContentDescription(TITLE) and hasClickAction()).fetchSemanticsNodes().isNotEmpty()
+    private fun iconSays() = icon.fetchSemanticsNode().config.getOrNull(SemanticsProperties.StateDescription)
+    private fun ActivityScenario<MainActivity>.open(block: (MainActivity) -> Unit) = onActivity(block)
+
+    /** A change of the sharing as the engine tells it: the state, then what is said of it. */
+    private fun comes(state: ShareState) {
+        show(state)
+        ShareNews.changed(context, state, trial = false)
+    }
+
+    @Test
+    fun theIconStandsInBothLayoutsAndTheCNeverMovesForIt() {
+        ActivityScenario.launch(MainActivity::class.java).use {
+            for (layout in HomeLayout.entries) {
+                runBlocking { store.saveHomeLayout(layout) }
+                compose.waitUntil(10_000) { iconIsThere() }
+                fun c(): DpRect = compose.onNode(hasContentDescription("Включить VPN")).getUnclippedBoundsInRoot()
+                compose.waitForIdle()
+                val before = c()
+                for ((state, says) in listOf(
+                    ShareState.On(0, "сеть", "12345678") to "Раздаётся, никто не подключён",
+                    ShareState.On(2, "сеть", "12345678") to "Раздаётся, подключено 2 устройства",
+                    ShareState.On(5, "сеть", "12345678") to "Раздаётся, подключено 5 устройств",
+                    ShareState.Lost(past = true) to "Точка доступа раздаёт интернет без VPN",
+                    ShareState.Off() to "Раздача выключена",
+                )) {
+                    show(state)
+                    compose.waitUntil(5_000) { iconSays() == says }
+                    assertEquals("$layout $state", before, c())
+                }
+                val at = icon.getUnclippedBoundsInRoot()
+                val touches = at.left < before.right && before.left < at.right && at.top < before.bottom && before.top < at.bottom
+                assertFalse("$layout: the icon stands over the C", touches)
+                val gear = compose.onNode(hasContentDescription("Настройки")).getUnclippedBoundsInRoot()
+                assertEquals("$layout: under the gear", (gear.left + gear.right).value / 2, (at.left + at.right).value / 2, 1f)
+                assertTrue("$layout: below the header", at.top >= gear.bottom - 4.dp)
+            }
+        }
+    }
+
+    @Test
+    fun theFirstTapOpensTheSetUpAndTheSwitchTakesTheIconAway() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            compose.waitUntil(10_000) { iconIsThere() }
+            icon.performClick()
+            wait("Настроить нужно один раз. Телефон должен быть в сети Wi-Fi.")
+            // the list outlives the activity
+            scenario.recreateFromSavedStateAlone()
+            wait("Настроить нужно один раз. Телефон должен быть в сети Wi-Fi.")
+            compose.onNode(hasContentDescription("Назад")).performClick()
+            compose.waitUntil(10_000) { iconIsThere() }
+            icon.performTouchInput { longClick() }
+            wait("Настроить нужно один раз. Телефон должен быть в сети Wi-Fi.")
+            compose.onNode(hasContentDescription("Назад")).performClick()
+
+            compose.onNode(hasContentDescription("Настройки")).performClick()
+            wait("значок точки доступа на «Главной»")
+            compose.onNode(hasText(TITLE)).performClick()
+            wait("через точку доступа этого телефона")
+            compose.onNode(hasContentDescription("Назад")).performClick()
+            wait("Главная")
+            compose.waitForIdle()
+            assertFalse(iconIsThere())
+            runBlocking { store.saveShareEnabled(true) }
+            compose.waitUntil(10_000) { iconIsThere() }
+        }
+    }
+
+    @Test
+    fun theSheetShowsTheCodeTheNameAndThePassword() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            compose.waitUntil(10_000) { iconIsThere() }
+            show(ShareState.On(2, "Мой телефон", "k7mw4qzt"))
+            compose.waitUntil(5_000) { iconSays() == "Раздаётся, подключено 2 устройства" }
+            icon.performTouchInput { longClick() }
+            wait("Мой телефон")
+            assertTrue(shown("k7mw4qzt") && shown("Изменить имя и пароль"))
+            compose.onNode(hasContentDescription("QR-код сети Wi-Fi")).assertExists()
+            // an open hotspot has no password to show, and a sharing that is off no network to join
+            show(ShareState.On(0, "Открытая", ""))
+            wait("Открытая")
+            assertFalse(shown("Пароль"))
+            show(ShareState.Off())
+            wait("Выключено")
+            assertTrue(compose.onAllNodes(hasContentDescription("QR-код сети Wi-Fi")).fetchSemanticsNodes().isEmpty())
+            show(ShareState.On(2, "Мой телефон", "k7mw4qzt"))
+            wait("k7mw4qzt")
+            // last: a save by hand leaves the activity as if stopped
+            assertFalse("the hotspot's password in the saved state", ShellTestKit.holds(scenario.savedStateBytes(), "k7mw4qzt"))
+        }
+    }
+
+    @Test
+    fun aPhoneThatKeepsItsNameIsToldItOnce() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            compose.waitUntil(10_000) { iconIsThere() }
+            show(ShareState.On(0, null, null))
+            scenario.open { it.nav.open(Routes.share()) }
+            wait("Показать QR-код")
+            compose.onNode(hasSetTextAction() and hasText("Сеть Wi-Fi")).performScrollTo().performTextInput("Мой телефон")
+            compose.onNode(hasSetTextAction() and hasText("Пароль")).performScrollTo().performTextInput(PASSWORD)
+            val typing = scenario.savedStateBytes()
+            assertFalse("a password being typed in the saved state", ShellTestKit.holds(typing, PASSWORD))
+            assertTrue("the name beside it is saved", ShellTestKit.holds(typing, "Мой телефон"))
+            // a save by hand leaves the activity as if stopped: made again, with what was typed
+            scenario.recreate()
+            wait("Показать QR-код")
+            compose.onNode(hasSetTextAction() and hasText("Сеть Wi-Fi")).assert(hasText("Мой телефон"))
+            val button = compose.onNode(hasText("Показать QR-код") and hasClickAction())
+            button.performScrollTo().assertIsEnabled()
+            // the keyboard goes with the old activity, and the sheet comes down after it: a tap on the way misses the button
+            var stood = button.getUnclippedBoundsInRoot()
+            var since = SystemClock.uptimeMillis()
+            compose.waitUntil(10_000) {
+                val now = button.getUnclippedBoundsInRoot()
+                if (now != stood) {
+                    android.util.Log.i("ShareScreensUiTest", "the button moved from $stood to $now")
+                    stood = now
+                    since = SystemClock.uptimeMillis()
+                }
+                SystemClock.uptimeMillis() - since > 700
+            }
+            button.performClick()
+            compose.waitUntil(10_000) { runBlocking { store.shareNet.first().net } == ShareNet("Мой телефон", PASSWORD) }
+            wait("Исправить имя и пароль")
+            compose.onNode(hasContentDescription("QR-код сети Wi-Fi")).assertExists()
+            assertTrue(shown("Мой телефон") && shown(PASSWORD))
+            scenario.recreateFromSavedStateAlone()
+            wait("Исправить имя и пароль")
+            assertFalse("the kept password in the saved state", ShellTestKit.holds(scenario.savedStateBytes(), PASSWORD))
+            // on the disk it is not to be read
+            val files = context.filesDir.walkTopDown().filter { it.isFile }.map { it.readBytes() }
+            assertTrue(files.none { bytes -> bytes.toString(Charsets.ISO_8859_1).contains(PASSWORD.toByteArray().toString(Charsets.ISO_8859_1)) })
+        }
+    }
+
+    @Test
+    fun whatIsSaidAndAsked() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            compose.waitUntil(10_000) { iconIsThere() }
+            comes(ShareState.Starting)
+            comes(ShareState.On(0, "сеть", "12345678"))
+            wait("VPN раздаётся. Чтобы настроить, удерживайте значок")
+            compose.onNode(hasText("Настроить") and hasClickAction()).performClick()
+            wait("Остановить раздачу")
+            scenario.open { it.nav.closeRoutes(Routes.SHARE) }
+            // the helper is gone: the question stands through a recreate, and goes when the hotspot does
+            comes(ShareState.Lost(past = false))
+            wait("Раздать снова")
+            scenario.recreateFromSavedStateAlone()
+            wait("Раздать снова")
+            comes(ShareState.Off(ShareEnd.HelperGone))
+            gone("Раздать снова")
+            comes(ShareState.Lost(past = true))
+            wait("Она раздаёт интернет без VPN: CSQTT закрылся, а точка доступа осталась включённой.")
+            comes(ShareState.Off(ShareEnd.HelperGone))
+            gone("Она раздаёт интернет без VPN: CSQTT закрылся, а точка доступа осталась включённой.")
+            comes(ShareState.ByHand)
+            wait("Включите точку доступа")
+            compose.onNode(hasText("Отмена") and hasClickAction()).performClick()
+            gone("Включите точку доступа")
+            comes(ShareState.Off(ShareEnd.NeedsWifi))
+            wait("Нужна сеть Wi-Fi")
+            compose.onNode(hasText("Понятно") and hasClickAction()).performClick()
+            comes(ShareState.Off(ShareEnd.NoCore))
+            wait("Раздача не включилась")
+            compose.onNode(hasText("Подробнее") and hasClickAction()).performClick()
+            compose.waitUntil(5_000) { compose.onAllNodes(hasText("Логи") and isSelectable()).fetchSemanticsNodes().any { it.config.getOrNull(SemanticsProperties.Selected) == true } }
+        }
+    }
+
+    @Test
+    fun aHotspotLeftOnIsANotificationWhileTheAppIsAway() {
+        val manager = context.getSystemService(android.app.NotificationManager::class.java)
+        fun notice() = manager.activeNotifications.firstOrNull { it.notification.channelId == ShareNews.CHANNEL_ID }?.notification
+        comes(ShareState.Lost(past = true))
+        compose.waitUntil(5_000) { notice() != null }
+        assertEquals("Точка доступа раздаёт интернет без VPN", notice()?.extras?.getCharSequence(android.app.Notification.EXTRA_TITLE)?.toString())
+        assertEquals(listOf("Открыть настройку"), notice()?.actions?.map { it.title.toString() })
+        // the app says it itself as it comes to the front
+        ActivityScenario.launch(MainActivity::class.java).use {
+            wait("Выключите точку доступа")
+            compose.waitUntil(5_000) { notice() == null }
+        }
+    }
+}

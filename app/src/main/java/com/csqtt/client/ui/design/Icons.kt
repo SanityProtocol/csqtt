@@ -74,6 +74,11 @@ internal object Icons {
         "M10.3 21a1.94 1.94 0 0 0 3.4 0", "m2 2 20 20",
     )
     val wifi by stroke("M12 20h.01", "M2 8.82a15 15 0 0 1 20 0", "M5 12.859a10 10 0 0 1 14 0", "M8.5 16.429a5 5 0 0 1 7 0")
+    // «Раздать VPN» (card p3-share-screens): Lucide's «radio»
+    val hotspot by stroke(
+        "M4.9 19.1C1 15.2 1 8.8 4.9 4.9", "M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5", circle(12f, 12f, 2f),
+        "M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5", "M19.1 4.9C23 8.8 23 15.1 19.1 19",
+    )
     val alert by stroke(circle(12f, 12f, 10f), "M12 8v4", "M12 16h.01")
     val shield by stroke(
         "M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z",
@@ -163,7 +168,7 @@ internal object Icons {
     val all: List<ImageVector>
         get() = listOf(
             key, cloud, terminal, list, arrowLeft, close, check, loader, warning, info, chevronRight, eye, eyeOff, more,
-            viewList, viewOne, sort, pin, bellOff, wifi, alert, shield, c,
+            viewList, viewOne, sort, pin, bellOff, wifi, hotspot, alert, shield, c,
             pencil, trash, plus, qr, clipboard, server, image, refresh, copy, chevronUp, chevronDown, lock,
             switch, link, chevrons, help, phone, phoneMove, user, activity, search, power, globe, layers, upDown, file, external, share, settings,
             users, gauge, send, code, stop, play, download,

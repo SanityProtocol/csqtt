@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.FlowRowScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -108,6 +109,12 @@ private val Rest = 292.dp
  */
 private val Full = 344.dp
 
+/** What the icon of «Раздать VPN» takes, over the card or beside it. */
+private val ShareRoom = 50.dp
+
+/** The header's own width between its margins, whose last icon the one of «Раздать VPN» stands under. */
+private val HeaderWidth = 680.dp
+
 /**
  * «Одно подключение», Home's default layout (the operator, 2026-11-26): the screen the app had, as it was — the logo
  * button in its card, centred between the header and the bar, the status in its state's colour, the timer, the traffic,
@@ -126,18 +133,26 @@ internal fun HomeOne(view: HomeView) {
     val canTap = view.visuals.tap != Tap.Nothing
     val description = tapDescription(view)
     val streams = rememberStreams(state)
+    // the icon of «Раздать VPN» stands over the card; on a phone held on its side, beside it
+    val aside = LocalConfiguration.current.run { screenWidthDp > screenHeightDp }
+    val overCard = if (view.shareRoom && !aside) ShareRoom else 0.dp
 
     Box(Modifier.fillMaxSize().padding(horizontal = 20.dp), contentAlignment = Alignment.TopCenter) {
       Box(
           Modifier
-              .widthIn(max = 720.dp)
+              .widthIn(max = if (view.shareRoom && aside) HeaderWidth else 720.dp)
+              .padding(end = if (view.shareRoom && aside) ShareRoom else 0.dp)
               // where the card at rest is centred — higher on a screen too low for a connected card under that place; a
               // card with still more to say goes up as far as it must, and then scrolls
               .layout { measurable, constraints ->
-                  val card = measurable.measure(constraints.copy(minHeight = 0))
-                  if (!constraints.hasBoundedHeight) return@layout layout(card.width, card.height) { card.place(0, 0) }
+                  if (!constraints.hasBoundedHeight) {
+                      val card = measurable.measure(constraints.copy(minHeight = 0))
+                      return@layout layout(card.width, card.height) { card.place(0, 0) }
+                  }
                   val room = constraints.maxHeight
-                  val top = ((room - Rest.roundToPx()) / 2).coerceAtMost(room - maxOf(card.height, Full.roundToPx())).coerceAtLeast(0)
+                  val least = overCard.roundToPx().coerceAtMost(room)
+                  val card = measurable.measure(constraints.copy(minHeight = 0, maxHeight = room - least))
+                  val top = ((room - Rest.roundToPx()) / 2).coerceAtMost(room - maxOf(card.height, Full.roundToPx())).coerceAtLeast(least)
                   layout(card.width, room) { card.place(0, top) }
               }
               .verticalScroll(rememberScrollState())
@@ -354,6 +369,10 @@ internal fun HomeOne(view: HomeView) {
         }
         // in the card's corner and beside the clipped card, not inside it; 8 dp from its edges, as on the canvas
         CornerPick(Modifier.align(Alignment.TopEnd).padding(top = 6.dp, end = 6.dp))
+      }
+      view.shareIcon?.let { icon ->
+          // under the header's gear: its middle on the gear's own
+          Box(Modifier.widthIn(max = HeaderWidth).fillMaxWidth(), contentAlignment = Alignment.TopEnd) { icon(Modifier.offset(y = 2.dp)) }
       }
     }
 }
