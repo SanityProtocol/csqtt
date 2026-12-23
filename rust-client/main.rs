@@ -175,6 +175,10 @@ struct Arguments {
     /// the run sends its GETCONF under a handshake's own keys
     #[arg(long, default_value_t = false)]
     require_bind: bool,
+    /// Card p3-from-server-start: this run began as «С сервера» and goes on as «Свой звонок»; the server's logins are taken
+    /// for the app to keep, so the next start is «С сервера» again
+    #[arg(long, default_value_t = false)]
+    keep_server_logins: bool,
     #[arg(long = "gen", default_value_t = 0)]
     generation: u64,
     #[arg(long, default_value = "")]
@@ -371,6 +375,7 @@ async fn run(arguments: Arguments) -> Result<i32> {
     let events = Events::from_env();
     // S9: a run the app reads says `n1` — it gets the server's messages, which the app stores and shows
     crate::protocol::READS_NOTICES.store(events.enabled(), std::sync::atomic::Ordering::Relaxed);
+    server_logins::KEEPS_FOR_NEXT.store(arguments.keep_server_logins, std::sync::atomic::Ordering::Relaxed);
     // both ways run on the phone's VK account (plan VK-ACCOUNT-ENTRY §2): its token and the install's device id come
     // first on stdin, and the app's fresh tokens later (`VK_TOKEN:`, taken off the control lines). «Свой звонок» under
     // «Авто» starts with no token — its first is asked when the run moves to the account — and «Без входа» uses none
@@ -1221,6 +1226,7 @@ fn normalize_cli_argument(argument: String) -> String {
         "workers",
         "exact-workers",
         "dynamic-workers",
+        "keep-server-logins",
         "streams-per-hash",
     ];
     let Some(rest) = argument.strip_prefix('-') else {
@@ -1799,7 +1805,11 @@ mod worker_count_tests {
                 .map(|argument| normalize_cli_argument(argument.to_owned())),
         );
         assert!(arguments.require_bind);
+        assert!(!arguments.keep_server_logins);
         assert_eq!(SrtpMode::parse(&arguments.srtp_mode).unwrap(), SrtpMode::Dtls);
+        // card p3-from-server-start: the app gives it to a «С сервера» run that goes on as «Свой звонок»
+        let keeps = Arguments::parse_from(["client", "-keep-server-logins"].into_iter().map(|argument| normalize_cli_argument(argument.to_owned())));
+        assert!(keeps.keep_server_logins);
         let default = Arguments::parse_from(["client"]);
         assert!(!default.require_bind);
         assert_eq!(SrtpMode::parse(&default.srtp_mode).unwrap(), SrtpMode::Dtls);

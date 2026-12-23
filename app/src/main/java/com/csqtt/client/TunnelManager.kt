@@ -220,6 +220,8 @@ internal fun coreBaseCommand(
     add("-srtp-mode")
     add(params.srtpMode)
     if (params.serverBinds) add("-require-bind")
+    // card p3-from-server-start: «Свой звонок» only because «С сервера» got no logins — the server's push is kept for the next start
+    if (params.serverFallback) add("-keep-server-logins")
     if (params.customTurnIps.isNotBlank()) {
         add("-custom-turn-ips")
         add(params.customTurnIps)
@@ -1308,7 +1310,7 @@ object TunnelManager {
             is TunnelEventParser.Event.ServerLogins -> {
                 // «С сервера» (D5b): kept for the next start of this server and password; never in «Логи»
                 val params = currentParams
-                if (params != null && params.vkHashMode == CsqttConstants.VkAutoHash.MODE_SERVER) {
+                if (params != null && keepsServerLogins(params)) {
                     // the run's own restarts (a network swap, a crash restart) start from these, not from the ones the
                     // run started with (the review's F1): a swap onto a whitelist network then needs nothing but VK's relays
                     currentParams = params.copy(serverLogins = event.json)

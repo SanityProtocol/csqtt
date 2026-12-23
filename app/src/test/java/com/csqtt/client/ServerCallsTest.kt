@@ -79,6 +79,21 @@ class ServerCallsTest {
     }
 
     @Test
+    fun `a run that fell back from «С сервера» keeps the server's logins for the next start, a chosen «Свой звонок» does not`() {
+        fun flagged(params: TunnelParams) = "-keep-server-logins" in coreBaseCommand("/native/libclient.so", params, 10, params.vkAuthMode)
+        val server = TunnelParams(
+            peer = "198.51.100.77:46000", vkHashes = "", workersPerHash = 10, port = 9000, connectionPassword = "pw-one",
+            vkHashMode = CsqttConstants.VkAutoHash.MODE_SERVER,
+        )
+        val fallback = serverFallbackParams(server, "12345", "")
+        assertTrue(flagged(fallback) && keepsServerLogins(fallback))
+        // «С сервера» itself: its core reads them anyway
+        assertTrue(!flagged(server) && keepsServerLogins(server))
+        val chosen = fallback.copy(serverFallback = false)
+        assertFalse(flagged(chosen) || keepsServerLogins(chosen))
+    }
+
+    @Test
     fun `the core's words of «С сервера» are held for the exit, a refused password is not`() {
         for (code in listOf("TURN_LOGINS_UNREACHABLE", "TURN_LOGINS_OFF", "TURN_LOGINS_NO_ACCOUNT", "TURN_LOGINS_BUSY")) {
             assertTrue(code, RunKeeps.onFatal(code, "x") is CoreFatal.ServerCalls)

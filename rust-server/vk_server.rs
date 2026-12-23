@@ -58,6 +58,14 @@ pub const DIRECT_MAX_STREAMS: u32 = STREAMS_PER_GROUP;
 pub const DIRECT_ANSWER_WITHIN: Duration = Duration::from_secs(12);
 /// A group with less than this left is made again (at a reconnect, or by the sweep while the client runs).
 const REFRESH_BELOW_SECS: u64 = 60 * 60;
+/// A connected client's FIRST group is made again when less than this is left of it (card p3-from-server-start): whoever
+/// leaves the tunnel can start again for about 4 h without reaching the server, and one group starts a run. Not every group,
+/// and never while the ACCOUNT makes the logins: its login holds two relay hosts to VK's end + 10 min, 38 hosts were seen
+/// (M17), and a first group made every 3.5 h instead of 6.5 h would hold 1.9 times as many for it.
+const FIRST_REFRESH_BELOW_SECS: u64 = 4 * 60 * 60;
+/// After a login that could not be made no early renewal is tried for anybody for this long: the group it is for has hours
+/// left, and the sweep would ask VK again every 5 minutes for each client.
+const EARLY_RETRY_SECS: u64 = 30 * 60;
 pub const SWEEP_EVERY: Duration = Duration::from_secs(5 * 60);
 /// A params answer on a host a login already holds is asked again on the same session, then on a new one.
 const PARAMS_PER_SESSION: usize = 3;
@@ -422,6 +430,9 @@ struct Client {
 pub enum Asker {
     /// A connected session: B6 admitted its device.
     Connected,
+    /// A connected session too, whose first group is made again when it ends within [FIRST_REFRESH_BELOW_SECS]; an early
+    /// renewal that fails takes nothing away.
+    Early,
     /// A direct request before any tunnel: `waiting` is how many of the password's devices may hold logins without having
     /// connected yet (its B6 device limit; None: no limit — the owner's password).
     Direct { waiting: Option<usize> },
@@ -563,6 +574,8 @@ pub struct VkServer {
     call: tokio::sync::Mutex<Option<String>>,
     gate: Gate,
     table: StdMutex<Table>,
+    /// No early renewal before this ([EARLY_RETRY_SECS])
+    early_after: StdMutex<u64>,
     issuing: tokio::sync::Mutex<()>,
     direct: StdMutex<Direct>,
     /// The live worker-1 session of each client that reads `TURNLOGINS` (pushes, the sweep).
@@ -638,6 +651,7 @@ impl VkServer {
             call: tokio::sync::Mutex::new(None),
             gate: Gate::default(),
             table: StdMutex::new(table),
+            early_after: StdMutex::new(0),
             issuing: tokio::sync::Mutex::new(()),
             direct: StdMutex::new(Direct::default()),
             pushes: StdMutex::new(HashMap::new()),
@@ -1296,7 +1310,7 @@ impl VkServer {
                 return Err(Refused::Devices);
             }
             let held = table.clients.get(&key).map(|client| client.groups.clone()).unwrap_or_default();
-            let connected = asker == Asker::Connected || table.clients.get(&key).is_some_and(|client| client.connected);
+            let connected = !matches!(asker, Asker::Direct { .. }) || table.clients.get(&key).is_some_and(|client| client.connected);
             let fresh = |group: &&Vec<Login>| group.len() == LOGINS_PER_GROUP && earliest(group) >= now + REFRESH_BELOW_SECS;
             let slots: Vec<Option<Vec<Login>>> = (0..wanted).map(|index| held.get(index).filter(fresh).cloned()).collect();
             // groups past this ask (a direct one asks for the first two) stay the client's for its next full ask while
@@ -1305,52 +1319,33 @@ impl VkServer {
             (slots, beyond, table.hosts.keys().cloned().collect::<HashSet<String>>(), connected)
         };
         let mut failure = None;
-        'groups: for slot in slots.iter_mut().filter(|slot| slot.is_none()) {
+        for slot in slots.iter_mut().filter(|slot| slot.is_none()) {
             let mut group = Vec::with_capacity(LOGINS_PER_GROUP);
-            while group.len() < LOGINS_PER_GROUP {
-                match self.mint(&taken, order).await {
-                    // a Dion guest's login names one relay host that holds ≥ 120 allocations (D-M2, D-M4): it fills every
-                    // place left (card p3-dion, plan §15.4 S4) — left to the VK guest's split, a one-host login would take
-                    // one place and a second guest the other. A reconnect's dropped relays stay far inside its count.
-                    Ok((login, Maker::Dion)) => {
-                        while group.len() < LOGINS_PER_GROUP {
-                            group.push(login.clone());
-                        }
-                    }
-                    // a guest's login names two relay hosts with ten allocations on each, its own (M-T1): it fills the
-                    // group's two places itself, one host each — the decided shape (plan CALL-PROVIDERS §3.5, the review's
-                    // F6). A login on one host takes one place, and the next guest the other.
-                    Ok((login, Maker::VkGuest)) => {
-                        for place in split_by_host(&login) {
-                            if group.len() < LOGINS_PER_GROUP {
-                                group.push(place);
-                            }
-                        }
-                    }
-                    Ok((login, Maker::VkAccount)) => {
-                        {
-                            // rule (a) and the drop hold are the account's: its relays a host are its own ten
-                            let mut table = crate::lock_unpoison(&self.table);
-                            let held_to = login.until + END_MARGIN_SECS + HOST_HOLD_AFTER_END_SECS;
-                            for host in hosts_of(&login) {
-                                taken.insert(host.clone());
-                                let until = table.hosts.entry(host).or_insert(0);
-                                *until = (*until).max(held_to);
-                            }
-                            table.account_made.insert(login.username.clone(), login.until + END_MARGIN_SECS);
-                        }
-                        group.push(login);
-                    }
-                    Err(refused) => {
-                        failure = Some(refused);
-                        if !group.is_empty() {
-                            *slot = Some(group);
-                        }
-                        break 'groups;
-                    }
+            let made = self.fill_group(&mut group, &mut taken, order).await;
+            if !group.is_empty() {
+                *slot = Some(group);
+            }
+            if let Err(refused) = made {
+                self.hold_early();
+                failure = Some(refused);
+                break;
+            }
+        }
+        // card p3-from-server-start: the first group again while it still has hours — last, on top of what the client needs now
+        // (a group just made is not early); one that cannot be made leaves the client the group it holds
+        if asker == Asker::Early
+            && failure.is_none()
+            && let Some(Some(first)) = slots.first_mut()
+            && self.renews_early(first, now_secs())
+        {
+            let mut group = Vec::with_capacity(LOGINS_PER_GROUP);
+            match self.fill_group(&mut group, &mut taken, order).await {
+                Ok(()) => *first = group,
+                Err(refused) => {
+                    self.hold_early();
+                    eprintln!("[VK SERVER] Первая группа заранее не обновлена, остаётся прежняя: {refused:?}");
                 }
             }
-            *slot = Some(group);
         }
         // the places filled in order; a place VK gave nothing for ends the list (later groups keep theirs next time)
         let groups: Vec<Vec<Login>> = slots.into_iter().map_while(|slot| slot).collect();
@@ -1378,12 +1373,78 @@ impl VkServer {
         })
     }
 
-    /// Whether a client's groups need making again soon (the sweep): one ends within the hour.
+    /// [group] filled to its two logins, each host the account's logins name taken in [taken] and the table. An error leaves
+    /// what was made before it in [group].
+    async fn fill_group(&self, group: &mut Vec<Login>, taken: &mut HashSet<String>, order: &Order) -> Result<(), Refused> {
+        while group.len() < LOGINS_PER_GROUP {
+            match self.mint(taken, order).await? {
+                // a Dion guest's login names one relay host that holds ≥ 120 allocations (D-M2, D-M4): it fills every
+                // place left (card p3-dion, plan §15.4 S4) — left to the VK guest's split, a one-host login would take
+                // one place and a second guest the other. A reconnect's dropped relays stay far inside its count.
+                (login, Maker::Dion) => {
+                    while group.len() < LOGINS_PER_GROUP {
+                        group.push(login.clone());
+                    }
+                }
+                // a guest's login names two relay hosts with ten allocations on each, its own (M-T1): it fills the
+                // group's two places itself, one host each — the decided shape (plan CALL-PROVIDERS §3.5, the review's
+                // F6). A login on one host takes one place, and the next guest the other.
+                (login, Maker::VkGuest) => {
+                    for place in split_by_host(&login) {
+                        if group.len() < LOGINS_PER_GROUP {
+                            group.push(place);
+                        }
+                    }
+                }
+                (login, Maker::VkAccount) => {
+                    {
+                        // rule (a) and the drop hold are the account's: its relays a host are its own ten
+                        let mut table = crate::lock_unpoison(&self.table);
+                        let held_to = login.until + END_MARGIN_SECS + HOST_HOLD_AFTER_END_SECS;
+                        for host in hosts_of(&login) {
+                            taken.insert(host.clone());
+                            let until = table.hosts.entry(host).or_insert(0);
+                            *until = (*until).max(held_to);
+                        }
+                        table.account_made.insert(login.username.clone(), login.until + END_MARGIN_SECS);
+                    }
+                    group.push(login);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a client's groups need making again soon (the sweep): one ends within the hour, or its first within
+    /// [FIRST_REFRESH_BELOW_SECS].
     fn needs_refresh(&self, key: &(String, DeviceKey), now: u64) -> bool {
+        crate::lock_unpoison(&self.table).clients.get(key).is_none_or(|client| {
+            client.groups.iter().any(|group| earliest(group) < now + REFRESH_BELOW_SECS)
+                || client.groups.first().is_some_and(|first| self.renews_early(first, now))
+        })
+    }
+
+    /// No early renewal for [EARLY_RETRY_SECS].
+    fn hold_early(&self) {
+        *crate::lock_unpoison(&self.early_after) = now_secs() + EARLY_RETRY_SECS;
+    }
+
+    /// Whether a client's [first] group is made again now, with an hour or more left (with less it is any group's renewal):
+    /// not while the account makes the logins, nor soon after a login that could not be made.
+    fn renews_early(&self, first: &[Login], now: u64) -> bool {
+        (now + REFRESH_BELOW_SECS..now + FIRST_REFRESH_BELOW_SECS).contains(&earliest(first))
+            && now >= *crate::lock_unpoison(&self.early_after)
+            && *crate::lock_unpoison(&self.minting) != Some(Maker::VkAccount)
+    }
+
+    /// Whether a client's first group is one to renew early: the connect's second push — and why a refusal of an early push is
+    /// not sent: the client's group has hours left.
+    pub fn first_ends_early(&self, password: &str, device: DeviceKey) -> bool {
         crate::lock_unpoison(&self.table)
             .clients
-            .get(key)
-            .is_none_or(|client| client.groups.iter().any(|group| earliest(group) < now + REFRESH_BELOW_SECS))
+            .get(&(password.to_owned(), device))
+            .and_then(|client| client.groups.first())
+            .is_some_and(|first| self.renews_early(first, now_secs()))
     }
 
     // ------------------------------------------------------------ the direct request (Q30)
@@ -1436,7 +1497,7 @@ impl VkServer {
         crate::lock_unpoison(&self.pushes).insert((password.to_owned(), device), session_id);
     }
 
-    /// The clients the sweep sends to now: those whose session is still `alive` and a group ends within the hour.
+    /// The clients the sweep sends to now: those whose session is still `alive` and a group ends soon ([needs_refresh]).
     pub fn due(&self, alive: impl Fn(u64) -> bool) -> Vec<(String, DeviceKey, u64)> {
         let now = now_secs();
         let mut pushes = crate::lock_unpoison(&self.pushes);
@@ -2043,7 +2104,7 @@ pub(crate) mod tests {
         {
             let mut table = vk.table.lock().unwrap();
             table.clients.insert(("a".into(), DeviceKey::Id(1)), Client { groups: vec![vec![login(now + 600, "h1"), login(now + 9000, "h2")]], connected: true });
-            table.clients.insert(("b".into(), DeviceKey::Id(1)), Client { groups: vec![vec![login(now + 9000, "h3"), login(now + 9000, "h4")]], connected: true });
+            table.clients.insert(("b".into(), DeviceKey::Id(1)), Client { groups: vec![vec![login(now + 18_000, "h3"), login(now + 18_000, "h4")]], connected: true });
         }
         vk.watch("a", DeviceKey::Id(1), 11);
         vk.watch("b", DeviceKey::Id(1), 12);
@@ -2053,6 +2114,88 @@ pub(crate) mod tests {
         assert!(vk.due(|_| true).iter().all(|(password, _, _)| password != "c"), "a gone session is forgotten");
     }
 
+
+    /// The [index]-th group of ("pw", device 1) set to end in `left` seconds.
+    fn ends_in(vk: &VkServer, index: usize, left: u64) {
+        let mut table = vk.table.lock().unwrap();
+        let client = table.clients.get_mut(&("pw".to_owned(), DeviceKey::Id(1))).unwrap();
+        for login in &mut client.groups[index] {
+            login.until = now_secs() + left;
+        }
+    }
+
+    // card p3-from-server-start: whoever leaves the tunnel holds one group for about 4 h
+    #[tokio::test(start_paused = true)]
+    async fn a_connected_clients_first_group_is_made_again_under_four_hours_once_and_the_others_at_one() {
+        let dir = dir("early");
+        let script = Arc::new(Script::default());
+        let vk = guest_server(&dir, &script);
+        let made = || script.guest_steps("rapi/auth/guest");
+        let first = vk.issue("pw", DeviceKey::Id(1), 20, Asker::Connected).await.unwrap();
+        vk.watch("pw", DeviceKey::Id(1), 7);
+        ends_in(&vk, 0, 4 * 3600 + 60);
+        ends_in(&vk, 1, 3600 + 60);
+        assert!(vk.due(|_| true).is_empty() && !vk.first_ends_early("pw", DeviceKey::Id(1)), "both have their time left");
+        ends_in(&vk, 0, 4 * 3600 - 60);
+        assert_eq!(vk.due(|_| true).len(), 1, "the sweep takes it");
+        assert!(vk.first_ends_early("pw", DeviceKey::Id(1)), "and so does a connect");
+        // a direct request must be answered in seconds, and a connect's first push must not wait: neither makes it again
+        vk.issue("pw", DeviceKey::Id(1), 10, Asker::Direct { waiting: Some(1) }).await.unwrap();
+        vk.issue("pw", DeviceKey::Id(1), 20, Asker::Connected).await.unwrap();
+        assert_eq!(made(), 2, "nothing made again yet");
+        let early = vk.issue("pw", DeviceKey::Id(1), 20, Asker::Early).await.unwrap();
+        assert_eq!(made(), 3, "one guest: the first group's");
+        assert_ne!(early.groups[0][0].username, first.groups[0][0].username);
+        assert!(earliest(&early.groups[0]) > now_secs() + 7 * 3600);
+        assert_eq!(early.groups[1][0].username, first.groups[1][0].username, "the second keeps its place and its hour");
+        // the sweep and a connect at once: the second finds it made
+        assert_eq!(vk.issue("pw", DeviceKey::Id(1), 20, Asker::Early).await.unwrap(), early);
+        assert_eq!(made(), 3, "never twice");
+        assert!(vk.due(|_| true).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_early_renewal_that_fails_takes_nothing_and_none_is_tried_for_half_an_hour() {
+        let dir = dir("earlyfail");
+        let script = Arc::new(Script::default());
+        let vk = guest_server(&dir, &script);
+        vk.issue("pw", DeviceKey::Id(1), 20, Asker::Connected).await.unwrap();
+        vk.watch("pw", DeviceKey::Id(1), 7);
+        ends_in(&vk, 0, 2 * 3600);
+        let held = vk.issue("pw", DeviceKey::Id(1), 20, Asker::Connected).await.unwrap();
+        script.guest_answer("rapi/auth/guest", Some((429, Value::Null)));
+        assert_eq!(vk.issue("pw", DeviceKey::Id(1), 20, Asker::Early).await.unwrap(), held, "no refusal: the old group stays");
+        assert_eq!(script.guest_steps("rapi/auth/guest"), 3);
+        assert!(vk.due(|_| true).is_empty(), "not asked again at every sweep");
+        assert_eq!(vk.issue("pw", DeviceKey::Id(1), 20, Asker::Early).await.unwrap(), held);
+        assert_eq!(script.guest_steps("rapi/auth/guest"), 3);
+        // the half hour over: tried again, and made
+        *vk.early_after.lock().unwrap() = now_secs();
+        assert_eq!(vk.due(|_| true).len(), 1);
+        assert_ne!(vk.issue("pw", DeviceKey::Id(1), 20, Asker::Early).await.unwrap().groups[0], held.groups[0]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_account_never_renews_a_first_group_early() {
+        let dir = dir("earlyaccount");
+        let script = Arc::new(Script::default());
+        let vk = server(&dir, &script);
+        vk.give(given_cookies(&script)).await.unwrap();
+        session_answers(&script);
+        script.answer("vchat.startConversation", serde_json::json!({}));
+        script.answer("vchat.getConversationParams", params("10.0.0.1"));
+        session_answers(&script);
+        script.answer("vchat.getConversationParams", params("10.0.0.2"));
+        vk.issue("pw", DeviceKey::Id(1), 10, Asker::Connected).await.unwrap();
+        vk.watch("pw", DeviceKey::Id(1), 7);
+        ends_in(&vk, 0, 2 * 3600);
+        let sent = script.methods().len();
+        assert!(vk.due(|_| true).is_empty(), "its hosts are the account's few: an hour, as every group");
+        vk.issue("pw", DeviceKey::Id(1), 10, Asker::Early).await.unwrap();
+        assert_eq!(script.methods().len(), sent, "no request to VK");
+        ends_in(&vk, 0, 1800);
+        assert_eq!(vk.due(|_| true).len(), 1);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn the_table_outlives_a_restart_a_group_keeps_its_place_and_a_host_is_held_past_vks_end() {

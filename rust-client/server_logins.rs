@@ -13,10 +13,14 @@ use crate::events::Events;
 use crate::turn_logins::{self, AnswerParts, Keys, Login, Logins};
 use anyhow::{Context, Result, bail};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+/// A kept login with at least this left starts a run without asking the server (card p3-from-server-start). It is the time to
+/// the first connect, which brings fresh ones: past a login's `until` nothing usable is held, and [`ServerLogins::get`] would
+/// ask the server that may be out of reach. The allocation itself is safe: `until` is VK's own end less 30 min.
+const START_LEFT_SECS: u64 = 5 * 60;
 /// The direct request: resent while no answer comes, for at most [`DIRECT_TIMEOUT`], each gap drawn from this range
 /// (1.5 s on average, as the fixed gap was) so no fixed period marks the requests.
 const DIRECT_RESEND_MS: std::ops::RangeInclusive<u64> = 1000..=2000;
@@ -41,9 +45,18 @@ pub fn now_secs() -> u64 {
 
 pub static ACTIVE_LOGINS: OnceLock<Arc<ServerLogins>> = OnceLock::new();
 
-/// Whether this run is on «С сервера»: GETCONF then announces `t1`, and `TURNLOGINS` is read.
-pub fn active() -> bool {
+/// `-keep-server-logins` (card p3-from-server-start): this run began as «С сервера», got no logins and goes on as «Свой
+/// звонок». It uses none of the server's logins, but takes its push for the app to keep, so the next start is «С сервера».
+pub static KEEPS_FOR_NEXT: AtomicBool = AtomicBool::new(false);
+
+/// Whether this run is on «С сервера».
+fn active() -> bool {
     ACTIVE_LOGINS.get().is_some()
+}
+
+/// Whether GETCONF announces `t1`, and so `TURNLOGINS` comes: a run on «С сервера», or one that keeps them for the next.
+pub fn reads_push() -> bool {
+    active() || KEEPS_FOR_NEXT.load(Ordering::Relaxed)
 }
 
 pub fn install(logins: Arc<ServerLogins>) {
@@ -58,16 +71,24 @@ pub fn cap_agreed(agreed: usize) -> usize {
 
 /// A `TURNLOGINS` message of the server, reassembled: its logins replace the held ones, and the app keeps them.
 pub fn pushed(json: &str, events: &Events) {
+    take_push(json, events, ACTIVE_LOGINS.get());
+}
+
+/// `held`: the run's own logins; None: the run only keeps the server's for the next start ([`KEEPS_FOR_NEXT`]).
+fn take_push(json: &str, events: &Events, held: Option<&Arc<ServerLogins>>) {
     let Ok(logins) = serde_json::from_str::<Logins>(json) else {
         crate::log_error!("[С СЕРВЕРА] Логины от сервера не разобраны");
         return;
     };
     if !logins.refused.is_empty() {
         crate::log_error!("[С СЕРВЕРА] Сервер не дал логинов: {}", logins.refused);
-        events.error(&refusal_code(&logins.refused), &refusal_message(&logins.refused), false);
+        // a run that only keeps them for the next start lost nothing: the line above is all it says
+        if held.is_some() {
+            events.error(&refusal_code(&logins.refused), &refusal_message(&logins.refused), false);
+        }
         return;
     }
-    if let Some(held) = ACTIVE_LOGINS.get() {
+    if let Some(held) = held {
         held.replace(&logins);
         held.rescale();
     }
@@ -234,56 +255,79 @@ pub(crate) fn credentials_of(login: &Login) -> Result<TurnCredentials> {
     })
 }
 
-/// The direct request (Q30): one datagram to the server's tunnel port, sealed and with no mark (F22), sent again after a
-/// gap drawn from 1–2 s as a request of its own of the same ask (no two alike: the review's F2), the sealed answer's
-/// parts collected, for at most `timeout`. A timeout is the server being unreachable from this network.
-pub async fn request(peer: SocketAddr, password: &str, device: Option<u128>, streams: u32, timeout: Duration) -> Result<Logins> {
+/// A socket of one try of the direct request.
+async fn try_socket(peer: SocketAddr) -> Result<tokio::net::UdpSocket> {
     let bind: SocketAddr = if peer.is_ipv4() { "0.0.0.0:0".parse()? } else { "[::]:0".parse()? };
     let socket = tokio::net::UdpSocket::bind(bind).await.context("UDP-сокет запроса логинов")?;
     socket.connect(peer).await.context("адрес сервера")?;
-    let keys = Keys::of(password);
+    Ok(socket)
+}
+
+/// The answer that comes to one try's socket: the server sends each answer whole to the port that asked.
+async fn answer_on(socket: tokio::net::UdpSocket, ask: turn_logins::Ask, keys: Arc<Keys>) -> Logins {
+    let mut answer = AnswerParts::to(ask);
+    let mut buffer = vec![0u8; 2048];
+    loop {
+        match socket.recv(&mut buffer).await {
+            Ok(read) => {
+                if let Some(logins) = answer.take(&buffer[..read], &keys) {
+                    return logins;
+                }
+            }
+            // an ICMP error on a connected socket (nothing listens there): the answer may still come
+            Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+        }
+    }
+}
+
+/// The direct request (Q30): one datagram to the server's tunnel port, sealed and with no mark (F22), sent again after a
+/// gap drawn from 1–2 s as a request of its own of the same ask (no two alike: the review's F2), the sealed answer's
+/// parts collected, for at most `timeout`. A timeout is the server being unreachable from this network.
+/// Card p3-from-server-start: every try leaves from a NEW socket and all of them are listened on to the end — on a network
+/// that lets single exchanges through, the repeats of one socket are what it cuts. The server knows an ask by its address,
+/// not its port (`vk_server::take_direct`).
+pub async fn request(peer: SocketAddr, password: &str, device: Option<u128>, streams: u32, timeout: Duration) -> Result<Logins> {
+    // no way to the server at all is said at once; a later try's socket that fails is only that try's
+    let mut socket = Some(try_socket(peer).await?);
+    let keys = Arc::new(Keys::of(password));
     let ask = turn_logins::new_ask().context("нет случайных байтов для запроса логинов")?;
     let streams = streams.min(u32::from(u16::MAX)) as u16;
-    let mut answer = AnswerParts::to(ask);
+    // dropped with the function: the tries that got nothing end with it
+    let mut tries = tokio::task::JoinSet::new();
     let deadline = tokio::time::Instant::now() + timeout;
-    let mut buffer = vec![0u8; 2048];
     crate::log_error!("[С СЕРВЕРА] Запрос логинов напрямую к серверу");
     loop {
         let now = tokio::time::Instant::now();
         if now >= deadline {
             bail!("сервер не ответил на запрос логинов за {} с", timeout.as_secs());
         }
-        let packet = turn_logins::request(&keys, ask, now_secs(), streams, device)
-            .context("нет случайных байтов для запроса логинов")?;
-        // a send that fails (no route yet) is tried again at the next resend
-        let _ = socket.send(&packet).await;
+        if let Some(socket) = socket.take() {
+            let packet = turn_logins::request(&keys, ask, now_secs(), streams, device)
+                .context("нет случайных байтов для запроса логинов")?;
+            // a send that fails (no route yet) is tried again at the next resend
+            let _ = socket.send(&packet).await;
+            tries.spawn(answer_on(socket, ask, keys.clone()));
+        }
         let until = (now + direct_resend_gap()).min(deadline);
-        loop {
-            match tokio::time::timeout_at(until, socket.recv(&mut buffer)).await {
-                Ok(Ok(read)) => {
-                    if let Some(logins) = answer.take(&buffer[..read], &keys) {
-                        crate::log_error!(
-                            "[С СЕРВЕРА] Ответ сервера: групп {}{}",
-                            logins.groups.len(),
-                            if logins.refused.is_empty() { String::new() } else { format!(", отказ {}", logins.refused) }
-                        );
-                        return Ok(logins);
-                    }
-                }
-                // an ICMP error on a connected socket (nothing listens there): try again at the next resend
-                Ok(Err(_)) => tokio::time::sleep_until(until).await,
-                Err(_) => break,
+        tokio::select! {
+            Some(Ok(logins)) = tries.join_next() => {
+                crate::log_error!(
+                    "[С СЕРВЕРА] Ответ сервера: групп {}{}",
+                    logins.groups.len(),
+                    if logins.refused.is_empty() { String::new() } else { format!(", отказ {}", logins.refused) }
+                );
+                return Ok(logins);
             }
-            if tokio::time::Instant::now() >= until {
-                break;
-            }
+            () = tokio::time::sleep_until(until) => socket = try_socket(peer).await.ok(),
         }
     }
 }
 
-/// The logins a start runs on (D5), and whether they are the server's (new to the app): the app's own while they cover
-/// the streams, else the server's answer to a direct request; the app's alone, if the server cannot be reached and some
-/// of them are still usable. `Err` carries the event the app acts on: unreachable with none (D6), or the refusal.
+/// The logins a start runs on (D5), and whether they are the server's (new to the app): the app's own while any group of them
+/// has [`START_LEFT_SECS`] left — the groups it lacks come with the server's push at the first connect (card
+/// p3-from-server-start; until it a start with fewer groups than its streams asked the server first, 20 s of silence on a
+/// network that cuts it off, for an answer of one group) — else the server's answer to a direct request; the app's alone, if
+/// the server cannot be reached and some of them are still usable. `Err` carries the event the app acts on: unreachable with none (D6), or the refusal.
 pub async fn for_start(
     cached: Option<Logins>,
     peer: SocketAddr,
@@ -293,11 +337,8 @@ pub async fn for_start(
     timeout: Duration,
 ) -> std::result::Result<(Logins, bool), (String, String)> {
     let now = now_secs();
-    // what the server allows the run (its password's limit, said with the logins) caps what must be covered (F11)
-    let allowed = cached.as_ref().map_or(streams, |logins| if logins.streams > 0 { streams.min(logins.streams) } else { streams });
-    let wanted = allowed.div_ceil(10).max(1) as usize;
     let usable = cached.as_ref().map(|logins| turn_logins::usable(logins, now)).unwrap_or_default();
-    if usable.len() >= wanted {
+    if cached.as_ref().is_some_and(|logins| !turn_logins::usable(logins, now + START_LEFT_SECS).is_empty()) {
         crate::log_error!("[С СЕРВЕРА] Логины из памяти приложения: групп {}", usable.len());
         return Ok((cached.expect("usable came from it"), false));
     }
@@ -396,20 +437,90 @@ mod tests {
         let two = logins(vec![vec![login("a", far)], vec![login("b", far)]]);
         let started = for_start(Some(two.clone()), peer, "pw", None, 20, Duration::from_millis(300)).await.unwrap();
         assert_eq!(started, (two, false), "the app's own, no request");
-        // the server allows 10 streams (it said so with them): one group covers a run that asks 20 — no request, no
-        // wait (the review's F11)
+        // one group starts a run that asks 20: no request, no wait
         let one = logins(vec![vec![login("a", far)]]);
         let asked = std::time::Instant::now();
         assert_eq!(for_start(Some(one.clone()), peer, "pw", None, 20, Duration::from_secs(3)).await.unwrap(), (one.clone(), false));
-        assert!(asked.elapsed() < Duration::from_secs(2), "covered by the server's count: {:?}", asked.elapsed());
-        // fewer than the streams the server allows, the server unreachable: the app's own still run
-        let short = Logins { streams: 20, ..one };
-        assert_eq!(for_start(Some(short.clone()), peer, "pw", None, 20, Duration::from_millis(300)).await.unwrap(), (short, false));
+        assert!(asked.elapsed() < Duration::from_secs(2), "waited {:?}", asked.elapsed());
         // none usable, the server unreachable: D6's event
         let gone = logins(vec![vec![login("a", now_secs() - 1)]]);
         let (code, _) = for_start(Some(gone), peer, "pw", None, 20, Duration::from_millis(300)).await.unwrap_err();
         assert_eq!(code, ERROR_UNREACHABLE);
         assert_eq!(for_start(None, peer, "pw", None, 20, Duration::from_millis(300)).await.unwrap_err().0, ERROR_UNREACHABLE);
+    }
+
+    /// A server that answers the first request it gets with `answer`.
+    async fn answering(answer: Logins) -> SocketAddr {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = server.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buffer = vec![0u8; 2048];
+            let (read, from) = server.recv_from(&mut buffer).await.unwrap();
+            let keys = Keys::of("pw");
+            let request = turn_logins::open_request(&buffer[..read], &keys.request, now_secs()).unwrap();
+            for part in turn_logins::seal_answer(&keys, request.ask, &answer) {
+                server.send_to(&part, from).await.unwrap();
+            }
+        });
+        peer
+    }
+
+    #[tokio::test]
+    async fn one_kept_group_of_three_starts_the_run_at_once_unless_it_is_about_to_end() {
+        let now = now_secs();
+        let server = logins(vec![vec![login("fresh", now + 7 * 3600)]]);
+        let kept = |left: u64| Logins { streams: 30, ..logins(vec![vec![login("a", now + left)], vec![login("b", now - 1)], vec![login("c", now - 1)]]) };
+        // the server is out of reach: the run starts on the one group, not after the request's 20 s
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let asked = std::time::Instant::now();
+        let started = for_start(Some(kept(600)), silent.local_addr().unwrap(), "pw", None, 30, Duration::from_secs(5)).await.unwrap();
+        assert_eq!(started, (kept(600), false));
+        assert!(asked.elapsed() < Duration::from_secs(1), "waited {:?}", asked.elapsed());
+        assert!(silent.try_recv(&mut [0u8; 2048]).is_err(), "the server is not asked");
+        // under five minutes: the server first, and what is kept when it does not answer
+        let started = for_start(Some(kept(60)), answering(server.clone()).await, "pw", None, 30, Duration::from_secs(5)).await.unwrap();
+        assert_eq!(started, (server, true));
+        let started = for_start(Some(kept(60)), silent.local_addr().unwrap(), "pw", None, 30, Duration::from_millis(300)).await.unwrap();
+        assert_eq!(started, (kept(60), false));
+    }
+
+    #[tokio::test]
+    async fn every_try_leaves_from_a_new_socket_and_the_first_ones_late_answer_is_heard() {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = server.local_addr().unwrap();
+        let answer = logins(vec![vec![login("a", now_secs() + 3600)]]);
+        let sent = answer.clone();
+        let ports = tokio::spawn(async move {
+            let mut buffer = vec![0u8; 2048];
+            let mut from = Vec::new();
+            let mut ask = None;
+            for _ in 0..3 {
+                let (read, address) = server.recv_from(&mut buffer).await.unwrap();
+                ask = turn_logins::open_request(&buffer[..read], &Keys::of("pw").request, now_secs()).map(|request| request.ask);
+                from.push(address);
+            }
+            for part in turn_logins::seal_answer(&Keys::of("pw"), ask.unwrap(), &sent) {
+                server.send_to(&part, from[0]).await.unwrap();
+            }
+            from.iter().map(|address| address.port()).collect::<std::collections::HashSet<_>>().len()
+        });
+        assert_eq!(request(peer, "pw", None, 30, Duration::from_secs(10)).await.unwrap(), answer);
+        assert_eq!(ports.await.unwrap(), 3, "three tries, three ports");
+    }
+
+    #[test]
+    fn a_run_that_only_keeps_the_servers_logins_tells_the_app_of_them_and_never_of_a_refusal() {
+        let kinds = |events: &Events| events.captured().into_iter().map(|(kind, _)| kind).collect::<Vec<_>>();
+        let good = serde_json::to_string(&logins(vec![vec![login("a", now_secs() + 3600)]])).unwrap();
+        let no = serde_json::to_string(&Logins { version: turn_logins::VERSION, refused: "off".into(), ..Default::default() }).unwrap();
+        let keeps = Events::new(true);
+        take_push(&no, &keeps, None);
+        take_push(&good, &keeps, None);
+        assert_eq!(kinds(&keeps), ["TURN_LOGINS"]);
+        // a run on «С сервера» itself says the refusal, as before
+        let own = Events::new(true);
+        take_push(&no, &own, Some(&held(vec![vec![login("a", now_secs() + 3600)]])));
+        assert_eq!(kinds(&own), ["ERROR"]);
     }
 
     #[tokio::test]
@@ -476,7 +587,7 @@ mod tests {
                     server.send_to(&part, from).await.unwrap();
                 }
             });
-            let one = logins(vec![vec![login("a", far)]]);
+            let one = logins(vec![vec![login("a", now_secs() + 60)]]);
             let started = for_start(Some(Logins { streams: 20, ..one.clone() }), peer, "pw", None, 20, Duration::from_secs(5)).await;
             assert_eq!(started.is_ok(), runs, "{why}");
         }

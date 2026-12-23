@@ -5065,7 +5065,7 @@ async fn answer_turn_request(
             let streams = u32::from(request.streams);
             let made = {
                 let (app, password) = (app.clone(), password.clone());
-                tokio::spawn(async move { turn_logins_for(&app, &password, device, streams, true).await })
+                tokio::spawn(async move { turn_logins_for(&app, &password, device, streams, LoginsFor::Direct).await })
             };
             let logins = match tokio::time::timeout(crate::vk_server::DIRECT_ANSWER_WITHIN, made).await {
                 Ok(Ok(logins)) => logins,
@@ -5109,16 +5109,26 @@ fn turn_logins_streams(asked: u32, limit: u32, direct: bool) -> (u32, u32) {
     (if direct { asked.min(crate::vk_server::DIRECT_MAX_STREAMS) } else { asked }, limit)
 }
 
+/// What a client's logins are made for: a direct request, a connect's push, or a push that also makes the first group again
+/// while it has hours left (card p3-from-server-start).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoginsFor {
+    Direct,
+    Connect,
+    Early,
+}
+
 async fn turn_logins_for(
     app: &Arc<App>,
     password: &str,
     device: DeviceKey,
     streams: u32,
-    direct: bool,
+    way: LoginsFor,
 ) -> crate::turn_logins::Logins {
     use crate::turn_logins::{Logins, VERSION, refusal};
     let refused = |why: &str| Logins { version: VERSION, refused: why.to_owned(), ..Default::default() };
     let asked_as = device.id();
+    let direct = way == LoginsFor::Direct;
     let (limit, device, asker, order) = {
         let db = app.db.read().await;
         let Ok(access) = getconf_credential_access(&db, password) else {
@@ -5135,6 +5145,8 @@ async fn turn_logins_for(
         let asker = if direct {
             let waiting = if one { None } else { device_limit_access(&db, &access) };
             crate::vk_server::Asker::Direct { waiting: waiting.map(|limit| limit as usize) }
+        } else if way == LoginsFor::Early {
+            crate::vk_server::Asker::Early
         } else {
             crate::vk_server::Asker::Connected
         };
@@ -5167,15 +5179,19 @@ async fn turn_logins_for(
 }
 
 /// «С сервера» (D5a): the logins of a client that reads `TURNLOGINS`, sent on its worker-1 session, chunked as HASHES.
-async fn push_turn_logins(app: &Arc<App>, password: &str, device: DeviceKey, session_id: u64, streams: u32) {
-    let logins = turn_logins_for(app, password, device, streams, false).await;
+async fn push_turn_logins(app: &Arc<App>, password: &str, device: DeviceKey, session_id: u64, streams: u32, way: LoginsFor) {
+    let logins = turn_logins_for(app, password, device, streams, way).await;
+    // an early renewal the server has no logins for («С сервера» switched off): nothing the client must hear, it holds hours
+    if way == LoginsFor::Early && !logins.refused.is_empty() && app.vk.first_ends_early(password, device) {
+        return;
+    }
     let Ok(json) = serde_json::to_string(&logins) else {
         return;
     };
     send_chunked(&ControlWriter { app, session_id }, "TURNLOGINS", &json).await;
 }
 
-/// «С сервера» (D5a): every few minutes, fresh logins to each connected client whose group ends within the hour — one
+/// «С сервера» (D5a): every few minutes, fresh logins to each connected client whose group ends soon — one
 /// sweep over the issued logins, no timer a client (review 2, Round 9).
 pub async fn turn_logins_sweep(app: Arc<App>) {
     let mut ticker = tokio::time::interval(crate::vk_server::SWEEP_EVERY);
@@ -5188,7 +5204,7 @@ pub async fn turn_logins_sweep(app: Arc<App>) {
                 .get(&session_id)
                 .map(|session| session.desired_stream_count.load(Ordering::Acquire) as u32)
                 .unwrap_or(0);
-            push_turn_logins(&app, &password, device, session_id, streams).await;
+            push_turn_logins(&app, &password, device, session_id, streams, LoginsFor::Early).await;
         }
     }
 }
@@ -6937,7 +6953,13 @@ async fn handle_getconf(
         app.vk.watch(password, logins_device, session.id);
         let (app, password, session_id) = (app.clone(), password.to_owned(), session.id);
         let streams = u32::from(desired_count);
-        tokio::spawn(async move { push_turn_logins(&app, &password, logins_device, session_id, streams).await });
+        tokio::spawn(async move {
+            push_turn_logins(&app, &password, logins_device, session_id, streams, LoginsFor::Connect).await;
+            // the groups it needs now went first; then its first group anew, if that ends within hours
+            if app.vk.first_ends_early(&password, logins_device) {
+                push_turn_logins(&app, &password, logins_device, session_id, streams, LoginsFor::Early).await;
+            }
+        });
     }
     drop(epoch);
     // S9: the password's whole set of messages, the empty one too (a message deleted on the server leaves the phone so),

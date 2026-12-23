@@ -33,7 +33,7 @@ pub const CLIENT_CAPS_SERVER_LOGINS: &str = "h1,t1,c1,r1,i1";
 pub static READS_NOTICES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn client_caps() -> &'static str {
-    caps_for(crate::server_logins::active(), READS_NOTICES.load(std::sync::atomic::Ordering::Relaxed))
+    caps_for(crate::server_logins::reads_push(), READS_NOTICES.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 fn caps_for(server_logins: bool, notices: bool) -> &'static str {

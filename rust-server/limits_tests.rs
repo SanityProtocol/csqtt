@@ -525,12 +525,12 @@ async fn the_servers_own_logins_follow_the_limit() {
             let entry = PasswordEntry { ip: pool(3), device_limit: Some(limit), ..Default::default() };
             db.passwords.insert("alice".into(), entry);
         }
-        let first = turn_logins_for(&app, "alice", DeviceKey::Id(1), 10, true).await;
+        let first = turn_logins_for(&app, "alice", DeviceKey::Id(1), 10, LoginsFor::Direct).await;
         assert_eq!((first.refused.as_str(), first.groups.len()), ("", 1), "limit {limit}");
         let made = script.methods().len();
-        let second = turn_logins_for(&app, "alice", DeviceKey::Id(2), 10, true).await;
+        let second = turn_logins_for(&app, "alice", DeviceKey::Id(2), 10, LoginsFor::Direct).await;
         assert_eq!(second.refused, "", "limit {limit}");
-        let third = turn_logins_for(&app, "alice", DeviceKey::Id(3), 10, true).await;
+        let third = turn_logins_for(&app, "alice", DeviceKey::Id(3), 10, LoginsFor::Direct).await;
         if limit == 1 {
             assert_eq!((second.groups.len(), third.refused.as_str()), (1, ""));
             assert_eq!(script.methods().len(), made, "nothing made again");

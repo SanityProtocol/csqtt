@@ -388,7 +388,7 @@ async fn a_direct_request_for_logins_is_judged_by_the_switches_too() {
     }
     let ask = |device: DeviceKey| {
         let app = server.app.clone();
-        async move { turn_logins_for(&app, "alice", device, 10, true).await.refused }
+        async move { turn_logins_for(&app, "alice", device, 10, LoginsFor::Direct).await.refused }
     };
     use crate::turn_logins::refusal;
     assert_eq!(ask(DeviceKey::Id(0xb)).await, refusal::DEVICES);
