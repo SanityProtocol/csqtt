@@ -488,6 +488,12 @@ struct Missing {
     broken: Option<usize>,
 }
 
+/// A connect line as the app gets it, without what [`ControlReassembler::announced`] reads: only the stream of worker 1 has
+/// those words, and a line that differs from the last one makes the app set its VPN interface again.
+fn without_says(connect_line: &str) -> String {
+    connect_line.replace(":says-set", "").replace(":says-rule", "")
+}
+
 /// The chunked control families a session reads: ROUTING, and HASHES (S8).
 #[derive(Default)]
 pub struct ControlReassembler {
@@ -583,7 +589,7 @@ impl Events {
 
 /// Card p3-core-words: a set of the server's words that is not whole. After [`QUIET`] without a piece it is asked for again
 /// with the stream's own GETCONF, which any server answers with all of them — the pieces of every answer join
-/// ([`RoutingReassembler`]) — [`ASKS`] times at most; and [`SAY`] after its first piece it is said to be unread, before the app
+/// ([`RoutingReassembler`]) — [`ASKS`] times at most; and [`SAY`] after the first word of it it is said to be unread, before the app
 /// takes 30 s of silence for a server that has nothing to say. One that comes whole later is handed on all the same.
 const QUIET: Duration = Duration::from_millis(1_500);
 const ASKS: u8 = 3;
@@ -2202,7 +2208,7 @@ async fn request_configuration(
                                 apply_workers_limit(agreed, scale.target, scale.notify);
                             }
                             if let Some(sender) = &config_tx {
-                                let _ = sender.try_send(value);
+                                let _ = sender.try_send(without_says(&value));
                             }
                             crate::log_error!("[ВОРКЕР #{}] Конфиг получен", config.id);
                             if config.get_config {
@@ -2395,7 +2401,8 @@ async fn reader_loop(
                     LateStep::Nothing => {}
                     LateStep::AskAgain(kinds) => {
                         for Missing { kind, came, of, .. } in kinds {
-                            crate::log_error!("[СЕРВЕР] Пришло не целиком: {kind}, {came} из {of} — запрашиваем ещё раз");
+                            let came = if of == 0 { String::new() } else { format!(", {came} из {of}") };
+                            crate::log_error!("[СЕРВЕР] Пришло не целиком: {kind}{came} — запрашиваем ещё раз");
                         }
                         let (completion, _) = oneshot::channel();
                         let _ = writer.try_send(WriterCommand::SendBytes { data: getconf.clone(), completion });
@@ -2468,7 +2475,7 @@ async fn reader_loop(
                 if let Some(agreed) = parse_workers_from_tunconf(&config) {
                     apply_workers_limit(agreed, target_workers.as_ref(), scale_notify.as_ref());
                 }
-                let _ = config_tx.try_send(config);
+                let _ = config_tx.try_send(without_says(&config));
             }
             continue;
         }
@@ -3827,6 +3834,10 @@ mod tests {
         control.announced(&format!("{LINE}:says-set:says-rule"));
         assert_eq!(missing(&control), [none("ROUTING"), none("HASHES")]);
         assert_eq!(connect_line_words(&format!("{LINE}:says-set:says-rule")), Some((true, true, true)));
+        // the app gets every stream's line alike, so the run says it once (main.rs passes on a line that differs)
+        for says in ["", ":says-set", ":says-set:says-rule"] {
+            assert_eq!(without_says(&format!("{LINE}{says}")), LINE);
+        }
 
         let mut late = Late::default();
         late.seen(&control);
