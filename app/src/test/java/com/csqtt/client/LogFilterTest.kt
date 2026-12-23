@@ -51,7 +51,7 @@ class LogFilterTest {
         for (key in listOf("stats", "ready", "dtls_status", "sleep", "sleep_lock", "vk_probe", "vpn_mtu", "vpn_lan_bypass",
             "wrap_status", "turn_permission_status", "turn_channel_status", "turn_ready_status", "turn_refresh_status",
             "stream_probe_ping", "stream_probe_ack", "stream_probe_rebind", "stream_probe_all", "stream_load", "stream_idle", "captcha_wv_step_1",
-            "captcha_wv_auto_step", "tile_state", "downlink_evicted")) {
+            "captcha_wv_auto_step", "tile_state", "downlink_evicted", "dtls_try_7")) {
             assertTrue(key, LogFilter.heartbeat(line(key, "x")))
         }
         // every other «[ПОТОКИ]» line is news (the review's F2): it says why «Динамически» does not shrink
@@ -62,6 +62,9 @@ class LogFilterTest {
         assertFalse(LogFilter.heartbeat(line("stream_probe_restart", "[ПОТОКИ] Перезапуск", isError = true)))
         assertFalse(LogFilter.heartbeat(line("captcha_wv_err", "[КАПЧА WBV] Таймаут WebView", isError = true)))
         assertFalse(LogFilter.heartbeat(line("turn_error_77", "[TURN] allocation failed", isError = true)))
+        // a stream's try made again is news under «Обычные» (card p3-calm-retries); a log kept by an older app reads as it was
+        assertFalse(LogFilter.heartbeat(line("stream_retry_7", "Поток 7: нет ответа, пробуем ещё раз")))
+        assertFalse(LogFilter.heartbeat(line("dtls_err_7", "[DTLS] Поток 7: рукопожатие не состоялось", isError = true)))
         for (key in listOf("run_start", "probe", "network_pause", "vk_identity", "deploy_1_00001", "circuit_breaker",
             "server_call", "server_ice", "tile_tap", "tile_added", "tile_removed", "downlink_burst")) {
             assertFalse(key, LogFilter.heartbeat(line(key, "x")))

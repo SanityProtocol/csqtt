@@ -150,7 +150,7 @@ internal fun downlinkRecordKey(lineTrim: String): String? = when {
  * Card p3-server-gone (plan §2.6): «Логи»'s record of the core's line on the run's wait for its server — its key and whether
  * it is a fault — or null: the wait's start (a roll call or a start nothing answered: a fault; the server's own notice: none),
  * its end, and a roll call that heard neither the server nor VK. The core's lines on its tries and roll calls are not
- * recorded; a failed try's DTLS line is, as any stream's, under its `dtls_err_N` key (review B's F5).
+ * recorded; a failed try's DTLS line is, as any stream's (review B's F5; [HandshakeRetries]).
  */
 internal fun serverWaitRecord(lineTrim: String): Pair<String, Boolean>? = when {
     !lineTrim.startsWith("[СЕРВЕР] ") -> null
@@ -524,6 +524,7 @@ object TunnelManager {
         val inputLock = Any()
         val readyWorkers = mutableSetOf<Int>()
         val dtlsWorkers = mutableSetOf<Int>()
+        val handshakeRetries = HandshakeRetries()
         // the hashes of this process reported dead (CALL_UNAVAILABLE), in every mode (B5h1 review F1)
         val unavailableHashes = mutableSetOf<String>()
         // card p3-dion: the run went on with the reserve provider (a PROVIDER event): a later PROVIDERS_REFUSED is both refusing
@@ -1256,9 +1257,20 @@ object TunnelManager {
                     val isError = suffix.contains("не состоялось") || suffix.contains("ошибка", ignoreCase = true)
                     val level = if (isError) LogLevel.ERR else LogLevel.OK
                     if (isError) {
-                        val message = "[DTLS] Поток ${event.worker}: $suffix"
-                        updateProcessLog(identity, "dtls_err_${event.worker}", message, 30, true, level)
+                        val retried = identity.handshakeRetries.failed(event.worker, suffix)
+                        if (retried == null) {
+                            val message = "[DTLS] Поток ${event.worker}: $suffix"
+                            updateProcessLog(identity, "dtls_err_${event.worker}", message, 30, true, level)
+                        } else {
+                            for (record in retried) {
+                                updateProcessLog(
+                                    identity, record.key, record.message, 30, record.isError,
+                                    if (record.isError) LogLevel.ERR else LogLevel.NET,
+                                )
+                            }
+                        }
                     } else {
+                        identity.handshakeRetries.succeeded(event.worker)
                         val message = if (suffix.contains("завершено")) {
                             "[DTLS] Рукопожатие завершено, ключи SRTP установлены ✓"
                         } else if (suffix.isNotEmpty()) {
@@ -2398,7 +2410,7 @@ object TunnelManager {
                         lastDiagnostic = lineTrim.take(240)
                     }
 
-                    if (TunnelLogPolicy.isInternalRecovery(lineTrim)) {
+                    if (TunnelLogPolicy.isInternalRecovery(lineTrim) || identity.handshakeRetries.covers(lineTrim)) {
                         return@forEachLine
                     }
 
@@ -2580,7 +2592,10 @@ object TunnelManager {
                                 // «Динамически»'s grow and shrink (stream_demand.rs): said at every load and every quiet
                                 // minute, «Логи»'s heartbeat (card p3-b6a-logs; the operator, 2026-12-11: «Hide under «Обычные»»)
                                 text.startsWith(CORE_STREAM_LOAD) -> "stream_load" to 59
-                                text.startsWith(CORE_STREAM_IDLE) -> "stream_idle" to 59
+                                text.startsWith(CORE_STREAM_IDLE) -> {
+                                    identity.handshakeRetries.streamsReleased()
+                                    "stream_idle" to 59
+                                }
                                 else -> "stream_probe_${text.take(24).hashCode()}" to 59
                             }
                             updateProcessLog(identity, stableKey, "[ПОТОКИ] $text", priority, isRepair, if (isRepair) LogLevel.ERR else LogLevel.LOG)
