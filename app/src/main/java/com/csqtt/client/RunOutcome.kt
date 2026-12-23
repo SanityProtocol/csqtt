@@ -108,10 +108,9 @@ internal object StopCause {
 
     /**
      * Card p3-controls-app: the key is bound to devices and has no place for this one, or the owner unbound this one less than
-     * ten minutes ago — the server says the same word for both, so the text is true of both.
+     * ten minutes ago — the server says the same word for both, and the owner can help with both (the operator, 2026-12-23).
      */
-    const val DEVICE_BOUND = "Сервер не принимает это устройство. Если на ключе нет места, попросите владельца отвязать другое " +
-        "устройство. Если недавно отвязали это, подключитесь снова через 10 минут"
+    const val DEVICE_BOUND = "Для этого устройства нет места на ключе: обратитесь к владельцу сервера"
 
     fun deviceBound(coreLine: String): String? = DEVICE_BOUND.takeIf { coreLine.contains("нет места для этого устройства") }
 

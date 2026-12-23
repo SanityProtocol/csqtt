@@ -172,6 +172,18 @@ class RoutesServerRulesTest {
         val third = Any()
         TunnelManager.connectLineForTest(third, null, null)
         assertEquals(rule, inForce())
+        // other streams are up and the first is not: the server has not been able to say anything, so nothing goes
+        Thread.sleep(1_200)
+        assertEquals(rule, inForce())
+        assertEquals(rule, runBlocking { run.routesView.first().serverRule })
+        // the first came up, ended before the server's word and is back: its first life's clock drops nothing
+        val life = java.util.concurrent.atomic.AtomicLong()
+        TunnelManager.firstStreamForTest(third, life)
+        life.incrementAndGet()
+        Thread.sleep(1_200)
+        assertEquals(rule, inForce())
+        assertEquals(rule, runBlocking { run.routesView.first().serverRule })
+        TunnelManager.firstStreamForTest(third, life)
         val until = System.currentTimeMillis() + 5_000
         while (runBlocking { run.routesView.first().serverRule } != null && System.currentTimeMillis() < until) Thread.sleep(50)
         assertNull(runBlocking { run.routesView.first().serverRule })

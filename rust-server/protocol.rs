@@ -5984,7 +5984,9 @@ fn link_hashes_for_access(db: &Database, access: &CredentialAccess) -> Vec<Strin
 /// one; an app before the card ignores a message whose `hashes` is empty (ReceivedHashes takes 1–16).
 ///
 /// Card p3-controls-server: `set`, the client settings the owner fixed — for a client that said `o1` (`Some`), and then always,
-/// also empty and with no links to send, so that «nothing is fixed any more» arrives.
+/// also empty and with no links to send, so that «nothing is fixed any more» arrives. With it, where the owner fixed them, the
+/// server's way of calls and its provider (card p3-controls-app), as a link names them: a phone on a plain link knows only those of
+/// the day its link was made, and `prov` alone says the provider of the links sent here, which under «С сервера» are none.
 #[allow(clippy::too_many_arguments)]
 fn hashes_message(
     caps: &ClientCaps,
@@ -5994,7 +5996,7 @@ fn hashes_message(
     teams: &[String],
     dion: &[String],
     prov: &str,
-    set: Option<&crate::owner_controls::ClientSet>,
+    set: Option<&(crate::owner_controls::ClientSet, &'static str, &'static str)>,
 ) -> Option<String> {
     let no_links = !caps.hashes || (hashes.is_empty() && teams.is_empty() && dion.is_empty());
     if rejected || worker_id > 1 || (no_links && set.is_none()) {
@@ -6012,8 +6014,14 @@ fn hashes_message(
     if prov == crate::model::PROV_DION {
         message["prov"] = serde_json::json!(prov);
     }
-    if let Some(set) = set {
+    if let Some((set, way, main)) = set {
         message["set"] = serde_json::json!(set);
+        if set.calls {
+            message["calls"] = serde_json::json!(way);
+        }
+        if set.prov {
+            message["prov"] = serde_json::json!(main);
+        }
     }
     serde_json::to_string(&message).ok()
 }
@@ -6815,7 +6823,7 @@ async fn handle_getconf(
                         if let (CredentialAccess::Slot(key), Some(id)) = (&access, device.id()) {
                             noted |= db.bind_device(key, id, matches!(decision, PasswordEpochDecision::Replaced), now());
                         }
-                        client_set = caps.follows.then(|| db.client_set.clone());
+                        client_set = caps.follows.then(|| (db.client_set.clone(), db.vk_calls(), db.prov()));
                         tunnel_ip = crate::tun_device::parse_ipv4(&ip_str);
                         routing_rule = resolve_routing_rule_access(&db, &access).cloned();
                         // S8: only a client that announced it reads HASHES:, so the work is done only for one

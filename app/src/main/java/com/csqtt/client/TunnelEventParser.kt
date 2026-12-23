@@ -12,6 +12,8 @@ object TunnelEventParser {
         data class Stopped(val message: String = "") : Event()
         data class Process(val pid: Int) : Event()
         data class Ready(val worker: Int, val message: String = "") : Event()
+        /** The stream of worker ≤ 1 ended; [Ready] again when it is back. */
+        data class Down(val worker: Int) : Event()
         data class ActiveZero(val message: String = "") : Event()
         data class CallUnavailable(val hash: String, val code: Int) : Event()
         data object NetworkSuspect : Event()
@@ -107,6 +109,7 @@ object TunnelEventParser {
                 worker = payload.optInt("worker", 0).coerceIn(0, CsqttConstants.Tunnel.MAX_WORKERS),
                 message = payload.optString("message", ""),
             )
+            "DOWN" -> Event.Down(payload.optInt("worker", 0).coerceIn(0, CsqttConstants.Tunnel.MAX_WORKERS))
             "DTLS" -> Event.Dtls(
                 worker = payload.optInt("worker", 0).coerceIn(0, CsqttConstants.Tunnel.MAX_WORKERS),
                 message = payload.optString("message", ""),

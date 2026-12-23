@@ -202,7 +202,7 @@ private fun More(view: TunnelView) {
     // «Потоки на хеш» in «По хешам», the total in «Свой звонок» (plan VK-ACCOUNT-ENTRY §3.6)
     // card p3-teams-links (D23): a «По ссылкам» run as a guest in VK Teams links has «Потоки», the account's «Потоки на ссылку»
     val perLink = view.access == VkAccess.Hashes && !view.access.teamsRun(view.identity, view.held)
-    if (view.fixed.set.streams != null) OwnerStreamsRow(view, view.fixed.set.streams, perLink)
+    if (view.fixed.set.streams != null) OwnerStreamsRow(view, perLink)
     else if (perLink) StreamsPerHash(view) else Streams(view)
     Mtu(view)
 
@@ -328,11 +328,11 @@ private fun StreamZone.colors(): Pair<Color, Color> {
 
 /**
  * «Потоки» the server's owner set (card p3-controls-app; planning, 2026-12-23): a total, with no slider — the pill holds what a
- * run takes, and the line the owner's number where the way, the links or a subscription make it less.
+ * run takes, which the way, the links or a subscription can make less than the owner's number.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun OwnerStreamsRow(view: TunnelView, set: Int, perLink: Boolean) {
+private fun OwnerStreamsRow(view: TunnelView, perLink: Boolean) {
     val colors = Csq.colors
     val nav = LocalNav.current
     val allowed by view.store.ownerStreams.collectAsStateWithLifecycle(initialValue = null)
@@ -360,7 +360,7 @@ private fun OwnerStreamsRow(view: TunnelView, set: Int, perLink: Boolean) {
             modifier = Modifier.background(colors.raised, Shape.pill).padding(horizontal = 10.dp, vertical = 5.dp),
         )
     }
-    LockedLine(text = if (runs == set) stringResource(R.string.locked_by_server) else stringResource(R.string.locked_by_server_now, set, runs))
+    LockedLine(text = stringResource(R.string.locked_by_server))
 }
 
 /**

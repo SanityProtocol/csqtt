@@ -85,7 +85,7 @@ internal data class RunRead(
             settings = settings.copy(
                 workersPerHash = moved(settings.workersPerHash, before.settings.workersPerHash, now.settings.workersPerHash),
                 vkAuthMode = moved(settings.vkAuthMode, before.settings.vkAuthMode, now.settings.vkAuthMode),
-                // card p3-controls-app: the server's provider, and the owner's fixing of it
+                // card p3-controls-app: the server's provider, by a push or a subscription's refresh, and the owner's fixing of it
                 provider = moved(settings.provider, before.settings.provider, now.settings.provider),
             ),
             hashMode = moved(hashMode, before.hashMode, now.hashMode),

@@ -175,6 +175,8 @@ internal fun RoutesAppsSheet(profileArg: String, close: () -> Unit) {
     var blackDraft by rememberSaveable { mutableStateOf<List<String>?>(null) }
     var whiteListDraft by rememberSaveable { mutableStateOf<List<String>?>(null) }
     var allDraft by rememberSaveable { mutableStateOf<Boolean?>(null) }
+    // what the drafts were made for: 0 the user's own rules, else the additions to a forced rule (1 «Всё, кроме», 2 «Только»)
+    var draftsFor by rememberSaveable { mutableStateOf<Int?>(null) }
     var query by rememberSaveable { mutableStateOf("") }
     var showSystem by rememberSaveable { mutableStateOf(false) }
     // the choice the order was made from: set when the sheet has its choice, on a mode change and on a search
@@ -209,16 +211,38 @@ internal fun RoutesAppsSheet(profileArg: String, close: () -> Unit) {
     val chosen = if (white) whiteList else black
     LaunchedEffect(view != null, white, query) { if (view != null) orderedBy = chosen.toList() }
 
-    val save = {
-        val now = stored
-        if (rule != null) {
-            val picked = (if (white) whiteListDraft else blackDraft)?.minus(serverApps)
-            if (picked != null) writeRoutes(owners.drafts, store, profile) { store.saveForcedAdditions { it.withApps(white, picked) } }
-        } else if (now != null && (whiteDraft != null || blackDraft != null || whiteListDraft != null || allDraft != null) &&
-            (white != now.appsWhitelist || black != now.blackApps || whiteList != now.whiteApps || all != now.allApps)
-        ) {
-            writeRoutes(owners.drafts, store, profile) { store.saveAppRules(white, black, whiteList, all) }
+    val sheetFor = view?.let { if (rule == null) 0 else if (rule.appsOnlyListed) 2 else 1 }
+    fun saveDrafts() {
+        val now = stored ?: return
+        val made = draftsFor ?: sheetFor ?: return
+        if (made != 0) {
+            val toWhite = made == 2
+            val picked = (if (toWhite) whiteListDraft else blackDraft) ?: return
+            // an app of the user's the owner lists too is not in the list here: it stays the user's
+            val both = now.added.apps(toWhite).filter { it in serverApps }
+            writeRoutes(owners.drafts, store, profile) { store.saveForcedAdditions { it.withApps(toWhite, (picked + both).distinct()) } }
+            return
         }
+        if (whiteDraft == null && blackDraft == null && whiteListDraft == null && allDraft == null) return
+        val ownWhite = whiteDraft ?: now.appsWhitelist
+        val ownBlack = blackDraft?.toSet() ?: now.blackApps
+        val ownWhiteList = whiteListDraft?.toSet() ?: now.whiteApps
+        val ownAll = allDraft ?: now.allApps
+        if (ownWhite == now.appsWhitelist && ownBlack == now.blackApps && ownWhiteList == now.whiteApps && ownAll == now.allApps) return
+        writeRoutes(owners.drafts, store, profile) { store.saveAppRules(ownWhite, ownBlack, ownWhiteList, ownAll) }
+    }
+    val save = { saveDrafts() }
+    // the owner's mark comes or goes under the open sheet: what was ticked is stored where it was made, never in the other set
+    LaunchedEffect(sheetFor) {
+        val next = sheetFor ?: return@LaunchedEffect
+        if (draftsFor != null && draftsFor != next) {
+            saveDrafts()
+            whiteDraft = null
+            blackDraft = null
+            whiteListDraft = null
+            allDraft = null
+        }
+        draftsFor = next
     }
     HoldDraft(save)
     fun choose(next: Set<String>) {

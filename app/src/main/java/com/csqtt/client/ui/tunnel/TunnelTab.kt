@@ -122,6 +122,7 @@ import com.csqtt.client.ui.design.Csq
 import com.csqtt.client.ui.design.Icons
 import com.csqtt.client.ui.design.Shape
 import com.csqtt.client.ui.design.Type
+import com.csqtt.client.wayCannotStart
 import com.csqtt.client.ui.legacy.utils.CsqttLink
 import com.csqtt.client.ui.legacy.utils.isValidTunnelPassword
 import com.csqtt.client.ui.legacy.utils.parseCsqttLink
@@ -922,9 +923,10 @@ private fun AccessControls(view: TunnelView) {
         Select<VkAccess?>(
             // the field says what runs: «Как на сервере» only while the way IS the server's and the user has not picked
             // (a profile from before the pair can hold another way, not yet marked as the user's)
-            selected = if (view.fixed.set.calls || view.serverWay.picked || view.access != view.serverWay.way) view.access else null,
-            enabled = !view.fixed.set.calls,
-            options = listOf<Pair<VkAccess?, String>>(null to stringResource(R.string.access_as_server)) +
+            selected = if (view.fixed.set.calls != null || view.serverWay.picked || view.access != view.serverWay.way) view.access else null,
+            enabled = view.fixed.set.calls == null || wayCannotStart(view.access, view.identity, view.held, view.vkTokenActive, view.fixed.stopped),
+            // a fixed way that cannot start is changed for another: «Как на сервере» is the one it is on
+            options = listOfNotNull<Pair<VkAccess?, String>>((null to stringResource(R.string.access_as_server)).takeIf { view.fixed.set.calls == null }) +
                 VkAccess.entries.map { it to accessName(it) },
             onSelect = { requestAccess(view, it) },
             description = name,
@@ -932,7 +934,7 @@ private fun AccessControls(view: TunnelView) {
             subs = mapOf<VkAccess?, String>(null to serverName),
         )
     }
-    if (view.fixed.set.calls) FixedLine(view.fixed.callsLeft, serverName)
+    view.fixed.set.calls?.let { FixedLine(view.fixed.callsLeft, accessName(VkAccess.ofCalls(it))) }
     // the way the run is on, where the profile's is another by now
     view.now(RunKey.ACCESS) { it.access }?.takeIf { it != view.access }?.let { NowLine(accessName(it), end = true) }
     // card p3-dion-account (D43): under «Свой звонок» too
@@ -1044,8 +1046,8 @@ private fun ProviderControls(view: TunnelView) {
         ?: serverName
     SettingRow(name, onInfo = { nav.open(Routes.info(InfoTopic.PROVIDER)) }) {
         Select<String?>(
-            selected = if (view.fixed.set.prov || view.provPicked) view.provider else null,
-            enabled = !view.fixed.set.prov,
+            selected = if (view.fixed.set.prov != null || view.provPicked) view.provider else null,
+            enabled = view.fixed.set.prov == null,
             options = listOf<Pair<String?, String>>(null to stringResource(R.string.access_as_server), Provider.VK to vk, Provider.DION to dion),
             onSelect = { picked ->
                 TunnelManager.scope.launch {
@@ -1064,7 +1066,7 @@ private fun ProviderControls(view: TunnelView) {
             warnSubs = if (ownWay) ownWarnChoices(view.identity, view.vkTokenActive, view.dionUsable) else linksWarnChoices(view.identity, view.held, view.vkTokenActive),
         )
     }
-    if (view.fixed.set.prov) FixedLine(view.fixed.provLeft, serverName)
+    view.fixed.set.prov?.let { FixedLine(view.fixed.provLeft, nameOf(it)) }
 }
 
 /**

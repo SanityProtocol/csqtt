@@ -11,6 +11,7 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isToggleable
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
@@ -156,12 +157,34 @@ class OwnerControlsScreensTest {
     }
 
     @Test
+    fun aMarkThatGoesUnderTheOpenSheetLeavesTheUsersOwnListAlone() {
+        runBlocking {
+            run.saveAppRules(false, setOf("my.first", "my.second"), emptySet(), false)
+            run.saveServerRoutingRule(JSON)
+        }
+        val own = view().blackApps
+        assertEquals(2, own.size)
+        ActivityScenario.launch(MainActivity::class.java).use {
+            openTab("Маршруты", FORCED)
+            compose.onNodeWithText("Приложения").performScrollTo().performClick()
+            wait("2 приложения, убрать нельзя")
+            compose.onAllNodes(isToggleable()).onFirst().performClick()
+            runBlocking { run.saveServerRoutingRule(FREE) }
+            compose.waitUntil(5_000) { !shown("От сервера") }
+            compose.waitUntil(5_000) { view().added.blackApps.isNotEmpty() || view().added.whiteApps.isNotEmpty() }
+            androidx.test.espresso.Espresso.pressBack()
+            compose.waitForIdle()
+        }
+        assertEquals("the profile's own list", own, view().blackApps)
+    }
+
+    @Test
     fun theOwnersSettingsAreLockedAndTheUsersOwnComeBack() {
         runBlocking {
             run.saveLanBypass(false)
             run.saveDnsOverride("9.9.9.9")
             run.saveVkAccess(VkAccess.Around)
-            run.saveClientSet(ClientSet(calls = true, streams = 25, dns = true, lan = true), Provider.VK, run.runRead().source.link)
+            run.saveClientSet(ClientSet(calls = "hashes", streams = 25, dns = true, lan = true), run.runRead().source.link)
         }
         ActivityScenario.launch(MainActivity::class.java).use {
             openTab("Маршруты", "Локальная сеть напрямую")
@@ -173,14 +196,16 @@ class OwnerControlsScreensTest {
 
             openTab("Туннель", "Звонки")
             wait(LOCKED)
+            // no VK account here, so no run can start by VK links: the way is the user's to change, lock or not
+            compose.onNode(hasContentDescription("Звонки")).assertIsEnabled()
             compose.onNodeWithText("Дополнительно").performScrollTo().performClick()
             // three links of 25 streams: 8 on each
-            wait("Задано сервером: 25, сейчас 24")
+            wait("24")
             assertEquals(VkAccess.Hashes, runBlocking { run.vkAccess.first() })
 
             // a server that fixes nothing: the user's own are back
-            runBlocking { run.saveClientSet(null, null, run.runRead().source.link) }
-            compose.waitUntil(5_000) { !shown(LOCKED) && !shown("Задано сервером: 25, сейчас 24") }
+            runBlocking { run.saveClientSet(null, run.runRead().source.link) }
+            compose.waitUntil(5_000) { !shown(LOCKED) }
             assertEquals(VkAccess.Around, runBlocking { run.vkAccess.first() })
             openTab("Маршруты", "Локальная сеть напрямую")
             compose.onNode(isToggleable() and hasText("Локальная сеть напрямую")).performScrollTo().assertIsEnabled()

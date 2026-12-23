@@ -14,10 +14,10 @@ import org.json.JSONObject
  * over the user's values where the store is read and never written over them, so they are back once a field goes.
  */
 data class ClientSet(
-    /** «Звонки»: the server's own way. */
-    val calls: Boolean = false,
-    /** «Провайдер»: the server's own. */
-    val prov: Boolean = false,
+    /** «Звонки»: the server's own way, as a link's `calls` names it ("own" too); null — the user's. */
+    val calls: String? = null,
+    /** «Провайдер»: the server's own ([Provider]); null — the user's. */
+    val prov: String? = null,
     /** «Потоки»: the run's total, 0 — «Динамически»; null — the user's. */
     val streams: Int? = null,
     /** «DNS»: the server's. */
@@ -28,8 +28,8 @@ data class ClientSet(
     val isEmpty: Boolean get() = this == NONE
 
     fun toJson(): String = JSONObject().apply {
-        if (calls) put("calls", true)
-        if (prov) put("prov", true)
+        calls?.let { put("calls", it) }
+        prov?.let { put("prov", it) }
         streams?.let { put("streams", it) }
         if (dns) put("dns", true)
         lan?.let { put("lan", it) }
@@ -43,8 +43,8 @@ data class ClientSet(
 
         /** A field this build does not know, or one whose value it cannot take, is the user's. */
         fun of(json: JSONObject): ClientSet = ClientSet(
-            calls = json.opt("calls") == true,
-            prov = json.opt("prov") == true,
+            calls = (json.opt("calls") as? String)?.takeIf { it.isNotBlank() },
+            prov = (json.opt("prov") as? String)?.let(Provider::of),
             streams = (json.opt("streams") as? Int)?.takeIf { it == CsqttConstants.Tunnel.DYNAMIC_STREAMS || it in MIN_STREAMS..CsqttConstants.Tunnel.MAX_WORKERS },
             dns = json.opt("dns") == true,
             lan = json.opt("lan") as? Boolean,
@@ -53,8 +53,17 @@ data class ClientSet(
         /** As the store holds it; absent or unreadable: nothing fixed. */
         fun stored(json: String?): ClientSet = json?.let { runCatching { of(JSONObject(it)) }.getOrNull() } ?: NONE
 
-        /** The `set` of a HASHES message; null where the message has none (a server before 2.6.1). */
-        fun ofHashes(json: String): ClientSet? = runCatching { JSONObject(json).optJSONObject("set") }.getOrNull()?.let(::of)
+        /**
+         * The `set` of a HASHES message; null where the message has none (a server before 2.6.1). Its `calls` and
+         * `prov` say only that the way and the provider are fixed; which ones is beside the set, as a plain link names those of the
+         * day it was made. Not said: not fixed.
+         */
+        fun ofHashes(json: String): ClientSet? = runCatching {
+            val message = JSONObject(json)
+            val set = message.optJSONObject("set") ?: return@runCatching null
+            fun beside(name: String) = (message.opt(name) as? String)?.takeIf { it.isNotBlank() && set.opt(name) == true }
+            of(set).copy(calls = beside("calls"), prov = beside("prov")?.let(Provider::of))
+        }.getOrNull()
     }
 }
 
@@ -63,7 +72,17 @@ data class ClientSet(
  * does not answer from this network never strands the user. Such a pick runs until the owner sends another set; its row
  * stays locked and says what the owner set.
  */
-internal data class FixedSettings(val set: ClientSet = ClientSet.NONE, val callsLeft: Boolean = false, val provLeft: Boolean = false)
+internal data class FixedSettings(val set: ClientSet = ClientSet.NONE, val callsLeft: Boolean = false, val provLeft: Boolean = false, val stopped: String? = null)
+
+/**
+ * Whether no run can start on the way [access] with what the profile and the phone hold ([startBlocker]'s last three): no
+ * account for the calls that need one, or no link; or the profile's last start ended ([stopped]) with a cause a sign-in resolves
+ * ([StopCause.signInHelps]) and the phone has none. A way the owner fixed is then the user's to change: with no run no other set ever comes, nor would the lock's end.
+ */
+internal fun wayCannotStart(access: VkAccess, identity: VkIdentity, held: Held, tokenPresent: Boolean, stopped: String?): Boolean =
+    access.guestCannotJoin(identity, held) || (access.needsAccount(identity, held) && !tokenPresent) ||
+        (access == VkAccess.Hashes && !held.vk && !held.teams && !held.dion) ||
+        (!tokenPresent && stopped != null && StopCause.signInHelps(stopped))
 
 /**
  * The owner's «Потоки» is a TOTAL (planning, 2026-12-23): it runs exactly, never rounded to tens as a user's own count

@@ -67,6 +67,12 @@ impl Events {
         self.emit("READY", || serde_json::json!({"worker": worker}));
     }
 
+    /// The session of [`Self::ready`] ended, said of worker ≤ 1 alone: the server says its rule and settings on that stream, so
+    /// the app counts its wait for them within one life of it (card p3-controls-app).
+    pub fn down(&self, worker: usize) {
+        self.emit("DOWN", || serde_json::json!({"worker": worker}));
+    }
+
     pub fn stopped(&self) {
         self.emit("STOPPED", || serde_json::json!({}));
     }

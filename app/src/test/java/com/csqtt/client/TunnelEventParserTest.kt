@@ -158,6 +158,7 @@ class TunnelEventParserTest {
     @Test
     fun handlesMalformedAndUnknownEvents() {
         assertNull(TunnelEventParser.parse("__CSQTT_EVENT__|CAPTCHA_DONE|invalid"))
+        assertEquals(TunnelEventParser.Event.Down(1), TunnelEventParser.parse("__CSQTT_EVENT__|DOWN|{\"worker\":1}"))
         assertNull(TunnelEventParser.parse("__CSQTT_EVENT__|READY|"))
         assertNull(TunnelEventParser.parse("__CSQTT_EVENT__|READY|null"))
         assertNull(TunnelEventParser.parse("regular log line"))

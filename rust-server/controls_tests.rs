@@ -100,15 +100,33 @@ async fn a_forced_rule_and_the_client_settings_reach_only_an_app_that_said_the_w
     assert_eq!(message(&new, "ROUTING").unwrap()["forced"], true);
     assert_eq!(
         message(&new, "HASHES").unwrap(),
-        serde_json::json!({"version": 1, "hashes": [], "set": {"calls": true, "streams": 0, "lan": false}})
+        serde_json::json!({"version": 1, "hashes": [], "set": {"calls": true, "streams": 0, "lan": false}, "calls": "own"}),
+        "the way the server is on is said beside the set: the phone's link can name another"
     );
     assert!(message(&server.stream("alice", A, 2, 2, "10").await, "HASHES").is_none(), "once a run, on worker 1");
     server.stop(&new);
 
+    server.app.db.write().await.vk_calls = crate::model::VK_CALLS_SERVER.to_owned();
+    let moved = server.connect("alice", A, 5).await;
+    let said = message(&moved, "HASHES").unwrap();
+    assert_eq!(said["calls"], "server");
+    assert!(said.get("prov").is_none(), "a provider that is not fixed is said with links alone, as before");
+    server.stop(&moved);
+    {
+        let mut db = server.app.db.write().await;
+        db.client_set.prov = true;
+        db.prov = crate::model::PROV_DION.to_owned();
+    }
+    let dion = server.connect("alice", A, 6).await;
+    assert_eq!(message(&dion, "HASHES").unwrap()["prov"], "dion", "under «С сервера» too, where no link says it");
+    server.stop(&dion);
+
     // nothing fixed any more: said, or the app would hold to the old settings
     server.app.db.write().await.client_set = ClientSet::default();
     let none = server.connect("alice", A, 3).await;
-    assert_eq!(message(&none, "HASHES").unwrap()["set"], serde_json::json!({}));
+    let message_none = message(&none, "HASHES").unwrap();
+    assert_eq!(message_none["set"], serde_json::json!({}));
+    assert!(message_none.get("calls").is_none(), "a way that is not fixed is not said");
     // the owner's own key is told them too
     let owner = server.connect("owner-main-password", B, 4).await;
     assert_eq!(message(&owner, "HASHES").unwrap()["set"], serde_json::json!({}));

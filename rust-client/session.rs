@@ -1222,6 +1222,7 @@ fn authenticate_inbound(
 struct ActiveConnection {
     stats: Arc<Stats>,
     events: Events,
+    worker: usize,
 }
 
 struct WorkerRegistration {
@@ -1247,14 +1248,17 @@ impl Drop for WorkerRegistration {
 }
 
 impl ActiveConnection {
-    fn new(stats: Arc<Stats>, events: Events) -> Self {
+    fn new(stats: Arc<Stats>, events: Events, worker: usize) -> Self {
         stats.active_connections.fetch_add(1, Ordering::Relaxed);
-        Self { stats, events }
+        Self { stats, events, worker }
     }
 }
 
 impl Drop for ActiveConnection {
     fn drop(&mut self) {
+        if self.worker <= 1 {
+            self.events.down(self.worker);
+        }
         if self.stats.active_connections.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.events.active_zero();
         }
@@ -1734,7 +1738,7 @@ async fn run_allocated_session(
         }
         config.repair.mark_ready(config.id);
         crate::stream_demand::registered(config.id);
-        let _active = ActiveConnection::new(runtime.stats.clone(), runtime.events.clone());
+        let _active = ActiveConnection::new(runtime.stats.clone(), runtime.events.clone(), config.id);
         let mut writer = tokio::spawn(writer_loop(
             writer_transport,
             WriterRuntime {
@@ -3565,6 +3569,19 @@ mod tests {
         let events = crate::events::Events::new(true);
         events.control(message);
         assert_eq!(events.captured(), [("NOTICES".to_owned(), serde_json::json!({"notices": set}).to_string())]);
+    }
+
+    /// Card p3-controls-app: the server says its rule and settings on the stream of worker ≤ 1, so the end of that one is said.
+    #[test]
+    fn the_end_of_the_first_stream_is_said_and_of_no_other() {
+        let (stats, events) = (Arc::new(Stats::default()), crate::events::Events::new(true));
+        let first = ActiveConnection::new(stats.clone(), events.clone(), 1);
+        let other = ActiveConnection::new(stats.clone(), events.clone(), 2);
+        drop(first);
+        assert_eq!(events.captured(), [("DOWN".to_owned(), serde_json::json!({"worker": 1}).to_string())]);
+        drop(other);
+        let said: Vec<String> = events.captured().into_iter().map(|(kind, _)| kind).collect();
+        assert_eq!(said, ["DOWN", "ACTIVE_ZERO"]);
     }
 
     #[test]

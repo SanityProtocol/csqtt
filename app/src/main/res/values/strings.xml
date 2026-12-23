@@ -1062,7 +1062,6 @@
     <string name="routes_copy_nothing">Правила не скопированы: этих профилей или правил сервера уже нет</string>
     <string name="locked_by_server">Задано сервером</string>
     <string name="locked_by_server_as">Сервер задал: %1$s</string>
-    <string name="locked_by_server_now">Задано сервером: %1$d, сейчас %2$d</string>
     <string name="routes_forced_title">Правила задал сервер</string>
     <string name="routes_forced_text">Их нельзя отключить, но можно добавить свои приложения, домены и адреса.</string>
     <string name="routes_forced_direct">Напрямую: %1$s</string>

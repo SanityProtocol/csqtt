@@ -1,6 +1,7 @@
 package com.csqtt.client
 
 import androidx.datastore.preferences.core.MutablePreferences
+import androidx.datastore.preferences.core.mutablePreferencesOf
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import com.csqtt.client.Store253Snapshots.load
@@ -155,8 +156,8 @@ class OwnerControlsTest {
     // ---- the client settings
 
     @Test fun `the set of a push is read whole, a value it cannot take is the user's`() {
-        val all = ClientSet.ofHashes("""{"version":1,"hashes":[],"set":{"calls":true,"prov":true,"streams":25,"dns":true,"lan":false}}""")
-        assertEquals(ClientSet(calls = true, prov = true, streams = 25, dns = true, lan = false), all)
+        val all = ClientSet.ofHashes("""{"version":1,"hashes":[],"set":{"calls":true,"prov":true,"streams":25,"dns":true,"lan":false},"calls":"server","prov":"dion"}""")
+        assertEquals(ClientSet(calls = "server", prov = Provider.DION, streams = 25, dns = true, lan = false), all)
         assertEquals(all, ClientSet.stored(all!!.toJson()))
         assertEquals("said, and nothing fixed", ClientSet.NONE, ClientSet.ofHashes("""{"version":1,"hashes":[],"set":{}}"""))
         assertNull("a server before 2.6.1", ClientSet.ofHashes("""{"version":1,"hashes":["${"H".repeat(20)}"]}"""))
@@ -180,55 +181,117 @@ class OwnerControlsTest {
         prefs.put("dns_override", "9.9.9.9")
         val before = prefs.held()
 
-        SettingsStore.noteClientSetKeys(prefs, 1, ClientSet(calls = true, prov = true, streams = 25, dns = true, lan = false), Provider.DION)
+        SettingsStore.noteClientSetKeys(prefs, 1, ClientSet(calls = "hashes", prov = Provider.DION, streams = 25, dns = true, lan = false))
         assertEquals(VkAccess.Hashes, SettingsStore.wayOf(prefs, 1))
         assertEquals(Provider.DION, SettingsStore.providerOf(prefs, 1))
         assertEquals("" to false, view(prefs).dnsOverride to view(prefs).lanBypass)
-        assertEquals("nothing of the user's is written", before - "prov_server_1", prefs.held() - "client_set_1" - "prov_server_1")
+        assertEquals("nothing of the user's is written, nor of the link's", before, prefs.held() - "client_set_1")
 
-        SettingsStore.noteClientSetKeys(prefs, 1, null, null)
+        SettingsStore.noteClientSetKeys(prefs, 1, null)
         assertEquals(VkAccess.Around, SettingsStore.wayOf(prefs, 1))
         assertEquals(Provider.VK, SettingsStore.providerOf(prefs, 1))
         assertEquals("9.9.9.9" to true, view(prefs).dnsOverride to view(prefs).lanBypass)
-        assertEquals(before - "prov_server_1", prefs.held() - "prov_server_1")
+        assertEquals(before, prefs.held())
     }
 
-    @Test fun `a way the server never named is not fixed`() {
-        val prefs = store()
-        prefs.remove(stringPreferencesKey("vk_calls_server_1"))
-        SettingsStore.pickWayKeys(prefs, 1, VkAccess.Around)
-        SettingsStore.noteClientSetKeys(prefs, 1, ClientSet(calls = true), Provider.VK)
-        assertEquals(VkAccess.Around, SettingsStore.wayOf(prefs, 1))
-        assertFalse("nor shown locked", SettingsStore.fixedOf(prefs, 1).set.calls)
+    @Test fun `a way the server does not name is not fixed`() {
+        for (json in listOf("""{"set":{"calls":true}}""", """{"set":{},"calls":"server"}""", """{"set":{"calls":true},"calls":1}""")) {
+            val prefs = store()
+            SettingsStore.pickWayKeys(prefs, 1, VkAccess.Around)
+            SettingsStore.noteClientSetKeys(prefs, 1, ClientSet.ofHashes(json))
+            assertEquals(json, VkAccess.Around, SettingsStore.wayOf(prefs, 1))
+            assertNull("nor shown locked", SettingsStore.fixedOf(prefs, 1).set.calls)
+        }
     }
 
     @Test fun `a pick of the failure screen holds under a lock until the owner sends another set`() {
         val prefs = store("&calls=server")
-        val set = ClientSet(calls = true, streams = 20)
-        SettingsStore.noteClientSetKeys(prefs, 1, set, Provider.VK)
+        val set = ClientSet(calls = "server", streams = 20)
+        SettingsStore.noteClientSetKeys(prefs, 1, set)
         assertEquals(VkAccess.Server, SettingsStore.wayOf(prefs, 1))
 
         SettingsStore.pickWayKeys(prefs, 1, VkAccess.Around)
         assertEquals(VkAccess.Around, SettingsStore.wayOf(prefs, 1))
         assertEquals("the row stays locked and says the owner's", FixedSettings(set, callsLeft = true), SettingsStore.fixedOf(prefs, 1))
-        SettingsStore.noteClientSetKeys(prefs, 1, set, Provider.VK)
+        SettingsStore.noteClientSetKeys(prefs, 1, set)
         assertEquals("the same set on every connection", VkAccess.Around, SettingsStore.wayOf(prefs, 1))
 
-        SettingsStore.noteClientSetKeys(prefs, 1, set.copy(streams = 30), Provider.VK)
+        SettingsStore.noteClientSetKeys(prefs, 1, set.copy(streams = 30))
         assertEquals(VkAccess.Server, SettingsStore.wayOf(prefs, 1))
 
         SettingsStore.pickWayKeys(prefs, 1, VkAccess.Around)
-        SettingsStore.writeServerWay(prefs, 1, "hashes", made = false)
+        SettingsStore.noteClientSetKeys(prefs, 1, set.copy(calls = "hashes", streams = 30))
         assertEquals("the server's way itself changed", VkAccess.Hashes, SettingsStore.wayOf(prefs, 1))
     }
 
     @Test fun `another server's link drops what the first one's owner fixed, a new title does not`() {
         val prefs = store()
-        SettingsStore.noteClientSetKeys(prefs, 1, ClientSet(dns = true), null)
+        SettingsStore.noteClientSetKeys(prefs, 1, ClientSet(dns = true))
         SettingsStore.writeLinkKeys(prefs, 1, link("198.51.100.77", "&calls=server&name=Новое"))
         assertTrue(SettingsStore.clientSetOf(prefs, 1).dns)
         SettingsStore.writeLinkKeys(prefs, 1, link("198.51.100.99"))
         assertEquals(ClientSet.NONE, SettingsStore.clientSetOf(prefs, 1))
+    }
+
+    @Test fun `a way the owner changes later reaches a phone on a plain link, and leaves nothing behind when the lock goes`() {
+        for (picked in listOf(null, VkAccess.Hashes, VkAccess.Server)) {
+            val prefs = store("") // «Свой звонок»: such a link names no way
+            picked?.let { SettingsStore.pickWayKeys(prefs, 1, it) }
+            val before = prefs.held()
+            fun push(json: String) {
+                val event = TunnelEventParser.parse("__CSQTT_EVENT__|HASHES|" + org.json.JSONObject().put("hashes", json)) as TunnelEventParser.Event.Hashes
+                SettingsStore.noteClientSetKeys(prefs, 1, event.set)
+            }
+            push("""{"version":1,"hashes":[],"set":{"calls":true,"prov":true},"calls":"server","prov":"dion"}""")
+            assertEquals("$picked", VkAccess.Server to Provider.DION, SettingsStore.wayOf(prefs, 1) to SettingsStore.providerOf(prefs, 1))
+            assertEquals("server", SettingsStore.fixedOf(prefs, 1).set.calls)
+            // the owner lifts the lock and goes back to «Свой звонок» and VK in one save: the server says no way any more
+            push("""{"version":1,"hashes":[],"set":{}}""")
+            assertEquals("$picked", (picked ?: VkAccess.Around) to Provider.VK, SettingsStore.wayOf(prefs, 1) to SettingsStore.providerOf(prefs, 1))
+            assertEquals(before, prefs.held())
+        }
+    }
+
+    @Test fun `a fixed way no run can start on is the user's to change`() {
+        val links = Held(teams = false, vk = true)
+        assertTrue("no account for VK links", wayCannotStart(VkAccess.Hashes, VkIdentity.Auto, links, tokenPresent = false, stopped = null))
+        assertTrue("a guest", wayCannotStart(VkAccess.Hashes, VkIdentity.Guest, links, tokenPresent = true, stopped = null))
+        assertTrue("no link", wayCannotStart(VkAccess.Hashes, VkIdentity.Auto, Held(vk = false), tokenPresent = true, stopped = null))
+        assertFalse(wayCannotStart(VkAccess.Hashes, VkIdentity.Auto, links, tokenPresent = true, stopped = null))
+        assertFalse(wayCannotStart(VkAccess.Hashes, VkIdentity.Auto, Held(teams = true, vk = false), tokenPresent = false, stopped = null))
+        assertFalse(wayCannotStart(VkAccess.Server, VkIdentity.Auto, Held(vk = false), tokenPresent = false, stopped = null))
+        // «Свой звонок» under «Авто» starts with no account, and VK can want one: that stop never reached the server
+        val own = Held(vk = false)
+        assertFalse(wayCannotStart(VkAccess.Around, VkIdentity.Auto, own, tokenPresent = false, stopped = null))
+        assertTrue(wayCannotStart(VkAccess.Around, VkIdentity.Auto, own, tokenPresent = false, stopped = StopCause.VK_SIGN_IN))
+        val prefs = mutablePreferencesOf()
+        SettingsStore.noteStopKeys(prefs, StopCause.VK_SIGN_IN, 1)
+        assertEquals("the profile's that stopped, no other's", listOf(null, StopCause.VK_SIGN_IN, null), (0..2).map { SettingsStore.fixedOf(prefs, it).stopped })
+        SettingsStore.noteStopKeys(prefs, null, -1)
+        assertNull("a new start", SettingsStore.fixedOf(prefs, 1).stopped)
+        assertFalse("signed in", wayCannotStart(VkAccess.Around, VkIdentity.Auto, own, tokenPresent = true, stopped = StopCause.VK_SIGN_IN))
+        assertFalse("another stop", wayCannotStart(VkAccess.Around, VkIdentity.Auto, own, tokenPresent = false, stopped = StopCause.DEVICE_BOUND))
+    }
+
+    @Test fun `rules imported under a forced rule wait, they do not become additions`() {
+        val prefs = store()
+        SettingsStore.noteServerRuleKey(prefs, 1, exceptJson)
+        assertNull("«Правила сервера»: nothing to start from", prefs.text("forced_additions"))
+        ownRules(prefs)
+        SettingsStore.noteServerRuleKey(prefs, 1, exceptJson)
+        assertEquals(ForcedAdditions.NONE, view(prefs).added)
+    }
+
+    @Test fun `another server's link drops a forced rule, and leaves one that is not forced`() {
+        val prefs = store()
+        SettingsStore.noteServerRuleKey(prefs, 1, exceptJson)
+        SettingsStore.writeLinkKeys(prefs, 1, link("198.51.100.77", "&name=Новое"))
+        assertTrue("the same server", view(prefs).forced)
+        SettingsStore.writeLinkKeys(prefs, 1, link("198.51.100.99"))
+        assertFalse(view(prefs).forced)
+        SettingsStore.noteServerRuleKey(prefs, 1, exceptJson.replace(",\"forced\":true", ""))
+        SettingsStore.writeLinkKeys(prefs, 1, link("198.51.100.77"))
+        assertTrue("as before the card", prefs.text("server_routing_rule") != null)
     }
 
     // ---- «Потоки»: the owner's total
