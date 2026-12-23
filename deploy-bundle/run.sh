@@ -10,6 +10,7 @@
 #   sh <run dir>/run.sh tail <run-id> <offset>   as the login user, no sudo: CSQTT_TAIL|<active|ended>|<size>, then the
 #                                           log's bytes from <offset>
 #   sh <run dir>/run.sh cancel <run-id>     as root: the run stops at its next safe point (never inside the switch)
+#   sh run.sh settle <run-id>               as root, by the guard: a convert that was cut off is finished or undone
 #   sh run.sh status                        any user: one CSQTT_RUN line per run kept, which is how an interrupted run
 #                                           (a log with no result and no live unit) is found
 # The run (`exec`, in the unit) writes its log as marker lines: CSQTT_PHASE, CSQTT_PCT (never goes back), CSQTT_BEAT every
@@ -23,6 +24,8 @@ export LC_ALL=C
 RUNS=/var/lib/sanityprotocol/csqtt-deploy
 LOCK=/run/sanity-csqtt-deploy.lock
 KEEP=5
+# the guard of a convert under way (action_convert): there from its first change to its last
+CV_GUARD=/etc/systemd/system/sanityprotocol-convert.service
 
 run_dir() { echo "$RUNS/$1"; }
 valid_id() { case $1 in '' | *[!a-z0-9-]*) return 1 ;; *) return 0 ;; esac; }
@@ -83,6 +86,7 @@ cmd_start() {
 		done
 	if ! systemd-run --unit "sanity-csqtt-deploy-$rs_id" --collect --quiet --property=KillMode=mixed \
 		--property="ExecStopPost=/bin/rm -f $rs_dir/secrets $rs_dir/out $rs_dir/core $rs_dir/rootfs" \
+		--property="ExecStopPost=-/bin/sh -c '[ ! -f $CV_GUARD ] || systemctl start ${CV_GUARD##*/}'" \
 		flock -n $LOCK /bin/sh "$rs_dir/run.sh" exec "$rs_id" >/dev/null 2>&1; then
 		csqtt_emit START failed "systemd-run refused the run"
 		csqtt_end
@@ -92,13 +96,19 @@ cmd_start() {
 	csqtt_end
 }
 
+# run_live <run>: the run goes on; `deactivating` is a cut move being settled (ExecStopPost), whose result is still to come
+run_live() {
+	case $(systemctl is-active "sanity-csqtt-deploy-$1" 2>/dev/null) in active | deactivating) return 0 ;; esac
+	return 1
+}
+
 cmd_tail() {
 	rt_dir=$(run_dir "$1")
 	[ -f "$rt_dir/log" ] || { printf 'CSQTT_TAIL|missing|0\n'; return 0; }
 	# another login's run (its log is that login's own): said so, and the engine reads it through root
 	[ -r "$rt_dir/log" ] || { printf 'CSQTT_TAIL|unreadable|0\n'; return 0; }
 	rt_state=ended
-	[ "$(systemctl is-active "sanity-csqtt-deploy-$1" 2>/dev/null)" = active ] && rt_state=active
+	run_live "$1" && rt_state=active
 	rt_size=$(wc -c <"$rt_dir/log" | tr -d ' ')
 	printf 'CSQTT_TAIL|%s|%s\n' "$rt_state" "$rt_size"
 	# a fixed size, read once: what the run writes meanwhile is the next tail's
@@ -130,7 +140,7 @@ cmd_status() {
 		[ -f "$st_dir/log" ] || continue
 		st_id=$(basename "$st_dir")
 		st_active=0
-		[ "$(systemctl is-active "sanity-csqtt-deploy-$st_id" 2>/dev/null)" = active ] && st_active=1
+		run_live "$st_id" && st_active=1
 		st_result=$(cat "$st_dir/result" 2>/dev/null)
 		[ -n "$st_result" ] || st_result=$(grep '^CSQTT_RESULT|' "$st_dir/log" 2>/dev/null | tail -n 1 | cut -d'|' -f2)
 		csqtt_emit RUN "id=$st_id" "active=$st_active" "result=$st_result" "action=$(sed -n 's/^action=//p' "$st_dir/plan" 2>/dev/null)"
@@ -1011,6 +1021,10 @@ dk_rootfs_sweep() {
 # the last lines a container wrote, for a result's cause
 dk_lines() { docker logs --tail 5 "$1" 2>&1 | tr '\n' ' ' | cut -c1-300; }
 
+# dk_answers: Docker runs and answers. A stopped one is not asked: its socket would start it, with every container that has a
+# restart policy
+dk_answers() { systemctl is-active --quiet docker.service && timeout 20 docker info >/dev/null 2>&1; }
+
 # dk_daemon: Docker running now and enabled at boot, so its restart policy brings our container back after a reboot (§6.11
 # rule 6); each, when it was not so, is this run's host change: undone if the run fails, kept by a removal (others may rely
 # on it by then)
@@ -1067,7 +1081,9 @@ dk_run() {
 	dn_c=$1 dn_img=$2 dn_state=$3 dn_open=''
 	[ "$4" != iptables ] || dn_open=$3/open.sh
 	shift 4
-	docker run -d --name "$dn_c" --restart unless-stopped --network host --cap-add NET_ADMIN --device /dev/net/tun \
+	# (DK_DO=create: made and not started, a convert's)
+	# shellcheck disable=SC2086 # docker's own words
+	docker ${DK_DO:-run -d} --name "$dn_c" --restart unless-stopped --network host --cap-add NET_ADMIN --device /dev/net/tun \
 		--log-driver local --env-file "$dn_state/env" -e "SANITY_IPTABLES=$(dk_backend)" -e "SANITY_OPEN=$dn_open" \
 		-v "$dn_state:$dn_state" --label "net.sanityprotocol.csqtt.instance=$dn_c" "$dn_img" /opt/sanityprotocol/csqtt-server "$@"
 }
@@ -1768,6 +1784,21 @@ inst_ours_only() {
 	return 0
 }
 
+# inst_ctr_gone <container> [image] (after inst_paths): an instance's container stopped gracefully (its server takes its own
+# rules), then gone; our images once no container uses them (Docker refuses while one does: its own count), the instance's
+# before the root filesystem's: every release's, the one before an update is kept with its release (B13c review F1); a restore
+# taking a cut restore down keeps them, the same again
+inst_ctr_gone() {
+	if [ -n "$1" ] && docker container inspect "$1" >/dev/null 2>&1; then
+		run_cmd docker stop -t 15 "$1"
+		run_cmd docker rm -f "$1"
+	fi
+	[ "${IN_KEEP_IMAGES:-0}" = 0 ] || return 0
+	dk_image_rm "${2:-}"
+	for in_r in "$in_root"/releases/*/; do [ ! -d "$in_r" ] || dk_image_rm "sanity-csqtt:$(basename "$in_r")"; done
+	dk_rootfs_sweep
+}
+
 # inst_take_down <id> (after inst_paths): an instance of ours stopped and taken off the box by its id alone: its unit, its
 # tagged rules, its openings (ufw's and firewalld's through their tool; the iptables ones go with its unit's stop), the drop-in
 # with the last instance, its release. The state dir stays as it is
@@ -1784,20 +1815,7 @@ inst_take_down() {
 		systemctl reset-failed "$in_unit" >/dev/null 2>&1
 	fi
 	if [ -f "$in_state/docker" ]; then
-		# its container stopped gracefully (its server takes its own rules), then gone; our images once no container uses
-		# them (Docker refuses while one does: its own count), the instance's before the root filesystem's
-		in_ctr=$(sed -n 's/^# docker //p' "$in_state/docker")
-		if [ -n "$in_ctr" ] && docker container inspect "$in_ctr" >/dev/null 2>&1; then
-			run_cmd docker stop -t 15 "$in_ctr"
-			run_cmd docker rm -f "$in_ctr"
-		fi
-		# (every release's image: the one before an update is kept with its release, B13c review F1; a restore taking a cut
-		# restore down keeps them, the same again)
-		if [ "${IN_KEEP_IMAGES:-0}" = 0 ]; then
-			dk_image_rm "$(sed -n 's/^# image //p' "$in_state/docker")"
-			for in_r in "$in_root"/releases/*/; do [ ! -d "$in_r" ] || dk_image_rm "sanity-csqtt:$(basename "$in_r")"; done
-			dk_rootfs_sweep
-		fi
+		inst_ctr_gone "$(sed -n 's/^# docker //p' "$in_state/docker")" "$(sed -n 's/^# image //p' "$in_state/docker")"
 		# (its lines are unit.saved's now, for «Восстановить»: the file alone marks a live instance, review F4)
 		rm -f "$in_state/docker"
 	fi
@@ -1814,6 +1832,9 @@ action_remove() {
 	rm_id=$(plan id) rm_purge=$(plan purge)
 	inst_paths "$rm_id"
 	[ -e "$in_state" ] || [ -e "$in_root" ] || [ -f "/etc/systemd/system/$in_unit" ] || run_result failed-cleaned "sqc-$rm_id is not here" "check again"
+	# (a silent Docker shows no container: the removal would pass over it, say ok, and its server would come back with Docker)
+	[ ! -f "$in_state/docker" ] || ! command -v docker >/dev/null 2>&1 || dk_answers ||
+		run_result failed-cleaned "Docker does not answer" "start Docker, then remove again"
 	# its flags kept for «Восстановить» when the store stays, with the release it ran (a phone with an older core must not
 	# restore it: M-150, B11a review F6); nothing has changed if they cannot be
 	# (a Docker instance's are its docker file's, its release its image's tag: P2 B13a)
@@ -2033,6 +2054,218 @@ action_restart() {
 	[ "${rt_ctr:-}" = "" ] || rm -f "$in_state/update.pending"
 	run_phase "done" 100
 	run_result ok "" ""
+}
+
+# ── convert: an instance of ours from its unit into Docker, or back (csqtt 2.6.1 item 10) ─────────────────────────────────
+# Nothing of it moves: both modes run the same binary on the same state dir (dk_run mounts it at its own path), and the server's
+# own lock on it (.server.lock) keeps a second one off. The file `docker` in the state dir, which tells every reader the mode,
+# is the commit: put there by one rename, taken by one unlink. Until then the old one is stopped, never changed, and every way
+# back is cv_undo. The guard, a unit that settles this run at a boot, stands from the first change to the last; the run's own
+# unit starts it when the run dies (cmd_start). Its name holds no `csqtt`: nothing may take it for a server.
+cv_load() {
+	cv_id=$(plan id) cv_to=$(plan mode)
+	inst_paths "$cv_id"
+	case $cv_to in docker) cv_from=systemd ;; systemd) cv_from=docker ;; *) run_result failed-cleaned "bad mode $cv_to" "update the app" ;; esac
+	cv_unit=/etc/systemd/system/$in_unit cv_ctr=sanity-csqtt-$cv_id
+	# this run's own list, beside the instance's: only the commit writes that one
+	MF=$RUN_DIR/manifest.json MF_ID=$cv_id MF_OBJECTS='' MF_HOST=''
+	cv_def=$cv_unit
+	[ "$(cv_mode)" != docker ] || cv_def=$in_state/docker
+	# (the server's own tuning is off in a container alone, whose /proc/sys it cannot write)
+	cv_flags=$(sed -n 's|^ExecStart=[^ ]*csqtt-server ||p' "$cv_def" 2>/dev/null | head -n 1 | sed 's/ --host-tuning [^ ]*//')
+	cv_udp=$(printf '%s\n' "$cv_flags" | sed -n 's/.*--listen [^ ]*:\([0-9]*\).*/\1/p')
+	cv_web=$(printf '%s\n' "$cv_flags" | sed -n 's/.*--web-port \([0-9]*\).*/\1/p')
+	cv_iface=$(printf '%s\n' "$cv_flags" | sed -n 's/.*--iface \([^ ]*\).*/\1/p')
+}
+cv_mode() { if [ -f "$in_state/docker" ]; then echo docker; else echo systemd; fi; }
+cv_running() {
+	if [ "$1" = docker ]; then [ "$(docker inspect -f '{{.State.Running}}' "$cv_ctr" 2>/dev/null)" = true ]
+	else systemctl is-active --quiet "$in_unit"; fi
+}
+cv_up() {
+	if [ "$1" = docker ]; then run_cmd docker start "$cv_ctr"
+	else run_cmd systemctl enable "$in_unit" && run_cmd systemctl start "$in_unit"; fi
+}
+cv_down() {  # (stopped by hand, a container stays down at a boot, as a disabled unit does)
+	if [ "$1" = docker ]; then run_cmd docker stop -t 15 "$cv_ctr"
+	else run_cmd systemctl disable "$in_unit" && run_cmd systemctl stop "$in_unit"; fi
+}
+cv_verify() {  # cv_verify <mode>: why it does not serve, or nothing
+	cy_unit=$in_unit
+	[ "$1" != docker ] || cy_unit=docker:$cv_ctr
+	inst_verify "$cy_unit" "$cv_udp" "$cv_web" "$cv_iface" "$(inst_env "$in_state" CSQTT_WEB_SECRET_PATH)"
+}
+cv_lines() { if [ "$1" = docker ]; then dk_lines "$cv_ctr"; else inst_start_lines "$in_unit"; fi; }
+
+# From the switch on, a docker command that hangs is a failure, and the old one comes back
+cv_bound() { docker() { timeout -k 5 90 docker "$@"; }; }
+
+cv_guard() {
+	printf '[Unit]\nDescription=SanityProtocol csqtt: settles a move between Docker and systemd that was cut off\nWants=network-online.target\nAfter=network-online.target docker.service\n\n[Service]\nType=oneshot\nExecStart=/bin/sh -c "exec flock %s /bin/sh %s/run.sh settle %s"\n\n[Install]\nWantedBy=multi-user.target\n' \
+		"$LOCK" "$RUN_DIR" "$RUN_ID" >"$CV_GUARD" && systemctl daemon-reload && systemctl enable "${CV_GUARD##*/}" >/dev/null 2>&1 && sync
+}
+cv_guard_rm() {
+	systemctl disable "${CV_GUARD##*/}" >/dev/null 2>&1
+	rm -f "$CV_GUARD"
+	systemctl daemon-reload
+}
+
+# cv_env: the env as both readers read it alike: systemd takes double quotes off a value, Docker keeps them (a server moved from
+# a stock install has them on every line). Prints the key whose value has no such form, or nothing; the file is written only
+# when it changes, and means the same to the running server
+cv_env() {
+	(umask 077 && awk -v sysd="$([ "$cv_from" = systemd ] && echo 1)" -v out="$in_state/env.new" '
+		BEGIN {printf "" >out}
+		/^[ \t]*([#;]|$)/ {next}
+		{sub(/^[ \t]+/, ""); i = index($0, "="); k = i ? substr($0, 1, i - 1) : $0; v = i ? substr($0, i + 1) : ""
+		 if (sysd) {sub(/[ \t]+$/, "", v); if (v ~ /^".*"$/ && length(v) > 1) v = substr(v, 2, length(v) - 2)}
+		 if (!i || k !~ /^[A-Za-z_][A-Za-z0-9_]*$/ || v ~ /["\047\\]/ || v ~ /^[ \t]|[ \t]$/) {print k; exit 1}
+		 print k "=" v >out}' "$in_state/env") || { rm -f "$in_state/env.new"; return 0; }
+	if cmp -s "$in_state/env" "$in_state/env.new"; then rm -f "$in_state/env.new"; else mv -f "$in_state/env.new" "$in_state/env"; fi
+}
+
+# cv_undo: what this run made goes, the old one serves again; why it does not, in cv_why. The guard goes once the old one was
+# started: a Docker that is down starts nothing, and the next boot tries again. One that still runs is started too: a run cut inside
+# cv_down leaves it disabled, or its container's stop under way
+cv_undo() {
+	[ "$cv_to" != docker ] || ! docker container inspect "$cv_ctr" >/dev/null 2>&1 || docker stop -t 15 "$cv_ctr" >/dev/null 2>&1
+	mf_undo
+	rm -f "$in_state/docker.new"
+	host_undo
+	cv_running "$cv_from" || inst_sweep "$cv_id"
+	cv_up "$cv_from" || { cv_why="sqc-$cv_id did not start: $(cv_lines "$cv_from")"; return 0; }
+	cv_guard_rm
+	cv_why=$(cv_verify "$cv_from")
+}
+
+# cv_finish: after the commit, what is left of the old mode goes, and the instance's manifest names the new one
+cv_finish() {
+	cv_host=$(printf '%s\n%s\n' "$(mf_host_of "$in_state/manifest.json")" "$MF_HOST" | awk 'NF && !seen[$0]++')
+	if [ "$cv_to" = docker ]; then
+		rm -f "$cv_unit"
+		systemctl daemon-reload
+		systemctl reset-failed "$in_unit" >/dev/null 2>&1
+		MF_OBJECTS="dir $in_state
+image $(sed -n 's/^# rootfs //p' "$in_state/docker")
+image $(sed -n 's/^# image //p' "$in_state/docker")
+dir $in_root
+container $cv_ctr"
+	else
+		inst_ctr_gone "$cv_ctr"
+		MF_OBJECTS="dir $in_state
+dir $in_root
+unit $cv_unit"
+	fi
+	MF=$in_state/manifest.json MF_HOST=$cv_host
+	mf_write
+	cv_guard_rm
+}
+
+action_convert() {
+	cv_load
+	run_phase prepare 10
+	[ -f "$in_state/manifest.json" ] && [ -L "$in_root/current" ] && [ ! -f "$in_state/unit.saved" ] && [ -n "$cv_udp" ] ||
+		run_result failed-cleaned "sqc-$cv_id is not installed here" "check again"
+	[ "$(cv_mode)" = "$cv_from" ] || run_result failed-cleaned "sqc-$cv_id is in that mode already" "check again"
+	[ ! -f "$in_state/update.pending" ] || run_result failed-cleaned "an update of sqc-$cv_id was left unfinished" "«Починить», then try again"
+	[ "$cv_from" = systemd ] || dk_answers || run_result failed-cleaned "Docker does not answer" "check Docker on the box"
+	# (it must serve now: there is nothing to go back to otherwise)
+	cv_why=$(cv_verify "$cv_from")
+	[ -z "$cv_why" ] || run_result failed-cleaned "sqc-$cv_id does not serve now: $cv_why" "start it, then try again"
+	inst_env_main_out "$in_state" "$in_root/current/csqtt-server" >/dev/null
+	cv_key=$(cv_env)
+	[ -z "$cv_key" ] || run_result failed-cleaned "its env sets $cv_key in a form Docker and systemd read differently" "check again"
+	if [ "$cv_from" = systemd ]; then
+		cv_why=$(inst_form_why "$cv_id")
+		[ -z "$cv_why" ] || run_result failed-cleaned "the unit of sqc-$cv_id does not start it as the app's do: $cv_why" "check again"
+	fi
+	action_cleanup() { cv_undo; }
+	cr_fail() {
+		if [ ! -e "$RUN_DIR/switching" ]; then
+			action_cleanup
+			run_result failed-cleaned "$1" "${2:-check again}"
+		fi
+		run_phase "roll back" 90
+		cv_undo
+		[ -z "$cv_why" ] || run_result failed-not-rolled-back "$1; the rollback did not serve either: $cv_why" "read its journal («Журнал»)"
+		run_result failed-rolled-back "$1" "it runs as it did before"
+	}
+	cv_guard || { cv_guard_rm; run_result failed-cleaned "cannot write $CV_GUARD" "check the box's disk"; }
+	if [ "$cv_to" = docker ]; then
+		command -v docker >/dev/null 2>&1 || cr_fail "Docker is not installed here" "install Docker, then try again"
+		dk_daemon
+		cv_rootfs=sanity-csqtt-rootfs:$(printf '%.8s' "$(plan rootfs_sha256)")
+		cv_image=sanity-csqtt:$(basename "$(readlink "$in_root/current")")
+		dk_rootfs "$(plan rootfs_sha256)" "$(plan rootfs_url)"
+		dk_image "$cv_rootfs" "$cv_image" "$in_root/current/csqtt-server"
+		cv_flags="$cv_flags --host-tuning off"
+		# shellcheck disable=SC2086 # the instance's own flags
+		cv_said=$(docker run --rm --network none "$cv_image" /opt/sanityprotocol/csqtt-server $cv_flags --version 2>&1 | head -n 1)
+		# shellcheck disable=SC2086 # the instance's own flags
+		[ "$cv_said" = "$("$in_root/current/csqtt-server" $cv_flags --version 2>&1 | head -n 1)" ] ||
+			cr_fail "the core does not run in its image: $cv_said" "check the box's architecture"
+		run_safe_point
+		host_sysctl tuning
+		cv_fw=none
+		[ ! -f "$in_state/open.sh" ] || cv_fw=iptables
+		docker rm -f "$cv_ctr" >/dev/null 2>&1
+		mf_add container "$cv_ctr"
+		# shellcheck disable=SC2086 # the instance's own flags
+		DK_DO=create run_cmd dk_run "$cv_ctr" "$cv_image" "$in_state" "$cv_fw" $cv_flags || cr_fail "Docker would not make $cv_ctr"
+		printf '# docker %s\n# image %s\n# rootfs %s\nExecStart=/opt/sanityprotocol/csqtt-server %s\n' "$cv_ctr" "$cv_image" "$cv_rootfs" \
+			"$cv_flags" >"$in_state/docker.new" || cr_fail "cannot write $in_state/docker"
+	else
+		cv_open=''
+		if [ -f "$in_state/open.sh" ]; then
+			cv_open="$cv_udp/udp"
+			printf '%s\n' "$cv_flags" | grep -qE -- '--web-bind 127\.0\.0\.1( |$)' || cv_open="$cv_open $cv_web/tcp"
+			cv_open=$(inst_open_sh "$cv_id" "$in_state" "$cv_open") || cr_fail "cannot write $in_state/open.sh"
+		fi
+		mf_add unit "$cv_unit"
+		inst_unit_text "$cv_id" "$in_root" "$in_state" "$cv_flags" "$cv_open" >"$cv_unit" || cr_fail "cannot write $in_unit"
+		systemctl daemon-reload
+	fi
+	run_safe_point
+
+	run_phase switch 60
+	: >"$RUN_DIR/switching"
+	sync
+	cv_bound
+	cv_down "$cv_from" || cr_fail "sqc-$cv_id would not stop"
+	cv_up "$cv_to" || cr_fail "sqc-$cv_id did not start: $(cv_lines "$cv_to")"
+	run_phase verify 80
+	cv_why=$(cv_verify "$cv_to")
+	[ -z "$cv_why" ] || cr_fail "sqc-$cv_id does not serve in its new mode: $cv_why"
+	if [ "$cv_to" = docker ]; then mv -f "$in_state/docker.new" "$in_state/docker"; else rm -f "$in_state/docker"; fi ||
+		cr_fail "cannot write $in_state/docker"
+	sync
+	cv_finish
+	run_phase "done" 100
+	run_result ok "" "read the connection back"
+}
+
+# settle <run id>: a convert that was cut off (a reboot, a kill), by its guard, or by a later run before its own work: finished
+# when its commit was made, undone otherwise. Its result goes into the cut run's own log
+cmd_settle() {
+	[ -f "$CV_GUARD" ] || exit 0
+	RUN_ID=$1
+	RUN_DIR=$(run_dir "$RUN_ID")
+	RUN_LOG=$RUN_DIR/log
+	[ -f "$RUN_DIR/plan" ] || { cv_guard_rm; exit 0; }
+	cv_load
+	cv_bound
+	run_phase recover 90
+	if [ -f "$MF" ]; then
+		MF_OBJECTS=$(mf_objects_of "$MF" | mf_objects_ours "$cv_id") MF_HOST=$(mf_host_of "$MF")
+	fi
+	if [ "$(cv_mode)" = "$cv_to" ]; then
+		cv_running "$cv_to" || cv_up "$cv_to"
+		cv_finish
+		run_result ok "" "the move cut off before is finished: read the connection back"
+	fi
+	cv_undo
+	[ -z "$cv_why" ] || run_result failed-not-rolled-back "the move was cut off; the rollback did not serve either: $cv_why" "read its journal («Журнал»)"
+	run_result failed-rolled-back "the move was cut off" "it runs as it did before"
 }
 
 # ── remove-foreign: a stock systemd install (P2-PLAN §3 B11b; APP-PLAN §6.10; M-116, M-120, M-126, M-131) ────────────────
@@ -3150,6 +3383,9 @@ cmd_exec() {
 	# (an update's marker in /run goes with the run too: UP_MARK, set by action_update)
 	trap 'run_beat_stop; rm -f "$RUN_DIR/secrets" "$RUN_DIR/out" ${UP_MARK:+"$UP_MARK"}' EXIT
 	run_emit RUN "$RUN_ID" "$(plan action)"
+	# a convert cut off before is settled first, whatever this run is for
+	ex_cut=$(sed -n 's/.* settle \([a-z0-9-]*\).*/\1/p' "$CV_GUARD" 2>/dev/null)
+	[ -z "$ex_cut" ] || sh "$RUN_DIR/run.sh" settle "$ex_cut"
 	run_recheck
 	case $(plan action) in
 	selftest) action_selftest ;;
@@ -3158,6 +3394,7 @@ cmd_exec() {
 	remove) action_remove ;;
 	restore) action_restore ;;
 	restart) action_restart ;;
+	convert) action_convert ;;
 	remove-foreign) action_remove_foreign ;;
 	repair-box) action_repair_box ;;
 	le) action_le ;;
@@ -3174,6 +3411,7 @@ tail) cmd_tail "${2:?run id}" "${3:-0}" ;;
 cancel) cmd_cancel "${2:?run id}" ;;
 status) cmd_status ;;
 exec) cmd_exec "${2:?run id}" ;;
+settle) cmd_settle "${2:?run id}" ;;
 readback) cmd_readback "${2:?instance id}" ;;
 journal) cmd_journal "${2:?instance id}" "${3:-200}" ;;
 names) shift; cmd_names "$@" ;;

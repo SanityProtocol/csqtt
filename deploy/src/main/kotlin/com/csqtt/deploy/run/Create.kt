@@ -233,19 +233,30 @@ object UpdateRun {
         // an instance in Docker (P2 B13c): no unit to re-check; its new image stands on the root filesystem the plan names
         if (install.units.isEmpty() && install.containers.isNotEmpty()) {
             val choice = checkNotNull(rootfs) { "an update in Docker needs its root filesystem" }
-            // the host's copy of its build, as the inspection hashed it: another phone's update since fails this one cleaned
-            // (M-150; B13c review F3)
-            val bin = "/opt/sanityprotocol/csqtt/$id/current/csqtt-server"
-            val sha = inv.exeAt(bin)?.sha
             return RunPlan("update", linkedMapOf("id" to id, "version" to core.version, "core_sha" to core.sha256) +
-                (if (sha != null) mapOf("expect_bin" to bin, "expect_sha" to sha) else emptyMap()) +
-                CreateRun.dockerKeys(choice), core = core.bytes, rootfs = CreateRun.upload(choice))
+                expects(install, inv, id) + CreateRun.dockerKeys(choice), core = core.bytes, rootfs = CreateRun.upload(choice))
         }
-        val unit = install.units.first()
-        val sha = inv.exeAt(unit.exec)?.sha
-        return RunPlan("update", linkedMapOf(
-            "id" to id, "version" to core.version, "core_sha" to core.sha256, "expect_unit" to unit.id,
-        ) + (if (sha != null) mapOf("expect_bin" to unit.exec, "expect_sha" to sha) else emptyMap()), core = core.bytes)
+        return RunPlan("update", linkedMapOf("id" to id, "version" to core.version, "core_sha" to core.sha256) + expects(install, inv, id),
+            core = core.bytes)
+    }
+
+    /**
+     * What the run re-checks: the unit, where it has one, and the binary as the inspection hashed it (the host's copy, in
+     * Docker): another phone's update since fails this one cleaned (M-150; B13c review F3).
+     */
+    private fun expects(install: com.csqtt.deploy.inspect.Installation, inv: com.csqtt.deploy.inspect.Inventory, id: String): Map<String, String> {
+        val unit = install.units.firstOrNull()
+        val bin = unit?.exec ?: "/opt/sanityprotocol/csqtt/$id/current/csqtt-server"
+        val sha = inv.exeAt(bin)?.sha
+        return (if (unit != null) mapOf("expect_unit" to unit.id) else emptyMap()) +
+            (if (sha != null) mapOf("expect_bin" to bin, "expect_sha" to sha) else emptyMap())
+    }
+
+    /** «Перенести в Docker» ([rootfs]: its image's root filesystem) or, with none, «Вынести из Docker»: the installed build, its store in place. */
+    fun convert(install: com.csqtt.deploy.inspect.Installation, inv: com.csqtt.deploy.inspect.Inventory, rootfs: RootfsChoice?): RunPlan {
+        val id = idOf(install) ?: throw IllegalArgumentException("${install.name} is not an instance of ours")
+        return RunPlan("convert", linkedMapOf("id" to id) + expects(install, inv, id) +
+            (rootfs?.let(CreateRun::dockerKeys) ?: mapOf("mode" to "systemd")), rootfs = rootfs?.let(CreateRun::upload))
     }
 
     /** An instance of ours in Docker, running or kept: its update and restore carry a root filesystem (P2 B13c). */

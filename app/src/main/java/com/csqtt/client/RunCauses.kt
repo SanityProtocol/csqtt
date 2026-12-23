@@ -100,10 +100,10 @@ internal object RunCauses {
             said(it[1])?.fact?.let { why -> "$why; базу вернуть не удалось" }
         },
         row("""(.+?); cannot switch back to (\S+)""") { said(it[1])?.fact?.let { why -> "$why; вернуться к прежней сборке ${it[2]} не удалось" } },
-        row("""(.+?); the rollback did not serve either: (.+) \([^()]*, current -> [^()]*\)""") {
+        row("""(.+?); the rollback did not serve either: (.+?)( \([^()]*, current -> [^()]*\))?""") {
             val why = said(it[1])?.fact
             val back = inner(it[2])
-            if (why == null || back == null) null else "$why; после отката прежняя сборка тоже не работает: $back"
+            if (why == null || back == null) null else "$why; после отката ${if (it[3].isEmpty()) "сервер" else "прежняя сборка"} тоже не работает: $back"
         },
         // ── the plan re-checked against the box (run_recheck) ──
         row("""cancelled""") { "Отменено" },
@@ -227,6 +227,17 @@ internal object RunCauses {
         row("""port (\d+) is held now""", "Освободите его или удалите сохранённую базу") { "Порт ${it[1]} теперь занят" },
         row("""interface (\S+) exists now""", AGAIN) { "Интерфейс ${it[1]} на сервере теперь уже есть" },
         row("""bad role (\S+)""", UPDATE) { "Приложение назвало незнакомую серверу роль ${it[1]}" },
+        // ── «Перенести в Docker», «Вынести из Docker» (action_convert) ──
+        row("""bad mode (.*)""", UPDATE) { "Приложение попросило неизвестный перенос" },
+        row("""sqc-(\S+) is in that mode already""", AGAIN) { "Сервер sqc-${it[1]} уже перенесён" },
+        row("""an update of sqc-(\S+) was left unfinished""", "Нажмите «Починить», потом повторите") { "Обновление sqc-${it[1]} осталось незаконченным" },
+        row("""sqc-(\S+) does not serve(?: now| in its new mode): (.+)""") { inner(it[2])?.let { why -> "Сервер sqc-${it[1]} не работает: $why" } },
+        row("""its env sets (\S+) in a form Docker and systemd read differently""") {
+            "Значение ${it[1]} в настройках сервера Docker и systemd прочли бы по-разному: перенести такой сервер нельзя"
+        },
+        row("""Docker would not make (\S+)""", AGAIN) { "Docker не создал контейнер ${it[1]}" },
+        row("""sqc-(\S+) would not stop""", AGAIN) { "Сервер sqc-${it[1]} не остановился" },
+        row("""the move was cut off""") { "Перенос прервался" },
         // ── the certificate's run: why the panel keeps its own (le_keep, the note says it), and its failures ──
         row("""the panel listens on 127\.0\.0\.1 only""") { "Панель открыта только на 127.0.0.1 — сертификат ей не нужен" },
         row("""no public IPv4 address or domain name to certify""") { "Нет публичного адреса IPv4 или доменного имени, на которое его выдать" },

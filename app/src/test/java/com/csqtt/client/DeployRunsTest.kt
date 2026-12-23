@@ -462,6 +462,20 @@ class DeployRunsTest {
     }
 
     @Test
+    fun `a server moves into Docker with its image named, and the question says what it costs`() {
+        val docker = "CSQTT_PRE|docker|bin=/usr/bin/docker|version=27.3.1|flavour=docker-ce|enabled=enabled|active=active|rootless=0"
+        val box = Reports.box(Reports.report(more = Reports.ours("0a1b2c", 1) + "CSQTT_PRE|reach|host=github.com|dns=1|https=ok") { if (it.startsWith("CSQTT_PRE|docker|")) docker else it })
+        val asked = Confirmations.of(box, InstanceViews.of(box, 3, host, emptyList()).single(), Action.INTO_DOCKER, 0, host)!!
+        assertEquals("Перенести в Docker: $ours" to "Перенести в Docker", asked.title to asked.button)
+        for (said in listOf("ссылки", "прервутся", "Соберёт образ", "скачает файловую систему образа")) assertTrue(said, asked.will.any { said in it })
+        val planned = plan(asked.request, box)
+        assertEquals("convert" to "docker", planned.plan!!.action to planned.plan!!.values["mode"])
+        assertFalse(planned.fresh || planned.certificate)
+        // a box with no Docker is not offered it
+        assertNull(Confirmations.of(oursNow, InstanceViews.of(oursNow, 3, host, emptyList()).single(), Action.INTO_DOCKER, 0, host))
+    }
+
+    @Test
     fun `the removal of a server the app did not make, or of one whose manifest was lost, says what stays open`() {
         // P3 plan §0 item 26b D4: its ports opened in firewalld's shared zone or by ufw rules under another comment stay open
         // (vkcard's «sqc-vkcard (…)» rules); the engine's line reaches the question (the card's verify 3, X1)

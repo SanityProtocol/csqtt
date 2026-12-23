@@ -26,6 +26,7 @@ class RunCausesTest {
             "iv_iface" to "csq3", "rr_unit" to UNIT, "cr_unit" to UNIT, "in_unit" to UNIT, "up_unit" to UNIT, "iv_unit" to UNIT,
             "rb_unit" to "csqtt-docker-prereq.service", "cr_mv_unit" to "csqtt.service", "rr_bin" to "/usr/local/bin/csqtt",
             "hf_r" to "51820/udp", "cr_id" to "3f2a1c", "up_id" to "3f2a1c", "rm_id" to "3f2a1c", "rs_id" to "3f2a1c", "rt_id" to "3f2a1c",
+            "cv_id" to "3f2a1c", "cv_ctr" to CTR, "cv_key" to "CSQTT_WEB_PASS", "cv_to" to "docker", "CV_GUARD" to "/etc/systemd/system/sanityprotocol-convert.service",
             "le_id" to "3f2a1c", "rbm_id" to "3f2a1c", "cr_of" to "20261210120000-ab12", "cr_made_by" to "20261210130000-cd34",
             "cr_slot" to "2", "rs_slot" to "2", "cr_who" to "sanity-csqtt-7a7a7a.service", "rs_who" to "sanity-csqtt-7a7a7a.service",
             "cr_state" to STATE, "in_state" to STATE, "cr_release" to RELEASE, "up_new" to RELEASE, "up_old" to RELEASE,
@@ -47,13 +48,14 @@ class RunCausesTest {
         val WORDS = mapOf("cr_said" to "bash: cannot execute binary file", "up_said" to "bash: cannot execute binary file",
             "rs_said" to "bash: cannot execute binary file", "rbm_why" to "its --config-dir is not /var/lib/sanityprotocol/csqtt/vkcard",
             // a reason of inst_verify's that a cause quotes: said in its own Russian, its English never on the card
-            "up_why" to "$UNIT is not active", "cr_why" to "its container $CTR is not running: exec format error")
+            "up_why" to "$UNIT is not active", "cr_why" to "its container $CTR is not running: exec format error",
+            "cv_said" to "bash: cannot execute binary file", "cv_why" to "its container $CTR is not running: exec format error")
 
         /** `$(…)` in a cause, by its command: a name, or a program's words. */
         val COMMANDS = mapOf(
             "apt_lock_holder" to ("unattended-upgr (812)" to true), "readlink" to (RELEASE to true), "python3" to ("Python 3.8.10" to true),
             "plan" to ("frobnicate" to true), "inst_start_lines" to ("Failed to start the server" to false),
-            "dk_lines" to ("exec format error" to false), "head" to ("cp: No space left on device" to false),
+            "dk_lines" to ("exec format error" to false), "cv_lines" to ("exec format error" to false), "head" to ("cp: No space left on device" to false),
             "up_where_runs" to ("activating" to false), "grep" to ("Certbot failed to authenticate some domains" to false),
             "tail" to ("ERROR: Could not find a version" to false),
         )

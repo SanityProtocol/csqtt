@@ -50,6 +50,8 @@ internal enum class Work(val action: Action?) {
     UpdateFrom21(Action.UPDATE_FROM_21),
     Restart(Action.RESTART),
     Start(Action.START),
+    IntoDocker(Action.INTO_DOCKER),
+    OutOfDocker(Action.OUT_OF_DOCKER),
     Repair(Action.REPAIR),
     RebuildManifest(Action.REBUILD_MANIFEST),
     Remove(Action.REMOVE),
@@ -243,7 +245,7 @@ internal object DeployPlans {
      * done), else the release's host.
      */
     fun reach(work: Work, image: () -> String? = { null }): List<String> =
-        if (work in setOf(Work.Update, Work.UpdateFrom21, Work.Repair, Work.Restore, Work.Resume)) listOf(image() ?: Rootfs.HOST) else emptyList()
+        if (work in setOf(Work.Update, Work.UpdateFrom21, Work.Repair, Work.Restore, Work.Resume, Work.IntoDocker)) listOf(image() ?: Rootfs.HOST) else emptyList()
 
     /** [reach] of a request: a create in Docker mode too, whose image the box fetches (P3 B4b-2). */
     fun reach(request: RunRequest, image: () -> String? = { null }): List<String> = when {
@@ -307,14 +309,14 @@ internal object DeployPlans {
         }
         // (an update, a repair, a move, a restore: only the disk and the run directory stop one, as deploy-cli's coreRunStopped)
         fun coreStops() = box.coreStops.firstOrNull()?.let { refuse(ServerTexts.stop(it).fact) }
-        fun rootfs(using: Core): RootfsChoice {
+        fun rootfs(version: String): RootfsChoice {
             val machine = box.preflight.facts("arch")["machine"]
             val pin = Rootfs.archOf(machine)?.let { Rootfs.pin(it) } ?: refuse("Docker: для архитектуры $machine нет образа")
             // the phone carries no copy of the root filesystem: the box has the image, or fetches it from the release
-            val url = Rootfs.url(using.version, pin)
+            val url = Rootfs.url(version, pin)
             return DockerMode.source(pin, url, box.preflight, box.inventory, copy = null)?.let { RootfsChoice(pin, it) }
                 ?: refuse(
-                    if (DockerMode.missing(url, box.preflight)) "Docker: образа сервера ${using.version} нет на ${Rootfs.HOST}"
+                    if (DockerMode.missing(url, box.preflight)) "Docker: образа сервера $version нет на ${Rootfs.HOST}"
                     else "Docker: образ сервера собрать не из чего — ${Rootfs.HOST} с сервера недоступен",
                 )
         }
@@ -350,7 +352,7 @@ internal object DeployPlans {
                 val dockerRefusal = if (proposal.docker) DockerMode.refusal(box.preflight) else null
                 if (dockerRefusal != null) fields.putIfAbsent("docker", dockerRefusal)
                 val rootfs = if (!proposal.docker || dockerRefusal != null) null else try {
-                    rootfs(using)
+                    rootfs(using.version)
                 } catch (refused: PlanRefused) {
                     fields.putIfAbsent("docker", refused.reason.removePrefix("Docker: "))
                     null
@@ -406,7 +408,7 @@ internal object DeployPlans {
                 if (kept["move_role"].isNullOrEmpty()) box.stops.firstOrNull()?.let { refuse(ServerTexts.stop(it).fact) }
                 val proposal = proposalOfKeptPlan(text) ?: refuse("План прерванной установки на сервере не читается")
                 val using = theCore()
-                val choice = if (proposal.docker) rootfs(using) else null
+                val choice = if (proposal.docker) rootfs(using.version) else null
                 // a move's own plan again (its stock objects are in it); a create's from its proposal and its two addresses
                 val plan = MoveRun.resumePlan(kept, info.id, using, credentials(), choice) ?: CreateRun.addressesOfKeptPlan(text).let { (connect, panel) ->
                     CreateRun.plan(proposal, connect.ifEmpty { CreateRun.publicAddress(box.preflight, sshHost) }, using, credentials(), info.id, choice,
@@ -429,7 +431,7 @@ internal object DeployPlans {
                 coreStops()
                 val using = theCore()
                 if (ours) {
-                    val choice = if (UpdateRun.inDocker(install)) rootfs(using) else null
+                    val choice = if (UpdateRun.inDocker(install)) rootfs(using.version) else null
                     Planned(UpdateRun.plan(install, box.inventory, using, choice), id(), certificate = false, fresh = true, name = install.name, version = using.version)
                 } else {
                     // a stock install moves into our layout: the instance the confirmation named, drawn again by its seed
@@ -439,13 +441,18 @@ internal object DeployPlans {
                         refuse("Перенос невозможен: ${refused.reason}")
                     } ?: refuse("${install.name} перенести нельзя")
                     // a stock Docker install goes into our Docker mode where the box allows one, else into a unit
-                    val choice = if (MoveRun.inDocker(install) && DockerMode.refusal(box.preflight) == null) rootfs(using) else null
+                    val choice = if (MoveRun.inDocker(install) && DockerMode.refusal(box.preflight) == null) rootfs(using.version) else null
                     val plan = MoveRun.plan(install, box.classification, box.inventory, proposal, CreateRun.publicAddress(box.preflight, sshHost), using, credentials(), choice)
                         ?: refuse("${install.name} перенести нельзя")
                     Planned(plan, proposal.id, certificate = true, fresh = true, name = install.name, version = using.version)
                 }
             }
             Work.Restart, Work.Start -> Planned(Maintenance.restart(install), id(), certificate = false, fresh = false, name = install.name)
+            Work.IntoDocker, Work.OutOfDocker -> {
+                coreStops()
+                val choice = if (request.work == Work.IntoDocker) rootfs(box.carried.toString()) else null
+                Planned(UpdateRun.convert(install, box.inventory, choice), id(), certificate = false, fresh = false, name = install.name)
+            }
             Work.RebuildManifest -> Planned(Maintenance.rebuildManifest(install, box.inventory), null, certificate = false, fresh = false, name = install.name)
             Work.Remove, Work.RemoveWithStore, Work.RemoveLeftovers -> {
                 // what is left of ours goes whole, as «Удалить вместе с базой» does: there is no server to keep a store for
@@ -461,7 +468,7 @@ internal object DeployPlans {
                 val using = theCore()
                 val choice = if (UpdateRun.inDocker(install)) {
                     DockerMode.refusal(box.preflight)?.let { refuse("Docker: $it") }
-                    rootfs(using)
+                    rootfs(using.version)
                 } else null
                 Planned(Maintenance.restore(install, using, choice), id(), certificate = true, fresh = true, name = install.name, version = using.version)
             }
@@ -873,6 +880,8 @@ internal object RunTexts {
         Work.Repair, Work.RebuildManifest -> "Идёт починка"
         Work.Restart -> "Идёт перезапуск"
         Work.Start -> "Идёт запуск"
+        Work.IntoDocker -> "Идёт перенос в Docker"
+        Work.OutOfDocker -> "Идёт перенос из Docker"
         Work.Remove, Work.RemoveWithStore, Work.RemoveLeftovers -> "Идёт удаление"
         Work.Restore -> "Идёт восстановление"
         Work.FixBox -> "Идёт исправление"
@@ -892,6 +901,8 @@ internal object RunTexts {
         Work.Repair, Work.RebuildManifest -> "Починка"
         Work.Restart -> "Перезапуск"
         Work.Start -> "Запуск"
+        Work.IntoDocker -> "Перенос в Docker"
+        Work.OutOfDocker -> "Перенос из Docker"
         Work.Remove, Work.RemoveWithStore, Work.RemoveLeftovers -> "Удаление"
         Work.Restore -> "Восстановление"
         Work.FixBox -> "Исправление"
@@ -911,6 +922,7 @@ internal object RunTexts {
         end.kind == RunEnd.INTERRUPTED -> when (end.request.work) {
             Work.Create, Work.Resume -> "Установка прервана"
             Work.Repair, Work.RebuildManifest -> "Починка прервана"
+            Work.IntoDocker, Work.OutOfDocker -> "Перенос прерван"
             else -> "Работа на сервере прервана"
         }
         end.kind == RunEnd.LOST -> "Связь с сервером потеряна"
@@ -928,6 +940,8 @@ internal object RunTexts {
             Work.Repair, Work.RebuildManifest -> "Починено"
             Work.Restart -> "Перезапущен"
             Work.Start -> "Запущен"
+            Work.IntoDocker -> "Перенесён в Docker"
+            Work.OutOfDocker -> "Вынесен из Docker"
             Work.Remove, Work.RemoveWithStore, Work.RemoveLeftovers -> "Удалено"
             Work.Restore -> "Восстановлено"
             Work.FixBox -> "Исправлено"
@@ -969,6 +983,8 @@ internal object RunTexts {
         Work.Repair, Work.RebuildManifest -> "починить сервер"
         Work.Restart -> "перезапустить сервер"
         Work.Start -> "запустить сервер"
+        Work.IntoDocker -> "перенести сервер в Docker"
+        Work.OutOfDocker -> "вынести сервер из Docker"
         Work.Remove, Work.RemoveWithStore, Work.RemoveLeftovers -> "удалить сервер"
         Work.Restore -> "восстановить сервер"
         Work.FixBox -> "исправить сервер"
@@ -988,6 +1004,8 @@ internal object RunTexts {
         Work.Repair, Work.RebuildManifest -> "сервер починен"
         Work.Restart -> "сервер перезапущен"
         Work.Start -> "сервер запущен"
+        Work.IntoDocker -> "сервер перенесён в Docker"
+        Work.OutOfDocker -> "сервер вынесен из Docker"
         Work.Remove, Work.RemoveWithStore, Work.RemoveLeftovers -> "сервер удалён"
         Work.Restore -> "сервер восстановлен"
         Work.FixBox -> "исправлено"
@@ -1041,10 +1059,13 @@ internal object RunTexts {
         // install is back as it was, started again only if it ran when the move stopped it (a «Починить» move takes a stopped
         // one), and ours is kept as a store; an update's way back is to the build before, §0 item 26c's b4)
         end.kind == "failed-rolled-back" && end.action == "create" -> "Прежняя установка CSQTT возвращена такой, какой была до переноса; база нового сервера сохранена."
+        end.kind == "failed-rolled-back" && end.action == "convert" -> "Сервер работает как прежде, его база не тронута."
         end.kind == "failed-rolled-back" -> "Сервер возвращён к прежней сборке, его база не тронута."
         end.kind == "failed-not-rolled-back" -> "Вернуть сервер к прежнему состоянию не удалось: посмотрите «Журнал» и проверьте сервер снова."
         end.kind == RunEnd.INTERRUPTED && end.resumable ->
             "Сервер перезагрузился или работа была остановлена. «Продолжить» уберёт то, что она оставила, и доведёт её до конца."
+        end.kind == RunEnd.INTERRUPTED && (end.request.work == Work.IntoDocker || end.request.work == Work.OutOfDocker) ->
+            "Сервер сам вернётся к прежнему виду или закончит перенос. Проверьте его снова через минуту."
         end.kind == RunEnd.INTERRUPTED -> "Сервер перезагрузился или работа была остановлена. Проверьте сервер: список покажет, что на нём сейчас."
         end.kind == RunEnd.LOST -> "Работа на сервере идёт и без телефона. Подключитесь снова, чтобы увидеть, чем она закончилась."
         else -> null
@@ -1196,7 +1217,7 @@ internal object Confirmations {
             // the runs that put this build on the server: what it turns on that the old one did not keep
             val puts = work == Work.Update || work == Work.UpdateFrom21 || work == Work.Repair || work == Work.Restore
             return Confirmation(
-                request, "${shown.text} ${install.name}", if (move || work == Work.Update) installed?.let { "$it → ${box.carried}" } else null,
+                request, shown.text + (if (work == Work.IntoDocker || work == Work.OutOfDocker) ": " else " ") + install.name, if (move || work == Work.Update) installed?.let { "$it → ${box.carried}" } else null,
                 plan.will + host + listOfNotNull(if (puts) DeployPlans.coreWill(box.carried) else null), unchanged(plan.unchanged), offer.warning, null, emptyList(), null, emptyList(), false, shown.text, danger = false,
                 onServer = view.profiles, warn = if (puts) ProtectionLines.of(install.build) else emptyList(),
             )
@@ -1269,6 +1290,7 @@ internal object Confirmations {
             Work.Update, Work.UpdateFrom21, Work.Repair ->
                 if (ours) UpdateRun.inDocker(install) else MoveRun.inDocker(install) && DockerMode.refusal(box.preflight) == null
             Work.Restore -> UpdateRun.inDocker(install)
+            Work.IntoDocker -> true
             else -> false
         }
         if (!takes) return emptyList()
@@ -1278,7 +1300,7 @@ internal object Confirmations {
         // and deploy-cli says nothing more): only that line; a move and a restore prepare the host as a create does
         // (the verify's N2)
         val host = DockerMode.hostChanges(box.preflight).let { lines ->
-            if (ours && work != Work.Restore) lines.filter { it.startsWith("Соберёт образ") } else lines
+            if (ours && work != Work.Restore && work != Work.IntoDocker) lines.filter { it.startsWith("Соберёт образ") } else lines
         }
         return host + listOfNotNull(source?.let { DockerMode.sourceWill(RootfsChoice(pin, it)) })
     }

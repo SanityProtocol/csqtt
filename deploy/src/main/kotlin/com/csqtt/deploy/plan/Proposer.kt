@@ -191,6 +191,11 @@ object Proposer {
                 if (handmade(install)) listOf(openedElsewhere()) else emptyList()
             Action.RESTART -> listOf("${install.name} будет перезапущен: клиенты переподключатся")
             Action.START -> listOf("${install.name} будет запущен")
+            Action.INTO_DOCKER, Action.OUT_OF_DOCKER -> listOf(
+                "${install.name} будет работать " + (if (offer.action == Action.INTO_DOCKER) "в Docker" else "без Docker, как обычная служба") +
+                    ": пользователи, пароли, ссылки, адрес и порты останутся прежними",
+                "Подключения прервутся на несколько секунд и восстановятся сами",
+                "Если на новом месте сервер не заработает, он вернётся обратно сам")
             Action.JOURNAL -> listOf("Журнал ${install.name} (на сервере ничего не меняется)")
             Action.RESTORE -> listOf("${install.name} вернётся под тем же именем, с сохранённой базой клиентов")
             Action.CREATE -> listOf("Новый сервер")

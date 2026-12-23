@@ -158,7 +158,7 @@ class OneLinerTest {
         STATE=${'$'}(mktemp -d) RUNS=${'$'}STATE/runs ROOT=${'$'}STATE/opt T=${'$'}STATE/t; mkdir -p ${'$'}T/up; trap 'rm -rf "${'$'}STATE"' EXIT
         ours() { printf '%s\n' $servers; }
         run_plan() { KIND=ok; echo "run: ${'$'}(tr '\n' ' ' <"${'$'}T/up/plan")"; }
-        inspect() { : >"${'$'}T/judged"; }; fetch_core() { CORE_SHA=0; }; older() { return 1; }; access() { echo "access ${'$'}1"; }
+        inspect() { : >"${'$'}T/judged"; echo 'CSQTT_PRE|docker|bin=/usr/bin/docker|flavour=docker|rootless=0' >"${'$'}T/report"; }; fetch_core() { CORE_SHA=0; }; older() { return 1; }; access() { echo "access ${'$'}1"; }
         $more
         $command
         """.trimIndent() + "\n", typed)
@@ -211,6 +211,29 @@ class OneLinerTest {
     }
 
     @Test
+    fun aServerInDockerIsUpdatedInDockerAndMovedOut() {
+        val both = "'0a1b2c server 2.6.1' '0a1b2d docker 2.6.0'"
+        val updated = commanded(both, "cmd_update", "y\n", "VERSION=2.6.1; systemctl() { return 0; }").runs().single()
+        assertTrue(updated, "id=0a1b2d " in updated && "mode=docker rootfs_sha256=" in updated && "expect_unit" !in updated)
+        // moved: the one there is, or the one picked; asked once, and never on another build
+        assertTrue(commanded("'0a1b2c server 2.6.1'", "cmd_convert", "\n", "VERSION=2.6.1").runs().single().let { "action=convert id=0a1b2c" in it && "mode=docker" in it })
+        assertEquals(emptyList<String>(), commanded("'0a1b2c server 2.6.1'", "cmd_convert", "n\n", "VERSION=2.6.1").runs())
+        assertTrue(commanded("'0a1b2c server 2.6.1' '0a1b2d docker 2.6.1'", "cmd_convert", "2\ny\n", "VERSION=2.6.1").runs().single().endsWith("mode=systemd"))
+        assertEquals(emptyList<String>(), commanded("'0a1b2c server 2.6.0'", "cmd_convert", "y\n", "VERSION=2.6.1").runs())
+        assertEquals(emptyList<String>(), commanded("'0a1b2c kept 2.6.1'", "cmd_convert", "y\n", "VERSION=2.6.1").runs())
+    }
+
+    @Test
+    fun dockerIsRefusedWhereTheAppRefusesIt() {
+        for (facts in listOf("bin=", "bin=/usr/bin/docker|flavour=docker|rootless=0", "bin=/usr/bin/docker|flavour=docker|rootless=1",
+            "bin=/snap/bin/docker|flavour=snap|rootless=0", "bin=/usr/bin/docker|flavour=podman|rootless=0")) {
+            val report = box(checks = mapOf("docker" to facts))
+            val app = DockerMode.refusal(Preflight.from((LineCodec.parse(report) as Report.Complete).lines))
+            assertEquals(facts, app == null, bash("docker_why\n", report).isEmpty())
+        }
+    }
+
+    @Test
     fun thePlansAreTheApps() {
         val core = Core(byteArrayOf(1, 2, 3), "2.6.1")
         val p = Proposal("0a1b2c", "sqc1", "10.77.4.0/24", 41234, 41235, 3)
@@ -224,5 +247,11 @@ class OneLinerTest {
         val update = UpdateRun.plan(ours, inv, core)
         assertEquals(update.planText().trim().lines(), bash("plan_update $id 2.6.1 ${core.sha256} ${update.values["expect_sha"]}\n"))
         assertEquals(Maintenance.remove(ours, purge = true).planText().trim().lines(), bash("plan_remove $id\n"))
+        val pin = checkNotNull(Rootfs.pin("amd64"))
+        val image = "VERSION=2.6.1 BASE=${'$'}URL/download/v2.6.1 ARCH=amd64 FS_SHA=${pin.sha256}\n"
+        val into = UpdateRun.convert(ours, inv, RootfsChoice(pin, DockerMode.Source.Fetch(Rootfs.url("2.6.1", pin))))
+        assertEquals(into.planText().trim().lines(), bash(image + "plan_convert $id server ${into.values["expect_sha"]}\n"))
+        val out = UpdateRun.convert(ours, inv, null).planText().trim().lines().filterNot { it.startsWith("expect_unit=") }
+        assertEquals(out, bash("plan_convert $id docker ${into.values["expect_sha"]}\n"))
     }
 }

@@ -140,7 +140,7 @@ class DockerTest {
         val rm = script.substringAfter("dk_image_rm() {").substringBefore("\n}\n")
         // (B13c: built on it = its one layer is their first: another root filesystem's images do not keep it)
         assertTrue(rm, "{{index .RootFS.Layers 0}}" in rm && "for di_i in \$(docker images -q sanity-csqtt" in rm)
-        for (f in listOf("mf_undo", "inst_take_down")) {
+        for (f in listOf("mf_undo", "inst_ctr_gone")) {
             val body = script.substringAfter("$f() {").substringBefore("\n}\n")
             assertTrue(f, "dk_image_rm " in body && "docker image rm" !in body)
         }
@@ -300,7 +300,8 @@ class DockerTest {
         // the update's stage rewrites no root filesystem line
         val recover = body("up_recover")
         assertTrue(recover, "dk_image_rm \"sanity-csqtt:\${rc_new##*/}\"" in recover)
-        val down = body("inst_take_down")
+        assertTrue("inst_ctr_gone " in body("inst_take_down"))
+        val down = body("inst_ctr_gone")
         assertTrue(down, "for in_r in \"\$in_root\"/releases/*/; do" in down && "dk_rootfs_sweep" in down)
         assertTrue("dk_rootfs_sweep" in body("up_prune"))
         assertFalse("s|^# rootfs .*|" in body("action_update"))

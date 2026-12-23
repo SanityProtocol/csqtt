@@ -84,6 +84,7 @@ private const val USAGE = """usage: deploy-cli <command>
   remove <target> <id> [purge]   an instance of ours removed (B11): its store kept for «Восстановить», or with purge, gone
   restore <target> <id>   «Восстановить» a kept store with the target's core: its clients come back
   restart <target> <id>   «Перезапустить» (and «Запустить»): its unit (re)started and verified
+  convert <target> <id> docker|systemd   «Перенести в Docker», «Вынести из Docker» (2.6.1 item 10): the same store and build
   journal <target> <id> [lines]   «Журнал»: its unit's last lines
   remove-foreign <target> <name> [purge]   a stock systemd install removed (B11b; <name> as inspect prints it, its unit):
                           every object it has listed first, then removed; its store kept, or with purge, gone
@@ -140,6 +141,8 @@ private fun dispatch(args: Array<String>): Int {
         args.size == 3 && args[0] == "update" -> withSession(File(args[1])) { session, p -> update(session, p, File(args[1]), args[2]) }
         args.size in 3..4 && args[0] == "remove" && (args.size == 3 || args[3] == "purge") ->
             withSession(File(args[1])) { session, p -> maintain(session, p, File(args[1]), args[2], if (args.size == 4) "purge" else "remove") }
+        args.size == 4 && args[0] == "convert" && args[3] in setOf("docker", "systemd") ->
+            withSession(File(args[1])) { session, p -> maintain(session, p, File(args[1]), args[2], "convert " + args[3]) }
         args.size == 3 && args[0] in setOf("restore", "restart", "rebuild-manifest") ->
             withSession(File(args[1])) { session, p -> maintain(session, p, File(args[1]), args[2], args[0]) }
         args.size == 3 && args[0] == "repair" -> withSession(File(args[1])) { session, p -> repairBox(session, p, File(args[1]), args[2]) }
@@ -782,7 +785,7 @@ private fun maintain(session: SshSession, p: Properties, target: File, id: Strin
     val remote = session.asRemote()
     val root = RootRunner(remote, Privilege.detect(remote, p.getProperty("sudo_password")))
     // («Восстановить» of a store an instance in Docker kept builds its image again: the release's reach is checked too, B13c)
-    val reach = if (verb == "restore") listOf(com.csqtt.deploy.run.Rootfs.HOST) else emptyList()
+    val reach = if (verb == "restore" || verb == "convert docker") listOf(com.csqtt.deploy.run.Rootfs.HOST) else emptyList()
     val result = root.runScript(Bundle.bytes("lib/marker.sh") + Bundle.bytes("inspect.sh"), reach, deadlineMs = 60_000)
     val report = LineCodec.parse(result.stdoutText) as? Report.Complete ?: return 4.also { println("inspection: report broken") }
     val inventory = Inventory.from(report.lines)
@@ -795,6 +798,13 @@ private fun maintain(session: SshSession, p: Properties, target: File, id: Strin
         "purge" -> com.csqtt.deploy.run.Maintenance.remove(install, purge = true)
         "restart" -> com.csqtt.deploy.run.Maintenance.restart(install)
         "rebuild-manifest" -> com.csqtt.deploy.run.Maintenance.rebuildManifest(install, inventory)
+        "convert systemd" -> com.csqtt.deploy.run.UpdateRun.convert(install, inventory, null)
+        "convert docker" -> {
+            val preflight = Preflight.from(report.lines)
+            com.csqtt.deploy.run.DockerMode.refusal(preflight)?.let { return 2.also { _ -> println("refused: Docker: $it") } }
+            val core = Core(ByteArray(0), p.prop("core_version") ?: return 2.also { println("the target names no core_version=") })
+            com.csqtt.deploy.run.UpdateRun.convert(install, inventory, rootfsChoice(preflight, inventory, core, p) ?: return 2)
+        }
         else -> {
             if (coreRunStopped(report)) return 6
             val corePath = p.prop("core") ?: return 2.also { println("the target names no core=<file>") }

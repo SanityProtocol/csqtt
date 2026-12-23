@@ -2,9 +2,9 @@
 # SPDX-FileCopyrightText: 2026 SanityProtocol
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #
-# A csqtt server installed, updated and removed from the server itself, with no phone (csqtt 2.6.1 item 9):
+# A csqtt server installed, updated, moved between Docker and systemd, and removed from the server itself, with no phone (csqtt 2.6.1 item 9):
 #   sudo bash -c "$(curl -fsSL https://github.com/SanityProtocol/csqtt/releases/latest/download/bootstrap.sh)" -- install
-#   … -- update | uninstall
+#   … -- update | convert | uninstall
 # It drives the app's own engine (deploy-bundle/): inspect.sh reads the box, this script writes the plan the app would write,
 # run.sh does every change. So the server is the app's in every way, and the app finds, updates and removes it.
 # This file is a template: ci/build-bootstrap.sh stamps the version and the sha256 of the files it fetches (marker.sh + run.sh is
@@ -17,11 +17,12 @@ PATH=/usr/sbin:/usr/bin:/sbin:/bin:$PATH
 VERSION='@VERSION@'
 SHA_RUN='@SHA_RUN@' SHA_INSPECT='@SHA_INSPECT@'
 SHA_AMD64='@SHA_AMD64@' SHA_ARM64='@SHA_ARM64@' SHA_ARMV7='@SHA_ARMV7@'
+SHA_FS_AMD64='@SHA_FS_AMD64@' SHA_FS_ARM64='@SHA_FS_ARM64@' SHA_FS_ARMV7='@SHA_FS_ARMV7@'
 URL=https://github.com/SanityProtocol/csqtt/releases
 BASE=${CSQTT_BASE:-$URL/download/v$VERSION}
 STATE=/var/lib/sanityprotocol/csqtt RUNS=/var/lib/sanityprotocol/csqtt-deploy ROOT=/opt/sanityprotocol/csqtt LOCK=/run/sanity-csqtt-deploy.lock
 BUSY='На сервере уже идёт другая установка (например, из приложения). Дождитесь её конца и повторите'
-YES=0 PORT='' WEB='' ADDRESS='' T='' KIND='' CAUSE=''
+YES=0 PORT='' WEB='' ADDRESS='' T='' KIND='' CAUSE='' ARCH='' CORE_SHA='' FS_SHA=''
 
 say() { printf '%s\n' "$*"; }
 die() { printf '✗ %s\n' "$*" >&2; exit 1; }
@@ -41,14 +42,17 @@ fetch() {  # fetch <release file> <sha256> <where>
 	curl -fsSL --retry 2 --connect-timeout 15 -o "$3" "$BASE/$1" || die "Не скачался $1 с GitHub. Проверьте доступ сервера к github.com; если он закрыт, установите сервер из приложения: оно передаёт файлы по SSH"
 	[ "$(sha256sum "$3" | cut -d' ' -f1)" = "$2" ] || die "$1 скачан с повреждением. Запустите команду ещё раз"
 }
-fetch_core() {
+arch() {  # the box's build of the release: its name, and the sha256 of its core and of its image's root filesystem
 	case $(uname -m) in
-	x86_64) set -- amd64 "$SHA_AMD64" ;; aarch64) set -- arm64 "$SHA_ARM64" ;; armv7l) set -- armv7 "$SHA_ARMV7" ;;
+	x86_64) ARCH=amd64 CORE_SHA=$SHA_AMD64 FS_SHA=$SHA_FS_AMD64 ;; aarch64) ARCH=arm64 CORE_SHA=$SHA_ARM64 FS_SHA=$SHA_FS_ARM64 ;;
+	armv7l) ARCH=armv7 CORE_SHA=$SHA_ARMV7 FS_SHA=$SHA_FS_ARMV7 ;;
 	*) die "Процессор $(uname -m) не поддерживается: нужен x86_64, ARM64 или ARMv7" ;;
 	esac
+}
+fetch_core() {
+	arch
 	say "Скачиваю сервер $VERSION…"
-	fetch "csqtt-linux-$1" "$2" "$T/up/core"
-	CORE_SHA=$2
+	fetch "csqtt-linux-$ARCH" "$CORE_SHA" "$T/up/core"
 }
 
 # judge <seed> <UDP port or ''> <panel port or ''> (stdin: inspect.sh's report): what the app's PreflightRules and Proposer make of
@@ -209,7 +213,7 @@ run_plan() {
 	done
 	exec 3<&-
 	trap - INT
-	[ -n "$KIND" ] || { KIND=interrupted CAUSE="установка прервалась"; }
+	[ -n "$KIND" ] || { KIND=interrupted CAUSE="работа прервалась"; }
 }
 run_cancel() {
 	case $(engine cancel "$rp_id") in
@@ -222,8 +226,8 @@ follow_line() {
 	case $fl_kind in
 	CSQTT_PHASE)
 		case $fl_1 in
-		stage) say "  подготовка" ;; packages) say "  установка iptables" ;; 'state and unit') say "  файлы и служба" ;; host) say "  сеть и файрвол" ;;
-		switch) say "  запуск" ;; verify) say "  проверка" ;; 'roll back') say "  возврат прежней версии" ;; recover) say "  завершение прошлого обновления" ;;
+		stage | prepare) say "  подготовка" ;; packages) say "  установка iptables" ;; 'state and unit') say "  файлы и служба" ;; host) say "  сеть и файрвол" ;;
+		switch) say "  запуск" ;; verify) say "  проверка" ;; 'roll back') say "  возврат прежнего сервера" ;; recover) say "  завершение прошлой работы" ;;
 		stop) say "  остановка" ;; remove) say "  удаление" ;;
 		esac ;;
 	CSQTT_BEAT) [ "$fl_1" = "$rp_beat" ] || { rp_beat=$fl_1; say "  жду: $(plain "$fl_1")"; } ;;
@@ -234,7 +238,7 @@ run_ok() {  # after run_plan: true when it did what it was asked, else what beca
 	case $KIND in
 	ok*) return 0 ;;
 	failed-cleaned) if [ "$CAUSE" = cancelled ]; then say "✗ Остановлено, всё как было"; else say "✗ Не получилось, всё как было: $CAUSE"; fi ;;
-	failed-rolled-back) say "✗ Новая версия не заработала, вернулась прежняя: $CAUSE" ;;
+	failed-rolled-back) say "✗ Не заработало, вернулся прежний сервер: $CAUSE" ;;
 	*) say "✗ Не получилось: $CAUSE" ;;
 	esac >&2
 	return 1
@@ -333,17 +337,21 @@ web_user=admin
 ports=$4 $5
 EOF
 }
-plan_update() {  # plan_update <id> <version> <core sha256> <sha256 of the binary it runs>
-	cat <<EOF
-action=update
-id=$1
-version=$2
-core_sha=$3
-expect_unit=sanity-csqtt-$1.service
-expect_bin=/opt/sanityprotocol/csqtt/$1/current/csqtt-server
-expect_sha=$4
-EOF
+plan_update() {  # plan_update <id> <version> <core sha256> <sha256 of the binary it runs> [docker]
+	printf 'action=update\nid=%s\nversion=%s\ncore_sha=%s\n' "$1" "$2" "$3"
+	plan_expect "$1" "$4" "${5:-systemd}"
+	[ "${5:-}" != docker ] || plan_docker
 }
+plan_convert() {  # plan_convert <id> <what it runs in> <sha256 of the binary it runs>: to the other one
+	printf 'action=convert\nid=%s\n' "$1"
+	plan_expect "$1" "$3" "$2"
+	if [ "$2" = docker ]; then echo mode=systemd; else plan_docker; fi
+}
+plan_expect() {
+	[ "$3" = docker ] || echo "expect_unit=sanity-csqtt-$1.service"
+	printf 'expect_bin=/opt/sanityprotocol/csqtt/%s/current/csqtt-server\nexpect_sha=%s\n' "$1" "$2"
+}
+plan_docker() { printf 'mode=docker\nrootfs_sha256=%s\nrootfs_url=%s\n' "$FS_SHA" "$BASE/csqtt-rootfs-$ARCH.tar.gz"; }
 plan_remove() { printf 'action=remove\nid=%s\npurge=1\n' "$1"; }
 
 cmd_install() {
@@ -392,15 +400,20 @@ $in_others"
 	say "Обновить или удалить его: та же команда с update или uninstall вместо install. Показать эти данные снова: install."
 }
 
+installed() { sha256sum "$ROOT/$1/current/csqtt-server" 2>/dev/null | cut -d' ' -f1; }
+runs() {  # runs <id> <what>: it is up now
+	if [ "$2" = docker ]; then [ "$(docker inspect -f '{{.State.Running}}' "sanity-csqtt-$1" 2>/dev/null)" = true ]
+	else systemctl is-active --quiet "sanity-csqtt-$1.service"; fi
+}
+
 cmd_update() {
 	up_list=$(ours)
 	up_todo=''
 	while read -r up_id up_what up_ver; do
 		case $up_what in
-		docker) say "sqc-$up_id работает в Docker: обновите его в приложении" ;;
-		server)
+		server | docker)
 			if older "$VERSION" "$up_ver"; then say "sqc-$up_id: стоит более новая версия, $up_ver"
-			elif [ "$up_ver" = "$VERSION" ] && systemctl is-active --quiet "sanity-csqtt-$up_id.service"; then say "sqc-$up_id: уже $VERSION"
+			elif [ "$up_ver" = "$VERSION" ] && runs "$up_id" "$up_what"; then say "sqc-$up_id: уже $VERSION"
 			else say "sqc-$up_id: $up_ver → $VERSION"; up_todo="$up_todo $up_id"; fi ;;
 		esac
 	done <<<"$up_list"
@@ -413,7 +426,7 @@ cmd_update() {
 	up_rc=0
 	for up_id in $up_todo; do
 		say "sqc-$up_id:"
-		plan_update "$up_id" "$VERSION" "$CORE_SHA" "$(sha256sum "$ROOT/$up_id/current/csqtt-server" 2>/dev/null | cut -d' ' -f1)" >"$T/up/plan"
+		plan_update "$up_id" "$VERSION" "$CORE_SHA" "$(installed "$up_id")" "$(awk -v id="$up_id" '$1 == id && $2 == "docker" {print $2}' <<<"$up_list")" >"$T/up/plan"
 		run_plan
 		if run_ok; then say "✓ sqc-$up_id обновлён до $VERSION"; else
 			up_rc=1
@@ -423,25 +436,58 @@ cmd_update() {
 	return $up_rc
 }
 
+# docker_why (stdin: inspect.sh's report): why a server cannot run in Docker here (the app's DockerMode.refusal), or nothing
+docker_why() {
+	awk -F'|' '$1 == "CSQTT_PRE" && $2 == "docker" {for (i = 3; i <= NF; i++) {k = $i; sub(/=.*/, "", k); v[k] = substr($i, length(k) + 2)}}
+		END {if (v["bin"] == "") print "не установлен"; else if (v["rootless"] == "1") print "работает без прав root (rootless), так нельзя"
+			else if (v["flavour"] == "snap") print "установлен из snap, такой не подходит"; else if (v["flavour"] == "podman") print "заменён на Podman, он не подходит"}'
+}
+
+pick() {  # pick <servers, as ours() gives them> <question>: the one there is, or the one chosen: PICK_ID, PICK_WHAT, PICK_VER
+	pi_n=$(grep -c . <<<"$1")
+	REPLY=1
+	if [ "$pi_n" -gt 1 ]; then
+		[ $YES = 0 ] || die "Серверов несколько: запустите без -y и выберите"
+		pi_i=0
+		while read -r pi_id pi_what pi_ver; do
+			pi_i=$((pi_i + 1))
+			case $pi_what in docker) pi_ver="$pi_ver, в Docker" ;; kept) pi_ver="удалён раньше, остались его пользователи" ;; cut) pi_ver="незаконченная установка" ;; move) pi_ver="незаконченный перенос" ;; esac
+			say "  $pi_i) sqc-$pi_id — $pi_ver"
+		done <<<"$1"
+		ask "$2 [1–$pi_n]" ''
+	fi
+	read -r PICK_ID PICK_WHAT PICK_VER <<<"$(awk -v n="$REPLY" 'NR == n' <<<"$1")"
+	[ -n "$PICK_ID" ] || die "Нет такого номера. Ничего не изменено"
+}
+
+cmd_convert() {
+	co_list=$(ours | grep -E ' (server|docker) ')
+	[ -n "$co_list" ] || { nothing_here; exit 1; }
+	pick "$co_list" "Какой перенести?"
+	[ "$PICK_VER" = "$VERSION" ] || die "На sqc-$PICK_ID версия $PICK_VER, а переносится $VERSION. Сначала обновите его: $(again update)"
+	co_what="в Docker"
+	[ "$PICK_WHAT" != docker ] || co_what="без Docker, как обычная служба"
+	inspect
+	stops 'DISK_LOW|RUNDIR_NOEXEC'
+	if [ "$PICK_WHAT" = server ]; then
+		co_why=$(docker_why <"$T/report")
+		[ -z "$co_why" ] || die "Docker здесь $co_why. Ничего не изменено"
+	fi
+	arch
+	say "sqc-$PICK_ID будет работать $co_what. Пользователи, пароли, ссылки, адрес и порты останутся прежними."
+	yes_no "Перенести? Подключения прервутся на несколько секунд и восстановятся сами. [Y/n]" y || { say "Ничего не изменено"; return 0; }
+	plan_convert "$PICK_ID" "$PICK_WHAT" "$(installed "$PICK_ID")" >"$T/up/plan"
+	run_plan
+	run_ok || exit 1
+	say "✓ sqc-$PICK_ID теперь работает $co_what"
+}
+
 cmd_uninstall() {
 	un_list=$(ours)
 	[ -n "$un_list" ] || { nothing_here; exit 1; }
-	un_n=$(grep -c . <<<"$un_list")
-	un_pick=1
-	if [ "$un_n" -gt 1 ]; then
-		[ $YES = 0 ] || die "Серверов несколько: запустите без -y и выберите"
-		un_i=0
-		while read -r un_id un_what un_ver; do
-			un_i=$((un_i + 1))
-			case $un_what in kept) un_ver="удалён раньше, остались его пользователи" ;; cut) un_ver="незаконченная установка" ;; move) un_ver="незаконченный перенос" ;; esac
-			say "  $un_i) sqc-$un_id — $un_ver"
-		done <<<"$un_list"
-		ask "Какой удалить? [1–$un_n]" ''
-		un_pick=$REPLY
-	fi
-	un_id=$(awk -v n="$un_pick" 'NR == n {print $1}' <<<"$un_list")
-	[ -n "$un_id" ] || die "Нет такого номера. Ничего не изменено"
-	[ "$(awk -v n="$un_pick" 'NR == n {print $2}' <<<"$un_list")" != move ] || die "$(moving "$un_id")"
+	pick "$un_list" "Какой удалить?"
+	un_id=$PICK_ID
+	[ "$PICK_WHAT" != move ] || die "$(moving "$un_id")"
 	# run.sh passes over a container Docker does not show, and its server would come back with Docker
 	[ ! -f "$STATE/$un_id/docker" ] || docker info >/dev/null 2>&1 || die "sqc-$un_id работает в Docker, а Docker не отвечает. Запустите его (systemctl start docker) и повторите. Ничего не изменено"
 	say "Будет удалён sqc-$un_id: сервер, веб-панель, все пользователи, пароли и настройки. Вернуть их будет нельзя."
@@ -464,7 +510,8 @@ $nh_others"
 }
 
 usage() {
-	say "Сервер CSQTT $VERSION. Команды: install, update, uninstall"
+	say "Сервер CSQTT $VERSION. Команды: install, update, convert, uninstall"
+	say "  convert         перенести сервер в Docker или обратно"
 	say "  -y              без вопросов"
 	say "  --port N        порт подключений, UDP (install)"
 	say "  --web-port N    порт веб-панели, TCP (install)"
@@ -473,11 +520,11 @@ usage() {
 
 main() {
 	# `bash -c "$(curl …)" install`, without the `--`: the word is the script's name then
-	case $0 in install | update | uninstall) set -- "$0" "$@" ;; esac
+	case $0 in install | update | convert | uninstall) set -- "$0" "$@" ;; esac
 	cmd=''
 	while [ $# -gt 0 ]; do
 		case $1 in
-		install | update | uninstall) [ -z "$cmd" ] || die "Одна команда за раз"; cmd=$1 ;;
+		install | update | convert | uninstall) [ -z "$cmd" ] || die "Одна команда за раз"; cmd=$1 ;;
 		-y | --yes) YES=1 ;;
 		--port | --web-port | --address)
 			[ -n "${2:-}" ] || die "После $1 нужно значение"

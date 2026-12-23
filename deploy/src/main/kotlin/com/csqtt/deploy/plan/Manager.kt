@@ -54,6 +54,10 @@ enum class Action {
     RESTART,
     START,
 
+    /** «Перенести в Docker» and «Вынести из Docker» (2.6.1 item 10): ours, the same store and build run the other way. */
+    INTO_DOCKER,
+    OUT_OF_DOCKER,
+
     /** «Починить»: ours, the same release again with the store kept; a broken stock 2.5 install, the same move as UPDATE. */
     REPAIR,
 
@@ -106,10 +110,10 @@ object Manager {
     /**
      * The list's entries, from the classification and the inventory it was made from (B6 verify R2: required, so no caller
      * gets the weaker list): a holder the claims do not show is found in it (a listener), and a move whose new instance cannot
-     * be made is named instead of offered.
+     * be made is named instead of offered. [docker]: the box can run ours in Docker (DockerMode.refusal is null).
      */
-    fun entries(classification: Classification, carried: Version, inv: Inventory): List<Entry> =
-        classification.installations.map { entry(it, classification, carried, inv) }
+    fun entries(classification: Classification, carried: Version, inv: Inventory, docker: Boolean = false): List<Entry> =
+        classification.installations.map { entry(it, classification, carried, inv, docker) }
 
     /**
      * Every box problem, named (B6 review F10): B14, B24, B15 and our own S1 get «Исправить»; the rest are said, never dropped,
@@ -174,7 +178,7 @@ object Manager {
     fun hasDatabase(install: Installation): Boolean =
         install.stores.any { store -> store.files.any { it in setOf("csqtt.db", "passwords.json", "passwords.json.imported") } }
 
-    private fun entry(install: Installation, classification: Classification, carried: Version, inv: Inventory): Entry {
+    private fun entry(install: Installation, classification: Classification, carried: Version, inv: Inventory, docker: Boolean): Entry {
         val compatibility = compatibility(install, carried)
         // Docker stopped: what it holds is unseen. A move would race its container back onto the port, a removal would delete
         // the store of an install that only waits for its daemon (B5 review F1)
@@ -183,7 +187,7 @@ object Manager {
             Owner.SWG_BARE, Owner.SWG_DOCKER -> Entry(install, compatibility, emptyList(), "Управляется swg-panel")
             Owner.MRTT, Owner.MRTT_BETA -> Entry(install, compatibility, emptyList(), "Другой протокол (MRTT)")
             Owner.HANDMADE, Owner.UNKNOWN -> Entry(install, compatibility, emptyList(), "Чужая установка")
-            Owner.OURS -> ours(install, compatibility, classification, carried, inv)
+            Owner.OURS -> ours(install, compatibility, classification, carried, inv, docker)
             in STOCK -> stock(install, compatibility, classification, inv)
             else -> Entry(install, compatibility, emptyList(), "Чужая установка")
         }
@@ -197,7 +201,7 @@ object Manager {
         "${held.what.replaceFirstChar { it.uppercase() }} занят: ${held.by}")
 
     private fun ours(install: Installation, compatibility: Compatibility, classification: Classification, carried: Version,
-        inv: Inventory): Entry {
+        inv: Inventory, docker: Boolean): Entry {
         // in the app's folders under a name no run takes, with names that disagree, or a container someone ran by hand: said,
         // nothing offered (P3 plan §0 item 26b, D2; the operator, 2026-12-10: «Say why, offer nothing risky»)
         val id = InstanceId.of(install, classification.installations)
@@ -225,6 +229,9 @@ object Manager {
                 Offer(Action.CONNECT, recommended = !update),
                 if (update) Offer(Action.UPDATE, recommended = true) else null,
                 Offer(Action.RESTART),
+                // on the app's own build alone: 2.6.0 has no SOCKS5 in Docker, and an update goes first anyway
+                if (installed != carried) null else if (install.containers.isNotEmpty()) Offer(Action.OUT_OF_DOCKER)
+                else if (docker) Offer(Action.INTO_DOCKER) else null,
                 Offer(Action.REMOVE),
                 purge,
             )

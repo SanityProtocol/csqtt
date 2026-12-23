@@ -23,6 +23,7 @@ import com.csqtt.deploy.plan.Proposal
 import com.csqtt.deploy.plan.ProposalRefused
 import com.csqtt.deploy.plan.Proposer
 import com.csqtt.deploy.plan.Version
+import com.csqtt.deploy.run.DockerMode
 import com.csqtt.deploy.run.UpdateRun
 import com.csqtt.deploy.ssh.PrivilegeFailure
 import com.csqtt.deploy.ssh.SshFailure
@@ -373,7 +374,7 @@ internal class ServerBox private constructor(
             }
             return ServerBox(
                 report, preflight, PreflightRules.verdicts(preflight, nowEpochSeconds), inventory, classification,
-                Manager.entries(classification, carried, inventory), Manager.boxIssues(classification), carried, draft, noDraft,
+                Manager.entries(classification, carried, inventory, docker = DockerMode.refusal(preflight) == null), Manager.boxIssues(classification), carried, draft, noDraft,
                 nowEpochSeconds,
             )
         }
@@ -759,6 +760,8 @@ internal object InstanceViews {
             Action.UPDATE_FROM_21 -> "Обновить до ${carried.major}.${carried.minor}" to null
             Action.RESTART -> "Перезапустить" to null
             Action.START -> "Запустить" to null
+            Action.INTO_DOCKER -> "Перенести в Docker" to "пользователи и ссылки сохранятся"
+            Action.OUT_OF_DOCKER -> "Вынести из Docker" to "пользователи и ссылки сохранятся"
             Action.REPAIR, Action.REBUILD_MANIFEST -> "Починить" to null
             Action.JOURNAL -> "Журнал" to "на сервере ничего не меняется"
             // only a server of ours comes back by «Восстановить»: what is left of another install is removed, no more
