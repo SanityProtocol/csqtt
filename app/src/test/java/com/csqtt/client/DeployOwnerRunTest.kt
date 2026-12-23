@@ -1077,6 +1077,49 @@ class DeployOwnerRunTest {
     }
 
     @Test
+    fun `a server moves into Docker and back, and an undone move says it works as before`() {
+        val url = "https://github.com/SanityProtocol/csqtt/releases/download/v2.6.0/csqtt-rootfs-amd64.tar.gz"
+        fun box(docker: Boolean, reach: String = "host=github.com|url=$url") = Reports.report(more = Reports.ours("0a1b2c", 1).map { line ->
+            when {
+                !docker -> line
+                line.startsWith("CSQTT_INV|unit|") -> "CSQTT_INV|ctr|id=c0ffee|name=sanity-csqtt-0a1b2c|image=sanity-csqtt:2.6.0-0123abcd|state=running|pid=4242|restarts=0|exit=0|" +
+                    "policy=unless-stopped|net=host|labels=|flags=--listen 0.0.0.0:41111 --web-port 41222 --config-dir /var/lib/sanityprotocol/csqtt/0a1b2c --instance sqc-0a1b2c " +
+                    "--iface sqc1 --instance-slot 1 --host-tuning off|mounts=/var/lib/sanityprotocol/csqtt/0a1b2c:/var/lib/sanityprotocol/csqtt/0a1b2c|runtime=docker"
+                else -> line.replace("env,manifest.json", "env,manifest.json,docker")
+            }
+        } + "CSQTT_PRE|reach|$reach|dns=1|https=ok") {
+            if (it.startsWith("CSQTT_PRE|docker|")) "CSQTT_PRE|docker|bin=/usr/bin/docker|version=27.3.1|flavour=docker-ce|enabled=enabled|active=active|rootless=0" else it
+        }
+        fun offered(owner: DeployOwner) = InstanceViews.of((owner.states.value[3] as VpsState.Checked).box, 3, "203.0.113.5", emptyList()).single().more.map { it.action }
+        // the row's own question, agreed to
+        fun move(owner: DeployOwner, action: com.csqtt.deploy.plan.Action) = (owner.states.value[3] as VpsState.Checked).box.let { b ->
+            owner.run(3, Confirmations.of(b, InstanceViews.of(b, 3, "203.0.113.5", emptyList()).single(), action, 0, "203.0.113.5")!!.request)
+        }
+
+        val owner = checked(box(docker = false))
+        assertTrue(com.csqtt.deploy.plan.Action.INTO_DOCKER in offered(owner) && com.csqtt.deploy.plan.Action.OUT_OF_DOCKER !in offered(owner))
+        server.reports = ArrayDeque(listOf(box(docker = false), box(docker = true)))
+        assertTrue(move(owner, com.csqtt.deploy.plan.Action.INTO_DOCKER))
+        assertEquals("Перенесён в Docker", RunTexts.title(said(owner)))
+        assertEquals(url, server.reaches.first().first())
+        assertEquals("convert" to "docker", server.started.last().second.let { it.action to it.values["mode"] })
+        assertTrue(com.csqtt.deploy.plan.Action.OUT_OF_DOCKER in offered(owner) && com.csqtt.deploy.plan.Action.INTO_DOCKER !in offered(owner))
+
+        server.reports = ArrayDeque(listOf(box(docker = true), box(docker = false)))
+        assertTrue(move(owner, com.csqtt.deploy.plan.Action.OUT_OF_DOCKER))
+        assertEquals("Вынесен из Docker", RunTexts.title(said(owner)))
+        assertEquals("convert" to "systemd", server.started.last().second.let { it.action to it.values["mode"] })
+
+        // undone: the cause in Russian, and that the server works
+        server.reports = ArrayDeque(listOf(box(docker = false)))
+        server.result = { RunResult("failed-rolled-back", "roll back", "sqc-0a1b2c does not serve in its new mode: its container sanity-csqtt-0a1b2c is not running: exec format error", "") }
+        assertTrue(move(owner, com.csqtt.deploy.plan.Action.INTO_DOCKER))
+        val undone = ended(owner).end
+        assertEquals("convert", undone.action)
+        assertEquals("Сервер работает как прежде, его база не тронута.", RunTexts.left(undone))
+    }
+
+    @Test
     fun `a process that died between a result's two writes shows the result, and follows nothing`() {
         val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
         server.result = { RunResult("failed-rolled-back", "verify", "the panel answered 502", "") }
