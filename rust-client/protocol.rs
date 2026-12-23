@@ -118,7 +118,7 @@ pub fn parse_config_response(response: &[u8]) -> Result<ConfigResponse> {
             "device_limit" => bail!("FATAL_AUTH: достигнут лимит устройств для этого пароля"),
             // card p3-controls-server: every place of the key is held by a device bound to it, or the owner unbound this one less than
             // ten minutes ago; only a client that says `o1` gets it
-            "device_bound" => bail!("FATAL_AUTH: у этого ключа нет места для этого устройства; место освобождает владелец сервера"),
+            "device_bound" => bail!("FATAL_AUTH: у этого ключа нет места для этого устройства: его освобождает владелец сервера, а отвязанное устройство принимается снова через 10 минут"),
             "protocol_mismatch" => bail!(
                 "FATAL_PROTOCOL: клиент и сервер используют разные версии протокола; выполните деплой из этой версии приложения"
             ),
@@ -463,7 +463,7 @@ mod tests {
     #[test]
     fn a_key_bound_to_other_devices_stops_the_run_with_its_own_text() {
         let error = parse_config_response(b"DENIED:device_bound").unwrap_err().to_string();
-        assert_eq!(error, "FATAL_AUTH: у этого ключа нет места для этого устройства; место освобождает владелец сервера");
+        assert_eq!(error, "FATAL_AUTH: у этого ключа нет места для этого устройства: его освобождает владелец сервера, а отвязанное устройство принимается снова через 10 минут");
     }
 
     #[test]

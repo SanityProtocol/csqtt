@@ -9828,7 +9828,7 @@ const PANEL_HTML: &str = concat!(
   "template_domains": true,          // готовый список RU доменов (только для "blacklist")
   "ip_mode": "blacklist",            // адреса (или "ip_is_whitelist")
   "ips": ["1.2.3.4/32", "1.2.3.4-1.2.3.255"],
-  "forced": false,                   // задано сервером: действует, что бы ни выбрал пользователь; пустым быть не может
+  "forced": false,                   // задано сервером: в приложениях, которые соблюдают ограничения, действует, что бы ни выбрал пользователь; пустым быть не может
   "assigned_groups": ["group_id"],   // или "target_group_ids"
   "assigned_clients": ["password"]   // или "target_client_passwords"
 }</code></pre>
@@ -15560,6 +15560,7 @@ pub(crate) mod tests {
             let sent = value.map(|value| value.to_string()).unwrap_or_default();
             super::client_unbind(State(state()), Path("alice-password-1".to_owned()), sent.into())
         };
+        let unbind_raw = |sent: &'static str| super::client_unbind(State(state()), Path("alice-password-1".to_owned()), sent.into());
         // the old call, with no body, ends the key's sessions and unbinds nothing
         assert_eq!(unbind(None).await.status(), ok);
         assert_eq!(on(), [3]);
@@ -15578,6 +15579,7 @@ pub(crate) mod tests {
         assert!(app.db.read().await.passwords["alice-password-1"].bound.is_empty());
         assert_eq!(unbind(Some(serde_json::json!({"anything": 1}))).await.status(), ok, "a body that names nothing: the old call");
         assert_eq!(on(), [3]);
+        assert_eq!(unbind_raw("{\"device\": \"00").await.status(), ok, "nor does a body that is no JSON: the old call, which reads none");
 
         // the group's admin: their own group's keys only
         app.db.write().await.bind_device("bob-password-001", 0xb, true, 2_000);
@@ -15604,6 +15606,8 @@ pub(crate) mod tests {
         assert_eq!(update(serde_json::json!({"direct_domains": []})).await.status(), bad, "nothing left to force");
         assert_eq!(update(serde_json::json!({"direct_domains": [], "forced": false})).await.status(), ok);
         assert!(!app.db.read().await.routing_rules[&id].forced);
+        // the store holds the rule's last mark, not its first (the save waits for the writer)
+        assert!(!crate::model::load_database(&app.config_dir).unwrap().routing_rules[&id].forced);
         let _ = std::fs::remove_dir_all(&app.config_dir);
     }
 
