@@ -219,7 +219,11 @@ class OneLinerTest {
         assertTrue(commanded("'0a1b2c server 2.6.1'", "cmd_convert", "\n", "VERSION=2.6.1").runs().single().let { "action=convert id=0a1b2c" in it && "mode=docker" in it })
         assertEquals(emptyList<String>(), commanded("'0a1b2c server 2.6.1'", "cmd_convert", "n\n", "VERSION=2.6.1").runs())
         // Docker is off: said before the question
-        for (up in listOf(0, 3)) assertEquals(up == 3, commanded("'0a1b2c server 2.6.1'", "cmd_convert", "n\n", "VERSION=2.6.1; systemctl() { return $up; }").toString().contains("Docker сейчас выключен"))
+        fun docker(active: Int, enabled: Int) = commanded("'0a1b2c server 2.6.1'", "cmd_convert", "n\n",
+            "VERSION=2.6.1; systemctl() { case \$1 in is-active) return $active ;; *) return $enabled ;; esac; }").filter { it.startsWith("Docker ") }
+        assertEquals(listOf("Docker сейчас выключен: он будет запущен и станет включаться при загрузке VPS."), docker(3, 1))
+        assertEquals(listOf("Docker станет включаться при загрузке VPS."), docker(0, 1))
+        assertEquals(emptyList<String>(), docker(0, 0))
         assertTrue(commanded("'0a1b2c server 2.6.1' '0a1b2d docker 2.6.1'", "cmd_convert", "2\ny\n", "VERSION=2.6.1").runs().single().endsWith("mode=systemd"))
         assertEquals(emptyList<String>(), commanded("'0a1b2c server 2.6.0'", "cmd_convert", "y\n", "VERSION=2.6.1").runs())
         assertEquals(emptyList<String>(), commanded("'0a1b2c kept 2.6.1'", "cmd_convert", "y\n", "VERSION=2.6.1").runs())

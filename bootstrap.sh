@@ -474,8 +474,10 @@ cmd_convert() {
 		[ -z "$co_why" ] || die "Docker здесь $co_why. Ничего не изменено"
 	fi
 	arch
-	[ "$PICK_WHAT" = docker ] || { systemctl is-active --quiet docker.service && systemctl is-enabled --quiet docker.service; } ||
-		say "Docker сейчас выключен: он будет запущен и станет включаться при загрузке VPS."
+	if [ "$PICK_WHAT" = server ]; then
+		if ! systemctl is-active --quiet docker.service; then say "Docker сейчас выключен: он будет запущен и станет включаться при загрузке VPS."
+		elif ! systemctl is-enabled --quiet docker.service; then say "Docker станет включаться при загрузке VPS."; fi
+	fi
 	say "sqc-$PICK_ID будет работать $co_what. Пользователи, пароли, ссылки, адрес и порты останутся прежними."
 	yes_no "Перенести? Подключения прервутся на несколько секунд и восстановятся сами. [Y/n]" y || { say "Ничего не изменено"; return 0; }
 	plan_convert "$PICK_ID" "$PICK_WHAT" "$(installed "$PICK_ID")" >"$T/up/plan"

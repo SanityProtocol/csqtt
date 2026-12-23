@@ -2119,8 +2119,9 @@ cv_guard_rm() {
 	systemctl disable "${CV_GUARD##*/}" >/dev/null 2>&1
 	rm -f "$CV_GUARD"
 }
-# all is done; but what a silent Docker left (a container, images) is the next settle's
-cv_guard_done() { [ -e "$RUN_DIR/silent" ] || cv_guard_rm; }
+cv_again() { systemd-run --quiet --collect --on-active=60 systemctl start --no-block "${CV_GUARD##*/}" >/dev/null 2>&1; }
+# all is done; but a silent Docker keeps what it was told to remove, and may yet start the container it was told to: again then
+cv_guard_done() { if [ -e "$RUN_DIR/silent" ]; then cv_again; else cv_guard_rm; fi; }
 
 # cv_env: the env as both readers read it alike: systemd takes double quotes off a value, Docker keeps them (a server moved from
 # a stock install has them). Prints the key whose value has no such form, or nothing; the file is written only
@@ -2274,25 +2275,40 @@ cmd_settle() {
 	cv_load
 	# (removed since, by a run that went on past a settle that failed)
 	[ -f "$in_state/manifest.json" ] && [ ! -f "$in_state/unit.saved" ] || { cv_guard_rm; exit 0; }
+	# Docker went silent on this move and still is: a server that is in Docker, or runs without it, waits for it with one question
+	# a minute and no line in the log. (One that is stopped or gone is not waited for)
+	if [ -e "$RUN_DIR/silent" ] && { [ "$(cv_mode)" = docker ] || cv_running systemd; } && systemctl is-active --quiet docker.service && ! dk_answers; then
+		cv_again
+		exit 0
+	fi
 	cv_bound
 	cs_why=$(cat "$RUN_DIR/why" 2>/dev/null)
 	cs_why=${cs_why:-the move was cut off}
-	run_phase recover 90
+	[ -e "$RUN_DIR/said" ] || run_phase recover 90
 	if [ -f "$MF" ]; then
 		MF_OBJECTS=$(mf_objects_of "$MF" | mf_objects_ours "$cv_id") MF_HOST=$(mf_host_of "$MF")
 	fi
 	if [ "$(cv_mode)" = "$cv_to" ]; then
 		cv_running "$cv_to" || cv_up "$cv_to"
 		cv_finish
+		cs_once ok
 		run_result ok "" "the move cut off before is finished: read the connection back"
 	fi
 	cv_undo
 	if [ -n "$cv_why" ]; then
 		# nothing serves (Docker down, a full disk): again in a minute, until it does
-		cv_running "$cv_from" || systemd-run --quiet --collect --on-active=60 systemctl start --no-block "${CV_GUARD##*/}" >/dev/null 2>&1
-		run_result failed-not-rolled-back "$cs_why; the rollback did not serve either: $cv_why" "read its journal («Журнал»)"
+		cv_running "$cv_from" || cv_again
+		cs_why="$cs_why; the rollback did not serve either: $cv_why"
+		cs_once "$cs_why"
+		run_result failed-not-rolled-back "$cs_why" "read its journal («Журнал»)"
 	fi
+	cs_once "back: $cs_why"
 	run_result failed-rolled-back "$cs_why" "it runs as it did before"
+}
+# cs_once <end>: ends here when the try before this one ended the same: each end is one line in the log, not one a try
+cs_once() {
+	[ "$(cat "$RUN_DIR/said" 2>/dev/null)" != "$1" ] || exit 0
+	(umask 077 && printf '%s\n' "$1" >"$RUN_DIR/said")
 }
 
 # ── remove-foreign: a stock systemd install (P2-PLAN §3 B11b; APP-PLAN §6.10; M-116, M-120, M-126, M-131) ────────────────

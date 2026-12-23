@@ -121,7 +121,7 @@ class ConvertTest {
 
     /** cmd_settle on a convert to [to] cut off with the docker file [there] or not; [olds]: whether the old one starts. */
     private fun settle(to: String, there: Boolean, olds: Boolean = true, runs: Boolean = false, more: String = ""): List<String> = sh(
-        listOf("cmd_settle", "cv_load", "cv_mode", "cv_undo", "cv_finish", "cv_guard_done").joinToString("") { function(it) } +
+        listOf("cmd_settle", "cv_load", "cv_mode", "cv_undo", "cv_finish", "cv_guard_done", "cv_again", "cs_once").joinToString("") { function(it) } +
             "to=$to olds=$olds there=$there runs=$runs\n" + SETTLE.replace("cmd_settle r", "$more\ncmd_settle r"))
 
     @Test
@@ -148,8 +148,21 @@ class ConvertTest {
             settle("docker", there = false, runs = true, more = "cv_verify() { echo deaf; }"))
         // a run that undid itself and could not: its cause is the one said
         assertEquals("failed-rolled-back the port is taken", settle("docker", there = false, more = "echo 'the port is taken' >\"\$d/why\"").last())
-        // Docker went silent on the way: what it kept is a later settle's
-        assertEquals("guarded", settle("docker", there = false, more = "cv_bound() { : >\"\$d/silent\"; }").last())
+        // the same end a minute later adds no line to the log
+        assertEquals(1, settle("systemd", there = true, olds = false, more = "(cmd_settle r)").count { it.startsWith("failed") })
+        assertEquals(1, settle("docker", there = false, more = "cv_bound() { : >\"\$d/silent\"; }; dk_answers() { :; }; (cmd_settle r)").count { it.startsWith("failed") })
+        // Docker went silent on the way, before the commit or after it: what it kept is the guard's, started again in a minute
+        for ((to, end) in listOf("docker" to "failed-rolled-back the move was cut off", "systemd" to "ok ")) {
+            assertEquals(to, listOf("again", end, "guarded"), settle(to, there = false, more = "cv_bound() { : >\"\$d/silent\"; }").takeLast(3))
+        }
+        // still silent: asked again in a minute, with nothing done and nothing said; one that answers, or is gone, is dealt with
+        val silent = ": >\"\$d/silent\"; cv_bound() { rm -f \"\$d/silent\"; }; dk_answers() { return 1; }"
+        assertEquals(listOf("again"), settle("docker", there = false, runs = true, more = silent))
+        assertEquals(listOf("again"), settle("systemd", there = true, more = silent))
+        assertEquals("failed-rolled-back the move was cut off", settle("docker", there = false, runs = true, more = "$silent; dk_answers() { :; }").last())
+        assertEquals("failed-rolled-back the move was cut off", settle("docker", there = false, runs = true, more = "$silent; systemctl() { return 3; }").last())
+        // nothing serves: Docker is not waited for
+        assertTrue("up systemd" in settle("docker", there = false, runs = false, more = silent))
         // removed since: nothing is made of it again
         assertEquals(emptyList<String>(), settle("systemd", there = false, more = "rm \"\$d/state/manifest.json\""))
     }
