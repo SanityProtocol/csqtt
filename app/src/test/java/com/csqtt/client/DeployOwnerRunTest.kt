@@ -104,6 +104,13 @@ class DeployOwnerRunTest {
         val panels = java.util.concurrent.CopyOnWriteArrayList<SwgPanel>()
         override suspend fun swgPanels(): List<SwgPanel> = panels.toList()
 
+        /** The login of a master's install, kept before it starts, and how each was settled. */
+        var swgPw = ""
+        val settled = java.util.concurrent.CopyOnWriteArrayList<Boolean>()
+        override suspend fun swgPending(vps: Int, login: String, password: String): Boolean { swgPw = password; return true }
+        override suspend fun swgPendingPassword(vps: Int): String = swgPw
+        override suspend fun settleSwg(vps: Int, ok: Boolean) { settled += ok; swgPw = "" }
+
         /** swgPanel's profiles (card p3-swg-connect): the ones written, by the ref they carry. */
         val swgWritten = java.util.concurrent.CopyOnWriteArrayList<SwgRef>()
 
@@ -748,6 +755,106 @@ class DeployOwnerRunTest {
         val end = (owner.states.value[3] as? VpsState.Ended)?.end ?: said(owner)
         assertTrue("five drops, more than retryPausesMs's two, and still its result: $end", end.ok)
         assertEquals("the first try and the five after it", 6, server.opens.get())
+    }
+
+    /** 2.6.1 item 31: a server that does not come back is not waited for longer than the user wants, in this process or the next. */
+    @Test
+    fun `«Не ждать» ends the wait for a server that does not answer, and what was cut off by a reboot is asked again`() {
+        val swg = "CSQTT_PRE|swg|panel=bare|panel_state=active|node=bare|node_state=active|version=1.8.12|domain=203.0.113.5|port=443|" +
+            "base=|panel_url=http://127.0.0.1:8088|node_key=|recovery=0"
+        val removal = RunRequest(Work.SwgUninstall, swg = SwgSpec(keepData = false))
+        val owner = checked(Reports.report(more = listOf(swg)), CoroutineScope(Dispatchers.IO))
+        await("checked") { owner.states.value[3] is VpsState.Checked }
+        owner.swgRetryPausesMs = List(40) { 300L }
+        server.attach = { _, emit ->
+            emit(RunEvent.Phase("uninstall"))
+            emit(RunEvent.Beat("the swgPanel uninstaller: quiet 12, stoppable"))
+            throw SshError(SshFailure.TIMEOUT, "no answer")
+        }
+        assertTrue(owner.run(3, removal))
+        await("the link lost") { (owner.states.value[3] as? VpsState.Running)?.run?.lost == true }
+        val waiting = (owner.states.value[3] as VpsState.Running).run
+        assertEquals("what the server said of its silence is old news", null to null, waiting.quiet to waiting.waitingFor)
+        owner.stopWaiting(3)
+        val left = ended(owner).end
+        assertEquals(RunEnd.LOST to "Вы решили не ждать", left.kind to left.cause)
+        val opens = server.opens.get()
+        Thread.sleep(900)
+        assertEquals("no more sign-ins", opens, server.opens.get())
+        assertTrue("nothing asked of the run on the server", server.cancels.isEmpty())
+
+        // the next process follows it again, and is told the same
+        val next = owner(CoroutineScope(Dispatchers.IO))
+        next.swgRetryPausesMs = List(40) { 300L }
+        await("followed again") { (next.states.value[3] as? VpsState.Running)?.run?.lost == true }
+        // (between two tries the link may just have been made: the button is not there then)
+        await("left") { next.stopWaiting(3); (next.states.value[3] as? VpsState.Ended)?.end?.kind == RunEnd.LOST }
+
+        // the server is back after a reboot, with no run at work: cut off, and asked again
+        server.attach = { _, _ -> Attached.Interrupted }
+        next.followAgain(3)
+        await("cut off") { (next.states.value[3] as? VpsState.Ended)?.end?.kind == RunEnd.INTERRUPTED }
+        val cut = ended(next).end
+        assertTrue(cut.repeats && RunTexts.left(cut)!!.endsWith("«Повторить» доделает начатое."))
+        server.attach = null
+        assertTrue(next.run(3, cut.request))
+        await("asked again") { server.started.size == 2 }
+        assertEquals("swg-uninstall", server.started.last().second.action)
+    }
+
+    /** 2.6.1 item 31: the install went through while the phone could not reach the server: «Не ждать», then a check, and its panel is there. */
+    @Test
+    fun `after «Не ждать» a check finds the panel the install made, and its login is kept`() {
+        val owner = checked(scope = CoroutineScope(Dispatchers.IO))
+        await("checked") { owner.states.value[3] is VpsState.Checked }
+        owner.swgRetryPausesMs = List(40) { 300L }
+        server.attach = { _, emit ->
+            emit(RunEvent.Phase("swg install"))
+            throw SshError(SshFailure.TIMEOUT, "no answer")
+        }
+        val master = com.csqtt.deploy.run.SwgMaster("203.0.113.5", 443, false, "admin482", "helsinki", "203.0.113.5", docker = false)
+        assertTrue(owner.run(3, RunRequest(Work.SwgInstall, swg = SwgSpec(master = master)), swgPassword = "S3CRET-pw"))
+        await("the link lost, and not waited for") { owner.stopWaiting(3); (owner.states.value[3] as? VpsState.Ended)?.end?.kind == RunEnd.LOST }
+        assertTrue("the login waits for the server to be seen", writes.settled.isEmpty() && writes.swgPw == "S3CRET-pw")
+        server.reports = ArrayDeque(listOf(Reports.report(more = listOf("CSQTT_PRE|swg|panel=bare|panel_state=active|node=bare|node_state=active|" +
+            "version=1.8.12|domain=203.0.113.5|port=443|base=|panel_url=http://127.0.0.1:8088|node_key=|recovery=0"))))
+        owner.check(3)
+        await("the list, with the panel") { (owner.states.value[3] as? VpsState.Checked)?.box?.swg?.role == com.csqtt.deploy.inspect.SwgHost.Role.MASTER }
+        await("its login kept") { writes.settled.toList() == listOf(true) }
+    }
+
+    /** 2.6.1 item 31: a silent installer may be stopped, and the card says so; it is not said to undo anything. */
+    @Test
+    fun `a silent swgPanel installer is said and may be stopped`() {
+        val said = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val swg = "CSQTT_PRE|swg|panel=bare|panel_state=active|node=bare|node_state=active|version=1.8.12|domain=203.0.113.5|port=443|" +
+            "base=|panel_url=http://127.0.0.1:8088|node_key=|recovery=0"
+        val owner = checked(Reports.report(more = listOf(swg)), CoroutineScope(Dispatchers.IO))
+        await("checked") { owner.states.value[3] is VpsState.Checked }
+        val stopped = RunResult("failed-not-rolled-back", "uninstall", "swgPanel's uninstaller was stopped as asked", "try again")
+        server.attach = { _, emit ->
+            emit(RunEvent.Phase("uninstall"))
+            emit(RunEvent.Beat("the swgPanel uninstaller: quiet 6"))
+            assertFalse((owner.states.value[3] as VpsState.Running).run.cancellable)
+            emit(RunEvent.Beat("the swgPanel uninstaller: quiet 12, stoppable"))
+            said.countDown()
+            release.await(10, TimeUnit.SECONDS)
+            Attached.Done(stopped)
+        }
+        assertTrue(owner.run(3, RunRequest(Work.SwgUninstall, swg = SwgSpec(keepData = false))))
+        assertTrue(said.await(10, TimeUnit.SECONDS))
+        val view = (owner.states.value[3] as VpsState.Running).run
+        assertTrue(view.cancellable && view.installing)
+        assertEquals(Quiet(12, true), view.quiet)
+        owner.cancelRun(3)
+        await("told") { server.cancels.size == 1 }
+        assertTrue(log.all.toString(), log.all.any { it.startsWith("Остановка: установщик swgPanel") } && log.all.none { it.startsWith("Отмена:") })
+        release.countDown()
+        await("its end") { owner.states.value[3] is VpsState.Ended }
+        val end = ended(owner).end
+        assertEquals("Удаление остановлено" to "Начатое осталось на сервере: «Повторить» доделает его.", RunTexts.title(end) to RunTexts.left(end))
+        assertEquals("", RunTexts.shownCause(end))
     }
 
     @Test

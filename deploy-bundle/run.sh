@@ -125,7 +125,8 @@ cmd_cancel() {
 		csqtt_end
 		exit 0
 	fi
-	if [ -e "$rc_dir/switching" ]; then
+	# (swgPanel's installer that has gone quiet may be stopped: swg_watch)
+	if [ -e "$rc_dir/switching" ] && [ ! -e "$rc_dir/stoppable" ]; then
 		csqtt_emit CANCEL refused "the switch has begun: the run finishes or undoes itself"
 		csqtt_end
 		exit 0
@@ -180,7 +181,14 @@ run_beat_start() {
 	(while :; do
 		sleep 5
 		rb_what=$1
-		case $1 in *lock*) rb_who=$(apt_lock_holder); [ -z "$rb_who" ] || rb_what="$1: $rb_who" ;; esac
+		case $1 in
+		*lock*) rb_who=$(apt_lock_holder); [ -z "$rb_who" ] || rb_what="$1: $rb_who" ;;
+		# swgPanel's own programs (swg_stream): how long they have written nothing, and whether a stop would be taken now
+		"the swgPanel "*)
+			rb_q=$(swg_quiet)
+			[ "$rb_q" -lt 300 ] || rb_what="$1: quiet $((rb_q / 60))"
+			[ ! -e "$RUN_DIR/stoppable" ] || rb_what="$rb_what, stoppable" ;;
+		esac
 		csqtt_emit BEAT "$rb_what" >>"$RUN_LOG"
 	done) &
 	RUN_BEAT=$!
@@ -3047,22 +3055,81 @@ swg_fetch() {
 # swgPanel's installer, its output streamed into the log as it comes (a run_cmd keeps it until the end; an install takes
 # minutes), colours off, every secret redacted (the secrets read in BEGIN: with an empty first file, `NR == FNR` would take
 # every line of the output for a secret); its exit status in $RUN_DIR/rc. Debian's and Ubuntu's awk is mawk, which reads a pipe
-# in blocks until its end unless told `-W interactive` (the review's ES2: a whole install's log came at its end, or never)
+# in blocks until its end unless told `-W interactive` (the review's ES2: a whole install's log came at its end, or never).
+# It runs in a session of its own, watched while it runs (swg_watch): one that was stopped leaves $RUN_DIR/cut
 swg_stream() {
 	run_emit STEP "$RUN_STEP" "$(printf '%s\n' "$*" | run_redact)"
 	(umask 077 && : >"$RUN_DIR/rc")
+	rm -f "$RUN_DIR/cut" "$RUN_DIR/drained" "$RUN_DIR/pgid" "$RUN_DIR/stoppable"
+	run_up >"$RUN_DIR/heard"
 	ss_awk='awk'
 	awk -W version 2>/dev/null | grep -q mawk && ss_awk='awk -W interactive'
 	# shellcheck disable=SC2086 # $ss_awk is the command and its option, split on purpose
-	{ "$@" </dev/null 2>&1; echo $? >"$RUN_DIR/rc"; } |
+	{ setsid -w /bin/sh -c 'echo $$ >"$0"; exec "$@"' "$RUN_DIR/pgid" "$@" </dev/null 2>&1; echo $? >"$RUN_DIR/rc"; } |
 		$ss_awk -v f="$RUN_DIR/secrets" 'BEGIN {while ((getline l < f) > 0) {i = index(l, "="); if (i && length(l) > i) s[++n] = substr(l, i + 1)}}
 			{gsub(/\033\[[0-9;]*[A-Za-z]/, ""); gsub(/\r/, "")
 			 for (k = 1; k <= n; k++) {while ((p = index($0, s[k])) > 0) $0 = substr($0, 1, p - 1) "***" substr($0, p + length(s[k]))}
 			 print; fflush()}' |
-		while IFS= read -r ss_l || [ -n "$ss_l" ]; do csqtt_emit OUT "$ss_l" >>"$RUN_LOG"; done
+		{ while IFS= read -r ss_l || [ -n "$ss_l" ]; do csqtt_emit OUT "$ss_l" >>"$RUN_LOG"; run_up >"$RUN_DIR/heard"; done
+			: >"$RUN_DIR/drained"; } &
+	swg_watch
 	ss_rc=$(cat "$RUN_DIR/rc" 2>/dev/null)
-	rm -f "$RUN_DIR/rc"
+	rm -f "$RUN_DIR/rc" "$RUN_DIR/heard" "$RUN_DIR/drained" "$RUN_DIR/pgid" "$RUN_DIR/stoppable"
 	return "${ss_rc:-1}"
+}
+
+# A silent installer (2.6.1 item 31: a user's install stood at 30 % for an hour, with no way out). Nothing here tells a hung
+# installer from a slow one but the time it writes nothing, so nothing is stopped by itself: after SWG_QUIET_ASK seconds the
+# user may stop it (the operator, 2026-12-23). Never while a package manager works, whose lock says so.
+SWG_QUIET_ASK=600
+
+# seconds since the box started (the wall clock of a new VPS may jump)
+run_up() {
+	read -r ru_s _ </proc/uptime
+	echo "${ru_s%%.*}"
+}
+
+# seconds since the program's last line, or since a package manager last worked
+swg_quiet() {
+	sq_at=$(cat "$RUN_DIR/heard" 2>/dev/null)
+	# (none yet, or a line is being noted this moment: not silent)
+	[ -n "$sq_at" ] || { echo 0; return 0; }
+	echo $(($(run_up) - sq_at))
+}
+
+# until the program's output has ended; stops it when the user asked while they might (cmd_cancel takes that only once
+# $RUN_DIR/stoppable is there; a line that comes after it does not undo it)
+swg_watch() {
+	sw_i=0
+	until [ -e "$RUN_DIR/drained" ]; do
+		sleep 1
+		sw_i=$((sw_i + 1))
+		[ $((sw_i % 5)) = 0 ] || continue
+		sw_asked=''
+		[ ! -e "$RUN_DIR/cancel" ] || [ ! -e "$RUN_DIR/stoppable" ] || sw_asked=1
+		if [ -n "$(apt_lock_holder)" ]; then
+			run_up >"$RUN_DIR/heard"
+			[ -n "$sw_asked" ] || rm -f "$RUN_DIR/stoppable"
+		elif [ -n "$sw_asked" ]; then
+			swg_cut
+			return 0
+		elif [ "$(swg_quiet)" -ge "$SWG_QUIET_ASK" ]; then : >"$RUN_DIR/stoppable"
+		else rm -f "$RUN_DIR/stoppable"; fi
+	done
+}
+
+# the program and all it started, told to end, then made to; what of its output is still on its way gets a moment
+swg_cut() {
+	: >"$RUN_DIR/cut"
+	sc_g=$(cat "$RUN_DIR/pgid" 2>/dev/null)
+	[ -n "$sc_g" ] || return 0
+	kill -s TERM -- "-$sc_g" 2>/dev/null
+	sc_i=0
+	while kill -s 0 -- "-$sc_g" 2>/dev/null && [ $sc_i -lt 20 ]; do sleep 1; sc_i=$((sc_i + 1)); done
+	kill -s KILL -- "-$sc_g" 2>/dev/null
+	sc_i=0
+	until [ -e "$RUN_DIR/drained" ] || [ $sc_i -ge 10 ]; do sleep 1; sc_i=$((sc_i + 1)); done
+	return 0
 }
 
 # root's own home for swgPanel's scripts: the run's transient unit has no HOME, and acme.sh, which a master's installer sets
@@ -3119,6 +3186,7 @@ action_swg_install() {
 	swg_stream bash "$RUN_DIR/bootstrap.sh" "$si_word" "$si_role" -on-conflict abort || si_rc=$?
 	run_beat_stop
 	rm -f "$RUN_DIR/bootstrap.sh"
+	[ ! -e "$RUN_DIR/cut" ] || run_result failed-not-rolled-back "swgPanel's installer was stopped as asked" "try again: the installer finishes what it began"
 	# the status says it all (swgPanel's W1): 0 = the panel answers and the node's first sync went through, 3 = installed and
 	# not working (its reason from the result file); the file holds no more the app needs (it set the login itself). A failure
 	# is said at the step it happened in.
@@ -3177,6 +3245,7 @@ action_swg_uninstall() {
 	swg_stream bash "$RUN_DIR/bootstrap.sh" uninstall --yes || su_rc=$?
 	run_beat_stop
 	rm -f "$RUN_DIR/bootstrap.sh"
+	[ ! -e "$RUN_DIR/cut" ] || run_result failed-not-rolled-back "swgPanel's uninstaller was stopped as asked" "try again"
 	run_phase result 95
 	su_left=''
 	for su_u in swg-panel-server swg-noded; do

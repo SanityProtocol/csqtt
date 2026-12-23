@@ -143,12 +143,16 @@ class SwgInstallTest {
 
     private fun fn(name: String) = "$name() {" + script.substringAfter("\n$name() {").substringBefore("\n}\n") + "\n}\n"
 
+    /** swg_stream with what watches it (2.6.1 item 31); [quietAsk]: the seconds of silence after which a stop is taken. */
+    private fun stream(quietAsk: Int = 600) = "SWG_QUIET_ASK=$quietAsk\n" +
+        listOf("apt_lock_holder", "run_up", "swg_quiet", "swg_watch", "swg_cut", "swg_stream").joinToString("") { fn(it) }
+
     private fun sh(dir: File, body: String): Pair<Int, String> {
         val f = File(dir, "t.sh")
         f.writeText(Bundle.bytes("lib/marker.sh").toString(Charsets.UTF_8) + "RUN_DIR=${dir.path} RUN_LOG=${dir.path}/log RUN_STEP=\"swg install\"\n" +
             fn("run_redact") + fn("run_emit") + body)
         val proc = ProcessBuilder("sh", f.path).directory(dir).redirectErrorStream(true).start()
-        assertTrue(proc.waitFor(30, TimeUnit.SECONDS))
+        assertTrue(proc.waitFor(60, TimeUnit.SECONDS))
         return proc.exitValue() to proc.inputStream.bufferedReader().readText()
     }
 
@@ -157,7 +161,7 @@ class SwgInstallTest {
         val dir = kotlin.io.path.createTempDirectory("swg-stream").toFile()
         try {
             File(dir, "secrets").writeText("pass=S3CRET-pw\n")
-            val (rc, out) = sh(dir, fn("swg_stream") +
+            val (rc, out) = sh(dir, stream() +
                 "swg_stream sh -c 'printf \"\\033[0;32m✓\\033[0m login admin482 / S3CRET-pw\\r\\nsecond\\n\"; exit 3'; echo \"rc=\$?\"\n")
             assertEquals(out, 0, rc)
             assertTrue("rc=3" in out, out)
@@ -168,8 +172,66 @@ class SwgInstallTest {
             // no secrets file at all (an uninstall carries none): every line still passes, none taken for a secret
             File(dir, "secrets").delete()
             File(dir, "log").delete()
-            sh(dir, fn("swg_stream") + "swg_stream sh -c 'echo one; echo two'\n")
+            sh(dir, stream() + "swg_stream sh -c 'echo one; echo two'\n")
             assertEquals(listOf("CSQTT_STEP|swg install|sh -c echo one; echo two", "CSQTT_OUT|one", "CSQTT_OUT|two"), File(dir, "log").readLines())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    /**
+     * 2.6.1 item 31: a silent installer may be stopped by the user, and by nobody else — with all it started, one that ignores
+     * the first signal too; never while a package manager works, nor by a cancel from before it was offered.
+     */
+    @Test
+    fun aSilentInstallerIsStoppedWhenTheUserAsksAndNeverByItself() {
+        fun run(body: String): Pair<String, File> {
+            val dir = kotlin.io.path.createTempDirectory("swg-quiet").toFile()
+            return sh(dir, stream(quietAsk = 4) + body).second to dir
+        }
+        val end = "rc=$?; [ ! -e \$RUN_DIR/cut ] || echo CUT; echo rc=\$rc\n"
+        val asks = "(while [ ! -e \$RUN_DIR/stoppable ]; do sleep 1; done; : >\$RUN_DIR/cancel) &\n"
+        fun later(body: String) = java.util.concurrent.CompletableFuture.supplyAsync({ run(body) }, java.util.concurrent.Executor { Thread(it).start() })
+        // silent for longer than the offer and nobody asks: it goes on to its own end
+        val slow = later("swg_stream sh -c 'echo a; sleep 12; echo b; exit 3'; $end")
+        // asked: it ends, with the child it left in the background and the trap it set against the first signal
+        val asked = later(asks + "swg_stream sh -c 'trap : TERM; sleep 987 & echo $! >$0; echo a; while :; do sleep 1; done' \$RUN_DIR/child; " +
+            "$end kill -s 0 $(cat \$RUN_DIR/child) 2>/dev/null && echo ALIVE\n")
+        // a cancel that came before the installer began, never offered: not taken
+        val early = later(": >\$RUN_DIR/cancel; SWG_QUIET_ASK=600; swg_stream sh -c 'echo a; sleep 7; echo b'; $end")
+        // the package lock is held once it was asked: only when the lock is free
+        val lock = later("apt_lock_holder() { [ ! -e \$RUN_DIR/cancel ] || [ -e \$RUN_DIR/free ] || echo apt; }\n" + asks +
+            "(while [ ! -e \$RUN_DIR/cancel ]; do sleep 1; done; sleep 8; [ ! -e \$RUN_DIR/cut ] && echo HELD; : >\$RUN_DIR/free) &\n" +
+            "swg_stream sh -c 'echo a; sleep 987'; $end")
+        assertEquals("rc=3\n", slow.get().first)
+        assertTrue("CSQTT_OUT|b" in File(slow.get().second, "log").readText())
+        assertEquals("CUT\nrc=137\n", asked.get().first)
+        assertEquals("rc=0\n", early.get().first)
+        assertEquals("HELD\nCUT\nrc=143\n", lock.get().first)
+        for (d in listOf(slow, asked, early, lock)) d.get().second.deleteRecursively()
+    }
+
+    /** The heartbeat tells how long the installer has been silent, and a cancel is taken inside it only while that is offered. */
+    @Test
+    fun aSilentInstallerIsSaidAndACancelIsTakenOnlyWhileItIsOffered() {
+        val dir = kotlin.io.path.createTempDirectory("swg-beat").toFile()
+        try {
+            fun beat(quiet: Int): String {
+                File(dir, "log").delete()
+                sh(dir, stream() + fn("run_beat_stop") + fn("run_beat_start") + "swg_quiet() { echo $quiet; }\nRUN_BEAT=''\n" +
+                    "run_beat_start 'the swgPanel installer'; sleep 6; run_beat_stop\n")
+                return File(dir, "log").readLines().first()
+            }
+            assertEquals("CSQTT_BEAT|the swgPanel installer", beat(299))
+            assertEquals("CSQTT_BEAT|the swgPanel installer: quiet 5", beat(300))
+            File(dir, "switching").writeText("")
+            val cancel = "systemctl() { echo active; }\nrun_dir() { echo \$RUN_DIR; }\n" + fn("cmd_cancel") + "cmd_cancel r1\n"
+            assertTrue("CSQTT_CANCEL|refused|" in sh(dir, cancel).second)
+            assertFalse(File(dir, "cancel").exists())
+            File(dir, "stoppable").writeText("")
+            assertEquals("CSQTT_BEAT|the swgPanel installer: quiet 12, stoppable", beat(740))
+            assertTrue("CSQTT_CANCEL|requested|" in sh(dir, cancel).second)
+            assertTrue(File(dir, "cancel").exists())
         } finally {
             dir.deleteRecursively()
         }
@@ -191,13 +253,18 @@ class SwgInstallTest {
                 run_cmd() { "${'$'}@"; }
                 swg_door() { :; }
                 docker() { echo "DOCKER ${'$'}* PW=${'$'}{PANEL_PASSWORD-unset}"; }
-                bash() { echo "ARGS ${'$'}*"; env | grep -E '^(HOME|ROLE|PANEL_DOMAIN|PORT|TLS_MODE|BASIC_USER|BASIC_PASS|HOST_NODE_NAME|SWG_ON_CONFLICT|SWG_OTHER_PANEL|SWG_RESULT_FILE|SWG_REF)=' | sort
-                    [ -n "${'$'}NO_VERDICT" ] || echo '{"v": 1, "ok": true}' >"${'$'}SWG_RESULT_FILE"; return 0; }
+                mkdir -p "${'$'}RUN_DIR/bin"; PATH=${'$'}RUN_DIR/bin:${'$'}PATH
+                cat >"${'$'}RUN_DIR/bin/bash" <<'EOF'
+                #!/bin/sh
+                echo "ARGS ${'$'}*"; env | grep -E '^(HOME|ROLE|PANEL_DOMAIN|PORT|TLS_MODE|BASIC_USER|BASIC_PASS|HOST_NODE_NAME|SWG_ON_CONFLICT|SWG_OTHER_PANEL|SWG_RESULT_FILE|SWG_REF)=' | sort
+                    [ -n "${'$'}NO_VERDICT" ] || echo '{"v": 1, "ok": true}' >"${'$'}SWG_RESULT_FILE"; exit 0
+                EOF
+                chmod +x "${'$'}RUN_DIR/bin/bash"
             """.trimIndent() + "\n"
-            val (_, out) = sh(dir, fn("swg_stream") + fn("swg_home") + stubs + fn("action_swg_install") + "HOME=/nonexistent action_swg_install\n")
+            val (_, out) = sh(dir, stream() + fn("swg_home") + stubs + fn("action_swg_install") + "HOME=/nonexistent action_swg_install\n")
             assertTrue("RESULT ok []" in out, out)
             // a 0 with no verdict is an installer that stopped before installing (swgPanel's lib/common.sh; the review's ES6)
-            val (_, none) = sh(dir, fn("swg_stream") + fn("swg_home") + stubs + fn("action_swg_install") + "NO_VERDICT=1 action_swg_install\n")
+            val (_, none) = sh(dir, stream() + fn("swg_home") + stubs + fn("action_swg_install") + "export NO_VERDICT=1; action_swg_install\n")
             assertTrue("RESULT failed-not-rolled-back [swgPanel's installer ended with no verdict (status 0)]" in none, none)
             val log = File(dir, "log").readText()
             assertTrue("CSQTT_OUT|ARGS ${dir.path}/bootstrap.sh bare-metal master -on-conflict abort" in log, log)
@@ -212,7 +279,7 @@ class SwgInstallTest {
             // keeps the .env's placeholder and not the password (the review's ES1)
             val docker = SwgInstall.masterPlan(SwgMaster("203.0.113.77", 8443, false, "admin482", "testovyy", "203.0.113.77", true), "S3CRET-pw")
             File(dir, "plan").writeText(docker.planText())
-            val (_, d) = sh(dir, fn("swg_stream") + fn("swg_home") + stubs + fn("action_swg_install") +
+            val (_, d) = sh(dir, stream() + fn("swg_home") + stubs + fn("action_swg_install") +
                 "SWG_DOCKER_DIR=${dir.path}; action_swg_install\n")
             assertTrue("RESULT ok []" in d, d)
             assertTrue("DOCKER compose --profile master up -d swg-panel PW=unset" in d, d)

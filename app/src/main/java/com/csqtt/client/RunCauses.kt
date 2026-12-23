@@ -126,6 +126,8 @@ internal object RunCauses {
         row("""swgPanel's bootstrap\.sh came empty""", "Повторите") { "swgPanel скачалась пустой" },
         row("""bad plan: (\S+) on (\S+)""", UPDATE) { "Приложение попросило неизвестную установку swgPanel" },
         row("""swgPanel's installer stopped \(status (\d+)\)""", "Повторите: установщик доделает начатое, или удалите установленное") { "Установщик swgPanel остановился с кодом ${it[1]}" },
+        row("""swgPanel's installer was stopped as asked""", "Повторите: установщик доделает начатое") { "Установщик swgPanel остановлен" },
+        row("""swgPanel's uninstaller was stopped as asked""", "Повторите удаление") { "Удаление swgPanel остановлено" },
         row("""swgPanel's installer ended with no verdict \(status (\d+)\)""", "Посмотрите «Журнал» и повторите") { "Установщик swgPanel закончил, ничего не установив" },
         // installed-not-working: the `why` swgPanel's installers write in their result file (lib/common.sh; the review's O12)
         row("""the panel is installed but did not start""", WAIT_A_MINUTE) { "Панель установлена, но не запустилась" },

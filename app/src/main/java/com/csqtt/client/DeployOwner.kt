@@ -1504,8 +1504,9 @@ internal class DeployOwner(
                 val pauses = if (record.request.work == Work.SwgInstall || record.request.work == Work.SwgUninstall) swgRetryPausesMs else retryPausesMs
                 val again = error is SshError && error.kind.retryable && failures < pauses.size
                 if (!again) return lost(run, record, words(error, access, RunCauses.IN_LOGS))
-                update(run) { it.copy(lost = true) }
+                update(run) { it.dropped() }
                 delay(pauses[failures++])
+                if (synchronized(lock) { live !== run }) return
             }
         }
     }
@@ -1582,9 +1583,9 @@ internal class DeployOwner(
                 val view = run.view
                 run.view = when (event) {
                     // (a run followed again is followed from its first line: its first phase says it is followed — the review's F6)
-                    is RunEvent.Phase -> (RunTexts.phase(event.name, certificate)?.let { view.step(it) } ?: view).copy(phase = event.name, waitingFor = null, lost = false)
+                    is RunEvent.Phase -> (RunTexts.phase(event.name, certificate)?.let { view.step(it) } ?: view).copy(phase = event.name, waitingFor = null, quiet = null, lost = false)
                     is RunEvent.Percent -> if (certificate) view else view.copy(percent = event.value)
-                    is RunEvent.Beat -> view.copy(waitingFor = RunTexts.waiting(event.waitingFor))
+                    is RunEvent.Beat -> view.beat(event.waitingFor)
                     is RunEvent.Step -> view.line("${event.name}: ${event.command}")
                     is RunEvent.Output -> view.line(event.line)
                     is RunEvent.Result -> view
@@ -1799,6 +1800,16 @@ internal class DeployOwner(
         }
     }
 
+    /**
+     * «Не ждать»: the link is being made again and the user will not wait for it (2.6.1 item 31: a server that does not come
+     * back). The run is left as lost at once, as when the tries run out; at the server nothing is touched.
+     */
+    fun stopWaiting(index: Int) {
+        val run = synchronized(lock) { live?.takeIf { it.index == index && it.view.lost } } ?: return
+        val record = kept(index)?.takeIf { it.runId == run.runId } ?: return
+        lost(run, record, Words("Вы решили не ждать"))
+    }
+
     /** «Подключиться снова» of a run the link to which was lost. */
     fun followAgain(index: Int) = synchronized(lock) {
         val state = shown.value[index] as? VpsState.Ended ?: return@synchronized
@@ -1840,13 +1851,14 @@ internal class DeployOwner(
         when (runCatching { box.cancel(runId) }.getOrNull()) {
             CancelOutcome.Requested -> {
                 run.cancelTold = runId
-                log.info("Отмена: работа остановится на ближайшем безопасном шаге и уберёт за собой")
+                log.info(if (run.view.installing) "Остановка: установщик swgPanel будет остановлен, начатое останется на сервере" else "Отмена: работа остановится на ближайшем безопасном шаге и уберёт за собой")
             }
             is CancelOutcome.Refused -> {
                 // inside its switch a run is not stopped: it finishes, or undoes itself
                 run.cancelAsked = false
                 update(run) { it.copy(cancelling = false) }
-                log.info("Отменить уже нельзя: идёт переключение, работа закончится сама или откатится")
+                log.info(if (run.view.installing) "Остановить уже нельзя: установщик swgPanel снова работает"
+                    else "Отменить уже нельзя: идёт переключение, работа закончится сама или откатится")
             }
             else -> {}
         }

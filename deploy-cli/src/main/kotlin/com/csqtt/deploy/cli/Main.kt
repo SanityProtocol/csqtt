@@ -97,10 +97,11 @@ private const val USAGE = """usage: deploy-cli <command>
                           checked from here. resume=<run id>: «Продолжить» a move a reboot or a kill cut off, with its kept plan
   update <target> <id>    an instance of ours to the target's core (B10): stage, switch, verify, rolled back on a failure;
                           then its connection read back (the same passwords and pin) and checked from here
-  swg-install <target> master|node [docker=1] [port=… le=0|1 user=… name=… endpoint=… | panel_url=… ref=… pin=…|auto]
+  swg-install <target> master|node [docker=1] [port=… le=0|1 user=… name=… endpoint=… again=1 | panel_url=… ref=… pin=…|auto]
                           «На swgPanel» (card p3-create-swg): swgPanel installed by its own bootstrap.sh, unattended. A
                           master's password is <target>.swgpass (0600; made there when missing); a node's token is the
-                          target's swg_token=… (its record made in the panel by whoever runs this)
+                          target's swg_token=… (its record made in the panel by whoever runs this); again=1 goes over an
+                          install that was cut off, whose own panel may hold the port
   swg-uninstall <target> [keep]   swgPanel's own uninstaller, every swg component; keep = the panel's data stays
   swg-code <target>       a one-time code from the panel on this box (its swg-app-code)
   swg-api <target> <METHOD> <path> [body]   one app-API call at the panel's local door; the token is the target's swg_app_token=…
@@ -897,7 +898,7 @@ private fun swgInstall(session: SshSession, p: Properties, target: File, role: S
     val pre = com.csqtt.deploy.inspect.Preflight.from(report.lines)
     val inventory = Inventory.from(report.lines)
     val docker = w["docker"] == "1"
-    com.csqtt.deploy.run.SwgInstall.stops(pre, com.csqtt.deploy.inspect.SwgHost.from(pre, inventory), docker).let { stops ->
+    com.csqtt.deploy.run.SwgInstall.stops(pre, com.csqtt.deploy.inspect.SwgHost.from(pre, inventory), docker, again = w["again"] == "1").let { stops ->
         if (stops.isNotEmpty()) return 2.also { stops.forEach { (stop, detail) -> println("stop: $stop $detail") } }
     }
     val host = p.prop("host").orEmpty()
@@ -911,7 +912,7 @@ private fun swgInstall(session: SshSession, p: Properties, target: File, role: S
             passFile.setReadable(false, false); passFile.setReadable(true, true)
         }
         println("will: master ${master.user}@https://${master.address}:${master.port} tls=${master.tls} docker=$docker node=${master.nodeName}")
-        com.csqtt.deploy.run.SwgInstall.masterPlan(master, passFile.readText().trim())
+        com.csqtt.deploy.run.SwgInstall.masterPlan(master, passFile.readText().trim(), again = w["again"] == "1")
     } else {
         val token = p.prop("swg_token") ?: return 2.also { println("a node needs the target's swg_token=…") }
         val node = com.csqtt.deploy.run.SwgNode(w["panel_url"] ?: return 2.also { println("a node needs panel_url=…") },

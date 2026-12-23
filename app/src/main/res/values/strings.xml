@@ -1358,6 +1358,9 @@
     <string name="server_run_log">Журнал установки</string>
     <string name="server_run_cancel">Отменить</string>
     <string name="server_run_cancelling">Отмена: работа остановится на безопасном шаге и уберёт за собой</string>
+    <string name="server_run_stop">Остановить</string>
+    <string name="server_run_stopping">Останавливаем. Если ставятся пакеты, сначала дождёмся их конца</string>
+    <string name="server_run_no_wait">Не ждать</string>
     <string name="server_run_no_cancel">Во время переключения отмена невозможна</string>
     <string name="server_run_leave">Можно уйти: прогресс виден в уведомлении и на этой вкладке.</string>
     <string name="server_run_channel">CSQTT: работа на сервере</string>

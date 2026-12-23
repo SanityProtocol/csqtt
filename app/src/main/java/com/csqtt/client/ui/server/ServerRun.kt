@@ -63,6 +63,7 @@ import com.csqtt.client.VpsEntry
 import com.csqtt.client.VpsState
 import com.csqtt.client.Work
 import com.csqtt.client.cancelled
+import com.csqtt.client.repeats
 import com.csqtt.client.ui.components.Btn
 import com.csqtt.client.ui.components.BtnKind
 import com.csqtt.client.ui.components.Card
@@ -168,7 +169,13 @@ internal fun RunCard(index: Int, run: RunProgress) {
             ).joinToString(" · "),
             style = Type.sub, color = colors.muted,
         )
-        if (run.lost) Text(stringResource(R.string.server_run_lost), style = Type.sub, color = colors.warn)
+        val note = if (run.lost) RunTexts.lostNote(run.request.work) else run.quiet?.let { RunTexts.quietNote(run.request.work, it) }
+        if (note != null) {
+            Column(Modifier.fillMaxWidth().clip(Shape.context).background(colors.warnSoft).padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(note.first, style = Type.bodyStrong, color = colors.text)
+                Text(note.second, style = Type.sub, color = colors.text)
+            }
+        } else if (run.lost) Text(stringResource(R.string.server_run_lost), style = Type.sub, color = colors.warn)
         RunPauseRow(index, run)
         if (run.log.isNotEmpty()) {
             Row(
@@ -184,13 +191,17 @@ internal fun RunCard(index: Int, run: RunProgress) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(
                 when {
-                    run.cancelling -> stringResource(R.string.server_run_cancelling)
+                    run.cancelling -> stringResource(if (run.installing) R.string.server_run_stopping else R.string.server_run_cancelling)
                     run.phase == "switch" -> stringResource(R.string.server_run_no_cancel)
                     else -> ""
                 },
                 style = Type.sub, color = colors.muted, modifier = Modifier.weight(1f),
             )
-            Btn(stringResource(R.string.server_run_cancel), { deploy.cancelRun(index) }, small = true, enabled = run.cancellable)
+            if (run.lost) Btn(stringResource(R.string.server_run_no_wait), { deploy.stopWaiting(index) }, small = true)
+            else Btn(
+                stringResource(if (run.installing) R.string.server_run_stop else R.string.server_run_cancel),
+                { deploy.cancelRun(index) }, small = true, enabled = run.cancellable,
+            )
         }
     }
     Text(stringResource(R.string.server_run_leave), style = Type.sub, color = colors.muted, modifier = Modifier.padding(horizontal = 6.dp))
@@ -275,6 +286,12 @@ internal fun ResultCard(entry: VpsEntry, state: VpsState.Ended) {
             Btn(stringResource(R.string.server_check), { deploy.check(entry.index) }, small = true)
             when {
                 end.kind == RunEnd.LOST -> Btn(stringResource(R.string.server_result_again), { deploy.followAgain(entry.index) }, kind = BtnKind.Primary, small = true)
+                // cut off by a reboot: over what it left, as after one that failed (2.6.1 item 31)
+                end.repeats -> Btn(
+                    stringResource(R.string.server_retry),
+                    { startRun(context, owners, entry.index, if (end.request.work == Work.SwgInstall) end.request.copy(swg = end.request.swg?.copy(again = true)) else end.request) },
+                    kind = BtnKind.Primary, small = true,
+                )
                 end.resumable -> Btn(
                     stringResource(R.string.server_result_resume),
                     {

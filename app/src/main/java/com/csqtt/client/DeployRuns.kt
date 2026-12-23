@@ -494,10 +494,13 @@ internal data class RunStep(val title: String, val state: RowState, val fact: St
 /**
  * A run as its card draws it. [phase] is the run's own phase as the box names it; [waitingFor] what it waits for;
  * [log] its last lines; [cancelling] once «Отменить» was asked; [lost] while the link to the server is being made again
- * (the run goes on there all the same).
+ * (the run goes on there all the same); [quiet] swgPanel's installer writing nothing for a while.
  */
 /** The phases a run is not stopped in: its switch, and swgPanel's own installer and uninstaller (the review's ES3). */
 private val UNSTOPPABLE = setOf("switch", "swg install", "uninstall")
+
+/** swgPanel's installer has written nothing for [minutes]; [stoppable]: the server would take the user's stop now (run.sh's swg_watch). */
+internal data class Quiet(val minutes: Int, val stoppable: Boolean)
 
 internal data class RunProgress(
     val request: RunRequest,
@@ -510,6 +513,7 @@ internal data class RunProgress(
     val log: List<String> = emptyList(),
     val cancelling: Boolean = false,
     val lost: Boolean = false,
+    val quiet: Quiet? = null,
     /** The server's work is over; the app's own last steps go on. */
     val over: Boolean = false,
     /**
@@ -520,8 +524,20 @@ internal data class RunProgress(
     /** The profile the read-back wrote, once written: its server's card says it. */
     val written: RecordWritten? = null,
 ) {
-    /** The engine cannot stop a run inside its switch (run.sh: «the run finishes or undoes itself»), nor one that ended. */
-    val cancellable: Boolean get() = !cancelling && !over && phase !in UNSTOPPABLE && !request.work.viaPanel
+    /**
+     * The engine cannot stop a run inside its switch (run.sh: «the run finishes or undoes itself»), nor one that ended;
+     * swgPanel's installer only once it has been silent for long (2.6.1 item 31).
+     */
+    val cancellable: Boolean get() = !cancelling && !over && (phase !in UNSTOPPABLE || quiet?.stoppable == true) && !request.work.viaPanel
+
+    /** swgPanel's own installer or uninstaller is at work: stopped, it undoes nothing. */
+    val installing: Boolean get() = (request.work == Work.SwgInstall || request.work == Work.SwgUninstall) && phase in UNSTOPPABLE
+
+    /** What the server writes of its wait, as it stands now: [what] in words, or how long it has been silent. */
+    fun beat(what: String): RunProgress = copy(waitingFor = RunTexts.waiting(what), quiet = RunTexts.quiet(what))
+
+    /** The link is gone: what the server said of its wait is old news. */
+    fun dropped(): RunProgress = copy(lost = true, waitingFor = null, quiet = null)
 
     /** The step that turns is done, and [title] turns after it. */
     fun step(title: String, fact: String? = null): RunProgress =
@@ -872,6 +888,29 @@ internal object RunTexts {
         else -> Regex("""step (\d+) of (\d+)""").matchEntire(what)?.let { "шаг ${it.groupValues[1]} из ${it.groupValues[2]}" }
     }
 
+    /** The heartbeat of swgPanel's installer or uninstaller that writes nothing: «the swgPanel installer: quiet 12, stoppable». */
+    fun quiet(what: String): Quiet? = Regex("""the swgPanel (?:un)?installer: quiet (\d+)(, stoppable)?""").matchEntire(what)
+        ?.let { Quiet(it.groupValues[1].toInt(), it.groupValues[2].isNotEmpty()) }
+
+    /** The note of a silent installer (the operator's choice of the drawn cards, 2026-12-23), its title and its text. */
+    fun quietNote(work: Work, quiet: Quiet): Pair<String, String> {
+        val removes = work == Work.SwgUninstall
+        val minutes = "${quiet.minutes} ${ServerTexts.plural(quiet.minutes, "минуту", "минуты", "минут")}"
+        return "${if (removes) "Удаление" else "Установщик"} молчит $minutes" to when {
+            removes && quiet.stoppable -> "На медленном сервере так бывает. Можно подождать или остановить удаление и потом повторить: оно доделает начатое."
+            removes -> "На медленном сервере так бывает: подождите."
+            quiet.stoppable -> "На медленном сервере так бывает: большие файлы скачиваются без новых строк. Можно подождать или остановить установку и потом повторить: она доделает начатое."
+            else -> "На медленном сервере так бывает: большие файлы скачиваются без новых строк. Подождите."
+        }
+    }
+
+    /** The note of a swgPanel run whose server does not answer, its title and its text; null for any other run's. */
+    fun lostNote(work: Work): Pair<String, String>? = when (work) {
+        Work.SwgInstall -> "Сервер не отвечает" to "Пробуем подключиться снова. Если сервер перезагрузился, установка прервалась, и её можно будет повторить."
+        Work.SwgUninstall -> "Сервер не отвечает" to "Пробуем подключиться снова. Если сервер перезагрузился, удаление прервалось, и его можно будет повторить."
+        else -> null
+    }
+
     /** The card's heading while the work goes on. */
     fun running(work: Work): String = when (work) {
         Work.Create, Work.Resume -> "Идёт установка"
@@ -923,10 +962,13 @@ internal object RunTexts {
             Work.Create, Work.Resume -> "Установка прервана"
             Work.Repair, Work.RebuildManifest -> "Починка прервана"
             Work.IntoDocker, Work.OutOfDocker -> "Перенос прерван"
+            Work.SwgInstall -> "Установка прервана"
+            Work.SwgUninstall -> "Удаление прервано"
             else -> "Работа на сервере прервана"
         }
         end.kind == RunEnd.LOST -> "Связь с сервером потеряна"
         end.cancelled -> "Отменено"
+        end.stopped -> if (end.request.work == Work.SwgUninstall) "Удаление остановлено" else "Установка остановлена"
         !end.ok -> "Не удалось: шаг «${phase(end.step.ifEmpty { "start" }) ?: "Завершение"}»"
         else -> done(end)
     }
@@ -962,7 +1004,7 @@ internal object RunTexts {
     fun question(end: RunEnd, vps: String): Pair<String, String> {
         // swgPanel installed: the question is step 2 (card p3-create-swg; CREATE-NEW-PLAN §1.6)
         if (end.ok && end.request.work == Work.SwgInstall) return "swgPanel установлена" to listOfNotNull(vps.ifEmpty { null }, "осталось добавить сервер CSQTT").joinToString(" · ")
-        val failed = !end.ok && !end.cancelled && end.kind != RunEnd.INTERRUPTED && end.kind != RunEnd.LOST
+        val failed = !end.ok && !end.cancelled && !end.stopped && end.kind != RunEnd.INTERRUPTED && end.kind != RunEnd.LOST
         val step = when {
             failed && end.kind != RunEnd.NOT_STARTED -> phase(end.step.ifEmpty { "start" }) ?: "Завершение"
             !end.ok && end.step.isNotEmpty() -> phase(end.step) ?: end.step
@@ -974,7 +1016,7 @@ internal object RunTexts {
 
     /** The colour of a result that waits: a failure's, or a warning's (cut off, lost, a good end with something to read). */
     fun questionTone(end: RunEnd): Tone =
-        if (!end.ok && !end.cancelled && end.kind != RunEnd.INTERRUPTED && end.kind != RunEnd.LOST) Tone.Danger else Tone.Warn
+        if (!end.ok && !end.cancelled && !end.stopped && end.kind != RunEnd.INTERRUPTED && end.kind != RunEnd.LOST) Tone.Danger else Tone.Warn
 
     private fun verb(work: Work): String = when (work) {
         Work.Create, Work.Resume -> "установить сервер"
@@ -1043,6 +1085,10 @@ internal object RunTexts {
     /** What the server is left as after a run that did not end well: the engine's kinds, in words. */
     fun left(end: RunEnd): String? = when {
         end.cancelled -> "Сервер остался таким, каким был до начала."
+        end.stopped -> "Начатое осталось на сервере: «Повторить» доделает его."
+        end.kind == RunEnd.INTERRUPTED && end.repeats -> "Сервер перезагрузился или работа была остановлена. «Повторить» доделает начатое."
+        end.kind == RunEnd.LOST && end.repeats ->
+            "Подключитесь снова, чтобы увидеть, чем закончилась работа. Если сервер перезагрузился, она прервалась, и её можно будет повторить."
         // a server made through a panel runs nothing on the box by itself: the panel holds what was made (the review's O1, O7)
         // («Подключиться» makes nothing: it asks this phone's device of a server that exists — the verify's V-owner-6)
         end.request.work == Work.SwgConnect && end.kind == RunEnd.LOST -> "Подключитесь снова: приложение доведёт дело до конца."
@@ -1091,7 +1137,7 @@ internal object RunTexts {
      * the app's own kinds as it is: the app's sentence. "" for none, and for the user's own «Отменить».
      */
     fun shownCause(end: RunEnd): String = when {
-        end.cause.isBlank() || end.cancelled -> ""
+        end.cause.isBlank() || end.cancelled || end.stopped -> ""
         end.kind == RunEnd.NOT_STARTED || end.kind == RunEnd.INTERRUPTED || end.kind == RunEnd.LOST -> end.cause
         // the app's own words (a server made through a panel: DeployOwner.swgCreate), as they are (the review's O7)
         RunCauses.russian(end.cause) -> end.cause
@@ -1125,6 +1171,12 @@ internal object RunTexts {
 
 /** The user's own «Отменить»: run.sh ends such a run as failed-cleaned with this cause. */
 internal val RunEnd.cancelled: Boolean get() = kind == "failed-cleaned" && cause == "cancelled"
+
+/** The user's own «Остановить» of swgPanel's silent installer: what it had made stays on the server. */
+internal val RunEnd.stopped: Boolean get() = cause == "swgPanel's installer was stopped as asked" || cause == "swgPanel's uninstaller was stopped as asked"
+
+/** A swgPanel install or removal: cut off or stopped, it is asked again and goes over what it left. */
+internal val RunEnd.repeats: Boolean get() = request.work == Work.SwgInstall || request.work == Work.SwgUninstall
 
 /**
  * A good end, said once and gone (§0 item 26, change 2; R2): it ended well — or by the user's own «Отменить» — with no

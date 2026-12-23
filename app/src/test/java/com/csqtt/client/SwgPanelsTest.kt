@@ -86,6 +86,16 @@ class SwgPanelsTest {
         assertTrue(install.cancellable)
         assertFalse(install.copy(phase = "swg install").cancellable)
         assertFalse(install.copy(phase = "uninstall").cancellable)
+        // …until it has been silent for long (2.6.1 item 31); the note's words
+        val silent = install.copy(phase = "swg install").beat("the swgPanel installer: quiet 11, stoppable")
+        assertTrue(silent.cancellable && silent.waitingFor == null)
+        assertFalse(install.copy(phase = "swg install").beat("the swgPanel installer: quiet 9").cancellable)
+        assertNull(RunTexts.quiet("the swgPanel installer"))
+        assertEquals(listOf("Установщик молчит 5 минут", "Установщик молчит 21 минуту", "Удаление молчит 12 минут"), listOf(
+            RunTexts.quietNote(Work.SwgInstall, Quiet(5, false)).first, RunTexts.quietNote(Work.SwgInstall, Quiet(21, true)).first,
+            RunTexts.quietNote(Work.SwgUninstall, Quiet(12, true)).first))
+        assertFalse("остановить" in RunTexts.quietNote(Work.SwgInstall, Quiet(5, false)).second)
+        assertTrue("остановить установку" in RunTexts.quietNote(Work.SwgInstall, Quiet(21, true)).second)
         assertFalse(RunProgress(RunRequest(Work.SwgCreate, "x"), "x", 0).cancellable)
         // card p3-swg-connect: a server's device asked of a panel is no run to stop either, and reads like a read-back
         assertFalse(RunProgress(RunRequest(Work.SwgConnect, "csqtt1"), "csqtt1", 0).cancellable)
