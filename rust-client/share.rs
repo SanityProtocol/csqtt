@@ -340,9 +340,15 @@ impl Guests {
 
     /// Takes a packet on its way to the phone when it is a guest's: true, and it is translated for the share tun.
     pub(crate) fn inbound(&self, packet: &mut [u8], tunnel: [u8; 4]) -> bool {
-        if packet.len() < 20 || packet[0] >> 4 != 4 || address(packet, DESTINATION) != tunnel {
+        if packet.len() < 20 || packet[0] >> 4 != 4 {
             return false;
         }
+        // before TUNCONF the address is not known yet, and all that comes down is this session's
+        let to = address(packet, DESTINATION);
+        if tunnel != [0; 4] && to != tunnel {
+            return false;
+        }
+        let tunnel = to;
         let l4 = header_len(packet);
         let Some(kind) = kind(packet[9]).filter(|_| l4 >= 20) else {
             return false;
@@ -702,7 +708,7 @@ mod tests {
         }
         assert_eq!(count(|counts| &counts.private), 6);
         // a resolver may be the server: its DNS alone, by UDP and TCP
-        for (protocol, first, second) in [(6, 40000, 46002), (17, 40000, 123), (1, 8, 40000)] {
+        for (protocol, first, second) in [(6, 40000, 46002), (17, 40000, 123), (1, 8, 53)] {
             assert!(!out(&share, &mut packet(protocol, SHARE_ADDRESS, SHARE_RESOLVERS[0], first, second, b"")));
         }
         assert_eq!(count(|counts| &counts.private), 9);

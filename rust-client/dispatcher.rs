@@ -1047,8 +1047,8 @@ impl Dispatcher {
                     .await;
             });
 
-            // what came before this tun may have come before sharing began or the address was known: a guest's answer among it
-            // would meet the phone's kernel, which resets the connection
+            // what came before this tun may have come before sharing began: a guest's answer among it would meet the phone's
+            // kernel, which resets the connection
             if self.share.sharing().is_some() {
                 for _ in 0..self.inbound.len() {
                     if let Some(packet) = self.inbound.pop() {
@@ -2372,7 +2372,7 @@ mod tests {
         // the app's side: the tun handed over with the resolvers, the answer read, the connection kept
         let share = async |tun: File| {
             until("the core does not listen", || {
-                std::fs::read_to_string("/proc/net/unix").unwrap().contains(&name)
+                listens(&name)
             })
             .await;
             let connection = send_fd_with_text(&name, &tun, b"1.1.1.1");
@@ -2477,16 +2477,23 @@ mod tests {
         tokio::time::timeout(WAIT, dispatcher.shutdown()).await.expect("sharing holds the core's end");
     }
 
-    /// Card p3-share-path: after a core restart a site's segment comes before the address is known, or before the share tun; it
-    /// waits for the phone's tun, the last one handed over, and still goes to its guest.
+    /// The name is there from bind() on; a connect before listen() is refused.
+    #[cfg(unix)]
+    fn listens(name: &str) -> bool {
+        let sockets = std::fs::read_to_string("/proc/net/unix").unwrap();
+        sockets.lines().any(|line| line.contains(name) && line.split_whitespace().nth(3) == Some("00010000"))
+    }
+
+    /// Card p3-share-path: after a core restart a site's segment comes before the address is known, with the phone's tun there
+    /// already or not, or before the share tun; it still goes to its guest, and the phone's own to the phone.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_early_answer_waits_for_its_guest() {
+    async fn an_early_answer_finds_its_guest() {
         use crate::tun::tests::{receive_ack, send_fd_with_text};
         use std::os::{fd::OwnedFd, unix::net::UnixDatagram};
         // 40001's pool port, and a port of the phone's own
         const PORTS: [u16; 2] = [9281, 40001];
-        for address_first in [false, true] {
+        for order in ["share tun, answer, address, phone's tun", "address, answer, share tun, phone's tun", "both tuns, answer, address"] {
             let name = |what: &str| format!("csqtt-early-{what}-{}-{}", std::process::id(), rand::random::<u64>());
             let (share_name, vpn_name) = (name("share"), name("vpn"));
             let (pool, cancel) = (PacketPool::new(16), CancellationToken::new());
@@ -2503,7 +2510,7 @@ mod tests {
             .await
             .unwrap();
             let hand_over = async |name: &str| {
-                while !std::fs::read_to_string("/proc/net/unix").unwrap().contains(name) {
+                while !listens(name) {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
                 let (system, tun) = UnixDatagram::pair().unwrap();
@@ -2512,8 +2519,8 @@ mod tests {
                 assert_eq!(receive_ack(&connection), 1);
                 (system, connection)
             };
-            let arrive = || {
-                for port in PORTS {
+            let arrive = |ports: &[u16]| {
+                for &port in ports {
                     let mut bytes = ipv4_packet(6, 443, port, 60);
                     bytes[12..16].copy_from_slice(&[203, 0, 113, 7]);
                     bytes[16..20].copy_from_slice(&[10, 66, 67, 2]);
@@ -2522,24 +2529,37 @@ mod tests {
                     dispatcher.push_inbound(packet);
                 }
             };
-            let share_tun;
-            if address_first {
+            let shared = async || {
+                let tun = hand_over(&share_name).await;
+                while dispatcher.share.sharing().is_none() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                tun
+            };
+            let (share_tun, vpn_tun);
+            if order.starts_with("address") {
                 dispatcher.share.set_tunnel("10.66.67.2");
-                arrive();
-                share_tun = hand_over(&share_name).await;
+                arrive(&PORTS);
+                share_tun = shared().await;
+                vpn_tun = hand_over(&vpn_name).await;
+            } else if order.starts_with("share") {
+                share_tun = shared().await;
+                arrive(&PORTS);
+                dispatcher.share.set_tunnel("10.66.67.2");
+                vpn_tun = hand_over(&vpn_name).await;
             } else {
-                share_tun = hand_over(&share_name).await;
-                arrive();
+                share_tun = shared().await;
+                vpn_tun = hand_over(&vpn_name).await;
+                // the phone's tun is served once a packet came out of it: only then is what waited looked at already
+                arrive(&PORTS[1..]);
+                assert_eq!(vpn_tun.0.recv(&mut [0u8; 100]).unwrap(), 60);
+                arrive(&PORTS);
                 dispatcher.share.set_tunnel("10.66.67.2");
             }
-            while dispatcher.share.sharing().is_none() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            let vpn_tun = hand_over(&vpn_name).await;
             for (system, address) in [(&share_tun.0, [192, 0, 2, 1]), (&vpn_tun.0, [10, 66, 67, 2])] {
                 let mut packet = [0u8; 100];
-                assert_eq!(system.recv(&mut packet).unwrap(), 60, "address first: {address_first}");
-                assert_eq!(packet[16..20], address);
+                assert_eq!(system.recv(&mut packet).unwrap(), 60, "{order}");
+                assert_eq!(packet[16..20], address, "{order}");
                 assert_eq!(packet[22..24], 40001u16.to_be_bytes());
             }
             tokio::time::timeout(Duration::from_secs(5), dispatcher.shutdown()).await.unwrap();
