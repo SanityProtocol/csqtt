@@ -1247,7 +1247,8 @@ class TunnelService : Service() {
             // B5f2: the rule's decision — any Wi-Fi in «В любой»; a list rule by the network's check, and never on a
             // network whose name Android does not give (M-54) — unless «Возобновить» was tapped on this network (B4b-2).
             // P3 B4b-2: a server's work holds the pause too, so neither cause's end resumes what the other still holds
-            val wifi = wifiPauseAction(wifiRules, onWifi, name, desiredRunning = true, paused = false) == WifiAutoPauseAction.PAUSE && !resumedHere()
+            val wifi = wifiPauseAction(wifiRules, onWifi, name, desiredRunning = true, paused = false, sharing = ShareManager.holdsVpn) ==
+                WifiAutoPauseAction.PAUSE && !resumedHere()
             val work = TunnelManager.workPause.value
             when (pauseAction(wifi, work != null, desiredRunning = autoPauseRequested, paused = autoPausedForWifi)) {
                 WifiAutoPauseAction.PAUSE -> {
@@ -1312,7 +1313,8 @@ class TunnelService : Service() {
     private fun shouldPauseOnWifi(): Boolean {
         val onWifi = wifiConnectedForAutoPause()
         val name = if (onWifi && wifiRules.needsNames) currentWifiName() else null
-        return wifiPauseAction(wifiRules, onWifi, name, desiredRunning = true, paused = false) == WifiAutoPauseAction.PAUSE && !resumedHere()
+        return wifiPauseAction(wifiRules, onWifi, name, desiredRunning = true, paused = false, sharing = ShareManager.holdsVpn) ==
+            WifiAutoPauseAction.PAUSE && !resumedHere()
     }
 
     /** A pause is wanted now: the Wi-Fi's ([shouldPauseOnWifi]), or a server's work (P3 B4b-2) — startTunnel's and enterWifiAutoPause's guard. */

@@ -142,6 +142,8 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+        // «Раздать VPN»: the calls between csqtt and its helper
+        aidl = true
     }
 
     lint {

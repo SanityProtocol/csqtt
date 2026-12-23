@@ -1,0 +1,44 @@
+package com.csqtt.client;
+
+import android.os.ParcelFileDescriptor;
+import com.csqtt.client.IShareEvents;
+
+/**
+ * Everything the helper does («Раздать VPN», card p3-share-helper), and nothing else: no call takes a command, a path or
+ * a package. It answers csqtt's uid alone. New calls go to the end: a helper outlives an app update.
+ */
+interface IShareHelper {
+    /** The versionCode of the APK it runs from. */
+    int version();
+
+    /** Events go to [events] from now on, the hotspot as it stands first. */
+    void attach(IShareEvents events);
+
+    /** The network the hotspot is to go out through; its packets are read from what is returned. */
+    ParcelFileDescriptor share(int mtu);
+
+    /** That network is over. Called with the hotspot off. */
+    void unshare();
+
+    /** Starts the hotspot, as the system's own switch does; [band24]: on 2.4 GHz. The answer is an event. */
+    void start(boolean band24);
+
+    void stop();
+
+    /** The hotspot's name and password; null where the phone does not give them. */
+    @nullable String[] name();
+
+    /** Once after a start: csqtt may switch debugging itself, USB debugging on, no 7-day expiry. See ShareHelper.SETTLED_*. */
+    int settle();
+
+    /** Wireless debugging off, where USB debugging holds the helper alive without it. */
+    void wirelessOff();
+
+    /** The feature is switched off: what settle changed goes back, but USB debugging, and the helper ends. */
+    void forget();
+
+    /** Starts a helper from the APK as it is installed now. */
+    void succeed();
+
+    void quit();
+}

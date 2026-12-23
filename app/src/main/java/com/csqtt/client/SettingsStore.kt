@@ -596,6 +596,13 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         private val SPLIT_TUNNEL_WHITELIST_MIGRATED = booleanPreferencesKey("split_tunnel_whitelist_migrated")
         private val AUTO_JS_RISK_ACKNOWLEDGED = booleanPreferencesKey("auto_js_risk_acknowledged")
         private val AUTO_PAUSE_ON_WIFI = booleanPreferencesKey("auto_pause_on_wifi")
+        // card p3-share-helper, «Раздать VPN»: whether it is offered, whether it ends with nobody connected (both on until
+        // the user says otherwise), and the key this phone's Wireless debugging knows csqtt by — encrypted, never exported
+        private val SHARE_ENABLED = booleanPreferencesKey("share_enabled")
+        private val SHARE_STOP_WHEN_IDLE = booleanPreferencesKey("share_stop_when_idle")
+        private val SHARE_KEY = stringPreferencesKey("share_key")
+        // the phone's boot count while a hotspot csqtt started may be on; absent: none is
+        private val SHARE_HOTSPOT_BOOT = intPreferencesKey("share_hotspot_boot")
         // P3 B6a-2 (§1.7): where the auto-pause acts — two lists and what any other network gets
         private val WIFI_PAUSE = stringPreferencesKey("wifi_pause_ssids")
         private val WIFI_NO_PAUSE = stringPreferencesKey("wifi_no_pause_ssids")
@@ -1208,7 +1215,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 ACTIVE_PROFILE to StoredKind.INT, CONNECTION_PROFILE to StoredKind.INT, SHOW_SYSTEM_APPS to StoredKind.BOOLEAN,
                 SUBSCRIPTION_META to StoredKind.STRING, AUTO_JS_RISK_ACKNOWLEDGED to StoredKind.BOOLEAN,
                 VK_DEVICE_ID to StoredKind.STRING,
-                AUTO_PAUSE_ON_WIFI to StoredKind.BOOLEAN,
+                AUTO_PAUSE_ON_WIFI to StoredKind.BOOLEAN, SHARE_STOP_WHEN_IDLE to StoredKind.BOOLEAN,
                 THEME_MODE to StoredKind.STRING, IS_DYNAMIC_COLOR to StoredKind.BOOLEAN, THEME_PALETTE to StoredKind.STRING,
                 UPDATE_CHECK_INTERVAL_HOURS to StoredKind.INT,
                 HOME_LAYOUT to StoredKind.STRING, PROFILE_SORT to StoredKind.STRING, PROFILE_ORDER to StoredKind.STRING,
@@ -1228,6 +1235,8 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 // B5f2 (F7): the networks' names and what any other network gets stay on this phone; card B6a-3's file
                 // carries them only when asked
                 WIFI_PAUSE, WIFI_NO_PAUSE, WIFI_UNKNOWN,
+                // this phone's: whether it can share, its own debugging's key, and a hotspot that may be on
+                SHARE_ENABLED, SHARE_KEY, SHARE_HOTSPOT_BOOT,
             ).mapTo(HashSet()) { it.name }
         }
 
@@ -3987,6 +3996,34 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
     val autoPauseOnWifi: Flow<Boolean> = dataStore.data.map { prefs ->
         prefs[AUTO_PAUSE_ON_WIFI] ?: false
     }
+    /** «Раздать VPN» (card p3-share-helper): offered, and ended after 5 minutes with nobody connected. */
+    val shareEnabled: Flow<Boolean> = dataStore.data.map { it[SHARE_ENABLED] ?: true }.distinctUntilChanged()
+    val shareStopWhenIdle: Flow<Boolean> = dataStore.data.map { it[SHARE_STOP_WHEN_IDLE] ?: true }.distinctUntilChanged()
+    internal val shareKeyKept: Flow<Boolean> = dataStore.data.map { it[SHARE_KEY] != null }.distinctUntilChanged()
+
+    suspend fun saveShareEnabled(enabled: Boolean) {
+        dataStore.edit { it[SHARE_ENABLED] = enabled }
+    }
+
+    suspend fun saveShareStopWhenIdle(stops: Boolean) {
+        dataStore.edit { it[SHARE_STOP_WHEN_IDLE] = stops }
+    }
+
+    /** The pairing's key, or null: never paired, forgotten by the phone, or not readable any more. */
+    internal suspend fun shareKey(): String? = secureStore.decrypt(dataStore.data.first()[SHARE_KEY])
+
+    internal suspend fun saveShareKey(key: String?) {
+        dataStore.edit { prefs -> if (key == null) prefs.remove(SHARE_KEY) else prefs[SHARE_KEY] = secureStore.encrypt(key) }
+    }
+
+    /** A hotspot csqtt started may be on; nothing after a restart of the phone, which ends every hotspot. */
+    internal suspend fun shareHotspotOn(): Boolean = dataStore.data.first()[SHARE_HOTSPOT_BOOT]?.let { it == bootCount() } == true
+
+    internal suspend fun saveShareHotspotOn(on: Boolean) {
+        val boot = if (on) bootCount() else null
+        dataStore.edit { prefs -> if (boot == null) prefs.remove(SHARE_HOTSPOT_BOOT) else prefs[SHARE_HOTSPOT_BOOT] = boot }
+    }
+
     /** The switch, the two lists and what any other network gets (P3 B6a-2). */
     internal val wifiRules: Flow<WifiRules> = dataStore.data.map { readWifiRules(it) }.distinctUntilChanged()
 

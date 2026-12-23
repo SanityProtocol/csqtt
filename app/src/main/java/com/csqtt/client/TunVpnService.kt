@@ -146,6 +146,7 @@ class TunVpnService : VpnService() {
                 settings = SettingsStore(applicationContext, ProfileScope.Run).vpnSettings.first(),
                 installed = ::isPackageInstalled,
             )
+            ShareManager.resolvers(VpnPlan.guestResolvers(plan, dns))
 
             val existing = synchronized(interfaceLock) {
                 vpnInterface?.takeIf {

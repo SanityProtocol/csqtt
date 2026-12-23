@@ -456,6 +456,7 @@
     <string name="channel_stops">CSQTT: отключения</string>
     <string name="channel_background">CSQTT: фоновые операции</string>
     <string name="channel_wifi">CSQTT: новые сети Wi-Fi</string>
+    <string name="channel_share">CSQTT: настройка раздачи VPN</string>
     <!-- the update dialog (P3 B6b-2, F-Update; D13, M-91) and «Проверить»'s answers in the shell's message -->
     <string name="update_title">Доступно обновление</string>
     <string name="update_text">Вышла новая версия %1$s. Можно открыть страницу выпуска и обновиться вручную.</string>

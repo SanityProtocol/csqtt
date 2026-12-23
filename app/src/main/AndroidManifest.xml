@@ -31,6 +31,13 @@
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" tools:ignore="QueryAllPackagesPermission" />
+    <!-- «Раздать VPN» (card p3-share-helper), Android 13 and newer: the request that holds the shared network; the phone's
+         debugging port, announced on the local network, which Android 17 asks the user about; the helper's start after a
+         reboot; the debugging's switches, which only the helper can grant -->
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" tools:ignore="ProtectedPermissions" />
 
     <application
         android:name=".CsqttApplication"
@@ -128,6 +135,39 @@
             android:launchMode="singleTask"
             android:windowSoftInputMode="adjustResize"
             android:exported="false" />
+
+        <!-- «Раздать VPN»: the six digits of the phone's pairing window are typed into this service's notification -->
+        <service
+            android:name=".SharePairing"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="wireless_debugging_pairing_code" />
+        </service>
+
+        <!-- off until the phone is set up for «Раздать VPN» (ShareBoot.enable) -->
+        <receiver
+            android:name=".ShareBoot"
+            android:enabled="false"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+
+        <service
+            android:name=".ShareBootJob"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
+        <!-- the helper's handle comes in here; the permission is one that only the system and the debugging shell hold, and
+             the provider takes the shell alone -->
+        <provider
+            android:name=".ShareProvider"
+            android:authorities="${applicationId}.share"
+            android:exported="true"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
 
         <receiver
             android:name=".CaptchaCancelReceiver"

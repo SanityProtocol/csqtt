@@ -11,3 +11,6 @@
 -dontwarn net.i2p.crypto.eddsa.**
 -dontwarn sun.security.x509.**
 -dontwarn com.hierynomus.**
+
+# «Раздать VPN»: Android's app_process starts this class by its name, which is a constant of the core (rust-client adb.rs)
+-keep class com.csqtt.client.ShareHelper { public static void main(java.lang.String[]); }

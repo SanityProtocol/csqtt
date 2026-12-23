@@ -182,6 +182,8 @@ internal fun coreBaseCommand(
     params: TunnelParams,
     totalWorkers: Int,
     effectiveAuthMode: String,
+    /** «Раздать VPN» (card p3-share-helper): the core waits for a shared network on this socket. */
+    shareSocket: String? = null,
 ): List<String> = buildList {
     addAll(
         listOf(
@@ -199,6 +201,7 @@ internal fun coreBaseCommand(
             "-tun-uds", "csqtt_tun_uds",
         )
     )
+    shareSocket?.let { addAll(listOf("-share-uds", it)) }
     add("-vk-hash-mode")
     add(params.vkHashMode)
     if (params.fingerprint.isNotEmpty()) {
@@ -2150,7 +2153,9 @@ object TunnelManager {
         }
 
         val totalWorkers = coreStreams(params, hashList)
-        val cmd = coreBaseCommand(binaryPath, params, totalWorkers, effectiveAuthMode).toMutableList()
+        val cmd = coreBaseCommand(
+            binaryPath, params, totalWorkers, effectiveAuthMode, ShareLink.SOCKET.takeIf { ShareManager.supported },
+        ).toMutableList()
         val isDomainRoutingActive = params.domainRoutingEnabled || params.templateDomains || params.directDomains.isNotBlank()
         if (isDomainRoutingActive) {
             cmd.add("--domain-routing")
@@ -2264,12 +2269,16 @@ object TunnelManager {
         scheduleStartupDiagnostic(identity)
         // A1: a core starts with its rest traffic off; one started while the receiver said «on» is told so at once
         if (screenWord.atStart() != null) activeScope.launch { tellScreen(identity) }
+        // «Раздать VPN»: the shared network goes over before the VPN's own, or the answers to its guests would reach the
+        // phone's kernel, which resets their connections
+        val shared = ShareManager.coreStarted()
         config.value
             ?.trim()
             ?.takeIf { it.startsWith("TUNCONF:") }
             ?.let { retainedConfig ->
                 activeScope.launch {
                     delay(250L)
+                    shared?.let { kotlinx.coroutines.withTimeoutOrNull(1_000L) { it.join() } }
                     if (isCurrent(identity)) ensureVpnStarted(retainedConfig, identity, reason = "startup")
                 }
             }

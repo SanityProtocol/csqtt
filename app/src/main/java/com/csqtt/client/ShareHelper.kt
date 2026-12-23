@@ -1,0 +1,472 @@
+package com.csqtt.client
+
+import android.annotation.SuppressLint
+import android.content.AttributionSource
+import android.content.Context
+import android.content.ContextWrapper
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkRequest
+import android.net.NetworkSpecifier
+import android.net.wifi.SoftApConfiguration
+import android.os.Binder
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.Parcel
+import android.os.ParcelFileDescriptor
+import android.os.Process
+import android.util.Log
+import java.lang.reflect.InvocationHandler
+import java.lang.reflect.InvocationTargetException
+import java.lang.reflect.Method
+import java.lang.reflect.Proxy
+import java.net.InetAddress
+import java.util.concurrent.Executor
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.function.Supplier
+
+/**
+ * «Раздать VPN» (plan CSQTT-VPN-SHARING §9, card p3-share-helper): the process with the debugging shell's rights, started
+ * from our APK by the core's `-adb` job. It does what an app may not — a network of our own for the hotspot to go out
+ * through, the hotspot's start and stop — on csqtt's word ([IShareHelper]), and decides one thing alone: csqtt died, so
+ * the hotspot goes off. The class' name is a constant in the core and kept in proguard-rules.pro.
+ *
+ * The calls hidden from apps are reached by reflection; a process of the shell's is not held to the hidden-API list.
+ * None of the app's own state exists here: no Application, no store, no log but logcat's.
+ */
+object ShareHelper {
+    const val ADDRESS = "192.0.2.1"
+    private val RESOLVERS = listOf("192.0.2.2", "192.0.2.3")
+
+    const val SETTLED_GRANTED = 1
+    const val SETTLED_USB = 2
+    /** USB debugging was off and is on now: a Samsung starts its debugging over, which takes this process with it. */
+    const val SETTLED_USB_JUST_NOW = 4
+
+    private const val TAG = "csqtt_share"
+
+    @JvmStatic
+    fun main(args: Array<String>) {
+        try {
+            check(Process.myUid() == Process.SHELL_UID) { "uid ${Process.myUid()}" }
+            @Suppress("DEPRECATION")
+            Looper.prepareMainLooper()
+            Helper(systemContext()).begin()
+            Looper.loop()
+        } catch (error: Throwable) {
+            Log.e(TAG, "start", cause(error))
+        }
+        Runtime.getRuntime().halt(1)
+    }
+
+    private fun systemContext(): Context {
+        val type = Class.forName("android.app.ActivityThread")
+        val thread = type.getMethod("systemMain").invoke(null)
+        return type.getMethod("getSystemContext").invoke(thread) as Context
+    }
+
+    private fun cause(error: Throwable): Throwable =
+        if (error is InvocationTargetException) error.targetException ?: error else error
+
+    /** A method by its name and parameters, public or not. */
+    private fun Any.hidden(name: String, vararg types: Class<*>): Method = runCatching { javaClass.getMethod(name, *types) }
+        .getOrElse { javaClass.getDeclaredMethod(name, *types) }.apply { isAccessible = true }
+
+    private class Helper(private val system: Context) : IShareHelper.Stub() {
+        /** Android checks that the package a caller names is its own: the shell's. */
+        private val shell = object : ContextWrapper(system) {
+            override fun getPackageName() = "com.android.shell"
+            override fun getOpPackageName() = "com.android.shell"
+            override fun getApplicationContext(): Context = this
+        }
+        private val main = Handler(Looper.getMainLooper())
+        private val hands = Executors.newSingleThreadExecutor()
+        private val tests: Any = system.getSystemService("test_network")
+        private val tethering: Any = tetheringManager()
+        private val wifi: Any = system.getSystemService("wifi").also { service ->
+            Class.forName("android.net.wifi.WifiManager").getDeclaredField("mContext").apply { isAccessible = true }.set(service, shell)
+        }
+        private val connectivity = (system.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager).also { service ->
+            ConnectivityManager::class.java.getDeclaredField("mContext").apply { isAccessible = true }.set(service, shell)
+        }
+        private val direct = Executor { it.run() }
+
+        // everything below under this object's lock
+        private var app: IShareEvents? = null
+        private var shared: Shared? = null
+        /** csqtt died while it was shared: the network goes with the hotspot's «off», whether or not csqtt is back by then. */
+        private var orphaned = false
+        private var on = false
+        /** A start was sent and no «off» since: the hotspot may come on yet. */
+        private var sent = false
+        private var devices = 0
+        private var way: Network? = null
+        private var bandBefore: SoftApConfiguration? = null
+
+        fun begin() {
+            val callback = Class.forName("android.net.TetheringManager\$TetheringEventCallback")
+            tethering.hidden("registerTetheringEventCallback", Executor::class.java, callback).invoke(tethering, direct, listener(callback, ::tetheringEvent))
+            watchApp()
+            hands.execute { handOver() }
+        }
+
+        private fun service(name: String): IBinder =
+            Class.forName("android.os.ServiceManager").getMethod("getService", String::class.java).invoke(null, name) as IBinder
+
+        private fun tetheringManager(): Any {
+            val service = service("tethering")
+            return Class.forName("android.net.TetheringManager").getDeclaredConstructor(Context::class.java, Supplier::class.java)
+                .apply { isAccessible = true }.newInstance(shell, Supplier { service })
+        }
+
+        private fun listener(type: Class<*>, event: (String, List<Any?>) -> Unit): Any =
+            Proxy.newProxyInstance(type.classLoader, arrayOf(type), InvocationHandler { self, method, args ->
+                when (method.name) {
+                    "hashCode" -> System.identityHashCode(self)
+                    "equals" -> self === args?.firstOrNull()
+                    "toString" -> type.simpleName
+                    else -> {
+                        event(method.name, args?.toList().orEmpty())
+                        null
+                    }
+                }
+            })
+
+        /** Wi-Fi alone: a USB or Bluetooth hotspot the user holds is none of ours. */
+        private fun isWifi(item: Any?): Boolean = item != null && runCatching {
+            val name = if (item.javaClass.simpleName == "TetheredClient") "getTetheringType" else "getType"
+            item.hidden(name).invoke(item) == TETHERING_WIFI
+        }.getOrDefault(true)
+
+        private fun tetheringEvent(name: String, args: List<Any?>) {
+            val value = args.firstOrNull()
+            synchronized(this) {
+                val was = on
+                when (name) {
+                    "onTetheredInterfacesChanged" -> on = (value as? Collection<*>).orEmpty().any(::isWifi)
+                    "onClientsChanged" -> devices = (value as? Collection<*>).orEmpty().count(::isWifi)
+                    "onUpstreamChanged" -> way = value as? Network
+                    else -> return
+                }
+                if (was && !on) wentOff()
+                // a start csqtt sent and did not live to see
+                if (!was && on && orphaned) attempt("hotspot off") { tetheringOff() }
+                tell { it.hotspot(on, devices, way) }
+            }
+        }
+
+        private fun wentOff() {
+            devices = 0
+            sent = false
+            bandBack()
+            if (orphaned) release()
+            if (shared == null) attempt("preference off") { prefer(false) }
+        }
+
+        private fun bandBack() {
+            bandBefore?.let { before -> attempt("band back") { setBand(before) } }
+            bandBefore = null
+        }
+
+        private fun tell(event: (IShareEvents) -> Unit) {
+            app?.let { runCatching { event(it) } }
+        }
+
+        private inline fun attempt(what: String, action: () -> Unit): Boolean = try {
+            action()
+            true
+        } catch (error: Throwable) {
+            Log.w(TAG, what, cause(error))
+            false
+        }
+
+        /** csqtt's own uid alone, and an error in a form that crosses to it. */
+        private inline fun <T> asked(what: String, action: () -> T): T {
+            if (Binder.getCallingUid() != appUid()) throw SecurityException("csqtt only")
+            val caller = clearCallingIdentity()
+            try {
+                return action()
+            } catch (error: Throwable) {
+                val real = cause(error)
+                Log.w(TAG, what, real)
+                throw IllegalStateException("$what: $real")
+            } finally {
+                restoreCallingIdentity(caller)
+            }
+        }
+
+        private fun appUid(): Int = runCatching { system.packageManager.getPackageUid(BuildConfig.APPLICATION_ID, 0) }.getOrDefault(-1)
+
+        // ---- csqtt: found, lost, found again ----
+
+        /** Hands this process to csqtt, through a provider only the system and the shell may call ([ShareProvider]). */
+        private fun handOver() {
+            if (synchronized(this) { app != null }) return
+            for (attempt in 1..HAND_OVERS) {
+                if (attempt("hand-over") { callProvider() }) return
+                Thread.sleep(1_000L * attempt)
+            }
+        }
+
+        private fun callProvider() {
+            val activities = Class.forName("android.app.ActivityManager").getMethod("getService").invoke(null)!!
+            val authority = BuildConfig.APPLICATION_ID + ShareProvider.AUTHORITY_SUFFIX
+            val token = Binder()
+            val holder = activities.hidden("getContentProviderExternal", String::class.java, Int::class.java, IBinder::class.java, String::class.java)
+                .invoke(activities, authority, 0, token, TAG) ?: error("no provider")
+            try {
+                val provider = holder.javaClass.getField("provider").get(holder) ?: error("no provider")
+                val source = AttributionSource.Builder(Process.myUid()).setPackageName(shell.packageName).build()
+                provider.hidden("call", AttributionSource::class.java, String::class.java, String::class.java, String::class.java, Bundle::class.java)
+                    .invoke(provider, source, authority, ShareProvider.METHOD, null, Bundle().apply { putBinder(ShareProvider.HELPER, this@Helper) })
+            } finally {
+                attempt("provider released") {
+                    activities.hidden("removeContentProviderExternalAsUser", String::class.java, IBinder::class.java, Int::class.java)
+                        .invoke(activities, authority, token, 0)
+                }
+            }
+        }
+
+        /** Android says when csqtt's uid becomes active: a csqtt that came back is handed this process again. */
+        private fun watchApp() {
+            val stub = Class.forName("android.app.IUidObserver\$Stub")
+            val active = stub.getDeclaredField("TRANSACTION_onUidActive").apply { isAccessible = true }.getInt(null)
+            val ear = object : Binder() {
+                override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+                    if (code != active) return super.onTransact(code, data, reply, flags)
+                    data.enforceInterface("android.app.IUidObserver")
+                    if (data.readInt() == appUid()) hands.execute { handOver() }
+                    return true
+                }
+            }
+            val observer = stub.getMethod("asInterface", IBinder::class.java).invoke(null, ear)
+            val activities = Class.forName("android.app.ActivityManager").getMethod("getService").invoke(null)!!
+            activities.hidden("registerUidObserver", Class.forName("android.app.IUidObserver"), Int::class.java, Int::class.java, String::class.java)
+                .invoke(activities, observer, UID_OBSERVER_ACTIVE, -1, shell.packageName)
+        }
+
+        private fun appDied(died: IShareEvents) {
+            synchronized(this) {
+                if (app !== died) return
+                app = null
+                // the network stands until the hotspot is off, with nobody reading it: no guest goes past the VPN meanwhile
+                orphaned = shared != null
+                if (orphaned && (on || sent)) attempt("hotspot off") { tetheringOff() }
+                // a hotspot that never came on says no «off»
+                main.postDelayed({ synchronized(this) { if (orphaned && !on) wentOff() } }, if (sent) 15_000L else 0L)
+            }
+            // csqtt removed from the phone: nothing is left to serve
+            main.postDelayed({ if (appUid() < 0) Runtime.getRuntime().halt(0) }, 60_000L)
+        }
+
+        // ---- the calls ----
+
+        override fun version(): Int = asked("version") { BuildConfig.VERSION_CODE }
+
+        override fun attach(events: IShareEvents) = asked("attach") {
+            synchronized(this) {
+                app = events
+                try {
+                    events.asBinder().linkToDeath({ appDied(events) }, 0)
+                } catch (_: android.os.RemoteException) {
+                    main.post { appDied(events) }
+                }
+                tell { it.hotspot(on, devices, way) }
+            }
+        }
+
+        /**
+         * The shared network, held from both sides: csqtt and this process each keep its descriptor and a request for it, and
+         * its lifetime is a binder of the system's own, which does not die. So whichever of the two dies, the guests stay in
+         * the network until the hotspot is off; when both are gone, so is the network.
+         */
+        private inner class Shared(val tun: ParcelFileDescriptor) : ConnectivityManager.NetworkCallback() {
+            private var network: Network? = null
+
+            override fun onAvailable(network: Network) { this.network = network }
+
+            fun end() {
+                network?.let { attempt("teardown") { tests.hidden("teardownTestNetwork", Network::class.java).invoke(tests, it) } }
+                attempt("request") { connectivity.unregisterNetworkCallback(this) }
+                attempt("descriptor") { tun.close() }
+            }
+        }
+
+        private fun release() {
+            shared?.end()
+            shared = null
+            orphaned = false
+        }
+
+        private fun ask(name: String, callback: ConnectivityManager.NetworkCallback) {
+            val specifier = Class.forName("android.net.TestNetworkSpecifier").getDeclaredConstructor(String::class.java)
+                .apply { isAccessible = true }.newInstance(name) as NetworkSpecifier
+            @SuppressLint("WrongConstant")
+            val request = NetworkRequest.Builder().clearCapabilities().addTransportType(TRANSPORT_TEST).setNetworkSpecifier(specifier).build()
+            connectivity.requestNetwork(request, callback)
+        }
+
+        override fun share(mtu: Int): ParcelFileDescriptor = asked("share") {
+            synchronized(this) {
+                release()
+                val addressType = Class.forName("android.net.LinkAddress")
+                val address = addressType.getDeclaredConstructor(String::class.java).apply { isAccessible = true }.newInstance("$ADDRESS/32")
+                val made = createTun(addressType, address)
+                val tun = made.hidden("getFileDescriptor").invoke(made) as ParcelFileDescriptor
+                val next = Shared(tun)
+                try {
+                    val name = made.hidden("getInterfaceName").invoke(made) as String
+                    val properties = LinkProperties().apply {
+                        interfaceName = name
+                        setDnsServers(RESOLVERS.map(InetAddress::getByName))
+                        this.mtu = mtu
+                    }
+                    properties.hidden("setLinkAddresses", Collection::class.java).invoke(properties, listOf(address))
+                    // before the network: one nobody asks for is taken down after 5 s
+                    ask(name, next)
+                    tests.hidden("setupTestNetwork", LinkProperties::class.java, Boolean::class.java, IBinder::class.java)
+                        .invoke(tests, properties, false, service("activity"))
+                    prefer(true)
+                    shared = next
+                    tun.dup()
+                } catch (error: Throwable) {
+                    next.end()
+                    shared = null
+                    throw error
+                }
+            }
+        }
+
+        /** `createTunInterface` takes a collection on some versions and an array on others. */
+        private fun createTun(addressType: Class<*>, address: Any): Any {
+            val ways = tests.javaClass.methods.filter { it.name == "createTunInterface" && it.parameterTypes.size == 1 }
+            ways.firstOrNull { it.parameterTypes[0] == Collection::class.java }?.let { return it.invoke(tests, listOf(address))!! }
+            val array = java.lang.reflect.Array.newInstance(addressType, 1).also { java.lang.reflect.Array.set(it, 0, address) }
+            return ways.first { it.parameterTypes[0].isArray }.apply { isAccessible = true }.invoke(tests, array)!!
+        }
+
+        override fun unshare() = asked("unshare") {
+            synchronized(this) {
+                sent = false
+                bandBack()
+                release()
+                attempt("preference off") { prefer(false) }
+                Unit
+            }
+        }
+
+        private fun prefer(testNetworks: Boolean) {
+            tethering.hidden("setPreferTestNetworks", Boolean::class.java).invoke(tethering, testNetworks)
+        }
+
+        override fun start(band24: Boolean) = asked("start") {
+            synchronized(this) { sent = true }
+            val called = attempt("hotspot on") {
+                if (band24) synchronized(this) {
+                    val now = softAp()
+                    if (setBand(withBand24(now)) && bandBefore == null) bandBefore = now
+                }
+                val builder = Class.forName("android.net.TetheringManager\$TetheringRequest\$Builder").getConstructor(Int::class.java).newInstance(TETHERING_WIFI)
+                builder.hidden("setShouldShowEntitlementUi", Boolean::class.java).invoke(builder, false)
+                val request = builder.hidden("build").invoke(builder)!!
+                val callback = Class.forName("android.net.TetheringManager\$StartTetheringCallback")
+                val answer = listener(callback) { name, args ->
+                    when (name) {
+                        "onTetheringStarted" -> synchronized(this) { tell { it.started(0) } }
+                        "onTetheringFailed" -> synchronized(this) { tell { it.started((args.firstOrNull() as? Int) ?: -1) } }
+                    }
+                }
+                tethering.hidden("startTethering", request.javaClass, Executor::class.java, callback).invoke(tethering, request, direct, answer)
+            }
+            if (!called) synchronized(this) { tell { it.started(-1) } }
+        }
+
+        override fun stop() = asked("stop") { tetheringOff() }
+
+        private fun tetheringOff() {
+            tethering.hidden("stopTethering", Int::class.java).invoke(tethering, TETHERING_WIFI)
+        }
+
+        private fun softAp(): SoftApConfiguration = wifi.hidden("getSoftApConfiguration").invoke(wifi) as SoftApConfiguration
+
+        private fun setBand(config: SoftApConfiguration): Boolean =
+            wifi.hidden("setSoftApConfiguration", SoftApConfiguration::class.java).invoke(wifi, config) == true
+
+        private fun withBand24(config: SoftApConfiguration): SoftApConfiguration {
+            val type = Class.forName("android.net.wifi.SoftApConfiguration\$Builder")
+            val builder = type.getConstructor(SoftApConfiguration::class.java).newInstance(config)
+            builder.hidden("setBand", Int::class.java).invoke(builder, BAND_2GHZ)
+            return builder.hidden("build").invoke(builder) as SoftApConfiguration
+        }
+
+        override fun name(): Array<String>? = asked("name") {
+            @Suppress("DEPRECATION")
+            softAp().let { config -> config.ssid?.let { arrayOf(it, config.passphrase.orEmpty()) } }
+        }
+
+        // ---- the phone's debugging ----
+
+        override fun settle(): Int = asked("settle") {
+            attempt("grant") { run("pm", "grant", "--user", "0", BuildConfig.APPLICATION_ID, android.Manifest.permission.WRITE_SECURE_SETTINGS) }
+            attempt("expiry off") { run("settings", "put", "global", EXPIRY, "0") }
+            val wasOn = usbDebugging()
+            if (!wasOn) attempt("usb debugging") { run("settings", "put", "global", USB_DEBUGGING, "1") }
+            val granted = system.packageManager.checkPermission(android.Manifest.permission.WRITE_SECURE_SETTINGS, BuildConfig.APPLICATION_ID) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+            (if (granted) SETTLED_GRANTED else 0) or
+                (if (usbDebugging()) SETTLED_USB else 0) or (if (wasOn) 0 else SETTLED_USB_JUST_NOW)
+        }
+
+        private fun usbDebugging(): Boolean = runCatching { run("settings", "get", "global", USB_DEBUGGING) }.getOrNull() == "1"
+
+        override fun wirelessOff() = asked("wireless off") {
+            if (usbDebugging()) run("settings", "put", "global", WIRELESS_DEBUGGING, "0")
+            Unit
+        }
+
+        override fun forget() = asked("forget") {
+            attempt("expiry back") { run("settings", "delete", "global", EXPIRY) }
+            end()
+        }
+
+        /** One of the fixed commands above, its output. */
+        private fun run(vararg command: String): String {
+            val process = ProcessBuilder(*command).redirectErrorStream(true).start()
+            process.outputStream.close()
+            val text = process.inputStream.bufferedReader().readText().trim()
+            check(process.waitFor(10, TimeUnit.SECONDS) && process.exitValue() == 0) { "${command.first()}: $text" }
+            return text
+        }
+
+        override fun succeed() = asked("succeed") {
+            val apk = system.packageManager.getApplicationInfo(BuildConfig.APPLICATION_ID, 0).sourceDir
+            val nothing = java.io.File("/dev/null")
+            ProcessBuilder("/system/bin/setsid", "/system/bin/app_process", "/system/bin", "--nice-name=csqtt_share", ShareHelper::class.java.name)
+                .redirectInput(nothing).redirectOutput(nothing).redirectError(nothing)
+                .apply { environment()["CLASSPATH"] = apk }
+                .start()
+            Unit
+        }
+
+        override fun quit() = asked("quit") { end() }
+
+        private fun end() {
+            attempt("preference off") { prefer(false) }
+            // after this call's answer is on its way
+            main.postDelayed({ Runtime.getRuntime().halt(0) }, 200L)
+        }
+    }
+
+    private const val TETHERING_WIFI = 0
+    private const val TRANSPORT_TEST = 7
+    private const val BAND_2GHZ = 1
+    private const val UID_OBSERVER_ACTIVE = 1 shl 3
+    private const val HAND_OVERS = 5
+    private const val USB_DEBUGGING = "adb_enabled"
+    private const val WIRELESS_DEBUGGING = "adb_wifi_enabled"
+    private const val EXPIRY = "adb_allowed_connection_time"
+}
