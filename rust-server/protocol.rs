@@ -7324,6 +7324,10 @@ mod limits_tests;
 mod controls_tests;
 
 #[cfg(test)]
+#[path = "address_rest_tests.rs"]
+mod address_rest_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::PasswordEntry;

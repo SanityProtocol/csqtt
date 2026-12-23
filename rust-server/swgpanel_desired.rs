@@ -9,6 +9,7 @@
 //     keeping the account before it — by one task of its own, never in the reconcile (a check takes seconds).
 //   - The accounts' state: one meta row a kind (`vk_account` / `dion_account`), rewritten only when it changes.
 //   - The live streams: `<config dir>/streams.json`, `{password: live streams}` (swg's ONLINE-STREAMS-PLAN §2).
+// Card p3-address-rest: and what the node says of its rules, `<config dir>/rules-at` (`rules_at`).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -29,6 +30,9 @@ const LIVE_SECS: u64 = 30;
 /// streams.json is written at least this often while nothing moves: the node believes it for 90 s from its mtime.
 const HEARTBEAT: Duration = Duration::from_secs(60);
 pub const STREAMS_FILE: &str = "streams.json";
+/// Written by swg-noded, at most once a minute and only after every rule that names an address was written: one line, the Unix
+/// second just before it read the store those rules were made from.
+pub const RULES_AT_FILE: &str = "rules-at";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -282,6 +286,24 @@ pub async fn streams_loop(app: Arc<App>) {
                 failing = true;
             }
         }
+    }
+}
+
+/// Card p3-address-rest: what [RULES_AT_FILE] says. None without the file: a node from before it, or one with no good pass yet.
+/// 0 for anything else than a time, so that an address given back goes on resting (`Database::rules_at`).
+pub fn rules_at(config_dir: &std::path::Path) -> Option<i64> {
+    match std::fs::read_to_string(config_dir.join(RULES_AT_FILE)) {
+        Ok(text) => Some(text.trim().parse().unwrap_or(0).max(0)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(0),
+    }
+}
+
+/// Takes [rules_at] over into the store in memory when it moved (once a minute).
+pub async fn take_rules_at(app: &Arc<App>) {
+    let said = rules_at(&app.config_dir);
+    if app.db.read().await.rules_at != said {
+        app.db.write().await.rules_at = said;
     }
 }
 

@@ -1925,6 +1925,7 @@ async fn swgpanel_desired_loop(app: Arc<App>, path: std::path::PathBuf) {
         };
         tokio::select! {
             _ = ticker.tick() => {
+                swgpanel_desired::take_rules_at(&app).await;
                 // once a minute: an expiry passes with no change to the file, and its live sessions must end
                 ticks = ticks.wrapping_add(1);
                 if ticks % 20 == 0 {

@@ -239,9 +239,19 @@ pub const EXTRA_ADDRESS_IDLE_SECS: i64 = 3_600;
 /// The same for one not used since the server's start: a phone that was on has connected again by then.
 pub const EXTRA_ADDRESS_IDLE_AFTER_START_SECS: i64 = 600;
 /// How long a further address given back is nobody's: the swg panel routes by address and hears of a change at the node's next
-/// sync or two, and until then a new holder would get the first one's networks and route. NOT a guarantee: a node that does
-/// not sync (the panel unreachable, swg-noded stopped) keeps the old map for longer, which only the node's side can close.
+/// sync or two, and until then a new holder would get the first one's networks and route. A node that says when it read this
+/// store for its rules (`Database::rules_at`) ends the rest itself (`still_rests`).
 pub const EXTRA_ADDRESS_REST_SECS: i64 = 120;
+
+/// Card p3-address-rest: whether an address given back at `given_back` is still nobody's. Where the node says from which reading
+/// of the store its rules are, that reading must be 2 minutes younger: the store is written a moment after the address went
+/// back. With the panel away the number stands still, and in a full pool a further phone waits for an address until it is back.
+fn still_rests(given_back: i64, now: i64, rules_at: Option<i64>) -> bool {
+    match rules_at {
+        Some(read) => read > now || read - given_back < EXTRA_ADDRESS_REST_SECS,
+        None => (0..EXTRA_ADDRESS_REST_SECS).contains(&(now - given_back)),
+    }
+}
 
 /// A stored or received connections number, none when out of range.
 pub fn device_limit_in_range(limit: Option<u32>) -> Option<u32> {
@@ -456,10 +466,15 @@ pub struct Database {
     /// traffic flush; none: not since the server's start
     #[serde(skip)]
     pub address_used: std::collections::HashMap<[u8; 4], i64>,
-    /// Card p3-limits-server, in memory only: when a key's further address was given back (`EXTRA_ADDRESS_REST_SECS`), and whose
-    /// it was: that key may have it again at once (`take_back_resting`)
+    /// Card p3-limits-server: when a key's further address was given back (`still_rests`), and whose it was: that key may have it
+    /// again at once (`take_back_resting`). Meta row `given_back`, only while `rules_at` says something: a restart must not free
+    /// an address the node's rules still name
     #[serde(skip)]
     pub address_given_back: std::collections::HashMap<[u8; 4], (i64, String)>,
+    /// Card p3-address-rest, under `--desired` only: when (Unix s) the node read this store for the rules now in force there
+    /// (`swgpanel_desired::rules_at`); 0 where its file cannot be read, none without one
+    #[serde(skip)]
+    pub rules_at: Option<i64>,
     /// Card p3-controls-server: «only apps that follow the restrictions»; off by default. Meta row `strict_apps` ("1", only while
     /// on), under `--desired` desired.json's `strict_apps`
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -791,16 +806,18 @@ impl Database {
 
     /// Card p3-limits-server: whether an address was given back too short a time ago to be given again.
     fn address_rests(&self, address: &[u8; 4], now: i64) -> bool {
-        self.address_given_back.get(address).is_some_and(|(at, _)| (0..EXTRA_ADDRESS_REST_SECS).contains(&(now - at)))
+        self.address_given_back.get(address).is_some_and(|(at, _)| still_rests(*at, now, self.rules_at))
     }
 
     /// Card p3-controls-server: a further address `password` gave back a moment ago, which rests for every other key, is its own
-    /// again: with every other address recorded its phone would get none, and stop. The caller records it.
+    /// again: with every other address recorded its phone would get none, and stop. Never one a row records: 2.6.0, run on the
+    /// store in between, knows no rest. The caller records it.
     pub fn take_back_resting(&mut self, password: &str, held: &std::collections::HashSet<[u8; 4]>, now: i64) -> Option<[u8; 4]> {
         let address = pool_addresses().find(|address| {
             !held.contains(address)
                 && self.address_rests(address, now)
                 && self.address_given_back.get(address).is_some_and(|(_, whose)| whose == password)
+                && !self.passwords.values().any(|entry| entry.addresses().any(|taken| taken == *address))
         })?;
         self.address_given_back.remove(&address);
         Some(address)
@@ -816,7 +833,8 @@ impl Database {
         started: i64,
         now: i64,
     ) -> Vec<(String, [u8; 4])> {
-        self.address_given_back.retain(|_, (at, _)| (0..EXTRA_ADDRESS_REST_SECS).contains(&(now - *at)));
+        let rules_at = self.rules_at;
+        self.address_given_back.retain(|_, (at, _)| still_rests(*at, now, rules_at));
         let recorded: std::collections::HashSet<[u8; 4]> = self.passwords.values().flat_map(PasswordEntry::addresses).collect();
         let free = pool_addresses().filter(|address| !held.contains(address) && !recorded.contains(address)).count();
         let mut idle: Vec<(Option<i64>, [u8; 4], String)> = self
@@ -1996,6 +2014,12 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
         ("bind_devices", db.bind_devices.then(|| "1".to_owned())),
         ("client_set", db.client_set.stored()),
         ("words_since", (db.words_since != 0).then(|| db.words_since.to_string())),
+        // card p3-address-rest: only where the node says from when its rules are; else the rest is 2 minutes, in memory
+        (
+            "given_back",
+            (db.rules_at.is_some() && !db.address_given_back.is_empty())
+                .then(|| serde_json::to_string(&db.address_given_back.iter().collect::<Vec<_>>()).unwrap_or_default()),
+        ),
         // card p3-link-titles: only while not the default; an empty template is a row of its own (no titles)
         ("link_title", db.link_title.clone()),
         // card p3-swg-server: the accounts' state for the swg panel, only under --desired (empty otherwise: no row)
@@ -2369,6 +2393,11 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                 "bind_devices" => db.bind_devices = value == "1",
                 "client_set" => db.client_set = crate::owner_controls::ClientSet::from_stored(&value),
                 "words_since" => db.words_since = value.parse().unwrap_or(0),
+                // a time ahead of the clock would rest until the clock is there: read as now
+                "given_back" => {
+                    let rows: Vec<([u8; 4], (i64, String))> = serde_json::from_str(&value).unwrap_or_default();
+                    db.address_given_back = rows.into_iter().map(|(address, (at, whose))| (address, (at.clamp(0, now()), whose))).collect();
+                }
                 "link_title" => db.set_link_title(value),
                 _ => {}
             }
@@ -2639,6 +2668,9 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
     db.local_proxy.normalize();
     db.bot_token.clear();
     db.admin_id.clear();
+    if crate::swgpanel::run_by_swg() {
+        db.rules_at = crate::swgpanel_desired::rules_at(config_dir);
+    }
     Ok(db)
 }
 
