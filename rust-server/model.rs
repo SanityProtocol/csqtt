@@ -122,7 +122,7 @@ impl RoutingRule {
         }
         // card p3-controls-server: «everything through the VPN, no exceptions» is not offered as a forced rule
         if self.forced && self.entries() == 0 && !self.template_domains {
-            return Err("В правиле, заданном сервером, ничего нет: добавьте приложения, домены или адреса".to_owned());
+            return Err("Обязательное правило пустое: добавьте приложения, домены или адреса".to_owned());
         }
         Ok(())
     }

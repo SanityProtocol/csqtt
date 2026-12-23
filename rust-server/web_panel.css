@@ -207,8 +207,12 @@ input.bad, input.bad:focus { border-color: var(--danger); }
 .tp-c[open] summary .ic { transform: rotate(90deg); }
 .tp-d { padding: 0 0 10px; }
 .tp-d .tp-l { color: var(--text); }
-/* «Защита от сканеров»: each switch's sentence sits under its row */
-.ice-card .toggle-row + .s { margin-top: -10px; }
+/* «Защита от сканеров», «Доступ устройств»: each switch's sentence sits under its row */
+.switch-card .toggle-row + .s { margin-top: -10px; }
+/* a field with its own «Сохранить», or a choice with the number it asks for */
+.row-save { display: flex; gap: 8px; }
+.row-save > input:not([type="checkbox"]), .row-save > select { flex: 1 1 0; }
+.bound { display: flex; flex-direction: column; gap: 8px; }
 .link-title-tokens { margin-top: 8px; }
 .link-title-tokens .tok { color: var(--muted); font-size: 12px; }
 .seg { display: flex; background: var(--raised); border-radius: 14px; padding: 3px; gap: 3px; border: 1px solid var(--line-soft); }

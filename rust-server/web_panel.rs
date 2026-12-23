@@ -1883,7 +1883,7 @@ async fn settings_post(
         if on {
             crate::protocol::drop_unfollowing_sessions(&state.app).await;
         }
-        log_event(&state.app, "INFO", "SESSION", if on { "Только приложения, которые соблюдают ограничения: включено" } else { "Только приложения, которые соблюдают ограничения: выключено" });
+        log_event(&state.app, "INFO", "SESSION", if on { "Только новые приложения: включено" } else { "Только новые приложения: выключено" });
     }
     if let Some(on) = request.bind_devices {
         log_event(&state.app, "INFO", "SESSION", if on { "Привязка к устройству включена" } else { "Привязка к устройству выключена" });
@@ -3015,11 +3015,19 @@ async fn api_settings_master_password(
 struct ServerExportData {
     version: u32,
     exported_at: i64,
+    // card p3-controls-panel: the panel saves «Клиенты» or «Настройки» alone too; what such a file leaves out is empty here, and
+    // an import takes nothing from an empty field
+    #[serde(default)]
     main_password: String,
+    #[serde(default)]
     dns: String,
+    #[serde(default)]
     dns_provider: String,
+    #[serde(default)]
     auto_restart_interval_hours: Option<u8>,
+    #[serde(default)]
     vk_access_token: String,
+    #[serde(default)]
     vk_hashes: String,
     /// «Звонки VK» (card p3-vk-account-entry): `own`, `hashes` or `server`; none in a file written before it, which keeps
     /// the server's own (the review's F6). The server's VK account is never in the file (D2: the export carries no
@@ -3036,8 +3044,19 @@ struct ServerExportData {
     /// Card p3-limits-server: the server's connections number; a file without it keeps the server's own
     #[serde(default)]
     device_limit: Option<u32>,
+    /// Card p3-controls-panel: the owner's two switches and the client settings, with the settings; a file without them keeps the
+    /// server's own. The bindings themselves are not in it: a device takes its place on each server anew
+    #[serde(default)]
+    strict_apps: Option<bool>,
+    #[serde(default)]
+    bind_devices: Option<bool>,
+    #[serde(default)]
+    client_set: Option<ClientSet>,
+    #[serde(default)]
     groups: std::collections::BTreeMap<String, ClientGroup>,
+    #[serde(default)]
     routing_rules: std::collections::BTreeMap<String, RoutingRule>,
+    #[serde(default)]
     clients: Vec<ExportClientEntry>,
 }
 
@@ -3115,6 +3134,9 @@ async fn api_export_get(State(state): State<WebState>) -> impl IntoResponse {
         prov: db.prov().to_owned(),
         link_title: Some(db.link_title_template().to_owned()),
         device_limit: Some(db.server_device_limit()),
+        strict_apps: Some(db.strict_apps),
+        bind_devices: Some(db.bind_devices),
+        client_set: Some(db.client_set.clone()),
         groups: db.groups.clone(),
         routing_rules: db.routing_rules.clone(),
         clients,
@@ -3263,6 +3285,15 @@ async fn api_import_post(
             if let Some(limit) = model::device_limit_in_range(export.device_limit) {
                 db.device_limit = Some(limit);
             }
+            if let Some(on) = export.strict_apps {
+                db.strict_apps = on;
+            }
+            if let Some(on) = export.bind_devices {
+                db.set_bind_devices(on);
+            }
+            if let Some(set) = export.client_set {
+                db.client_set = set.cleaned();
+            }
         }
         state.app.db_persistence.submit(db.clone())
     };
@@ -3276,6 +3307,10 @@ async fn api_import_post(
     }
     if let Some(hours) = applied_interval {
         state.app.auto_restart_interval_tx.send_replace(hours);
+    }
+    // as the switch in «Настройки»: the apps it turns away go now
+    if do_settings && export.strict_apps == Some(true) {
+        crate::protocol::drop_unfollowing_sessions(&state.app).await;
     }
     let _ = refresh_credentials_report(&state).await;
 
@@ -6550,7 +6585,7 @@ macro_rules! icon_sprite {
             "<!-- The icons are Lucide's, https://lucide.dev. Their licence:\n\n",
             include_str!("../app/src/main/assets/licenses/Lucide-LICENSE.txt"),
             "-->",
-            r##"<svg width="0" height="0" style="position: absolute" aria-hidden="true"><symbol id="i-activity" viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"></path></symbol><symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M22 21v-2a4 4 0 0 0-3-3.87"></path><path d="M16 3.13a4 4 0 0 1 0 7.75"></path></symbol><symbol id="i-user" viewBox="0 0 24 24"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"></path><circle cx="12" cy="7" r="4"></circle></symbol><symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-6-6-6"></path><path d="M12 19h8"></path></symbol><symbol id="i-settings" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"></path><circle cx="12" cy="12" r="3"></circle></symbol><symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"></circle><path d="m21 21-4.3-4.3"></path></symbol><symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"></path><path d="m6 6 12 12"></path></symbol><symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14"></path><path d="M12 5v14"></path></symbol><symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></symbol><symbol id="i-list" viewBox="0 0 24 24"><path d="M3 6h18"></path><path d="M7 12h10"></path><path d="M10 18h4"></path></symbol><symbol id="i-qr" viewBox="0 0 24 24"><rect width="5" height="5" x="3" y="3" rx="1"></rect><rect width="5" height="5" x="16" y="3" rx="1"></rect><rect width="5" height="5" x="3" y="16" rx="1"></rect><path d="M21 16h-3a2 2 0 0 0-2 2v3"></path><path d="M21 21v.01"></path><path d="M12 7v3a2 2 0 0 1-2 2H7"></path><path d="M3 12h.01"></path><path d="M12 3h.01"></path><path d="M12 16v.01"></path><path d="M16 12h1"></path><path d="M21 12v.01"></path><path d="M12 21v-1"></path></symbol><symbol id="i-copy" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2"></rect><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path></symbol><symbol id="i-pencil" viewBox="0 0 24 24"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"></path></symbol><symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18"></path><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"></path><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"></path></symbol><symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"></path></symbol><symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M12 8v4"></path><path d="M12 16h.01"></path></symbol><symbol id="i-refresh" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"></path><path d="M21 3v5h-5"></path><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"></path><path d="M8 16H3v5"></path></symbol><symbol id="i-power" viewBox="0 0 24 24"><path d="M12 2v10"></path><path d="M18.4 6.6a9 9 0 1 1-12.77.04"></path></symbol><symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path><path d="M12 17h.01"></path></symbol><symbol id="i-external" viewBox="0 0 24 24"><path d="M15 3h6v6"></path><path d="M10 14 21 3"></path><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path></symbol><symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><path d="m7 10 5 5 5-5"></path><path d="M12 15V3"></path></symbol><symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"></path></symbol><symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M12 16v-4"></path><path d="M12 8h.01"></path></symbol><symbol id="i-server" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2"></rect><rect width="20" height="8" x="2" y="14" rx="2"></rect><path d="M6 6h.01"></path><path d="M6 18h.01"></path></symbol><symbol id="i-cpu" viewBox="0 0 24 24"><rect width="16" height="16" x="4" y="4" rx="2"></rect><rect width="6" height="6" x="9" y="9"></rect><path d="M15 2v2"></path><path d="M15 20v2"></path><path d="M2 15h2"></path><path d="M2 9h2"></path><path d="M20 15h2"></path><path d="M20 9h2"></path><path d="M9 2v2"></path><path d="M9 20v2"></path></symbol><symbol id="i-drive" viewBox="0 0 24 24"><path d="M22 12H2"></path><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"></path><path d="M6 16h.01"></path><path d="M10 16h.01"></path></symbol><symbol id="i-updown" viewBox="0 0 24 24"><path d="m21 16-4 4-4-4"></path><path d="M17 20V4"></path><path d="m3 8 4-4 4 4"></path><path d="M7 4v16"></path></symbol><symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M12 6v6l4 2"></path></symbol><symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"></path><circle cx="12" cy="12" r="3"></circle></symbol><symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"></path><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"></path><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"></path><path d="m2 2 20 20"></path></symbol><symbol id="i-play" viewBox="0 0 24 24"><path d="m6 3 14 9-14 9V3Z"></path></symbol><symbol id="i-stop" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"></rect></symbol><symbol id="i-moon" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path></symbol><symbol id="i-code" viewBox="0 0 24 24"><path d="m16 18 6-6-6-6"></path><path d="m8 6-6 6 6 6"></path></symbol><symbol id="i-send" viewBox="0 0 24 24"><path d="m22 2-7 20-4-9-9-4Z"></path><path d="M22 2 11 13"></path></symbol><symbol id="i-message" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></symbol><symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"></path><path d="m9 12 2 2 4-4"></path></symbol></svg>"##
+            r##"<svg width="0" height="0" style="position: absolute" aria-hidden="true"><symbol id="i-activity" viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"></path></symbol><symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M22 21v-2a4 4 0 0 0-3-3.87"></path><path d="M16 3.13a4 4 0 0 1 0 7.75"></path></symbol><symbol id="i-phone" viewBox="0 0 24 24"><rect x="6" y="2" width="12" height="20" rx="2.5"></rect><path d="M11 18h2"></path></symbol><symbol id="i-user" viewBox="0 0 24 24"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"></path><circle cx="12" cy="7" r="4"></circle></symbol><symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-6-6-6"></path><path d="M12 19h8"></path></symbol><symbol id="i-settings" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"></path><circle cx="12" cy="12" r="3"></circle></symbol><symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"></circle><path d="m21 21-4.3-4.3"></path></symbol><symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"></path><path d="m6 6 12 12"></path></symbol><symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14"></path><path d="M12 5v14"></path></symbol><symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></symbol><symbol id="i-list" viewBox="0 0 24 24"><path d="M3 6h18"></path><path d="M7 12h10"></path><path d="M10 18h4"></path></symbol><symbol id="i-qr" viewBox="0 0 24 24"><rect width="5" height="5" x="3" y="3" rx="1"></rect><rect width="5" height="5" x="16" y="3" rx="1"></rect><rect width="5" height="5" x="3" y="16" rx="1"></rect><path d="M21 16h-3a2 2 0 0 0-2 2v3"></path><path d="M21 21v.01"></path><path d="M12 7v3a2 2 0 0 1-2 2H7"></path><path d="M3 12h.01"></path><path d="M12 3h.01"></path><path d="M12 16v.01"></path><path d="M16 12h1"></path><path d="M21 12v.01"></path><path d="M12 21v-1"></path></symbol><symbol id="i-copy" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2"></rect><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path></symbol><symbol id="i-pencil" viewBox="0 0 24 24"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"></path></symbol><symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18"></path><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"></path><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"></path></symbol><symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"></path></symbol><symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M12 8v4"></path><path d="M12 16h.01"></path></symbol><symbol id="i-refresh" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"></path><path d="M21 3v5h-5"></path><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"></path><path d="M8 16H3v5"></path></symbol><symbol id="i-power" viewBox="0 0 24 24"><path d="M12 2v10"></path><path d="M18.4 6.6a9 9 0 1 1-12.77.04"></path></symbol><symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path><path d="M12 17h.01"></path></symbol><symbol id="i-external" viewBox="0 0 24 24"><path d="M15 3h6v6"></path><path d="M10 14 21 3"></path><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path></symbol><symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><path d="m7 10 5 5 5-5"></path><path d="M12 15V3"></path></symbol><symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"></path></symbol><symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M12 16v-4"></path><path d="M12 8h.01"></path></symbol><symbol id="i-server" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2"></rect><rect width="20" height="8" x="2" y="14" rx="2"></rect><path d="M6 6h.01"></path><path d="M6 18h.01"></path></symbol><symbol id="i-cpu" viewBox="0 0 24 24"><rect width="16" height="16" x="4" y="4" rx="2"></rect><rect width="6" height="6" x="9" y="9"></rect><path d="M15 2v2"></path><path d="M15 20v2"></path><path d="M2 15h2"></path><path d="M2 9h2"></path><path d="M20 15h2"></path><path d="M20 9h2"></path><path d="M9 2v2"></path><path d="M9 20v2"></path></symbol><symbol id="i-drive" viewBox="0 0 24 24"><path d="M22 12H2"></path><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"></path><path d="M6 16h.01"></path><path d="M10 16h.01"></path></symbol><symbol id="i-updown" viewBox="0 0 24 24"><path d="m21 16-4 4-4-4"></path><path d="M17 20V4"></path><path d="m3 8 4-4 4 4"></path><path d="M7 4v16"></path></symbol><symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M12 6v6l4 2"></path></symbol><symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"></path><circle cx="12" cy="12" r="3"></circle></symbol><symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"></path><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"></path><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"></path><path d="m2 2 20 20"></path></symbol><symbol id="i-play" viewBox="0 0 24 24"><path d="m6 3 14 9-14 9V3Z"></path></symbol><symbol id="i-stop" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"></rect></symbol><symbol id="i-moon" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path></symbol><symbol id="i-code" viewBox="0 0 24 24"><path d="m16 18 6-6-6-6"></path><path d="m8 6-6 6 6 6"></path></symbol><symbol id="i-send" viewBox="0 0 24 24"><path d="m22 2-7 20-4-9-9-4Z"></path><path d="M22 2 11 13"></path></symbol><symbol id="i-message" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></symbol><symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"></path><path d="m9 12 2 2 4-4"></path></symbol></svg>"##
         )
     };
 }
@@ -7383,7 +7418,13 @@ const GROUP_ADMIN_HTML: &str = concat!(
             <input type="number" id="editDays" min="0" max="365">
             <span class="hint" id="editDaysHint">0 — бессрочно · до 365</span>
         </div>
+        <div id="editBound" class="bound" style="display: none;">
+            <span class="sec" id="editBoundTitle"></span>
+            <div class="cells" id="editBoundList"></div>
+            <span class="hint">Переустановленное приложение считается новым устройством.</span>
+        </div>
         <div class="facts">
+            <div><svg class="ic" aria-hidden="true"><use href="#i-info"></use></svg><span>Подключений одновременно: до <span id="editDeviceLimit">3</span></span></div>
             <div><svg class="ic" aria-hidden="true"><use href="#i-info"></use></svg><span>IP <span id="editIp">—</span> · трафик <span id="editTraffic">↑ 0 B / ↓ 0 B</span></span></div>
         </div>
         <div class="btns">
@@ -7455,7 +7496,7 @@ const GROUP_ADMIN_HTML: &str = concat!(
                 <div class="input-group">
                     <label for="hubWorkersInput">Потоки</label>
                     <input type="number" id="hubWorkersInput" class="workers-input" min="3" max="100" step="1" inputmode="numeric" placeholder="как у группы" oninput="workersValue(this.id)">
-                    <span class="hint">клиент может взять меньше · 3–100</span>
+                    <span class="hint">предел на каждое подключение, 3–100</span>
                 </div>
                 <div class="btns">
                     <button class="btn btn-tonal btn-sm" onclick="applyHubWorkersDirect()">Установить</button>
@@ -7717,6 +7758,8 @@ const GROUP_ADMIN_HTML: &str = concat!(
             document.getElementById('editDaysHint').textContent = (c.expires ? termText(c) + ' · ' : '') + '0 — бессрочно · до 365';
             document.getElementById('editIp').textContent = c.ip || '—';
             document.getElementById('editTraffic').textContent = `↑ ${size(c.up)} / ↓ ${size(c.down)}`;
+            document.getElementById('editDeviceLimit').textContent = c.device_limit;
+            renderBound();
             const toggleBtn = document.getElementById('editToggleBtn');
             toggleBtn.textContent = c.is_deactivated ? 'Включить' : 'Выключить';
             document.getElementById('editClientModal').showModal();
@@ -7765,16 +7808,45 @@ const GROUP_ADMIN_HTML: &str = concat!(
             } catch (e) { showToast('Ошибка сети', true); }
         }
 
-        async function executeUnbind() {
-            if (!activeClient) return;
-            if (!confirm('Отвязать устройство?')) return;
+        // «Привязка к устройству», as in the panel: the server sends the devices only while its switch is on
+        function renderBound() {
+            const bound = activeClient.bound_devices;
+            document.getElementById('editBound').style.display = bound ? '' : 'none';
+            if (!bound) return;
+            const day = (seconds) => new Date(seconds * 1000).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' });
+            document.getElementById('editBoundTitle').textContent = `Привязанные устройства · ${bound.length} из ${activeClient.device_limit}`;
+            document.getElementById('editBoundList').innerHTML = bound.length ? bound.map((b, i) => `
+                <div class="cell">${ic('phone')}
+                    <span class="grow"><span class="t">Устройство ${esc(b.device.slice(0, 8))}</span><span class="s">привязано ${day(b.bound_at)} · подключалось ${day(b.last_at)}</span></span>
+                    <button type="button" class="btn btn-sm" onclick="askUnbind(${i})">Отвязать</button>
+                </div>`).join('') : '<div class="cell dense"><span class="grow s">Пока ни одного. Место займёт первое устройство, которое подключится.</span></div>';
+        }
+
+        function askUnbind(index) {
+            const client = activeClient, bound = client.bound_devices[index];
+            document.getElementById('batchConfirmTitle').textContent = 'Отвязать устройство?';
+            document.getElementById('batchConfirmMessage').textContent = `Устройство ${bound.device.slice(0, 8)} отключится и 10 минут не сможет подключиться с этим ключом. За это время подключите новое устройство или выключите VPN на старом: иначе старое снова займёт место.`;
+            const btn = document.getElementById('batchConfirmSubmitBtn');
+            btn.textContent = 'Отвязать';
+            btn.className = 'btn btn-danger';
+            btn.onclick = () => { document.getElementById('batchConfirmDlg').close(); unbindDevice(client, bound); };
+            document.getElementById('batchConfirmDlg').showModal();
+        }
+
+        async function unbindDevice(client, bound) {
             try {
-                const r = await fetch('/' + encodeURIComponent(adminUuid) + '/api' + '/clients/' + encodeURIComponent(activeClient.password) + '/unbind', { method: 'POST' });
-                if (r.ok) {
-                    showToast('Устройство отвязано');
-                    document.getElementById('editClientModal').close();
-                    await loadData();
-                }
+                const r = await fetch('/' + encodeURIComponent(adminUuid) + '/api' + '/clients/' + encodeURIComponent(client.password) + '/unbind', {
+                    method: 'POST',
+                    headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify({ device: bound.device, bound_at: bound.bound_at })
+                });
+                // the old call, which unbinds nothing, answers ok too: only this word says it was done
+                const done = r.ok ? (await r.json()).unbound : undefined;
+                if (done === undefined) { showToast('Не удалось отвязать', true); return; }
+                showToast(done ? 'Устройство отвязано' : 'Это устройство уже отвязано');
+                client.bound_devices = client.bound_devices.filter(b => b !== bound);
+                if (activeClient === client) renderBound(); // what is typed in the dialog stays
+                await loadData();
             } catch (e) { showToast('Ошибка сети', true); }
         }
 
@@ -8587,6 +8659,91 @@ const PANEL_HTML: &str = concat!(
                             <button id="saveDnsBtn" class="btn btn-tonal btn-wide" onclick="saveDnsSettings()" disabled>Применить</button>
                         </div>
                     </div>
+                    <div class="card setting-card switch-card" id="deviceAccessCard">
+                        <h3>Доступ устройств</h3>
+                        <div class="input-group">
+                            <label for="server_device_limit">Подключений одновременно</label>
+                            <div class="row-save">
+                                <input type="number" id="server_device_limit" min="1" max="100" step="1" inputmode="numeric" required oninput="serverDeviceLimitChanged()">
+                                <button id="saveDeviceLimitBtn" class="btn btn-tonal" onclick="saveServerDeviceLimit()" disabled>Сохранить</button>
+                            </div>
+                            <span class="hint">устройств на один ключ, <span class="nb">1–100</span> · для ключей, у которых нет своего числа или числа группы</span>
+                        </div>
+                        <div class="hr"></div>
+                        <div class="toggle-row">
+                            <label for="strictAppsToggle">Только новые приложения</label>
+                            <label class="switch">
+                                <input type="checkbox" id="strictAppsToggle" onchange="toggleOwnerSwitch('strict')">
+                                <span class="slider"></span>
+                            </label>
+                        </div>
+                        <span class="s">Сервер примет только приложения, которые соблюдают лимиты, обязательные правила и настройки клиентов. Старые приложения не подключатся.</span>
+                        <div class="cells">
+                            <div class="cell dense"><svg class="ic" aria-hidden="true"><use id="strictAppsIcon" href="#i-check"></use></svg><span class="grow"><span class="t" id="strictAppsLine"></span></span><button class="ib sm" type="button" title="Подробнее" aria-label="Подробнее" onclick="openOwnerSwitchDlg('strict')"><svg class="ic" aria-hidden="true"><use href="#i-help"></use></svg></button></div>
+                        </div>
+                        <div class="hr"></div>
+                        <div class="toggle-row">
+                            <label for="bindDevicesToggle">Привязка к устройству</label>
+                            <label class="switch">
+                                <input type="checkbox" id="bindDevicesToggle" onchange="toggleOwnerSwitch('bind')">
+                                <span class="slider"></span>
+                            </label>
+                        </div>
+                        <span class="s">Ключ работает только на тех устройствах, где его включили первыми. Мест столько, сколько подключений одновременно; чтобы перейти на другое устройство, старое нужно отвязать.</span>
+                        <div class="cells">
+                            <div class="cell dense"><svg class="ic" aria-hidden="true"><use id="bindDevicesIcon" href="#i-check"></use></svg><span class="grow"><span class="t" id="bindDevicesLine"></span></span><button class="ib sm" type="button" title="Подробнее" aria-label="Подробнее" onclick="openOwnerSwitchDlg('bind')"><svg class="ic" aria-hidden="true"><use href="#i-help"></use></svg></button></div>
+                        </div>
+                        <span class="hint" id="ownerSwitchSince" hidden></span>
+                    </div>
+                    <div class="card setting-card" id="clientSetCard">
+                        <h3>Настройки клиентов</h3>
+                        <span class="s">Что задано здесь, пользователь изменить не может. Действует со следующего подключения.</span>
+                        <div class="input-group">
+                            <label for="setCalls">Звонки</label>
+                            <select id="setCalls" onchange="clientSetChanged()">
+                                <option value="">Выбирает пользователь</option>
+                                <option value="server" id="setCallsServer">Как на сервере</option>
+                            </select>
+                        </div>
+                        <div class="input-group">
+                            <label for="setProv">Провайдер</label>
+                            <select id="setProv" onchange="clientSetChanged()">
+                                <option value="">Выбирает пользователь</option>
+                                <option value="server" id="setProvServer">Как на сервере</option>
+                            </select>
+                        </div>
+                        <div class="input-group">
+                            <label for="setStreams">Потоки</label>
+                            <div class="row-save">
+                                <select id="setStreams" onchange="clientSetChanged()">
+                                    <option value="">Выбирает пользователь</option>
+                                    <option value="0">Динамически</option>
+                                    <option value="count">Точное число</option>
+                                </select>
+                                <input type="number" id="setStreamsCount" min="3" max="100" step="1" inputmode="numeric" required aria-label="Число потоков" oninput="clientSetChanged()" style="display: none;">
+                            </div>
+                            <span class="hint" id="setStreamsHint" style="display: none;">на каждое подключение, 3–100 · не больше ограничения ключа</span>
+                        </div>
+                        <div class="input-group">
+                            <label for="setDns">DNS</label>
+                            <select id="setDns" onchange="clientSetChanged()">
+                                <option value="">Выбирает пользователь</option>
+                                <option value="server" id="setDnsServer">Как на сервере</option>
+                            </select>
+                        </div>
+                        <div class="input-group">
+                            <label for="setLan">Локальная сеть напрямую</label>
+                            <select id="setLan" onchange="clientSetChanged()">
+                                <option value="">Выбирает пользователь</option>
+                                <option value="on">Включена</option>
+                                <option value="off">Выключена</option>
+                            </select>
+                        </div>
+                        <span class="hint" id="clientSetOldApps">Старые приложения этого не соблюдают. Чтобы сервер их не пускал, включите «Только новые приложения».</span>
+                        <div class="dlg-actions">
+                            <button id="saveClientSetBtn" class="btn btn-tonal btn-wide" onclick="saveClientSet()" disabled>Сохранить</button>
+                        </div>
+                    </div>
                     <div class="card setting-card">
                         <h3>Автоперезапуск сервера</h3>
                         <div class="input-group">
@@ -8604,7 +8761,7 @@ const PANEL_HTML: &str = concat!(
                             <button id="saveAutoRestartIntervalBtn" class="btn btn-tonal btn-wide" onclick="saveAutoRestartInterval()" disabled>Сохранить</button>
                         </div>
                     </div>
-                    <div class="card setting-card ice-card" id="iceLockCard">
+                    <div class="card setting-card switch-card" id="iceLockCard">
                         <h3>Защита от сканеров</h3>
                         <div class="toggle-row">
                             <label for="iceLockToggle">Проверка по DTLS</label>
@@ -8715,7 +8872,7 @@ const PANEL_HTML: &str = concat!(
         <div class="cells scroll" id="iceLockConfirmKeys"></div>
         <div class="dlg-actions">
             <button class="btn btn-ghost" onclick="document.getElementById('iceLockConfirmDlg').close()">Отмена</button>
-            <button class="btn btn-primary" id="iceLockConfirmBtn" onclick="confirmIceLock()">Включить</button>
+            <button class="btn btn-primary" id="iceLockConfirmBtn">Включить</button>
         </div>
     </dialog>
 
@@ -8802,12 +8959,12 @@ const PANEL_HTML: &str = concat!(
         <div class="grid2">
             <div class="input-group">
                 <label for="new_workers">Потоки</label>
-                <input type="number" id="new_workers" class="workers-input" min="3" max="100" step="1" inputmode="numeric" placeholder="без ограничения" oninput="workersValue(this.id)">
-                <span class="hint">клиент может взять меньше</span>
+                <input type="number" id="new_workers" class="workers-input" min="3" max="100" step="1" inputmode="numeric" placeholder="без ограничения" oninput="limitValue(this.id)">
+                <span class="hint">предел на каждое подключение</span>
             </div>
             <div class="input-group">
                 <label for="new_device_limit">Подключений одновременно</label>
-                <input type="number" id="new_device_limit" min="1" max="100" value="3">
+                <input type="number" id="new_device_limit" min="1" max="100" step="1" inputmode="numeric" placeholder="как у сервера: 3" oninput="limitValue(this.id)">
                 <span class="hint">устройств на этот ключ, <span class="nb">1–100</span></span>
             </div>
         </div>
@@ -8830,7 +8987,7 @@ const PANEL_HTML: &str = concat!(
         </div>
         <div class="input-group" id="edit_group_group">
             <label for="edit_group">Группа</label>
-            <select id="edit_group" onchange="nameNoLimit('edit_workers', Boolean(this.value))">
+            <select id="edit_group" onchange="nameEmptyLimits('edit', this.value)">
                 <option value="">Без группы</option>
             </select>
         </div>
@@ -8850,14 +9007,19 @@ const PANEL_HTML: &str = concat!(
         <div class="grid2" id="edit_limits">
             <div class="input-group">
                 <label for="edit_workers">Потоки</label>
-                <input type="number" id="edit_workers" class="workers-input" min="3" max="100" step="1" inputmode="numeric" placeholder="без ограничения" oninput="workersValue(this.id)">
-                <span class="hint">клиент может взять меньше</span>
+                <input type="number" id="edit_workers" class="workers-input" min="3" max="100" step="1" inputmode="numeric" placeholder="без ограничения" oninput="limitValue(this.id)">
+                <span class="hint">предел на каждое подключение</span>
             </div>
             <div class="input-group" id="edit_device_limit_group">
                 <label for="edit_device_limit">Подключений одновременно</label>
-                <input type="number" id="edit_device_limit" min="1" max="100" value="3">
+                <input type="number" id="edit_device_limit" min="1" max="100" step="1" inputmode="numeric" placeholder="как у сервера: 3" oninput="limitValue(this.id)">
                 <span class="hint">устройств на этот ключ, <span class="nb">1–100</span></span>
             </div>
+        </div>
+        <div id="edit_bound" class="bound" style="display: none;">
+            <span class="sec" id="edit_bound_title"></span>
+            <div class="cells" id="edit_bound_list"></div>
+            <span class="hint">Переустановленное приложение считается новым устройством.</span>
         </div>
         <div class="facts">
             <div id="edit_owner_devices" style="display: none;"><svg class="ic" aria-hidden="true"><use href="#i-info"></use></svg><span>Подключений одновременно: без ограничения</span></div>
@@ -8970,11 +9132,19 @@ const PANEL_HTML: &str = concat!(
             <button id="groupAdminDeleteBtn" class="ib danger" style="display: none;" onclick="deleteGroupAdminLink()" title="Удалить ссылку админа" aria-label="Удалить ссылку админа"><svg class="ic" aria-hidden="true"><use href="#i-trash"></use></svg></button>
         </div>
         <span class="sec">Для всех ключей группы</span>
-        <div class="input-group">
-            <label for="group_workers">Потоки</label>
-            <input type="number" id="group_workers" class="workers-input" min="3" max="100" step="1" inputmode="numeric" placeholder="без ограничения" oninput="workersValue(this.id)">
-            <span class="hint">клиент может взять меньше · ключ со своим значением сохраняет его</span>
+        <div class="grid2">
+            <div class="input-group">
+                <label for="group_workers">Потоки</label>
+                <input type="number" id="group_workers" class="workers-input" min="3" max="100" step="1" inputmode="numeric" placeholder="без ограничения" oninput="limitValue(this.id)">
+                <span class="hint">предел на каждое подключение</span>
+            </div>
+            <div class="input-group">
+                <label for="group_device_limit">Подключений одновременно</label>
+                <input type="number" id="group_device_limit" min="1" max="100" step="1" inputmode="numeric" placeholder="как у сервера: 3" oninput="limitValue(this.id)">
+                <span class="hint">устройств на каждый ключ, <span class="nb">1–100</span></span>
+            </div>
         </div>
+        <span class="hint">Ключ со своим значением сохраняет его.</span>
         <span class="sec" id="groupMembersTitle">Участники</span>
         <div class="search">
             <svg class="ic" aria-hidden="true"><use href="#i-search"></use></svg>
@@ -8994,7 +9164,7 @@ const PANEL_HTML: &str = concat!(
             <h2>Маршруты для клиентов</h2>
             <button class="close-btn" onclick="document.getElementById('routingRulesDlg').close()" aria-label="Закрыть"><svg class="ic" aria-hidden="true"><use href="#i-x"></use></svg></button>
         </div>
-        <p>Правило приходит на телефон с сервера и действует вместо его своих списков, пока в приложении выбрано «Правила сервера».</p>
+        <p>Правило приходит на телефон с сервера и действует вместо его своих списков, пока в приложении выбрано «Правила сервера». Обязательное действует всегда.</p>
         <div id="routingRulesList" class="cells"></div>
         <div class="dlg-actions">
             <button class="btn btn-primary" onclick="openEditRoutingRuleDlg(null)"><svg class="ic" aria-hidden="true"><use href="#i-plus"></use></svg>Создать правило</button>
@@ -9058,6 +9228,13 @@ const PANEL_HTML: &str = concat!(
         <div class="input-group">
             <label for="ruleIps">Список адресов</label>
             <textarea id="ruleIps" rows="3" placeholder="1.2.3.4/32&#10;1.2.3.4&#10;1.2.3.4-1.2.3.255"></textarea>
+        </div>
+        <div class="toggle-row" id="ruleForcedRow">
+            <span class="grow"><label for="ruleForced" class="t">Обязательное правило</label><span class="s">Действует, что бы пользователь ни выбрал: он может только добавить своё в эти списки. Старые приложения берут правило как обычное.</span></span>
+            <label class="switch">
+                <input type="checkbox" id="ruleForced">
+                <span class="slider"></span>
+            </label>
         </div>
         <div class="sec">
             <span>Применить к</span>
@@ -9212,12 +9389,24 @@ const PANEL_HTML: &str = concat!(
                 <h3>Потоки для выбранных</h3>
                 <div class="input-group">
                     <label for="hubWorkersInput">Потоки</label>
-                    <input type="number" id="hubWorkersInput" class="workers-input" min="3" max="100" step="1" inputmode="numeric" placeholder="без своего ограничения" oninput="workersValue(this.id)">
-                    <span class="hint">клиент может взять меньше · 3–100</span>
+                    <input type="number" id="hubWorkersInput" class="workers-input" min="3" max="100" step="1" inputmode="numeric" placeholder="без своего ограничения" oninput="limitValue(this.id)">
+                    <span class="hint">предел на каждое подключение, 3–100</span>
                 </div>
                 <div class="btns">
                     <button class="btn btn-tonal btn-sm" onclick="applyHubWorkersDirect()">Установить</button>
                     <button class="btn btn-sm" onclick="promptBatchAction('clear-workers')">Сбросить</button>
+                </div>
+            </div>
+            <div class="card">
+                <h3>Подключения для выбранных</h3>
+                <div class="input-group">
+                    <label for="hubDeviceLimitInput">Подключений одновременно</label>
+                    <input type="number" id="hubDeviceLimitInput" min="1" max="100" step="1" inputmode="numeric" placeholder="без своего числа" oninput="limitValue(this.id)">
+                    <span class="hint">устройств на каждый ключ · 1–100</span>
+                </div>
+                <div class="btns">
+                    <button class="btn btn-tonal btn-sm" onclick="applyHubDeviceLimitDirect()">Установить</button>
+                    <button class="btn btn-sm" onclick="promptBatchAction('clear-devices')">Сбросить</button>
                 </div>
             </div>
         </div>
@@ -9962,7 +10151,7 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <div class="api-card-body">
                     <p style="font-size: 12px; color: var(--text-muted);">
-                        Получение и сохранение настроек: главный пароль, DNS, интервал автоперезапуска, ссылки VK сервера (<code>vk_hashes</code>), звонки (<code>vk_calls</code>: own, hashes, server), провайдер (<code>prov</code>: vk, dion), защита от сканеров (<code>ice_lock</code> — проверка по DTLS, <code>dtls_only</code> — только DTLS), подключений одновременно у ключей без своего значения (<code>device_limit</code>: 1–100), только приложения, которые соблюдают ограничения (<code>strict_apps</code>), привязка к устройству (<code>bind_devices</code>), настройки клиентов, заданные сервером (<code>client_set</code>: <code>{ "calls": true, "prov": true, "streams": 0, "dns": true, "lan": false }</code>, только заданные), название подключения (<code>link_title</code>: шаблон с <code>{client}</code>, <code>{group}</code>, <code>{server}</code>; <code>{client}</code> — имя клиента, по умолчанию; пустой — без названия). GET также отдаёт ссылки VK Teams и комнату Dion сервера. <code>POST /api/settings/link-title-preview</code> с <code>{"link_title": …}</code> возвращает пример названия, не сохраняя шаблон.
+                        Получение и сохранение настроек: главный пароль, DNS, интервал автоперезапуска, ссылки VK сервера (<code>vk_hashes</code>), звонки (<code>vk_calls</code>: own, hashes, server), провайдер (<code>prov</code>: vk, dion), защита от сканеров (<code>ice_lock</code> — проверка по DTLS, <code>dtls_only</code> — только DTLS), подключений одновременно у ключей без своего значения (<code>device_limit</code>: 1–100), только новые приложения, которые соблюдают ограничения (<code>strict_apps</code>), привязка к устройству (<code>bind_devices</code>), настройки клиентов, заданные сервером (<code>client_set</code>: <code>{ "calls": true, "prov": true, "streams": 0, "dns": true, "lan": false }</code>, только заданные), название подключения (<code>link_title</code>: шаблон с <code>{client}</code>, <code>{group}</code>, <code>{server}</code>; <code>{client}</code> — имя клиента, по умолчанию; пустой — без названия). GET также отдаёт ссылки VK Teams и комнату Dion сервера. <code>POST /api/settings/link-title-preview</code> с <code>{"link_title": …}</code> возвращает пример названия, не сохраняя шаблон.
                     </p>
                 </div>
             </div>
@@ -10159,33 +10348,41 @@ const PANEL_HTML: &str = concat!(
         // «Потоки» (card p3-server-panel-fixes; the operator, 2026-12-13: «Those must be numeric field, not dropdown. 0 or
         // empty means unlimited»): empty or 0 is 0 — no limit, or the group's for a key in one — as the server reads it;
         // 1, 2, over 100, a fraction or no number is refused at the field, its hint red, and nothing is sent (null)
-        function workersValue(id) {
+        // «Подключений одновременно» (card p3-controls-panel) goes the same way, from 1: empty is the group's or the server's
+        function limitValue(id) {
             const input = document.getElementById(id);
             if (!input) return 0;
             const text = input.value.trim();
             const n = text === '' ? 0 : Number(text);
-            const ok = !input.validity.badInput && Number.isInteger(n) && (n === 0 || (n >= 3 && n <= 100));
+            const min = Number(input.min);
+            // a required field has no «empty»: the server's connections number, a fixed count of streams
+            const ok = !input.validity.badInput && Number.isInteger(n) && (n === 0 ? !input.required : n >= min && n <= 100);
             input.classList.toggle('bad', !ok);
-            const hint = input.parentElement.querySelector('.hint');
+            const hint = input.closest('.input-group').querySelector('.hint');
             if (hint) {
                 hint.dataset.said ??= hint.innerHTML;
                 // what an empty field means here: no limit, or the group's (its placeholder says which; the review's B-F1)
-                hint.innerHTML = ok ? hint.dataset.said : `3–100, пусто — ${esc(input.placeholder)}`;
+                hint.innerHTML = ok ? hint.dataset.said : `${min}–100` + (input.required ? '' : `, пусто — ${esc(input.placeholder)}`);
                 hint.classList.toggle('bad', !ok);
             }
             return ok ? n : null;
         }
         // a stored 0 shows as the empty field
-        function setWorkers(id, value) {
+        function setLimit(id, value) {
             const input = document.getElementById(id);
             if (!input) return;
             input.value = value ? String(value) : '';
-            workersValue(id);
+            limitValue(id);
         }
         // a key of a group with no limit of its own takes the group's: the empty field says which it is
-        function nameNoLimit(inputId, inGroup) {
-            document.getElementById(inputId).placeholder = inGroup ? 'как у группы' : 'без ограничения';
-            workersValue(inputId); // a red hint says the new meaning at once (the verify's V2)
+        function nameEmptyLimits(dialog, groupId) {
+            const group = groupId ? (window.groupsData || []).find(g => g.id === groupId) : null;
+            document.getElementById(dialog + '_workers').placeholder = groupId ? 'как у группы' : 'без ограничения';
+            document.getElementById(dialog + '_device_limit').placeholder = group && group.device_limit
+                ? `как у группы: ${group.device_limit}` : `как у сервера: ${savedDeviceLimit}`;
+            // a red hint says the new meaning at once (the verify's V2)
+            limitValue(dialog + '_workers');
+            limitValue(dialog + '_device_limit');
         }
         function togglePasswordReveal(id, btn) {
             const input = document.getElementById(id);
@@ -10427,6 +10624,7 @@ const PANEL_HTML: &str = concat!(
             savedVkCalls = ['hashes', 'server'].includes(x.vk_calls) ? x.vk_calls : 'own';
             renderCalls(x);
             renderIceLock(x.ice_lock);
+            renderOwnerControls(x);
             renderLinkTitle(x);
             const vkCallsSelect = document.getElementById('vkCallsSelect');
             if (vkCallsSelect) vkCallsSelect.value = savedVkCalls;
@@ -11046,7 +11244,9 @@ const PANEL_HTML: &str = concat!(
             if (gClear) gClear.style.display = 'none';
             refreshCurrentGroupDlgView();
             const openedGroup = (window.groupsData || []).find(g => g.id === groupId);
-            setWorkers('group_workers', openedGroup && openedGroup.workers);
+            setLimit('group_workers', openedGroup && openedGroup.workers);
+            document.getElementById('group_device_limit').placeholder = `как у сервера: ${savedDeviceLimit}`;
+            setLimit('group_device_limit', openedGroup && openedGroup.device_limit);
             const inputEl = document.getElementById('groupDlgTitleInput');
             if (inputEl) {
                 inputEl.onkeydown = (e) => {
@@ -11060,9 +11260,9 @@ const PANEL_HTML: &str = concat!(
         async function saveGroupSettings() {
             const groupId = window.currentViewingGroupId;
             if (!groupId) return;
-            const workers = workersValue('group_workers');
-            if (workers === null) return;
-            const body = { workers };
+            const workers = limitValue('group_workers'), device_limit = limitValue('group_device_limit');
+            if (workers === null || device_limit === null) return;
+            const body = { workers, device_limit };
             // a name being typed in the title is saved with the rest, not dropped
             if (isGroupInlineEditing) {
                 body.name = document.getElementById('groupDlgTitleInput').value.trim();
@@ -11084,6 +11284,7 @@ const PANEL_HTML: &str = concat!(
                     const group = (window.groupsData || []).find(g => g.id === groupId);
                     if (group) {
                         group.workers = body.workers || null;
+                        group.device_limit = body.device_limit || null;
                         if (body.name) group.name = body.name;
                     }
                     showToast("Изменения сохранены");
@@ -11265,7 +11466,7 @@ const PANEL_HTML: &str = concat!(
                         <span class="t b">${esc(rule.name || 'Без имени')}</span>
                         <span class="s">Приложения: ${listText(rule.mode, (rule.packages || []).length)} · Домены: ${domains} · Адреса: ${listText(rule.ip_mode, (rule.ips || []).length)}</span>
                     </span>
-                    <span class="tags">${chips}</span>
+                    <span class="tags">${rule.forced ? '<span class="chip sm acc">обязательное</span>' : ''}${chips}</span>
                     ${ic('chevron-right')}
                 </button>
                 `;
@@ -11365,6 +11566,7 @@ const PANEL_HTML: &str = concat!(
             document.getElementById('ruleTemplateDomains').checked = rule ? Boolean(rule.template_domains) : false;
             document.getElementById('ruleIpMode').value = rule ? (rule.ip_mode || (rule.ip_is_whitelist ? 'whitelist' : 'blacklist')) : 'blacklist';
             document.getElementById('ruleIps').value = rule && rule.ips ? rule.ips.join('\n') : '';
+            document.getElementById('ruleForced').checked = Boolean(rule && rule.forced);
             document.getElementById('ruleDeleteBtn').style.display = rule ? 'inline-block' : 'none';
 
             const targetsCont = document.getElementById('ruleTargetsContainer');
@@ -11507,6 +11709,7 @@ const PANEL_HTML: &str = concat!(
                     ip_mode,
                     ip_is_whitelist: ip_mode === 'whitelist',
                     ips,
+                    forced: document.getElementById('ruleForced').checked,
                     assigned_groups: target_group_ids,
                     assigned_clients: target_client_passwords
                 };
@@ -11638,6 +11841,9 @@ const PANEL_HTML: &str = concat!(
                 filtered.prov = data.prov;
                 filtered.link_title = data.link_title;
                 filtered.device_limit = data.device_limit;
+                filtered.strict_apps = data.strict_apps;
+                filtered.bind_devices = data.bind_devices;
+                filtered.client_set = data.client_set;
             }
             return filtered;
         }
@@ -11819,9 +12025,9 @@ const PANEL_HTML: &str = concat!(
             const scopeClients = (window.clientsData || []).filter(c => (c.group_id || '') === targetGid);
             document.getElementById('cname').value = generateUniqueClientName(scopeClients.map(c => c.name));
             document.getElementById('days').value = '30';
-            setWorkers('new_workers', 0);
-            nameNoLimit('new_workers', Boolean(groupId));
-            document.getElementById('new_device_limit').value = '3';
+            setLimit('new_workers', 0);
+            setLimit('new_device_limit', 0);
+            nameEmptyLimits('new', groupId);
             const groupNotice = document.getElementById('newDlgGroupNotice');
             const groupNameSpan = document.getElementById('newDlgGroupName');
             const groupIdInput = document.getElementById('newDlgGroupId');
@@ -11848,9 +12054,8 @@ const PANEL_HTML: &str = concat!(
                     const scopeClients = (window.clientsData || []).filter(c => (c.group_id || '') === targetGid);
                     name = generateUniqueClientName(scopeClients.map(c => c.name));
                 }
-                const workersVal = workersValue('new_workers');
-                if (workersVal === null) return;
-                const deviceLimit = parseInt(document.getElementById('new_device_limit').value, 10);
+                const workersVal = limitValue('new_workers'), deviceLimit = limitValue('new_device_limit');
+                if (workersVal === null || deviceLimit === null) return;
                 let r = await api("/api/clients", {
                     method: "POST",
                     body: JSON.stringify({
@@ -11859,7 +12064,7 @@ const PANEL_HTML: &str = concat!(
                         days: +document.getElementById('days').value,
                         hash: "",
                         workers: workersVal,
-                        ...(Number.isInteger(deviceLimit) ? { device_limit: deviceLimit } : {})
+                        device_limit: deviceLimit
                     })
                 });
 
@@ -11905,10 +12110,11 @@ const PANEL_HTML: &str = concat!(
             document.getElementById('edit_days').value = c.expires ? remainingDays : 0;
             document.getElementById('edit_days_hint').textContent = (c.expires ? termText(c) + ' · ' : '') + '0 — бессрочно · до 365';
 
-            setWorkers('edit_workers', c.workers);
-            nameNoLimit('edit_workers', Boolean(c.group_id));
-            // the owner's main key has no device limit: the list sends it none
-            document.getElementById('edit_device_limit').value = c.device_limit || 3;
+            setLimit('edit_workers', c.workers);
+            // the key's own number, not the one in force: saved back, that would become its own
+            setLimit('edit_device_limit', c.device_limit_own);
+            nameEmptyLimits('edit', c.group_id);
+            renderBound();
 
             document.getElementById('edit_ip_info').textContent = c.ip || '—';
             document.getElementById('edit_traffic_info').textContent = `↑ ${size(c.up)} / ↓ ${size(c.down)}`;
@@ -11940,14 +12146,37 @@ const PANEL_HTML: &str = concat!(
             }
         }
 
-        async function executeUnbind() {
-            if (!activeClient) return;
-            let r = await api("/api/clients/" + encodeURIComponent(activeClient.password) + "/unbind", {method: "POST"});
-            if (r.ok) {
-                showToast("Привязка сброшена");
-                document.getElementById('editDlg').close();
-                loadClients();
-            }
+        // «Привязка к устройству»: the devices that hold this key's places; the server sends them only while the switch is on
+        function renderBound() {
+            const bound = activeClient.bound_devices;
+            document.getElementById('edit_bound').style.display = bound ? '' : 'none';
+            if (!bound) return;
+            document.getElementById('edit_bound_title').textContent = `Привязанные устройства · ${bound.length} из ${activeClient.device_limit}`;
+            document.getElementById('edit_bound_list').innerHTML = bound.length ? bound.map((b, i) => `
+                <div class="cell">${ic('phone')}
+                    <span class="grow"><span class="t">Устройство ${esc(b.device.slice(0, 8))}</span><span class="s">привязано ${dayMonth(b.bound_at)} · подключалось ${iceDaysAgo(b.last_at)}</span></span>
+                    <button type="button" class="btn btn-sm" onclick="askUnbind(${i})">Отвязать</button>
+                </div>`).join('') : '<div class="cell dense"><span class="grow s">Пока ни одного. Место займёт первое устройство, которое подключится.</span></div>';
+        }
+
+        function askUnbind(index) {
+            const client = activeClient, bound = client.bound_devices[index];
+            showConfirm('Отвязать устройство?',
+                `Устройство ${bound.device.slice(0, 8)} отключится и 10 минут не сможет подключиться с этим ключом. За это время подключите новое устройство или выключите VPN на старом: иначе старое снова займёт место.`,
+                'Отвязать', 'btn-danger', () => unbindDevice(client, bound));
+        }
+
+        async function unbindDevice(client, bound) {
+            const r = await api("/api/clients/" + encodeURIComponent(client.password) + "/unbind", {
+                method: "POST", body: JSON.stringify({ device: bound.device, bound_at: bound.bound_at })
+            });
+            // the old call, which unbinds nothing, answers 200 too: only this word says it was done
+            const done = r.ok ? (await r.json().catch(() => ({}))).unbound : undefined;
+            if (done === undefined) { showToast('Не удалось отвязать', 'error'); return; }
+            showToast(done ? 'Устройство отвязано' : 'Это устройство уже отвязано');
+            client.bound_devices = client.bound_devices.filter(b => b !== bound);
+            if (activeClient === client) renderBound(); // what is typed in the dialog stays
+            loadClients();
         }
 
         async function executeDelete() {
@@ -11966,11 +12195,11 @@ const PANEL_HTML: &str = concat!(
             btn.textContent = 'Сохранение...'; btn.disabled = true;
 
             try {
-                const workers = workersValue('edit_workers');
-                if (workers === null) return;
+                const workers = limitValue('edit_workers');
+                // the owner's main key has no device limit
+                const deviceLimit = activeClient.is_owner ? 0 : limitValue('edit_device_limit');
+                if (workers === null || deviceLimit === null) return;
                 const targetGid = document.getElementById('edit_group') ? document.getElementById('edit_group').value : "";
-                const deviceLimit = activeClient.device_limit == null
-                    ? NaN : parseInt(document.getElementById('edit_device_limit').value, 10);
                 let name = document.getElementById('edit_name').value.trim();
                 if (!name) {
                     const scopeClients = (window.clientsData || []).filter(c => (c.group_id || '') === targetGid && c.password !== activeClient.password);
@@ -11987,7 +12216,7 @@ const PANEL_HTML: &str = concat!(
                         peer_port: activeClient.peer_port || window.serverDefaultPeerPort || 46000,
                         local_port: activeClient.local_port || 0,
                         workers,
-                        ...(Number.isInteger(deviceLimit) ? { device_limit: deviceLimit } : {})
+                        device_limit: deviceLimit
                     })
                 });
 
@@ -12028,7 +12257,8 @@ const PANEL_HTML: &str = concat!(
 
             const hashesInput = document.getElementById('hubVkHashesInput');
             if (hashesInput) hashesInput.value = sharedVkHashes || '';
-            setWorkers('hubWorkersInput', 0);
+            setLimit('hubWorkersInput', 0);
+            setLimit('hubDeviceLimitInput', 0);
             const selectAll = document.getElementById('hubSelectAll');
             if (selectAll) selectAll.checked = false;
             renderHubClientsList();
@@ -12119,6 +12349,7 @@ const PANEL_HTML: &str = concat!(
             if (r.ok) {
                 savedVkCalls = value;
                 showToast({ hashes: 'Звонки: по ссылкам', server: 'Звонки: с сервера' }[value] || 'Звонки: свой звонок');
+                nameServerValues();
                 if (lastCalls) renderProv(lastCalls);
                 await loadClients();
                 // the server makes its VK Teams links at once under «По ссылкам» (two guests, a few seconds): the card
@@ -12240,6 +12471,7 @@ const PANEL_HTML: &str = concat!(
             const r = await api('/api/settings', { method: 'POST', body: JSON.stringify({ prov: value }) });
             if (r.ok) {
                 savedProv = value;
+                nameServerValues();
                 showToast(value === 'dion' ? 'Провайдер: Dion' : 'Провайдер: VK');
                 await loadClients();
                 refreshTeamsLinks();
@@ -12463,8 +12695,13 @@ const PANEL_HTML: &str = concat!(
         }
 
         async function applyHubWorkersDirect() {
-            if (workersValue('hubWorkersInput') === null) return;
+            if (limitValue('hubWorkersInput') === null) return;
             promptBatchAction('workers');
+        }
+
+        async function applyHubDeviceLimitDirect() {
+            if (limitValue('hubDeviceLimitInput') === null) return;
+            promptBatchAction('devices');
         }
 
         function renderHubClientsList(preservedChecked = null) {
@@ -12583,6 +12820,9 @@ const PANEL_HTML: &str = concat!(
                 if (c.workers && c.workers >= 3) {
                     chips += `<span class="chip sm">потоки ${c.workers}</span>`;
                 }
+                if (c.device_limit_own) {
+                    chips += `<span class="chip sm">подключений ${c.device_limit_own}</span>`;
+                }
                 const isChecked = hubSelectedPasswords.has(c.password);
 
                 return `
@@ -12700,7 +12940,7 @@ const PANEL_HTML: &str = concat!(
                 submitBtn.textContent = "Очистить ссылки";
                 submitBtn.className = "btn btn-danger";
             } else if (action === 'workers') {
-                const w = workersValue('hubWorkersInput');
+                const w = limitValue('hubWorkersInput');
                 if (w === null) return;
                 titleEl.textContent = "Установить число потоков";
                 msgEl.textContent = w === 0
@@ -12713,6 +12953,15 @@ const PANEL_HTML: &str = concat!(
                 msgEl.textContent = `Убрать собственное ограничение потоков у выбранных клиентов (${count} шт.)? У ключей в группе действует ограничение группы.`;
                 submitBtn.textContent = "Сбросить число потоков";
                 submitBtn.className = "btn btn-danger";
+            } else if (action === 'devices' || action === 'clear-devices') {
+                const n = action === 'devices' ? limitValue('hubDeviceLimitInput') : 0;
+                if (n === null) return;
+                titleEl.textContent = n ? "Установить число подключений" : "Сбросить число подключений";
+                msgEl.textContent = n
+                    ? `Установить подключений одновременно: ${n} для выбранных клиентов (${count} шт.)?`
+                    : `Убрать собственное число подключений у выбранных клиентов (${count} шт.)? Будет действовать число группы или сервера.`;
+                submitBtn.textContent = n ? "Установить" : "Сбросить";
+                submitBtn.className = n ? "btn btn-primary" : "btn btn-danger";
             }
             currentBatchAction = action;
             submitBtn.onclick = executeBatchAction;
@@ -12732,6 +12981,7 @@ const PANEL_HTML: &str = concat!(
             let hashesVal = null;
             let tokenVal = null;
             let workersVal = null;
+            let devicesVal = null;
 
             if (action === 'token') {
                 tokenVal = true;
@@ -12745,10 +12995,15 @@ const PANEL_HTML: &str = concat!(
             } else if (action === 'clear-hashes') {
                 hashesVal = '';
             } else if (action === 'workers') {
-                workersVal = workersValue('hubWorkersInput') ?? 0;
+                workersVal = limitValue('hubWorkersInput') ?? 0;
             } else if (action === 'clear-workers') {
                 workersVal = 0;
-                setWorkers('hubWorkersInput', 0);
+                setLimit('hubWorkersInput', 0);
+            } else if (action === 'devices') {
+                devicesVal = limitValue('hubDeviceLimitInput') ?? 0;
+            } else if (action === 'clear-devices') {
+                devicesVal = 0;
+                setLimit('hubDeviceLimitInput', 0);
             }
 
             try {
@@ -12766,7 +13021,8 @@ const PANEL_HTML: &str = concat!(
                         vk_token: (tokenVal !== null) ? tokenVal : Boolean(c.vk_token),
                         peer_port: c.peer_port || window.serverDefaultPeerPort || 46000,
                         local_port: c.local_port || 0,
-                        workers: (workersVal !== null) ? workersVal : (c.workers || 0)
+                        workers: (workersVal !== null) ? workersVal : (c.workers || 0),
+                        ...(devicesVal !== null ? { device_limit: devicesVal } : {})
                     };
                     const r = await api("/api/clients/" + encodeURIComponent(c.password), {
                         method: "POST",
@@ -13008,10 +13264,10 @@ const PANEL_HTML: &str = concat!(
                 + `<span class="grow"><span class="t">${esc(row.name)}</span><span class="s">${full ? row.fix : row.reason}</span></span>`
                 + `<span class="chip sm">${iceDaysAgo(row.at)}</span></div>`;
         }
-        function iceSinceText() {
-            if (!iceLock.since || Date.now() / 1000 - iceLock.since >= 7 * 86400) return '';
-            const day = new Date(iceLock.since * 1000).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' });
-            return `Счёт идёт с ${day}, меньше 7 дней.`;
+        const iceSinceText = () => sinceText(iceLock.since);
+        function sinceText(at) {
+            if (!at || Date.now() / 1000 - at >= 7 * 86400) return '';
+            return `Счёт идёт с ${dayMonth(at)}, меньше 7 дней.`;
         }
         function iceLine(iconId, lineId, icon, text) {
             document.getElementById(iconId)?.setAttribute('href', `#i-${icon}`);
@@ -13095,6 +13351,7 @@ const PANEL_HTML: &str = concat!(
                     : `${count} ${came} за последние 7 дней по WRAP. Без WRAP ${they}, пока в профиле не выберут DTLS-SRTP или не обновят приложение.`)
                     + ' Уже подключённые останутся до переподключения.';
                 document.getElementById('iceLockConfirmBtn').textContent = dtls ? 'Включить' : 'Выключить WRAP';
+                document.getElementById('iceLockConfirmBtn').onclick = confirmIceLock;
                 document.getElementById('iceLockConfirmKeys').innerHTML = rows.map((row) => iceRowCell(row, false)).join('');
                 iceConfirmWhich = which;
                 document.getElementById('iceLockConfirmDlg').showModal();
@@ -13119,6 +13376,157 @@ const PANEL_HTML: &str = concat!(
             }
             showToast(dtls ? (on ? 'Проверка по DTLS включена' : 'Проверка по DTLS выключена') : (on ? 'WRAP выключен' : 'WRAP включён'));
             await loadSettings();
+        }
+
+        // «Доступ устройств» and «Настройки клиентов» (card p3-controls-panel; swg-panel docs/OWNER-CONTROLS-PLAN.md §2, §4–§6)
+        const dayMonth = (seconds) => new Date(seconds * 1000).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' });
+        let savedDeviceLimit = 3;
+        let savedClientSet = {};
+        let ownerSwitches = {};
+        const OWNER_SWITCHES = {
+            strict: {
+                field: 'strict_apps', id: 'strictApps', on: 'Старые приложения больше не подключатся', off: 'Подключаются любые приложения',
+                ask: 'Пускать только новые приложения?',
+                then: 'Те, что подключены старым приложением, отключатся сразу.',
+                note: 'Приложение само сообщает серверу, что соблюдает ограничения; проверить это сервер не может.'
+            },
+            bind: {
+                field: 'bind_devices', id: 'bindDevices', on: 'Привязка к устройству включена', off: 'Привязка к устройству выключена',
+                ask: 'Включить привязку к устройству?',
+                then: 'Старое приложение не сообщает, что это за устройство, и привязать его нельзя.',
+                note: 'Отвязать устройство можно в окне ключа.'
+            }
+        };
+        function renderOwnerControls(x) {
+            const limit = document.getElementById('server_device_limit');
+            // a switch reads the settings again: what is typed and not saved yet stays
+            const typed = limit.value !== '' && limit.value !== String(savedDeviceLimit);
+            savedDeviceLimit = x.device_limit || 3;
+            if (!typed) limit.value = String(savedDeviceLimit);
+            serverDeviceLimitChanged();
+            ownerSwitches = { strict: x.strict_apps, bind: x.bind_devices };
+            for (const which of ['strict', 'bind']) renderOwnerSwitch(which);
+            const since = document.getElementById('ownerSwitchSince');
+            since.textContent = sinceText(ownerSwitches.strict.since);
+            since.hidden = !since.textContent;
+            const edited = JSON.stringify(typedClientSet()) !== JSON.stringify(savedClientSet);
+            savedClientSet = x.client_set || {};
+            if (!edited) showClientSet();
+            nameServerValues();
+            clientSetChanged();
+        }
+        function renderOwnerSwitch(which) {
+            const { on, keys } = ownerSwitches[which], id = OWNER_SWITCHES[which].id, n = keys.length;
+            document.getElementById(id + 'Toggle').checked = on;
+            iceLine(id + 'Icon', id + 'Line', n ? 'alert' : 'check', !n ? 'Старых приложений нет'
+                : on ? `${n} ${plural(n, 'ключ не подключается', 'ключа не подключаются', 'ключей не подключаются')}: старое приложение`
+                : `${n} ${plural(n, 'ключ подключался', 'ключа подключались', 'ключей подключались')} старым приложением`);
+        }
+        const ownerSwitchRows = (which) => ownerSwitches[which].keys.map((key) => ({
+            name: key.name || 'Клиент', at: key.at, icon: 'user', reason: 'Старое приложение', fix: 'Старое приложение. Нужно обновить.'
+        }));
+        function openOwnerSwitchDlg(which) {
+            const { on, since } = ownerSwitches[which], rows = ownerSwitchRows(which), said = sinceText(since);
+            document.getElementById('iceLockDlgTitle').textContent = on ? 'Кто не подключается' : 'Кто не сможет подключиться';
+            document.getElementById('iceLockDlgBody').innerHTML = '<div class="cells">' + (rows.length
+                ? '<div class="cell-title">Ключи за последние 7 дней</div>' + rows.map((row) => iceRowCell(row, true)).join('')
+                : `<div class="cell dense">${ic('check')}<span class="grow"><span class="t">Старых приложений нет</span><span class="s">За последние 7 дней все ключи подключались новым приложением.</span></span></div>`)
+                + `</div><span class="hint">${OWNER_SWITCHES[which].note}${said ? ' ' + said : ''}</span>`;
+            document.getElementById('iceLockDlg').showModal();
+        }
+        function toggleOwnerSwitch(which) {
+            const own = OWNER_SWITCHES[which], toggle = document.getElementById(own.id + 'Toggle');
+            const on = toggle.checked, rows = ownerSwitchRows(which), n = rows.length;
+            if (on && n) {
+                // the switch stays off until the owner says so in the question
+                toggle.checked = false;
+                document.getElementById('iceLockConfirmTitle').textContent = own.ask;
+                document.getElementById('iceLockConfirmText').textContent =
+                    `${n} ${plural(n, 'ключ подключался', 'ключа подключались', 'ключей подключались')} за последние 7 дней старым приложением: ${n === 1 ? 'он не подключится' : 'они не подключатся'}, пока приложение не обновят. ${own.then}`;
+                const btn = document.getElementById('iceLockConfirmBtn');
+                btn.textContent = 'Включить';
+                btn.onclick = () => { document.getElementById('iceLockConfirmDlg').close(); saveOwnerSwitch(which, true); };
+                document.getElementById('iceLockConfirmKeys').innerHTML = rows.map((row) => iceRowCell(row, false)).join('');
+                document.getElementById('iceLockConfirmDlg').showModal();
+                return;
+            }
+            if (!on && which === 'bind') {
+                toggle.checked = true;
+                showConfirm('Выключить привязку?', 'Сервер забудет все привязки: ключи заработают на любых устройствах. Если включить её снова, места займут те, кто подключится первым.',
+                    'Выключить', 'btn-danger', () => saveOwnerSwitch(which, false));
+                return;
+            }
+            saveOwnerSwitch(which, on);
+        }
+        async function saveOwnerSwitch(which, on) {
+            const own = OWNER_SWITCHES[which], toggle = document.getElementById(own.id + 'Toggle');
+            toggle.disabled = true;
+            const r = await api('/api/settings', { method: 'POST', body: JSON.stringify({ [own.field]: on }) });
+            toggle.disabled = false;
+            if (!r.ok) {
+                renderOwnerSwitch(which);
+                showToast('Не удалось сохранить', 'error');
+                return;
+            }
+            showToast(on ? own.on : own.off);
+            await loadSettings();
+        }
+        function serverDeviceLimitChanged() {
+            const n = limitValue('server_device_limit');
+            document.getElementById('saveDeviceLimitBtn').disabled = n === null || n === savedDeviceLimit;
+        }
+        async function saveServerDeviceLimit() {
+            const n = limitValue('server_device_limit');
+            if (n === null) return;
+            const r = await api('/api/settings', { method: 'POST', body: JSON.stringify({ device_limit: n }) });
+            if (!r.ok) { showToast('Не удалось сохранить', 'error'); return; }
+            savedDeviceLimit = n;
+            serverDeviceLimitChanged();
+            showToast(`Подключений одновременно: ${n}`);
+            loadClients();
+        }
+        // what is set, as the server takes it: a key only for what the owner fixed
+        function typedClientSet() {
+            const value = (id) => document.getElementById(id).value, set = {};
+            if (value('setCalls')) set.calls = true;
+            if (value('setProv')) set.prov = true;
+            if (value('setStreams')) set.streams = value('setStreams') === 'count' ? Number(value('setStreamsCount')) : 0;
+            if (value('setDns')) set.dns = true;
+            if (value('setLan')) set.lan = value('setLan') === 'on';
+            return set;
+        }
+        function showClientSet() {
+            const set = savedClientSet, put = (id, value) => { document.getElementById(id).value = value; };
+            put('setCalls', set.calls ? 'server' : '');
+            put('setProv', set.prov ? 'server' : '');
+            put('setStreams', set.streams === undefined ? '' : set.streams === 0 ? '0' : 'count');
+            put('setStreamsCount', set.streams || '');
+            put('setDns', set.dns ? 'server' : '');
+            put('setLan', set.lan === undefined ? '' : set.lan ? 'on' : 'off');
+        }
+        // each «as on the server» names what the server has now
+        function nameServerValues() {
+            const name = (id, value) => { document.getElementById(id).textContent = `Как на сервере: ${value}`; };
+            name('setCallsServer', { hashes: '«По ссылкам»', server: '«С сервера»' }[savedVkCalls] || '«Свой звонок»');
+            name('setProvServer', savedProv === 'dion' ? 'Dion' : 'VK');
+            const dns = document.querySelector(`#dns_provider option[value="${savedDnsProvider}"]`);
+            name('setDnsServer', savedDnsProvider === 'custom' || !dns ? savedManualDns : dns.textContent);
+        }
+        function clientSetChanged() {
+            const count = document.getElementById('setStreams').value === 'count';
+            document.getElementById('setStreamsCount').style.display = count ? '' : 'none';
+            document.getElementById('setStreamsHint').style.display = count ? '' : 'none';
+            const ok = !count || limitValue('setStreamsCount') !== null;
+            document.getElementById('saveClientSetBtn').disabled = !ok || JSON.stringify(typedClientSet()) === JSON.stringify(savedClientSet);
+            document.getElementById('clientSetOldApps').style.display = ownerSwitches.strict?.on ? 'none' : '';
+        }
+        async function saveClientSet() {
+            const set = typedClientSet();
+            const r = await api('/api/settings', { method: 'POST', body: JSON.stringify({ client_set: set }) });
+            if (!r.ok) { showToast('Не удалось сохранить', 'error'); return; }
+            savedClientSet = set;
+            clientSetChanged();
+            showToast('Настройки клиентов сохранены');
         }
 
         async function toggleLoggingActive() {
@@ -13213,6 +13621,7 @@ const PANEL_HTML: &str = concat!(
             savedManualDns = provider === 'custom'
                 ? [payload.dns_primary, payload.dns_secondary].filter(Boolean).join(',')
                 : savedManualDns;
+            nameServerValues();
             setRestartRequired(result.restart_required);
             await animateSavedButton(button, 'Применить');
         }
@@ -14687,9 +15096,66 @@ pub(crate) mod tests {
         let parsed: super::ServerExportData = serde_json::from_str(older).unwrap();
         assert_eq!(parsed.vk_calls, "");
         assert_eq!(parsed.prov, "", "an older file names no provider: the server keeps its own");
-        assert!(PANEL_HTML.contains("filtered.vk_calls = data.vk_calls;"), "the download keeps it with the settings");
-        assert!(PANEL_HTML.contains("filtered.prov = data.prov;"));
-        assert!(PANEL_HTML.contains("filtered.link_title = data.link_title;"), "the title setting goes with the settings too");
+        assert_eq!((parsed.strict_apps, parsed.bind_devices, parsed.client_set), (None, None, None));
+    }
+
+    /// Card p3-controls-panel: the files «Импорт и экспорт» really writes — both boxes, «Клиенты» alone, «Настройки» alone — by
+    /// the fields its script keeps, on another server: each brings its half and touches nothing of the other.
+    #[tokio::test]
+    async fn each_file_the_panel_writes_is_taken_back() {
+        use axum::extract::State;
+        use axum::{Json, response::IntoResponse};
+        let script = PANEL_HTML.split("async function fetchExportData() {").nth(1).unwrap().split("return filtered;").next().unwrap();
+        let kept = |part: &str| -> BTreeSet<String> {
+            part.split("filtered.").skip(1).map(|rest| rest.split(" = ").next().unwrap().to_owned()).collect()
+        };
+        let (clients, settings) = script.split("if (incClients) {").nth(1).unwrap().split_once("if (incSettings) {").unwrap();
+        let (clients, settings) = (kept(clients), kept(settings));
+
+        let app = router_app("");
+        {
+            let mut db = app.db.write().await;
+            db.main_password = "the-exported-main-1".to_owned();
+            db.dns = "9.9.9.9, 1.1.1.1".to_owned();
+            (db.strict_apps, db.device_limit) = (true, Some(7));
+            db.set_bind_devices(true);
+            db.client_set = crate::owner_controls::ClientSet { calls: true, streams: Some(0), lan: Some(false), ..Default::default() };
+            db.passwords.insert("an-exported-key-1".to_owned(), crate::model::PasswordEntry { name: "Маша".into(), group_id: "g9".into(), ..Default::default() });
+            db.groups.insert("g9".to_owned(), crate::model::ClientGroup { id: "g9".into(), name: "Друзья".into(), device_limit: Some(2), ..Default::default() });
+            let forced = crate::model::RoutingRule { id: "r9".into(), ips: vec!["1.2.3.4".into()], forced: true, ..Default::default() };
+            db.routing_rules.insert("r9".to_owned(), forced);
+        }
+        let response = super::api_export_get(State(super::WebState { app: app.clone() })).await.into_response();
+        let whole: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+        // no field of the export is forgotten by the script (vk_access_token is always empty)
+        let all: BTreeSet<String> = whole.as_object().unwrap().keys().cloned().collect();
+        let named: BTreeSet<String> = clients.iter().chain(&settings).cloned().chain(["version".to_owned(), "exported_at".to_owned()]).collect();
+        assert_eq!(all, named);
+
+        for (with_clients, with_settings) in [(true, true), (true, false), (false, true)] {
+            let mut file = whole.clone();
+            file.as_object_mut().unwrap().retain(|key, _| {
+                key == "version" || key == "exported_at" || (with_clients && clients.contains(key)) || (with_settings && settings.contains(key))
+            });
+            let other = router_app("");
+            let before = other.db.read().await.clone();
+            // both boxes are ticked at the import, as they stand when the window opens
+            let body = serde_json::json!({ "import_clients": true, "import_settings": true, "config": file });
+            let request = Json(serde_json::from_value(body).unwrap());
+            let response = super::api_import_post(State(super::WebState { app: other.clone() }), request).await;
+            assert_eq!(response.status(), axum::http::StatusCode::OK, "{with_clients} {with_settings}");
+            let db = other.db.read().await.clone();
+            assert_eq!(db.passwords.contains_key("an-exported-key-1"), with_clients);
+            assert_eq!(db.groups.get("g9").and_then(|group| group.device_limit), with_clients.then_some(2));
+            assert_eq!(db.routing_rules.get("r9").is_some_and(|rule| rule.forced), with_clients);
+            let from = if with_settings { app.db.read().await.clone() } else { before };
+            assert_eq!((&db.main_password, &db.dns, &db.dns_provider), (&from.main_password, &from.dns, &from.dns_provider));
+            assert_eq!((db.strict_apps, db.bind_devices, &db.client_set), (from.strict_apps, from.bind_devices, &from.client_set));
+            assert_eq!(db.server_device_limit(), from.server_device_limit());
+            let _ = std::fs::remove_dir_all(&other.config_dir);
+        }
+        let _ = std::fs::remove_dir_all(&app.config_dir);
     }
 
     #[test]
@@ -14903,7 +15369,7 @@ pub(crate) mod tests {
             // an id is asked for by getElementById itself, through the helpers that take one, and by a segmented
             // control naming the select it sets
             let mut asked = 0;
-            for call in ["getElementById(", "show(", "togglePasswordReveal(", "nameNoLimit("] {
+            for call in ["getElementById(", "show(", "togglePasswordReveal(", "limitValue(", "setLimit(", "iceLine("] {
                 let mut rest = page;
                 while let Some(at) = rest.find(call) {
                     rest = &rest[at + call.len()..];
@@ -14967,16 +15433,18 @@ pub(crate) mod tests {
             handler_names(PANEL_HTML),
             set(&[
                 "activateProxy",
+                "applyHubDeviceLimitDirect",
                 "applyHubVkHashesDirect",
                 "applyHubVkTokenDirect",
                 "applyHubWorkersDirect",
+                "askUnbind",
                 "autoSaveHubVkHashes",
                 "changeUpdateInterval",
                 "clearGroupSearch",
                 "clearHubSearch",
                 "clearLogs",
                 "clearMainSearch",
-                "confirmIceLock",
+                "clientSetChanged",
                 "copyClientSubLink",
                 "copyGroupAdminLink",
                 "copyGroupSubLink",
@@ -15009,9 +15477,10 @@ pub(crate) mod tests {
                 "filterThirdParty",
                 "handleMainSearch",
                 "insertLinkTitleToken",
+                "limitValue",
                 "linkTitleChanged",
                 "logout",
-                "nameNoLimit",
+                "nameEmptyLimits",
                 "noticeGroupHint",
                 "noticeTextChanged",
                 "noticeToChanged",
@@ -15027,6 +15496,7 @@ pub(crate) mod tests {
                 "openLinksAndTokensDlg",
                 "openNewClientDlg",
                 "openNewGroupDlg",
+                "openOwnerSwitchDlg",
                 "openProfileDlg",
                 "openQrModalForActiveClient",
                 "openQrModalForClient",
@@ -15039,6 +15509,7 @@ pub(crate) mod tests {
                 "removeVkAccount",
                 "saveAutoRestartInterval",
                 "saveClientChanges",
+                "saveClientSet",
                 "saveDionAccount",
                 "saveDnsSettings",
                 "saveGroupSettings",
@@ -15048,21 +15519,23 @@ pub(crate) mod tests {
                 "saveProfileDlg",
                 "saveProv",
                 "saveRoutingRule",
+                "saveServerDeviceLimit",
                 "saveVkAccount",
                 "saveVkCalls",
                 "selectAllRuleTargets",
                 "sendNotice",
+                "serverDeviceLimitChanged",
                 "switchApiDocsTab",
                 "switchImportExportTab",
                 "switchTab",
                 "toggleGroupInlineEdit",
                 "toggleIceSwitch",
                 "toggleLoggingActive",
+                "toggleOwnerSwitch",
                 "togglePasswordReveal",
                 "toggleRuleTargetItem",
                 "toggleSelectAllHubClients",
                 "toggleTheme",
-                "workersValue",
             ])
         );
         assert_eq!(
@@ -15071,6 +15544,7 @@ pub(crate) mod tests {
                 "applyHubVkHashesDirect",
                 "applyHubVkTokenDirect",
                 "applyHubWorkersDirect",
+                "askUnbind",
                 "autoSaveHubVkHashes",
                 "clearHubSearch",
                 "copyClientSubLink",
@@ -15199,23 +15673,61 @@ pub(crate) mod tests {
             ("hubWorkersInput", "без своего ограничения"),
         ] {
             let tag = field(PANEL_HTML, id).unwrap_or_else(|| panic!("{id}"));
-            assert!(tag.contains("oninput=\"workersValue(this.id)\""), "{id}");
+            assert!(tag.contains("oninput=\"limitValue(this.id)\""), "{id}");
             assert!(tag.contains(&format!("placeholder=\"{empty}\"")), "{id}");
+        }
+        // card p3-controls-panel: «Подключений одновременно» the same way, from 1; the server's number and a fixed count of the
+        // client settings are never empty
+        for (id, min, tail) in [
+            ("new_device_limit", 1, "placeholder=\"как у сервера: 3\" oninput=\"limitValue(this.id)\""),
+            ("edit_device_limit", 1, "placeholder=\"как у сервера: 3\" oninput=\"limitValue(this.id)\""),
+            ("group_device_limit", 1, "placeholder=\"как у сервера: 3\" oninput=\"limitValue(this.id)\""),
+            ("hubDeviceLimitInput", 1, "placeholder=\"без своего числа\" oninput=\"limitValue(this.id)\""),
+            ("server_device_limit", 1, "required oninput=\"serverDeviceLimitChanged()\""),
+            ("setStreamsCount", 3, "required aria-label=\"Число потоков\" oninput=\"clientSetChanged()\""),
+        ] {
+            let tag = format!("<input type=\"number\" id=\"{id}\" min=\"{min}\" max=\"100\" step=\"1\" inputmode=\"numeric\" {tail}");
+            assert!(PANEL_HTML.contains(&tag), "{id}");
         }
         assert!(field(GROUP_ADMIN_HTML, "hubWorkersInput").unwrap().contains("placeholder=\"как у группы\""));
         for page in [PANEL_HTML, GROUP_ADMIN_HTML] {
             assert!(!page.contains("workers-select"), "no select is left");
-            assert!(page.contains("function workersValue(id) {"));
-            assert!(page.contains("(n === 0 || (n >= 3 && n <= 100))"));
-            assert!(page.contains("`3–100, пусто — ${esc(input.placeholder)}`"));
-            for id in ["new_workers", "edit_workers", "group_workers", "hubWorkersInput"] {
+            for id in ["new_workers", "edit_workers", "group_workers", "hubWorkersInput", "new_device_limit", "edit_device_limit", "group_device_limit", "hubDeviceLimitInput", "server_device_limit"] {
                 for read in [format!("getElementById('{id}')?.value"), format!("getElementById('{id}').value")] {
                     assert!(!page.contains(&read), "{id} is read past the check");
                 }
             }
         }
+        assert!(GROUP_ADMIN_HTML.contains("(n === 0 || (n >= 3 && n <= 100))"));
+        assert!(GROUP_ADMIN_HTML.contains("`3–100, пусто — ${esc(input.placeholder)}`"));
+        assert!(PANEL_HTML.contains("(n === 0 ? !input.required : n >= min && n <= 100)"));
+        assert!(PANEL_HTML.contains("`${min}–100` + (input.required ? '' : `, пусто — ${esc(input.placeholder)}`)"));
         // a key of a group says the group's limit in its empty field
-        assert!(PANEL_HTML.contains("placeholder = inGroup ? 'как у группы' : 'без ограничения'"));
+        assert!(PANEL_HTML.contains("placeholder = groupId ? 'как у группы' : 'без ограничения'"));
+    }
+
+    /// Card p3-controls-panel: a dialog that stored the number in force would make it the key's own, and the group's and the
+    /// server's would reach nobody (card p3-limits-server); «Отвязать» goes by the one word that says it was done.
+    #[test]
+    fn the_dialogs_show_and_send_a_keys_own_number_and_one_exact_unbind() {
+        let body = |page: &'static str, name: &str| {
+            page.split(&format!("function {name}(")).nth(1).unwrap().split("\n        }\n").next().unwrap().to_owned()
+        };
+        assert!(body(PANEL_HTML, "openEditClientDlg").contains("setLimit('edit_device_limit', c.device_limit_own);"));
+        assert!(body(PANEL_HTML, "openNewClientDlg").contains("setLimit('new_device_limit', 0);"));
+        for (name, field) in [("createClient", "new_device_limit"), ("saveClientChanges", "edit_device_limit")] {
+            let body = body(PANEL_HTML, name);
+            assert!(body.contains(&format!("limitValue('{field}')")) && body.contains("device_limit: deviceLimit"), "{name}");
+        }
+        assert!(!PANEL_HTML.contains("device_limit').value"));
+        assert!(body(PANEL_HTML, "saveRoutingRule").contains("forced: document.getElementById('ruleForced').checked"));
+        for page in [PANEL_HTML, GROUP_ADMIN_HTML] {
+            let unbind = body(page, "unbindDevice");
+            assert!(unbind.contains("JSON.stringify({ device: bound.device, bound_at: bound.bound_at })") && unbind.contains(".unbound"));
+            assert!(body(page, "askUnbind").contains("10 минут не сможет подключиться"));
+        }
+        // the group's owner sees the number and has no field for it
+        assert!(GROUP_ADMIN_HTML.contains("id=\"editDeviceLimit\"") && !GROUP_ADMIN_HTML.contains("device_limit:"));
     }
 
     #[test]
@@ -15454,7 +15966,6 @@ pub(crate) mod tests {
         assert_eq!(update("with-own-number-1", Some(3)).await.status(), ok);
         let exported = body(super::api_export_get(State(state())).await.into_response()).await;
         assert_eq!((&exported["version"], &exported["device_limit"]), (&2.into(), &8.into()));
-        assert!(PANEL_HTML.contains("filtered.device_limit = data.device_limit;"), "the server's number goes with the settings");
         let mut no_number = exported.clone();
         no_number.as_object_mut().unwrap().remove("device_limit");
         let mut version_1 = no_number.clone();
