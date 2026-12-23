@@ -197,8 +197,8 @@ class SwgInstallTest {
         // asked: it ends, with the child it left in the background and the trap it set against the first signal
         val asked = later(asks + "swg_stream sh -c 'trap : TERM; sleep 987 & echo $! >$0; echo a; while :; do sleep 1; done' \$RUN_DIR/child; " +
             "$end kill -s 0 $(cat \$RUN_DIR/child) 2>/dev/null && echo ALIVE\n")
-        // a cancel that came before the installer began, never offered: not taken
-        val early = later(": >\$RUN_DIR/cancel; SWG_QUIET_ASK=600; swg_stream sh -c 'echo a; sleep 7; echo b'; $end")
+        // a cancel that came before the installer began: not taken, neither before the offer nor at it
+        val early = later(": >\$RUN_DIR/cancel; swg_stream sh -c 'echo a; sleep 12; echo b'; $end")
         // the package lock is held once it was asked: only when the lock is free
         val lock = later("apt_lock_holder() { [ ! -e \$RUN_DIR/cancel ] || [ -e \$RUN_DIR/free ] || echo apt; }\n" + asks +
             "(while [ ! -e \$RUN_DIR/cancel ]; do sleep 1; done; sleep 8; [ ! -e \$RUN_DIR/cut ] && echo HELD; : >\$RUN_DIR/free) &\n" +

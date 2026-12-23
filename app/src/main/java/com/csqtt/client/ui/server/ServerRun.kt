@@ -197,7 +197,8 @@ internal fun RunCard(index: Int, run: RunProgress) {
                 },
                 style = Type.sub, color = colors.muted, modifier = Modifier.weight(1f),
             )
-            if (run.lost) Btn(stringResource(R.string.server_run_no_wait), { deploy.stopWaiting(index) }, small = true)
+            // (any other run's «Отменить» stays: asked while the link is lost, it is told at the next one — the review's R1)
+            if (run.lost && note != null) Btn(stringResource(R.string.server_run_no_wait), { deploy.stopWaiting(index) }, small = true)
             else Btn(
                 stringResource(if (run.installing) R.string.server_run_stop else R.string.server_run_cancel),
                 { deploy.cancelRun(index) }, small = true, enabled = run.cancellable,

@@ -790,6 +790,20 @@ class DeployOwnerRunTest {
         // (between two tries the link may just have been made: the button is not there then)
         await("left") { next.stopWaiting(3); (next.states.value[3] as? VpsState.Ended)?.end?.kind == RunEnd.LOST }
 
+        // over a session that is there nothing is left (the review's R2): the run would be followed on beside the card
+        val reading = CountDownLatch(1)
+        val answer = CountDownLatch(1)
+        server.attach = { _, _ -> reading.countDown(); answer.await(10, TimeUnit.SECONDS); throw SshError(SshFailure.TIMEOUT, "no answer") }
+        next.followAgain(3)
+        assertTrue(reading.await(10, TimeUnit.SECONDS))
+        val back = (next.states.value[3] as VpsState.Running).run
+        assertFalse(back.lost)
+        assertFalse("a tap meant for «Не ждать» stops nothing in the moment the link is back", back.cancellable)
+        next.stopWaiting(3)
+        assertTrue(next.states.value[3] is VpsState.Running)
+        answer.countDown()
+        await("left again") { next.stopWaiting(3); (next.states.value[3] as? VpsState.Ended)?.end?.kind == RunEnd.LOST }
+
         // the server is back after a reboot, with no run at work: cut off, and asked again
         server.attach = { _, _ -> Attached.Interrupted }
         next.followAgain(3)

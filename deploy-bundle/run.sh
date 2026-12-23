@@ -3060,8 +3060,10 @@ swg_fetch() {
 swg_stream() {
 	run_emit STEP "$RUN_STEP" "$(printf '%s\n' "$*" | run_redact)"
 	(umask 077 && : >"$RUN_DIR/rc")
-	rm -f "$RUN_DIR/cut" "$RUN_DIR/drained" "$RUN_DIR/pgid" "$RUN_DIR/stoppable"
+	rm -f "$RUN_DIR/cut" "$RUN_DIR/pgid" "$RUN_DIR/stoppable"
 	run_up >"$RUN_DIR/heard"
+	# there while its output is read: made first and removed at the end, which a full disk cannot refuse
+	: >"$RUN_DIR/streaming"
 	ss_awk='awk'
 	awk -W version 2>/dev/null | grep -q mawk && ss_awk='awk -W interactive'
 	# shellcheck disable=SC2086 # $ss_awk is the command and its option, split on purpose
@@ -3071,10 +3073,10 @@ swg_stream() {
 			 for (k = 1; k <= n; k++) {while ((p = index($0, s[k])) > 0) $0 = substr($0, 1, p - 1) "***" substr($0, p + length(s[k]))}
 			 print; fflush()}' |
 		{ while IFS= read -r ss_l || [ -n "$ss_l" ]; do csqtt_emit OUT "$ss_l" >>"$RUN_LOG"; run_up >"$RUN_DIR/heard"; done
-			: >"$RUN_DIR/drained"; } &
+			rm -f "$RUN_DIR/streaming"; } &
 	swg_watch
 	ss_rc=$(cat "$RUN_DIR/rc" 2>/dev/null)
-	rm -f "$RUN_DIR/rc" "$RUN_DIR/heard" "$RUN_DIR/drained" "$RUN_DIR/pgid" "$RUN_DIR/stoppable"
+	rm -f "$RUN_DIR/rc" "$RUN_DIR/heard" "$RUN_DIR/pgid" "$RUN_DIR/stoppable"
 	return "${ss_rc:-1}"
 }
 
@@ -3101,7 +3103,7 @@ swg_quiet() {
 # $RUN_DIR/stoppable is there; a line that comes after it does not undo it)
 swg_watch() {
 	sw_i=0
-	until [ -e "$RUN_DIR/drained" ]; do
+	while [ -e "$RUN_DIR/streaming" ]; do
 		sleep 1
 		sw_i=$((sw_i + 1))
 		[ $((sw_i % 5)) = 0 ] || continue
@@ -3111,9 +3113,12 @@ swg_watch() {
 			run_up >"$RUN_DIR/heard"
 			[ -n "$sw_asked" ] || rm -f "$RUN_DIR/stoppable"
 		elif [ -n "$sw_asked" ]; then
-			swg_cut
+			# (one that ended by itself this second is not one that was stopped)
+			[ ! -e "$RUN_DIR/streaming" ] || swg_cut
 			return 0
-		elif [ "$(swg_quiet)" -ge "$SWG_QUIET_ASK" ]; then : >"$RUN_DIR/stoppable"
+		elif [ "$(swg_quiet)" -ge "$SWG_QUIET_ASK" ]; then
+			# (a cancel left from before the offer is not taken now)
+			[ -e "$RUN_DIR/stoppable" ] || { rm -f "$RUN_DIR/cancel"; : >"$RUN_DIR/stoppable"; }
 		else rm -f "$RUN_DIR/stoppable"; fi
 	done
 }
@@ -3128,7 +3133,7 @@ swg_cut() {
 	while kill -s 0 -- "-$sc_g" 2>/dev/null && [ $sc_i -lt 20 ]; do sleep 1; sc_i=$((sc_i + 1)); done
 	kill -s KILL -- "-$sc_g" 2>/dev/null
 	sc_i=0
-	until [ -e "$RUN_DIR/drained" ] || [ $sc_i -ge 10 ]; do sleep 1; sc_i=$((sc_i + 1)); done
+	while [ -e "$RUN_DIR/streaming" ] && [ $sc_i -lt 10 ]; do sleep 1; sc_i=$((sc_i + 1)); done
 	return 0
 }
 

@@ -1322,7 +1322,17 @@ internal class DeployOwner(
 
     private fun open(run: Live, access: VpsAccess): Box? {
         val box = opener.open(access, pins) { _, _ -> }
-        val mine = synchronized(lock) { (live === run).also { if (it) run.box = box } }
+        val mine = synchronized(lock) {
+            (live === run).also {
+                if (!it) return@also
+                run.box = box
+                // the server answers again: there is nothing to stop waiting for (2.6.1 item 31, the review's R2)
+                if (run.view.lost) {
+                    run.view = run.view.copy(lost = false, joining = true)
+                    set(run.index, run.state)
+                }
+            }
+        }
         // a run left while its session was being opened: closed the moment it opens, and nothing is started over it
         if (!mine) {
             runCatching { box.close() }
@@ -1583,7 +1593,7 @@ internal class DeployOwner(
                 val view = run.view
                 run.view = when (event) {
                     // (a run followed again is followed from its first line: its first phase says it is followed — the review's F6)
-                    is RunEvent.Phase -> (RunTexts.phase(event.name, certificate)?.let { view.step(it) } ?: view).copy(phase = event.name, waitingFor = null, quiet = null, lost = false)
+                    is RunEvent.Phase -> (RunTexts.phase(event.name, certificate)?.let { view.step(it) } ?: view).copy(phase = event.name, waitingFor = null, quiet = null, lost = false, joining = false)
                     is RunEvent.Percent -> if (certificate) view else view.copy(percent = event.value)
                     is RunEvent.Beat -> view.beat(event.waitingFor)
                     is RunEvent.Step -> view.line("${event.name}: ${event.command}")
@@ -1802,11 +1812,12 @@ internal class DeployOwner(
 
     /**
      * «Не ждать»: the link is being made again and the user will not wait for it (2.6.1 item 31: a server that does not come
-     * back). The run is left as lost at once, as when the tries run out; at the server nothing is touched.
+     * back). The run is left as lost at once, as when the tries run out; at the server nothing is touched. Only while there is
+     * no session ([open] ends the loss): over one, the run would be followed on beside the card that says it is not.
      */
-    fun stopWaiting(index: Int) {
-        val run = synchronized(lock) { live?.takeIf { it.index == index && it.view.lost } } ?: return
-        val record = kept(index)?.takeIf { it.runId == run.runId } ?: return
+    fun stopWaiting(index: Int) = synchronized(lock) {
+        val run = live?.takeIf { it.index == index && it.view.lost } ?: return@synchronized
+        val record = kept(index)?.takeIf { it.runId == run.runId } ?: return@synchronized
         lost(run, record, Words("Вы решили не ждать"))
     }
 

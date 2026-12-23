@@ -514,6 +514,8 @@ internal data class RunProgress(
     val cancelling: Boolean = false,
     val lost: Boolean = false,
     val quiet: Quiet? = null,
+    /** The link was just made again and the run's first line is not read yet: what it is at is not known. */
+    val joining: Boolean = false,
     /** The server's work is over; the app's own last steps go on. */
     val over: Boolean = false,
     /**
@@ -526,12 +528,16 @@ internal data class RunProgress(
 ) {
     /**
      * The engine cannot stop a run inside its switch (run.sh: «the run finishes or undoes itself»), nor one that ended;
-     * swgPanel's installer only once it has been silent for long (2.6.1 item 31).
+     * swgPanel's installer only once it has been silent for long (2.6.1 item 31), and not in the moment the link is back: a
+     * tap meant for «Не ждать», which stood there, would stop it.
      */
-    val cancellable: Boolean get() = !cancelling && !over && (phase !in UNSTOPPABLE || quiet?.stoppable == true) && !request.work.viaPanel
+    val cancellable: Boolean get() = !cancelling && !over && !(joining && swgBox) && (phase !in UNSTOPPABLE || quiet?.stoppable == true) && !request.work.viaPanel
 
     /** swgPanel's own installer or uninstaller is at work: stopped, it undoes nothing. */
-    val installing: Boolean get() = (request.work == Work.SwgInstall || request.work == Work.SwgUninstall) && phase in UNSTOPPABLE
+    val installing: Boolean get() = swgBox && phase in UNSTOPPABLE
+
+    /** swgPanel's install or removal on the server. */
+    private val swgBox: Boolean get() = request.work == Work.SwgInstall || request.work == Work.SwgUninstall
 
     /** What the server writes of its wait, as it stands now: [what] in words, or how long it has been silent. */
     fun beat(what: String): RunProgress = copy(waitingFor = RunTexts.waiting(what), quiet = RunTexts.quiet(what))
