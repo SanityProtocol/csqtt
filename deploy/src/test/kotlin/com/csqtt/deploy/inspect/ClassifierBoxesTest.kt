@@ -210,6 +210,18 @@ class ClassifierBoxesTest {
     }
 
     @Test
+    fun whoHoldsCsqtt1BesideAStoppedStockServerIsNamed() {
+        val stopped = arrayOf(unit("csqtt.service", "/usr/local/bin/csqtt", active = "inactive", sub = "dead"), store("/etc/csqtt"))
+        fun held(vararg by: String) = classify(*stopped, *by).problems.single { it.code == "B17" }.detail.substringBefore(';')
+        // swg-panel's own server: its binary is a csqtt too, so its program's name would say nothing
+        assertEquals("csqtt1 held by swgPanel (/opt/swg-csqtt/csqtt1/csqtt)", held(
+            unit("swg-csqtt-csqtt1.service", "/opt/swg-csqtt/csqtt1/csqtt", pid = 70, flags = "--desired /x --config-dir /opt/swg-csqtt/csqtt1"),
+            proc(70, "/opt/swg-csqtt/csqtt1/csqtt", unit = "swg-csqtt-csqtt1.service", tun = "csqtt1", flags = "--desired /x --config-dir /opt/swg-csqtt/csqtt1"),
+        ))
+        assertEquals("csqtt1 held by python3 (/usr/bin/python3)", held(proc(71, "/usr/bin/python3", tun = "csqtt1")))
+    }
+
+    @Test
     fun aRunningContainerOutranksItsDeadUnit() {
         val c = classify(
             unit("csqtt.service", "/usr/local/bin/csqtt", active = "inactive", sub = "dead", fileState = "disabled"),

@@ -128,6 +128,20 @@ class ServerCheckTest {
     }
 
     @Test
+    fun `who holds csqtt1 beside an old server is said by name, with what to do`() {
+        fun said(detail: String) = ServerTexts.issue(com.csqtt.deploy.plan.BoxIssue("B17", detail, false))
+        val swg = said("csqtt1 held by swgPanel (/opt/swg-csqtt/csqtt1/csqtt); the stock server deletes it at its next start")
+        assertTrue(swg.first, swg.first.contains("swgPanel") && swg.second.contains("сервер swgPanel"))
+        // the engine's own report of such a box, to the words
+        val python = Reports.box(Reports.fixture("v253main-systemd-noble+B17")).issues.single { it.code == "B17" }.let(ServerTexts::issue)
+        assertEquals("Интерфейс csqtt1 занят программой python3", python.first)
+        assertEquals("Интерфейс csqtt1 занят другой программой", said("").first)
+        for ((_, text) in listOf(swg, python, said(""))) {
+            assertTrue(text, text.contains("удалите его ниже") && !Regex("[0-9]\\.[0-9]").containsMatchIn(text))
+        }
+    }
+
+    @Test
     fun `at its end each row says its own result`() {
         val box = Reports.box(Reports.report())
         val done = checkRows(CheckProgress(login, byKey = true, CheckStage.Ended, root = RootWay.Root, box = box))

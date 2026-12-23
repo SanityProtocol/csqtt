@@ -436,8 +436,11 @@ object Classifier {
         // (F12: a stock install that can start: a store left by the uninstall deletes nothing)
         val stock = installs.filter { it.owner in setOf(Owner.APP_STANDARD, Owner.MRTT_BETA) && (it.units.isNotEmpty() || it.containers.isNotEmpty()) }
         if (stock.isNotEmpty()) {
+            val swg = installs.filter { it.owner == Owner.SWG_BARE || it.owner == Owner.SWG_DOCKER }.flatMap { it.procs }
             inv.procs.filter { "csqtt1" in it.tuns && stock.none { install -> it in install.procs } }.forEach { holder ->
-                problems += BoxProblem("B17", "csqtt1 held by ${holder.comm} (${holder.exe}); the stock server deletes it at its next start")
+                // (the app reads the holder's name out of the detail: ServerTexts.issue)
+                val name = if (holder in swg) "swgPanel" else holder.comm
+                problems += BoxProblem("B17", "csqtt1 held by $name (${holder.exe}); the stock server deletes it at its next start")
             }
         }
         // B20: a swg unit file with no swg-noded running
