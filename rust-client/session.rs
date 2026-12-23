@@ -335,7 +335,7 @@ pub struct RoutingReassembler {
     finished: bool,
     /// a set came whole on this session
     whole: bool,
-    /// the connect line said that it follows, and none came whole yet
+    /// it is known to follow — the connect line said so, or it was begun and asked for again
     announced: bool,
     /// all pieces came and were no text — two answers that differ joined, or a set the server broke: their bytes
     broken: Option<usize>,
@@ -551,10 +551,11 @@ impl ControlReassembler {
     }
 
     /// Before the sets are asked for again: the messages say how long each has left, so no two answers are the same and
-    /// their pieces do not join. The other kinds' do.
+    /// their pieces do not join. The other kinds' do. The set is still waited for.
     fn forget_message_pieces(&mut self) {
-        if let Some(notices) = self.notices.as_mut() {
+        if let Some(notices) = self.notices.as_mut().filter(|set| !set.whole) {
             notices.drop_pieces();
+            notices.announced = true;
         }
     }
 
@@ -3900,6 +3901,8 @@ mod tests {
                     match late.act(&mut control) {
                         LateStep::AskAgain(_) => {
                             (asks, left) = (asks + 1, left - 2);
+                            // the answer's connect line and settings come ahead of its messages
+                            late.seen(&control);
                             for (_, line) in answer(left).iter().enumerate().filter(|(i, _)| !every || *i != lost) {
                                 read += usize::from(control.feed(line.as_bytes()).is_some());
                                 late.seen(&control);
