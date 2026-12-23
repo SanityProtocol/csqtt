@@ -110,6 +110,9 @@ internal class HomeView(
     val shareIcon: (@Composable (Modifier) -> Unit)? = null,
 )
 
+/** Whether «Раздать VPN» is offered, as «Главная» last read it: its room is not kept and given back each time the tab opens. */
+private var lastShareOffered: Boolean? = null
+
 internal class HomeActions(
     val tap: () -> Unit,
     val openCaptcha: () -> Unit,
@@ -214,7 +217,8 @@ internal fun HomeTab(
     var settled by remember { mutableStateOf(false) }
     if (start.loaded && !settled) SideEffect { settled = true }
     val motion = remember(context) { HomeMotion.wanted(context) }
-    val shareOffered by store.shareEnabled.collectAsStateWithLifecycle(initialValue = null)
+    val shareOffered by store.shareEnabled.collectAsStateWithLifecycle(initialValue = lastShareOffered)
+    SideEffect { lastShareOffered = shareOffered }
 
     val view = HomeView(
         state = state,

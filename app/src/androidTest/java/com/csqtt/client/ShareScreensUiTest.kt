@@ -116,6 +116,7 @@ class ShareScreensUiTest {
                     ShareState.On(2, "сеть", "12345678") to "Раздаётся, подключено 2 устройства",
                     ShareState.On(5, "сеть", "12345678") to "Раздаётся, подключено 5 устройств",
                     ShareState.Lost(past = true) to "Точка доступа раздаёт интернет без VPN",
+                    ShareState.Lost(past = false) to "Раздача остановлена",
                     ShareState.Off() to "Раздача выключена",
                 )) {
                     show(state)
@@ -237,8 +238,15 @@ class ShareScreensUiTest {
             wait("VPN раздаётся. Чтобы настроить, удерживайте значок")
             compose.onNode(hasText("Настроить") and hasClickAction()).performClick()
             wait("Остановить раздачу")
-            scenario.open { it.nav.closeRoutes(Routes.SHARE) }
-            // the helper is gone: the question stands through a recreate, and goes when the hotspot does
+            // the helper is gone: the sheet goes, the question stands through a recreate, and goes when the hotspot does
+            comes(ShareState.Lost(past = false))
+            wait("Раздать снова")
+            assertFalse("the sheet of a sharing that is lost", shown("Остановить раздачу"))
+            comes(ShareState.Stopping)
+            comes(ShareState.Lost(past = false, lacks = ShareEnd.NeedsWifi))
+            wait("Нужна сеть Wi-Fi")
+            compose.onNode(hasText("Понятно") and hasClickAction()).performClick()
+            comes(ShareState.Stopping)
             comes(ShareState.Lost(past = false))
             wait("Раздать снова")
             scenario.recreateFromSavedStateAlone()

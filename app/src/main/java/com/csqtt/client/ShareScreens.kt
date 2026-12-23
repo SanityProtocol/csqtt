@@ -11,6 +11,8 @@ internal sealed interface ShareLook {
     /** On its way on or off. */
     data object Turning : ShareLook
     data class On(val devices: Int) : ShareLook
+    /** On without the helper: its devices are in the VPN, and nobody counts them. */
+    data object Left : ShareLook
     /** A hotspot is on whose devices go past the VPN. */
     data object Outside : ShareLook
 }
@@ -18,8 +20,7 @@ internal sealed interface ShareLook {
 internal fun shareLook(state: ShareState, outside: Boolean): ShareLook = when (state) {
     is ShareState.On -> ShareLook.On(state.devices)
     ShareState.Starting, ShareState.ByHand, ShareState.Stopping -> ShareLook.Turning
-    // its devices are still in our network while csqtt lives
-    is ShareState.Lost -> if (state.past) ShareLook.Outside else ShareLook.On(0)
+    is ShareState.Lost -> if (state.past) ShareLook.Outside else ShareLook.Left
     is ShareState.Off -> if (outside) ShareLook.Outside else ShareLook.Off
 }
 
@@ -34,12 +35,20 @@ internal enum class ShareWord {
 internal class ShareTeller {
     private var shared = false
     private var lost = false
+    /** A lost hotspot was told of and is not known to be off since. */
+    private var told = false
 
     fun next(state: ShareState, trial: Boolean): ShareWord? {
         val word = when (state) {
             is ShareState.On -> ShareWord.Shared.takeIf { !shared }
             ShareState.ByHand -> ShareWord.ByHand
-            is ShareState.Lost -> if (state.past) ShareWord.LeftPast else ShareWord.Left
+            is ShareState.Lost -> when {
+                // the set-up is in front and says what is missing
+                trial && told -> null
+                !trial && state.lacks != null -> ended(state.lacks, trial = false)
+                state.past -> ShareWord.LeftPast
+                else -> ShareWord.Left
+            }
             ShareState.Starting, ShareState.Stopping -> null
             // the user has just switched the lost hotspot off: they know
             is ShareState.Off -> if (lost) null else ended(state.why, trial)
@@ -50,6 +59,7 @@ internal class ShareTeller {
             else -> shared
         }
         lost = state is ShareState.Lost
+        if (lost) told = true else if (state is ShareState.Off || state is ShareState.On) told = false
         return word
     }
 
@@ -108,18 +118,28 @@ internal fun shareSetup(facts: ShareFacts, trial: ShareTrial?): ShareSetup {
     if (trial?.over == false) return done(SetupEnd.Checking)
     if (trial?.end == ShareEnd.Worked) return done(SetupEnd.Ready)
     if (trial?.end == ShareEnd.Refused) return done(SetupEnd.ReadyByHand)
-    val code = if (facts.paired) SetupMark.Done else SetupMark.Waiting
+    val code = if (facts.paired && facts.nearby) SetupMark.Done else SetupMark.Waiting
     return when {
         !facts.developer -> ShareSetup(SetupMark.Current, SetupMark.Waiting, code, again = facts.paired)
         !facts.wireless -> ShareSetup(SetupMark.Done, SetupMark.Current, code, SetupEnd.NoWifi.takeIf { !facts.wifi }, again = facts.paired)
-        !facts.paired -> ShareSetup(
+        // a phone that was set up can lack the permission alone: updated to Android 17, or the user took it back
+        !facts.paired || !facts.nearby -> ShareSetup(
             SetupMark.Done, SetupMark.Done, SetupMark.Current,
-            needs = if (!facts.notifications) CodeNeeds.Notifications else if (!facts.nearby) CodeNeeds.Nearby else null,
+            needs = if (!facts.paired && !facts.notifications) CodeNeeds.Notifications else if (!facts.nearby) CodeNeeds.Nearby else null,
         )
         trial == null -> done(SetupEnd.Checking)
         else -> done(SetupEnd.Again)
     }
 }
+
+/**
+ * A check that ended before any hotspot, for want of a step the phone has since undone, is no answer once the step is done
+ * again: a new one is made. One that came as far as the hotspot is repeated by the user alone, as the hotspot itself can take
+ * the phone's Wi-Fi and its debugging with it, and a check would follow a check for ever.
+ */
+internal fun trialIsStale(setup: ShareSetup, trial: ShareTrial?): Boolean =
+    trial?.end in setOf(ShareEnd.NeedsWifi, ShareEnd.NeedsDebugging, ShareEnd.NotSetUp) &&
+        SetupMark.Current in listOf(setup.developer, setup.wireless, setup.code)
 
 /** The hotspot's name and password; an open one has an empty password. */
 internal data class ShareNet(val name: String, val password: String) {

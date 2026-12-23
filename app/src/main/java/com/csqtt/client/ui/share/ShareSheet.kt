@@ -180,7 +180,8 @@ private fun TypeNet(kept: ShareNet?, acts: ShareSheetActs, onDone: (ShareNet) ->
     val fits = sharePasswordFits(password)
     val done = {
         if (name.isNotBlank() && fits) {
-            onDone(ShareNet(name, password))
+            // a keyboard puts a space after a word it completed, and the code would name another network
+            onDone(ShareNet(name.trim(), password))
             SecretDrafts.clear(PASSWORD_DRAFT)
         }
     }

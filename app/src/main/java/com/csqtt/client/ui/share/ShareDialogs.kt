@@ -73,8 +73,11 @@ internal fun ShareWords() {
                 nav.closeRoutes(Routes.SHARE_SETUP)
                 nav.open(Routes.shareAsk(ShareAsk.NOT_ALLOWED))
             }
-            ShareWord.Left -> nav.open(Routes.shareAsk(ShareAsk.LEFT))
-            ShareWord.LeftPast -> nav.open(Routes.shareAsk(ShareAsk.PAST))
+            ShareWord.Left, ShareWord.LeftPast -> {
+                // the sheet is of a sharing csqtt has a hand on
+                nav.closeRoutes(Routes.SHARE)
+                nav.open(Routes.shareAsk(if (word == ShareWord.Left) ShareAsk.LEFT else ShareAsk.PAST))
+            }
         }
     }
 
@@ -107,8 +110,8 @@ internal fun ShareAskDialog(topic: String, close: () -> Unit) {
     // the question goes once what it asks about is over: the hotspot was switched on, or off, in the phone's settings
     val over = when (topic) {
         ShareAsk.BY_HAND -> state != ShareState.ByHand
-        ShareAsk.LEFT -> state != ShareState.Lost(past = false)
-        ShareAsk.PAST -> state != ShareState.Lost(past = true)
+        ShareAsk.LEFT -> (state as? ShareState.Lost)?.past != false
+        ShareAsk.PAST -> (state as? ShareState.Lost)?.past != true
         else -> false
     }
     LaunchedEffect(over) { if (over) close() }

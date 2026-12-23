@@ -21,6 +21,7 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -59,8 +60,11 @@ import com.csqtt.client.ui.home.HomeStart
 import com.csqtt.client.ui.shell.LocalNav
 import com.csqtt.client.ui.shell.NavModel
 import com.csqtt.client.ui.shell.Routes
+import com.csqtt.client.ui.shell.STOP_WAIT_MS
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** The set-up from its beginning. */
 internal fun openShareSetup(nav: NavModel) {
@@ -78,10 +82,16 @@ internal fun HomeShareIcon(start: HomeStart, modifier: Modifier = Modifier) {
     val state by ShareManager.state.collectAsStateWithLifecycle()
     val outside by ShareNews.outside.collectAsStateWithLifecycle(initialValue = false)
     val asked by ShareNews.ask.collectAsStateWithLifecycle()
+    val start by rememberUpdatedState(start)
 
     fun begin() {
         TunnelManager.scope.launch(Dispatchers.Main) {
             if (ShareManager.missing() != null) return@launch openShareSetup(nav)
+            // the C starts nothing until a stop under way is over
+            withTimeoutOrNull(STOP_WAIT_MS) {
+                TunnelManager.stopping.first { !it }
+                TunnelManager.cooldownActive.first { !it }
+            } ?: return@launch
             when (connectionVisuals(TunnelManager.currentConnectionState(), TunnelManager.cooldownActive.value, configurationValid = start.blocker == null).tap) {
                 Tap.Start, Tap.Resume, Tap.Captcha -> {
                     start.tap()
@@ -130,20 +140,27 @@ internal fun ShareIcon(look: ShareLook, onTap: () -> Unit, onLong: () -> Unit, m
         ShareLook.Off -> stringResource(R.string.share_state_off)
         ShareLook.Turning -> stringResource(R.string.share_state_turning)
         ShareLook.Outside -> stringResource(R.string.share_outside)
+        ShareLook.Left -> stringResource(R.string.share_left_title)
         is ShareLook.On -> sharedLine(look.devices)
     }
     val (ground, ink) = when (look) {
         ShareLook.Off -> Color.Transparent to colors.text
         ShareLook.Turning -> Color.Transparent to colors.accentText
         ShareLook.Outside -> colors.warnSoft to colors.warn
-        is ShareLook.On -> colors.accentSoft to colors.accentText
+        is ShareLook.On, ShareLook.Left -> colors.accentSoft to colors.accentText
     }
     Box(modifier.minimumInteractiveComponentSize()) {
         Box(
             Modifier.size(44.dp).clip(CircleShape).background(ground)
                 .combinedClickable(
                     role = Role.Button,
-                    onClickLabel = stringResource(if (look is ShareLook.On || look == ShareLook.Turning) R.string.share_stop else R.string.share_title),
+                    onClickLabel = stringResource(
+                        when (look) {
+                            is ShareLook.On, ShareLook.Turning -> R.string.share_stop
+                            ShareLook.Left -> R.string.share_details
+                            ShareLook.Off, ShareLook.Outside -> R.string.share_title
+                        },
+                    ),
                     onLongClickLabel = stringResource(R.string.share_details),
                     onLongClick = onLong, onClick = onTap,
                 )

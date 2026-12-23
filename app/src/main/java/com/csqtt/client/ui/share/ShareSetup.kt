@@ -59,6 +59,7 @@ import com.csqtt.client.SharePages
 import com.csqtt.client.SharePairing
 import com.csqtt.client.ShareSetup
 import com.csqtt.client.shareSetup
+import com.csqtt.client.trialIsStale
 import com.csqtt.client.ui.components.Btn
 import com.csqtt.client.ui.components.BtnKind
 import com.csqtt.client.ui.components.Card
@@ -96,7 +97,11 @@ internal fun ShareSetupScreen(close: () -> Unit) {
     }
     val trial by ShareManager.trial.collectAsStateWithLifecycle()
     val setup = facts?.let { shareSetup(it, trial) }
-    LaunchedEffect(setup?.end, trial) { if (setup?.end == SetupEnd.Checking && trial == null) ShareManager.tryPhone() }
+    LaunchedEffect(setup, trial) {
+        if (setup == null) return@LaunchedEffect
+        if (setup.end == SetupEnd.Checking && trial == null) ShareManager.tryPhone()
+        if (trialIsStale(setup, trial)) ShareManager.forgetTrial()
+    }
 
     val leave = {
         SharePairing.end(context)

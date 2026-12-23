@@ -204,7 +204,10 @@ internal object ShareManager {
             // system may send it, and does so from a process a closed receiver does not hear
             ContextCompat.registerReceiver(app, object : BroadcastReceiver() {
                 override fun onReceive(context: Context, intent: Intent) {
-                    hotspotOn.value = wifiIsShared(intent.getStringArrayListExtra("tetherArray").orEmpty())
+                    val on = wifiIsShared(intent.getStringArrayListExtra("tetherArray").orEmpty())
+                    hotspotOn.value = on
+                    // here and not where it is shown: the screen may be away as it goes
+                    if (!on) ShareNews.outsideSaid = false
                 }
             }, IntentFilter("android.net.conn.TETHER_STATE_CHANGED"), ContextCompat.RECEIVER_EXPORTED)
         }
@@ -418,7 +421,7 @@ internal object ShareManager {
                 is ShareState.Lost -> say(
                     "lost",
                     if (state.past) "Точка доступа осталась включённой без CSQTT: подключённые к ней выходят мимо VPN, выключите её в настройках телефона"
-                    else "Точка доступа могла остаться включённой, а выключить её CSQTT не может: выключите её в настройках телефона",
+                    else "Точка доступа могла остаться включённой, а выключить её CSQTT не может: выключите её в настройках телефона" + state.lacks?.let { ". Раздать снова не вышло: ${it.log}" }.orEmpty(),
                     error = true,
                 )
                 is ShareState.Off -> if (trying) {
@@ -430,7 +433,7 @@ internal object ShareManager {
             }
             if (state is ShareState.On) sharedSince = true else if (state is ShareState.Off) sharedSince = false
             if (trying && state is ShareState.Off) mutableTrial.value = ShareTrial(over = true, end = state.why)
-            if (trying && state is ShareState.Lost) mutableTrial.value = ShareTrial(over = true, end = ShareEnd.StillOn)
+            if (trying && state is ShareState.Lost) mutableTrial.value = ShareTrial(over = true, end = state.lacks ?: ShareEnd.StillOn)
             ShareNews.changed(app, state, trying)
         }
     }

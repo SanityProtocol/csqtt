@@ -1608,7 +1608,7 @@
     <string name="share_said_stopped">Раздача остановлена</string>
     <string name="share_more">Подробнее</string>
     <string name="share_setup_lead">Настроить нужно один раз. Телефон должен быть в сети Wi-Fi.</string>
-    <string name="share_setup_lead_again">После перезагрузки телефон выключил отладку по Wi-Fi. Включите её ещё раз, код больше не нужен.</string>
+    <string name="share_setup_lead_again">Телефон выключил отладку по Wi-Fi, так бывает после перезагрузки. Включите её ещё раз, код больше не нужен.</string>
     <string name="share_setup_foot">Отладка по USB останется включённой: без неё раздача не работает. Новый компьютер подключится только с вашего разрешения, а разрешённые раньше перестанут забываться через 7 дней.</string>
     <string name="share_step1">Включите режим разработчика</string>
     <string name="share_step1_done">Режим разработчика включён</string>
@@ -1627,7 +1627,7 @@
     <string name="share_step3_line_sub">Ввести шестизначный код</string>
     <string name="share_step3_notifications">Код вводят в уведомлении CSQTT, а уведомления выключены. Разрешите их.</string>
     <string name="share_step3_notifications_open">Разрешить уведомления</string>
-    <string name="share_step3_nearby">Чтобы найти окно с кодом, CSQTT нужен доступ к устройствам рядом. Разрешите его.</string>
+    <string name="share_step3_nearby">CSQTT нужен доступ к устройствам рядом, без него раздача не заработает. Разрешите его.</string>
     <string name="share_step3_nearby_open">Открыть разрешения</string>
     <string name="share_step_waiting">Шаг %1$d</string>
     <string name="share_step_done">Шаг %1$d, готово</string>
@@ -1670,7 +1670,7 @@
     <string name="share_not_allowed_text">CSQTT проверил все способы, но телефон не пускает точку доступа в VPN. Значок с «Главной» убран.</string>
     <string name="share_not_allowed_logs">Подробно в «Логах»</string>
     <string name="share_wifi_title">Нужна сеть Wi-Fi</string>
-    <string name="share_wifi_text">После перезагрузки телефону нужно один раз подключиться к знакомой сети Wi-Fi. Потом раздавать можно и без неё.</string>
+    <string name="share_wifi_text">Чтобы включить раздачу, телефону нужно один раз подключиться к знакомой сети Wi-Fi. Потом раздавать можно и без неё.</string>
     <string name="share_left_title">Раздача остановлена</string>
     <string name="share_left_text">Телефон закрыл часть CSQTT, которая управляет точкой доступа. Так бывает, например, если подключить его кабелем. Подключённые устройства остаются в VPN. Включите раздачу снова или выключите точку доступа.</string>
     <string name="share_past_title">Выключите точку доступа</string>

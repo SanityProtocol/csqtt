@@ -104,7 +104,7 @@ internal fun rememberVpnStart(): VpnStart {
 }
 
 /** How long a start waits for a stop still under way and its short wait to end (Home's C refuses a start until then). */
-private const val STOP_WAIT_MS = 5_000L
+internal const val STOP_WAIT_MS = 5_000L
 
 /**
  * «Подключиться» of a server whose profile is on the phone, and the end of one whose read-back made it (§0 item 26,

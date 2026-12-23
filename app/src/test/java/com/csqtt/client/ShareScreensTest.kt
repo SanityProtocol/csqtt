@@ -28,7 +28,7 @@ class ShareScreensTest {
         for (state in listOf(ShareState.Starting, ShareState.ByHand, ShareState.Stopping)) assertEquals(ShareLook.Turning, shareLook(state, outside = true))
         assertEquals(ShareLook.On(3), shareLook(on.copy(devices = 3), outside = false))
         // with csqtt alive the devices of a lost hotspot are in the VPN; with csqtt gone they were not
-        assertEquals(ShareLook.On(0), shareLook(ShareState.Lost(past = false), outside = false))
+        assertEquals(ShareLook.Left, shareLook(ShareState.Lost(past = false), outside = false))
         assertEquals(ShareLook.Outside, shareLook(ShareState.Lost(past = true), outside = false))
     }
 
@@ -74,6 +74,24 @@ class ShareScreensTest {
     }
 
     @Test
+    fun aHotspotLeftOnThatCannotBeTakenBackSaysWhy() {
+        for (past in listOf(true, false)) for ((lacks, word) in mapOf(
+            ShareEnd.NeedsWifi to ShareWord.NeedsWifi, ShareEnd.NeedsDebugging to ShareWord.SetUp, ShareEnd.NotSetUp to ShareWord.SetUp,
+        )) {
+            val again = arrayOf(ShareState.Lost(past), ShareState.Starting, ShareState.Stopping, ShareState.Lost(past, lacks))
+            assertEquals("$lacks", word, said(*again).last())
+            // each time it is asked for
+            assertEquals("$lacks", word, said(*again, ShareState.Starting, ShareState.Stopping, ShareState.Lost(past, lacks)).last())
+        }
+        // the set-up's check of such a phone: the set-up says it, unless the check itself lost the hotspot
+        val teller = ShareTeller()
+        teller.next(ShareState.Lost(past = false), trial = false)
+        teller.next(ShareState.Starting, trial = true)
+        assertNull(teller.next(ShareState.Lost(past = false, lacks = ShareEnd.NeedsWifi), trial = true))
+        assertEquals(ShareWord.Left, said(ShareState.Starting, ShareState.Stopping, ShareState.Lost(past = false), trial = true).last())
+    }
+
+    @Test
     fun theCheckLeavesItsEndsToTheSetUp() {
         for (end in ShareEnd.entries + null) {
             assertEquals("$end", ShareWord.NotAllowed.takeIf { end == ShareEnd.NotOurs }, said(ShareState.Starting, ShareState.Off(end), trial = true).last())
@@ -114,6 +132,33 @@ class ShareScreensTest {
         // what it lacked is asked for again, where the phone says it is missing
         assertEquals(listOf(done, current, done), marks(shareSetup(paired.copy(wireless = false), ShareTrial(over = true, end = ShareEnd.NeedsDebugging))))
         assertEquals(listOf(done, done, current), marks(shareSetup(paired.copy(paired = false), ShareTrial(over = true, end = ShareEnd.NotSetUp))))
+    }
+
+    @Test
+    fun aStepDoneAgainIsCheckedAnew() {
+        val paired = ShareFacts(developer = true, wifi = true, wireless = true, paired = true, notifications = true, nearby = true)
+        for ((end, lacking) in mapOf(
+            ShareEnd.NeedsDebugging to paired.copy(wireless = false), ShareEnd.NeedsWifi to paired.copy(wireless = false, wifi = false),
+            ShareEnd.NotSetUp to paired.copy(paired = false),
+        )) {
+            val trial = ShareTrial(over = true, end = end)
+            assertTrue("$end", trialIsStale(shareSetup(lacking, trial), trial))
+            assertFalse("$end: nothing is missing, so the user asks", trialIsStale(shareSetup(paired, trial), trial))
+        }
+        // one that had its hotspot on may have taken the Wi-Fi itself
+        for (end in ShareEnd.entries - ShareEnd.NeedsDebugging - ShareEnd.NeedsWifi - ShareEnd.NotSetUp + null) {
+            val trial = ShareTrial(over = true, end = end)
+            assertFalse("$end", trialIsStale(shareSetup(paired.copy(wireless = false), trial), trial))
+        }
+        assertFalse(trialIsStale(shareSetup(paired.copy(wireless = false), null), null))
+        assertFalse(trialIsStale(shareSetup(paired, ShareTrial()), ShareTrial()))
+    }
+
+    @Test
+    fun aPhoneThatWasSetUpAndLacksThePermission() {
+        // Android 17: as an update to it leaves the phone, or the user's own hand
+        val setup = shareSetup(ShareFacts(developer = true, wifi = true, wireless = true, paired = true, notifications = false, nearby = false), null)
+        assertEquals(ShareSetup(done, done, current, needs = CodeNeeds.Nearby), setup)
     }
 
     @Test
