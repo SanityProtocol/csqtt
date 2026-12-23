@@ -60,21 +60,24 @@ object HostKeys {
     }
 }
 
-/** sshj's verifier over [HostKeyPins]: pins on first use, accepts the pinned key, and remembers a different one. */
-internal class TofuVerifier(private val pins: HostKeyPins) : HostKeyVerifier {
+/**
+ * sshj's verifier over [HostKeyPins]: pins on first use, accepts the pinned key, and remembers a different one. The pin is
+ * [target]'s own: the port sshj names is its socket's, which for a connection through the app's VPN is a chance port on 127.0.0.1.
+ */
+internal class TofuVerifier(private val pins: HostKeyPins, private val target: SshTarget) : HostKeyVerifier {
     @Volatile
     var change: HostKeyChanged? = null
         private set
 
     override fun verify(hostname: String, port: Int, key: PublicKey): Boolean {
         val presented = HostKeys.fingerprint(key)
-        val pinned = pins.pinned(hostname, port)
+        val pinned = pins.pinned(target.host, target.port)
         if (pinned == null) {
-            pins.pin(hostname, port, presented)
+            pins.pin(target.host, target.port, presented)
             return true
         }
         if (pinned == presented) return true
-        change = HostKeyChanged(hostname, port, pinned, presented)
+        change = HostKeyChanged(target.host, target.port, pinned, presented)
         return false
     }
 

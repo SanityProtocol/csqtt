@@ -4,7 +4,7 @@
 //! packets go straight to the workers, past the domain and address rules, and whose answers are taken out before the TUN.
 //!
 //! stdin: `DIAL|<id>|<host>|<port>` → `DIAL {"id","ip","port"}` once the target answered, or `DIAL {"id","error"}`, `error` one of
-//! `invalid`, `no_tunnel`, `name`, `no_ipv4`, `busy`, `refused`, `timeout`. `port` is a listener on 127.0.0.1 for one connection:
+//! `invalid`, `no_tunnel`, `name`, `no_ipv4`, `private`, `busy`, `refused`, `timeout`. `port` is a listener on 127.0.0.1 for one connection:
 //! it sends an HTTP CONNECT head (all Android's HTTPS client can send to a proxy), gets a 200, and is the pipe from there.
 use crate::{dispatcher::Dispatcher, events::Events};
 use smoltcp::{
@@ -37,7 +37,8 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(4);
 const TAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// What is left of a connection the app has closed: its last bytes and the goodbye.
 const LINGER: Duration = Duration::from_secs(10);
-/// Unanswered data for this long ends the connection.
+/// Nothing heard from the target for this long ends the connection, an idle one too: SSH pings every 10 s, and the app's calls
+/// to a panel do not wait as long.
 const SILENCE: u64 = 60;
 const MAX_DIALS: usize = 16;
 /// Above the phone's own ports (32768–60999 on Linux) and the hotspot guests' (share.rs).
@@ -544,6 +545,10 @@ async fn run(dispatcher: &Dispatcher, id: u64, host: &str, port: u16, said: impl
         Ok(Err(error)) => return refuse(error),
         Err(_) => return refuse("name"),
     };
+    // a home network's address is another machine where the tunnel ends: the app goes to it directly
+    if crate::direct_relay::is_local_or_private_ip(&IpAddr::V4(ip)) {
+        return refuse("private");
+    }
     let target = SocketAddrV4::new(ip, port);
     let Some((own_port, answers)) = dispatcher.dials.register(target) else {
         return refuse("busy");
@@ -786,6 +791,7 @@ mod tests {
         let started = Instant::now();
         let mut silent = dial(&dispatcher, TARGET, 22);
         assert_eq!(dial(&dispatcher, "2001:db8::1", 22).recv().await.unwrap()["error"], "no_ipv4");
+        assert_eq!(dial(&dispatcher, "192.168.1.10", 22).recv().await.unwrap()["error"], "private");
         assert_eq!(silent.recv().await.unwrap()["error"], "timeout");
         assert!((4.0..5.0).contains(&started.elapsed().as_secs_f32()), "{:?}", started.elapsed());
         ended(&dispatcher).await;

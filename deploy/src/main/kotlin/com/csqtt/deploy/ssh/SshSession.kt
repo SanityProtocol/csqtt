@@ -247,7 +247,7 @@ class SshSession private constructor(private val client: SSHClient, private val 
             val keys = (target.auth as? SshAuth.Key)?.let { loadKey(it) }
             var lastError: Exception? = null
             for (attempt in 1..2) {
-                val verifier = TofuVerifier(pins)
+                val verifier = TofuVerifier(pins, target)
                 val moved = AtomicLong(0)
                 val client = newClient(timeouts, moved)
                 client.addHostKeyVerifier(verifier)
