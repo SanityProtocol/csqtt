@@ -2393,10 +2393,9 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                 "bind_devices" => db.bind_devices = value == "1",
                 "client_set" => db.client_set = crate::owner_controls::ClientSet::from_stored(&value),
                 "words_since" => db.words_since = value.parse().unwrap_or(0),
-                // a time ahead of the clock would rest until the clock is there: read as now
                 "given_back" => {
                     let rows: Vec<([u8; 4], (i64, String))> = serde_json::from_str(&value).unwrap_or_default();
-                    db.address_given_back = rows.into_iter().map(|(address, (at, whose))| (address, (at.clamp(0, now()), whose))).collect();
+                    db.address_given_back = rows.into_iter().collect();
                 }
                 "link_title" => db.set_link_title(value),
                 _ => {}

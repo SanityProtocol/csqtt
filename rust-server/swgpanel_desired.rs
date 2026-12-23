@@ -299,11 +299,18 @@ pub fn rules_at(config_dir: &std::path::Path) -> Option<i64> {
     }
 }
 
-/// Takes [rules_at] over into the store in memory when it moved (once a minute).
+/// Takes [rules_at] over into the store in memory when it moved (once a minute). An address given back at a time the clock has not
+/// reached (it was ahead then) counts from here, else it would rest until the clock is there; only here, with the node reading
+/// again, for the clock that is wrong may be this one.
 pub async fn take_rules_at(app: &Arc<App>) {
     let said = rules_at(&app.config_dir);
     if app.db.read().await.rules_at != said {
-        app.db.write().await.rules_at = said;
+        let mut db = app.db.write().await;
+        db.rules_at = said;
+        let now = crate::model::now();
+        for (at, _) in db.address_given_back.values_mut() {
+            *at = now.min(*at);
+        }
     }
 }
 

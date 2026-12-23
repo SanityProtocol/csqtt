@@ -27,6 +27,18 @@ impl Server {
     }
 }
 
+/// A directory of the test's own: the server's writer thread writes its snapshots into `config_dir` when it gets to them.
+fn own_dir(server: &Server) -> std::path::PathBuf {
+    let dir = server.app.config_dir.join("restart");
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn rows_given_back(dir: &std::path::Path) -> i64 {
+    let store = rusqlite::Connection::open(dir.join("csqtt.db")).unwrap();
+    store.query_row("SELECT count(*) FROM meta WHERE key = 'given_back'", [], |row| row.get(0)).unwrap()
+}
+
 /// Every address recorded but .5, which was alice's and went back `ago` seconds ago; her first two phones are on.
 async fn one_given_back(by_swg: bool, ago: i64) -> Server {
     let mut server = Server::with(full_pool(2), by_swg);
@@ -87,11 +99,11 @@ async fn without_the_file_the_two_minutes_alone_and_never_the_file_without_desir
     }
     // csqttPanel: a file left there by an earlier owner of the directory is not read
     let server = one_given_back(false, 120).await;
-    std::fs::write(server.app.config_dir.join(RULES_AT_FILE), "1\n").unwrap();
-    crate::model::save_database(&server.app.config_dir, &*server.app.db.read().await).unwrap();
-    let db = crate::model::load_database(&server.app.config_dir).unwrap();
-    assert_eq!(db.rules_at, None);
-    assert!(db.address_given_back.is_empty(), "and its store gets no row");
+    let dir = own_dir(&server);
+    std::fs::write(dir.join(RULES_AT_FILE), "1\n").unwrap();
+    crate::model::save_database(&dir, &*server.app.db.read().await).unwrap();
+    assert_eq!(crate::model::load_database(&dir).unwrap().rules_at, None);
+    assert_eq!(rows_given_back(&dir), 0, "and its store gets no row");
 }
 
 #[tokio::test]
@@ -117,7 +129,8 @@ async fn odd_content_is_an_address_still_resting() {
 async fn a_restart_does_not_free_an_address_the_nodes_rules_still_name() {
     let server = one_given_back(true, 90_000).await;
     server.node_read(100_000).await;
-    let dir = server.app.config_dir.clone();
+    let dir = own_dir(&server);
+    std::fs::copy(server.app.config_dir.join(RULES_AT_FILE), dir.join(RULES_AT_FILE)).unwrap();
     {
         // a key the pool had no address for: the load gives it one if it can
         let mut db = server.app.db.write().await;
@@ -133,21 +146,30 @@ async fn a_restart_does_not_free_an_address_the_nodes_rules_still_name() {
     assert_eq!(again.free().await, None);
     assert_eq!(again.connect("alice", C, 3).await.ip(), pool(5), "her own again");
     // the row goes with the last address that rests
+    assert_eq!(rows_given_back(&dir), 1);
     crate::model::save_database(&dir, &*again.app.db.read().await).unwrap();
-    assert!(crate::model::load_database(&dir).unwrap().address_given_back.is_empty());
+    assert_eq!(rows_given_back(&dir), 0);
     // the node read on while the server was down: free at the load
     crate::model::save_database(&dir, &db).unwrap();
     std::fs::write(dir.join(RULES_AT_FILE), now().to_string()).unwrap();
     assert_eq!(crate::model::load_database(&dir).unwrap().passwords["late"].ip, pool(5));
 }
 
+/// Given back at a time the clock has not reached. A start changes nothing, for its own clock may be the wrong one; once the node
+/// reads again, the 2 minutes count from then.
 #[tokio::test]
-async fn a_time_ahead_of_the_clock_is_read_as_the_start() {
+async fn a_time_ahead_of_the_clock_counts_from_the_nodes_next_reading() {
     let server = one_given_back(true, -1_000_000).await;
+    let ahead = server.app.db.read().await.address_given_back[&FIVE].0;
+    server.app.db.write().await.rules_at = Some(ahead - 5);
+    std::fs::write(server.app.config_dir.join(RULES_AT_FILE), (ahead - 5).to_string()).unwrap();
+    take_rules_at(&server.app).await;
+    let dir = own_dir(&server);
+    crate::model::save_database(&dir, &*server.app.db.read().await).unwrap();
+    assert_eq!(crate::model::load_database(&dir).unwrap().address_given_back[&FIVE].0, ahead);
     server.node_read(0).await;
-    let dir = &server.app.config_dir;
-    crate::model::save_database(dir, &*server.app.db.read().await).unwrap();
-    let at = crate::model::load_database(dir).unwrap().address_given_back[&FIVE].0;
+    assert_eq!(server.free().await, None);
+    let at = server.app.db.read().await.address_given_back[&FIVE].0;
     assert!((now() - 60..=now()).contains(&at), "{at}");
 }
 
