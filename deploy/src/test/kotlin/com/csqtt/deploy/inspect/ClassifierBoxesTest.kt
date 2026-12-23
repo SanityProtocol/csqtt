@@ -222,6 +222,19 @@ class ClassifierBoxesTest {
     }
 
     @Test
+    fun anOldServerWithNoRemovalIsToldFromOneThatHasIt() {
+        // the app says «удалите его ниже» only where the old server's card offers it
+        fun old(schema: String): Pair<Boolean, Boolean> {
+            val lines = arrayOf(unit("csqtt.service", "/usr/local/bin/csqtt", active = "inactive", sub = "dead"), store("/etc/csqtt", schema = schema),
+                proc(71, "/usr/bin/python3", tun = "csqtt1"))
+            val removal = entries(*lines).any { entry -> entry.offers.any { it.action == com.csqtt.deploy.plan.Action.REMOVE } }
+            return removal to ("; the stock server may" in classify(*lines).problems.single { it.code == "B17" }.detail)
+        }
+        assertEquals(true to true, old("table:client_groups,table:passwords"))
+        assertEquals(false to false, old("devices_json"))
+    }
+
+    @Test
     fun aRunningContainerOutranksItsDeadUnit() {
         val c = classify(
             unit("csqtt.service", "/usr/local/bin/csqtt", active = "inactive", sub = "dead", fileState = "disabled"),

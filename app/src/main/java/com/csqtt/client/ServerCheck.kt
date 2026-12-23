@@ -185,8 +185,6 @@ internal object ServerTexts {
         }
     }
 
-    private const val OLD_SERVER_GOES = "Если старым сервером больше никто не пользуется, удалите его ниже."
-
     /** A box problem in words: its title and what it means. The engine's code and detail stay for the ones without words. */
     fun issue(issue: BoxIssue): Pair<String, String> = when (issue.code) {
         "B9" -> "Два сервера на одном UDP-порту" to "Работает только один (${issue.detail}). Какой убрать, выбирается действиями у самой установки."
@@ -195,11 +193,15 @@ internal object ServerTexts {
         "B14", "B24" -> "Проблема сервера" to "Служба ${issue.subject} без своего помощника оставит Docker выключенным после перезагрузки."
         "B15" -> "Проблема сервера" to "Сервер перешёл под swg-panel, а таймер сертификата прежней установки всё ещё работает."
         "S1" -> "Проблема сервера" to "От нашей установки осталась настройка, которая включает пересылку пакетов при каждой загрузке."
-        "B17" -> when (val holder = Regex("^csqtt1 held by (.+?) \\(").find(issue.detail)?.groupValues?.get(1)) {
-            "swgPanel" -> "Старый сервер csqtt может отключить сервер swgPanel" to
-                "При запуске он удалит интерфейс csqtt1, на котором работает сервер swgPanel. $OLD_SERVER_GOES"
-            else -> (if (holder == null) "Интерфейс csqtt1 занят другой программой" else "Интерфейс csqtt1 занят программой $holder") to
-                "Старый сервер csqtt удалит его при запуске. $OLD_SERVER_GOES"
+        "B17" -> {
+            // an MRTT beta under csqtt's names: its card offers no removal
+            val goes = if (issue.detail.contains("; the MRTT beta ")) "" else " Если старым сервером больше никто не пользуется, удалите его ниже."
+            when (val holder = Regex("^csqtt1 held by (.+?) \\(").find(issue.detail)?.groupValues?.get(1)) {
+                "swgPanel" -> "Старый сервер csqtt может отключить сервер swgPanel" to
+                    "При запуске он может удалить интерфейс csqtt1, на котором работает сервер swgPanel.$goes"
+                else -> (if (holder == null) "Интерфейс csqtt1 занят другой программой" else "Интерфейс csqtt1 занят программой $holder") to
+                    "Старый сервер csqtt может удалить его при запуске.$goes"
+            }
         }
         "B20" -> "Проблема сервера" to "От swg-panel остались службы сервера, а её агент (swg-noded) не работает."
         "B21" -> "Проблема сервера" to "Переезд прежней установки на MRTT не дошёл до конца."

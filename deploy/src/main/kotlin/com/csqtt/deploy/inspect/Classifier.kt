@@ -431,16 +431,17 @@ object Classifier {
             inv.procs.none { it.comm in setOf("csqtt", "csqtt25", "csqtt-server", "csqtt-swg") }) {
             problems += BoxProblem("S1", "our sysctl drop-in is left with no instance of ours: it turns forwarding on at every boot", dropIn)
         }
-        // B17: csqtt1 held by a program that is not the stock server, on a box with a stock install, whose every start deletes
-        // csqtt1 (a box with no stock install has nobody to take it away)
+        // B17: csqtt1 held by a program that is not the stock server, on a box with a stock install, whose start deletes csqtt1
+        // in most versions (2.1.5 and 2.0's Docker server do not; a box with no stock install has nobody to take it away)
         // (F12: a stock install that can start: a store left by the uninstall deletes nothing)
         val stock = installs.filter { it.owner in setOf(Owner.APP_STANDARD, Owner.MRTT_BETA) && (it.units.isNotEmpty() || it.containers.isNotEmpty()) }
         if (stock.isNotEmpty()) {
             val swg = installs.filter { it.owner == Owner.SWG_BARE || it.owner == Owner.SWG_DOCKER }.flatMap { it.procs }
             inv.procs.filter { "csqtt1" in it.tuns && stock.none { install -> it in install.procs } }.forEach { holder ->
-                // (the app reads the holder's name out of the detail: ServerTexts.issue)
+                // (the app reads the holder's name out of the detail, and whether the old server is one it removes: ServerTexts.issue)
                 val name = if (holder in swg) "swgPanel" else holder.comm
-                problems += BoxProblem("B17", "csqtt1 held by $name (${holder.exe}); the stock server deletes it at its next start")
+                val old = if (stock.any { it.owner == Owner.APP_STANDARD }) "stock server" else "MRTT beta"
+                problems += BoxProblem("B17", "csqtt1 held by $name (${holder.exe}); the $old may delete it at its next start")
             }
         }
         // B20: a swg unit file with no swg-noded running
