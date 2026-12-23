@@ -8673,7 +8673,7 @@ const PANEL_HTML: &str = concat!(
                         <div class="toggle-row">
                             <label for="strictAppsToggle">Только новые приложения</label>
                             <label class="switch">
-                                <input type="checkbox" id="strictAppsToggle" onchange="toggleOwnerSwitch('strict')">
+                                <input type="checkbox" id="strictAppsToggle" disabled onchange="toggleOwnerSwitch('strict')">
                                 <span class="slider"></span>
                             </label>
                         </div>
@@ -8685,7 +8685,7 @@ const PANEL_HTML: &str = concat!(
                         <div class="toggle-row">
                             <label for="bindDevicesToggle">Привязка к устройству</label>
                             <label class="switch">
-                                <input type="checkbox" id="bindDevicesToggle" onchange="toggleOwnerSwitch('bind')">
+                                <input type="checkbox" id="bindDevicesToggle" disabled onchange="toggleOwnerSwitch('bind')">
                                 <span class="slider"></span>
                             </label>
                         </div>
@@ -13409,7 +13409,7 @@ const PANEL_HTML: &str = concat!(
             const since = document.getElementById('ownerSwitchSince');
             since.textContent = sinceText(ownerSwitches.strict.since);
             since.hidden = !since.textContent;
-            const edited = JSON.stringify(typedClientSet()) !== JSON.stringify(savedClientSet);
+            const edited = !sameClientSet(typedClientSet(), savedClientSet);
             savedClientSet = x.client_set || {};
             if (!edited) showClientSet();
             nameServerValues();
@@ -13417,9 +13417,12 @@ const PANEL_HTML: &str = concat!(
         }
         function renderOwnerSwitch(which) {
             const { on, keys } = ownerSwitches[which], id = OWNER_SWITCHES[which].id, n = keys.length;
-            document.getElementById(id + 'Toggle').checked = on;
+            const toggle = document.getElementById(id + 'Toggle');
+            toggle.checked = on;
+            toggle.disabled = false; // until the settings are read it could not name who would be cut off
+            // the last 7 days: a key whose app was updated since is still among them
             iceLine(id + 'Icon', id + 'Line', n ? 'alert' : 'check', !n ? 'Старых приложений нет'
-                : on ? `${n} ${plural(n, 'ключ не подключается', 'ключа не подключаются', 'ключей не подключаются')}: старое приложение`
+                : on ? `${n} ${plural(n, 'ключ приходил', 'ключа приходили', 'ключей приходили')} старым приложением`
                 : `${n} ${plural(n, 'ключ подключался', 'ключа подключались', 'ключей подключались')} старым приложением`);
         }
         const ownerSwitchRows = (which) => ownerSwitches[which].keys.map((key) => ({
@@ -13427,7 +13430,7 @@ const PANEL_HTML: &str = concat!(
         }));
         function openOwnerSwitchDlg(which) {
             const { on, since } = ownerSwitches[which], rows = ownerSwitchRows(which), said = sinceText(since);
-            document.getElementById('iceLockDlgTitle').textContent = on ? 'Кто не подключается' : 'Кто не сможет подключиться';
+            document.getElementById('iceLockDlgTitle').textContent = on ? 'Кто приходил старым приложением' : 'Кто не сможет подключиться';
             document.getElementById('iceLockDlgBody').innerHTML = '<div class="cells">' + (rows.length
                 ? '<div class="cell-title">Ключи за последние 7 дней</div>' + rows.map((row) => iceRowCell(row, true)).join('')
                 : `<div class="cell dense">${ic('check')}<span class="grow"><span class="t">Старых приложений нет</span><span class="s">За последние 7 дней все ключи подключались новым приложением.</span></span></div>`)
@@ -13485,6 +13488,8 @@ const PANEL_HTML: &str = concat!(
             showToast(`Подключений одновременно: ${n}`);
             loadClients();
         }
+        // field by field: the server gives them in an order of its own
+        const sameClientSet = (a, b) => ['calls', 'prov', 'streams', 'dns', 'lan'].every((field) => a[field] === b[field]);
         // what is set, as the server takes it: a key only for what the owner fixed
         function typedClientSet() {
             const value = (id) => document.getElementById(id).value, set = {};
@@ -13517,7 +13522,7 @@ const PANEL_HTML: &str = concat!(
             document.getElementById('setStreamsCount').style.display = count ? '' : 'none';
             document.getElementById('setStreamsHint').style.display = count ? '' : 'none';
             const ok = !count || limitValue('setStreamsCount') !== null;
-            document.getElementById('saveClientSetBtn').disabled = !ok || JSON.stringify(typedClientSet()) === JSON.stringify(savedClientSet);
+            document.getElementById('saveClientSetBtn').disabled = !ok || sameClientSet(typedClientSet(), savedClientSet);
             document.getElementById('clientSetOldApps').style.display = ownerSwitches.strict?.on ? 'none' : '';
         }
         async function saveClientSet() {
@@ -15126,7 +15131,7 @@ pub(crate) mod tests {
             db.routing_rules.insert("r9".to_owned(), forced);
         }
         let response = super::api_export_get(State(super::WebState { app: app.clone() })).await.into_response();
-        let whole: serde_json::Value =
+        let mut whole: serde_json::Value =
             serde_json::from_slice(&axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
         // no field of the export is forgotten by the script (vk_access_token is always empty)
         let all: BTreeSet<String> = whole.as_object().unwrap().keys().cloned().collect();
@@ -15153,6 +15158,32 @@ pub(crate) mod tests {
             assert_eq!((&db.main_password, &db.dns, &db.dns_provider), (&from.main_password, &from.dns, &from.dns_provider));
             assert_eq!((db.strict_apps, db.bind_devices, &db.client_set), (from.strict_apps, from.bind_devices, &from.client_set));
             assert_eq!(db.server_device_limit(), from.server_device_limit());
+            let _ = std::fs::remove_dir_all(&other.config_dir);
+        }
+
+        // the switch coming on by a file ends the old apps' sessions, as in «Настройки», but not the owner's; without «Настройки»
+        // at the import it does nothing. A count of streams no app takes is no setting
+        whole["client_set"]["streams"] = 2.into();
+        whole["main_password"] = "".into();
+        for (with_settings, on) in [(false, vec![1, 2, 3]), (true, vec![2, 3])] {
+            let other = router_app("");
+            for (id, password, follows) in [(1u64, "bob-password-001", false), (2, "bob-password-001", true), (3, "owner-main-password", false)] {
+                use std::sync::atomic::{AtomicBool, Ordering};
+                let address = std::net::SocketAddr::from(([198, 51, 100, 1], 10_000 + id as u16));
+                let device = crate::protocol::DeviceKey::Id(id.into());
+                let session = crate::protocol::Session::new(id, address, password, device, 1, "salt", false, std::sync::Arc::new(AtomicBool::new(false)), 0);
+                session.follows.store(follows, Ordering::Release);
+                *crate::lock_unpoison(&session.tunnel_ip) = Some([10, 66, 67, 3]);
+                other.sessions.insert(id, session);
+            }
+            let body = serde_json::json!({ "import_clients": true, "import_settings": with_settings, "config": whole });
+            let request = Json(serde_json::from_value(body).unwrap());
+            let response = super::api_import_post(State(super::WebState { app: other.clone() }), request).await;
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            let mut still: Vec<u64> = other.sessions.iter().map(|session| session.id).collect();
+            still.sort();
+            assert_eq!(still, on);
+            assert_eq!(other.db.read().await.client_set.streams, None);
             let _ = std::fs::remove_dir_all(&other.config_dir);
         }
         let _ = std::fs::remove_dir_all(&app.config_dir);
@@ -15725,6 +15756,13 @@ pub(crate) mod tests {
             let unbind = body(page, "unbindDevice");
             assert!(unbind.contains("JSON.stringify({ device: bound.device, bound_at: bound.bound_at })") && unbind.contains(".unbound"));
             assert!(body(page, "askUnbind").contains("10 минут не сможет подключиться"));
+        }
+        // the server gives the client settings in an order of its own: a comparison of texts would take them for edited, and save
+        // the old ones over what an import has just brought
+        assert!(!PANEL_HTML.contains("JSON.stringify(savedClientSet)") && !PANEL_HTML.contains("JSON.stringify(typedClientSet())"));
+        // a switch waits for the settings: before them it cannot name who would be cut off
+        for id in ["strictAppsToggle", "bindDevicesToggle"] {
+            assert!(PANEL_HTML.contains(&format!("id=\"{id}\" disabled onchange=")), "{id}");
         }
         // the group's owner sees the number and has no field for it
         assert!(GROUP_ADMIN_HTML.contains("id=\"editDeviceLimit\"") && !GROUP_ADMIN_HTML.contains("device_limit:"));
