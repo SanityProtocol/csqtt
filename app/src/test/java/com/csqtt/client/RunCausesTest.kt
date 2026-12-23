@@ -26,7 +26,7 @@ class RunCausesTest {
             "iv_iface" to "csq3", "rr_unit" to UNIT, "cr_unit" to UNIT, "in_unit" to UNIT, "up_unit" to UNIT, "iv_unit" to UNIT,
             "rb_unit" to "csqtt-docker-prereq.service", "cr_mv_unit" to "csqtt.service", "rr_bin" to "/usr/local/bin/csqtt",
             "hf_r" to "51820/udp", "cr_id" to "3f2a1c", "up_id" to "3f2a1c", "rm_id" to "3f2a1c", "rs_id" to "3f2a1c", "rt_id" to "3f2a1c",
-            "cv_id" to "3f2a1c", "cv_ctr" to CTR, "cv_key" to "CSQTT_WEB_PASS", "cv_to" to "docker", "CV_GUARD" to "/etc/systemd/system/sanityprotocol-convert.service",
+            "cv_id" to "3f2a1c", "cv_ctr" to CTR, "cv_key" to "CSQTT_WEB_PASS", "cv_to" to "docker", "cs_why" to "$UNIT is not active", "CV_GUARD" to "/etc/systemd/system/sanityprotocol-convert.service",
             "le_id" to "3f2a1c", "rbm_id" to "3f2a1c", "cr_of" to "20261210120000-ab12", "cr_made_by" to "20261210130000-cd34",
             "cr_slot" to "2", "rs_slot" to "2", "cr_who" to "sanity-csqtt-7a7a7a.service", "rs_who" to "sanity-csqtt-7a7a7a.service",
             "cr_state" to STATE, "in_state" to STATE, "cr_release" to RELEASE, "up_new" to RELEASE, "up_old" to RELEASE,
@@ -61,7 +61,7 @@ class RunCausesTest {
         )
 
         /** The causes that only pass another one on: each of those is read where it is made. */
-        val PASSING = setOf("\$1", "\$cr_why", "\$rs_why", "\$rt_why", "\$le_why", "\$rc_cause")
+        val PASSING = setOf("\$1", "\$cr_why", "\$rs_why", "\$rt_why", "\$le_why", "\$rc_cause", "\$cs_why")
 
         /** Words a card may hold in Latin letters: the names of programs and protocols. */
         val VOCABULARY = listOf("Let's Encrypt", "net.ipv4.ip_forward", "iptable_nat", "xt_TCPMSS", "python3-venv", "python3", "Python",
@@ -219,6 +219,11 @@ class RunCausesTest {
             "TCP 8443 is held by pids 4242 4250  (ours: 4243): docker said" to "Порт TCP 8443 заняли другие процессы (4242 4250): сервер его не открыл",
             "UDP 51820 is held by pids 4242 4243  (ours: 4243)" to "Порт UDP 51820 держит не только сервер: процессы 4242",
             "the panel listens on 127.0.0.1 only" to "Панель открыта только на 127.0.0.1 — сертификат ей не нужен",
+            "the move was cut off" to "Перенос прервался",
+            "sqc-3f2a1c does not serve in its new mode: its container $CTR is not running: exec format error" to
+                "На новом месте сервер sqc-3f2a1c не заработал: контейнер $CTR не запущен",
+            "its env sets export X in a form Docker and systemd read differently" to
+                "Значение export X в настройках сервера Docker и systemd прочли бы по-разному: перенести такой сервер нельзя",
             "the move cut off before does not serve: its container $CTR is not running: exec format error" to
                 "Прерванный ранее перенос не работает: контейнер $CTR не запущен",
             "the new build does not serve: $UNIT is not active; cannot switch back to $RELEASE" to

@@ -14,6 +14,7 @@ import com.csqtt.deploy.inspect.Installation
 import com.csqtt.deploy.inspect.Inventory
 import com.csqtt.deploy.inspect.Owner
 import com.csqtt.deploy.inspect.ProtocolLine
+import com.csqtt.deploy.inspect.Runtime
 import kotlin.random.Random
 
 /** A server build's version, as its label or startup string names it: 2.5.3, 2.5.1-2 (swg's), 2.6.0. */
@@ -230,7 +231,7 @@ object Manager {
                 if (update) Offer(Action.UPDATE, recommended = true) else null,
                 Offer(Action.RESTART),
                 // on the app's own build alone: 2.6.0 has no SOCKS5 in Docker, and an update goes first anyway
-                if (installed != carried) null else if (install.containers.isNotEmpty()) Offer(Action.OUT_OF_DOCKER)
+                if (installed != carried) null else if (install.runtime == Runtime.DOCKER) Offer(Action.OUT_OF_DOCKER)
                 else if (docker) Offer(Action.INTO_DOCKER) else null,
                 Offer(Action.REMOVE),
                 purge,

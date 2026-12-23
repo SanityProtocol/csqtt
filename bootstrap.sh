@@ -474,6 +474,8 @@ cmd_convert() {
 		[ -z "$co_why" ] || die "Docker здесь $co_why. Ничего не изменено"
 	fi
 	arch
+	[ "$PICK_WHAT" = docker ] || { systemctl is-active --quiet docker.service && systemctl is-enabled --quiet docker.service; } ||
+		say "Docker сейчас выключен: он будет запущен и станет включаться при загрузке VPS."
 	say "sqc-$PICK_ID будет работать $co_what. Пользователи, пароли, ссылки, адрес и порты останутся прежними."
 	yes_no "Перенести? Подключения прервутся на несколько секунд и восстановятся сами. [Y/n]" y || { say "Ничего не изменено"; return 0; }
 	plan_convert "$PICK_ID" "$PICK_WHAT" "$(installed "$PICK_ID")" >"$T/up/plan"
@@ -488,7 +490,7 @@ cmd_uninstall() {
 	pick "$un_list" "Какой удалить?"
 	un_id=$PICK_ID
 	[ "$PICK_WHAT" != move ] || die "$(moving "$un_id")"
-	# run.sh passes over a container Docker does not show, and its server would come back with Docker
+	# (run.sh refuses it too: said here before the question)
 	[ ! -f "$STATE/$un_id/docker" ] || docker info >/dev/null 2>&1 || die "sqc-$un_id работает в Docker, а Docker не отвечает. Запустите его (systemctl start docker) и повторите. Ничего не изменено"
 	say "Будет удалён sqc-$un_id: сервер, веб-панель, все пользователи, пароли и настройки. Вернуть их будет нельзя."
 	# (no default: Enter alone is a no)

@@ -68,6 +68,12 @@ class ConvertTest {
         // no Docker that suits: no row
         assertFalse(Action.INTO_DOCKER in offers(asUnit, now, docker = false))
         for (docker in listOf(true, false)) assertTrue(Action.OUT_OF_DOCKER in offers(inDocker, now, docker))
+        // a container a cut move left beside the unit is not what the server runs in
+        val beside = inventory("CSQTT_INV|unit|id=sanity-csqtt-0a1b2c.service|load=loaded|active=active|sub=running|result=success|status=0|restarts=0|" +
+            "pid=0|file_state=enabled|fragment=/etc/systemd/system/sanity-csqtt-0a1b2c.service|exec=$bin|exec_ok=1|flags=$flags|pre=|pre_status=|env=",
+            "CSQTT_INV|ctr|id=c0ffee|name=sanity-csqtt-0a1b2c|image=sanity-csqtt:2.6.1-0123abcd|state=created|pid=0|restarts=0|exit=0|policy=unless-stopped|" +
+                "net=host|labels=|flags=$flags --host-tuning off|mounts=$dir:$dir|runtime=docker", store("csqtt.db,env,manifest.json"), exe)
+        assertTrue(offers(beside, now, docker = true).let { Action.INTO_DOCKER in it && Action.OUT_OF_DOCKER !in it })
         // neither twice, nor on another build: that one is updated first, or is newer than the app
         assertFalse(Action.OUT_OF_DOCKER in offers(asUnit, now, docker = true) || Action.INTO_DOCKER in offers(inDocker, now, docker = true))
         for (other in listOf(Version(2, 6, 0), Version(2, 6, 2))) for (inv in listOf(asUnit, inDocker)) {
@@ -102,24 +108,72 @@ class ConvertTest {
         assertEquals(listOf("said:K", "K=\"v\""), env("K=\"v\"", "docker"))
     }
 
+    @Test
+    fun aPasswordWithASpaceOrADollarIsNoBar() {
+        fun form(how: String) = sh("d=\$(mktemp -d); trap 'rm -rf \"\$d\"' EXIT\nin_unit=u in_root=\$d/root in_state=\$d/state; mkdir \"\$in_state\"; systemctl() { :; }\n" +
+            "INST_FLAGS='--listen --web-port --config-dir --instance --iface --instance-slot'\n" +
+            "printf '%s\\n' \"ExecStart=\$in_root/current/csqtt-server --listen 0.0.0.0:1 --web-port 2 --config-dir \$in_state --instance sqc-0a1b2c --iface sqc0\" " +
+            "\"EnvironmentFile=\$in_state/env\" >\"\$d/u\"\nprintf '%s\\n' 'CSQTT_WEB_PASS=p @ss=#1\$x' >\"\$in_state/env\"\n" +
+            function("inst_form_why").replace("/etc/systemd/system/\$in_unit", "\$d/\$in_unit") + "echo \"said: \$(inst_form_why 0a1b2c $how)\"\n")
+        assertEquals(listOf("said: "), form("env-judged"))
+        assertEquals(listOf("said: its env sets CSQTT_WEB_PASS in a form the app's env never has"), form(""))
+    }
+
     /** cmd_settle on a convert to [to] cut off with the docker file [there] or not; [olds]: whether the old one starts. */
-    private fun settle(to: String, there: Boolean, olds: Boolean = true, runs: Boolean = false): List<String> = sh(
-        listOf("cmd_settle", "cv_load", "cv_mode", "cv_undo", "cv_finish").joinToString("") { function(it) } +
-            "to=$to olds=$olds there=$there runs=$runs\n" + SETTLE)
+    private fun settle(to: String, there: Boolean, olds: Boolean = true, runs: Boolean = false, more: String = ""): List<String> = sh(
+        listOf("cmd_settle", "cv_load", "cv_mode", "cv_undo", "cv_finish", "cv_guard_done").joinToString("") { function(it) } +
+            "to=$to olds=$olds there=$there runs=$runs\n" + SETTLE.replace("cmd_settle r", "$more\ncmd_settle r"))
 
     @Test
     fun aCutMoveIsFinishedAfterItsCommitAndUndoneBeforeIt() {
         // into Docker: the file is the commit
-        assertEquals(listOf("undo", "sweep", "up systemd", "failed-rolled-back"), settle("docker", there = false))
-        assertEquals(listOf("up docker", "manifest container", "ok"), settle("docker", there = true))
+        assertEquals(listOf("undo", "up systemd", "failed-rolled-back the move was cut off"), settle("docker", there = false))
+        assertEquals(listOf("up docker", "manifest container of made: old new", "ok "), settle("docker", there = true))
         // out of it: its going is
-        assertEquals(listOf("undo", "sweep", "up docker", "failed-rolled-back"), settle("systemd", there = true))
-        assertEquals(listOf("up systemd", "gone sanity-csqtt-0a1b2c", "manifest unit", "ok"), settle("systemd", there = false))
-        // cut before the old one was down: it still runs, but is disabled by then, or its container's stop is under way
-        assertEquals(listOf("undo", "up systemd", "failed-rolled-back"), settle("docker", there = false, runs = true))
-        assertEquals(listOf("undo", "up docker", "failed-rolled-back"), settle("systemd", there = true, runs = true))
-        // the old one cannot start yet (Docker down): the guard stays, and the next boot tries again
-        assertEquals(listOf("undo", "sweep", "up docker", "failed-not-rolled-back", "guarded"), settle("systemd", there = true, olds = false))
+        assertEquals(listOf("undo", "up docker", "failed-rolled-back the move was cut off"), settle("systemd", there = true))
+        assertEquals(listOf("up systemd", "gone sanity-csqtt-0a1b2c", "manifest unit of made: old new", "ok "), settle("systemd", there = false))
+        // cut before the old one was down: it still runs, but is disabled by then
+        assertEquals(listOf("undo", "up systemd", "failed-rolled-back the move was cut off"), settle("docker", there = false, runs = true))
+        // past the switch the old container's stop may be under way, and a start during it does nothing: stopped to its end first
+        val switched = ": >\"\$d/switching\"; docker() { echo \"docker \$1\" >&3; \$answers; }"
+        assertEquals(listOf("undo", "docker stop", "up docker", "failed-rolled-back the move was cut off"),
+            settle("systemd", there = true, runs = true, more = "$switched; answers=true"))
+        // nothing serves yet (Docker silent, or it cannot start): the guard stays, and is started again by itself
+        assertEquals(listOf("undo", "docker stop", "again", "failed-not-rolled-back the move was cut off; the rollback did not serve either: Docker does not answer", "guarded"),
+            settle("systemd", there = true, more = "$switched; answers=false"))
+        assertEquals(listOf("undo", "up docker", "again", "failed-not-rolled-back the move was cut off; the rollback did not serve either: sqc-0a1b2c did not start: no", "guarded"),
+            settle("systemd", there = true, olds = false))
+        // it runs and does not serve: the guard stays for the next boot, with no try a minute
+        assertEquals(listOf("undo", "up systemd", "failed-not-rolled-back the move was cut off; the rollback did not serve either: deaf", "guarded"),
+            settle("docker", there = false, runs = true, more = "cv_verify() { echo deaf; }"))
+        // a run that undid itself and could not: its cause is the one said
+        assertEquals("failed-rolled-back the port is taken", settle("docker", there = false, more = "echo 'the port is taken' >\"\$d/why\"").last())
+        // Docker went silent on the way: what it kept is a later settle's
+        assertEquals("guarded", settle("docker", there = false, more = "cv_bound() { : >\"\$d/silent\"; }").last())
+        // removed since: nothing is made of it again
+        assertEquals(emptyList<String>(), settle("systemd", there = false, more = "rm \"\$d/state/manifest.json\""))
+    }
+
+    /** action_remove on a server in Docker or not, with Docker answering or silent: what it did first. */
+    private fun remove(inDocker: Boolean, answers: Boolean): String = sh("""
+        d=@(mktemp -d); trap 'rm -rf "@d"' EXIT
+        RUN_DIR=@d; mkdir "@d/state" "@d/root"
+        [ $inDocker = false ] || : >"@d/state/docker"
+        plan() { case @1 in id) echo 0a1b2c ;; purge) echo 1 ;; esac; }
+        inst_paths() { in_state=@d/state in_root=@d/root in_unit=u.service; }
+        docker() { :; }
+        dk_answers() { $answers; }
+        run_result() { echo "result @1 @2"; exit 0; }
+        run_phase() { :; }
+        run_safe_point() { :; }
+        inst_take_down() { echo "taken down"; exit 0; }
+    """.trimIndent().replace('@', '$') + "\n" + function("action_remove") + "action_remove\n").first()
+
+    @Test
+    fun aServerInDockerIsNotSaidRemovedWhileDockerIsSilent() {
+        assertEquals("result failed-cleaned Docker does not answer", remove(inDocker = true, answers = false))
+        assertEquals("taken down", remove(inDocker = true, answers = true))
+        assertEquals("taken down", remove(inDocker = false, answers = false))
     }
 
     @Test
@@ -131,11 +185,21 @@ class ConvertTest {
             val out = sh("run_dir() { echo \"\$d\"; }\nsystemctl() { echo $unit; }\nd=\$(mktemp -d); trap 'rm -rf \"\$d\"' EXIT; : >\"\$d/log\"\n" +
                 function("run_live") + function("cmd_tail") + "cmd_tail r 0\n")
             assertEquals(unit, listOf("CSQTT_TAIL|$said|0"), out)
+            val status = sh("systemctl() { echo $unit; }\ncsqtt_emit() { echo \"\$*\"; }\ncsqtt_end() { :; }\nRUNS=\$(mktemp -d); trap 'rm -rf \"\$RUNS\"' EXIT\n" +
+                "mkdir \"\$RUNS/r\"; : >\"\$RUNS/r/log\"\n" + function("run_live") + function("cmd_status") + "cmd_status\n")
+            assertEquals(unit, listOf("RUN id=r active=${if (said == "active") 1 else 0} result= action="), status)
         }
+        // a hanging docker is given up, and after the first the others are not waited for; the next settle asks anew
+        assertEquals(listOf("asked stop", "124", "124", "asked start", "0"), sh("RUN_DIR=\$(mktemp -d); trap 'rm -rf \"\$RUN_DIR\"' EXIT\nhangs=124\n" +
+            "timeout() { echo \"asked \$5\"; return \$hangs; }\n" + function("cv_bound") + "cv_bound; docker stop; echo \$?; docker rm; echo \$?\nhangs=0; cv_bound; docker start; echo \$?\n"))
         val exec = function("cmd_exec")
         assertTrue(exec.indexOf(" settle ") in 1 until exec.indexOf("run_recheck"))
         // the switch is after the last point a cancel is honoured at, and the guard before anything is made
         val convert = function("action_convert")
+        // in a container the server cannot write the host's settings
+        assertTrue(convert.indexOf("cv_flags=\"\$cv_flags --host-tuning off\"") in 1 until convert.indexOf("DK_DO=create"))
+        // the env was judged by cv_env: a password with a space or a dollar moved from a stock install is no bar
+        assertTrue("inst_form_why \"\$cv_id\" env-judged" in convert)
         assertTrue(convert.lastIndexOf("run_safe_point") < convert.indexOf(">\"\$RUN_DIR/switching\""))
         assertTrue(convert.indexOf("cv_guard ||") in 1 until convert.indexOf("dk_daemon"))
     }
@@ -144,7 +208,7 @@ class ConvertTest {
         /** A box in a temporary directory, its commands only said. */
         val SETTLE = """
             d=@(mktemp -d); trap 'rm -rf "@d"' EXIT
-            CV_GUARD=@d/guard; : >"@CV_GUARD"; : >"@d/plan"; mkdir "@d/state"
+            CV_GUARD=@d/guard; : >"@CV_GUARD"; : >"@d/plan"; mkdir "@d/state"; : >"@d/manifest.json"; echo '{"run":"made"}' >"@d/state/manifest.json"
             [ @there = false ] || : >"@d/state/docker"
             run_dir() { echo "@d"; }
             plan() { case @1 in id) echo 0a1b2c ;; mode) echo @to ;; esac; }
@@ -156,16 +220,18 @@ class ConvertTest {
             systemctl() { :; }
             mf_undo() { echo undo; }
             host_undo() { :; }
-            mf_host_of() { :; }
-            mf_write() { echo "manifest @(echo "@MF_OBJECTS" | grep -o '^container\|^unit')"; }
-            inst_sweep() { echo sweep; }
+            mf_objects_of() { :; }
+            mf_objects_ours() { :; }
+            mf_host_of() { case @1 in */state/*) echo old ;; *) echo new ;; esac; }
+            mf_write() { echo "manifest @(echo "@MF_OBJECTS" | grep -o '^container\|^unit') of @RUN_ID:" @MF_HOST; }
+            printf '#!/bin/sh\necho again >&3\n' >"@d/systemd-run"; chmod +x "@d/systemd-run"; PATH=@d:@PATH; exec 3>&1
             inst_ctr_gone() { echo "gone @1"; }
             cv_lines() { echo no; }
             cv_running() { @runs; }
             cv_up() { echo "up @1"; @olds; }
             cv_verify() { :; }
             cv_guard_rm() { rm -f "@CV_GUARD"; }
-            run_result() { echo "@1"; [ ! -e "@CV_GUARD" ] || echo guarded; exit 0; }
+            run_result() { echo "@1 @2"; [ ! -e "@CV_GUARD" ] || echo guarded; exit 0; }
             cmd_settle r
         """.trimIndent().replace('@', '$') + "\n"
     }

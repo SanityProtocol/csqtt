@@ -218,6 +218,8 @@ class OneLinerTest {
         // moved: the one there is, or the one picked; asked once, and never on another build
         assertTrue(commanded("'0a1b2c server 2.6.1'", "cmd_convert", "\n", "VERSION=2.6.1").runs().single().let { "action=convert id=0a1b2c" in it && "mode=docker" in it })
         assertEquals(emptyList<String>(), commanded("'0a1b2c server 2.6.1'", "cmd_convert", "n\n", "VERSION=2.6.1").runs())
+        // Docker is off: said before the question
+        for (up in listOf(0, 3)) assertEquals(up == 3, commanded("'0a1b2c server 2.6.1'", "cmd_convert", "n\n", "VERSION=2.6.1; systemctl() { return $up; }").toString().contains("Docker сейчас выключен"))
         assertTrue(commanded("'0a1b2c server 2.6.1' '0a1b2d docker 2.6.1'", "cmd_convert", "2\ny\n", "VERSION=2.6.1").runs().single().endsWith("mode=systemd"))
         assertEquals(emptyList<String>(), commanded("'0a1b2c server 2.6.0'", "cmd_convert", "y\n", "VERSION=2.6.1").runs())
         assertEquals(emptyList<String>(), commanded("'0a1b2c kept 2.6.1'", "cmd_convert", "y\n", "VERSION=2.6.1").runs())

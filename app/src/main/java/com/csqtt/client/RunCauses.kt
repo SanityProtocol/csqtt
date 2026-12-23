@@ -231,8 +231,9 @@ internal object RunCauses {
         row("""bad mode (.*)""", UPDATE) { "Приложение попросило неизвестный перенос" },
         row("""sqc-(\S+) is in that mode already""", AGAIN) { "Сервер sqc-${it[1]} уже перенесён" },
         row("""an update of sqc-(\S+) was left unfinished""", "Нажмите «Починить», потом повторите") { "Обновление sqc-${it[1]} осталось незаконченным" },
-        row("""sqc-(\S+) does not serve(?: now| in its new mode): (.+)""") { inner(it[2])?.let { why -> "Сервер sqc-${it[1]} не работает: $why" } },
-        row("""its env sets (\S+) in a form Docker and systemd read differently""") {
+        row("""sqc-(\S+) does not serve now: (.+)""") { inner(it[2])?.let { why -> "Сервер sqc-${it[1]} не работает: $why" } },
+        row("""sqc-(\S+) does not serve in its new mode: (.+)""") { inner(it[2])?.let { why -> "На новом месте сервер sqc-${it[1]} не заработал: $why" } },
+        row("""its env sets (.+) in a form Docker and systemd read differently""") {
             "Значение ${it[1]} в настройках сервера Docker и systemd прочли бы по-разному: перенести такой сервер нельзя"
         },
         row("""Docker would not make (\S+)""", AGAIN) { "Docker не создал контейнер ${it[1]}" },

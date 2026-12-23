@@ -2097,21 +2097,33 @@ cv_verify() {  # cv_verify <mode>: why it does not serve, or nothing
 }
 cv_lines() { if [ "$1" = docker ]; then dk_lines "$cv_ctr"; else inst_start_lines "$in_unit"; fi; }
 
-# From the switch on, a docker command that hangs is a failure, and the old one comes back
-cv_bound() { docker() { timeout -k 5 90 docker "$@"; }; }
+# From the switch on, a docker command that hangs is a failure, and the old one comes back: after the first the others of the
+# run fail at once (six waits in a row are nine minutes with no server), and the guard stays (cv_guard_done)
+cv_bound() {
+	rm -f "$RUN_DIR/silent"
+	docker() {
+		[ ! -e "$RUN_DIR/silent" ] || return 124
+		timeout -k 5 90 docker "$@"
+		cv_rc=$?
+		case $cv_rc in 124 | 137) : >"$RUN_DIR/silent" ;; esac
+		return $cv_rc
+	}
+}
 
 cv_guard() {
 	printf '[Unit]\nDescription=SanityProtocol csqtt: settles a move between Docker and systemd that was cut off\nWants=network-online.target\nAfter=network-online.target docker.service\n\n[Service]\nType=oneshot\nExecStart=/bin/sh -c "exec flock %s /bin/sh %s/run.sh settle %s"\n\n[Install]\nWantedBy=multi-user.target\n' \
 		"$LOCK" "$RUN_DIR" "$RUN_ID" >"$CV_GUARD" && systemctl daemon-reload && systemctl enable "${CV_GUARD##*/}" >/dev/null 2>&1 && sync
 }
+# (no daemon-reload once it is gone: the guard's own settle would lose its unit, and with it the right to run past 90 s)
 cv_guard_rm() {
 	systemctl disable "${CV_GUARD##*/}" >/dev/null 2>&1
 	rm -f "$CV_GUARD"
-	systemctl daemon-reload
 }
+# all is done; but what a silent Docker left (a container, images) is the next settle's
+cv_guard_done() { [ -e "$RUN_DIR/silent" ] || cv_guard_rm; }
 
 # cv_env: the env as both readers read it alike: systemd takes double quotes off a value, Docker keeps them (a server moved from
-# a stock install has them on every line). Prints the key whose value has no such form, or nothing; the file is written only
+# a stock install has them). Prints the key whose value has no such form, or nothing; the file is written only
 # when it changes, and means the same to the running server
 cv_env() {
 	(umask 077 && awk -v sysd="$([ "$cv_from" = systemd ] && echo 1)" -v out="$in_state/env.new" '
@@ -2124,18 +2136,21 @@ cv_env() {
 	if cmp -s "$in_state/env" "$in_state/env.new"; then rm -f "$in_state/env.new"; else mv -f "$in_state/env.new" "$in_state/env"; fi
 }
 
-# cv_undo: what this run made goes, the old one serves again; why it does not, in cv_why. The guard goes once the old one was
-# started: a Docker that is down starts nothing, and the next boot tries again. One that still runs is started too: a run cut inside
-# cv_down leaves it disabled, or its container's stop under way
+# cv_undo: what this run made goes, the old one serves again; why it does not, in cv_why. The guard goes once it does. One that
+# still runs is started too: a run cut inside cv_down leaves it disabled. A container's stop cut there may go on, and a start
+# during it does nothing: so past the switch it is stopped to its end first. Its rules are its own affair: every start of the
+# server sets what is missing, and one that is just starting has set them already
 cv_undo() {
 	[ "$cv_to" != docker ] || ! docker container inspect "$cv_ctr" >/dev/null 2>&1 || docker stop -t 15 "$cv_ctr" >/dev/null 2>&1
 	mf_undo
 	rm -f "$in_state/docker.new"
 	host_undo
-	cv_running "$cv_from" || inst_sweep "$cv_id"
+	if [ "$cv_from" = docker ] && [ -e "$RUN_DIR/switching" ]; then
+		docker stop -t 15 "$cv_ctr" >/dev/null 2>&1 || { cv_why="Docker does not answer"; return 0; }
+	fi
 	cv_up "$cv_from" || { cv_why="sqc-$cv_id did not start: $(cv_lines "$cv_from")"; return 0; }
-	cv_guard_rm
 	cv_why=$(cv_verify "$cv_from")
+	[ -n "$cv_why" ] || cv_guard_done
 }
 
 # cv_finish: after the commit, what is left of the old mode goes, and the instance's manifest names the new one
@@ -2156,9 +2171,11 @@ container $cv_ctr"
 dir $in_root
 unit $cv_unit"
 	fi
+	# (it names the run that made the instance, not this one)
+	cv_run=$(sed -n 's/.*"run":"\([a-z0-9-]*\)".*/\1/p' "$in_state/manifest.json")
 	MF=$in_state/manifest.json MF_HOST=$cv_host
-	mf_write
-	cv_guard_rm
+	(RUN_ID=${cv_run:-$RUN_ID} && mf_write)
+	cv_guard_done
 }
 
 action_convert() {
@@ -2176,7 +2193,7 @@ action_convert() {
 	cv_key=$(cv_env)
 	[ -z "$cv_key" ] || run_result failed-cleaned "its env sets $cv_key in a form Docker and systemd read differently" "check again"
 	if [ "$cv_from" = systemd ]; then
-		cv_why=$(inst_form_why "$cv_id")
+		cv_why=$(inst_form_why "$cv_id" env-judged)
 		[ -z "$cv_why" ] || run_result failed-cleaned "the unit of sqc-$cv_id does not start it as the app's do: $cv_why" "check again"
 	fi
 	action_cleanup() { cv_undo; }
@@ -2186,6 +2203,8 @@ action_convert() {
 			run_result failed-cleaned "$1" "${2:-check again}"
 		fi
 		run_phase "roll back" 90
+		# (for a settle after this run: why it was undone)
+		(umask 077 && printf '%s\n' "$1" | run_redact >"$RUN_DIR/why")
 		cv_undo
 		[ -z "$cv_why" ] || run_result failed-not-rolled-back "$1; the rollback did not serve either: $cv_why" "read its journal («Журнал»)"
 		run_result failed-rolled-back "$1" "it runs as it did before"
@@ -2253,7 +2272,11 @@ cmd_settle() {
 	RUN_LOG=$RUN_DIR/log
 	[ -f "$RUN_DIR/plan" ] || { cv_guard_rm; exit 0; }
 	cv_load
+	# (removed since, by a run that went on past a settle that failed)
+	[ -f "$in_state/manifest.json" ] && [ ! -f "$in_state/unit.saved" ] || { cv_guard_rm; exit 0; }
 	cv_bound
+	cs_why=$(cat "$RUN_DIR/why" 2>/dev/null)
+	cs_why=${cs_why:-the move was cut off}
 	run_phase recover 90
 	if [ -f "$MF" ]; then
 		MF_OBJECTS=$(mf_objects_of "$MF" | mf_objects_ours "$cv_id") MF_HOST=$(mf_host_of "$MF")
@@ -2264,8 +2287,12 @@ cmd_settle() {
 		run_result ok "" "the move cut off before is finished: read the connection back"
 	fi
 	cv_undo
-	[ -z "$cv_why" ] || run_result failed-not-rolled-back "the move was cut off; the rollback did not serve either: $cv_why" "read its journal («Журнал»)"
-	run_result failed-rolled-back "the move was cut off" "it runs as it did before"
+	if [ -n "$cv_why" ]; then
+		# nothing serves (Docker down, a full disk): again in a minute, until it does
+		cv_running "$cv_from" || systemd-run --quiet --collect --on-active=60 systemctl start --no-block "${CV_GUARD##*/}" >/dev/null 2>&1
+		run_result failed-not-rolled-back "$cs_why; the rollback did not serve either: $cv_why" "read its journal («Журнал»)"
+	fi
+	run_result failed-rolled-back "$cs_why" "it runs as it did before"
 }
 
 # ── remove-foreign: a stock systemd install (P2-PLAN §3 B11b; APP-PLAN §6.10; M-116, M-120, M-126, M-131) ────────────────
@@ -2885,9 +2912,9 @@ INST_FLAGS='--listen --web-port --config-dir --instance --iface --tun-addr --ins
 # first thing that differs. That form is what every run reads of a server: the unit's one ExecStart= line — the binary of its
 # own folder, then the app's flags as `--name value` — and the panel's access in <state>/env alone; the server itself would
 # also take settings from other lines, files and drop-ins, which no run reads (P3 plan §0 item 26b, the fix redesign R1: the
-# allowed form, where a list of forbidden ones kept missing one)
+# allowed form, where a list of forbidden ones kept missing one). env-judged: a convert's cv_env has read the env already
 inst_form_why() {
-	fw_id=$1 fw_u=/etc/systemd/system/$in_unit fw_bin=$in_root/current/csqtt-server
+	fw_id=$1 fw_env=${2:-} fw_u=/etc/systemd/system/$in_unit fw_bin=$in_root/current/csqtt-server
 	[ "$(grep -c '^[[:space:]]*ExecStart[[:space:]]*=' "$fw_u")" = 1 ] && grep -q '^ExecStart=' "$fw_u" ||
 		{ echo "its unit has not one ExecStart= line"; return 0; }
 	fw_exec=$(sed -n 's/^ExecStart=//p' "$fw_u")
@@ -2920,6 +2947,7 @@ inst_form_why() {
 	! grep -q '^[[:space:]]*Environment[[:space:]]*=' "$fw_u" || { echo "its unit sets Environment="; return 0; }
 	[ -f "$in_state/env" ] || { echo "it has no $in_state/env"; return 0; }
 	for fw_k in CSQTT_WEB_USER CSQTT_WEB_PASS CSQTT_WEB_SECRET_PATH CSQTT_PUBLIC_IP CSQTT_PANEL_HOST; do
+		[ "$fw_env" != env-judged ] || break
 		fw_n=$(grep -c "^[[:space:]]*${fw_k}[[:space:]]*=" "$in_state/env")
 		[ "$fw_n" -le 1 ] && [ "$fw_n" = "$(grep -c "^$fw_k=" "$in_state/env")" ] &&
 			! grep "^$fw_k=" "$in_state/env" | cut -d= -f2- | grep -q "[[:space:]\"'\\\\\$]" ||

@@ -839,7 +839,7 @@ internal object RunTexts {
     private val PHASES = mapOf(
         "start" to "Запуск на сервере",
         "recheck" to "Проверка плана на сервере",
-        "recover" to "Разбор прерванной установки",
+        "recover" to "Завершение прерванной работы",
         "stage" to "Загрузка сервера на VPS",
         "packages" to "Установка пакетов",
         "state and unit" to "Служба и её настройки",
