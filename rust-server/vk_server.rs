@@ -1333,11 +1333,13 @@ impl VkServer {
         }
         // card p3-from-server-start: the first group again while it still has hours — last, on top of what the client needs now
         // (a group just made is not early); one that cannot be made leaves the client the group it holds
-        if asker == Asker::Early
+        let early = asker == Asker::Early
             && failure.is_none()
-            && let Some(Some(first)) = slots.first_mut()
-            && self.renews_early(first, now_secs())
-        {
+            && slots.first().and_then(Option::as_ref).is_some_and(|first| {
+                let table = crate::lock_unpoison(&self.table);
+                self.renews_early(&table, first, now_secs())
+            });
+        if early && let Some(Some(first)) = slots.first_mut() {
             let mut group = Vec::with_capacity(LOGINS_PER_GROUP);
             match self.fill_group(&mut group, &mut taken, order).await {
                 Ok(()) => *first = group,
@@ -1416,12 +1418,36 @@ impl VkServer {
     }
 
     /// Whether a client's groups need making again soon (the sweep): one ends within the hour, or its first within
-    /// [FIRST_REFRESH_BELOW_SECS].
+    /// [FIRST_REFRESH_BELOW_SECS]. A client that holds none was asked for at its connect (a run on its own call among them,
+    /// that only keeps what the server has): not again while the server lately could not make a login (the review's F1).
     fn needs_refresh(&self, key: &(String, DeviceKey), now: u64) -> bool {
-        crate::lock_unpoison(&self.table).clients.get(key).is_none_or(|client| {
-            client.groups.iter().any(|group| earliest(group) < now + REFRESH_BELOW_SECS)
-                || client.groups.first().is_some_and(|first| self.renews_early(first, now))
-        })
+        let table = crate::lock_unpoison(&self.table);
+        let Some(client) = table.clients.get(key) else {
+            return now >= *crate::lock_unpoison(&self.early_after);
+        };
+        client.groups.iter().any(|group| earliest(group) < now + REFRESH_BELOW_SECS)
+            || client.groups.first().is_some_and(|first| self.renews_early(&table, first, now))
+    }
+
+    /// [needs_refresh] now: the sweep's look right before each client's push — one that failed holds the next ones.
+    pub fn still_due(&self, password: &str, device: DeviceKey) -> bool {
+        self.needs_refresh(&(password.to_owned(), device), now_secs())
+    }
+
+    /// Whether a refusal of a sweep's push is the client's to hear: a group it holds ends within the hour. One with hours left
+    /// loses nothing, and one that holds none heard it at its connect.
+    pub fn hears_a_refusal(&self, password: &str, device: DeviceKey) -> bool {
+        let soon = now_secs() + REFRESH_BELOW_SECS;
+        crate::lock_unpoison(&self.table)
+            .clients
+            .get(&(password.to_owned(), device))
+            .is_some_and(|client| client.groups.iter().any(|group| earliest(group) < soon))
+    }
+
+    /// Whether no logins are being made right now. An early renewal at a connect does not start while some are: every client comes
+    /// back at once after an update, and a phone may wait for its first logins (the review's F4). The sweep makes it then.
+    pub fn idle(&self) -> bool {
+        self.issuing.try_lock().is_ok()
     }
 
     /// No early renewal for [EARLY_RETRY_SECS].
@@ -1430,21 +1456,26 @@ impl VkServer {
     }
 
     /// Whether a client's [first] group is made again now, with an hour or more left (with less it is any group's renewal):
-    /// not while the account makes the logins, nor soon after a login that could not be made.
-    fn renews_early(&self, first: &[Login], now: u64) -> bool {
+    /// not while the account makes the logins — after a restart, until one is made, whoever made this group — nor soon after a
+    /// login that could not be made.
+    fn renews_early(&self, table: &Table, first: &[Login], now: u64) -> bool {
+        let by_account = match *crate::lock_unpoison(&self.minting) {
+            Some(maker) => maker == Maker::VkAccount,
+            None => first.iter().any(|login| table.account_made.contains_key(&login.username)),
+        };
         (now + REFRESH_BELOW_SECS..now + FIRST_REFRESH_BELOW_SECS).contains(&earliest(first))
             && now >= *crate::lock_unpoison(&self.early_after)
-            && *crate::lock_unpoison(&self.minting) != Some(Maker::VkAccount)
+            && !by_account
     }
 
-    /// Whether a client's first group is one to renew early: the connect's second push — and why a refusal of an early push is
-    /// not sent: the client's group has hours left.
+    /// Whether a client's first group is one to renew early: the connect's second push.
     pub fn first_ends_early(&self, password: &str, device: DeviceKey) -> bool {
-        crate::lock_unpoison(&self.table)
+        let table = crate::lock_unpoison(&self.table);
+        table
             .clients
             .get(&(password.to_owned(), device))
             .and_then(|client| client.groups.first())
-            .is_some_and(|first| self.renews_early(first, now_secs()))
+            .is_some_and(|first| self.renews_early(&table, first, now_secs()))
     }
 
     // ------------------------------------------------------------ the direct request (Q30)
@@ -2175,6 +2206,37 @@ pub(crate) mod tests {
         assert_ne!(vk.issue("pw", DeviceKey::Id(1), 20, Asker::Early).await.unwrap().groups[0], held.groups[0]);
     }
 
+    // the review's F1: a run on its own call tells the server it keeps the logins, and the server has none to give
+    #[tokio::test(start_paused = true)]
+    async fn a_client_the_server_has_no_logins_for_is_not_asked_for_at_every_sweep_nor_told_so_again() {
+        let dir = dir("nologins");
+        let script = Arc::new(Script::default());
+        let vk = guest_server(&dir, &script);
+        for device in [1, 2] {
+            vk.watch("pw", DeviceKey::Id(device), device as u64);
+        }
+        assert_eq!(vk.due(|_| true).len(), 2, "nothing failed yet");
+        script.guest_answer("rapi/auth/guest", Some((429, Value::Null)));
+        assert!(vk.issue("pw", DeviceKey::Id(1), 20, Asker::Connected).await.is_err());
+        assert!(!vk.still_due("pw", DeviceKey::Id(2)), "the sweep's next one waits too");
+        assert!(vk.due(|_| true).is_empty(), "half an hour, not every five minutes");
+        assert!(!vk.hears_a_refusal("pw", DeviceKey::Id(1)), "it heard that at its connect");
+        *vk.early_after.lock().unwrap() = now_secs();
+        assert_eq!(vk.due(|_| true).len(), 2, "then tried again");
+        // one that holds a group ending within the hour is asked for at every sweep and hears a refusal, as before
+        vk.issue("pw", DeviceKey::Id(1), 20, Asker::Connected).await.unwrap();
+        ends_in(&vk, 0, 2 * 3600);
+        assert!(!vk.hears_a_refusal("pw", DeviceKey::Id(1)), "hours left");
+        ends_in(&vk, 1, 1800);
+        vk.hold_early();
+        assert!(vk.still_due("pw", DeviceKey::Id(1)) && vk.hears_a_refusal("pw", DeviceKey::Id(1)));
+        // while logins are made nobody else's early renewal joins the queue (F4)
+        assert!(vk.idle());
+        let making = vk.issuing.lock().await;
+        assert!(!vk.idle());
+        drop(making);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn the_account_never_renews_a_first_group_early() {
         let dir = dir("earlyaccount");
@@ -2193,6 +2255,12 @@ pub(crate) mod tests {
         assert!(vk.due(|_| true).is_empty(), "its hosts are the account's few: an hour, as every group");
         vk.issue("pw", DeviceKey::Id(1), 10, Asker::Early).await.unwrap();
         assert_eq!(script.methods().len(), sent, "no request to VK");
+        // after a restart nothing has been made yet: the group's own maker says it (the review's F2)
+        let again = server(&dir, &script);
+        again.watch("pw", DeviceKey::Id(1), 8);
+        ends_in(&again, 0, 2 * 3600);
+        assert_eq!(again.minting(), None);
+        assert!(again.due(|_| true).is_empty() && !again.first_ends_early("pw", DeviceKey::Id(1)), "a restart changes nothing");
         ends_in(&vk, 0, 1800);
         assert_eq!(vk.due(|_| true).len(), 1);
     }

@@ -5181,8 +5181,8 @@ async fn turn_logins_for(
 /// «С сервера» (D5a): the logins of a client that reads `TURNLOGINS`, sent on its worker-1 session, chunked as HASHES.
 async fn push_turn_logins(app: &Arc<App>, password: &str, device: DeviceKey, session_id: u64, streams: u32, way: LoginsFor) {
     let logins = turn_logins_for(app, password, device, streams, way).await;
-    // an early renewal the server has no logins for («С сервера» switched off): nothing the client must hear, it holds hours
-    if way == LoginsFor::Early && !logins.refused.is_empty() && app.vk.first_ends_early(password, device) {
+    // nothing the client must hear at every sweep: it holds hours, or none since its connect (a run on its own call)
+    if way == LoginsFor::Early && !logins.refused.is_empty() && !app.vk.hears_a_refusal(password, device) {
         return;
     }
     let Ok(json) = serde_json::to_string(&logins) else {
@@ -5199,6 +5199,9 @@ pub async fn turn_logins_sweep(app: Arc<App>) {
     loop {
         ticker.tick().await;
         for (password, device, session_id) in app.vk.due(|session_id| app.sessions.contains_key(&session_id)) {
+            if !app.vk.still_due(&password, device) {
+                continue;
+            }
             let streams = app
                 .sessions
                 .get(&session_id)
@@ -6955,8 +6958,8 @@ async fn handle_getconf(
         let streams = u32::from(desired_count);
         tokio::spawn(async move {
             push_turn_logins(&app, &password, logins_device, session_id, streams, LoginsFor::Connect).await;
-            // the groups it needs now went first; then its first group anew, if that ends within hours
-            if app.vk.first_ends_early(&password, logins_device) {
+            // the groups it needs now went first; then its first group anew, if that ends within hours and nobody waits
+            if app.vk.idle() && app.vk.first_ends_early(&password, logins_device) {
                 push_turn_logins(&app, &password, logins_device, session_id, streams, LoginsFor::Early).await;
             }
         });
