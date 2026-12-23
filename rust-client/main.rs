@@ -14,6 +14,7 @@ mod captcha_slider;
 mod clock;
 mod cpu_task;
 pub mod direct_relay;
+mod dial;
 mod diag;
 mod dispatcher;
 mod dpi_split;
@@ -1491,6 +1492,8 @@ fn start_control_input(
                         dispatcher.update_domain_routing(payload);
                     } else if let Some(args) = line.strip_prefix("PROBE|") {
                         crate::probe::start(dispatcher.clone(), args, events.clone());
+                    } else if let Some(args) = line.strip_prefix("DIAL|") {
+                        crate::dial::start(dispatcher.clone(), args, events.clone());
                     }
                 }
             }

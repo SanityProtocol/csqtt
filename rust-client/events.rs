@@ -185,6 +185,11 @@ impl Events {
         self.emit("PROBE", || payload);
     }
 
+    /// Card p3-ssh-via-vpn: a DIAL's answer
+    pub fn dial(&self, payload: serde_json::Value) {
+        self.emit("DIAL", || payload);
+    }
+
     /// Card p3-ping-light: one row's ping (ping.rs `Outcome`)
     pub fn ping(&self, payload: serde_json::Value) {
         self.emit("PING", || payload);

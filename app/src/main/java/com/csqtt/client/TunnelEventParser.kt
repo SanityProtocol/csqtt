@@ -76,6 +76,8 @@ object TunnelEventParser {
          * run moved to the account (`closed`, `no_answer`), "" otherwise.
          */
         data class Identity(val identity: String, val reason: String) : Event()
+        /** Card p3-ssh-via-vpn: what became of the connection [id] the app asked the core for. */
+        data class Dial(val id: Long, val answer: Dialled) : Event()
         /** Card p3-dion: the run went on with the reserve [provider] (`vk` | `dion`) — the main one refused, [reason] its words. */
         data class Provider(val provider: String, val reason: String) : Event()
         data object TunLost : Event()
@@ -127,6 +129,14 @@ object TunnelEventParser {
                 if (groups <= 0) null else Event.ServerLogins(json, groups)
             }
             "TUN_LOST" -> Event.TunLost
+            "DIAL" -> {
+                val port = payload.optInt("port", 0)
+                val ip = payload.optString("ip", "")
+                Event.Dial(
+                    payload.optLong("id", 0L),
+                    if (port in 1..65535 && ip.isNotEmpty()) Dialled.Open(ip, port) else Dialled.Failed(payload.optString("error", "")),
+                )
+            }
             "PROVIDER" -> payload.optString("provider", "")
                 .takeIf { it == "vk" || it == "dion" }
                 ?.let { Event.Provider(it, payload.optString("reason", "")) }

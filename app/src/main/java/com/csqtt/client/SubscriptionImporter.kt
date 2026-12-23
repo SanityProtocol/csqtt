@@ -323,8 +323,9 @@ internal object SubscriptionImporter {
 
         var lastError = "Не удалось загрузить подписку"
         var rejectedError: String? = null
+        val silent = HashSet<String>()
         for (candidate in candidateUrls(uri)) {
-            when (val body = fetchBody(candidate, pin)) {
+            when (val body = fetchBody(candidate, pin, silent)) {
                 is BodyResult.Failed -> lastError = if (body.tls && plainHttpUrl) HTTP_ONLY_MESSAGE else body.message
                 is BodyResult.Body -> when (val parsed = parseBody(body.text)) {
                     is ParseResult.Success ->
@@ -529,11 +530,12 @@ internal object SubscriptionImporter {
     private fun fetchBody(
         rawUrl: String,
         pin: SubscriptionCertPin?,
+        silent: MutableSet<String>,
         redirectsLeft: Int = MAX_REDIRECTS,
     ): BodyResult {
         val connection = runCatching {
             val target = URL(rawUrl)
-            (target.openConnection() as HttpURLConnection).apply {
+            TunnelDial.open(target, TunnelDial.SUBSCRIPTION, silent).apply {
                 connectTimeout = TIMEOUT_MS
                 readTimeout = TIMEOUT_MS
                 instanceFollowRedirects = false
@@ -566,7 +568,7 @@ internal object SubscriptionImporter {
                     } else if (!isAllowedScheme(next)) {
                         BodyResult.Failed("Поддерживаются только HTTPS-ссылки")
                     } else {
-                        fetchBody(next, pin, redirectsLeft - 1)
+                        fetchBody(next, pin, silent, redirectsLeft - 1)
                     }
                 }
             } else if (code !in 200..299) {

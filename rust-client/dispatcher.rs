@@ -598,6 +598,7 @@ pub struct Dispatcher {
     next_frag_id: std::sync::atomic::AtomicU16,
     termination: Arc<OnceLock<Termination>>,
     pub(crate) probes: crate::probe::Probes,
+    pub(crate) dials: crate::dial::Dials,
     /// §1.9: a packet from the phone is somebody wanting the tunnel
     pub(crate) demand: Arc<crate::worker::DemandGate>,
     /// Card p3-share-path: the hotspot guests' side of the tunnel
@@ -626,6 +627,7 @@ impl Dispatcher {
             next_frag_id: std::sync::atomic::AtomicU16::new(1),
             termination: Arc::new(OnceLock::new()),
             probes: crate::probe::Probes::default(),
+            dials: Default::default(),
             demand: Arc::new(crate::worker::DemandGate::new()),
             share: Default::default(),
         }
@@ -638,6 +640,10 @@ impl Dispatcher {
 
     pub(crate) fn pool(&self) -> &Arc<PacketPool> {
         &self.pool
+    }
+
+    pub(crate) fn cancelled(&self) -> CancellationToken {
+        self.cancel.clone()
     }
 
     #[cfg(all(test, unix))]
@@ -668,6 +674,7 @@ impl Dispatcher {
             next_frag_id: std::sync::atomic::AtomicU16::new(1),
             termination: Arc::new(OnceLock::new()),
             probes: crate::probe::Probes::default(),
+            dials: Default::default(),
             demand: Arc::new(crate::worker::DemandGate::new()),
             share: Default::default(),
         });
@@ -750,6 +757,7 @@ impl Dispatcher {
             next_frag_id: std::sync::atomic::AtomicU16::new(1),
             termination: Arc::new(OnceLock::new()),
             probes: crate::probe::Probes::default(),
+            dials: Default::default(),
             demand: Arc::new(crate::worker::DemandGate::new()),
             share: Default::default(),
         });
@@ -977,6 +985,10 @@ impl Dispatcher {
         strip_legacy_downlink_prefix(&mut packet);
         // M-86: a probe's answer stops here, before the TUN (one relaxed load while no probe is pending)
         if self.probes.intercept(packet.as_slice()) {
+            return;
+        }
+        // card p3-ssh-via-vpn: so does a packet of a connection the core dialled for the app, at the same cost
+        if self.dials.intercept(packet.as_slice()) {
             return;
         }
         self.inspect_domain_routing(&packet);
@@ -2600,6 +2612,7 @@ mod tests {
             next_frag_id: std::sync::atomic::AtomicU16::new(1),
             termination: Arc::new(OnceLock::new()),
             probes: crate::probe::Probes::default(),
+            dials: Default::default(),
             demand: Arc::new(crate::worker::DemandGate::new()),
             share: Default::default(),
         };
@@ -2863,6 +2876,7 @@ mod tests {
             next_frag_id: std::sync::atomic::AtomicU16::new(1),
             termination: Arc::new(OnceLock::new()),
             probes: crate::probe::Probes::default(),
+            dials: Default::default(),
             demand: Arc::new(crate::worker::DemandGate::new()),
             share: Default::default(),
         };
@@ -2906,6 +2920,7 @@ mod tests {
             next_frag_id: std::sync::atomic::AtomicU16::new(1),
             termination: Arc::new(OnceLock::new()),
             probes: crate::probe::Probes::default(),
+            dials: Default::default(),
             demand: Arc::new(crate::worker::DemandGate::new()),
             share: Default::default(),
         };
@@ -2980,6 +2995,7 @@ mod tests {
             next_frag_id: std::sync::atomic::AtomicU16::new(1),
             termination: Arc::new(OnceLock::new()),
             probes: crate::probe::Probes::default(),
+            dials: Default::default(),
             demand: Arc::new(crate::worker::DemandGate::new()),
             share: Default::default(),
         };

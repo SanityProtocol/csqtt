@@ -136,7 +136,7 @@ internal object SwgApi {
         val trust = PinTrust(way.pin)
         var c: HttpURLConnection? = null
         return try {
-            c = (url.openConnection() as HttpsURLConnection).apply {
+            c = (TunnelDial.open(url, TunnelDial.PANEL) as HttpsURLConnection).apply {
                 sslSocketFactory = SSLContext.getInstance("TLS").apply { init(null, arrayOf(trust), null) }.socketFactory
                 hostnameVerifier = HostnameVerifier { host, session -> trust.byPin || getDefaultHostnameVerifier().verify(host, session) }
                 connectTimeout = TIMEOUT_MS

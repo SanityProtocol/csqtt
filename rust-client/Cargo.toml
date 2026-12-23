@@ -40,6 +40,9 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sha1 = "0.11.0"
 sha2 = "0.11.0"
+# the connections the core itself dials (dial.rs). Newer than the 0.12 netstack-smoltcp stands on: 0.12 sends a whole window
+# again whenever an answer is 5 ms later than usual
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp"] }
 socket2 = "0.6.5"
 tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time", "io-util", "io-std"] }
 tokio-util = "0.7.19"

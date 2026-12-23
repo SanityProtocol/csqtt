@@ -1385,6 +1385,7 @@ object TunnelManager {
                 handleServerAssignedWorkers(event.workers, identity)
             }
             is TunnelEventParser.Event.Identity -> noteVkIdentity(event, identity)
+            is TunnelEventParser.Event.Dial -> TunnelDial.answered(event)
             is TunnelEventParser.Event.Provider -> {
                 identity.providerSwitched = true
                 if (processIdentity === identity) {
@@ -3567,6 +3568,12 @@ object TunnelManager {
 
     private fun writeCaptchaResult(result: String, identity: ProcessIdentity) {
         writeProcessCommand(identity, "CAPTCHA_RESULT|$result", "captcha_write_err")
+    }
+
+    /** Card p3-ssh-via-vpn: [command] to the core of a connected VPN (at rest too); false when none is connected. */
+    internal fun askConnected(command: String): Boolean {
+        val identity = processIdentity ?: return false
+        return currentConnectionState() is ConnectionState.Connected && writeProcessCommand(identity, command, "dial_command_error")
     }
 
     private fun writeProcessCommand(

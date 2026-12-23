@@ -39,12 +39,15 @@ import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.InputStream
 import java.io.StringReader
+import java.net.InetAddress
+import java.net.Socket
 import java.security.PrivateKey
 import java.security.PublicKey
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import javax.net.SocketFactory
 import kotlin.concurrent.thread
 
 /** What one remote command left: its stdout bytes (marker lines live here), its stderr text, and its exit status. */
@@ -236,9 +239,11 @@ class SshSession private constructor(private val client: SSHClient, private val 
 
         /**
          * Connects to [target], checks its host key against [pins] (TOFU), and signs in. Throws [HostKeyChanged] for a new
-         * key, SshError for everything else; nothing is left open on a failure.
+         * key, SshError for everything else; nothing is left open on a failure. [through]: asked before each attempt for a
+         * connected socket to the host and port by another way (the app's VPN, card p3-ssh-via-vpn), which takes sshj's own
+         * connect as done; null: directly.
          */
-        fun open(target: SshTarget, pins: HostKeyPins, timeouts: SshTimeouts = SshTimeouts()): SshSession {
+        fun open(target: SshTarget, pins: HostKeyPins, timeouts: SshTimeouts = SshTimeouts(), through: (String, Int) -> Socket? = { _, _ -> null }): SshSession {
             val keys = (target.auth as? SshAuth.Key)?.let { loadKey(it) }
             var lastError: Exception? = null
             for (attempt in 1..2) {
@@ -247,6 +252,15 @@ class SshSession private constructor(private val client: SSHClient, private val 
                 val client = newClient(timeouts, moved)
                 client.addHostKeyVerifier(verifier)
                 try {
+                    through(target.host, target.port)?.let { ready ->
+                        client.socketFactory = object : SocketFactory() {
+                            override fun createSocket(): Socket = ready
+                            override fun createSocket(host: String?, port: Int): Socket = ready
+                            override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): Socket = ready
+                            override fun createSocket(host: InetAddress?, port: Int): Socket = ready
+                            override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int): Socket = ready
+                        }
+                    }
                     client.connect(target.host, target.port)
                 } catch (error: Exception) {
                     runCatching { client.close() }

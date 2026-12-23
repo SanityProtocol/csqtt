@@ -104,7 +104,7 @@ internal object EngineChecker : Checker {
     override fun check(access: VpsAccess, pins: HostKeyPins, stage: (CheckStage, RootWay?) -> Unit, opened: (Closeable?) -> Unit): String {
         fullBouncyCastle()
         stage(CheckStage.Connecting, null)
-        val session = SshSession.open(target(access), pins)
+        val session = SshSession.open(target(access), pins, through = TunnelDial::socket)
         opened(session)
         try {
             val box = EngineOpener.rooted(session, access, stage)
@@ -185,7 +185,7 @@ internal object EngineOpener : Opener {
     override fun open(access: VpsAccess, pins: HostKeyPins, stage: (CheckStage, RootWay?) -> Unit): Box {
         EngineChecker.fullBouncyCastle()
         stage(CheckStage.Connecting, null)
-        val session = SshSession.open(EngineChecker.target(access), pins)
+        val session = SshSession.open(EngineChecker.target(access), pins, through = TunnelDial::socket)
         try {
             return rooted(session, access, stage)
         } catch (error: Throwable) {

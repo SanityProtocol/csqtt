@@ -118,7 +118,7 @@ internal object ServerVkAccount {
         val pin = SubscriptionCertPin(url.host.trim('[', ']'), panel.webPort, cert, System.currentTimeMillis())
         var connection: HttpURLConnection? = null
         return try {
-            connection = (url.openConnection() as javax.net.ssl.HttpsURLConnection).apply {
+            connection = (TunnelDial.open(url, TunnelDial.PANEL) as javax.net.ssl.HttpsURLConnection).apply {
                 sslSocketFactory = pin.socketFactory
                 hostnameVerifier = pin.hostnameVerifier
                 connectTimeout = TIMEOUT_MS
